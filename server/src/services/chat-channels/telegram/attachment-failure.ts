@@ -1,4 +1,3 @@
-import { notifyStatusCardIssueChange } from "../../status-card-notifications.js";
 import { notifyIssueRecovery } from "../../issue-recovery-notifications.js";
 import { createProviderEffects, type ProviderEffectTarget } from "../provider-effects.js";
 
@@ -39,6 +38,76 @@ type TelegramAttachmentFailureOptions = {
   stageProviderEffect: ReturnType<typeof createProviderEffects>["stageProviderEffect"];
   scheduleProviderEffect: (actionId: string, liveTarget?: ProviderEffectTarget) => void;
 };
+
+const TRANSIENT_TELEGRAM_MEDIA_ERROR_NAMES = new Set([
+  "AdapterRateLimitError",
+  "RateLimitError",
+  "TimeoutError",
+  "AbortError",
+]);
+
+const TRANSIENT_TELEGRAM_FETCH_CAUSE_CODES = new Set([
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
+function readStructuredErrorStatus(error: unknown): number | null {
+  if (!error || typeof error !== "object") return null;
+  const record = error as {
+    status?: unknown;
+    statusCode?: unknown;
+    providerStatus?: unknown;
+    details?: { providerStatus?: unknown } | null;
+  };
+  for (const candidate of [
+    record.providerStatus,
+    record.details?.providerStatus,
+    record.status,
+    record.statusCode,
+  ]) {
+    if (typeof candidate === "number" && Number.isFinite(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+export function isTelegramTransientMediaDownloadError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const record = error as {
+    name?: unknown;
+    cause?: { code?: unknown; name?: unknown } | null;
+  };
+  const status = readStructuredErrorStatus(error);
+  if (status !== null) {
+    return status === 429 || status >= 500;
+  }
+  if (
+    typeof record.name === "string" &&
+    (TRANSIENT_TELEGRAM_MEDIA_ERROR_NAMES.has(record.name) ||
+      record.name === "NetworkError")
+  ) {
+    return true;
+  }
+  const causeCode = record.cause?.code;
+  if (
+    typeof causeCode === "string" &&
+    TRANSIENT_TELEGRAM_FETCH_CAUSE_CODES.has(causeCode)
+  ) {
+    return true;
+  }
+  return (
+    typeof record.cause?.name === "string" &&
+    TRANSIENT_TELEGRAM_MEDIA_ERROR_NAMES.has(record.cause.name)
+  );
+}
 
 export function createTelegramAttachmentFailure(db: Db, options: TelegramAttachmentFailureOptions) {
   const { attachmentOmissionDetail, runtimeContextForRecord, endpointRecord, stageProviderEffect, scheduleProviderEffect } = options;
@@ -85,7 +154,6 @@ export function createTelegramAttachmentFailure(db: Db, options: TelegramAttachm
       // Paperclip-visible failure. The message link stays authoritative for
       // exact provider redelivery, while no agent wakeup is enqueued for an
       // empty turn that contains no usable bytes.
-      await notifyStatusCardIssueChange(tx, input.endpoint.companyId);
       await tx
         .update(issueComments)
         .set({ body: visibleFailure, updatedAt: new Date() })

@@ -1,5 +1,57 @@
-import { sql, type SQL } from "drizzle-orm";
+import { and, eq, isNotNull, notInArray, or, sql, type SQL } from "drizzle-orm";
+import type { Db } from "@paperclipai/db";
 import { assets, documents, issueAttachments, issueDocuments, issues, issueWorkProducts } from "@paperclipai/db";
+import { SYSTEM_ISSUE_DOCUMENT_KEYS, type CompanyArtifactsQuery } from "@paperclipai/shared";
+
+const BROAD_DOCUMENT_BODY_HIT_FLOOR = 40;
+const BROAD_DOCUMENT_SAMPLE_LIMIT = 24;
+const BROAD_DOCUMENT_SAMPLE_MIN_COUNT = 10;
+
+export type DocumentArtifactSearchResolver = () => Promise<SQL<boolean>>;
+
+export type ArtifactCursor = {
+  updatedAt: string;
+  id: string;
+};
+
+export function cursorCondition(updatedAt: SQL<Date>, artifactId: SQL<string>, cursor: ArtifactCursor | null) {
+  if (!cursor) return undefined;
+  return sql`(${updatedAt} < ${cursor.updatedAt}::timestamptz OR (${updatedAt} = ${cursor.updatedAt}::timestamptz AND ${artifactId} < ${cursor.id}))`;
+}
+
+export function escapeLikePattern(value: string) {
+  return value.replace(/[\\%_]/g, (match) => `\\${match}`);
+}
+
+export function contentTypeKindCondition(contentTypeExpression: SQL<string>, kind: CompanyArtifactsQuery["kind"]) {
+  if (!kind || kind === "all") return undefined;
+  if (kind === "image") return sql`${contentTypeExpression} ILIKE 'image/%'`;
+  if (kind === "video") return sql`${contentTypeExpression} ILIKE 'video/%'`;
+  if (kind === "text") {
+    return sql`(${contentTypeExpression} ILIKE 'text/%' OR ${contentTypeExpression} IN ('application/json', 'application/xml', 'application/markdown') OR ${contentTypeExpression} ILIKE '%+json' OR ${contentTypeExpression} ILIKE '%+xml')`;
+  }
+  if (kind === "file") {
+    return sql`NOT (${contentTypeExpression} ILIKE 'image/%' OR ${contentTypeExpression} ILIKE 'video/%' OR ${contentTypeExpression} ILIKE 'text/%' OR ${contentTypeExpression} IN ('application/json', 'application/xml', 'application/markdown') OR ${contentTypeExpression} ILIKE '%+json' OR ${contentTypeExpression} ILIKE '%+xml')`;
+  }
+  return undefined;
+}
+
+export async function runWithArtifactSearchPlanCost<T>(
+  db: Db,
+  enabled: boolean,
+  runQuery: (execDb: Db) => Promise<T>,
+): Promise<T> {
+  if (!enabled || typeof db.transaction !== "function") {
+    return runQuery(db);
+  }
+  return db.transaction(
+    async (tx) => {
+      await tx.execute(sql`SET LOCAL random_page_cost = 2.0`);
+      return runQuery(tx as unknown as Db);
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
+}
 
 /**
  * Shared text-search predicates for company artifacts (documents, work products,
@@ -36,20 +88,188 @@ function issueLinkedMatchArms(
       AND "issue_title_match"."title" ILIKE ${pattern}`;
 }
 
-export function documentArtifactSearchCondition(companyId: string, pattern: string): SQL<boolean> {
-  return sql<boolean>`${issueDocuments.documentId} IN (
-    SELECT "doc_title_match"."id"
+function nonToastDocumentMatchArms(
+  companyId: string,
+  pattern: string,
+  agentAuthoredOnly?: boolean,
+): SQL {
+  const titleAgentGuard = agentAuthoredOnly
+    ? sql`AND ("doc_title_match"."created_by_agent_id" IS NOT NULL OR "doc_title_match"."updated_by_agent_id" IS NOT NULL)`
+    : sql``;
+  return sql`SELECT "doc_title_match"."id"
     FROM ${documents} AS "doc_title_match"
     WHERE "doc_title_match"."company_id" = ${companyId}
+      ${titleAgentGuard}
       AND "doc_title_match"."title" ILIKE ${pattern}
+    UNION ALL
+    ${issueLinkedMatchArms(companyId, pattern, issueDocuments, "document_id")}`;
+}
+
+function hasUsableTrigramLiteral(pattern: string): boolean {
+  let run = 0;
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      if (i + 1 < pattern.length) {
+        run += 1;
+        if (run >= 3) return true;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "%" || ch === "_") {
+      run = 0;
+      continue;
+    }
+    run += 1;
+    if (run >= 3) return true;
+  }
+  return false;
+}
+
+export async function probeBroadDocumentArtifactSearch(
+  db: Pick<Db, "execute">,
+  companyId: string,
+  pattern: string,
+  options?: { agentAuthoredOnly?: boolean },
+): Promise<boolean> {
+  if (typeof db?.execute !== "function" || !hasUsableTrigramLiteral(pattern)) return false;
+  const floorAgentGuard = options?.agentAuthoredOnly
+    ? sql`AND ("created_by_agent_id" IS NOT NULL OR "updated_by_agent_id" IS NOT NULL)`
+    : sql``;
+  const sampleAgentGuard = options?.agentAuthoredOnly
+    ? sql`AND ("d"."created_by_agent_id" IS NOT NULL OR "d"."updated_by_agent_id" IS NOT NULL)`
+    : sql``;
+  const rows = (await db.execute(sql`
+    WITH "body_match_floor" AS (
+      SELECT 1 AS "ok"
+      FROM ${documents}
+      WHERE "company_id" = ${companyId}
+        ${floorAgentGuard}
+        AND "latest_body" ILIKE ${pattern}
+      LIMIT ${sql.raw(String(BROAD_DOCUMENT_BODY_HIT_FLOOR))}
+    ),
+    "sampled_ids" AS (
+      SELECT "d"."id"
+      FROM ${documents} AS "d"
+      WHERE "d"."company_id" = ${companyId}
+        ${sampleAgentGuard}
+        AND (SELECT count(*) FROM "body_match_floor") >= ${sql.raw(String(BROAD_DOCUMENT_BODY_HIT_FLOOR))}
+      ORDER BY hashtext("d"."id"::text)
+      LIMIT ${sql.raw(String(BROAD_DOCUMENT_SAMPLE_LIMIT))}
+    )
+    SELECT
+      count(*) FILTER (WHERE "doc"."latest_body" ILIKE ${pattern})::int AS "matched",
+      count(*)::int AS "sampled"
+    FROM "sampled_ids" AS "s"
+    INNER JOIN ${documents} AS "doc"
+      ON "doc"."id" = "s"."id"
+      AND "doc"."company_id" = ${companyId}
+  `)) as unknown as Array<{ matched?: number | string; sampled?: number | string }> | undefined;
+  const matched = Number(rows?.[0]?.matched ?? 0);
+  const sampled = Number(rows?.[0]?.sampled ?? 0);
+  return sampled >= BROAD_DOCUMENT_SAMPLE_MIN_COUNT && matched * 5 >= sampled * 2;
+}
+
+export function documentArtifactSearchCondition(
+  companyId: string,
+  pattern: string,
+  options?: { broadDocumentMatch?: boolean; agentAuthoredOnly?: boolean },
+): SQL<boolean> {
+  const agentAuthoredOnly = options?.agentAuthoredOnly === true;
+  if (options?.broadDocumentMatch) {
+    const remAgentGuard = agentAuthoredOnly
+      ? sql`AND ("doc_rem"."created_by_agent_id" IS NOT NULL OR "doc_rem"."updated_by_agent_id" IS NOT NULL)`
+      : sql``;
+    return sql<boolean>`${issueDocuments.documentId} IN (
+      WITH "non_toast_doc_hits" AS MATERIALIZED (
+        SELECT DISTINCT "hit"."id"
+        FROM (
+          ${nonToastDocumentMatchArms(companyId, pattern, agentAuthoredOnly)}
+        ) AS "hit"
+      ),
+      "remaining_doc_candidates" AS MATERIALIZED (
+        SELECT "doc_rem"."id"
+        FROM ${documents} AS "doc_rem"
+        LEFT JOIN "non_toast_doc_hits" AS "h" ON "h"."id" = "doc_rem"."id"
+        WHERE "doc_rem"."company_id" = ${companyId}
+          ${remAgentGuard}
+          AND "h"."id" IS NULL
+      ),
+      "body_checked_candidates" AS MATERIALIZED (
+        SELECT
+          "doc_body_match"."id",
+          ("doc_body_match"."latest_body" ILIKE ${pattern}) AS "body_matched"
+        FROM "remaining_doc_candidates" AS "rem"
+        INNER JOIN ${documents} AS "doc_body_match"
+          ON "doc_body_match"."id" = "rem"."id"
+          AND "doc_body_match"."company_id" = ${companyId}
+      )
+      SELECT "id" FROM "non_toast_doc_hits"
+      UNION ALL
+      SELECT "id" FROM "body_checked_candidates" WHERE "body_matched"
+    )`;
+  }
+  const bodyAgentGuard = agentAuthoredOnly
+    ? sql`AND ("doc_body_match"."created_by_agent_id" IS NOT NULL OR "doc_body_match"."updated_by_agent_id" IS NOT NULL)`
+    : sql``;
+  return sql<boolean>`${issueDocuments.documentId} IN (
+    ${nonToastDocumentMatchArms(companyId, pattern, agentAuthoredOnly)}
     UNION ALL
     SELECT "doc_body_match"."id"
     FROM ${documents} AS "doc_body_match"
     WHERE "doc_body_match"."company_id" = ${companyId}
+      ${bodyAgentGuard}
+      AND ("doc_body_match"."title" IS NULL OR "doc_body_match"."title" NOT ILIKE ${pattern})
       AND "doc_body_match"."latest_body" ILIKE ${pattern}
-    UNION ALL
-    ${issueLinkedMatchArms(companyId, pattern, issueDocuments, "document_id")}
   )`;
+}
+
+export function createDocumentArtifactSearchResolver(
+  db: Pick<Db, "execute">,
+  companyId: string,
+  pattern: string,
+  options?: { agentAuthoredOnly?: boolean },
+): DocumentArtifactSearchResolver {
+  let conditionPromise: Promise<SQL<boolean>> | null = null;
+  return () => {
+    conditionPromise ??= probeBroadDocumentArtifactSearch(db, companyId, pattern, options)
+      .then((broadDocumentMatch) =>
+        documentArtifactSearchCondition(companyId, pattern, {
+          broadDocumentMatch,
+          agentAuthoredOnly: options?.agentAuthoredOnly,
+        }),
+      );
+    return conditionPromise;
+  };
+}
+
+export async function countMatchingDocumentArtifacts(
+  db: Db,
+  companyId: string,
+  resolveSearchCondition: DocumentArtifactSearchResolver,
+  extraIssueConditions: SQL[],
+): Promise<number> {
+  const documentArtifactConditions: SQL[] = [
+    eq(documents.companyId, companyId),
+    or(isNotNull(documents.createdByAgentId), isNotNull(documents.updatedByAgentId))!,
+    notInArray(issueDocuments.key, [...SYSTEM_ISSUE_DOCUMENT_KEYS]),
+    await resolveSearchCondition(),
+    ...extraIssueConditions,
+  ];
+  const rows = await db
+    .select({ count: sql<number>`count(*)::int` })
+    .from(issueDocuments)
+    .innerJoin(
+      documents,
+      and(eq(issueDocuments.documentId, documents.id), eq(documents.companyId, issueDocuments.companyId)),
+    )
+    .innerJoin(
+      issues,
+      and(eq(issueDocuments.issueId, issues.id), eq(issues.companyId, issueDocuments.companyId)),
+    )
+    .where(and(...documentArtifactConditions));
+  return Number(rows[0]?.count ?? 0);
 }
 
 export function workProductArtifactSearchCondition(companyId: string, pattern: string): SQL<boolean> {
@@ -83,5 +303,25 @@ export function dedupeWorkProductTextMatchCondition(pattern: string): SQL<boolea
     OR "dedupe_work_product"."summary" ILIKE ${pattern}
     OR ${issues.identifier} ILIKE ${pattern}
     OR ${issues.title} ILIKE ${pattern}
+  )`;
+}
+
+export function dedupeWorkProductNotExistsCondition(options?: {
+  kindCondition?: SQL;
+  pattern?: string;
+}): SQL<boolean> {
+  const conditions: SQL[] = [
+    sql`"dedupe_work_product"."company_id" = ${issueAttachments.companyId}`,
+    sql`"dedupe_work_product"."issue_id" = ${issueAttachments.issueId}`,
+    sql`"dedupe_work_product"."type" = 'artifact'`,
+    sql`"dedupe_work_product"."provider" = 'paperclip'`,
+    sql`"dedupe_work_product"."metadata"->>'attachmentId' = ${issueAttachments.id}::text`,
+  ];
+  if (options?.kindCondition) conditions.push(options.kindCondition);
+  if (options?.pattern) conditions.push(dedupeWorkProductTextMatchCondition(options.pattern));
+  return sql<boolean>`NOT EXISTS (
+    SELECT 1
+    FROM ${issueWorkProducts} AS "dedupe_work_product"
+    WHERE ${sql.join(conditions, sql` AND `)}
   )`;
 }

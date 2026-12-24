@@ -36,7 +36,7 @@ import type {
   PluginExecutionWorkspaceMetadata,
 } from "@paperclipai/plugin-sdk";
 import type { CreateIssueThreadInteraction, InviteJoinType, IssueDocumentSummary, IssueRelationIssueSummary, PermissionKey, PrincipalType } from "@paperclipai/shared";
-import { pluginOperationIssueOriginKind, RUN_STARTUP_STAGES, type RunStartupStage } from "@paperclipai/shared";
+import { normalizeRepositoryIdentity, pluginOperationIssueOriginKind, RUN_STARTUP_STAGES, type RepositoryIdentity, type RunStartupStage } from "@paperclipai/shared";
 import { reportPluginStartupStage } from "./run-startup-stage.js";
 import { companyService } from "./companies.js";
 import { agentService } from "./agents.js";
@@ -103,6 +103,7 @@ import {
   normalizeProviderFamily,
   SANDBOX_STARTUP_SPAN_ATTRS,
 } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
+import type { PluginSpanCatalog } from "./distribution-plugin-catalog.js";
 import { recordProviderPluginSpan, type ParsedTraceparent } from "../instrumentation.js";
 
 // ---------------------------------------------------------------------------
@@ -270,6 +271,14 @@ function sanitizeWorkspaceText(value: string): string {
   const trimmed = value.trim();
   if (!trimmed || UUID_PATTERN.test(trimmed)) return "";
   return trimmed;
+}
+
+/** Repository identity for a plugin-facing workspace; the host ID comes only from Core metadata. */
+function pluginWorkspaceRepository(
+  repoUrl: string | null | undefined,
+  metadata: Record<string, unknown> | null | undefined,
+): RepositoryIdentity | null {
+  return normalizeRepositoryIdentity(repoUrl, metadata?.githubRepositoryId);
 }
 
 function sanitizeWorkspacePath(cwd: string | null): string {
@@ -473,7 +482,11 @@ const KNOWN_PROVIDER_SPAN_NAMES: ReadonlySet<string> = new Set([
  * these spans today, so the segment is the literal `daytona`. When a second
  * provider emits provider spans, derive the segment from the normalized
  * `provider` family attribute on the span instead of this literal. */
-function clampProviderSpanName(raw: unknown): string {
+function clampProviderSpanName(raw: unknown, catalog?: PluginSpanCatalog): string {
+  if (catalog && typeof raw === "string" && raw.startsWith("plugin.ext.")) {
+    const suffix = raw.slice("plugin.ext.".length);
+    if (catalog.names.has(suffix)) return `plugin.ext.${catalog.namespace}.${suffix}`;
+  }
   const name = typeof raw === "string" && KNOWN_PROVIDER_SPAN_NAMES.has(raw) ? raw : "other";
   return name.startsWith("plugin.") ? name : `sandbox.daytona.${name}`;
 }
@@ -524,6 +537,7 @@ const PROVIDER_STARTUP_STATES: ReadonlySet<string> = new Set([
  */
 export function clampProviderSpanAttributes(
   raw: Record<string, unknown> | undefined,
+  catalog?: PluginSpanCatalog,
 ): Record<string, string | number | boolean> {
   const clamped: Record<string, string | number | boolean> = {};
   if (!raw) return clamped;
@@ -534,7 +548,7 @@ export function clampProviderSpanAttributes(
       continue;
     }
     if (key === "plugin.operation") {
-      if (typeof value === "string" && ["request", "queue.wait", "launch.wait", "mount.refresh", "guest.setup", "process.execute", "script.workspace", "script.git", "script.settings", "script.publication", "cleanup", "process.start", "hello", "checkpoint.load"].includes(value)) clamped[key] = value;
+      if (typeof value === "string" && (catalog?.operations.has(value) || ["request", "queue.wait", "launch.wait", "mount.refresh", "guest.setup", "process.execute", "script.workspace", "script.git", "script.settings", "script.publication", "cleanup", "process.start", "hello", "checkpoint.load"].includes(value))) clamped[key] = value;
       continue;
     }
     if (key === "plugin.reused") { if (typeof value === "boolean") clamped[key] = value; continue; }
@@ -650,6 +664,7 @@ export function recordWorkerProviderSpan(
     relationship?: unknown;
   },
   context: WorkerHostCallContext | undefined,
+  catalog?: PluginSpanCatalog,
 ): void {
   const parent = parseTraceparent(context?.traceparent);
   if (!parent) return; // reject a missing or malformed traceparent
@@ -667,10 +682,10 @@ export function recordWorkerProviderSpan(
     if (enclosing && (!times || (!linked && times.startTimeMs < enclosing.startTimeMs) || times.endTimeMs > enclosing.endTimeMs)) return;
     const status = clampSpanStatus(params.status);
     const childParent = recordProviderPluginSpan({
-      name: clampProviderSpanName(params.name),
+      name: clampProviderSpanName(params.name, catalog),
       parent,
       ...(linked ? { linked: true } : {}),
-      attributes: clampProviderSpanAttributes(params.attributes),
+      attributes: clampProviderSpanAttributes(params.attributes, catalog),
       ...(status ? { status } : {}),
       ...(times ? { startTimeMs: times.startTimeMs, endTimeMs: times.endTimeMs } : {}),
     });
@@ -689,6 +704,7 @@ export function buildHostServices(
   eventBus: PluginEventBus,
   notifyWorker?: (method: string, params: unknown) => void,
   options: {
+    spanCatalog?: PluginSpanCatalog;
     pluginWorkerManager?: PluginWorkerManager;
     manifest?: import("@paperclipai/shared").PaperclipPluginManifestV1;
     heartbeatRuntimeEnv?: Record<string, string | undefined>;
@@ -1842,7 +1858,7 @@ export function buildHostServices(
         // host-side, and record the span through the real tracer. The capability
         // gate in `createHostClientHandlers` already rejected an ungranted
         // plugin before this runs.
-        recordWorkerProviderSpan(params, context);
+        recordWorkerProviderSpan(params, context, options.spanCatalog);
       },
     },
 
@@ -1896,6 +1912,7 @@ export function buildHostServices(
             repoRef: row.repoRef,
             defaultRef: row.defaultRef,
             isPrimary: row.isPrimary,
+            repository: pluginWorkspaceRepository(row.repoUrl, row.metadata),
             createdAt: row.createdAt.toISOString(),
             updatedAt: row.updatedAt.toISOString(),
           };
@@ -1918,6 +1935,9 @@ export function buildHostServices(
           repoRef: row?.repoRef ?? project.codebase.repoRef,
           defaultRef: row?.defaultRef ?? project.codebase.defaultRef,
           isPrimary: true,
+          repository: row
+            ? pluginWorkspaceRepository(row.repoUrl, row.metadata)
+            : pluginWorkspaceRepository(project.codebase.repoUrl, null),
           createdAt: (row?.createdAt ?? project.createdAt).toISOString(),
           updatedAt: (row?.updatedAt ?? project.updatedAt).toISOString(),
         };
@@ -1944,6 +1964,9 @@ export function buildHostServices(
           repoRef: row?.repoRef ?? project.codebase.repoRef,
           defaultRef: row?.defaultRef ?? project.codebase.defaultRef,
           isPrimary: true,
+          repository: row
+            ? pluginWorkspaceRepository(row.repoUrl, row.metadata)
+            : pluginWorkspaceRepository(project.codebase.repoUrl, null),
           createdAt: (row?.createdAt ?? project.createdAt).toISOString(),
           updatedAt: (row?.updatedAt ?? project.updatedAt).toISOString(),
         };
@@ -2686,12 +2709,6 @@ export function buildHostServices(
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         const issue = requireInCompany("Issue", await issues.getById(params.issueId), companyId);
-        if (params.interaction?.kind === "request_decision_view") {
-          const experimental = await instanceSettingsService(db).getExperimental();
-          if (experimental.enableInteractiveDecisionViews !== true) {
-            throw notFound("Interactive decision views are not enabled");
-          }
-        }
         const interaction = await issueThreadInteractionService(db).create(issue, params.interaction as CreateIssueThreadInteraction, {
           agentId: params.authorAgentId ?? null,
         });

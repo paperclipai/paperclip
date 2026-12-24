@@ -579,3 +579,26 @@ describe("getManagedInstanceConfig", () => {
     expect(() => getManagedInstanceConfig(envWith("{bad"))).toThrow(/not valid JSON/);
   });
 });
+
+describe("visibleExperimentalSettings", () => {
+  it("is absent when omitted and accepts empty or explicit feature key arrays", () => {
+    expect(parseManagedConfigEnv(envWith(validDoc()))?.visibleExperimentalSettings).toBeUndefined();
+    expect(
+      parseManagedConfigEnv(envWith(validDoc({ visibleExperimentalSettings: [] })))?.visibleExperimentalSettings,
+    ).toEqual([]);
+    expect(
+      parseManagedConfigEnv(
+        envWith(validDoc({ visibleExperimentalSettings: ["enableChatConnectors", "enableEnvironments"] })),
+      )?.visibleExperimentalSettings,
+    ).toEqual(["enableChatConnectors", "enableEnvironments"]);
+  });
+
+  it.each([
+    ["a non-array value", { enableChatConnectors: true }, /must be an array of feature keys/],
+    ["an empty key", [""], /non-empty strings/],
+    ["a padded key", [" enableChatConnectors"], /non-empty strings/],
+    ["a duplicate key", ["enableChatConnectors", "enableChatConnectors"], /duplicate entry/],
+  ])("refuses to start with %s", (_label, visibleExperimentalSettings, message) => {
+    expect(() => parseManagedConfigEnv(envWith(validDoc({ visibleExperimentalSettings })))).toThrow(message);
+  });
+});

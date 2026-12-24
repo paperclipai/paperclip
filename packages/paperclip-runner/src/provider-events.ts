@@ -9,9 +9,23 @@ import {
   type WorkspaceRoots,
 } from "./tool-file-changes.js";
 
+/** Remembered Codex subagent identity and latest progress/result per child thread. */
+export interface CodexSubagentMetadata {
+  role: string | null;
+  model: string | null;
+  summary: string | null;
+  prompt: string | null;
+  activitySummary: string | null;
+  result: string | null;
+  lastChildTurnId: string | null;
+  reasoningItemId: string | null;
+  reasoningSummaryBuffer: string;
+}
+
 /** Context a canonical mapper needs to make provider file paths workspace-relative. */
 export interface CanonicalProviderEventContext {
   workingDirectory?: WorkspaceRoots;
+  codexSubagents?: Map<string, CodexSubagentMetadata>;
 }
 
 /**
@@ -500,7 +514,13 @@ export function createAcpxToolBoundaryMessageNormalizer<T extends AcpRuntimeEven
   let hasOutput = false;
   let boundary = false;
   return (event) => {
-    if (event.type === "tool_call" && hasOutput) boundary = true;
+    if (
+      event.type === "tool_call" &&
+      hasOutput &&
+      (event as AcpxSubagentAnnotations).paperclipSuppressToolExecution !== true
+    ) {
+      boundary = true;
+    }
     if (event.type !== "text_delta" || event.stream === "thought" || event.tag === "agent_thought_chunk") return event;
     if (boundary) { segment += 1; boundary = false; }
     hasOutput = true;
@@ -1013,10 +1033,83 @@ function codexDelegationEventType(
   return "delegation.completed";
 }
 
+const MAX_CODEX_SUBAGENT_METADATA = 4_096;
+
+function mergeCodexSubagentMetadata(
+  store: Map<string, CodexSubagentMetadata> | undefined,
+  childId: string,
+  incoming: {
+    role?: string | null;
+    model?: string | null;
+    summary?: string | null;
+    prompt?: string | null;
+    activitySummary?: string | null;
+    result?: string | null;
+    childTurnId?: string | null;
+    resetTurnProgress?: boolean;
+  },
+): CodexSubagentMetadata {
+  const existing = store?.get(childId);
+  const childTurnChanged = Boolean(
+    incoming.childTurnId &&
+      existing?.lastChildTurnId &&
+      existing.lastChildTurnId !== incoming.childTurnId,
+  );
+  const resetTurn = incoming.resetTurnProgress === true || childTurnChanged;
+  const merged: CodexSubagentMetadata = {
+    role: incoming.role || existing?.role || null,
+    model: incoming.model || existing?.model || null,
+    summary: incoming.summary || existing?.summary || null,
+    prompt: incoming.prompt || existing?.prompt || null,
+    activitySummary:
+      incoming.activitySummary || (resetTurn ? null : existing?.activitySummary) || null,
+    result: incoming.result || (resetTurn ? null : existing?.result) || null,
+    lastChildTurnId: incoming.childTurnId || (incoming.resetTurnProgress ? null : existing?.lastChildTurnId) || null,
+    reasoningItemId: resetTurn ? null : (existing?.reasoningItemId ?? null),
+    reasoningSummaryBuffer: resetTurn ? "" : (existing?.reasoningSummaryBuffer ?? ""),
+  };
+  if (store && (existing !== undefined || store.size < MAX_CODEX_SUBAGENT_METADATA)) {
+    store.set(childId, merged);
+  }
+  return merged;
+}
+
+function codexReasoningSummaryText(item: Record<string, unknown>): string {
+  if (Array.isArray(item.summary)) {
+    const joined = item.summary
+      .map((part) => (typeof part === "string" ? part : text(record(part).text)))
+      .filter((part) => part.length > 0)
+      .join("\n\n")
+      .trim();
+    if (joined) return joined.slice(0, 4000);
+  }
+  return text(item.text).trim().slice(0, 4000);
+}
+
+function codexDelegationChildPayload(
+  childId: string,
+  status: "running" | "waiting" | "completed" | "failed" | "interrupted" | "closed",
+  meta: CodexSubagentMetadata,
+): Record<string, unknown> {
+  const includeResult =
+    meta.result && status !== "running" && status !== "waiting";
+  return {
+    childId,
+    role: meta.role,
+    model: meta.model,
+    status,
+    summary: meta.summary,
+    activitySummary: meta.activitySummary,
+    ...(meta.prompt ? { prompt: meta.prompt } : {}),
+    ...(includeResult ? { result: meta.result } : {}),
+  };
+}
+
 function codexDelegationEvents(
   item: Record<string, unknown>,
   itemId: string,
   completed: boolean,
+  subagents?: Map<string, CodexSubagentMetadata>,
 ): CanonicalProviderEvent[] {
   if (text(item.type) === "subAgentActivity") {
     const agentThreadId = text(item.agentThreadId);
@@ -1034,19 +1127,23 @@ function codexDelegationEvents(
     const activitySummary =
       text(item.activitySummary, text(item.message)).slice(0, 4000) || null;
     const resultText = text(item.result).slice(0, 4000) || null;
-    const children = agentThreadId
-      ? [
-          {
-            childId: delegationId,
-            role,
-            model,
-            status: childStatus,
-            summary,
-            activitySummary,
-            ...(promptText ? { prompt: promptText } : {}),
-            ...(resultText ? { result: resultText } : {}),
-          },
-        ]
+    const merged = agentThreadId
+      ? mergeCodexSubagentMetadata(subagents, delegationId, {
+          role,
+          model,
+          summary,
+          prompt: promptText,
+          activitySummary,
+          result: resultText,
+          resetTurnProgress: childStatus === "running" && !completed,
+        })
+      : null;
+    // Codex emits both item/started and item/completed for each subAgentActivity
+    // phase (kind:"started" and kind:"completed"). Emit once per transition.
+    if (childStatus === "running" && completed) return [];
+    if (childStatus !== "running" && !completed) return [];
+    const children = merged
+      ? [codexDelegationChildPayload(delegationId, childStatus, merged)]
       : [];
     return [
       {
@@ -1101,6 +1198,7 @@ function codexDelegationEvents(
   for (const id of Object.keys(agentsStates)) pushChildId(id);
 
   if (childIds.length === 0) {
+    if (action === "wait") return [];
     return [
       {
         eventType: completed ? "delegation.completed" : "delegation.started",
@@ -1123,18 +1221,19 @@ function codexDelegationEvents(
       text(state.status),
       fallbackChildStatus,
     );
-    const resultText = text(state.result).slice(0, 4000) || null;
-    const child = {
-      childId,
+    const merged = mergeCodexSubagentMetadata(subagents, childId, {
       role: text(state.role, text(state.nickname)).slice(0, 160) || null,
       model: text(state.model, itemModel ?? "").slice(0, 240) || null,
-      status: childStatus,
       summary: text(state.summary, itemPrompt ?? "").slice(0, 4000) || null,
       activitySummary:
         text(state.activitySummary, text(state.message)).slice(0, 4000) || null,
-      ...(itemPrompt ? { prompt: itemPrompt } : {}),
-      ...(resultText ? { result: resultText } : {}),
-    };
+      prompt: itemPrompt,
+      result: text(state.result).slice(0, 4000) || null,
+      resetTurnProgress:
+        (action === "spawn" || action === "message" || action === "resume") &&
+        childStatus === "running",
+    });
+    const child = codexDelegationChildPayload(childId, childStatus, merged);
     return {
       eventType: codexDelegationEventType(action, childStatus),
       payload: {
@@ -1147,6 +1246,169 @@ function codexDelegationEvents(
       itemId: childId,
     };
   });
+}
+
+/**
+ * Maps Codex descendant-thread notifications (`threadId !== rootThreadId`) into
+ * nested canonical tool executions (`parentItemId: <childThreadId>`) and
+ * delegation progress/result updates without granting root turn authority.
+ */
+export function canonicalProviderEventsFromCodexDescendant(
+  method: string,
+  paramsValue: unknown,
+  context: CanonicalProviderEventContext = {},
+): CanonicalProviderEvent[] {
+  const params = record(paramsValue);
+  const childThreadId = text(params.threadId, text(record(params.thread).id));
+  if (!childThreadId) return [];
+  const delegationId = safeId(childThreadId, "codex-child");
+  const childTurnId = text(params.turnId, text(record(params.turn).id)) || null;
+  const item = record(params.item);
+  const type = text(item.type);
+
+  if (
+    ((method === "item/started" || method === "item/completed") &&
+      (type === "commandExecution" || type === "fileChange" || type === "mcpToolCall")) ||
+    method === "item/commandExecution/outputDelta" ||
+    method === "item/mcpToolCall/progress"
+  ) {
+    return canonicalProviderEventsFromCodex(method, params, {
+      workingDirectory: context.workingDirectory,
+    })
+      .filter((event) => event.eventType.startsWith("tool.execution."))
+      .map((event) => ({
+        ...event,
+        payload: {
+          ...event.payload,
+          parentItemId: delegationId,
+        },
+      }));
+  }
+
+  if (method === "item/completed" && type === "agentMessage") {
+    const messageText = text(item.text).trim().slice(0, 4000);
+    if (!messageText) return [];
+    const phase = text(item.phase);
+    if (phase === "final_answer") {
+      const merged = mergeCodexSubagentMetadata(context.codexSubagents, delegationId, {
+        result: messageText,
+        childTurnId,
+      });
+      return [
+        {
+          eventType: "delegation.completed",
+          payload: {
+            schema: "paperclip.delegation.v1",
+            delegationId,
+            action: "spawn",
+            status: "completed",
+            children: [codexDelegationChildPayload(delegationId, "completed", merged)],
+          },
+          itemId: delegationId,
+        },
+      ];
+    }
+    if (phase === "commentary" || phase === "") {
+      const merged = mergeCodexSubagentMetadata(context.codexSubagents, delegationId, {
+        activitySummary: messageText,
+        childTurnId,
+      });
+      return [
+        {
+          eventType: "delegation.updated",
+          payload: {
+            schema: "paperclip.delegation.v1",
+            delegationId,
+            action: "spawn",
+            status: "running",
+            children: [codexDelegationChildPayload(delegationId, "running", merged)],
+          },
+          itemId: delegationId,
+        },
+      ];
+    }
+    return [];
+  }
+
+  if (method === "item/reasoning/summaryPartAdded") {
+    if (typeof params.summaryIndex === "number" && params.summaryIndex > 0) {
+      const existing = context.codexSubagents?.get(delegationId);
+      if (existing && existing.reasoningSummaryBuffer.length > 0 && existing.reasoningSummaryBuffer.length < 4000) {
+        existing.reasoningSummaryBuffer = `${existing.reasoningSummaryBuffer}\n\n`.slice(0, 4000);
+      }
+    }
+    return [];
+  }
+
+  if (method === "item/reasoning/summaryTextDelta") {
+    const delta = text(params.delta);
+    if (!delta) return [];
+    const itemId = text(params.itemId) || null;
+    let activitySummary: string;
+    if (context.codexSubagents) {
+      const entry = mergeCodexSubagentMetadata(context.codexSubagents, delegationId, {
+        childTurnId,
+      });
+      if (itemId !== null && entry.reasoningItemId !== itemId) {
+        entry.reasoningItemId = itemId;
+        entry.reasoningSummaryBuffer = "";
+      }
+      entry.reasoningSummaryBuffer = `${entry.reasoningSummaryBuffer}${delta}`.slice(0, 4000);
+      activitySummary = entry.reasoningSummaryBuffer.trim().slice(0, 4000);
+    } else {
+      activitySummary = delta.trim().slice(0, 4000);
+    }
+    if (!activitySummary) return [];
+    const merged = mergeCodexSubagentMetadata(context.codexSubagents, delegationId, {
+      activitySummary,
+      childTurnId,
+    });
+    return [
+      {
+        eventType: "delegation.updated",
+        payload: {
+          schema: "paperclip.delegation.v1",
+          delegationId,
+          action: "spawn",
+          status: "running",
+          children: [codexDelegationChildPayload(delegationId, "running", merged)],
+        },
+        itemId: delegationId,
+      },
+    ];
+  }
+
+  if (method === "item/completed" && type === "reasoning") {
+    const existing = context.codexSubagents?.get(delegationId);
+    const summaryText =
+      codexReasoningSummaryText(item) ||
+      existing?.reasoningSummaryBuffer.trim().slice(0, 4000) ||
+      "";
+    if (existing) {
+      existing.reasoningSummaryBuffer = "";
+      existing.reasoningItemId = null;
+    }
+    if (!summaryText) return [];
+    const merged = mergeCodexSubagentMetadata(context.codexSubagents, delegationId, {
+      activitySummary: summaryText,
+      childTurnId,
+    });
+    return [
+      {
+        eventType: "delegation.updated",
+        payload: {
+          schema: "paperclip.delegation.v1",
+          delegationId,
+          action: "spawn",
+          status: "running",
+          children: [codexDelegationChildPayload(delegationId, "running", merged)],
+        },
+        itemId: delegationId,
+      },
+    ];
+  }
+
+  return [];
 }
 
 /** Maps qualified Codex app-server notifications to bounded canonical PRP events. */
@@ -1350,7 +1612,7 @@ export function canonicalProviderEventsFromCodex(
     (method === "item/started" || completed) &&
     (type === "collabAgentToolCall" || type === "subAgentActivity")
   ) {
-    return codexDelegationEvents(item, itemId, completed);
+    return codexDelegationEvents(item, itemId, completed, context.codexSubagents);
   }
   if (method === "model/rerouted") {
     return [
@@ -1663,6 +1925,7 @@ function openCodeToolExitCode(
 /** Maps documented OpenCode structured message parts. Unrecognized parts are deliberately unsupported. */
 export function canonicalProviderEventsFromOpenCodePart(
   partValue: unknown,
+  options?: { parentItemId?: string },
 ): CanonicalProviderEvent[] {
   const part = record(partValue);
   const type = text(part.type).toLowerCase();
@@ -1695,6 +1958,9 @@ export function canonicalProviderEventsFromOpenCodePart(
             ? [state, "error"]
             : null;
     const output = outputOwner ? text(outputOwner[0][outputOwner[1]]) : "";
+    const parentItemId = options?.parentItemId
+      ? safeId(options.parentItemId, "opencode-part")
+      : undefined;
     const payload = {
       schema: "paperclip.tool.execution.v1",
       executionId: itemId,
@@ -1722,6 +1988,7 @@ export function canonicalProviderEventsFromOpenCodePart(
         output,
         outputOwner ? omittedProviderText(...outputOwner) : null,
       ),
+      ...(parentItemId ? { parentItemId } : {}),
     };
     const eventType =
       nativeStatus === "pending"
@@ -1780,6 +2047,17 @@ function openCodeTaskResultText(raw: string): string | null {
   return extracted ? extracted.slice(0, 4000) : null;
 }
 
+function openCodeModelText(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  const obj = record(value);
+  const modelId = text(obj.modelID, text(obj.modelId, text(obj.id))).trim();
+  if (!modelId) return "";
+  const providerId = text(obj.providerID, text(obj.providerId)).trim();
+  return providerId && !modelId.startsWith(`${providerId}/`)
+    ? `${providerId}/${modelId}`
+    : modelId;
+}
+
 /** Normalizes OpenCode's builtin `task` tool call and `subtask` parts into `paperclip.delegation.v1`. */
 function openCodeTaskDelegationEvent(
   part: Record<string, unknown>,
@@ -1805,7 +2083,12 @@ function openCodeTaskDelegationEvent(
           ? state.error
           : "";
   const role = text(input.subagent_type, text(input.subagentType, text(part.agent))).slice(0, 160) || null;
-  const model = text(input.model, text(metadata.model)).slice(0, 160) || null;
+  const model =
+    (
+      openCodeModelText(input.model) ||
+      openCodeModelText(metadata.model) ||
+      openCodeModelText(part.model)
+    ).slice(0, 160) || null;
   const summary = text(input.description, text(state.title, text(part.description))).slice(0, 4000) || null;
   const prompt = text(input.prompt, text(part.prompt)).slice(0, 4000) || null;
   const titleProgress = text(state.title).slice(0, 4000) || null;
@@ -1950,6 +2233,9 @@ export function canonicalProviderEventsFromAcpxRuntimeEvent(
           ),
         )
       : [];
+    if ((event as AcpxSubagentAnnotations).paperclipSuppressToolExecution === true) {
+      return settledEvents;
+    }
     const parentToolCallId = (event as AcpxSubagentAnnotations).paperclipParentToolCallId;
     const output =
       typeof event.rawOutput === "string"

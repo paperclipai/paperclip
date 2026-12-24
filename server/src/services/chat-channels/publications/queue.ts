@@ -2,6 +2,7 @@ import { notifyChatResponseAvailability } from "../../chat-response-availability
 import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
 
 import { unresolvedSlackPublicationCondition } from "../../connectors/slack-publication.js";
+import { unresolvedMicrosoftTeamsPublicationCondition } from "../../connectors/microsoft-teams-publication.js";
 
 import { settleExternalConversation } from "../../slack-conversation-lifecycle.js";
 
@@ -33,7 +34,7 @@ import {
 
 import { logger } from "../../../middleware/logger.js";
 
-import { publicationTransportOrderKey, publicationPrecedes } from "./order.js";
+import { publicationTransportOrderKey, earlierPublicationBlocksLater } from "./order.js";
 import type { createChatPublicationWorker } from "./worker.js";
 type PublicationQueueOptions = {
   PUBLICATION_ENDPOINT_CONCURRENCY: number;
@@ -54,105 +55,106 @@ export function createChatPublicationQueue(db: Db, options: PublicationQueueOpti
   function publicationEligibility({ now, busyEndpointIds = [], coolingTeamsPublicationIds = [], attemptedIds = [] }: { now?: Date; busyEndpointIds?: string[]; coolingTeamsPublicationIds?: string[]; attemptedIds?: string[] } = {}) {
     const earlierPublication = alias(chatPublications, "earlier_chat_publications");
     return and(
+      // Narrow candidate publications to the union of open queue states and
+      // active Teams file transfer lanes before evaluating correlated filters,
+      // avoiding a full table scan over historical published rows.
+      sql`${chatPublications.id} in (
+        select candidate_pub.id
+        from ${chatPublications} candidate_pub
+        where candidate_pub.state in ('pending', 'retry')
+        union all
+        select candidate_transfer.publication_id
+        from ${chatTeamsFileTransfers} candidate_transfer
+        where candidate_transfer.phase in (
+          'consent_pending',
+          'upload_pending',
+          'file_info_pending',
+          'consent_unknown'
+        )
+      )`,
       sql`not (${unresolvedSlackPublicationCondition()})`,
+      sql`not (${unresolvedMicrosoftTeamsPublicationCondition()})`,
       // An explicit Board send promises both delivery and work. Keep
       // its text/files pending until the durable wake has been accepted.
-      sql`not exists (select 1 from chat_actions a where a.company_id = ${chatPublications.companyId} and a.endpoint_id = ${chatPublications.endpointId} and a.conversation_id = ${chatPublications.conversationId} and a.kind = 'slack_board_message' and a.status = 'received' and a.payload->>'commentId' = ${chatPublications.commentId}::text)`,
-      or(
-        and(
-          sql`not exists (select 1 from chat_endpoints e where e.id = ${chatPublications.endpointId} and e.publication_mode = 'explicit')`,
-          inArray(chatPublications.state, ["pending", "retry"]),
-          notExists(
-            db
-              .select({ id: chatTeamsFileTransfers.id })
-              .from(chatTeamsFileTransfers)
-              .where(
-                and(
-                  eq(
-                    chatTeamsFileTransfers.companyId,
-                    chatPublications.companyId,
+      sql`not exists (select 1 from chat_actions a where a.company_id = ${chatPublications.companyId} and a.endpoint_id = ${chatPublications.endpointId} and a.provider_action_id = 'board-comment:' || ${chatPublications.commentId}::text and a.conversation_id = ${chatPublications.conversationId} and a.kind in ('slack_board_message', 'teams_board_message') and a.status = 'received' and a.payload->>'commentId' = ${chatPublications.commentId}::text)`,
+      // Combine endpoint status, publication mode, and Microsoft Teams transfer
+      // eligibility into one (company_id, id) probe on chat_endpoints instead of
+      // three separate correlated subqueries per candidate publication.
+      sql`exists (
+        select 1
+        from ${chatEndpoints} e
+        where e.company_id = ${chatPublications.companyId}
+          and e.id = ${chatPublications.endpointId}
+          and e.status not in ('paused', 'attention')
+          and (
+            (
+              e.publication_mode <> 'explicit'
+              and ${inArray(chatPublications.state, ["pending", "retry"])}
+              and ${notExists(
+                db
+                  .select({ id: chatTeamsFileTransfers.id })
+                  .from(chatTeamsFileTransfers)
+                  .where(
+                    and(
+                      eq(
+                        chatTeamsFileTransfers.companyId,
+                        chatPublications.companyId,
+                      ),
+                      eq(
+                        chatTeamsFileTransfers.publicationId,
+                        chatPublications.id,
+                      ),
+                    ),
                   ),
-                  eq(
-                    chatTeamsFileTransfers.publicationId,
-                    chatPublications.id,
-                  ),
-                ),
-              ),
-          ),
-        ),
-        // Dedicated protocol work shares the endpoint concurrency cap,
-        // never the ordinary publication claim or resend implementation.
-        sql`exists (${db
-          .select({ id: chatTeamsFileTransfers.id })
-          .from(chatTeamsFileTransfers)
-          .where(
-            and(
-              eq(
-                chatTeamsFileTransfers.companyId,
-                chatPublications.companyId,
-              ),
-              eq(
-                chatTeamsFileTransfers.endpointId,
-                chatPublications.endpointId,
-              ),
-              eq(
-                chatTeamsFileTransfers.conversationId,
-                chatPublications.conversationId,
-              ),
-              eq(
-                chatTeamsFileTransfers.publicationId,
-                chatPublications.id,
-              ),
-              sql`exists (${db
-                .select({ id: chatEndpoints.id })
-                .from(chatEndpoints)
+              )}
+            )
+            or (
+              e.provider = 'microsoft-teams'
+              and e.status = 'active'
+              and exists (${db
+                .select({ id: chatTeamsFileTransfers.id })
+                .from(chatTeamsFileTransfers)
                 .where(
                   and(
-                    eq(chatEndpoints.id, chatPublications.endpointId),
                     eq(
-                      chatEndpoints.companyId,
+                      chatTeamsFileTransfers.companyId,
                       chatPublications.companyId,
                     ),
-                    eq(chatEndpoints.provider, "microsoft-teams"),
-                    eq(chatEndpoints.status, "active"),
+                    eq(
+                      chatTeamsFileTransfers.endpointId,
+                      chatPublications.endpointId,
+                    ),
+                    eq(
+                      chatTeamsFileTransfers.conversationId,
+                      chatPublications.conversationId,
+                    ),
+                    eq(
+                      chatTeamsFileTransfers.publicationId,
+                      chatPublications.id,
+                    ),
+                    or(
+                      inArray(chatTeamsFileTransfers.phase, [
+                        "consent_pending",
+                        "upload_pending",
+                        "file_info_pending",
+                      ]),
+                      and(
+                        eq(chatTeamsFileTransfers.phase, "consent_unknown"),
+                        isNotNull(chatTeamsFileTransfers.responseActivityId),
+                        sql`${chatTeamsFileTransfers.privateState}->'response' is not null`,
+                      ),
+                    ),
                   ),
-                )})`,
-              or(
-                inArray(chatTeamsFileTransfers.phase, [
-                  "consent_pending",
-                  "upload_pending",
-                  "file_info_pending",
-                ]),
-                and(
-                  eq(chatTeamsFileTransfers.phase, "consent_unknown"),
-                  isNotNull(chatTeamsFileTransfers.responseActivityId),
-                  sql`${chatTeamsFileTransfers.privateState}->'response' is not null`,
-                ),
-              ),
-            ),
-          )})`,
-      ),
+                )})
+            )
+          )
+      )`,
       busyEndpointIds.length > 0
         ? notInArray(chatPublications.endpointId, busyEndpointIds)
         : undefined,
       coolingTeamsPublicationIds.length > 0
         ? notInArray(chatPublications.id, coolingTeamsPublicationIds)
         : undefined,
-      // Inactive endpoints must not consume the eligibility page or
-      // acquire an artificial retry deadline. When an operator resumes
-      // them, due work is immediately eligible; genuine provider retry
-      // deadlines below remain unchanged.
-      notExists(
-        db
-          .select({ id: chatEndpoints.id })
-          .from(chatEndpoints)
-          .where(
-            and(
-              eq(chatEndpoints.id, chatPublications.endpointId),
-              inArray(chatEndpoints.status, ["paused", "attention"]),
-            ),
-          ),
-      ),
       now ? or(isNull(chatPublications.nextAttemptAt), lte(chatPublications.nextAttemptAt, now)) : undefined,
       attemptedIds.length > 0
         ? notInArray(chatPublications.id, attemptedIds)
@@ -164,16 +166,14 @@ export function createChatPublicationQueue(db: Db, options: PublicationQueueOpti
           .where(
             and(
               eq(
+                earlierPublication.companyId,
+                chatPublications.companyId,
+              ),
+              eq(
                 earlierPublication.conversationId,
                 chatPublications.conversationId,
               ),
-              publicationPrecedes(earlierPublication, chatPublications),
-              inArray(earlierPublication.state, [
-                "pending",
-                "retry",
-                "streaming",
-                "delivery_unknown",
-              ]),
+              earlierPublicationBlocksLater(earlierPublication, chatPublications),
             ),
           ),
       ),

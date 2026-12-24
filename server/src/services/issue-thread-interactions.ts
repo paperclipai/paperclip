@@ -3,7 +3,6 @@ import { completionReviewStageEntry } from "./issue-execution-policy.js";
 import { agentConfigurationChangeTargetId } from "./change-consent-gate.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { resolveNewTaskParent } from "./issue-hierarchy.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyMergeConfirmationWork, type MergeConfirmationScope } from "./merged-pr-confirmation-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyIssueReviewState } from "./issue-review-state-notifications.js";
@@ -14,6 +13,7 @@ import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
 import { projectGitHubInteractionErrors } from "./tool-access/github-action-error-projection.js";
 import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import { decisionPrioritizationService } from "./decision-prioritization.js";
 import { hasGovernedPayload, historicalQuestionCondition } from "./issue-question-context.js";
 import {
   currentContinuationOrigins,
@@ -22,6 +22,12 @@ import {
 import { parseQuestionInteractionAnswers, pendingReviewQuestionPayload } from "./question-interaction-answers.js";
 import { bindQualityReview, requiredQualityReview } from "./required-quality-review.js";
 import { resolveChatTaskAssignment } from "./chat-task-assignment.js";
+import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
+import {
+  findStandardTrustAgentMembersForPrivateProject,
+  findStandardTrustAgentReadersForIssue,
+} from "./low-trust-privacy.js";
+import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { isUniqueViolation } from "../db-errors.js";
 import { inUuidArray } from "../database-id-filter.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -221,6 +227,7 @@ type InteractionActor = {
   runId?: string | null;
   userId?: string | null;
   systemId?: string | null;
+  source?: string | null;
   resolverPolicyRestriction?:
     | IssueThreadInteractionCanonicalResolverPolicy
     | IssueThreadInteractionResolverRestriction
@@ -236,11 +243,19 @@ async function assertInteractionRunWriteAllowed(tx: Db, issue: { id: string; com
     operation: "edit", issueId: issue.id, lock: true });
   await assertAgentInteraction(tx, { companyId: issue.companyId, actorAgentId: actor.agentId,
     operation: "comment", issueId: issue.id, texts, lock: true });
-  if (!actor.agentId || !actor.runId) return;
+  const runId = actor.runId ?? (actor.authorizationActor?.type === "agent" ? actor.authorizationActor.runId : null);
+  if (!actor.agentId || !runId) return;
   // Keep the same issue -> run lock order as task mutation and checkout.
   await tx.select({ id: issues.id }).from(issues)
     .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).for("update");
-  await assertAgentRunWriteAllowed(tx, issue.companyId, actor);
+  const source =
+    actor.source ??
+    (actor.authorizationActor?.type === "agent" ? actor.authorizationActor.source : null);
+  await assertAgentRunWriteAllowed(tx, issue.companyId, {
+    agentId: actor.agentId,
+    runId,
+    source,
+  });
 }
 
 type CreateInteractionOptions = {
@@ -447,7 +462,7 @@ type ResolvedInteractionResult = {
   continuationIssue?: IssueWakeTarget | null;
 };
 
-type IssueThreadInteractionRow = typeof issueThreadInteractions.$inferSelect;
+export type IssueThreadInteractionRow = typeof issueThreadInteractions.$inferSelect;
 type IssueTouchDb = Pick<Db, "update" | "transaction">;
 
 function isNativeCompletionReview(
@@ -804,7 +819,7 @@ function hydrateInteractionForIssue(
   );
 }
 
-function hydrateInteraction(
+export function hydrateInteraction(
   row: IssueThreadInteractionRow,
 ): IssueThreadInteraction {
   const storedRequestedResolverPolicy =
@@ -999,7 +1014,6 @@ function interactionForCommentSupersession(row: IssueThreadInteractionRow) {
 
 async function touchIssue(db: IssueTouchDb, issueId: string, companyId: string) {
   await db.transaction(async tx => {
-    await notifyStatusCardIssueChange(tx, companyId);
     await tx.update(issues).set({ updatedAt: new Date() }).where(eq(issues.id, issueId));
   });
 }
@@ -1843,6 +1857,14 @@ async function fetchCreatorAgentRoleById(
   return new Map(rows.map((row) => [row.id, row.role] as const));
 }
 
+const HUMAN_RESOLVED_INTERACTION_STATUSES = new Set([
+  "accepted",
+  "rejected",
+  "answered",
+  "responded",
+  "decided",
+]);
+
 async function emitInteractionResolvedTelemetry(
   db: Pick<Db, "select">,
   interaction: IssueThreadInteraction,
@@ -1851,6 +1873,23 @@ async function emitInteractionResolvedTelemetry(
     creatorRoleByAgentId?: ReadonlyMap<string, string | null>;
   },
 ) {
+  if (
+    interaction.resolvedByUserId &&
+    HUMAN_RESOLVED_INTERACTION_STATUSES.has(interaction.status) &&
+    typeof (db as Partial<Db>).transaction === "function"
+  ) {
+    void decisionPrioritizationService(db as Db)
+      .recordBehaviorForCard({
+        companyId: interaction.companyId,
+        userId: interaction.resolvedByUserId,
+        sourceKind: "issue_thread_interaction",
+        sourceId: interaction.id,
+        action: "resolved",
+        fallbackTitle: interaction.title,
+      })
+      .catch(() => {});
+  }
+
   const telemetryClient = getTelemetryClient();
   if (!telemetryClient) return;
 
@@ -6223,6 +6262,8 @@ export function issueThreadInteractionService(
                 companyId: issues.companyId,
                 conversationAgentId: issues.conversationAgentId,
                 conversationSessionGeneration: issues.conversationSessionGeneration,
+                sourceTrust: issues.sourceTrust,
+                executionPolicy: issues.executionPolicy,
               })
               .from(issues)
               .where(
@@ -6240,9 +6281,59 @@ export function issueThreadInteractionService(
       const parentById = new Map(
         parentRows.map((row) => [row.id, row] as const),
       );
-      const sourceConversation = parentById.get(issue.id)?.conversationAgentId
-        ? parentById.get(issue.id)!
+      const sourceIssueRow = parentById.get(issue.id) ?? null;
+      const sourceConversation = sourceIssueRow?.conversationAgentId
+        ? sourceIssueRow
         : null;
+      const proposerAgentId = interaction.createdByAgentId ?? null;
+      let shouldQuarantineSuggestedTasks = false;
+      if (!shouldQuarantineSuggestedTasks && proposerAgentId) {
+        const [proposerAgent, proposerRun] = await Promise.all([
+          db
+            .select({
+              companyId: agents.companyId,
+              permissions: agents.permissions,
+            })
+            .from(agents)
+            .where(and(eq(agents.id, proposerAgentId), eq(agents.companyId, issue.companyId)))
+            .then((rows) => rows[0] ?? null),
+          interaction.sourceRunId
+            ? db
+                .select({
+                  companyId: heartbeatRuns.companyId,
+                  agentId: heartbeatRuns.agentId,
+                  contextSnapshot: heartbeatRuns.contextSnapshot,
+                })
+                .from(heartbeatRuns)
+                .where(
+                  and(
+                    eq(heartbeatRuns.id, interaction.sourceRunId),
+                    eq(heartbeatRuns.companyId, issue.companyId),
+                  ),
+                )
+                .then((rows) => rows[0] ?? null)
+            : Promise.resolve(null),
+        ]);
+        const proposerRunSnapshot =
+          proposerRun && proposerRun.agentId === proposerAgentId
+            ? (proposerRun.contextSnapshot as Record<string, unknown> | null)
+            : null;
+        const proposerTrust = resolveCoreTrustPreset({
+          companyId: issue.companyId,
+          agent: proposerAgent,
+          issue: sourceIssueRow
+            ? { companyId: sourceIssueRow.companyId, executionPolicy: sourceIssueRow.executionPolicy }
+            : null,
+          run: proposerRunSnapshot
+            ? { companyId: issue.companyId, executionPolicy: proposerRunSnapshot.executionPolicy ?? null }
+            : null,
+        });
+        shouldQuarantineSuggestedTasks =
+          proposerTrust.kind === "low_trust_review" ||
+          proposerTrust.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET ||
+          proposerTrust.sourcePresets.run === LOW_TRUST_REVIEW_PRESET ||
+          proposerTrust.sourcePresets.issue === LOW_TRUST_REVIEW_PRESET;
+      }
       const createdByClientKey = new Map<
         string,
         SuggestTasksResultCreatedTask
@@ -6307,6 +6398,124 @@ export function issueThreadInteractionService(
           throw interactionAlreadyResolvedError();
         }
 
+        const lowTrustAssigneeIds = new Set<string>();
+        if (shouldQuarantineSuggestedTasks) {
+          const distinctAssigneeIds = [
+            ...new Set(
+              orderedTasks
+                .map((task) => resolveChatTaskAssignment(task, sourceConversation?.conversationAgentId).assigneeAgentId)
+                .filter((id): id is string => Boolean(id)),
+            ),
+          ];
+          const uniqueParentIds = [
+            ...new Set(
+              orderedTasks
+                .filter((task) => !task.parentClientKey)
+                .map((task) => {
+                  const proposed =
+                    task.parentId ??
+                    interaction.payload.defaultParentId ??
+                    (sourceConversation ? null : issue.id);
+                  return proposed === sourceConversation?.id ? null : proposed;
+                })
+                .filter((id): id is string => Boolean(id)),
+            ),
+          ];
+          const uniqueProjectIds = [
+            ...new Set(
+              orderedTasks
+                .map((task) => task.projectId ?? issue.projectId)
+                .filter((id): id is string => Boolean(id)),
+            ),
+          ];
+          const [assigneeRows, parentRows, projectReaderLists] = await Promise.all([
+            distinctAssigneeIds.length > 0
+              ? tx
+                  .select({
+                    id: agents.id,
+                    companyId: agents.companyId,
+                    permissions: agents.permissions,
+                  })
+                  .from(agents)
+                  .where(
+                    and(
+                      eq(agents.companyId, issue.companyId),
+                      inArray(agents.id, distinctAssigneeIds),
+                    ),
+                  )
+              : Promise.resolve([]),
+            uniqueParentIds.length > 0
+              ? tx
+                  .select({
+                    id: issues.id,
+                    companyId: issues.companyId,
+                    visibility: issues.visibility,
+                    privacyRootIssueId: issues.privacyRootIssueId,
+                    privacyParentIssueId: issues.privacyParentIssueId,
+                    assigneeAgentId: issues.assigneeAgentId,
+                    projectId: issues.projectId,
+                    channelId: issues.channelId,
+                  })
+                  .from(issues)
+                  .where(and(eq(issues.companyId, issue.companyId), inArray(issues.id, uniqueParentIds)))
+              : Promise.resolve([]),
+            Promise.all(
+              uniqueProjectIds.map((projectId) =>
+                findStandardTrustAgentMembersForPrivateProject(tx, issue.companyId, projectId),
+              ),
+            ),
+          ]);
+          for (const assigneeAgent of assigneeRows) {
+            const assigneeTrust = resolveCoreTrustPreset({
+              companyId: issue.companyId,
+              agent: assigneeAgent,
+            });
+            if (assigneeTrust.kind === "low_trust_review") {
+              lowTrustAssigneeIds.add(assigneeAgent.id);
+            }
+          }
+          const proposerExcludeAgentId =
+            proposerAgentId && !lowTrustAssigneeIds.has(proposerAgentId)
+              ? await (async () => {
+                  const [row] = await tx
+                    .select({ companyId: agents.companyId, permissions: agents.permissions })
+                    .from(agents)
+                    .where(and(eq(agents.id, proposerAgentId), eq(agents.companyId, issue.companyId)))
+                    .limit(1);
+                  const trust = row ? resolveCoreTrustPreset({ companyId: issue.companyId, agent: row }) : null;
+                  return trust?.kind === "low_trust_review" ? null : proposerAgentId;
+                })()
+              : null;
+          if (
+            projectReaderLists.some((readers) =>
+              readers.some((agentId) => agentId !== proposerExcludeAgentId),
+            )
+          ) {
+            throw forbidden(
+              "Low-trust suggested tasks cannot be created in a private project readable by standard-trust agents",
+              { code: "low_trust_mixed_trust_write_blocked" },
+            );
+          }
+          const privateParents = parentRows.filter(
+            (parentRow) => parentRow.visibility === "private" || parentRow.privacyRootIssueId !== null,
+          );
+          if (privateParents.length > 0) {
+            const parentReaderLists = await Promise.all(
+              privateParents.map((parentRow) =>
+                findStandardTrustAgentReadersForIssue(tx, issue.companyId, parentRow, {
+                  excludeAgentId: proposerExcludeAgentId,
+                }),
+              ),
+            );
+            if (parentReaderLists.some((readers) => readers.length > 0)) {
+              throw forbidden(
+                "Low-trust suggested tasks cannot be created under a private parent readable by standard-trust agents",
+                { code: "low_trust_mixed_trust_write_blocked" },
+              );
+            }
+          }
+        }
+
         for (const task of orderedTasks) {
           const proposedParentId = task.parentClientKey
             ? (createdByClientKey.get(task.parentClientKey)?.issueId ?? null)
@@ -6320,16 +6529,29 @@ export function issueThreadInteractionService(
             );
           }
 
+          const rawAssignment = resolveChatTaskAssignment(task, sourceConversation?.conversationAgentId);
+          const effectiveAssignment = shouldQuarantineSuggestedTasks
+            ? {
+                ...rawAssignment,
+                assigneeAgentId:
+                  rawAssignment.assigneeAgentId && lowTrustAssigneeIds.has(rawAssignment.assigneeAgentId)
+                    ? rawAssignment.assigneeAgentId
+                    : null,
+              }
+            : rawAssignment;
+          const effectiveProjectId = task.projectId ?? issue.projectId;
+
           const createInput = {
             title: task.title,
             description: task.description ?? null,
             initialPlan: task.initialPlan ?? null,
             ...(task.requiredQualityReview ? { executionPolicy: { mode: "normal" as const, commentRequired: true, stages: [], requiredQualityReview: task.requiredQualityReview } } : {}),
+            ...(shouldQuarantineSuggestedTasks ? { visibility: "private" as const } : {}),
             status: "todo",
             workMode: task.workMode ?? "standard",
             priority: task.priority ?? "medium",
-            ...resolveChatTaskAssignment(task, sourceConversation?.conversationAgentId),
-            projectId: task.projectId ?? issue.projectId,
+            ...effectiveAssignment,
+            projectId: effectiveProjectId,
             goalId: task.goalId ?? issue.goalId,
             billingCode: task.billingCode ?? null,
             createdByAgentId: actor.agentId ?? null,

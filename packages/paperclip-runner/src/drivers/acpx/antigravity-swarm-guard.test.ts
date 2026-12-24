@@ -169,6 +169,40 @@ describe("Antigravity CLI swarm guard (replaces the registry admission receipt)"
     expect(classifyAntigravityRefusalText("Example:\n```\n⚠ Individual quota reached. Resets in 19m41s.\n```\n"))
       .toBeNull();
     expect(classifyAntigravityRefusalText("I fixed the bug where Error 429 was unhandled in the client.")).toBeNull();
+    expect(classifyAntigravityRefusalText("\n⚠ Verification Required\n"))
+      .toMatchObject({ kind: "authentication", status: "VALIDATION_REQUIRED" });
+    expect(classifyAntigravityRefusalText("Step 1 done.\n⚠ Verification Required\n"))
+      .toMatchObject({ kind: "authentication", status: "VALIDATION_REQUIRED" });
+    expect(classifyAntigravityRefusalText("⚠ Verification Required: Please verify your Google account to continue."))
+      .toMatchObject({ kind: "authentication", status: "VALIDATION_REQUIRED" });
+    expect(classifyAntigravityRefusalText("⚠ Account verification required."))
+      .toMatchObject({ kind: "authentication", status: "VALIDATION_REQUIRED" });
+    expect(classifyAntigravityRefusalText("⚠ VALIDATION_REQUIRED (code 403): Verify your account to continue."))
+      .toMatchObject({ kind: "authentication", status: "VALIDATION_REQUIRED" });
+    expect(classifyAntigravityRefusalText("Verification required before merging.")).toBeNull();
+    expect(classifyAntigravityRefusalText("⚠ Verification required before deploying.")).toBeNull();
+    expect(classifyAntigravityRefusalText("⚠ Verification required: run smoke tests before deploying.")).toBeNull();
+    expect(classifyAntigravityRefusalText("⚠ Manual verification required before deploy.")).toBeNull();
+    expect(classifyAntigravityRefusalText("User saw:\n⚠ Verification Required\n\nI updated the parser.\n"))
+      .toBeNull();
+    expect(classifyAntigravityRefusalText("Example:\n```\n⚠ Verification Required\n```\n"))
+      .toBeNull();
+    expect(classifyAntigravityRefusalText("\n⚠ You do not have a valid license of this product. Please contact your administrator. (#3501)\n"))
+      .toMatchObject({ kind: "authentication" });
+    expect(classifyAntigravityRefusalText("Step 1 done.\n⚠ You do not have a valid license of this product. (#3501)\n"))
+      .toMatchObject({ kind: "authentication" });
+    expect(classifyAntigravityRefusalText("⚠️ agent executor error: You do not have a valid license of this product. (#3501)"))
+      .toMatchObject({ kind: "authentication" });
+    expect(classifyAntigravityRefusalText("Fixed the bug referenced in #3501.")).toBeNull();
+    expect(classifyAntigravityRefusalText("⚠ Note: verify #3501 in the release notes.")).toBeNull();
+    expect(classifyAntigravityRefusalText('⚠ Warning: users may see "You do not have a valid license of this product (#3501)" without a license.'))
+      .toBeNull();
+    expect(classifyAntigravityRefusalText("User saw:\n⚠ You do not have a valid license of this product. (#3501)\n\nI updated the parser.\n"))
+      .toBeNull();
+    expect(classifyAntigravityRefusalText("Root cause:\n⚠ You do not have a valid license of this product. (#3501)\nThe parser now handles this."))
+      .toBeNull();
+    expect(classifyAntigravityRefusalText("Example:\n```\n⚠ You do not have a valid license of this product. (#3501)\n```\n"))
+      .toBeNull();
   });
 
   it("carries its plain message to the user as a typed provider failure, without a code", () => {

@@ -43,6 +43,7 @@ import { useCloudInstance } from "../hooks/useCloudInstance";
 import { useDateRange, PRESET_KEYS, PRESET_LABELS } from "../hooks/useDateRange";
 import { useHiddenSettings } from "../hooks/useHiddenSettings";
 import { usePageContentReady } from "../hooks/usePageContentReady";
+import { costsByAgentModelQueryOptions, costsByAgentQueryOptions } from "../lib/costs-queries";
 import { retainQuotaWindows } from "../lib/quota-refresh";
 import { costReportQueryCompanyId, queryKeys } from "../lib/queryKeys";
 import { billingTypeDisplayName, cn, formatCents, formatTokens, providerDisplayName } from "../lib/utils";
@@ -52,7 +53,6 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 const NO_COMPANY = "__none__";
 const SUBSCRIPTION_REFRESH_COOLDOWN_MS = 5 * 60_000;
-const SUBSCRIPTION_STALE_WINDOW_MS = 6 * 60 * 60 * 1000;
 const SUBSCRIPTION_RECHECK_DELAY_MS = 1_500;
 const subscriptionRefreshCooldownByCompany = new Map<string, number>();
 
@@ -327,10 +327,10 @@ export function Costs({
     };
   }, []);
   const discoverSubscriptions = useMutation({
-    mutationFn: ({ id, manual }: { id: string; manual?: boolean; hasStaleAccount?: boolean }) =>
+    mutationFn: ({ id, manual }: { id: string; manual?: boolean }) =>
       subscriptionsApi.refresh(id, manual ? { manual: true } : undefined),
-    onSuccess: (data, { id, manual, hasStaleAccount }) => {
-      if (data?.status === "skipped" || (!manual && !hasStaleAccount)) return;
+    onSuccess: (data, { id, manual }) => {
+      if (data?.status === "skipped" || !manual) return;
       if (subscriptionRecheckTimerRef.current != null) {
         clearTimeout(subscriptionRecheckTimerRef.current);
       }
@@ -346,11 +346,7 @@ export function Costs({
     const lastAttemptAt = subscriptionRefreshCooldownByCompany.get(selectedCompanyId);
     if (lastAttemptAt !== undefined && now - lastAttemptAt < SUBSCRIPTION_REFRESH_COOLDOWN_MS) return;
     subscriptionRefreshCooldownByCompany.set(selectedCompanyId, now);
-    const hasStaleAccount = subscriptions.accounts.some(
-      (account) =>
-        !account.lastCheckedAt || now - Date.parse(account.lastCheckedAt) >= SUBSCRIPTION_STALE_WINDOW_MS,
-    );
-    discoverSubscriptions.mutate({ id: selectedCompanyId, hasStaleAccount });
+    discoverSubscriptions.mutate({ id: selectedCompanyId });
   }, [selectedCompanyId, showSummaryChrome, subscriptions, discoverSubscriptions.mutate]);
 
   const { data: budgetData, isLoading: budgetLoading, error: budgetError } = useQuery({
@@ -417,25 +413,24 @@ export function Costs({
     staleTime: 10_000,
   });
 
-  const {
-    data: costOverview,
-    isLoading: costOverviewLoading,
-    isPlaceholderData: costOverviewPlaceholder,
-    error: costOverviewError,
-  } = useQuery({
+  const overviewEnabled = !!selectedCompanyId && customReady && showSummaryChrome && activeMainTab === "overview";
+  const byAgentQuery = useQuery({
+    ...costsByAgentQueryOptions(companyId, reportQueryFrom, reportQueryTo, from || undefined, to || undefined),
+    enabled: overviewEnabled,
+    placeholderData: keepPreviousPeriodData(companyId),
+  });
+  const byProjectQuery = useQuery({
     queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "overview"],
-    queryFn: async ({ signal }) => {
-      const [byAgent, byProject] = await Promise.all([
-        costsApi.byAgent(companyId, from || undefined, to || undefined, { signal }),
-        costsApi.byProject(companyId, from || undefined, to || undefined, { signal }),
-      ]);
-      return { byAgent, byProject };
-    },
-    enabled: !!selectedCompanyId && customReady && showSummaryChrome && activeMainTab === "overview",
+    queryFn: ({ signal }) => costsApi.byProject(companyId, from || undefined, to || undefined, { signal }),
+    enabled: overviewEnabled,
     placeholderData: keepPreviousPeriodData(companyId),
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
+  const costOverview = useMemo(() => (byAgentQuery.data && byProjectQuery.data ? { byAgent: byAgentQuery.data, byProject: byProjectQuery.data } : undefined), [byAgentQuery.data, byProjectQuery.data]);
+  const costOverviewLoading = byAgentQuery.isLoading || byProjectQuery.isLoading;
+  const costOverviewPlaceholder = byAgentQuery.isPlaceholderData || byProjectQuery.isPlaceholderData;
+  const costOverviewError = byAgentQuery.error ?? byProjectQuery.error;
 
   const overviewEventTotal = useMemo(
     () => (costOverview?.byAgent ?? []).reduce((sum, row) => sum + row.eventCount, 0),
@@ -450,17 +445,9 @@ export function Costs({
     error: agentModelError,
     refetch: refetchAgentModels,
   } = useQuery({
-    queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "by-agent-model"],
-    queryFn: ({ signal }) => costsApi.byAgentModel(companyId, from || undefined, to || undefined, { signal }),
-    enabled:
-      !!selectedCompanyId &&
-      customReady &&
-      showSummaryChrome &&
-      activeMainTab === "overview" &&
-      expandedAgents.size > 0,
+    ...costsByAgentModelQueryOptions(companyId, reportQueryFrom, reportQueryTo, from || undefined, to || undefined),
+    enabled: !!selectedCompanyId && customReady && showSummaryChrome && activeMainTab === "overview" && expandedAgents.size > 0,
     placeholderData: keepPreviousPeriodData(companyId),
-    refetchInterval: 30_000,
-    staleTime: 10_000,
   });
 
   const modelEventTotal = useMemo(

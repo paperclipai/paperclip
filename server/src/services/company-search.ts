@@ -1,15 +1,13 @@
 import { issueDisplayStatusSql } from "./issue-display-status.js";
 import { externalConversationStateSql } from "./slack-conversation-state.js";
-import { and, desc, eq, gte, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
   assets,
   companies,
-  documents,
   issueAttachments,
-  issueDocuments,
   issueWorkProducts,
   issues,
   projects,
@@ -23,7 +21,6 @@ import {
   ISSUE_PRIORITIES,
   ISSUE_STATUSES,
   ISSUE_DISPLAY_STATUSES,
-  SYSTEM_ISSUE_DOCUMENT_KEYS,
   type CompanyArtifact,
   type CompanySearchArtifactSummary,
   type CompanySearchCountType,
@@ -39,7 +36,8 @@ import {
 import { companyArtifactsService } from "./company-artifacts.js";
 import {
   attachmentArtifactSearchCondition,
-  documentArtifactSearchCondition,
+  countMatchingDocumentArtifacts,
+  createDocumentArtifactSearchResolver,
   workProductArtifactSearchCondition,
 } from "./company-artifact-search.js";
 import { companySearchExtractService } from "./company-search-extract.js";
@@ -59,7 +57,7 @@ import {
   type IssueSearchRow,
 } from "./company-search-snippets.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
-import { parseTaskSearch, taskSearchCtes, taskSearchFieldMatch, taskSearchScore } from "./task-search.js";
+import { parseTaskSearch, runWithTaskSearchContextProbe, taskSearchCtes, taskSearchFieldMatch, taskSearchScore } from "./task-search.js";
 import { listIssueStatusBlockerAttention } from "./issue-status-presentation.js";
 import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 
@@ -601,13 +599,12 @@ export function companySearchService(db: Db) {
           GROUP BY 2
         `);
 
-        const resultRows = await db.execute(sql`
-          ${taskSearchCtes(companyId, taskSearch, scope !== "issues", and(...issueFilters), options?.issueReadCondition, {
-            includeDisplayStatus: true,
-            includeFieldMatchFlags: false,
-          })}
-          ${sql.join(branches, sql` UNION ALL `)}
-        `) as unknown as Array<SearchAggregateRow & Omit<IssueSearchRow, "commentSnippet" | "commentId" | "documentSnippet" | "documentTitle" | "documentKey">>;
+        const resultRows = await runWithTaskSearchContextProbe(db, companyId, taskSearch, scope !== "issues", (execDb, contextProbe) =>
+          execDb.execute(sql`
+            ${taskSearchCtes(companyId, taskSearch, scope !== "issues", and(...issueFilters), options?.issueReadCondition, { includeDisplayStatus: true, includeFieldMatchFlags: false, contextProbe })}
+            ${sql.join(branches, sql` UNION ALL `)}
+          `) as unknown as Promise<Array<SearchAggregateRow & Omit<IssueSearchRow, "commentSnippet" | "commentId" | "documentSnippet" | "documentTitle" | "documentKey">>>,
+        );
 
         const aggregates: IssueAggregates = {
           typeCounts: { issue: 0, comment: 0, document: 0 },
@@ -732,6 +729,12 @@ export function companySearchService(db: Db) {
       const artifactContainsPattern = artifactQuery.length > 0
         ? `%${artifactQuery.replace(/[\\%_]/g, (match) => `\\${match}`)}%`
         : "__paperclip_no_match__";
+      const resolveDocumentSearchCondition = createDocumentArtifactSearchResolver(
+        db,
+        companyId,
+        artifactContainsPattern,
+        { agentAuthoredOnly: true },
+      );
 
       async function countArtifacts(filters: CompanySearchQuery = query) {
         if (options?.issueResultsOnly || !hasSearchText) return 0;
@@ -741,14 +744,6 @@ export function companySearchService(db: Db) {
           visibleIssueCondition(),
           ...artifactIssueFilters,
           ...(options?.issueReadCondition ? [options.issueReadCondition] : []),
-        ];
-        const documentArtifactConditions = [
-          eq(issueDocuments.companyId, companyId),
-          eq(documents.companyId, companyId),
-          or(isNotNull(documents.createdByAgentId), isNotNull(documents.updatedByAgentId))!,
-          notInArray(issueDocuments.key, [...SYSTEM_ISSUE_DOCUMENT_KEYS]),
-          documentArtifactSearchCondition(companyId, artifactContainsPattern),
-          ...artifactIssueConditions,
         ];
         const workProductConditions = [
           eq(issueWorkProducts.companyId, companyId),
@@ -787,16 +782,14 @@ export function companySearchService(db: Db) {
           attachmentArtifactSearchCondition(companyId, artifactContainsPattern),
           ...artifactIssueConditions,
         ];
-        const [documentRows, workProductRows, attachmentRows] = await Promise.all([
-          db
-            .select({ count: sql<number>`count(*)::int` })
-            .from(issueDocuments)
-            .innerJoin(documents, and(eq(issueDocuments.documentId, documents.id), eq(documents.companyId, issueDocuments.companyId)))
-            .innerJoin(issues, and(eq(issueDocuments.issueId, issues.id), eq(issues.companyId, issueDocuments.companyId)))
-            .where(and(...documentArtifactConditions)),
-          db
-            .select({ count: sql<number>`count(*)::int` })
-            .from(issueWorkProducts)
+        const [documentCount, workProductRows, attachmentRows] = await Promise.all([
+          countMatchingDocumentArtifacts(
+            db,
+            companyId,
+            resolveDocumentSearchCondition,
+            artifactIssueConditions,
+          ),
+          db.select({ count: sql<number>`count(*)::int` }).from(issueWorkProducts)
             .innerJoin(issues, and(eq(issueWorkProducts.issueId, issues.id), eq(issues.companyId, issueWorkProducts.companyId)))
             .where(and(...workProductConditions)),
           db
@@ -813,7 +806,7 @@ export function companySearchService(db: Db) {
             )
             .where(and(...attachmentConditions)),
         ]);
-        return Number(documentRows[0]?.count ?? 0)
+        return documentCount
           + Number(workProductRows[0]?.count ?? 0)
           + Number(attachmentRows[0]?.count ?? 0);
       }
@@ -848,6 +841,7 @@ export function companySearchService(db: Db) {
           issueConditions: issueFilters,
           readCondition: options?.issueReadCondition,
           includeTotalCount: true,
+          resolveDocumentSearchCondition,
         });
         const count = result.totalCount ?? result.artifacts.length;
         return { rows: result.artifacts, count };

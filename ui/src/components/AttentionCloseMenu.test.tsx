@@ -54,7 +54,7 @@ function makeInteractionItem(overrides: Partial<AttentionItem> = {}): AttentionI
   } as unknown as AttentionItem;
 }
 
-describe("AttentionCloseMenu transfer target avatars", () => {
+describe("AttentionCloseMenu", () => {
   let container: HTMLDivElement;
   let root: Root | null = null;
 
@@ -163,5 +163,35 @@ describe("AttentionCloseMenu transfer target avatars", () => {
       await Promise.resolve();
     });
     expect(onTransfer).toHaveBeenCalledWith(expect.objectContaining({ id: "interaction-1" }), "user-devin");
+  });
+
+  it("renders Withdraw request without a trailing ellipsis", async () => {
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <AttentionCloseMenu
+            item={makeInteractionItem()}
+            currentUserId="viewer-1"
+            onWithdraw={vi.fn()}
+            onArchive={vi.fn()}
+            onSnooze={vi.fn()}
+          />
+        </MemoryRouter>,
+      );
+      await Promise.resolve();
+    });
+
+    const trigger = container.querySelector<HTMLButtonElement>("[data-attention-close-menu]");
+    expect(trigger).not.toBeNull();
+
+    await act(async () => {
+      trigger!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, ctrlKey: false }));
+      trigger!.click();
+      await Promise.resolve();
+    });
+
+    const withdrawItem = document.body.querySelector<HTMLElement>('[data-attention-close-mode="withdraw"]');
+    expect(withdrawItem).not.toBeNull();
+    expect(withdrawItem?.textContent?.trim()).toBe("Withdraw request");
   });
 });

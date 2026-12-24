@@ -14,6 +14,7 @@ const mockSecretService = vi.hoisted(() => ({
 const mockEnvironmentService = vi.hoisted(() => ({
   list: vi.fn(),
   getById: vi.fn(),
+  filterAccessibleEnvironments: vi.fn(async (_companyId: string, rows: unknown[]) => rows),
 }));
 
 const mockInstanceSettingsService = vi.hoisted(() => ({

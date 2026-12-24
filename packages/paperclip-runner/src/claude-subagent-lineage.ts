@@ -55,6 +55,8 @@ export interface AcpxSubagentAnnotations {
   paperclipSubagents?: readonly AcpxSubagentIdentity[];
   paperclipParentToolCallId?: string;
   paperclipSettledSubagents?: readonly AcpxSettledSubagent[];
+  /** Suppress the redundant top-level tool.execution.* row (e.g. subagent-only wait or deduplicated/synthetic update). */
+  paperclipSuppressToolExecution?: boolean;
 }
 
 const SUBAGENT_TOOL_NAMES = new Set(["agent", "task"]);

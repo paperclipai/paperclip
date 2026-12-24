@@ -172,13 +172,6 @@ export const queryKeys = {
         filters.to ?? "",
       ] as const,
   },
-  smokeLab: {
-    services: (companyId: string) =>
-      ["smoke-lab", companyId, "services"] as const,
-    runs: (companyId: string) => ["smoke-lab", companyId, "runs"] as const,
-    run: (companyId: string, runId: string) =>
-      ["smoke-lab", companyId, "runs", runId] as const,
-  },
   mcpSkills: {
     list: (companyId: string) => ["mcp-skills", companyId] as const,
     content: (companyId: string, skillId: string, manifestDigest: string) => ["mcp-skills", companyId, skillId, "content", manifestDigest] as const,
@@ -282,44 +275,6 @@ export const queryKeys = {
   },
   builtInAgents: {
     list: (companyId: string) => ["built-in-agents", companyId] as const,
-  },
-  summarySlots: {
-    detail: (
-      companyId: string,
-      scopeKind: string,
-      slotKey: string,
-      scopeId?: string | null,
-    ) =>
-      [
-        "summary-slots",
-        companyId,
-        scopeKind,
-        slotKey,
-        scopeId ?? null,
-      ] as const,
-    revisions: (
-      companyId: string,
-      scopeKind: string,
-      slotKey: string,
-      scopeId?: string | null,
-    ) =>
-      [
-        "summary-slots",
-        companyId,
-        scopeKind,
-        slotKey,
-        scopeId ?? null,
-        "revisions",
-      ] as const,
-  },
-  statusCards: {
-    list: (companyId: string, archived: boolean) =>
-      ["status-cards", companyId, archived ? "archived" : "active"] as const,
-    detail: (id: string) => ["status-cards", "detail", id] as const,
-    updates: (id: string) => ["status-cards", "detail", id, "updates"] as const,
-    summaryRevisions: (id: string) =>
-      ["status-cards", "detail", id, "summary-revisions"] as const,
-    dryRun: (id: string) => ["status-cards", "detail", id, "dry-run"] as const,
   },
   records: {
     all: (companyId: string) => ["records", companyId] as const,
@@ -543,6 +498,9 @@ export const queryKeys = {
     historyPrefix: (companyId: string) => ["routines", "history", companyId] as const,
     history: (companyId: string, routineId: string) => ["routines", "history", companyId, routineId] as const,
     revisions: (id: string) => ["routines", "revisions", id] as const,
+    revisionDiff: (id: string, revisionId: string, baseRevisionId?: string | null) =>
+      ["routines", "revision-diff", id, revisionId, baseRevisionId ?? "__prev__"] as const,
+    revisionDiffPrefix: (id: string) => ["routines", "revision-diff", id] as const,
     activity: (companyId: string, id: string) =>
       ["routines", "activity", companyId, id] as const,
     documentAnnotations: (
@@ -734,7 +692,6 @@ export const queryKeys = {
     experimentalSettings: ["instance", "experimental-settings"] as const,
   },
   health: ["health"] as const,
-  stagingCommit: ["staging-commit"] as const,
   cloud: {
     stacks: ["cloud", "stacks"] as const,
   },
@@ -872,6 +829,12 @@ export const queryKeys = {
       ["coordination", "routine-event-triggers", routineId] as const,
     frontier: (companyId: string, scopeKey = "__all__") =>
       ["coordination", "frontier", companyId, scopeKey] as const,
+  },
+  aiConnections: {
+    prefix: ["ai-connections"] as const,
+    all: (companyId: string | null | undefined) => ["ai-connections", companyId] as const,
+    forAgent: (companyId: string | null | undefined, agentId: string) =>
+      ["ai-connections", companyId, agentId] as const,
   },
 };
 

@@ -15,6 +15,7 @@ import {
   sanitizeAuthorizationActorForRecords,
   type RecordServiceActor,
 } from "./common.js";
+import { isLowTrustRecordScopeAllowed } from "./trust-policy.js";
 
 const RECORD_ACTIVITY_ENTITY_TYPES = new Set([
   "record",
@@ -71,7 +72,7 @@ export async function redactUnauthorizedRecordActivityRows<
         resource: { type: "company", companyId },
       }),
     ]);
-    if (scopeDecision.allowed) {
+    if (isLowTrustRecordScopeAllowed(resolved, scopeDecision)) {
       recordActor = resolved;
     }
   }
@@ -85,7 +86,7 @@ export async function redactUnauthorizedRecordActivityRows<
   }
 
   const dbIdByRow = new Map<T, string>();
-  const missingRecordIds = new Set<string>();
+  const recordIdsToLookup = new Set<string>();
   for (const row of recordRows) {
     const rawDbId = row.details?.databaseId;
     if (typeof rawDbId === "string" && isUuid(rawDbId)) {
@@ -93,18 +94,21 @@ export async function redactUnauthorizedRecordActivityRows<
     } else if (row.entityType === "record_database" && isUuid(row.entityId)) {
       dbIdByRow.set(row, row.entityId);
     } else if (row.entityType === "record" && isUuid(row.entityId)) {
-      missingRecordIds.add(row.entityId);
+      recordIdsToLookup.add(row.entityId);
     }
   }
 
-  if (missingRecordIds.size > 0) {
+  if (recordIdsToLookup.size > 0) {
     const lookedUp = await db
-      .select({ id: records.id, databaseId: records.databaseId })
+      .select({
+        id: records.id,
+        databaseId: records.databaseId,
+      })
       .from(records)
       .where(
         and(
           eq(records.companyId, companyId),
-          inArray(records.id, Array.from(missingRecordIds)),
+          inArray(records.id, Array.from(recordIdsToLookup)),
         ),
       );
     const dbByRecordId = new Map(lookedUp.map((r) => [r.id, r.databaseId]));

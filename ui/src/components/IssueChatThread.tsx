@@ -169,10 +169,10 @@ import {
 import type { TaskChatIssueBrief } from "./task-chat/TaskChatDescriptionBubble";
 import { WorkspaceFileMarkdownBody } from "./WorkspaceFileMarkdownBody";
 import {
-  MarkdownEditor,
+  LazyMarkdownEditor as MarkdownEditor,
   type MentionOption,
   type MarkdownEditorRef,
-} from "./MarkdownEditor";
+} from "./LazyMarkdownEditor";
 import { Identity } from "./Identity";
 import {
   InlineEntitySelector,
@@ -222,7 +222,6 @@ import {
 import type {
   IssueCommentMetadata,
   IssueCommentPresentation,
-  SourceTrustMetadata,
 } from "@paperclipai/shared";
 import {
   describeToolInput,
@@ -282,7 +281,6 @@ import {
   type RecoveryReissueRequest,
   type RecoveryResolveOutcome,
 } from "./IssueRecoveryActionCard";
-import { SourceTrustBadge } from "./SourceTrustBadge";
 import { CommentAttributionChip } from "./CommentAttributionChip";
 import {
   ActorProfileIdentity,
@@ -558,6 +556,7 @@ interface IssueChatComposerProps {
   assigneeAdapterOverrides?: IssueAssigneeAdapterOverrides | null;
   suggestedAssigneeValue?: string;
   mentions?: MentionOption[];
+  currentIssueId?: string | null;
   agentMap?: Map<string, Agent>;
   /** Whether an agent run is currently in flight, so the composer can preview an interrupt. */
   hasActiveRun?: boolean;
@@ -2025,9 +2024,6 @@ function IssueChatUserMessage({
     : null;
   const queued =
     custom.queueState === "queued" || custom.clientStatus === "queued";
-  const sourceTrust = isSourceTrustMetadata(custom.sourceTrust)
-    ? custom.sourceTrust
-    : null;
   const followUpRequested = custom.followUpRequested === true;
   const sentFromIMessage = isIssueCommentMetadata(custom.commentMetadata) &&
     custom.commentMetadata.sourceChannel === "imessage-photon";
@@ -2101,7 +2097,6 @@ function IssueChatUserMessage({
             {resolvedAuthorName}
           </span>
         )}
-        <SourceTrustBadge sourceTrust={sourceTrust} artifactLabel="comment" />
         {followUpRequested ? (
           <Badge
             variant="outline"
@@ -2365,9 +2360,6 @@ function IssueChatAssistantMessage({
   const commentSchemaBlocks = Array.isArray(custom.schemaBlocks)
     ? (custom.schemaBlocks as SchemaBlock[])
     : null;
-  const sourceTrust = isSourceTrustMetadata(custom.sourceTrust)
-    ? custom.sourceTrust
-    : null;
   const attribution = resolveCommentAttribution({
     authorAgentId,
     onBehalfOfUserId:
@@ -2604,10 +2596,6 @@ function IssueChatAssistantMessage({
                 userName={attribution.userName}
               />
             ) : null}
-            <SourceTrustBadge
-              sourceTrust={sourceTrust}
-              artifactLabel="comment"
-            />
             {followUpRequested ? (
               <Badge
                 variant="outline"
@@ -2675,10 +2663,6 @@ function IssueChatAssistantMessage({
               <span className="text-sm font-medium text-foreground">
                 {authorName}
               </span>
-              <SourceTrustBadge
-                sourceTrust={sourceTrust}
-                artifactLabel="comment"
-              />
               <span className="text-xs text-muted-foreground/60">
                 {chainOfThoughtLabel?.toLowerCase()}
               </span>
@@ -2700,10 +2684,6 @@ function IssueChatAssistantMessage({
               <span className="text-sm font-medium text-foreground">
                 {authorName}
               </span>
-              <SourceTrustBadge
-                sourceTrust={sourceTrust}
-                artifactLabel="comment"
-              />
               {followUpRequested ? (
                 <Badge
                   variant="outline"
@@ -3151,15 +3131,6 @@ function isIssueCommentMetadata(value: unknown): value is IssueCommentMetadata {
   if (!value || typeof value !== "object") return false;
   const v = value as Record<string, unknown>;
   return v.version === 1 && Array.isArray(v.sections);
-}
-
-function isSourceTrustMetadata(value: unknown): value is SourceTrustMetadata {
-  if (!value || typeof value !== "object") return false;
-  const v = value as Record<string, unknown>;
-  return (
-    v.preset === "low_trust_review" &&
-    (v.disposition === "quarantined" || v.disposition === "promoted")
-  );
 }
 
 function issueStatusIsTerminalDisposition(issueStatus: string | undefined) {
@@ -4700,6 +4671,7 @@ const IssueChatComposer = forwardRef<
     companyId,
     assigneeAdapterOverrides,
     suggestedAssigneeValue,
+    currentIssueId,
     mentions = [],
     agentMap,
     hasActiveRun = false,
@@ -5563,6 +5535,8 @@ const IssueChatComposer = forwardRef<
         onChange={changeBody}
         placeholder="Reply"
         mentions={mentions}
+        taskMentionCompanyId={companyId}
+        currentIssueId={currentIssueId}
         onSubmit={handleSubmit}
         submitKey={submitKey}
         imageUploadHandler={
@@ -6890,6 +6864,7 @@ export function IssueChatThread({
               className="sticky bottom-(--sz-calc-8) z-20 space-y-2 bg-gradient-to-t from-background via-background/95 to-background/0 pt-6"
             >
               <IssueChatComposer
+                currentIssueId={issueId}
                 ref={composerRef}
                 onSend={sendComposerComment}
                 onImageUpload={imageUploadHandler}

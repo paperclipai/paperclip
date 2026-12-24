@@ -29,13 +29,14 @@ import {
   Users,
   X,
 } from "lucide-react";
-import type {
-  RecordColumn,
-  RecordColumnKind,
-  RecordDatabaseFolderNode,
-  RecordFilterClause,
-  RecordFilterOperator,
-  RecordSortClause,
+import {
+  isRecordIdFilterField,
+  type RecordColumn,
+  type RecordColumnKind,
+  type RecordDatabaseFolderNode,
+  type RecordFilterClause,
+  type RecordFilterOperator,
+  type RecordSortClause,
 } from "@paperclipai/shared";
 import type { Breadcrumb } from "@/context/BreadcrumbContext";
 import { Badge } from "@/components/ui/badge";
@@ -830,6 +831,7 @@ export function RecordActiveFiltersRow({
   userLabels,
   agentLabels,
   relationLabels,
+  recordLabels,
 }: {
   columns: readonly RecordColumn[];
   filters: readonly RecordFilterClause[];
@@ -837,13 +839,18 @@ export function RecordActiveFiltersRow({
   userLabels?: ReadonlyMap<string, string>;
   agentLabels?: ReadonlyMap<string, string>;
   relationLabels?: ReadonlyMap<string, string>;
+  recordLabels?: ReadonlyMap<string, string>;
 }) {
   if (filters.length === 0) return null;
 
   const findColumn = (field: string): RecordColumn | undefined =>
     columns.find((c) => c.key === field || c.id === field);
 
-  const fieldLabel = (field: string): string => {
+  const fieldLabel = (clause: RecordFilterClause): string => {
+    const field = clause.field;
+    if (isRecordIdFilterField(field, columns)) {
+      return Array.isArray(clause.value) && clause.value.length > 1 ? "Records" : "Record";
+    }
     if (field === "title") return "Title";
     if (field === "recordKey") return "Key";
     if (field === "hasLinkedTasks") return "Has linked tasks";
@@ -885,6 +892,17 @@ export function RecordActiveFiltersRow({
     clause: RecordFilterClause,
   ): { text: string; humanLabel: boolean } | null => {
     if (clause.value === undefined) return null;
+    if (isRecordIdFilterField(clause.field, columns)) {
+      if (Array.isArray(clause.value)) {
+        if (clause.value.length === 1) {
+          const id = String(clause.value[0]);
+          return { text: recordLabels?.get(id) ?? "1 selected record", humanLabel: true };
+        }
+        return { text: `${clause.value.length} selected records`, humanLabel: true };
+      }
+      const id = String(clause.value);
+      return { text: recordLabels?.get(id) ?? "1 selected record", humanLabel: true };
+    }
     const col = findColumn(clause.field);
     if (Array.isArray(clause.value)) {
       const parts = clause.value.map((item) => formatSingleValue(item, col));
@@ -900,13 +918,14 @@ export function RecordActiveFiltersRow({
     <div className={cn("flex flex-wrap items-center gap-1.5", ANALYTICS_WORK_CONTENT_CLASS)}>
       {filters.map((clause, idx) => {
         const formattedValue = formatClauseValue(clause);
+        const label = fieldLabel(clause);
         return (
           <Badge
             key={`${clause.field}-${clause.operator}-${idx}`}
             variant="secondary"
             className="gap-1.5 pr-1 text-xs font-normal"
           >
-            <span>{fieldLabel(clause.field)}</span>
+            <span>{label}</span>
             <span className="text-muted-foreground">
               {FILTER_OPERATOR_LABELS[clause.operator]}
             </span>
@@ -923,7 +942,7 @@ export function RecordActiveFiltersRow({
             ) : null}
             <button
               type="button"
-              aria-label={`Remove filter on ${fieldLabel(clause.field)}`}
+              aria-label={`Remove filter on ${label}`}
               onClick={() => onFiltersChange(filters.filter((_, i) => i !== idx))}
               className="inline-flex size-4 items-center justify-center rounded-full hover:bg-accent"
             >

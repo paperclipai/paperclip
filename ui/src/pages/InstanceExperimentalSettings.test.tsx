@@ -38,10 +38,6 @@ vi.mock("../lib/worktree-branding", () => ({
   isWorktreeRuntime: () => false,
 }));
 
-vi.mock("@/components/UiRefreshSetting", () => ({
-  UiRefreshSetting: () => <div data-testid="ui-refresh-setting" />,
-}));
-
 vi.mock("@/components/ClassicWorkspaceSetting", () => ({
   ClassicWorkspaceSetting: () => <div data-testid="classic-workspace-setting" />,
 }));
@@ -56,7 +52,7 @@ async function flushReact() {
   });
 }
 
-describe("InstanceExperimentalSettings Code Mode toggle", () => {
+describe("InstanceExperimentalSettings", () => {
   let container: HTMLDivElement;
   let root: Root | null = null;
 
@@ -75,6 +71,42 @@ describe("InstanceExperimentalSettings Code Mode toggle", () => {
     });
     root = null;
     container.remove();
+  });
+
+  it("keeps one title and the warning above the first preference as settings load", async () => {
+    let resolve!: (settings: ReturnType<typeof instanceExperimentalSettingsSchema.parse>) => void;
+    getExperimentalMock.mockReturnValue(new Promise((done) => {
+      resolve = done;
+    }));
+    const client = new QueryClient();
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={client}>
+          <InstanceExperimentalSettings />
+        </QueryClientProvider>,
+      );
+    });
+
+    const title = container.querySelector("h1");
+    const warning = container.querySelector('[role="alert"]');
+    const first = container.querySelector('#experimental-legacy-ui');
+    expect(title?.textContent).toBe("Experimental");
+    expect(Array.from(container.querySelectorAll('h1, [role="alert"], #experimental-legacy-ui')))
+      .toEqual([title, warning, first]);
+
+    await act(async () => {
+      resolve(instanceExperimentalSettingsSchema.parse({}));
+    });
+    await vi.waitFor(() => expect(container.querySelector("#experimental-enableCodeMode")).not.toBeNull());
+    expect(container.querySelector('[role="alert"]')).toBe(warning);
+    expect(container.querySelector('#experimental-legacy-ui')).toBe(first);
+    expect(container.querySelectorAll("h1")).toHaveLength(1);
+    expect(container.querySelector("#experimental-enableStreamlinedUi")).toBeNull();
+    expect(container.querySelector("#experimental-enableEnvironments")).toBeNull();
+    expect(container.querySelector("#experimental-enableCloudTrialInference")).toBeNull();
+    expect(Array.from(container.querySelectorAll("h2"), (heading) => heading.textContent))
+      .not.toContain("Experimental features");
   });
 
   it("renders Code Mode off by default and persists enableCodeMode toggles", async () => {
@@ -148,6 +180,81 @@ describe("InstanceExperimentalSettings Code Mode toggle", () => {
     expect(card?.textContent).toContain("Managed by Paperclip Cloud");
     const toggle = container.querySelector<HTMLButtonElement>(
       'button[role="switch"][aria-label="Toggle Code Mode experimental setting"]',
+    );
+    expect(toggle?.disabled).toBe(true);
+    expect(toggle?.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("renders Microsoft Teams Bot off by default and persists enableMicrosoftTeamsBot toggles", async () => {
+    let current = instanceExperimentalSettingsSchema.parse({});
+    getExperimentalMock.mockImplementation(async () => current);
+    updateExperimentalMock.mockImplementation(async (patch: Partial<typeof current>) => {
+      current = { ...current, ...patch };
+      return current;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <InstanceExperimentalSettings />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    const card = container.querySelector("#experimental-enableMicrosoftTeamsBot");
+    expect(card).not.toBeNull();
+    expect(card?.textContent).toContain("Microsoft Teams Bot");
+
+    const toggle = container.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Toggle Microsoft Teams Bot experimental setting"]',
+    );
+    expect(toggle).not.toBeNull();
+    expect(toggle?.getAttribute("aria-checked")).toBe("false");
+    expect(toggle?.disabled).toBe(false);
+
+    await act(async () => {
+      toggle!.click();
+    });
+    await flushReact();
+
+    expect(updateExperimentalMock).toHaveBeenCalledTimes(1);
+    expect(updateExperimentalMock).toHaveBeenCalledWith({ enableMicrosoftTeamsBot: true });
+    expect(toggle?.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("renders Microsoft Teams Bot locked when managed by Paperclip Cloud", async () => {
+    const initial = {
+      ...instanceExperimentalSettingsSchema.parse({ enableMicrosoftTeamsBot: false }),
+      managedKeys: {
+        enableMicrosoftTeamsBot: { managed: true as const, managedBy: "paperclip-cloud" as const },
+      },
+    };
+    getExperimentalMock.mockResolvedValue(initial);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <InstanceExperimentalSettings />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    const card = container.querySelector("#experimental-enableMicrosoftTeamsBot");
+    expect(card?.textContent).toContain("Managed by Paperclip Cloud");
+    const toggle = container.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Toggle Microsoft Teams Bot experimental setting"]',
     );
     expect(toggle?.disabled).toBe(true);
     expect(toggle?.getAttribute("aria-checked")).toBe("false");

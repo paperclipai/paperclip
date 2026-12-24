@@ -2,15 +2,23 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { type BudgetServiceHooks } from "./budgets.js";
 
-import { and, desc, eq, gte, inArray, isNotNull, lt, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, agentConfigRevisions, agentApiKeys, costEvents, heartbeatRuns } from "@paperclipai/db";
-import { getAgentWorkEligibility, isUuidLike, normalizeAgentApiKeyScope, normalizeAgentUrlKey, type AgentApiKeyScope } from "@paperclipai/shared";
+import { agents, agentConfigRevisions, agentApiKeys, costEvents, heartbeatRuns, teamMembers, teams } from "@paperclipai/db";
+import {
+  getAgentWorkEligibility,
+  isUuidLike,
+  LOW_TRUST_REVIEW_PRESET,
+  normalizeAgentApiKeyScope,
+  normalizeAgentUrlKey,
+  type AgentApiKeyScope,
+} from "@paperclipai/shared";
 
 import { conflict, notFound, unprocessable } from "../errors.js";
 
 import { preserveAgentInteractionPermissions } from "../lib/agent-interaction-permissions.js";
 import { normalizeAgentPermissions } from "../lib/agent-permissions.js";
+import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 
 import {
   agentRecordQueries,
@@ -39,6 +47,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
     listCompanyOrgAgentRows,
     listCompanyAgentEligibilityRows,
     getById,
+    getRestrictedById,
     getScopeById,
     getRuntimeScopeById,
     getSkillConfigById,
@@ -103,6 +112,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
             ? agents.runtimeConfig
             : sql<Record<string, unknown>>`case when ${agents.status} = 'terminated' then '{}'::jsonb else ${agents.runtimeConfig} end`,
           defaultEnvironmentId: agents.defaultEnvironmentId,
+          ownerTeamId: agents.ownerTeamId,
           budgetMonthlyCents: agents.budgetMonthlyCents,
           spendMonthUtc: agents.spendMonthUtc,
           spentMonthlyCents: sql<number>`coalesce(${monthlySpend.monthlySpentCents}, 0)::double precision`,
@@ -136,6 +146,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
     },
 
     getById,
+    getRestrictedById,
     getScopeById,
     getRuntimeScopeById,
     getSkillConfigById,
@@ -159,11 +170,49 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         if (!current) return null;
         if (current.status === "pending_approval") throw conflict("Pending approval agent permissions cannot be changed before approval");
         const protectedPermissions = preserveAgentInteractionPermissions(current.permissions, permissions);
+        const nextPermissions = normalizeAgentPermissions(
+          { ...current.permissions, ...protectedPermissions },
+          { role: current.role },
+        );
+        const trustResolution = resolveCoreTrustPreset({
+          companyId: current.companyId,
+          agent: { companyId: current.companyId, permissions: nextPermissions },
+        });
+        if (
+          trustResolution.kind === "low_trust_review" ||
+          trustResolution.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET
+        ) {
+          const activeTeams = await tx
+            .select({ teamId: teamMembers.teamId })
+            .from(teamMembers)
+            .innerJoin(
+              teams,
+              and(eq(teams.id, teamMembers.teamId), eq(teams.companyId, teamMembers.companyId)),
+            )
+            .where(
+              and(
+                eq(teamMembers.companyId, current.companyId),
+                eq(teamMembers.subjectType, "agent"),
+                eq(teamMembers.subjectId, current.id),
+                isNull(teams.archivedAt),
+              ),
+            );
+          if (activeTeams.length > 1) {
+            throw conflict(
+              "Agents with the low_trust_review trust preset can belong to at most one active team",
+              {
+                code: "low_trust_agent_single_team_limit",
+                agentId: current.id,
+                activeTeamCount: activeTeams.length,
+              },
+            );
+          }
+        }
         await notifyAttentionRetentionWork(tx, { companyId: current.companyId });
         return tx
         .update(agents)
         .set({
-          permissions: normalizeAgentPermissions({ ...current.permissions, ...protectedPermissions }, { role: current.role }),
+          permissions: nextPermissions,
           updatedAt: new Date(),
         })
         .where(eq(agents.id, id))

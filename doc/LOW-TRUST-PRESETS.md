@@ -33,9 +33,24 @@ issue, or human privacy system.
 
 V1 standard work remains company-visible by default: board users and in-company
 actors can inspect company work objects unless a separate access-control feature
-changes that behavior. Low-trust containment instead limits what the low-trust
-agent can read or mutate through the Paperclip API and prevents raw untrusted
-output from being automatically promoted into higher-trust agent context.
+changes that behavior. Low-trust containment applies in two directions:
+
+- **Inbound isolation:** limits what the low-trust agent can read or mutate
+  through the Paperclip API and requires sandboxed, isolated-workspace execution.
+- **Outbound quarantine via privacy (state-based write lock):** tasks created by
+  a low-trust agent (including tasks created when a board user accepts a
+  low-trust agent's `suggest_tasks` proposal) are forced `visibility: "private"`
+  and stay hidden from standard-trust agents (`404` and zero list/search
+  metadata) until a human explicitly shares or publishes them via the Task
+  Properties **Share…** / **Make public** controls (`POST /api/issues/:id/access-grants`
+  or `PATCH /api/issues/:id`). Low-trust agents cannot create open tasks or write
+  to any task or `restricted` record database that a standard-trust agent can
+  read (`403 low_trust_mixed_trust_write_blocked` /
+  `403 low_trust_mixed_trust_db_write_blocked`). Sharing a private task or
+  private project with a standard-trust agent, or making a task public,
+  automatically unassigns low-trust assignees in the affected subtree; revoking
+  the standard-trust grant on a still-private task re-enables low-trust writes.
+  For multi-round untrusted work under an open parent, create a private subtask.
 
 Low-trust agents cannot read or mutate privileged agent configuration or company
 skill configuration through direct grants. Persistent instruction edits are also
@@ -48,8 +63,9 @@ themselves, and subtasks of their own tasks, within their permitted project or
 root-task scope. Creation uses the normal task-assignment permission checks,
 including explicit assignment restrictions and the responsible user's authority,
 even for an unassigned task. Other assignees must be explicitly within the trust
-boundary; board-user assignments remain forbidden. New tasks retain the creator's
-effective containment policy and quarantined source attribution. An exact issue-id
+boundary; board-user assignments remain forbidden, and assigning to a
+standard-trust agent is rejected (`403`). New tasks retain the creator's
+effective containment policy and `visibility: "private"`. An exact issue-id
 scope does not implicitly authorize new descendants, and a permitted parent does
 not grant access to an unrelated project. An explicit root-task scope includes
 its descendants. Self-assigned decomposition is not a delegation cycle.

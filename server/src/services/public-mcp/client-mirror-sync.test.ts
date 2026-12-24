@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mcpOauthClientMirrorState as state, mcpOauthClients as clients, mcpOauthClientChanges as changes, mcpOauthDeviceRequests as devices, type Db } from "@paperclipai/db";
 import { installDatabaseWorkSignals } from "@paperclipai/db/work-signals";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
-import { PaperclipCloudConnectorError } from "../paperclip-cloud-connector.js";
+import { PaperclipCloudConnectorError } from "../oauth-broker-types.js";
 import { mcpClientMirrorGeneration, type McpClientMirrorReceipt, type McpClientMirrorRequest } from "./client-mirror-contract.js";
 import { prepareMcpClientMutation } from "./client-mirror-mutations.js";
 import { startMcpClientMirrorSync } from "./client-mirror-sync.js";
@@ -31,15 +31,15 @@ vi.mock("../cloud-runtime-identity.js", () => ({
     return () => { managed.listeners.delete(listener); };
   },
 }));
-vi.mock("../paperclip-cloud-connector.js", async importOriginal => {
-  const actual = await importOriginal<typeof import("../paperclip-cloud-connector.js")>();
-  return { ...actual, paperclipCloudConnectorConfigFromEnv: () => dot.connectorInstanceId ? {
+vi.mock("../cloud-stack-jws.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../cloud-stack-jws.js")>();
+  return { ...actual, cloudStackAuthConfigFromEnv: () => dot.connectorInstanceId ? {
     instanceId: dot.connectorInstanceId,
     baseUrl: "https://connector.example.test",
     environment: "test",
     signPrivateKey: "unused",
     sealPrivateKey: "unused",
-  } : undefined, createPaperclipCloudConnector: vi.fn() };
+  } : undefined, createCloudStackJwsClient: vi.fn() };
 });
 
 type MirrorRow = {

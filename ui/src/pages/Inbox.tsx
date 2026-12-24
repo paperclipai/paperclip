@@ -1,7 +1,6 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { errorCodes, isTransientError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";
-import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
@@ -12,7 +11,7 @@ import { IssueRowDetailsNotice } from "../components/IssueRowDetailsNotice";
 import { lazy, Suspense, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { deriveOriginatingActor, isHeartbeatRunVisibleInMine } from "@paperclipai/shared";
+import { deriveOriginatingActor, isHeartbeatRunVisibleInMine, runFailureSummaryLine } from "@paperclipai/shared";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSharedPolling";
 import { approvalsApi } from "../api/approvals";
 import { accessApi } from "../api/access";
@@ -112,7 +111,6 @@ import {
 import { IssueFiltersPopover } from "../components/IssueFiltersPopover";
 import { InboxArchiveButton, IssueRow } from "../components/IssueRow";
 import { SwipeToArchive } from "../components/SwipeToArchive";
-import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { useInboxTouchedIssues } from "../hooks/useInboxTouchedIssues";
 import { useInboxMineIssues } from "../hooks/useInboxMineIssues";
 import { TaskListPagination } from "../components/TaskListPagination";
@@ -120,7 +118,6 @@ import { TaskListPagination } from "../components/TaskListPagination";
 const BlockedInboxView = lazy(() =>
   import("../components/BlockedInboxView").then((module) => ({ default: module.BlockedInboxView })),
 );
-const LegacyInbox = lazy(() => import("./LegacyInbox").then((module) => ({ default: module.Inbox })));
 
 import { StatusIcon } from "../components/StatusIcon";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
@@ -325,14 +322,8 @@ type CreatorOption = {
   searchText?: string;
 };
 
-function firstNonEmptyLine(value: string | null | undefined): string | null {
-  if (!value) return null;
-  const line = value.split("\n").map((chunk) => chunk.trim()).find(Boolean);
-  return line ?? null;
-}
-
 function runFailureMessage(run: HeartbeatRun): string {
-  return firstNonEmptyLine(run.error) ?? firstNonEmptyLine(run.stderrExcerpt) ?? "Run exited with an error.";
+  return runFailureSummaryLine(run) ?? "Run exited with an error.";
 }
 
 function approvalStatusLabel(status: Approval["status"]): string {
@@ -865,15 +856,7 @@ export interface InboxSurfaceProps {
 }
 
 export function Inbox(props: InboxSurfaceProps = {}) {
-  const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
-  const coordinator = useCoordinatorPresentation();
-  return streamlinedUiEnabled || coordinator ? (
-    <StreamlinedInbox {...props} />
-  ) : (
-    <Suspense fallback={<PageSkeleton variant="inbox" />}>
-      <LegacyInbox />
-    </Suspense>
-  );
+  return <StreamlinedInbox {...props} />;
 }
 
 function StreamlinedInbox({
@@ -972,7 +955,6 @@ function StreamlinedInbox({
     enabled: !!selectedCompanyId,
   });
   const isolatedWorkspacesEnabled = experimentalSettings?.enableIsolatedWorkspaces === true;
-  const externalObjectsEnabled = experimentalSettings?.enableExternalObjects === true;
 
   useEffect(() => {
     setBreadcrumbs([{ label: surfaceLabel }]);
@@ -1965,15 +1947,6 @@ function StreamlinedInbox({
       issueFilters: { ...previous.issueFilters, ...patch },
     }));
   }, [updateFilterPreferences]);
-  useEffect(() => {
-    if (!experimentalSettingsLoaded || externalObjectsEnabled || issueFilters.externalObjectStatuses.length === 0) return;
-    updateIssueFilters({ externalObjectStatuses: [] });
-  }, [
-    experimentalSettingsLoaded,
-    externalObjectsEnabled,
-    issueFilters.externalObjectStatuses.length,
-    updateIssueFilters,
-  ]);
   const updateAllCategoryFilter = useCallback((value: InboxCategoryFilter) => {
     updateFilterPreferences((previous) => ({ ...previous, allCategoryFilter: value }));
   }, [updateFilterPreferences]);
@@ -2862,7 +2835,7 @@ function StreamlinedInbox({
                 projects={projects?.map((project) => ({ id: project.id, name: project.name }))}
                 labels={labels}
                 currentUserId={currentUserId}
-                enableExternalObjectFilters={externalObjectsEnabled}
+                enableExternalObjectFilters={true}
                 enableAgentCreatedVisibilityFilter
                 buttonVariant="outline"
                 iconOnly
@@ -2967,7 +2940,7 @@ function StreamlinedInbox({
                 projects={projects?.map((project) => ({ id: project.id, name: project.name }))}
                 labels={labels}
                 currentUserId={currentUserId}
-                enableExternalObjectFilters={externalObjectsEnabled}
+                enableExternalObjectFilters={true}
                 enableAgentCreatedVisibilityFilter
                 buttonVariant="outline"
                 iconOnly

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { activityLog, agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issueThreadInteractions, issues } from "@paperclipai/db";
-import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
+import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, requestConfirmationTargetSchema } from "@paperclipai/shared";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { documentService } from "../documents.js";
@@ -98,6 +98,43 @@ describe("native accepted confirmation replay", () => {
       idempotencyKey: "approved-child", title: "Create the approved artifact", description: "Create the requested file and task document.",
     } });
     expect(child).toMatchObject({ task: { parentId: f.issueId } });
+  });
+
+  it("saves the advertised pull request confirmation as a pending card with the exact target", async () => {
+    const { authority, issueId } = await fixture();
+    const { requestHumanInputExamples } = await import(new URL(
+      "../../../../packages/paperclip-runner/src/protocol-actions/request-human-input.ts", import.meta.url,
+    ).href);
+    const input = requestHumanInputExamples.pullRequestConfirmation;
+    const tool = authority.definitions().find(definition => definition.name === "request_human_input");
+    expect(tool?.description).toContain(JSON.stringify(input));
+    expect(tool?.inputSchema).toMatchObject({
+      properties: { payload: { properties: { target: { properties: { type: {
+        enum: requestConfirmationTargetSchema.options.map(option => option.shape.type.value),
+      } } } } } },
+    });
+    const { type: _type, ...untypedTarget } = input.payload.target;
+
+    await expect(authority.execute({
+      tool: "request_human_input",
+      callId: randomUUID(),
+      arguments: { ...input, payload: { target: untypedTarget } },
+    })).rejects.toThrow();
+
+    const result = await authority.execute({
+      tool: "request_human_input", callId: randomUUID(), arguments: input,
+    }) as { disposition: string; interaction: { id: string } };
+    expect(result.disposition).toBe("applied");
+    const [saved] = await db.select().from(issueThreadInteractions).where(and(
+      eq(issueThreadInteractions.issueId, issueId),
+      eq(issueThreadInteractions.id, result.interaction.id),
+    ));
+    expect(saved).toMatchObject({
+      kind: "request_confirmation",
+      status: "pending",
+      payload: { prompt: input.prompt, target: input.payload.target },
+    });
+    expect(input.prompt).toContain(input.payload.target.revisionId);
   });
 
   it.each(["toolAction", "secretProposal"] as const)("does not admit governed %s payloads through plain confirmation replay", async field => {

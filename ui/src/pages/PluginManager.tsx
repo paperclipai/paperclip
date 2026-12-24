@@ -13,6 +13,7 @@ import { AlertTriangle, FlaskConical, Plus, Power, Puzzle, Settings, Trash } fro
 import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { pluginsApi } from "@/api/plugins";
+import { invalidatePluginLifecycleQueries } from "@/lib/ai-connections-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
@@ -112,6 +113,8 @@ export function PluginManager() {
   const pluginsQuery = useQuery({
     queryKey: queryKeys.plugins.all,
     queryFn: () => pluginsApi.list(),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const { data: plugins, isLoading } = pluginsQuery;
   const pluginsView = useQueryView(pluginsQuery);
@@ -119,6 +122,8 @@ export function PluginManager() {
   const bundledQuery = useQuery({
     queryKey: queryKeys.plugins.examples,
     queryFn: () => pluginsApi.listBundled(),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const bundledView = useQueryView(bundledQuery);
   usePageContentReady(
@@ -127,9 +132,7 @@ export function PluginManager() {
   );
 
   const invalidatePluginQueries = () => {
-    queryClient.invalidateQueries({ queryKey: queryKeys.plugins.all });
-    queryClient.invalidateQueries({ queryKey: queryKeys.plugins.examples });
-    queryClient.invalidateQueries({ queryKey: queryKeys.plugins.uiContributions });
+    invalidatePluginLifecycleQueries(queryClient);
   };
 
   const installMutation = useMutation({

@@ -1,12 +1,24 @@
 #!/usr/bin/env node
 import { recordSidecarShutdownThenQueue, sidecarShutdownSnapshot } from "./acpx-sidecar-shutdown.js";
 import { RUNNER_TOOL_BRIDGE_DIAGNOSTIC_CODE } from "../drivers/tool-input-coercion.js";
-import { classifyClaudeStatusBanner } from "../drivers/acpx/claude-status-banners.js";
+import {
+  classifyClaudeStatusBanner,
+  CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE,
+  createClaudeCompactionTracker,
+  isClaudeContextWindowExhaustedText,
+  type ClaudeCompactionLoopTrip,
+} from "../drivers/acpx/claude-status-banners.js";
 import { resolveGrokDisableWebSearch } from "../drivers/acpx/grok-web-search.js";
 import { toolFileChangesFromAcpContent, workspaceRootsFor, type ToolFileChange } from "../tool-file-changes.js";
 import { redactObservabilityDiagnostic } from "../drivers/agent-observability.js";
 import { sidecarToolDetail } from "./acpx-tool-detail-redaction.js";
 import { resolveClaudeEffort } from "../drivers/acpx/claude-effort.js";
+import {
+  applyAcpxStalledToolTerminal,
+  createAcpxStalledToolWatchdog,
+  resolveAcpxStalledToolTimeoutMs,
+  type AcpxStalledToolWatchdog,
+} from "../drivers/acpx/stalled-tool-watchdog.js";
 import { acpxProviderFailure, acpxTerminalResult, type AcpxTerminalSessionFailure } from "../drivers/acpx/provider-failure.js";
 import { providerFailureFromError } from "../drivers/provider-failure.js";
 import { resolveGrokEffort } from "../drivers/acpx/grok-effort.js";
@@ -43,6 +55,7 @@ import { claudeHookCanonicalEvent } from "../governance-events.js";
 import { createPiMessageProjection, type PiProjectedMessageEvent } from "../drivers/acpx/pi-message-projection.js";
 import { createKimiMessageProjection, type KimiProjectedMessageEvent } from "../drivers/acpx/kimi-message-boundary.js";
 import { parseNativeRuntimeContext } from "../contracts/runtime-context.js";
+import { assertSemanticInputJsonBounds } from "../contracts/semantic-input-bounds.js";
 import {
   PRP_BLOCK_TOOL_NAME,
   PRP_COMPLETION_TOOL_NAME,
@@ -190,8 +203,9 @@ let host: AcpxRuntimeHost | null = null;
 let activeHostCleanup: Promise<void> | null = null;
 let failedAdmissionCleanup: Promise<void> | null = null;
 let openParams: AcpxSidecarOpenParams | null = null;
-/** Claude compaction banners seen by this sidecar; pairs start and end notices. */
-let claudeCompactionCount = 0;
+let openEnvironment: NodeJS.ProcessEnv | null = null;
+/** Tracks Claude compaction notice pairing and unproductive compaction loops. */
+const claudeCompactionTracker = createClaudeCompactionTracker();
 let runId: string | null = null;
 let turnId: string | null = null;
 let turnStartedInProcess = false;
@@ -209,6 +223,7 @@ let providerTurnArming: (() => void) | null = null;
 let providerCycles: AcpxProviderCycleStream | null = null;
 const PROVIDER_TURN_ARMING_WAIT_MS = 5_000;
 let activeCopilotEvidence: CopilotToolEvidence | undefined;
+let activeStalledToolWatchdog: AcpxStalledToolWatchdog | null = null;
 let sequence = 0;
 let requestSequence = 0;
 let closing = false;
@@ -425,6 +440,9 @@ async function dispatch(
     );
     host = openedHost;
     openParams = params;
+    openEnvironment = params.agent === "claude"
+      ? { ...createAcpxSidecarHostEnvironment(process.env, params.agent, params.normalizedSessionId), MCP_TOOL_TIMEOUT: String(60 * 60 * 1_000) }
+      : createAcpxSidecarHostEnvironment(process.env, params.agent, params.normalizedSessionId);
     if (params.agent === "claude") {
       const cycles = openedHost.providerCycles?.() ?? null;
       providerCycles = cycles;
@@ -443,6 +461,17 @@ async function dispatch(
     if (bootstrapTiming) {
       diagnostic("acpx_bootstrap_timing", JSON.stringify(bootstrapTiming));
     }
+    let initialGoal: ReturnType<typeof observedGoalProjection> | undefined;
+    if (typeof openedHost.goalCapability === "function" && typeof openedHost.goalSnapshot === "function") {
+      try {
+        const candidate = observedGoalProjection(openedHost.goalCapability(), openedHost.goalSnapshot(), false);
+        if (Buffer.byteLength(JSON.stringify(candidate), "utf8") <= 64 * 1024) {
+          initialGoal = candidate;
+        }
+      } catch {
+        // Fall back to explicit session.goal.get when initial goal observation is unavailable.
+      }
+    }
     return {
       identity: acpxProviderSessionIdentity(
         openedHost.identity(),
@@ -451,6 +480,7 @@ async function dispatch(
       sidecarPid: process.pid,
       status: opened.status,
       turnControls: openedHost.steeringCapability() ?? { steering: false, queuedFollowUp: false },
+      ...(initialGoal === undefined ? {} : { goal: initialGoal }),
     };
   }
   if (request.command === "run.attach") {
@@ -490,7 +520,7 @@ async function dispatch(
       }),
       active: () => turnId === currentTurnId && host === activeHost,
       sessionId: activeHost.identity().backendSessionId,
-      waitForInput: (input, context) => waitForExtensionInput(currentTurnId, input, context),
+      waitForInput: (input, context) => waitForExtensionInput(currentTurnId, input, context).finally(() => activeStalledToolWatchdog?.observeProgress()),
       emit: event => emit("runtime.rich_event", { ...event }, currentTurnId),
     });
     const activity = acpxProfileActivity(activeAgent);
@@ -519,9 +549,9 @@ async function dispatch(
         onExtensionNotification: extensions.onExtensionNotification,
         onPlanProposal: (proposal) => publishPlanProposal(currentTurnId, activeHost, proposal),
         onElicitation: (providerRequest, context) =>
-          waitForInput(currentTurnId, providerRequest, context),
+          waitForInput(currentTurnId, providerRequest, context).finally(() => activeStalledToolWatchdog?.observeProgress()),
         onPermissionRequest: (providerRequest, context) =>
-          waitForPermission(currentTurnId, activeAgent, providerRequest, context, toolEvidence),
+          waitForPermission(currentTurnId, activeAgent, providerRequest, context, toolEvidence).finally(() => activeStalledToolWatchdog?.observeProgress()),
         onTerminalSessionFailure: (failure) => { sessionFailure.value = failure; },
         // Lets a Runner that lost this request prove whether the prompt left.
         dispatchJournal: createAcpxTurnDispatchJournal(openParams!.runtimeDirectory, currentTurnId),
@@ -741,6 +771,7 @@ async function dispatch(
     );
     host = null;
     openParams = null;
+    openEnvironment = null;
     runId = null;
     return { suspended: true, identity };
   }
@@ -764,6 +795,7 @@ async function dispatch(
     }
     host = null;
     openParams = null;
+    openEnvironment = null;
     runId = null;
     turnId = null;
     return { closed: true, discarded: false };
@@ -866,13 +898,11 @@ function createRuntimeEventStep(
       }
       return;
     }
-    const sanitized = sanitizeRuntimeEvent(
-      normalizeMessage(normalizeToolEvent(withSidecarToolDetail(event, boundRuntimeEventForNormalization(event)))),
-    );
-    const lineage = trackSubagents && event.type === "tool_call" && typeof sanitized.toolCallId === "string"
+    const normalizedTool = normalizeToolEvent(withSidecarToolDetail(event, boundRuntimeEventForNormalization(event)));
+    const lineage = trackSubagents && event.type === "tool_call" && normalizedTool.type === "tool_call" && typeof normalizedTool.toolCallId === "string"
       ? trackSubagents({
           type: "tool_call",
-          toolCallId: sanitized.toolCallId,
+          toolCallId: normalizedTool.toolCallId,
           tag: event.tag,
           title: event.title,
           status: event.status,
@@ -884,8 +914,17 @@ function createRuntimeEventStep(
           _meta: boundedAcpMeta((event as { _meta?: unknown })._meta),
         })
       : null;
+    const sanitized = sanitizeRuntimeEvent(
+      normalizeMessage(
+        lineage?.paperclipSuppressToolExecution
+          ? ({ ...normalizedTool, paperclipSuppressToolExecution: true } as unknown as AcpRuntimeEvent)
+          : normalizedTool,
+      ),
+    );
     if (lineage?.paperclipParentToolCallId) sanitized.parentToolCallId = lineage.paperclipParentToolCallId;
-    emit("runtime.event", sanitized, currentTurnId);
+    if (!lineage?.paperclipSuppressToolExecution) {
+      emit("runtime.event", sanitized, currentTurnId);
+    }
     if (lineage?.paperclipSubagent || lineage?.paperclipSubagents?.length) {
       emitDelegationRichEvents(lineage, String(sanitized.toolCallId));
     }
@@ -931,6 +970,42 @@ function createRuntimeEventStep(
 /** Turns whose native plan approval was declined after capturing the proposal. */
 const planProposalTurns = new Set<string>();
 
+function applySidecarCompactionTerminal(
+  terminal: Record<string, unknown>,
+  tripped: ClaudeCompactionLoopTrip | null,
+  agent: string | undefined,
+  sessionFailure?: AcpxTerminalSessionFailure,
+): Record<string, unknown> {
+  if (tripped) {
+    return {
+      status: "failed",
+      error: {
+        code: tripped.code,
+        message: tripped.message,
+        retryable: false,
+      },
+    };
+  }
+  if (agent === "claude" && terminal.status === "failed") {
+    const err = record(terminal.error);
+    const haystack = [
+      text(err.message),
+      text(record(err.providerFailure).message),
+      sessionFailure?.title,
+      sessionFailure?.details,
+    ]
+      .filter((part): part is string => typeof part === "string" && part.length > 0)
+      .join("\n");
+    if (haystack && isClaudeContextWindowExhaustedText(haystack)) {
+      return {
+        ...terminal,
+        error: { ...err, code: CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE, retryable: false },
+      };
+    }
+  }
+  return terminal;
+}
+
 async function pumpTurn(
   currentTurnId: string,
   runtimeTurn: AcpxRuntimeTurn,
@@ -942,9 +1017,27 @@ async function pumpTurn(
   sessionFailure: { value?: AcpxTerminalSessionFailure } = {},
 ): Promise<void> {
   let terminal: Record<string, unknown>;
+  let compactionInterrupted = false;
+  claudeCompactionTracker.beginTurn();
+  const stalledToolWatchdog = createAcpxStalledToolWatchdog({
+    timeoutMs: resolveAcpxStalledToolTimeoutMs(openEnvironment ?? process.env),
+    isWaitingForUser: () => permissions.size > 0 || inputs.size > 0,
+    onStall: (trip) => {
+      diagnostic(trip.code, trip.message);
+      void activeHost.interruptActiveTurn(trip.code).catch(() => undefined);
+    },
+  });
+  activeStalledToolWatchdog = stalledToolWatchdog;
   try {
     const step = createRuntimeEventStep(currentTurnId, toolEvidence);
-    for await (const event of runtimeTurn.events) step.accept(event);
+    for await (const event of runtimeTurn.events) {
+      stalledToolWatchdog.observe(event);
+      step.accept(event);
+      if (!compactionInterrupted && openParams?.agent === "claude" && claudeCompactionTracker.tripped) {
+        compactionInterrupted = true;
+        void activeHost.interruptActiveTurn(claudeCompactionTracker.tripped.code).catch(() => undefined);
+      }
+    }
     const result = await runtimeTurn.result;
     if (result.status === "completed") step.settle();
     await drainExtensions();
@@ -977,6 +1070,12 @@ async function pumpTurn(
       diagnostic("acpx_terminal_usage_unavailable", safeMessage(error));
     }
     terminal = openParams ? acpxTerminalResult(result, openParams.agent, process.env, sessionFailure.value) : boundedSidecarValue(result);
+    terminal = applySidecarCompactionTerminal(
+      terminal,
+      openParams?.agent === "claude" ? claudeCompactionTracker.tripped : null,
+      openParams?.agent,
+      sessionFailure.value,
+    );
   } catch (error) {
     terminal = {
       status: "failed",
@@ -988,9 +1087,12 @@ async function pumpTurn(
       },
     };
   } finally {
+    stalledToolWatchdog.dispose();
+    if (activeStalledToolWatchdog === stalledToolWatchdog) activeStalledToolWatchdog = null;
     rejectTurnWaiters(currentTurnId, "ACPX turn became terminal");
     if (turnId === currentTurnId) turnId = null;
   }
+  terminal = applyAcpxStalledToolTerminal(terminal, stalledToolWatchdog);
   emitSettledTurnTerminal(currentTurnId, terminal, activeHost);
 }
 
@@ -1077,7 +1179,7 @@ async function adoptProviderCycle(activeHost: AcpxRuntimeHost, cycles: AcpxProvi
   providerTurnId = currentTurnId;
   toolUseAdmission?.beginTurn(currentTurnId);
   const adopted = cycles.adopt({
-    onPermissionRequest: (request, context) => waitForPermission(currentTurnId, "claude", request, context),
+    onPermissionRequest: (request, context) => waitForPermission(currentTurnId, "claude", request, context).finally(() => activeStalledToolWatchdog?.observeProgress()),
     onPlanProposal: (proposal) => publishPlanProposal(currentTurnId, activeHost, proposal),
     busy: () => turnId === currentTurnId && (tools.size > 0 || normalizingTools.size > 0 || permissions.size > 0 || inputs.size > 0),
   });
@@ -1105,10 +1207,30 @@ function disarmProviderTurn(): void {
 
 async function pumpProviderTurn(currentTurnId: string, cycles: AcpxProviderCycleStream, activeHost: AcpxRuntimeHost): Promise<void> {
   let terminal: Record<string, unknown>;
+  let compactionInterrupted = false;
+  claudeCompactionTracker.beginTurn();
+  const stalledToolWatchdog = createAcpxStalledToolWatchdog({
+    timeoutMs: resolveAcpxStalledToolTimeoutMs(openEnvironment ?? process.env),
+    isWaitingForUser: () => permissions.size > 0 || inputs.size > 0,
+    onStall: (trip) => {
+      diagnostic(trip.code, trip.message);
+      providerCycles?.cancel();
+      void activeHost.close({ reason: trip.code }).catch(() => undefined);
+    },
+  });
+  activeStalledToolWatchdog = stalledToolWatchdog;
   try {
     const step = createRuntimeEventStep(currentTurnId);
     let item = await cycles.next();
-    for (; item?.type === "event"; item = await cycles.next()) step.accept(item.event);
+    for (; item?.type === "event"; item = await cycles.next()) {
+      stalledToolWatchdog.observe(item.event);
+      step.accept(item.event);
+      if (!compactionInterrupted && openParams?.agent === "claude" && claudeCompactionTracker.tripped) {
+        compactionInterrupted = true;
+        providerCycles?.cancel();
+        void activeHost.close({ reason: claudeCompactionTracker.tripped.code }).catch(() => undefined);
+      }
+    }
     const result = item?.type === "ended" ? item.result
       : { status: "failed" as const, error: { code: CLAUDE_PROVIDER_TURN_CLOSED, message: "Claude's own turn ended without its result.", retryable: false } };
     if (result.status === "completed") {
@@ -1120,13 +1242,21 @@ async function pumpProviderTurn(currentTurnId: string, cycles: AcpxProviderCycle
     } else {
       terminal = { status: "failed", error: result.error };
     }
+    terminal = applySidecarCompactionTerminal(
+      terminal,
+      openParams?.agent === "claude" ? claudeCompactionTracker.tripped : null,
+      openParams?.agent,
+    );
   } catch (error) {
     terminal = { status: "failed", error: { message: safeMessage(error), retryable: false } };
   } finally {
+    stalledToolWatchdog.dispose();
+    if (activeStalledToolWatchdog === stalledToolWatchdog) activeStalledToolWatchdog = null;
     rejectTurnWaiters(currentTurnId, "ACPX turn became terminal");
     if (turnId === currentTurnId) turnId = null;
     if (providerTurnId === currentTurnId) providerTurnId = null;
   }
+  terminal = applyAcpxStalledToolTerminal(terminal, stalledToolWatchdog);
   emitSettledTurnTerminal(currentTurnId, terminal, activeHost, true);
 }
 
@@ -1257,6 +1387,7 @@ async function waitForTool(call: RunnerToolCall, internal = false): Promise<unkn
   if (Buffer.byteLength(encodedToolCall) > MAX_EVENT_PAYLOAD_BYTES) {
     throw new Error(`ACPX tool arguments exceed the ${MAX_EVENT_PAYLOAD_BYTES / 1024} KiB tool-call limit`);
   }
+  assertSemanticInputJsonBounds(toolCall.input, "ACPX tool arguments");
   if (!emit("runtime.tool_called", toolCall, activeTurnId)) {
     throw new Error("ACPX tool call exceeds the sidecar frame limit");
   }
@@ -1660,16 +1791,24 @@ function sanitizeRuntimeEvent(event: PiProjectedMessageEvent<AcpRuntimeEvent> & 
 
 /** Claude harness lifecycle text becomes a status notice, never part of the answer. */
 function claudeStatusBannerNotice(event: AcpRuntimeEvent): Record<string, unknown> | null {
-  if (initializedAgent !== "claude" || event.type !== "text_delta" || event.stream === "thought") return null;
+  if (initializedAgent !== "claude") return null;
+  if (event.type === "tool_call") {
+    claudeCompactionTracker.observeProgress();
+    return null;
+  }
+  if (event.type !== "text_delta" || event.stream === "thought") return null;
   const banner = classifyClaudeStatusBanner(event.text, typeof event.messageId === "string" && event.messageId ? event.messageId : null);
-  if (!banner) return null;
-  if (banner.phase === "running") claudeCompactionCount += 1;
+  if (!banner) {
+    if (event.text.trim().length > 0) claudeCompactionTracker.observeProgress();
+    return null;
+  }
+  const { noticeSequence } = claudeCompactionTracker.observeBanner(banner);
   return {
     type: "provider_notice",
     severity: banner.severity,
     category: banner.category,
     summary: banner.summary,
-    ...(banner.category === "context_compaction" ? { noticeKey: `compaction-${claudeCompactionCount}` } : {}),
+    ...(banner.category === "context_compaction" ? { noticeKey: `compaction-${noticeSequence}` } : {}),
     ...(banner.phase || banner.details.length > 0
       ? { details: [...(banner.phase ? [{ name: "Phase", value: banner.phase }] : []), ...banner.details] }
       : {}),

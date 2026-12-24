@@ -30,10 +30,12 @@ import {
 import { createConcurrencyLimiter } from "../attention-summary-enrichment.js";
 import { enrichColumnRows } from "./columns.js";
 import {
+  computeHasStandardTrustReadersByDatabaseId,
   evaluateEffectivePermissions,
   mapDocumentSummary,
   type RecordServiceActor,
 } from "./common.js";
+import { isLowTrustRecordActor } from "./trust-policy.js";
 import { assembleRecordDatabaseDetail } from "./databases.js";
 import {
   loadBatchHydratedAttachments,
@@ -135,11 +137,28 @@ export async function batchHydrateRecords(
     permsByDbId.set(row.databaseId, list);
   }
 
+  const hasStdReadersByDbId =
+    actor && isLowTrustRecordActor(actor) && dbRowById.size > 0
+      ? await computeHasStandardTrustReadersByDatabaseId(
+          db,
+          companyId,
+          [...dbRowById.values()],
+          permsByDbId,
+        )
+      : null;
+
   const effectivePermsByDbId = new Map<string, Record<RecordPermissionAction, boolean>>();
   for (const [dbId, dbRow] of dbRowById.entries()) {
     effectivePermsByDbId.set(
       dbId,
-      evaluateEffectivePermissions(actor, dbRow, permsByDbId.get(dbId) ?? []),
+      evaluateEffectivePermissions(
+        actor,
+        dbRow,
+        permsByDbId.get(dbId) ?? [],
+        hasStdReadersByDbId
+          ? { hasStandardTrustReaders: hasStdReadersByDbId.get(dbId) ?? true }
+          : undefined,
+      ),
     );
   }
 
@@ -420,6 +439,7 @@ export async function batchHydrateRecords(
       documentSummary,
       linkedIssues,
       effectivePermissions,
+      actor,
     });
   });
 

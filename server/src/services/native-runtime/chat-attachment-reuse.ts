@@ -33,6 +33,7 @@ import {
 import { getStorageService } from "../../storage/index.js";
 import type { StorageService } from "../../storage/types.js";
 import { loadConfig } from "../../config.js";
+import { preparedStatement } from "../prepared-statements.js";
 import { HttpError } from "../../errors.js";
 import { voiceSessionStore, type VoiceTransaction } from "../voice/voice-session-store.js";
 import { issueService } from "../issues.js";
@@ -678,6 +679,19 @@ export function isBoundChatAuthorizationDenial(error: unknown): boolean {
   return error instanceof Error && boundChatAuthorizationDenials.has(error.message);
 }
 
+/** Classifies only attachment-source denials that occur before file bytes are
+ * read or a reused attachment is prepared. Bound-chat policy denials delegate
+ * to the existing classifier above; run authority failures, malformed input,
+ * contention, scope closure, and ambiguous errors are not denials. */
+export function isChatAttachmentPreDispatchDenial(error: unknown): boolean {
+  return isBoundChatAuthorizationDenial(error) || (
+    error instanceof Error && [
+      "paperclip_runner_chat_attachment_source_denied",
+      "paperclip_runner_chat_attachment_read_not_authorized",
+    ].includes(error.message)
+  );
+}
+
 function parseDirectBoundRunRequest(
   context: Record<string, unknown>,
 ): { provider: string; commentIds: string[] } | null {
@@ -1024,16 +1038,7 @@ function prepareBatchedBoundRunAuth(tx: Db) {
 type BatchedBoundRunAuthQuery = ReturnType<typeof prepareBatchedBoundRunAuth>;
 type BatchedBoundRunAuthRow = Awaited<ReturnType<BatchedBoundRunAuthQuery["execute"]>>[number];
 
-const batchedBoundRunAuthTemplates = new WeakMap<Db, BatchedBoundRunAuthQuery>();
-
-function batchedBoundRunAuthTemplate(tx: Db): BatchedBoundRunAuthQuery {
-  let template = batchedBoundRunAuthTemplates.get(tx);
-  if (!template) {
-    template = prepareBatchedBoundRunAuth(tx);
-    batchedBoundRunAuthTemplates.set(tx, template);
-  }
-  return template;
-}
+const batchedBoundRunAuthTemplate = preparedStatement(prepareBatchedBoundRunAuth);
 
 function toBatchedAuthorizationEndpoint(
   companyId: string,
@@ -1875,6 +1880,112 @@ async function loadSource(
   return source;
 }
 
+export async function authorizePaperclipChatAttachmentReadInTransaction(
+  tx: Db,
+  binding: ChatReuseBinding,
+  input: { sourceCommentId: string; attachmentId: string },
+): Promise<ChatAttachmentReuseSource> {
+  const [current] = await tx
+    .select({ actorStatus: agents.status })
+    .from(heartbeatRuns)
+    .innerJoin(
+      issues,
+      and(
+        eq(issues.id, binding.issueId),
+        eq(issues.companyId, heartbeatRuns.companyId),
+      ),
+    )
+    .innerJoin(
+      agents,
+      and(
+        eq(agents.id, binding.agentId),
+        eq(agents.companyId, heartbeatRuns.companyId),
+      ),
+    )
+    .where(
+      and(
+        eq(heartbeatRuns.id, binding.runId),
+        eq(heartbeatRuns.companyId, binding.companyId),
+        eq(heartbeatRuns.agentId, binding.agentId),
+        eq(heartbeatRuns.nativeIssueId, binding.issueId),
+        eq(heartbeatRuns.runtimeMode, "native"),
+        eq(heartbeatRuns.status, "running"),
+        eq(issues.assigneeAgentId, binding.agentId),
+        eq(issues.conversationAgentId, binding.agentId),
+        eq(issues.executionRunId, binding.runId),
+      ),
+    )
+    .for("share", { noWait: true })
+    .limit(1);
+  if (
+    !current ||
+    ["paused", "terminated", "pending_approval", "error"].includes(
+      current.actorStatus,
+    )
+  ) {
+    throw new Error("paperclip_runner_chat_attachment_read_not_authorized");
+  }
+  const [row] = await tx
+    .select({
+      attachmentId: issueAttachments.id,
+      parentCommentId: issueComments.id,
+      filename: assets.originalFilename,
+      contentType: assets.contentType,
+      byteSize: assets.byteSize,
+      sha256: assets.sha256,
+      objectKey: assets.objectKey,
+      createdAt: issueAttachments.createdAt,
+    })
+    .from(issueAttachments)
+    .innerJoin(
+      assets,
+      and(
+        eq(assets.id, issueAttachments.assetId),
+        eq(assets.companyId, binding.companyId),
+      ),
+    )
+    .innerJoin(
+      issueComments,
+      and(
+        eq(issueComments.id, issueAttachments.issueCommentId),
+        eq(issueComments.companyId, binding.companyId),
+        eq(issueComments.issueId, binding.issueId),
+        isNull(issueComments.deletedAt),
+      ),
+    )
+    .where(
+      and(
+        eq(issueAttachments.id, input.attachmentId),
+        eq(issueAttachments.companyId, binding.companyId),
+        eq(issueAttachments.issueId, binding.issueId),
+        eq(issueAttachments.issueCommentId, input.sourceCommentId),
+      ),
+    )
+    .for("share", { noWait: true })
+    .limit(1);
+  if (
+    !row ||
+    row.byteSize < 0 ||
+    row.byteSize > MAX_ATTACHMENT_BYTES ||
+    !isAllowedContentType(normalizeContentType(row.contentType)) ||
+    !/^[a-f0-9]{64}$/iu.test(row.sha256)
+  ) {
+    throw new Error("paperclip_runner_chat_attachment_source_denied");
+  }
+  return {
+    sourceCommentId: row.parentCommentId,
+    attachmentId: row.attachmentId,
+    filename: row.filename?.trim()
+      ? row.filename
+      : `attachment-${row.attachmentId}.${HISTORICAL_ATTACHMENT_FILE_EXTENSIONS.get(normalizeContentType(row.contentType)) ?? "bin"}`,
+    contentType: normalizeContentType(row.contentType),
+    byteSize: row.byteSize,
+    sha256: row.sha256,
+    objectKey: row.objectKey,
+    createdAt: row.createdAt,
+  };
+}
+
 export async function listAuthorizedChatAttachments(input: {
   db: Db;
   binding: ChatReuseBinding;
@@ -1884,7 +1995,11 @@ export async function listAuthorizedChatAttachments(input: {
 }): Promise<ListedChatAttachmentPage> {
   return input.db.transaction(async (tx) => {
     const [current] = await tx
-      .select({ run: heartbeatRuns, actorStatus: agents.status })
+      .select({
+        run: heartbeatRuns,
+        actorStatus: agents.status,
+        conversationAgentId: issues.conversationAgentId,
+      })
       .from(heartbeatRuns)
       .innerJoin(
         issues,
@@ -1921,6 +2036,121 @@ export async function listAuthorizedChatAttachments(input: {
       )
     ) {
       throw new Error("paperclip_runner_tool_binding_not_authorized");
+    }
+    if (
+      current.conversationAgentId === input.binding.agentId &&
+      (await resolveExternalChatResponseWaitAuthorizationInTransaction(
+        tx as unknown as Db,
+        input.binding,
+        "blocking",
+      )) === "not_applicable"
+    ) {
+      const sourceFilter = input.sourceCommentId ?? null;
+      const cursor = decodeListCursor(
+        input.cursor,
+        input.binding.issueId,
+        sourceFilter,
+      );
+      const rawCandidates = await tx.execute(sql<{
+        attachment_id: string;
+        source_comment_id: string;
+        filename: string | null;
+        content_type: string;
+        byte_size: number;
+        sha256: string;
+        created_at: Date | string;
+      }>`
+        select
+          attachment.id as attachment_id,
+          parent_comment.id as source_comment_id,
+          asset.original_filename as filename,
+          asset.content_type as content_type,
+          asset.byte_size as byte_size,
+          asset.sha256 as sha256,
+          attachment.created_at
+        from issue_attachments attachment
+        join assets asset
+          on asset.id = attachment.asset_id
+          and asset.company_id = ${input.binding.companyId}::uuid
+        join issue_comments parent_comment
+          on parent_comment.id = attachment.issue_comment_id
+          and parent_comment.company_id = ${input.binding.companyId}::uuid
+          and parent_comment.issue_id = ${input.binding.issueId}::uuid
+          and parent_comment.deleted_at is null
+        where attachment.company_id = ${input.binding.companyId}::uuid
+          and attachment.issue_id = ${input.binding.issueId}::uuid
+          and (${sourceFilter}::uuid is null or parent_comment.id = ${sourceFilter}::uuid)
+          and (
+            ${cursor?.createdAt ?? null}::timestamptz is null
+            or (attachment.created_at, attachment.id, parent_comment.id) <
+              (${cursor?.createdAt ?? null}::timestamptz, ${cursor?.attachmentId ?? null}::uuid, ${cursor?.sourceCommentIdTieBreak ?? null}::uuid)
+          )
+        order by attachment.created_at desc, attachment.id desc, parent_comment.id desc
+        limit ${input.limit + 1}
+      `);
+      const rows = (
+        Array.from(rawCandidates) as Array<{
+          attachment_id: string;
+          source_comment_id: string;
+          filename: string | null;
+          content_type: string;
+          byte_size: number;
+          sha256: string;
+          created_at: Date | string;
+        }>
+      ).map((row) => ({
+        sourceCommentId: row.source_comment_id,
+        attachmentId: row.attachment_id,
+        filename: row.filename,
+        contentType: normalizeContentType(row.content_type),
+        byteSize: Number(row.byte_size),
+        sha256: row.sha256,
+        createdAt:
+          row.created_at instanceof Date
+            ? row.created_at
+            : new Date(row.created_at),
+      }));
+      const scanned = rows.slice(0, input.limit);
+      const listed: ListedChatAttachment[] = [];
+      for (const row of scanned) {
+        if (
+          row.byteSize < 0 ||
+          row.byteSize > MAX_ATTACHMENT_BYTES ||
+          !isAllowedContentType(row.contentType) ||
+          !/^[a-f0-9]{64}$/iu.test(row.sha256)
+        ) {
+          continue;
+        }
+        listed.push({
+          sourceCommentId: row.sourceCommentId,
+          attachmentId: row.attachmentId,
+          filename: row.filename?.trim()
+            ? row.filename
+            : `attachment-${row.attachmentId}.${HISTORICAL_ATTACHMENT_FILE_EXTENSIONS.get(row.contentType) ?? "bin"}`,
+          contentType: row.contentType,
+          byteSize: row.byteSize,
+          sha256: row.sha256,
+          createdAt: row.createdAt.toISOString(),
+          contentAccess: "metadata_only",
+        });
+      }
+      const lastScanned = scanned.at(-1) ?? null;
+      const hasMore = rows.length > input.limit;
+      return {
+        attachments: listed,
+        nextCursor:
+          hasMore && lastScanned
+            ? encodeListCursor({
+                schema: "paperclip.chat-attachment-list-cursor.v1",
+                conversationId: input.binding.issueId,
+                sourceCommentId: sourceFilter,
+                createdAt: lastScanned.createdAt.toISOString(),
+                attachmentId: lastScanned.attachmentId,
+                sourceCommentIdTieBreak: lastScanned.sourceCommentId,
+              })
+            : null,
+        complete: !hasMore,
+      };
     }
     const conversation = await authorizeChatConversationForBoundRun(
       tx as unknown as Db,
@@ -2253,6 +2483,75 @@ async function putStorageObjectWithin(
   }
 }
 
+export interface StagedReusedChatAttachmentUpload {
+  readonly stored: Awaited<ReturnType<StorageService["putFile"]>>;
+  readonly byteSize: number;
+  readonly sourceSha256: string;
+  readonly sourceContentType: string;
+  readonly sourceFilename: string;
+  readonly cleanup: () => Promise<void>;
+}
+
+export async function stageReusedChatAttachment(input: {
+  binding: Pick<ChatReuseBinding, "companyId" | "issueId">;
+  source: ChatAttachmentReuseSource;
+  storage?: StorageService;
+  storageTimeoutMs?: number;
+}): Promise<StagedReusedChatAttachmentUpload> {
+  const storage = input.storage ?? getStorageService();
+  const storageTimeoutMs =
+    typeof input.storageTimeoutMs === "number" &&
+    Number.isFinite(input.storageTimeoutMs) &&
+    input.storageTimeoutMs > 0
+      ? input.storageTimeoutMs
+      : DEFAULT_STORAGE_TIMEOUT_MS;
+  const body = await readSourceBytes(
+    storage,
+    input.binding.companyId,
+    input.source,
+    storageTimeoutMs,
+  );
+  const stored = await putStorageObjectWithin(
+    storage,
+    {
+      companyId: input.binding.companyId,
+      namespace: `issues/${input.binding.issueId}`,
+      originalFilename: input.source.filename,
+      contentType: input.source.contentType,
+      body,
+    },
+    storageTimeoutMs,
+  );
+  if (
+    stored.byteSize !== body.length ||
+    stored.sha256.toLowerCase() !== input.source.sha256.toLowerCase() ||
+    stored.contentType !== input.source.contentType
+  ) {
+    await deleteStorageObjectWithin(
+      storage,
+      input.binding.companyId,
+      stored.objectKey,
+      storageTimeoutMs,
+    );
+    throw new Error("paperclip_runner_chat_attachment_storage_mismatch");
+  }
+  return {
+    stored,
+    byteSize: body.length,
+    sourceSha256: input.source.sha256,
+    sourceContentType: input.source.contentType,
+    sourceFilename: input.source.filename,
+    cleanup: async () => {
+      await deleteStorageObjectWithin(
+        storage,
+        input.binding.companyId,
+        stored.objectKey,
+        storageTimeoutMs,
+      );
+    },
+  };
+}
+
 export async function prepareReusedChatAttachment(input: {
   db: Db;
   binding: ChatReuseBinding;
@@ -2260,6 +2559,7 @@ export async function prepareReusedChatAttachment(input: {
   title: string;
   storage?: StorageService;
   storageTimeoutMs?: number;
+  stagedUpload?: StagedReusedChatAttachmentUpload;
 }): Promise<PreparedReusedChatAttachment> {
   const [issue] = await input.db
     .select({ statusVersion: issues.statusVersion })
@@ -2286,33 +2586,53 @@ export async function prepareReusedChatAttachment(input: {
     .limit(1);
   if (!issue)
     throw new Error("paperclip_runner_chat_attachment_binding_denied");
-  const storage = input.storage ?? getStorageService();
-  const storageTimeoutMs =
-    typeof input.storageTimeoutMs === "number" &&
-    Number.isFinite(input.storageTimeoutMs) &&
-    input.storageTimeoutMs > 0
-      ? input.storageTimeoutMs
-      : DEFAULT_STORAGE_TIMEOUT_MS;
-  const body = await readSourceBytes(
-    storage,
-    input.binding.companyId,
-    input.source,
-    storageTimeoutMs,
-  );
-  const stored = await putStorageObjectWithin(
-    storage,
-    {
-      companyId: input.binding.companyId,
-      namespace: `issues/${input.binding.issueId}`,
-      originalFilename: input.source.filename,
-      contentType: input.source.contentType,
-      body,
-    },
-    storageTimeoutMs,
-  );
+  const callerOwnsStagedUpload = Boolean(input.stagedUpload);
+  let storage: StorageService | null = null;
+  let storageTimeoutMs = DEFAULT_STORAGE_TIMEOUT_MS;
+  let stored: Awaited<ReturnType<StorageService["putFile"]>>;
+  let byteSize: number;
+  if (input.stagedUpload) {
+    if (
+      input.stagedUpload.byteSize !== input.source.byteSize ||
+      input.stagedUpload.sourceSha256.toLowerCase() !==
+        input.source.sha256.toLowerCase() ||
+      input.stagedUpload.sourceContentType !== input.source.contentType ||
+      input.stagedUpload.sourceFilename !== input.source.filename
+    ) {
+      throw new Error("paperclip_runner_chat_attachment_storage_mismatch");
+    }
+    stored = input.stagedUpload.stored;
+    byteSize = input.stagedUpload.byteSize;
+  } else {
+    storage = input.storage ?? getStorageService();
+    storageTimeoutMs =
+      typeof input.storageTimeoutMs === "number" &&
+      Number.isFinite(input.storageTimeoutMs) &&
+      input.storageTimeoutMs > 0
+        ? input.storageTimeoutMs
+        : DEFAULT_STORAGE_TIMEOUT_MS;
+    const body = await readSourceBytes(
+      storage,
+      input.binding.companyId,
+      input.source,
+      storageTimeoutMs,
+    );
+    stored = await putStorageObjectWithin(
+      storage,
+      {
+        companyId: input.binding.companyId,
+        namespace: `issues/${input.binding.issueId}`,
+        originalFilename: input.source.filename,
+        contentType: input.source.contentType,
+        body,
+      },
+      storageTimeoutMs,
+    );
+    byteSize = body.length;
+  }
   try {
     if (
-      stored.byteSize !== body.length ||
+      stored.byteSize !== byteSize ||
       stored.sha256.toLowerCase() !== input.source.sha256.toLowerCase() ||
       stored.contentType !== input.source.contentType
     ) {
@@ -2406,26 +2726,30 @@ export async function prepareReusedChatAttachment(input: {
           workProductId: attachment.artifactWorkProductId,
           commentId: comment.id,
           filename: input.source.filename,
-          byteSize: body.length,
+          byteSize,
           sha256: attachment.sha256,
         },
       },
-      rollbackDefinitePreCommitFailure: async () => {
-        await deleteStorageObjectWithin(
-          storage,
-          input.binding.companyId,
-          stored.objectKey,
-          storageTimeoutMs,
-        );
-      },
+      rollbackDefinitePreCommitFailure: callerOwnsStagedUpload
+        ? null
+        : async () => {
+            await deleteStorageObjectWithin(
+              storage!,
+              input.binding.companyId,
+              stored.objectKey,
+              storageTimeoutMs,
+            );
+          },
     };
   } catch (error) {
-    await deleteStorageObjectWithin(
-      storage,
-      input.binding.companyId,
-      stored.objectKey,
-      storageTimeoutMs,
-    );
+    if (!callerOwnsStagedUpload && storage) {
+      await deleteStorageObjectWithin(
+        storage,
+        input.binding.companyId,
+        stored.objectKey,
+        storageTimeoutMs,
+      );
+    }
     throw error;
   }
 }

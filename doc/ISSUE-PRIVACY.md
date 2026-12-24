@@ -199,9 +199,15 @@ Project read membership alone never allows publishing the project or changing
 its audience. Legacy projects recover ownership from their creation audit event;
 when that evidence is missing, an administrator manages their privacy.
 
-### Task privacy management hints
+### Task privacy management hints and low-trust write locks
 
-`GET /api/issues/:id/privacy-constraints` is available only to a principal who can read and manage that task. It returns the blocked scope kind and whether publishing leaves a personal project. It does not return protected parent or project names, identifiers, owners, or contents. This lets task owners manage their task without requiring access to its surrounding project. Visibility writes still enforce the canonical rules under the privacy-tree lock; these hints do not authorize a write.
+`GET /api/issues/:id/privacy-constraints` is available only to a principal who can read and manage that task. It returns the blocked scope kind, whether publishing leaves a personal project, and (for private tasks) `assignedLowTrustAgent`, `descendantLowTrustAssignees`, `shareDescendantLowTrustAgentNames`, `privateSubtaskCount`, `referencedPrivateIssues`, and `linkedRestrictedDatabases` (filtered to caller-readable/manageable items). It does not return protected parent or project names, identifiers, owners, or contents. This lets task owners manage their task via the Task Properties **Share…** and **Make public** controls without requiring access to its surrounding project. Visibility writes still enforce the canonical rules under the privacy-tree lock; these hints do not authorize a write.
+
+Private tasks also serve as the outbound quarantine boundary for `low_trust_review` agents (see [Low-Trust Agents](low-trust-agents.md)):
+- Tasks created by a low-trust agent default to `visibility: "private"` (explicit `visibility: "open"` is rejected with `403`).
+- Low-trust writes are allowed only while the task is private and no standard-trust agent can read it (via assignment, active grants on the task or private ancestors, or membership in its private project/channel). Otherwise writes fail closed with `403 low_trust_mixed_trust_write_blocked`.
+- Sharing a private task or private project with a standard-trust agent, or making a task public (optionally with `cascadePrivateSubtasks: true`), atomically auto-unassigns low-trust assignees in the affected subtree and logs `issue.low_trust_auto_unassigned`. Revoking the standard-trust grant on a still-private task re-enables low-trust writes.
+- Follow-up untrusted rounds under an open parent use a private subtask, which hides all private child metadata from standard-trust agents.
 
 ## Rollout switch and run-history reads
 

@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
-import { agentWakeupRequests, approvals, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractions, issues,
+import { agentWakeupRequests, approvals, heartbeatRuns, issueApprovals, issueComments, issueRecoveryActions, issueThreadInteractions, issues,
   type Db } from "@paperclipai/db";
 import { preDispatchResourceWaitSql, type HeartbeatRunSqlAlias } from "./pre-dispatch-execution-evidence.js";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
@@ -8,6 +8,7 @@ import { RESTART_CLASS_FAILURE_CODES, SETUP_FAILURE_CODES, continuationCauseIsSy
   recoveryRunSql } from "./continuation-cause.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -142,11 +143,21 @@ export async function runsAwaitingSystemContinuation(db: Db, companyId: string, 
 
 /** Held reconciliation records of a task's latest unfinished run (joined to its task). */
 export function heldExecutionWhere(options: { includeActive?: boolean } = {}) {
+  const noNewerRunFor = (issueMatch: SQL) => sql`not exists (select 1 from ${heartbeatRuns} newer
+    where newer.company_id = source.company_id and newer.id <> source.id
+      and ${issueMatch}
+      and not ${endedBeforeStartingWorkSql("newer")}
+      and (newer.status in ('queued', 'running', 'scheduled_retry') or (newer.created_at, newer.id) > (source.created_at, source.id)))`;
   return and(
       inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]),
       sql`${issueRecoveryActions.evidence}->'executionReconciliation' is null`,
       sql`${issueRecoveryActions.evidence}->'freshContinuation' is null`,
       sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId') is not null`,
+      // Explicit predicate matching issue_recovery_actions_held_fresh_continuation_idx
+      // so PostgreSQL always proves partial-index eligibility before joining issues.
+      sql`(${issueRecoveryActions.status} in ('active', 'escalated')
+        or ${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'
+        or ${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence'))`,
       or(
         sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
         and(sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
@@ -160,18 +171,66 @@ export function heldExecutionWhere(options: { includeActive?: boolean } = {}) {
       isNull(issueRecoveryActions.ownerUserId),
       sql`${issues.status} not in ('done', 'cancelled')`,
       sql`${issues.assigneeAgentId} is not null`,
-      // Only the task's latest run, unfinished and still its assignee's: other
+      // Only the task's latest run, unfinished and still its assignee's: split
+      // the cross-column OR into separate NOT EXISTS arms so each hits its own
+      // (company_id, issue_id / native_issue_id / context_snapshot->>'issueId') index.
       sql`exists (select 1 from ${heartbeatRuns} source where source.company_id = ${issueRecoveryActions.companyId}
         and source.id = ${sourceRunKey(heldRunIdSql())}
         and source.status in ('failed', 'timed_out', 'interrupted', 'cancelled') and source.finished_at is not null
         and source.agent_id = ${issues.assigneeAgentId}
-        and not exists (select 1 from ${heartbeatRuns} newer where newer.company_id = source.company_id and newer.id <> source.id
-          and (newer.native_issue_id = ${issues.id} or newer.issue_id = ${issues.id} or newer.context_snapshot->>'issueId' = ${issues.id}::text)
-          and not ${endedBeforeStartingWorkSql("newer")}
-          and (newer.status in ('queued', 'running', 'scheduled_retry') or (newer.created_at, newer.id) > (source.created_at, source.id))))`,
+        and ${noNewerRunFor(sql`newer.native_issue_id = ${issues.id}`)}
+        and ${noNewerRunFor(sql`newer.issue_id = ${issues.id}`)}
+        and ${noNewerRunFor(sql`newer.context_snapshot->>'issueId' = ${issues.id}::text`)})`,
   )!;
 }
 
 export const heldRunIdSql = () => sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`;
 /** The recorded run id as the run's key: the same match as `id::text = text`, but an index lookup. */
 export const sourceRunKey = (runId: SQL) => canonicalExecutionUuid(sql`(${runId})::text`);
+
+/** Evidence key for the last check that did not continue (and when to check again). */
+export const FRESH_CONTINUATION_CHECK_KEY = "freshContinuationCheck" as const;
+/** Reason returned once consecutive non-progressing fresh continuations hit the circuit-breaker cap. */
+export const FRESH_CONTINUATION_LIMIT_REACHED_REASON = "fresh_continuation_limit_reached" as const;
+
+export async function rearmLimitReachedFreshContinuationChecks(
+  tx: Db,
+  input: { companyId: string; issueId: string },
+  now = new Date(),
+) {
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
+  const rearmMatch = sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' = ${FRESH_CONTINUATION_LIMIT_REACHED_REASON} AND ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}' IS NULL)`;
+  const resolveMatch = sql`(${issueRecoveryActions.cause} = ${FRESH_CONTINUATION_LIMIT_REACHED_REASON} AND ${issueRecoveryActions.status} IN ('active', 'escalated'))`;
+  const nowIso = now.toISOString();
+  await tx.execute(sql`
+    UPDATE ${issueRecoveryActions}
+    SET
+      evidence = CASE WHEN ${rearmMatch}
+        THEN jsonb_set(${issueRecoveryActions.evidence}, '{freshContinuationCheck,nextCheckAt}', to_jsonb(${now.getTime()}::bigint))
+        ELSE ${issueRecoveryActions.evidence}
+      END,
+      status = CASE WHEN ${resolveMatch} THEN 'resolved' ELSE ${issueRecoveryActions.status} END,
+      outcome = CASE WHEN ${resolveMatch} THEN 'restored' ELSE ${issueRecoveryActions.outcome} END,
+      resolved_at = CASE WHEN ${resolveMatch} THEN ${nowIso}::timestamptz ELSE ${issueRecoveryActions.resolvedAt} END,
+      updated_at = CASE WHEN ${resolveMatch} THEN ${nowIso}::timestamptz ELSE ${issueRecoveryActions.updatedAt} END,
+      resolution_note = CASE WHEN ${resolveMatch} THEN 'resumed_after_human_input' ELSE ${issueRecoveryActions.resolutionNote} END
+    WHERE ${issueRecoveryActions.companyId} = ${input.companyId}
+      AND ${issueRecoveryActions.sourceIssueId} = ${input.issueId}
+      AND (${rearmMatch} OR ${resolveMatch})
+  `);
+}
+
+/** Not yet checked, or due for another check (including capped holds re-armed by newer human input). */
+export function freshContinuationCheckDue(now: Date) {
+  return sql`(${issueRecoveryActions.evidence}->${FRESH_CONTINUATION_CHECK_KEY} is null
+    or coalesce((${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint, 9223372036854775807) <= ${now.getTime()}
+    or (${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' = ${FRESH_CONTINUATION_LIMIT_REACHED_REASON}
+      and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}' is null
+      and (exists (select 1 from ${agentWakeupRequests} w where w.company_id = ${issueRecoveryActions.companyId}
+          and w.requested_by_actor_type = 'user' and w.status <> 'cancelled'
+          and w.payload->>'issueId' = ${issueRecoveryActions.sourceIssueId}::text
+          and extract(epoch from w.requested_at) * 1000 > coalesce((${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,checkedAt}')::bigint, 0))
+        or exists (select 1 from ${issueComments} c where c.company_id = ${issueRecoveryActions.companyId}
+          and c.issue_id = ${issueRecoveryActions.sourceIssueId} and c.author_type = 'user' and c.deleted_at is null
+          and extract(epoch from greatest(c.created_at, c.updated_at)) * 1000 > coalesce((${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,checkedAt}')::bigint, 0)))))`;
+}

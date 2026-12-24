@@ -108,7 +108,6 @@ vi.mock("@/plugins/slots", () => ({
   usePluginSlots: () => ({ slots: [], isLoading: false }),
 }));
 vi.mock("@/plugins/launchers", () => ({ PluginLauncherOutlet: () => null }));
-vi.mock("@/components/SummarySlotCard", () => ({ SummarySlotCard: () => null }));
 vi.mock("@/components/ProjectWorkspacesContent", () => ({
   ProjectWorkspacesContent: () => <div data-project-workspaces />,
 }));
@@ -419,7 +418,14 @@ describe("ProjectDetail board and repository query performance", () => {
     });
     await flush();
 
-    expect(api.budgetsOverview).toHaveBeenCalledWith(COMPANY_ID);
+    expect(api.budgetsOverview).toHaveBeenCalledWith(
+      COMPANY_ID,
+      expect.objectContaining({
+        scopeType: "project",
+        scopeId: PROJECT_ID,
+        signal: expect.any(AbortSignal),
+      }),
+    );
     expect(api.repositoryOptions).not.toHaveBeenCalled();
   });
 

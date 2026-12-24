@@ -6,6 +6,8 @@ import { asc, eq, inArray, isNull, ne, sql, and } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
+  companySkills,
+  pluginManagedResources,
   plugins,
   pluginConfig,
   pluginCompanySettings,
@@ -34,6 +36,8 @@ import type {
 } from "@paperclipai/shared";
 import { conflict, notFound } from "../errors.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { invalidateMcpBrokerIdentityCache } from "./mcp-broker-plugin.js";
+import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { TERMINAL_WORKSPACE_PLUGIN_HINT } from "./terminal-workspace-work.js";
 import { announcePluginManifestChange } from "./plugin-manifest-revision.js";
 
@@ -100,6 +104,24 @@ export function pluginRegistryService(db: Db) {
       if (reconsiderWorkspaces) await notifyDeliveryWork(tx, DELIVERY_QUEUES.terminalWorkspaces, TERMINAL_WORKSPACE_PLUGIN_HINT);
       return write(tx as unknown as Db);
     });
+  }
+
+  // Only an explicit manifest change or uninstall withdraws a managed
+  // skill. Keep its version and binding for pinned runs and reinstalls.
+  async function reconcileSkillDeclarations(database: Pick<Db, "select" | "update">, pluginId: string, manifest?: PaperclipPluginManifestV1) {
+    const keys = manifest?.skills?.map(skill => skill.skillKey) ?? [];
+    const declared = keys.length ? inArray(pluginManagedResources.resourceKey, keys) : sql`false`;
+    await database.update(companySkills).set({
+      metadata: sql`case when ${declared} then ${companySkills.metadata} - 'skillSourceState'
+        else coalesce(${companySkills.metadata}, '{}'::jsonb) || '{"skillSourceState":"removed"}'::jsonb end`,
+      updatedAt: new Date(),
+    }).from(pluginManagedResources).where(and(
+      eq(pluginManagedResources.pluginId, pluginId),
+      eq(pluginManagedResources.companyId, companySkills.companyId),
+      eq(pluginManagedResources.resourceKind, "skill"),
+      eq(pluginManagedResources.resourceId, companySkills.id),
+      sql`(${declared}) = coalesce(${companySkills.metadata}->>'skillSourceState' = 'removed', false)`,
+    ));
   }
 
   async function nextInstallOrder(): Promise<number> {
@@ -169,22 +191,16 @@ export function pluginRegistryService(db: Db) {
 
         // Reinstall after soft-delete: reactivate the existing row so plugin-scoped
         // data and references remain stable across uninstall/reinstall cycles.
-        return db
-          .update(plugins)
-          .set({
+        return db.transaction(async tx => {
+          const [row] = await tx.update(plugins).set({
             packageName: input.packageName,
             packagePath: options.idempotent ? existing.packagePath : input.packagePath ?? null,
-            version: manifest.version,
-            apiVersion: manifest.apiVersion,
-            categories: manifest.categories,
-            manifestJson: manifest,
-            status: "installed" as PluginStatus,
-            lastError: null,
-            updatedAt: new Date(),
-          })
-          .where(eq(plugins.id, existing.id))
-          .returning()
-          .then((rows) => rows[0] ?? null)
+            version: manifest.version, apiVersion: manifest.apiVersion, categories: manifest.categories,
+            manifestJson: manifest, status: "installed", lastError: null, updatedAt: new Date(),
+          }).where(eq(plugins.id, existing.id)).returning();
+          await reconcileSkillDeclarations(tx, existing.id, manifest);
+          return row ?? null;
+        })
           .finally(announcePluginManifestChange);
       }
 
@@ -257,12 +273,11 @@ export function pluginRegistryService(db: Db) {
 
       const workspaceProviderChanged = data.manifest !== undefined
         && !isDeepStrictEqual(plugin.manifestJson.workspaceProvider, data.manifest.workspaceProvider);
-      return writeWorkspaceProviderChange(workspaceProviderChanged, database => database
-        .update(plugins)
-        .set(setClause)
-        .where(eq(plugins.id, id))
-        .returning()
-        .then((rows) => rows[0] ?? null)).finally(announcePluginManifestChange);
+      return writeWorkspaceProviderChange(workspaceProviderChanged, async database => {
+        const [row] = await database.update(plugins).set(setClause).where(eq(plugins.id, id)).returning();
+        if (data.manifest) await reconcileSkillDeclarations(database, id, data.manifest);
+        return row ?? null;
+      }).finally(announcePluginManifestChange);
     },
 
     // ----- Status ---------------------------------------------------------
@@ -337,6 +352,8 @@ export function pluginRegistryService(db: Db) {
 
       return writePluginJobChange(db, async db => {
         await notifyExternalObjectRefresh(db);
+        await db.select({ id: plugins.id }).from(plugins).where(eq(plugins.id, id)).for("update");
+        await reconcileSkillDeclarations(db, id);
         if (removeData) {
           // Hard delete – plugin_config cascades via FK onDelete
           return db
@@ -525,14 +542,16 @@ export function pluginRegistryService(db: Db) {
       companyId: string,
       input: { enabled?: boolean; settingsJson: Record<string, unknown>; lastError?: string | null },
     ): Promise<PluginCompanySettings> => {
-      return db.transaction(async tx => {
-        const db = tx as unknown as Db;
-        await notifyDeliveryWork(db, DELIVERY_QUEUES.pluginLifecycle);
-        await notifyExternalObjectRefresh(db, companyId);
-        const plugin = await getById(pluginId, db);
+      let mcpBrokerEnabledChanged = false;
+      const result = await db.transaction(async tx => {
+        const txDb = tx as unknown as Db;
+        await notifyDeliveryWork(txDb, DELIVERY_QUEUES.pluginLifecycle);
+        await notifyPluginAvailability(txDb);
+        await notifyExternalObjectRefresh(txDb, companyId);
+        const plugin = await getById(pluginId, txDb);
         if (!plugin) throw notFound("Plugin not found");
 
-        const existing = await db
+        const existing = await txDb
           .select()
           .from(pluginCompanySettings)
           .where(and(
@@ -541,15 +560,22 @@ export function pluginRegistryService(db: Db) {
           ))
           .then((rows) => rows[0] ?? null);
 
+        const wasEnabled = existing?.enabled ?? true;
+        const nextEnabled = input.enabled ?? existing?.enabled ?? true;
+
         if (plugin.manifestJson.workspaceProvider && existing?.enabled === false && input.enabled === true) {
-          await notifyDeliveryWork(db, DELIVERY_QUEUES.terminalWorkspaces, TERMINAL_WORKSPACE_PLUGIN_HINT);
+          await notifyDeliveryWork(txDb, DELIVERY_QUEUES.terminalWorkspaces, TERMINAL_WORKSPACE_PLUGIN_HINT);
+        }
+        if (plugin.manifestJson.capabilities?.includes("mcp.broker.provide") && wasEnabled !== nextEnabled) {
+          mcpBrokerEnabledChanged = true;
+          await notifyDeliveryWork(txDb, DELIVERY_QUEUES.mcpRevocationIndex, companyId);
         }
 
         if (existing) {
-          return db
+          return txDb
             .update(pluginCompanySettings)
             .set({
-              enabled: input.enabled ?? existing.enabled,
+              enabled: nextEnabled,
               settingsJson: input.settingsJson,
               lastError: input.lastError ?? null,
               updatedAt: new Date(),
@@ -559,18 +585,25 @@ export function pluginRegistryService(db: Db) {
             .then((rows) => rows[0]) as Promise<PluginCompanySettings>;
         }
 
-        return db
+        return txDb
           .insert(pluginCompanySettings)
           .values({
             pluginId,
             companyId,
-            enabled: input.enabled ?? true,
+            enabled: nextEnabled,
             settingsJson: input.settingsJson,
             lastError: input.lastError ?? null,
           })
           .returning()
           .then((rows) => rows[0]) as Promise<PluginCompanySettings>;
       });
+      if (mcpBrokerEnabledChanged) {
+        const workerManager = getRegisteredPluginWorkerManager(db);
+        if (workerManager) {
+          invalidateMcpBrokerIdentityCache(workerManager, pluginId);
+        }
+      }
+      return result;
     },
 
     // ----- Entities -------------------------------------------------------

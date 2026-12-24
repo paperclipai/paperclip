@@ -98,13 +98,15 @@ vi.mock("@/hooks/useChatConnectorsEnabled", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/hooks/useChatConnectorsEnabled")>();
   return { ...actual, useChatConnectorsEnabled: () => ({ enabled: true }) };
 });
-vi.mock("@/hooks/useMemoryConnectorsEnabled", () => ({ useMemoryConnectorsEnabled: () => ({ enabled: false }) }));
 vi.mock("@/hooks/useConnectorAvailability", () => ({ useConnectorAvailability: () => ({ enabled: () => true }) }));
 vi.mock("@/hooks/useTailscaleConnections", () => ({
   useTailscaleConnections: () => ({ canManage: false, data: [] }),
 }));
 vi.mock("@/hooks/useInboxBadge", () => ({ useInboxDismissals: () => ({ dismiss: vi.fn(), snooze: vi.fn() }) }));
-vi.mock("@/api/companies-query", () => ({ useAccountIdentity: () => ({ userId: "user-1", settled: true }) }));
+vi.mock("@/api/companies-query", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/api/companies-query")>();
+  return { ...actual, useAccountIdentity: () => ({ userId: "user-1", settled: true }) };
+});
 vi.mock("@/pages/apps/AssistantConnection", () => ({
   AssistantConnectionTile: () => null,
   useAssistantConnections: () => ({ loaded: true, rows: [] }),
@@ -132,7 +134,6 @@ vi.mock("@/api/mcpSkills", () => ({ mcpSkillsApi: { list: vi.fn(async () => []) 
 vi.mock("@/api/companySkills", () => ({
   companySkillsApi: { catalogList: vi.fn(async () => []), list: vi.fn(async () => []), installCatalog: vi.fn() },
 }));
-vi.mock("@/api/cloud", () => ({ cloudApi: { listStacks: vi.fn(async () => ({ stacks: [] })) } }));
 vi.mock("@/api/issues", () => ({ issuesApi: { list: vi.fn(async () => []) } }));
 vi.mock("@/api/decision-models", () => ({
   decisionModelsApi: { settings: (...args: unknown[]) => state.api.decisionModel(...args), update: vi.fn(), test: vi.fn() },

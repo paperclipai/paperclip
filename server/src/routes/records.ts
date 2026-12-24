@@ -55,6 +55,7 @@ import {
 } from "../services/index.js";
 import { RecordRequirementBlockedError } from "../services/coordination/index.js";
 import { sanitizeSvgBuffer } from "./assets.js";
+import { registerRecordExportRoutes } from "./records-export.js";
 import { registerRecordHistoryRoutes } from "./records-history.js";
 import {
   assertAuthenticated,
@@ -245,12 +246,14 @@ export function recordRoutes(db: Db, storage?: StorageService) {
   // -------------------------------------------------------------------------
   // Databases & Lazy Folders
   // -------------------------------------------------------------------------
+  const resolveRecordActor = (req: Request, companyId: string) =>
+    resolveRecordServiceActor(db, req, companyId, { allowLowTrustRecordBoundary: true });
 
   router.get("/companies/:companyId/record-databases", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const query = listRecordDatabasesQuerySchema.parse(req.query);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     res.json(await service.listDatabases(companyId, query, actor));
   });
 
@@ -258,7 +261,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const body = createRecordDatabaseSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     const created = await service.createDatabase(companyId, body, actor);
     await logMutation(req, companyId, "record_database.created", "record_database", created.id, {
       path: created.path,
@@ -273,7 +276,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const body = renameRecordDatabaseFolderSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     const result = await service.renameFolder(companyId, body, actor);
     await logMutation(
       req,
@@ -294,8 +297,9 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const companyId = req.params.companyId as string;
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
-    const query = getRecordDatabaseQuerySchema.parse(req.query);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const { breakGlass: _breakGlass, ...restQuery } = req.query;
+    const query = getRecordDatabaseQuerySchema.parse(restQuery);
+    const actor = await resolveRecordActor(req, companyId);
     res.json(await service.getDatabase(companyId, dbRef, query, actor));
   });
 
@@ -304,7 +308,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
     const body = updateRecordDatabaseSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     const updated = await service.updateDatabase(companyId, dbRef, body, actor);
     await logMutation(req, companyId, "record_database.updated", "record_database", updated.id, {
       path: updated.path,
@@ -312,6 +316,13 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       archived: Boolean(updated.archivedAt),
     });
     res.json(updated);
+  });
+
+  registerRecordExportRoutes({
+    router,
+    service,
+    storage,
+    resolveRecordActor,
   });
 
   // -------------------------------------------------------------------------
@@ -323,7 +334,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
     const body = createRecordColumnSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     const result = await service.addColumn(companyId, dbRef, body, actor);
     await logMutation(req, companyId, "record_column.created", "record_column", result.column.id, {
       databaseId: result.database.id,
@@ -343,7 +354,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       const colRef = req.params.colRef as string;
       assertCompanyAccess(req, companyId);
       const body = updateRecordColumnSchema.parse(req.body);
-      const actor = await resolveRecordServiceActor(db, req, companyId);
+      const actor = await resolveRecordActor(req, companyId);
       const result = await service.updateColumn(companyId, dbRef, colRef, body, actor);
       await logMutation(
         req,
@@ -371,7 +382,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const companyId = req.params.companyId as string;
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     res.json(await service.listViews(companyId, dbRef, actor));
   });
 
@@ -380,7 +391,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
     const body = createRecordViewSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     const created = await service.createView(companyId, dbRef, body, actor);
     await logMutation(req, companyId, "record_view.created", "record_view", created.id, {
       databaseId: created.databaseId,
@@ -396,7 +407,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const viewId = req.params.viewId as string;
     assertCompanyAccess(req, companyId);
     const body = updateRecordViewSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     const updated = await service.updateView(companyId, dbRef, viewId, body, actor);
     await logMutation(req, companyId, "record_view.updated", "record_view", updated.id, {
       databaseId: updated.databaseId,
@@ -412,7 +423,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       const dbRef = req.params.dbRef as string;
       const viewId = req.params.viewId as string;
       assertCompanyAccess(req, companyId);
-      const actor = await resolveRecordServiceActor(db, req, companyId);
+      const actor = await resolveRecordActor(req, companyId);
       const deleted = await service.deleteView(companyId, dbRef, viewId, actor);
       await logMutation(req, companyId, "record_view.deleted", "record_view", deleted.id, {
         dbRef,
@@ -429,7 +440,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const companyId = req.params.companyId as string;
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     res.json(await service.getPermissions(companyId, dbRef, actor));
   });
 
@@ -438,7 +449,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
     const body = putRecordDatabasePermissionsSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     const updated = await service.putPermissions(companyId, dbRef, body, actor);
     await logMutation(
       req,
@@ -463,7 +474,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
     const query = listCompanyRecordsQuerySchema.parse(req.query);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     res.json(await service.listRecords(companyId, dbRef, query, actor));
   });
 
@@ -472,7 +483,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
     const body = queryCompanyRecordsSchema.parse(req.body ?? {});
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     res.json(await service.queryRecords(companyId, dbRef, body, actor));
   });
 
@@ -481,7 +492,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
     const body = createCompanyRecordSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     try {
       const created = await service.createRecord(companyId, dbRef, body, actor);
       await logMutation(req, companyId, "record.created", "record", created.id, {
@@ -502,7 +513,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
     const body = upsertCompanyRecordSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     try {
       const result = await service.upsertRecord(companyId, dbRef, body, actor);
       await logMutation(
@@ -535,7 +546,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       assertCompanyAccess(req, companyId);
       const includeArchived =
         req.query.includeArchived === "true" || req.query.includeArchived === "1";
-      const actor = await resolveRecordServiceActor(db, req, companyId);
+      const actor = await resolveRecordActor(req, companyId);
       res.json(
         await service.getRecordByDatabaseRef(companyId, dbRef, recordRef, actor, {
           includeArchived,
@@ -553,7 +564,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const body = batchHydrateCompanyRecordsSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     res.json(await service.batchHydrateRecords(companyId, body, actor));
   });
 
@@ -563,7 +574,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     assertCompanyAccess(req, companyId);
     const includeArchived =
       req.query.includeArchived === "true" || req.query.includeArchived === "1";
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     res.json(await service.getRecordById(companyId, recordId, actor, { includeArchived }));
   });
 
@@ -572,7 +583,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const recordId = req.params.recordId as string;
     assertCompanyAccess(req, companyId);
     const body = updateCompanyRecordSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     try {
       const updated = await service.updateRecord(companyId, recordId, body, actor);
       const propertyKeys =
@@ -594,12 +605,13 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     }
   });
 
+
   router.put("/companies/:companyId/records/:recordId/document", async (req, res) => {
     const companyId = req.params.companyId as string;
     const recordId = req.params.recordId as string;
     assertCompanyAccess(req, companyId);
     const body = putRecordDocumentBodySchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     try {
       const result = await service.putRecordDocumentBody(companyId, recordId, body, actor);
       await logMutation(req, companyId, "record.document_updated", "record", result.record.id, {
@@ -629,7 +641,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const recordId = req.params.recordId as string;
     assertCompanyAccess(req, companyId);
     const body = modifyRecordRelationsSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     try {
       const updated = await service.addRecordRelations(companyId, recordId, body, actor);
       await logMutation(req, companyId, "record.relations_linked", "record", updated.id, {
@@ -651,7 +663,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const recordId = req.params.recordId as string;
     assertCompanyAccess(req, companyId);
     const body = modifyRecordRelationsSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     try {
       const updated = await service.removeRecordRelations(companyId, recordId, body, actor);
       await logMutation(req, companyId, "record.relations_unlinked", "record", updated.id, {
@@ -673,7 +685,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const recordId = req.params.recordId as string;
     assertCompanyAccess(req, companyId);
     const body = linkRecordIssueSchema.parse(req.body);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     const updated = await service.linkRecordIssue(companyId, recordId, body, actor);
     await logMutation(req, companyId, "record.issue_linked", "record", updated.id, {
       databaseId: updated.databaseId,
@@ -688,7 +700,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const recordId = req.params.recordId as string;
     const issueId = req.params.issueId as string;
     assertCompanyAccess(req, companyId);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     const updated = await service.unlinkRecordIssue(companyId, recordId, issueId, actor);
     await logMutation(req, companyId, "record.issue_unlinked", "record", updated.id, {
       databaseId: updated.databaseId,
@@ -701,7 +713,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const companyId = req.params.companyId as string;
     const recordId = req.params.recordId as string;
     assertCompanyAccess(req, companyId);
-    const actor = await resolveRecordServiceActor(db, req, companyId);
+    const actor = await resolveRecordActor(req, companyId);
     if (!storage) {
       throw unprocessable("File storage is not configured on this server", {
         code: "storage_not_configured",
@@ -928,7 +940,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
         expectedGeneration = parsed;
       }
 
-      const actor = await resolveRecordServiceActor(db, req, companyId);
+      const actor = await resolveRecordActor(req, companyId);
       try {
         const updated = await service.removeAttachmentFromRecord({
           companyId,
@@ -975,7 +987,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     if (!decision.allowed) {
       throw notFound("Issue not found");
     }
-    const actor = await resolveRecordServiceActor(db, req, issue.companyId);
+    const actor = await resolveRecordActor(req, issue.companyId);
     res.json(await service.listRecordsForIssue(issue.companyId, issue.id, actor));
   });
 

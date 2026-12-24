@@ -123,6 +123,7 @@ export function AttentionCloseMenu({
             className={className ?? "text-muted-foreground"}
             aria-label="Close…"
             title="Close…"
+            data-attention-close-trigger=""
             data-attention-close-menu
             onClick={(event) => event.stopPropagation()}
           >
@@ -133,7 +134,7 @@ export function AttentionCloseMenu({
           {canWithdraw && (
             <DropdownMenuItem onSelect={() => setWithdrawOpen(true)} data-attention-close-mode="withdraw">
               <Ban className="h-4 w-4" />
-              Withdraw request…
+              Withdraw request
             </DropdownMenuItem>
           )}
           {canRestore && (

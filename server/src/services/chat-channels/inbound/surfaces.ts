@@ -167,11 +167,26 @@ function isIgnorableAuthor(author: {
   );
 }
 
-function linearControlCommand(text: string): "new" | "close" | "status" | "stop" | null {
-  const match = /^\/(new|close|status|stop)(?:@[\w.-]+)?\s*$/i.exec(text.trim());
+type LinearControlCommandOptions = {
+  allowBare?: boolean;
+};
+
+function linearControlCommand(
+  text: string,
+  options?: LinearControlCommandOptions,
+): "new" | "close" | "status" | "stop" | null {
+  const candidate = text.trim();
+  const pattern = options?.allowBare
+    ? /^\/?(new|close|status|stop)(?:@[\w.-]+)?\s*$/i
+    : /^\/(new|close|status|stop)(?:@[\w.-]+)?\s*$/i;
+  const match = pattern.exec(candidate);
   return (
-    (match?.[1]?.toLowerCase() as "new" | "close" | "status" | "stop" | undefined) ??
-    null
+    (match?.[1]?.toLowerCase() as
+      | "new"
+      | "close"
+      | "status"
+      | "stop"
+      | undefined) ?? null
   );
 }
 

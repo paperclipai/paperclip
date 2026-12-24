@@ -1,4 +1,4 @@
-import { and, eq, ne, or } from "drizzle-orm";
+import { and, eq, inArray, ne, or } from "drizzle-orm";
 import {
   companies,
   connectionGrantMembers,
@@ -12,7 +12,6 @@ import {
 import {
   aiConnectionMetadataSchema,
   aiProviderPluginAppDefinition,
-  aiProviderPluginDescriptorSchema,
   aiProviderPluginSlug,
   aiProviderRoutingSchema,
   aiProviderRuntimeResultSchema,
@@ -26,8 +25,12 @@ import {
 } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
-import { isLoopbackHost } from "../url-utils.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import {
+  isAiProviderBudgetExhaustedMessage,
+  throwAiProviderBudgetExhausted,
+  withRpcTimeout as withTimeout,
+} from "./ai-provider-exhaustion-signal.js";
 import {
   createAiProviderCatalogReader,
   deleteManagedProvisionedEntry,
@@ -39,12 +42,28 @@ import {
   verifyCachedManagedConnection,
   type AiProviderCatalogCacheOptions,
 } from "./ai-provider-catalog-cache.js";
+import {
+  createAiProviderFastResponseResolver,
+  isFastResponseExpiresAtValid,
+  parseAiProviderManifestDescriptor as parseManifestDescriptor,
+  validateFastResponseHeaders,
+  validatePluginAiBaseUrl,
+  type ResolveFastResponseRuntimeOptions,
+  type ResolvedPluginFastResponseRuntime,
+} from "./ai-provider-plugin-fast-response.js";
+import type { ManagedConfigEnv } from "./managed-config.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 export {
   invalidateAiProviderCatalogCache,
   invalidateManagedConnectionCache,
+  isFastResponseExpiresAtValid,
+  isAiProviderBudgetExhaustedMessage,
   resetAiProviderPluginCachesForTest,
+  validateFastResponseHeaders,
+  validatePluginAiBaseUrl,
+  type ResolveFastResponseRuntimeOptions,
+  type ResolvedPluginFastResponseRuntime,
 };
 
 const PREPARE_RPC_TIMEOUT_MS = 15_000;
@@ -59,57 +78,23 @@ function managedProviderForProtocol(protocol: AiProviderPluginDescriptor["protoc
   return protocol === "messages" ? "anthropic" : "openai";
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(message)), timeoutMs);
-    }),
-  ]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
-}
-
-export function validatePluginAiBaseUrl(rawUrl: string): string {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw unprocessable("The AI provider plugin returned an invalid endpoint URL.");
-  }
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
-    throw unprocessable("The AI provider plugin endpoint URL must not contain credentials, query parameters, or fragments.");
-  }
-  const isHttps = parsed.protocol === "https:";
-  const isLoopbackHttp = parsed.protocol === "http:" && isLoopbackHost(parsed.hostname);
-  if (!isHttps && !isLoopbackHttp) {
-    throw unprocessable("The AI provider plugin endpoint URL must use HTTPS (or loopback HTTP for local development).");
-  }
-  return parsed.toString().replace(/\/+$/, "");
-}
-
-function parseManifestDescriptor(manifest: {
-  capabilities?: readonly string[];
-  aiProvider?: unknown;
-} | null | undefined): AiProviderPluginDescriptor | null {
-  if (!manifest?.capabilities?.includes("ai.providers.provide") || !manifest.aiProvider) {
-    return null;
-  }
-  const parsed = aiProviderPluginDescriptorSchema.safeParse(manifest.aiProvider);
-  return parsed.success ? parsed.data : null;
-}
-
 export function aiProviderPluginService(
   db: Db,
   workerManager?: PluginWorkerManager,
   options?: {
     prepareTimeoutMs?: number;
+    fastResponseTimeoutMs?: number;
     catalogCache?: AiProviderCatalogCacheOptions;
+    env?: ManagedConfigEnv;
   },
 ) {
   const prepareTimeoutMs = options?.prepareTimeoutMs ?? PREPARE_RPC_TIMEOUT_MS;
   const fetchCatalog = createAiProviderCatalogReader(workerManager, options?.catalogCache);
+  const { hasFastResponseRuntimeProvider, resolveFastResponseRuntime } =
+    createAiProviderFastResponseResolver(db, workerManager, {
+      fastResponseTimeoutMs: options?.fastResponseTimeoutMs,
+      env: options?.env,
+    });
   async function requireReadyPlugin(pluginKey: string) {
     const [plugin] = await db.select().from(plugins).where(eq(plugins.pluginKey, pluginKey));
     const descriptor = parseManifestDescriptor(plugin?.manifestJson);
@@ -120,126 +105,6 @@ export function aiProviderPluginService(
       throw unprocessable("This AI provider plugin worker is currently unavailable. Retry in a moment.");
     }
     return { plugin, descriptor };
-  }
-
-  async function canUserAccessOrganizationGrant(
-    executor: Pick<Db, "select">,
-    companyId: string,
-    grantId: string,
-    userId?: string | null,
-  ): Promise<boolean> {
-    if (!userId) return true;
-    const audience = await executor
-      .select({
-        subjectType: connectionGrantMembers.subjectType,
-        subjectId: connectionGrantMembers.subjectId,
-      })
-      .from(connectionGrantMembers)
-      .where(
-        and(
-          eq(connectionGrantMembers.companyId, companyId),
-          eq(connectionGrantMembers.grantId, grantId),
-        ),
-      );
-    return (
-      audience.length === 0
-      || audience.some((member) => member.subjectType === "user" && member.subjectId === userId)
-    );
-  }
-
-  async function hasUsableConnectionInstall(
-    executor: Pick<Db, "select">,
-    companyId: string,
-    connectionId: string,
-    agentId?: string,
-  ): Promise<boolean> {
-    const installs = await executor
-      .select({ id: toolConnectionInstalls.id })
-      .from(toolConnectionInstalls)
-      .where(
-        and(
-          eq(toolConnectionInstalls.companyId, companyId),
-          eq(toolConnectionInstalls.connectionId, connectionId),
-          agentId
-            ? or(
-                and(
-                  eq(toolConnectionInstalls.targetType, "company"),
-                  eq(toolConnectionInstalls.targetId, companyId),
-                ),
-                and(
-                  eq(toolConnectionInstalls.targetType, "agent"),
-                  eq(toolConnectionInstalls.targetId, agentId),
-                ),
-              )
-            : and(
-                eq(toolConnectionInstalls.targetType, "company"),
-                eq(toolConnectionInstalls.targetId, companyId),
-              ),
-        ),
-      )
-      .limit(1);
-    return installs.length > 0;
-  }
-
-  async function findExistingManagedConnection(
-    companyId: string,
-    pluginKey: string,
-    descriptor: AiProviderPluginDescriptor,
-    access?: { userId?: string | null; agentId?: string },
-  ): Promise<AiProviderPluginManagedConnection | null> {
-    if (!descriptor.managedHarness) return null;
-    const managedUid = managedPluginConnectionUid(pluginKey);
-    const provider = managedProviderForProtocol(descriptor.protocol);
-    const companyConnections = await db
-      .select()
-      .from(toolConnections)
-      .where(
-        and(
-          eq(toolConnections.companyId, companyId),
-          eq(toolConnections.connectionPurpose, "ai"),
-          eq(toolConnections.credentialPolicy, "shared"),
-          eq(toolConnections.status, "active"),
-          eq(toolConnections.enabled, true),
-        ),
-      );
-    const matchesPlugin = (row: typeof companyConnections[number]) => {
-      if (row.uid === managedUid) return true;
-      const parsed = aiConnectionMetadataSchema.safeParse((row.config as Record<string, unknown> | null)?.ai);
-      return parsed.success && parsed.data.routing?.kind === "plugin" && parsed.data.routing.pluginKey === pluginKey;
-    };
-    const matchingRows = companyConnections.filter(matchesPlugin);
-    const ordered = [
-      ...matchingRows.filter((row) => row.uid === managedUid),
-      ...matchingRows.filter((row) => row.uid !== managedUid),
-    ];
-    for (const connection of ordered) {
-      const [grant] = await db
-        .select()
-        .from(connectionGrants)
-        .where(
-          and(
-            eq(connectionGrants.companyId, companyId),
-            eq(connectionGrants.connectionId, connection.id),
-            eq(connectionGrants.kind, "organization"),
-            eq(connectionGrants.status, "active"),
-          ),
-        )
-        .limit(1);
-      if (!grant) continue;
-      if (!(await canUserAccessOrganizationGrant(db, companyId, grant.id, access?.userId))) {
-        continue;
-      }
-      if (!(await hasUsableConnectionInstall(db, companyId, connection.id, access?.agentId))) {
-        continue;
-      }
-      return {
-        connectionId: connection.id,
-        grantId: grant.id,
-        provider,
-        method: "api_key",
-      };
-    }
-    return null;
   }
 
   async function ensureManagedConnection(
@@ -651,8 +516,8 @@ export function aiProviderPluginService(
       .map((plugin) => ({ plugin, descriptor: parseManifestDescriptor(plugin.manifestJson) }))
       .filter((entry): entry is { plugin: typeof installed[number]; descriptor: AiProviderPluginDescriptor } => entry.descriptor !== null);
 
-    const results = await Promise.all(
-      matching.map(async ({ plugin, descriptor }): Promise<AiProviderPluginSummary> => {
+    const prepared = await Promise.all(
+      matching.map(async ({ plugin, descriptor }) => {
         const base = {
           pluginKey: plugin.pluginKey,
           slug: aiProviderPluginSlug(plugin.pluginKey),
@@ -666,60 +531,168 @@ export function aiProviderPluginService(
         };
         if (plugin.status !== "ready") {
           return {
-            ...base,
-            available: false,
-            reason: "Enable this AI provider plugin in Plugins.",
-            models: [],
+            plugin,
+            descriptor,
+            summary: { ...base, available: false, reason: "Enable this AI provider plugin in Plugins.", models: [] } as AiProviderPluginSummary,
+            catalogState: null as AiProviderCatalogResult | null,
           };
         }
         if (!workerManager) {
           return {
-            ...base,
-            available: false,
-            reason: "The AI provider worker is currently unavailable.",
-            models: [],
+            plugin,
+            descriptor,
+            summary: { ...base, available: false, reason: "The AI provider worker is currently unavailable.", models: [] } as AiProviderPluginSummary,
+            catalogState: null as AiProviderCatalogResult | null,
           };
         }
         const catalogState = await fetchCatalog(plugin.id);
-        let managedConnection: AiProviderPluginManagedConnection | null = null;
-        if (options?.companyId && descriptor.managedHarness && catalogState.available && catalogState.models.length > 0) {
-          try {
-            if (descriptor.managedHarness.autoEnable !== false) {
-              const ensured = await ensureManagedConnection(options.companyId, plugin.pluginKey, descriptor, catalogState);
-              if (
-                ensured
-                && (await canUserAccessOrganizationGrant(db, options.companyId, ensured.grantId, options.userId))
-                && (await hasUsableConnectionInstall(db, options.companyId, ensured.connectionId, options.agentId))
-              ) {
-                managedConnection = ensured;
-              }
-            } else {
-              managedConnection = await findExistingManagedConnection(
-                options.companyId,
-                plugin.pluginKey,
-                descriptor,
-                { userId: options.userId, agentId: options.agentId },
-              );
-            }
-          } catch (error) {
-            logger.warn(
-              { companyId: options.companyId, pluginKey: plugin.pluginKey, err: error instanceof Error ? error.message : String(error) },
-              "Failed to resolve managed AI provider connection",
-            );
-          }
-        }
         return {
-          ...base,
-          ...(managedConnection ? { managedConnection } : {}),
-          available: catalogState.available,
-          ...(catalogState.reason ? { reason: catalogState.reason } : {}),
-          ...(catalogState.defaultModel ? { defaultModel: catalogState.defaultModel } : {}),
-          models: catalogState.models,
+          plugin,
+          descriptor,
+          summary: {
+            ...base,
+            available: catalogState.available,
+            ...(catalogState.reason ? { reason: catalogState.reason } : {}),
+            ...(catalogState.defaultModel ? { defaultModel: catalogState.defaultModel } : {}),
+            ...(typeof catalogState.budgetExhausted === "boolean"
+              ? { budgetExhausted: catalogState.budgetExhausted }
+              : {}),
+            models: catalogState.models,
+          } as AiProviderPluginSummary,
+          catalogState,
         };
       }),
     );
 
-    return results;
+    const companyId = options?.companyId;
+    if (!companyId) return prepared.map((entry) => entry.summary);
+
+    const managedEntries = prepared.filter(
+      (entry): entry is typeof entry & { catalogState: AiProviderCatalogResult } =>
+        Boolean(entry.descriptor.managedHarness && entry.catalogState?.available && entry.catalogState.models.length > 0),
+    );
+    if (managedEntries.length === 0) return prepared.map((entry) => entry.summary);
+
+    const autoEnableEntries = managedEntries.filter((entry) => entry.descriptor.managedHarness!.autoEnable !== false);
+    const manualEntries = managedEntries.filter((entry) => entry.descriptor.managedHarness!.autoEnable === false);
+    const candidatesByPluginKey = new Map<string, AiProviderPluginManagedConnection[]>();
+
+    await Promise.all([
+      ...autoEnableEntries.map(async ({ plugin, descriptor, catalogState }) => {
+        try {
+          const ensured = await ensureManagedConnection(companyId, plugin.pluginKey, descriptor, catalogState);
+          if (ensured) candidatesByPluginKey.set(plugin.pluginKey, [ensured]);
+        } catch (error) {
+          logger.warn(
+            { companyId, pluginKey: plugin.pluginKey, err: error instanceof Error ? error.message : String(error) },
+            "Failed to resolve managed AI provider connection",
+          );
+        }
+      }),
+      manualEntries.length > 0
+        ? (async () => {
+            try {
+              const companyConnections = await db.select().from(toolConnections).where(and(
+                eq(toolConnections.companyId, companyId),
+                eq(toolConnections.connectionPurpose, "ai"),
+                eq(toolConnections.credentialPolicy, "shared"),
+                eq(toolConnections.status, "active"),
+                eq(toolConnections.enabled, true),
+              ));
+              const orderedByPlugin = manualEntries.map(({ plugin, descriptor }) => {
+                const managedUid = managedPluginConnectionUid(plugin.pluginKey);
+                const matchingRows = companyConnections.filter((row) => {
+                  if (row.uid === managedUid) return true;
+                  const parsed = aiConnectionMetadataSchema.safeParse((row.config as Record<string, unknown> | null)?.ai);
+                  return parsed.success && parsed.data.routing?.kind === "plugin" && parsed.data.routing.pluginKey === plugin.pluginKey;
+                });
+                return {
+                  pluginKey: plugin.pluginKey,
+                  provider: managedProviderForProtocol(descriptor.protocol),
+                  ordered: [
+                    ...matchingRows.filter((row) => row.uid === managedUid),
+                    ...matchingRows.filter((row) => row.uid !== managedUid),
+                  ],
+                };
+              });
+              const candidateConnectionIds = [...new Set(orderedByPlugin.flatMap((entry) => entry.ordered.map((row) => row.id)))];
+              if (candidateConnectionIds.length === 0) return;
+              const orgGrants = await db
+                .select({ id: connectionGrants.id, connectionId: connectionGrants.connectionId })
+                .from(connectionGrants)
+                .where(and(
+                  eq(connectionGrants.companyId, companyId),
+                  inArray(connectionGrants.connectionId, candidateConnectionIds),
+                  eq(connectionGrants.kind, "organization"),
+                  eq(connectionGrants.status, "active"),
+                ));
+              const grantIdByConnectionId = new Map<string, string>();
+              for (const grant of orgGrants) {
+                if (!grantIdByConnectionId.has(grant.connectionId)) grantIdByConnectionId.set(grant.connectionId, grant.id);
+              }
+              for (const { pluginKey, provider, ordered } of orderedByPlugin) {
+                const candidates = ordered.flatMap((connection) => {
+                  const grantId = grantIdByConnectionId.get(connection.id);
+                  return grantId ? [{ connectionId: connection.id, grantId, provider, method: "api_key" as const }] : [];
+                });
+                if (candidates.length > 0) candidatesByPluginKey.set(pluginKey, candidates);
+              }
+            } catch (error) {
+              logger.warn({ companyId, err: error instanceof Error ? error.message : String(error) }, "Failed to resolve managed AI provider connection");
+            }
+          })()
+        : Promise.resolve(),
+    ]);
+
+    const allCandidates = [...candidatesByPluginKey.values()].flat();
+    if (allCandidates.length === 0) return prepared.map((entry) => entry.summary);
+
+    const allGrantIds = [...new Set(allCandidates.map((candidate) => candidate.grantId))];
+    const allConnectionIds = [...new Set(allCandidates.map((candidate) => candidate.connectionId))];
+    try {
+      const [memberRows, installRows] = await Promise.all([
+        options.userId && allGrantIds.length > 0
+          ? db.select({ grantId: connectionGrantMembers.grantId, subjectType: connectionGrantMembers.subjectType, subjectId: connectionGrantMembers.subjectId })
+              .from(connectionGrantMembers)
+              .where(and(eq(connectionGrantMembers.companyId, companyId), inArray(connectionGrantMembers.grantId, allGrantIds)))
+          : Promise.resolve([]),
+        db.select({ connectionId: toolConnectionInstalls.connectionId })
+          .from(toolConnectionInstalls)
+          .where(and(
+            eq(toolConnectionInstalls.companyId, companyId),
+            inArray(toolConnectionInstalls.connectionId, allConnectionIds),
+            options.agentId
+              ? or(
+                  and(eq(toolConnectionInstalls.targetType, "company"), eq(toolConnectionInstalls.targetId, companyId)),
+                  and(eq(toolConnectionInstalls.targetType, "agent"), eq(toolConnectionInstalls.targetId, options.agentId)),
+                )
+              : and(eq(toolConnectionInstalls.targetType, "company"), eq(toolConnectionInstalls.targetId, companyId)),
+          )),
+      ]);
+      const membersByGrantId = new Map<string, Array<{ subjectType: string; subjectId: string }>>();
+      for (const row of memberRows) {
+        const bucket = membersByGrantId.get(row.grantId);
+        if (bucket) bucket.push(row);
+        else membersByGrantId.set(row.grantId, [row]);
+      }
+      const installedConnectionIds = new Set(
+        installRows.map((row) => row.connectionId ?? (allConnectionIds.length === 1 ? allConnectionIds[0]! : "")),
+      );
+      return prepared.map((entry) => {
+        const candidates = candidatesByPluginKey.get(entry.plugin.pluginKey);
+        if (!candidates?.length) return entry.summary;
+        const accessible = candidates.find((candidate) => {
+          if (!installedConnectionIds.has(candidate.connectionId)) return false;
+          if (!options.userId) return true;
+          const audience = membersByGrantId.get(candidate.grantId) ?? [];
+          return audience.length === 0 || audience.some((member) => member.subjectType === "user" && member.subjectId === options.userId);
+        });
+        return accessible ? { ...entry.summary, managedConnection: accessible } : entry.summary;
+      });
+    } catch (error) {
+      logger.warn({ companyId, err: error instanceof Error ? error.message : String(error) }, "Failed to resolve managed AI provider connection");
+      return prepared.map((entry) => entry.summary);
+    }
   }
 
   async function catalog() {
@@ -788,6 +761,15 @@ export function aiProviderPluginService(
   async function prepareRuntime(pluginKey: string, request: AiProviderRuntimeRequest) {
     const { plugin, descriptor } = await requireReadyPlugin(pluginKey);
     const currentCatalog = await fetchCatalog(plugin.id, { forceRefresh: true });
+    if (currentCatalog.budgetExhausted) {
+      throwAiProviderBudgetExhausted({
+        companyId: request.companyId,
+        agentId: request.agentId,
+        pluginKey,
+        message:
+          currentCatalog.reason || `${descriptor.name} budget has been exhausted. Connect another model provider to continue.`,
+      });
+    }
     if (!currentCatalog.available) {
       throw unprocessable(currentCatalog.reason || `${descriptor.name} is not currently available.`);
     }
@@ -832,6 +814,15 @@ export function aiProviderPluginService(
     } catch (error) {
       abandoned = true;
       const message = error instanceof Error && error.message ? error.message : `${descriptor.name} could not prepare runtime credentials.`;
+      if (isAiProviderBudgetExhaustedMessage(message)) {
+        invalidateAiProviderCatalogCache(workerManager, plugin.id);
+        throwAiProviderBudgetExhausted({
+          companyId: request.companyId,
+          agentId: request.agentId,
+          pluginKey,
+          message,
+        });
+      }
       throw unprocessable(message);
     }
     const parsed = aiProviderRuntimeResultSchema.safeParse(raw);
@@ -994,5 +985,7 @@ export function aiProviderPluginService(
     revokeAllForPlugin,
     readConnectionPluginKey,
     isPluginReady,
+    hasFastResponseRuntimeProvider,
+    resolveFastResponseRuntime,
   };
 }

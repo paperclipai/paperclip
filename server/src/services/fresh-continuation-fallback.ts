@@ -24,19 +24,24 @@ import { hasHumanGateEvidence } from "./recovery/human-gate-evidence.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { isAbandonedPreparedRemoteWorkspace } from "./remote-workspace-abandoned-preparation.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
-import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
+import {
+  FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES, FRESH_CONTINUATION_SCHEMA, consecutiveFreshContinuationCount, freshContinuationResetAt,
+  identicalFailureLimitReached, sharedContinuationAttempts,
+} from "./recovery/continuation-ledger.js";
 import { isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
-import { BACKLOG_CONTINUATION_MAX_AGE_MS, endedBeforeStartingWorkSql, failureOwnsBlock, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
+import { BACKLOG_CONTINUATION_MAX_AGE_MS, FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON, endedBeforeStartingWorkSql,
+  failureOwnsBlock, freshContinuationCheckDue, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
   liveDispositionHoldSql, recentInterruptionSourceSql, sourceRunKey } from "./fresh-continuation-eligibility.js";
 
-export { BACKLOG_CONTINUATION_MAX_AGE_MS, BACKLOG_CONTINUATION_SOURCE_CODES, heldExecutionWhere, recentInterruptionSourceSql,
+export { BACKLOG_CONTINUATION_MAX_AGE_MS, BACKLOG_CONTINUATION_SOURCE_CODES, FRESH_CONTINUATION_CHECK_KEY,
+  FRESH_CONTINUATION_LIMIT_REACHED_REASON, freshContinuationCheckDue, heldExecutionWhere,
+  rearmLimitReachedFreshContinuationChecks, recentInterruptionSourceSql,
   runsAwaitingSystemContinuation } from "./fresh-continuation-eligibility.js";
 
 export { AUTOMATIC_CONTINUATION_WAKE_REASONS, PERSON_OWNED_FAILURE_CODES, isPersonOwnedFailureCode, isRecoveryRun } from "./continuation-cause.js";
@@ -68,20 +73,23 @@ export { AUTOMATIC_CONTINUATION_WAKE_REASONS, PERSON_OWNED_FAILURE_CODES, isPers
  * Idempotent per source run: the task row lock serializes callers on every
  * server, and the recorded `freshContinuation.sourceRunId` (or any newer run of
  * the task) makes later calls a no-op. Bounded per task, not per failure: at
- * most `FRESH_CONTINUATIONS_PER_HOUR` continuations in a rolling hour, then it
- * backs off and is checked again; it never charges the task's failure budget.
+ * most `FRESH_CONTINUATIONS_PER_HOUR` continuations in a rolling hour (then it
+ * backs off and is checked again), and at most
+ * `FRESH_CONTINUATION_MAX_CONSECUTIVE` consecutive non-progressing fresh
+ * continuations across hours until a run succeeds or a person intervenes, or
+ * fewer when consecutive runs failed the same way (`identicalFailureLimitReached`).
  */
 
-export const FRESH_CONTINUATION_SCHEMA = "paperclip.fresh-continuation.v1" as const;
+export { FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES, FRESH_CONTINUATION_SCHEMA };
 export const FRESH_CONTINUATION_ACTOR = "fresh-continuation" as const;
 /** Cause of the record written when the run left no hold of its own. Not an execution blocker. */
 export const FRESH_CONTINUATION_CAUSE = "fresh_continuation" as const;
-/** Evidence key for the last check that did not continue (and when to check again). */
-export const FRESH_CONTINUATION_CHECK_KEY = "freshContinuationCheck" as const;
 /** The restart lane's bound, reused: continuations per task per rolling hour. */
 // Literal values (an import would be undefined under the heartbeat module's
 // import cycle); a test pins them to SERVER_RESTART_RETRY_MAX_ATTEMPTS/_WINDOW_MS.
 export const FRESH_CONTINUATIONS_PER_HOUR = 6;
+/** Hard cap on consecutive non-progressing fresh continuations across hours/cadences. */
+export const FRESH_CONTINUATION_MAX_CONSECUTIVE = 8;
 export const FRESH_CONTINUATION_WINDOW_MS = 60 * 60_000;
 const PERSON_RECHECK_MS = 60 * 60_000;
 /** Consecutive pending checks (about 12 minutes) before the fallback stops waiting. */
@@ -582,7 +590,22 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     if (readiness.get(issue.id)?.isDependencyReady === false) return { kind: "dependency_wait" };
   }
 
-  // (c) Bounded per task: the restart lane's hourly cap, then back off.
+  // (c) Bounded per task: hard consecutive non-progressing cap across hours and
+  // cadences, plus the restart lane's rolling hourly cap with backoff.
+  const resetAt = await freshContinuationResetAt(tx, companyId, issue.id);
+  if (await identicalFailureLimitReached(tx, { companyId, issueId: issue.id, run, resetAt })) {
+    logger.warn({ runId: run.id, issueId: issue.id, failureCode: run.errorCode, limit: FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES },
+      "Fresh continuation stopped: the task failed the same way on consecutive runs");
+    return { kind: "person_owned", reason: FRESH_CONTINUATION_LIMIT_REACHED_REASON };
+  }
+  const consecutive = await consecutiveFreshContinuationCount(tx, companyId, issue.id, FRESH_CONTINUATION_MAX_CONSECUTIVE, resetAt);
+  if (consecutive >= FRESH_CONTINUATION_MAX_CONSECUTIVE) {
+    logger.warn(
+      { runId: run.id, issueId: issue.id, consecutive, limit: FRESH_CONTINUATION_MAX_CONSECUTIVE },
+      "Fresh continuation stopped: consecutive non-progressing continuation cap reached",
+    );
+    return { kind: "person_owned", reason: FRESH_CONTINUATION_LIMIT_REACHED_REASON };
+  }
   const attempts = await sharedContinuationAttempts(tx, companyId, issue.id, now);
   if (attempts.length >= FRESH_CONTINUATIONS_PER_HOUR) {
     return { kind: "backoff", retryAt: new Date(attempts[0]!.getTime() + FRESH_CONTINUATION_WINDOW_MS) };
@@ -676,7 +699,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionReplacement);
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
-  await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
   if (delivery === "saved_input") await notifyDeferredWakesForIssue(tx, { companyId, issueId: issue.id });
 
@@ -708,16 +730,24 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         freshContinuationSettlement: settlement, freshContinuation, continuationDelivery } }).returning({ id: issueRecoveryActions.id });
     primaryId = created!.id;
   }
+  const settleCoordinator = Boolean(
+    coordinator && !coordinator.resultId && !["committed", "terminal_failure"].includes(coordinator.phase),
+  );
   // The replaced run loses its write authority: its agent may still be alive
   // in an unreachable sandbox, and only the continuation may act on the task.
-  await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
-    || ${JSON.stringify({ [FRESH_CONTINUATION_SUPERSEDED_KEY]: now.toISOString() })}::jsonb` }).where(and(
-    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id)));
+  await tx.update(heartbeatRuns).set({
+    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ [FRESH_CONTINUATION_SUPERSEDED_KEY]: now.toISOString() })}::jsonb`,
+    ...(settleCoordinator ? { nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, executionControlDeadlineAt: null } : {}),
+  }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id)));
   // The source is never replayed or replaced exactly after this decision.
+  // Close any non-terminal resultless coordinator so monitors/sweeps never block on it.
   if (coordinator) {
-    await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
-      || ${JSON.stringify({ replacementDenied: "fresh_continuation" })}::jsonb` }).where(and(
-      eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, run.id)));
+    await tx.update(nativeRunFinalizations).set({
+      ...(settleCoordinator ? { phase: "terminal_failure", recoveryState: "blocked", leaseOwner: null, leaseExpiresAt: null,
+        nextAttemptAt: null, controlDeadlineAt: null, failureCode: coordinator.failureCode ?? run.errorCode ?? FRESH_CONTINUATION_CAUSE } : {}),
+      failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ replacementDenied: "fresh_continuation" })}::jsonb`,
+      updatedAt: now,
+    }).where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, run.id)));
   }
   // The isolation is a property of the task's next run, whatever path starts
   // it (a system continuation, saved input, a person's Retry, a sweep wake):
@@ -779,7 +809,6 @@ async function settleLateHolds(tx: Db, input: { companyId: string; issue: typeof
   const { companyId, issue, run, prior, holds, now } = input;
   if (!holds.length) return;
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
-  await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
   const ownsBlock = issue.status === "blocked" && holds.some(hold => holdOwnsBlockedStatus(hold, issue, run));
   const delivery = String(prior.evidence.continuationDelivery);
@@ -809,6 +838,7 @@ export async function recordFreshContinuationCheck(db: Db, input: { companyId: s
   result: FreshContinuationResult, now = new Date()) {
   if (result.kind === "continued" || result.kind === "already_continued") return;
   const nextCheckAt = result.kind === "backoff" || result.kind === "exact_recovery_pending" ? result.retryAt.getTime()
+    : result.kind === "person_owned" && result.reason === FRESH_CONTINUATION_LIMIT_REACHED_REASON ? null
     : result.kind === "person_owned" || result.kind === "dependency_wait" ? now.getTime() + PERSON_RECHECK_MS : null;
   const [row] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId)));
@@ -835,12 +865,6 @@ export async function expediteFreshContinuationChecks(tx: Db, input: { companyId
     or(sql`${issueRecoveryActions.evidence}->>'runId' = ${input.runId}`, sql`${issueRecoveryActions.evidence}->>'sourceRunId' = ${input.runId}`),
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'exact_recovery_pending'`,
     sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint > ${now.getTime()}`));
-}
-
-/** Not yet checked, or due for another check. */
-export function freshContinuationCheckDue(now: Date) {
-  return sql`(${issueRecoveryActions.evidence}->${FRESH_CONTINUATION_CHECK_KEY} is null
-    or coalesce((${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint, 9223372036854775807) <= ${now.getTime()})`;
 }
 
 /**

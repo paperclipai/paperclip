@@ -16,6 +16,7 @@ import {
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { nonIdleSlackIssueCondition } from "./slack-conversation-state.js";
 import { activeWakeupRequestStatusCondition } from "./successful-run-handoff-state.js";
+import { reviewCoverageInteractionCondition } from "./issue-question-context.js";
 
 export type ReviewAttentionDb = Pick<Db, "select" | "selectDistinct">;
 
@@ -214,7 +215,7 @@ export async function excludeIdleSlackReviewIssues(
           and ${chatConversations.issueId} is not null
           and ${chatConversations.issueId} = any(${sql.param(candidateIds)}::uuid[])
           and ${chatConversations.state} = 'waiting'
-          and ${chatEndpoints.provider} IN ('slack', 'speko')
+          and ${chatEndpoints.provider} IN ('slack', 'speko', 'microsoft-teams')
           and ${chatEndpoints.status} IN ('active', 'verifying')
       )
       select ${issues.id} as "id"
@@ -544,16 +545,36 @@ export async function loadSharedAttentionLivenessFacts(
       activeChatEndpoints: sql<unknown>`_shared."activeChatEndpoints"`,
     })
     .from(sql`(
-      with _shared_live_runs as materialized (
+      with _shared_live_recovery_runs as materialized (
+        select
+          ${heartbeatRuns.id} as "id",
+          ${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId' as "recoveryActionId"
+        from ${heartbeatRuns}
+        where ${heartbeatRuns.companyId} = ${companyId}
+          and ${heartbeatRuns.status} IN ('queued', 'running')
+          and (${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId') IS NOT NULL
+          and exists (
+            select 1
+            from issue_recovery_actions
+            where issue_recovery_actions.company_id = ${companyId}
+              and issue_recovery_actions.status IN ('active', 'escalated')
+              and issue_recovery_actions.owner_agent_id is not null
+              and issue_recovery_actions.owner_user_id is null
+              and not (issue_recovery_actions.status = 'escalated' and issue_recovery_actions.owner_type = 'board')
+          )
+      ),
+      _shared_live_runs as materialized (
         select
           ${heartbeatRuns.id} as "id",
           ${heartbeatRuns.companyId} as "companyId",
           ${activeRunIssueIdExpr} as "issueId",
-          ${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId' as "recoveryActionId",
+          rec."recoveryActionId" as "recoveryActionId",
           ${heartbeatRuns.agentId} as "agentId",
           ${heartbeatRuns.status} as "status",
           ${heartbeatRuns.createdAt} as "createdAt"
         from ${heartbeatRuns}
+        left join _shared_live_recovery_runs rec
+          on rec."id" = ${heartbeatRuns.id}
         where ${heartbeatRuns.companyId} = ${companyId}
           and ${heartbeatRuns.status} IN ('queued', 'running')
       ),
@@ -562,13 +583,13 @@ export async function loadSharedAttentionLivenessFacts(
           ${agentWakeupRequests.id} as "id",
           ${agentWakeupRequests.companyId} as "companyId",
           coalesce(
-            ${agentWakeupRequests.payload} ->> 'issueId',
-            ${agentWakeupRequests.payload} ->> 'taskId',
-            ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
-            ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
+            wake_payload."issueId",
+            wake_payload."taskId",
+            wake_payload."_paperclipWakeContext" ->> 'issueId',
+            wake_payload."_paperclipWakeContext" ->> 'taskId'
           ) as "issueId",
-          ${agentWakeupRequests.payload} ->> 'issueId' as "payloadIssueId",
-          ${agentWakeupRequests.payload} ->> 'recoveryActionId' as "recoveryActionId",
+          wake_payload."issueId" as "payloadIssueId",
+          wake_payload."recoveryActionId" as "recoveryActionId",
           ${agentWakeupRequests.agentId} as "agentId",
           ${agentWakeupRequests.status} as "status",
           ${agentWakeupRequests.reason} as "reason",
@@ -576,6 +597,14 @@ export async function loadSharedAttentionLivenessFacts(
           ${agentWakeupRequests.runId} as "runId",
           ${agentWakeupRequests.requestedAt} as "createdAt"
         from ${agentWakeupRequests}
+        left join lateral jsonb_to_record(
+          jsonb_path_query_first(${agentWakeupRequests.payload}, 'strict $ ? (@.type() == "object")')
+        ) as wake_payload(
+          "issueId" text,
+          "taskId" text,
+          "recoveryActionId" text,
+          "_paperclipWakeContext" jsonb
+        ) on true
         where ${agentWakeupRequests.companyId} = ${companyId}
           and ${activeWakeupRequestStatusCondition()}
       )${runLinkedToolWakesCte}
@@ -1056,6 +1085,7 @@ export async function loadConsolidatedReviewAttentionFacts(
             where ${issueThreadInteractions.companyId} = ${companyId}
               and ${issueThreadInteractions.status} = 'pending'
               and ${issueThreadInteractions.issueId} = any(${sql.param(uuidTargetReviewIds)}::uuid[])
+              and ${reviewCoverageInteractionCondition()}
           ) t
         )`
     : emptyJson;

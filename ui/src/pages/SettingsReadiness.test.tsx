@@ -2,7 +2,7 @@
 
 import { act, type ReactElement, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, focusManager, onlineManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_BACKUP_RETENTION, instanceExperimentalSettingsSchema } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -26,6 +26,7 @@ const state = vi.hoisted(() => ({
   getGeneral: vi.fn(),
   getHealth: vi.fn(),
   getExperimental: vi.fn(),
+  updateExperimental: vi.fn(),
   getSession: vi.fn(),
 }));
 
@@ -106,7 +107,7 @@ vi.mock("@/api/instanceSettings", () => ({
     getGeneral: () => state.getGeneral(),
     updateGeneral: vi.fn(),
     getExperimental: (options?: unknown) => state.getExperimental(options),
-    updateExperimental: vi.fn(),
+    updateExperimental: (patch: unknown) => state.updateExperimental(patch),
   },
 }));
 
@@ -173,10 +174,6 @@ vi.mock("../components/observability/AgentObservabilitySettings", () => ({
   AgentObservabilitySettingsSection: () => <div data-testid="observability-settings" />,
 }));
 
-vi.mock("@/components/UiRefreshSetting", () => ({
-  UiRefreshSetting: () => <div data-testid="ui-refresh-setting" />,
-}));
-
 vi.mock("@/components/ClassicWorkspaceSetting", () => ({
   ClassicWorkspaceSetting: () => <div data-testid="classic-workspace-setting" />,
 }));
@@ -228,6 +225,7 @@ describe("Settings pages content readiness", () => {
     state.stopStatus.mockReset().mockReturnValue(new Promise(() => {}));
     state.getGeneral.mockReset().mockResolvedValue(sampleGeneral);
     state.getHealth.mockReset().mockResolvedValue(sampleHealth);
+    state.updateExperimental.mockReset();
     state.getExperimental.mockReset().mockResolvedValue(instanceExperimentalSettingsSchema.parse({}));
     state.getSession.mockReset().mockResolvedValue(sampleSession);
     container = document.createElement("div");
@@ -329,6 +327,92 @@ describe("Settings pages content readiness", () => {
     expect(state.getHealth).toHaveBeenCalledTimes(1);
   });
 
+  it("waits for the visible Grok Bot settings after the rest of General paints", async () => {
+    const request = deferred<ReturnType<typeof instanceExperimentalSettingsSchema.parse>>();
+    state.getExperimental.mockReturnValue(request.promise);
+
+    await renderElement(<InstanceGeneralSettings />);
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Loading Grok Bot settings...");
+      expect(readPageContentGates().lastContentReadyAt).not.toBeNull();
+    });
+    expect(readPageContentGates().pendingContentCount).toBe(1);
+
+    await act(async () => {
+      request.resolve(instanceExperimentalSettingsSchema.parse({}));
+      await request.promise;
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[aria-label="Allow Grok Bot agents"]')).toBeTruthy();
+      expect(readPageContentGates().pendingContentCount).toBe(0);
+    });
+  });
+
+  it("lets an operator enable just Grok Bot in General and refreshes the shared setting", async () => {
+    const updated = instanceExperimentalSettingsSchema.parse({ enableGrokBot: true });
+    state.updateExperimental.mockImplementation(async () => {
+      state.getExperimental.mockResolvedValue(updated);
+      return updated;
+    });
+    await renderElement(<InstanceGeneralSettings />);
+    const toggle = () => container.querySelector<HTMLButtonElement>('[aria-label="Allow Grok Bot agents"]');
+    await vi.waitFor(() => expect(toggle()?.getAttribute("aria-checked")).toBe("false"));
+    await act(async () => toggle()!.click());
+    await vi.waitFor(() => expect(toggle()?.getAttribute("aria-checked")).toBe("true"));
+    expect(state.updateExperimental.mock.calls).toEqual([[{ enableGrokBot: true }]]);
+    expect(state.getExperimental).toHaveBeenCalledTimes(2);
+  });
+
+  it("refreshes stale Grok Bot access when the operator returns to General", async () => {
+    let now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    await renderElement(<InstanceGeneralSettings />);
+    const toggle = () => container.querySelector<HTMLButtonElement>('[aria-label="Allow Grok Bot agents"]');
+    await vi.waitFor(() => expect(toggle()?.getAttribute("aria-checked")).toBe("false"));
+    state.getExperimental.mockResolvedValue(instanceExperimentalSettingsSchema.parse({ enableGrokBot: true }));
+    try {
+      await act(async () => focusManager.setFocused(false));
+      now += 6 * 60_000;
+      await act(async () => focusManager.setFocused(true));
+      await vi.waitFor(() => expect(toggle()?.getAttribute("aria-checked")).toBe("true"));
+      expect(state.getExperimental).toHaveBeenCalledTimes(2);
+    } finally {
+      focusManager.setFocused(undefined);
+    }
+  });
+
+  it.each(["instance.experimental", "instance.experimental.enableGrokBot"])(
+    "respects the existing hosting control %s in General", async (key) => {
+      state.getHealth.mockResolvedValue({ ...sampleHealth, hiddenSettings: [key] });
+      await renderElement(<InstanceGeneralSettings />);
+      await vi.waitFor(() => expect(container.textContent).toContain("Deployment and auth"));
+      expect(container.textContent).not.toContain("Grok Bot");
+      expect(state.getExperimental).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps the switch unchanged and explains a denied Grok Bot update", async () => {
+    state.updateExperimental.mockRejectedValue(new Error("Access denied"));
+    await renderElement(<InstanceGeneralSettings />);
+    const toggle = () => container.querySelector<HTMLButtonElement>('[aria-label="Allow Grok Bot agents"]');
+    await vi.waitFor(() => expect(toggle()).toBeTruthy());
+    await act(async () => toggle()!.click());
+    await vi.waitFor(() => expect(container.querySelector('[role="alert"]')).toBeTruthy());
+    expect(toggle()?.getAttribute("aria-checked")).toBe("false");
+    expect(toggle()?.disabled).toBe(false);
+  });
+
+  it("keeps managed Grok Bot access read-only in General", async () => {
+    state.getExperimental.mockResolvedValue({
+      ...instanceExperimentalSettingsSchema.parse({}),
+      managedKeys: { enableGrokBot: { managed: true } },
+    });
+    await renderElement(<InstanceGeneralSettings />);
+    await vi.waitFor(() => expect(container.textContent).toContain("Managed by your hosting operator"));
+    expect(container.querySelector<HTMLButtonElement>('[aria-label="Allow Grok Bot agents"]')?.disabled).toBe(true);
+  });
+
   it("InstanceExperimentalSettings signals ready on settle and preserves production 5-minute cache default beyond 30s", async () => {
     let now = 1_700_000_000_000;
     vi.spyOn(Date, "now").mockImplementation(() => now);
@@ -336,6 +420,8 @@ describe("Settings pages content readiness", () => {
     state.getExperimental.mockReturnValue(request.promise);
 
     await renderElement(<InstanceExperimentalSettings />);
+    const legacySwitch = container.querySelector('#experimental-legacy-ui [role="switch"]');
+    expect(legacySwitch?.getAttribute("aria-checked")).toBe("false");
     expect(readPageContentGates().pendingContentCount).toBe(1);
 
     await act(async () => {
@@ -344,6 +430,7 @@ describe("Settings pages content readiness", () => {
     });
     await vi.waitFor(() => expect(readPageContentGates().pendingContentCount).toBe(0));
 
+    expect(container.querySelector('#experimental-legacy-ui [role="switch"]')).toBe(legacySwitch);
     now += 60_000;
     await remountElement(<InstanceExperimentalSettings />);
     expect(state.getExperimental).toHaveBeenCalledTimes(1);

@@ -24,6 +24,8 @@ export interface NeedsYouCardBodyProps {
   /** The task link at the left of the footer. */
   leading?: ReactNode;
   footerContext?: ReactNode;
+  onResolving?: (optimistic?: { label?: string; outcome?: string }) => void;
+  onResolveFailed?: () => void;
   onResolved?: () => void;
   /** In-app navigation (react-router `navigate`); a plain link without it. */
   onOpen?: (href: string) => void;
@@ -82,7 +84,7 @@ export function ReviewTaskCardBody({ item, companyId, agentMap, userLabelMap, le
  * stalled review itself) and what it blocks. A stalled review is answered here
  * with its review verbs; any other blocker opens the task that is in the way.
  */
-export function BlockedTaskCardBody({ item, companyId, agentMap, userLabelMap, leading, footerContext, onResolved, onOpen }: NeedsYouCardBodyProps) {
+export function BlockedTaskCardBody({ item, companyId, agentMap, userLabelMap, leading, footerContext, onResolving, onResolveFailed, onResolved, onOpen }: NeedsYouCardBodyProps) {
   const assignee = assigneeName(item, agentMap, userLabelMap);
   const stalledReview = item.sourceKind === "review";
   const blocking = item.detail?.kind === "blocker" ? item.detail.blockingIssue : null;
@@ -112,7 +114,7 @@ export function BlockedTaskCardBody({ item, companyId, agentMap, userLabelMap, l
     return <>
       {panel}
       <StalledReviewActions presentation="card" footerSlot={leading} issueId={item.subject.id} companyId={companyId}
-        reviewPolicy={readIssueReviewPolicyMetadata(item.subject.metadata)} approveLabel="Mark task done" onResolved={() => onResolved?.()} />
+        reviewPolicy={readIssueReviewPolicyMetadata(item.subject.metadata)} approveLabel="Mark task done" onResolving={onResolving} onResolveFailed={onResolveFailed} onResolved={() => onResolved?.()} />
     </>;
   }
   return <>

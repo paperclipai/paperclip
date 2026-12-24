@@ -25,7 +25,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
-import { captureClientQueries, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
+import { captureClientQueries, captureTransactionQueries, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
 import { companySearchService } from "../services/company-search.js";
 import { issueDisplayStatusSql } from "../services/issue-display-status.js";
 
@@ -391,9 +391,10 @@ describeEmbeddedPostgres("companySearchService broad-term performance and parity
   });
 
   it("avoids correlated display-status subplans, double recovery scans, and label facet sorts on broad-term search while preserving exact parity", async () => {
-    const svc = companySearchService(db);
     const query = companySearchQuerySchema.parse({ q: "agent", scope: "all", limit: 20 });
-    const { result, queries } = await captureClientQueries(db, () => svc.search(companyId, query));
+    const { result, queries } = await captureTransactionQueries(db, (txDb) =>
+      companySearchService(txDb).search(companyId, query),
+    );
 
     expect(result.countsByType.comment).toBe(totalIssues);
     expect(result.countsByType.document).toBe(600);
@@ -513,5 +514,101 @@ describeEmbeddedPostgres("companySearchService broad-term performance and parity
     );
     expect(resp.filterOptionCounts.labelId[labelX]).toBe(1);
     expect(resp.filterOptionCounts.labelId[labelY]).toBeUndefined();
+  }, 60_000);
+
+  it("uses title-first probe and split issue/document arms with exact count and ACL parity on moderate broad-term search", async () => {
+    const isolatedCompanyId = randomUUID();
+    const isolatedAgentId = randomUUID();
+    await db.insert(companies).values({ id: isolatedCompanyId, name: "Parity Co", issuePrefix: "PRTY" });
+    await db.insert(agents).values({
+      id: isolatedAgentId,
+      companyId: isolatedCompanyId,
+      name: "Parity Worker",
+      role: "engineer",
+      status: "idle",
+      adapterType: "process",
+    });
+
+    const baseMs = Date.UTC(2026, 2, 1, 0, 0, 0);
+    const isoIssueIds: string[] = [];
+    const isoIssues: Array<typeof issues.$inferInsert> = [];
+    for (let i = 0; i < 20; i++) {
+      const id = randomUUID();
+      isoIssueIds.push(id);
+      const updatedAt = new Date(baseMs + i * 60_000);
+      isoIssues.push({
+        id,
+        companyId: isolatedCompanyId,
+        identifier: `PRTY-${i + 1}`,
+        title: i < 8 ? `Orbit task ${i}` : `Plain task ${i}`,
+        description: i >= 8 && i < 12 ? `Detailed orbit description ${i}` : `Plain description ${i}`,
+        status: "todo",
+        priority: "medium",
+        assigneeAgentId: isolatedAgentId,
+        createdAt: updatedAt,
+        updatedAt,
+      });
+    }
+    await db.insert(issues).values(isoIssues);
+
+    const isoComments: Array<typeof issueComments.$inferInsert> = [];
+    for (let i = 0; i < 20; i++) {
+      for (let c = 0; c < 2; c++) {
+        const matches = i < 8 && c === 0;
+        isoComments.push({
+          companyId: isolatedCompanyId,
+          issueId: isoIssueIds[i]!,
+          authorAgentId: isolatedAgentId,
+          body: matches ? `Orbit comment on task ${i}` : `Plain comment ${c} on task ${i}`,
+          createdAt: new Date(baseMs + i * 60_000 + c * 1000),
+          updatedAt: new Date(baseMs + i * 60_000 + c * 1000),
+        });
+      }
+    }
+    await db.insert(issueComments).values(isoComments);
+
+    const isoDocs: Array<typeof documents.$inferInsert> = [];
+    const isoIssueDocs: Array<typeof issueDocuments.$inferInsert> = [];
+    for (let i = 0; i < 10; i++) {
+      const docId = randomUUID();
+      isoDocs.push({
+        id: docId,
+        companyId: isolatedCompanyId,
+        title: i < 3 ? `Orbit doc ${i}` : `Plain doc ${i}`,
+        latestBody: i >= 3 && i < 6 ? `Orbit body ${i}` : `Plain body ${i}`,
+        createdByAgentId: isolatedAgentId,
+        updatedAt: new Date(baseMs + i * 60_000),
+      });
+      isoIssueDocs.push({
+        companyId: isolatedCompanyId,
+        issueId: isoIssueIds[i]!,
+        documentId: docId,
+        key: `doc-${i}`,
+      });
+    }
+    await db.insert(documents).values(isoDocs);
+    await db.insert(issueDocuments).values(isoIssueDocs);
+
+    const query = companySearchQuerySchema.parse({ q: "orbit", scope: "all", limit: 20 });
+    const captured = await captureTransactionQueries(db, (txDb) =>
+      companySearchService(txDb).search(isolatedCompanyId, query),
+    );
+    expect(captured.result.countsByType.issue).toBe(12);
+    expect(captured.result.countsByType.comment).toBe(8);
+    expect(captured.result.countsByType.document).toBe(6);
+    expect(captured.queries.some((q) => /SET\s+LOCAL\s+random_page_cost/i.test(q.query))).toBe(true);
+    const docProbe = captured.queries.find((q) => q.query.includes("FROM issue_documents d") && /LIMIT\s+128\b/i.test(q.query));
+    expect(docProbe?.query).toContain("UNION ALL");
+    const mainQuery = captured.queries.find((q) => q.query.includes("comment_masks AS MATERIALIZED"));
+    expect(mainQuery?.query).not.toContain("FROM issues\n      CROSS JOIN LATERAL");
+
+    const restrictedId = isoIssueIds[0]!;
+    const aclResp = await companySearchService(db).search(isolatedCompanyId, query, {
+      issueReadCondition: sql<boolean>`${issues.id} <> ${restrictedId}`,
+    });
+    expect(aclResp.countsByType.issue).toBe(11);
+    expect(aclResp.countsByType.comment).toBe(7);
+    expect(aclResp.countsByType.document).toBe(5);
+    expect(aclResp.results.some((item) => item.id === restrictedId)).toBe(false);
   }, 60_000);
 });
