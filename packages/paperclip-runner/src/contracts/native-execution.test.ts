@@ -855,7 +855,7 @@ describe("native task context ownership", () => {
     expect(envelope.completionContract).toEqual(execution.completionContract.contract);
   });
 
-  it("includes structured task.description on v3 model envelopes for azure_foundry including null for title-only tasks", () => {
+  it("omits duplicate task.description from v3 model envelopes for azure_foundry and bounds oversized envelopes", () => {
     const execution = currentInput();
     const foundryProvider = {
       kind: "azure_foundry" as const,
@@ -878,20 +878,19 @@ describe("native task context ownership", () => {
         lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
       },
       provider: foundryProvider,
+      foundryTurnInput: {
+        fresh: "Safe task\n\nLatest instruction",
+        resumed: "Latest instruction",
+      },
     });
-    expect(buildNativeModelEnvelope(withDesc).task).toHaveProperty(
-      "description",
-      execution.task.description,
-    );
-
-    const titleOnly = parseNativeExecutionInput({
-      ...withDesc,
-      task: { ...withDesc.task, description: null },
+    const envelope = buildNativeModelEnvelope(withDesc);
+    expect(envelope.task).not.toHaveProperty("description");
+    expect(envelope).toMatchObject({
+      foundryTurnInput: {
+        fresh: "Safe task\n\nLatest instruction",
+        resumed: "Latest instruction",
+      },
     });
-    expect(buildNativeModelEnvelope(titleOnly).task).toHaveProperty(
-      "description",
-      null,
-    );
   });
 
   it("references only verified criterion sources and preserves independent requirements", () => {

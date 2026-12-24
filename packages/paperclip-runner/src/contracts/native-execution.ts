@@ -363,9 +363,7 @@ export interface NativeModelEnvelopeV3 extends Omit<NativeModelEnvelopeV2, "sche
    */
   foundryTurnInput?: NativeAzureFoundryTurnInput;
   schema: typeof NATIVE_MODEL_ENVELOPE_SCHEMA;
-  task: Pick<NativeExecutionInputV2["task"], "identifier" | "title" | "prompt" | "workMode"> & {
-    description?: string | null;
-  };
+  task: Pick<NativeExecutionInputV2["task"], "identifier" | "title" | "prompt" | "workMode">;
   completionContract: Omit<StrictCompletionContractInput, "criteria"> & {
     criteria: Array<{ id: string; requirement: string } | { id: string; source: NativeCompletionSource & { location: "task.prompt" } }>;
   };
@@ -1112,7 +1110,6 @@ function parseCompletionSources(value: unknown): NativeCompletionSources {
 }
 
 export const NATIVE_CONTINUATION_COMMAND_SAFE_ENVELOPE_BYTES = 460_000;
-const FOUNDRY_DIRECT_DESCRIPTION_MAX_BYTES = 32_768;
 
 function prpEncodedBytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(JSON.stringify(value)), "utf8");
@@ -1156,6 +1153,97 @@ function trimFoundryPromptPrefix(value: string, maxBytes: number): string {
   return prefix.length > 0 ? `${prefix}${notice}` : value.slice(0, 256);
 }
 
+/**
+ * Measures and bounds the complete PRP-encoded model envelope for Microsoft
+ * Foundry turns (including `foundryTurnInput`, any legacy `task.description`
+ * copy on V1/V2 envelopes, `completionContract`, `planningContext`, and post-
+ * envelope runtime additions) so `turn.start` never fails with
+ * `command_payload_too_large`.
+ */
+export function boundFoundryModelEnvelopeForPrpCommand<
+  T extends NativeModelEnvelopeV1 | NativeModelEnvelopeV2 | NativeModelEnvelopeV3 | NativeContinuationEnvelope,
+>(
+  envelope: T,
+  originalCriteria: ReadonlyArray<{ id: string; requirement: string }>,
+  maxEncodedBytes = NATIVE_CONTINUATION_COMMAND_SAFE_ENVELOPE_BYTES,
+): T {
+  if (prpEncodedBytes(envelope) <= maxEncodedBytes) {
+    return envelope;
+  }
+  if (envelope.schema === "paperclip.native-continuation.v1") {
+    const withoutEvents = prpEncodedBytes({ ...envelope, events: "" });
+    envelope.events = trimFoundryTurnSideKeepingTail(
+      envelope.events,
+      Math.max(8_192, maxEncodedBytes - withoutEvents),
+    );
+    return envelope;
+  }
+
+  // V1/V2 envelopes copy `task.description` alongside `task.prompt`. Shorten
+  // that duplicate description copy first when the envelope exceeds budget.
+  if ("description" in envelope.task && typeof envelope.task.description === "string") {
+    envelope.task.description = trimFoundryPromptPrefix(envelope.task.description, 16_384);
+    if (prpEncodedBytes(envelope) <= maxEncodedBytes) {
+      return envelope;
+    }
+  }
+
+  if ("foundryTurnInput" in envelope && envelope.foundryTurnInput) {
+    const withoutTurnInput = prpEncodedBytes({
+      ...envelope,
+      foundryTurnInput: { fresh: "", resumed: "" },
+    });
+    const perSideBudget = Math.max(
+      16_000,
+      Math.floor((maxEncodedBytes - withoutTurnInput) / 2),
+    );
+    envelope.foundryTurnInput = {
+      fresh: trimFoundryTurnSideKeepingTail(envelope.foundryTurnInput.fresh, perSideBudget),
+      resumed: trimFoundryTurnSideKeepingTail(envelope.foundryTurnInput.resumed, perSideBudget),
+    };
+    if (prpEncodedBytes(envelope) <= maxEncodedBytes) {
+      return envelope;
+    }
+  }
+
+  // If `task.prompt` itself still pushes the complete envelope over the PRP
+  // command limit, detach any `location: "task.prompt"` criterion source
+  // pointers using bounded inline requirement text (never re-expanding a multi-
+  // hundred-KB description) and bound `task.prompt` to the remaining budget.
+  const criteriaById = new Map(originalCriteria.map((c) => [c.id, c.requirement]));
+  envelope.completionContract = {
+    ...envelope.completionContract,
+    objective: trimFoundryPromptPrefix(envelope.completionContract.objective, 16_384),
+    criteria: envelope.completionContract.criteria.map((criterion) => {
+      const requirement =
+        "source" in criterion
+          ? (criteriaById.get(criterion.id) ?? envelope.completionContract.objective)
+          : criterion.requirement;
+      return {
+        id: criterion.id,
+        requirement: trimFoundryPromptPrefix(requirement, 16_384),
+      };
+    }),
+  };
+
+  if ("planningContext" in envelope && envelope.planningContext && prpEncodedBytes(envelope) > maxEncodedBytes) {
+    envelope.planningContext = {
+      ...envelope.planningContext,
+      markdown: trimFoundryPromptPrefix(envelope.planningContext.markdown, 32_768),
+    };
+  }
+
+  if (prpEncodedBytes(envelope) > maxEncodedBytes) {
+    const withoutPromptBytes = prpEncodedBytes({
+      ...envelope,
+      task: { ...envelope.task, prompt: "" },
+    });
+    const promptBudget = Math.max(8_192, maxEncodedBytes - withoutPromptBytes);
+    envelope.task.prompt = trimFoundryPromptPrefix(envelope.task.prompt, promptBudget);
+  }
+  return envelope;
+}
+
 export interface NativeContinuationEnvelope {
   schema: "paperclip.native-continuation.v1";
   events: string;
@@ -1183,7 +1271,7 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
     ? input.resumedTaskPrompt ?? input.task.prompt
     : input.task.prompt;
   if (input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V1) {
-    return {
+    const v1Envelope: NativeModelEnvelopeV1 = {
       schema: NATIVE_MODEL_ENVELOPE_SCHEMA_V1,
       task: structuredClone(input.task),
       workspace: input.provider.kind === "cursor_cloud" || input.provider.kind === "claude_managed" || input.provider.kind === "aws_agentcore" || input.provider.kind === "azure_foundry"
@@ -1192,6 +1280,9 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       completionContract: structuredClone(input.completionContract.contract),
       interactionResponses: structuredClone(input.interactionResponses),
     };
+    return input.provider.kind === "azure_foundry"
+      ? boundFoundryModelEnvelopeForPrpCommand(v1Envelope, input.completionContract.contract.criteria)
+      : v1Envelope;
   }
   if (input.schema === NATIVE_EXECUTION_INPUT_SCHEMA || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V6 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V7 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V8 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V9 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V10) {
     const sourceBinding = input.completionSources;
@@ -1203,20 +1294,12 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       input.provider.kind === "azure_foundry" &&
       "foundryTurnInput" in input &&
       input.foundryTurnInput !== undefined;
-    const includeDirectFoundryDescription =
-      input.provider.kind === "azure_foundry" &&
-      !hasStructuredFoundryTurnInput &&
-      (input.task.description === null ||
-        Buffer.byteLength(input.task.description, "utf8") <= FOUNDRY_DIRECT_DESCRIPTION_MAX_BYTES);
     const envelope: NativeModelEnvelopeV3 = {
       schema: NATIVE_MODEL_ENVELOPE_SCHEMA,
       requestedSkills: explicitTaskSkillNames(input.task.description, input.runtimeContext.skills.map((skill) => skill.runtimeName)),
       task: {
         identifier: input.task.identifier,
         title: input.task.title,
-        ...(includeDirectFoundryDescription
-          ? { description: input.task.description }
-          : {}),
         prompt: !options?.resumedSession && input.initialCommunicationGuidance
           ? `${input.initialCommunicationGuidance}\n\n${input.task.prompt}`
           : taskPrompt,
@@ -1240,36 +1323,11 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       },
       interactionResponses: structuredClone(input.interactionResponses),
     };
-    if (
-      hasStructuredFoundryTurnInput &&
-      envelope.foundryTurnInput &&
-      prpEncodedBytes(envelope) > NATIVE_CONTINUATION_COMMAND_SAFE_ENVELOPE_BYTES
-    ) {
-      // Bound the complete encoded envelope so even 200-512 KB descriptions
-      // never fail `turn.start` with `command_payload_too_large`.
-      envelope.foundryTurnInput = {
-        fresh: trimFoundryTurnSideKeepingTail(envelope.foundryTurnInput.fresh, 24_000),
-        resumed: trimFoundryTurnSideKeepingTail(envelope.foundryTurnInput.resumed, 24_000),
-      };
-      if (prpEncodedBytes(envelope) > NATIVE_CONTINUATION_COMMAND_SAFE_ENVELOPE_BYTES) {
-        const hasSourceRefs = envelope.completionContract.criteria.some((c) => "source" in c);
-        if (hasSourceRefs) {
-          envelope.completionContract = structuredClone(input.completionContract.contract);
-        }
-        const withoutPromptBytes = prpEncodedBytes({
-          ...envelope,
-          task: { ...envelope.task, prompt: "" },
-        });
-        const promptBudget = Math.max(
-          16_384,
-          NATIVE_CONTINUATION_COMMAND_SAFE_ENVELOPE_BYTES - withoutPromptBytes,
-        );
-        envelope.task.prompt = trimFoundryPromptPrefix(envelope.task.prompt, promptBudget);
-      }
-    }
-    return envelope;
+    return input.provider.kind === "azure_foundry"
+      ? boundFoundryModelEnvelopeForPrpCommand(envelope, input.completionContract.contract.criteria)
+      : envelope;
   }
-  return {
+  const v2Envelope: NativeModelEnvelopeV2 = {
     schema: NATIVE_MODEL_ENVELOPE_SCHEMA_V2,
     task: {
       ...structuredClone(input.task),
@@ -1285,4 +1343,7 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
     completionContract: structuredClone(input.completionContract.contract),
     interactionResponses: structuredClone(input.interactionResponses),
   };
+  return input.provider.kind === "azure_foundry"
+    ? boundFoundryModelEnvelopeForPrpCommand(v2Envelope, input.completionContract.contract.criteria)
+    : v2Envelope;
 }

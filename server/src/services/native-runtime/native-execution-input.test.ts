@@ -1033,4 +1033,64 @@ describe("Microsoft Foundry structured turn-input projection", () => {
     expect(envelope.foundryTurnInput!.resumed).toContain(latestCorrection);
     expect(envelope.foundryTurnInput!.resumed).toContain("Approved canary region: eastus2");
   });
+
+  it("preserves latest user comment and planning/recovery guardrails even when taskChanges description and wake metadata exceed 100 KB", () => {
+    const changedDescription = `Updated design.\n${"Expanded section with parameters.\n".repeat(3_200)}`;
+    const latestComment = "Latest review note: keep the plan read-only until board sign-off.";
+
+    const execution = buildNativeExecutionInput({
+      ...foundryBase(),
+      executionMode: "plan",
+      planningContext: {
+        documentId: "doc-1",
+        baseRevisionId: "rev-1",
+        baseRevisionNumber: 1,
+        markdown: "# Current plan\n- Step 1",
+        sha256: "0".repeat(64),
+        reviewContext: {},
+      },
+      previousTurn: {
+        runId: "prev-run-1",
+        task: { title: "Original rollout plan", description: "Short v1 description." },
+      },
+      issue: {
+        id: "issue-plan-1",
+        identifier: "ISS-506",
+        title: "Updated rollout plan",
+        description: changedDescription,
+        workMode: "planning",
+      },
+      taskPrompt: `# ISS-506: Updated rollout plan\n\n${changedDescription}`,
+      wakePayload: {
+        reason: "issue_commented",
+        issue: { id: "issue-plan-1", identifier: "ISS-506", title: "Updated rollout plan", workMode: "planning", status: "in_progress" },
+        commentIds: ["c-plan-1"],
+        latestCommentId: "c-plan-1",
+        comments: [{ id: "c-plan-1", authorType: "user", authorId: "u-1", body: latestComment }],
+        executionContinuation: {
+          version: 1,
+          companyId: "company-1",
+          issueId: "issue-plan-1",
+          interruptedRunId: "interrupted-run-0",
+          trigger: { reason: "issue_commented", interactionId: null, sourceRunId: null },
+          originCommentIds: ["c-plan-1"],
+          objective: "Updated rollout plan",
+          messages: [{ id: "c-plan-1", authorType: "user", authorId: "u-1", body: latestComment, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", deleted: false, sourceTrust: null }],
+          interactionOutcomes: [],
+          completedActions: [],
+          unresolvedInteractionIds: [],
+          coverage: { kind: "full_task_history", throughCommentId: "c-plan-1", summaryThroughCommentId: null },
+        },
+      },
+    });
+
+    const envelope = buildNativeModelEnvelope(execution);
+    if (envelope.schema !== "paperclip.native-model-envelope.v3") throw new Error("unexpected schema");
+    expect(envelope.foundryTurnInput!.fresh).toContain(latestComment);
+    expect(envelope.foundryTurnInput!.fresh).toContain("Planning directive: Update the plan only.");
+    expect(envelope.foundryTurnInput!.fresh).toContain("A previous run on this task was interrupted");
+    expect(envelope.foundryTurnInput!.resumed).toContain(latestComment);
+    expect(envelope.foundryTurnInput!.resumed).toContain("Planning directive: Update the plan only.");
+    expect(envelope.foundryTurnInput!.resumed).toContain("Task changes:");
+  });
 });

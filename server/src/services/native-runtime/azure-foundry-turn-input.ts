@@ -22,11 +22,14 @@ export const AZURE_FOUNDRY_TURN_INPUT_SIDE_MAX_BYTES = 72_000;
 export const AZURE_FOUNDRY_TURN_INPUT_MIN_SIDE_BYTES = 8_192;
 export const AZURE_FOUNDRY_TURN_INPUT_TOTAL_RESERVE_BYTES =
   AZURE_FOUNDRY_TURN_INPUT_SIDE_MAX_BYTES * 2;
+const AUXILIARY_WAKE_SECTION_MAX_BYTES = 12_000;
 
 const TRUNCATION_NOTICE =
   "[turn input truncated; fetch task details with Paperclip tools if needed]";
 const BRIEF_TRUNCATION_NOTICE =
   "[task brief truncated; fetch the full issue description with Paperclip tools if needed]";
+const SECTION_TRUNCATION_NOTICE =
+  "[wake metadata truncated; fetch full details with Paperclip tools if needed]";
 
 function fenceDynamicText(value: string): string {
   const runs = value.match(/`+/g) ?? [];
@@ -87,6 +90,10 @@ function truncateKeepingTailWithinEncodedByteBudget(
   return safeSuffix.length > 0 ? `${prefix}${safeSuffix}` : prefix.trim();
 }
 
+function boundAuxiliarySection(text: string, maxBytes = AUXILIARY_WAKE_SECTION_MAX_BYTES): string {
+  return truncateToEncodedByteBudget(text, maxBytes, SECTION_TRUNCATION_NOTICE) || text.slice(0, 512);
+}
+
 function formatFoundryMessage(input: {
   body: string;
   authorType?: string | null;
@@ -140,42 +147,165 @@ function buildAnsweredQuestionSection(
   return lines.join("\n");
 }
 
+function buildBehavioralGuardrails(
+  normalized: NormalizedWakePayload,
+  continuation: ExecutionContinuationEnvelope | null,
+  workMode: string | undefined,
+  conversationMode: boolean | undefined,
+): string[] {
+  const guardrails: string[] = [];
+
+  if (normalized?.addressedInteraction) {
+    const card = normalized.addressedInteraction;
+    guardrails.push(
+      [
+        `Addressed question card: ${card.id} (kind: ${card.kind || "unknown"})`,
+        `Read path: ${card.readPath}`,
+        ...(card.answerPaths.length > 0
+          ? [`Answer paths: ${card.answerPaths.join(", ")}`]
+          : []),
+        ...(card.prompt ? [`Prompt: ${card.prompt}`] : []),
+        ...(card.promptTruncated ? ["[addressed interaction prompt truncated]"] : []),
+        "Use this wake only to answer the addressed question card; this issue is not your assignment.",
+      ].join("\n"),
+    );
+  }
+
+  if (workMode === "planning" && !normalized?.taskWatchdog && conversationMode !== true) {
+    const hasWakeComments = (normalized?.comments.length ?? 0) > 0;
+    const acceptedPlanContinuation =
+      !hasWakeComments &&
+      normalized?.interactionKind === "request_confirmation" &&
+      normalized?.interactionStatus === "accepted";
+    const acceptedPlanWithMissingWakeComment =
+      acceptedPlanContinuation &&
+      (normalized?.commentIds.length ?? 0) > 0 &&
+      Boolean(normalized?.fallbackFetchNeeded);
+    let directive =
+      "Make the plan only. Do not write code or perform implementation work.";
+    if (hasWakeComments) {
+      directive =
+        "Update the plan only. Do not write code or perform implementation work.";
+    }
+    if (acceptedPlanContinuation) {
+      directive = acceptedPlanWithMissingWakeComment
+        ? "Continue the accepted-plan review only. Do not write code or perform implementation work on the planning issue."
+        : "Implement the accepted plan on this issue. Follow any task assignments explicitly included in the approved plan.";
+    }
+    guardrails.push(`Planning directive: ${directive}`);
+  }
+
+  if (normalized?.externalInteractionContinuation) {
+    guardrails.push(
+      "External interaction continuation: continue from the recorded external interaction outcome without re-requesting it.",
+    );
+  }
+
+  if (normalized?.dependencyBlockedInteraction) {
+    guardrails.push(
+      "Scope constraint: respond to or triage the human comment only; do not treat blocker-dependent deliverable work as unblocked.",
+    );
+  }
+
+  if (normalized?.treeHoldInteraction) {
+    guardrails.push(
+      "Scope constraint: respond within the active tree hold only; do not resume held downstream execution.",
+    );
+  }
+
+  if (normalized?.simplifiedEnglishInteractions) {
+    guardrails.push(
+      "Write user-interaction questions and decision summaries in concise ASD-STE100 Simplified Technical English.",
+    );
+  }
+
+  if (continuation?.interruptedRunId || normalized?.executionContinuation?.interruptedRunId) {
+    guardrails.push(
+      "A previous run on this task was interrupted or handed off from another agent. Continue from the existing work and the latest user request without replaying completed actions.",
+    );
+  }
+
+  return guardrails;
+}
+
 function buildStructuredWakeSections(input: {
   normalized: NormalizedWakePayload;
   rawWake: Record<string, unknown> | null;
   continuation: ExecutionContinuationEnvelope | null;
   interactionResponses: NativeInteractionResponseEnvelope[];
-  issue: { title: string; description: string | null };
+  issue: { title: string; description: string | null; workMode?: string };
   previousIssue?: { title: string; description: string | null } | null;
+  conversationMode?: boolean;
   includeAnsweredQuestions: boolean;
   externalChatQuestionResponseTurn: boolean;
-}): { leadingWakeNotes: string[]; trailingWakeSections: string[] } {
+}): {
+  priorityGuardrailsAndAnswers: string[];
+  wakeContextSections: string[];
+} {
   const { normalized, rawWake, continuation, interactionResponses } = input;
-  const leadingWakeNotes: string[] = [];
-  const trailingWakeSections: string[] = [];
+  const priorityGuardrailsAndAnswers = buildBehavioralGuardrails(
+    normalized,
+    continuation,
+    input.issue.workMode ?? normalized?.issue?.workMode ?? undefined,
+    input.conversationMode,
+  );
+  const wakeContextSections: string[] = [];
 
-  if (continuation?.interruptedRunId) {
-    leadingWakeNotes.push(
-      "A previous run on this task was interrupted or handed off from another agent. Continue from the existing work and the latest user request without replaying completed actions.",
+  if (input.includeAnsweredQuestions) {
+    const answeredSection = buildAnsweredQuestionSection(
+      normalized,
+      input.externalChatQuestionResponseTurn,
     );
+    if (answeredSection) {
+      priorityGuardrailsAndAnswers.push(answeredSection);
+    } else if (continuation?.humanResponses?.length) {
+      priorityGuardrailsAndAnswers.push(
+        `Human responses:\n${JSON.stringify(continuation.humanResponses)}`,
+      );
+    } else if (interactionResponses.length > 0) {
+      priorityGuardrailsAndAnswers.push(
+        `Interaction responses:\n${JSON.stringify(interactionResponses)}`,
+      );
+    }
   }
+
   if (continuation?.priorWorkspace) {
-    leadingWakeNotes.push(
-      `Prior workspace state: ${JSON.stringify(continuation.priorWorkspace)}`,
+    wakeContextSections.push(
+      boundAuxiliarySection(
+        `Prior workspace state: ${JSON.stringify(continuation.priorWorkspace)}`,
+      ),
     );
   }
   if (continuation?.completedWork?.trim()) {
-    leadingWakeNotes.push(`Completed work summary:\n${continuation.completedWork.trim()}`);
+    wakeContextSections.push(
+      boundAuxiliarySection(
+        `Completed work summary:\n${continuation.completedWork.trim()}`,
+      ),
+    );
   }
 
   if (input.previousIssue) {
-    const taskChanges = Object.fromEntries(
-      (["title", "description"] as const)
-        .filter((key) => input.issue[key] !== input.previousIssue![key])
-        .map((key) => [key, input.issue[key]]),
-    );
-    if (Object.keys(taskChanges).length > 0) {
-      trailingWakeSections.push(`Task changes:\n${JSON.stringify(taskChanges)}`);
+    const changedEntries: Array<[string, string | null]> = [];
+    if (input.issue.title !== input.previousIssue.title) {
+      changedEntries.push(["title", input.issue.title]);
+    }
+    if (input.issue.description !== input.previousIssue.description) {
+      const nextDesc = input.issue.description;
+      changedEntries.push([
+        "description",
+        typeof nextDesc === "string"
+          ? truncateToEncodedByteBudget(
+              nextDesc,
+              AUXILIARY_WAKE_SECTION_MAX_BYTES,
+              BRIEF_TRUNCATION_NOTICE,
+            ) || nextDesc.slice(0, 512)
+          : nextDesc,
+      ]);
+    }
+    if (changedEntries.length > 0) {
+      wakeContextSections.push(
+        `Task changes:\n${JSON.stringify(Object.fromEntries(changedEntries))}`,
+      );
     }
   }
 
@@ -183,7 +313,7 @@ function buildStructuredWakeSections(input: {
     const stall = normalized.blockerStall;
     const label = stall.stalledIssueIdentifier ?? stall.stalledIssueId ?? "unknown";
     const action = stall.recoveryAction;
-    trailingWakeSections.push(
+    wakeContextSections.push(
       [
         "## Stalled dependency",
         "",
@@ -208,34 +338,16 @@ function buildStructuredWakeSections(input: {
     if (normalized.childIssueSummaryTruncated) {
       lines.push("[child issue summaries truncated]");
     }
-    trailingWakeSections.push(lines.join("\n"));
+    wakeContextSections.push(boundAuxiliarySection(lines.join("\n"), 24_000));
   } else if (normalized?.reason === "issue_children_completed") {
-    trailingWakeSections.push(
+    wakeContextSections.push(
       "Child tasks completed (fetch child task details with Paperclip tools if needed).",
     );
   }
 
-  if (input.includeAnsweredQuestions) {
-    const answeredSection = buildAnsweredQuestionSection(
-      normalized,
-      input.externalChatQuestionResponseTurn,
-    );
-    if (answeredSection) {
-      trailingWakeSections.push(answeredSection);
-    } else if (continuation?.humanResponses?.length) {
-      trailingWakeSections.push(
-        `Human responses:\n${JSON.stringify(continuation.humanResponses)}`,
-      );
-    } else if (interactionResponses.length > 0) {
-      trailingWakeSections.push(
-        `Interaction responses:\n${JSON.stringify(interactionResponses)}`,
-      );
-    }
-  }
-
   if (normalized?.checkboxSelection) {
     const selectedIds = normalized.checkboxSelection.selectedOptionIds.join(", ") || "(none)";
-    trailingWakeSections.push(
+    wakeContextSections.push(
       [
         ...(normalized.checkboxSelection.prompt
           ? [`Checkbox prompt: ${normalized.checkboxSelection.prompt}`]
@@ -246,8 +358,10 @@ function buildStructuredWakeSections(input: {
   }
 
   if (normalized && normalized.githubReviewConfigurations.length > 0) {
-    trailingWakeSections.push(
-      `Review configurations:\n${JSON.stringify(normalized.githubReviewConfigurations)}`,
+    wakeContextSections.push(
+      boundAuxiliarySection(
+        `Review configurations:\n${JSON.stringify(normalized.githubReviewConfigurations)}`,
+      ),
     );
   }
 
@@ -259,57 +373,69 @@ function buildStructuredWakeSections(input: {
         `- ${label}${blocker.title ? ` ${blocker.title}` : ""}${blocker.status ? ` (${blocker.status})` : ""}`,
       );
     }
-    trailingWakeSections.push(lines.join("\n"));
+    wakeContextSections.push(boundAuxiliarySection(lines.join("\n")));
   } else if (normalized && normalized.unresolvedBlockerIssueIds.length > 0) {
-    trailingWakeSections.push(
+    wakeContextSections.push(
       `Unresolved blocker issue IDs: ${normalized.unresolvedBlockerIssueIds.join(", ")}`,
     );
   }
 
   if (normalized?.activeTreeHold) {
-    trailingWakeSections.push(
-      `Active tree hold:\n${JSON.stringify(normalized.activeTreeHold)}`,
+    wakeContextSections.push(
+      boundAuxiliarySection(
+        `Active tree hold:\n${JSON.stringify(normalized.activeTreeHold)}`,
+      ),
     );
   }
 
   if (normalized?.executionStage) {
     const stage = normalized.executionStage;
-    trailingWakeSections.push(
-      [
-        `Execution stage: ${stage.stageType ?? "unknown"} (role: ${stage.wakeRole ?? "unknown"})`,
-        ...(stage.allowedActions.length > 0
-          ? [`Allowed actions: ${stage.allowedActions.join(", ")}`]
-          : []),
-        ...(stage.reviewRequest?.instructions
-          ? [`Review request instructions:\n${stage.reviewRequest.instructions}`]
-          : []),
-      ].join("\n"),
+    wakeContextSections.push(
+      boundAuxiliarySection(
+        [
+          `Execution stage: ${stage.stageType ?? "unknown"} (role: ${stage.wakeRole ?? "unknown"})`,
+          ...(stage.allowedActions.length > 0
+            ? [`Allowed actions: ${stage.allowedActions.join(", ")}`]
+            : []),
+          ...(stage.reviewRequest?.instructions
+            ? [`Review request instructions:\n${stage.reviewRequest.instructions}`]
+            : []),
+        ].join("\n"),
+      ),
     );
   }
 
   if (normalized?.planReviewContext) {
-    trailingWakeSections.push(
-      `Plan review context:\n${JSON.stringify(normalized.planReviewContext)}`,
+    wakeContextSections.push(
+      boundAuxiliarySection(
+        `Plan review context:\n${JSON.stringify(normalized.planReviewContext)}`,
+      ),
     );
   }
   if (normalized?.documentReviewContext) {
-    trailingWakeSections.push(
-      `Document review context:\n${JSON.stringify(normalized.documentReviewContext)}`,
+    wakeContextSections.push(
+      boundAuxiliarySection(
+        `Document review context:\n${JSON.stringify(normalized.documentReviewContext)}`,
+      ),
     );
   }
   if (normalized && normalized.annotationDeltas.length > 0) {
-    trailingWakeSections.push(
-      `Annotation updates:\n${JSON.stringify(normalized.annotationDeltas)}`,
+    wakeContextSections.push(
+      boundAuxiliarySection(
+        `Annotation updates:\n${JSON.stringify(normalized.annotationDeltas)}`,
+      ),
     );
   }
   if (normalized?.taskWatchdog) {
-    trailingWakeSections.push(
-      `Task watchdog context:\n${JSON.stringify(normalized.taskWatchdog)}`,
+    wakeContextSections.push(
+      boundAuxiliarySection(
+        `Task watchdog context:\n${JSON.stringify(normalized.taskWatchdog)}`,
+      ),
     );
   }
 
   if (normalized?.recovery) {
-    trailingWakeSections.push(
+    wakeContextSections.push(
       [
         `Recovery cause: ${normalized.recovery.cause}`,
         ...(normalized.recovery.failureSummary
@@ -323,12 +449,12 @@ function buildStructuredWakeSections(input: {
   }
 
   if (normalized?.dispositionRepair?.instruction) {
-    trailingWakeSections.push(
+    wakeContextSections.push(
       `Task disposition repair:\n${normalized.dispositionRepair.instruction}`,
     );
   }
   if (normalized?.livenessContinuation?.instruction) {
-    trailingWakeSections.push(
+    wakeContextSections.push(
       `Run liveness continuation:\n${normalized.livenessContinuation.instruction}`,
     );
   }
@@ -336,10 +462,10 @@ function buildStructuredWakeSections(input: {
   const appContext =
     typeof rawWake?.mcpAppContext === "string" ? rawWake.mcpAppContext.trim() : "";
   if (appContext.length > 0) {
-    trailingWakeSections.push(`App context:\n${appContext}`);
+    wakeContextSections.push(boundAuxiliarySection(`App context:\n${appContext}`));
   }
 
-  return { leadingWakeNotes, trailingWakeSections };
+  return { priorityGuardrailsAndAnswers, wakeContextSections };
 }
 
 function deduplicateParts(parts: string[]): string[] {
@@ -353,113 +479,139 @@ function deduplicateParts(parts: string[]): string[] {
 }
 
 /**
- * Reserves byte budget for `trailingRequired` (current user messages, answers,
- * and wake events) BEFORE keeping `droppableHistory` or the full `leadingBrief`,
- * so a long task description can never push out the user's latest instruction.
+ * 4-tier deterministic byte-budget allocator:
+ * 1. `priorityRequired` (behavioral guardrails, answered questions, and newest
+ *    current user messages — placed LAST and reserved FIRST so they never disappear).
+ * 2. `wakeContextSections` (bounded structured wake metadata, placed before `priorityRequired`).
+ * 3. `droppableHistory` (prior conversation messages, dropped oldest-first).
+ * 4. `leadingBrief` (task title + description, shortened before dropping Priority 1 or 2).
  */
-function fitWithinEncodedByteBudget(
-  leadingBrief: string | null,
-  droppableHistory: string[],
-  trailingRequired: string[],
-  fallbackText: string,
-  maxBytes: number,
-): string {
-  const cleanTrailing = deduplicateParts(trailingRequired);
-  const trailingText = cleanTrailing.join("\n\n").trim();
+function assembleBoundedFoundrySide(input: {
+  leadingBrief: string | null;
+  droppableHistory: string[];
+  wakeContextSections: string[];
+  priorityRequired: string[];
+  fallbackText: string;
+  maxBytes: number;
+}): string {
+  const { leadingBrief, droppableHistory, fallbackText, maxBytes } = input;
+  const cleanPriority = deduplicateParts(input.priorityRequired);
+  const cleanWake = deduplicateParts(input.wakeContextSections).filter(
+    (item) => !cleanPriority.includes(item),
+  );
+  const sepBytes = runnerCommandBytes("\n\n");
 
-  // No current messages or wake sections: fit brief + as much recent history as fits.
-  if (!trailingText) {
-    let idx = 0;
-    const buildBriefAndHistory = (hist: string[]) =>
-      deduplicateParts([...(leadingBrief ? [leadingBrief] : []), ...hist])
-        .join("\n\n")
-        .trim();
-    let candidate = buildBriefAndHistory(droppableHistory);
-    while (idx < droppableHistory.length && runnerCommandBytes(candidate) > maxBytes) {
-      idx += 1;
-      candidate = buildBriefAndHistory(droppableHistory.slice(idx));
+  // Step 1: Fit `priorityRequired` first (keeping newest items from the end if even
+  // the current messages alone exceed `maxBytes`).
+  let keptPriority: string[] = [];
+  if (cleanPriority.length > 0) {
+    const joinedPriority = cleanPriority.join("\n\n");
+    if (runnerCommandBytes(joinedPriority) <= maxBytes) {
+      keptPriority = cleanPriority;
+    } else {
+      for (let i = cleanPriority.length - 1; i >= 0; i -= 1) {
+        const item = cleanPriority[i]!;
+        const candidate = [item, ...keptPriority].join("\n\n");
+        if (runnerCommandBytes(candidate) <= maxBytes) {
+          keptPriority.unshift(item);
+        } else {
+          const used =
+            keptPriority.length > 0
+              ? runnerCommandBytes(keptPriority.join("\n\n")) + sepBytes
+              : 0;
+          const tailSlice = truncateKeepingTailWithinEncodedByteBudget(
+            item,
+            maxBytes - used,
+          );
+          if (tailSlice) {
+            const withSlice = [tailSlice, ...keptPriority].join("\n\n");
+            if (runnerCommandBytes(withSlice) <= maxBytes) {
+              keptPriority.unshift(tailSlice);
+            }
+          }
+          break;
+        }
+      }
+      if (keptPriority.length === 0) {
+        return truncateKeepingTailWithinEncodedByteBudget(joinedPriority, maxBytes);
+      }
+      return keptPriority.join("\n\n");
     }
-    if (candidate && runnerCommandBytes(candidate) <= maxBytes) {
-      return candidate;
+  }
+
+  const priorityText = keptPriority.join("\n\n");
+  let remaining =
+    maxBytes - (priorityText ? runnerCommandBytes(priorityText) + sepBytes : 0);
+
+  // Step 2: Fit `wakeContextSections` in order within `remaining`.
+  const keptWake: string[] = [];
+  for (const section of cleanWake) {
+    if (remaining <= 256) break;
+    const cost = runnerCommandBytes(section) + (keptWake.length > 0 ? sepBytes : 0);
+    if (cost <= remaining) {
+      keptWake.push(section);
+      remaining -= cost;
+    } else {
+      const budget = remaining - (keptWake.length > 0 ? sepBytes : 0);
+      const shortened = truncateToEncodedByteBudget(
+        section,
+        budget,
+        SECTION_TRUNCATION_NOTICE,
+      );
+      if (shortened) {
+        keptWake.push(shortened);
+        remaining -= runnerCommandBytes(shortened) + (keptWake.length > 0 ? sepBytes : 0);
+      }
+      break;
     }
-    const base = candidate || fallbackText;
+  }
+
+  const fixedTail = [...keptWake, ...keptPriority];
+  const fixedTailText = fixedTail.join("\n\n");
+
+  // Fast check: does `leadingBrief` + all `droppableHistory` + `fixedTail` fit?
+  let histIdx = 0;
+  const assembleWithHistory = (hist: string[]) =>
+    deduplicateParts([
+      ...(leadingBrief ? [leadingBrief] : []),
+      ...hist,
+      ...fixedTail,
+    ])
+      .join("\n\n")
+      .trim();
+  let candidate = assembleWithHistory(droppableHistory);
+  while (histIdx < droppableHistory.length && runnerCommandBytes(candidate) > maxBytes) {
+    histIdx += 1;
+    candidate = assembleWithHistory(droppableHistory.slice(histIdx));
+  }
+  if (candidate && runnerCommandBytes(candidate) <= maxBytes) {
+    return candidate;
+  }
+
+  // Step 3: Shorten `leadingBrief` to fit ahead of `fixedTailText`.
+  if (!fixedTailText) {
+    const base = leadingBrief || fallbackText;
     return (
       truncateToEncodedByteBudget(base, maxBytes, BRIEF_TRUNCATION_NOTICE) ||
       fallbackText.slice(0, 256)
     );
   }
-
-  // First try fitting brief + history + current trailing instructions together,
-  // dropping oldest history items first.
-  let histIdx = 0;
-  const assembleAll = (hist: string[]) =>
-    deduplicateParts([
-      ...(leadingBrief ? [leadingBrief] : []),
-      ...hist,
-      ...cleanTrailing,
-    ])
-      .join("\n\n")
-      .trim();
-  let candidate = assembleAll(droppableHistory);
-  while (histIdx < droppableHistory.length && runnerCommandBytes(candidate) > maxBytes) {
-    histIdx += 1;
-    candidate = assembleAll(droppableHistory.slice(histIdx));
-  }
-  if (runnerCommandBytes(candidate) <= maxBytes) {
-    return candidate;
-  }
-
-  // History is exhausted and brief + trailingRequired still exceeds maxBytes.
-  // Reserve space for trailingRequired FIRST and shorten leadingBrief to fit!
-  const trailingBytes = runnerCommandBytes(trailingText);
-  if (trailingBytes <= maxBytes) {
-    if (!leadingBrief || leadingBrief === trailingText) {
-      return trailingText;
-    }
-    const separatorBytes = runnerCommandBytes("\n\n");
-    const briefBudget = maxBytes - trailingBytes - separatorBytes;
+  if (leadingBrief && leadingBrief !== fixedTailText) {
+    const briefBudget =
+      maxBytes - runnerCommandBytes(fixedTailText) - sepBytes;
     const shortenedBrief = truncateToEncodedByteBudget(
       leadingBrief,
       briefBudget,
       BRIEF_TRUNCATION_NOTICE,
     );
     if (shortenedBrief) {
-      const combined = `${shortenedBrief}\n\n${trailingText}`;
+      const combined = `${shortenedBrief}\n\n${fixedTailText}`;
       if (runnerCommandBytes(combined) <= maxBytes) {
         return combined;
       }
     }
-    return trailingText;
   }
-
-  // Even trailingRequired alone exceeds maxBytes: keep the newest trailing items
-  // from the end so the latest user instruction or answer is always preserved.
-  const keptFromEnd: string[] = [];
-  for (let i = cleanTrailing.length - 1; i >= 0; i -= 1) {
-    const item = cleanTrailing[i]!;
-    const next = [item, ...keptFromEnd].join("\n\n");
-    if (runnerCommandBytes(next) <= maxBytes) {
-      keptFromEnd.unshift(item);
-    } else {
-      const usedBytes =
-        keptFromEnd.length > 0
-          ? runnerCommandBytes(keptFromEnd.join("\n\n")) + runnerCommandBytes("\n\n")
-          : 0;
-      const remaining = maxBytes - usedBytes;
-      const tailSlice = truncateKeepingTailWithinEncodedByteBudget(item, remaining);
-      if (tailSlice) {
-        const withSlice = [tailSlice, ...keptFromEnd].join("\n\n");
-        if (runnerCommandBytes(withSlice) <= maxBytes) {
-          keptFromEnd.unshift(tailSlice);
-        }
-      }
-      break;
-    }
-  }
-  if (keptFromEnd.length > 0) {
-    return keptFromEnd.join("\n\n");
-  }
-  return truncateKeepingTailWithinEncodedByteBudget(trailingText, maxBytes);
+  return fixedTailText;
 }
 
 export interface BuildAzureFoundryTurnInputOptions {
@@ -468,6 +620,7 @@ export interface BuildAzureFoundryTurnInputOptions {
     identifier: string | null;
     title: string;
     description: string | null;
+    workMode?: string;
   };
   previousIssue?: {
     title: string;
@@ -639,36 +792,47 @@ export function buildAzureFoundryTurnInput(
     resumedCurrentMessages.push(formattedAgentMsg);
   }
 
-  const { leadingWakeNotes, trailingWakeSections } = buildStructuredWakeSections({
-    normalized,
-    rawWake,
-    continuation,
-    interactionResponses: options.interactionResponses,
-    issue: { title: options.issue.title, description: options.issue.description },
-    previousIssue: options.previousIssue,
-    includeAnsweredQuestions: !externalChatQuestionResponseTurn,
-    externalChatQuestionResponseTurn,
-  });
+  const { priorityGuardrailsAndAnswers, wakeContextSections } =
+    buildStructuredWakeSections({
+      normalized,
+      rawWake,
+      continuation,
+      interactionResponses: options.interactionResponses,
+      issue: {
+        title: options.issue.title,
+        description: options.issue.description,
+        workMode: options.issue.workMode,
+      },
+      previousIssue: options.previousIssue,
+      conversationMode: options.conversationMode,
+      includeAnsweredQuestions: !externalChatQuestionResponseTurn,
+      externalChatQuestionResponseTurn,
+    });
 
   const fallbackText =
     taskBrief ?? (options.issue.title.trim() || identifier || "Continue task.");
 
-  const fresh = fitWithinEncodedByteBudget(
-    taskBrief,
-    [...leadingWakeNotes, ...freshPriorMessages],
-    [...freshCurrentMessages, ...trailingWakeSections],
+  const freshPriority = [...priorityGuardrailsAndAnswers, ...freshCurrentMessages];
+  const fresh = assembleBoundedFoundrySide({
+    leadingBrief: taskBrief,
+    droppableHistory: freshPriorMessages,
+    wakeContextSections,
+    priorityRequired: freshPriority,
     fallbackText,
     maxBytes,
-  );
+  });
 
-  const resumedTrailing = [...resumedCurrentMessages, ...trailingWakeSections];
-  const resumed = fitWithinEncodedByteBudget(
-    resumedTrailing.length > 0 ? null : taskBrief,
-    resumedTrailing.length > 0 ? leadingWakeNotes : [],
-    resumedTrailing,
+  const resumedPriority = [...priorityGuardrailsAndAnswers, ...resumedCurrentMessages];
+  const resumedHasEvents =
+    resumedPriority.length > 0 || wakeContextSections.length > 0;
+  const resumed = assembleBoundedFoundrySide({
+    leadingBrief: resumedHasEvents ? null : taskBrief,
+    droppableHistory: [],
+    wakeContextSections,
+    priorityRequired: resumedPriority,
     fallbackText,
     maxBytes,
-  );
+  });
 
   return { fresh, resumed };
 }

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -132,13 +133,19 @@ it("keeps azure_foundry model envelopes with foundryTurnInput within the PRP com
   }
 });
 
-it.each([200_000, 450_000])("starts azure_foundry tasks with a %i-byte description and wake comment without command_payload_too_large", async descBytes => {
-  const hugeDescription = "Specification line with \"quotes\" and <tags>.\n".repeat(Math.ceil(descBytes / 45)).slice(0, descBytes);
+it.each([200_000, 450_000])("starts azure_foundry tasks with a %i-byte description, source-referenced completion contract, and wake comment without command_payload_too_large", async descBytes => {
+  const hugeDescription = "Specification line with \"quotes\" and <tags>.\n".repeat(Math.ceil(descBytes / 45)).slice(0, descBytes).trim();
+  const descDigest = createHash("sha256").update(hugeDescription).digest("hex");
   const latestInstruction = "Latest instruction: validate canary health checks before proceeding.";
   const input = buildNativeExecutionInput({
     companyId: "company", runId: "run", agentId: "agent",
     issue: { id: "issue", identifier: "TASK-3", title: "Large specification rollout", description: hugeDescription, workMode: "standard" },
     taskPrompt: `# TASK-3: Large specification rollout\n\n${hugeDescription}`,
+    turnContext: {
+      version: 1,
+      assignment: { owner: "task_markdown", description: { id: "issue", revision: descDigest } },
+      events: { owner: "wake_prompt", comments: [] },
+    },
     wakePayload: {
       reason: "issue_commented",
       issue: { id: "issue", identifier: "TASK-3", title: "Large specification rollout", description: hugeDescription, workMode: "standard", status: "in_progress" },
@@ -159,8 +166,13 @@ it.each([200_000, 450_000])("starts azure_foundry tasks with a %i-byte descripti
       enablePaperclipMcp: false,
     },
     maxEstimatedSessionCostUsd: 5,
-    completionContract: { id: "contract", sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
-      contract: { revision: "1", objective: "Large specification rollout", criteria: [{ id: "result", requirement: "Complete rollout" }] } },
+    completionContract: {
+      id: "contract",
+      sha256: `sha256:${"a".repeat(64)}`,
+      schemaVersion: "paperclip.run-result.v1",
+      contract: { revision: "1", objective: hugeDescription, criteria: [{ id: "result", requirement: hugeDescription }] },
+      sources: [{ id: "result", source: { kind: "description", id: "issue", revision: descDigest } }],
+    },
     runtimeContext: nativeRuntimeContextFixture(),
   });
   const envelope = buildNativeModelEnvelope(input);
