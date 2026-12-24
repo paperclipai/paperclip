@@ -193,6 +193,10 @@ function registerModuleMocks() {
     secretService: () => mockSecretService,
   }));
 
+  vi.doMock("../services/agent-secret-bindings.js", () => ({
+    assertAgentAuthorizedSecretRefs: vi.fn(async () => undefined),
+  }));
+
   vi.doMock("../services/environments.js", () => ({
     environmentService: () => mockEnvironmentService,
   }));
