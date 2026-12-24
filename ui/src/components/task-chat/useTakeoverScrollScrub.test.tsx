@@ -273,6 +273,75 @@ describe("useTakeoverScrollScrub", () => {
     expect(liveDock()).toBe("520px");
   });
 
+  it("avoids thread-wide CSS variable writes, ResizeObserver layout reads, and subpixel jumps during slow scrolling", async () => {
+    flags.uiRefresh = true;
+    let resize!: (entries?: ResizeObserverEntry[]) => void;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: (entries: ResizeObserverEntry[]) => void) { resize = (entries = []) => callback(entries); }
+      observe() {}
+      disconnect() {}
+    });
+    const styleEl = document.createElement("style");
+    styleEl.textContent = '[data-testid="task-chat-composer-takeover"] { padding: 18px; }';
+    document.head.appendChild(styleEl);
+    try {
+      const { scroller, takeover, dock, thread, body } = mountWithGeometry();
+      const header = takeover.querySelector<HTMLElement>('[data-testid="task-chat-composer-takeover-header"]')!;
+
+      mockGeometry(header, { height: 24 });
+      mockGeometry(takeover, { height: 272.5 });
+      mockGeometry(dock!, { height: 404.5 });
+      mockGeometry(body, { clientHeight: 198.5, scrollHeight: 198.5, height: 198.5 });
+
+      const setPropSpy = vi.spyOn(thread!.style, "setProperty");
+      const cardRectSpy = vi.spyOn(takeover, "getBoundingClientRect");
+      const dockRectSpy = vi.spyOn(dock!, "getBoundingClientRect");
+
+      resize();
+      expect(setPropSpy).toHaveBeenCalledWith("--task-composer-dock-height", "405px");
+      expect(cardRectSpy).toHaveBeenCalled();
+      expect(dockRectSpy).toHaveBeenCalled();
+
+      setPropSpy.mockClear();
+      cardRectSpy.mockClear();
+      dockRectSpy.mockClear();
+
+      for (const dist of [4, 8, 16, 40, 120]) {
+        act(() => {
+          scroller!.scrollTop = 1200 - dist;
+          scroller!.dispatchEvent(new Event("scroll"));
+        });
+        resize([
+          { target: dock!, contentRect: { height: 404.5 - dist } } as unknown as ResizeObserverEntry,
+          { target: takeover, contentRect: { height: 272.5 - dist } } as unknown as ResizeObserverEntry,
+        ]);
+        expect(Number.parseFloat(takeover.style.maxHeight)).toBeCloseTo(272.5 - dist, 2);
+        expect(takeover.style.paddingLeft).toBe("18px");
+      }
+
+      expect(setPropSpy).not.toHaveBeenCalledWith("--task-composer-dock-height", expect.anything());
+      expect(cardRectSpy).not.toHaveBeenCalled();
+      expect(dockRectSpy).not.toHaveBeenCalled();
+
+      const scrollBtn = document.createElement("button");
+      act(() => {
+        scroller!.after(scrollBtn);
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(Number.parseFloat(scrollBtn.style.getPropertyValue("--task-composer-dock-height"))).toBeCloseTo(285, 0);
+
+      resize([
+        { target: dock!, contentRect: { height: 404.5 - 120 + 80 } } as unknown as ResizeObserverEntry,
+        { target: takeover, contentRect: { height: 272.5 - 120 } } as unknown as ResizeObserverEntry,
+      ]);
+      expect(thread!.style.getPropertyValue("--task-takeover-resting-dock-height")).toBe("485px");
+    } finally {
+      styleEl.remove();
+    }
+  });
+
   it("lets tall scrollable desktop takeover cards scroll internally before forwarding wheel to the thread", () => {
     const { scroller, takeover } = mountWithGeometry();
     takeover.style.overflowY = "auto";

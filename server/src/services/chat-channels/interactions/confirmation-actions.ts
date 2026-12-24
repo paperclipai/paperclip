@@ -50,6 +50,7 @@ import {
 import { projectSafeChatPublication } from "../../chat-publication-projection.js";
 
 import { issueThreadInteractionService } from "../../issue-thread-interactions.js";
+import { HttpError } from "../../../errors.js";
 
 import type { EndpointRecord, EndpointRow } from "../runtime-types.js";
 import type { ActionEvent } from "chat";
@@ -286,6 +287,15 @@ export function createChatConfirmationActions(db: Db, options: ChatConfirmationO
           return;
         }
         return deny(safelyKnown);
+      }
+      if (error instanceof HttpError && error.status === 403) {
+        return deny(safelyKnown);
+      }
+      if (error instanceof HttpError && error.status === 422) {
+        await sendSelectionValidationNotice(
+          error.message || "That selection could not be saved.",
+        );
+        return;
       }
       throw error;
     }

@@ -623,12 +623,12 @@ Content-Type: multipart/form-data
 
 Multipart form fields:
 
-- `file` (required): Binary file upload bounded by `PAPERCLIP_ATTACHMENT_MAX_BYTES` (`10 MB` default). Missing `file` returns `400`; empty uploads (`0` bytes) return `422` (`{ "error": "Attachment is empty" }`).
+- `file` (required): Binary file upload streamed through a bounded disk spool to object storage. Uploads are bounded by `PAPERCLIP_ATTACHMENT_MAX_BYTES` (`1 GB` default); `image/svg+xml` sanitization is capped at `10 MB`; video uploads (`video/*`) also honor `PAPERCLIP_VIDEO_ATTACHMENT_MAX_BYTES` (defaulting to at least `PAPERCLIP_ATTACHMENT_MAX_BYTES`, `1 GB`). Missing `file` returns `400`; empty uploads (`0` bytes) return `422` (`{ "error": "Attachment is empty" }`); oversized uploads return `422`; when the shared upload spool is at capacity, the route returns `429` with `Retry-After: 5` and `{ "error": "...", "code": "upload_spool_busy" }`.
 - `issueCommentId` (optional): UUID of an existing comment on `{issueId}` to link the attachment to (`404` when the comment is missing or deleted; `422` when it belongs to another issue or company).
 
 Content-type validation and SVG sanitization:
 
-- Allowed MIME types are governed by `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES` (comma-separated exact MIME types or `*` / `type/*` / `prefix.*` wildcards; defaults to `image/png`, `image/jpeg`, `image/jpg`, `image/webp`, `image/gif`, `application/pdf`, `text/plain`, `text/csv`, `application/json`, common Office/OpenDocument types, and common chat audio types), plus `image/svg+xml`.
+- Allowed MIME types are governed by `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES` (comma-separated exact MIME types or `*` / `type/*` / `prefix.*` wildcards; defaults to `image/png`, `image/jpeg`, `image/jpg`, `image/webp`, `image/gif`, `application/pdf`, `text/plain`, `text/csv`, `application/json`, common Office/OpenDocument types, common chat audio types, and common video types including `video/mp4`, `video/webm`, `video/quicktime`, `video/x-m4v`, and `video/3gpp`), plus `image/svg+xml`.
 - Generic binary uploads (`application/octet-stream` or `binary/octet-stream`) infer known MIME types from the uploaded filename extension when that inferred type is permitted.
 - Disallowed content types return `422` (`{ "error": "Unsupported file type: <contentType>" }`).
 - `image/svg+xml` uploads are sanitized before storage (removing `<script>`, event-handler attributes, `<foreignObject>`, external references, and unsafe URLs), so stored SVG bytes and `byteSize` may differ from the raw uploaded input. Malformed or unsanitizable SVGs return `422` (`{ "error": "SVG could not be sanitized" }`).

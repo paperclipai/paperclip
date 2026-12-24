@@ -166,7 +166,7 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   expect(finish).toBeDefined();
   expect(block).toBeDefined();
   expect(humanInput).toBeDefined();
-  expect(finish!.description).toBe("Report completed work, work requiring review, or an explicit wait.");
+  expect(finish!.description).toBe("Report completed work, an explicit approval or named reviewer handoff, or an explicit wait.");
   expect(block!.description?.endsWith(".")).toBe(true);
   expect(Buffer.byteLength(JSON.stringify(finish), "utf8")).toBeLessThan(2_500);
   expect(Buffer.byteLength(JSON.stringify(block), "utf8")).toBeLessThan(2_500);

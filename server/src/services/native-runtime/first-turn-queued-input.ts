@@ -1,12 +1,9 @@
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
-import type { SourceTrustMetadata } from "@paperclipai/shared";
-
 import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
-import { sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { PROVIDER_TURN_ACCEPTED_EVENT_TYPES } from "./provider-attempt-outcome.js";
 
 /**
@@ -194,7 +191,6 @@ async function readQueuedMessages(
   if (input.commentIds.length === 0) return [];
   const rows = await tx.select({
     id: issueComments.id, body: issueComments.body, createdAt: issueComments.createdAt,
-    sourceTrust: issueComments.sourceTrust,
   }).from(issueComments).where(and(inArray(issueComments.id, input.commentIds), firstTurnEligibleComment(input)));
   const delivered = input.excludeDelivered
     ? await deliveredQueuedCommentIds(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId,
@@ -204,8 +200,7 @@ async function readQueuedMessages(
   return input.commentIds.flatMap((id) => {
     const row = byId.get(id);
     if (!row || delivered.has(id)) return [];
-    const safe = sanitizeQuarantinedCommentForHigherTrust({ ...row, sourceTrust: row.sourceTrust as SourceTrustMetadata | null });
-    return [{ id, body: safe.body, createdAt: row.createdAt }];
+    return [{ id, body: row.body, createdAt: row.createdAt }];
   });
 }
 

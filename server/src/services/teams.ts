@@ -361,11 +361,12 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
       db
         .select({
           teamId: teamMembers.teamId,
+          subjectType: teamMembers.subjectType,
           count: sql<number>`count(*)::int`,
         })
         .from(teamMembers)
         .where(and(eq(teamMembers.companyId, companyId), inUuidArray(teamMembers.teamId, teamIds)))
-        .groupBy(teamMembers.teamId),
+        .groupBy(teamMembers.teamId, teamMembers.subjectType),
       principal
         ? db
             .select({
@@ -384,15 +385,26 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
         : Promise.resolve([]),
     ]);
 
-    const countByTeam = new Map(countRows.map((row) => [row.teamId, row.count]));
+    const countsByTeam = new Map<string, { humanCount: number; agentCount: number }>();
+    for (const row of countRows) {
+      const entry = countsByTeam.get(row.teamId) ?? { humanCount: 0, agentCount: 0 };
+      if (row.subjectType === "user") entry.humanCount += row.count;
+      else if (row.subjectType === "agent") entry.agentCount += row.count;
+      countsByTeam.set(row.teamId, entry);
+    }
     const roleByTeam = new Map(actorMemberRows.map((row) => [row.teamId, row.role]));
 
-    return rows.map((row) => ({
-      ...row,
-      memberCount: countByTeam.get(row.id) ?? 0,
-      currentActorRole: roleByTeam.get(row.id) ?? null,
-      ...(breakGlassIds?.has(row.id) ? { breakGlass: true } : {}),
-    }));
+    return rows.map((row) => {
+      const counts = countsByTeam.get(row.id) ?? { humanCount: 0, agentCount: 0 };
+      return {
+        ...row,
+        memberCount: counts.humanCount + counts.agentCount,
+        humanCount: counts.humanCount,
+        agentCount: counts.agentCount,
+        currentActorRole: roleByTeam.get(row.id) ?? null,
+        ...(breakGlassIds?.has(row.id) ? { breakGlass: true } : {}),
+      };
+    });
   }
 
   return {
@@ -541,6 +553,8 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
       return {
         ...created,
         memberCount: principal ? 1 : 0,
+        humanCount: principal?.subjectType === "user" ? 1 : 0,
+        agentCount: principal?.subjectType === "agent" ? 1 : 0,
         currentActorRole: principal ? "lead" : null,
       };
     },

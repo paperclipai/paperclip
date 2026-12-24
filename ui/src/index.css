@@ -3394,17 +3394,23 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
 }
 
 /* Inline issue references in markdown: no pill chrome, just a status icon
-   beside the link label — keeps the pair from splitting across lines. */
+   beside the link label. Allow long labels to wrap inside narrow mobile and
+   task containers while the leading icon stays attached to the first token. */
 .paperclip-markdown-issue-ref {
   display: inline;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* External object URL decorations follow the same pattern: the host renders
-   the icon prefix, the link text is left untouched (Postel's Law). */
+   the icon prefix, the link text is left untouched (Postel's Law) and wraps
+   naturally inside narrow containers. */
 .paperclip-markdown-external-ref {
   display: inline;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* Optional link enrichment uses the same semantic status vocabulary in each theme. */
