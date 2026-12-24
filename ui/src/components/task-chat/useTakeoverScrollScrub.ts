@@ -35,6 +35,16 @@ function formatPx(value: number): string {
   return `${Math.round(value * 100) / 100}px`;
 }
 
+function entryBlockHeight(entry: ResizeObserverEntry | undefined): number | null {
+  if (!entry) return null;
+  const borderBox = Array.isArray(entry.borderBoxSize) ? entry.borderBoxSize[0] : entry.borderBoxSize;
+  if (borderBox && Number.isFinite(borderBox.blockSize) && borderBox.blockSize > 0) {
+    return borderBox.blockSize;
+  }
+  const rectH = entry.contentRect?.height;
+  return Number.isFinite(rectH) && rectH > 0 ? rectH : null;
+}
+
 function findScrollToBottomButton(scroller: HTMLElement | null): HTMLElement | null {
   let sibling = scroller?.nextElementSibling ?? null;
   while (sibling) {
@@ -393,11 +403,36 @@ export function useTakeoverScrollScrub({
 
     let lastOtherHeight = -1;
     let availableRoom: number | undefined;
-    const measureResting = () => {
+    const syncScrollButtonHeight = () => {
+      const p = progressRef.current;
+      if (p <= 0.001 || p >= COMPACT_THRESHOLD || restingDockHeightRef.current <= 0) return;
+      const scrollBtn = findScrollToBottomButton(scroller);
+      if (!scrollBtn) return;
+      const liveDockH = Math.max(0, restingDockHeightRef.current - p * shrinkRangeRef.current);
+      scrollBtn.style.setProperty("--task-composer-dock-height", formatPx(liveDockH));
+    };
+
+    const measureResting = (entries?: ResizeObserverEntry[]) => {
       const p = progressRef.current;
       const expanded = !optsRef.current.manualCollapsed && p <= 0.001;
       const midScrub = !optsRef.current.manualCollapsed && p > 0.001 && p < COMPACT_THRESHOLD;
-      if (midScrub) return;
+      if (midScrub) {
+        if (!entries || entries.length === 0) return;
+        const dockEntry = entries.find((entry) => entry.target === dock);
+        const entryDockH = entryBlockHeight(dockEntry);
+        if (entryDockH === null || lastOtherHeight < 0) return;
+        const expectedCardH = lerp(expandedCardHeightRef.current, compactCardHeightRef.current, p);
+        const estimatedOtherH = Math.round(entryDockH - expectedCardH);
+        if (Math.abs(estimatedOtherH - lastOtherHeight) <= 1) return;
+        lastOtherHeight = estimatedOtherH;
+        const spacer = Math.round(expandedCardHeightRef.current + estimatedOtherH);
+        if (spacer > 0 && spacer !== restingDockHeightRef.current) {
+          restingDockHeightRef.current = spacer;
+          thread.style.setProperty("--task-takeover-resting-dock-height", `${spacer}px`);
+          syncScrollButtonHeight();
+        }
+        return;
+      }
 
       const cardHeight = takeoverEl.getBoundingClientRect().height;
       const dockHeight = dock.getBoundingClientRect().height;
@@ -648,9 +683,19 @@ export function useTakeoverScrollScrub({
       }
     };
 
-    const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measureResting);
+    const resizeObserver = typeof ResizeObserver === "undefined"
+      ? null
+      : new ResizeObserver((entries) => measureResting(entries));
     resizeObserver?.observe(dock);
     resizeObserver?.observe(scroller);
+
+    const scrollerParent = scroller.parentElement;
+    const mutationObserver = typeof MutationObserver === "undefined" || !scrollerParent
+      ? null
+      : new MutationObserver(() => syncScrollButtonHeight());
+    if (scrollerParent) {
+      mutationObserver?.observe(scrollerParent, { childList: true });
+    }
 
     scroller.addEventListener("scroll", onScroll, { passive: true });
     takeoverEl.addEventListener("wheel", onWheel, { passive: false });
@@ -671,6 +716,7 @@ export function useTakeoverScrollScrub({
     return () => {
       clearFocusExpandTimer();
       resizeObserver?.disconnect();
+      mutationObserver?.disconnect();
       scroller.removeEventListener("scroll", onScroll);
       takeoverEl.removeEventListener("wheel", onWheel);
       takeoverEl.removeEventListener("touchstart", onTouchStart);
