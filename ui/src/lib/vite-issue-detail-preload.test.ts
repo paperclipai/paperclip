@@ -159,6 +159,13 @@ it.each([
   ["/ACME/issues", "?status=todo", STREAMLINED_MINE_STORAGE],
   ["/ACME/issues", "", {
     [TASKS_BARE_ROUTE_CONTEXT_KEY]: JSON.stringify({ userId: "user-1", mode: "coordinator" }),
+    "paperclip.selectedCompanyId": "comp-1",
+  }],
+  ["/ACME/issues", "", {
+    [TASKS_BARE_ROUTE_CONTEXT_KEY]: JSON.stringify({ userId: "user-1", mode: "streamlined" }),
+  }],
+  ["/ACME/issues", "", {
+    [TASKS_BARE_ROUTE_CONTEXT_KEY]: JSON.stringify({ userId: "user-1", mode: "coordinator" }),
     "paperclip:task-list-view:v1:coordinator:user-1": "inbox",
   }],
 ])("starts the early Mine snapshot fetch on bare %s%s when active workspace stored view resolves to Mine", (pathname, search, storageEntries) => {

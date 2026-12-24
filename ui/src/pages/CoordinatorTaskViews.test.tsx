@@ -58,7 +58,33 @@ describe("CoordinatorTaskViews redirect & view switching", () => {
     container.remove();
   });
 
-  it("redirects /TST/issues without a view param to ?view=all without hook-order errors", async () => {
+  it("redirects /TST/issues without a view param to ?view=mine for new users without hook-order errors", async () => {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/TST/issues"]}>
+            <Routes>
+              <Route
+                path="/:companyPrefix/issues"
+                element={
+                  <>
+                    <LocationDisplay />
+                    <CoordinatorTaskViews />
+                  </>
+                }
+              />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(container.querySelector('[data-testid="location"]')?.textContent).toBe("/TST/issues?view=mine");
+    expect(container.querySelector('[data-testid="mock-inbox"]')?.getAttribute("data-tab")).toBe("mine");
+  });
+
+  it("preserves a saved ?view=all preference when returning to /TST/issues", async () => {
+    localStorage.setItem(JSON.stringify(["paperclip:coordinator-task-view:v2", "company-1", "user-1"]), "all");
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
