@@ -1411,15 +1411,40 @@ describeEmbeddedPostgres("low-trust task privacy enforcement (PAP-14483)", { con
       ]),
     );
 
-    // Already-restricted DB with quarantined record strips standard-trust agent and non-human role readers
+    // Already-restricted DB with quarantined record converts standard-trust agent and non-human role readers into explicit denies
     const restrictedPerms = await db
       .select()
       .from(recordDatabasePermissions)
       .where(eq(recordDatabasePermissions.databaseId, restrictedQuarantinedDb!.id));
-    expect(restrictedPerms).toHaveLength(1);
-    expect(restrictedPerms[0]).toMatchObject({
-      principalType: "agent",
-      principalId: fixture.lowTrustA.id,
-    });
+    expect(restrictedPerms).toHaveLength(3);
+    expect(restrictedPerms).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          principalType: "agent",
+          principalId: fixture.standardAgent.id,
+          canRead: false,
+          canCreate: false,
+          canUpdate: false,
+          canDelete: false,
+          canManageSchema: false,
+        }),
+        expect.objectContaining({
+          principalType: "role",
+          principalId: "agent",
+          canRead: false,
+          canCreate: false,
+          canUpdate: false,
+          canDelete: false,
+          canManageSchema: false,
+        }),
+        expect.objectContaining({
+          principalType: "agent",
+          principalId: fixture.lowTrustA.id,
+          canRead: true,
+          canCreate: true,
+          canUpdate: true,
+        }),
+      ]),
+    );
   }, 20_000);
 });

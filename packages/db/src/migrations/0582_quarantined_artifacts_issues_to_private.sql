@@ -1,4 +1,4 @@
--- paperclip:migration-compat online_compatible: Previous release already supports visibility='private', privacy_root_issue_id/privacy_parent_issue_id, issue_access_grants, record_databases.access_mode='restricted', and record_database_permissions without dropping source_trust; UPDATE/INSERT/DELETE only touches the sparse subset of tasks and record databases containing legacy quarantined content with short row locks and is idempotent.
+-- paperclip:migration-compat online_compatible: Previous release already supports visibility='private', privacy_root_issue_id/privacy_parent_issue_id, issue_access_grants, record_databases.access_mode='restricted', and record_database_permissions without dropping source_trust; UPDATE/INSERT only touches the sparse subset of tasks and record databases containing legacy quarantined content with short row locks and is idempotent.
 -- Phase 2: Idempotently convert open tasks containing any legacy quarantined
 -- comment, document, document annotation comment, or work product (plus their
 -- open descendants) to private tasks before read-redaction is removed, clear or
@@ -285,7 +285,12 @@ WHERE g."issue_id" = i."id"
   AND NOT EXISTS (
     SELECT 1
     FROM "agents" a
-    WHERE a."id"::text = g."subject_id"
+    WHERE a."id" = (
+        CASE
+          WHEN g."subject_id" ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            THEN g."subject_id"::uuid
+        END
+      )
       AND a."company_id" = i."company_id"
       AND (
         a."permissions"->>'trustPreset' = 'low_trust_review'
@@ -381,7 +386,14 @@ SELECT
 FROM "db_perm_candidates"
 ON CONFLICT ("database_id", "principal_type", "principal_id") DO NOTHING;
 --> statement-breakpoint
-DELETE FROM "record_database_permissions" p
+UPDATE "record_database_permissions" p
+SET
+  "can_read" = false,
+  "can_create" = false,
+  "can_update" = false,
+  "can_delete" = false,
+  "can_manage_schema" = false,
+  "updated_at" = now()
 WHERE p."can_read" = true
   AND EXISTS (
     SELECT 1
@@ -396,7 +408,12 @@ WHERE p."can_read" = true
       AND NOT EXISTS (
         SELECT 1
         FROM "agents" a
-        WHERE a."id"::text = p."principal_id"
+        WHERE a."id" = (
+            CASE
+              WHEN p."principal_id" ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                THEN p."principal_id"::uuid
+            END
+          )
           AND a."company_id" = p."company_id"
           AND (
             a."permissions"->>'trustPreset' = 'low_trust_review'
