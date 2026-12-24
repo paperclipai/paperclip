@@ -271,6 +271,13 @@ describe("agent routes adapter validation: runner rollout and upgrades", () => {
     const { resolvePaperclipRunnerNativeProviderInput } = await import("../services/native-runtime/provider-profile.js");
     expect(resolvePaperclipRunnerNativeProviderInput({ backend: "cursor_cloud_api", adapterConfig: resaved.body.adapterConfig }))
       .toMatchObject({ provider: "cursor_cloud", model: config.model, cursorCloud: { repos: [{ url: config.repoUrl, startingRef: "feature" }] } });
+
+    // Even a direct PATCH omitting `runner` that passes a non-null defaultEnvironmentId
+    // on a ProviderApiPlacement agent must keep defaultEnvironmentId null.
+    const envPatchAttempt = await requestApp(app, baseUrl => request(baseUrl).patch(`/api/agents/${existing.id}`)
+      .send({ defaultEnvironmentId: "33333333-3333-4333-8333-333333333333" }));
+    expect(envPatchAttempt.status, JSON.stringify(envPatchAttempt.body)).toBe(200);
+    expect(envPatchAttempt.body.defaultEnvironmentId).toBeNull();
   });
 
   it.each(["dotAttachmentAccess", "dotWorkspaceAccess", "dotBindingId", "homeMode"])("refuses an agent granting itself the operator-owned setting %s", async key => {

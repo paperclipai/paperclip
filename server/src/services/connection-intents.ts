@@ -37,6 +37,7 @@ import {
   chatEndpoints,
   companies,
   toolConnections,
+  toolConnectionInstalls,
   connectionGrants,
   toolCatalogEntries,
   toolProfiles,
@@ -49,6 +50,7 @@ import {
   issueThreadInteractions,
   issueComments,
   issues,
+  projects,
 } from "@paperclipai/db";
 import {
   APP_STORE_DEFINITIONS,
@@ -85,6 +87,90 @@ import { toolAccessPolicyService } from "./tool-access-policy.js";
 import { captureRunIdentity } from "./run-identity.js";
 import { resolveManagedGitHubIdentitySelection } from "./git-credentials.js";
 import { restConnectorFor } from "./connectors/rest-registry.js";
+import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
+import { inUuidArray } from "../database-id-filter.js";
+
+function isLowTrustContext(input: {
+  companyId: string;
+  agent?: { companyId?: string | null; permissions?: unknown } | null;
+  project?: { companyId?: string | null; executionWorkspacePolicy?: unknown } | null;
+  issue?: { companyId?: string | null; executionPolicy?: unknown } | null;
+  run?: { companyId?: string | null; executionPolicy?: unknown } | null;
+}): boolean {
+  const trust = resolveCoreTrustPreset({
+    companyId: input.companyId,
+    agent: input.agent,
+    project: input.project,
+    issue: input.issue,
+    run: input.run,
+  });
+  return trust.kind === "low_trust_review" || trust.kind === "denied";
+}
+
+async function resolveIntentLowTrust(
+  dbClient: Pick<Db, "select">,
+  input: {
+    companyId: string;
+    agentId: string;
+    issue: { companyId?: string | null; projectId?: string | null; executionPolicy?: unknown } | null;
+    sourceRunId?: string | null;
+  },
+): Promise<boolean> {
+  const [agent, project, run] = await Promise.all([
+    dbClient
+      .select({ id: agents.id, companyId: agents.companyId, permissions: agents.permissions })
+      .from(agents)
+      .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)))
+      .then((rows) => rows[0] ?? null),
+    input.issue?.projectId
+      ? dbClient
+          .select({ id: projects.id, companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy })
+          .from(projects)
+          .where(and(eq(projects.id, input.issue.projectId), eq(projects.companyId, input.companyId)))
+          .then((rows) => rows[0] ?? null)
+      : Promise.resolve(null),
+    input.sourceRunId
+      ? dbClient
+          .select({
+            id: heartbeatRuns.id,
+            companyId: heartbeatRuns.companyId,
+            executionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot} -> 'executionPolicy'`,
+          })
+          .from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.companyId, input.companyId)))
+          .then((rows) => rows[0] ?? null)
+      : Promise.resolve(null),
+  ]);
+  return isLowTrustContext({
+    companyId: input.companyId,
+    agent,
+    project,
+    issue: input.issue,
+    run,
+  });
+}
+
+function lowTrustCompanyWideConnectionMessage(serviceName: string): string {
+  return `You can't grant a low-trust agent access to a company-wide connection. Instead, create a dedicated ${serviceName} connection and assign it explicitly to this agent.`;
+}
+
+async function companyWideConnectionIds(
+  dbClient: Pick<Db, "select">,
+  companyId: string,
+  connectionIds: readonly string[],
+): Promise<Set<string>> {
+  if (connectionIds.length === 0) return new Set();
+  const rows = await dbClient
+    .select({ connectionId: toolConnectionInstalls.connectionId })
+    .from(toolConnectionInstalls)
+    .where(and(
+      eq(toolConnectionInstalls.companyId, companyId),
+      inUuidArray(toolConnectionInstalls.connectionId, [...connectionIds]),
+      eq(toolConnectionInstalls.targetType, "company"),
+      eq(toolConnectionInstalls.targetId, companyId),
+    ));
+  return new Set(rows.map((row) => row.connectionId));
+}
 
 type ConnectionRunClaims = Pick<RuntimeToolsTokenClaims, "sub" | "company_id" | "run_id" | "responsible_user_id">;
 type SavedChatSetup = NonNullable<ConnectionIntentInteraction["payload"]["savedSetup"]>;
@@ -313,10 +399,12 @@ function createConnectionIntentService(db: Db) {
       db.select({
         id: issues.id,
         companyId: issues.companyId,
+        projectId: issues.projectId,
         status: issues.status,
         assigneeAgentId: issues.assigneeAgentId,
+        executionPolicy: issues.executionPolicy,
       }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).then((rows) => rows[0] ?? null),
-      db.select({ id: agents.id, companyId: agents.companyId, name: agents.name })
+      db.select({ id: agents.id, companyId: agents.companyId, name: agents.name, permissions: agents.permissions })
         .from(agents)
         .where(and(eq(agents.id, run.agentId), eq(agents.companyId, run.companyId)))
         .then((rows) => rows[0] ?? null),
@@ -342,7 +430,21 @@ function createConnectionIntentService(db: Db) {
     if (issue.status === "done" || issue.status === "cancelled") {
       throw conflict("Connection requests cannot be created on a closed task");
     }
-    return { run, issue, agent };
+    const project = issue.projectId
+      ? await db
+          .select({ id: projects.id, companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy })
+          .from(projects)
+          .where(and(eq(projects.id, issue.projectId), eq(projects.companyId, run.companyId)))
+          .then((rows) => rows[0] ?? null)
+      : null;
+    const lowTrust = isLowTrustContext({
+      companyId: run.companyId,
+      agent,
+      project,
+      issue,
+      run: { companyId: run.companyId, executionPolicy: snapshot?.executionPolicy ?? null },
+    });
+    return { run, issue, agent, project, lowTrust };
   }
 
   async function connectionInventory(companyId: string) {
@@ -417,6 +519,7 @@ function createConnectionIntentService(db: Db) {
     serviceSlug: string;
     purpose?: "ai" | "channel";
     sourceRunId?: string | null;
+    lowTrust?: boolean;
     agentSetup?: true;
     agentSetupOperationId?: string;
     /** Discovery reads the agent row once for all of its AI services. */
@@ -449,7 +552,12 @@ function createConnectionIntentService(db: Db) {
       );
     }
     if (matching.length === 0) return null;
-    const effective = await access.getConnectionAssignmentsForAgent(input.companyId, input.agentId, matching.map(connection => connection.id));
+    const effective = await access.getConnectionAssignmentsForAgent(
+      input.companyId,
+      input.agentId,
+      matching.map(connection => connection.id),
+      input.lowTrust ? { lowTrust: true } : undefined,
+    );
     const installedIds = new Set(effective.installedConnections.map((connection) => connection.id));
     const permittedIds = new Set(effective.allowedConnectionIds);
     const usable = (connection: ToolConnection | undefined) => connection
@@ -736,7 +844,7 @@ function createConnectionIntentService(db: Db) {
   async function searchResults(claims: ConnectionRunClaims, query: string, options: { retryProviderChoice?: boolean },
     pendingManagement: PendingManagement, signal?: AbortSignal): Promise<ConnectionsSearchResult> {
     signal?.throwIfAborted();
-    const { run, agent, issue } = await loadRunContext(claims);
+    const { run, agent, issue, lowTrust } = await loadRunContext(claims);
     signal?.throwIfAborted();
     const settings = await instanceSettingsService(db).getExperimental();
     const [company] = await db.select({ prefix: companies.issuePrefix }).from(companies).where(eq(companies.id, run.companyId));
@@ -865,7 +973,7 @@ function createConnectionIntentService(db: Db) {
     function deniedForService(service: string) {
       const previous = denials.get(service);
       if (previous) return previous;
-      effectiveAssignments ??= access.getEffectiveToolAssignmentsForAgent(run.companyId, agent.id);
+      effectiveAssignments ??= access.getEffectiveToolAssignmentsForAgent(run.companyId, agent.id, lowTrust ? { lowTrust: true } : undefined);
       const denial = administrativeDenial(run.companyId, agent.id, service, inventory, effectiveAssignments);
       denials.set(service, denial);
       return denial;
@@ -917,7 +1025,7 @@ function createConnectionIntentService(db: Db) {
       if (definition && !matching.length && yieldsToAggregators(definition)) yieldingServices.add(service);
       const ready = await usableConnectionForAgent({ companyId: run.companyId, agentId: agent.id,
         responsibleUserId: userId, serviceSlug: service, purpose: aiOnly ? "ai" : service === "agentmail" ? "channel" : undefined,
-        discovery: { matching, grantsByConnection }, agentRow: discoveryAgentRow });
+        lowTrust, discovery: { matching, grantsByConnection }, agentRow: discoveryAgentRow });
       const denied = !aiOnly && !ready && matching.length > 0 && await deniedForService(service);
       // Management capability and tool-access summaries cost several
       // authorization reads per method. Only returned results need them, so
@@ -1064,7 +1172,7 @@ function createConnectionIntentService(db: Db) {
           const app = await resolveService(provider, run.companyId, userId, agent.id, undefined, { settings });
           if (!app.available || !app.methods.length) continue;
           const providerConnections = serviceConnections.get(provider);
-          const ready = await usableConnectionForAgent({ companyId: run.companyId, agentId: agent.id, responsibleUserId: userId, serviceSlug: provider, inventory,
+          const ready = await usableConnectionForAgent({ companyId: run.companyId, agentId: agent.id, responsibleUserId: userId, serviceSlug: provider, lowTrust, inventory,
             discovery: providerConnections ? { matching: providerConnections.matching, grantsByConnection } : undefined });
           alternatives.push({
             service: `via:${provider}:${targetService}`, name: `${targetName} through ${app.name}`,
@@ -1276,6 +1384,7 @@ function createConnectionIntentService(db: Db) {
       throw unprocessable(`Connection service ${serviceSlug} is not available`);
     }
     let accessRequest: ConnectionIntentInteraction["payload"]["accessRequest"];
+    const lowTrustRequester = context.lowTrust;
     if (!options.purpose) {
       const inventory = await connectionInventory(context.run.companyId);
       const matching = inventory.connections.filter(connection =>
@@ -1283,12 +1392,20 @@ function createConnectionIntentService(db: Db) {
         && (!options.connectionId || connection.id === options.connectionId)
         && connection.connectionPurpose !== "ai" && connection.status === "active" && connection.enabled
         && !isToolConnectionAttentionHealth(connection.healthStatus));
-      const eligible = (await Promise.all(matching.map(async connection => {
-        const { grants } = await access.listConnectionGrants(connection.id, context.run.companyId);
-        return grants.some(grant => grant.status === "active" && (
-          grant.kind === "organization" || grant.subjectUserId === context.run.responsibleUserId
-          || (grant.kind === "agent" && grant.subjectAgentId === context.agent.id))) ? connection : null;
-      }))).filter((connection): connection is ToolConnection => Boolean(connection));
+      const companyWideIds = lowTrustRequester
+        ? await companyWideConnectionIds(db, context.run.companyId, matching.map(connection => connection.id))
+        : new Set<string>();
+      if (lowTrustRequester && options.connectionId && companyWideIds.has(options.connectionId)) {
+        throw conflict(lowTrustCompanyWideConnectionMessage(app.name));
+      }
+      const eligible = (await Promise.all(matching
+        .filter(connection => !companyWideIds.has(connection.id))
+        .map(async connection => {
+          const { grants } = await access.listConnectionGrants(connection.id, context.run.companyId);
+          return grants.some(grant => grant.status === "active" && (
+            grant.kind === "organization" || grant.subjectUserId === context.run.responsibleUserId
+            || (grant.kind === "agent" && grant.subjectAgentId === context.agent.id))) ? connection : null;
+        }))).filter((connection): connection is ToolConnection => Boolean(connection));
       if (options.connectionId && !eligible.length) throw notFound("The saved connection is not eligible for this request");
       if (eligible.length === 1) {
         const connection = eligible[0]!;
@@ -1301,7 +1418,11 @@ function createConnectionIntentService(db: Db) {
           const availableNames = catalog.map(tool => tool.toolName).sort();
           throw unprocessable(`A requested tool is not in this connection's active catalog. Available indexed tool names (first ${Math.min(20, availableNames.length)} of ${availableNames.length}): ${JSON.stringify(availableNames.slice(0, 20))}. Request only the needed exact names with connection_request. No access was granted.`);
         }
-        const effective = await access.getEffectiveToolAssignmentsForAgent(context.run.companyId, context.agent.id);
+        const effective = await access.getEffectiveToolAssignmentsForAgent(
+          context.run.companyId,
+          context.agent.id,
+          lowTrustRequester ? { lowTrust: true } : undefined,
+        );
         const installed = effective.installedConnections.some(item => item.id === connection.id);
         // Without toolNames the agent is asking whether it can use the service at all.
         // Existing scoped access answers that; only named tools can request more.
@@ -1328,6 +1449,7 @@ function createConnectionIntentService(db: Db) {
       serviceSlug: app.slug,
       purpose: options.purpose,
       sourceRunId: context.run.id,
+      lowTrust: lowTrustRequester,
       ...(options.agentSetup ? { agentSetup: true as const, agentSetupOperationId: options.agentSetupOperationId } : {}),
     });
     if (ready && !accessRequest && (!options.connectionId || ready.id === options.connectionId)) {
@@ -1342,7 +1464,17 @@ function createConnectionIntentService(db: Db) {
     }
     // Missing profile entries can be reviewed in a scoped access card. Acceptance
     // still revalidates every tool and refuses explicit policy denials.
-    if (!options.purpose && !accessRequest && await administrativeDenial(context.run.companyId, context.agent.id, app.slug, await connectionInventory(context.run.companyId))) {
+    if (!options.purpose && !accessRequest && await administrativeDenial(
+      context.run.companyId,
+      context.agent.id,
+      app.slug,
+      await connectionInventory(context.run.companyId),
+      access.getEffectiveToolAssignmentsForAgent(
+        context.run.companyId,
+        context.agent.id,
+        lowTrustRequester ? { lowTrust: true } : undefined,
+      ),
+    )) {
       throw forbidden("This agent has no permitted actions for this service. Ask an administrator to review tool permissions; reconnecting will not remove a denial.");
     }
     const outcomeId = context.run.contextSnapshot?.interactionId;
@@ -1500,14 +1632,24 @@ function createConnectionIntentService(db: Db) {
     const aiAccountsPromise = payload.purpose === "ai"
       ? aiConnectionService(db).list(loaded.issue.companyId, loaded.interaction.addresseeUserId!)
       : Promise.resolve([]);
+    const lowTrustPromise = payload.purpose === "ai"
+      ? Promise.resolve(false)
+      : resolveIntentLowTrust(db, {
+          companyId: loaded.issue.companyId,
+          agentId: payload.requestingAgentId,
+          issue: loaded.issue,
+          sourceRunId: loaded.interaction.sourceRunId,
+        });
     // Attach no-op rejection handlers so throwing 409 on a missing managed AI
     // binding never leaks an unhandled rejection from the parallel reads.
     void inventoryPromise.catch(() => undefined);
     void aiAccountsPromise.catch(() => undefined);
+    void lowTrustPromise.catch(() => undefined);
 
     const managed = await loadManagedAi();
     if (payload.purpose === "ai" && !managed) throw conflict("The agent’s AI configuration changed. Start a new execution.");
-    const [inventory, aiAccounts] = await Promise.all([inventoryPromise, aiAccountsPromise]);
+    const [inventory, aiAccounts, resolvedLowTrust] = await Promise.all([inventoryPromise, aiAccountsPromise, lowTrustPromise]);
+    const requestedAgentLowTrust = !managed && resolvedLowTrust;
     const selectedAiAccount = managed ? aiAccounts.find((account) =>
       account.provider === managed.binding.provider && (managed.binding.mode === "responsible_user" || account.method === managed.binding.method)
       && (managed.binding.mode === "responsible_user" ? account.isDefault
@@ -1572,17 +1714,24 @@ function createConnectionIntentService(db: Db) {
             : []),
           and(eq(connectionGrants.kind, "agent"), eq(connectionGrants.subjectAgentId, payload.requestingAgentId)),
         ];
-        const eligibleGrantRows = await db
-          .select({ connectionId: connectionGrants.connectionId })
-          .from(connectionGrants)
-          .where(and(
-            eq(connectionGrants.companyId, loaded.issue.companyId),
-            inArray(connectionGrants.connectionId, candidateToolConnections.map((connection) => connection.id)),
-            eq(connectionGrants.status, "active"),
-            or(...grantMatchers),
-          ));
+        const [eligibleGrantRows, companyWideIds] = await Promise.all([
+          db
+            .select({ connectionId: connectionGrants.connectionId })
+            .from(connectionGrants)
+            .where(and(
+              eq(connectionGrants.companyId, loaded.issue.companyId),
+              inArray(connectionGrants.connectionId, candidateToolConnections.map((connection) => connection.id)),
+              eq(connectionGrants.status, "active"),
+              or(...grantMatchers),
+            )),
+          requestedAgentLowTrust
+            ? companyWideConnectionIds(db, loaded.issue.companyId, candidateToolConnections.map((connection) => connection.id))
+            : Promise.resolve(new Set<string>()),
+        ]);
         const eligibleConnectionIds = new Set(eligibleGrantRows.map((row) => row.connectionId));
-        existingConnections = candidateToolConnections.filter((connection) => eligibleConnectionIds.has(connection.id));
+        existingConnections = candidateToolConnections.filter((connection) =>
+          eligibleConnectionIds.has(connection.id) && !companyWideIds.has(connection.id),
+        );
       }
     }
     return {
@@ -1602,6 +1751,7 @@ function createConnectionIntentService(db: Db) {
         id, applicationId, name, status, enabled,
       })),
       requestedAgentId: payload.requestingAgentId,
+      ...(requestedAgentLowTrust ? { requestedAgentLowTrust: true } : {}),
       canGrantAccess: payload.accessRequest ? options.canManageOrganizationGrant === true : undefined,
       aiConnection: managed?.binding,
       aiConnectionRequiresAdoption: managed?.requiresAdoption || undefined,
@@ -1642,6 +1792,12 @@ function createConnectionIntentService(db: Db) {
     return db.transaction(async (tx) => {
       const [task] = await tx.select().from(issues).where(and(eq(issues.id, loaded.issue.id), eq(issues.companyId, loaded.issue.companyId))).for("update");
       if (!task || task.assigneeAgentId !== payload.requestingAgentId || ["done", "cancelled"].includes(task.status)) throw conflict("Connection request no longer belongs to an active task");
+      const lowTrustRequester = await resolveIntentLowTrust(tx as unknown as Db, {
+        companyId: loaded.issue.companyId,
+        agentId: payload.requestingAgentId,
+        issue: task,
+        sourceRunId: loaded.interaction.sourceRunId,
+      });
       // Membership downgrade/removal takes the same row lock. Whichever side
       // commits first is authoritative: a completed revocation makes this
       // revalidation fail, while completion holds authority through OAuth
@@ -1665,6 +1821,9 @@ function createConnectionIntentService(db: Db) {
       if (setupAccess && !options.canManageOrganizationGrant && (
         setupAccess === "all_agents" || setupAccess.agentIds.some(id => id !== payload.requestingAgentId)
       )) throw forbidden("Sharing a connection with other agents requires connection-management authority");
+      if (lowTrustRequester && setupAccess === "all_agents") {
+        throw conflict(lowTrustCompanyWideConnectionMessage(payload.serviceName));
+      }
       if (setupAccess && setupAccess !== "all_agents" && !setupAccess.agentIds.includes(payload.requestingAgentId)) {
         throw conflict("Select the requesting agent or all agents to continue this task");
       }
@@ -1748,6 +1907,26 @@ function createConnectionIntentService(db: Db) {
         return txInteractions.resolveConnectionIntent(loaded.issue, interactionId, { version: 1, outcome: "connected", connectionId: selected.connection.id }, { userId });
       }
 
+      const assertLowTrustNotCompanyWide = async () => {
+        if (!lowTrustRequester) return null;
+        const currentInstalls = await txAccess.listConnectionInstalls(
+          selectedConnection.id,
+          loaded.issue.companyId,
+        );
+        const hasCompanyInstall = currentInstalls.some((install) =>
+          install.targetType === "company" && install.targetId === loaded.issue.companyId,
+        );
+        const hasDirectAgentInstall = currentInstalls.some((install) =>
+          install.targetType === "agent" && install.targetId === payload.requestingAgentId,
+        );
+        if (hasCompanyInstall && !hasDirectAgentInstall) {
+          throw conflict(lowTrustCompanyWideConnectionMessage(payload.serviceName));
+        }
+        return currentInstalls;
+      };
+      // Refuse before OAuth finalization so a low-trust completion never mutates a company-wide connection.
+      await assertLowTrustNotCompanyWide();
+
       let { grants } = await txAccess.listConnectionGrants(
         selectedConnection.id,
         loaded.issue.companyId,
@@ -1800,7 +1979,7 @@ function createConnectionIntentService(db: Db) {
         );
       }
 
-      const installs = await txAccess.listConnectionInstalls(
+      const installs = await assertLowTrustNotCompanyWide() ?? await txAccess.listConnectionInstalls(
         selectedConnection.id,
         loaded.issue.companyId,
       );
@@ -1817,16 +1996,21 @@ function createConnectionIntentService(db: Db) {
         await grantConnectionAgentTools(txDb, {
           connection: selectedConnection, agentId: payload.requestingAgentId, userId,
           tools: payload.accessRequest.tools, interactionId,
-          context: { issueId: task.id, projectId: task.projectId },
+          context: { issueId: task.id, projectId: task.projectId, heartbeatRunId: loaded.interaction.sourceRunId },
         });
       }
 
-      const effective = await txAccess.getEffectiveToolAssignmentsForAgent(loaded.issue.companyId, payload.requestingAgentId);
+      const effective = await txAccess.getEffectiveToolAssignmentsForAgent(
+        loaded.issue.companyId,
+        payload.requestingAgentId,
+        lowTrustRequester ? { lowTrust: true } : undefined,
+      );
       if (!effective.allowedTools.some((tool) => tool.connectionId === selectedConnection.id)) throw conflict("This connection has no permitted tools. Review its action permissions before continuing.");
 
       const runtimeConnection = await connectionIntentService(txDb).usableConnectionForAgent({
         companyId: loaded.issue.companyId, agentId: payload.requestingAgentId,
         responsibleUserId: userId, serviceSlug: payload.serviceSlug,
+        lowTrust: lowTrustRequester,
       });
       if (runtimeConnection?.id !== selectedConnection.id) throw conflict("This identity is not the connection this agent can execute. Resolve conflicting identities before continuing.");
 
@@ -2090,6 +2274,16 @@ function createConnectionIntentService(db: Db) {
         if (!options.canManageOrganizationGrant && (setupAccess.access === "all_agents"
           || setupAccess.access.agentIds.some(id => id !== loaded.interaction.payload.requestingAgentId))) {
           throw forbidden("Sharing a connection with other agents requires connection-management authority");
+        }
+        if (setupAccess.access === "all_agents") {
+          if (await resolveIntentLowTrust(db, {
+            companyId: loaded.issue.companyId,
+            agentId: loaded.interaction.payload.requestingAgentId,
+            issue: loaded.issue,
+            sourceRunId: loaded.interaction.sourceRunId,
+          })) {
+            throw conflict(lowTrustCompanyWideConnectionMessage(loaded.interaction.payload.serviceName));
+          }
         }
       }
       return interactions.updateConnectionIntentPhase(loaded.issue, interactionId, phase, { userId }, setupAccess);

@@ -38,6 +38,7 @@ import { registerChatDeliveryWork } from "./services/chat-delivery-work.js";
 import { registerBrowserUseCleanup } from "./services/browser-use-work.js";
 import { browserUseService } from "./services/browser-use.js";
 import { slackToolRoutes } from "./routes/slack-tools.js";
+import { microsoftTeamsToolRoutes } from "./routes/microsoft-teams-tools.js";
 import { createPublicMcpOAuth, livePublicMcpConfig, publicMcpConfig } from "./services/public-mcp/oauth.js";
 import { createDotPrincipalHttp } from "./modules/external-agents/index.js";
 import { createDotRunnerMcpTools, dotRunnerBroker } from "./services/dot-runner-broker.js";
@@ -1121,6 +1122,7 @@ export async function createApp(
     declineToolActionRequest: (input) => toolGateway.declineActionRequest(input),
   }), { scopeMiddlewareToRoutes: true });
   apiDispatch.use(slackToolRoutes(db, opts.authPublicBaseUrl));
+  apiDispatch.use(microsoftTeamsToolRoutes(db, opts.authPublicBaseUrl));
   app.locals.toolGateway = toolGateway;
   registerAssignedMcpGateway(db, toolGateway);
   app.locals.toolActionDeliveries = toolActionDeliveries;

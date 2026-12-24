@@ -222,7 +222,6 @@ import {
 import type {
   IssueCommentMetadata,
   IssueCommentPresentation,
-  SourceTrustMetadata,
 } from "@paperclipai/shared";
 import {
   describeToolInput,
@@ -282,7 +281,6 @@ import {
   type RecoveryReissueRequest,
   type RecoveryResolveOutcome,
 } from "./IssueRecoveryActionCard";
-import { SourceTrustBadge } from "./SourceTrustBadge";
 import { CommentAttributionChip } from "./CommentAttributionChip";
 import {
   ActorProfileIdentity,
@@ -2026,9 +2024,6 @@ function IssueChatUserMessage({
     : null;
   const queued =
     custom.queueState === "queued" || custom.clientStatus === "queued";
-  const sourceTrust = isSourceTrustMetadata(custom.sourceTrust)
-    ? custom.sourceTrust
-    : null;
   const followUpRequested = custom.followUpRequested === true;
   const sentFromIMessage = isIssueCommentMetadata(custom.commentMetadata) &&
     custom.commentMetadata.sourceChannel === "imessage-photon";
@@ -2102,7 +2097,6 @@ function IssueChatUserMessage({
             {resolvedAuthorName}
           </span>
         )}
-        <SourceTrustBadge sourceTrust={sourceTrust} artifactLabel="comment" />
         {followUpRequested ? (
           <Badge
             variant="outline"
@@ -2366,9 +2360,6 @@ function IssueChatAssistantMessage({
   const commentSchemaBlocks = Array.isArray(custom.schemaBlocks)
     ? (custom.schemaBlocks as SchemaBlock[])
     : null;
-  const sourceTrust = isSourceTrustMetadata(custom.sourceTrust)
-    ? custom.sourceTrust
-    : null;
   const attribution = resolveCommentAttribution({
     authorAgentId,
     onBehalfOfUserId:
@@ -2605,10 +2596,6 @@ function IssueChatAssistantMessage({
                 userName={attribution.userName}
               />
             ) : null}
-            <SourceTrustBadge
-              sourceTrust={sourceTrust}
-              artifactLabel="comment"
-            />
             {followUpRequested ? (
               <Badge
                 variant="outline"
@@ -2676,10 +2663,6 @@ function IssueChatAssistantMessage({
               <span className="text-sm font-medium text-foreground">
                 {authorName}
               </span>
-              <SourceTrustBadge
-                sourceTrust={sourceTrust}
-                artifactLabel="comment"
-              />
               <span className="text-xs text-muted-foreground/60">
                 {chainOfThoughtLabel?.toLowerCase()}
               </span>
@@ -2701,10 +2684,6 @@ function IssueChatAssistantMessage({
               <span className="text-sm font-medium text-foreground">
                 {authorName}
               </span>
-              <SourceTrustBadge
-                sourceTrust={sourceTrust}
-                artifactLabel="comment"
-              />
               {followUpRequested ? (
                 <Badge
                   variant="outline"
@@ -3152,15 +3131,6 @@ function isIssueCommentMetadata(value: unknown): value is IssueCommentMetadata {
   if (!value || typeof value !== "object") return false;
   const v = value as Record<string, unknown>;
   return v.version === 1 && Array.isArray(v.sections);
-}
-
-function isSourceTrustMetadata(value: unknown): value is SourceTrustMetadata {
-  if (!value || typeof value !== "object") return false;
-  const v = value as Record<string, unknown>;
-  return (
-    v.preset === "low_trust_review" &&
-    (v.disposition === "quarantined" || v.disposition === "promoted")
-  );
 }
 
 function issueStatusIsTerminalDisposition(issueStatus: string | undefined) {

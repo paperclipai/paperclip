@@ -10,6 +10,7 @@ import {
   telegramMessageSequence,
   telegramMessageSentAt,
 } from "../telegram/messages.js";
+import { isTelegramUnwrappedTaskMessage } from "../telegram/commands.js";
 import {
   slackMessageMentionedBot,
   slackMessageSentAt,
@@ -306,6 +307,15 @@ export function createInboundEnvelope(db: Db, options: InboundEnvelopeOptions) {
             : null,
         providerUpdateId:
           endpoint.provider === "telegram" ? (providerUpdateId ?? null) : null,
+        ...(endpoint.provider === "telegram" &&
+        isTelegramUnwrappedTaskMessage({
+          text: message.text,
+          raw: message.raw,
+          hasAttachments: message.attachments.length > 0,
+          botUsername: endpoint.botUsername,
+        })
+          ? { telegramUnwrappedTaskCommand: true }
+          : {}),
         text: message.text.slice(0, MAX_INBOUND_TEXT),
         ...(endpoint.provider === "microsoft-teams" &&
         teamsMessageIsSlashCommand(endpoint, message)

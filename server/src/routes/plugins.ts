@@ -101,6 +101,13 @@ import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import { secretService } from "../services/secrets.js";
 import { badRequest, forbidden, notFound, unauthorized, unprocessable } from "../errors.js";
+import { logger } from "../middleware/logger.js";
+import {
+  createPluginWebhookRateLimiter,
+  DEFAULT_PLUGIN_WEBHOOK_CLIENT_RATE_LIMIT_MAX_REQUESTS,
+  DEFAULT_PLUGIN_WEBHOOK_RATE_LIMIT_MAX_REQUESTS,
+  type PluginWebhookRateLimitOptions,
+} from "./plugin-webhook-rate-limit.js";
 
 /**
  * Floor: when the hosting operator hides the Plugins settings surface
@@ -421,6 +428,10 @@ export interface PluginRouteJobDeps {
 export interface PluginRouteWebhookDeps {
   /** The worker manager for dispatching handleWebhook RPC calls. */
   workerManager: PluginWorkerManager;
+  /** Optional canonical per-endpoint rate limit overrides for public webhook ingestion. */
+  rateLimit?: PluginWebhookRateLimitOptions;
+  /** Optional pre-DB per-client-IP rate limit overrides for public webhook ingestion. */
+  clientRateLimit?: PluginWebhookRateLimitOptions;
 }
 
 /**
@@ -560,6 +571,19 @@ export function pluginRoutes(
     workerManager: bridgeDeps?.workerManager ?? webhookDeps?.workerManager,
   });
   const issuesSvc = issueService(db);
+  const webhookRateLimiter = createPluginWebhookRateLimiter(webhookDeps?.rateLimit);
+  const webhookClientRateLimiter = createPluginWebhookRateLimiter(
+    webhookDeps?.clientRateLimit ?? {
+      ...webhookDeps?.rateLimit,
+      maxRequests:
+        webhookDeps?.rateLimit?.maxRequests !== undefined
+          ? Math.max(1, Math.floor(webhookDeps.rateLimit.maxRequests) * 2)
+          : Math.max(
+              DEFAULT_PLUGIN_WEBHOOK_CLIENT_RATE_LIMIT_MAX_REQUESTS,
+              DEFAULT_PLUGIN_WEBHOOK_RATE_LIMIT_MAX_REQUESTS * 2,
+            ),
+    },
+  );
   const configSyncQueues = new Map<string, Promise<void>>();
   function enqueueConfigSync(pluginId: string, run: () => Promise<void>): Promise<void> {
     const prev = configSyncQueues.get(pluginId) ?? Promise.resolve();
@@ -2830,6 +2854,13 @@ export function pluginRoutes(
     }
 
     const { pluginId, endpointKey } = req.params;
+    const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+    const clientRateDecision = webhookClientRateLimiter.consume(clientIp);
+    if (!clientRateDecision.allowed) {
+      res.setHeader("Retry-After", String(clientRateDecision.retryAfterSeconds));
+      res.status(429).json({ error: "Webhook rate limit exceeded" });
+      return;
+    }
 
     // Step 1: Resolve the plugin
     const plugin = await resolvePlugin(registry, pluginId);
@@ -2873,6 +2904,15 @@ export function pluginRoutes(
       return;
     }
 
+    const endpointRateDecision = webhookRateLimiter.consume(
+      `${plugin.id}:${webhookDecl.endpointKey}:${clientIp}`,
+    );
+    if (!endpointRateDecision.allowed) {
+      res.setHeader("Retry-After", String(endpointRateDecision.retryAfterSeconds));
+      res.status(429).json({ error: "Webhook rate limit exceeded" });
+      return;
+    }
+
     // Step 5: Extract request data
     const requestId = randomUUID();
     const storedHeaders: Record<string, string> = {};
@@ -2902,21 +2942,9 @@ export function pluginRoutes(
         ? { _truncated: true, originalBytes: Math.max(rawByteLength, serializedSanitizedBytes) }
         : sanitizedPayload;
 
-    // Step 6: Record the delivery in the database
+    // Step 6: Dispatch to the worker before persisting delivery rows so
+    // unauthenticated requests with invalid signatures cannot flood Postgres.
     const startedAt = new Date();
-    const [delivery] = await db
-      .insert(pluginWebhookDeliveries)
-      .values({
-        pluginId: plugin.id,
-        webhookKey: endpointKey,
-        status: "pending",
-        payload: storedPayload,
-        headers: pluginWebhookJsonbValue(storedHeaders),
-        startedAt,
-      })
-      .returning({ id: pluginWebhookDeliveries.id });
-
-    // Step 7: Dispatch to the worker via handleWebhook RPC
     try {
       await webhookDeps.workerManager.call(plugin.id, "handleWebhook", {
         endpointKey,
@@ -2926,40 +2954,45 @@ export function pluginRoutes(
         requestId,
       });
 
-      // Step 8: Update delivery record to success
+      // Step 7: Persist delivery record only after the worker verifies and accepts it.
       const finishedAt = new Date();
       const durationMs = finishedAt.getTime() - startedAt.getTime();
-      await db
-        .update(pluginWebhookDeliveries)
-        .set({
+      const [delivery] = await db
+        .insert(pluginWebhookDeliveries)
+        .values({
+          pluginId: plugin.id,
+          webhookKey: endpointKey,
           status: "success",
+          payload: storedPayload,
+          headers: pluginWebhookJsonbValue(storedHeaders),
           durationMs,
+          startedAt,
           finishedAt,
         })
-        .where(eq(pluginWebhookDeliveries.id, delivery.id));
+        .returning({ id: pluginWebhookDeliveries.id });
 
       res.status(200).json({
         deliveryId: delivery.id,
         status: "success",
       });
     } catch (err) {
-      // Step 8 (error): Update delivery record to failed
       const finishedAt = new Date();
       const durationMs = finishedAt.getTime() - startedAt.getTime();
       const errorMessage = err instanceof Error ? err.message : String(err);
 
-      await db
-        .update(pluginWebhookDeliveries)
-        .set({
-          status: "failed",
+      logger.warn(
+        {
+          pluginId: plugin.id,
+          endpointKey,
+          requestId,
           durationMs,
           error: errorMessage,
-          finishedAt,
-        })
-        .where(eq(pluginWebhookDeliveries.id, delivery.id));
+        },
+        "Plugin webhook delivery rejected or failed",
+      );
 
       res.status(502).json({
-        deliveryId: delivery.id,
+        deliveryId: requestId,
         status: "failed",
         error: errorMessage,
       });

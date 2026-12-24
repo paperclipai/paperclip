@@ -17,6 +17,7 @@ import {
 import { inUuidArray, isCanonicalUuid } from "../database-id-filter.js";
 import { logger } from "../middleware/logger.js";
 import { isLoopbackHost } from "../url-utils.js";
+import { getManagedInstanceConfig } from "./managed-config.js";
 import {
   hasManagedPluginEnabledCompaniesScope,
   isManagedAutoInstalledPlugin,
@@ -124,6 +125,17 @@ export function clampTrialInferenceTimeoutMs(timeoutMs?: number): number {
     TRIAL_INFERENCE_MAX_TIMEOUT_MS,
     Math.max(TRIAL_INFERENCE_MIN_TIMEOUT_MS, Math.trunc(timeoutMs)),
   );
+}
+
+function hasAnyManagedAutoInstalledPlugin(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  try {
+    const config = getManagedInstanceConfig(env);
+    return Boolean(config && config.plugins.autoInstall.length > 0);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -365,7 +377,8 @@ async function loadDisabledTrialInferencePluginsForCompany(
  * Resolve an operator-trusted `ai.trial.provide` plugin.
  *
  * Security invariant (fail-closed):
- * - Zero DB reads when no `PluginWorkerManager` is registered.
+ * - Zero DB reads when no `PluginWorkerManager` is registered or when
+ *   `PAPERCLIP_MANAGED_CONFIG.plugins.autoInstall` has no managed plugins.
  * - Plugin must have `plugins.status = 'ready'`, declare `"ai.trial.provide"`,
  *   and have a running worker supporting the requested RPC method.
  * - Selection is strictly limited to operator-managed auto-installed plugins
@@ -385,6 +398,7 @@ export async function resolveAuthorizedTrialInferencePlugin(
   if (typeof (db as { select?: unknown })?.select !== "function") return null;
 
   const env = options.env ?? process.env;
+  if (!hasAnyManagedAutoInstalledPlugin(env)) return null;
   const readyPlugins = await loadReadyTrialInferencePluginRows(db);
   const candidates = readyPlugins.filter((plugin) => {
     if (options.pluginKey && plugin.pluginKey !== options.pluginKey) return false;

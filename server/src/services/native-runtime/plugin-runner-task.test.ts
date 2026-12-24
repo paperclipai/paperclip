@@ -2710,6 +2710,90 @@ describe("sendStopOnce retry behavior", () => {
       timerDelays.capture = null;
     }
   });
+
+  it("routes stop, status, and complete through a same-task retirement transport while preserving predecessor credentials and state reads", async () => {
+    const { task: predecessorTask } = provider();
+    const predecessorPerform = predecessorTask.getMockImplementation()!;
+    predecessorTask.mockImplementation(async operation => {
+      if (operation.kind === "stop") throw retryableStopError();
+      if (operation.kind === "credentials") {
+        return { kind: "credentials", taskId: "task", credential: { type: "auth-file", provider: "codex", content: "{\"rotated\":true}" } };
+      }
+      return predecessorPerform(operation);
+    });
+    let successorStopped = false;
+    const successorTask = vi.fn(async (rawOperation: unknown, options?: { expectedTaskId?: string }) => {
+      const operation = rawOperation as { kind: string };
+      expect(options).toEqual({ expectedTaskId: "task" });
+      if (operation.kind === "stop") {
+        successorStopped = true;
+        return { kind: "accepted", taskId: "task" };
+      }
+      if (operation.kind === "status") {
+        return { kind: "status", taskId: "task", phase: successorStopped ? "completed" : "running", exitCode: 0, executionStopped: successorStopped, sessionStateAvailable: true };
+      }
+      if (operation.kind === "complete") {
+        return { kind: "accepted", taskId: "task" };
+      }
+      throw new Error(`Unexpected successor retirement operation: ${operation.kind}`);
+    });
+    const onCredentials = vi.fn(async () => undefined);
+    const onSessionRetained = vi.fn(async () => undefined);
+    ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectAuthCheckVersion: 1,
+      task: predecessorTask,
+      projectIds: [],
+      harness: "codex",
+      warmTaskVersion: 1,
+      accountIdentity: "account",
+      onCredentials,
+      onSessionRetained,
+      pollMs: 1,
+    });
+    await prepare(owner);
+    const registration = await owner.registration({} as never, "run");
+    const spec = launchSpec();
+    spec.nativeRunner!.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 300_000 };
+    const handle = owner.launcher(spec);
+    registration.activate();
+    await registration.ready();
+    await registration.release();
+
+    await owner.withSameTaskRetirementTransport({ taskId: "task", task: successorTask }, async () => {
+      await registration.checkpoint("settled");
+    });
+    await handle.completion;
+
+    expect(owner.isRetired()).toBe(true);
+    expect(successorTask.mock.calls.map(([op]) => (op as { kind: string }).kind)).toEqual(["stop", "status", "complete"]);
+    expect(predecessorTask.mock.calls.filter(([op]) => op.kind === "stop")).toHaveLength(0);
+    expect(predecessorTask.mock.calls.filter(([op]) => op.kind === "complete")).toHaveLength(0);
+    expect(predecessorTask.mock.calls.filter(([op]) => op.kind === "credentials")).toHaveLength(1);
+    expect(predecessorTask.mock.calls.filter(([op]) => op.kind === "read_state")).toHaveLength(1);
+    expect(onCredentials).toHaveBeenCalledWith({ type: "auth-file", provider: "codex", content: "{\"rotated\":true}" });
+    expect(onSessionRetained).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses to substitute a retirement transport whose taskId does not match the owner's taskId", async () => {
+    const { task: predecessorTask } = provider();
+    const successorTask = vi.fn(async () => ({ kind: "accepted", taskId: "other-task" }));
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task-1",
+      projectAuthCheckVersion: 1,
+      task: predecessorTask,
+      projectIds: [],
+      harness: "codex",
+      warmTaskVersion: 1,
+      pollMs: 1,
+    });
+
+    await expect(
+      owner.withSameTaskRetirementTransport({ taskId: "task-2", task: successorTask }, async () => "unreachable"),
+    ).rejects.toThrow("Plugin Runner physical task mismatch");
+    expect(successorTask).not.toHaveBeenCalled();
+  });
 });
 
 describe("retireResumedPluginRunnerTask", () => {

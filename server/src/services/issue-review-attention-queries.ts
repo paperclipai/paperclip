@@ -16,6 +16,7 @@ import {
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { nonIdleSlackIssueCondition } from "./slack-conversation-state.js";
 import { activeWakeupRequestStatusCondition } from "./successful-run-handoff-state.js";
+import { reviewCoverageInteractionCondition } from "./issue-question-context.js";
 
 export type ReviewAttentionDb = Pick<Db, "select" | "selectDistinct">;
 
@@ -1084,6 +1085,7 @@ export async function loadConsolidatedReviewAttentionFacts(
             where ${issueThreadInteractions.companyId} = ${companyId}
               and ${issueThreadInteractions.status} = 'pending'
               and ${issueThreadInteractions.issueId} = any(${sql.param(uuidTargetReviewIds)}::uuid[])
+              and ${reviewCoverageInteractionCondition()}
           ) t
         )`
     : emptyJson;
