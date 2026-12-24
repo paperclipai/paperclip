@@ -3203,6 +3203,85 @@ describeEmbeddedPostgres(
       const standardReadCoordIssueRes = await request(standardApp).get(`/api/issues/${createdIssueId}`);
       expect([403, 404]).toContain(standardReadCoordIssueRes.status);
 
+      // 1b. Direct createCoordinatedTasks must also preserve low-trust quarantine when the
+      //     restriction comes ONLY from the caller's run-bound issue (standard agent, standard
+      //     target project, no executionPolicy on the run snapshot), and must fail closed on
+      //     an unverifiable runId.
+      const issueTightenedRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: issueTightenedRunId,
+        companyId: fixture.company.id,
+        agentId: fixture.agents.standard.id,
+        issueId: fixture.issues.assignedReview.id,
+        invocationSource: "assignment",
+        triggerDetail: "system",
+        status: "running",
+        contextSnapshot: {},
+      });
+      const issueTightenedAuthActor = {
+        ...agentActor(fixture, fixture.agents.standard.id),
+        runId: issueTightenedRunId,
+      };
+      const issueTightenedRecordActor = await resolveRecordServiceActorFromAuthorizationActor(
+        db,
+        issueTightenedAuthActor,
+        fixture.company.id,
+      );
+      const issueTightenedCoord = await createCoordinatedTasks(
+        db,
+        fixture.company.id,
+        {
+          tasks: [
+            {
+              title: "Escalated via tightened issue",
+              description: "Should still be quarantined",
+              projectId: fixture.projects.allowed.id,
+              parentId: fixture.issues.assignedReview.id,
+              assigneeAgentId: fixture.agents.standard.id,
+              priority: "medium",
+              status: "todo",
+              dedupeOnOpenFulfillment: true,
+            },
+          ],
+        },
+        issueTightenedRecordActor,
+      );
+      const issueTightenedTaskId = issueTightenedCoord.tasks[0]?.issueId as string;
+      expect(issueTightenedTaskId).toBeTruthy();
+      const [issueTightenedRow] = await db
+        .select({ sourceTrust: issues.sourceTrust, executionPolicy: issues.executionPolicy })
+        .from(issues)
+        .where(eq(issues.id, issueTightenedTaskId));
+      expect((issueTightenedRow?.sourceTrust as { disposition?: string } | null)?.disposition).toBe("quarantined");
+      expect(
+        (issueTightenedRow?.executionPolicy as { authorizationPolicy?: { trustPreset?: string } } | null)
+          ?.authorizationPolicy?.trustPreset,
+      ).toBe(LOW_TRUST_REVIEW_PRESET);
+
+      await expect(
+        createCoordinatedTasks(
+          db,
+          fixture.company.id,
+          {
+            tasks: [
+              {
+                title: "Spoofed run task",
+                description: "Should fail closed",
+                projectId: fixture.projects.allowed.id,
+                priority: "medium",
+                status: "todo",
+                dedupeOnOpenFulfillment: true,
+              },
+            ],
+          },
+          {
+            ...issueTightenedRecordActor,
+            runId: randomUUID(),
+            unverifiedRun: false,
+          },
+        ),
+      ).rejects.toThrow(/Unable to verify agent run/i);
+
       // 2. Low-trust agent can read its in-boundary project, but cannot create, mutate, or delete projects.
       const readAllowedProjRes = await request(lowTrustApp).get(`/api/projects/${fixture.projects.allowed.id}`);
       expect(readAllowedProjRes.status).toBe(200);
@@ -3256,6 +3335,25 @@ describeEmbeddedPostgres(
 
       const deleteGoalRes = await request(lowTrustApp).delete(`/api/goals/${goalId}`);
       expect(deleteGoalRes.status).toBe(403);
+
+      // 3b. Linked company goals must also be redacted from issue read projections for low-trust agents.
+      await db
+        .update(issues)
+        .set({ goalId })
+        .where(eq(issues.id, fixture.issues.assignedReview.id));
+      const issueWithGoalRes = await request(lowTrustApp).get(`/api/issues/${fixture.issues.assignedReview.id}`);
+      expect(issueWithGoalRes.status).toBe(200);
+      expect(issueWithGoalRes.body.goal).toBeNull();
+      expect(issueWithGoalRes.body.goalId).toBeNull();
+      expectNoCanary(issueWithGoalRes.body, goalCanary);
+
+      const heartbeatWithGoalRes = await request(lowTrustApp).get(
+        `/api/issues/${fixture.issues.assignedReview.id}/heartbeat-context`,
+      );
+      expect(heartbeatWithGoalRes.status).toBe(200);
+      expect(heartbeatWithGoalRes.body.goal).toBeNull();
+      expect(heartbeatWithGoalRes.body.issue?.goalId).toBeNull();
+      expectNoCanary(heartbeatWithGoalRes.body, goalCanary);
 
       // 4. Routine/skill folders must be concealed from and immutable by low-trust agents.
       const folderCanary = "CANARY_FOLDER_99";

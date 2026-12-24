@@ -47,7 +47,7 @@ import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { assertManagedSandboxAllowsHostWorkspaceCommand, assertManagedSandboxAllowsHostWorkspaceFolder } from "../services/managed-sandbox-host-floor.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
-import { resolveAgentRequestTrust } from "./agent-person-authz.js";
+import { assertStandardTrustAgent } from "./agent-person-authz.js";
 import { ensureProjectAccessMember } from "../services/projects.js";
 import {
   buildWorkspaceRuntimeDesiredStatePatch,
@@ -204,12 +204,13 @@ export function projectRoutes(db: Db) {
     return false;
   }
 
-  async function assertAgentCanMutateProjects(req: Request, companyId: string) {
-    if (req.actor.type !== "agent") return;
-    const trust = await resolveAgentRequestTrust(db, req, companyId);
-    if (trust.kind !== "standard") {
-      throw forbidden("Low-trust agents cannot create, modify, or delete projects");
-    }
+  function assertAgentCanMutateProjects(req: Request, companyId: string) {
+    return assertStandardTrustAgent(
+      db,
+      req,
+      companyId,
+      "Low-trust agents cannot create, modify, or delete projects",
+    );
   }
 
   async function assertProjectWorkspaceWriteAllowed(req: Request, res: Response, project: { id: string; companyId: string }) {

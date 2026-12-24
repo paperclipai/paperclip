@@ -1,14 +1,10 @@
-import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import {
-  agents,
   coordinationDependencyEdges,
   documents,
-  heartbeatRuns,
   issueRelations,
   issueRequirementLinks,
   issues,
-  projects,
   recordDatabases,
   recordIssueLinks,
   recordRequirements,
@@ -19,23 +15,20 @@ import {
   responsibilityLinks,
   type Db,
 } from "@paperclipai/db";
-import {
-  isUuidLike,
-  type CreateCoordinatedTasksInput,
-  type CreateCoordinatedTasksResponse,
-  type CreatedCoordinatedTaskResult,
-  type FrontierPendingReviewSummary,
-  type FrontierTaskSummary,
-  type InspectWorkFrontierQueryInput,
-  type InspectWorkFrontierResponse,
-  type IssueStatus,
-  type WorkFrontierItem,
+import type {
+  CreateCoordinatedTasksInput,
+  CreateCoordinatedTasksResponse,
+  CreatedCoordinatedTaskResult,
+  FrontierPendingReviewSummary,
+  FrontierTaskSummary,
+  InspectWorkFrontierQueryInput,
+  InspectWorkFrontierResponse,
+  IssueStatus,
+  WorkFrontierItem,
 } from "@paperclipai/shared";
-import { forbidden, notFound } from "../../errors.js";
-import { readObject } from "../../lib/objects.js";
+import { notFound } from "../../errors.js";
 import { issueReadSqlCondition } from "../authorization.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
-import { normalizeIssueExecutionPolicy } from "../issue-execution-policy.js";
 import { issueService } from "../issues.js";
 import {
   assertDatabasePermission,
@@ -45,8 +38,7 @@ import {
 } from "../records/common.js";
 import { resolveDatabaseOrThrow } from "../records/databases.js";
 import { shouldRedactQuarantinedRecordForActor } from "../records/trust-policy.js";
-import { buildLowTrustSourceTrust, LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
-import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
+import { LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
 import { assertBatchKeysAcyclic, assertResolvedIssueGraphAcyclicInTx } from "./canonical-record.js";
 import {
   assertCoordinatedTaskItemAuthorizedInTx,
@@ -54,6 +46,7 @@ import {
   filterReadableDatabaseIdsInTx,
   lockRecordRequirementsForDedupInTx,
 } from "./responsibility-access.js";
+import { loadCoordinatedTaskTrustContextInTx, resolveCoordinatedTaskCreateTrustFields } from "./task-trust.js";
 import { refreshRecordRequirementCacheInTx } from "./evaluation.js";
 
 const TERMINAL_ISSUE_STATUSES = ["done", "cancelled"] as const;
@@ -720,50 +713,7 @@ export async function createCoordinatedTasks(
 
     const keyToIssueId = new Map<string, string>();
     const dbCache = new Map();
-    const projectPolicyCache = new Map<
-      string,
-      { companyId: string; executionWorkspacePolicy: unknown } | null
-    >();
-    const agentTrustActor =
-      actor?.actorType === "agent" && actor.agentId
-        ? await (async () => {
-            const [agentRow, runRow] = await Promise.all([
-              tx
-                .select({ companyId: agents.companyId, permissions: agents.permissions })
-                .from(agents)
-                .where(and(eq(agents.companyId, companyId), eq(agents.id, actor.agentId!)))
-                .limit(1)
-                .then((rows) => rows[0] ?? null),
-              actor.runId && isUuidLike(actor.runId)
-                ? tx
-                    .select({
-                      companyId: heartbeatRuns.companyId,
-                      agentId: heartbeatRuns.agentId,
-                      contextSnapshot: heartbeatRuns.contextSnapshot,
-                    })
-                    .from(heartbeatRuns)
-                    .where(
-                      and(
-                        eq(heartbeatRuns.companyId, companyId),
-                        eq(heartbeatRuns.id, actor.runId),
-                        eq(heartbeatRuns.agentId, actor.agentId!),
-                      ),
-                    )
-                    .limit(1)
-                    .then((rows) => rows[0] ?? null)
-                : Promise.resolve(null),
-            ]);
-            const runExecutionPolicy = readObject(runRow?.contextSnapshot)?.executionPolicy;
-            return {
-              agentId: actor.agentId!,
-              runId: actor.runId ?? null,
-              agent: agentRow,
-              run: runRow
-                ? { companyId: runRow.companyId, executionPolicy: runExecutionPolicy }
-                : null,
-            };
-          })()
-        : null;
+    const taskTrustContext = await loadCoordinatedTaskTrustContextInTx(tx, companyId, actor, input.tasks);
     const results: Array<{
       result: CreatedCoordinatedTaskResult;
       blockedByKeys: string[];
@@ -854,63 +804,7 @@ export async function createCoordinatedTasks(
         }
       }
 
-      let trustCreateFields:
-        | {
-            id?: string;
-            executionPolicy?: ReturnType<typeof normalizeIssueExecutionPolicy>;
-            sourceTrust?: ReturnType<typeof buildLowTrustSourceTrust>;
-          }
-        | undefined;
-      if (agentTrustActor) {
-        let projectRow: { companyId: string; executionWorkspacePolicy: unknown } | null = null;
-        if (effectiveProjectId) {
-          if (projectPolicyCache.has(effectiveProjectId)) {
-            projectRow = projectPolicyCache.get(effectiveProjectId) ?? null;
-          } else {
-            projectRow =
-              (
-                await tx
-                  .select({
-                    companyId: projects.companyId,
-                    executionWorkspacePolicy: projects.executionWorkspacePolicy,
-                  })
-                  .from(projects)
-                  .where(
-                    and(
-                      eq(projects.companyId, companyId),
-                      eq(projects.id, effectiveProjectId),
-                    ),
-                  )
-                  .limit(1)
-              )[0] ?? null;
-            projectPolicyCache.set(effectiveProjectId, projectRow);
-          }
-        }
-        const trust = resolveCoreTrustPreset({
-          companyId,
-          agent: agentTrustActor.agent,
-          project: projectRow,
-          run: agentTrustActor.run,
-        });
-        if (trust.kind === "denied") {
-          throw forbidden(trust.detail);
-        }
-        if (trust.kind === "low_trust_review") {
-          const issueId = randomUUID();
-          trustCreateFields = {
-            id: issueId,
-            executionPolicy: normalizeIssueExecutionPolicy({
-              authorizationPolicy: { trustPreset: trust.preset, trustBoundary: trust.boundary },
-            }),
-            sourceTrust: buildLowTrustSourceTrust({
-              issueId,
-              runId: agentTrustActor.runId,
-              agentId: agentTrustActor.agentId,
-            }),
-          };
-        }
-      }
-
+      const trustCreateFields = resolveCoordinatedTaskCreateTrustFields(taskTrustContext, effectiveProjectId);
       const createdIssue = await issuesSvc.create(
         companyId,
         {
