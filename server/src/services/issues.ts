@@ -10194,7 +10194,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           AND e.company_id = c.company_id
         WHERE c.company_id = "issues"."company_id"
           AND c.issue_id = "issues"."id"
-          AND (e.provider = 'slack' OR (e.provider = 'speko' AND e.id::text = "issues"."origin_id"))
+          AND (e.provider IN ('slack', 'microsoft-teams') OR (e.provider = 'speko' AND e.id::text = "issues"."origin_id"))
           AND e.assigned_agent_id = "issues"."assignee_agent_id"
           AND e.status IN ('active', 'verifying')
           AND c.state IN ('active', 'waiting')
