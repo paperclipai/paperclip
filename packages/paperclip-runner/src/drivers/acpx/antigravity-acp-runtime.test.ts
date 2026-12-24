@@ -963,14 +963,34 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
       { awaitProviderOwnership: async () => undefined },
     );
     await runtime4.close({ reason: "test" });
-    const extSessions = (await readFile(externalOnly.logFile, "utf8"))
-      .trim()
-      .split("\n")
-      .map(line => JSON.parse(line))
-      .filter(m => m.method === "session/new");
+    const extSessions = (await readFile(externalOnly.logFile, "utf8")).trim().split("\n").map(line => JSON.parse(line)).filter(m => m.method === "session/new");
     expect(extSessions[0].params._meta).toEqual({
       antigravity: { systemPrompt: { append: "Follow Paperclip instructions." } },
     });
     expect(extSessions[1].params._meta).toBeUndefined();
+  });
+
+  it("cancels a pre-aborted turn without dispatching session/prompt or session/cancel", async () => {
+    const { logFile, openOptions } = await makeFixture("ok");
+    const runtime = await openAntigravityAcpRuntime(openOptions(), { awaitProviderOwnership: async () => undefined });
+    try {
+      const controller = new AbortController();
+      controller.abort();
+      const markDispatched = vi.fn();
+      const turn = runtime.startTurn({ requestId: "req-pre-aborted", text: "never send", signal: controller.signal, dispatchJournal: { markReceived: () => true, markDispatched } });
+      await turn.promptStarted;
+      for await (const _ of turn.events) {}
+      expect(await turn.result).toEqual({ status: "cancelled", stopReason: "cancelled" });
+      await turn.cancel();
+      expect(markDispatched).not.toHaveBeenCalled();
+      const followUp = runtime.startTurn({ requestId: "req-after-pre-abort", text: "still works" });
+      for await (const _ of followUp.events) {}
+      expect(await followUp.result).toEqual({ status: "completed", stopReason: "end_turn" });
+      const rpc = (await readFile(logFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+      expect(rpc.filter(m => m.method === "session/cancel")).toEqual([]);
+      expect(rpc.filter(m => m.method === "session/prompt").map(m => m.params.prompt)).toEqual([[{ type: "text", text: "still works" }]]);
+    } finally {
+      await runtime.close({ reason: "test" });
+    }
   });
 });
