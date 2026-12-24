@@ -9,6 +9,11 @@ Goals define the "why" and projects define the "what" for organizing work.
 
 Goals form a hierarchy: company goals break down into team goals, which break down into agent-level goals.
 
+Authorization requirements:
+
+- Reading goals (`GET /api/companies/{companyId}/goals`, `GET /api/goals/{goalId}`) requires company access and `goal:read`. Restricted agent keys (`low_trust_review`, `skill_test`, `task_bridge`) and unauthorized callers receive `403`.
+- Creating, updating, or deleting goals (`POST /api/companies/{companyId}/goals`, `PATCH /api/goals/{goalId}`, `DELETE /api/goals/{goalId}`) requires company access and `goal:manage`. Viewers, pending/inactive agents, and restricted agent keys (`low_trust_review`, `skill_test`, `task_bridge`) receive `403`.
+
 ### List Goals
 
 ```
