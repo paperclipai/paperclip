@@ -368,4 +368,36 @@ describe("GitHub external object provider rate-limit and inaccessible-repo backo
     expect(restCalls).toBe(2);
     expect(graphqlCalls).toBe(1);
   });
+
+  it("preserves isTerminal: true on 304 Not Modified for closed pull requests", async () => {
+    const fetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      expect(headers["if-none-match"]).toBe('W/"etag-closed"');
+      return new Response(null, { status: 304, headers: { etag: 'W/"etag-closed"' } });
+    });
+
+    const provider = createGitHubExternalObjectProvider(null as never, {
+      fetch,
+      credentialProvider: async () => ({ token: "gho_company", source: "company_secret", secretName: null }),
+      rateLimitBackoff: new Map(),
+      mergeQueueCache: new Map(),
+    });
+    const resolver = provider.resolvers.find((candidate) => candidate.objectType === "pull_request")!;
+
+    const result = await resolver.resolve({
+      companyId: "company-1",
+      object: {
+        ...makePrObject("acme", "app", 303),
+        etag: 'W/"etag-closed"',
+        lastResolvedAt: new Date("2026-12-24T00:00:00Z"),
+        statusKey: "closed",
+      },
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      notModified: true,
+      isTerminal: true,
+    });
+  });
 });

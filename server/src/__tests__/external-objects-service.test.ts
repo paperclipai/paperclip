@@ -28,7 +28,10 @@ import {
 import { canonicalizeExternalObjectUrl } from "@paperclipai/shared/external-objects-server";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
-import { createGitHubExternalObjectProvider } from "../services/github-external-object-provider.js";
+import {
+  createGitHubExternalObjectProvider,
+  gitHubCredentialFingerprint,
+} from "../services/github-external-object-provider.js";
 import { createPullRequestMergeDetailsResolver } from "../services/github-pull-request-merge.js";
 import { createGitHubLinkPreviewProvider } from "../services/github-link-preview.js";
 import { secretService } from "../services/secrets.js";
@@ -1488,18 +1491,34 @@ describeEmbeddedPostgres("externalObjectService", () => {
   });
 
   it("persists, reuses, revalidates, and guards external_objects PR cache in real Postgres", async () => {
+    // Construction must not access database properties eagerly (supports offline preview proxies).
+    const noDatabase = new Proxy({}, {
+      get(_target, key) {
+        throw new Error(`Offline preview must not access database property ${String(key)}`);
+      },
+    }) as Parameters<typeof createPullRequestMergeDetailsResolver>[0];
+    expect(() => createPullRequestMergeDetailsResolver(noDatabase)).not.toThrow();
+
     const companyId = randomUUID();
     await db.insert(companies).values({
       id: companyId,
       name: "PR Cache Co",
       issuePrefix: "PRC",
     });
+    const companySecret = await secretService(db).create(companyId, {
+      name: "GITHUB_TOKEN",
+      value: "ghp_merge_cache_v1",
+      provider: "local_encrypted",
+    }, { userId: "test-user" });
 
     const ref = { host: "github.com" as const, owner: "acme", repo: "web", number: 42 };
     let mode: "open" | "not_modified" | "auth_required" | "rate_limited" | "merged" = "open";
     let fetchCount = 0;
     let onOpenFetchStarted: (() => Promise<void>) | null = null;
-    const fetcher = vi.fn(async (_url: string, init?: RequestInit) => {
+    const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/graphql")) {
+        return Response.json({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } });
+      }
       fetchCount += 1;
       const headers = (init?.headers ?? {}) as Record<string, string>;
       if (mode === "not_modified" && headers["if-none-match"] === 'W/"etag-open"') {
@@ -1545,7 +1564,7 @@ describeEmbeddedPostgres("externalObjectService", () => {
       rateLimitBackoff: new Map(),
     });
 
-    // 1. Cold read fetches once and writes back to external_objects.
+    // 1. Cold read fetches once and writes back to external_objects with credential fingerprint.
     const first = await resolveDetails(companyId, ref);
     expect(first).toMatchObject({ state: "open", workProductState: "open", headSha: "sha-open" });
     expect(fetchCount).toBe(1);
@@ -1557,6 +1576,8 @@ describeEmbeddedPostgres("externalObjectService", () => {
       liveness: "fresh",
     });
     expect((saved!.data as Record<string, unknown>).repoPrivate).toBe(false);
+    expect((saved!.data as Record<string, unknown>).credentialSource).toBe("company_secret");
+    expect((saved!.data as Record<string, unknown>).credentialFingerprint).toBe(gitHubCredentialFingerprint("ghp_merge_cache_v1"));
 
     // 2. Warm read serves from external_objects with 0 GitHub fetches.
     const warm = await resolveDetails(companyId, ref);
@@ -1595,7 +1616,14 @@ describeEmbeddedPostgres("externalObjectService", () => {
         liveness: "fresh",
         lastResolvedAt: threeHoursAgo,
         nextRefreshAt: null,
-        data: { merged: false, draft: false, headRef: "feat/cache", headSha: "sha-closed" },
+        data: {
+          merged: false,
+          draft: false,
+          headRef: "feat/cache",
+          headSha: "sha-closed",
+          credentialSource: "company_secret",
+          credentialFingerprint: gitHubCredentialFingerprint("ghp_merge_cache_v1"),
+        },
       })
       .where(eq(externalObjects.id, saved!.id));
     mode = "merged";
@@ -1604,6 +1632,43 @@ describeEmbeddedPostgres("externalObjectService", () => {
       rateLimitBackoff: new Map(),
     })(companyId, ref);
     expect(reopenedMerged).toMatchObject({ state: "merged", workProductState: "merged", headSha: "sha-merged" });
+
+    // 5b. Rotating company secret invalidates cached merged PR reuse and forces live verification.
+    await secretService(db).rotate(companySecret.id, { value: "ghp_merge_cache_v2" }, { userId: "test-user" });
+    mode = "auth_required";
+    const afterRotation = await createPullRequestMergeDetailsResolver(db, {
+      fetch: fetcher,
+      rateLimitBackoff: new Map(),
+    })(companyId, ref);
+    expect(afterRotation).toEqual({ state: "unknown", headRef: null, headSha: null });
+
+    // 5c. A company without a company_secret never serves cached merged PR details without live verification.
+    const noSecretCompanyId = randomUUID();
+    await db.insert(companies).values({
+      id: noSecretCompanyId,
+      name: "No Secret Merge Co",
+      issuePrefix: "NSM",
+    });
+    await db.insert(externalObjects).values({
+      companyId: noSecretCompanyId,
+      providerKey: "github",
+      objectType: "pull_request",
+      externalId: "acme/web#pull/42",
+      sanitizedCanonicalUrl: "https://github.com/acme/web/pull/42",
+      statusKey: "merged",
+      statusCategory: "succeeded",
+      statusTone: "success",
+      liveness: "fresh",
+      isTerminal: true,
+      lastResolvedAt: new Date(),
+      nextRefreshAt: null,
+      data: { merged: true, draft: false, headRef: "feat/cache", headSha: "sha-merged" },
+    });
+    const noSecretResult = await createPullRequestMergeDetailsResolver(db, {
+      fetch: fetcher,
+      rateLimitBackoff: new Map(),
+    })(noSecretCompanyId, ref);
+    expect(noSecretResult).toEqual({ state: "unknown", headRef: null, headSha: null });
 
     // 6. Late open read must not overwrite a newer merged row or clobber refreshToken.
     await db.update(externalObjects)
@@ -1638,6 +1703,65 @@ describeEmbeddedPostgres("externalObjectService", () => {
       isTerminal: true,
       refreshToken: activeWorkerToken,
     });
+  });
+
+  it("coalesces concurrent default-mode PR lookups and isolates per-caller abort signals", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Coalesce Co",
+      issuePrefix: "COA",
+    });
+    await secretService(db).create(companyId, {
+      name: "GITHUB_TOKEN",
+      value: "ghp_coalesce_token",
+      provider: "local_encrypted",
+    }, { userId: "test-user" });
+
+    let releaseFetch!: () => void;
+    let notifyFetchStarted!: () => void;
+    const fetchStarted = new Promise<void>((resolve) => {
+      notifyFetchStarted = resolve;
+    });
+    const fetchGate = new Promise<void>((resolve) => {
+      releaseFetch = resolve;
+    });
+    const fetcher = vi.fn(async () => {
+      notifyFetchStarted();
+      await fetchGate;
+      return new Response(JSON.stringify({
+        title: "Coalesced PR",
+        state: "closed",
+        draft: false,
+        merged: true,
+        merged_at: "2026-12-24T01:00:00Z",
+        head: { ref: "feat/coalesce", sha: "sha-coalesce" },
+        base: { ref: "master", repo: { private: true } },
+      }), { status: 200, headers: { "content-type": "application/json", etag: 'W/"etag-coalesce"' } });
+    });
+
+    const resolveDetails = createPullRequestMergeDetailsResolver(db, {
+      fetch: fetcher,
+      rateLimitBackoff: new Map(),
+    });
+    const ref = { host: "github.com" as const, owner: "acme", repo: "coalesce", number: 99 };
+    const caller1Abort = new AbortController();
+    const caller2Abort = new AbortController();
+
+    const firstPromise = resolveDetails(companyId, ref, caller1Abort.signal);
+    const secondPromise = resolveDetails(companyId, ref, caller2Abort.signal);
+
+    await fetchStarted;
+    caller1Abort.abort();
+    expect(await firstPromise).toEqual({ state: "unknown", headRef: null, headSha: null });
+
+    releaseFetch();
+    expect(await secondPromise).toMatchObject({
+      state: "merged",
+      workProductState: "merged",
+      headSha: "sha-coalesce",
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
   it("restores terminal merged state on 304 recovery and resolves done-issue PRs once without re-polling", async () => {
@@ -1854,7 +1978,15 @@ describeEmbeddedPostgres("externalObjectService", () => {
           isTerminal: true,
           lastResolvedAt: new Date(),
           nextRefreshAt: null,
-          data: { title: "Secret PR", state: "closed", merged: true, repoPrivate: true, authorLogin: "sec" },
+          data: {
+            title: "Secret PR",
+            state: "closed",
+            merged: true,
+            repoPrivate: true,
+            authorLogin: "sec",
+            credentialSource: "company_secret",
+            credentialFingerprint: gitHubCredentialFingerprint("ghp_company_secret_value"),
+          },
         },
         {
           companyId: companyWithSecretId,
@@ -1869,10 +2001,18 @@ describeEmbeddedPostgres("externalObjectService", () => {
           isTerminal: true,
           lastResolvedAt: new Date(Date.now() - 3 * 60 * 60_000),
           nextRefreshAt: null,
-          data: { title: "Stale Closed PR", state: "closed", merged: false, repoPrivate: false, authorLogin: "pub" },
+          data: {
+            title: "Stale Closed PR",
+            state: "closed",
+            merged: false,
+            repoPrivate: false,
+            authorLogin: "pub",
+            credentialSource: "company_secret",
+            credentialFingerprint: gitHubCredentialFingerprint("ghp_company_secret_value"),
+          },
         },
       ]);
-      await secretService(db).create(companyWithSecretId, {
+      const lpSecret = await secretService(db).create(companyWithSecretId, {
         name: "GITHUB_TOKEN",
         value: "ghp_company_secret_value",
         provider: "local_encrypted",
@@ -1895,6 +2035,17 @@ describeEmbeddedPostgres("externalObjectService", () => {
       );
       expect(closedResult.preview).toMatchObject({ title: "Reopened And Merged PR", state: "merged" });
       expect(fetcher).toHaveBeenCalledTimes(1);
+
+      // 3. Rotating the company secret invalidates cached private PR previews and forces live revalidation.
+      await secretService(db).rotate(lpSecret.id, { value: "ghp_company_secret_rotated" }, { userId: "test-user" });
+      fetcher.mockClear();
+      const afterRotation = await companyProvider.resolve(
+        targetPrivate,
+        { companyId: companyWithSecretId, userId: null },
+        new AbortController().signal,
+      );
+      expect(afterRotation.preview).toBeNull();
+      expect(fetcher).toHaveBeenCalled();
     } finally {
       if (prevGithubToken !== undefined) process.env.GITHUB_TOKEN = prevGithubToken;
       if (prevGhToken !== undefined) process.env.GH_TOKEN = prevGhToken;

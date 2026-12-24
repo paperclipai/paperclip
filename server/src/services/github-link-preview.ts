@@ -6,6 +6,7 @@ import {
   createGitHubExternalObjectProvider,
   getSharedGitHubMergeQueueCache,
   getSharedGitHubRateLimitBackoff,
+  matchesCompanySecretGitHubCache,
   type GitHubExternalObjectProviderOptions,
 } from "./github-external-object-provider.js";
 import {
@@ -236,7 +237,7 @@ export function createGitHubLinkPreviewProvider(db: Db, options?: GitHubExternal
             const cachedData = cached?.data && typeof cached.data === "object" && !Array.isArray(cached.data)
               ? cached.data as Record<string, unknown>
               : null;
-            if (cached) {
+            if (cached && matchesCompanySecretGitHubCache(cachedData, viewerCredential)) {
               const isMerged = cached.statusKey === "merged" || cachedData?.merged === true;
               const isFreshClosed = Boolean(
                 cached.statusKey === "closed" &&

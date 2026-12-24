@@ -89,6 +89,35 @@ export function getSharedGitHubMergeQueueCache(db: Db): Map<string, PullRequestM
   return map;
 }
 
+export function gitHubCredentialFingerprint(token: string): string {
+  return createHash("sha256").update(token.trim()).digest("hex");
+}
+
+export function matchesCompanySecretGitHubCache(
+  cachedData: Record<string, unknown> | null,
+  credential: GitHubApiCredential | null,
+): boolean {
+  if (!credential || credential.source !== "company_secret") return false;
+  const token = credential.token.trim();
+  if (!token) return false;
+  return (
+    cachedData?.credentialSource === "company_secret" &&
+    cachedData?.credentialFingerprint === gitHubCredentialFingerprint(token)
+  );
+}
+
+function isTerminalGitHubStatusKey(
+  objectType: GitHubObjectIdentity["objectType"],
+  statusKey: string | null | undefined,
+): boolean {
+  if (!statusKey) return false;
+  if (statusKey === "not_found") return true;
+  if (objectType === "pull_request") {
+    return statusKey === "merged" || statusKey === "closed";
+  }
+  return statusKey === "closed" || statusKey.startsWith("closed_");
+}
+
 function isGitHubHost(host: string) {
   const h = host.toLowerCase();
   return h === "github.com" || h === "www.github.com";
@@ -434,6 +463,7 @@ function pullRequestSnapshot(
   etag: string | null,
   mergeQueue: PullRequestMergeQueueStatus = { inMergeQueue: false, state: null },
   verifiedPublic = false,
+  credential: GitHubApiCredential | null = null,
 ): ExternalObjectResolverSnapshot {
   const title = asString(body.title);
   const state = asString(body.state) ?? "unknown";
@@ -513,6 +543,12 @@ function pullRequestSnapshot(
       title,
       mergeable: asBoolean(body.mergeable),
       ...(repoPrivate !== null ? { repoPrivate } : {}),
+      ...(credential?.source === "company_secret" && credential.token.trim()
+        ? {
+            credentialSource: "company_secret",
+            credentialFingerprint: gitHubCredentialFingerprint(credential.token),
+          }
+        : {}),
       ...(inMergeQueue ? { inMergeQueue: true, ...(mergeQueue.state ? { mergeQueueState: mergeQueue.state } : {}) } : {}),
       ...(authorLogin ? { authorLogin } : {}),
       ...(headRef ? { headRef } : {}),
@@ -877,15 +913,12 @@ export function createGitHubExternalObjectProvider(
 
         const etag = response.headers.get("etag");
         if (response.status === 304 && conditionalEtag) {
-          const isTerminal = objectType === "pull_request"
-            ? object.statusKey === "merged"
-            : object.statusKey === "closed" || Boolean(object.statusKey?.startsWith("closed_"));
           return {
             ok: true,
             notModified: true,
             etag: etag ?? conditionalEtag,
             ttlSeconds: GITHUB_OBJECT_TTL_SECONDS,
-            isTerminal,
+            isTerminal: isTerminalGitHubStatusKey(objectType, object.statusKey),
           };
         }
         if (response.status === 404) {
@@ -950,7 +983,7 @@ export function createGitHubExternalObjectProvider(
             : { inMergeQueue: false, state: null };
           return {
             ok: true,
-            snapshot: pullRequestSnapshot(identity, body, etag, mergeQueue, !companyScoped),
+            snapshot: pullRequestSnapshot(identity, body, etag, mergeQueue, !companyScoped, credential),
           };
         }
 

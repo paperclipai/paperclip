@@ -1,12 +1,21 @@
 import { and, eq, isNull, ne, or } from "drizzle-orm";
 import { externalObjects, type Db } from "@paperclipai/db";
-import { createGitHubExternalObjectProvider, type GitHubExternalObjectProviderOptions } from "./github-external-object-provider.js";
+import {
+  createGitHubExternalObjectProvider,
+  matchesCompanySecretGitHubCache,
+  type GitHubExternalObjectProviderOptions,
+} from "./github-external-object-provider.js";
+import {
+  DEFAULT_GITHUB_TOKEN_SECRET_NAMES,
+  resolveGitHubApiCredential,
+  type GitHubApiCredential,
+} from "./git-credentials.js";
 import { computeResolvedTtlSeconds, type ExternalObjectResolverSnapshot } from "./external-objects.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 
 const CLOSED_PR_CACHE_TTL_MS = 2 * 60 * 60_000;
 
-export type PullRequestMergeCacheMode = "default" | "terminal_only" | "bypass";
+export type PullRequestMergeCacheMode = "default" | "bypass";
 
 export interface PullRequestMergeResolverOptions extends GitHubExternalObjectProviderOptions {
   cacheMode?: PullRequestMergeCacheMode;
@@ -112,10 +121,14 @@ function getSharedPullRequestDetailsInFlight(db: Db): Map<string, Promise<PullRe
 }
 
 function canQueryExternalObjects(db: Db): boolean {
-  return db !== null
-    && typeof db === "object"
-    && typeof (db as { select?: unknown }).select === "function"
-    && typeof (db as { insert?: unknown }).insert === "function";
+  try {
+    return db !== null
+      && typeof db === "object"
+      && typeof (db as { select?: unknown }).select === "function"
+      && typeof (db as { insert?: unknown }).insert === "function";
+  } catch {
+    return false;
+  }
 }
 
 function pullRequestExternalId(reference: GitHubPullRequestReference): string {
@@ -344,10 +357,9 @@ export function createPullRequestMergeDetailsResolver(db: Db, options?: PullRequ
     .find((candidate) => candidate.objectType === "pull_request") ?? null;
   const hasCustomCredentials = Boolean(options?.credentialProvider || options?.tokenProvider);
   const cacheMode: PullRequestMergeCacheMode = options?.cacheMode ?? (hasCustomCredentials ? "bypass" : "default");
-  const canUseDbCache = canQueryExternalObjects(db) && cacheMode !== "bypass";
-  const canWriteBack = canUseDbCache && !hasCustomCredentials && cacheMode === "default";
-  const inFlight = !hasCustomCredentials && !options?.fetch && cacheMode === "default"
-    ? getSharedPullRequestDetailsInFlight(db)
+  const secretNames = options?.secretNames ?? DEFAULT_GITHUB_TOKEN_SECRET_NAMES;
+  const inFlight = !hasCustomCredentials && cacheMode === "default"
+    ? (options?.fetch ? new Map<string, Promise<PullRequestMergeDetails>>() : getSharedPullRequestDetailsInFlight(db))
     : null;
 
   async function resolveUncoalesced(
@@ -356,19 +368,25 @@ export function createPullRequestMergeDetailsResolver(db: Db, options?: PullRequ
     signal?: AbortSignal,
   ): Promise<PullRequestMergeDetails> {
     if (!resolver) return { state: "unknown", headRef: null, headSha: null };
+    const canUseDbCache = cacheMode !== "bypass" && canQueryExternalObjects(db);
+    const canWriteBack = canUseDbCache && !hasCustomCredentials && cacheMode === "default";
     const externalId = pullRequestExternalId(reference);
     const canonicalUrl = `https://github.com/${reference.owner}/${reference.repo}/pull/${reference.number}`;
     const now = new Date();
 
     const cached = canUseDbCache ? await readCachedPullRequestObject(db, companyId, externalId) : null;
+    const cachedData = cached ? readRecord(cached.data) : null;
+    let cacheMatchesCurrentCredential = false;
     if (cached) {
-      const cachedData = readRecord(cached.data);
-      const isMerged = cached.statusKey === "merged" || cachedData?.merged === true;
-      if (cacheMode === "terminal_only") {
-        if (isMerged) {
-          return detailsFromStatusAndData(cached.statusKey, cachedData);
-        }
-      } else {
+      let currentCredential: GitHubApiCredential | null = null;
+      try {
+        currentCredential = await resolveGitHubApiCredential(db, companyId, { secretNames });
+      } catch {
+        currentCredential = null;
+      }
+      cacheMatchesCurrentCredential = matchesCompanySecretGitHubCache(cachedData, currentCredential);
+      if (cacheMatchesCurrentCredential) {
+        const isMerged = cached.statusKey === "merged" || cachedData?.merged === true;
         const isFreshClosed =
           cached.statusKey === "closed" &&
           cached.liveness === "fresh" &&
@@ -387,7 +405,7 @@ export function createPullRequestMergeDetailsResolver(db: Db, options?: PullRequ
       object: {
         externalId: `${reference.owner}/${reference.repo}#pull/${reference.number}`,
         sanitizedCanonicalUrl: canonicalUrl,
-        ...(cached && !hasCustomCredentials ? {
+        ...(cached && cacheMatchesCurrentCredential && !hasCustomCredentials ? {
           etag: cached.etag,
           lastResolvedAt: cached.lastResolvedAt,
           statusKey: cached.statusKey,
@@ -397,10 +415,10 @@ export function createPullRequestMergeDetailsResolver(db: Db, options?: PullRequ
     if (!result.ok) {
       if (
         cached &&
+        cacheMatchesCurrentCredential &&
         cacheMode === "default" &&
         (result.liveness === "rate_limited" || result.liveness === "unreachable")
       ) {
-        const cachedData = readRecord(cached.data);
         if (cached.statusKey && cached.statusKey !== "not_found") {
           return detailsFromStatusAndData(cached.statusKey, cachedData);
         }
@@ -412,7 +430,7 @@ export function createPullRequestMergeDetailsResolver(db: Db, options?: PullRequ
         if (canWriteBack) {
           await touchNotModifiedPullRequestObject(db, cached, companyId, result.etag, result.ttlSeconds, result.isTerminal, now);
         }
-        return detailsFromStatusAndData(cached.statusKey, readRecord(cached.data));
+        return detailsFromStatusAndData(cached.statusKey, cachedData);
       }
       return { state: "unknown", headRef: null, headSha: null };
     }
