@@ -603,7 +603,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         await tx.delete(mcpOauthRequests).where(lt(mcpOauthRequests.expiresAt, now));
         const [storedClient] = await tx.select({ registrationSourceHash: mcpOauthClients.registrationSourceHash })
           .from(mcpOauthClients).where(eq(mcpOauthClients.id, client.id));
-        const registrantSourceHash = storedClient?.registrationSourceHash ?? null;
+        const registrantSourceHash = storedClient?.registrationSourceHash ?? (client.id.startsWith("https://") ? sourceHash : null);
         const [counts] = await tx.select({
           total: sql<number>`count(*)::int`,
           client: sql<number>`(count(*) FILTER (WHERE ${mcpOauthRequests.clientId} = ${client.id}))::int`,

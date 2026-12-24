@@ -1368,15 +1368,21 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
   });
 
   it("bounds authorization starts across replicas and reclaims expired requests without another registration", async () => {
-    const client = await oauth.register({ client_name: "Request quota", redirect_uris: [redirectUri] }, randomUUID());
+    const source = randomUUID();
+    const client = await oauth.register({ client_name: "Request quota", redirect_uris: [redirectUri] }, source);
     const input = { client_id: client.client_id, redirect_uri: redirectUri, response_type: "code", resource: config.resource, code_challenge: challenge, code_challenge_method: "S256" };
     const replica = createPublicMcpOAuth(db, config);
-    const starts = await Promise.allSettled(Array.from({ length: 12 }, (_, i) => (i % 2 ? oauth : replica).authorize(input)));
-    expect(starts.filter(r => r.status === "fulfilled")).toHaveLength(10);
-    expect(starts.filter(r => r.status === "rejected").map(r => r.reason.status)).toEqual([429, 429]);
-    await db.update(mcpOauthRequests).set({ expiresAt: new Date(0) }).where(eq(mcpOauthRequests.clientId, client.client_id));
-    await expect(replica.authorize(input)).resolves.toContain("/mcp-connect/");
-    expect(await db.select().from(mcpOauthRequests).where(eq(mcpOauthRequests.clientId, client.client_id))).toHaveLength(1);
+    try {
+      const starts = await Promise.allSettled(Array.from({ length: 12 }, (_, i) => (i % 2 ? oauth : replica).authorize(input, source)));
+      expect(starts.filter(r => r.status === "fulfilled")).toHaveLength(10);
+      expect(starts.filter(r => r.status === "rejected").map(r => r.reason.status)).toEqual([429, 429]);
+      await db.update(mcpOauthRequests).set({ expiresAt: new Date(0) }).where(eq(mcpOauthRequests.clientId, client.client_id));
+      await expect(replica.authorize(input, source)).resolves.toContain("/mcp-connect/");
+      expect(await db.select().from(mcpOauthRequests).where(eq(mcpOauthRequests.clientId, client.client_id))).toHaveLength(1);
+    } finally {
+      await db.delete(mcpOauthRequests).where(eq(mcpOauthRequests.clientId, client.client_id));
+      await db.delete(mcpOauthClients).where(eq(mcpOauthClients.id, client.client_id));
+    }
   });
 
   it("does not charge completed connections against a shared client's pending consent quota", async () => {
@@ -1466,6 +1472,9 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       }
       // Registration group for metaOwner now has 10 pending rows across metaClient1 and metaClient2.
       await expect(metaOAuth.authorize(makeInput(metaClient2), "meta-caller-3-" + randomUUID())).rejects.toMatchObject({ status: 429 });
+      // Even an unseen third metadata URL authorized directly by metaOwner cannot bypass metaOwner's registration-group cap.
+      const metaClient3 = "https://meta-c.example.test/client-" + randomUUID() + ".json";
+      await expect(metaOAuth.authorize(makeInput(metaClient3), metaOwner)).rejects.toMatchObject({ status: 429 });
     } finally {
       for (const id of [regA.client_id, regB.client_id, metaClient1, metaClient2]) {
         await db.delete(mcpOauthRequests).where(eq(mcpOauthRequests.clientId, id));
