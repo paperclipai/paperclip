@@ -5,6 +5,8 @@ import { unionAll } from "drizzle-orm/pg-core";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { readProcessStartedAt } from "./hot-restart.js";
+import { runProcessOwnerStamp } from "./native-runtime/native-owner-stamps.js";
+import { proveOwnerGone } from "./owner-proof.js";
 import { legacyControllerBootId } from "./legacy-controller-lease.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
@@ -171,6 +173,7 @@ type OwnershipCandidateRow = {
   processPid: number | null;
   processGroupId: number | null;
   processStartedAt: Date | null;
+  processHostHash: string | null;
   resultJson: Record<string, unknown> | null;
   activeLease: boolean;
 };
@@ -240,14 +243,22 @@ async function evaluateConversationOwnershipCandidates(
         // A separate local lease keeps the existing host process checks below.
         if (leases.every(lease => lease.provider !== "local")) continue;
       }
+      let groupAlive = run.processGroupId !== null && processMayBeAlive(-run.processGroupId);
       let pidAlive = run.processPid !== null && processMayBeAlive(run.processPid);
-      if (pidAlive && run.processStartedAt) {
+      if (groupAlive && pidAlive && run.processGroupId === run.processPid && run.processStartedAt) {
+        // A live group number can belong to a newer leader. Only the shared
+        // owner proof can release both numbers. A lease is independent.
+        const proof = await proveOwnerGone(runProcessOwnerStamp(run, "conversation_ownership"));
+        if (proof.verdict === "gone" && proof.reason === "pid_reused") {
+          pidAlive = false;
+          groupAlive = false;
+        }
+      } else if (pidAlive && run.processStartedAt) {
         // A recycled PID cannot keep an old task blocked. An unreadable identity
         // stays conservative; the original process may still own execution.
         const observed = await readProcessStartedAt(run.processPid!).catch(() => null);
         if (observed && new Date(observed).getTime() !== run.processStartedAt.getTime()) pidAlive = false;
       }
-      const groupAlive = run.processGroupId !== null && processMayBeAlive(-run.processGroupId);
       if (pidAlive || groupAlive || run.activeLease) {
         result.set(issueId, {
           runId: run.id,
@@ -303,6 +314,7 @@ const ownershipCandidatesStatements = preparedStatements((db: Db, shape: Ownersh
     processPid: heartbeatRuns.processPid,
     processGroupId: heartbeatRuns.processGroupId,
     processStartedAt: heartbeatRuns.processStartedAt,
+    processHostHash: heartbeatRuns.processHostHash,
     resultJson: ownershipResultJson.as("ownership_result_json"),
     claimedAdapterType: sql<string | null>`${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->>'adapterType'`.as("claimed_adapter_type"),
     activeLease: sql<boolean>`(${unsettledLeaseProbe.present} is not null)`.as("ownership_active_lease"),
