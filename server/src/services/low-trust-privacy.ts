@@ -9,8 +9,10 @@ import {
   issues,
   projectAccessMembers,
   projects,
+  teamMembers,
+  teams,
 } from "@paperclipai/db";
-import { inUuidArray } from "../database-id-filter.js";
+import { inUuidArray, isCanonicalUuid } from "../database-id-filter.js";
 import { forbidden } from "../errors.js";
 import { logActivitiesBatch } from "./activity-log.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
@@ -1003,7 +1005,7 @@ export async function autoUnassignLowTrustAssignees(
 export async function hasStandardTrustAgentReaderOnDatabase(
   db: LowTrustPrivacyDb,
   companyId: string,
-  database: { accessMode: string },
+  database: { accessMode: string; ownerTeamId?: string | null },
   permissionRows: ReadonlyArray<{
     principalType: string;
     principalId: string;
@@ -1022,9 +1024,53 @@ export async function hasStandardTrustAgentReaderOnDatabase(
     }
   }
 
-  const agentIds = readableRows
-    .filter((row) => row.principalType === "agent")
-    .map((row) => row.principalId);
+  const directlyDeniedAgentIds = new Set<string>(
+    permissionRows
+      .filter((row) => row.principalType === "agent" && !row.canRead)
+      .map((row) => row.principalId),
+  );
+  const readerAgentIds = new Set<string>(
+    readableRows
+      .filter((row) => row.principalType === "agent")
+      .map((row) => row.principalId),
+  );
+  const readerTeamIds = [
+    ...new Set(
+      [
+        ...(database.ownerTeamId ? [database.ownerTeamId] : []),
+        ...readableRows
+          .filter((row) => row.principalType === "team")
+          .map((row) => row.principalId),
+      ].filter(isCanonicalUuid),
+    ),
+  ];
+  if (readerTeamIds.length > 0) {
+    const teamAgentRows = await db
+      .select({ subjectId: teamMembers.subjectId })
+      .from(teamMembers)
+      .innerJoin(
+        teams,
+        and(
+          eq(teams.id, teamMembers.teamId),
+          eq(teams.companyId, teamMembers.companyId),
+          isNull(teams.archivedAt),
+        ),
+      )
+      .where(
+        and(
+          eq(teamMembers.companyId, companyId),
+          eq(teamMembers.subjectType, "agent"),
+          inUuidArray(teamMembers.teamId, readerTeamIds),
+        ),
+      );
+    for (const row of teamAgentRows) {
+      if (!directlyDeniedAgentIds.has(row.subjectId)) {
+        readerAgentIds.add(row.subjectId);
+      }
+    }
+  }
+
+  const agentIds = [...readerAgentIds];
   if (agentIds.length === 0) return false;
 
   const lowTrustMap = await areAgentsPositivelyLowTrust(db, companyId, agentIds);

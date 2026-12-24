@@ -1939,6 +1939,11 @@ export interface HostToWorkerMethods {
     params: TrialInferenceOnAgentsMigratedParams,
     result: TrialInferenceAckResult,
   ];
+  /** Evaluate a team management or access-grant policy hook via a `teams.policy.provide` plugin. */
+  "teams.policy.evaluate": [
+    params: Record<string, unknown>,
+    result: { allowed?: boolean; reason?: string; code?: string } | null,
+  ];
 }
 
 /** Union of all host→worker method names. */
@@ -2023,6 +2028,7 @@ const optionalWorkerMethods = [
   "resolveTrialInferenceCredentials",
   "markTrialInferenceExhausted",
   "notifyTrialAgentsMigrated",
+  "teams.policy.evaluate",
 ] as const;
 
 // Classify every RPC exactly once while keeping the public arrays usable with any method name.

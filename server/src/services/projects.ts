@@ -16,6 +16,7 @@ import {
   pluginManagedResources,
   plugins,
   projectWorkspaces,
+  teams,
   workspaceRuntimeServices,
   costEvents,
   financeEvents,
@@ -48,6 +49,9 @@ import { recordProjectLifecycleEvent, recordResourceCreationEvent } from "./reso
 import { hasUnsettledProjectCharges } from "../modules/execution-admission/index.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { isDatabaseTransaction } from "./membership-read-cache.js";
+import type { AuthorizationActor } from "./authorization.js";
+import { reconcileProjectsBudgetHolds } from "./budgets.js";
+import { teamService } from "./teams.js";
 import {
   loadArchivedProjectListData,
   loadProjectBudgetRows,
@@ -108,7 +112,7 @@ export async function ensureProjectAccessMember(
   input: {
     companyId: string;
     projectId: string;
-    subjectType: "user" | "agent";
+    subjectType: "user" | "agent" | "team";
     subjectId: string;
   },
 ) {
@@ -668,6 +672,37 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
     const ids = resolveGoalIds({ goalIds: inputGoalIds, goalId: projectData.goalId });
     if (ids && ids.length > 0) await assertGoalsBelongToCompany(db, companyId, ids);
 
+    if (projectData.ownerTeamId) {
+      const [ownerTeam] = await db
+        .select({ id: teams.id, defaultResourceVisibility: teams.defaultResourceVisibility })
+        .from(teams)
+        .where(
+          and(
+            eq(teams.companyId, companyId),
+            eq(teams.id, projectData.ownerTeamId),
+            isNull(teams.archivedAt),
+          ),
+        )
+        .limit(1);
+      if (!ownerTeam) {
+        throw unprocessable("Owner team must be an active team in this company");
+      }
+      if (environment.actor) {
+        await teamService(db).assertTeamGrantAllowed({
+          companyId,
+          teamId: projectData.ownerTeamId,
+          actor: environment.actor,
+          target: { resourceType: "project", via: "owner_team" },
+        });
+      }
+      if (projectData.visibility === undefined) {
+        projectData.visibility =
+          ownerTeam.defaultResourceVisibility === "team_private" ? "private" : "open";
+      }
+    } else if (projectData.visibility === undefined) {
+      projectData.visibility = "open";
+    }
+
     // Note: color is intentionally NOT auto-assigned. New projects default to
     // `color = null` (neutral gray) unless an explicit color is supplied. See PAP-68.
 
@@ -1045,13 +1080,13 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
     update: async (
       id: string,
       data: Partial<typeof projects.$inferInsert> & { goalIds?: string[] },
-      opts?: { preserveAuthorizationPolicy?: boolean },
+      opts?: { preserveAuthorizationPolicy?: boolean; actor?: AuthorizationActor },
     ): Promise<ProjectWithGoals | null> => db.transaction(async tx => {
       const db = tx as unknown as Db;
       const { goalIds: inputGoalIds, ...projectData } = data;
       const ids = resolveGoalIds({ goalIds: inputGoalIds, goalId: projectData.goalId });
       const existingProject = await db
-        .select({ id: projects.id, companyId: projects.companyId, name: projects.name, archivedAt: projects.archivedAt, executionWorkspacePolicy: projects.executionWorkspacePolicy })
+        .select({ id: projects.id, companyId: projects.companyId, name: projects.name, archivedAt: projects.archivedAt, executionWorkspacePolicy: projects.executionWorkspacePolicy, ownerTeamId: projects.ownerTeamId, pauseReason: projects.pauseReason })
         .from(projects)
         .where(eq(projects.id, id)).for("update")
         .then((rows) => rows[0] ?? null);
@@ -1094,6 +1129,31 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       }
       if (ids && ids.length > 0) {
         await assertGoalsBelongToCompany(db, existingProject.companyId, ids);
+      }
+
+      if (projectData.ownerTeamId) {
+        const [ownerTeam] = await db
+          .select({ id: teams.id })
+          .from(teams)
+          .where(
+            and(
+              eq(teams.companyId, existingProject.companyId),
+              eq(teams.id, projectData.ownerTeamId),
+              isNull(teams.archivedAt),
+            ),
+          )
+          .limit(1);
+        if (!ownerTeam) {
+          throw unprocessable("Owner team must be an active team in this company");
+        }
+        if (opts?.actor && projectData.ownerTeamId !== (existingProject.ownerTeamId ?? null)) {
+          await teamService(db).assertTeamGrantAllowed({
+            companyId: existingProject.companyId,
+            teamId: projectData.ownerTeamId,
+            actor: opts.actor,
+            target: { resourceType: "project", resourceId: existingProject.id, via: "owner_team" },
+          });
+        }
       }
 
       if (projectData.name !== undefined) {
@@ -1150,14 +1210,25 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         await syncGoalLinks(db, id, row.companyId, ids);
       }
 
-      if (Object.entries(projectData).some(([key, value]) => value !== undefined && key !== "archivedAt" && key !== "updatedAt") || ids !== undefined || (existingProject.archivedAt && !row.archivedAt)) {
-        await recordProjectLifecycleEvent(db, row.companyId, id);
-      }
-      if (row.archivedAt && !existingProject.archivedAt) {
-        await recordProjectLifecycleEvent(db, row.companyId, id, "archive");
+      let finalRow = row;
+      if (
+        projectData.ownerTeamId !== undefined &&
+        projectData.ownerTeamId !== (existingProject.ownerTeamId ?? null) &&
+        existingProject.pauseReason === "budget"
+      ) {
+        await reconcileProjectsBudgetHolds(db, row.companyId, [row.id]);
+        const [refreshed] = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
+        if (refreshed) finalRow = refreshed;
       }
 
-      const [hydrated] = await hydrateProjects(db, [row]);
+      if (Object.entries(projectData).some(([key, value]) => value !== undefined && key !== "archivedAt" && key !== "updatedAt") || ids !== undefined || (existingProject.archivedAt && !finalRow.archivedAt)) {
+        await recordProjectLifecycleEvent(db, finalRow.companyId, id);
+      }
+      if (finalRow.archivedAt && !existingProject.archivedAt) {
+        await recordProjectLifecycleEvent(db, finalRow.companyId, id, "archive");
+      }
+
+      const [hydrated] = await hydrateProjects(db, [finalRow]);
       return hydrated ?? null;
     }),
 

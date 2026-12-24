@@ -2640,12 +2640,14 @@ function connectorEnrollmentPrincipal(req: Request): string {
       if (!target) throw notFound("Connection grant not found");
       const isGrantCreator = Boolean(connectionRequestUserId(req) && target.createdByUserId === connectionRequestUserId(req));
       if (!isGrantCreator) await assertToolConnectionConfigureAccess(req, connection);
-      const memberUserIds = req.body.memberUserIds as string[];
+      const memberUserIds = (req.body.memberUserIds as string[] | undefined) ?? [];
+      const members = req.body.members as Array<{ subjectType: "user" | "agent" | "team"; subjectId: string }> | undefined;
       const grant = await svc.replaceConnectionGrantMembers(
         connection.id,
         target.id,
         memberUserIds,
         connectionRequestActor(req),
+        members !== undefined ? { members } : undefined,
       );
       await logActivity(db, {
         companyId: connection.companyId,
@@ -2653,7 +2655,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
         action: "tool_connection.grant_audience_replaced",
         entityType: "connection_grant",
         entityId: grant.id,
-        details: { connectionId: connection.id, memberCount: memberUserIds.length },
+        details: { connectionId: connection.id, memberCount: members ? members.length : memberUserIds.length },
       });
       res.json(grant);
     },
