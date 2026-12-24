@@ -163,6 +163,7 @@ import type {
   PluginWebhookBrokerAckEventsParams,
   PluginChannelBrokerOperationParams,
   PluginAvailabilityNotice,
+  MemberAgentScopeParams,
   PluginInvocationContext,
   WorkerToHostMethodName,
   WorkerToHostMethods,
@@ -2094,6 +2095,10 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
         if (!plugin.definition.onEvaluateTeamPolicy) throw methodNotImplemented("teams.policy.evaluate");
         return plugin.definition.onEvaluateTeamPolicy(params as Record<string, unknown>);
 
+      case "agents.scope.resolve":
+        if (!plugin.definition.onResolveMemberAgentScope) throw methodNotImplemented("agents.scope.resolve");
+        return plugin.definition.onResolveMemberAgentScope(params as MemberAgentScopeParams);
+
       default:
         throw Object.assign(
           new Error(`Unknown method: ${method}`),
@@ -2211,6 +2216,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     if (plugin.definition.onMarkTrialInferenceExhausted) supportedMethods.push("markTrialInferenceExhausted");
     if (plugin.definition.onNotifyTrialAgentsMigrated) supportedMethods.push("notifyTrialAgentsMigrated");
     if (plugin.definition.onEvaluateTeamPolicy) supportedMethods.push("teams.policy.evaluate");
+    if (plugin.definition.onResolveMemberAgentScope) supportedMethods.push("agents.scope.resolve");
 
     return { ok: true, supportedMethods };
   }

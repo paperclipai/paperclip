@@ -1,24 +1,32 @@
 import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import express from "express";
 import { and, eq } from "drizzle-orm";
 import request from "supertest";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
   companies,
   companyMemberships,
   createDb,
+  pluginCompanySettings,
+  pluginConfig,
+  plugins,
   principalPermissionGrants,
   teamMembers,
   teams,
 } from "@paperclipai/db";
-import { LOW_TRUST_REVIEW_PRESET, type LiveEvent } from "@paperclipai/shared";
+import { LOW_TRUST_REVIEW_PRESET, pluginManifestV1Schema, type LiveEvent, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { authorizationReadScope, actorHasTeamMembershipSql, getActorTeamIds } from "../services/authorization-read-scope.js";
+import { accessService } from "../services/access.js";
+import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
+import { registerDbPluginWorkerManager, unregisterDbPluginWorkerManager } from "../services/plugin-worker-registry.js";
+import { authorizationReadScope, actorHasTeamMembershipSql, getActorTeamIds, withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import { agentService } from "../services/agents.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
@@ -145,6 +153,118 @@ describeEmbeddedPostgres("teams foundation (Phase 1)", { concurrent: false }, ()
       .returning();
     return agent!;
   }
+
+  it("resolves one plugin scope per member and authorization pass, including shared agents", async () => {
+    const { id: companyId } = await seedCompany();
+    const leadId = await seedUserMember(companyId, "owner");
+    const memberId = await seedUserMember(companyId, "operator");
+    const sharedId = (await seedAgent(companyId)).id;
+    const foreignId = (await seedAgent((await seedCompany()).id)).id;
+    const hiddenId = (await seedAgent(companyId)).id;
+    const [team] = await db.insert(teams).values({ companyId, name: "Support", slug: "support" }).returning();
+    const teamId = team!.id;
+    await db.insert(teamMembers).values([leadId, memberId].map((subjectId) => ({
+      companyId, teamId, subjectType: "user" as const, subjectId,
+    })));
+
+    const pluginId = randomUUID();
+    const manifest: PaperclipPluginManifestV1 = {
+      id: "test.agent-scope", apiVersion: 1, version: "1.0.0", displayName: "Agent scope",
+      description: "Test provider", author: "Paperclip", categories: ["automation"],
+      capabilities: ["agents.scope.provide"], entrypoints: { worker: "dist/worker.js" },
+    };
+    expect(pluginManifestV1Schema.parse(manifest).capabilities).toEqual(manifest.capabilities);
+    await db.insert(plugins).values({
+      id: pluginId, pluginKey: manifest.id, packageName: manifest.id, version: manifest.version,
+      status: "ready", manifestJson: manifest,
+    });
+    const manager = createPluginWorkerManager();
+    const access = accessService(db);
+    const resolve = (userId: string) => access.resolveMemberAgentScope({
+      actor: boardActor(companyId, userId), companyId, binding: { companyId, userId, pluginId },
+    });
+    const policy = { teamId, leadId, sharedId, hiddenId, foreignId, revision: "v1" };
+    const readConfig = vi.fn(async (): Promise<Record<string, unknown>> => policy);
+    try {
+      registerDbPluginWorkerManager(db, manager);
+      await manager.startWorker(pluginId, {
+        entrypointPath: fileURLToPath(new URL("./fixtures/plugin-worker-member-agent-scope.mjs", import.meta.url)),
+        execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")],
+        manifest, config: {}, apiVersion: 1, instanceInfo: { instanceId: "test", hostVersion: "1" },
+        hostHandlers: { "config.get": readConfig },
+      });
+      const unavailable = { status: 503, message: "Member agent scope unavailable" };
+      await expect(resolve(leadId)).rejects.toMatchObject(unavailable);
+      await db.insert(pluginConfig).values({ companyId, pluginId });
+      const [lead, repeated, member] = await withFreshAuthorizationReads(() =>
+        Promise.all([resolve(leadId), resolve(leadId), resolve(memberId)]),
+      );
+      expect(readConfig).toHaveBeenCalledTimes(2);
+      expect(lead).toBe(repeated);
+      expect(lead).toEqual({ revision: "v1", agentIds: {
+        discover: [sharedId], chat: [sharedId], assignTask: [sharedId],
+      } });
+      expect(member?.agentIds).toEqual({ discover: [sharedId], chat: [sharedId], assignTask: [] });
+      expect(Object.isFrozen(lead?.agentIds.discover)).toBe(true);
+      await db.delete(teamMembers).where(eq(teamMembers.subjectId, memberId));
+      expect((await resolve(memberId))?.agentIds).toEqual({ discover: [], chat: [], assignTask: [] });
+      await db.update(teams).set({ archivedAt: new Date() }).where(eq(teams.id, teamId));
+      expect((await resolve(leadId))?.agentIds.discover).toEqual([]);
+
+      await db.insert(pluginCompanySettings).values({ companyId, pluginId, enabled: false });
+      await expect(resolve(memberId)).rejects.toMatchObject(unavailable);
+      await db.delete(pluginCompanySettings).where(eq(pluginCompanySettings.pluginId, pluginId));
+      await db.update(plugins).set({ version: "2.0.0" }).where(eq(plugins.id, pluginId));
+      await expect(resolve(leadId)).rejects.toMatchObject(unavailable);
+      await db.update(plugins).set({ version: manifest.version }).where(eq(plugins.id, pluginId));
+      for (const response of [
+        { mode: "invalid", result: { revision: "v2", agentIds: { discover: [sharedId] } } },
+        { mode: "invalid", result: { revision: "v2", agentIds: { discover: ["*"], chat: [], assignTask: [] } } },
+        { mode: "invalid", result: { revision: " ", agentIds: { discover: [], chat: [], assignTask: [] } } },
+        { mode: "error" },
+      ]) {
+        readConfig.mockResolvedValueOnce(response);
+        await withFreshAuthorizationReads(async () => {
+          await expect(resolve(leadId)).rejects.toMatchObject(unavailable);
+          await expect(resolve(leadId)).rejects.toMatchObject(unavailable);
+        });
+      }
+      expect((await resolve(leadId))?.revision).toBe("v1");
+      readConfig.mockResolvedValueOnce({ mode: "timeout" });
+      await expect(resolve(leadId)).rejects.toMatchObject(unavailable);
+      await expect(resolve(memberId)).rejects.toMatchObject(unavailable);
+    } finally {
+      unregisterDbPluginWorkerManager(db);
+      await manager.stopAll();
+      await db.delete(plugins).where(eq(plugins.id, pluginId));
+    }
+  });
+
+  it("requires a matching member and an available provider only for an explicit binding", async () => {
+    const { id: companyId } = await seedCompany();
+    const userId = await seedUserMember(companyId, "operator");
+    const actor = boardActor(companyId, userId);
+    const access = accessService(db);
+    const binding = { companyId, userId, pluginId: randomUUID() };
+    await expect(access.resolveMemberAgentScope({ actor, companyId, binding: null })).resolves.toBeNull();
+    await expect(access.resolveMemberAgentScope({ actor, companyId, binding })).rejects.toMatchObject({ status: 503 });
+    for (const mismatch of [{ userId: randomUUID() }, { companyId: randomUUID() }]) {
+      await expect(access.resolveMemberAgentScope({
+        actor, companyId, binding: { ...binding, ...mismatch },
+      })).rejects.toMatchObject({ status: 403 });
+    }
+    for (const invalid of [
+      { ...actor, source: "local_implicit" as const },
+      { ...actor, companyIds: [] },
+      { ...actor, type: "agent" as const },
+    ]) {
+      await expect(access.resolveMemberAgentScope({ actor: invalid, companyId, binding })).rejects.toMatchObject({ status: 403 });
+    }
+    const outsiderId = randomUUID();
+    await expect(access.resolveMemberAgentScope({
+      actor: { ...boardActor(companyId, outsiderId), isInstanceAdmin: true }, companyId, binding: { ...binding, userId: outsiderId },
+    })).rejects.toMatchObject({ status: 403 });
+  });
 
   it("supports full team and member CRUD, auto-adds creator as lead, and enforces partial unique slug", async () => {
     const company = await seedCompany();

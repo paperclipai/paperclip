@@ -27,6 +27,7 @@ import {
 } from "@paperclipai/db";
 import type { PermissionKey, PrincipalType } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
+import { resolveMemberAgentScope, type MemberAgentScopeInput } from "./member-agent-scope.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { authorizationService, type AuthorizationActor, type AuthorizationResource } from "./authorization.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
@@ -1363,6 +1364,7 @@ export function accessService(db: Db) {
     decide,
     decideReads: authorization.decideReads,
     projectDiscoveryCandidateIds: authorization.projectDiscoveryCandidateIds,
+    resolveMemberAgentScope: (input: MemberAgentScopeInput) => resolveMemberAgentScope(db, input),
     canUser,
     hasPermission,
     getMembership,

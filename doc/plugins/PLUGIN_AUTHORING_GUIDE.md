@@ -57,6 +57,43 @@ the visible operation finishes. Its timeout and terminal cleanup paths need
 stronger completion receipts before that restriction can be relaxed. Restarting
 does not bypass the separate persisted lease and recovery checks.
 
+## Member agent scope provider
+
+This optional contract is available to server code for evaluation. Installing a
+provider does not change access to any route, chat, task or live event.
+
+Declare `agents.scope.provide` and implement `onResolveMemberAgentScope`. The
+worker receives `{ companyId, userId, activeTeamIds }` from Core. Apply team
+rules and individual exceptions in the plugin. Return a nonblank policy
+revision (up to 128 characters) and three lists of agent IDs. For example, two
+members can chat with the same agent. Only one can assign tasks to it.
+
+```ts
+async onResolveMemberAgentScope({ companyId, userId, activeTeamIds }) {
+  const { revision, sharedIds, canAssign } = await policyFor(companyId, userId, activeTeamIds);
+  return {
+    revision,
+    agentIds: { discover: sharedIds, chat: sharedIds, assignTask: canAssign ? sharedIds : [] },
+  };
+}
+```
+
+The server calls `accessService(db).resolveMemberAgentScope({ actor, companyId, binding })`.
+Pass a trusted server selection `{ companyId, userId, pluginId }` or explicit
+`null` for an unbound member. Never take the selection from the client or infer
+it from running workers. A selected provider must be ready, configured and
+enabled for the company. Its worker must implement `agents.scope.resolve`.
+Missing providers, invalid replies and RPC timeouts (one second) yield a
+generic 503. Keep the handler read-only. A timeout ends the wait. The worker
+manager blocks more bounded lookups on that worker until it recovers.
+
+Each list accepts up to 10,000 canonical lowercase UUIDs. Empty lists allow
+nothing. Core removes duplicates and agents outside the company. Both actions
+require discovery. The result only restricts candidates. Callers must still
+check Core permissions, task visibility and conversation ownership. Reuse
+is limited to the current authorization read scope. Recheck before a write
+or live delivery, even if the plugin revision is unchanged.
+
 ## Required agent lifecycle work
 
 Use `onAgentLifecycle` for resources that must be ready before an agent works or

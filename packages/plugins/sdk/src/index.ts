@@ -240,6 +240,8 @@ export type {
   PluginModalBoundsRequest,
   PluginRenderCloseEvent,
   PluginLauncherRenderContextSnapshot,
+  MemberAgentScopeParams,
+  MemberAgentScopeResult,
   HostToWorkerMethods,
   HostToWorkerMethodName,
   WorkerToHostMethods,
