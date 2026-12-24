@@ -45,11 +45,6 @@ import {
   createCloudTrialInferenceController,
   setDefaultCloudTrialInferenceController,
 } from "../services/cloud-trial-inference.js";
-import {
-  CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER,
-  createCloudFastResponseKeyStore,
-  setDefaultCloudFastResponseKeyStore,
-} from "../services/cloud-fast-response-key-store.js";
 import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "../services/bundled-plugins.js";
 import { distributionBundleDigest } from "../services/distribution-plugin-catalog.js";
 import { MANAGED_CONFIG_ENV_KEY } from "../services/managed-config.js";
@@ -1261,7 +1256,7 @@ describe("fast response accepted turns", () => {
     }
   });
 
-  it("uses dedicated cloud_sponsored mode on hosted stacks, overrides legacy company_fast_responses, supports external sponsored turns, and skips customer budgets/costEvents", async () => {
+  it("uses plugin-provided sponsored mode exclusively on hosted stacks, overrides legacy company_fast_responses, supports external sponsored turns, and skips customer budgets/costEvents", async () => {
     const f = await fixture();
     // Insert a $0 customer budget policy that would block any customer-billed fast response
     await db.insert(budgetPolicies).values({
@@ -1273,39 +1268,99 @@ describe("fast response accepted turns", () => {
       reservationCents: "5",
       notifyEnabled: false,
     });
-    // Also mark legacy company_fast_responses as disabled with an old connection to prove cloud_sponsored takes precedence
+    // Also mark legacy company_fast_responses as disabled with an old connection to prove cloud-managed plugin mode takes precedence
     await db
       .update(companyFastResponses)
       .set({ enabled: false })
       .where(eq(companyFastResponses.companyId, f.companyId));
 
-    const sponsoredKey = "sk-or-v1-cloud-sponsored-secret-key-never-leak";
+    const pluginId = randomUUID();
+    const pluginKey = `fixture.hosted-paperclip-ai-${++sequence}`;
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: pluginKey,
+      version: "0.1.1",
+      status: "ready",
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "0.1.1",
+        displayName: "Fixture Hosted Paperclip AI",
+        description: "Fixture managed AI provider plugin",
+        author: "Tests",
+        categories: ["connector"],
+        capabilities: ["ai.providers.provide", "http.outbound"],
+        aiProvider: {
+          name: "Paperclip AI",
+          description: "Managed AI",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+        },
+        entrypoints: { worker: "worker.js" },
+      },
+    });
+
+    const catalogRoot = await mkdtemp(path.join(os.tmpdir(), "fr-hosted-plugin-"));
+    const distDir = path.join(catalogRoot, "distribution", "paperclip-ai");
+    await mkdir(path.join(distDir, "dist"), { recursive: true });
+    await writeFile(
+      path.join(distDir, "package.json"),
+      JSON.stringify({
+        version: "1.0.0",
+        paperclipPlugin: { manifest: "./dist/manifest.js", worker: "./dist/worker.js" },
+      }),
+    );
+    await writeFile(path.join(distDir, "dist/manifest.js"), "export default {};");
+    await writeFile(path.join(distDir, "dist/worker.js"), "export {};");
+    await writeFile(
+      path.join(catalogRoot, "distribution/catalog.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          {
+            key: "paperclip-ai",
+            pluginKey,
+            version: "1.0.0",
+            directory: "paperclip-ai",
+            digest: distributionBundleDigest(distDir),
+          },
+        ],
+      }),
+    );
+
+    const sponsoredKey = "pcai_gw_v1.hosted-sponsored-secret-key-never-leak";
     const hostedEnv = {
       PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-hosted-test",
       PAPERCLIP_CLOUD_STACK_ID: "stack-hosted-fr",
       PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
-      PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: Buffer.alloc(32, 9).toString("base64url"),
+      [BUNDLED_CATALOG_ROOT_ENV_VAR]: catalogRoot,
+      [MANAGED_CONFIG_ENV_KEY]: JSON.stringify({
+        v: 1,
+        mode: "cloud",
+        catalogVersion: "1",
+        features: {},
+        plugins: { autoInstall: ["paperclip-ai"] },
+      }),
     };
-    const fetchMock = vi.fn<typeof fetch>(async () =>
-      new Response(
-        JSON.stringify({
-          provider: CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER,
-          status: "active",
-          limitUsdCents: 1000,
-          limitReset: "monthly",
-          spentUsdCents: 10,
-          remainingUsdCents: 990,
-          defaultModel: "openrouter/openai/gpt-oss-120b",
-          apiKey: sponsoredKey,
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
+    const mockWorkerManager = {
+      isRunning: vi.fn((id: string) => id === pluginId),
+      getWorker: vi.fn((id: string) =>
+        id === pluginId ? { supportedMethods: ["resolveFastResponseRuntime"] } : undefined,
       ),
-    );
-    const keyStore = createCloudFastResponseKeyStore({
-      env: hostedEnv,
-      fetchImpl: fetchMock,
-    });
-    setDefaultCloudFastResponseKeyStore(keyStore);
+      call: vi.fn(async (_id: string, method: string) => {
+        if (method === "resolveFastResponseRuntime") {
+          return {
+            baseUrl: "https://cloud.example.test/v1/tenant/paperclip-ai/v1",
+            apiKey: sponsoredKey,
+            model: FAST_RESPONSE_DEFAULT_MODEL,
+            sponsored: true,
+            expiresAt: "2099-01-01T00:00:00.000Z",
+          };
+        }
+        throw new Error(`Unexpected method: ${method}`);
+      }),
+    } as unknown as PluginWorkerManager;
 
     const prevToken = process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
     process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = hostedEnv.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
@@ -1319,30 +1374,46 @@ describe("fast response accepted turns", () => {
       const service = fastResponseService(db, {
         provider,
         authorizeExternal,
-        cloudFastResponseKeyStore: keyStore,
+        pluginWorkerManager: mockWorkerManager,
         env: hostedEnv,
       });
 
-      // Settings report cloud-managed without leaking raw key
+      // Settings report cloud-managed plugin default without leaking raw key
       const settings = await service.settings(f.companyId);
       expect(settings).toMatchObject({
         companyId: f.companyId,
         enabled: true,
         connectionId: null,
         grantId: null,
-        provider: "openrouter",
-        model: FAST_RESPONSE_DEFAULT_MODEL,
+        provider: null,
+        model: null,
         allowSponsored: true,
         managedByCloud: true,
+        usingPluginDefault: true,
       });
       expect(JSON.stringify(settings)).not.toContain(sponsoredKey);
       expect(await service.availability(f.companyId, "alice")).toEqual({ available: true });
+
+      // Without an active AI provider plugin on hosted stacks, fast responses are cleanly disabled (no legacy key-store fallback)
+      const noPluginService = fastResponseService(db, {
+        provider,
+        env: hostedEnv,
+      });
+      expect(await noPluginService.settings(f.companyId)).toMatchObject({
+        companyId: f.companyId,
+        enabled: false,
+        managedByCloud: true,
+      });
+      expect(await noPluginService.availability(f.companyId, "alice")).toEqual({
+        available: false,
+        reason: "disabled",
+      });
 
       // 1. Authenticated human turn succeeds despite legacy disabled config AND $0 customer budget
       await db.transaction((tx) =>
         enqueueFastResponse(tx as unknown as typeof db, f.source, {
           env: hostedEnv,
-          cloudFastResponseKeyStore: keyStore,
+          pluginWorkerManager: mockWorkerManager,
         }),
       );
       const [humanReq] = await db
@@ -1357,7 +1428,16 @@ describe("fast response accepted turns", () => {
       expect(provider.mock.calls[0]![0]).toMatchObject({
         credential: sponsoredKey,
         model: FAST_RESPONSE_DEFAULT_MODEL,
-        metadata: { provider: "openrouter", method: "api_key" },
+        metadata: {
+          provider: "openai",
+          method: "api_key",
+          routing: {
+            kind: "gateway",
+            protocol: "chat",
+            auth: "bearer",
+            baseUrl: "https://cloud.example.test/v1/tenant/paperclip-ai/v1",
+          },
+        },
       });
 
       // Zero customer costEvents and zero customer budgetReservations
@@ -1375,7 +1455,7 @@ describe("fast response accepted turns", () => {
         .where(and(eq(issueComments.issueId, f.issueId), eq(issueComments.origin, "fast_response")));
       expect(receipts).toHaveLength(1);
 
-      // History labels Paperclip Cloud and never leaks key
+      // History labels Managed AI and never leaks key
       const history = await service.history(f.companyId, {
         type: "board",
         userId: "alice",
@@ -1384,9 +1464,9 @@ describe("fast response accepted turns", () => {
         memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }],
       });
       expect(history[0]).toMatchObject({
-        provider: CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER,
+        provider: `plugin_sponsored:${pluginKey}`,
         model: FAST_RESPONSE_DEFAULT_MODEL,
-        connectionName: "Paperclip Cloud",
+        connectionName: "Managed AI",
         costCents: null,
       });
       expect(JSON.stringify(history)).not.toContain(sponsoredKey);
@@ -1416,7 +1496,7 @@ describe("fast response accepted turns", () => {
             sourceKey: `comment:${extComment.id}`,
             acceptedAt: new Date(),
           },
-          { env: hostedEnv, cloudFastResponseKeyStore: keyStore },
+          { env: hostedEnv, pluginWorkerManager: mockWorkerManager },
         ),
       );
       const [extReq] = await db
@@ -1447,7 +1527,7 @@ describe("fast response accepted turns", () => {
             sourceKey: `invalid-sponsored:${randomUUID()}`,
             acceptedAt: new Date(),
           },
-          { env: hostedEnv, cloudFastResponseKeyStore: keyStore },
+          { env: hostedEnv, pluginWorkerManager: mockWorkerManager },
         ),
       );
       const allReqs = await db
@@ -1456,7 +1536,7 @@ describe("fast response accepted turns", () => {
         .where(eq(fastResponseRequests.companyId, f.companyId));
       expect(allReqs).toHaveLength(2);
 
-      // 4. Stale running cloud_sponsored row settles via sweepPending with zero costEvents/reservations
+      // 4. Historical stale running openrouter_fast_response row still settles via sweepPending with zero costEvents/reservations
       const staleId = randomUUID();
       await db.insert(fastResponseRequests).values({
         id: staleId,
@@ -1466,7 +1546,7 @@ describe("fast response accepted turns", () => {
         responsibleUserId: "alice",
         sourceKey: `stale:${staleId}`,
         status: "running",
-        provider: CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER,
+        provider: "openrouter_fast_response",
         model: FAST_RESPONSE_DEFAULT_MODEL,
         acceptedAt: new Date(Date.now() - 120_000),
         startedAt: new Date(Date.now() - 120_000),
@@ -1540,11 +1620,12 @@ describe("fast response accepted turns", () => {
     } finally {
       if (prevToken === undefined) delete process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
       else process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = prevToken;
-      setDefaultCloudFastResponseKeyStore(createCloudFastResponseKeyStore());
+      await rm(catalogRoot, { recursive: true, force: true });
+      await db.delete(plugins).where(eq(plugins.id, pluginId));
     }
   });
 
-  it("fails completely silently on hosted cloud errors, OpenRouter 402 cap hits, and enqueue DB hiccups without aborting task creation or touching trial state", async () => {
+  it("fails completely silently on hosted plugin unavailability, provider errors, and enqueue DB hiccups without aborting task creation or touching trial state", async () => {
     await instanceSettingsService(db).updateExperimental({
       enableFastResponses: true,
       enableCloudTrialInference: false,
@@ -1571,46 +1652,59 @@ describe("fast response accepted turns", () => {
       status: "active",
     });
 
+    const pluginId = randomUUID();
+    const pluginKey = `fixture.hosted-silent-${++sequence}`;
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: pluginKey,
+      version: "0.1.1",
+      status: "ready",
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "0.1.1",
+        displayName: "Fixture Hosted Silent AI",
+        description: "Fixture AI provider plugin",
+        author: "Tests",
+        categories: ["connector"],
+        capabilities: ["ai.providers.provide", "http.outbound"],
+        aiProvider: {
+          name: "Paperclip AI",
+          description: "Managed AI",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+        },
+        entrypoints: { worker: "worker.js" },
+      },
+    });
+    await db.insert(pluginConfig).values({
+      pluginId,
+      companyId,
+      configJson: {},
+    });
+
     const hostedEnv = {
       PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-silent-test",
       PAPERCLIP_CLOUD_STACK_ID: "stack-silent-1",
       PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
-      PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: Buffer.alloc(32, 11).toString("base64url"),
     };
 
-    // Simulate cloud returning active key, then OpenRouter returning HTTP 402 (monthly cap hit)
-    let cloudCalls = 0;
-    const fetchMock = vi.fn<typeof fetch>(async (url) => {
-      if (String(url).endsWith("/v1/tenant/fast-response-key")) {
-        cloudCalls += 1;
-        return new Response(
-          JSON.stringify({
-            provider: CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER,
-            status: "active",
-            limitUsdCents: 1000,
-            limitReset: "monthly",
-            spentUsdCents: 999,
-            remainingUsdCents: 1,
-            defaultModel: FAST_RESPONSE_DEFAULT_MODEL,
-            apiKey: "sk-or-v1-capped-fast-response-key",
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      return new Response(JSON.stringify({ error: { message: "Key limit exceeded" } }), {
-        status: 402,
-        headers: { "content-type": "application/json" },
-      });
-    });
-    const keyStore = createCloudFastResponseKeyStore({
-      env: hostedEnv,
-      fetchImpl: fetchMock,
-    });
-    setDefaultCloudFastResponseKeyStore(keyStore);
+    const resolveHandler = vi.fn().mockResolvedValue(null);
+    const mockWorkerManager = {
+      isRunning: vi.fn((id: string) => id === pluginId),
+      getWorker: vi.fn((id: string) =>
+        id === pluginId ? { supportedMethods: ["resolveFastResponseRuntime"] } : undefined,
+      ),
+      call: vi.fn(async (_id: string, method: string, params: unknown) => {
+        if (method === "resolveFastResponseRuntime") return resolveHandler(params);
+        throw new Error(`Unexpected method: ${method}`);
+      }),
+    } as unknown as PluginWorkerManager;
 
     const prevToken = process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
     process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = hostedEnv.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
-    // Also attach a trial-inference controller to verify cloud_sponsored NEVER touches trial state
+    // Also attach a trial-inference controller to verify hosted mode NEVER touches trial state
     const trialController = createCloudTrialInferenceController({
       env: {
         PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
@@ -1648,7 +1742,7 @@ describe("fast response accepted turns", () => {
             sourceKey: `bad-fk:${randomUUID()}`,
             acceptedAt: new Date(),
           },
-          { env: hostedEnv, cloudFastResponseKeyStore: keyStore },
+          { env: hostedEnv, pluginWorkerManager: mockWorkerManager },
         );
         const [comment] = await tx
           .insert(issueComments)
@@ -1670,7 +1764,7 @@ describe("fast response accepted turns", () => {
             sourceKey: `comment:${comment.id}`,
             acceptedAt: comment.createdAt,
           },
-          { env: hostedEnv, cloudFastResponseKeyStore: keyStore },
+          { env: hostedEnv, pluginWorkerManager: mockWorkerManager },
         );
         return { createdIssue, comment };
       });
@@ -1682,24 +1776,19 @@ describe("fast response accepted turns", () => {
         .where(eq(fastResponseRequests.companyId, companyId));
       expect(req).toBeTruthy();
 
-      const provider = vi.fn(async (_input, opts?: { fetch?: typeof fetch }) => {
-        await opts?.fetch?.("https://openrouter.ai/api/v1/chat/completions", { method: "POST" });
-        return {
-          errorCode: "provider_failed",
-          receipt: fastResponseReceipt(),
-        };
-      });
+      const provider = vi.fn();
       const service = fastResponseService(db, {
         provider,
-        cloudFastResponseKeyStore: keyStore,
+        pluginWorkerManager: mockWorkerManager,
         env: hostedEnv,
       });
 
+      // When plugin returns null, hosted stack skips cleanly without legacy key-store or trial fallback
       const result = await service.process(req!);
-      expect(result.status).toBe("failed");
-      expect(cloudCalls).toBe(1);
-      expect(keyStore.isInCooldown()).toBe(true);
-      // Trial controller state is strictly isolated and never marked exhausted by fast-response 402
+      expect(result).toEqual({ status: "unavailable", reason: "plugin_fast_response_unavailable" });
+      expect(provider).not.toHaveBeenCalled();
+
+      // Trial controller state is strictly isolated and never touched
       const trialStatus = await trialController.getCompanyStatus(db, companyId);
       expect(trialStatus.status).not.toBe("exhausted");
       expect(trialStatus.llmBlocked).toBe(false);
@@ -1718,8 +1807,12 @@ describe("fast response accepted turns", () => {
         await db.select().from(costEvents).where(eq(costEvents.companyId, companyId)),
       ).toHaveLength(0);
 
-      // During cooldown, new turns skip enqueuing silently and availability is false
-      expect(await service.availability(companyId, "alice")).toEqual({
+      // Without an active plugin provider on a hosted stack, availability is false and new turns skip enqueuing silently
+      const noPluginService = fastResponseService(db, {
+        provider,
+        env: hostedEnv,
+      });
+      expect(await noPluginService.availability(companyId, "alice")).toEqual({
         available: false,
         reason: "disabled",
       });
@@ -1731,10 +1824,10 @@ describe("fast response accepted turns", () => {
             issueId,
             agentId,
             responsibleUserId: "alice",
-            sourceKey: `comment:${randomUUID()}`,
+            sourceKey: `no-plugin:${randomUUID()}`,
             acceptedAt: new Date(),
           },
-          { env: hostedEnv, cloudFastResponseKeyStore: keyStore },
+          { env: hostedEnv },
         ),
       );
       expect(
@@ -1747,7 +1840,8 @@ describe("fast response accepted turns", () => {
       setDefaultCloudTrialInferenceController(createCloudTrialInferenceController());
       if (prevToken === undefined) delete process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
       else process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = prevToken;
-      setDefaultCloudFastResponseKeyStore(createCloudFastResponseKeyStore());
+      await db.delete(pluginConfig).where(eq(pluginConfig.pluginId, pluginId));
+      await db.delete(plugins).where(eq(plugins.id, pluginId));
     }
   });
 
@@ -1982,7 +2076,7 @@ describe("fast response accepted turns", () => {
     ).toHaveLength(1);
   });
 
-  it("uses plugin-provided sponsored fast-response runtime with budget bypass, and falls back to cloud-fast-response-key-store when unavailable", async () => {
+  it("uses plugin-provided sponsored fast-response runtime with budget bypass, and skips cleanly without legacy key-store fallback when unavailable", async () => {
     const f = await fixture();
     await instanceSettingsService(db).updateExperimental({
       enableFastResponses: true,
@@ -2000,7 +2094,7 @@ describe("fast response accepted turns", () => {
       hardStopEnabled: true,
       notifyEnabled: false,
     });
-    // Remove legacy BYOK config row to verify plugin + cloud-sponsored resolution without BYOK.
+    // Remove legacy BYOK config row to verify plugin resolution without BYOK.
     await db.delete(companyFastResponses).where(eq(companyFastResponses.companyId, f.companyId));
 
     const pluginId = randomUUID();
@@ -2062,7 +2156,6 @@ describe("fast response accepted turns", () => {
       PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-plugin-fr-test",
       PAPERCLIP_CLOUD_STACK_ID: "stack-plugin-fr-1",
       PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
-      PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: Buffer.alloc(32, 9).toString("base64url"),
       [BUNDLED_CATALOG_ROOT_ENV_VAR]: catalogRoot,
       [MANAGED_CONFIG_ENV_KEY]: JSON.stringify({
         v: 1,
@@ -2072,22 +2165,6 @@ describe("fast response accepted turns", () => {
         plugins: { autoInstall: ["paperclip-ai"] },
       }),
     };
-    const fallbackKey = "sk-or-v1-fallback-fast-response-key-0001";
-    const keyStoreFetch = vi.fn().mockImplementation(async () =>
-      new Response(
-        JSON.stringify({
-          provider: CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER,
-          status: "active",
-          apiKey: fallbackKey,
-          defaultModel: FAST_RESPONSE_DEFAULT_MODEL,
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      ),
-    );
-    const keyStore = createCloudFastResponseKeyStore({
-      env: hostedEnv,
-      fetchImpl: keyStoreFetch,
-    });
 
     const resolveHandler = vi.fn();
     const mockWorkerManager = {
@@ -2102,7 +2179,7 @@ describe("fast response accepted turns", () => {
     } as unknown as PluginWorkerManager;
 
     try {
-      // 1. Plugin returns sponsored: true -> uses plugin gateway lease, skips cloudFastResponseKeyStore, bypasses $0 budget
+      // 1. Plugin returns sponsored: true -> uses plugin gateway lease, bypasses $0 budget
       resolveHandler.mockResolvedValueOnce({
         baseUrl: "https://cloud.example.test/v1/tenant/paperclip-ai/v1",
         apiKey: "pcai_gw_v1.fast.lease",
@@ -2114,7 +2191,6 @@ describe("fast response accepted turns", () => {
       const provider = vi.fn().mockResolvedValue(structuredClone(outcome));
       const service = fastResponseService(db, {
         provider,
-        cloudFastResponseKeyStore: keyStore,
         pluginWorkerManager: mockWorkerManager,
         env: hostedEnv,
       });
@@ -2122,7 +2198,6 @@ describe("fast response accepted turns", () => {
       await db.transaction((tx) =>
         enqueueFastResponse(tx as unknown as typeof db, f.source, {
           env: hostedEnv,
-          cloudFastResponseKeyStore: keyStore,
           pluginWorkerManager: mockWorkerManager,
         }),
       );
@@ -2134,7 +2209,6 @@ describe("fast response accepted turns", () => {
 
       const pluginResult = await service.process(pluginReq!);
       expect(pluginResult.status).toBe("succeeded");
-      expect(keyStoreFetch).not.toHaveBeenCalled();
       expect(provider).toHaveBeenCalledTimes(1);
       expect(provider.mock.calls[0]![0]).toMatchObject({
         credential: "pcai_gw_v1.fast.lease",
@@ -2160,9 +2234,8 @@ describe("fast response accepted turns", () => {
         await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, f.companyId)),
       ).toHaveLength(0);
 
-      // 2. When plugin returns null (or throws), cleanly falls back to cloudFastResponseKeyStore
+      // 2. When plugin returns null, cleanly skips as unavailable (no legacy Cloud key-store fallback)
       provider.mockClear();
-      keyStoreFetch.mockClear();
       resolveHandler.mockResolvedValueOnce(null);
       const [comment2] = await db
         .insert(issueComments)
@@ -2170,37 +2243,33 @@ describe("fast response accepted turns", () => {
           companyId: f.companyId,
           issueId: f.issueId,
           authorUserId: "alice",
-          body: "Check fallback path please",
+          body: "Check unavailable plugin path please",
         })
         .returning();
-      const fallbackSource = {
+      const unavailableSource = {
         ...f.source,
         sourceCommentId: comment2!.id,
         sourceKey: `comment:${comment2!.id}`,
         acceptedAt: new Date(),
       };
       await db.transaction((tx) =>
-        enqueueFastResponse(tx as unknown as typeof db, fallbackSource, {
+        enqueueFastResponse(tx as unknown as typeof db, unavailableSource, {
           env: hostedEnv,
-          cloudFastResponseKeyStore: keyStore,
           pluginWorkerManager: mockWorkerManager,
         }),
       );
-      const [fallbackReq] = await db
+      const [unavailableReq] = await db
         .select()
         .from(fastResponseRequests)
-        .where(eq(fastResponseRequests.sourceKey, fallbackSource.sourceKey));
-      expect(fallbackReq).toBeTruthy();
+        .where(eq(fastResponseRequests.sourceKey, unavailableSource.sourceKey));
+      expect(unavailableReq).toBeTruthy();
 
-      const fallbackResult = await service.process(fallbackReq!);
-      expect(fallbackResult.status).toBe("succeeded");
-      expect(keyStoreFetch).toHaveBeenCalledTimes(1);
-      expect(provider).toHaveBeenCalledTimes(1);
-      expect(provider.mock.calls[0]![0]).toMatchObject({
-        credential: fallbackKey,
-        model: FAST_RESPONSE_DEFAULT_MODEL,
-        metadata: { provider: "openrouter", method: "api_key" },
+      const unavailableResult = await service.process(unavailableReq!);
+      expect(unavailableResult).toEqual({
+        status: "unavailable",
+        reason: "plugin_fast_response_unavailable",
       });
+      expect(provider).not.toHaveBeenCalled();
       expect(
         await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId)),
       ).toHaveLength(0);
@@ -2835,7 +2904,7 @@ describe("fast response accepted turns", () => {
     }
   });
 
-  it("caps slow/hung plugin runtime lookup within the fast-response deadline and rejects invalid plugin headers so cloud fallback succeeds", async () => {
+  it("caps slow/hung plugin runtime lookup within the fast-response deadline and rejects invalid plugin headers cleanly on hosted stacks", async () => {
     const f = await fixture();
     await db.delete(companyFastResponses).where(eq(companyFastResponses.companyId, f.companyId));
 
@@ -2875,24 +2944,7 @@ describe("fast response accepted turns", () => {
       PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-budget-test",
       PAPERCLIP_CLOUD_STACK_ID: "stack-budget-1",
       PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
-      PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: Buffer.alloc(32, 9).toString("base64url"),
     };
-    const fallbackKey = "sk-or-v1-fallback-after-hang-key";
-    const keyStoreFetch = vi.fn().mockImplementation(async () =>
-      new Response(
-        JSON.stringify({
-          provider: CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER,
-          status: "active",
-          apiKey: fallbackKey,
-          defaultModel: FAST_RESPONSE_DEFAULT_MODEL,
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      ),
-    );
-    const keyStore = createCloudFastResponseKeyStore({
-      env: hostedEnv,
-      fetchImpl: keyStoreFetch,
-    });
 
     const resolveHandler = vi.fn();
     const mockWorkerManager = {
@@ -2911,12 +2963,11 @@ describe("fast response accepted turns", () => {
       const provider = vi.fn().mockResolvedValue(structuredClone(outcome));
       const service = fastResponseService(db, {
         provider,
-        cloudFastResponseKeyStore: keyStore,
         pluginWorkerManager: mockWorkerManager,
         env: hostedEnv,
       });
 
-      // 1. Hung plugin times out within bounded plugin lookup budget (<1.5s), leaving time for fallback + admission
+      // 1. Hung plugin times out within bounded plugin lookup budget (<1.5s) and skips cleanly as unavailable
       resolveHandler.mockImplementationOnce(
         () =>
           new Promise<null>((resolve) => {
@@ -2927,7 +2978,6 @@ describe("fast response accepted turns", () => {
       await db.transaction((tx) =>
         enqueueFastResponse(tx as unknown as typeof db, hungSource, {
           env: hostedEnv,
-          cloudFastResponseKeyStore: keyStore,
           pluginWorkerManager: mockWorkerManager,
         }),
       );
@@ -2940,15 +2990,14 @@ describe("fast response accepted turns", () => {
       const startedAt = Date.now();
       const hungResult = await service.process(hungReq!);
       const elapsedMs = Date.now() - startedAt;
-      expect(hungResult.status).toBe("succeeded");
-      expect(elapsedMs).toBeLessThan(2_200);
-      expect(provider).toHaveBeenCalledTimes(1);
-      expect(provider.mock.calls[0]![0]).toMatchObject({
-        credential: fallbackKey,
-        model: FAST_RESPONSE_DEFAULT_MODEL,
+      expect(hungResult).toEqual({
+        status: "unavailable",
+        reason: "plugin_fast_response_unavailable",
       });
+      expect(elapsedMs).toBeLessThan(2_200);
+      expect(provider).not.toHaveBeenCalled();
 
-      // 2. Invalid HTTP header name ("x trace") is rejected before selection so cloud fallback succeeds
+      // 2. Invalid HTTP header name ("x trace") is rejected before provider execution
       provider.mockClear();
       resolveHandler.mockResolvedValueOnce({
         baseUrl: "https://bad-header.example.test/v1",
@@ -2963,7 +3012,7 @@ describe("fast response accepted turns", () => {
           companyId: f.companyId,
           issueId: f.issueId,
           authorUserId: "alice",
-          body: "Test invalid header fallback",
+          body: "Test invalid header rejection",
         })
         .returning();
       const badHeaderSource = {
@@ -2975,7 +3024,6 @@ describe("fast response accepted turns", () => {
       await db.transaction((tx) =>
         enqueueFastResponse(tx as unknown as typeof db, badHeaderSource, {
           env: hostedEnv,
-          cloudFastResponseKeyStore: keyStore,
           pluginWorkerManager: mockWorkerManager,
         }),
       );
@@ -2986,12 +3034,11 @@ describe("fast response accepted turns", () => {
       expect(badHeaderReq).toBeTruthy();
 
       const badHeaderResult = await service.process(badHeaderReq!);
-      expect(badHeaderResult.status).toBe("succeeded");
-      expect(provider).toHaveBeenCalledTimes(1);
-      expect(provider.mock.calls[0]![0]).toMatchObject({
-        credential: fallbackKey,
-        model: FAST_RESPONSE_DEFAULT_MODEL,
+      expect(badHeaderResult).toEqual({
+        status: "unavailable",
+        reason: "plugin_fast_response_unavailable",
       });
+      expect(provider).not.toHaveBeenCalled();
     } finally {
       releaseHungPlugin?.();
       await db.delete(plugins).where(eq(plugins.id, pluginId));
@@ -3243,7 +3290,7 @@ describe("fast response accepted turns", () => {
       },
     ]);
 
-    const runScenario = async (mode: "plugin_runtime" | "cloud_sponsored") => {
+    const runScenario = async (mode: "plugin_runtime" | "cloud_managed") => {
       const f = await fixture();
       await db.delete(companyFastResponses).where(eq(companyFastResponses.companyId, f.companyId));
       await db.insert(pluginConfig).values([
@@ -3252,12 +3299,11 @@ describe("fast response accepted turns", () => {
       ]);
 
       const env =
-        mode === "cloud_sponsored"
+        mode === "cloud_managed"
           ? {
               PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-midflight-disable",
               PAPERCLIP_CLOUD_STACK_ID: "stack-midflight-1",
               PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
-              PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: Buffer.alloc(32, 5).toString("base64url"),
             }
           : {};
 
@@ -3284,7 +3330,7 @@ describe("fast response accepted turns", () => {
               baseUrl: "https://disabled-plugin-a.example.test/v1",
               apiKey: "plugin-a-secret",
               model: "fast-plugin-a",
-              sponsored: mode === "cloud_sponsored",
+              sponsored: mode === "cloud_managed",
               expiresAt: "2099-01-01T00:00:00.000Z",
             };
           }
@@ -3293,7 +3339,7 @@ describe("fast response accepted turns", () => {
               baseUrl: "https://enabled-plugin-b.example.test/v1",
               apiKey: "plugin-b-secret",
               model: "fast-plugin-b",
-              sponsored: mode === "cloud_sponsored",
+              sponsored: mode === "cloud_managed",
               expiresAt: "2099-01-01T00:00:00.000Z",
             };
           }
@@ -3339,7 +3385,7 @@ describe("fast response accepted turns", () => {
 
     try {
       await runScenario("plugin_runtime");
-      await runScenario("cloud_sponsored");
+      await runScenario("cloud_managed");
     } finally {
       await db.delete(pluginCompanySettings).where(eq(pluginCompanySettings.pluginId, pluginAId));
       await db.delete(pluginCompanySettings).where(eq(pluginCompanySettings.pluginId, pluginBId));

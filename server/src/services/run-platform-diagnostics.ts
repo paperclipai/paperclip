@@ -16,11 +16,7 @@ import {
 
 export const RUN_PLATFORM_DIAGNOSTIC_EVENT_TYPE = "platform.diagnostic";
 export const RUN_PLATFORM_DIAGNOSTIC_SOURCE_PREFIX = "platform-diagnostic:";
-export const RUNTIME_DIAGNOSTICS_CAPABILITY_ENV = "PAPERCLIP_RUNTIME_DIAGNOSTICS_CAPABILITY";
-const STACK_HOST_HEADER = "x-paperclip-cloud-tenant-host";
-const STACK_DIAGNOSTICS_PATH = "/v1/customer-success/stack/diagnostics";
 const MAX_SCAN_TEXT_BYTES = 256 * 1024;
-const DIAGNOSTIC_REPORT_TIMEOUT_MS = 5_000;
 export const DEFAULT_DIAGNOSTIC_SINK_TIMEOUT_MS = 5_000;
 const DIAGNOSTIC_SINK_TIMED_OUT = Symbol("diagnostic_sink_timed_out");
 
@@ -96,8 +92,8 @@ export interface RecordRunPlatformDiagnosticsInput {
 /**
  * Persist deduplicated `platform.diagnostic` rows into `heartbeat_run_events`
  * (idempotent per `(runId, code)` via the existing unique `sourceEventId` index)
- * and, when running in Cloud with a diagnostics stack capability, emit a
- * bounded, PII-free summary to Paperclip Cloud.
+ * and emit a bounded, non-blocking, PII-free `platform.diagnostic` event to any
+ * registered host sink or `telemetry.events.subscribe` plugin worker.
  */
 export interface RunPlatformDiagnosticDeliveryPayload {
   companyId: string;
@@ -117,8 +113,6 @@ export type RunPlatformDiagnosticSink = (
 ) => RunPlatformDiagnosticSinkResult | Promise<RunPlatformDiagnosticSinkResult>;
 
 export interface RunPlatformDiagnosticDeliveryOptions {
-  env?: NodeJS.ProcessEnv;
-  fetcher?: typeof fetch;
   diagnosticSink?: RunPlatformDiagnosticSink | null;
   diagnosticSinkTimeoutMs?: number;
   emitTelemetryEvent?: typeof emitServerTelemetryPluginEvent;
@@ -180,7 +174,7 @@ export async function recordRunPlatformDiagnostics(
   db: Db,
   input: RecordRunPlatformDiagnosticsInput,
   options: RunPlatformDiagnosticDeliveryOptions & {
-    reportToCloud?: boolean;
+    deliver?: boolean;
   } = {},
 ): Promise<RunPlatformDiagnosticCode[]> {
   const uniqueCodes = [...new Set(input.codes)].filter(isRunPlatformDiagnosticCode).sort();
@@ -220,7 +214,7 @@ export async function recordRunPlatformDiagnostics(
     }
   }
 
-  if (options.reportToCloud !== false && recorded.length > 0) {
+  if (options.deliver !== false && recorded.length > 0) {
     await deliverRunPlatformDiagnostics(
       {
         companyId: input.companyId,
@@ -253,13 +247,16 @@ export async function deliverRunPlatformDiagnostics(
       if (result === DIAGNOSTIC_SINK_TIMED_OUT) {
         logger.warn(
           { runId: payload.runId, timeoutMs: sinkTimeoutMs },
-          "platform diagnostic sink timed out; falling back",
+          "platform diagnostic sink timed out; falling back to telemetry plugin event",
         );
       } else if (isDiagnosticSinkHandled(result)) {
         return true;
       }
     } catch (err) {
-      logger.warn({ err, runId: payload.runId }, "platform diagnostic sink failed; falling back");
+      logger.warn(
+        { err, runId: payload.runId },
+        "platform diagnostic sink failed; falling back to telemetry plugin event",
+      );
     }
   }
 
@@ -283,74 +280,7 @@ export async function deliverRunPlatformDiagnostics(
     logger.warn({ err, runId: payload.runId }, "failed to emit platform.diagnostic telemetry event");
   }
 
-  const directSent = await sendRunPlatformDiagnosticsToCloud(
-    {
-      runId: payload.runId,
-      diagnosticCodes: payload.diagnosticCodes,
-      runStatus: payload.runStatus,
-      driverKind: payload.driverKind,
-      runtimeMode: payload.runtimeMode,
-      occurredAt: payload.occurredAt,
-    },
-    options,
-  );
-  return directSent || telemetryOutcome === "accepted" || telemetryOutcome === "timed_out";
-}
-
-export interface CloudDiagnosticReportPayload {
-  runId: string;
-  diagnosticCodes: RunPlatformDiagnosticCode[];
-  runStatus: string;
-  driverKind: string | null;
-  runtimeMode: string;
-  occurredAt: string;
-}
-
-/**
- * Fire-and-forget PII-free report to Paperclip Cloud's stack-authenticated
- * diagnostics endpoint. Never throws; no-ops outside Cloud.
- */
-export async function sendRunPlatformDiagnosticsToCloud(
-  payload: CloudDiagnosticReportPayload,
-  options: { env?: NodeJS.ProcessEnv; fetcher?: typeof fetch } = {},
-): Promise<boolean> {
-  const env = options.env ?? process.env;
-  const originRaw = env.PAPERCLIP_CLOUD_API_ORIGIN?.trim();
-  const host = env.PAPERCLIP_PRIMARY_HOST?.trim();
-  const capability = env[RUNTIME_DIAGNOSTICS_CAPABILITY_ENV]?.trim();
-  if (!originRaw || !host || !capability || payload.diagnosticCodes.length === 0) return false;
-
-  let origin: string;
-  try {
-    const parsed = new URL(originRaw);
-    if (
-      parsed.protocol !== "https:" &&
-      !(parsed.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(parsed.hostname))
-    ) {
-      return false;
-    }
-    origin = parsed.origin;
-  } catch {
-    return false;
-  }
-
-  try {
-    const response = await (options.fetcher ?? fetch)(`${origin}${STACK_DIAGNOSTICS_PATH}`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${capability}`,
-        [STACK_HOST_HEADER]: host,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify(payload),
-      redirect: "error",
-      signal: AbortSignal.timeout(DIAGNOSTIC_REPORT_TIMEOUT_MS),
-    });
-    return response.ok;
-  } catch (err) {
-    logger.warn({ err, runId: payload.runId }, "failed to send platform diagnostics to Cloud");
-    return false;
-  }
+  return telemetryOutcome === "accepted" || telemetryOutcome === "timed_out";
 }
 
 /**
@@ -397,8 +327,9 @@ export async function listRunPlatformDiagnostics(
 
 /**
  * Finalize diagnostic recording when a run reaches a terminal state (including
- * `succeeded`), catching errors from `heartbeat_runs` columns and ensuring Cloud
- * receives the run's terminal `runStatus`, `driverKind`, and `runtimeMode`.
+ * `succeeded`), catching errors from `heartbeat_runs` columns and ensuring
+ * subscribers receive the run's terminal `runStatus`, `driverKind`, and
+ * `runtimeMode`.
  */
 export async function reportFinalizedRunDiagnostics(
   db: Db,
@@ -465,7 +396,7 @@ export async function reportFinalizedRunDiagnostics(
           runtimeMode,
           occurredAt: run.finishedAt ?? new Date(),
         },
-        { ...options, reportToCloud: false },
+        { ...options, deliver: false },
       );
     }
 
