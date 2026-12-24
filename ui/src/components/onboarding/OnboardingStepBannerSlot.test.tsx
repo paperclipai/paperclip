@@ -102,10 +102,10 @@ describe("OnboardingStepBannerSlot", () => {
   }
 
   it("mounts the registered onboardingStepBanner plugin slot via real PluginSlotMount with generic context", async () => {
-    let capturedProps: {
+    const capturedProps: Array<{
       context: { companyId?: string | null; companyPrefix?: string | null };
       onboardingStepBanner?: PluginOnboardingStepBannerProps["onboardingStepBanner"];
-    } | null = null;
+    }> = [];
 
     registerPluginReactComponent(
       PLUGIN_SLOT.pluginKey,
@@ -119,7 +119,7 @@ describe("OnboardingStepBannerSlot", () => {
         context: { companyId?: string | null; companyPrefix?: string | null };
         onboardingStepBanner?: PluginOnboardingStepBannerProps["onboardingStepBanner"];
       }) => {
-        capturedProps = { context, onboardingStepBanner };
+        capturedProps.push({ context, onboardingStepBanner });
         return (
           <div data-testid={`plugin-onboarding-banner-${slot.id}`}>
             {slot.displayName}
@@ -144,7 +144,8 @@ describe("OnboardingStepBannerSlot", () => {
     expect(host.querySelector('[data-testid="plugin-onboarding-banner-mobile-handoff-banner"]')?.textContent).toBe(
       "Plugin Onboarding Banner",
     );
-    expect(capturedProps).toMatchObject({
+    const latestProps = capturedProps.at(-1);
+    expect(latestProps).toMatchObject({
       context: { companyId: "company-1", companyPrefix: "ACM" },
       onboardingStepBanner: {
         step: 4,
@@ -156,7 +157,8 @@ describe("OnboardingStepBannerSlot", () => {
         dismissed: false,
       },
     });
-    capturedProps!.onboardingStepBanner!.onDismiss();
+    expect(latestProps?.onboardingStepBanner).toBeDefined();
+    latestProps!.onboardingStepBanner!.onDismiss();
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 
