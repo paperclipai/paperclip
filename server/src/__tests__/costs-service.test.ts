@@ -225,6 +225,18 @@ describe("cost routes", () => {
     });
   });
 
+  it("includes the whole UTC day of a plain end date", () => {
+    const { parseCostDateRange } = loadCostParsers();
+    expect(parseCostDateRange({ from: "2026-03-31", to: "2026-03-31" })).toEqual({
+      from: new Date("2026-03-31T00:00:00.000Z"),
+      to: new Date("2026-03-31T23:59:59.999Z"),
+    });
+    expect(parseCostDateRange({ to: "2026-03-31T00:00:00Z" })).toEqual({
+      from: undefined,
+      to: new Date("2026-03-31T00:00:00.000Z"),
+    });
+  });
+
   it("requires an explicit all-time request and rejects conflicting ranges", () => {
     const { parseCostDateRange } = loadCostParsers();
     expect(parseCostDateRange({})).toBeUndefined();
