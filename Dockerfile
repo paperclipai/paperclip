@@ -474,13 +474,14 @@ ARG USER_GID=1000
 # the @latest CLI tools and Debian security updates advance weekly). Without
 # it the cached layer would freeze them until an unrelated cache bust.
 ARG CLI_TOOLS_CACHE_EPOCH=""
+ARG INSTALL_AGENT_CLIS=true
 WORKDIR /app
 # Tool and OS layer BEFORE the app copy: it references nothing from /app, and
 # the app copy changes on every commit — ordered the other way around, this
 # (the single most expensive layer: four CLI toolchains + apt, per arch) can
 # never hit the layer cache and rebuilds on every build.
 RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
-  && npm install --global --omit=dev @anthropic-ai/claude-code@latest @openai/codex@latest opencode-ai @google/gemini-cli@latest @moonshot-ai/kimi-code@latest \
+  && if [ "${INSTALL_AGENT_CLIS}" = "true" ]; then npm install --global --omit=dev @anthropic-ai/claude-code@latest @openai/codex@latest opencode-ai @google/gemini-cli@latest @moonshot-ai/kimi-code@latest; fi \
   && npm cache clean --force \
   && rm -rf /root/.npm /root/.cache \
   && apt-get update \
