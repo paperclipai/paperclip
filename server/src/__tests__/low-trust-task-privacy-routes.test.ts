@@ -1192,7 +1192,7 @@ describeEmbeddedPostgres("low-trust task privacy enforcement (PAP-14483)", { con
       sourceTrust: quarantinedTrust,
     });
 
-    // 4. Open task with quarantined work product
+    // 4. Open task with quarantined work product assigned to a standard-trust agent + existing standard-trust grant
     const [wpIssue] = await db
       .insert(issues)
       .values({
@@ -1202,9 +1202,17 @@ describeEmbeddedPostgres("low-trust task privacy enforcement (PAP-14483)", { con
         status: "todo",
         priority: "medium",
         visibility: "open",
+        assigneeAgentId: fixture.standardAgent.id,
         responsibleUserId: fixture.ownerId,
       })
       .returning();
+    await db.insert(issueAccessGrants).values({
+      issueId: wpIssue!.id,
+      subjectType: "agent",
+      subjectId: fixture.standardAgent.id,
+      source: "explicit",
+      grantedByUserId: fixture.ownerId,
+    });
     await db.insert(issueWorkProducts).values({
       companyId: fixture.companyId,
       issueId: wpIssue!.id,
@@ -1215,7 +1223,7 @@ describeEmbeddedPostgres("low-trust task privacy enforcement (PAP-14483)", { con
       sourceTrust: quarantinedTrust,
     });
 
-    // 5. company_open record database containing a quarantined record (and a clean company_open DB)
+    // 5. company_open record database containing a quarantined record, an already-restricted DB with a standard-trust reader, and a clean company_open DB
     const [quarantinedDb] = await db
       .insert(recordDatabases)
       .values({
@@ -1233,6 +1241,58 @@ describeEmbeddedPostgres("low-trust task privacy enforcement (PAP-14483)", { con
       createdByAgentId: fixture.lowTrustA.id,
       sourceTrust: quarantinedTrust,
     });
+    const [restrictedQuarantinedDb] = await db
+      .insert(recordDatabases)
+      .values({
+        companyId: fixture.companyId,
+        path: "triage/legacy-restricted-quarantined",
+        name: "Legacy Restricted Quarantined DB",
+        accessMode: "restricted",
+        createdByUserId: fixture.ownerId,
+      })
+      .returning();
+    await db.insert(records).values({
+      companyId: fixture.companyId,
+      databaseId: restrictedQuarantinedDb!.id,
+      title: "Quarantined restricted record",
+      createdByAgentId: fixture.lowTrustA.id,
+      sourceTrust: quarantinedTrust,
+    });
+    await db.insert(recordDatabasePermissions).values([
+      {
+        companyId: fixture.companyId,
+        databaseId: restrictedQuarantinedDb!.id,
+        principalType: "agent",
+        principalId: fixture.standardAgent.id,
+        canRead: true,
+        canCreate: false,
+        canUpdate: false,
+        canDelete: false,
+        canManageSchema: false,
+      },
+      {
+        companyId: fixture.companyId,
+        databaseId: restrictedQuarantinedDb!.id,
+        principalType: "role",
+        principalId: "agent",
+        canRead: true,
+        canCreate: false,
+        canUpdate: false,
+        canDelete: false,
+        canManageSchema: false,
+      },
+      {
+        companyId: fixture.companyId,
+        databaseId: restrictedQuarantinedDb!.id,
+        principalType: "agent",
+        principalId: fixture.lowTrustA.id,
+        canRead: true,
+        canCreate: true,
+        canUpdate: true,
+        canDelete: false,
+        canManageSchema: false,
+      },
+    ]);
     const [cleanOpenDb] = await db
       .insert(recordDatabases)
       .values({
@@ -1285,7 +1345,14 @@ describeEmbeddedPostgres("low-trust task privacy enforcement (PAP-14483)", { con
     expect(await fetchIssue(wpIssue!.id)).toMatchObject({
       visibility: "private",
       privacyRootIssueId: wpIssue!.id,
+      assigneeAgentId: null,
     });
+    const wpGrants = await db
+      .select()
+      .from(issueAccessGrants)
+      .where(eq(issueAccessGrants.issueId, wpIssue!.id));
+    expect(wpGrants).toHaveLength(1);
+    expect(wpGrants[0]!.revokedAt).not.toBeNull();
     // Ordinary open task with no quarantined artifacts remains open
     expect((await fetchIssue(fixture.openIssue.id)).visibility).toBe("open");
 
@@ -1343,5 +1410,16 @@ describeEmbeddedPostgres("low-trust task privacy enforcement (PAP-14483)", { con
         }),
       ]),
     );
+
+    // Already-restricted DB with quarantined record strips standard-trust agent and non-human role readers
+    const restrictedPerms = await db
+      .select()
+      .from(recordDatabasePermissions)
+      .where(eq(recordDatabasePermissions.databaseId, restrictedQuarantinedDb!.id));
+    expect(restrictedPerms).toHaveLength(1);
+    expect(restrictedPerms[0]).toMatchObject({
+      principalType: "agent",
+      principalId: fixture.lowTrustA.id,
+    });
   }, 20_000);
 });

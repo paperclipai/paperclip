@@ -1,9 +1,9 @@
--- paperclip:migration-compat online_compatible: Previous release already supports visibility='private', privacy_root_issue_id/privacy_parent_issue_id, issue_access_grants, record_databases.access_mode='restricted', and record_database_permissions without dropping source_trust; UPDATE/INSERT only touches the sparse subset of open tasks and company_open record databases containing quarantined artifacts with short row locks and is idempotent.
--- Phase 2 (PAP-14483): Idempotently convert open tasks that contain any legacy
--- quarantined comment, document, document annotation comment, or work product
--- (plus their open descendants) to private tasks before read-redaction is removed,
--- backfill active issue_access_grants for their agent creators and assignees, and
--- convert company_open record databases containing quarantined records to restricted.
+-- paperclip:migration-compat online_compatible: Previous release already supports visibility='private', privacy_root_issue_id/privacy_parent_issue_id, issue_access_grants, record_databases.access_mode='restricted', and record_database_permissions without dropping source_trust; UPDATE/INSERT/DELETE only touches the sparse subset of tasks and record databases containing legacy quarantined content with short row locks and is idempotent.
+-- Phase 2: Idempotently convert open tasks containing any legacy quarantined
+-- comment, document, document annotation comment, or work product (plus their
+-- open descendants) to private tasks before read-redaction is removed, clear or
+-- revoke standard-trust agent access on tasks/databases with legacy quarantined
+-- content, and backfill grants only for human owners/admins and low-trust agents.
 WITH RECURSIVE "quarantined_artifact_tree" AS (
   SELECT
     i."id",
@@ -74,7 +74,82 @@ WITH RECURSIVE "quarantined_artifact_tree" AS (
   SET
     "visibility" = 'private',
     "privacy_root_issue_id" = COALESCE(target."privacy_root_issue_id", qt."target_privacy_root_issue_id"),
-    "privacy_parent_issue_id" = COALESCE(target."privacy_parent_issue_id", qt."target_privacy_parent_issue_id")
+    "privacy_parent_issue_id" = COALESCE(target."privacy_parent_issue_id", qt."target_privacy_parent_issue_id"),
+    "assignee_agent_id" = CASE
+      WHEN target."assignee_agent_id" IS NULL THEN NULL
+      WHEN EXISTS (
+        SELECT 1
+        FROM "agents" a
+        WHERE a."id" = target."assignee_agent_id"
+          AND a."company_id" = target."company_id"
+          AND (
+            a."permissions"->>'trustPreset' = 'low_trust_review'
+            OR a."permissions"->'authorizationPolicy'->>'trustPreset' = 'low_trust_review'
+            OR a."permissions"->'authorizationPolicy'->'trustBoundary'->>'mode' = 'low_trust_review'
+          )
+      ) THEN target."assignee_agent_id"
+      ELSE NULL
+    END,
+    "checkout_run_id" = CASE
+      WHEN target."assignee_agent_id" IS NULL THEN target."checkout_run_id"
+      WHEN EXISTS (
+        SELECT 1
+        FROM "agents" a
+        WHERE a."id" = target."assignee_agent_id"
+          AND a."company_id" = target."company_id"
+          AND (
+            a."permissions"->>'trustPreset' = 'low_trust_review'
+            OR a."permissions"->'authorizationPolicy'->>'trustPreset' = 'low_trust_review'
+            OR a."permissions"->'authorizationPolicy'->'trustBoundary'->>'mode' = 'low_trust_review'
+          )
+      ) THEN target."checkout_run_id"
+      ELSE NULL
+    END,
+    "execution_run_id" = CASE
+      WHEN target."assignee_agent_id" IS NULL THEN target."execution_run_id"
+      WHEN EXISTS (
+        SELECT 1
+        FROM "agents" a
+        WHERE a."id" = target."assignee_agent_id"
+          AND a."company_id" = target."company_id"
+          AND (
+            a."permissions"->>'trustPreset' = 'low_trust_review'
+            OR a."permissions"->'authorizationPolicy'->>'trustPreset' = 'low_trust_review'
+            OR a."permissions"->'authorizationPolicy'->'trustBoundary'->>'mode' = 'low_trust_review'
+          )
+      ) THEN target."execution_run_id"
+      ELSE NULL
+    END,
+    "execution_agent_name_key" = CASE
+      WHEN target."assignee_agent_id" IS NULL THEN target."execution_agent_name_key"
+      WHEN EXISTS (
+        SELECT 1
+        FROM "agents" a
+        WHERE a."id" = target."assignee_agent_id"
+          AND a."company_id" = target."company_id"
+          AND (
+            a."permissions"->>'trustPreset' = 'low_trust_review'
+            OR a."permissions"->'authorizationPolicy'->>'trustPreset' = 'low_trust_review'
+            OR a."permissions"->'authorizationPolicy'->'trustBoundary'->>'mode' = 'low_trust_review'
+          )
+      ) THEN target."execution_agent_name_key"
+      ELSE NULL
+    END,
+    "execution_locked_at" = CASE
+      WHEN target."assignee_agent_id" IS NULL THEN target."execution_locked_at"
+      WHEN EXISTS (
+        SELECT 1
+        FROM "agents" a
+        WHERE a."id" = target."assignee_agent_id"
+          AND a."company_id" = target."company_id"
+          AND (
+            a."permissions"->>'trustPreset' = 'low_trust_review'
+            OR a."permissions"->'authorizationPolicy'->>'trustPreset' = 'low_trust_review'
+            OR a."permissions"->'authorizationPolicy'->'trustBoundary'->>'mode' = 'low_trust_review'
+          )
+      ) THEN target."execution_locked_at"
+      ELSE NULL
+    END
   FROM (
     SELECT DISTINCT ON ("id")
       "id",
@@ -87,6 +162,7 @@ WITH RECURSIVE "quarantined_artifact_tree" AS (
     AND target."visibility" = 'open'
   RETURNING
     target."id",
+    target."company_id",
     target."created_by_agent_id",
     target."assignee_agent_id",
     target."responsible_user_id"
@@ -105,7 +181,15 @@ WITH RECURSIVE "quarantined_artifact_tree" AS (
       u."responsible_user_id" AS "granted_by_user_id",
       1 AS "priority"
     FROM "updated_issues" u
+    INNER JOIN "agents" a
+      ON a."id" = u."assignee_agent_id"
+      AND a."company_id" = u."company_id"
     WHERE u."assignee_agent_id" IS NOT NULL
+      AND (
+        a."permissions"->>'trustPreset' = 'low_trust_review'
+        OR a."permissions"->'authorizationPolicy'->>'trustPreset' = 'low_trust_review'
+        OR a."permissions"->'authorizationPolicy'->'trustBoundary'->>'mode' = 'low_trust_review'
+      )
     UNION ALL
     SELECT
       u."id" AS "issue_id",
@@ -114,7 +198,15 @@ WITH RECURSIVE "quarantined_artifact_tree" AS (
       u."responsible_user_id" AS "granted_by_user_id",
       2 AS "priority"
     FROM "updated_issues" u
+    INNER JOIN "agents" a
+      ON a."id" = u."created_by_agent_id"
+      AND a."company_id" = u."company_id"
     WHERE u."created_by_agent_id" IS NOT NULL
+      AND (
+        a."permissions"->>'trustPreset' = 'low_trust_review'
+        OR a."permissions"->'authorizationPolicy'->>'trustPreset' = 'low_trust_review'
+        OR a."permissions"->'authorizationPolicy'->'trustBoundary'->>'mode' = 'low_trust_review'
+      )
   ) raw_candidates
   ORDER BY "issue_id", "subject_id", "priority" ASC
 )
@@ -140,6 +232,67 @@ WHERE NOT EXISTS (
     AND existing."subject_id" = gc."subject_id"
     AND existing."revoked_at" IS NULL
 );
+--> statement-breakpoint
+UPDATE "issue_access_grants" g
+SET "revoked_at" = now()
+FROM "issues" i
+WHERE g."issue_id" = i."id"
+  AND g."subject_type" = 'agent'
+  AND g."revoked_at" IS NULL
+  AND (
+    i."source_trust"->>'disposition' = 'quarantined'
+    OR EXISTS (
+      SELECT 1
+      FROM "issue_comments" ic
+      WHERE ic."company_id" = i."company_id"
+        AND ic."issue_id" = i."id"
+        AND ic."source_trust"->>'disposition' = 'quarantined'
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM "issue_work_products" wp
+      WHERE wp."company_id" = i."company_id"
+        AND wp."issue_id" = i."id"
+        AND wp."source_trust"->>'disposition' = 'quarantined'
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM "issue_documents" idoc
+      INNER JOIN "documents" d
+        ON d."id" = idoc."document_id"
+        AND d."company_id" = idoc."company_id"
+      WHERE idoc."company_id" = i."company_id"
+        AND idoc."issue_id" = i."id"
+        AND d."source_trust"->>'disposition' = 'quarantined'
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM "document_annotation_comments" dac
+      WHERE dac."company_id" = i."company_id"
+        AND dac."source_trust"->>'disposition' = 'quarantined'
+        AND (
+          dac."issue_id" = i."id"
+          OR EXISTS (
+            SELECT 1
+            FROM "issue_documents" idoc
+            WHERE idoc."company_id" = i."company_id"
+              AND idoc."issue_id" = i."id"
+              AND idoc."document_id" = dac."document_id"
+          )
+        )
+    )
+  )
+  AND NOT EXISTS (
+    SELECT 1
+    FROM "agents" a
+    WHERE a."id"::text = g."subject_id"
+      AND a."company_id" = i."company_id"
+      AND (
+        a."permissions"->>'trustPreset' = 'low_trust_review'
+        OR a."permissions"->'authorizationPolicy'->>'trustPreset' = 'low_trust_review'
+        OR a."permissions"->'authorizationPolicy'->'trustBoundary'->>'mode' = 'low_trust_review'
+      )
+  );
 --> statement-breakpoint
 WITH "updated_databases" AS (
   UPDATE "record_databases" db
@@ -227,3 +380,33 @@ SELECT
   "can_manage_schema"
 FROM "db_perm_candidates"
 ON CONFLICT ("database_id", "principal_type", "principal_id") DO NOTHING;
+--> statement-breakpoint
+DELETE FROM "record_database_permissions" p
+WHERE p."can_read" = true
+  AND EXISTS (
+    SELECT 1
+    FROM "records" r
+    WHERE r."company_id" = p."company_id"
+      AND r."database_id" = p."database_id"
+      AND r."source_trust"->>'disposition' = 'quarantined'
+  )
+  AND (
+    (
+      p."principal_type" = 'agent'
+      AND NOT EXISTS (
+        SELECT 1
+        FROM "agents" a
+        WHERE a."id"::text = p."principal_id"
+          AND a."company_id" = p."company_id"
+          AND (
+            a."permissions"->>'trustPreset' = 'low_trust_review'
+            OR a."permissions"->'authorizationPolicy'->>'trustPreset' = 'low_trust_review'
+            OR a."permissions"->'authorizationPolicy'->'trustBoundary'->>'mode' = 'low_trust_review'
+          )
+      )
+    )
+    OR (
+      p."principal_type" = 'role'
+      AND lower(p."principal_id") NOT IN ('owner', 'admin', 'member', 'viewer', 'user', 'operator')
+    )
+  );
