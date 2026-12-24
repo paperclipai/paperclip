@@ -487,81 +487,59 @@ export async function readAdmittedTeamsPersonalHistory(
     else ${chatDeliveries.receivedAt}
   end`;
 
-  const batchSize = maxItems + 1;
-  const collected: Array<{
-    row: AdmittedDmDeliveryCandidate;
-    message: TeamsObject;
-  }> = [];
-  let exhausted = false;
-  let lastScannedRow: AdmittedDmDeliveryCandidate | null = null;
+  // Fetch one bounded candidate batch and apply lifecycle records in a single
+  // batched query (<= 2 queries total, zero DB awaits inside loops).
+  const candidateWindowSize = Math.min(250, Math.max((maxItems + 1) * 5, 100));
+  const cursorFilter = activeCursor
+    ? sql`(${chatDeliveries.receivedAt} < ${activeCursor.receivedAt.toISOString()}::timestamptz
+      or (${chatDeliveries.receivedAt} = ${activeCursor.receivedAt.toISOString()}::timestamptz
+        and ${chatDeliveries.id} < ${activeCursor.id}::uuid))`
+    : sql`true`;
 
-  for (let scanRound = 0; scanRound < 20; scanRound += 1) {
-    const cursorFilter = activeCursor
-      ? sql`(${chatDeliveries.receivedAt} < ${activeCursor.receivedAt.toISOString()}::timestamptz
-        or (${chatDeliveries.receivedAt} = ${activeCursor.receivedAt.toISOString()}::timestamptz
-          and ${chatDeliveries.id} < ${activeCursor.id}::uuid))`
-      : sql`true`;
+  const rows = await db
+    .select({
+      id: chatDeliveries.id,
+      providerEventId: chatDeliveries.providerEventId,
+      conversationId: chatDeliveries.conversationId,
+      normalizedEvent: chatDeliveries.normalizedEvent,
+      receivedAt: chatDeliveries.receivedAt,
+    })
+    .from(chatDeliveries)
+    .where(
+      and(
+        eq(chatDeliveries.companyId, authority.endpoint.companyId),
+        eq(chatDeliveries.endpointId, authority.endpoint.id),
+        eq(chatDeliveries.principalId, authority.principalId),
+        eq(chatDeliveries.state, "processed"),
+        inArray(chatDeliveries.eventKind, [
+          "direct_message",
+          "mention",
+          "message",
+        ]),
+        sql`(${chatDeliveries.normalizedEvent}->'conversation'->>'externalConversationId' = ${baseId}
+          or ${chatDeliveries.normalizedEvent}->'conversation'->>'externalThreadId' in (${encodedPersonalThread}, ${encodedBareThread}))`,
+        sql`jsonb_typeof(${chatDeliveries.normalizedEvent}->'message'->'providerMessageId') = 'string'`,
+        sql`jsonb_typeof(${chatDeliveries.normalizedEvent}->'message'->'text') = 'string'`,
+        oldestDate
+          ? sql`${sentAtExpr} >= ${oldestDate.toISOString()}::timestamptz`
+          : undefined,
+        latestDate
+          ? sql`${sentAtExpr} <= ${latestDate.toISOString()}::timestamptz`
+          : undefined,
+        cursorFilter,
+      ),
+    )
+    .orderBy(desc(chatDeliveries.receivedAt), desc(chatDeliveries.id))
+    .limit(candidateWindowSize);
 
-    const rows = await db
-      .select({
-        id: chatDeliveries.id,
-        providerEventId: chatDeliveries.providerEventId,
-        conversationId: chatDeliveries.conversationId,
-        normalizedEvent: chatDeliveries.normalizedEvent,
-        receivedAt: chatDeliveries.receivedAt,
-      })
-      .from(chatDeliveries)
-      .where(
-        and(
-          eq(chatDeliveries.companyId, authority.endpoint.companyId),
-          eq(chatDeliveries.endpointId, authority.endpoint.id),
-          eq(chatDeliveries.principalId, authority.principalId),
-          eq(chatDeliveries.state, "processed"),
-          inArray(chatDeliveries.eventKind, [
-            "direct_message",
-            "mention",
-            "message",
-          ]),
-          sql`(${chatDeliveries.normalizedEvent}->'conversation'->>'externalConversationId' = ${baseId}
-            or ${chatDeliveries.normalizedEvent}->'conversation'->>'externalThreadId' in (${encodedPersonalThread}, ${encodedBareThread}))`,
-          sql`jsonb_typeof(${chatDeliveries.normalizedEvent}->'message'->'providerMessageId') = 'string'`,
-          sql`jsonb_typeof(${chatDeliveries.normalizedEvent}->'message'->'text') = 'string'`,
-          oldestDate
-            ? sql`${sentAtExpr} >= ${oldestDate.toISOString()}::timestamptz`
-            : undefined,
-          latestDate
-            ? sql`${sentAtExpr} <= ${latestDate.toISOString()}::timestamptz`
-            : undefined,
-          cursorFilter,
-        ),
-      )
-      .orderBy(desc(chatDeliveries.receivedAt), desc(chatDeliveries.id))
-      .limit(batchSize);
-
-    if (rows.length === 0) {
-      exhausted = true;
-      break;
-    }
-    lastScannedRow = rows.at(-1)!;
-    const live = await resolveAdmittedDmCandidatesWithLifecycle(
-      db,
-      authority,
-      baseId,
-      rows,
-    );
-    collected.push(...live);
-    if (rows.length < batchSize) {
-      exhausted = true;
-      break;
-    }
-    if (collected.length > maxItems) {
-      break;
-    }
-    activeCursor = {
-      receivedAt: lastScannedRow.receivedAt,
-      id: lastScannedRow.id.toLowerCase(),
-    };
-  }
+  const exhausted = rows.length < candidateWindowSize;
+  const lastScannedRow = rows.at(-1) ?? null;
+  const collected = await resolveAdmittedDmCandidatesWithLifecycle(
+    db,
+    authority,
+    baseId,
+    rows,
+  );
 
   if (collected.length > maxItems) {
     const pageItems = collected.slice(0, maxItems);

@@ -4914,13 +4914,13 @@ describeEmbeddedPostgres("chat channels: microsoft teams agent tools (Wave 5 T10
         message: {
           providerMessageId: "older-live-dm",
           providerSentAt: new Date(baseTimeMs).toISOString(),
-          text: "Older live DM message behind 42 deleted messages",
+          text: "Older live DM message behind 105 deleted messages",
         },
       },
     });
     const bulkDeletedOriginals = [];
     const bulkDeletedLifecycles = [];
-    for (let i = 1; i <= 42; i += 1) {
+    for (let i = 1; i <= 105; i += 1) {
       const ts = new Date(baseTimeMs + i * 1000);
       const msgId = `bulk-del-${i}`;
       const targetEvId = `${encodedSecondDmThread}:${msgId}`;
@@ -4971,7 +4971,7 @@ describeEmbeddedPostgres("chat channels: microsoft teams agent tools (Wave 5 T10
     await db.insert(chatDeliveries).values(bulkDeletedOriginals);
     await db.insert(chatDeliveries).values(bulkDeletedLifecycles);
 
-    // With limit=1 (batchSize=2), 20 scan rounds inspect 40 deleted rows — must return hasMore: true & nextCursor!
+    // With limit=1 (single bounded candidateWindowSize=100, <=2 queries total), scanPage1 inspects 100 deleted rows and returns hasMore: true & nextCursor!
     const scanPage1 = (await executeMicrosoftTeamsTool(
       db,
       uploadBinding,
@@ -4983,7 +4983,7 @@ describeEmbeddedPostgres("chat channels: microsoft teams agent tools (Wave 5 T10
     expect(scanPage1.hasMore).toBe(true);
     expect(scanPage1.nextCursor.length).toBeGreaterThan(0);
 
-    // Continuing from scanPage1.nextCursor skips the remaining 2 deleted rows and reaches older-live-dm!
+    // Continuing from scanPage1.nextCursor skips the remaining 5 deleted rows in one batch and reaches older-live-dm!
     const scanPage2 = (await executeMicrosoftTeamsTool(
       db,
       uploadBinding,
@@ -5002,10 +5002,168 @@ describeEmbeddedPostgres("chat channels: microsoft teams agent tools (Wave 5 T10
     expect(scanPage2.messages).toEqual([
       expect.objectContaining({
         id: "older-live-dm",
-        text: "Older live DM message behind 42 deleted messages",
+        text: "Older live DM message behind 105 deleted messages",
       }),
     ]);
     expect(scanPage2.hasMore).toBe(false);
     expect(scanPage2.nextCursor).toBe("");
+
+    // 2k. Delayed upload fails closed when another endpoint records teams_private_source AFTER FileConsentCard was posted,
+    //     OR when a newer competing run for another user has blank contextSnapshot.issueId with matching contextSnapshot.taskId!
+    const taintedUploadExec = (await executeConnectorTool(
+      db,
+      uploadBinding,
+      "teams_upload_file",
+      {
+        conversation: secondUserDmConvId,
+        attachmentId: roadmapAttachment!.id,
+        idempotencyKey: randomUUID(),
+      },
+    )) as { result: { data: { actionId: string; messageId: string } } };
+    const taintedUploadCard = (
+      teamsMock.sentActivities.at(-1)!.body.attachments as Array<{
+        content: { acceptContext: Record<string, unknown> };
+      }>
+    )[0]!;
+    // Simulate a second endpoint recording a teams_private_source marker on the same task after the consent card was posted!
+    const otherBotEndpoint = await service.create(
+      fixture.companyId,
+      {
+        provider: "microsoft-teams",
+        assignedAgentId: fixture.assignedAgentId,
+        name: "Other Teams Bot",
+      },
+      "owner-user",
+    );
+    const [crossBotPrivateMarker] = await db
+      .insert(chatActions)
+      .values({
+        companyId: fixture.companyId,
+        endpointId: otherBotEndpoint.id,
+        kind: "teams_private_source",
+        providerActionId: `teams-private-source:${uploadIssue!.id}:${otherBotEndpoint.id}:priv-chat`,
+        status: "processed",
+        payload: {
+          issueId: uploadIssue!.id,
+          endpointId: otherBotEndpoint.id,
+          conversationId: "19:other_bot_private_group@thread.v2",
+          requesterId: secondUserAad,
+        },
+      })
+      .returning();
+    const uploadsBeforeTaintAccept = oneDriveUploads.length;
+    const taintedAccept = await consentHandlers.get("file.consent.accept")!({
+      activity: {
+        type: "invoke",
+        name: "fileConsent/invoke",
+        channelId: "msteams",
+        id: "accept-after-cross-bot-taint",
+        replyToId: taintedUploadExec.result.data.messageId,
+        from: { id: `29:${secondUserAad}`, aadObjectId: secondUserAad },
+        recipient: { id: `28:${botAppId}` },
+        conversation: {
+          id: secondUserDmConvId,
+          conversationType: "personal",
+          tenantId,
+        },
+        channelData: { tenant: { id: tenantId } },
+        value: {
+          type: "fileUpload",
+          action: "accept",
+          context: taintedUploadCard.content.acceptContext,
+          uploadInfo: {
+            name: "roadmap.txt",
+            uploadUrl:
+              "https://contoso-my.sharepoint.com/personal/bob/upload-session-tainted",
+            contentUrl:
+              "https://contoso-my.sharepoint.com/personal/bob/Documents/Microsoft%20Teams%20Chat%20Files/roadmap.txt",
+            uniqueId: "01DRIVEITEM00001",
+            fileType: "txt",
+          },
+        },
+      },
+    });
+    expect(taintedAccept.status).toBe(403);
+    expect(oneDriveUploads).toHaveLength(uploadsBeforeTaintAccept);
+    const [taintedCancelledAction] = await db
+      .select()
+      .from(chatActions)
+      .where(eq(chatActions.id, taintedUploadExec.result.data.actionId));
+    expect(taintedCancelledAction?.status).toBe("failed");
+    expect(taintedCancelledAction?.result).toMatchObject({
+      consentPhase: "cancelled",
+      code: "teams_authorization_changed",
+    });
+    await db
+      .delete(chatActions)
+      .where(eq(chatActions.id, crossBotPrivateMarker!.id));
+
+    // Competing newer run with whitespace contextSnapshot.issueId + matching taskId also cancels pending upload!
+    const taskIdCompeteExec = (await executeConnectorTool(
+      db,
+      uploadBinding,
+      "teams_upload_file",
+      {
+        conversation: secondUserDmConvId,
+        attachmentId: roadmapAttachment!.id,
+        idempotencyKey: randomUUID(),
+      },
+    )) as { result: { data: { actionId: string; messageId: string } } };
+    const taskIdCompeteCard = (
+      teamsMock.sentActivities.at(-1)!.body.attachments as Array<{
+        content: { acceptContext: Record<string, unknown> };
+      }>
+    )[0]!;
+    const [blankIssueTaskIdRun] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId: fixture.companyId,
+        agentId: fixture.assignedAgentId,
+        status: "running",
+        responsibleUserId: "owner-user",
+        contextSnapshot: {
+          issueId: "   ",
+          taskId: uploadIssue!.id,
+        },
+      })
+      .returning();
+    const taskIdCompeteAccept = await consentHandlers.get(
+      "file.consent.accept",
+    )!({
+      activity: {
+        type: "invoke",
+        name: "fileConsent/invoke",
+        channelId: "msteams",
+        id: "accept-after-whitespace-issueid-run",
+        replyToId: taskIdCompeteExec.result.data.messageId,
+        from: { id: `29:${secondUserAad}`, aadObjectId: secondUserAad },
+        recipient: { id: `28:${botAppId}` },
+        conversation: {
+          id: secondUserDmConvId,
+          conversationType: "personal",
+          tenantId,
+        },
+        channelData: { tenant: { id: tenantId } },
+        value: {
+          type: "fileUpload",
+          action: "accept",
+          context: taskIdCompeteCard.content.acceptContext,
+          uploadInfo: {
+            name: "roadmap.txt",
+            uploadUrl:
+              "https://contoso-my.sharepoint.com/personal/bob/upload-session-compete-taskid",
+            contentUrl:
+              "https://contoso-my.sharepoint.com/personal/bob/Documents/Microsoft%20Teams%20Chat%20Files/roadmap.txt",
+            uniqueId: "01DRIVEITEM00001",
+            fileType: "txt",
+          },
+        },
+      },
+    });
+    expect(taskIdCompeteAccept.status).toBe(403);
+    expect(oneDriveUploads).toHaveLength(uploadsBeforeTaintAccept);
+    await db
+      .delete(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, blankIssueTaskIdRun!.id));
   });
 });

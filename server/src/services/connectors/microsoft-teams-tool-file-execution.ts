@@ -30,10 +30,11 @@ import {
 import { notifyChatPublicationWork } from "../chat-work-notifications.js";
 import { guardedRemoteHttpFetch } from "../remote-http-fetch.js";
 import { instanceSettingsService } from "../instance-settings.js";
-import { boundRunIssueId } from "../run-task-binding.js";
+import { boundRunIssueId, boundRunIssueIdSql } from "../run-task-binding.js";
 import { secretService } from "../secrets.js";
 import { toolAccessPolicyService } from "../tool-access-policy.js";
 import { toolRequestIdentityHash } from "../tool-content-guards.js";
+import { teamsPublicationAllowed } from "./microsoft-teams-access.js";
 import { isMicrosoftTeamsBotEnabled } from "./microsoft-teams-authority.js";
 import {
   createMicrosoftTeamsClient,
@@ -458,6 +459,7 @@ export async function verifyCurrentToolUploadAuthorityInTx(
       and ${heartbeatRuns.id} <> ${originRun.id}::uuid
       and ${heartbeatRuns.responsibleUserId} is not null
       and ${heartbeatRuns.responsibleUserId} <> ${snapshot.responsibleUserId}`;
+    const boundIssueExpr = boundRunIssueIdSql();
     const newerRunCheck = await tx.execute<{ id: string }>(sql`
       select id from (
         (select ${heartbeatRuns.id} as id from ${heartbeatRuns}
@@ -472,9 +474,9 @@ export async function verifyCurrentToolUploadAuthorityInTx(
         union all
         (select ${heartbeatRuns.id} as id from ${heartbeatRuns}
          where ${heartbeatRuns.companyId} = ${scope.companyId}::uuid
-           and coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${snapshot.issueId}
+           and ${boundIssueExpr} is not null and ${boundIssueExpr} = ${snapshot.issueId}
            and ${heartbeatRuns.nativeIssueId} is null and ${heartbeatRuns.issueId} is null and ${newerCommon}
-         order by ${heartbeatRuns.createdAt} desc limit 1)
+         order by ${heartbeatRuns.updatedAt} desc limit 1)
       ) as newer_other_user_runs limit 1
     `);
     const newerRows = Array.isArray(newerRunCheck)
@@ -496,30 +498,19 @@ export async function verifyCurrentToolUploadAuthorityInTx(
     return null;
   }
 
+  if (!(await teamsPublicationAllowed(tx, scope.companyId, endpoint.id, snapshot.issueId, snapshot.conversationId, scope.aadObjectId))) {
+    return null;
+  }
+
   const effectiveAgentId = boundAgentId;
   const effectiveArguments =
-    payload.requestedArgs &&
-    typeof payload.requestedArgs === "object" &&
-    !Array.isArray(payload.requestedArgs)
+    payload.requestedArgs && typeof payload.requestedArgs === "object" && !Array.isArray(payload.requestedArgs)
       ? (payload.requestedArgs as Record<string, unknown>)
       : teamsObject(payload.args);
+  const invocationId = typeof payload.invocationId === "string" && payload.invocationId.length > 0 ? payload.invocationId : null;
   const policyAllowed = await hasUploadToolPermissionInTx(
-    tx,
-    scope.companyId,
-    endpoint.id,
-    connection,
-    effectiveAgentId,
-    {
-      runId: boundRunId,
-      issueId: snapshot.issueId,
-      projectId: issue.projectId ?? null,
-      arguments: effectiveArguments,
-      invocationId:
-        typeof payload.invocationId === "string" &&
-        payload.invocationId.length > 0
-          ? payload.invocationId
-          : null,
-    },
+    tx, scope.companyId, endpoint.id, connection, effectiveAgentId,
+    { runId: boundRunId, issueId: snapshot.issueId, projectId: issue.projectId ?? null, arguments: effectiveArguments, invocationId },
   );
   if (!policyAllowed) return null;
 
