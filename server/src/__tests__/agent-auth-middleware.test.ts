@@ -285,7 +285,7 @@ describe("agent auth middleware", () => {
   });
 
   it.each(["succeeded", "failed", "timed_out"] as const)(
-    "blocks in-flight DB writes in assertAgentRunWriteAllowed once the run reaches %s",
+    "blocks in-flight agent_jwt DB writes in assertAgentRunWriteAllowed once the run reaches %s while allowing internal post-run settlement",
     async (status) => {
       const agentId = randomUUID();
       const companyId = randomUUID();
@@ -300,8 +300,11 @@ describe("agent auth middleware", () => {
         }),
       };
       await expect(
-        assertAgentRunWriteAllowed(tx as never, companyId, { agentId, runId }),
+        assertAgentRunWriteAllowed(tx as never, companyId, { agentId, runId, source: "agent_jwt" }),
       ).rejects.toMatchObject({ status: 403, details: { code: "agent_run_inactive" } });
+      await expect(
+        assertAgentRunWriteAllowed(tx as never, companyId, { agentId, runId }),
+      ).resolves.toMatchObject({ status });
     },
   );
 

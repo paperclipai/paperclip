@@ -18487,6 +18487,7 @@ export function issueRoutes(
         actorAgentId: actor.agentId ?? null,
         actorRunId: actor.agentId ? actor.runId : null,
         actorRunStopId: actor.agentId && interruptedRunId === actor.runId ? issueMutationStopId : null,
+        actorAuthSource: req.actor.type === "agent" ? req.actor.source : null,
         actorUserId: actor.actorType === "user" ? actor.actorId : null,
         ...(transition.workflowControlledAssignment ? { workflowControlledAssignment: true } : {}),
         ...(expectedPersonalProjectResponsibleUserId !== undefined
