@@ -26,6 +26,7 @@ import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-a
 import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
 import { assertNativeResultSchemaSatisfied } from "./native-task-metadata.js";
 import { computeMaterializedIssueSchemaBlocks } from "../issue-structured-fields.js";
+import { buildLowTrustSourceTrust, resolveActorSourceTrustForIssue } from "../source-trust.js";
 import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
 import { lockNativeGovernanceSources, pendingNativeGovernance } from "./native-governance.js";
 import { findSupersededExternalReviewRequests, supersedeExternalReviewRequestsInTransaction } from "./superseded-external-review-requests.js";
@@ -2646,26 +2647,52 @@ export async function commitNativeStatusDecision(input: {
       const dependents = await issueSvc.listWakeableBlockedDependents(
         input.issueId,
       );
-      const completedResultSummary = await tx
-        .select({ resultJson: nativeRunResults.resultJson })
-        .from(nativeRunResults)
-        .where(
-          and(
-            eq(nativeRunResults.companyId, input.companyId),
-            eq(nativeRunResults.runId, input.runId),
-          ),
-        )
-        .limit(1)
-        .then((rows) => {
-          const summary = record(record(rows[0]?.resultJson).result).summary;
-          return typeof summary === "string" && summary.trim().length > 0
-            ? summary.trim()
-            : null;
-        });
+      const [completedResultSummary, completedChildSourceTrust] = await Promise.all([
+        tx
+          .select({ resultJson: nativeRunResults.resultJson })
+          .from(nativeRunResults)
+          .where(
+            and(
+              eq(nativeRunResults.companyId, input.companyId),
+              eq(nativeRunResults.runId, input.runId),
+            ),
+          )
+          .limit(1)
+          .then((rows) => {
+            const summary = record(record(rows[0]?.resultJson).result).summary;
+            return typeof summary === "string" && summary.trim().length > 0
+              ? summary.trim()
+              : null;
+          }),
+        issue.parentId
+          ? resolveActorSourceTrustForIssue({
+              db: tx as unknown as Db,
+              issue: {
+                id: issue.id,
+                companyId: input.companyId,
+                projectId: issue.projectId,
+                executionPolicy: issue.executionPolicy,
+              },
+              actor: {
+                actorType: "agent",
+                actorId: input.agentId,
+                agentId: input.agentId,
+                runId: input.runId,
+              },
+            }).catch(() =>
+              buildLowTrustSourceTrust({
+                issueId: issue.id,
+                runId: input.runId,
+                agentId: input.agentId,
+              }),
+            )
+          : Promise.resolve(null),
+      ]);
       const parent = issue.parentId
         ? await issueSvc.getWakeableParentAfterChildCompletion(issue.parentId, {
             issueId: input.issueId,
             summary: completedResultSummary,
+            sourceTrust: completedChildSourceTrust,
           })
         : null;
       const parentIsDependent = parent
