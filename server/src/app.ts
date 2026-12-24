@@ -165,6 +165,8 @@ import { createSavedWorkspaceLoader } from "./services/remote-workspaces.js";
 import { createSavedWorkspaceArchiveOpener } from "./services/saved-workspace-archive.js";
 import { routineRoutes } from "./routes/routines.js";
 import { routineSuggestionRoutes } from "./routes/routine-suggestions.js";
+import { routineTemplateRoutes } from "./routes/routine-templates.js";
+import { routineTemplateOfferRoutes } from "./routes/routine-template-offers.js";
 import { environmentRoutes } from "./routes/environments.js";
 import { tailscaleConnectionRoutes } from "./routes/tailscale-connections.js";
 import { workloadIdentityPublicRoutes, workloadIdentityRoutes } from "./routes/workload-identity.js";
@@ -997,6 +999,8 @@ export async function createApp(
   apiDispatch.use(workloadIdentityRoutes(db));
   apiDispatch.use(agentSetupProgressBoardRoutes(db));
   apiDispatch.use(routineSuggestionRoutes(db, { pluginWorkerManager: workerManager }));
+  apiDispatch.use(routineTemplateRoutes(db, { pluginWorkerManager: workerManager }));
+  apiDispatch.use(routineTemplateOfferRoutes(db, { pluginWorkerManager: workerManager }));
   apiDispatch.use(
     environmentRoutes(db, {
       pluginWorkerManager: workerManager,

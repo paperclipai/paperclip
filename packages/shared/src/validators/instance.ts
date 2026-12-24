@@ -108,6 +108,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableStatusCards: z.boolean().default(false),
   enableResponsibilities: z.boolean().default(false),
   enableRecords: z.boolean().default(false),
+  enableInstallableRoutines: z.boolean().default(false),
   // Deprecated compatibility key. The Decisions sidebar link was retired; older
   // stored rows and clients may still send it.
   enableDecisions: z.boolean().default(false),
