@@ -244,6 +244,81 @@ describe("describeError", () => {
     });
   });
 
+  it("appends the first three validation issues from details in describeError and apiErrorMessage", () => {
+    const singleIssueBody = {
+      error: "Validation error",
+      details: [
+        {
+          path: ["answers"],
+          message: "Too big: expected array to have <=20 items",
+          received: "secret-should-not-appear",
+        },
+      ],
+    };
+    const expectedSingle = "Validation error: answers: Too big: expected array to have <=20 items";
+    expect(apiErrorMessage(400, singleIssueBody)).toBe(expectedSingle);
+    expect(describeError(apiError(400, singleIssueBody))).toEqual({
+      title: "Check your input",
+      body: expectedSingle,
+      retryable: false,
+    });
+    expect(describeError({ status: 400, body: singleIssueBody })).toEqual({
+      title: "Check your input",
+      body: expectedSingle,
+      retryable: false,
+    });
+
+    const fourIssuesBody = {
+      error: "Validation error",
+      details: [
+        { path: ["answers", 0, "otherText"], message: "Too big: expected string to have <=16000 characters" },
+        { path: [], message: "At least one answer is required" },
+        { message: "Root check failed" },
+        { path: ["ignored"], message: "Fourth issue should be omitted" },
+      ],
+    };
+    const expectedFour = "Validation error: answers.0.otherText: Too big: expected string to have <=16000 characters; At least one answer is required; Root check failed";
+    expect(apiErrorMessage(400, fourIssuesBody)).toBe(expectedFour);
+    expect(describeError(apiError(400, fourIssuesBody)).body).toBe(expectedFour);
+    expect(describeError({ status: 400, body: fourIssuesBody }).body).toBe(expectedFour);
+  });
+
+  it("formats Zod-shaped details on other validation messages and ignores malformed or non-Zod details", () => {
+    const queryBody = {
+      error: "Invalid activity query",
+      details: [{ path: ["limit"], message: "Too big: expected number to be <=100" }],
+    };
+    expect(apiErrorMessage(400, queryBody)).toBe("Invalid activity query: limit: Too big: expected number to be <=100");
+    expect(describeError({ status: 400, body: queryBody }).body).toBe(
+      "Invalid activity query: limit: Too big: expected number to be <=100",
+    );
+
+    const malformedBody = {
+      error: "Validation error",
+      details: [
+        null,
+        "raw string",
+        42,
+        { path: "not-an-array", message: "Bad path" },
+        { path: ["secret"], value: "sk-live-secret" },
+        { path: ["code"], message: "internal_error" },
+      ],
+    };
+    expect(apiErrorMessage(400, malformedBody)).toBe("Validation error");
+    expect(describeError({ status: 400, body: malformedBody }).body).toBe("Validation error");
+
+    const emptyBody = { error: "Validation error", details: [] };
+    expect(apiErrorMessage(400, emptyBody)).toBe("Validation error");
+    expect(describeError({ status: 400, body: emptyBody }).body).toBe("Validation error");
+
+    const nonZodBody = {
+      error: "Invalid activity query",
+      details: [{ message: "Internal diagnostic without path" }],
+    };
+    expect(apiErrorMessage(400, nonZodBody)).toBe("Invalid activity query");
+    expect(describeError({ status: 400, body: nonZodBody }).body).toBe("Invalid activity query");
+  });
+
   it("keeps an OAuth error description instead of generic not-found copy", () => {
     const error = apiError(404, {
       error: "invalid_request",

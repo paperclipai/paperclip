@@ -230,6 +230,48 @@ export function isRawErrorCode(value: string): boolean {
     || /^[A-Za-z0-9]+(?:[_.][A-Za-z0-9]+)+$/.test(text) || /^[A-Z][A-Z0-9_]{2,}$/.test(text);
 }
 
+const MAX_VALIDATION_DETAILS = 3;
+
+function formatValidationIssue(issue: unknown, requirePath: boolean): string | null {
+  const item = record(issue);
+  if (!item) return null;
+  if (item.path !== undefined && !Array.isArray(item.path)) return null;
+  if (requirePath && !Array.isArray(item.path)) return null;
+  const message = stringField(item.message);
+  if (!message || isRawErrorCode(message)) return null;
+  const path = Array.isArray(item.path)
+    ? item.path
+      .map((segment) => {
+        if (typeof segment === "number" && Number.isFinite(segment)) return String(segment);
+        if (typeof segment === "string") return segment.trim();
+        return "";
+      })
+      .filter(Boolean)
+      .join(".")
+    : "";
+  return path ? `${path}: ${message}` : message;
+}
+
+export function formatValidationDetails(body: unknown): string | null {
+  const parsed = record(body);
+  if (!parsed || !Array.isArray(parsed.details)) return null;
+  const requirePath = stringField(parsed.error) !== "Validation error";
+  const formatted: string[] = [];
+  for (const issue of parsed.details) {
+    const entry = formatValidationIssue(issue, requirePath);
+    if (!entry) continue;
+    formatted.push(entry);
+    if (formatted.length >= MAX_VALIDATION_DETAILS) break;
+  }
+  return formatted.length > 0 ? formatted.join("; ") : null;
+}
+
+export function withValidationDetails(message: string, body: unknown): string {
+  const summary = formatValidationDetails(body);
+  if (!summary || message.includes(summary)) return message;
+  return `${message}: ${summary}`;
+}
+
 /** A server message that is safe to show: not a raw code, not a generic status line. */
 function readableServerMessage(err: unknown): string | null {
   const error = record(err);
@@ -243,7 +285,7 @@ function readableServerMessage(err: unknown): string | null {
     if (isRawErrorCode(candidate)) continue;
     if (/^Request failed: \d+$/.test(candidate)) continue;
     if (candidate === UNAVAILABLE_BODY) continue;
-    return candidate;
+    return withValidationDetails(candidate, body);
   }
   return null;
 }
@@ -365,6 +407,6 @@ export function describeError(err: unknown, options: DescribeErrorOptions = {}):
  */
 export function apiErrorMessage(status: number, body: unknown): string {
   const raw = stringField(record(body)?.error);
-  if (raw && !isRawErrorCode(raw)) return raw;
+  if (raw && !isRawErrorCode(raw)) return withValidationDetails(raw, body);
   return describeError({ status, body, code: raw }).body;
 }
