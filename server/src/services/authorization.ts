@@ -730,7 +730,7 @@ function projectPrivacyPrincipalConditionForPrincipal(principal: PrivacyPrincipa
     )
     or exists (
       select 1 from ${projectAccessMembers} m
-      join ${teamMembers} tm on tm.company_id = m.company_id and tm.team_id::text = m.subject_id
+      join ${teamMembers} tm on tm.company_id = m.company_id and tm.team_id = ${canonicalExecutionUuid(sql`m.subject_id`)}
       join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
       where m.company_id = "projects"."company_id"
         and m.project_id = "projects"."id"
@@ -815,7 +815,7 @@ function issuePrivacyPrincipalConditionForPrincipal(
       and g.revoked_at is null
   ) or exists (
     select 1 from ${issueAccessGrants} g
-    join ${teamMembers} tm on tm.company_id = n.company_id and tm.team_id::text = g.subject_id
+    join ${teamMembers} tm on tm.company_id = n.company_id and tm.team_id = ${canonicalExecutionUuid(sql`g.subject_id`)}
     join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
     where g.issue_id = n.id
       and g.subject_type = 'team'
@@ -847,7 +847,7 @@ function issuePrivacyPrincipalConditionForPrincipal(
         )
         or exists (
           select 1 from ${projectAccessMembers} m
-          join ${teamMembers} tm on tm.company_id = m.company_id and tm.team_id::text = m.subject_id
+          join ${teamMembers} tm on tm.company_id = m.company_id and tm.team_id = ${canonicalExecutionUuid(sql`m.subject_id`)}
           join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
           where m.company_id = p.company_id
             and m.project_id = p.id
@@ -881,7 +881,7 @@ function issuePrivacyPrincipalConditionForPrincipal(
         )
         or exists (
           select 1 from ${channelAccessMembers} cm
-          join ${teamMembers} tm on tm.company_id = cm.company_id and tm.team_id::text = cm.subject_id
+          join ${teamMembers} tm on tm.company_id = cm.company_id and tm.team_id = ${canonicalExecutionUuid(sql`cm.subject_id`)}
           join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
           where cm.channel_id = ch.id
             and cm.subject_type = 'team'
@@ -4467,7 +4467,42 @@ export async function approvalReadSqlCondition(
   precomputedReadCondition?: SQL<boolean>,
 ): Promise<SQL<boolean>> {
   const readable = precomputedReadCondition ?? await issueReadSqlCondition(db, actor);
-  return sql<boolean>`not exists (
+  const principal = issuePrivacyPrincipal(actor);
+  const teamScopeIdExpr = canonicalExecutionUuid(sql`${approvals.payload}->>'scopeId'`);
+  const teamMemberSqlFor = (subjectType: "user" | "agent", subjectId: string) => sql<boolean>`exists (
+    select 1 from ${teamMembers} tm
+    join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+    where tm.company_id = ${approvals.companyId}
+      and tm.team_id = ${teamScopeIdExpr}
+      and tm.subject_type = ${subjectType}
+      and tm.subject_id = ${subjectId}
+      and t.archived_at is null
+  )`;
+  let teamBudgetAllowed: SQL<boolean>;
+  if (!principal) {
+    teamBudgetAllowed = sql<boolean>`false`;
+  } else if (principal.type === "user") {
+    teamBudgetAllowed = teamMemberSqlFor("user", principal.id);
+  } else {
+    const responsibleUserIds = [
+      ...new Set(
+        [actor.onBehalfOfUserId, actor.authorizingUserId].filter(
+          (id): id is string => typeof id === "string" && id.length > 0,
+        ),
+      ),
+    ];
+    teamBudgetAllowed = responsibleUserIds.reduce<SQL<boolean>>(
+      (acc, userId) => sql<boolean>`(${acc} and ${teamMemberSqlFor("user", userId)})`,
+      teamMemberSqlFor("agent", principal.id),
+    );
+  }
+  const teamBudgetGate = sql<boolean>`(
+    ${approvals.type} <> 'budget_override_required'
+    or coalesce(${approvals.payload}->>'scopeType', '') <> 'team'
+    or ${approvals.payload}->>'scopeId' is null
+    or ${teamBudgetAllowed}
+  )`;
+  return sql<boolean>`${teamBudgetGate} and not exists (
     select 1 from (values (${approvals.payload}->>'issueId'), (${approvals.payload}->>'sourceIssueId')) claimed(id)
       where claimed.id is not null and not exists (
         select 1 from ${issues}

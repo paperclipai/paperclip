@@ -129,6 +129,11 @@ export {
   type TeamPolicyHookInput,
   type TeamServiceOptions,
 } from "./teams.js";
+export {
+  registerTeamPolicyHook,
+  getRegisteredTeamPolicyHook,
+  evaluateTeamPolicyHook,
+} from "./team-policy-hook.js";
 export { inboxDismissalService } from "./inbox-dismissals.js";
 export { accessService } from "./access.js";
 export {

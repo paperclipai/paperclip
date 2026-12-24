@@ -57,11 +57,11 @@ export interface TeamDetailPanelProps {
   planEnforcement?: TeamPlanEnforcement;
   breakGlassContext?: TeamBreakGlassContext | null;
   defaultTab?: "members" | "resources" | "settings";
-  onAddMember?: (input: AddTeamMemberInput) => void;
-  onChangeMemberRole?: (memberId: string, role: TeamMemberRole) => void;
-  onRemoveMember?: (memberId: string) => void;
-  onSaveSettings?: (input: UpdateTeamInput) => void;
-  onArchiveTeam?: () => void;
+  onAddMember?: (input: AddTeamMemberInput) => void | Promise<void>;
+  onChangeMemberRole?: (memberId: string, role: TeamMemberRole) => void | Promise<void>;
+  onRemoveMember?: (memberId: string) => void | Promise<void>;
+  onSaveSettings?: (input: UpdateTeamInput) => void | Promise<void>;
+  onArchiveTeam?: () => void | Promise<void>;
   onExitBreakGlass?: () => void;
   className?: string;
 }
@@ -92,6 +92,8 @@ function formatUsd(cents: number): string {
   }).format(cents / 100);
 }
 
+const DETAIL_PAGE_SIZE = 25;
+
 export function TeamDetailPanel({
   team,
   addableCandidates = [],
@@ -109,6 +111,8 @@ export function TeamDetailPanel({
   className,
 }: TeamDetailPanelProps) {
   const [members, setMembers] = useState<TeamMember[]>(team.members);
+  const [visibleMemberCount, setVisibleMemberCount] = useState(DETAIL_PAGE_SIZE);
+  const [visibleResourceCount, setVisibleResourceCount] = useState(DETAIL_PAGE_SIZE);
   const [selection, setSelection] = useState("");
   const [inviteRole, setInviteRole] = useState<TeamMemberRole>("member");
   const [name, setName] = useState(team.name);
@@ -116,6 +120,11 @@ export function TeamDetailPanel({
     team.defaultVisibility,
   );
   const [savedNotice, setSavedNotice] = useState(false);
+  const [isSavingSettings, setIsSavingSettings] = useState(false);
+  const [isAddingMember, setIsAddingMember] = useState(false);
+  const [pendingMemberId, setPendingMemberId] = useState<string | null>(null);
+  const [memberError, setMemberError] = useState<string | null>(null);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
 
   const isReadOnlyDowngraded = planEnforcement.status === "read_only_downgraded";
   const membersReadOnly = !canManageMembers || isReadOnlyDowngraded;
@@ -191,52 +200,102 @@ export function TeamDetailPanel({
     selectedCandidate?.singleTeamOnly && selectedCandidate.existingTeamNames.length > 0,
   );
 
-  const handleAddInline = () => {
-    if (membersReadOnly || !selectedCandidate || hasSingleTeamConflict) return;
-    const nextMember: TeamMember = {
-      id: `tm-local-${selectedCandidate.principalType}-${selectedCandidate.principalId}`,
-      teamId: team.id,
-      principalType: selectedCandidate.principalType,
-      principalId: selectedCandidate.principalId,
-      displayName: selectedCandidate.displayName,
-      email: selectedCandidate.email,
-      avatarUrl: selectedCandidate.avatarUrl,
-      avatarInitials: selectedCandidate.avatarInitials,
-      appearance: selectedCandidate.appearance,
-      role: inviteRole,
-      trustLevel: selectedCandidate.trustLevel,
-      singleTeamOnly: selectedCandidate.singleTeamOnly,
-      joinedAt: new Date().toISOString(),
-    };
-    setMembers((prev) => [...prev, nextMember]);
-    onAddMember?.({
-      principalType: selectedCandidate.principalType,
-      principalId: selectedCandidate.principalId,
-      role: inviteRole,
-    });
-    setSelection("");
+  const handleAddInline = async () => {
+    if (membersReadOnly || !selectedCandidate || hasSingleTeamConflict || isAddingMember) return;
+    setMemberError(null);
+    setIsAddingMember(true);
+    try {
+      if (onAddMember) {
+        await onAddMember({
+          principalType: selectedCandidate.principalType,
+          principalId: selectedCandidate.principalId,
+          role: inviteRole,
+        });
+      }
+      const nextMember: TeamMember = {
+        id: `tm-local-${selectedCandidate.principalType}-${selectedCandidate.principalId}`,
+        teamId: team.id,
+        principalType: selectedCandidate.principalType,
+        principalId: selectedCandidate.principalId,
+        displayName: selectedCandidate.displayName,
+        email: selectedCandidate.email,
+        avatarUrl: selectedCandidate.avatarUrl,
+        avatarInitials: selectedCandidate.avatarInitials,
+        appearance: selectedCandidate.appearance,
+        role: inviteRole,
+        trustLevel: selectedCandidate.trustLevel,
+        singleTeamOnly: selectedCandidate.singleTeamOnly,
+        joinedAt: new Date().toISOString(),
+      };
+      setMembers((prev) => [...prev, nextMember]);
+      setSelection("");
+    } catch (err) {
+      setMemberError(err instanceof Error ? err.message : "Failed to add member.");
+    } finally {
+      setIsAddingMember(false);
+    }
   };
 
-  const handleRoleChange = (memberId: string, role: TeamMemberRole) => {
-    setMembers((prev) => prev.map((m) => (m.id === memberId ? { ...m, role } : m)));
-    onChangeMemberRole?.(memberId, role);
+  const handleRoleChange = async (memberId: string, role: TeamMemberRole) => {
+    if (membersReadOnly || pendingMemberId === memberId) return;
+    setMemberError(null);
+    setPendingMemberId(memberId);
+    try {
+      if (onChangeMemberRole) {
+        await onChangeMemberRole(memberId, role);
+      }
+      setMembers((prev) => prev.map((m) => (m.id === memberId ? { ...m, role } : m)));
+    } catch (err) {
+      setMemberError(err instanceof Error ? err.message : "Failed to update member role.");
+    } finally {
+      setPendingMemberId(null);
+    }
   };
 
-  const handleRemove = (memberId: string) => {
-    setMembers((prev) => prev.filter((m) => m.id !== memberId));
-    onRemoveMember?.(memberId);
+  const handleRemove = async (memberId: string) => {
+    if (membersReadOnly || pendingMemberId === memberId) return;
+    setMemberError(null);
+    setPendingMemberId(memberId);
+    try {
+      if (onRemoveMember) {
+        await onRemoveMember(memberId);
+      }
+      setMembers((prev) => prev.filter((m) => m.id !== memberId));
+    } catch (err) {
+      setMemberError(err instanceof Error ? err.message : "Failed to remove member.");
+    } finally {
+      setPendingMemberId(null);
+    }
   };
 
-  const handleSaveSettings = (e: React.FormEvent) => {
+  const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (settingsReadOnly || !name.trim()) return;
-    onSaveSettings?.({
-      name: name.trim(),
-      defaultVisibility,
-    });
-    setSavedNotice(true);
-    setTimeout(() => setSavedNotice(false), 2500);
+    if (settingsReadOnly || !name.trim() || isSavingSettings || !onSaveSettings) return;
+    setSettingsError(null);
+    setSavedNotice(false);
+    setIsSavingSettings(true);
+    try {
+      await onSaveSettings({
+        name: name.trim(),
+        defaultVisibility,
+      });
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 2500);
+    } catch (err) {
+      setSettingsError(err instanceof Error ? err.message : "Failed to save team settings.");
+    } finally {
+      setIsSavingSettings(false);
+    }
   };
+
+  const visibleMembers = useMemo(
+    () => members.slice(0, visibleMemberCount),
+    [members, visibleMemberCount],
+  );
+  const visibleResources = useMemo(
+    () => team.sharedResources.slice(0, visibleResourceCount),
+    [team.sharedResources, visibleResourceCount],
+  );
 
   const humanCount = members.filter((m) => m.principalType === "user").length;
   const agentCount = members.filter((m) => m.principalType === "agent").length;
@@ -336,13 +395,19 @@ export function TeamDetailPanel({
                 <Button
                   type="button"
                   size="sm"
-                  disabled={!selection || hasSingleTeamConflict}
-                  onClick={handleAddInline}
+                  disabled={!selection || hasSingleTeamConflict || isAddingMember}
+                  onClick={() => void handleAddInline()}
                 >
                   <UserPlus className="size-3.5" aria-hidden="true" />
-                  Add
+                  {isAddingMember ? "Adding…" : "Add"}
                 </Button>
               </div>
+
+              {memberError && (
+                <div role="alert" className="text-xs text-destructive">
+                  {memberError}
+                </div>
+              )}
 
               {hasSingleTeamConflict && selectedCandidate && (
                 <div
@@ -361,7 +426,7 @@ export function TeamDetailPanel({
           )}
 
           <div className="divide-y divide-border/60">
-            {members.map((member) => {
+            {visibleMembers.map((member) => {
               const subtitle =
                 member.principalType === "agent"
                   ? member.trustLevel === "low_trust_review"
@@ -404,8 +469,9 @@ export function TeamDetailPanel({
                       <NativeSelect
                         aria-label={`Role for ${member.displayName}`}
                         value={member.role}
+                        disabled={pendingMemberId === member.id}
                         onChange={(e) =>
-                          handleRoleChange(member.id, e.target.value as TeamMemberRole)
+                          void handleRoleChange(member.id, e.target.value as TeamMemberRole)
                         }
                         className="h-7 w-auto shrink-0 py-0.5 text-base whitespace-nowrap md:text-xs"
                       >
@@ -417,7 +483,8 @@ export function TeamDetailPanel({
                         variant="ghost"
                         size="icon-xs"
                         aria-label={`Remove ${member.displayName}`}
-                        onClick={() => handleRemove(member.id)}
+                        disabled={pendingMemberId === member.id}
+                        onClick={() => void handleRemove(member.id)}
                       >
                         <Trash2 className="size-3.5" aria-hidden="true" />
                       </Button>
@@ -431,6 +498,18 @@ export function TeamDetailPanel({
               );
             })}
           </div>
+          {members.length > visibleMembers.length && (
+            <div className="flex justify-center pt-1">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setVisibleMemberCount((prev) => prev + DETAIL_PAGE_SIZE)}
+              >
+                Show more ({members.length - visibleMembers.length} remaining)
+              </Button>
+            </div>
+          )}
         </TabsContent>
 
         {/* RESOURCES TAB */}
@@ -458,7 +537,7 @@ export function TeamDetailPanel({
           )}
 
           <div className="divide-y divide-border/60">
-            {team.sharedResources.map((resource) => {
+            {visibleResources.map((resource) => {
               const meta = RESOURCE_META[resource.kind];
               const Icon = meta.Icon;
               return (
@@ -486,6 +565,18 @@ export function TeamDetailPanel({
               );
             })}
           </div>
+          {team.sharedResources.length > visibleResources.length && (
+            <div className="flex justify-center pt-1">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setVisibleResourceCount((prev) => prev + DETAIL_PAGE_SIZE)}
+              >
+                Show more ({team.sharedResources.length - visibleResources.length} remaining)
+              </Button>
+            </div>
+          )}
         </TabsContent>
 
         {/* SETTINGS TAB */}
@@ -527,6 +618,12 @@ export function TeamDetailPanel({
               />
             </div>
 
+            {settingsError && (
+              <div role="alert" className="text-xs text-destructive">
+                {settingsError}
+              </div>
+            )}
+
             <div className="flex items-center justify-between pt-2">
               <span className="text-xs text-success">
                 {savedNotice ? "Saved" : ""}
@@ -534,9 +631,9 @@ export function TeamDetailPanel({
               <Button
                 type="submit"
                 size="sm"
-                disabled={settingsReadOnly || !name.trim()}
+                disabled={settingsReadOnly || !name.trim() || isSavingSettings || !onSaveSettings}
               >
-                Save changes
+                {isSavingSettings ? "Saving…" : "Save changes"}
               </Button>
             </div>
           </form>

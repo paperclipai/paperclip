@@ -22,7 +22,11 @@ import {
 import { trackRoutineCreated } from "@paperclipai/shared/telemetry";
 import { validate, validateIssueMutationBody } from "../middleware/validate.js";
 import { accessService, documentAnnotationService, instanceSettingsService, logActivity, routineService } from "../services/index.js";
-import type { RoutineVisibilityActor } from "../services/routines.js";
+import {
+  canRequestAccessRoutine,
+  isRequestRoutineOwnerTeamMember,
+  resolveRoutineVisibilityActor,
+} from "./routine-team-access.js";
 import { instanceSettingsService as experimentSettings } from "../services/instance-settings.js";
 import { dashboardOwner } from "./responsibility-owner.js";
 import { responsibilitiesDisabledError } from "../services/responsibilities-disabled.js";
@@ -169,38 +173,22 @@ export function routineRoutes(
     }
   }
 
-  function routineVisibilityActor(req: Request): RoutineVisibilityActor {
-    if (req.actor.type === "board" && req.actor.userId) {
-      return { subjectType: "user", subjectId: req.actor.userId };
-    }
-    if (req.actor.type === "agent" && req.actor.agentId) {
-      return { subjectType: "agent", subjectId: req.actor.agentId };
-    }
-    return null;
-  }
-
-  async function canAccessRoutine(
-    req: Request,
-    routine: Parameters<typeof svc.canActorAccessRoutine>[0],
-  ): Promise<boolean> {
-    if (typeof svc.canActorAccessRoutine !== "function") return true;
-    return svc.canActorAccessRoutine(routine, routineVisibilityActor(req));
-  }
-
   async function assertCanManageExistingRoutine(req: Request, routineId: string) {
     const routine = await svc.get(routineId);
     if (!routine || !hasCompanyAccess(req, routine.companyId)) return null;
-    if (!(await canAccessRoutine(req, routine))) return null;
+    if (!(await canRequestAccessRoutine(db, svc, req, routine))) return null;
     assertCompanyAccess(req, routine.companyId);
     if (req.actor.type === "board") return routine;
     if (req.actor.type !== "agent" || !req.actor.agentId) throw unauthorized();
-    const isOwnerTeamMember = Boolean(
-      routine.ownerTeamId &&
-      typeof svc.isActorInTeam === "function" &&
-      (await svc.isActorInTeam(routine.companyId, routine.ownerTeamId, routineVisibilityActor(req))),
+    const isOwnerTeamMember = await isRequestRoutineOwnerTeamMember(
+      db,
+      svc,
+      req,
+      routine.companyId,
+      routine.ownerTeamId,
     );
     // An agent manages its own routines, those of the person its run works for,
-    // and team-owned routines for teams it belongs to.
+    // and team-owned routines where both the agent and responsible user belong to the team.
     if (
       routine.assigneeAgentId !== req.actor.agentId &&
       !isOwnerTeamMember &&
@@ -247,7 +235,9 @@ export function routineRoutes(
       ownerUserId,
       ...(q ? { query: q } : {}),
       ...(unfiled === "true" ? { unfiled: true } : {}),
-      ...(typeof svc.canActorAccessRoutine === "function" ? { visibilityActor: routineVisibilityActor(req) } : {}),
+      ...(typeof svc.canActorAccessRoutine === "function"
+        ? { visibilityActor: await resolveRoutineVisibilityActor(db, req, companyId) }
+        : {}),
     };
     if (view === "autocomplete") {
       const result = await svc.listAutocomplete(companyId, listFilters);
@@ -306,7 +296,7 @@ export function routineRoutes(
     if (typeof svc.hydrateDetail === "function") {
       const routine = await getAccessibleResource(req, res, svc.get(id), "Routine not found");
       if (!routine) return;
-      if (!(await canAccessRoutine(req, routine))) {
+      if (!(await canRequestAccessRoutine(db, svc, req, routine))) {
         res.status(404).json({ error: "Routine not found" });
         return;
       }
@@ -319,7 +309,7 @@ export function routineRoutes(
     }
     const detail = await getAccessibleResource(req, res, svc.getDetail(id), "Routine not found");
     if (!detail) return;
-    if (!(await canAccessRoutine(req, {
+    if (!(await canRequestAccessRoutine(db, svc, req, {
       companyId: detail.companyId,
       visibility: detail.visibility ?? "open",
       ownerTeamId: detail.ownerTeamId ?? null,
@@ -740,7 +730,7 @@ export function routineRoutes(
   router.get("/routines/:id/runs", async (req, res) => {
     const routine = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Routine not found");
     if (!routine) return;
-    if (!(await canAccessRoutine(req, routine))) {
+    if (!(await canRequestAccessRoutine(db, svc, req, routine))) {
       res.status(404).json({ error: "Routine not found" });
       return;
     }

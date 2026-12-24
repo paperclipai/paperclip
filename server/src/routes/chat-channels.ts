@@ -41,7 +41,7 @@ import {
   type ChatChannelServiceOptions,
 } from "../services/chat-channels.js";
 import { accessService } from "../services/access.js";
-import { getActorTeamIds } from "../services/authorization-read-scope.js";
+import { getEffectiveActorTeamIds } from "../services/authorization-read-scope.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { recordChatWebhookStage } from "../services/chat-webhook-diagnostics.js";
 import {
@@ -90,14 +90,14 @@ async function isActorAllowedForTeamOwnedEndpoint(
   ownerTeamId: string | null | undefined,
 ): Promise<boolean> {
   if (!ownerTeamId) return true;
-  const principal =
-    req.actor.type === "board" && req.actor.userId
-      ? { subjectType: "user" as const, subjectId: req.actor.userId }
-      : req.actor.type === "agent" && req.actor.agentId
-        ? { subjectType: "agent" as const, subjectId: req.actor.agentId }
-        : null;
-  if (!principal) return false;
-  const teamIds = await getActorTeamIds(db, companyId, principal.subjectType, principal.subjectId);
+  const effectiveActor =
+    req.actor.type === "agent"
+      ? {
+          ...req.actor,
+          onBehalfOfUserId: req.actor.onBehalfOfUserId ?? actorUserId(req),
+        }
+      : req.actor;
+  const teamIds = await getEffectiveActorTeamIds(db, companyId, effectiveActor);
   return teamIds.includes(ownerTeamId);
 }
 
@@ -221,15 +221,14 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     const listed = await service.list(companyId);
     let visibleByTeam = listed;
     if (listed.some((row) => Boolean(row.ownerTeamId))) {
-      const principal =
-        req.actor.type === "board" && req.actor.userId
-          ? { subjectType: "user" as const, subjectId: req.actor.userId }
-          : req.actor.type === "agent" && req.actor.agentId
-            ? { subjectType: "agent" as const, subjectId: req.actor.agentId }
-            : null;
-      const actorTeamIds = principal
-        ? new Set(await getActorTeamIds(db, companyId, principal.subjectType, principal.subjectId))
-        : new Set<string>();
+      const effectiveActor =
+        req.actor.type === "agent"
+          ? {
+              ...req.actor,
+              onBehalfOfUserId: req.actor.onBehalfOfUserId ?? actorUserId(req),
+            }
+          : req.actor;
+      const actorTeamIds = new Set(await getEffectiveActorTeamIds(db, companyId, effectiveActor));
       visibleByTeam = listed.filter((row) => !row.ownerTeamId || actorTeamIds.has(row.ownerTeamId));
     }
     res.json(await filterConnectionManagementRows(db, req, "connections:read", visibleByTeam, row => ({ connectionId: row.connectionId, targetAgentId: row.assignedAgentId })));

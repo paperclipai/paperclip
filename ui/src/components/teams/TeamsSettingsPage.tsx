@@ -30,6 +30,8 @@ function formatMemberSummary(humanCount: number, agentCount: number): string {
   return parts.length > 0 ? parts.join(" · ") : "No members";
 }
 
+const TEAMS_PAGE_SIZE = 25;
+
 export function TeamsSettingsPage({
   teams,
   canCreateTeam,
@@ -41,6 +43,7 @@ export function TeamsSettingsPage({
   className,
 }: TeamsSettingsPageProps) {
   const [search, setSearch] = useState("");
+  const [visibleCount, setVisibleCount] = useState(TEAMS_PAGE_SIZE);
 
   const isReadOnlyDowngraded = planEnforcement.status === "read_only_downgraded";
 
@@ -49,6 +52,17 @@ export function TeamsSettingsPage({
     if (!query) return teams;
     return teams.filter((team) => team.name.toLowerCase().includes(query));
   }, [teams, search]);
+
+  const visibleTeams = useMemo(
+    () => filteredTeams.slice(0, visibleCount),
+    [filteredTeams, visibleCount],
+  );
+  const remainingCount = filteredTeams.length - visibleTeams.length;
+
+  const handleSearchChange = (nextQuery: string) => {
+    setSearch(nextQuery);
+    setVisibleCount(TEAMS_PAGE_SIZE);
+  };
 
   return (
     <div className={cn("mx-auto flex w-full max-w-3xl flex-col gap-5", className)}>
@@ -99,7 +113,7 @@ export function TeamsSettingsPage({
           <div data-canonical-toolbar="" className="max-w-xs">
             <ToolbarSearch
               query={search}
-              onQueryChange={setSearch}
+              onQueryChange={handleSearchChange}
               label="Search teams"
               placeholder="Search teams"
             />
@@ -110,45 +124,60 @@ export function TeamsSettingsPage({
               No teams match &ldquo;{search.trim()}&rdquo;.
             </div>
           ) : (
-            <div className="divide-y divide-border/60 rounded-lg border border-border bg-card">
-              {filteredTeams.map((team) => {
-                const isSelected = selectedTeamId === team.id;
+            <div className="space-y-3">
+              <div className="divide-y divide-border/60 rounded-lg border border-border bg-card">
+                {visibleTeams.map((team) => {
+                  const isSelected = selectedTeamId === team.id;
 
-                return (
-                  <button
-                    key={team.id}
+                  return (
+                    <button
+                      key={team.id}
+                      type="button"
+                      onClick={() => onSelectTeam?.(team)}
+                      className={cn(
+                        "flex w-full items-center justify-between gap-4 px-4 py-3 text-left transition-colors first:rounded-t-lg last:rounded-b-lg",
+                        isSelected ? "bg-selected" : "hover:bg-muted/50",
+                      )}
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <TeamBadge size="sm" />
+                        <span className="truncate text-sm font-medium text-foreground">
+                          {team.name}
+                        </span>
+                        {team.defaultVisibility === "team_private" && (
+                          <Lock
+                            className="size-3.5 shrink-0 text-muted-foreground"
+                            aria-label="Private"
+                          />
+                        )}
+                        {team.isLowTrustPod && (
+                          <Badge variant="outline" className="text-[11px] text-warning border-warning/30 bg-warning-surface">
+                            Low-trust
+                          </Badge>
+                        )}
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-3 text-xs text-muted-foreground">
+                        <span>{formatMemberSummary(team.humanCount, team.agentCount)}</span>
+                        <ChevronRight className="size-4" aria-hidden="true" />
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {remainingCount > 0 && (
+                <div className="flex justify-center">
+                  <Button
                     type="button"
-                    onClick={() => onSelectTeam?.(team)}
-                    className={cn(
-                      "flex w-full items-center justify-between gap-4 px-4 py-3 text-left transition-colors first:rounded-t-lg last:rounded-b-lg",
-                      isSelected ? "bg-selected" : "hover:bg-muted/50",
-                    )}
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setVisibleCount((prev) => prev + TEAMS_PAGE_SIZE)}
                   >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <TeamBadge size="sm" />
-                      <span className="truncate text-sm font-medium text-foreground">
-                        {team.name}
-                      </span>
-                      {team.defaultVisibility === "team_private" && (
-                        <Lock
-                          className="size-3.5 shrink-0 text-muted-foreground"
-                          aria-label="Private"
-                        />
-                      )}
-                      {team.isLowTrustPod && (
-                        <Badge variant="outline" className="text-[11px] text-warning border-warning/30 bg-warning-surface">
-                          Low-trust
-                        </Badge>
-                      )}
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-3 text-xs text-muted-foreground">
-                      <span>{formatMemberSummary(team.humanCount, team.agentCount)}</span>
-                      <ChevronRight className="size-4" aria-hidden="true" />
-                    </div>
-                  </button>
-                );
-              })}
+                    Show more ({remainingCount} remaining)
+                  </Button>
+                </div>
+              )}
             </div>
           )}
         </>

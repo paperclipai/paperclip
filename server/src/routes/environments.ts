@@ -778,7 +778,7 @@ export function environmentRoutes(
     if (req.actor.type === "agent") {
       return {
         agentId: req.actor.agentId ?? null,
-        responsibleUserId: null as string | null,
+        responsibleUserId: req.actor.onBehalfOfUserId ?? req.actor.authorizingUserId ?? null,
       };
     }
     return {
@@ -794,6 +794,7 @@ export function environmentRoutes(
   router.get("/companies/:companyId/environments", async (req, res) => {
     assertCanReadInstanceEnvironments(req);
     const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
     const [rows, managedSandboxOnly] = await Promise.all([
       svc.list({ status: req.query.status as string | undefined, driver: req.query.driver as string | undefined }),
       isManagedSandboxOnlyInstance(),
@@ -1283,6 +1284,7 @@ export function environmentRoutes(
         ? req.actor.companyId ?? null
         : req.actor.companyIds?.[0] ?? null;
     if (queryCompanyId) {
+      assertCompanyAccess(req, queryCompanyId);
       const allowed = await svc.canActorAccessEnvironment(queryCompanyId, environment.id, environmentActorFromReq(req));
       if (!allowed) {
         if (isBreakGlassRequested(req.query as Record<string, unknown>)) {

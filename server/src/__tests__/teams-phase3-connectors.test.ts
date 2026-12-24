@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
   agents,
+  authUsers,
   chatEndpoints,
   companies,
   companyMemberships,
@@ -34,6 +35,10 @@ import {
   toolProfileEntries,
   toolProfiles,
 } from "@paperclipai/db";
+import {
+  createConnectionInstallationSchema,
+  replaceConnectionGrantMembersSchema,
+} from "@paperclipai/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -168,6 +173,15 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
 
     const seedUser = async (role: "owner" | "admin" | "operator" | "viewer") => {
       const userId = `user-${randomUUID()}`;
+      const now = new Date();
+      await db.insert(authUsers).values({
+        id: userId,
+        name: `User ${userId.slice(-6)}`,
+        email: `${userId}@example.test`,
+        emailVerified: true,
+        createdAt: now,
+        updatedAt: now,
+      });
       await db.insert(companyMemberships).values({
         companyId: company!.id,
         principalType: "user",
@@ -853,6 +867,85 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
         .patch(`/api/chat-endpoints/${endpoint!.id}`)
         .send({ name: "Hijacked" })
         .expect(404);
+
+      // Confused-deputy agent (Sales agent acting on behalf of Eng human) is denied -> 404 & hidden from list
+      await db.insert(principalPermissionGrants).values({
+        companyId: company.id,
+        principalType: "agent",
+        principalId: salesAgent.id,
+        permissionKey: "tools:manage_connections",
+        grantedByUserId: salesHuman,
+      });
+      const [salesChatRun] = await db
+        .insert(heartbeatRuns)
+        .values({
+          companyId: company.id,
+          agentId: salesAgent.id,
+          invocationSource: "assignment",
+          status: "running",
+          responsibleUserId: salesHuman,
+          contextSnapshot: { responsibleUserId: salesHuman },
+        })
+        .returning();
+      const [confusedChatRun] = await db
+        .insert(heartbeatRuns)
+        .values({
+          companyId: company.id,
+          agentId: salesAgent.id,
+          invocationSource: "assignment",
+          status: "running",
+          responsibleUserId: engHuman,
+          contextSnapshot: { responsibleUserId: engHuman },
+        })
+        .returning();
+
+      const authorizedAgentChatApp = createTestApp(
+        db,
+        agentActor(company.id, salesAgent.id, salesChatRun!.id, salesHuman),
+        (app) => {
+          app.use("/api", chatChannelRoutes(db, { publicBaseUrl: "http://localhost:3100" }));
+        },
+      );
+      const confusedChatApp = createTestApp(
+        db,
+        agentActor(company.id, salesAgent.id, confusedChatRun!.id, engHuman),
+        (app) => {
+          app.use("/api", chatChannelRoutes(db, { publicBaseUrl: "http://localhost:3100" }));
+        },
+      );
+      const authorizedAgentList = await request(authorizedAgentChatApp)
+        .get(`/api/companies/${company.id}/chat-endpoints`);
+      expect(authorizedAgentList.status, JSON.stringify(authorizedAgentList.body)).toBe(200);
+      expect(authorizedAgentList.body.some((e: { id: string }) => e.id === endpoint!.id)).toBe(true);
+      await request(authorizedAgentChatApp).get(`/api/chat-endpoints/${endpoint!.id}`).expect(200);
+
+      const confusedList = await request(confusedChatApp)
+        .get(`/api/companies/${company.id}/chat-endpoints`);
+      expect(confusedList.status, JSON.stringify(confusedList.body)).toBe(200);
+      expect(confusedList.body.some((e: { id: string }) => e.id === endpoint!.id)).toBe(false);
+      await request(confusedChatApp).get(`/api/chat-endpoints/${endpoint!.id}`).expect(404);
+
+      // REST schema validators accept kind='team' + subjectTeamId and team/agent members
+      expect(
+        createConnectionInstallationSchema.safeParse({
+          kind: "team",
+          subjectTeamId: salesTeam.id,
+        }).success,
+      ).toBe(true);
+      expect(
+        createConnectionInstallationSchema.safeParse({
+          kind: "team",
+        }).success,
+      ).toBe(false);
+      expect(
+        replaceConnectionGrantMembersSchema.safeParse({
+          members: [
+            { subjectType: "team", subjectId: salesTeam.id },
+            { subjectType: "agent", subjectId: salesAgent.id },
+            { subjectType: "user", subjectId: salesHuman },
+          ],
+        }).success,
+      ).toBe(true);
     });
   });
 });

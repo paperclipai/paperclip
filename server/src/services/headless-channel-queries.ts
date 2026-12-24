@@ -182,7 +182,7 @@ function buildPrincipalPrivateChannelCondition(
       FROM channel_access_members cam
       INNER JOIN team_members tm
         ON tm.company_id = cam.company_id
-        AND tm.team_id::text = cam.subject_id
+        AND tm.team_id = (CASE WHEN cam.subject_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN cam.subject_id::uuid ELSE NULL END)
       INNER JOIN teams t ON t.id = tm.team_id AND t.company_id = tm.company_id
       WHERE cam.company_id = ${companyId}::uuid
         AND cam.channel_id = c.id

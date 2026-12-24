@@ -633,7 +633,10 @@ export function projectRoutes(db: Db) {
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
     const body = { ...req.body };
-    if (body.visibility !== undefined) {
+    if (
+      body.visibility !== undefined ||
+      (body.ownerTeamId !== undefined && body.ownerTeamId !== (existing.ownerTeamId ?? null))
+    ) {
       if (!(await assertCanManageProjectPrivacy(req, res, existing))) return;
     }
     if (body.visibility === "private") await addActorAsPrivateProjectPrincipal(req, existing);

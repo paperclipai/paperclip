@@ -687,6 +687,8 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         projectData.visibility =
           ownerTeam.defaultResourceVisibility === "team_private" ? "private" : "open";
       }
+    } else if (projectData.visibility === undefined) {
+      projectData.visibility = "open";
     }
 
     // Note: color is intentionally NOT auto-assigned. New projects default to

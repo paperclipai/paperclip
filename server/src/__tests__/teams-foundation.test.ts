@@ -23,6 +23,7 @@ import { agentService } from "../services/agents.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { teamService, type TeamPolicyHook, type TeamServiceOptions } from "../services/teams.js";
+import { registerTeamPolicyHook } from "../services/team-policy-hook.js";
 import { teamRoutes } from "../routes/teams.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -591,5 +592,82 @@ describeEmbeddedPostgres("teams foundation (Phase 1)", { concurrent: false }, ()
     expect(breakGlassEvent).toBeDefined();
     expect(breakGlassEvent?.payload?.teamId).toBe(privateTeam.id);
     expect(breakGlassEvent?.payload?.teamLeadUserIds).toEqual([leadId]);
+  });
+
+  it("blocks agent team-lead mutations when responsible user is not a team lead or admin, and runs registered TeamPolicyHook automatically", async () => {
+    const company = await seedCompany();
+    const leadUserId = await seedUserMember(company.id, "operator");
+    const outsiderUserId = await seedUserMember(company.id, "operator");
+    const leadAgent = await seedAgent(company.id, "LeadAgent");
+    const targetAgent = await seedAgent(company.id, "TargetAgent");
+
+    const leadApp = createApp(db, boardActor(company.id, leadUserId, "operator"));
+    const team = (
+      await request(leadApp)
+        .post(`/api/companies/${company.id}/teams`)
+        .send({ name: "Protected Pod", defaultResourceVisibility: "team_private" })
+    ).body;
+
+    // Promote leadAgent to team lead
+    await request(leadApp)
+      .post(`/api/companies/${company.id}/teams/${team.id}/members`)
+      .send({ subjectType: "agent", subjectId: leadAgent.id, role: "lead" })
+      .expect(201);
+
+    // Confused-deputy: agent is lead, but responsible user is NOT lead/admin -> 403
+    const confusedAgentApp = createApp(db, {
+      type: "agent",
+      companyId: company.id,
+      agentId: leadAgent.id,
+      source: "agent_key",
+      onBehalfOfUserId: outsiderUserId,
+      onBehalfOfMemberships: [{ companyId: company.id, membershipRole: "operator", status: "active" }],
+    });
+    const deniedEnroll = await request(confusedAgentApp)
+      .post(`/api/companies/${company.id}/teams/${team.id}/members`)
+      .send({ subjectType: "agent", subjectId: targetAgent.id, role: "member" });
+    expect(deniedEnroll.status).toBe(403);
+
+    // Agent lead with no responsible user also fails closed -> 403
+    const unattributedAgentApp = createApp(db, {
+      type: "agent",
+      companyId: company.id,
+      agentId: leadAgent.id,
+      source: "agent_key",
+    });
+    const deniedUnattributed = await request(unattributedAgentApp)
+      .post(`/api/companies/${company.id}/teams/${team.id}/members`)
+      .send({ subjectType: "agent", subjectId: targetAgent.id, role: "member" });
+    expect(deniedUnattributed.status).toBe(403);
+
+    // Agent lead acting on behalf of a team lead human succeeds -> 201
+    const authorizedAgentApp = createApp(db, {
+      type: "agent",
+      companyId: company.id,
+      agentId: leadAgent.id,
+      source: "agent_key",
+      onBehalfOfUserId: leadUserId,
+      onBehalfOfMemberships: [{ companyId: company.id, membershipRole: "operator", status: "active" }],
+    });
+    const allowedEnroll = await request(authorizedAgentApp)
+      .post(`/api/companies/${company.id}/teams/${team.id}/members`)
+      .send({ subjectType: "agent", subjectId: targetAgent.id, role: "member" });
+    expect(allowedEnroll.status).toBe(201);
+
+    // Registered global TeamPolicyHook runs automatically via teamService(db) without explicit options
+    registerTeamPolicyHook(db, async (input) => {
+      if (input.action === "team.create") {
+        return { allowed: false, code: "PLAN_REQUIRED", reason: "Upgrade required for more teams" };
+      }
+      return { allowed: true };
+    });
+    try {
+      const blockedCreate = await request(leadApp)
+        .post(`/api/companies/${company.id}/teams`)
+        .send({ name: "Blocked By Hook" });
+      expect(blockedCreate.status).toBe(403);
+    } finally {
+      registerTeamPolicyHook(db, null);
+    }
   });
 });

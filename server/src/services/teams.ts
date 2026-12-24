@@ -22,47 +22,28 @@ import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
-import { getActorTeamIds } from "./authorization-read-scope.js";
+import { getActorTeamIds, resolveActorResponsibleUserIds } from "./authorization-read-scope.js";
+import { reconcileAgentsBudgetHolds } from "./budgets.js";
 import { publishLiveEvent } from "./live-events.js";
+import {
+  assertBatchedTeamGrantsAuthorized,
+  DEFAULT_POLICY_HOOK_TIMEOUT_MS,
+  evaluateTeamPolicyHook,
+  resolveActiveTeamPolicyHook,
+  type TeamPolicyHookInput,
+  type TeamServiceOptions,
+} from "./team-policy-hook.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 
-export type TeamPolicyAction =
-  | "team.create"
-  | "team.update"
-  | "team.archive"
-  | "team_member.add"
-  | "team_member.update"
-  | "team_member.remove"
-  | "team_grant.add";
-
-export type TeamPolicyDecision = {
-  allowed: boolean;
-  reason?: string | null;
-  source?: string | null;
-};
-
-export type TeamPolicyHookInput = {
-  action: TeamPolicyAction;
-  actor: AuthorizationActor;
-  companyId: string;
-  teamId?: string | null;
-  memberId?: string | null;
-  subjectType?: TeamMemberSubjectType | null;
-  subjectId?: string | null;
-  role?: TeamMemberRole | null;
-  target?: Record<string, unknown> | null;
-};
-
-export type TeamPolicyHook = (
-  input: TeamPolicyHookInput,
-) => Promise<TeamPolicyDecision> | TeamPolicyDecision;
-
-export type TeamServiceOptions = {
-  policyHook?: TeamPolicyHook | null;
-  policyHookTimeoutMs?: number;
-};
-
-const DEFAULT_POLICY_HOOK_TIMEOUT_MS = 5_000;
+export {
+  getRegisteredTeamPolicyHook,
+  registerTeamPolicyHook,
+  type TeamPolicyAction,
+  type TeamPolicyDecision,
+  type TeamPolicyHook,
+  type TeamPolicyHookInput,
+  type TeamServiceOptions,
+} from "./team-policy-hook.js";
 
 function pgErrorCode(err: unknown): string | undefined {
   if (!err || typeof err !== "object") return undefined;
@@ -98,49 +79,7 @@ function getActorPrincipal(
   return null;
 }
 
-async function evaluateTeamPolicyHook(
-  hook: TeamPolicyHook | null | undefined,
-  input: TeamPolicyHookInput,
-  timeoutMs: number,
-): Promise<TeamPolicyDecision | null> {
-  if (!hook) return null;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const decision = await Promise.race<TeamPolicyDecision>([
-      Promise.resolve().then(() => hook(input)),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          reject(new Error(`TeamPolicyHook timed out after ${timeoutMs}ms`));
-        }, timeoutMs);
-      }),
-    ]);
-    return {
-      allowed: decision?.allowed === true,
-      reason: decision?.reason ?? null,
-      source: decision?.source ?? "policy_hook",
-    };
-  } catch (err) {
-    logger.warn(
-      {
-        err,
-        action: input.action,
-        companyId: input.companyId,
-        teamId: input.teamId ?? null,
-      },
-      "team policy hook failed closed",
-    );
-    return {
-      allowed: false,
-      reason: "policy_hook_failed",
-      source: "policy_hook",
-    };
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
 export function teamService(db: Db, options: TeamServiceOptions = {}) {
-  const policyHook = options.policyHook ?? null;
   const policyHookTimeoutMs = options.policyHookTimeoutMs ?? DEFAULT_POLICY_HOOK_TIMEOUT_MS;
   const authorization = authorizationService(db);
 
@@ -225,7 +164,8 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
   }
 
   async function assertActionAuthorized(input: TeamPolicyHookInput): Promise<void> {
-    const hookDecision = await evaluateTeamPolicyHook(policyHook, input, policyHookTimeoutMs);
+    const activePolicyHook = resolveActiveTeamPolicyHook(db, options.policyHook);
+    const hookDecision = await evaluateTeamPolicyHook(activePolicyHook, input, policyHookTimeoutMs);
     if (hookDecision !== null) {
       if (!hookDecision.allowed) {
         throw forbidden(
@@ -264,6 +204,36 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
     if (input.teamId) {
       const membership = await getActorMembershipRow(input.companyId, input.teamId, input.actor);
       if (membership?.role === "lead") {
+        if (input.actor.type === "agent") {
+          const responsibleUserIds = resolveActorResponsibleUserIds(input.actor);
+          if (responsibleUserIds.length === 0) {
+            throw forbidden(
+              "An agent lead requires an authorized responsible user to manage team membership or settings",
+            );
+          }
+          for (const responsibleUserId of responsibleUserIds) {
+            const responsibleBoardActor: AuthorizationActor = {
+              type: "board",
+              userId: responsibleUserId,
+              companyIds: [input.companyId],
+              source: "session",
+              ignoreInstanceAdmin: input.actor.ignoreInstanceAdmin,
+            };
+            const userIsAdmin = await isCompanyAdmin(responsibleBoardActor, input.companyId);
+            if (!userIsAdmin) {
+              const userMembership = await getActorMembershipRow(
+                input.companyId,
+                input.teamId,
+                responsibleBoardActor,
+              );
+              if (userMembership?.role !== "lead") {
+                throw forbidden(
+                  "Responsible user must be a team lead or company admin to manage this team",
+                );
+              }
+            }
+          }
+        }
         return;
       }
     }
@@ -645,6 +615,31 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
         .returning();
       if (!archived) throw notFound("Team not found");
 
+      const [memberAgents, ownedAgents] = await Promise.all([
+        db
+          .select({ subjectId: teamMembers.subjectId })
+          .from(teamMembers)
+          .where(
+            and(
+              eq(teamMembers.companyId, companyId),
+              eq(teamMembers.teamId, teamId),
+              eq(teamMembers.subjectType, "agent"),
+            ),
+          ),
+        db
+          .select({ id: agents.id })
+          .from(agents)
+          .where(and(eq(agents.companyId, companyId), eq(agents.ownerTeamId, teamId))),
+      ]);
+      const affectedAgentIds = [
+        ...new Set([...memberAgents.map((row) => row.subjectId), ...ownedAgents.map((row) => row.id)]),
+      ];
+      if (affectedAgentIds.length > 0) {
+        await reconcileAgentsBudgetHolds(db, companyId, affectedAgentIds).catch((err) => {
+          logger.warn({ err, companyId, teamId }, "failed to reconcile agent budget holds after team archive");
+        });
+      }
+
       const [enriched] = await enrichTeams(companyId, [archived], actor);
       return enriched!;
     },
@@ -895,6 +890,14 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
         )
         .returning();
       if (!deleted) throw notFound("Team member not found");
+      if (deleted.subjectType === "agent") {
+        await reconcileAgentsBudgetHolds(db, companyId, [deleted.subjectId]).catch((err) => {
+          logger.warn(
+            { err, companyId, teamId, agentId: deleted.subjectId },
+            "failed to reconcile agent budget hold after team member removal",
+          );
+        });
+      }
       return deleted;
     },
 
@@ -910,6 +913,24 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
         companyId: input.companyId,
         teamId: input.teamId,
         target: input.target ?? null,
+      });
+    },
+
+    async assertTeamGrantsAllowed(input: {
+      companyId: string;
+      teamIds: readonly string[];
+      actor: AuthorizationActor;
+      target?: Record<string, unknown> | null;
+    }): Promise<void> {
+      await assertBatchedTeamGrantsAuthorized({
+        db,
+        companyId: input.companyId,
+        teamIds: input.teamIds,
+        actor: input.actor,
+        target: input.target,
+        policyHook,
+        policyHookTimeoutMs,
+        isCompanyAdmin,
       });
     },
   };

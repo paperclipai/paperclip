@@ -31,7 +31,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { authorizationReadScope } from "../services/authorization-read-scope.js";
-import type { AuthorizationActor } from "../services/authorization.js";
+import { canActorReadApproval, type AuthorizationActor } from "../services/authorization.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { budgetService, flushBudgetEvaluationWork } from "../services/budgets.js";
 import { decisionQueueService } from "../services/decision-queues.js";
@@ -753,5 +753,151 @@ describeEmbeddedPostgres("teams Phase 4 — infra, budgets & governance", () => 
         ),
       );
     expect(breakGlassLogs.length).toBeGreaterThanOrEqual(3);
+
+    // 4) Confused-deputy agent on restricted responsibility (agent in team, responsible user outside -> 404)
+    const confusedRespApp = makeApp(
+      {
+        type: "agent",
+        companyId: fx.companyId,
+        agentId: fx.teamAgentId,
+        source: "agent_key",
+        onBehalfOfUserId: fx.outsiderUserId,
+        onBehalfOfMemberships: [{ companyId: fx.companyId, membershipRole: "operator", status: "active" }],
+      },
+      (app) => {
+        app.use("/api", responsibilityRoutes(db));
+      },
+    );
+    expect((await request(confusedRespApp).get(`/api/responsibilities/${respId}`)).status).toBe(404);
+
+    // 5) Shared approvalReadSqlCondition / canActorReadApproval hides team budget approvals from outsider and confused-deputy agents (native tool boundary)
+    expect(
+      await canActorReadApproval(
+        db,
+        {
+          type: "agent",
+          companyId: fx.companyId,
+          agentId: fx.outsiderAgentId,
+          source: "agent_key",
+        },
+        teamApproval!.id,
+      ),
+    ).toBe(false);
+    expect(
+      await canActorReadApproval(
+        db,
+        {
+          type: "agent",
+          companyId: fx.companyId,
+          agentId: fx.teamAgentId,
+          source: "agent_key",
+          onBehalfOfUserId: fx.outsiderUserId,
+        },
+        teamApproval!.id,
+      ),
+    ).toBe(false);
+    expect(
+      await canActorReadApproval(
+        db,
+        {
+          type: "agent",
+          companyId: fx.companyId,
+          agentId: fx.teamAgentId,
+          source: "agent_key",
+          onBehalfOfUserId: fx.memberUserId,
+        },
+        teamApproval!.id,
+      ),
+    ).toBe(true);
+  });
+
+  it("rejects cross-company environment queries and preserves overlapping team budget hard-stops until member departure", async () => {
+    const fx = await createFixture();
+    const otherCompanyId = randomUUID();
+    const otherEnvApp = makeApp(boardActor(fx.companyId, fx.memberUserId, "operator"), (app) => {
+      app.use("/api", environmentRoutes(db));
+    });
+    const crossCompanyList = await request(otherEnvApp).get(`/api/companies/${otherCompanyId}/environments`);
+    expect(crossCompanyList.status).toBe(403);
+
+    // Multi-team budget reconciliation: agent belongs to Team A (fx.team) and Team B
+    const teamsSvc = teamService(db);
+    const adminActor = boardActor(fx.companyId, fx.adminUserId, "admin");
+    const teamB = await teamsSvc.createTeam(
+      fx.companyId,
+      { name: "Team Bravo", defaultResourceVisibility: "team_private" },
+      adminActor,
+    );
+    const teamBMember = await teamsSvc.addTeamMember(
+      fx.companyId,
+      teamB.id,
+      { subjectType: "agent", subjectId: fx.teamAgentId, role: "member" },
+      adminActor,
+    );
+
+    const budgets = budgetService(db);
+    await budgets.upsertPolicy(
+      fx.companyId,
+      {
+        scopeType: "team",
+        scopeId: fx.team.id,
+        amount: 500,
+        warnPercent: 80,
+        hardStopEnabled: true,
+        windowKind: "calendar_month_utc",
+      },
+      fx.adminUserId,
+    );
+    await budgets.upsertPolicy(
+      fx.companyId,
+      {
+        scopeType: "team",
+        scopeId: teamB.id,
+        amount: 500,
+        warnPercent: 80,
+        hardStopEnabled: true,
+        windowKind: "calendar_month_utc",
+      },
+      fx.adminUserId,
+    );
+
+    // Single 600-cent spend hits BOTH Team A and Team B hard stops
+    await db.insert(costEvents).values({
+      companyId: fx.companyId,
+      agentId: fx.teamAgentId,
+      projectId: fx.otherProjectId,
+      provider: "openai",
+      biller: "openai",
+      billingType: "metered_api",
+      model: "gpt-5",
+      inputTokens: 600,
+      outputTokens: 100,
+      costCents: 600,
+      costStatus: "priced",
+      occurredAt: new Date(),
+    });
+    await budgets.evaluateAffectedScopes(fx.companyId, fx.teamAgentId, fx.otherProjectId);
+    await flushBudgetEvaluationWork(db, { companyId: fx.companyId });
+
+    const overviewA = await budgets.overview(fx.companyId, { scopeType: "team", scopeId: fx.team.id });
+    const incidentA = overviewA.activeIncidents.find(
+      (i) => i.thresholdType === "hard" && i.scopeType === "team" && i.scopeId === fx.team.id,
+    );
+    expect(incidentA).toBeDefined();
+
+    // Raising Team A's budget must NOT unpause teamAgentId because Team B is still hard-stopped
+    await budgets.resolveIncident(
+      fx.companyId,
+      incidentA!.id,
+      { action: "raise_budget_and_resume", amount: 2000 },
+      fx.adminUserId,
+    );
+    const [stillPausedAgent] = await db.select().from(agents).where(eq(agents.id, fx.teamAgentId));
+    expect(stillPausedAgent?.lifecycleHolds).toContain("budget");
+
+    // Removing teamAgentId from Team B clears its stale budget hold (Team A is under budget now)
+    await teamsSvc.removeTeamMember(fx.companyId, teamB.id, teamBMember.id, adminActor);
+    const [reconciledAgent] = await db.select().from(agents).where(eq(agents.id, fx.teamAgentId));
+    expect(reconciledAgent?.lifecycleHolds).not.toContain("budget");
   });
 });

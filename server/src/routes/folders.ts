@@ -51,7 +51,7 @@ export function folderRoutes(db: Db) {
   router.post("/companies/:companyId/folders", validate(createFolderSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const created = await svc.create(companyId, req.body);
+    const created = await svc.create(companyId, req.body, req.actor);
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId,
@@ -123,7 +123,7 @@ export function folderRoutes(db: Db) {
   router.post("/companies/:companyId/folders/items/move", validate(moveFolderItemSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const moved = await svc.moveItem(companyId, req.body);
+    const moved = await svc.moveItem(companyId, req.body, req.actor);
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId,
@@ -144,7 +144,7 @@ export function folderRoutes(db: Db) {
     const companyId = req.params.companyId as string;
     const folderId = req.params.folderId as string;
     assertCompanyAccess(req, companyId);
-    const updated = await svc.moveFolder(companyId, folderId, req.body);
+    const updated = await svc.moveFolder(companyId, folderId, req.body, req.actor);
     if (!updated) {
       res.status(404).json({ error: "Folder not found" });
       return;
@@ -169,7 +169,7 @@ export function folderRoutes(db: Db) {
     const companyId = req.params.companyId as string;
     const folderId = req.params.folderId as string;
     assertCompanyAccess(req, companyId);
-    const deleted = await svc.deleteFolder(companyId, folderId);
+    const deleted = await svc.deleteFolder(companyId, folderId, req.actor);
     if (!deleted) {
       res.status(404).json({ error: "Folder not found" });
       return;

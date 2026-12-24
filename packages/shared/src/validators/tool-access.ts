@@ -160,13 +160,30 @@ export const toolCredentialSecretRefSchema = z.object({
 
 /** The account's display name and provider id are all a caller may set. Paperclip writes everything else. */
 export const createConnectionInstallationSchema = z.object({
+  kind: z.enum(["organization", "team"]).optional(),
+  subjectTeamId: z.string().guid().optional().nullable(),
   providerTenant: z.object({
     name: z.string().trim().min(1).max(200).optional(),
     externalId: z.string().trim().min(1).max(400).optional(),
   }).strict().optional(),
   credentialSecretRefs: z.array(toolCredentialSecretRefSchema).max(50).optional(),
   isDefault: z.boolean().optional(),
-}).strict();
+}).strict().superRefine((value, ctx) => {
+  if (value.kind === "team" && !value.subjectTeamId) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["subjectTeamId"],
+      message: "Team connection grants require subjectTeamId",
+    });
+  }
+  if (value.kind !== "team" && value.subjectTeamId) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["subjectTeamId"],
+      message: "subjectTeamId is only allowed when kind is 'team'",
+    });
+  }
+});
 
 export const mcpConnectionCredentialRefSchema = z.object({
   name: z.string().trim().min(1).max(120),
@@ -319,9 +336,23 @@ export type PutToolConnectionInstalls = z.infer<typeof putToolConnectionInstalls
  * "empty list" as the mental model, so the wire format carries the emptiness and
  * the copy layer translates it.
  */
-export const replaceConnectionGrantMembersSchema = z.object({
-  memberUserIds: z.array(z.string().trim().min(1).max(500)).max(1000),
+export const connectionGrantMemberSpecSchema = z.object({
+  subjectType: z.enum(["user", "agent", "team"]),
+  subjectId: z.string().trim().min(1).max(500),
 }).strict();
+
+export const replaceConnectionGrantMembersSchema = z.object({
+  memberUserIds: z.array(z.string().trim().min(1).max(500)).max(1000).optional(),
+  members: z.array(connectionGrantMemberSpecSchema).max(1000).optional(),
+}).strict().superRefine((value, ctx) => {
+  if (value.memberUserIds === undefined && value.members === undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["memberUserIds"],
+      message: "Provide either memberUserIds or members",
+    });
+  }
+});
 
 export type ReplaceConnectionGrantMembersInput = z.infer<typeof replaceConnectionGrantMembersSchema>;
 

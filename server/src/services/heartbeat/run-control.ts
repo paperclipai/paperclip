@@ -106,6 +106,7 @@ import {
   type EnvironmentLeaseStatus,
 } from "@paperclipai/shared";
 import {
+  agents,
   agentWakeupRequests,
   browserUseRuns,
   browserUseSessions,
@@ -117,6 +118,8 @@ import {
   issueRecoveryActions,
   issues,
   nativeRunFinalizations,
+  projects,
+  teamMembers,
 } from "@paperclipai/db";
 import {
   conflict,
@@ -1630,6 +1633,106 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     return rows.map((row) => row.id);
   }
 
+  async function resolveTeamBudgetScopeTargets(
+    companyId: string,
+    teamId: string,
+    database: Db = db,
+  ): Promise<{ agentIds: string[]; projectIds: string[] }> {
+    const [memberAgents, ownedAgents, ownedProjects] = await Promise.all([
+      database
+        .select({ subjectId: teamMembers.subjectId })
+        .from(teamMembers)
+        .where(
+          and(
+            eq(teamMembers.companyId, companyId),
+            eq(teamMembers.teamId, teamId),
+            eq(teamMembers.subjectType, "agent"),
+          ),
+        ),
+      database
+        .select({ id: agents.id })
+        .from(agents)
+        .where(and(eq(agents.companyId, companyId), eq(agents.ownerTeamId, teamId))),
+      database
+        .select({ id: projects.id })
+        .from(projects)
+        .where(and(eq(projects.companyId, companyId), eq(projects.ownerTeamId, teamId))),
+    ]);
+    return {
+      agentIds: [...new Set([...memberAgents.map((r) => r.subjectId), ...ownedAgents.map((r) => r.id)])],
+      projectIds: [...new Set(ownedProjects.map((r) => r.id))],
+    };
+  }
+
+  async function listTeamScopedRunIds(
+    companyId: string,
+    teamId: string,
+    createdBefore?: Date,
+    database: Db = db,
+  ) {
+    const { agentIds, projectIds } = await resolveTeamBudgetScopeTargets(companyId, teamId, database);
+    if (agentIds.length === 0 && projectIds.length === 0) return [];
+    const runIssueId = sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`;
+    const effectiveProjectId = sql<string | null>`coalesce(${heartbeatRuns.contextSnapshot} ->> 'projectId', ${issues.projectId}::text)`;
+    const scopePredicates = [
+      ...(agentIds.length > 0 ? [inArray(heartbeatRuns.agentId, agentIds)] : []),
+      ...(projectIds.length > 0 ? [sql`${effectiveProjectId} = any(${projectIds}::text[])`] : []),
+    ];
+    const rows = await database
+      .selectDistinctOn([heartbeatRuns.id], { id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .leftJoin(
+        issues,
+        and(
+          eq(issues.companyId, companyId),
+          eq(issues.id, textAsUuid(runIssueId)),
+        ),
+      )
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          inArray(heartbeatRuns.status, [...CANCELLABLE_HEARTBEAT_RUN_STATUSES]),
+          createdBefore ? lt(heartbeatRuns.createdAt, createdBefore) : undefined,
+          or(...scopePredicates),
+        ),
+      );
+    return rows.map((row) => row.id);
+  }
+
+  async function listTeamScopedWakeupIds(
+    companyId: string,
+    teamId: string,
+    database: Db = db,
+  ) {
+    const { agentIds, projectIds } = await resolveTeamBudgetScopeTargets(companyId, teamId, database);
+    if (agentIds.length === 0 && projectIds.length === 0) return [];
+    const wakeIssueId = sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`;
+    const effectiveProjectId = sql<string | null>`coalesce(${agentWakeupRequests.payload} ->> 'projectId', ${issues.projectId}::text)`;
+    const scopePredicates = [
+      ...(agentIds.length > 0 ? [inArray(agentWakeupRequests.agentId, agentIds)] : []),
+      ...(projectIds.length > 0 ? [sql`${effectiveProjectId} = any(${projectIds}::text[])`] : []),
+    ];
+    const rows = await database
+      .selectDistinctOn([agentWakeupRequests.id], { id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .leftJoin(
+        issues,
+        and(
+          eq(issues.companyId, companyId),
+          eq(issues.id, textAsUuid(wakeIssueId)),
+        ),
+      )
+      .where(
+        and(
+          eq(agentWakeupRequests.companyId, companyId),
+          sql`${agentWakeupRequests.status} IN ('queued', 'deferred_issue_execution')`,
+          sql`${agentWakeupRequests.runId} is null`,
+          or(...scopePredicates),
+        ),
+      );
+    return rows.map((row) => row.id);
+  }
+
   async function cancelPendingWakeupsForBudgetScope(
     scope: BudgetEnforcementScope,
     tx: Db,
@@ -1662,6 +1765,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           ),
         )
         .then((rows) => rows.map((row) => row.id));
+    } else if (scope.scopeType === "team") {
+      wakeupIds = await listTeamScopedWakeupIds(
+        scope.companyId,
+        scope.scopeId,
+        tx,
+      );
     } else {
       wakeupIds = await listProjectScopedWakeupIds(
         scope.companyId,
@@ -2471,11 +2580,22 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const project = sql`case when ${activeHold} ? 'projectId' then ${activeHold}->>'projectId'
       else (select ${issues.projectId}::text from ${issues}
         where ${issues.id} = ${browserUseSessions.issueId} and ${issues.companyId} = ${scope.companyId}) end`;
+    let teamScopeFilter: ReturnType<typeof or> | undefined;
+    if (scope.scopeType === "team") {
+      const { agentIds, projectIds } = await resolveTeamBudgetScopeTargets(scope.companyId, scope.scopeId, tx);
+      if (agentIds.length === 0 && projectIds.length === 0) return;
+      const predicates = [
+        ...(agentIds.length > 0 ? [inArray(browserUseSessions.agentId, agentIds)] : []),
+        ...(projectIds.length > 0 ? [sql`${project} = any(${projectIds}::text[])`] : []),
+      ];
+      teamScopeFilter = or(...predicates);
+    }
     const sessions = await tx.select({ id: browserUseSessions.id }).from(browserUseSessions).where(and(
       eq(browserUseSessions.companyId, scope.companyId),
       inArray(browserUseSessions.status, ["starting", "running", "idle", "stopping"]),
       scope.scopeType === "agent" ? eq(browserUseSessions.agentId, scope.scopeId) : undefined,
       scope.scopeType === "project" ? sql`${project} = ${scope.scopeId}` : undefined,
+      teamScopeFilter,
       scope.createdBefore ? lt(browserUseSessions.createdAt, scope.createdBefore) : undefined,
     )).for("update");
     if (!sessions.length) return;
@@ -2495,12 +2615,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       await stopBrowserSessionsForBudgetScope(tx, scope);
       const candidates = scope.scopeType === "project"
         ? await listProjectScopedRunIds(scope.companyId, scope.scopeId, scope.createdBefore, tx)
-        : await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-          eq(heartbeatRuns.companyId, scope.companyId),
-          scope.scopeType === "agent" ? eq(heartbeatRuns.agentId, scope.scopeId) : undefined,
-          scope.createdBefore ? lt(heartbeatRuns.createdAt, scope.createdBefore) : undefined,
-          inArray(heartbeatRuns.status, [...CANCELLABLE_HEARTBEAT_RUN_STATUSES]),
-        )).then((rows) => rows.map((row) => row.id));
+        : scope.scopeType === "team"
+          ? await listTeamScopedRunIds(scope.companyId, scope.scopeId, scope.createdBefore, tx)
+          : await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.companyId, scope.companyId),
+            scope.scopeType === "agent" ? eq(heartbeatRuns.agentId, scope.scopeId) : undefined,
+            scope.createdBefore ? lt(heartbeatRuns.createdAt, scope.createdBefore) : undefined,
+            inArray(heartbeatRuns.status, [...CANCELLABLE_HEARTBEAT_RUN_STATUSES]),
+          )).then((rows) => rows.map((row) => row.id));
       if (!candidates.length) return [];
       await notifyScheduledRetryCancellation(tx, { companyId: scope.companyId });
       return tx.update(heartbeatRuns).set({ resultJson: runCancellationFenceSql({

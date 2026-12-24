@@ -28,7 +28,6 @@ import { redactEventPayload } from "../redaction.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { issueService } from "../services/issues.js";
 import { approvalReadSqlCondition, canActorReadApproval } from "../services/authorization.js";
-import { getActorTeamIds } from "../services/authorization-read-scope.js";
 import { authorizeAndAuditTeamBreakGlass, isBreakGlassRequested } from "../services/team-break-glass.js";
 import { REVIEW_PATH_RECOVERY_INSTRUCTION } from "../services/recovery/review-path-recovery.js";
 
@@ -320,18 +319,6 @@ export function approvalRoutes(
     return null;
   }
 
-  async function actorMatchesTeam(companyId: string, req: Request, teamId: string): Promise<boolean> {
-    if (req.actor.type === "agent" && req.actor.agentId) {
-      const teamIds = await getActorTeamIds(db, companyId, "agent", req.actor.agentId);
-      return teamIds.includes(teamId);
-    }
-    if (req.actor.type === "board" && req.actor.userId) {
-      const teamIds = await getActorTeamIds(db, companyId, "user", req.actor.userId);
-      return teamIds.includes(teamId);
-    }
-    return false;
-  }
-
   router.param("id", async (req, res, next, id) => {
     try {
       const approval = await svc.getById(id);
@@ -340,8 +327,7 @@ export function approvalRoutes(
         return;
       }
       const teamScopeId = approvalTeamScopeId(approval);
-      const teamAllowed = teamScopeId ? await actorMatchesTeam(approval.companyId, req, teamScopeId) : true;
-      const readable = teamAllowed && (await canActorReadApproval(db, req.actor, id));
+      const readable = await canActorReadApproval(db, req.actor, id);
       if (!readable) {
         if (isBreakGlassRequested(req.query as Record<string, unknown>)) {
           await authorizeAndAuditTeamBreakGlass(db, {
@@ -441,23 +427,7 @@ export function approvalRoutes(
     if (!(await assertApprovalAccessAllowed(req, res, companyId))) return;
     const status = req.query.status as string | undefined;
     const rows = await svc.list(companyId, status, await readConditionPromise);
-    let visible = rows;
-    if (!breakGlass) {
-      const teamApprovals = rows.filter((a) => approvalTeamScopeId(a) !== null);
-      if (teamApprovals.length > 0) {
-        const actorTeams =
-          req.actor.type === "agent" && req.actor.agentId
-            ? await getActorTeamIds(db, companyId, "agent", req.actor.agentId)
-            : req.actor.type === "board" && req.actor.userId
-              ? await getActorTeamIds(db, companyId, "user", req.actor.userId)
-              : [];
-        visible = rows.filter((a) => {
-          const teamId = approvalTeamScopeId(a);
-          return !teamId || actorTeams.includes(teamId);
-        });
-      }
-    }
-    res.json(visible.map((approval) => redactApprovalPayload(approval)));
+    res.json(rows.map((approval) => redactApprovalPayload(approval)));
   });
 
   router.get("/approvals/:id", async (req, res) => {

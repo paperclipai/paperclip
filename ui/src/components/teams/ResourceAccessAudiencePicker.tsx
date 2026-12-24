@@ -206,8 +206,10 @@ export function ResourceAccessAudiencePicker({
     isPrivate && selectedCandidate?.entityType === "agent" && selectedCandidate.isSharedAgent,
   );
 
+  const visibilityToggleLocked = controlsDisabled || isReadOnlyDowngraded;
+
   const handleToggleVisibility = () => {
-    if (controlsDisabled) return;
+    if (visibilityToggleLocked) return;
     onChange({
       ...value,
       visibility: isPrivate ? "company_open" : "private",
@@ -253,8 +255,10 @@ export function ResourceAccessAudiencePicker({
     });
   };
 
+  const [visibleMemberCount, setVisibleMemberCount] = useState(25);
   const owners = value.entities.filter((entity) => entity.isOwner);
   const members = value.entities.filter((entity) => !entity.isOwner);
+  const visibleMembers = members.slice(0, visibleMemberCount);
 
   return (
     <div
@@ -280,7 +284,7 @@ export function ResourceAccessAudiencePicker({
                 type="button"
                 variant="outline"
                 size="xs"
-                disabled={disabled}
+                disabled={visibilityToggleLocked}
                 onClick={handleToggleVisibility}
               >
                 <Globe className="size-3.5" aria-hidden="true" />
@@ -291,7 +295,7 @@ export function ResourceAccessAudiencePicker({
                 type="button"
                 variant="outline"
                 size="xs"
-                disabled={disabled}
+                disabled={visibilityToggleLocked}
                 onClick={handleToggleVisibility}
               >
                 <Lock className="size-3.5" aria-hidden="true" />
@@ -392,7 +396,7 @@ export function ResourceAccessAudiencePicker({
               </div>
             ))}
 
-            {members.map((entity) => {
+            {visibleMembers.map((entity) => {
               const rowReadOnly =
                 controlsDisabled || (isReadOnlyDowngraded && entity.entityType === "team");
 
@@ -448,6 +452,18 @@ export function ResourceAccessAudiencePicker({
               );
             })}
           </div>
+          {members.length > visibleMembers.length && (
+            <div className="flex justify-center pt-1">
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => setVisibleMemberCount((prev) => prev + 25)}
+              >
+                Show more ({members.length - visibleMembers.length} remaining)
+              </Button>
+            </div>
+          )}
         </div>
       ) : null}
     </div>

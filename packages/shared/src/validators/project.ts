@@ -120,7 +120,7 @@ const projectFields = {
   goalIds: z.array(z.string().guid()).optional(),
   name: z.string().min(1),
   description: z.string().optional().nullable(),
-  visibility: z.enum(["open", "private"]).optional().default("open"),
+  visibility: z.enum(["open", "private"]).optional(),
   ownerTeamId: z.string().guid().optional().nullable(),
   status: z.enum(PROJECT_STATUSES).optional().default("backlog"),
   leadAgentId: z.string().guid().optional().nullable(),

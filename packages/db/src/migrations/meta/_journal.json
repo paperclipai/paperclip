@@ -4033,6 +4033,13 @@
       "when": 1798045678210,
       "tag": "0577_material_living_tribunal",
       "breakpoints": true
+    },
+    {
+      "idx": 578,
+      "version": "7",
+      "when": 1798067347204,
+      "tag": "0578_round_northstar",
+      "breakpoints": true
     }
   ]
 }

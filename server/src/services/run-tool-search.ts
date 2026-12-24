@@ -53,7 +53,7 @@ export function runInstallFilter(binding: RunToolBinding) {
           where tm.company_id = ${toolConnectionInstalls.companyId}
             and tm.subject_type = 'agent'
             and tm.subject_id = ${binding.agentId}
-            and tm.team_id::text = ${toolConnectionInstalls.targetId}
+            and tm.team_id = (case when (${toolConnectionInstalls.targetId}) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${toolConnectionInstalls.targetId})::uuid else null end)
             and t.archived_at is null
         )))
   ))`;

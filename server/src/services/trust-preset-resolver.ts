@@ -1,6 +1,7 @@
-import { and, eq, inArray, ne } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne } from "drizzle-orm";
 import {
   agents,
+  companySecretBindings,
   companySecrets,
   projectAccessMembers,
   projects,
@@ -449,13 +450,22 @@ export async function loadTeamDerivedLowTrustBoundary(
             ),
           ),
         db
-          .select({ id: companySecrets.id })
-          .from(companySecrets)
+          .select({ id: companySecretBindings.id })
+          .from(companySecretBindings)
+          .innerJoin(
+            companySecrets,
+            and(
+              eq(companySecrets.id, companySecretBindings.secretId),
+              eq(companySecrets.companyId, companySecretBindings.companyId),
+            ),
+          )
           .where(
             and(
-              eq(companySecrets.companyId, companyId),
+              eq(companySecretBindings.companyId, companyId),
               eq(companySecrets.scope, "team"),
               eq(companySecrets.ownerTeamId, teamId),
+              eq(companySecrets.status, "active"),
+              isNull(companySecrets.deletedAt),
             ),
           ),
       ]);

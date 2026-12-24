@@ -6,7 +6,7 @@ import { activityLog, companyMemberships, companySkills, companySkillSources, he
 import { isUuidLike, type CompanySkill } from '@paperclipai/shared';
 import { inUuidArray, textAsUuid } from '../database-id-filter.js';
 import { authorizationService, projectReadSqlCondition, type AuthorizationActor } from './authorization.js';
-import { getActorTeamIds } from './authorization-read-scope.js';
+import { getEffectiveActorTeamIds } from './authorization-read-scope.js';
 import { notFound } from '../errors.js';
 
 // Carries the authenticated identity through shared services, including native API dispatch.
@@ -137,11 +137,7 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
         ...(sourceId ? [eq(teamSkillSources.skillSourceId, sourceId)] : []),
       ));
     if (!actor) return bindings;
-    const actorTeams = actor.type === 'agent' && actor.agentId
-      ? new Set(await getActorTeamIds(db, companyId, 'agent', actor.agentId))
-      : actor.type === 'board' && actor.userId
-        ? new Set(await getActorTeamIds(db, companyId, 'user', actor.userId))
-        : new Set<string>();
+    const actorTeams = new Set(await getEffectiveActorTeamIds(db, companyId, actor));
     return bindings.filter(binding => actorTeams.has(binding.teamId));
   }
   async function loadVisibleSourceIds(companyId: string) {
@@ -169,12 +165,7 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
             .then(decisions => new Set(boundProjectIds.filter((_, index) => decisions[index]?.allowed)))
         : Promise.resolve(new Set<string>()),
       hasTeamScopedSources
-        ? (actor.type === 'agent' && actor.agentId
-            ? getActorTeamIds(db, companyId, 'agent', actor.agentId)
-            : actor.type === 'board' && actor.userId
-              ? getActorTeamIds(db, companyId, 'user', actor.userId)
-              : Promise.resolve([] as string[])
-          ).then(ids => new Set(ids))
+        ? getEffectiveActorTeamIds(db, companyId, actor).then(ids => new Set(ids))
         : Promise.resolve(new Set<string>()),
     ]);
     return sources

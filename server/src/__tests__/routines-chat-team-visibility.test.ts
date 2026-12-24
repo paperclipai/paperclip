@@ -319,6 +319,47 @@ describeEmbeddedPostgres("Phase 3 routines & chat endpoints team visibility", ()
     expect(memberAgentList.body.map((r: any) => r.id)).toEqual(expect.arrayContaining([privateRoutineId, openRoutineId]));
     expect((await request(memberAgentApp).get(`/api/routines/${privateRoutineId}`)).status).toBe(200);
     expect((await request(memberAgentApp).get(`/api/routines/${privateRoutineId}/revisions`)).status).toBe(200);
+
+    // Confused-deputy agent (member agent acting on behalf of outsider user) cannot see or read private team routine
+    const confusedAgentApp = createRoutinesApp(db, {
+      type: "agent",
+      agentId: fx.memberAgent.id,
+      companyId: fx.company.id,
+      source: "agent_key",
+      onBehalfOfUserId: fx.outsiderUserId,
+      onBehalfOfMemberships: [{ companyId: fx.company.id, membershipRole: "operator", status: "active" }],
+    });
+    const confusedList = await request(confusedAgentApp).get(`/api/companies/${fx.company.id}/routines`);
+    expect(confusedList.status).toBe(200);
+    expect(confusedList.body.map((r: any) => r.id)).toEqual([openRoutineId]);
+    expect((await request(confusedAgentApp).get(`/api/routines/${privateRoutineId}`)).status).toBe(404);
+
+    // Running a private team routine creates a private execution issue with a team access grant
+    const dispatchSvc = routineService(db, {
+      heartbeat: { wakeup: async () => null },
+    });
+    const run = await dispatchSvc.runRoutine(
+      privateRoutineId,
+      { source: "manual" },
+      { userId: fx.memberUserId },
+    );
+    expect(run.linkedIssueId).toBeTruthy();
+    const [execIssue] = await db
+      .select({ id: issues.id, visibility: issues.visibility })
+      .from(issues)
+      .where(eq(issues.id, run.linkedIssueId!));
+    expect(execIssue?.visibility).toBe("private");
+    const teamGrants = await db
+      .select()
+      .from(issueAccessGrants)
+      .where(
+        and(
+          eq(issueAccessGrants.issueId, run.linkedIssueId!),
+          eq(issueAccessGrants.subjectType, "team"),
+          eq(issueAccessGrants.subjectId, fx.team.id),
+        ),
+      );
+    expect(teamGrants.length).toBeGreaterThanOrEqual(1);
   }, 30_000);
 
   it("hides routines bound to private/team projects from non-members", async () => {
@@ -371,6 +412,34 @@ describeEmbeddedPostgres("Phase 3 routines & chat endpoints team visibility", ()
     const projMemberList = await request(projMemberApp).get(`/api/companies/${fx.company.id}/routines`);
     expect(projMemberList.status).toBe(200);
     expect(projMemberList.body.map((r: any) => r.id)).toEqual([created.id]);
+
+    // A second team explicitly granted access via project_access_members (subjectType = 'team') can also see the routine
+    const [sharedTeam] = await db
+      .insert(teams)
+      .values({
+        companyId: fx.company.id,
+        name: "Partner Team",
+        slug: `partner-${randomUUID().slice(0, 6)}`,
+        defaultResourceVisibility: "team_private",
+      })
+      .returning();
+    await db.insert(teamMembers).values({
+      companyId: fx.company.id,
+      teamId: sharedTeam!.id,
+      subjectType: "user",
+      subjectId: fx.outsiderUserId,
+      role: "member",
+    });
+    await db.insert(projectAccessMembers).values({
+      companyId: fx.company.id,
+      projectId: privateProject!.id,
+      subjectType: "team",
+      subjectId: sharedTeam!.id,
+    });
+    expect((await request(outsiderApp).get(`/api/routines/${created.id}`)).status).toBe(200);
+    const sharedTeamList = await request(outsiderApp).get(`/api/companies/${fx.company.id}/routines`);
+    expect(sharedTeamList.status).toBe(200);
+    expect(sharedTeamList.body.map((r: any) => r.id)).toEqual([created.id]);
   }, 30_000);
 
   it("enforces ownerTeamId validation and team membership on chat endpoints", async () => {

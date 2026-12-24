@@ -268,8 +268,13 @@ export function connectionManagementGuard(db: Db, purpose: "tool" | "chat" | "ai
         bindCompany(endpoint);
         if (endpoint.ownerTeamId) {
           if (req.actor.type === "agent" && req.actor.agentId) {
-            const agentTeams = await getActorTeamIds(db, endpoint.companyId, "agent", req.actor.agentId);
-            if (!agentTeams.includes(endpoint.ownerTeamId)) throw notFound("Chat endpoint not found");
+            const [agentTeams, userTeams] = await Promise.all([
+              getActorTeamIds(db, endpoint.companyId, "agent", req.actor.agentId),
+              userId ? getActorTeamIds(db, endpoint.companyId, "user", userId) : Promise.resolve([] as string[]),
+            ]);
+            if (!agentTeams.includes(endpoint.ownerTeamId) || !userId || !userTeams.includes(endpoint.ownerTeamId)) {
+              throw notFound("Chat endpoint not found");
+            }
           } else {
             const userTeams = userId ? await getActorTeamIds(db, endpoint.companyId, "user", userId) : [];
             if (!userTeams.includes(endpoint.ownerTeamId)) throw notFound("Chat endpoint not found");

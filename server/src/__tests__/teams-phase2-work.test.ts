@@ -11,6 +11,7 @@ import {
   channels,
   companies,
   companyMemberships,
+  companySecretBindings,
   companySecrets,
   createDb,
   documents,
@@ -288,7 +289,7 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
       visibility: "open",
     });
 
-    // 1 team-scoped secret
+    // 1 team-scoped secret + binding (LowTrustBoundary.allowedSecretBindingIds holds binding IDs)
     const [teamSecret] = await db
       .insert(companySecrets)
       .values({
@@ -300,6 +301,16 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
         provider: "local_encrypted",
       })
       .returning();
+    const [teamSecretBinding] = await db
+      .insert(companySecretBindings)
+      .values({
+        companyId: company.id,
+        secretId: teamSecret!.id,
+        targetType: "agent",
+        targetId: lowAgentA.id,
+        configPath: "env.POD_GH_TOKEN",
+      })
+      .returning();
 
     // Verify dynamic team-derived LowTrustBoundary
     const derivedBoundary = await loadTeamDerivedLowTrustBoundary(db, {
@@ -309,7 +320,8 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
     expect(derivedBoundary).not.toBeNull();
     expect(derivedBoundary!.projectIds).toEqual([teamProj1.id, teamProj2.id].sort());
     expect(derivedBoundary!.allowedAgentIds).toEqual([lowAgentB.id]); // NEVER includes stdAgentInTeam!
-    expect(derivedBoundary!.allowedSecretBindingIds).toEqual([teamSecret!.id]);
+    expect(derivedBoundary!.allowedSecretBindingIds).toEqual([teamSecretBinding!.id]);
+    expect(derivedBoundary!.allowedSecretBindingIds).not.toContain(teamSecret!.id);
 
     // Verify narrowing intersection with an explicit narrower boundary
     const narrowed = resolveCoreTrustPreset({
@@ -865,5 +877,61 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
     expect(
       (await documentService(db).getStandaloneDocumentById(company.id, teamDoc.id, authorizedDelegatedActor))?.id,
     ).toBe(teamDoc.id);
+  });
+
+  it("inherits team defaultResourceVisibility via REST POST /projects, blocks non-manager ownerTeamId PATCH, and gates private folder writes", async () => {
+    const company = await seedCompany();
+    const leadId = await seedHuman(company.id, "admin");
+    const readerId = await seedHuman(company.id, "operator");
+    const outsiderId = await seedHuman(company.id, "operator");
+    const leadActor = boardActor(company.id, leadId, "admin");
+    const readerActor = boardActor(company.id, readerId, "operator");
+    const outsiderActor = boardActor(company.id, outsiderId, "operator");
+
+    const teamsSvc = teamService(db);
+    const privTeam = await teamsSvc.createTeam(
+      company.id,
+      { name: "Private Eng", defaultResourceVisibility: "team_private" },
+      leadActor,
+    );
+    await teamsSvc.addTeamMember(
+      company.id,
+      privTeam.id,
+      { subjectType: "user", subjectId: readerId, role: "member" },
+      leadActor,
+    );
+
+    const leadApp = createPhase2App(db, leadActor);
+    const readerApp = createPhase2App(db, readerActor);
+    const outsiderApp = createPhase2App(db, outsiderActor);
+
+    // POST /projects omitting visibility inherits 'private' from team's defaultResourceVisibility
+    const createdProjRes = await request(leadApp)
+      .post(`/api/companies/${company.id}/projects`)
+      .send({ name: "Auto Private Project", ownerTeamId: privTeam.id });
+    expect(createdProjRes.status).toBe(201);
+    expect(createdProjRes.body.visibility).toBe("private");
+    expect(createdProjRes.body.ownerTeamId).toBe(privTeam.id);
+
+    // Non-manager reader cannot reassign/clear ownerTeamId via PATCH
+    const hijackRes = await request(readerApp)
+      .patch(`/api/projects/${createdProjRes.body.id}`)
+      .send({ ownerTeamId: null });
+    expect(hijackRes.status).toBe(403);
+
+    // Private team folder writes (delete, move, moveItem) are blocked for outsiders
+    const teamFolder = await folderService(db).create(company.id, {
+      kind: "routine",
+      name: "Locked Team Folder",
+      ownerTeamId: privTeam.id,
+    });
+    const deleteRes = await request(outsiderApp).delete(
+      `/api/companies/${company.id}/folders/${teamFolder.id}`,
+    );
+    expect([403, 404]).toContain(deleteRes.status);
+    const moveRes = await request(outsiderApp)
+      .post(`/api/companies/${company.id}/folders/${teamFolder.id}/move`)
+      .send({ parentId: null, position: 0 });
+    expect([403, 404]).toContain(moveRes.status);
   });
 });

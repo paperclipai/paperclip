@@ -31,7 +31,11 @@ import type {
 import { badRequest, forbidden, notFound } from "../../errors.js";
 import { assertAssignableAgent } from "../agent-assignability.js";
 import { authorizationService } from "../authorization.js";
-import { getActorTeamIds } from "../authorization-read-scope.js";
+import {
+  evaluateTeamResponsibilityPermissions,
+  intersectResponsibilityActorTeamIds,
+  resolveEffectiveResponsibilityTeamIds,
+} from "./responsibility-team-access.js";
 import {
   assertDatabasePermission,
   evaluateEffectivePermissions,
@@ -41,23 +45,7 @@ import {
 } from "../records/common.js";
 import { resolveDatabaseOrThrow } from "../records/databases.js";
 
-const SKILL_REF_RE = /(?:^|[\s(`])(?:\/|\$)([a-z0-9][a-z0-9_-]{1,80})\b/gi;
-
-export function extractReferencedSkillSlugs(
-  texts: ReadonlyArray<string | null | undefined>,
-): string[] {
-  const found = new Set<string>();
-  for (const text of texts) {
-    if (!text) continue;
-    SKILL_REF_RE.lastIndex = 0;
-    let match: RegExpExecArray | null = null;
-    while ((match = SKILL_REF_RE.exec(text)) !== null) {
-      const slug = match[1]?.toLowerCase();
-      if (slug) found.add(slug);
-    }
-  }
-  return [...found];
-}
+export { extractReferencedSkillSlugs } from "./responsibility-team-access.js";
 
 export function evaluateResponsibilityEffectivePermissions(params: {
   actor?: RecordServiceActor;
@@ -121,27 +109,14 @@ export function evaluateResponsibilityEffectivePermissions(params: {
     };
   }
 
-  const teamMatches =
-    actorTeamIds.length > 0
-      ? permissionRows.filter(
-          (r) => r.principalType === "team" && actorTeamIds.includes(r.principalId),
-        )
-      : [];
-  if (teamMatches.length > 0) {
-    return {
-      read: teamMatches.some((r) => r.canRead),
-      edit: isViewer ? false : teamMatches.some((r) => r.canEdit),
-      manage: isViewer ? false : teamMatches.some((r) => r.canManage),
-    };
-  }
-
-  if (responsibility.ownerTeamId && actorTeamIds.includes(responsibility.ownerTeamId)) {
-    return {
-      read: true,
-      edit: !isViewer,
-      manage: !isViewer,
-    };
-  }
+  const effectiveTeamIds = intersectResponsibilityActorTeamIds(actor, actorTeamIds);
+  const teamDecision = evaluateTeamResponsibilityPermissions({
+    effectiveTeamIds,
+    ownerTeamId: responsibility.ownerTeamId,
+    permissionRows,
+    isViewer,
+  });
+  if (teamDecision) return teamDecision;
 
   const roleTokens = new Set<string>(["*"]);
   if (actor.actorType === "user") {
@@ -174,21 +149,6 @@ export function evaluateResponsibilityEffectivePermissions(params: {
   };
 }
 
-async function resolveActorTeamIdsForResponsibility(
-  tx: DbOrTx,
-  companyId: string,
-  actor?: RecordServiceActor,
-): Promise<string[]> {
-  if (!actor) return [];
-  if (actor.actorType === "agent" && actor.agentId) {
-    return getActorTeamIds(tx as unknown as Db, companyId, "agent", actor.agentId);
-  }
-  if (actor.actorType === "user" && actor.userId) {
-    return getActorTeamIds(tx as unknown as Db, companyId, "user", actor.userId);
-  }
-  return [];
-}
-
 export async function assertResponsibilityCoordinationAccessInTx(params: {
   tx: DbOrTx;
   responsibilityId: string;
@@ -218,7 +178,7 @@ export async function assertResponsibilityCoordinationAccessInTx(params: {
           eq(responsibilityPermissions.responsibilityId, resp.id),
         ),
       ),
-    resolveActorTeamIdsForResponsibility(tx, resp.companyId, actor),
+    resolveEffectiveResponsibilityTeamIds(tx, resp.companyId, actor),
   ]);
 
   const effective = evaluateResponsibilityEffectivePermissions({
@@ -270,7 +230,7 @@ export async function filterReadableResponsibilityIdsInTx(
           inArray(responsibilities.id, uniqueIds),
         ),
       ),
-    resolveActorTeamIdsForResponsibility(tx, companyId, actor),
+    resolveEffectiveResponsibilityTeamIds(tx, companyId, actor),
   ]);
   if (respRows.length === 0) return readable;
 

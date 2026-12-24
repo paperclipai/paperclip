@@ -353,12 +353,15 @@ export function folderService(db: Db, mutationLockHeld = false) {
     return parent;
   }
 
-  async function create(companyId: string, input: CreateFolder): Promise<Folder> {
+  async function create(companyId: string, input: CreateFolder, actor?: AuthorizationActor): Promise<Folder> {
     if (!mutationLockHeld) {
-      return withCompanyFolderLock(companyId, (lockedDb) => folderService(lockedDb, true).create(companyId, input));
+      return withCompanyFolderLock(companyId, (lockedDb) => folderService(lockedDb, true).create(companyId, input, actor));
     }
     const parentId = input.parentId ?? null;
     const parent = await validateParent(companyId, input.kind, parentId);
+    if (parent && actor && !(await canActorReadFolder(companyId, parent, actor))) {
+      throw notFound("Parent folder not found");
+    }
     if ((parent?.depth ?? 0) + 1 > MAX_FOLDER_DEPTH) {
       throw unprocessable(`Folder depth cannot exceed ${MAX_FOLDER_DEPTH}`);
     }
@@ -495,12 +498,18 @@ export function folderService(db: Db, mutationLockHeld = false) {
     return descendantIdsFromRows(await getRows(companyId, kind), folderId);
   }
 
-  async function moveFolder(companyId: string, folderId: string, input: MoveFolder): Promise<Folder | null> {
+  async function moveFolder(
+    companyId: string,
+    folderId: string,
+    input: MoveFolder,
+    actor?: AuthorizationActor,
+  ): Promise<Folder | null> {
     if (!mutationLockHeld) {
-      return withCompanyFolderLock(companyId, (lockedDb) => folderService(lockedDb, true).moveFolder(companyId, folderId, input));
+      return withCompanyFolderLock(companyId, (lockedDb) => folderService(lockedDb, true).moveFolder(companyId, folderId, input, actor));
     }
     const existing = await getFolder(companyId, folderId);
     if (!existing) return null;
+    if (actor && !(await canActorReadFolder(companyId, existing, actor))) return null;
     await assertMutableFolder(companyId, existing);
     const parentId = input.parentId === undefined ? existing.parentId : input.parentId;
     if (parentId === existing.id) throw unprocessable("A folder cannot be its own parent");
@@ -508,6 +517,9 @@ export function folderService(db: Db, mutationLockHeld = false) {
     const descendants = descendantIdsFromRows(rows, existing.id);
     if (parentId && descendants.has(parentId)) throw unprocessable("A folder cannot be moved into its own subtree");
     const parent = await validateParent(companyId, existing.kind, parentId);
+    if (parent && actor && !(await canActorReadFolder(companyId, parent, actor))) {
+      throw notFound("Parent folder not found");
+    }
     const views = buildFolderViews(rows);
     const relativeDepth = Math.max(...Array.from(descendants).map((id) => views.get(id)!.depth - existing.depth + 1));
     if ((parent?.depth ?? 0) + relativeDepth > MAX_FOLDER_DEPTH) {
@@ -530,12 +542,17 @@ export function folderService(db: Db, mutationLockHeld = false) {
     return getFolder(companyId, folderId);
   }
 
-  async function deleteFolder(companyId: string, folderId: string): Promise<Folder | null> {
+  async function deleteFolder(
+    companyId: string,
+    folderId: string,
+    actor?: AuthorizationActor,
+  ): Promise<Folder | null> {
     if (!mutationLockHeld) {
-      return withCompanyFolderLock(companyId, (lockedDb) => folderService(lockedDb, true).deleteFolder(companyId, folderId));
+      return withCompanyFolderLock(companyId, (lockedDb) => folderService(lockedDb, true).deleteFolder(companyId, folderId, actor));
     }
     const existing = await getFolder(companyId, folderId);
     if (!existing) return null;
+    if (actor && !(await canActorReadFolder(companyId, existing, actor))) return null;
     await assertMutableFolder(companyId, existing);
     const child = await db
       .select({ id: folders.id })
@@ -561,14 +578,27 @@ export function folderService(db: Db, mutationLockHeld = false) {
     return folder;
   }
 
-  async function moveItem(companyId: string, input: MoveFolderItem) {
+  async function moveItem(companyId: string, input: MoveFolderItem, actor?: AuthorizationActor) {
     if (input.folderId) {
       const target = await getFolder(companyId, input.folderId);
       if (!target) throw notFound("Folder not found");
+      if (actor && !(await canActorReadFolder(companyId, target, actor))) throw notFound("Folder not found");
       if (target.kind !== input.kind) throw unprocessable("Folder kind must match item kind");
       if (await isFolderInBundledTree(companyId, target)) throw forbidden("Bundled folders are read-only");
     }
     if (input.kind === "routine") {
+      const existingRoutine = await db
+        .select({ id: routines.id, folderId: routines.folderId })
+        .from(routines)
+        .where(and(eq(routines.companyId, companyId), eq(routines.id, input.itemId)))
+        .then((rows) => rows[0] ?? null);
+      if (!existingRoutine) throw notFound("Routine not found");
+      if (actor && existingRoutine.folderId) {
+        const sourceFolder = await getFolder(companyId, existingRoutine.folderId);
+        if (sourceFolder && !(await canActorReadFolder(companyId, sourceFolder, actor))) {
+          throw notFound("Routine not found");
+        }
+      }
       const row = await db
         .update(routines)
         .set({ folderId: input.folderId ?? null, updatedAt: new Date() })
@@ -584,6 +614,12 @@ export function folderService(db: Db, mutationLockHeld = false) {
       .where(and(eq(companySkills.companyId, companyId), eq(companySkills.id, input.itemId)))
       .then((rows) => rows[0] ?? null);
     if (!existing) throw notFound("Skill not found");
+    if (actor && existing.folderId) {
+      const sourceFolder = await getFolder(companyId, existing.folderId);
+      if (sourceFolder && !(await canActorReadFolder(companyId, sourceFolder, actor))) {
+        throw notFound("Skill not found");
+      }
+    }
     if (existing.folderId && await isBundledFolder(companyId, existing.folderId)) {
       throw forbidden("Bundled skills cannot be moved");
     }

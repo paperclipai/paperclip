@@ -993,6 +993,7 @@ export async function putPermissionsForDatabase(
     await assertDatabasePermission(tx, database, actor, "manage_schema");
 
     const seenPrincipals = new Set<string>();
+    const teamGrantIds: string[] = [];
     for (const grant of input.permissions) {
       const principalId = grant.principalId.trim();
       const key = `${grant.principalType}:${principalId}`;
@@ -1003,28 +1004,33 @@ export async function putPermissionsForDatabase(
       }
       seenPrincipals.add(key);
       if (grant.principalType === "team") {
-        const [teamRow] = await tx
-          .select({ id: teams.id })
-          .from(teams)
-          .where(
-            and(
-              eq(teams.companyId, database.companyId),
-              eq(teams.id, principalId),
-              isNull(teams.archivedAt),
-            ),
-          )
-          .limit(1);
-        if (!teamRow) {
-          throw unprocessable(`Active team "${principalId}" not found in this company`);
+        teamGrantIds.push(principalId);
+      }
+    }
+    if (teamGrantIds.length > 0) {
+      const activeTeams = await tx
+        .select({ id: teams.id })
+        .from(teams)
+        .where(
+          and(
+            eq(teams.companyId, database.companyId),
+            inArray(teams.id, teamGrantIds),
+            isNull(teams.archivedAt),
+          ),
+        );
+      const activeTeamIdSet = new Set(activeTeams.map((row) => row.id));
+      for (const teamId of teamGrantIds) {
+        if (!activeTeamIdSet.has(teamId)) {
+          throw unprocessable(`Active team "${teamId}" not found in this company`);
         }
-        if (actor) {
-          await teamService(tx as unknown as Db).assertTeamGrantAllowed({
-            companyId: database.companyId,
-            teamId: principalId,
-            actor: toAuthorizationActorForRecords(actor, database.companyId),
-            target: { resourceType: "record_database", resourceId: database.id },
-          });
-        }
+      }
+      if (actor) {
+        await teamService(tx as unknown as Db).assertTeamGrantsAllowed({
+          companyId: database.companyId,
+          teamIds: teamGrantIds,
+          actor: toAuthorizationActorForRecords(actor, database.companyId),
+          target: { resourceType: "record_database", resourceId: database.id },
+        });
       }
     }
 
