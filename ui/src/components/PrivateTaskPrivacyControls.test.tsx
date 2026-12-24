@@ -191,6 +191,7 @@ describe("Make public & Share sheet Phase 1 privacy warnings and opt-ins", () =>
       publicBlockedBy: null,
       leavesPersonalProject: false,
       assignedLowTrustAgent: { id: "lt-1", name: "TriageBot" },
+      shareDescendantLowTrustAgentNames: ["HiddenSubtaskBot"],
       referencedPrivateIssues: [
         { id: "ref-1", identifier: "PAP-10", title: "Secret spec" },
         { id: "ref-2", identifier: "PAP-11", title: "Internal notes" },
@@ -219,7 +220,7 @@ describe("Make public & Share sheet Phase 1 privacy warnings and opt-ins", () =>
     );
 
     const lowTrustWarning = document.body.querySelector('[data-testid="low-trust-share-warning"]');
-    expect(lowTrustWarning?.textContent).toContain("TriageBot");
+    expect(lowTrustWarning?.textContent).toContain("TriageBot and HiddenSubtaskBot");
     expect(lowTrustWarning?.textContent).toContain("automatically unassign");
 
     const linkedDbWarning = document.body.querySelector('[data-testid="linked-restricted-databases-warning"]');

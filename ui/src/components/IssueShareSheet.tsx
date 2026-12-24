@@ -50,6 +50,7 @@ import {
   agentVisibilityFromPermissions,
   grantIsRevocable,
   isSharedAgentVisibility,
+  issueAccessGrantsQueryOptions,
 } from "@/lib/issuePrivacy";
 import { getTrustPreset } from "@/lib/trust-policy-ui";
 
@@ -204,11 +205,9 @@ export function IssueShareSheet({
   const [selectedReferencedIssueIds, setSelectedReferencedIssueIds] = useState<string[]>([]);
   const [revokeTarget, setRevokeTarget] = useState<IssueAccessGrant | null>(null);
 
-  const grantsQuery = useQuery({
-    queryKey: queryKeys.issues.accessGrants(issueId),
-    queryFn: () => issuesApi.listAccessGrants(issueId),
-    enabled: open,
-  });
+  const grantsQuery = useQuery(
+    issueAccessGrantsQueryOptions({ issueId, enabled: open }),
+  );
   const constraintsQuery = useQuery({
     queryKey: queryKeys.issues.privacyConstraints(issueId),
     queryFn: () => issuesApi.privacyConstraints(issueId),
@@ -319,8 +318,17 @@ export function IssueShareSheet({
     if (effectiveConstraints?.assignedLowTrustAgent) {
       names.push(effectiveConstraints.assignedLowTrustAgent.name);
     }
-    for (const entry of effectiveConstraints?.descendantLowTrustAssignees ?? []) {
-      names.push(entry.agentName);
+    const shareDescendantNames = (
+      effectiveConstraints as
+        | (IssuePrivacyConstraints & { shareDescendantLowTrustAgentNames?: string[] })
+        | null
+    )?.shareDescendantLowTrustAgentNames;
+    if (shareDescendantNames && shareDescendantNames.length > 0) {
+      names.push(...shareDescendantNames);
+    } else {
+      for (const entry of effectiveConstraints?.descendantLowTrustAssignees ?? []) {
+        names.push(entry.agentName);
+      }
     }
     return [...new Set(names.filter(Boolean))];
   }, [effectiveConstraints]);

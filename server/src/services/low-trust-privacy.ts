@@ -1,12 +1,12 @@
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
-  activityLog,
   agents,
   channelAccessMembers,
   channels,
   documentAnnotationComments,
   documents,
+  heartbeatRuns,
   issueAccessGrants,
   issueComments,
   issueDocuments,
@@ -16,6 +16,7 @@ import {
   projects,
 } from "@paperclipai/db";
 import { forbidden } from "../errors.js";
+import { logActivitiesBatch } from "./activity-log.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 
 /** Query/transaction surface needed by low-trust privacy checks. */
@@ -145,17 +146,15 @@ export async function isAgentPositivelyLowTrust(
 }
 
 /**
- * Resolves whether the acting principal is a `low_trust_review` agent.
- * Uses the agent's own trust policy (`isAgentPositivelyLowTrust`) so that
- * writer classification is consistent with reader classification and a
- * standard-trust agent running under an issue/run containment policy never
- * deadlocks against itself as a standard-trust reader.
+ * Resolves whether the acting principal is running under `low_trust_review` across
+ * all policy sources (agent, project, issue, and run). Non-agent actors return `false`.
+ * Invalid/denied trust policies fail closed with 403.
  */
 export async function isActorLowTrustReview(
   db: LowTrustPrivacyDb,
   companyId: string,
   actor: LowTrustPrivacyActor | null | undefined,
-  _context?: {
+  context?: {
     issue?: { companyId?: string | null; projectId?: string | null; executionPolicy?: unknown } | null;
     projectId?: string | null;
   },
@@ -163,7 +162,78 @@ export async function isActorLowTrustReview(
   if (!actor || actor.type !== "agent" || !actor.agentId || typeof db?.select !== "function") {
     return false;
   }
-  return isAgentPositivelyLowTrust(db, companyId, actor.agentId);
+
+  const projectId = context?.projectId ?? context?.issue?.projectId ?? null;
+  const [agent, run, project] = await Promise.all([
+    db
+      .select({
+        id: agents.id,
+        companyId: agents.companyId,
+        permissions: agents.permissions,
+      })
+      .from(agents)
+      .where(and(eq(agents.id, actor.agentId), eq(agents.companyId, companyId)))
+      .then((rows) => rows[0] ?? null),
+    actor.runId
+      ? db
+          .select({
+            id: heartbeatRuns.id,
+            agentId: heartbeatRuns.agentId,
+            companyId: heartbeatRuns.companyId,
+            contextSnapshot: heartbeatRuns.contextSnapshot,
+          })
+          .from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, actor.runId), eq(heartbeatRuns.companyId, companyId)))
+          .then((rows) => rows[0] ?? null)
+      : Promise.resolve(null),
+    projectId
+      ? db
+          .select({
+            id: projects.id,
+            companyId: projects.companyId,
+            executionWorkspacePolicy: projects.executionWorkspacePolicy,
+          })
+          .from(projects)
+          .where(and(eq(projects.id, projectId), eq(projects.companyId, companyId)))
+          .then((rows) => rows[0] ?? null)
+      : Promise.resolve(null),
+  ]);
+
+  if (!agent) return false;
+
+  const runContext =
+    run?.agentId === agent.id &&
+    run.contextSnapshot &&
+    typeof run.contextSnapshot === "object" &&
+    !Array.isArray(run.contextSnapshot)
+      ? (run.contextSnapshot as Record<string, unknown>)
+      : null;
+  const runExecutionPolicy =
+    runContext?.executionPolicy &&
+    typeof runContext.executionPolicy === "object" &&
+    !Array.isArray(runContext.executionPolicy)
+      ? (runContext.executionPolicy as Record<string, unknown>)
+      : null;
+
+  const resolution = resolveCoreTrustPreset({
+    companyId,
+    agent,
+    project,
+    issue: context?.issue
+      ? {
+          companyId: context.issue.companyId ?? companyId,
+          executionPolicy: context.issue.executionPolicy,
+        }
+      : null,
+    run: runExecutionPolicy ? { companyId, executionPolicy: runExecutionPolicy } : null,
+  });
+
+  if (resolution.kind === "low_trust_review") return true;
+  if (resolution.kind === "denied") {
+    if (resolution.reason === "missing_low_trust_boundary_scope") return true;
+    throw forbidden(resolution.detail);
+  }
+  return false;
 }
 
 /**
@@ -179,6 +249,7 @@ export async function findStandardTrustAgentReadersForIssue(
   db: LowTrustPrivacyDb,
   companyId: string,
   issue: LowTrustIssueTarget,
+  options?: { excludeAgentId?: string | null },
 ): Promise<string[]> {
   // A 1:1 agent direct chat (`conversationAgentId != null`) is strictly scoped to
   // that agent and its responsible human — never company-open to other agents,
@@ -318,6 +389,9 @@ export async function findStandardTrustAgentReadersForIssue(
     if (row.createdByAgentId) candidateAgentIds.add(row.createdByAgentId);
   }
   for (const row of channelMemberRows) candidateAgentIds.add(row.subjectId);
+  if (options?.excludeAgentId) {
+    candidateAgentIds.delete(options.excludeAgentId);
+  }
 
   if (candidateAgentIds.size === 0) return [];
 
@@ -432,7 +506,16 @@ export async function assertLowTrustTaskWriteAllowed(
 
   if (!liveIssue) return;
 
-  const standardReaders = await findStandardTrustAgentReadersForIssue(db, companyId, liveIssue);
+  // If the acting agent is a standard-trust agent running under a contained
+  // issue/project/run `low_trust_review` policy, exclude the acting agent itself
+  // from reader checks so it can work on its own private task without deadlocking
+  // against itself, while still blocking open tasks or any other standard-trust reader.
+  const actorIsAgentLowTrust = actor?.agentId
+    ? await isAgentPositivelyLowTrust(db, companyId, actor.agentId)
+    : false;
+  const standardReaders = await findStandardTrustAgentReadersForIssue(db, companyId, liveIssue, {
+    excludeAgentId: !actorIsAgentLowTrust ? (actor?.agentId ?? null) : null,
+  });
   if (standardReaders.length > 0) {
     throw forbidden(
       "Low-trust agents cannot write to tasks that are open or readable by standard-trust agents.",
@@ -668,6 +751,43 @@ export async function findPrivateDescendantsInSubtree(
 }
 
 /**
+ * Finds all issue IDs in `rootIssueIds` plus all of their private descendants in a single CTE.
+ */
+export async function findPrivateSubtreeIssueIdsForRoots(
+  db: LowTrustPrivacyDb,
+  companyId: string,
+  rootIssueIds: readonly string[],
+): Promise<string[]> {
+  const uniqueRootIds = [...new Set(rootIssueIds.filter((id): id is string => Boolean(id)))];
+  if (uniqueRootIds.length === 0) return [];
+  const rows = await db
+    .select({ id: issues.id })
+    .from(issues)
+    .where(
+      inArray(
+        issues.id,
+        sql`(
+          with recursive descendants as (
+            select i.id
+            from issues i
+            where i.company_id = ${companyId}
+              and i.id in (${sql.join(uniqueRootIds.map((id) => sql`${id}`), sql`, `)})
+            union
+            select i.id
+            from issues i
+            join descendants p
+              on i.privacy_parent_issue_id = p.id or i.parent_id = p.id
+            where i.company_id = ${companyId}
+              and (i.visibility = 'private' or i.privacy_root_issue_id is not null)
+          )
+          select id from descendants
+        )`,
+      ),
+    );
+  return rows.map((row) => row.id);
+}
+
+/**
  * Finds all issue IDs directly in `projectIds` plus all of their private descendants
  * (including descendants moved to another or null project).
  */
@@ -842,7 +962,8 @@ export async function autoUnassignLowTrustAssignees(
     );
 
   const reason = actor.reason ?? "mixed_trust_boundary";
-  await tx.insert(activityLog).values(
+  await logActivitiesBatch(
+    tx as unknown as Db,
     toUnassign.map((row) => ({
       companyId,
       actorType: actor.actorType,
@@ -853,6 +974,7 @@ export async function autoUnassignLowTrustAssignees(
       action: "issue.low_trust_auto_unassigned",
       entityType: "issue",
       entityId: row.id,
+      issueId: row.id,
       details: {
         previousAssigneeAgentId: row.assigneeAgentId,
         ...(row.status === "in_progress" ? { previousStatus: "in_progress", status: "todo" } : {}),

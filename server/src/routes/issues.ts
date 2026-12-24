@@ -169,10 +169,12 @@ import {
   autoUnassignLowTrustAssignees,
   findLowTrustAssigneesInSubtree,
   findPrivateDescendantsInSubtree,
+  findPrivateSubtreeIssueIdsForRoots,
   isActorLowTrustReview,
   isAgentPositivelyLowTrust,
   promoteQuarantinedSourceTrustForIssues,
 } from "../services/low-trust-privacy.js";
+import { logActivitiesBatch } from "../services/activity-log.js";
 import {
   evaluateEffectivePermissions,
   resolveRecordServiceActor,
@@ -16337,6 +16339,13 @@ export function issueRoutes(
         agentId: entry.agentId,
         agentName: entry.agentName,
       }));
+    const shareDescendantLowTrustAgentNames = [
+      ...new Set(
+        subtreeLowTrustAssignees
+          .filter((entry) => !entry.isRoot)
+          .map((entry) => entry.agentName),
+      ),
+    ];
 
     const uniqueRefMap = new Map<string, (typeof referencedPrivateCandidates)[number]>();
     for (const candidate of referencedPrivateCandidates) {
@@ -16422,6 +16431,7 @@ export function issueRoutes(
       leavesPersonalProject: project?.visibility === "private" && Boolean(project.personalOwnerUserId),
       assignedLowTrustAgent,
       descendantLowTrustAssignees,
+      shareDescendantLowTrustAgentNames,
       privateSubtaskCount: publishableDescendantIds.size,
       referencedPrivateIssues,
       linkedRestrictedDatabases,
@@ -16516,9 +16526,13 @@ export function issueRoutes(
 
       const actor = getActorInfo(req);
       const { primary: result, additionalGrants } = await db.transaction(async (tx) => {
-        // Lock the target issue rows FOR UPDATE so concurrent low-trust writes
-        // serialize against this share grant and auto-unassign.
-        const lockIssueIds = [managedIssue.id, ...manageableReferencedIssues.map((r) => r.id)].sort();
+        const allRootIssueIds = [managedIssue.id, ...manageableReferencedIssues.map((r) => r.id)];
+        const allSubtreeIssueIds = grantingToStandardAgent
+          ? await findPrivateSubtreeIssueIdsForRoots(tx, issue.companyId, allRootIssueIds)
+          : allRootIssueIds;
+        // Lock the target issue(s) and private descendants FOR UPDATE in sorted order
+        // so concurrent low-trust writes serialize cleanly against this share grant.
+        const lockIssueIds = [...new Set(allSubtreeIssueIds)].sort();
         await tx
           .select({ id: issueRows.id })
           .from(issueRows)
@@ -16535,17 +16549,6 @@ export function issueRoutes(
           grantedByAgentId: actor.agentId,
         });
         const additional: Array<Awaited<ReturnType<typeof ensureActiveIssueAccessGrant>>> = [];
-        const issueIdsToCheckForAutoUnassign = new Set<string>();
-        const issueIdsToPromoteSourceTrust = new Set<string>();
-        if (grantingToStandardAgent) {
-          issueIdsToPromoteSourceTrust.add(managedIssue.id);
-          const [subtreeAssignees, privateDescendants] = await Promise.all([
-            findLowTrustAssigneesInSubtree(tx, issue.companyId, managedIssue.id),
-            findPrivateDescendantsInSubtree(tx, issue.companyId, managedIssue.id),
-          ]);
-          for (const entry of subtreeAssignees) issueIdsToCheckForAutoUnassign.add(entry.issueId);
-          for (const desc of privateDescendants) issueIdsToPromoteSourceTrust.add(desc.id);
-        }
         for (const refIssue of manageableReferencedIssues) {
           const refGrant = await ensureActiveIssueAccessGrant(tx, {
             issueId: refIssue.id,
@@ -16556,21 +16559,12 @@ export function issueRoutes(
             grantedByAgentId: actor.agentId,
           });
           additional.push(refGrant);
-          if (grantingToStandardAgent) {
-            issueIdsToPromoteSourceTrust.add(refIssue.id);
-            const [refSubtreeAssignees, refPrivateDescendants] = await Promise.all([
-              findLowTrustAssigneesInSubtree(tx, issue.companyId, refIssue.id),
-              findPrivateDescendantsInSubtree(tx, issue.companyId, refIssue.id),
-            ]);
-            for (const entry of refSubtreeAssignees) issueIdsToCheckForAutoUnassign.add(entry.issueId);
-            for (const desc of refPrivateDescendants) issueIdsToPromoteSourceTrust.add(desc.id);
-          }
         }
-        if (grantingToStandardAgent && issueIdsToCheckForAutoUnassign.size > 0) {
+        if (grantingToStandardAgent && lockIssueIds.length > 0) {
           await autoUnassignLowTrustAssignees(
             tx,
             issue.companyId,
-            [...issueIdsToCheckForAutoUnassign],
+            lockIssueIds,
             {
               actorType: actor.actorType,
               actorId: actor.actorId,
@@ -16580,36 +16574,37 @@ export function issueRoutes(
               reason: "issue_access_grant_standard_agent",
             },
           );
-        }
-        if (grantingToStandardAgent && issueIdsToPromoteSourceTrust.size > 0) {
           await promoteQuarantinedSourceTrustForIssues(
             tx,
             issue.companyId,
-            [...issueIdsToPromoteSourceTrust],
+            lockIssueIds,
             { actorType: actor.actorType, actorId: actor.actorId },
           );
         }
         return { primary, additionalGrants: additional };
       });
-      for (const createdEntry of [result, ...additionalGrants]) {
-        if (!createdEntry.created) continue;
-        await logActivity(db, {
-          companyId: issue.companyId,
-          actorType: actor.actorType,
-          actorId: actor.actorId,
-          agentId: actor.agentId,
-          runId: actor.runId,
-          agentApiKeyId: actor.agentApiKeyId,
-          action: "issue_access_grant.created",
-          entityType: "issue_access_grant",
-          entityId: createdEntry.grant.id,
-          details: {
-            issueId: createdEntry.grant.issueId,
-            subjectType: createdEntry.grant.subjectType,
-            subjectId: createdEntry.grant.subjectId,
-            source: createdEntry.grant.source,
-          },
-        });
+      const createdGrants = [result, ...additionalGrants].filter((entry) => entry.created);
+      if (createdGrants.length > 0) {
+        await logActivitiesBatch(
+          db,
+          createdGrants.map((createdEntry) => ({
+            companyId: issue.companyId,
+            actorType: actor.actorType,
+            actorId: actor.actorId,
+            agentId: actor.agentId,
+            runId: actor.runId,
+            agentApiKeyId: actor.agentApiKeyId,
+            action: "issue_access_grant.created",
+            entityType: "issue_access_grant",
+            entityId: createdEntry.grant.id,
+            details: {
+              issueId: createdEntry.grant.issueId,
+              subjectType: createdEntry.grant.subjectType,
+              subjectId: createdEntry.grant.subjectId,
+              source: createdEntry.grant.source,
+            },
+          })),
+        );
       }
       const [enriched] = await enrichIssueAccessGrants(issue.companyId, [result.grant]);
       res.status(result.created ? 201 : 200).json(enriched);
@@ -16791,7 +16786,6 @@ export function issueRoutes(
   router.put("/issues/:id/title", validateIssueMutationBody(setIssueTitleSchema), async (req, res) => {
     const existing = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
     if (!existing) return;
-    await assertLowTrustTaskWriteAllowed(db, existing.companyId, existing, req.actor);
     if (req.actor.type === "agent") {
       const decision = await decideIssueAccess(req, existing, "issue:mutate");
       if (!decision.allowed) {
@@ -16800,9 +16794,12 @@ export function issueRoutes(
       }
     }
     const actor = getActorInfo(req);
-    const { result, publication } = await db.transaction(tx => setIssueTitle(
-      tx as unknown as Db, existing.companyId, existing.id, req.body, actor,
-    ));
+    const { result, publication } = await db.transaction(async (tx) => {
+      await assertLowTrustTaskWriteAllowed(tx, existing.companyId, existing, req.actor, { lockForUpdate: true });
+      return setIssueTitle(
+        tx as unknown as Db, existing.companyId, existing.id, req.body, actor,
+      );
+    });
     if (publication) publishActivity(publication);
     await externalObjectsSvc.syncIssueSafely(existing.id);
     res.json(result);
@@ -18543,7 +18540,7 @@ export function issueRoutes(
         updateFields.visibility === "open";
       const lowTrustAgentWrite =
         req.actor.type === "agent" &&
-        (await isActorLowTrustReview(db, existing.companyId, req.actor));
+        (await isActorLowTrustReview(db, existing.companyId, req.actor, { issue: existing }));
       const shouldUseTransactionalIssueUpdate =
         Boolean(commentAttachmentIds?.length) ||
         agentCommentUpdate ||
@@ -18679,7 +18676,8 @@ export function issueRoutes(
                         })
                         .where(and(eq(issueRows.companyId, existing.companyId), inArray(issueRows.id, leavingPersonalIds)));
                     }
-                    await tx.insert(activityLog).values(
+                    await logActivitiesBatch(
+                      tx as unknown as Db,
                       publishableList.map((desc) => ({
                         companyId: existing.companyId,
                         actorType: actor.actorType,
@@ -18690,12 +18688,14 @@ export function issueRoutes(
                         action: "issue.updated",
                         entityType: "issue",
                         entityId: desc.id,
+                        issueId: desc.id,
                         details: {
                           visibility: "open",
                           cascadedFromIssueId: existing.id,
                           changes: { visibility: { from: "private", to: "open" } },
                         },
                       })),
+                      postCommitActivityPublications,
                     );
                     for (const desc of publishableList) {
                       idsToAutoUnassign.add(desc.id);
@@ -23393,7 +23393,7 @@ export function issueRoutes(
         const needsFastResponse = actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status);
         const lowTrustAgentComment =
           actor.actorType === "agent" &&
-          (await isActorLowTrustReview(db, currentIssue.companyId, req.actor));
+          (await isActorLowTrustReview(db, currentIssue.companyId, req.actor, { issue: currentIssue }));
         comment = needsFastResponse || swarmRequested || lowTrustAgentComment ? await db.transaction(async tx => {
           if (lowTrustAgentComment) {
             await assertLowTrustTaskWriteAllowed(

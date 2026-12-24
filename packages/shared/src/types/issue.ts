@@ -85,6 +85,8 @@ export interface IssuePrivacyConstraints {
   leavesPersonalProject: boolean;
   assignedLowTrustAgent?: IssuePrivacyLowTrustAssignee | null;
   descendantLowTrustAssignees?: IssuePrivacyDescendantLowTrustAssignee[];
+  /** Unique low-trust agent names across the entire private subtree that sharing would auto-unassign (omits unreadable task identities). */
+  shareDescendantLowTrustAgentNames?: string[];
   privateSubtaskCount?: number;
   referencedPrivateIssues?: IssuePrivacyReferencedPrivateIssue[];
   linkedRestrictedDatabases?: IssuePrivacyLinkedRestrictedDatabase[];

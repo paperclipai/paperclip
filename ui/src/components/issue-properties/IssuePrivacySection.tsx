@@ -2,14 +2,17 @@ import { lazy, Suspense, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Globe, Lock, Users } from "lucide-react";
 import type { Issue, IssueVisibility } from "@paperclipai/shared";
-import { accessApi } from "@/api/access";
 import { describeError } from "@/api/errors";
 import { issuesApi } from "@/api/issues";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useOptionalToastActions } from "@/context/ToastContext";
-import { canManageIssuePrivacy } from "@/lib/issuePrivacy";
+import {
+  canManageIssuePrivacy,
+  currentBoardAccessQueryOptions,
+  issueAccessGrantsQueryOptions,
+} from "@/lib/issuePrivacy";
 import { queryKeys } from "@/lib/queryKeys";
 import { MakePublicAlertDialog, NON_SETTER_TOOLTIP } from "../IssuePrivacyActions";
 import type { ShareSheetImplicitPrincipal } from "../IssueShareSheet";
@@ -51,26 +54,18 @@ export function IssuePrivacySection({
 
   const isPrivate = issue.visibility === "private";
 
-  const { data: boardAccess } = useQuery({
-    queryKey: queryKeys.access.currentBoardAccess,
-    queryFn: () =>
-      typeof accessApi.getCurrentBoardAccess === "function"
-        ? accessApi.getCurrentBoardAccess()
-        : Promise.resolve(undefined),
-    enabled: Boolean(companyId),
-  });
+  const { data: boardAccess } = useQuery(
+    currentBoardAccessQueryOptions({ enabled: Boolean(currentUserId) }),
+  );
 
   const canManage = canManageIssuePrivacy(issue, currentUserId ?? null, boardAccess);
 
-  const grantsQuery = useQuery({
-    queryKey: queryKeys.issues.accessGrants(issue.id),
-    queryFn: () => issuesApi.listAccessGrants(issue.id),
-    enabled:
-      canManage &&
-      isPrivate &&
-      isPanelSurfaceVisible &&
-      typeof issuesApi.listAccessGrants === "function",
-  });
+  const grantsQuery = useQuery(
+    issueAccessGrantsQueryOptions({
+      issueId: issue.id,
+      enabled: canManage && isPrivate && isPanelSurfaceVisible,
+    }),
+  );
   const grantsView = useQueryView(grantsQuery);
 
   const constraintsQuery = useQuery({
