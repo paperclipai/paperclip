@@ -1,5 +1,13 @@
-import type { Db } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import { externalObjects, type Db } from "@paperclipai/db";
 import { createGitHubExternalObjectProvider, type GitHubExternalObjectProviderOptions } from "./github-external-object-provider.js";
+import type { ExternalObjectResolverSnapshot } from "./external-objects.js";
+
+export type PullRequestMergeCacheMode = "default" | "terminal_only" | "bypass";
+
+export interface PullRequestMergeResolverOptions extends GitHubExternalObjectProviderOptions {
+  cacheMode?: PullRequestMergeCacheMode;
+}
 
 export type GitHubPullRequestReference = {
   host: "github.com";
@@ -88,47 +96,272 @@ function readRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-export function createPullRequestMergeDetailsResolver(db: Db, options?: GitHubExternalObjectProviderOptions): PullRequestMergeDetailsResolver {
+const sharedPullRequestDetailsInFlight = new WeakMap<object, Map<string, Promise<PullRequestMergeDetails>>>();
+
+function getSharedPullRequestDetailsInFlight(db: Db): Map<string, Promise<PullRequestMergeDetails>> | null {
+  if (db === null || typeof db !== "object") return null;
+  let map = sharedPullRequestDetailsInFlight.get(db);
+  if (!map) {
+    map = new Map<string, Promise<PullRequestMergeDetails>>();
+    sharedPullRequestDetailsInFlight.set(db, map);
+  }
+  return map;
+}
+
+function canQueryExternalObjects(db: Db): boolean {
+  return db !== null
+    && typeof db === "object"
+    && typeof (db as { select?: unknown }).select === "function"
+    && typeof (db as { insert?: unknown }).insert === "function";
+}
+
+function pullRequestExternalId(reference: GitHubPullRequestReference): string {
+  return `${reference.owner.toLowerCase()}/${reference.repo.toLowerCase()}#pull/${reference.number}`;
+}
+
+function detailsFromStatusAndData(
+  statusKey: string | null | undefined,
+  data: Record<string, unknown> | null,
+): PullRequestMergeDetails {
+  const workProductState = statusKey === "open" || statusKey === "draft" || statusKey === "merged" || statusKey === "closed"
+    ? statusKey
+    : statusKey === "queued"
+      ? "open"
+      : undefined;
+  return {
+    state: statusKey === "merged" || data?.merged === true
+      ? "merged"
+      : statusKey === "open" || statusKey === "draft" || statusKey === "closed" || statusKey === "queued"
+        ? "open"
+        : "unknown",
+    headRef: typeof data?.headRef === "string" ? data.headRef : null,
+    headSha: typeof data?.headSha === "string" ? data.headSha : null,
+    ...(workProductState ? { workProductState } : {}),
+    draft: data?.draft === true,
+    baseRef: typeof data?.baseRef === "string" ? data.baseRef : null,
+    additions: typeof data?.additions === "number" ? data.additions : null,
+    deletions: typeof data?.deletions === "number" ? data.deletions : null,
+    changedFiles: typeof data?.changedFiles === "number" ? data.changedFiles : null,
+  };
+}
+
+async function readCachedPullRequestObject(db: Db, companyId: string, externalId: string) {
+  try {
+    const rows = await db
+      .select()
+      .from(externalObjects)
+      .where(and(
+        eq(externalObjects.companyId, companyId),
+        eq(externalObjects.providerKey, "github"),
+        eq(externalObjects.objectType, "pull_request"),
+        eq(externalObjects.externalId, externalId),
+      ))
+      .limit(1);
+    return rows[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeBackPullRequestSnapshot(
+  db: Db,
+  companyId: string,
+  externalId: string,
+  canonicalUrl: string,
+  snapshot: ExternalObjectResolverSnapshot,
+  now: Date,
+): Promise<void> {
+  const ttlSeconds = Math.max(1, snapshot.ttlSeconds ?? 300);
+  const isTerminal = snapshot.isTerminal ?? false;
+  const nextRefreshAt = isTerminal ? null : new Date(now.getTime() + ttlSeconds * 1000);
+  try {
+    await db
+      .insert(externalObjects)
+      .values({
+        companyId,
+        providerKey: "github",
+        objectType: "pull_request",
+        externalId,
+        sanitizedCanonicalUrl: canonicalUrl,
+        displayKey: snapshot.displayKey ?? null,
+        iconKey: snapshot.iconKey ?? "github",
+        displayTitle: snapshot.displayTitle ?? null,
+        statusKey: snapshot.statusKey ?? null,
+        statusLabel: snapshot.statusLabel ?? null,
+        statusIconKey: snapshot.statusIconKey ?? null,
+        statusCategory: snapshot.statusCategory,
+        statusTone: snapshot.statusTone,
+        liveness: "fresh",
+        isTerminal,
+        data: snapshot.data ?? {},
+        remoteVersion: snapshot.remoteVersion ?? null,
+        etag: snapshot.etag ?? null,
+        lastResolvedAt: now,
+        lastChangedAt: now,
+        lastErrorAt: null,
+        lastErrorCode: null,
+        lastErrorMessage: null,
+        nextRefreshAt,
+        refreshStartedAt: null,
+        refreshToken: null,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: [
+          externalObjects.companyId,
+          externalObjects.providerKey,
+          externalObjects.objectType,
+          externalObjects.externalId,
+        ],
+        set: {
+          sanitizedCanonicalUrl: canonicalUrl,
+          displayKey: snapshot.displayKey ?? null,
+          iconKey: snapshot.iconKey ?? "github",
+          displayTitle: snapshot.displayTitle ?? null,
+          statusKey: snapshot.statusKey ?? null,
+          statusLabel: snapshot.statusLabel ?? null,
+          statusIconKey: snapshot.statusIconKey ?? null,
+          statusCategory: snapshot.statusCategory,
+          statusTone: snapshot.statusTone,
+          liveness: "fresh",
+          isTerminal,
+          data: snapshot.data ?? {},
+          remoteVersion: snapshot.remoteVersion ?? null,
+          etag: snapshot.etag ?? null,
+          lastResolvedAt: now,
+          lastErrorAt: null,
+          lastErrorCode: null,
+          lastErrorMessage: null,
+          nextRefreshAt,
+          refreshStartedAt: null,
+          refreshToken: null,
+          updatedAt: now,
+        },
+      });
+  } catch {
+    // Cache write-back is best-effort and must not fail the caller's read.
+  }
+}
+
+async function touchNotModifiedPullRequestObject(
+  db: Db,
+  objectId: string,
+  companyId: string,
+  etag: string | null | undefined,
+  ttlSeconds: number | undefined,
+  isTerminal: boolean,
+  now: Date,
+): Promise<void> {
+  const nextRefreshAt = isTerminal ? null : new Date(now.getTime() + Math.max(1, ttlSeconds ?? 300) * 1000);
+  try {
+    await db
+      .update(externalObjects)
+      .set({
+        ...(etag !== undefined ? { etag } : {}),
+        liveness: "fresh",
+        lastResolvedAt: now,
+        lastErrorAt: null,
+        lastErrorCode: null,
+        lastErrorMessage: null,
+        nextRefreshAt,
+        updatedAt: now,
+      })
+      .where(and(eq(externalObjects.id, objectId), eq(externalObjects.companyId, companyId)));
+  } catch {
+    // Best-effort cache touch.
+  }
+}
+
+export function createPullRequestMergeDetailsResolver(db: Db, options?: PullRequestMergeResolverOptions): PullRequestMergeDetailsResolver {
   const resolver = createGitHubExternalObjectProvider(db, options).resolvers
     .find((candidate) => candidate.objectType === "pull_request") ?? null;
+  const hasCustomCredentials = Boolean(options?.credentialProvider || options?.tokenProvider);
+  const cacheMode: PullRequestMergeCacheMode = options?.cacheMode ?? (hasCustomCredentials ? "bypass" : "default");
+  const canUseDbCache = canQueryExternalObjects(db) && cacheMode !== "bypass";
+  const canWriteBack = canUseDbCache && !hasCustomCredentials && cacheMode === "default";
+  const inFlight = !hasCustomCredentials && !options?.fetch && cacheMode === "default"
+    ? getSharedPullRequestDetailsInFlight(db)
+    : null;
 
-  return async (companyId, reference, signal) => {
+  async function resolveUncoalesced(
+    companyId: string,
+    reference: GitHubPullRequestReference,
+    signal?: AbortSignal,
+  ): Promise<PullRequestMergeDetails> {
     if (!resolver) return { state: "unknown", headRef: null, headSha: null };
+    const externalId = pullRequestExternalId(reference);
+    const canonicalUrl = `https://github.com/${reference.owner}/${reference.repo}/pull/${reference.number}`;
+    const now = new Date();
+
+    const cached = canUseDbCache ? await readCachedPullRequestObject(db, companyId, externalId) : null;
+    if (cached) {
+      const cachedData = readRecord(cached.data);
+      const isMerged = cached.statusKey === "merged" || cachedData?.merged === true;
+      if (cacheMode === "terminal_only") {
+        if (isMerged) {
+          return detailsFromStatusAndData(cached.statusKey, cachedData);
+        }
+      } else {
+        const isTerminalPr = cached.isTerminal && (cached.statusKey === "merged" || cached.statusKey === "closed");
+        const isFresh = cached.liveness === "fresh" && cached.nextRefreshAt !== null && cached.nextRefreshAt > now;
+        if (isTerminalPr || isFresh) {
+          return detailsFromStatusAndData(cached.statusKey, cachedData);
+        }
+      }
+    }
+
     const result = await resolver.resolve({
       companyId,
       signal,
       object: {
         externalId: `${reference.owner}/${reference.repo}#pull/${reference.number}`,
-        sanitizedCanonicalUrl: `https://github.com/${reference.owner}/${reference.repo}/pull/${reference.number}`,
-      } as never,
+        sanitizedCanonicalUrl: canonicalUrl,
+        ...(cached && !hasCustomCredentials ? {
+          etag: cached.etag,
+          lastResolvedAt: cached.lastResolvedAt,
+          statusKey: cached.statusKey,
+        } : {}),
+      },
     });
-    if (!result.ok) return { state: "unknown", headRef: null, headSha: null };
-    const data = readRecord(result.snapshot.data);
-    const statusKey = result.snapshot.statusKey;
-    const workProductState = statusKey === "open" || statusKey === "draft" || statusKey === "merged" || statusKey === "closed"
-      ? statusKey
-      : statusKey === "queued"
-        ? "open"
-        : undefined;
-    return {
-      state: statusKey === "merged" || data?.merged === true
-        ? "merged"
-        : statusKey === "open" || statusKey === "draft" || statusKey === "closed" || statusKey === "queued"
-          ? "open"
-          : "unknown",
-      headRef: typeof data?.headRef === "string" ? data.headRef : null,
-      headSha: typeof data?.headSha === "string" ? data.headSha : null,
-      ...(workProductState ? { workProductState } : {}),
-      draft: data?.draft === true,
-      baseRef: typeof data?.baseRef === "string" ? data.baseRef : null,
-      additions: typeof data?.additions === "number" ? data.additions : null,
-      deletions: typeof data?.deletions === "number" ? data.deletions : null,
-      changedFiles: typeof data?.changedFiles === "number" ? data.changedFiles : null,
-    };
+    if (!result.ok) {
+      if (cached && cacheMode === "default") {
+        const cachedData = readRecord(cached.data);
+        if (cached.statusKey && cached.statusKey !== "not_found") {
+          return detailsFromStatusAndData(cached.statusKey, cachedData);
+        }
+      }
+      return { state: "unknown", headRef: null, headSha: null };
+    }
+    if ("notModified" in result && result.notModified) {
+      if (cached) {
+        if (canWriteBack) {
+          await touchNotModifiedPullRequestObject(db, cached.id, companyId, result.etag, result.ttlSeconds, cached.isTerminal, now);
+        }
+        return detailsFromStatusAndData(cached.statusKey, readRecord(cached.data));
+      }
+      return { state: "unknown", headRef: null, headSha: null };
+    }
+
+    if (canWriteBack && result.snapshot.statusKey !== "not_found") {
+      await writeBackPullRequestSnapshot(db, companyId, externalId, canonicalUrl, result.snapshot, now);
+    }
+    return detailsFromStatusAndData(result.snapshot.statusKey, readRecord(result.snapshot.data));
+  }
+
+  return async (companyId, reference, signal) => {
+    if (!inFlight) return resolveUncoalesced(companyId, reference, signal);
+    const key = `${companyId}\u0000${pullRequestExternalId(reference)}`;
+    const existing = inFlight.get(key);
+    if (existing) return existing;
+    const promise = resolveUncoalesced(companyId, reference, signal).finally(() => {
+      if (inFlight.get(key) === promise) inFlight.delete(key);
+    });
+    inFlight.set(key, promise);
+    return promise;
   };
 }
 
-export function createPullRequestMergeStateResolver(db: Db, options?: GitHubExternalObjectProviderOptions): PullRequestMergeStateResolver {
+export function createPullRequestMergeStateResolver(db: Db, options?: PullRequestMergeResolverOptions): PullRequestMergeStateResolver {
   const resolveDetails = createPullRequestMergeDetailsResolver(db, options);
   return async (companyId, reference, signal) => (await resolveDetails(companyId, reference, signal)).state;
 }

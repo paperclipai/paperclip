@@ -77,7 +77,8 @@ export interface ExternalObjectResolverSnapshot {
 }
 
 export type ExternalObjectResolveResult =
-  | { ok: true; snapshot: ExternalObjectResolverSnapshot }
+  | { ok: true; notModified?: false; snapshot: ExternalObjectResolverSnapshot }
+  | { ok: true; notModified: true; etag?: string | null; ttlSeconds?: number }
   | {
       ok: false;
       liveness: Extract<ExternalObjectLivenessState, "auth_required" | "rate_limited" | "unreachable">;
@@ -229,6 +230,51 @@ const DEFAULT_REFRESH_TTL_SECONDS = 300;
 const DEFAULT_RETRY_AFTER_SECONDS = 300;
 const DEFAULT_REFRESH_LEASE_SECONDS = 300;
 const REFRESH_LEASE_RENEW_INTERVAL_MS = 60_000;
+const MAX_AUTH_REQUIRED_BACKOFF_SECONDS = 4 * 3_600;
+const MAX_UNREACHABLE_BACKOFF_SECONDS = 3_600;
+const STALE_UNCHANGED_ONE_DAY_MS = 24 * 60 * 60_000;
+const STALE_UNCHANGED_SEVEN_DAYS_MS = 7 * 24 * 60 * 60_000;
+const STALE_UNCHANGED_MEDIUM_TTL_SECONDS = 15 * 60;
+const STALE_UNCHANGED_LONG_TTL_SECONDS = 60 * 60;
+
+export function computeFailureBackoffSeconds(
+  object: Pick<ExternalObjectRecord, "liveness" | "lastErrorAt" | "nextRefreshAt">,
+  result: { liveness: "auth_required" | "rate_limited" | "unreachable"; retryAfterSeconds?: number },
+): number {
+  const baseSeconds = Math.max(1, result.retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SECONDS);
+  if (result.liveness === "rate_limited") return baseSeconds;
+  const maxSeconds = result.liveness === "auth_required"
+    ? MAX_AUTH_REQUIRED_BACKOFF_SECONDS
+    : MAX_UNREACHABLE_BACKOFF_SECONDS;
+  if (object.liveness !== result.liveness || !object.lastErrorAt || !object.nextRefreshAt) {
+    return Math.min(maxSeconds, baseSeconds);
+  }
+  const previousSeconds = Math.round((object.nextRefreshAt.getTime() - object.lastErrorAt.getTime()) / 1000);
+  if (!Number.isFinite(previousSeconds) || previousSeconds < baseSeconds) {
+    return Math.min(maxSeconds, baseSeconds);
+  }
+  return Math.min(maxSeconds, Math.max(baseSeconds, previousSeconds * 2));
+}
+
+export function computeResolvedTtlSeconds(
+  object: Pick<ExternalObjectRecord, "lastChangedAt" | "createdAt">,
+  baseTtlSeconds: number,
+  changed: boolean,
+  now: Date,
+): number {
+  const base = Math.max(1, baseTtlSeconds);
+  if (changed) return base;
+  const baseline = object.lastChangedAt ?? object.createdAt;
+  if (!baseline) return base;
+  const unchangedMs = now.getTime() - baseline.getTime();
+  if (unchangedMs >= STALE_UNCHANGED_SEVEN_DAYS_MS) {
+    return Math.max(base, STALE_UNCHANGED_LONG_TTL_SECONDS);
+  }
+  if (unchangedMs >= STALE_UNCHANGED_ONE_DAY_MS) {
+    return Math.max(base, STALE_UNCHANGED_MEDIUM_TTL_SECONDS);
+  }
+  return base;
+}
 
 type RefreshScope = { companyId: string; objectId?: string; identity?: ExternalObjectRefreshIdentity };
 type RefreshDeadline = { id: string; companyId: string; dueAt: number; providerKey: string; objectType: string; externalId: string };
@@ -566,10 +612,24 @@ export function externalObjectService(
     return and(
       refreshableObjectWhere(), isNotNull(externalObjects.nextRefreshAt),
       supported.length ? or(...supported) : sql`false`,
-      exists(database.select({ id: externalObjectMentions.id }).from(externalObjectMentions).where(and(
-        eq(externalObjectMentions.companyId, externalObjects.companyId),
-        eq(externalObjectMentions.objectId, externalObjects.id),
-      ))),
+      exists(
+        database
+          .select({ id: externalObjectMentions.id })
+          .from(externalObjectMentions)
+          .innerJoin(
+            issues,
+            and(
+              eq(issues.id, externalObjectMentions.sourceIssueId),
+              eq(issues.companyId, externalObjectMentions.companyId),
+            ),
+          )
+          .where(and(
+            eq(externalObjectMentions.companyId, externalObjects.companyId),
+            eq(externalObjectMentions.objectId, externalObjects.id),
+            not(inArray(issues.status, ["done", "cancelled"])),
+            isNull(issues.hiddenAt),
+          )),
+      ),
     )!;
   }
 
@@ -1106,13 +1166,14 @@ export function externalObjectService(
       // terminal. Clear a previous terminal verdict so the object keeps being
       // scheduled for automatic refresh and self-heals (e.g. a GitHub "not
       // found" that later resolves once repo access improves).
+      const retryAfterSeconds = computeFailureBackoffSeconds(object, result);
       const [updated] = await persistRefresh(object, refreshToken, {
           liveness: result.liveness,
           isTerminal: false,
           lastErrorAt: now,
           lastErrorCode: result.errorCode,
           lastErrorMessage: sanitizeErrorMessage(result.errorMessage),
-          nextRefreshAt: addSeconds(now, result.retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SECONDS),
+          nextRefreshAt: addSeconds(now, retryAfterSeconds),
           refreshStartedAt: null,
           refreshToken: null,
           updatedAt: now,
@@ -1126,7 +1187,54 @@ export function externalObjectService(
       return { object: toObjectPayload(updated ?? object, now), refreshed: true, reason: result.liveness };
     }
 
+    if ("notModified" in result && result.notModified) {
+      const ttlSeconds = computeResolvedTtlSeconds(
+        object,
+        result.ttlSeconds ?? DEFAULT_REFRESH_TTL_SECONDS,
+        false,
+        now,
+      );
+      const [updated] = await persistRefresh(object, refreshToken, {
+        etag: result.etag ?? object.etag,
+        liveness: "fresh" as ExternalObjectLivenessState,
+        lastResolvedAt: now,
+        lastErrorAt: null,
+        lastErrorCode: null,
+        lastErrorMessage: null,
+        nextRefreshAt: object.isTerminal ? null : addSeconds(now, ttlSeconds),
+        refreshStartedAt: null,
+        refreshToken: null,
+        updatedAt: now,
+      }, input.scheduled, pluginResolution?.pluginId);
+      if (!updated) return refreshSupersededResult(object, now);
+      const next = updated ?? object;
+      if (object.liveness !== "fresh") {
+        publishLiveEvent({
+          companyId: object.companyId,
+          type: "external_object.updated",
+          payload: { objectId: object.id, statusCategory: next.statusCategory, liveness: next.liveness },
+        });
+      }
+      return { object: toObjectPayload(next, now), refreshed: true, reason: "resolved" as const };
+    }
+
     const snapshot = result.snapshot;
+    const candidateNext = {
+      ...object,
+      statusKey: snapshot.statusKey ?? object.statusKey,
+      statusLabel: snapshot.statusLabel ?? object.statusLabel,
+      statusIconKey: snapshot.statusIconKey ?? object.statusIconKey,
+      statusCategory: snapshot.statusCategory,
+      statusTone: snapshot.statusTone,
+      isTerminal: snapshot.isTerminal ?? object.isTerminal,
+    };
+    const changed = objectChanged(object, candidateNext);
+    const ttlSeconds = computeResolvedTtlSeconds(
+      object,
+      snapshot.ttlSeconds ?? DEFAULT_REFRESH_TTL_SECONDS,
+      changed,
+      now,
+    );
     const patch = {
       displayKey: snapshot.displayKey ?? object.displayKey,
       iconKey: snapshot.iconKey ?? object.iconKey,
@@ -1145,14 +1253,14 @@ export function externalObjectService(
       lastErrorAt: null,
       lastErrorCode: null,
       lastErrorMessage: null,
-      nextRefreshAt: addSeconds(now, snapshot.ttlSeconds ?? DEFAULT_REFRESH_TTL_SECONDS),
+      nextRefreshAt: addSeconds(now, ttlSeconds),
       refreshStartedAt: null,
       refreshToken: null,
       updatedAt: now,
     };
     const [updated] = await persistRefresh(object, refreshToken, {
           ...patch,
-          lastChangedAt: objectChanged(object, { ...object, ...patch }) ? now : object.lastChangedAt,
+          lastChangedAt: changed ? now : object.lastChangedAt,
         }, input.scheduled, pluginResolution?.pluginId);
     if (!updated) return refreshSupersededResult(object, now);
     const next = updated ?? object;
