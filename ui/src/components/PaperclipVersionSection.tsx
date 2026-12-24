@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
-import { healthApi } from "@/api/health";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -16,7 +15,7 @@ import {
 } from "@/components/ui/dialog";
 import { NativeSelect } from "@/components/ui/select";
 import { copyTextToClipboard } from "@/lib/clipboard";
-import { queryKeys } from "@/lib/queryKeys";
+import { healthQueryOptions } from "@/lib/health-query";
 
 const updateGuide = "https://docs.paperclip.ing/how-to/update-paperclip/";
 const foregroundRestart = "If you run Paperclip in the foreground, stop it after updating and start it again with paperclipai run using the same options.";
@@ -93,7 +92,7 @@ async function fetchLatestStable(): Promise<string> {
 }
 
 export function PaperclipVersionSection() {
-  const health = useQuery({ queryKey: queryKeys.health, queryFn: healthApi.get });
+  const health = useQuery(healthQueryOptions());
   const runningVersion = health.data?.version;
   const latest = useMutation({ mutationFn: fetchLatestStable });
   const stableVersion = latest.data;
