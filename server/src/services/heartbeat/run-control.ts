@@ -1,4 +1,4 @@
-import { textAsUuid } from "../../database-id-filter.js";
+import { inTextArray, inUuidArray, isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
 import { preparedStatement } from "../prepared-statements.js";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
@@ -1633,11 +1633,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     return rows.map((row) => row.id);
   }
 
+  type TeamBudgetScopeTargets = { agentIds: string[]; projectIds: string[] };
+
   async function resolveTeamBudgetScopeTargets(
     companyId: string,
     teamId: string,
     database: Db = db,
-  ): Promise<{ agentIds: string[]; projectIds: string[] }> {
+  ): Promise<TeamBudgetScopeTargets> {
     const [memberAgents, ownedAgents, ownedProjects] = await Promise.all([
       database
         .select({ subjectId: teamMembers.subjectId })
@@ -1659,7 +1661,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         .where(and(eq(projects.companyId, companyId), eq(projects.ownerTeamId, teamId))),
     ]);
     return {
-      agentIds: [...new Set([...memberAgents.map((r) => r.subjectId), ...ownedAgents.map((r) => r.id)])],
+      agentIds: [...new Set([...memberAgents.map((r) => r.subjectId), ...ownedAgents.map((r) => r.id)])].filter(
+        isCanonicalUuid,
+      ),
       projectIds: [...new Set(ownedProjects.map((r) => r.id))],
     };
   }
@@ -1669,16 +1673,16 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     teamId: string,
     createdBefore?: Date,
     database: Db = db,
+    preloadedTargets?: TeamBudgetScopeTargets,
   ) {
-    const { agentIds, projectIds } = await resolveTeamBudgetScopeTargets(companyId, teamId, database);
+    const { agentIds, projectIds } =
+      preloadedTargets ?? (await resolveTeamBudgetScopeTargets(companyId, teamId, database));
     if (agentIds.length === 0 && projectIds.length === 0) return [];
     const runIssueId = sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`;
     const effectiveProjectId = sql<string | null>`coalesce(${heartbeatRuns.contextSnapshot} ->> 'projectId', ${issues.projectId}::text)`;
     const scopePredicates = [
-      ...(agentIds.length > 0 ? [inArray(heartbeatRuns.agentId, agentIds)] : []),
-      ...(projectIds.length > 0
-        ? [sql`${effectiveProjectId} in (${sql.join(projectIds.map((id) => sql`${id}`), sql`, `)})`]
-        : []),
+      ...(agentIds.length > 0 ? [inUuidArray(heartbeatRuns.agentId, agentIds)] : []),
+      ...(projectIds.length > 0 ? [inTextArray(effectiveProjectId, projectIds)] : []),
     ];
     const rows = await database
       .selectDistinctOn([heartbeatRuns.id], { id: heartbeatRuns.id })
@@ -1705,16 +1709,16 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     companyId: string,
     teamId: string,
     database: Db = db,
+    preloadedTargets?: TeamBudgetScopeTargets,
   ) {
-    const { agentIds, projectIds } = await resolveTeamBudgetScopeTargets(companyId, teamId, database);
+    const { agentIds, projectIds } =
+      preloadedTargets ?? (await resolveTeamBudgetScopeTargets(companyId, teamId, database));
     if (agentIds.length === 0 && projectIds.length === 0) return [];
     const wakeIssueId = sql<string | null>`${agentWakeupRequests.payload} ->> 'issueId'`;
     const effectiveProjectId = sql<string | null>`coalesce(${agentWakeupRequests.payload} ->> 'projectId', ${issues.projectId}::text)`;
     const scopePredicates = [
-      ...(agentIds.length > 0 ? [inArray(agentWakeupRequests.agentId, agentIds)] : []),
-      ...(projectIds.length > 0
-        ? [sql`${effectiveProjectId} in (${sql.join(projectIds.map((id) => sql`${id}`), sql`, `)})`]
-        : []),
+      ...(agentIds.length > 0 ? [inUuidArray(agentWakeupRequests.agentId, agentIds)] : []),
+      ...(projectIds.length > 0 ? [inTextArray(effectiveProjectId, projectIds)] : []),
     ];
     const rows = await database
       .selectDistinctOn([agentWakeupRequests.id], { id: agentWakeupRequests.id })
@@ -1740,6 +1744,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
   async function cancelPendingWakeupsForBudgetScope(
     scope: BudgetEnforcementScope,
     tx: Db,
+    teamTargets?: TeamBudgetScopeTargets,
   ) {
     const now = new Date();
     let wakeupIds: string[] = [];
@@ -1774,6 +1779,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         scope.companyId,
         scope.scopeId,
         tx,
+        teamTargets,
       );
     } else {
       wakeupIds = await listProjectScopedWakeupIds(
@@ -2572,7 +2578,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     };
   }
 
-  async function stopBrowserSessionsForBudgetScope(tx: Db, scope: BudgetEnforcementScope) {
+  async function stopBrowserSessionsForBudgetScope(
+    tx: Db,
+    scope: BudgetEnforcementScope,
+    preloadedTeamTargets?: TeamBudgetScopeTargets,
+  ) {
     // Browser work can outlive its terminal parent run. Its admitted project
     // snapshot remains authoritative even if the task moves to another project.
     const activeHold = sql`(select ${browserUseRuns.result}->'paperclipBudgetHold'
@@ -2586,13 +2596,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         where ${issues.id} = ${browserUseSessions.issueId} and ${issues.companyId} = ${scope.companyId}) end`;
     let teamScopeFilter: ReturnType<typeof or> | undefined;
     if (scope.scopeType === "team") {
-      const { agentIds, projectIds } = await resolveTeamBudgetScopeTargets(scope.companyId, scope.scopeId, tx);
+      const { agentIds, projectIds } =
+        preloadedTeamTargets ?? (await resolveTeamBudgetScopeTargets(scope.companyId, scope.scopeId, tx));
       if (agentIds.length === 0 && projectIds.length === 0) return;
       const predicates = [
-        ...(agentIds.length > 0 ? [inArray(browserUseSessions.agentId, agentIds)] : []),
-        ...(projectIds.length > 0
-          ? [sql`${project} in (${sql.join(projectIds.map((id) => sql`${id}`), sql`, `)})`]
-          : []),
+        ...(agentIds.length > 0 ? [inUuidArray(browserUseSessions.agentId, agentIds)] : []),
+        ...(projectIds.length > 0 ? [inTextArray(project, projectIds)] : []),
       ];
       teamScopeFilter = or(...predicates);
     }
@@ -2617,12 +2626,16 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const newlyFenced = await withCurrentBudgetEnforcement(db, scope, async (tx) => {
       // Queue admission and every selected run lose authority in this commit,
       // before any provider can delay cancellation delivery.
-      await cancelPendingWakeupsForBudgetScope(scope, tx);
-      await stopBrowserSessionsForBudgetScope(tx, scope);
+      const teamTargets =
+        scope.scopeType === "team"
+          ? await resolveTeamBudgetScopeTargets(scope.companyId, scope.scopeId, tx)
+          : undefined;
+      await cancelPendingWakeupsForBudgetScope(scope, tx, teamTargets);
+      await stopBrowserSessionsForBudgetScope(tx, scope, teamTargets);
       const candidates = scope.scopeType === "project"
         ? await listProjectScopedRunIds(scope.companyId, scope.scopeId, scope.createdBefore, tx)
         : scope.scopeType === "team"
-          ? await listTeamScopedRunIds(scope.companyId, scope.scopeId, scope.createdBefore, tx)
+          ? await listTeamScopedRunIds(scope.companyId, scope.scopeId, scope.createdBefore, tx, teamTargets)
           : await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
             eq(heartbeatRuns.companyId, scope.companyId),
             scope.scopeType === "agent" ? eq(heartbeatRuns.agentId, scope.scopeId) : undefined,

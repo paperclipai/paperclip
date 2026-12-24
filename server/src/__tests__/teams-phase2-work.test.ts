@@ -111,7 +111,6 @@ function headlessActor(
     isInstanceAdmin: false,
     actorProfile: null,
     scopes: null,
-    agentApiKeyId: null,
   };
 }
 
