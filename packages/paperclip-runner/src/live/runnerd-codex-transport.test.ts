@@ -6232,8 +6232,62 @@ it("recovers diagnostics from runnerd.stderr.log and runner-state.json when runn
     const message = (caught as Error).message;
     expect(message).toContain("runner_ingress_unavailable: runnerd exited unexpectedly with code 1:");
     expect(message).toContain("panicked at core/src/main.rs:42");
+    expect(message).toContain("recoverableFailure=runner_panic_exit");
+    expect(message).toContain("lifecycle=failed");
+    expect(message).toContain("last command failed closed");
     expect(message).not.toContain("top-secret-token");
     expect(bundle.evidence().diagnostics.some((line) => line.includes("panicked at core/src/main.rs:42"))).toBe(true);
+    expect(bundle.evidence().diagnostics.some((line) => line.includes("recoverableFailure=runner_panic_exit"))).toBe(true);
+  } finally {
+    await bundle.transport.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("recovers diagnostics from runner-state.json alone and skips oversized state files safely", async () => {
+  const root = await mkdtemp(join(tmpdir(), "runnerd-state-fallback-"));
+  await mkdir(join(root, "diagnostics"), { recursive: true });
+  await mkdir(join(root, "runner"), { recursive: true });
+  await writeFile(
+    join(root, "runner", "runner-state.json"),
+    JSON.stringify({
+      lifecycle: "failed",
+      recoverableFailure: "state_only_failure",
+      diagnostics: ["Bearer another-secret-token detail"],
+    }),
+  );
+  const neverReady = new Promise<void>(() => undefined);
+  const bundle = createCapabilityRunnerdCodexTransport({
+    runnerBinary: resolve(import.meta.dirname, "../../package.json"),
+    stateDirectory: root,
+    runnerProcessLauncher: () => ({
+      child: { pid: undefined, exitCode: null, signalCode: null, kill: () => true },
+      completion: Promise.resolve({ code: 1, signal: null, stdout: "", stderr: "" }),
+      isExitConfirmed: () => true,
+    }),
+    controlPlaneRegistration: async () => ({
+      connection: {
+        mode: "listen",
+        listenAddress: "0.0.0.0",
+        listenPort: 43_130,
+        listenPath: "/api/runner/v1/connect/run-state-only-fallback",
+      },
+      ready: () => neverReady,
+      startupFailureCode: "runner_ingress_unavailable",
+      release: () => undefined,
+    }),
+  });
+  bundle.transport.setServerRequestHandler(async () => ({ success: true, contentItems: [] }));
+  try {
+    const caught = await bundle.transport
+      .request("thread/start", { cwd: tmpdir(), dynamicTools: [] })
+      .catch((error: unknown) => error);
+    expect(caught).toBeInstanceOf(Error);
+    const message = (caught as Error).message;
+    expect(message).toContain("recoverableFailure=state_only_failure");
+    expect(message).toContain("lifecycle=failed");
+    expect(message).toContain("Bearer [REDACTED] detail");
+    expect(message).not.toContain("another-secret-token");
   } finally {
     await bundle.transport.close();
     await rm(root, { recursive: true, force: true });

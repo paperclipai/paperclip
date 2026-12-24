@@ -613,11 +613,12 @@ describe("plugin native Runner ownership", () => {
   });
 
   it.each([
-    { sessionStateAvailable: false, expectReadState: false },
-    { sessionStateAvailable: true, expectReadState: true },
+    { sessionStateAvailable: false, expectReadState: false, identityMismatch: false },
+    { sessionStateAvailable: true, expectReadState: true, identityMismatch: false },
+    { sessionStateAvailable: true, expectReadState: false, identityMismatch: true },
   ] as const)(
-    "captures bounded status and redacted durable state diagnostics in completion stderr on unexpected post-auth stop (sessionStateAvailable=%s)",
-    async ({ sessionStateAvailable, expectReadState }) => {
+    "captures bounded status and redacted durable state diagnostics in completion stderr on unexpected post-auth stop (sessionStateAvailable=$sessionStateAvailable, identityMismatch=$identityMismatch)",
+    async ({ sessionStateAvailable, expectReadState, identityMismatch }) => {
       const actualOutbound = await vi.importActual<typeof import("../../realtime/runner-prp-outbound.js")>("../../realtime/runner-prp-outbound.js");
       const { task } = provider();
       const perform = task.getMockImplementation()!;
@@ -633,9 +634,10 @@ describe("plugin native Runner ownership", () => {
             state: {
               schema: "paperclip.runner.durable.state.v1",
               ...launchSpec().nativeRunner!.identity,
+              ...(identityMismatch ? { runId: "foreign-run-id" } : {}),
               lifecycle: "failed",
-              recoverableFailure: "transport_reconnect_grace_exceeded",
-              diagnostics: ["runnerd panicked: Authorization: Bearer secret-token-value"],
+              recoverableFailure: identityMismatch ? "foreign_failure" : "transport_reconnect_grace_exceeded",
+              diagnostics: [identityMismatch ? "foreign-diagnostic" : "runnerd panicked: Authorization: Bearer secret-token-value"],
               outbox: [],
             },
           };
@@ -678,7 +680,11 @@ describe("plugin native Runner ownership", () => {
         expect(result.stderr).toContain("phase=failed");
         expect(result.stderr).toContain("exitCode=1");
         expect(result.stderr).toContain(`sessionStateAvailable=${sessionStateAvailable}`);
-        if (expectReadState) {
+        if (identityMismatch) {
+          expect(result.stderr).toContain("durableState=identity_mismatch");
+          expect(result.stderr).not.toContain("foreign_failure");
+          expect(result.stderr).not.toContain("foreign-diagnostic");
+        } else if (expectReadState) {
           expect(result.stderr).toContain("lifecycle=failed");
           expect(result.stderr).toContain("transport_reconnect_grace_exceeded");
           expect(result.stderr).toContain("runnerd panicked:");

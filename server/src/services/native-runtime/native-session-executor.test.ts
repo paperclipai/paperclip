@@ -19224,13 +19224,31 @@ describe("native session bounded recovery", () => {
     },
   );
 
-  it("stops same-run exact_checkpoint_resume retries when runnerd exits mid-turn on a plugin task with an unrecoverable notification transport failure", async () => {
+  it.each([
+    {
+      label: "non-recoverable notification_transport_failed on local target",
+      pluginSandbox: false,
+      failure: new NativeProviderTerminalFailure(
+        "notification_transport_failed",
+        false,
+        "Notification transport failed closed: native_runner_process_exited: runnerd exited unexpectedly with code 1",
+      ),
+      expectExactResumeAllowed: false,
+    },
+    {
+      label: "recoverable runner exit on remote plugin sandbox target",
+      pluginSandbox: true,
+      failure: new Error("native_runner_process_exited: runnerd exited unexpectedly with code 1"),
+      expectExactResumeAllowed: false,
+    },
+    {
+      label: "recoverable runner exit on local non-plugin target",
+      pluginSandbox: false,
+      failure: new Error("native_runner_process_exited: runnerd exited unexpectedly with code 1"),
+      expectExactResumeAllowed: true,
+    },
+  ])("handles mid-turn runner exits cleanly (%s)", async ({ pluginSandbox, failure, expectExactResumeAllowed }) => {
     const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
-    const failure = new NativeProviderTerminalFailure(
-      "notification_transport_failed",
-      false,
-      "Notification transport failed closed: native_runner_process_exited: runnerd exited unexpectedly with code 1",
-    );
     state.execute.mockReset().mockRejectedValueOnce(failure);
     state.upsertRecoveryAction.mockReset().mockResolvedValue({});
     const priorEvent = {
@@ -19261,33 +19279,55 @@ describe("native session bounded recovery", () => {
           db,
           execution,
           runnerInstanceId: "runner",
-          runnerExecutionTarget: {
-            kind: "remote",
-            transport: "sandbox",
-            remoteCwd: ".",
-            leaseId: "lease-1",
-            runnerTask: async () => ({ kind: "status", taskId: "task-1", phase: "failed", executionStopped: true }),
-            sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "task-1" },
-          } as never,
+          ...(pluginSandbox
+            ? {
+                runnerExecutionTarget: {
+                  kind: "remote",
+                  transport: "sandbox",
+                  remoteCwd: ".",
+                  leaseId: "lease-1",
+                  runnerTask: async () => ({ kind: "status", taskId: "task-1", phase: "failed", executionStopped: true }),
+                  sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "task-1" },
+                } as never,
+              }
+            : {}),
         }),
-      ).rejects.toBe(failure);
+      ).rejects.toThrow();
 
-      const finalizationUpdate = updates.find(
-        (entry) => entry.table === nativeRunFinalizations && entry.values.phase === "terminal_failure",
-      )?.values;
-      expect(finalizationUpdate).toMatchObject({
-        phase: "terminal_failure",
-        failureCode: "native_runner_process_exited",
-        nextAttemptAt: null,
-        failureDetail: {
-          recoveryMode: "ambiguous_state",
-          recoverable: false,
-          originalFailureCode: "notification_transport_failed",
-          providerSessionEstablished: true,
-          checkpointExists: true,
-        },
-      });
-      expect(updates.some((entry) => entry.table === nativeRunFinalizations && entry.values.phase === "retryable_failure")).toBe(false);
+      if (expectExactResumeAllowed) {
+        const retryUpdate = updates.find(
+          (entry) => entry.table === nativeRunFinalizations && entry.values.phase === "retryable_failure",
+        )?.values;
+        expect(retryUpdate).toMatchObject({
+          phase: "retryable_failure",
+          failureCode: "native_session_interrupted",
+          failureDetail: {
+            recoveryMode: "exact_checkpoint_resume",
+            recoverable: true,
+            originalFailureCode: "native_runner_process_exited",
+          },
+        });
+      } else {
+        const finalizationUpdate = updates.find(
+          (entry) => entry.table === nativeRunFinalizations && entry.values.phase === "terminal_failure",
+        )?.values;
+        expect(finalizationUpdate).toMatchObject({
+          phase: "terminal_failure",
+          failureCode: "native_runner_process_exited",
+          nextAttemptAt: null,
+          failureDetail: {
+            recoveryMode: "ambiguous_state",
+            recoverable: false,
+            originalFailureCode:
+              failure instanceof NativeProviderTerminalFailure
+                ? "notification_transport_failed"
+                : "native_runner_process_exited",
+            providerSessionEstablished: true,
+            checkpointExists: true,
+          },
+        });
+        expect(updates.some((entry) => entry.table === nativeRunFinalizations && entry.values.phase === "retryable_failure")).toBe(false);
+      }
     } finally {
       service.mockRestore();
     }

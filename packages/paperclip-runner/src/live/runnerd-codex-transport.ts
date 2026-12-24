@@ -37,6 +37,7 @@ import { reapExitedRunnerLineage } from "./runner-lineage-reap.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   appendFileSync,
+  constants as fsConstants,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -49,6 +50,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { open as openAsync } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10369,36 +10371,66 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     );
   }
 
+  async #readPrivateTailText(filePath: string, maxTailBytes: number): Promise<string> {
+    let handle: Awaited<ReturnType<typeof openAsync>> | undefined;
+    try {
+      handle = await openAsync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      const stats = await handle.stat();
+      if (!stats.isFile() || stats.size <= 0) return "";
+      const toRead = Math.min(stats.size, maxTailBytes);
+      const buffer = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await handle.read(buffer, 0, toRead, Math.max(0, stats.size - toRead));
+      return buffer.subarray(0, bytesRead).toString("utf8");
+    } catch {
+      return "";
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
+
+  async #readBoundedPrivateRunnerState(filePath: string, maxBytes: number): Promise<Record<string, unknown> | null> {
+    let handle: Awaited<ReturnType<typeof openAsync>> | undefined;
+    try {
+      handle = await openAsync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      const stats = await handle.stat();
+      if (!stats.isFile() || stats.size <= 0 || stats.size > maxBytes) return null;
+      const buffer = Buffer.allocUnsafe(stats.size);
+      const { bytesRead } = await handle.read(buffer, 0, stats.size, 0);
+      return record(JSON.parse(buffer.subarray(0, bytesRead).toString("utf8")));
+    } catch {
+      return null;
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
+
   async #readExitedRunnerDiagnosticFallback(exitCode: number | null): Promise<string> {
+    const redact = (text: string): string =>
+      redactProviderDiagnostic(
+        redactObservabilityDiagnostic(
+          text,
+          this.options.environment,
+          this.options.observability?.otelConfig,
+        ),
+      );
     const parts: string[] = [];
     const diagnosticsDir = resolve(this.#root, "diagnostics");
     for (const fileName of ["runnerd.stderr.log", "runnerd.process-stderr.log"]) {
       const filePath = resolve(diagnosticsDir, fileName);
-      try {
-        const stats = lstatSync(filePath);
-        if (stats.isSymbolicLink() || !stats.isFile()) continue;
-        const text = readFileSync(filePath, "utf8").trim();
-        if (text) {
-          parts.push(text.slice(-700));
-          break;
-        }
-      } catch {
-        // Diagnostic files are optional on unexpected exits.
+      // Read only a bounded tail via O_NOFOLLOW + fstat and redact before truncating
+      // so secrets spanning a slice boundary cannot remain partially unredacted.
+      const tailText = await this.#readPrivateTailText(filePath, 16_384);
+      const redactedTail = redact(tailText).trim();
+      if (redactedTail) {
+        parts.push(redactedTail.slice(-700));
+        break;
       }
     }
-    let runnerState: Record<string, unknown> | null = null;
     const localStatePath = resolve(
       this.options.runnerStateDirectory ?? resolve(this.#root, "runner"),
       "runner-state.json",
     );
-    try {
-      const stats = lstatSync(localStatePath);
-      if (!stats.isSymbolicLink() && stats.isFile()) {
-        runnerState = record(JSON.parse(readFileSync(localStatePath, "utf8")));
-      }
-    } catch {
-      runnerState = null;
-    }
+    let runnerState = await this.#readBoundedPrivateRunnerState(localStatePath, 1_048_576);
     if (!runnerState && this.options.readRunnerState && exitCode !== null && exitCode !== 0) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
@@ -10436,18 +10468,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (exitCode !== null && exitCode !== 0 && lifecycle) stateParts.push(`lifecycle=${lifecycle}`);
       if (diagnostics.length > 0) stateParts.push(`diagnostics=${diagnostics.join(" | ")}`);
       if (stateParts.length > 0) {
-        parts.push(stateParts.join(" ").slice(-300));
+        parts.push(redact(stateParts.join(" ")).slice(-300));
       }
     }
     const raw = parts.join("; ").trim();
     if (!raw) return "";
-    return redactProviderDiagnostic(
-      redactObservabilityDiagnostic(
-        raw,
-        this.options.environment,
-        this.options.observability?.otelConfig,
-      ),
-    ).slice(-1_000);
+    return redact(raw).slice(-1_000);
   }
 
   #watchRunner(handle: RunnerProcessHandle): void {
@@ -10465,7 +10491,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         const detail =
           result.stderr.trim() ||
           result.stdout.trim() ||
-          (await this.#readExitedRunnerDiagnosticFallback(result.code));
+          (result.code !== 0 || result.signal !== null
+            ? await this.#readExitedRunnerDiagnosticFallback(result.code)
+            : "");
         if (detail) this.#diagnostic(detail.slice(-4_096));
         this.#publish();
         // runnerd exited on its own while the session was still open, without

@@ -13,12 +13,13 @@ import type { NativeExecutionContext } from "./native-execution-context.js";
 import {
   RemoteRunnerRecoveryError,
   attachRemoteRunnerRecoveryDiagnostic,
-  describeExitedRemoteRunner,
-  describeExitedRemoteRunnerReason,
   diagnosticMatchesSettledRunnerExit,
+  formatStoppedPluginTaskCompletionDiagnostic,
+  formatStoppedPluginTaskStatus,
   readRemoteRunnerRecoveryError,
+  readStoppedPluginTaskCompletionDiagnostic,
+  readStoppedPluginTaskDiagnostics,
   runnerStateMatchesSettledExitPolicy,
-  type RemoteRunnerRecoveryDiagnostic,
   type SettledRemoteRunnerExitPolicy,
 } from "./remote-runner-recovery-diagnostics.js";
 
@@ -29,21 +30,6 @@ import {
 
 const RELAUNCH_TICKET_TTL_MS = 60_000;
 
-type PluginRunnerExitedStateRead = "read" | "not_retained" | "not_state" | "identity_mismatch" | "read_failed";
-
-function describeStoppedPluginRunnerTask(
-  status: Extract<PluginEnvironmentTaskResult, { kind: "status" }>,
-  durableState: PluginRunnerExitedStateRead,
-): string {
-  return [
-    "== plugin task status",
-    `phase=${status.phase}`,
-    `exitCode=${status.exitCode ?? "unreported"}`,
-    `sessionStateAvailable=${status.sessionStateAvailable ?? "unreported"}`,
-    `durableState=${durableState}`,
-  ].join("\n");
-}
-
 async function createStoppedPluginRunnerTaskError(
   task: (operation: unknown) => Promise<unknown>,
   identity: unknown,
@@ -52,34 +38,21 @@ async function createStoppedPluginRunnerTaskError(
   settledExitPolicy?: SettledRemoteRunnerExitPolicy,
 ): Promise<unknown> {
   const operation = environmentTaskOperationSchema.parse({ kind: "read_state", identity });
-  let exitedDiagnostics: Partial<RemoteRunnerRecoveryDiagnostic> = {};
-  let durableState: PluginRunnerExitedStateRead = "not_retained";
-  let readStateRecord: Record<string, unknown> | undefined;
-  if (status.sessionStateAvailable === true && operation.kind === "read_state") {
-    try {
-      const result = environmentTaskResultSchema.parse(await task(operation));
-      if (result.kind !== "state") {
-        durableState = "not_state";
-      } else if (!pluginRunnerStateMatchesIdentity(result.state, operation.identity)) {
-        durableState = "identity_mismatch";
-      } else {
-        durableState = "read";
-        readStateRecord = result.state;
-        exitedDiagnostics = {
-          ...describeExitedRemoteRunner(result.state),
-          ...describeExitedRemoteRunnerReason(result.state, redactSensitiveText),
-        };
-      }
-    } catch {
-      // Best-effort diagnostics: keep process_not_running even if state read fails.
-      durableState = "read_failed";
-    }
-  }
+  const { durableState, readStateRecord, exitedDiagnostics } =
+    operation.kind === "read_state"
+      ? await readStoppedPluginTaskDiagnostics({
+          status,
+          readState: () => task(operation),
+          parseStateResult: (raw) => environmentTaskResultSchema.parse(raw),
+          matchesIdentity: (state) => pluginRunnerStateMatchesIdentity(state, operation.identity),
+          redact: redactSensitiveText,
+        })
+      : { durableState: "not_retained" as const, readStateRecord: undefined, exitedDiagnostics: {} };
   const error = new RemoteRunnerRecoveryError({
     stage: "process_verification",
     reason: "process_not_running",
     ...exitedDiagnostics,
-    runnerExitEvidence: describeStoppedPluginRunnerTask(status, durableState),
+    runnerExitEvidence: formatStoppedPluginTaskStatus(status, durableState),
   });
   if (
     settledExitPolicy &&
@@ -371,64 +344,25 @@ export function createPluginRunnerTaskOwner(input: {
     if (result.kind !== "state") throw new Error("Plugin Runner state unavailable");
     return result.state;
   };
-  const formatStoppedStatusDiagnostic = (
-    status: Extract<PluginEnvironmentTaskResult, { kind: "status" }>,
-    durableState: Record<string, unknown> | null,
-  ): string => {
-    const parts = [
-      `plugin task phase=${status.phase}`,
-      `exitCode=${typeof status.exitCode === "number" ? String(status.exitCode) : "unreported"}`,
-      `sessionStateAvailable=${typeof status.sessionStateAvailable === "boolean" ? String(status.sessionStateAvailable) : "unknown"}`,
-    ];
-    if (durableState) {
-      const { runnerLifecycle } = describeExitedRemoteRunner(durableState);
-      const { runnerRecoverableFailure, runnerDiagnostics } = describeExitedRemoteRunnerReason(
-        durableState,
-        redactSensitiveText,
-      );
-      if (runnerLifecycle) parts.push(`lifecycle=${runnerLifecycle}`);
-      if (runnerRecoverableFailure) parts.push(`recoverableFailure=${runnerRecoverableFailure}`);
-      if (runnerDiagnostics?.length) parts.push(`diagnostics=${runnerDiagnostics.join(" | ")}`);
-    }
-    return redactSensitiveText(parts.join(" ")).slice(-1_000);
-  };
-  const readStoppedDiagnosticState = async (
-    status: Extract<PluginEnvironmentTaskResult, { kind: "status" }>,
-  ): Promise<Record<string, unknown> | null> => {
-    if (status.sessionStateAvailable !== true) return null;
-    const identity = submitted ? preparedIdentity : input.priorIdentity ?? preparedIdentity;
-    if (!identity) return null;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const result = await Promise.race([
-        call({
-          kind: "read_state",
-          identity,
-          ...(!submitted && input.resumeFrom ? { resumeFrom: input.resumeFrom } : {}),
-        }),
-        new Promise<null>((resolve) => {
-          timer = setTimeout(() => resolve(null), 1_500);
-          timer.unref?.();
-        }),
-      ]);
-      return result && result.kind === "state" ? result.state : null;
-    } catch {
-      return null;
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-    }
-  };
   const recordStatusState = (state: Extract<PluginEnvironmentTaskResult, { kind: "status" }>) => {
     if (state.executionStopped === true && !stoppedState) {
       stoppedState = state;
       const code = state.exitCode ?? (state.phase === "completed" ? 0 : 1);
-      if (submitted && !stopRequested && !released && state.sessionStateAvailable === true && (state.phase !== "completed" || code !== 0)) {
-        return readStoppedDiagnosticState(state).then((durableState) => {
-          confirmStopped(code, undefined, formatStoppedStatusDiagnostic(state, durableState));
+      const identity = submitted ? preparedIdentity : input.priorIdentity ?? preparedIdentity;
+      if (submitted && !stopRequested && !released && state.sessionStateAvailable === true && identity && (state.phase !== "completed" || code !== 0)) {
+        return readStoppedPluginTaskCompletionDiagnostic({
+          status: state,
+          readStateEnabled: true,
+          readState: () => call({ kind: "read_state", identity, ...(!submitted && input.resumeFrom ? { resumeFrom: input.resumeFrom } : {}) }),
+          parseStateResult: (raw: unknown) => environmentTaskResultSchema.safeParse(raw).data ?? null,
+          matchesIdentity: (durableState: Record<string, unknown>) => pluginRunnerStateMatchesIdentity(durableState, { ...identity }),
+          redact: redactSensitiveText,
+        }).then((diagnostic) => {
+          confirmStopped(code, undefined, diagnostic);
           return state;
         });
       }
-      confirmStopped(code, undefined, formatStoppedStatusDiagnostic(state, null));
+      confirmStopped(code, undefined, formatStoppedPluginTaskCompletionDiagnostic({ status: state, exitedDiagnostics: {}, durableState: "not_retained", redact: redactSensitiveText }));
     }
     return state;
   };

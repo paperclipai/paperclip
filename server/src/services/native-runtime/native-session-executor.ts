@@ -17937,11 +17937,15 @@ async function executePaperclipNativeSessionAttempt(
         bootstrap,
       });
       // An unexpected runner exit after a provider session is established cannot
-      // resume via same-run exact_checkpoint_resume when the failure itself is
-      // non-recoverable (`scheduled-resume-continuation` refuses it) or on a
-      // plugin task whose fresh retry lease has no confirmed retained
-      // checkpoint (`checkpoint_status_unconfirmed`). Fail closed at Attempt 1
-      // instead of scheduling a doomed Attempt 2 sandbox acquisition.
+      // be resumed via same-run exact_checkpoint_resume when either:
+      // 1. The failure itself is non-recoverable (`scheduled-resume-continuation`
+      //    refuses `recoverable: false`), OR
+      // 2. The target is a remote plugin sandbox (`scheduled-resume-continuation`
+      //    refuses `remote_target`, and same-run resume releases the dead task
+      //    and provisions a fresh lease without a retained suspended checkpoint,
+      //    causing `checkpoint_status_unconfirmed`).
+      // Fail closed as ambiguous_state at Attempt 1 instead of scheduling a
+      // doomed Attempt 2.
       const isPluginSandboxTarget =
         input.runnerExecutionTarget?.kind === "remote" &&
         input.runnerExecutionTarget.transport === "sandbox" &&
