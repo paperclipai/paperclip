@@ -4048,10 +4048,11 @@ export class PaperclipRunnerToolAuthority {
       const runTrust = resolveCoreTrustPreset({ ...taskSources,
         run: { companyId: this.binding.companyId, executionPolicy: context.run.contextSnapshot?.executionPolicy } });
       // The woken run carries no human request, so only a task the boundary
-      // itself covers may wake. A human-directed exception would fail setup.
+      // itself covers may schedule a wake. A human-directed exception would
+      // fail setup. Clearing schedules no wake, so it keeps the ownership check.
       const wakeKeepsTrust = taskTrust.kind === "low_trust_review" && runTrust.kind === "low_trust_review"
         && canonicalJson(taskTrust.boundary) === canonicalJson(runTrust.boundary)
-        && await issueWithinResolvedLowTrustBoundary({ db: tx, boundary: taskTrust.boundary, issue: target });
+        && (!input.monitor || await issueWithinResolvedLowTrustBoundary({ db: tx, boundary: taskTrust.boundary, issue: target }));
       await assertCanManageIssueMonitor(access, { actor }, target.companyId, target.assigneeAgentId, true,
         wakeKeepsTrust ? { monitor: input.monitor, existing: normalizeIssueExecutionPolicy(target.executionPolicy)?.monitor ?? null } : undefined);
       if (target.assigneeAgentId !== this.binding.agentId || target.assigneeUserId ||

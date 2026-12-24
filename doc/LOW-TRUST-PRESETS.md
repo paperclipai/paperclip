@@ -167,7 +167,8 @@ runtime boundary:
   the same limits; a boundary carried only by the run snapshot is denied
 - the task must be inside that boundary itself: a task reachable only as
   human-directed work cannot schedule a self-wake, because the woken run carries
-  no human request and would fail its setup check
+  no human request and would fail its setup check; that run can still clear
+  its own self-wake monitor, because clearing schedules no wake
 - the assignee cannot clear or replace a monitor it does not own: a
   board-scheduled, recovery, escalation or provider-quota monitor still needs
   `runtime:manage`

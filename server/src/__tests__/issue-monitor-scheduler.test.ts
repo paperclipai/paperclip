@@ -483,6 +483,14 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
         .where(eq(agents.id, agentId));
       await expect(authority.execute({ tool: "set_task_monitor", callId: randomUUID(),
         arguments: { idempotencyKey: "inside-boundary", monitor } })).resolves.toMatchObject({ monitor: { status: "scheduled" } });
+
+      // Clearing schedules no wake, so the directed run can still remove its own
+      // saved monitor after the task falls outside the boundary again.
+      await db.update(agents).set({ permissions }).where(eq(agents.id, agentId));
+      await expect(authority.execute({ tool: "set_task_monitor", callId: randomUUID(),
+        arguments: { idempotencyKey: "directed-clear", monitor: null } })).resolves.toMatchObject({ monitor: { nextCheckAt: null } });
+      const [cleared] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(cleared.monitorNextCheckAt).toBeNull();
     } finally {
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
       await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
