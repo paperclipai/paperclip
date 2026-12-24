@@ -311,7 +311,10 @@ describe("useTakeoverScrollScrub", () => {
           scroller!.scrollTop = 1200 - dist;
           scroller!.dispatchEvent(new Event("scroll"));
         });
-        resize([{ target: dock!, contentRect: { height: 404.5 - dist } } as unknown as ResizeObserverEntry]);
+        resize([
+          { target: dock!, contentRect: { height: 404.5 - dist } } as unknown as ResizeObserverEntry,
+          { target: takeover, contentRect: { height: 272.5 - dist } } as unknown as ResizeObserverEntry,
+        ]);
         expect(Number.parseFloat(takeover.style.maxHeight)).toBeCloseTo(272.5 - dist, 2);
         expect(takeover.style.paddingLeft).toBe("18px");
       }
@@ -329,7 +332,10 @@ describe("useTakeoverScrollScrub", () => {
       });
       expect(Number.parseFloat(scrollBtn.style.getPropertyValue("--task-composer-dock-height"))).toBeCloseTo(285, 0);
 
-      resize([{ target: dock!, contentRect: { height: 404.5 - 120 + 80 } } as unknown as ResizeObserverEntry]);
+      resize([
+        { target: dock!, contentRect: { height: 404.5 - 120 + 80 } } as unknown as ResizeObserverEntry,
+        { target: takeover, contentRect: { height: 272.5 - 120 } } as unknown as ResizeObserverEntry,
+      ]);
       expect(thread!.style.getPropertyValue("--task-takeover-resting-dock-height")).toBe("485px");
     } finally {
       styleEl.remove();

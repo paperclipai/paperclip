@@ -402,10 +402,14 @@ export function useTakeoverScrollScrub({
     spacingTokensRef.current = readScrubSpacingTokens(takeoverEl, headerRef.current);
 
     let lastOtherHeight = -1;
+    let lastObservedDockHeight = 0;
+    let lastObservedCardHeight = 0;
     let availableRoom: number | undefined;
     const syncScrollButtonHeight = () => {
       const p = progressRef.current;
-      if (p <= 0.001 || p >= COMPACT_THRESHOLD || restingDockHeightRef.current <= 0) return;
+      if (optsRef.current.manualCollapsed || p <= 0.001 || p >= COMPACT_THRESHOLD || restingDockHeightRef.current <= 0) {
+        return;
+      }
       const scrollBtn = findScrollToBottomButton(scroller);
       if (!scrollBtn) return;
       const liveDockH = Math.max(0, restingDockHeightRef.current - p * shrinkRangeRef.current);
@@ -418,14 +422,15 @@ export function useTakeoverScrollScrub({
       const midScrub = !optsRef.current.manualCollapsed && p > 0.001 && p < COMPACT_THRESHOLD;
       if (midScrub) {
         if (!entries || entries.length === 0) return;
-        const dockEntry = entries.find((entry) => entry.target === dock);
-        const entryDockH = entryBlockHeight(dockEntry);
-        if (entryDockH === null || lastOtherHeight < 0) return;
-        const expectedCardH = lerp(expandedCardHeightRef.current, compactCardHeightRef.current, p);
-        const estimatedOtherH = Math.round(entryDockH - expectedCardH);
-        if (Math.abs(estimatedOtherH - lastOtherHeight) <= 1) return;
-        lastOtherHeight = estimatedOtherH;
-        const spacer = Math.round(expandedCardHeightRef.current + estimatedOtherH);
+        const dockH = entryBlockHeight(entries.find((entry) => entry.target === dock));
+        const cardH = entryBlockHeight(entries.find((entry) => entry.target === takeoverEl));
+        if (dockH !== null) lastObservedDockHeight = dockH;
+        if (cardH !== null) lastObservedCardHeight = cardH;
+        if (lastObservedDockHeight <= 0 || lastObservedCardHeight <= 0 || lastOtherHeight < 0) return;
+        const actualOtherH = Math.round(lastObservedDockHeight - lastObservedCardHeight);
+        if (Math.abs(actualOtherH - lastOtherHeight) <= 1) return;
+        lastOtherHeight = actualOtherH;
+        const spacer = Math.round(expandedCardHeightRef.current + actualOtherH);
         if (spacer > 0 && spacer !== restingDockHeightRef.current) {
           restingDockHeightRef.current = spacer;
           thread.style.setProperty("--task-takeover-resting-dock-height", `${spacer}px`);
@@ -436,6 +441,8 @@ export function useTakeoverScrollScrub({
 
       const cardHeight = takeoverEl.getBoundingClientRect().height;
       const dockHeight = dock.getBoundingClientRect().height;
+      lastObservedCardHeight = cardHeight;
+      lastObservedDockHeight = dockHeight;
       const otherHeight = Math.round(dockHeight - cardHeight);
 
       if (optsRef.current.manualCollapsed) {
@@ -687,6 +694,7 @@ export function useTakeoverScrollScrub({
       ? null
       : new ResizeObserver((entries) => measureResting(entries));
     resizeObserver?.observe(dock);
+    resizeObserver?.observe(takeoverEl);
     resizeObserver?.observe(scroller);
 
     const scrollerParent = scroller.parentElement;
