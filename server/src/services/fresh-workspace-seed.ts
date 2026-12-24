@@ -9,6 +9,7 @@ import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { isTaskOwnedLocalWorkspace, readableOwnGitRoot, recoveryGenerationSettled, sourceNeedsWorkspaceRepair,
   workspaceHasOtherWriter } from "./fresh-workspace-continuation.js";
 import { materializeIsolatedTaskDirectory } from "./isolated-task-directory.js";
+import { serverGit } from "./server-git.js";
 import { workspaceGitOperationScheduler } from "./workspace-git-operation-scheduler.js";
 
 const execFile = promisify(execFileCallback);
@@ -143,10 +144,10 @@ export async function materializeFreshWorkspaceSeed(input: {
       commit = resolved.stdout.trim();
       if (!/^[a-f0-9]{40,64}$/.test(commit)) throw new Error("Invalid fresh workspace seed commit");
       // `git clone` accepts only a repository root, not a folder inside one.
-      const prefix = await execFile("git", ["-C", input.sourceCwd, "rev-parse", "--show-prefix"], gitOptions);
+      const prefix = await serverGit(["rev-parse", "--show-prefix"], { ...gitOptions, cwd: input.sourceCwd });
       subpath = prefix.stdout.replace(/\/?\n$/, "");
       const repositoryRoot = subpath
-        ? (await execFile("git", ["-C", input.sourceCwd, "rev-parse", "--show-toplevel"], gitOptions)).stdout.replace(/\n$/, "")
+        ? (await serverGit(["rev-parse", "--show-toplevel"], { ...gitOptions, cwd: input.sourceCwd })).stdout.replace(/\n$/, "")
         : input.sourceCwd;
       await execFile("git", ["clone", "--no-local", "--no-checkout", "--", repositoryRoot, staging], gitOptions);
       await execFile("git", ["-C", staging, "-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "origin", commit], gitOptions);
