@@ -13,9 +13,16 @@ passes the required checks and review.
 Honor an explicit diagnosis-only request or a calling workflow's approval boundary.
 Otherwise proceed through implementation without a separate plan-approval pause.
 Carry forward existing authorization for merge, rollout, and recovery; do not ask
-again. When the assignment ends at a PR, distinguish local verification from
-deployment and recovery of the original task. This skill does not itself authorize
-merging or deploying.
+again. For `paperclip.staging` tasks (`*.staging.paperclip.app`, such as
+`paperclip.staging.paperclip.app`), once the PR is conflict-free, CI is green,
+and review is passing, merge the PR, wait for the staging redeploy to serve the
+merged revision (and any required runner/artifact build), hit **Retry** on the
+task through the normal product path, and wait to verify that the retried run
+actually starts and progresses. This standing merge-and-retry authorization
+applies **only** to `paperclip.staging` tasks. For all other instances
+(including production and self-hosted), distinguish local verification from
+deployment and recovery of the original task; this skill does not itself
+authorize merging or deploying outside `paperclip.staging`.
 
 ## 1. Establish the incident and the finish line
 
@@ -221,11 +228,22 @@ after evidence, safety regressions, actual acceptance environment, and limitatio
 Do not declare it ready while required checks or review remain unresolved. If a
 required service or permission prevents completion, name the exact remaining gate.
 
-When rollout/recovery is already authorized, continue: confirm the served revision
-and required artifact versions, re-read the original task, and recover it through
-the normal product path. Reconcile existing work before starting another executor.
-Observe the original useful result or a genuine, named remaining blocker. Do not
-cancel, replace, or shrink the user's original task merely to make a test pass.
+When rollout/recovery is authorized—including automatically for `paperclip.staging`
+tasks (`*.staging.paperclip.app`) once the PR is conflict-free, all required CI
+checks are green, and review (such as Greptile 5/5) has no unresolved actionable
+comments—continue through live recovery:
+
+1. **Merge and wait for redeploy** (`paperclip.staging` tasks only, unless
+   otherwise authorized): merge the green PR and wait until the target instance's
+   `/api/health` confirms the merged revision (and any required runner/artifact
+   versions) is actually being served.
+2. **Hit Retry on the task**: re-read the original task, reconcile existing work
+   before starting another executor, and trigger **Retry** through the normal
+   product path. Do not cancel, replace, or shrink the user's original task merely
+   to make a test pass.
+3. **Wait and verify it actually runs**: monitor the retried run long enough to
+   confirm it starts executing, advances with real progress (or completes its
+   intended useful result), or surfaces a genuine, named remaining blocker.
 
 Finish with a concise report:
 
