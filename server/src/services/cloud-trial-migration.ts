@@ -22,7 +22,7 @@ import { connectionManagementService } from "./connection-management.js";
 import { heartbeatService } from "./heartbeat.js";
 import { publishLiveEvent } from "./live-events.js";
 import { toolAccessService } from "./tool-access.js";
-import { trackCloudPostHogEvent } from "../telemetry.js";
+import { emitServerTelemetryPluginEvent } from "../telemetry.js";
 import { readJsonRecord, type CloudTrialState } from "./cloud-trial-types.js";
 import {
   canActorConfigureTrialAgent,
@@ -426,7 +426,7 @@ export async function migrateCloudTrialAgents(
     exhaustedAtMs !== null
       ? Math.max(0, Math.round((state.now() - exhaustedAtMs) / 1000))
       : undefined;
-  trackCloudPostHogEvent(
+  void emitServerTelemetryPluginEvent(
     "cloud_trial.migrated",
     {
       provider: input.provider,

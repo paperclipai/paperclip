@@ -859,10 +859,7 @@ function OnboardingWizardInner({
     queryFn: () => authApi.getSession(),
     enabled: effectiveOnboardingOpen,
   });
-  const sessionOnboardingVariant =
-    (onboardingSession as { onboardingVariant?: string; browserAnalytics?: { onboardingVariant?: string } } | null | undefined)?.onboardingVariant ??
-    (onboardingSession as { browserAnalytics?: { onboardingVariant?: string } } | null | undefined)?.browserAnalytics?.onboardingVariant ??
-    null;
+  const sessionOnboardingVariant = onboardingSession?.onboardingVariant ?? null;
   const cloudTrialInferenceEnabled = experimentalSettingsForLogin?.enableCloudTrialInference === true;
   const cloudTrialStatusQueryEnabled =
     effectiveOnboardingOpen &&

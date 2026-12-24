@@ -97,7 +97,6 @@ export const instanceExperimentalSettingsSchema = z.object({
   // and are always enabled; older stored rows, managed configs, and clients may
   // still send it.
   enableExternalObjects: z.boolean().default(true),
-  enableSmokeLab: z.boolean().default(false),
   enableBuiltInAgents: z.boolean().default(false),
   enableBetaSkills: z.boolean().default(false),
   // Deprecated compatibility key. Summaries have been removed; older stored
