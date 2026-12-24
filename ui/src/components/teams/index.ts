@@ -1,5 +1,17 @@
 export { isTeamsDevUiEnabled } from "./featureFlag";
 export { TeamBadge } from "./TeamBadge";
+export {
+  TeamMembershipChip,
+  TeamMembershipList,
+  type TeamMembershipChipProps,
+  type TeamMembershipItem,
+  type TeamMembershipListProps,
+} from "./TeamMembershipList";
+export {
+  TeamProfileView,
+  type TeamProfileTask,
+  type TeamProfileViewProps,
+} from "./TeamProfileView";
 export { TeamsSettingsPage, type TeamsSettingsPageProps } from "./TeamsSettingsPage";
 export { TeamDetailPanel, type TeamDetailPanelProps } from "./TeamDetailPanel";
 export { CreateEditTeamDialog, type CreateEditTeamDialogProps } from "./CreateEditTeamDialog";
