@@ -389,10 +389,6 @@ describe("codex auth cache store", () => {
         releaseFirstCaller = resolve;
       });
 
-      // Wait until the first caller holds the lock and is inside its callback
-      // before the second caller starts racing for the same lock. Acquiring
-      // the lock is file and database I/O, so a fixed delay is not enough on a
-      // loaded machine: the second caller could win the lock first.
       const entered = deferredSignal();
       const firstCall = withCodexAccountHomePromotionLock(env, "company-shared", async () => {
         events.push("first-enter");

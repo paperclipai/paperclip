@@ -2687,7 +2687,6 @@ it.each([
     const result = runnerdRecoveryInternals.awaitRunnerSuspensionBarrier({
       commands: () => commands,
       queueSuspend: (commandId) => commands.push({ commandId, type: "runner.suspend", status: "pending" }),
-      // A loaded event loop delays the first read of a dead runner's state.
       readRunnerState: async () => {
         await new Promise<void>(resolveRead => setTimeout(resolveRead, 500));
         const state = { lifecycle: "ready" };
@@ -6400,9 +6399,6 @@ it.each([
     codexCommand: fakeCodex,
     codexArgs: fakeCodexArgs(stateDirectory, "--linger-after-turn-start", "--spawn-escaped-tool-job", jobPidFile),
     stateDirectory,
-    // The runner is dead, so close always spends the whole grace. The
-    // settlement diagnostic reuses the barrier's last durable read; 400 ms
-    // let a loaded CI event loop miss that read and report a null identity.
     closeGraceMs: 2_000,
     onDiagnostic: (message) => diagnostics.push(message),
   });

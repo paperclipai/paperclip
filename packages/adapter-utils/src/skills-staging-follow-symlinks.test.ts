@@ -38,11 +38,6 @@ function parseSkillsAssetFollowSymlinksValues(source: string): boolean[] {
  * — a test that only checks a hand-picked list, or a fabricated string,
  * cannot. It also catches a site whose `key` and `followSymlinks`
  * properties appear in either order.
- *
- * Synchronous, and run once per file (below): about 200 files, 24-915 ms for
- * the whole file across 43 CI runs, but one loaded run awaited its ~250 fs
- * calls past vitest's 5000 ms default. Synchronous calls do not wait in the
- * libuv threadpool queue.
  */
 function findSkillsStagingSites(): Map<string, boolean[]> {
   const sites = new Map<string, boolean[]>();
@@ -98,8 +93,6 @@ const EXPECTED_SKILLS_STAGING_SITES: Record<string, boolean> = {
 };
 
 describe("remote skills staging sites (real source scan)", () => {
-  // One scan for both tests. The hook's 30 s limit is about 30 times the
-  // slowest whole-file run measured on CI, so a loaded runner never trips it.
   let discoveredSites: Map<string, boolean[]>;
   beforeAll(() => {
     discoveredSites = findSkillsStagingSites();

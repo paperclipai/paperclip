@@ -290,9 +290,6 @@ exit 7
     }
   });
 
-  // Every runner command here runs as a real child process (the managed-runtime
-  // restore's shell protocol): about 1.8 s on a developer machine and 3.9 s on a
-  // CI runner, where it went over the 5 s default once.
   it("reruns sandbox command resolution after managed runtime setup and keeps the original sandbox home", async () => {
     setPrepareCursorSandboxCommand.mockReset();
     const prepareInputs: PrepareCursorSandboxCommandInput[] = [];
