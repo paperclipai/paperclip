@@ -809,33 +809,34 @@ describe("instance settings routes", () => {
     });
 
     it("rejects a write that changes a hidden experimental toggle", async () => {
-      process.env.PAPERCLIP_HIDDEN_SETTINGS = "instance.experimental.enableEnvironments";
+      process.env.PAPERCLIP_HIDDEN_SETTINGS = "instance.experimental.enableChatConnectors";
       const app = await createApp(adminActor);
 
       const res = await request(app)
         .patch("/api/instance/settings/experimental")
-        .send({ enableEnvironments: true });
+        .send({ enableChatConnectors: true });
 
       expect(res.status).toBe(403);
       expect(res.body.details).toMatchObject({ code: "settings_operator_managed" });
       expect(mockInstanceSettingsService.updateExperimental).not.toHaveBeenCalled();
     });
 
-    it("ignores retired always-on enableNativeRunner writes even when experimental settings are hidden", async () => {
+    it("ignores retired always-on enableNativeRunner and enableEnvironments writes even when experimental settings are hidden", async () => {
       process.env.PAPERCLIP_HIDDEN_SETTINGS = "instance.experimental";
       mockInstanceSettingsService.getExperimental.mockResolvedValue({
-        enableEnvironments: false,
+        enableEnvironments: true,
         enableNativeRunner: true,
       });
       const app = await createApp(adminActor);
 
       const res = await request(app)
         .patch("/api/instance/settings/experimental")
-        .send({ enableNativeRunner: false });
+        .send({ enableNativeRunner: false, enableEnvironments: false });
 
       expect(res.status).toBe(200);
       expect(mockInstanceSettingsService.updateExperimental).toHaveBeenCalledWith({
         enableNativeRunner: false,
+        enableEnvironments: false,
       });
     });
 
@@ -846,7 +847,7 @@ describe("instance settings routes", () => {
 
       const rejected = await request(app)
         .patch("/api/instance/settings/experimental")
-        .send({ enableEnvironments: true, enableIsolatedWorkspaces: true });
+        .send({ enableBuiltInAgents: true, enableIsolatedWorkspaces: true });
       expect(rejected.status).toBe(403);
       expect(rejected.body.details).toMatchObject({ code: "settings_operator_managed" });
       expect(mockInstanceSettingsService.updateExperimental).not.toHaveBeenCalled();
@@ -854,20 +855,20 @@ describe("instance settings routes", () => {
       // Existing full-form clients may echo hidden values without changing them.
       const allowed = await request(app)
         .patch("/api/instance/settings/experimental")
-        .send({ enableEnvironments: false, enableIsolatedWorkspaces: true });
+        .send({ enableBuiltInAgents: false, enableIsolatedWorkspaces: true });
       expect(allowed.status).toBe(200);
       expect(mockInstanceSettingsService.updateExperimental).toHaveBeenCalledWith({
-        enableEnvironments: false, enableIsolatedWorkspaces: true,
+        enableBuiltInAgents: false, enableIsolatedWorkspaces: true,
       });
     });
 
     it("does not let an allowlist exception bypass an explicit API restriction", async () => {
       process.env.PAPERCLIP_HIDDEN_SETTINGS =
-        "instance.experimental.*,!instance.experimental.enableEnvironments,instance.experimental.enableEnvironments";
+        "instance.experimental.*,!instance.experimental.enableBuiltInAgents,instance.experimental.enableBuiltInAgents";
       const app = await createApp(adminActor);
       const res = await request(app)
         .patch("/api/instance/settings/experimental")
-        .send({ enableEnvironments: true });
+        .send({ enableBuiltInAgents: true });
       expect(res.status).toBe(403);
       expect(res.body.details).toMatchObject({ code: "settings_operator_managed" });
       expect(mockInstanceSettingsService.updateExperimental).not.toHaveBeenCalled();
@@ -875,7 +876,7 @@ describe("instance settings routes", () => {
 
     it("allows writes to non-hidden experimental toggles while others are hidden", async () => {
       process.env.PAPERCLIP_HIDDEN_SETTINGS =
-        "instance.experimental.enableEnvironments,instance.experimental.enableServerInfoDebugView";
+        "instance.experimental.enableBuiltInAgents,instance.experimental.enableServerInfoDebugView";
       const app = await createApp(adminActor);
 
       const res = await request(app)

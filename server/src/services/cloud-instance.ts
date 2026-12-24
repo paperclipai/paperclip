@@ -12,7 +12,6 @@ const CLOUD_STAGING_EXPERIMENTAL_KEYS: ReadonlySet<string> = new Set([
   "enableCodeMode",
   "enableCombinedInboxTasks",
   "enableConferenceRoomChat",
-  "enableEnvironments",
   "enableExperimentalFileViewer",
   "enableCloudTrialInference",
   "enableGoogleWorkspaceConnector",
@@ -31,7 +30,6 @@ const CLOUD_STAGING_EXPERIMENTAL_KEYS: ReadonlySet<string> = new Set([
   "enableServerInfoDebugView",
   "enableSimplifiedEnglishInteractions",
   "enableSmokeLab",
-  "enableStreamlinedUi",
   "enableWorktreeRunExecution",
 ] satisfies ManagedExperimentalFeatureKey[]);
 

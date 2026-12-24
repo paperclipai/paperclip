@@ -3,6 +3,7 @@ import type { Db } from "@paperclipai/db";
 import type { LinkPreviewState } from "@paperclipai/shared";
 import {
   createGitHubExternalObjectProvider,
+  getSharedGitHubRateLimitBackoff,
   type GitHubExternalObjectProviderOptions,
   type PullRequestMergeQueueCacheEntry,
 } from "./github-external-object-provider.js";
@@ -155,12 +156,14 @@ function maxAgeForPullRequestState(state: LinkPreviewState): number {
 
 export function createGitHubLinkPreviewProvider(db: Db, options?: GitHubExternalObjectProviderOptions): LinkPreviewProvider {
   const mergeQueueCache = options?.mergeQueueCache ?? new Map<string, PullRequestMergeQueueCacheEntry>();
+  const rateLimitBackoff = options?.rateLimitBackoff ?? getSharedGitHubRateLimitBackoff(db);
   const cacheHost: object = db !== null && typeof db === "object" ? db : {};
   const scopeStorage = new AsyncLocalStorage<LinkPreviewScope>();
   const createPullRequestResolver = () =>
     createGitHubExternalObjectProvider(db, {
       ...options,
       mergeQueueCache,
+      rateLimitBackoff,
       credentialProvider: options?.credentialProvider ?? ((companyId) => {
         const activeScope = scopeStorage.getStore() ?? { companyId, userId: null };
         return resolveCoalescedCredential(cacheHost, db, activeScope);

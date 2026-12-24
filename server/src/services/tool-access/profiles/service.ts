@@ -4,9 +4,9 @@ import { createConnectionProfileConfigurationReader } from "./connection-configu
 import { connectionActorUserId } from "../actor.js";
 import { assertProfileEntryInputs } from "../../tool-profile-entry-validation.js";
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, issues, projects, routines, toolCatalogEntries, toolConnections, toolMcpGateways, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { agents, issues, projects, routines, teams, toolCatalogEntries, toolConnections, toolMcpGateways, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import { readCachedCompanyToolApplications } from "../../tool-access-read-cache.js";
 import type { CreateToolProfileBindingForProfile, CreateToolProfileEntryForProfile, CreateToolProfileWithEntries, DeleteToolProfile, DuplicateToolProfile, ToolProfile, ToolProfileBinding, ToolProfileEntry, ToolProfileListItem, ToolProfileNewToolReviewItem, ToolProfileNewToolsReview, ToolProfileNewToolsReviewResult, ToolProfileSummary, ToolProfileWithDetails, ReviewToolProfileNewTools, UpdateToolProfileEntry, UpdateToolProfileWithEntries, UnbindToolProfileBinding } from "@paperclipai/shared";
 import { badRequest, conflict, notFound, unprocessable } from "../../../errors.js";
@@ -367,6 +367,23 @@ export function createToolProfileService(db: Db, now: () => Date) {
       if (!row)
         throw unprocessable(
           "Tool profile issue binding target must belong to the same company",
+        );
+      return;
+    }
+    if (targetType === "team") {
+      const [row] = await dbClient
+        .select({ id: teams.id })
+        .from(teams)
+        .where(
+          and(
+            eq(teams.id, targetId),
+            eq(teams.companyId, companyId),
+            isNull(teams.archivedAt),
+          ),
+        );
+      if (!row)
+        throw unprocessable(
+          "Tool profile team binding target must belong to the same company",
         );
       return;
     }

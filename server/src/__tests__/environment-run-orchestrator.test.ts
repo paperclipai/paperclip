@@ -41,6 +41,7 @@ vi.mock("../services/environments.js", () => ({
     acquireLease: vi.fn(),
     releaseLease: vi.fn(),
     updateLeaseMetadata: mockUpdateLeaseMetadata,
+    assertActorAccess: vi.fn(async () => {}),
   })),
 }));
 

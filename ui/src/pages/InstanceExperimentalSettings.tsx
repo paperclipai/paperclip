@@ -255,15 +255,14 @@ export function InstanceExperimentalSettings() {
     experimentalQuery.data,
     getWorktreeInstanceId(),
   );
-  const enableEnvironments = experimentalQuery.data?.enableEnvironments === true;
   const enableChatConnectors = experimentalQuery.data?.enableChatConnectors === true;
+  const enableMicrosoftTeamsBot = experimentalQuery.data?.enableMicrosoftTeamsBot === true;
   const enableManagedSandboxOnly = experimentalQuery.data?.enableManagedSandboxOnly === true;
   const enableIsolatedWorkspaces = experimentalQuery.data?.enableIsolatedWorkspaces === true;
   const enableIsolatedWorkspacesByDefault =
     experimentalQuery.data?.enableIsolatedWorkspacesByDefault === true;
-  // Streamlined left navigation is now the standard sidebar (PAP-12472); the
-  // experimental opt-out was retired, so it no longer surfaces a toggle here.
-  const enableStreamlinedUi = experimentalQuery.data?.enableStreamlinedUi !== false;
+  // Streamlined left navigation and Streamlined UI are now standard;
+  // their experimental opt-outs were retired, so neither surfaces a toggle here.
   const enableConferenceRoomChat = experimentalQuery.data?.enableConferenceRoomChat === true;
   const enableClassicTaskInterface = experimentalQuery.data?.enableClassicTaskInterface === true;
   const enableIssuePlanDecompositions =
@@ -280,8 +279,6 @@ export function InstanceExperimentalSettings() {
     experimentalQuery.data?.enablePaperclipDeveloperMode === true;
   const enableSimplifiedEnglishInteractions =
     experimentalQuery.data?.enableSimplifiedEnglishInteractions === true;
-  const enableCloudTrialInference =
-    experimentalQuery.data?.enableCloudTrialInference === true;
   const enableCodeMode = experimentalQuery.data?.enableCodeMode === true;
   const autoRestartDevServerWhenIdle = experimentalQuery.data?.autoRestartDevServerWhenIdle === true;
   const isVisible = (key: InstanceFeatureKey) => !hiddenSettings.has(experimentalSettingKey(key));
@@ -341,8 +338,8 @@ export function InstanceExperimentalSettings() {
 
         <ExperimentalToggleCard
           title="Chat connectors"
-          description="Connect agents to Slack, Discord, Microsoft Teams, and Telegram conversations."
-          footnote="Turning this off hides experimental chat setup and connected-task controls. Existing chat connections keep running. AgentMail, GitHub review bots, and tool connectors are unaffected."
+          description="Connect agents to Slack, Discord, and Telegram conversations."
+          footnote="Turning this off hides experimental chat setup and connected-task controls. Existing chat connections keep running. AgentMail, GitHub review bots, Microsoft Teams Bot, and tool connectors are unaffected."
           checked={enableChatConnectors}
           onCheckedChange={(checked) => toggleMutation.mutate({ enableChatConnectors: checked })}
           disabled={toggleMutation.isPending}
@@ -352,16 +349,15 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
-          title="Cloud starter inference"
-          description="Lets new Cloud workspaces start their first agent right away (OpenCode / GPT-6 Luna via server proxy) before asking the user to connect a model provider."
-          checked={enableCloudTrialInference}
-          onCheckedChange={(checked) =>
-            toggleMutation.mutate({ enableCloudTrialInference: checked })
-          }
+          title="Microsoft Teams Bot"
+          description="Let people start and continue Paperclip work with an agent from Microsoft Teams."
+          footnote="Turning this off hides Microsoft Teams Bot setup and connected-task controls. Existing connections keep running. Aggregator Microsoft Teams tool connections are unaffected."
+          checked={enableMicrosoftTeamsBot}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableMicrosoftTeamsBot: checked })}
           disabled={toggleMutation.isPending}
-          settingKey="enableCloudTrialInference"
-          managed={managedKeys.enableCloudTrialInference}
-          ariaLabel="Toggle Cloud starter inference experimental setting"
+          settingKey="enableMicrosoftTeamsBot"
+          managed={managedKeys.enableMicrosoftTeamsBot}
+          ariaLabel="Toggle Microsoft Teams Bot experimental setting"
         />
 
         <ExperimentalToggleCard
@@ -435,17 +431,6 @@ export function InstanceExperimentalSettings() {
           settingKey="enableAntigravitySwarm"
           managed={managedKeys.enableAntigravitySwarm}
           ariaLabel="Toggle Google Antigravity swarm experimental setting"
-        />
-
-        <ExperimentalToggleCard
-          title="Enable Environments"
-          description="Show environment management in company settings and allow project and agent environment assignment controls."
-          checked={enableEnvironments}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableEnvironments: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableEnvironments"
-          managed={managedKeys.enableEnvironments}
-          ariaLabel="Toggle environments experimental setting"
         />
 
         <ExperimentalToggleCard
@@ -574,18 +559,6 @@ export function InstanceExperimentalSettings() {
           settingKey="enableSimplifiedEnglishInteractions"
           managed={managedKeys.enableSimplifiedEnglishInteractions}
           ariaLabel="Toggle simplified english interactions experimental setting"
-        />
-
-        <ExperimentalToggleCard
-          title="Streamlined UI"
-          description="Use the simplified main sidebar, shared Tasks and Inbox presentation, focused task detail layout, and contextual navigation across Agents, Routines, Skills, and Settings."
-          footnote="Turning this off restores the legacy shell and navigation. Task and page data are unchanged."
-          checked={enableStreamlinedUi}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableStreamlinedUi: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableStreamlinedUi"
-          managed={managedKeys.enableStreamlinedUi}
-          ariaLabel="Toggle Streamlined UI experimental setting"
         />
 
         {enableIsolatedWorkspaces && (

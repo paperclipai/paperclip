@@ -16,7 +16,7 @@ import { notifyInstructionCommit } from "./instruction-commit-notifications.js";
 import { notifyScheduledRetryCancellation } from "./scheduled-retry-cancellation-notifications.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-import { setResolvedCloudTrialInferenceEnabled } from "./cloud-posthog-cohort.js";
+import { setResolvedCloudTrialInferenceEnabled } from "./cloud-onboarding-state.js";
 import type { Db } from "@paperclipai/db";
 import { companies, instanceSettings } from "@paperclipai/db";
 
@@ -246,7 +246,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
   const parsed = instanceExperimentalSettingsStorageSchema.safeParse(raw ?? {});
   if (parsed.success) {
     return {
-      enableEnvironments: parsed.data.enableEnvironments ?? false,
+      // Environments graduated from Experimental; ignore historical off values.
+      enableEnvironments: true,
       // Paperclip Runner graduated from Experimental; ignore historical off values.
       enableNativeRunner: true,
       enableAiConnectionRouters: parsed.data.enableAiConnectionRouters ?? false,
@@ -255,7 +256,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       remoteWorkspaceStorageEnabled: parsed.data.remoteWorkspaceStorageEnabled ?? true,
       enableIsolatedWorkspacesByDefault: parsed.data.enableIsolatedWorkspacesByDefault ?? false,
       enableStreamlinedLeftNavigation: parsed.data.enableStreamlinedLeftNavigation ?? true,
-      enableStreamlinedUi: parsed.data.enableStreamlinedUi ?? true,
+      // Streamlined UI graduated from Experimental; ignore historical off values.
+      enableStreamlinedUi: true,
       // Apps graduated from Experimental. Ignore historical off values while
       // continuing to accept the compatibility key in stored settings.
       enableApps: true,
@@ -269,6 +271,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableMuse: parsed.data.enableMuse ?? false,
       enableGrokBot: parsed.data.enableGrokBot ?? false,
       enableChatConnectors: parsed.data.enableChatConnectors ?? false,
+      enableMicrosoftTeamsBot: parsed.data.enableMicrosoftTeamsBot ?? false,
       // GitHub review bots graduated from Experimental; ignore historical off values.
       enableGitHubReviewBots: true,
       // Memory connectors graduated from Experimental; ignore historical off values.
@@ -324,7 +327,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     };
   }
   return {
-    enableEnvironments: false,
+    enableEnvironments: true,
     enableNativeRunner: true,
     enableAiConnectionRouters: false,
     enableManagedSandboxOnly: false,
@@ -344,6 +347,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableMuse: false,
     enableGrokBot: false,
     enableChatConnectors: false,
+    enableMicrosoftTeamsBot: false,
     enableGitHubReviewBots: true,
     enableMemoryConnectors: true,
     enablePaperclipNotebook: false,
@@ -423,6 +427,7 @@ export function applyManagedExperimentalOverlay(
       || key === "enableAgentChat"
       || key === "enableMcpAggregators"
       || key === "enablePublicMcp"
+      || key === "enableEnvironments"
       || key === "enableNativeRunner"
       || key === "enableAwsConnector"
       || key === "enableGitHubReviewBots"
@@ -433,6 +438,7 @@ export function applyManagedExperimentalOverlay(
       || key === "enableInteractiveDecisionViews"
       || key === "enableStatusCards"
       || key === "enableSummaries"
+      || key === "enableStreamlinedUi"
     ) continue;
     next[key] = value;
     managedKeys[key] = { managed: true, managedBy: PAPERCLIP_CLOUD_MANAGED_BY };
@@ -705,6 +711,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         // Retired keys are ignored on read, so an old client's write must not be rejected.
         if (
           key === "enablePublicMcp"
+          || key === "enableEnvironments"
           || key === "enableNativeRunner"
           || key === "enableAwsConnector"
           || key === "enableGitHubReviewBots"
@@ -715,6 +722,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           || key === "enableInteractiveDecisionViews"
           || key === "enableStatusCards"
           || key === "enableSummaries"
+          || key === "enableStreamlinedUi"
         ) continue;
         if (enabled && patch[key as ManagedExperimentalFeatureKey] === false) {
           throw forbidden(`${key} is enabled by Paperclip Cloud and cannot be disabled on this instance`, {

@@ -235,6 +235,7 @@ vi.mock("@/components/records/RecordDetailContent", () => ({
 
 vi.mock("@/components/records/RecordPrimitives", () => ({
   RecordActiveFiltersRow: () => null,
+  RecordDialogFooter: () => null,
   RecordViewToolbarActions: () => null,
 }));
 

@@ -101,6 +101,7 @@ function makeDatabaseRow(overrides: Partial<RecordDatabaseRow> = {}): RecordData
     naturalKeyColumnIds: [],
     schemaVersion: 1,
     accessMode: "company_open",
+    ownerTeamId: null,
     createdByUserId: "user-owner",
     createdByAgentId: null,
     archivedAt: null,

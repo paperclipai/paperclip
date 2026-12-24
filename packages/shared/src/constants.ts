@@ -915,7 +915,7 @@ export type SecretProviderConfigHealthStatus =
 export const SECRET_STATUSES = ["active", "disabled", "archived", "deleted"] as const;
 export type SecretStatus = (typeof SECRET_STATUSES)[number];
 
-export const SECRET_SCOPES = ["company", "user", "instance"] as const;
+export const SECRET_SCOPES = ["company", "user", "instance", "team"] as const;
 export type SecretScope = (typeof SECRET_SCOPES)[number];
 
 export const SECRET_MANAGED_MODES = ["paperclip_managed", "external_reference"] as const;
@@ -1055,7 +1055,7 @@ export const FINANCE_UNITS = [
 ] as const;
 export type FinanceUnit = (typeof FINANCE_UNITS)[number];
 
-export const BUDGET_SCOPE_TYPES = ["company", "agent", "project"] as const;
+export const BUDGET_SCOPE_TYPES = ["company", "agent", "project", "team"] as const;
 export type BudgetScopeType = (typeof BUDGET_SCOPE_TYPES)[number];
 
 export const BUDGET_METRICS = ["billed_cents", "attempted_runs"] as const;
@@ -1177,6 +1177,7 @@ export const LIVE_EVENT_TYPES = [
   "agent_setup_progress.updated",
   "ai_provider.budget_exhausted",
   "cloud_trial.status.updated",
+  "team.break_glass_read",
 ] as const;
 export type LiveEventType = (typeof LIVE_EVENT_TYPES)[number];
 
@@ -1249,6 +1250,7 @@ export const PERMISSION_KEYS = [
   "tasks:manage_active_checkouts",
   "tasks:retry",
   "joins:approve",
+  "teams:create",
 ] as const;
 export type PermissionKey = (typeof PERMISSION_KEYS)[number];
 
@@ -1316,7 +1318,7 @@ export type ToolProfileEntrySelectorType = (typeof TOOL_PROFILE_ENTRY_SELECTOR_T
 export const TOOL_PROFILE_ENTRY_EFFECTS = ["include", "exclude"] as const;
 export type ToolProfileEntryEffect = (typeof TOOL_PROFILE_ENTRY_EFFECTS)[number];
 
-export const TOOL_PROFILE_BINDING_TARGET_TYPES = ["company", "agent", "project", "routine", "issue", "gateway"] as const;
+export const TOOL_PROFILE_BINDING_TARGET_TYPES = ["company", "agent", "project", "routine", "issue", "gateway", "team"] as const;
 export type ToolProfileBindingTargetType = (typeof TOOL_PROFILE_BINDING_TARGET_TYPES)[number];
 
 export const TOOL_MCP_GATEWAY_STATUSES = ["draft", "active", "disabled", "archived"] as const;
@@ -1551,6 +1553,13 @@ export type PluginCategory = (typeof PLUGIN_CATEGORIES)[number];
 export const PLUGIN_CAPABILITIES = [
   "ai.connections.route",
   "ai.providers.provide",
+  /**
+   * Provide managed starter-trial inference status, ephemeral upstream
+   * credentials, exhaustion notifications, and migration callbacks. Core
+   * validates upstream URLs, enforces model allowlists and per-run proxy
+   * isolation, and restricts selection strictly to operator-trusted plugins.
+   */
+  "ai.trial.provide",
   // Data Read
   "companies.read",
   "projects.read",
@@ -1585,6 +1594,7 @@ export const PLUGIN_CAPABILITIES = [
   "authorization.grants.read",
   "authorization.policies.read",
   "authorization.audit.read",
+  "teams.read",
   "database.namespace.read",
   // Data Write
   "issues.create",
@@ -1617,6 +1627,10 @@ export const PLUGIN_CAPABILITIES = [
   "access.invites.write",
   "authorization.grants.write",
   "authorization.policies.write",
+  "teams.write",
+  "teams.members.write",
+  "teams.grants.write",
+  "teams.policy.provide",
   "agent.sessions.create",
   "agent.sessions.list",
   "agent.sessions.send",
@@ -1754,12 +1768,15 @@ export const PLUGIN_UI_SLOT_TYPES = [
   "sidebarAccountMenuHeaderMeta",
   "chatSetupMethod",
   "onboardingStepBanner",
+  "trialBlockedBanner",
+  "trialGateOverlay",
   "toolbarButton",
   "contextMenuItem",
   "commentAnnotation",
   "commentContextMenuItem",
   "settingsPage",
   "companySettingsPage",
+  "resourceAccessAudience",
 ] as const;
 export type PluginUiSlotType = (typeof PLUGIN_UI_SLOT_TYPES)[number];
 

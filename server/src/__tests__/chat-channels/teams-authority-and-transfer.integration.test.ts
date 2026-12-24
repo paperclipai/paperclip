@@ -202,6 +202,25 @@ describeEmbeddedPostgres("chat channels: teams authority and transfer", () => {
         confirmedAt: new Date(),
       });
     }
+    const [boardAuthorPrincipal] = await db
+      .insert(chatExternalPrincipals)
+      .values({
+        companyId: fixture.companyId,
+        provider: "microsoft-teams",
+        providerAccountId: tenantId,
+        externalId: `board-author-${randomUUID()}`,
+        kind: "user",
+        isBot: false,
+      })
+      .returning();
+    await db.insert(chatIdentityLinks).values({
+      companyId: fixture.companyId,
+      endpointId: endpoint.id,
+      principalId: boardAuthorPrincipal!.id,
+      paperclipUserId: "owner-user",
+      status: "linked",
+      confirmedAt: new Date(),
+    });
     const providerUserId = `29:file-author-${randomUUID()}`;
     const providerConversationId = `a:file-authority-${randomUUID()}`;
     const adapter = createTeamsAdapter({
@@ -1349,7 +1368,7 @@ describeEmbeddedPostgres("chat channels: teams authority and transfer", () => {
           }),
         ]);
         expect(consentPost).toHaveBeenCalledTimes(1);
-        expect(coldWakeup).not.toHaveBeenCalled();
+        expect(coldWakeup).toHaveBeenCalledTimes(1);
         expect(context.uploadRequest).not.toHaveBeenCalled();
         expect(
           await coldService.getPublicationBatchStatus(

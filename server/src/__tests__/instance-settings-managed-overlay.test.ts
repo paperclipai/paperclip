@@ -83,6 +83,25 @@ describe("applyManagedExperimentalOverlay", () => {
     // input is not mutated
     expect(stored.enableApps).toBe(true);
   });
+
+  it("ignores retired enableStreamlinedUi in managed overlays", () => {
+    const config = {
+      v: 1 as const,
+      mode: "cloud" as const,
+      catalogVersion: "2026.720.0",
+      features: { enableStreamlinedUi: false, enableRecords: true },
+      plugins: { autoInstall: [] },
+      environments: [],
+      pluginEnvironments: [],
+    };
+    const stored = normalizeExperimentalSettings({ enableStreamlinedUi: false });
+    const { experimental, managedKeys } = applyManagedExperimentalOverlay(stored, config);
+
+    expect(experimental.enableStreamlinedUi).toBe(true);
+    expect(managedKeys).toEqual({
+      enableRecords: { managed: true, managedBy: "paperclip-cloud" },
+    });
+  });
 });
 
 describe("instanceSettingsService managed overlay", () => {
@@ -151,6 +170,7 @@ describe("instanceSettingsService managed overlay", () => {
             key !== "enableApps"
             && key !== "enableMcpAggregators"
             && key !== "enablePublicMcp"
+            && key !== "enableEnvironments"
             && key !== "enableNativeRunner"
             && key !== "enableAwsConnector"
             && key !== "enableGitHubReviewBots"
@@ -163,6 +183,7 @@ describe("instanceSettingsService managed overlay", () => {
       );
       for (const key of Object.keys(features).filter((key) =>
         key !== "enablePublicMcp"
+        && key !== "enableEnvironments"
         && key !== "enableNativeRunner"
         && key !== "enableAwsConnector"
         && key !== "enableGitHubReviewBots"
@@ -224,7 +245,7 @@ describe("instanceSettingsService managed overlay", () => {
     const runtimeEnv = {
       ...managedEnv(JSON.stringify({
         v: 1, mode: "cloud", catalogVersion: "test",
-        features: { enableRecords: true, enableChatConnectors: false, enableEnvironments: true },
+        features: { enableRecords: true, enableChatConnectors: false, enableIsolatedWorkspaces: true },
         plugins: { autoInstall: [] },
       })),
       PAPERCLIP_PRIMARY_HOST: "team.staging.paperclip.app",
@@ -232,10 +253,10 @@ describe("instanceSettingsService managed overlay", () => {
     const service = instanceSettingsService(db, { runtimeEnv });
     const managedKeys = {
       enableRecords: { managed: true, managedBy: "paperclip-cloud" },
-      enableEnvironments: { managed: true, managedBy: "paperclip-cloud" },
+      enableIsolatedWorkspaces: { managed: true, managedBy: "paperclip-cloud" },
     };
     expect(await service.getExperimental()).toMatchObject({
-      enableRecords: true, enableChatConnectors: false, enableEnvironments: true, managedKeys,
+      enableRecords: true, enableChatConnectors: false, enableIsolatedWorkspaces: true, managedKeys,
     });
     expect(persistedSets).toHaveLength(0);
 
@@ -243,7 +264,7 @@ describe("instanceSettingsService managed overlay", () => {
       const updated = await service.updateExperimental({ enableChatConnectors: enabled });
       Object.assign(row, persistedSets.at(-1));
       const expected = {
-        enableRecords: true, enableChatConnectors: enabled, enableEnvironments: true, managedKeys,
+        enableRecords: true, enableChatConnectors: enabled, enableIsolatedWorkspaces: true, managedKeys,
       };
       expect(updated.experimental).toMatchObject(expected);
       const restored = instanceSettingsService(db, { runtimeEnv });
@@ -252,25 +273,47 @@ describe("instanceSettingsService managed overlay", () => {
       expect(row.experimental).not.toHaveProperty("managedKeys");
       expect(row.experimental).not.toHaveProperty("enableRecords");
     }
-    expect((await service.updateExperimental({ enableEnvironments: true })).experimental.enableEnvironments).toBe(true);
+    expect((await service.updateExperimental({ enableIsolatedWorkspaces: true })).experimental.enableIsolatedWorkspaces).toBe(true);
 
     const changedDefaults = instanceSettingsService(db, { runtimeEnv: {
       ...runtimeEnv,
       PAPERCLIP_MANAGED_CONFIG: JSON.stringify({
         v: 1, mode: "cloud", catalogVersion: "test",
-        features: { enableRecords: false, enableChatConnectors: true, enableEnvironments: true },
+        features: { enableRecords: false, enableChatConnectors: true, enableIsolatedWorkspaces: true },
         plugins: { autoInstall: [] },
       }),
     } });
     expect(await changedDefaults.getExperimental()).toMatchObject({
-      enableRecords: false, enableChatConnectors: true, enableEnvironments: true,
+      enableRecords: false, enableChatConnectors: true, enableIsolatedWorkspaces: true,
     });
 
     const production = instanceSettingsService(db, { runtimeEnv: { ...runtimeEnv, PAPERCLIP_PRIMARY_HOST: "team.paperclip.app" } });
     expect(await production.getExperimental()).toMatchObject({
-      enableChatConnectors: false, enableEnvironments: true,
-      managedKeys: { enableChatConnectors: { managed: true }, enableEnvironments: { managed: true } },
+      enableChatConnectors: false, enableIsolatedWorkspaces: true,
+      managedKeys: { enableChatConnectors: { managed: true }, enableIsolatedWorkspaces: { managed: true } },
     });
+  });
+
+  it("ignores retired enableEnvironments in managed overlays and allows legacy writes", async () => {
+    const { db } = stubDb(settingsRow({ enableEnvironments: false }));
+    const service = instanceSettingsService(db, {
+      runtimeEnv: managedEnv(JSON.stringify({
+        v: 1, mode: "cloud", catalogVersion: "test",
+        features: { enableEnvironments: false }, plugins: { autoInstall: [] },
+      })),
+    });
+    const experimental = await service.getExperimental();
+    expect(experimental.enableEnvironments).toBe(true);
+    expect(experimental.managedKeys?.enableEnvironments).toBeUndefined();
+
+    const enabledOverlayService = instanceSettingsService(db, {
+      runtimeEnv: managedEnv(JSON.stringify({
+        v: 1, mode: "cloud", catalogVersion: "test",
+        features: { enableEnvironments: true }, plugins: { autoInstall: [] },
+      })),
+    });
+    const updated = await enabledOverlayService.updateExperimental({ enableEnvironments: false });
+    expect(updated.experimental.enableEnvironments).toBe(true);
   });
 
   it("preserves Cloud owner access policy on staging", async () => {

@@ -25,6 +25,10 @@ import { agentCredentialService } from "./agent-credentials.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
 import { budgetServiceInTransaction } from "./budgets.js";
 import { releaseProviderLimitWaits } from "./heartbeat/provider-limit-wait.js";
+import {
+  assertSingleAgentStarterBindingInTransaction,
+  readAgentAiConnectionId,
+} from "./ai-provider-exhaustion-signal.js";
 
 export async function lockAgentConfigurationInteractions(tx: Db, id: string, data: AgentConfigurationPatch, options?: UpdateAgentOptions) {
   const pluginOrigin = currentPluginInteractionOrigin();
@@ -135,6 +139,20 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
   await notifyDeferredExecutionEligibility(db, { companyId: existing.companyId });
   if (normalizedPatch.runtimeConfig !== undefined || normalizedPatch.reportsTo !== undefined) {
     await notifyDeliveryWork(db, DELIVERY_QUEUES.agentTimers);
+  }
+  if (
+    existing.status !== "terminated" &&
+    Object.prototype.hasOwnProperty.call(normalizedPatch, "runtimeConfig")
+  ) {
+    const nextConnectionId = readAgentAiConnectionId(normalizedPatch.runtimeConfig);
+    const prevConnectionId = readAgentAiConnectionId(existing.runtimeConfig);
+    if (nextConnectionId && nextConnectionId !== prevConnectionId) {
+      await assertSingleAgentStarterBindingInTransaction(db, {
+        companyId: existing.companyId,
+        targetAgentId: existing.id,
+        runtimeConfig: normalizedPatch.runtimeConfig,
+      });
+    }
   }
   assertEphemeralAgentInstructions({ ...existing, ...normalizedPatch });
   return normalizedPatch;

@@ -88,7 +88,8 @@ import { markIdleStartupComplete, registerIdleLocalWorkProbe } from "./services/
 import { idleBackupWakeMarker } from "./services/idle-database-backup.js";
 import { createDatabaseBackupOwner } from "./services/database-backup-owner.js";
 import { cloudWarmStandbyServerOptions } from "./middleware/cloud-warm-standby.js";
-import { createCloudWarmStandby, isCloudBootstrapBackgroundHeld } from "./services/cloud-warm-standby.js";
+import { createCloudWarmStandby, isCloudBootstrapBackgroundHeld, isHeldCloudStandbyCompany, seedCloudStandbyCompanyInBackground } from "./services/cloud-warm-standby.js";
+import { recoverCloudStandbyCompanyEligibility } from "./services/cloud-standby-company.js";
 import { initializeCloudBootstrapDiagnostics } from "./services/cloud-bootstrap-diagnostics.js";
 import { chatCompletionDeliveryService } from "./services/chat-completion-delivery.js";
 /// <reference path="./types/express.d.ts" />
@@ -842,6 +843,13 @@ async function startServerWithDatabaseTeardown(
   startupTimeline.mark("volume_free_data_gate");
 
   const isHttpWarmStandby = await createCloudWarmStandby(db as any);
+  // A restart between the claim and the owner's first request must still name
+  // the standby company. The legacy repairs remain the fallback.
+  await recoverCloudStandbyCompanyEligibility(db as any).catch((error) =>
+    logger.warn({ err: error }, "Could not check for an unclaimed warm-standby company; the legacy repairs will name it"));
+  // A claim must not wait for company skill publication; do it while idle.
+  void trackIdleWork(seedCloudStandbyCompanyInBackground(db as any, isHttpWarmStandby, (error) =>
+    logger.warn({ err: error }, "Could not create the warm-standby company before its claim; the claim will create it")));
   // HTTP/WebSocket admission opens as soon as identity commits, while
   // background pollers stay held until the signed bootstrap response finishes.
   const isWarmStandby = () => isHttpWarmStandby() || isCloudBootstrapBackgroundHeld();
@@ -1289,7 +1297,7 @@ async function startServerWithDatabaseTeardown(
       logger.error({ err }, "startup reconciliation of codex_local managed homes failed");
     }));
 
-  void trackIdleWork(reconcileBuiltInAgentsOnStartup(db as any)
+  void trackIdleWork(reconcileBuiltInAgentsOnStartup(db as any, { skipCompany: isHeldCloudStandbyCompany(isHttpWarmStandby) })
     .then((result) => {
       if (
         result.reconciled > 0
@@ -2515,7 +2523,7 @@ async function startServerWithDatabaseTeardown(
         step: "telemetry_flush",
         signal,
         timeoutMs: 5_000,
-        // Flushes queued events, then closes the Cloud PostHog client if any.
+        // Flushes queued collector events and drains in-flight plugin dispatches.
         run: () => shutdownTelemetry(),
         log: logger,
       });

@@ -6,13 +6,14 @@
     "github-actions:50250299599@3bc3cb20a5f6"
   ],
   "coverage": {
-    "measured": 26,
-    "inventory": 26
+    "measured": 33,
+    "inventory": 33
   },
   "durations": {
     "server/src/__tests__/chat-channels/board-and-shared-core.integration.test.ts": 62795,
     "server/src/__tests__/chat-channels/discord-command-registration.integration.test.ts": 12500,
     "server/src/__tests__/chat-channels/discord-gateway-lease.integration.test.ts": 7200,
+    "server/src/__tests__/chat-channels/discord-gateway-shutdown-lease.integration.test.ts": 1200,
     "server/src/__tests__/chat-channels/discord-modals-and-publications.integration.test.ts": 36248,
     "server/src/__tests__/chat-channels/discord-setup-and-commands.integration.test.ts": 72200,
     "server/src/__tests__/chat-channels/github-lifecycle-and-revocation.integration.test.ts": 17500,
@@ -32,6 +33,9 @@
     "server/src/__tests__/chat-channels/slack-setup-and-registration.integration.test.ts": 91332,
     "server/src/__tests__/chat-channels/teams-authority-and-transfer.integration.test.ts": 70577,
     "server/src/__tests__/chat-channels/teams-ingress-and-media.integration.test.ts": 57795,
+    "server/src/__tests__/chat-channels/teams-interactions-and-cards.integration.test.ts": 17340,
+    "server/src/__tests__/chat-channels/teams-runtime-and-board.integration.test.ts": 21000,
+    "server/src/__tests__/chat-channels/teams-setup-and-onboarding.integration.test.ts": 16480,
     "server/src/__tests__/chat-channels/telegram-chaos-and-stress.integration.test.ts": 11000,
     "server/src/__tests__/chat-channels/telegram-checkbox-redelivery.integration.test.ts": 11000,
     "server/src/__tests__/chat-channels/telegram-drafts-and-progress.integration.test.ts": 59100,
