@@ -421,6 +421,7 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId,
       runtimeMode: "native", status: "running", contextSnapshot: { issueId, executionPolicy: policy } });
     await db.update(issues).set({ executionRunId: runId, executionPolicy: null, executionState: null,
+      visibility: "private", privacyRootIssueId: issueId,
       monitorNextCheckAt: null, monitorNotes: null, monitorScheduledBy: null }).where(eq(issues.id, issueId));
     const authority = new PaperclipRunnerToolAuthority(db, { companyId, issueId, agentId, runId });
     const monitor = { nextCheckAt: new Date(Date.now() + 60_000).toISOString(), notes: "Check the review again." };
@@ -430,6 +431,7 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     try {
       await expect(call("run-only-trust")).rejects.toThrow(/runtime:manage/);
       expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.monitorNextCheckAt).toBeNull();
+      await db.update(agents).set({ permissions: { trustPreset: "low_trust_review" } }).where(eq(agents.id, agentId));
       await db.update(issues).set({ executionPolicy: policy }).where(eq(issues.id, issueId));
       await expect(call("task-trust")).resolves.toMatchObject({ monitor: { status: "scheduled" } });
     } finally {

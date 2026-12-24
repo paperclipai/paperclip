@@ -33,7 +33,7 @@ import { teamService } from "../teams.js";
 import {
   assertCanCreateRecordDatabase,
   assertDatabasePermission,
-  evaluateEffectivePermissions,
+  evaluateEffectivePermissionsForActor,
   isUuid,
   loadDatabasePermissionRows,
   mapDatabaseRow,
@@ -244,7 +244,7 @@ export async function buildDatabaseDetailInTx(
     permRows,
     effectivePermissions:
       opts?.preloadedPermissions?.effectivePermissions ??
-      evaluateEffectivePermissions(actor, databaseRow, permRows),
+      (await evaluateEffectivePermissionsForActor(tx, actor, databaseRow, permRows)),
   });
 }
 

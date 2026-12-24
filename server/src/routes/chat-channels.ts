@@ -18,7 +18,9 @@ import { updateGitHubChatConfigurationSchema } from "@paperclipai/shared";
 import type { Db } from "@paperclipai/db";
 import {
   CHAT_PROVIDERS,
+  chatProviderExperimentalFeatureKey,
   configureChatEndpointSchema,
+  isChatProviderEnabled,
   inspectPhotonProjectSchema,
   confirmChatIdentityLinkSchema,
   createChatEndpointSchema,
@@ -161,19 +163,22 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
 
   function assertIdentityProviderEnabled(
     provider: string,
-    experimental: { enableChatConnectors: boolean },
+    experimental: { enableChatConnectors: boolean; enableMicrosoftTeamsBot?: boolean },
   ) {
-    const enabled = provider === "agentmail" || provider === "github" || provider === "speko" || experimental.enableChatConnectors;
-    if (!enabled) throw forbidden("This connector is not enabled on this instance");
+    if (!isChatProviderEnabled(provider, experimental)) {
+      throw forbidden("This connector is not enabled on this instance");
+    }
   }
 
   function assertChatProviderEnabledForCreate(
     provider: string,
-    experimental: { enableChatConnectors: boolean },
+    experimental: { enableChatConnectors: boolean; enableMicrosoftTeamsBot?: boolean },
   ) {
-    if (provider === "agentmail" || provider === "github" || provider === "speko") return;
-    if (experimental.enableChatConnectors) return;
-    throw forbidden("Chat connectors is turned off on this instance, so this chat endpoint cannot be created. An instance admin turns it on in Experimental settings at /<prefix>/company/settings/instance/experimental. Agents cannot change instance settings.");
+    if (isChatProviderEnabled(provider, experimental)) return;
+    const settingLabel = chatProviderExperimentalFeatureKey(provider) === "enableMicrosoftTeamsBot"
+      ? "Microsoft Teams Bot"
+      : "Chat connectors";
+    throw forbidden(`${settingLabel} is turned off on this instance, so this chat endpoint cannot be created. An instance admin turns it on in Experimental settings at /<prefix>/company/settings/instance/experimental. Agents cannot change instance settings.`);
   }
 
   async function assertConnectionManager(

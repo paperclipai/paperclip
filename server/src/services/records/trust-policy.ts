@@ -266,11 +266,17 @@ export function intersectDatabasePermissions(
 export function evaluateLowTrustRecordDatabasePermissions(
   actor: RecordServiceActor,
   permissionRows: readonly EvaluableRecordDatabasePermission[],
-  database?: { accessMode?: string; createdByUserId?: string | null; ownerTeamId?: string | null },
+  options?: {
+    accessMode?: "company_open" | "restricted" | string;
+    createdByUserId?: string | null;
+    ownerTeamId?: string | null;
+    hasStandardTrustReaders?: boolean;
+  },
 ): Record<RecordPermissionAction, boolean> {
   if (actor.trustDeniedDetail || !actor.agentId) {
     return { read: false, create: false, update: false, delete: false, manage_schema: false };
   }
+  const database = options;
   const actorTeamIds = actor.actorTeamIds ?? [];
   const responsibleUserIds =
     actor.authActor?.type === "agent"
@@ -303,23 +309,30 @@ export function evaluateLowTrustRecordDatabasePermissions(
     return { read: false, create: false, update: false, delete: false, manage_schema: false };
   }
 
+  const writesBlocked =
+    options?.accessMode !== "restricted" ||
+    options?.hasStandardTrustReaders !== false;
+  const rawCreate =
+    Boolean(directAgentRow?.canCreate) ||
+    ownedByActorTeam ||
+    teamRows.some((r) => r.canCreate);
+  const rawUpdate =
+    Boolean(directAgentRow?.canUpdate) ||
+    ownedByActorTeam ||
+    teamRows.some((r) => r.canUpdate);
+  const rawDelete =
+    Boolean(directAgentRow?.canDelete) ||
+    ownedByActorTeam ||
+    teamRows.some((r) => r.canDelete);
+
   let effectivePerms: Record<RecordPermissionAction, boolean> = {
     read:
       Boolean(directAgentRow?.canRead) ||
       ownedByActorTeam ||
       teamRows.some((r) => r.canRead),
-    create:
-      Boolean(directAgentRow?.canCreate) ||
-      ownedByActorTeam ||
-      teamRows.some((r) => r.canCreate),
-    update:
-      Boolean(directAgentRow?.canUpdate) ||
-      ownedByActorTeam ||
-      teamRows.some((r) => r.canUpdate),
-    delete:
-      Boolean(directAgentRow?.canDelete) ||
-      ownedByActorTeam ||
-      teamRows.some((r) => r.canDelete),
+    create: writesBlocked ? false : rawCreate,
+    update: writesBlocked ? false : rawUpdate,
+    delete: writesBlocked ? false : rawDelete,
     manage_schema: false,
   };
 

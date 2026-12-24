@@ -318,8 +318,95 @@ describeEmbeddedPostgres("connectionIntentService", () => {
       const slackbotOn = (await service.search(claims, "slackbot")).results.find(item => item.service === "slackbot");
       expect(slackbotOn?.state).toBe("available");
       expect(slackbotOn?.methods.some(method => method.purpose === "channel")).toBe(true);
+
+      // Cloud posture (enableChatConnectors: true, enableMicrosoftTeamsBot: false):
+      // Microsoft Teams Bot stays hidden while aggregator Microsoft Teams remains discoverable.
+      await settings.updateExperimental({ enableChatConnectors: true, enableMicrosoftTeamsBot: false });
+      const teamsToolsOff = await service.search(claims, "Microsoft Teams");
+      expect(teamsToolsOff.results.some(item => item.service === "microsoft-teams-bot")).toBe(false);
+      expect(teamsToolsOff.results.some(item => item.aggregator?.targetService === "microsoft-teams")).toBe(true);
+      const teamsBotOff = await service.search(claims, "Microsoft Teams Bot");
+      expect(teamsBotOff.results.some(item => item.service === "microsoft-teams-bot")).toBe(false);
+
+      // Teams-only opt-in (enableChatConnectors: false, enableMicrosoftTeamsBot: true):
+      // Microsoft Teams Bot is discoverable while aggregator Microsoft Teams routes also remain discoverable.
+      await settings.updateExperimental({ enableChatConnectors: false, enableMicrosoftTeamsBot: true });
+      const teamsBotOn = await service.search(claims, "Microsoft Teams Bot");
+      const nativeTeamsBot = teamsBotOn.results.find(item => item.service === "microsoft-teams-bot");
+      expect(nativeTeamsBot?.state).toBe("available");
+      expect(nativeTeamsBot?.methods).toEqual([
+        expect.objectContaining({
+          key: "chat-agent",
+          purpose: "channel",
+          setupPath: expect.stringContaining("provider=microsoft-teams"),
+        }),
+      ]);
+      const teamsToolsOn = await service.search(claims, "Microsoft Teams");
+      expect(teamsToolsOn.results.some(item => item.aggregator?.targetService === "microsoft-teams")).toBe(true);
     } finally {
-      await settings.updateExperimental({ enableChatConnectors: previous.enableChatConnectors });
+      await settings.updateExperimental({
+        enableChatConnectors: previous.enableChatConnectors,
+        enableMicrosoftTeamsBot: previous.enableMicrosoftTeamsBot,
+      });
+    }
+  });
+
+  it("groups saved microsoft-teams chat connections under microsoft-teams-bot instead of connection:<id>", async () => {
+    const settings = instanceSettingsService(db);
+    const previous = await settings.getExperimental();
+    const service = connectionIntentService(db);
+    const [application] = await db.insert(toolApplications).values({
+      companyId: claims.company_id,
+      applicationKey: `chat:microsoft-teams:${randomUUID()}`,
+      name: "Microsoft Teams",
+      type: "chat",
+      status: "active",
+      metadata: { sourceTemplateKey: "microsoft-teams", purpose: "channel" },
+    }).returning();
+    const [connection] = await db.insert(toolConnections).values({
+      companyId: claims.company_id,
+      applicationId: application!.id,
+      name: "Maya · Microsoft Teams",
+      uid: `chat-microsoft-teams-${randomUUID()}`,
+      connectionKind: "managed",
+      connectionPurpose: "channel",
+      ownership: "customer",
+      transport: "chat_sdk",
+      authKind: "api_key",
+      credentialPolicy: "shared",
+      status: "active",
+      enabled: true,
+      healthStatus: "ok",
+      config: { provider: "microsoft-teams" },
+      transportConfig: {},
+    }).returning();
+    const [grant] = await db.insert(connectionGrants).values({
+      companyId: claims.company_id,
+      connectionId: connection!.id,
+      kind: "organization",
+      status: "active",
+      isDefault: true,
+    }).returning();
+    try {
+      await settings.updateExperimental({ enableChatConnectors: true, enableMicrosoftTeamsBot: false });
+      const offSearch = await service.search(claims, "Microsoft Teams Bot");
+      expect(offSearch.results.some(item => item.service === "microsoft-teams-bot")).toBe(false);
+      expect(offSearch.results.some(item => item.service === `connection:${connection!.id}`)).toBe(false);
+
+      await settings.updateExperimental({ enableChatConnectors: false, enableMicrosoftTeamsBot: true });
+      const onSearch = await service.search(claims, "Microsoft Teams Bot");
+      expect(onSearch.results.some(item => item.service === `connection:${connection!.id}`)).toBe(false);
+      const grouped = onSearch.results.find(item => item.service === "microsoft-teams-bot");
+      expect(grouped).toBeDefined();
+      expect(grouped?.state).not.toBe("unavailable");
+    } finally {
+      await db.delete(connectionGrants).where(eq(connectionGrants.id, grant!.id));
+      await db.delete(toolConnections).where(eq(toolConnections.id, connection!.id));
+      await db.delete(toolApplications).where(eq(toolApplications.id, application!.id));
+      await settings.updateExperimental({
+        enableChatConnectors: previous.enableChatConnectors,
+        enableMicrosoftTeamsBot: previous.enableMicrosoftTeamsBot,
+      });
     }
   });
 

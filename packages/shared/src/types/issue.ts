@@ -58,10 +58,38 @@ import type {
 export type { IssueWorkMode };
 
 export type IssueVisibility = "open" | "private";
+export interface IssuePrivacyLowTrustAssignee {
+  id: string;
+  name: string;
+}
+export interface IssuePrivacyDescendantLowTrustAssignee {
+  issueId: string;
+  identifier: string | null;
+  agentId: string;
+  agentName: string;
+}
+export interface IssuePrivacyReferencedPrivateIssue {
+  id: string;
+  identifier: string | null;
+  title: string;
+}
+export interface IssuePrivacyLinkedRestrictedDatabase {
+  id: string;
+  path: string;
+  name: string;
+  hasLowTrustWriters: boolean;
+}
 /** Management hints for this task; never includes protected project/parent identity. */
 export interface IssuePrivacyConstraints {
   publicBlockedBy: "parent" | "project" | null;
   leavesPersonalProject: boolean;
+  assignedLowTrustAgent?: IssuePrivacyLowTrustAssignee | null;
+  descendantLowTrustAssignees?: IssuePrivacyDescendantLowTrustAssignee[];
+  /** Unique low-trust agent names across the entire private subtree that sharing would auto-unassign (omits unreadable task identities). */
+  shareDescendantLowTrustAgentNames?: string[];
+  privateSubtaskCount?: number;
+  referencedPrivateIssues?: IssuePrivacyReferencedPrivateIssue[];
+  linkedRestrictedDatabases?: IssuePrivacyLinkedRestrictedDatabase[];
 }
 export const ISSUE_ACCESS_SUBJECT_TYPES = ["user", "agent", "team"] as const;
 export type IssueAccessGrantSubjectType = (typeof ISSUE_ACCESS_SUBJECT_TYPES)[number];

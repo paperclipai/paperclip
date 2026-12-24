@@ -15971,6 +15971,8 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         proactiveChatMessage?: { sourceTaskId: string; userId: string };
         /** Server-only: authenticated Paperclip messages also belong in the Slack thread. */
         mirrorToSlack?: boolean;
+        /** Optional check invoked inside the comment transaction right after locking the issue row FOR UPDATE. */
+        beforeLockedWrite?: (tx: Db) => Promise<void>;
       },
       dbOrTx: any = db,
     ): Promise<IssueComment> {
@@ -16028,9 +16030,13 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         })
         .from(issues)
         .where(eq(issues.id, issueId));
-      // Caller-owned transactions (including chat and review comments) must
-      // serialize with question creation before inserting the human comment.
-      const issue = await (actor.userId || (actor.runId && dbOrTx !== db) ? issueQuery.for("update") : issueQuery)
+      // Caller-owned transactions (including chat, review, and locked low-trust comments) must
+      // serialize against concurrent mutations before inserting the comment.
+      const issue = await (
+        actor.userId || options?.beforeLockedWrite || (actor.runId && dbOrTx !== db)
+          ? issueQuery.for("update")
+          : issueQuery
+      )
         .then((rows: Array<{
           companyId: string;
           projectId: string | null;
@@ -16039,6 +16045,9 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         }>) => rows[0] ?? null);
 
       if (!issue) throw notFound("Issue not found");
+      if (options?.beforeLockedWrite) {
+        await options.beforeLockedWrite(dbOrTx as unknown as Db);
+      }
 
       await assertAgentInteraction(dbOrTx, {
         companyId: issue.companyId, actorAgentId: actor.agentId, operation: "comment",

@@ -523,14 +523,18 @@ describeEmbeddedPostgres("resolveActorSourceTrustForIssue", () => {
       },
     });
     const ctoAgent = await createAgent(company.id);
+    const issueId = randomUUID();
     const [issue] = await db
       .insert(issues)
       .values({
+        id: issueId,
         companyId: company.id,
         projectId: project!.id,
         title: "Native runner quarantine",
         status: "in_progress",
         priority: "low",
+        visibility: "private",
+        privacyRootIssueId: issueId,
         assigneeAgentId: lowTrustAgent.id,
       })
       .returning();

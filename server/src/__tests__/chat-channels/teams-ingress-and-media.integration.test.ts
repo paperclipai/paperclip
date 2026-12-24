@@ -3919,13 +3919,30 @@ describeEmbeddedPostgres("chat channels: teams ingress and media", () => {
             eq(companyMemberships.principalId, linkedUserId),
           ),
         );
-      const deniedSubmitResponse = {
-        action: "errors",
-        errors: {
-          [selectField.id]:
-            "This form is no longer authorized. Close it and open the linked Paperclip task.",
-        },
-      };
+      const deniedSubmitResponse =
+        provider === "microsoft-teams"
+          ? {
+              action: "update",
+              modal: expect.objectContaining({
+                callbackId: "pcfd:close",
+                title: "Form unavailable",
+                submitLabel: "Close",
+                children: [
+                  expect.objectContaining({
+                    type: "text",
+                    content:
+                      "This form is no longer authorized. Close it and open the linked Paperclip task.",
+                  }),
+                ],
+              }),
+            }
+          : {
+              action: "errors",
+              errors: {
+                [selectField.id]:
+                  "This form is no longer authorized. Close it and open the linked Paperclip task.",
+              },
+            };
       await expect(
         callbacks.onModalSubmit(
           validSubmit as Parameters<
