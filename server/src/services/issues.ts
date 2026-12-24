@@ -355,6 +355,7 @@ import {
   type IssueReviewAttentionInput,
   type ListReviewAttentionOptions,
 } from "./issue-review-attention.js";
+import { reviewCoverageInteractionCondition } from "./issue-question-context.js";
 import { secretSafeTaskTitle } from "./task-title-secrets.js";
 
 const ALL_ISSUE_STATUSES = [
@@ -5740,6 +5741,7 @@ async function readIssueBlockerAttentionBatch(
                     eq(issueThreadInteractions.companyId, companyId),
                     sql`${issueThreadInteractions.status} = 'pending'`,
                     inArray(issueThreadInteractions.issueId, chunk),
+                    reviewCoverageInteractionCondition(),
                   ),
                 )),
             );
@@ -7327,6 +7329,7 @@ async function listIssueBlockedInboxAttentionMap(
                 ...BLOCKED_INBOX_PENDING_INTERACTION_STATUSES,
               ]),
               inArray(issueThreadInteractions.issueId, graphIssueIds),
+              reviewCoverageInteractionCondition(),
             ),
           ),
     graphIssueIds.length === 0

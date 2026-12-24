@@ -58,7 +58,7 @@ function deferredInteractionExpr(alias: string): string {
   return `(${a}.dismissed_at is not null and ${deferrableInteractionExpr(a)})`;
 }
 
-function newerHumanCommentExistsExpr(alias: string): string {
+function newerHumanCommentExistsExpr(alias: string, extraCommentPredicateSql?: string): string {
   const a = assertSqlAlias(alias);
   return `exists (
     select 1 from issue_comments historical_comment
@@ -75,6 +75,7 @@ function newerHumanCommentExistsExpr(alias: string): string {
       and historical_comment.source_trust is null
       and coalesce(historical_comment.presentation ->> 'kind', '') <> 'system_notice'
       and (historical_comment.author_type = 'user' or historical_comment.author_type is null)
+      ${extraCommentPredicateSql ?? ""}
   )`;
 }
 
@@ -85,20 +86,34 @@ function historicalQuestionExpr(alias: string): string {
 
 /**
  * A deferrable native_completion_review confirmation whose conversation has
- * moved on via a newer human comment. Once the human replies in the thread,
- * the UI collapses the old review card out of the composer and wakes the agent
- * for follow-up work; keeping the old card as an active gate traps every
- * subsequent run in `governed_gate_pending`. Governed approvals (`toolAction`,
- * `secretProposal`, `connectionAuthorization`, `qualityReview`), document
- * reviews, and policy-clamped confirmations are excluded and keep their gates.
+ * moved on via a newer comment from an authorized human reviewer. Once the
+ * addressed human replies in the thread, the UI collapses the old review card
+ * out of the composer and wakes the agent for follow-up work; keeping the old
+ * card as an active gate traps every subsequent run in `governed_gate_pending`.
+ *
+ * Governed approvals (`toolAction`, `secretProposal`, `connectionAuthorization`,
+ * `qualityReview`, `projectGitAuthorization`), document reviews, policy-clamped
+ * confirmations, agent-only reviews, non-addressee comments, and issues with
+ * `review_policy = 'not_creator'` are excluded and keep their gates.
  */
 function historicalCompletionReviewExpr(alias: string): string {
   const a = assertSqlAlias(alias);
+  const authorizedCommentAuthorSql = `and (
+        nullif(trim(${a}.addressee_user_id), '') is null
+        or historical_comment.author_user_id = ${a}.addressee_user_id
+      )`;
   return `(${a}.kind = 'request_confirmation'
     and coalesce(${a}.payload->'target'->>'key', '') = 'native_completion_review'
+    and ${a}.addressee_agent_id is null
     and ${deferrableInteractionExpr(a)}
-    and not ${governedActionPayloadExpr(a, GOVERNED_REVIEW_PAYLOAD_KEYS)}
-    and ${newerHumanCommentExistsExpr(a)})`;
+    and not ${governedActionPayloadExpr(a, [...GOVERNED_REVIEW_PAYLOAD_KEYS, "projectGitAuthorization"])}
+    and not exists (
+      select 1 from issues review_issue
+      where review_issue.id = ${a}.issue_id
+        and review_issue.company_id = ${a}.company_id
+        and review_issue.review_policy = 'not_creator'
+    )
+    and ${newerHumanCommentExistsExpr(a, authorizedCommentAuthorSql)})`;
 }
 
 /**

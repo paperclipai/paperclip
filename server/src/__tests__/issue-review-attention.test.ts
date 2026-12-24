@@ -13,6 +13,7 @@ import {
   issueApprovals,
   issueComments,
   issueRecoveryActions,
+  issueRelations,
   issueThreadInteractions,
   issues,
   toolActionDeliveries,
@@ -2025,5 +2026,79 @@ describeEmbeddedPostgres("issue review attention", () => {
       },
     });
     expect(preloaded).toEqual(standalone);
+
+    // Blocked tasks depending on a review whose only wait is a dismissed or
+    // post-comment completion review must agree across standalone
+    // `listBlockerAttention` and preloaded `loadAttentionSourceLanes`.
+    const [blockedByDismissed, blockedByPostComment] = await db.insert(issues).values([
+      {
+        companyId,
+        identifier: "RVA-BLK-1",
+        title: "Blocked by dismissed review",
+        status: "blocked",
+        priority: "medium",
+        assigneeAgentId: agentId,
+      },
+      {
+        companyId,
+        identifier: "RVA-BLK-2",
+        title: "Blocked by post-comment review",
+        status: "blocked",
+        priority: "medium",
+        assigneeAgentId: agentId,
+      },
+    ]).returning({
+      id: issues.id,
+      companyId: issues.companyId,
+      parentId: issues.parentId,
+      identifier: issues.identifier,
+      title: issues.title,
+      status: issues.status,
+      assigneeAgentId: issues.assigneeAgentId,
+      assigneeUserId: issues.assigneeUserId,
+    });
+    await db.insert(issueRelations).values([
+      {
+        companyId,
+        issueId: dismissedReviewId,
+        relatedIssueId: blockedByDismissed!.id,
+        type: "blocks",
+      },
+      {
+        companyId,
+        issueId: postCommentReviewId,
+        relatedIssueId: blockedByPostComment!.id,
+        type: "blocks",
+      },
+    ]);
+
+    const blockedLanes = await loadAttentionSourceLanes({
+      readDb: db,
+      companyId,
+      readCondition: sql`true`,
+      dismissals: new Map(),
+      timing: createAttentionReadTiming(),
+      summaryOnly: true,
+      countsOnly: false,
+      includeQueues: false,
+      includeApprovals: true,
+      includeAllSources: true,
+      includeJoins: false,
+      openDecisionLimit: 50,
+    });
+    const standaloneBlockers = await svc.listBlockerAttention(companyId, [
+      blockedByDismissed!,
+      blockedByPostComment!,
+    ]);
+    expect(standaloneBlockers.get(blockedByDismissed!.id)?.state).toBe("stalled");
+    expect(standaloneBlockers.get(blockedByDismissed!.id)?.blockingTreeLive).toBe(false);
+    expect(standaloneBlockers.get(blockedByPostComment!.id)?.state).toBe("stalled");
+    expect(standaloneBlockers.get(blockedByPostComment!.id)?.blockingTreeLive).toBe(false);
+    expect(blockedLanes.blockerAttentionOf(blockedLanes.blockedIssues.find((row) => row.id === blockedByDismissed!.id)!)).toEqual(
+      standaloneBlockers.get(blockedByDismissed!.id),
+    );
+    expect(blockedLanes.blockerAttentionOf(blockedLanes.blockedIssues.find((row) => row.id === blockedByPostComment!.id)!)).toEqual(
+      standaloneBlockers.get(blockedByPostComment!.id),
+    );
   });
 });
