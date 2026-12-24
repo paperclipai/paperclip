@@ -1594,7 +1594,10 @@ export async function recoverCommittedNativeReviewResponse(db: Db, input: {
     if (!await restoreNativeChatReviewPresentationInTransaction(tx, input)) return null;
     return materializeNativeReviewResponse(db, input.runId, tx);
   });
-  if (materialized) publishNativeReviewResponse(materialized);
+  if (materialized) {
+    await externalObjectService(db).syncCommentSafely(materialized.materializedCommentId);
+    publishNativeReviewResponse(materialized);
+  }
   return materialized !== null;
 }
 
