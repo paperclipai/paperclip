@@ -9,9 +9,12 @@ import type { Project } from "@paperclipai/shared";
 import { accessApi } from "@/api/access";
 import { agentsApi } from "@/api/agents";
 import { projectsApi } from "@/api/projects";
+import { teamsApi } from "@/api/teams";
 import { describeError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";
+import { TeamBadge } from "@/components/teams/TeamBadge";
 import { useToastActions } from "@/context/ToastContext";
+import { useTeamsEnabled } from "@/hooks/useTeamsEnabled";
 import { queryKeys } from "@/lib/queryKeys";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -22,6 +25,7 @@ export function ProjectAccessMembers({ project, canManage }: { project: Project;
   const [selection, setSelection] = useState("");
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();
+  const { enabled: teamsEnabled } = useTeamsEnabled();
   const membersKey = queryKeys.projects.accessMembers(project.id);
   const membersQuery = useQuery({
     queryKey: membersKey,
@@ -38,12 +42,18 @@ export function ProjectAccessMembers({ project, canManage }: { project: Project;
     queryFn: () => agentsApi.list(project.companyId),
     enabled: open,
   });
-  // Read all three through the shared view: cached data stays usable during a
-  // transient refetch failure,and a no-data failure drops into readable copy.
+  const teamsQuery = useQuery({
+    queryKey: queryKeys.teams.list(project.companyId),
+    queryFn: () => teamsApi.list(project.companyId),
+    enabled: open && teamsEnabled,
+  });
+  // Read all through the shared view: cached data stays usable during a
+  // transient refetch failure, and a no-data failure drops into readable copy.
 
   const membersView = useQueryView(membersQuery);
   const directoryView = useQueryView(directoryQuery);
   const agentsView = useQueryView(agentsQuery);
+  const teamsView = useQueryView(teamsQuery);
   const membersWaiting = ["loading", "reconnecting"].includes(membersView.kind);
   const activeKeys = useMemo(
     () => new Set((membersQuery.data ?? []).map((member) => `${member.subjectType}:${member.subjectId}`)),
@@ -62,18 +72,29 @@ export function ProjectAccessMembers({ project, canManage }: { project: Project;
     const agentOptions = (agentsQuery.data ?? [])
       .filter((agent) => !activeKeys.has(`agent:${agent.id}`))
       .map((agent) => ({ key: `agent:${agent.id}`, value: `agent:${agent.id}`, label: agent.name, identity: <><AgentAvatar agent={agent} size={24} /><span className="truncate">{agent.name}</span></> }));
+    const teamOptions = teamsEnabled
+      ? (teamsQuery.data?.teams ?? [])
+          .filter((team) => !activeKeys.has(`team:${team.id}`))
+          .map((team) => ({
+            key: `team:${team.id}`,
+            value: `team:${team.id}`,
+            label: team.name,
+            identity: <><TeamBadge size="sm" /><span className="truncate">{team.name}</span></>,
+          }))
+      : [];
     return [
+      ...(teamOptions.length ? [{ id: "teams", label: "Teams", options: teamOptions }] : []),
       ...(people.length ? [{ id: "people", label: "People", options: people }] : []),
       ...(agentOptions.length ? [{ id: "agents", label: "Agents", options: agentOptions }] : []),
     ];
-  }, [activeKeys, agentsQuery.data, directoryQuery.data]);
+  }, [activeKeys, agentsQuery.data, directoryQuery.data, teamsEnabled, teamsQuery.data?.teams]);
   const selectedAgent = selection.startsWith("agent:")
     ? agentsQuery.data?.find(agent => agent.id === selection.slice("agent:".length)) : null;
   const sharingWithSharedAgent = selectedAgent
     && isSharedAgentVisibility(agentVisibilityFromPermissions(selectedAgent.permissions));
   const addMember = useMutation({
     mutationFn: async () => {
-      const [subjectType, subjectId] = selection.split(/:(.+)/) as ["user" | "agent", string];
+      const [subjectType, subjectId] = selection.split(/:(.+)/) as ["user" | "agent" | "team", string];
       return projectsApi.addAccessMember(project.id, { subjectType, subjectId }, project.companyId);
     },
     onSuccess: () => {
@@ -117,13 +138,13 @@ export function ProjectAccessMembers({ project, canManage }: { project: Project;
               <SearchableSelect
                 value={selection}
                 groups={groups}
-                renderValue={(option) => option ? renderAccessIdentity(option) : "Add a person or agent"}
+                renderValue={(option) => option ? renderAccessIdentity(option) : teamsEnabled ? "Add a person, agent, or team" : "Add a person or agent"}
                 renderOption={renderAccessIdentity}
                 onValueChange={(value) => setSelection(value)}
-                placeholder="Add a person or agent"
-                searchPlaceholder="Search people and agents"
+                placeholder={teamsEnabled ? "Add a person, agent, or team" : "Add a person or agent"}
+                searchPlaceholder={teamsEnabled ? "Search people, agents, and teams" : "Search people and agents"}
                 emptyMessage="No more company members to add"
-                loading={[directoryView.kind, agentsView.kind].some(kind => ["loading", "reconnecting"].includes(kind))}
+                loading={[directoryView.kind, agentsView.kind, ...(teamsEnabled ? [teamsView.kind] : [])].some(kind => ["loading", "reconnecting"].includes(kind))}
                 className="min-w-0 flex-1"
               />
               <Button size="sm" disabled={!canManage || !selection || addMember.isPending} onClick={() => addMember.mutate()}>
@@ -144,7 +165,7 @@ export function ProjectAccessMembers({ project, canManage }: { project: Project;
                     <div className="min-w-0 flex-1">
                       <div className="truncate text-sm font-medium">{member.subjectDisplayName ?? "Unknown member"}</div>
                       <div className="text-xs text-muted-foreground">
-                        {isPersonalOwner ? "Owner" : member.subjectType === "agent" ? "Agent" : "Person"}
+                        {isPersonalOwner ? "Owner" : member.subjectType === "agent" ? "Agent" : member.subjectType === "team" ? "Team" : "Person"}
                       </div>
                     </div>
                     {!isPersonalOwner ? (

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   CalendarClock,
@@ -54,10 +54,11 @@ export interface TeamDetailPanelProps {
   addableCandidates?: AddablePrincipal[];
   canManageMembers?: boolean;
   canEditSettings?: boolean;
+  canArchiveTeam?: boolean;
   planEnforcement?: TeamPlanEnforcement;
   breakGlassContext?: TeamBreakGlassContext | null;
   defaultTab?: "members" | "resources" | "settings";
-  onAddMember?: (input: AddTeamMemberInput) => void | Promise<void>;
+  onAddMember?: (input: AddTeamMemberInput) => void | TeamMember | Promise<void | TeamMember>;
   onChangeMemberRole?: (memberId: string, role: TeamMemberRole) => void | Promise<void>;
   onRemoveMember?: (memberId: string) => void | Promise<void>;
   onSaveSettings?: (input: UpdateTeamInput) => void | Promise<void>;
@@ -99,6 +100,7 @@ export function TeamDetailPanel({
   addableCandidates = [],
   canManageMembers = true,
   canEditSettings = true,
+  canArchiveTeam,
   planEnforcement = { status: "active" },
   breakGlassContext = null,
   defaultTab = "members",
@@ -126,9 +128,19 @@ export function TeamDetailPanel({
   const [memberError, setMemberError] = useState<string | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
 
+  useEffect(() => {
+    setMembers(team.members);
+  }, [team.members]);
+
+  useEffect(() => {
+    setName(team.name);
+    setDefaultVisibility(team.defaultVisibility);
+  }, [team.id, team.name, team.defaultVisibility]);
+
   const isReadOnlyDowngraded = planEnforcement.status === "read_only_downgraded";
   const membersReadOnly = !canManageMembers || isReadOnlyDowngraded;
   const settingsReadOnly = !canEditSettings || isReadOnlyDowngraded;
+  const archiveReadOnly = !(canArchiveTeam ?? canEditSettings) || isReadOnlyDowngraded;
 
   const activeMemberKeys = useMemo(
     () => new Set(members.map((m) => `${m.principalType}:${m.principalId}`)),
@@ -205,15 +217,15 @@ export function TeamDetailPanel({
     setMemberError(null);
     setIsAddingMember(true);
     try {
-      if (onAddMember) {
-        await onAddMember({
-          principalType: selectedCandidate.principalType,
-          principalId: selectedCandidate.principalId,
-          role: inviteRole,
-        });
-      }
+      const created = onAddMember
+        ? await onAddMember({
+            principalType: selectedCandidate.principalType,
+            principalId: selectedCandidate.principalId,
+            role: inviteRole,
+          })
+        : undefined;
       const nextMember: TeamMember = {
-        id: `tm-local-${selectedCandidate.principalType}-${selectedCandidate.principalId}`,
+        id: created?.id ?? `tm-local-${selectedCandidate.principalType}-${selectedCandidate.principalId}`,
         teamId: team.id,
         principalType: selectedCandidate.principalType,
         principalId: selectedCandidate.principalId,
@@ -222,12 +234,20 @@ export function TeamDetailPanel({
         avatarUrl: selectedCandidate.avatarUrl,
         avatarInitials: selectedCandidate.avatarInitials,
         appearance: selectedCandidate.appearance,
-        role: inviteRole,
+        role: created?.role ?? inviteRole,
         trustLevel: selectedCandidate.trustLevel,
         singleTeamOnly: selectedCandidate.singleTeamOnly,
-        joinedAt: new Date().toISOString(),
+        joinedAt: created?.joinedAt ?? new Date().toISOString(),
       };
-      setMembers((prev) => [...prev, nextMember]);
+      setMembers((prev) =>
+        prev.some(
+          (m) =>
+            m.id === nextMember.id ||
+            (m.principalType === nextMember.principalType && m.principalId === nextMember.principalId),
+        )
+          ? prev
+          : [...prev, nextMember],
+      );
       setSelection("");
     } catch (err) {
       setMemberError(err instanceof Error ? err.message : "Failed to add member.");
@@ -536,35 +556,39 @@ export function TeamDetailPanel({
             </div>
           )}
 
-          <div className="divide-y divide-border/60">
-            {visibleResources.map((resource) => {
-              const meta = RESOURCE_META[resource.kind];
-              const Icon = meta.Icon;
-              return (
-                <div
-                  key={resource.id}
-                  className="flex items-center justify-between gap-3 py-2.5"
-                >
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <span
-                      aria-hidden="true"
-                      className="inline-flex size-6 shrink-0 items-center justify-center rounded-md border border-border bg-muted text-muted-foreground"
-                    >
-                      <Icon className="size-3.5" />
-                    </span>
-                    <div className="min-w-0">
-                      <div className="truncate text-sm text-foreground">{resource.name}</div>
-                      <div className="text-xs text-muted-foreground">{meta.label}</div>
+          {visibleResources.length === 0 ? (
+            <p className="py-4 text-sm text-muted-foreground">No shared resources yet.</p>
+          ) : (
+            <div className="divide-y divide-border/60">
+              {visibleResources.map((resource) => {
+                const meta = RESOURCE_META[resource.kind];
+                const Icon = meta.Icon;
+                return (
+                  <div
+                    key={resource.id}
+                    className="flex items-center justify-between gap-3 py-2.5"
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <span
+                        aria-hidden="true"
+                        className="inline-flex size-6 shrink-0 items-center justify-center rounded-md border border-border bg-muted text-muted-foreground"
+                      >
+                        <Icon className="size-3.5" />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="truncate text-sm text-foreground">{resource.name}</div>
+                        <div className="text-xs text-muted-foreground">{meta.label}</div>
+                      </div>
                     </div>
-                  </div>
 
-                  <span className="shrink-0 text-xs text-muted-foreground">
-                    {ACCESS_LEVEL_LABELS[resource.accessLevel]}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
+                    <span className="shrink-0 text-xs text-muted-foreground">
+                      {ACCESS_LEVEL_LABELS[resource.accessLevel]}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
           {team.sharedResources.length > visibleResources.length && (
             <div className="flex justify-center pt-1">
               <Button
@@ -649,7 +673,7 @@ export function TeamDetailPanel({
               type="button"
               variant="destructive"
               size="sm"
-              disabled={settingsReadOnly}
+              disabled={archiveReadOnly || !onArchiveTeam}
               onClick={onArchiveTeam}
               className="shrink-0"
             >

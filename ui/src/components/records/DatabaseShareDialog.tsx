@@ -12,12 +12,15 @@ import { accessApi } from "@/api/access";
 import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";
 import { recordsApi } from "@/api/records";
+import { teamsApi } from "@/api/teams";
 import {
   renderAccessIdentity,
   type AccessSelectOption,
 } from "@/components/AccessSelectIdentity";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { Identity } from "@/components/Identity";
+import { TeamBadge } from "@/components/teams/TeamBadge";
+import { useTeamsEnabled } from "@/hooks/useTeamsEnabled";
 import { useQueryView } from "@/components/QueryView";
 import {
   SearchableSelect,
@@ -223,6 +226,7 @@ export function DatabaseShareDialog({
 }: DatabaseShareDialogProps) {
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();
+  const { enabled: teamsEnabled } = useTeamsEnabled();
 
   const [selection, setSelection] = useState("");
   const [inviteLevel, setInviteLevel] = useState<DatabaseShareLevel>("edit");
@@ -246,10 +250,16 @@ export function DatabaseShareDialog({
     queryFn: () => agentsApi.list(companyId),
     enabled: Boolean(open && companyId),
   });
+  const teamsQuery = useQuery({
+    queryKey: queryKeys.teams.list(companyId || "__none__"),
+    queryFn: () => teamsApi.list(companyId),
+    enabled: Boolean(open && companyId && teamsEnabled),
+  });
 
   const permissionsView = useQueryView(permissionsQuery);
   const directoryView = useQueryView(directoryQuery);
   const agentsView = useQueryView(agentsQuery);
+  const teamsView = useQueryView(teamsQuery);
 
   const accessMode: RecordDatabaseAccessMode =
     permissionsQuery.data?.accessMode ?? database?.accessMode ?? "company_open";
@@ -284,6 +294,14 @@ export function DatabaseShareDialog({
     }
     return map;
   }, [agentsQuery.data]);
+
+  const teamsById = useMemo(() => {
+    const map = new Map<string, NonNullable<typeof teamsQuery.data>["teams"][number]>();
+    for (const team of teamsQuery.data?.teams ?? []) {
+      map.set(team.id, team);
+    }
+    return map;
+  }, [teamsQuery.data?.teams]);
 
   const activePrincipalKeys = useMemo(() => {
     const keys = new Set(
@@ -335,7 +353,26 @@ export function DatabaseShareDialog({
         ),
       }));
 
+    const teamOptions = teamsEnabled
+      ? (teamsQuery.data?.teams ?? [])
+          .filter((team) => !activePrincipalKeys.has(`team:${team.id}`))
+          .map((team) => ({
+            key: `team:${team.id}`,
+            value: `team:${team.id}`,
+            label: team.name,
+            identity: (
+              <>
+                <TeamBadge size="sm" />
+                <span className="truncate">{team.name}</span>
+              </>
+            ),
+          }))
+      : [];
+
     return [
+      ...(teamOptions.length
+        ? [{ id: "teams", label: "Teams", options: teamOptions }]
+        : []),
       ...(people.length
         ? [{ id: "people", label: "People", options: people }]
         : []),
@@ -343,7 +380,7 @@ export function DatabaseShareDialog({
         ? [{ id: "agents", label: "Agents", options: agentOptions }]
         : []),
     ];
-  }, [activePrincipalKeys, agentsQuery.data, directoryQuery.data?.users]);
+  }, [activePrincipalKeys, agentsQuery.data, directoryQuery.data?.users, teamsEnabled, teamsQuery.data?.teams]);
 
   const selectedAgent = selection.startsWith("agent:")
     ? agentsById.get(selection.slice("agent:".length)) ?? null
@@ -437,7 +474,7 @@ export function DatabaseShareDialog({
     if (!permissionsReady || !selection) return;
     const colonIdx = selection.indexOf(":");
     if (colonIdx <= 0) return;
-    const principalType = selection.slice(0, colonIdx) as "user" | "agent";
+    const principalType = selection.slice(0, colonIdx) as "user" | "agent" | "team";
     const principalId = selection.slice(colonIdx + 1);
     const nextGrants: RecordDatabasePermissionGrantDto[] = [
       ...currentGrants.filter(
@@ -507,9 +544,11 @@ export function DatabaseShareDialog({
     (perm) => !(perm.principalType === "user" && perm.principalId === ownerUserId),
   );
 
-  const directoryLoading = [directoryView.kind, agentsView.kind].some((kind) =>
-    ["loading", "reconnecting"].includes(kind),
-  );
+  const directoryLoading = [
+    directoryView.kind,
+    agentsView.kind,
+    ...(teamsEnabled ? [teamsView.kind] : []),
+  ].some((kind) => ["loading", "reconnecting"].includes(kind));
   const permissionsWaiting = ["loading", "reconnecting"].includes(
     permissionsView.kind,
   );
@@ -554,7 +593,9 @@ export function DatabaseShareDialog({
                 </div>
                 <div className="text-xs text-muted-foreground">
                   {isPrivate
-                    ? "Only invited people and agents"
+                    ? teamsEnabled
+                      ? "Only invited people, agents, and teams"
+                      : "Only invited people and agents"
                     : "Everyone in the company can access"}
                 </div>
               </div>
@@ -603,13 +644,15 @@ export function DatabaseShareDialog({
                       renderValue={(option) =>
                         option
                           ? renderAccessIdentity(option)
-                          : "Add a person or agent"
+                          : teamsEnabled
+                            ? "Add a person, agent, or team"
+                            : "Add a person or agent"
                       }
                       renderOption={renderAccessIdentity}
                       onValueChange={setSelection}
-                      placeholder="Add a person or agent"
-                      triggerAriaLabel="Add a person or agent"
-                      searchPlaceholder="Search people and agents"
+                      placeholder={teamsEnabled ? "Add a person, agent, or team" : "Add a person or agent"}
+                      triggerAriaLabel={teamsEnabled ? "Add a person, agent, or team" : "Add a person or agent"}
+                      searchPlaceholder={teamsEnabled ? "Search people, agents, and teams" : "Search people and agents"}
                       emptyMessage="No more members to add"
                       loading={directoryLoading}
                       disablePortal
@@ -680,12 +723,18 @@ export function DatabaseShareDialog({
                       perm.principalType === "agent"
                         ? agentsById.get(perm.principalId)
                         : undefined;
+                    const team =
+                      perm.principalType === "team"
+                        ? teamsById.get(perm.principalId)
+                        : undefined;
                     const displayLabel =
                       perm.principalType === "user"
                         ? (user?.name ?? perm.principalId)
                         : perm.principalType === "agent"
                           ? (agent?.name ?? perm.principalId)
-                          : `${perm.principalId} role`;
+                          : perm.principalType === "team"
+                            ? (team?.name ?? "Team")
+                            : `${perm.principalId} role`;
 
                     return (
                       <div
@@ -714,6 +763,18 @@ export function DatabaseShareDialog({
                                 </div>
                                 <div className="text-xs text-muted-foreground">
                                   Agent
+                                </div>
+                              </div>
+                            </div>
+                          ) : perm.principalType === "team" ? (
+                            <div className="flex min-w-0 items-center gap-2">
+                              <TeamBadge size="sm" />
+                              <div className="min-w-0">
+                                <div className="truncate text-sm text-foreground">
+                                  {displayLabel}
+                                </div>
+                                <div className="text-xs text-muted-foreground">
+                                  Team
                                 </div>
                               </div>
                             </div>

@@ -43,7 +43,10 @@ import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { agentsApi } from "@/api/agents";
 import { accessApi } from "@/api/access";
 import { issuesApi } from "@/api/issues";
+import { teamsApi } from "@/api/teams";
+import { TeamBadge } from "@/components/teams/TeamBadge";
 import { useToastActions } from "@/context/ToastContext";
+import { useTeamsEnabled } from "@/hooks/useTeamsEnabled";
 import { queryKeys } from "@/lib/queryKeys";
 import { timeAgo } from "@/lib/timeAgo";
 import { cn } from "@/lib/utils";
@@ -207,6 +210,7 @@ export function IssueShareSheet({
 }) {
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();
+  const { enabled: teamsEnabled } = useTeamsEnabled();
   const [view, setView] = useState<"list" | "add">(initialView);
   const [addSelection, setAddSelection] = useState<string>(initialAddSelection);
   const [selectedReferencedIssueIds, setSelectedReferencedIssueIds] = useState<string[]>([]);
@@ -231,6 +235,11 @@ export function IssueShareSheet({
     queryFn: () => agentsApi.list(companyId),
     enabled: open && view === "add" && canManage,
   });
+  const teamsQuery = useQuery({
+    queryKey: queryKeys.teams.list(companyId),
+    queryFn: () => teamsApi.list(companyId),
+    enabled: open && view === "add" && canManage && teamsEnabled,
+  });
 
   const activeGrants = useMemo(
     () => (grantsQuery.data ?? []).filter((grant) => grant.revokedAt === null),
@@ -244,7 +253,7 @@ export function IssueShareSheet({
 
   const addMutation = useMutation({
     mutationFn: (payload: {
-      subjectType: "user" | "agent";
+      subjectType: "user" | "agent" | "team";
       subjectId: string;
       includeReferencedIssueIds?: string[];
     }) => issuesApi.createAccessGrant(issueId, payload),
@@ -296,11 +305,23 @@ export function IssueShareSheet({
         searchText: agent.name,
         identity: <><AgentAvatar agent={agent} size={24} /><span className="truncate">{agent.name}</span></>,
       }));
+    const teamOptions = teamsEnabled
+      ? (teamsQuery.data?.teams ?? [])
+          .filter((team) => !grantedSubjectKeys.has(`team:${team.id}`))
+          .map((team) => ({
+            key: `team:${team.id}`,
+            value: `team:${team.id}`,
+            label: team.name,
+            searchText: team.name,
+            identity: <><TeamBadge size="sm" /><span className="truncate">{team.name}</span></>,
+          }))
+      : [];
     const groups: SearchableSelectGroup<string, AccessSelectOption>[] = [];
+    if (teamOptions.length > 0) groups.push({ id: "teams", label: "Teams", options: teamOptions });
     if (users.length > 0) groups.push({ id: "people", label: "People", options: users });
     if (agents.length > 0) groups.push({ id: "agents", label: "Agents", options: agents });
     return groups;
-  }, [directoryQuery.data, agentsQuery.data, grantedSubjectKeys]);
+  }, [directoryQuery.data, agentsQuery.data, teamsEnabled, teamsQuery.data?.teams, grantedSubjectKeys]);
 
   const selectedAgent = useMemo(() => {
     if (!addSelection.startsWith("agent:")) return null;
@@ -359,7 +380,7 @@ export function IssueShareSheet({
 
   function submitAdd() {
     if (!addSelection) return;
-    const [subjectType, subjectId] = addSelection.split(/:(.+)/) as ["user" | "agent", string];
+    const [subjectType, subjectId] = addSelection.split(/:(.+)/) as ["user" | "agent" | "team", string];
     if (!subjectId) return;
     addMutation.mutate({
       subjectType,
@@ -452,11 +473,15 @@ export function IssueShareSheet({
                     <RowShell
                       key={grant.id}
                       avatar={
-                        <PrincipalAvatar
-                          displayName={displayName}
-                          avatarUrl={grant.subjectAvatarUrl}
-                          initials={grant.subjectInitials}
-                        />
+                        grant.subjectType === "team" ? (
+                          <TeamBadge size="sm" className="mt-0.5" />
+                        ) : (
+                          <PrincipalAvatar
+                            displayName={displayName}
+                            avatarUrl={grant.subjectAvatarUrl}
+                            initials={grant.subjectInitials}
+                          />
+                        )
                       }
                       title={displayName}
                       subtitle={implicitPrincipal ? `${implicitPrincipal.roleLabel} — access remains while this role applies` : grant.inherited ? "Inherited access — managed at its source" : `${granter} ${timeAgo(grant.createdAt)}`}
@@ -502,12 +527,12 @@ export function IssueShareSheet({
             <SearchableSelect
               value={addSelection}
               groups={addGroups}
-              renderValue={(option) => option ? renderAccessIdentity(option) : "Choose a person or agent…"}
+              renderValue={(option) => option ? renderAccessIdentity(option) : teamsEnabled ? "Choose a person, agent, or team…" : "Choose a person or agent…"}
               renderOption={renderAccessIdentity}
               onValueChange={(value) => setAddSelection(value)}
-              placeholder="Choose a person or agent…"
-              searchPlaceholder="Search people and agents…"
-              loading={directoryQuery.isLoading || agentsQuery.isLoading}
+              placeholder={teamsEnabled ? "Choose a person, agent, or team…" : "Choose a person or agent…"}
+              searchPlaceholder={teamsEnabled ? "Search people, agents, and teams…" : "Search people and agents…"}
+              loading={directoryQuery.isLoading || agentsQuery.isLoading || (teamsEnabled && teamsQuery.isLoading)}
               loadingMessage="Loading directory…"
               emptyMessage="No one left to add."
               triggerClassName="w-full"
