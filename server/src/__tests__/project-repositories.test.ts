@@ -51,4 +51,25 @@ describe("project repository access", () => {
       await expect(loadGitHubTokenRepositories({}, vi.fn().mockResolvedValue(response))).rejects.toThrow(/GitHub/);
     }
   });
+  it.each([
+    ["fetch_failed", new TypeError("fetch failed ghp_secret")],
+    ["timeout", new DOMException("timed out ghp_secret", "TimeoutError")],
+  ])("classifies PAT %s rejections as retryable catalog unavailable errors", async (failureCode, error) => {
+    await expect(loadGitHubTokenRepositories({ Authorization: "Bearer ghp_secret" }, vi.fn<typeof fetch>().mockRejectedValueOnce(error)))
+      .rejects.toMatchObject({
+        code: "repository_catalog_unavailable",
+        failureCode,
+      });
+  });
+  it("classifies PAT malformed JSON separately from body read failures", async () => {
+    await expect(loadGitHubTokenRepositories({}, vi.fn<typeof fetch>().mockResolvedValueOnce(new Response("{bad", { status: 200 }))))
+      .rejects.toMatchObject({ status: 422, message: "GitHub returned invalid repositories" });
+    const bodyTimeout = {
+      ok: true,
+      headers: new Headers(),
+      json: vi.fn().mockRejectedValueOnce(new DOMException("body timeout", "TimeoutError")),
+    } as unknown as Response;
+    await expect(loadGitHubTokenRepositories({}, vi.fn<typeof fetch>().mockResolvedValueOnce(bodyTimeout)))
+      .rejects.toMatchObject({ code: "repository_catalog_unavailable", failureCode: "timeout" });
+  });
 });
