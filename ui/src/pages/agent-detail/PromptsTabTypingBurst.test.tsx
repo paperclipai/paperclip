@@ -156,7 +156,6 @@ describe("PromptsTab source editor typing", () => {
 describe("PromptsTab markdown editor typing", () => {
   it("accepts a long burst of markdown editor changes without exceeding React's update depth", async () => {
     const editor = await openMarkdownEditor();
-    // The page records a draft only after the user interacts with the editor.
     await act(async () => {
       editor.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true }));
     });
