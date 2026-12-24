@@ -460,7 +460,10 @@ export async function readStoppedPluginTaskDiagnostics(input: {
   readStateRecord?: Record<string, unknown>;
   exitedDiagnostics: Partial<RemoteRunnerRecoveryDiagnostic>;
 }> {
-  if (input.status.sessionStateAvailable !== true) {
+  const cleanCompletedExit =
+    input.status.phase === "completed" &&
+    (input.status.exitCode === undefined || input.status.exitCode === 0);
+  if (input.status.sessionStateAvailable !== true && cleanCompletedExit) {
     return { durableState: "not_retained", exitedDiagnostics: {} };
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -476,7 +479,10 @@ export async function readStoppedPluginTaskDiagnostics(input: {
       : input.readState());
     const parsed = input.parseStateResult(raw);
     if (!parsed || parsed.kind !== "state") {
-      return { durableState: "not_state", exitedDiagnostics: {} };
+      return {
+        durableState: input.status.sessionStateAvailable === true ? "not_state" : "not_retained",
+        exitedDiagnostics: {},
+      };
     }
     const stateRecord = (parsed as { kind: "state"; state: Record<string, unknown> }).state;
     if (!input.matchesIdentity(stateRecord)) {
@@ -491,7 +497,10 @@ export async function readStoppedPluginTaskDiagnostics(input: {
       },
     };
   } catch {
-    return { durableState: "read_failed", exitedDiagnostics: {} };
+    return {
+      durableState: input.status.sessionStateAvailable === true ? "read_failed" : "not_retained",
+      exitedDiagnostics: {},
+    };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }

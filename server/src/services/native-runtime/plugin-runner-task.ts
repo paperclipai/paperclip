@@ -56,6 +56,7 @@ async function createStoppedPluginRunnerTaskError(
     runnerExitEvidence: formatStoppedPluginTaskStatus(status, durableState),
   });
   if (
+    status.sessionStateAvailable === true &&
     settledExitPolicy &&
     readStateRecord &&
     diagnosticMatchesSettledRunnerExit(error.remoteRunnerRecovery, settledExitPolicy) &&
@@ -352,7 +353,7 @@ export function createPluginRunnerTaskOwner(input: {
       stoppedState = state;
       const code = state.exitCode ?? (state.phase === "completed" ? 0 : 1);
       const identity = submitted ? preparedIdentity : input.priorIdentity ?? preparedIdentity;
-      if (submitted && !stopRequested && !released && state.sessionStateAvailable === true && identity && (state.phase !== "completed" || code !== 0)) {
+      if (submitted && !stopRequested && !released && identity && (state.phase !== "completed" || code !== 0)) {
         return readStoppedPluginTaskCompletionDiagnostic({
           status: state,
           readState: () => call({ kind: "read_state", identity, ...(!submitted && input.resumeFrom ? { resumeFrom: input.resumeFrom } : {}) }),
