@@ -12,7 +12,7 @@
  * action is permitted, it only explains the answer the server already gave.
  */
 
-import { describeError, errorCopy, isRawErrorCode, isTransientError } from "@/api/errors";
+import { describeError, errorCopy, isRawErrorCode, isTransientError, withValidationDetails } from "@/api/errors";
 import type { InteractionAudienceDescription } from "./interaction-audience";
 
 /**
@@ -83,7 +83,10 @@ function errorStatus(error: unknown): number | null {
  */
 function serverReason(error: unknown): string | null {
   const body = record(record(error)?.body);
-  const fromBody = typeof body?.error === "string" ? body.error.trim() : "";
+  const rawBodyError = typeof body?.error === "string" ? body.error.trim() : "";
+  const fromBody = rawBodyError && !isRawErrorCode(rawBodyError)
+    ? withValidationDetails(rawBodyError, body)
+    : "";
   const fromError = error instanceof Error ? error.message.trim() : "";
   const reason = [fromBody, fromError].find((text) => text && !isRawErrorCode(text));
   if (!reason) return null;
