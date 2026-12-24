@@ -37,6 +37,7 @@ import {
   chatEndpoints,
   companies,
   toolConnections,
+  toolConnectionInstalls,
   connectionGrants,
   toolCatalogEntries,
   toolProfiles,
@@ -85,6 +86,42 @@ import { toolAccessPolicyService } from "./tool-access-policy.js";
 import { captureRunIdentity } from "./run-identity.js";
 import { resolveManagedGitHubIdentitySelection } from "./git-credentials.js";
 import { restConnectorFor } from "./connectors/rest-registry.js";
+import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
+
+function isLowTrustContext(input: {
+  companyId: string;
+  agent?: { companyId?: string | null; permissions?: unknown } | null;
+  issue?: { companyId?: string | null; executionPolicy?: unknown } | null;
+}): boolean {
+  const trust = resolveCoreTrustPreset({
+    companyId: input.companyId,
+    agent: input.agent,
+    issue: input.issue,
+  });
+  return trust.kind === "low_trust_review" || trust.kind === "denied";
+}
+
+function lowTrustCompanyWideConnectionMessage(serviceName: string): string {
+  return `You can't grant a low-trust agent access to a company-wide connection. Instead, create a dedicated ${serviceName} connection and assign it explicitly to this agent.`;
+}
+
+async function companyWideConnectionIds(
+  dbClient: Pick<Db, "select">,
+  companyId: string,
+  connectionIds: readonly string[],
+): Promise<Set<string>> {
+  if (connectionIds.length === 0) return new Set();
+  const rows = await dbClient
+    .select({ connectionId: toolConnectionInstalls.connectionId })
+    .from(toolConnectionInstalls)
+    .where(and(
+      eq(toolConnectionInstalls.companyId, companyId),
+      inArray(toolConnectionInstalls.connectionId, [...connectionIds]),
+      eq(toolConnectionInstalls.targetType, "company"),
+      eq(toolConnectionInstalls.targetId, companyId),
+    ));
+  return new Set(rows.map((row) => row.connectionId));
+}
 
 type ConnectionRunClaims = Pick<RuntimeToolsTokenClaims, "sub" | "company_id" | "run_id" | "responsible_user_id">;
 type SavedChatSetup = NonNullable<ConnectionIntentInteraction["payload"]["savedSetup"]>;
@@ -315,8 +352,9 @@ function createConnectionIntentService(db: Db) {
         companyId: issues.companyId,
         status: issues.status,
         assigneeAgentId: issues.assigneeAgentId,
+        executionPolicy: issues.executionPolicy,
       }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).then((rows) => rows[0] ?? null),
-      db.select({ id: agents.id, companyId: agents.companyId, name: agents.name })
+      db.select({ id: agents.id, companyId: agents.companyId, name: agents.name, permissions: agents.permissions })
         .from(agents)
         .where(and(eq(agents.id, run.agentId), eq(agents.companyId, run.companyId)))
         .then((rows) => rows[0] ?? null),
@@ -1277,18 +1315,31 @@ function createConnectionIntentService(db: Db) {
     }
     let accessRequest: ConnectionIntentInteraction["payload"]["accessRequest"];
     if (!options.purpose) {
+      const lowTrustRequester = isLowTrustContext({
+        companyId: context.run.companyId,
+        agent: context.agent,
+        issue: context.issue,
+      });
       const inventory = await connectionInventory(context.run.companyId);
       const matching = inventory.connections.filter(connection =>
         sourceSlugForConnection(connection, inventory.applicationsById) === app.slug
         && (!options.connectionId || connection.id === options.connectionId)
         && connection.connectionPurpose !== "ai" && connection.status === "active" && connection.enabled
         && !isToolConnectionAttentionHealth(connection.healthStatus));
-      const eligible = (await Promise.all(matching.map(async connection => {
-        const { grants } = await access.listConnectionGrants(connection.id, context.run.companyId);
-        return grants.some(grant => grant.status === "active" && (
-          grant.kind === "organization" || grant.subjectUserId === context.run.responsibleUserId
-          || (grant.kind === "agent" && grant.subjectAgentId === context.agent.id))) ? connection : null;
-      }))).filter((connection): connection is ToolConnection => Boolean(connection));
+      const companyWideIds = lowTrustRequester
+        ? await companyWideConnectionIds(db, context.run.companyId, matching.map(connection => connection.id))
+        : new Set<string>();
+      if (lowTrustRequester && options.connectionId && companyWideIds.has(options.connectionId)) {
+        throw conflict(lowTrustCompanyWideConnectionMessage(app.name));
+      }
+      const eligible = (await Promise.all(matching
+        .filter(connection => !companyWideIds.has(connection.id))
+        .map(async connection => {
+          const { grants } = await access.listConnectionGrants(connection.id, context.run.companyId);
+          return grants.some(grant => grant.status === "active" && (
+            grant.kind === "organization" || grant.subjectUserId === context.run.responsibleUserId
+            || (grant.kind === "agent" && grant.subjectAgentId === context.agent.id))) ? connection : null;
+        }))).filter((connection): connection is ToolConnection => Boolean(connection));
       if (options.connectionId && !eligible.length) throw notFound("The saved connection is not eligible for this request");
       if (eligible.length === 1) {
         const connection = eligible[0]!;
@@ -1500,14 +1551,27 @@ function createConnectionIntentService(db: Db) {
     const aiAccountsPromise = payload.purpose === "ai"
       ? aiConnectionService(db).list(loaded.issue.companyId, loaded.interaction.addresseeUserId!)
       : Promise.resolve([]);
+    const requestingAgentPromise = payload.purpose === "ai"
+      ? Promise.resolve(null)
+      : db
+          .select({ id: agents.id, companyId: agents.companyId, permissions: agents.permissions })
+          .from(agents)
+          .where(and(eq(agents.id, payload.requestingAgentId), eq(agents.companyId, loaded.issue.companyId)))
+          .then((rows) => rows[0] ?? null);
     // Attach no-op rejection handlers so throwing 409 on a missing managed AI
     // binding never leaks an unhandled rejection from the parallel reads.
     void inventoryPromise.catch(() => undefined);
     void aiAccountsPromise.catch(() => undefined);
+    void requestingAgentPromise.catch(() => undefined);
 
     const managed = await loadManagedAi();
     if (payload.purpose === "ai" && !managed) throw conflict("The agent’s AI configuration changed. Start a new execution.");
-    const [inventory, aiAccounts] = await Promise.all([inventoryPromise, aiAccountsPromise]);
+    const [inventory, aiAccounts, requestingAgent] = await Promise.all([inventoryPromise, aiAccountsPromise, requestingAgentPromise]);
+    const requestedAgentLowTrust = !managed && isLowTrustContext({
+      companyId: loaded.issue.companyId,
+      agent: requestingAgent,
+      issue: loaded.issue,
+    });
     const selectedAiAccount = managed ? aiAccounts.find((account) =>
       account.provider === managed.binding.provider && (managed.binding.mode === "responsible_user" || account.method === managed.binding.method)
       && (managed.binding.mode === "responsible_user" ? account.isDefault
@@ -1572,17 +1636,24 @@ function createConnectionIntentService(db: Db) {
             : []),
           and(eq(connectionGrants.kind, "agent"), eq(connectionGrants.subjectAgentId, payload.requestingAgentId)),
         ];
-        const eligibleGrantRows = await db
-          .select({ connectionId: connectionGrants.connectionId })
-          .from(connectionGrants)
-          .where(and(
-            eq(connectionGrants.companyId, loaded.issue.companyId),
-            inArray(connectionGrants.connectionId, candidateToolConnections.map((connection) => connection.id)),
-            eq(connectionGrants.status, "active"),
-            or(...grantMatchers),
-          ));
+        const [eligibleGrantRows, companyWideIds] = await Promise.all([
+          db
+            .select({ connectionId: connectionGrants.connectionId })
+            .from(connectionGrants)
+            .where(and(
+              eq(connectionGrants.companyId, loaded.issue.companyId),
+              inArray(connectionGrants.connectionId, candidateToolConnections.map((connection) => connection.id)),
+              eq(connectionGrants.status, "active"),
+              or(...grantMatchers),
+            )),
+          requestedAgentLowTrust
+            ? companyWideConnectionIds(db, loaded.issue.companyId, candidateToolConnections.map((connection) => connection.id))
+            : Promise.resolve(new Set<string>()),
+        ]);
         const eligibleConnectionIds = new Set(eligibleGrantRows.map((row) => row.connectionId));
-        existingConnections = candidateToolConnections.filter((connection) => eligibleConnectionIds.has(connection.id));
+        existingConnections = candidateToolConnections.filter((connection) =>
+          eligibleConnectionIds.has(connection.id) && !companyWideIds.has(connection.id),
+        );
       }
     }
     return {
@@ -1602,6 +1673,7 @@ function createConnectionIntentService(db: Db) {
         id, applicationId, name, status, enabled,
       })),
       requestedAgentId: payload.requestingAgentId,
+      ...(requestedAgentLowTrust ? { requestedAgentLowTrust: true } : {}),
       canGrantAccess: payload.accessRequest ? options.canManageOrganizationGrant === true : undefined,
       aiConnection: managed?.binding,
       aiConnectionRequiresAdoption: managed?.requiresAdoption || undefined,
@@ -1642,6 +1714,15 @@ function createConnectionIntentService(db: Db) {
     return db.transaction(async (tx) => {
       const [task] = await tx.select().from(issues).where(and(eq(issues.id, loaded.issue.id), eq(issues.companyId, loaded.issue.companyId))).for("update");
       if (!task || task.assigneeAgentId !== payload.requestingAgentId || ["done", "cancelled"].includes(task.status)) throw conflict("Connection request no longer belongs to an active task");
+      const [requestingAgent] = await tx
+        .select({ id: agents.id, companyId: agents.companyId, permissions: agents.permissions })
+        .from(agents)
+        .where(and(eq(agents.id, payload.requestingAgentId), eq(agents.companyId, loaded.issue.companyId)));
+      const lowTrustRequester = isLowTrustContext({
+        companyId: loaded.issue.companyId,
+        agent: requestingAgent,
+        issue: task,
+      });
       // Membership downgrade/removal takes the same row lock. Whichever side
       // commits first is authoritative: a completed revocation makes this
       // revalidation fail, while completion holds authority through OAuth
@@ -1665,6 +1746,9 @@ function createConnectionIntentService(db: Db) {
       if (setupAccess && !options.canManageOrganizationGrant && (
         setupAccess === "all_agents" || setupAccess.agentIds.some(id => id !== payload.requestingAgentId)
       )) throw forbidden("Sharing a connection with other agents requires connection-management authority");
+      if (lowTrustRequester && setupAccess === "all_agents") {
+        throw conflict(lowTrustCompanyWideConnectionMessage(payload.serviceName));
+      }
       if (setupAccess && setupAccess !== "all_agents" && !setupAccess.agentIds.includes(payload.requestingAgentId)) {
         throw conflict("Select the requesting agent or all agents to continue this task");
       }
@@ -1748,6 +1832,26 @@ function createConnectionIntentService(db: Db) {
         return txInteractions.resolveConnectionIntent(loaded.issue, interactionId, { version: 1, outcome: "connected", connectionId: selected.connection.id }, { userId });
       }
 
+      const assertLowTrustNotCompanyWide = async () => {
+        if (!lowTrustRequester) return null;
+        const currentInstalls = await txAccess.listConnectionInstalls(
+          selectedConnection.id,
+          loaded.issue.companyId,
+        );
+        const hasCompanyInstall = currentInstalls.some((install) =>
+          install.targetType === "company" && install.targetId === loaded.issue.companyId,
+        );
+        const hasDirectAgentInstall = currentInstalls.some((install) =>
+          install.targetType === "agent" && install.targetId === payload.requestingAgentId,
+        );
+        if (hasCompanyInstall && !hasDirectAgentInstall) {
+          throw conflict(lowTrustCompanyWideConnectionMessage(payload.serviceName));
+        }
+        return currentInstalls;
+      };
+      // Refuse before OAuth finalization so a low-trust completion never mutates a company-wide connection.
+      await assertLowTrustNotCompanyWide();
+
       let { grants } = await txAccess.listConnectionGrants(
         selectedConnection.id,
         loaded.issue.companyId,
@@ -1800,7 +1904,7 @@ function createConnectionIntentService(db: Db) {
         );
       }
 
-      const installs = await txAccess.listConnectionInstalls(
+      const installs = await assertLowTrustNotCompanyWide() ?? await txAccess.listConnectionInstalls(
         selectedConnection.id,
         loaded.issue.companyId,
       );
@@ -2090,6 +2194,22 @@ function createConnectionIntentService(db: Db) {
         if (!options.canManageOrganizationGrant && (setupAccess.access === "all_agents"
           || setupAccess.access.agentIds.some(id => id !== loaded.interaction.payload.requestingAgentId))) {
           throw forbidden("Sharing a connection with other agents requires connection-management authority");
+        }
+        if (setupAccess.access === "all_agents") {
+          const [requestingAgent] = await db
+            .select({ id: agents.id, companyId: agents.companyId, permissions: agents.permissions })
+            .from(agents)
+            .where(and(
+              eq(agents.id, loaded.interaction.payload.requestingAgentId),
+              eq(agents.companyId, loaded.issue.companyId),
+            ));
+          if (isLowTrustContext({
+            companyId: loaded.issue.companyId,
+            agent: requestingAgent,
+            issue: loaded.issue,
+          })) {
+            throw conflict(lowTrustCompanyWideConnectionMessage(loaded.interaction.payload.serviceName));
+          }
         }
       }
       return interactions.updateConnectionIntentPhase(loaded.issue, interactionId, phase, { userId }, setupAccess);

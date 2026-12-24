@@ -34,6 +34,9 @@ export async function grantConnectionAgentTools(db: Db, input: {
       request: { connectionId: connection.id, catalogEntryId: tool.id, toolName: tool.toolName, arguments: {} },
     });
     if (decision.decision === "deny" && decision.reasonCode !== "deny_default") {
+      if (decision.reasonCode === "deny_connection_not_installed") {
+        throw conflict("This connection is not installed for this agent. Assign a dedicated connection explicitly to this agent before granting tool access.");
+      }
       throw conflict("An existing policy blocks this tool. Review the connection's permissions before granting access.");
     }
   }
