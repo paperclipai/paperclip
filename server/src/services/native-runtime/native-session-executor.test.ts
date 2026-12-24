@@ -19260,7 +19260,9 @@ describe("native session bounded recovery", () => {
     {
       label: "pre-auth adopted runner exit on remote plugin sandbox target",
       pluginSandbox: true,
-      failure: new Error("native_adopted_runner_exited: runner exited before PRP authentication"),
+      failure: new Error(
+        "native_adopted_runner_exited: runner exited before PRP authentication: diagnostics=runner stopped after an error: Codex provider failed: stream closed",
+      ),
       expectExactResumeAllowed: false,
     },
   ])("handles mid-turn runner exits cleanly (%s)", async ({ pluginSandbox, failure, expectExactResumeAllowed }) => {
@@ -34426,6 +34428,20 @@ it("classifies adopted runner exits as runner loss rather than provider terminal
   expect(
     nativeSessionFailureSourceCode(
       new Error("native_adopted_runner_exited: the verified runner exited while its durable authority was active"),
+    ),
+  ).toBe("native_runner_process_exited");
+  expect(
+    nativeSessionFailureSourceCode(
+      new Error(
+        "native_adopted_runner_exited: runner exited before PRP authentication: recoverableFailure=transport_reconnect_grace_exceeded; lifecycle=recoverable_failure; diagnostics=runner stopped after an error: Codex provider failed: stream closed",
+      ),
+    ),
+  ).toBe("native_runner_process_exited");
+  expect(
+    nativeSessionFailureSourceCode(
+      new Error(
+        "codex_turn_start_protocol_failure: notification_transport_failed: Notification transport failed closed: native_adopted_runner_exited: the verified runner exited while its durable authority was active: diagnostics=runner stopped after an error: Codex provider failed: stream closed",
+      ),
     ),
   ).toBe("native_runner_process_exited");
   // Guards: non-transport failures, tool prose, unconfirmed exits, predecessor retirement, warm unproven, and auth timeouts stay distinct.
