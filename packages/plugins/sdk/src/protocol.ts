@@ -1685,6 +1685,17 @@ export interface PluginChannelBrokerOperationParams {
   operation: Record<string, unknown>;
 }
 
+export type MemberAgentScopeParams = Readonly<{
+  companyId: string;
+  userId: string;
+  activeTeamIds: readonly string[];
+}>;
+
+export type MemberAgentScopeResult = Readonly<{
+  revision: string;
+  agentIds: Readonly<Record<"discover" | "chat" | "assignTask", readonly string[]>>;
+}>;
+
 /**
  * Map of host→worker RPC method names to their `[params, result]` types.
  *
@@ -1944,6 +1955,7 @@ export interface HostToWorkerMethods {
     params: Record<string, unknown>,
     result: { allowed?: boolean; reason?: string; code?: string } | null,
   ];
+  "agents.scope.resolve": [params: MemberAgentScopeParams, result: MemberAgentScopeResult];
 }
 
 /** Union of all host→worker method names. */
@@ -2029,6 +2041,7 @@ const optionalWorkerMethods = [
   "markTrialInferenceExhausted",
   "notifyTrialAgentsMigrated",
   "teams.policy.evaluate",
+  "agents.scope.resolve",
 ] as const;
 
 // Classify every RPC exactly once while keeping the public arrays usable with any method name.

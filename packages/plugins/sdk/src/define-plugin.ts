@@ -160,6 +160,8 @@ import type {
   PluginChannelBrokerOperationParams,
   PluginAvailabilityNotice,
   PluginAvailabilityNotifyResult,
+  MemberAgentScopeParams,
+  MemberAgentScopeResult,
 } from "./protocol.js";
 
 // ---------------------------------------------------------------------------
@@ -819,6 +821,8 @@ export interface PluginDefinition {
   onEvaluateTeamPolicy?(
     params: Record<string, unknown>,
   ): Promise<{ allowed?: boolean; reason?: string; code?: string } | null>;
+
+  onResolveMemberAgentScope?(params: MemberAgentScopeParams): Promise<MemberAgentScopeResult>;
 }
 
 // ---------------------------------------------------------------------------

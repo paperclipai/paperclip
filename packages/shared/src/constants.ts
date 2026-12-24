@@ -1631,6 +1631,7 @@ export const PLUGIN_CAPABILITIES = [
   "teams.members.write",
   "teams.grants.write",
   "teams.policy.provide",
+  "agents.scope.provide",
   "agent.sessions.create",
   "agent.sessions.list",
   "agent.sessions.send",
