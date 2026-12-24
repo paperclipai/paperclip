@@ -246,8 +246,6 @@ async function evaluateConversationOwnershipCandidates(
       let groupAlive = run.processGroupId !== null && processMayBeAlive(-run.processGroupId);
       let pidAlive = run.processPid !== null && processMayBeAlive(run.processPid);
       if (groupAlive && pidAlive && run.processGroupId === run.processPid && run.processStartedAt) {
-        // A live group number can belong to a newer leader. Only the shared
-        // owner proof can release both numbers. A lease is independent.
         const proof = await proveOwnerGone(runProcessOwnerStamp(run, "conversation_ownership"));
         if (proof.verdict === "gone" && proof.reason === "pid_reused") {
           pidAlive = false;

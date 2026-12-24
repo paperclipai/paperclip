@@ -34,7 +34,6 @@ describePostgres("execution identity query contracts", () => {
       runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } } }).returning();
     return row;
   }
-  // These platforms expose both POSIX groups and a kernel boot identity.
   it.runIf(process.platform === "linux" || process.platform === "darwin")("distinguishes a recycled group leader from a live owner without dropping a lease", async () => {
     const f = await fixture();
     const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], { detached: true, stdio: ["pipe", "ignore", "ignore"] });
@@ -54,7 +53,6 @@ describePostgres("execution identity query contracts", () => {
       expect(await owner()).toMatchObject(held);
       expect(await batch()).toMatchObject(held);
 
-      // The OS now uses the same number for a different process and its group.
       const [old] = await db.update(heartbeatRuns).set({
         processStartedAt: new Date(started! - 60_000), finishedAt: new Date(started! - 30_000),
       }).where(eq(heartbeatRuns.id, row.id)).returning();
