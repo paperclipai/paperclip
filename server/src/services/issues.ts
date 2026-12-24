@@ -12021,13 +12021,29 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
                 for update`,
           );
 
-          const claim = await tx
-            .select()
+          // Read the open children with the claim so remapping blockers below
+          // needs no extra query per child.
+          const openChildren = tx
+            .select({ ids: sql`coalesce(jsonb_agg(${issues.id}), '[]'::jsonb)` })
+            .from(issues)
+            .where(and(
+              sql`${issues.id} = any(array(
+                select value::uuid
+                from jsonb_array_elements_text(${issuePlanDecompositions.childIssueIds})
+              ))`,
+              notInArray(issues.status, ["done", "cancelled"]),
+            ));
+          const claimRow = await tx
+            .select({
+              claim: issuePlanDecompositions,
+              openChildIssueIds: sql<string[]>`${openChildren}`,
+            })
             .from(issuePlanDecompositions)
             .where(eq(issuePlanDecompositions.id, currentClaim.id))
             .then((rows) => rows[0] ?? null);
-          if (!claim)
+          if (!claimRow)
             throw notFound("Accepted-plan decomposition claim not found");
+          const { claim } = claimRow;
           if (claim.requestFingerprint !== requestFingerprint) {
             throw conflict(
               "Accepted-plan decomposition already exists for this revision with a different child set",
@@ -12104,22 +12120,11 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
             actualIdByRequestedId.size > 0 &&
             requestedBlockers?.some((id) => actualIdByRequestedId.has(id))
           ) {
-            const reusedIds = [...new Set(requestedBlockers
-              .map((id) => actualIdByRequestedId.get(id))
-              .filter((id): id is string => Boolean(id)))];
-            const activeReusedIds = new Set(
-              (await tx
-                .select({ id: issues.id })
-                .from(issues)
-                .where(and(
-                  inArray(issues.id, reusedIds),
-                  notInArray(issues.status, ["done", "cancelled"]),
-                ))).map((row) => row.id),
-            );
+            const openChildIds = new Set(claimRow.openChildIssueIds);
             const blockedByIssueIds = [...new Set(requestedBlockers.flatMap((id) => {
               const actualId = actualIdByRequestedId.get(id);
               if (!actualId) return [id];
-              return activeReusedIds.has(actualId) ? [actualId] : [];
+              return openChildIds.has(actualId) ? [actualId] : [];
             }))];
             blockerPatch = {
               blockedByIssueIds,

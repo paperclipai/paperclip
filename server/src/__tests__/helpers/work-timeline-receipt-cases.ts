@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { Express } from "express";
 import { eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/postgres-js";
+import * as schema from "@paperclipai/db/schema/index";
 import request from "supertest";
 import { expect, it } from "vitest";
 import { activityLog, agents, authUsers, companies, companyMemberships, createDb, documents, documentRevisions, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues } from "@paperclipai/db";
@@ -124,6 +126,32 @@ export function registerTimelineReceiptBoundaryCases(f: Fixture) {
     expect(reusedId).toBe(existing.issue.id);
     expect((await svc.getById(dependentId!))!.status).toBe("blocked");
     expect((await svc.getRelationSummaries(dependentId!)).blockedBy).toEqual([expect.objectContaining({ id: existing.issue.id })]);
+  });
+
+  it("reads remapped blocker statuses with each step's claim, without a query per child", async () => {
+    const db = f.getDb(); const ctx = await acceptedPlanContext(); const setup = issueService(db);
+    const keyed = (title: string) => ({ id: randomUUID(), title, status: "todo" as const, assigneeAgentId: ctx.agentBId, idempotencyKey: randomUUID() });
+    const closing = keyed("Closing keyed child"), open = keyed("Open keyed child");
+    const existingClosing = await setup.createChild(ctx.sourceId, { ...closing, id: undefined, createdByUserId: ctx.userId });
+    const existingOpen = await setup.createChild(ctx.sourceId, { ...open, id: undefined, createdByUserId: ctx.userId });
+    const queries: string[] = [];
+    const observed = drizzle(db.$client, { schema, logger: { logQuery(query) { queries.push(query); } } }) as typeof db;
+    const dependent = (title: string) => ({ id: randomUUID(), title, status: "blocked" as const, assigneeAgentId: ctx.agentBId, blockedByIssueIds: [closing.id, open.id] });
+    const result = await issueService(observed).decomposeAcceptedPlan(ctx.sourceId, { acceptedPlanRevisionId: ctx.revisionId, actorUserId: ctx.userId, children: [
+      closing,
+      // Closes the first blocker after its own step has committed.
+      { ...open, assertCanReuseIssue: async () => { await db.update(issues).set({ status: "done" }).where(eq(issues.id, existingClosing.issue.id)); } },
+      dependent("First dependent child"), dependent("Second dependent child"),
+    ] });
+    expect(result.childIssueIds.slice(0, 2)).toEqual([existingClosing.issue.id, existingOpen.issue.id]);
+    for (const id of result.childIssueIds.slice(2)) {
+      expect((await setup.getById(id))!.status).toBe("blocked");
+      expect((await setup.getRelationSummaries(id)).blockedBy).toEqual([expect.objectContaining({ id: existingOpen.issue.id })]);
+    }
+    // Ignores the parent-scoped count that enforces the open-children limit.
+    const statusReads = queries.filter(query => query.includes('"status" not in') && !query.includes('"parent_id" = '));
+    expect(statusReads.filter(query => !query.includes("issue_plan_decompositions"))).toEqual([]);
+    expect(statusReads).toHaveLength(4);
   });
 
   it("projects actual public child creation receipts once, excluding keyed replays", async () => {
