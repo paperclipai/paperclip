@@ -821,7 +821,7 @@ fn unwraps_paperclip_native_model_envelope_to_clean_user_prompt_for_custom_found
     })
     .to_string();
     assert_eq!(
-        turns::extract_clean_foundry_turn_input(&wake_envelope),
+        extract_clean_foundry_turn_input(&wake_envelope),
         "Remember code COBALT-77 and reply in one short sentence."
     );
 
@@ -836,7 +836,7 @@ fn unwraps_paperclip_native_model_envelope_to_clean_user_prompt_for_custom_found
     })
     .to_string();
     assert_eq!(
-        turns::extract_clean_foundry_turn_input(&task_envelope),
+        extract_clean_foundry_turn_input(&task_envelope),
         "Coordinate Q1 Foundry rollout\n\nCall paperclip_create_subtask titled \"Audit Q1 Foundry latency metrics\"."
     );
 
@@ -860,7 +860,7 @@ fn unwraps_paperclip_native_model_envelope_to_clean_user_prompt_for_custom_found
     })
     .to_string();
     assert_eq!(
-        turns::extract_clean_foundry_turn_input(&v3_prompt_only_envelope),
+        extract_clean_foundry_turn_input(&v3_prompt_only_envelope),
         "Investigate Foundry latency spike\n\nInspect p99 latency across East US 2 and propose remediation steps."
     );
 
@@ -876,7 +876,7 @@ fn unwraps_paperclip_native_model_envelope_to_clean_user_prompt_for_custom_found
     })
     .to_string();
     assert_eq!(
-        turns::extract_clean_foundry_turn_input(&inline_mention_envelope),
+        extract_clean_foundry_turn_input(&inline_mention_envelope),
         "Explain why the phrase \"Latest wake comment:\" appeared in our logs yesterday."
     );
 }
@@ -1810,6 +1810,44 @@ fn extract_clean_foundry_turn_input_uses_structured_description_and_maps_multipl
         extract_clean_foundry_turn_input(&multi_comment_followup),
         "First queued question: list the affected subsystems.\n\n[CHAOS_LARGE_UNICODE] Recall the codeword and emit >3KB Unicode markdown."
     );
+
+    // Compact `paperclip.native-continuation.v1` JSON delta emitted by `buildNativeContinuationPrompt`
+    // (WITHOUT `originCommentIds`, containing multiple queued messages plus `taskChanges`, `childResults`, and `humanResponses`):
+    let compact_delta_events = json!({
+        "messages": [
+            { "id": "m-1", "authorType": "user", "body": "First queued instruction: check cache headers." },
+            { "id": "m-2", "authorType": "user", "body": "Second queued instruction: include rollout steps." }
+        ],
+        "humanResponses": [{ "id": "int-1", "answer": "Approved for staging" }],
+        "taskChanges": { "title": "Cache headers and rollout" },
+        "childResults": [{ "identifier": "ISS-201", "status": "done", "summary": "Audit complete" }]
+    })
+    .to_string();
+    let compact_continuation = json!({
+        "schema": "paperclip.native-continuation.v1",
+        "events": compact_delta_events,
+        "completion": {
+            "revision": "rev-2",
+            "criterionIds": ["c1"],
+            "instruction": "Before ending this turn, obtain one accepted paperclip_finish or paperclip_block result."
+        }
+    })
+    .to_string();
+    let extracted_compact = extract_clean_foundry_turn_input(&compact_continuation);
+    assert!(
+        extracted_compact.starts_with(
+            "First queued instruction: check cache headers.\n\nSecond queued instruction: include rollout steps."
+        ),
+        "compact continuation must preserve all queued messages in order, got: {extracted_compact}"
+    );
+    assert!(
+        extracted_compact
+            .contains("Human responses:\n[{\"answer\":\"Approved for staging\",\"id\":\"int-1\"}]")
+            || extracted_compact.contains("\"Approved for staging\"")
+    );
+    assert!(extracted_compact.contains("Task changes:\n"));
+    assert!(extracted_compact.contains("Child task results:\n"));
+    assert!(!extracted_compact.contains("paperclip_finish"));
 }
 
 #[test]

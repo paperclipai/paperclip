@@ -39,6 +39,8 @@ import {
 } from "../services/native-runtime/provider-profile.js";
 import { resolveNativeRuntimeMode } from "../services/native-runtime/runtime-mode.js";
 import { resolveNativeBilling } from "../services/native-runtime/native-session-executor.js";
+import { resolveNativeBlockerOwner } from "../services/native-runtime/blocker-owner.js";
+import { nativeBlockerUserId } from "../services/native-runtime/native-blocker-owner.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import {
   NATIVE_RUNTIME_ASSET_SCHEMA,
@@ -496,7 +498,7 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
       method: "tools/call",
       params: {
         name: "paperclip_update_task_status",
-        arguments: { status: "in_review", comment: "Redundant closing blurb" },
+        arguments: { status: "in_review", comment: "Ready for review after checks" },
       },
     });
     expect(
@@ -517,9 +519,19 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
     // Live native run MUST NOT call issuesSvc.update on its own bound task mid-turn
     // (which would clear executionRunId/checkoutRunId and trigger native_session_lease_lost).
     expect(updateIssue).not.toHaveBeenCalled();
-    // Because okComment already posted a comment for this runId on issueA, the optional
-    // closing comment on paperclip_update_task_status must not post a second duplicate comment.
-    expect(addComment).toHaveBeenCalledTimes(1);
+    // Because the status note differs from okComment's body, both distinct comments are preserved;
+    // repeating an identical status note is deduplicated.
+    expect(addComment).toHaveBeenCalledTimes(2);
+    await executeFoundryMcpJsonRpc(mcpDb, grant, {
+      jsonrpc: "2.0",
+      id: 140,
+      method: "tools/call",
+      params: {
+        name: "paperclip_update_task_status",
+        arguments: { status: "in_review", comment: "Ready for review after checks" },
+      },
+    });
+    expect(addComment).toHaveBeenCalledTimes(2);
 
     // 5. Record tool resolves trust-aware RecordServiceActor (enforcing low-trust record boundaries)
     await executeFoundryMcpJsonRpc(mcpDb, grant, {
@@ -2373,14 +2385,39 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
     expect(blockedAdjusted.result).toMatchObject({
       reportedWorkDisposition: "blocked",
       blocker: {
-        reasonCode: "permission_denied",
-        owner: { kind: "user", name: "board" },
+        reasonCode: "foundry_mcp_status_blocked",
+        owner: { kind: "external", name: "board", owner: "board" },
         unblockAction: "Waiting on upstream firewall rule",
         scope: "task_wide",
       },
       completionClaim: expect.objectContaining({ objectiveSatisfied: false }),
       attentionRequests: [],
     });
+    // Must resolve to board ownership WITHOUT querying authUsers or aliasing a real company member named "board"!
+    await expect(
+      resolveNativeBlockerOwner({} as Db, {
+        companyId,
+        owner: blockedAdjusted.result.blocker!.owner,
+      }),
+    ).resolves.toEqual({ kind: "board" });
+    const blockerUserLookupDb = {
+      select: vi.fn(() => ({
+        from: () => ({
+          where: () => ({
+            limit: async () => [{ unblockDescriptor: null }],
+          }),
+        }),
+      })),
+    } as unknown as Db;
+    await expect(
+      nativeBlockerUserId({
+        db: blockerUserLookupDb,
+        companyId,
+        issueId: ownIssueId,
+        owner: blockedAdjusted.result.blocker!.owner as Record<string, unknown>,
+      }),
+    ).resolves.toBeNull();
+    expect(blockerUserLookupDb.select).toHaveBeenCalledTimes(1);
 
     // 4. Calling paperclip_update_task_status({ status: "in_progress" }) on own task withdraws the earlier deferred blocker!
     const withdrawn = await executeFoundryMcpJsonRpc(mcpDb, grant, {
@@ -2412,6 +2449,44 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
       result: strippedFallbackDone,
       terminal: succeededTerminal,
     });
+
+    // 5. Posting a distinct closing status note after an earlier progress comment preserves BOTH comments,
+    //    while repeating an identical status note deduplicates the duplicate!
+    await executeFoundryMcpJsonRpc(mcpDb, grant, {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "paperclip_comment_on_task",
+        arguments: { body: "Progress update: step 1 verified" },
+      },
+    });
+    expect(addComment).toHaveBeenCalledTimes(2);
+    await executeFoundryMcpJsonRpc(mcpDb, grant, {
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: {
+        name: "paperclip_update_task_status",
+        arguments: { status: "done", comment: "Closing summary: migration finished cleanly" },
+      },
+    });
+    expect(addComment).toHaveBeenCalledTimes(3);
+    expect(postedComments.map((c) => c.body)).toEqual([
+      "Waiting on upstream firewall rule",
+      "Progress update: step 1 verified",
+      "Closing summary: migration finished cleanly",
+    ]);
+    await executeFoundryMcpJsonRpc(mcpDb, grant, {
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: {
+        name: "paperclip_update_task_status",
+        arguments: { status: "done", comment: "Closing summary: migration finished cleanly" },
+      },
+    });
+    expect(addComment).toHaveBeenCalledTimes(3);
   });
 
   it("enforces centralized loopback test-gate policy and default local_trusted Foundry MCP secret resolution", () => {

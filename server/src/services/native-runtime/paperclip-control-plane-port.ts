@@ -51,7 +51,7 @@ import {
   extractRunPlatformDiagnosticsFromEvent,
   recordRunPlatformDiagnostics,
 } from "../run-platform-diagnostics.js";
-import { applyDeferredFoundryMcpCompletion } from "./foundry-mcp-service.js";
+import { applyDeferredFoundryMcpCompletion } from "./foundry-mcp-completion.js";
 
 export interface PaperclipControlPlaneBinding {
   companyId: string;

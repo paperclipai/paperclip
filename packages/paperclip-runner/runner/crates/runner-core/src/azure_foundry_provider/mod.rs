@@ -214,8 +214,10 @@ pub(super) fn percent_encode_path_segment(value: &str) -> String {
     encoded
 }
 
+mod prompt_input;
 mod session;
 mod turns;
+use self::prompt_input::*;
 use self::session::*;
 use self::turns::*;
 

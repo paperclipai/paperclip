@@ -1,10 +1,6 @@
 import type { Request } from "express";
-import { and, eq, sql, type SQL } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
-import type {
-  PrpStructuredRunResult,
-  PrpTerminalState,
-} from "../../vendor/paperclip-runner/index.js";
 import { conflict, forbidden } from "../../errors.js";
 import { logActivity } from "../activity-log.js";
 import { authorizationService } from "../authorization.js";
@@ -27,36 +23,24 @@ import {
   type FoundryRunMcpGrant,
   type MintedFoundryRunMcpToken,
 } from "./foundry-mcp-auth.js";
-
-const runsWithPostedTaskComment = new Set<string>();
-
-function runTaskCommentKey(runId: string, issueId: string): string {
-  return `${runId}:${issueId}`;
-}
-
-function clearPostedTaskCommentsForRun(runId: string): void {
-  const prefix = `${runId}:`;
-  for (const key of runsWithPostedTaskComment) {
-    if (key.startsWith(prefix)) {
-      runsWithPostedTaskComment.delete(key);
-    }
-  }
-}
+import {
+  applyDeferredFoundryMcpCompletion,
+  buildClearedFoundryMcpStatusSql,
+  buildDeferredFoundryMcpStatusSql,
+  clearAllPostedFoundryRunCommentsForTest,
+  clearPostedFoundryRunCommentsForRun,
+  hasPostedMatchingFoundryRunComment,
+  recordPostedFoundryRunComment,
+} from "./foundry-mcp-completion.js";
 
 export function revokeFoundryRunMcpTokensForRun(runId: string): number {
-  clearPostedTaskCommentsForRun(runId);
+  clearPostedFoundryRunCommentsForRun(runId);
   return revokeAuthTokensForRun(runId);
 }
 
 export function clearAllFoundryRunMcpTokensForTest(): void {
-  runsWithPostedTaskComment.clear();
+  clearAllPostedFoundryRunCommentsForTest();
   clearAuthTokensForTest();
-}
-
-function asPlainObject(value: unknown): Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
 }
 
 function isConversationBoundIssue(issue: {
@@ -66,115 +50,8 @@ function isConversationBoundIssue(issue: {
   return Boolean(issue.conversationAgentId || issue.conversationUserId);
 }
 
-export function buildDeferredFoundryMcpStatusSql(
-  status: "done" | "in_review" | "blocked",
-  summary: string,
-): SQL {
-  const deferredPatch: Record<string, string> = {
-    foundryMcpRequestedStatus: status,
-    foundryMcpRequestedStatusAt: new Date().toISOString(),
-    ...(summary ? { foundryMcpRequestedSummary: summary } : {}),
-  };
-  return sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'foundryMcpRequestedSummary') || ${JSON.stringify(deferredPatch)}::jsonb`;
-}
-
-export function buildClearedFoundryMcpStatusSql(): SQL {
-  return sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'foundryMcpRequestedStatus' - 'foundryMcpRequestedStatusAt' - 'foundryMcpRequestedSummary'`;
-}
-
-export function applyDeferredFoundryMcpCompletion(
-  runResultJson: unknown,
-  input: {
-    result: PrpStructuredRunResult;
-    terminal: PrpTerminalState;
-  },
-): {
-  changed: boolean;
-  result: PrpStructuredRunResult;
-  terminal: PrpTerminalState;
-} {
-  if (
-    input.terminal.runTerminalState !== "succeeded" ||
-    input.result.reportedWorkDisposition !== "done"
-  ) {
-    return { changed: false, result: input.result, terminal: input.terminal };
-  }
-  const runMeta = asPlainObject(runResultJson);
-  const requestedStatus = runMeta.foundryMcpRequestedStatus;
-  const requestedSummary =
-    typeof runMeta.foundryMcpRequestedSummary === "string"
-      ? runMeta.foundryMcpRequestedSummary.trim()
-      : "";
-  const existingSummary =
-    typeof input.result.summary === "string" ? input.result.summary.trim() : "";
-
-  if (requestedStatus === "in_review") {
-    const reviewSummary =
-      requestedSummary ||
-      existingSummary ||
-      "Human review requested by Microsoft Foundry agent.";
-    return {
-      changed: true,
-      result: {
-        ...input.result,
-        reportedWorkDisposition: "needs_review",
-        attentionRequests: [
-          {
-            kind: "review",
-            summary: reviewSummary,
-            ownerClass: "human",
-          },
-        ],
-      },
-      terminal: {
-        ...input.terminal,
-        reportedWorkDisposition: "needs_review",
-      },
-    };
-  }
-
-  if (requestedStatus === "blocked") {
-    const blockerSummary =
-      requestedSummary ||
-      existingSummary ||
-      "Task blocked by Microsoft Foundry agent.";
-    return {
-      changed: true,
-      result: {
-        ...input.result,
-        reportedWorkDisposition: "blocked",
-        blocker: {
-          reasonCode: "permission_denied",
-          owner: {
-            kind: "user",
-            name: "board",
-          },
-          unblockAction: blockerSummary,
-          scope: "task_wide",
-        },
-        completionClaim: {
-          ...input.result.completionClaim,
-          objectiveSatisfied: false,
-          remainingWork: [
-            {
-              description: blockerSummary,
-              blocksCompletion: true,
-            },
-          ],
-        },
-        attentionRequests: [],
-      },
-      terminal: {
-        ...input.terminal,
-        reportedWorkDisposition: "blocked",
-      },
-    };
-  }
-
-  return { changed: false, result: input.result, terminal: input.terminal };
-}
-
 export {
+  applyDeferredFoundryMcpCompletion,
   assertFoundryMcpToolAllowedForGrant,
   authenticateFoundryRunMcpToken,
   buildFoundryAgentAuthActor,
@@ -586,7 +463,7 @@ export async function callFoundryMcpTool(
         agentId: grant.agentId,
         runId: grant.runId,
       });
-      runsWithPostedTaskComment.add(runTaskCommentKey(grant.runId, issue.id));
+      recordPostedFoundryRunComment(grant.runId, issue.id, body);
       await logActivity(db, {
         companyId: grant.companyId,
         actorType: "agent",
@@ -800,27 +677,38 @@ export async function callFoundryMcpTool(
           ? await db.transaction((tx) => executeLockedStatusUpdate(tx))
           : await executeLockedStatusUpdate(undefined);
       if (trimmedComment) {
-        let alreadyCommentedInRun = runsWithPostedTaskComment.has(
-          runTaskCommentKey(grant.runId, issue.id),
+        let alreadyPostedMatchingComment = hasPostedMatchingFoundryRunComment(
+          grant.runId,
+          issue.id,
+          trimmedComment,
         );
         if (
-          deferredOwnNativeStatus &&
-          !alreadyCommentedInRun &&
+          !alreadyPostedMatchingComment &&
           typeof issuesSvc.listComments === "function"
         ) {
-          const recentComments = await issuesSvc.listComments(issue.id, { limit: 20 });
-          alreadyCommentedInRun = recentComments.some(
+          const recentComments = await issuesSvc.listComments(issue.id, {
+            companyId: grant.companyId,
+            order: "desc",
+            limit: 20,
+          });
+          alreadyPostedMatchingComment = recentComments.some(
             (c) =>
               (c as { createdByRunId?: string | null }).createdByRunId ===
-              grant.runId,
+                grant.runId &&
+              typeof c.body === "string" &&
+              c.body.trim() === trimmedComment,
           );
         }
-        if (!deferredOwnNativeStatus || !alreadyCommentedInRun) {
+        if (!alreadyPostedMatchingComment) {
           await issuesSvc.addComment(issue.id, trimmedComment, {
             agentId: grant.agentId,
             runId: grant.runId,
           });
-          runsWithPostedTaskComment.add(runTaskCommentKey(grant.runId, issue.id));
+          recordPostedFoundryRunComment(
+            grant.runId,
+            issue.id,
+            trimmedComment,
+          );
         }
       }
       await logActivity(db, {
