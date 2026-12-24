@@ -12,6 +12,8 @@ import {
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
+import { shouldAttachProjectToolsMcpServer } from "../services/heartbeat/runtime-execution.js";
+import { filterRuntimeMcpServersForExecutionTarget } from "@paperclipai/adapter-claude-local/server";
 import { assertCompanyAccess } from "../routes/authz.js";
 
 function hashToken(token: string) {
@@ -191,11 +193,9 @@ describe("agent auth middleware", () => {
   });
 
   it.each([
-    { status: "cancelled", conversationMode: false, requested: false },
     { status: "running", conversationMode: false, requested: true },
-    { status: "cancelled", conversationMode: true, requested: false },
     { status: "running", conversationMode: true, requested: true },
-  ])("revokes writes but preserves reads for a stopped run: %j", async ({ status, conversationMode, requested }) => {
+  ])("revokes writes but preserves reads while cancellation is requested on a running run: %j", async ({ status, conversationMode, requested }) => {
     const agentId = randomUUID();
     const companyId = randomUUID();
     const runId = randomUUID();
@@ -212,6 +212,83 @@ describe("agent auth middleware", () => {
     const read = await request(client).get(endpoint).set("Authorization", `Bearer ${token}`);
     expect(read.status).toBe(200);
     expect(read.body.readable).toBe(true);
+  });
+
+  it.each([
+    { conversationMode: false, code: "agent_run_cancelled" },
+    { conversationMode: true, code: "conversation_turn_cancelled" },
+  ])("revokes both reads and writes once a run is cancelled: %j", async ({ conversationMode, code }) => {
+    const agentId = randomUUID();
+    const companyId = randomUUID();
+    const runId = randomUUID();
+    const { db } = createDbState({ agent: { id: agentId, companyId }, run: {
+      id: runId, companyId, agentId, status: "cancelled", contextSnapshot: { conversationMode },
+    } });
+    const token = createLocalAgentJwt(agentId, companyId, "grok_local", runId, null);
+    const client = createApp(db);
+    const endpoint = `/companies/${companyId}/issues/${randomUUID()}`;
+    const write = await request(client).patch(endpoint).set("Authorization", `Bearer ${token}`).send({ status: "done" });
+    expect(write.status).toBe(403);
+    expect(write.body.code).toBe(code);
+    const read = await request(client).get(endpoint).set("Authorization", `Bearer ${token}`);
+    expect(read.status).toBe(403);
+    expect(read.body.code).toBe(code);
+  });
+
+  it.each(["succeeded", "failed", "timed_out"] as const)(
+    "rejects both reads and writes for an agent JWT after run reaches terminal status %s",
+    async (status) => {
+      const agentId = randomUUID();
+      const companyId = randomUUID();
+      const runId = randomUUID();
+      const { db } = createDbState({
+        agent: { id: agentId, companyId },
+        run: { id: runId, companyId, agentId, status },
+      });
+      const token = createLocalAgentJwt(agentId, companyId, "codex_local", runId, null);
+      const client = createApp(db);
+      const endpoint = `/companies/${companyId}/issues/${randomUUID()}`;
+      const actor = await request(client).get("/actor").set("Authorization", `Bearer ${token}`);
+      expect(actor.status).toBe(401);
+      const read = await request(client).get(endpoint).set("Authorization", `Bearer ${token}`);
+      expect(read.status).toBe(401);
+      const write = await request(client).patch(endpoint).set("Authorization", `Bearer ${token}`).send({ status: "done" });
+      expect(write.status).toBe(401);
+    },
+  );
+
+  it("rejects both reads and writes for an agent JWT when its run_id does not exist", async () => {
+    const agentId = randomUUID();
+    const companyId = randomUUID();
+    const runId = randomUUID();
+    const { db } = createDbState({ agent: { id: agentId, companyId } });
+    const token = createLocalAgentJwt(agentId, companyId, "codex_local", runId, null);
+    const client = createApp(db);
+    const endpoint = `/companies/${companyId}/issues/${randomUUID()}`;
+    const actor = await request(client).get("/actor").set("Authorization", `Bearer ${token}`);
+    expect(actor.status).toBe(401);
+    const read = await request(client).get(endpoint).set("Authorization", `Bearer ${token}`);
+    expect(read.status).toBe(401);
+    const write = await request(client).patch(endpoint).set("Authorization", `Bearer ${token}`).send({ status: "done" });
+    expect(write.status).toBe(401);
+  });
+
+  it("keeps the 48h agent JWT out of remote sandbox MCP configs", () => {
+    expect(shouldAttachProjectToolsMcpServer({ kind: "remote", transport: "sandbox" })).toBe(false);
+    expect(shouldAttachProjectToolsMcpServer({ kind: "remote", transport: "ssh" })).toBe(true);
+    expect(shouldAttachProjectToolsMcpServer({ kind: "local" })).toBe(true);
+    expect(shouldAttachProjectToolsMcpServer(null)).toBe(true);
+
+    const servers = [
+      { name: "Paperclip projects", url: "https://api.example/api/mcp/project-tools", token: "raw-run-jwt" },
+      { name: "Paperclip tools", url: "https://api.example/api/mcp/gateways/gw1", token: "scoped-gateway-token" },
+    ];
+    expect(
+      filterRuntimeMcpServersForExecutionTarget(servers, { kind: "remote", transport: "sandbox" }, "raw-run-jwt"),
+    ).toEqual([servers[1]]);
+    expect(
+      filterRuntimeMcpServersForExecutionTarget(servers, { kind: "local" }, "raw-run-jwt"),
+    ).toEqual(servers);
   });
 
   it("keeps header-less local requests as the implicit board actor with their run id", async () => {

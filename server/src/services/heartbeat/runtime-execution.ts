@@ -302,6 +302,12 @@ export async function dispatchWithAdmissionTiming<T>(
   return measureRunPhase("execution.dispatch_admission", () => admit(providerDispatch));
 }
 
+export function shouldAttachProjectToolsMcpServer(
+  executionTarget: { kind?: string; transport?: string } | null | undefined,
+): boolean {
+  return !(executionTarget?.kind === "remote" && executionTarget.transport === "sandbox");
+}
+
 export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExecutionInput): Promise<HeartbeatRuntimeExecutionResult> {
   const { run, agent, options } = input;
   const { issueRef, issueContext, context, issueId, taskKey, executionContinuation } = input.task;
@@ -1018,7 +1024,12 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           connectionId: "paperclip-runtime-tools",
         });
       }
-      if (authToken && configuredPaperclipApiBaseUrl() && issueRef) {
+      if (
+        authToken &&
+        configuredPaperclipApiBaseUrl() &&
+        issueRef &&
+        shouldAttachProjectToolsMcpServer(executionTarget)
+      ) {
         runtimeMcpServers.unshift({ name: "Paperclip projects", url: `${paperclipApiBaseUrl()}/api/mcp/project-tools`,
           token: authToken, connectionId: "paperclip-project-tools" });
       }

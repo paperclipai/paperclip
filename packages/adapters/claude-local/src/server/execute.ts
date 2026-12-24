@@ -420,6 +420,24 @@ export async function runClaudeLogin(input: {
   });
 }
 
+export function filterRuntimeMcpServersForExecutionTarget<
+  T extends { token?: string | null },
+>(
+  servers: readonly T[],
+  executionTarget: { kind?: string; transport?: string } | null | undefined,
+  authToken: string | null | undefined,
+): T[] {
+  if (
+    executionTarget?.kind === "remote" &&
+    executionTarget.transport === "sandbox" &&
+    typeof authToken === "string" &&
+    authToken.length > 0
+  ) {
+    return servers.filter((server) => server.token !== authToken);
+  }
+  return [...servers];
+}
+
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
   const engineSelection = await resolveClaudeExecutionEngineForRun(ctx);
@@ -582,7 +600,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     instructionsContents: combinedInstructionsContents,
     onLog,
   });
-  const runtimeMcpServers = ctx.runtimeMcp?.getServers() ?? [];
+  const rawRuntimeMcpServers = ctx.runtimeMcp?.getServers() ?? [];
+  const runtimeMcpServers = filterRuntimeMcpServersForExecutionTarget(
+    rawRuntimeMcpServers,
+    executionTarget,
+    authToken,
+  );
   const runtimeMcpIdentity = JSON.stringify(
     runtimeMcpServers.map(({ name, url, connectionId }) => ({ name, url, connectionId })),
   );
