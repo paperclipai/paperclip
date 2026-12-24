@@ -1143,12 +1143,8 @@ fn run_durable_runner_session<E: CommandExecutor>(
                 &mut sent_source_seq,
                 connection.protocol_version,
             ) {
-                schedule_transport_reconnect(
-                    &mut state,
-                    &store,
-                    &mut disconnected_since,
-                    error.to_string(),
-                )?;
+                state.record_diagnostic(error.to_string());
+                schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
                 break;
             }
             if current_unix_ms()? >= connection.expires_at_unix_ms {
@@ -1185,12 +1181,8 @@ fn run_durable_runner_session<E: CommandExecutor>(
                         "connectionLeaseRevocationEpoch": connection.revocation_epoch,
                     }),
                 )) {
-                    schedule_transport_reconnect(
-                        &mut state,
-                        &store,
-                        &mut disconnected_since,
-                        format!("lease renewal reconnect scheduled: {error}"),
-                    )?;
+                    state.record_diagnostic(format!("lease renewal reconnect scheduled: {error}"));
+                    schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
                     break;
                 }
                 // Retry a lost reply before expiry without flooding the channel.
@@ -1263,22 +1255,16 @@ fn run_durable_runner_session<E: CommandExecutor>(
                 Ok(Some(message)) => message,
                 Ok(None) => continue,
                 Err(error) => {
-                    schedule_transport_reconnect(
-                        &mut state,
-                        &store,
-                        &mut disconnected_since,
-                        error.to_string(),
-                    )?;
+                    state.record_diagnostic(error.to_string());
+                    schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
                     break;
                 }
             };
             if let Err(error) = validate_control_identity(&message, &state, Some(&connection)) {
-                schedule_transport_reconnect(
-                    &mut state,
-                    &store,
-                    &mut disconnected_since,
-                    format!("control identity mismatch closed the connection: {error}"),
-                )?;
+                state.record_diagnostic(format!(
+                    "control identity mismatch closed the connection: {error}"
+                ));
+                schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
                 break;
             }
             match message.get("kind").and_then(Value::as_str) {
@@ -1365,12 +1351,8 @@ fn run_durable_runner_session<E: CommandExecutor>(
                                 error,
                             );
                         }
-                        schedule_transport_reconnect(
-                            &mut state,
-                            &store,
-                            &mut disconnected_since,
-                            error.to_string(),
-                        )?;
+                        state.record_diagnostic(error.to_string());
+                        schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
                         break;
                     }
                     if lifecycle.durable_state().is_some() {
@@ -1476,22 +1458,16 @@ fn run_durable_runner_session<E: CommandExecutor>(
                             "outboxBytes": state.outbox_bytes(),
                         }),
                     )) {
-                        schedule_transport_reconnect(
-                            &mut state,
-                            &store,
-                            &mut disconnected_since,
-                            error.to_string(),
-                        )?;
+                        state.record_diagnostic(error.to_string());
+                        schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
                         break;
                     }
                 }
                 _ => {
-                    schedule_transport_reconnect(
-                        &mut state,
-                        &store,
-                        &mut disconnected_since,
+                    state.record_diagnostic(
                         "malformed or unsupported control frame closed the connection",
-                    )?;
+                    );
+                    schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
                     break;
                 }
             }
@@ -1516,10 +1492,8 @@ fn schedule_transport_reconnect(
     state: &mut DurableState,
     store: &DurableStateStore,
     disconnected_since: &mut Option<Instant>,
-    diagnostic: impl Into<String>,
 ) -> Result<(), DurableRunnerError> {
     disconnected_since.get_or_insert_with(Instant::now);
-    state.record_diagnostic(diagnostic);
     state.reconnect_count = state.reconnect_count.saturating_add(1);
     store.save(state)
 }
