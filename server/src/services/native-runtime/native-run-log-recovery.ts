@@ -8,10 +8,10 @@ import {
 import type { CurrentUserRedactionOptions } from "../../log-redaction.js";
 import type { RunLogHandle, RunLogReadOptions, RunLogStore } from "../run-log-store.js";
 import { instanceSettingsService } from "../instance-settings.js";
-import { canonicalNativeRunLogRedactionForms, redactCanonicalNativeRunLogChunk } from "../heartbeat/run-log.js";
+import { canonicalNativeRunLogVerificationForms, redactCanonicalNativeRunLogChunk } from "../heartbeat/run-log.js";
 import { beginIdleTrackedWork } from "../task-admission.js";
 import { agentIdentityService } from "../agent-identity.js";
-import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { logger } from "../../middleware/logger.js";
 import { createNativeRunLogExporter, nativeRunLogPrefixCursor, nativeRunLogSourceWhere } from "./native-run-log-export.js";
@@ -121,14 +121,22 @@ export async function recoverSettledNativeRunLog(
     const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eligible());
     signal.throwIfAborted();
     if (!run) return;
-    const [redaction, identityRedactor, secrets] = await Promise.all([
+    const [redaction, identityRedactor, secrets, outputSecrets] = await Promise.all([
       getRedactionOptions(),
       agentIdentityService(db).createExistingLogRedactor(companyId, binding[2]!),
       createRunSecretRedactionRegistry(db).redactionValuesForRun(companyId, runId),
+      createRunOutputSecretStore(db).valuesForRun(companyId, runId),
     ]);
     for (const value of secrets)
       identityRedactor.values.push(...createAgentIdentityRedactor(value).values);
     identityRedactor.values.sort((left, right) => right.length - left.length);
+    // The run's attempts redacted their output with these secret values; verify
+    // the prefix with them and redact the recovered suffix the same way.
+    const retained = outputSecrets.length ? createAgentIdentityRedactor(undefined, outputSecrets) : null;
+    const redactRecovered = <T>(value: T): T => {
+      const redacted = identityRedactor.redact(value);
+      return retained ? retained.redact(redacted) : redacted;
+    };
     const handle = await store.begin({
       companyId,
       agentId: binding[2]!,
@@ -151,8 +159,9 @@ export async function recoverSettledNativeRunLog(
     try {
       lastSourceCursor = await nativeRunLogPrefixCursor({
         db, companyId, runId, store, handle, signal,
-        redactChunks: (chunk) => canonicalNativeRunLogRedactionForms(chunk, {
+        redactChunks: (chunk) => canonicalNativeRunLogVerificationForms(chunk, {
           redactIdentity: identityRedactor.redact, currentUser: redaction,
+          redactRetainedOutputSecrets: retained?.redact,
         }),
       });
       const exporter = createNativeRunLogExporter({
@@ -169,7 +178,7 @@ export async function recoverSettledNativeRunLog(
             sourceCursor,
             preservesSourceCoverage: true,
             chunk: redactCanonicalNativeRunLogChunk(chunk, {
-              redactIdentity: identityRedactor.redact, currentUser: redaction,
+              redactIdentity: redactRecovered, currentUser: redaction,
             }),
           });
           receipts.push(
