@@ -598,8 +598,8 @@ describeEmbeddedPostgres("teams foundation (Phase 1)", { concurrent: false }, ()
     const company = await seedCompany();
     const leadUserId = await seedUserMember(company.id, "operator");
     const outsiderUserId = await seedUserMember(company.id, "operator");
-    const leadAgent = await seedAgent(company.id, "LeadAgent");
-    const targetAgent = await seedAgent(company.id, "TargetAgent");
+    const leadAgent = await seedAgent(company.id);
+    const targetAgent = await seedAgent(company.id);
 
     const leadApp = createApp(db, boardActor(company.id, leadUserId, "operator"));
     const team = (

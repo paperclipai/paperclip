@@ -21,6 +21,7 @@ export const environmentAccessMembers = pgTable(
       sql`${table.subjectType} in ('user', 'agent', 'team')`,
     ),
     environmentSubjectUq: uniqueIndex("environment_access_members_env_subject_uq").on(
+      table.companyId,
       table.environmentId,
       table.subjectType,
       table.subjectId,

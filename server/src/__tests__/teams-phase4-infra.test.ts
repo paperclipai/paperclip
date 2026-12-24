@@ -388,6 +388,7 @@ describeEmbeddedPostgres("teams Phase 4 — infra, budgets & governance", () => 
       driver: "sandbox",
       status: "active",
       config: { provider: "daytona" },
+      envVars: {},
     });
     createdEnvironmentIds.push(env.id);
 
@@ -496,7 +497,7 @@ describeEmbeddedPostgres("teams Phase 4 — infra, budgets & governance", () => 
       companyId: fx.companyId,
       applicationKey: `openai-team-${randomUUID().slice(0, 6)}`,
       name: "OpenAI",
-      type: "built_in",
+      type: "rest_api",
     });
     await db.insert(toolConnections).values({
       id: connId,

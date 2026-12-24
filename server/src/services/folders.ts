@@ -393,6 +393,10 @@ export function folderService(db: Db, mutationLockHeld = false) {
         visibility = ownerTeam.defaultResourceVisibility === "team_private" ? "private" : "open";
       }
     }
+    const resolvedVisibility = visibility ?? "open";
+    if (resolvedVisibility === "private" && !ownerTeamId) {
+      throw unprocessable("Private folders require an ownerTeamId");
+    }
     let row: FolderRow;
     try {
       row = await db
@@ -404,7 +408,7 @@ export function folderService(db: Db, mutationLockHeld = false) {
           name,
           slug,
           color: normalizeColor(input.color) ?? null,
-          visibility: visibility ?? "open",
+          visibility: resolvedVisibility,
           ownerTeamId,
           position,
         })
@@ -453,6 +457,11 @@ export function folderService(db: Db, mutationLockHeld = false) {
       if (!ownerTeam) {
         throw unprocessable("Owner team must be an active team in this company");
       }
+    }
+    const nextVisibility = patch.visibility ?? existing.visibility;
+    const nextOwnerTeamId = patch.ownerTeamId === undefined ? existing.ownerTeamId : patch.ownerTeamId;
+    if (nextVisibility === "private" && !nextOwnerTeamId) {
+      throw unprocessable("Private folders require an ownerTeamId");
     }
     try {
       await db

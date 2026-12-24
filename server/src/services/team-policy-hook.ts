@@ -194,7 +194,6 @@ export async function assertBatchedTeamGrantsAuthorized(params: {
           : "Team policy denied this request",
       );
     }
-    return;
   }
 
   if (await params.isCompanyAdmin(params.actor, params.companyId)) {

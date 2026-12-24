@@ -142,23 +142,25 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     agentId: string,
     options?: { lowTrust?: boolean },
   ) {
-    const agentRow = await assertOptionalAgent(
-      companyId,
-      agentId,
-      "Tool profile effective agent",
-    );
-    const rawMatchingBindings = await db
-      .select()
-      .from(toolProfileBindings)
-      .where(and(eq(toolProfileBindings.companyId, companyId), or(
-        and(eq(toolProfileBindings.targetType, "company"), eq(toolProfileBindings.targetId, companyId)),
-        and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, agentId)),
-        teamProfileBindingSql(agentId),
-      )))
-      .orderBy(
-        asc(toolProfileBindings.priority),
-        asc(toolProfileBindings.createdAt),
-      );
+    const [agentRow, rawMatchingBindings] = await Promise.all([
+      assertOptionalAgent(
+        companyId,
+        agentId,
+        "Tool profile effective agent",
+      ),
+      db
+        .select()
+        .from(toolProfileBindings)
+        .where(and(eq(toolProfileBindings.companyId, companyId), or(
+          and(eq(toolProfileBindings.targetType, "company"), eq(toolProfileBindings.targetId, companyId)),
+          and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, agentId)),
+          teamProfileBindingSql(agentId),
+        )))
+        .orderBy(
+          asc(toolProfileBindings.priority),
+          asc(toolProfileBindings.createdAt),
+        ),
+    ]);
     const lowTrust = Boolean(options?.lowTrust) || permissionsImplyLowTrust(agentRow?.permissions);
     const matchingBindings = lowTrust
       ? rawMatchingBindings.filter((binding) => isProfileBindingAllowedForTrust(binding.targetType, lowTrust))
@@ -471,40 +473,42 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     );
     installedConnectionsPromise.catch(() => undefined);
     try {
-      const agentRow = await assertOptionalAgent(
-        companyId,
-        agentId,
-        "Tool profile effective agent",
-      );
-      const rawJoinedRows = await db
-        .select({
-          profileId: toolProfileBindings.profileId,
-          targetType: toolProfileBindings.targetType,
-          targetId: toolProfileBindings.targetId,
-          priority: toolProfileBindings.priority,
-          createdAt: toolProfileBindings.createdAt,
-          profileKey: toolProfiles.profileKey,
-          metadata: toolProfiles.metadata,
-          status: toolProfiles.status,
-          defaultAction: toolProfiles.defaultAction,
-        })
-        .from(toolProfileBindings)
-        .innerJoin(
-          toolProfiles,
-          and(
-            eq(toolProfiles.id, toolProfileBindings.profileId),
-            eq(toolProfiles.companyId, companyId),
+      const [agentRow, rawJoinedRows] = await Promise.all([
+        assertOptionalAgent(
+          companyId,
+          agentId,
+          "Tool profile effective agent",
+        ),
+        db
+          .select({
+            profileId: toolProfileBindings.profileId,
+            targetType: toolProfileBindings.targetType,
+            targetId: toolProfileBindings.targetId,
+            priority: toolProfileBindings.priority,
+            createdAt: toolProfileBindings.createdAt,
+            profileKey: toolProfiles.profileKey,
+            metadata: toolProfiles.metadata,
+            status: toolProfiles.status,
+            defaultAction: toolProfiles.defaultAction,
+          })
+          .from(toolProfileBindings)
+          .innerJoin(
+            toolProfiles,
+            and(
+              eq(toolProfiles.id, toolProfileBindings.profileId),
+              eq(toolProfiles.companyId, companyId),
+            ),
+          )
+          .where(and(eq(toolProfileBindings.companyId, companyId), or(
+            and(eq(toolProfileBindings.targetType, "company"), eq(toolProfileBindings.targetId, companyId)),
+            and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, agentId)),
+            teamProfileBindingSql(agentId),
+          )))
+          .orderBy(
+            asc(toolProfileBindings.priority),
+            asc(toolProfileBindings.createdAt),
           ),
-        )
-        .where(and(eq(toolProfileBindings.companyId, companyId), or(
-          and(eq(toolProfileBindings.targetType, "company"), eq(toolProfileBindings.targetId, companyId)),
-          and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, agentId)),
-          teamProfileBindingSql(agentId),
-        )))
-        .orderBy(
-          asc(toolProfileBindings.priority),
-          asc(toolProfileBindings.createdAt),
-        );
+      ]);
       const lowTrust = permissionsImplyLowTrust(agentRow?.permissions);
       const joinedRows = lowTrust
         ? rawJoinedRows.filter((row) => isProfileBindingAllowedForTrust(row.targetType, lowTrust))

@@ -272,15 +272,23 @@ export function evaluateLowTrustRecordDatabasePermissions(
     return { read: false, create: false, update: false, delete: false, manage_schema: false };
   }
   const actorTeamIds = actor.actorTeamIds ?? [];
-  const responsibleUserId =
+  const responsibleUserIds =
     actor.authActor?.type === "agent"
-      ? (actor.authActor.onBehalfOfUserId ?? actor.authActor.authorizingUserId ?? null)
-      : null;
+      ? [
+          ...new Set(
+            [actor.authActor.onBehalfOfUserId, actor.authActor.authorizingUserId].filter(
+              (id): id is string => Boolean(id),
+            ),
+          ),
+        ]
+      : [];
   const responsibleUserTeamIds = actor.responsibleUserTeamIds ?? [];
 
   const ownedByActorTeam = Boolean(
     database?.ownerTeamId && actorTeamIds.includes(database.ownerTeamId),
   );
+  const isTeamScoped =
+    Boolean(database?.ownerTeamId) || permissionRows.some((row) => row.principalType === "team");
   const directAgentRow = permissionRows.find(
     (row) => row.principalType === "agent" && row.principalId === actor.agentId,
   );
@@ -295,7 +303,7 @@ export function evaluateLowTrustRecordDatabasePermissions(
     return { read: false, create: false, update: false, delete: false, manage_schema: false };
   }
 
-  const agentPerms: Record<RecordPermissionAction, boolean> = {
+  let effectivePerms: Record<RecordPermissionAction, boolean> = {
     read:
       Boolean(directAgentRow?.canRead) ||
       ownedByActorTeam ||
@@ -315,18 +323,21 @@ export function evaluateLowTrustRecordDatabasePermissions(
     manage_schema: false,
   };
 
-  // Enforce per-action agent ∩ responsibleUser intersection when a team-scoped DB is accessed on behalf of a human.
-  if (responsibleUserId && (ownedByActorTeam || teamRows.length > 0)) {
-    const respPerms = evaluateResponsibleUserDatabasePermissions(
-      responsibleUserId,
-      responsibleUserTeamIds,
-      database,
-      permissionRows,
-    );
-    return intersectDatabasePermissions(agentPerms, respPerms);
+  // Enforce per-action agent ∩ every responsibleUser intersection for any team-scoped DB.
+  if (responsibleUserIds.length > 0 && isTeamScoped) {
+    for (const uid of responsibleUserIds) {
+      const uidTeams = actor.responsibleUserTeamsByUserId?.[uid] ?? responsibleUserTeamIds;
+      const respPerms = evaluateResponsibleUserDatabasePermissions(
+        uid,
+        uidTeams,
+        database,
+        permissionRows,
+      );
+      effectivePerms = intersectDatabasePermissions(effectivePerms, respPerms);
+    }
   }
 
-  return agentPerms;
+  return effectivePerms;
 }
 
 export async function buildAgentRecordServiceActor(
@@ -335,17 +346,29 @@ export async function buildAgentRecordServiceActor(
   companyId: string,
 ): Promise<RecordServiceActor> {
   const agentId = authActor.type === "agent" ? (authActor.agentId ?? null) : null;
-  const responsibleUserId =
+  const responsibleUserIds =
     authActor.type === "agent"
-      ? (authActor.onBehalfOfUserId ?? authActor.authorizingUserId ?? null)
-      : null;
-  const [trust, actorTeamIds, responsibleUserTeamIds] = await Promise.all([
+      ? [
+          ...new Set(
+            [authActor.onBehalfOfUserId, authActor.authorizingUserId].filter(
+              (id): id is string => Boolean(id),
+            ),
+          ),
+        ]
+      : [];
+  const [trust, actorTeamIds, ...responsibleTeamLists] = await Promise.all([
     resolveAgentTrustForRecords(db, authActor, companyId),
     agentId ? getActorTeamIds(db, companyId, "agent", agentId) : Promise.resolve([]),
-    responsibleUserId
-      ? getActorTeamIds(db, companyId, "user", responsibleUserId)
-      : Promise.resolve([]),
+    ...responsibleUserIds.map((uid) => getActorTeamIds(db, companyId, "user", uid)),
   ]);
+  const responsibleUserTeamsByUserId: Record<string, string[]> = {};
+  for (let i = 0; i < responsibleUserIds.length; i += 1) {
+    responsibleUserTeamsByUserId[responsibleUserIds[i]!] = responsibleTeamLists[i] ?? [];
+  }
+  const responsibleUserTeamIds =
+    responsibleTeamLists.length === 0
+      ? []
+      : responsibleTeamLists.reduce((acc, list) => acc.filter((id) => list.includes(id)));
   return {
     actorType: "agent",
     actorId: agentId ?? "unknown-agent",
@@ -355,6 +378,7 @@ export async function buildAgentRecordServiceActor(
     agentRole: trust.agentRole,
     actorTeamIds,
     responsibleUserTeamIds,
+    responsibleUserTeamsByUserId,
     authActor,
     trustPreset: trust.trustPreset,
     isPositivelyLowTrust: trust.isPositivelyLowTrust,

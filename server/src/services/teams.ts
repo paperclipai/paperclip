@@ -205,15 +205,12 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
   async function assertActionAuthorized(input: TeamPolicyHookInput): Promise<void> {
     const activePolicyHook = resolveActiveTeamPolicyHook(db, options.policyHook);
     const hookDecision = await evaluateTeamPolicyHook(activePolicyHook, input, policyHookTimeoutMs);
-    if (hookDecision !== null) {
-      if (!hookDecision.allowed) {
-        throw forbidden(
-          hookDecision.reason
-            ? `Team policy denied this request (${hookDecision.reason})`
-            : "Team policy denied this request",
-        );
-      }
-      return;
+    if (hookDecision !== null && !hookDecision.allowed) {
+      throw forbidden(
+        hookDecision.reason
+          ? `Team policy denied this request (${hookDecision.reason})`
+          : "Team policy denied this request",
+      );
     }
 
     if (input.action === "team.create") {

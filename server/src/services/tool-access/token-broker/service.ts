@@ -166,6 +166,13 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
                     and tm.subject_type = 'agent'
                     and tm.subject_id = ${input.agentId}
                     and t.archived_at is null
+                    ${runContext.responsibleUserId ? sql`and exists (
+                      select 1 from ${teamMembers} tm_user
+                      where tm_user.company_id = ${connection.companyId}
+                        and tm_user.team_id = tm.team_id
+                        and tm_user.subject_type = 'user'
+                        and tm_user.subject_id = ${runContext.responsibleUserId}
+                    )` : sql``}
                 )
               )
               or (

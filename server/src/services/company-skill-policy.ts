@@ -14,13 +14,14 @@ import {
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { logActivity, type LogActivityInput } from "./activity-log.js";
-import { getActorTeamIds, getEffectiveActorTeamIds } from "./authorization-read-scope.js";
+import { getActorTeamIds, resolveActorResponsibleUserIds } from "./authorization-read-scope.js";
 
 export type SkillPolicyPrincipal = {
   type: "agent" | "board";
   id: string;
   role: string | null;
   teamIds?: string[];
+  denyTeamIds?: string[];
   onBehalfOfUserId?: string | null;
   authorizingUserId?: string | null;
 };
@@ -52,7 +53,10 @@ function subjectMatches(rule: SkillPolicyRule, principal: SkillPolicyPrincipal) 
     return principal.type === "agent" && rule.subject.agentIds.includes(principal.id);
   }
   if (rule.subject.type === "teams") {
-    const teamIds = principal.teamIds ?? [];
+    const teamIds =
+      rule.effect === "deny"
+        ? (principal.denyTeamIds ?? principal.teamIds ?? [])
+        : (principal.teamIds ?? []);
     return teamIds.length > 0 && rule.subject.teamIds.some((teamId) => teamIds.includes(teamId));
   }
   const role = normalizeRole(principal.role);
@@ -194,17 +198,30 @@ export function companySkillPolicyService(db: Db) {
       principal.teamIds === undefined
       && policy.rules.some((rule) => rule.subject.type === "teams")
     ) {
-      const teamIds = principal.type === "agent"
-        ? await getEffectiveActorTeamIds(db, input.companyId, {
-            type: "agent",
-            agentId: principal.id,
-            onBehalfOfUserId: principal.onBehalfOfUserId ?? null,
-            authorizingUserId: principal.authorizingUserId ?? null,
-          })
-        : principal.id && principal.id !== "board"
+      if (principal.type === "agent") {
+        const responsibleUserIds = resolveActorResponsibleUserIds({
+          type: "agent",
+          agentId: principal.id,
+          onBehalfOfUserId: principal.onBehalfOfUserId ?? null,
+          authorizingUserId: principal.authorizingUserId ?? null,
+        });
+        const [agentTeamIds, ...userTeamLists] = await Promise.all([
+          getActorTeamIds(db, input.companyId, "agent", principal.id),
+          ...responsibleUserIds.map((uid) => getActorTeamIds(db, input.companyId, "user", uid)),
+        ]);
+        // Allow rules require agent ∩ every responsible user; deny rules apply if ANY involved identity is in a denied team.
+        const allowTeamIds =
+          userTeamLists.length === 0
+            ? agentTeamIds
+            : agentTeamIds.filter((teamId) => userTeamLists.every((uTeams) => uTeams.includes(teamId)));
+        const denyTeamIds = [...new Set([...agentTeamIds, ...userTeamLists.flat()])];
+        principal = { ...principal, teamIds: allowTeamIds, denyTeamIds };
+      } else {
+        const teamIds = principal.id && principal.id !== "board"
           ? await getActorTeamIds(db, input.companyId, "user", principal.id)
           : [];
-      principal = { ...principal, teamIds };
+        principal = { ...principal, teamIds, denyTeamIds: teamIds };
+      }
     }
     const matchingRule = [...policy.rules]
       .sort((left, right) => left.priority - right.priority || left.id.localeCompare(right.id))

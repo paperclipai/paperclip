@@ -241,7 +241,7 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
         subjectType: "user",
         subjectId: salesHuman,
         role: "lead",
-        addedByUserId: salesHuman,
+        createdByUserId: salesHuman,
       },
       {
         companyId: company!.id,
@@ -249,7 +249,7 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
         subjectType: "agent",
         subjectId: salesAgent.id,
         role: "member",
-        addedByUserId: salesHuman,
+        createdByUserId: salesHuman,
       },
     ]);
 
@@ -287,7 +287,7 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
           applicationId: appRow!.id,
           name: "Sales Shared Gmail",
           uid: `gmail-sales-${randomUUID().slice(0, 6)}`,
-          connectionKind: "mcp",
+          connectionKind: "managed",
           connectionPurpose: "tool",
           ownership: "customer",
           transport: "mcp_remote",
@@ -296,7 +296,6 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
           credentialPolicy: "shared",
           status: "active",
           enabled: true,
-          healthStatus: "healthy",
           config: {
             sourceTemplateKey: "sales_gmail_mcp",
             agentAccessConfigured: true,
@@ -614,7 +613,7 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
       await secretsSvc.createBinding({
         companyId: company.id,
         secretId,
-        targetType: "agent_env",
+        targetType: "agent",
         targetId: salesAgent.id,
         configPath: "env.SALES_CRM_API_KEY",
         versionSelector: "latest",
@@ -622,7 +621,7 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
       });
 
       const resolvedForSalesAgent = await secretsSvc.resolveSecretValue(company.id, secretId, "latest", {
-        consumerType: "agent_env",
+        consumerType: "agent",
         consumerId: salesAgent.id,
         configPath: "env.SALES_CRM_API_KEY",
         actorType: "agent",
@@ -633,7 +632,7 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
 
       await expect(
         secretsSvc.resolveSecretValue(company.id, secretId, "latest", {
-          consumerType: "agent_env",
+          consumerType: "agent",
           consumerId: engAgent.id,
           configPath: "env.SALES_CRM_API_KEY",
           actorType: "agent",
@@ -645,7 +644,7 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
       // Anti-confused-deputy: Sales agent with non-Sales responsibleUser is also denied
       await expect(
         secretsSvc.resolveSecretValue(company.id, secretId, "latest", {
-          consumerType: "agent_env",
+          consumerType: "agent",
           consumerId: salesAgent.id,
           configPath: "env.SALES_CRM_API_KEY",
           actorType: "agent",
@@ -753,6 +752,11 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
           assigneeAgentId: salesAgent.id,
           ownerTeamId: salesTeam.id,
           visibility: "private",
+          priority: "medium",
+          status: "active",
+          concurrencyPolicy: "coalesce_if_active",
+          catchUpPolicy: "skip_missed",
+          variables: [],
         },
         { userId: salesHuman },
       );
@@ -810,7 +814,7 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
           applicationId: appRow!.id,
           name: "Sales Slack",
           uid: `slack-sales-${randomUUID().slice(0, 6)}`,
-          connectionKind: "chat",
+          connectionKind: "managed",
           connectionPurpose: "channel",
           ownership: "customer",
           transport: "chat_sdk",
@@ -819,7 +823,6 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
           credentialPolicy: "shared",
           status: "active",
           enabled: true,
-          healthStatus: "healthy",
           config: { provider: "slack" },
           transportConfig: {},
           createdByUserId: salesHuman,
@@ -832,21 +835,19 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
           companyId: company.id,
           connectionId: connRow!.id,
           provider: "slack",
-          name: "#sales-deals-private",
           publicId: `pub-${randomUUID().slice(0, 8)}`,
           assignedAgentId: salesAgent.id,
           sponsorUserId: salesHuman,
           ownerTeamId: salesTeam.id,
           status: "active",
-          enabled: true,
         })
         .returning();
 
       const salesApp = createTestApp(db, boardActor(company.id, salesHuman, "admin"), (app) => {
-        app.use("/api", chatChannelRoutes(db, { publicBaseUrl: "http://localhost:3100" }));
+        app.use("/api", chatChannelRoutes(db));
       });
       const engApp = createTestApp(db, boardActor(company.id, engHuman, "admin"), (app) => {
-        app.use("/api", chatChannelRoutes(db, { publicBaseUrl: "http://localhost:3100" }));
+        app.use("/api", chatChannelRoutes(db));
       });
 
       // List: Sales sees it, Eng does not
@@ -903,14 +904,14 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
         db,
         agentActor(company.id, salesAgent.id, salesChatRun!.id, salesHuman),
         (app) => {
-          app.use("/api", chatChannelRoutes(db, { publicBaseUrl: "http://localhost:3100" }));
+          app.use("/api", chatChannelRoutes(db));
         },
       );
       const confusedChatApp = createTestApp(
         db,
         agentActor(company.id, salesAgent.id, confusedChatRun!.id, engHuman),
         (app) => {
-          app.use("/api", chatChannelRoutes(db, { publicBaseUrl: "http://localhost:3100" }));
+          app.use("/api", chatChannelRoutes(db));
         },
       );
       const authorizedAgentList = await request(authorizedAgentChatApp)

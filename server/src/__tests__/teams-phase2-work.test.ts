@@ -104,7 +104,7 @@ function headlessActor(
   const isAgent = Boolean(opts.agentId);
   return {
     companyId,
-    principalType: isAgent ? "agent" : "board_user",
+    principalType: isAgent ? "agent" : "user",
     userId: isAgent ? null : (opts.userId ?? null),
     agentId: opts.agentId ?? null,
     responsibleUserId: opts.responsibleUserId ?? null,
@@ -120,7 +120,7 @@ function createPhase2App(db: Db, actor: AuthorizationActor) {
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
-    req.actor = actor;
+    req.actor = actor as typeof req.actor;
     next();
   });
   app.use(authorizationReadScope);
@@ -537,7 +537,7 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
     const createdRec = await recSvc.createRecord(
       company.id,
       teamDb.id,
-      { title: "Suspicious diff in PR #42" },
+      { title: "Suspicious diff in PR #42", properties: {} },
       lowRecActorA,
     );
     const fetchedByB = await recSvc.getRecordByDatabaseRef(company.id, teamDb.id, createdRec.id, lowRecActorB);

@@ -65,6 +65,7 @@ export interface RecordServiceActor {
   agentRole?: string | null;
   actorTeamIds?: readonly string[];
   responsibleUserTeamIds?: readonly string[];
+  responsibleUserTeamsByUserId?: Readonly<Record<string, readonly string[]>>;
   breakGlass?: boolean;
   authActor?: AuthorizationActor;
   trustPreset?: "standard" | "low_trust_review";
@@ -765,21 +766,31 @@ export function evaluateEffectivePermissions(
     database.accessMode === "restricted" &&
     (Boolean(database.ownerTeamId) || permissionRows.some((row) => row.principalType === "team"));
   const actorTeamIds = actor.actorTeamIds ?? [];
-  const responsibleUserId =
+  const responsibleUserIds =
     actor.actorType === "agent" && actor.authActor?.type === "agent"
-      ? (actor.authActor.onBehalfOfUserId ?? actor.authActor.authorizingUserId ?? null)
-      : null;
+      ? [
+          ...new Set(
+            [actor.authActor.onBehalfOfUserId, actor.authActor.authorizingUserId].filter(
+              (id): id is string => Boolean(id),
+            ),
+          ),
+        ]
+      : [];
   const responsibleUserTeamIds = actor.responsibleUserTeamIds ?? [];
   const finalize = (perms: Record<RecordPermissionAction, boolean>) => {
-    const capped = applyViewerReadOnlyCap(actor, perms);
-    if (!isTeamScopedRestricted || !responsibleUserId) return capped;
-    const respPerms = evaluateResponsibleUserDatabasePermissions(
-      responsibleUserId,
-      responsibleUserTeamIds,
-      database,
-      permissionRows,
-    );
-    return intersectDatabasePermissions(capped, respPerms);
+    let capped = applyViewerReadOnlyCap(actor, perms);
+    if (!isTeamScopedRestricted || responsibleUserIds.length === 0) return capped;
+    for (const uid of responsibleUserIds) {
+      const uidTeams = actor.responsibleUserTeamsByUserId?.[uid] ?? responsibleUserTeamIds;
+      const respPerms = evaluateResponsibleUserDatabasePermissions(
+        uid,
+        uidTeams,
+        database,
+        permissionRows,
+      );
+      capped = intersectDatabasePermissions(capped, respPerms);
+    }
+    return capped;
   };
 
   const isPrivilegedBoardOwner =

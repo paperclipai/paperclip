@@ -1,5 +1,5 @@
 {
-  "id": "75943a8b-4bfa-44c4-81de-636470274116",
+  "id": "2f9870b3-e4e3-4a44-9002-fd3f6ca8a3d9",
   "prevId": "bf589b0e-5490-4d5e-98f4-23e850345c65",
   "version": "7",
   "dialect": "postgresql",
@@ -34420,6 +34420,12 @@
         "environment_access_members_env_subject_uq": {
           "name": "environment_access_members_env_subject_uq",
           "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
             {
               "expression": "environment_id",
               "isExpression": false,

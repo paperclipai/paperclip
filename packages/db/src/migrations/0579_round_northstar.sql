@@ -96,7 +96,7 @@ ALTER TABLE "teams" DROP CONSTRAINT IF EXISTS "teams_company_id_companies_id_fk"
 ALTER TABLE "teams" ADD CONSTRAINT "teams_company_id_companies_id_fk" FOREIGN KEY ("company_id") REFERENCES "public"."companies"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 CREATE UNIQUE INDEX IF NOT EXISTS "team_skill_sources_team_source_uq" ON "team_skill_sources" USING btree ("team_id","skill_source_id");--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "team_skill_sources_company_source_idx" ON "team_skill_sources" USING btree ("company_id","skill_source_id");--> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS "environment_access_members_env_subject_uq" ON "environment_access_members" USING btree ("environment_id","subject_type","subject_id");--> statement-breakpoint
+CREATE UNIQUE INDEX IF NOT EXISTS "environment_access_members_env_subject_uq" ON "environment_access_members" USING btree ("company_id","environment_id","subject_type","subject_id");--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "environment_access_members_subject_lookup_idx" ON "environment_access_members" USING btree ("company_id","subject_type","subject_id","environment_id");--> statement-breakpoint
 CREATE UNIQUE INDEX IF NOT EXISTS "team_members_team_subject_uq" ON "team_members" USING btree ("team_id","subject_type","subject_id");--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "team_members_subject_lookup_idx" ON "team_members" USING btree ("company_id","subject_type","subject_id","team_id");--> statement-breakpoint
