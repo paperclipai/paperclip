@@ -19,7 +19,7 @@ describe("resolveCoordinatedTaskCreateTrustFields", () => {
       companyId,
       agentId,
       runId,
-      actorTrustPreset: null,
+      actorTrustPreset: undefined,
       agent: { companyId, permissions: {} },
       run: { companyId, executionPolicy: null },
       runBoundIssue: {
@@ -31,6 +31,7 @@ describe("resolveCoordinatedTaskCreateTrustFields", () => {
         [
           creatorProjectId,
           {
+            id: creatorProjectId,
             companyId,
             executionWorkspacePolicy: {
               authorizationPolicy: {
@@ -48,6 +49,7 @@ describe("resolveCoordinatedTaskCreateTrustFields", () => {
         [
           targetProjectId,
           {
+            id: targetProjectId,
             companyId,
             executionWorkspacePolicy: {
               authorizationPolicy: {
