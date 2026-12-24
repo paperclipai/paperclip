@@ -73,6 +73,7 @@ import { compileSqlTemplate, executeUnsafeSql, getUnsafeSqlClient, preparedState
 import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
+import { isDatabaseTransaction } from "./membership-read-cache.js";
 import { externalConversationStateSql, nonIdleSlackIssueCondition, resumeSlackConversation } from "./slack-conversation-state.js";
 import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
@@ -10325,7 +10326,12 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       overlappedLabelsPromise?.catch(() => {});
       overlappedWave3Promise?.catch(() => {});
 
-      const pageRows = await timePhase("query", async () => pageQuery);
+      // The page query is a pure read, so a transient connection failure (for
+      // example a TCP connect timeout to every database address) can replay it.
+      // A transaction handle cannot recover its connection, so it does not.
+      const readPage = async () => pageQuery;
+      const pageRows = await timePhase("query", () =>
+        isDatabaseTransaction(db) ? readPage() : retryIdempotentDatabaseOperation(readPage));
       if (pageIds) {
         const position = new Map(pageIds.map((id, index) => [id, index]));
         pageRows.sort((a, b) => position.get(a.id)! - position.get(b.id)!);
