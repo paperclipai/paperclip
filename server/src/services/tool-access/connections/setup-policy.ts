@@ -15,12 +15,12 @@ export function assertSupportedConnection(connection: typeof toolConnections.$in
 
 export function connectionSetupApp(applicationKey: unknown, sourceTemplateKey: unknown) {
   return applicationKey != null ? getAppDefinitionForApplicationKey(applicationKey)
-    : typeof sourceTemplateKey === "string" ? getConnectableAppDefinition(sourceTemplateKey) : null;
+    : typeof sourceTemplateKey === "string" ? getAppDefinitionForApplicationKey(sourceTemplateKey) : null;
 }
 
 export function createConnectionSetupPolicy(db: Db) {
   async function assertExperimentalConnectorSetupEnabled(provider: unknown, _existing = false) {
-    const app = typeof provider === "string" ? getConnectableAppDefinition(provider) : null;
+    const app = typeof provider === "string" ? getAppDefinitionForApplicationKey(provider) : null;
     if (!app?.experimentalFeatureKey) return;
     const settings = await instanceSettingsService(db).getExperimental();
     if (!isConnectorFeatureEnabled(app, settings)) {

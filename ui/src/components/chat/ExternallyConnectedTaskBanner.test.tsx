@@ -50,7 +50,7 @@ vi.mock("@/hooks/useDurableSubmit", async (importOriginal) => {
 });
 vi.mock("@/hooks/useChatConnectorsEnabled", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/hooks/useChatConnectorsEnabled")>(),
-  useChatConnectorsEnabled: () => ({ enabled: true, loaded: true }),
+  useChatConnectorsEnabled: () => ({ enabled: true, microsoftTeamsBotEnabled: true, loaded: true }),
 }));
 
 vi.mock("@/api/chatEndpoints", () => ({

@@ -4040,6 +4040,13 @@
       "when": 1798070073628,
       "tag": "0578_strong_steel_serpent",
       "breakpoints": true
+    },
+    {
+      "idx": 579,
+      "version": "7",
+      "when": 1798093900000,
+      "tag": "0579_microsoft_teams_bot_flag_runtime_hook",
+      "breakpoints": true
     }
   ]
 }
