@@ -206,7 +206,7 @@ export function createRemoteAttachmentStager(
     assertWorkspaceRoot();
     const maxBytes = contentType && isVideoAttachmentContentType(contentType)
       ? MAX_VIDEO_ATTACHMENT_BYTES
-      : MAX_ATTACHMENT_BYTES;
+      : MAX_BUFFERED_ATTACHMENT_BYTES;
     if (!Number.isSafeInteger(byteSize) || byteSize < 1 || byteSize > maxBytes) {
       throw new Error("paperclip_runner_attachment_staging_path_denied");
     }

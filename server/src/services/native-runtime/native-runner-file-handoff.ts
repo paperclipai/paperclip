@@ -1217,7 +1217,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
           continue;
         }
         if (!workspaceRoot && !input.stageRemoteAttachment) throw new Error("attachment download unavailable");
-        const written = workspaceRoot && isVideoAttachmentContentType(row.contentType) && row.byteSize > MAX_ATTACHMENT_BYTES
+        const written = workspaceRoot && isVideoAttachmentContentType(row.contentType) && row.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES
           ? await streamStagedAttachment({
               storage,
               companyId: input.binding.companyId,
@@ -1228,7 +1228,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
               workspaceRoot,
               destination: stagingDestinations[selectionIndex]!,
             })
-          : !workspaceRoot && isVideoAttachmentContentType(row.contentType) && row.byteSize > MAX_ATTACHMENT_BYTES && input.stageRemoteAttachment?.stageStream
+          : !workspaceRoot && isVideoAttachmentContentType(row.contentType) && row.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES && input.stageRemoteAttachment?.stageStream
             ? await (async () => {
                 const object = await storage.getObject(input.binding.companyId, row.objectKey);
                 try {
