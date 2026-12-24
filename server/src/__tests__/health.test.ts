@@ -198,6 +198,7 @@ describe("GET /health", () => {
     const production = await request(app).get("/health");
     expect(production.body.hiddenSettings).toContain("instance.experimental");
     expect(production.body.hiddenSettings).toContain("instance.experimental.enableChatConnectors");
+    expect(production.body.hiddenSettings).toContain("instance.experimental.enableMicrosoftTeamsBot");
 
     env.PAPERCLIP_PRIMARY_HOST = "team.staging.paperclip.app";
     const staging = await request(app).get("/health");
@@ -206,6 +207,7 @@ describe("GET /health", () => {
     expect(staging.body.hiddenSettings).toContain("instance.experimental.enableOwnerInstanceAdmin");
     expect(staging.body.hiddenSettings).not.toContain("instance.experimental");
     expect(staging.body.hiddenSettings).not.toContain("instance.experimental.enableChatConnectors");
+    expect(staging.body.hiddenSettings).not.toContain("instance.experimental.enableMicrosoftTeamsBot");
 
     env.PAPERCLIP_PRIMARY_HOST = "team.paperclip.app";
     expect((await request(app).get("/health")).body.hiddenSettings).toEqual(production.body.hiddenSettings);

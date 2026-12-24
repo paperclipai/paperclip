@@ -13,6 +13,7 @@ let detachedClient: QueryClient | null = null;
 /** Default-off visibility gate for experimental chat connectors; does not pause existing provider delivery. */
 export function useChatConnectorsEnabled(): {
   enabled: boolean;
+  microsoftTeamsBotEnabled: boolean;
   loaded: boolean;
 } {
   const contextClient = useContext(QueryClientContext);
@@ -27,11 +28,12 @@ export function useChatConnectorsEnabled(): {
   const { data, isFetched } = query;
   const view = useQueryView(query);
   if (!contextClient)
-    return { enabled: false, loaded: true };
+    return { enabled: false, microsoftTeamsBotEnabled: false, loaded: true };
   // Derive the gate from data, not `isError`: cached settings stay visible while a
   // refetch is failing; only a no-data failure reports `loaded` without the flag.
   return {
     enabled: view.kind !== "error" && data?.enableChatConnectors === true,
+    microsoftTeamsBotEnabled: view.kind !== "error" && data?.enableMicrosoftTeamsBot === true,
     loaded: isFetched,
   };
 }
@@ -40,12 +42,18 @@ export function useChatConnectorsEnabled(): {
 export function chatProviderVisible(
   provider: string | null | undefined,
   chatEnabled: boolean,
+  microsoftTeamsBotEnabled = false,
 ) {
-  return (
+  if (
     provider === "agentmail" ||
     provider === "github" ||
     provider === "github-code-review-bot" ||
-    provider === "speko" ||
-    chatEnabled
-  );
+    provider === "speko"
+  ) {
+    return true;
+  }
+  if (provider === "microsoft-teams" || provider === "microsoft-teams-bot") {
+    return microsoftTeamsBotEnabled;
+  }
+  return chatEnabled;
 }

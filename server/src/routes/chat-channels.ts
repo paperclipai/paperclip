@@ -136,17 +136,27 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
 
   function assertIdentityProviderEnabled(
     provider: string,
-    experimental: { enableChatConnectors: boolean },
+    experimental: { enableChatConnectors: boolean; enableMicrosoftTeamsBot?: boolean },
   ) {
-    const enabled = provider === "agentmail" || provider === "github" || provider === "speko" || experimental.enableChatConnectors;
+    const enabled =
+      provider === "agentmail" ||
+      provider === "github" ||
+      provider === "speko" ||
+      (provider === "microsoft-teams"
+        ? experimental.enableMicrosoftTeamsBot === true
+        : experimental.enableChatConnectors);
     if (!enabled) throw forbidden("This connector is not enabled on this instance");
   }
 
   function assertChatProviderEnabledForCreate(
     provider: string,
-    experimental: { enableChatConnectors: boolean },
+    experimental: { enableChatConnectors: boolean; enableMicrosoftTeamsBot?: boolean },
   ) {
     if (provider === "agentmail" || provider === "github" || provider === "speko") return;
+    if (provider === "microsoft-teams") {
+      if (experimental.enableMicrosoftTeamsBot === true) return;
+      throw forbidden("Microsoft Teams Bot is turned off on this instance, so this chat endpoint cannot be created. An instance admin turns it on in Experimental settings at /<prefix>/company/settings/instance/experimental. Agents cannot change instance settings.");
+    }
     if (experimental.enableChatConnectors) return;
     throw forbidden("Chat connectors is turned off on this instance, so this chat endpoint cannot be created. An instance admin turns it on in Experimental settings at /<prefix>/company/settings/instance/experimental. Agents cannot change instance settings.");
   }

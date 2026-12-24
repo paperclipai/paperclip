@@ -19,9 +19,14 @@ const fixtures = vi.hoisted(() => ({
   connections: [] as ToolConnection[],
   chatEndpoints: [] as ChatEndpoint[],
   chatEnabled: false,
+  microsoftTeamsBotEnabled: false,
   fullGallery: false,
   tailscaleConnections: { canManage: false, data: [] },
-  connectorEnabled: () => true,
+  connectorEnabled: (app?: { experimentalFeatureKey?: string } | null) =>
+    !app?.experimentalFeatureKey ||
+    (app.experimentalFeatureKey === "enableMicrosoftTeamsBot"
+      ? fixtures.microsoftTeamsBotEnabled
+      : true),
   nativeConnectorYieldOverrides: undefined as Record<string, "native" | "yield"> | undefined,
 }));
 
@@ -43,11 +48,19 @@ vi.mock("@/hooks/useCloudInstance", () => ({
 
 vi.mock("@/hooks/useChatConnectorsEnabled", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/hooks/useChatConnectorsEnabled")>();
-  return { ...actual, useChatConnectorsEnabled: () => ({ enabled: fixtures.chatEnabled }) };
+  return {
+    ...actual,
+    useChatConnectorsEnabled: () => ({
+      enabled: fixtures.chatEnabled,
+      microsoftTeamsBotEnabled: fixtures.microsoftTeamsBotEnabled,
+    }),
+  };
 });
 
 vi.mock("@/hooks/useConnectorAvailability", () => ({
-  useConnectorAvailability: () => ({ enabled: fixtures.connectorEnabled }),
+  useConnectorAvailability: () => ({
+    enabled: fixtures.connectorEnabled,
+  }),
 }));
 
 vi.mock("@/api/companies-query", () => ({
@@ -138,6 +151,7 @@ beforeEach(() => {
   fixtures.connections = [];
   fixtures.chatEndpoints = [];
   fixtures.chatEnabled = false;
+  fixtures.microsoftTeamsBotEnabled = false;
   fixtures.fullGallery = false;
   fixtures.nativeConnectorYieldOverrides = undefined;
   host = document.createElement("div");
@@ -500,6 +514,87 @@ describe("Browse aggregator connect dialog navigation", () => {
     });
     expect(`${window.location.pathname}${window.location.search}`).toBe(
       "/PAP/apps/plugin/aggregator%3Asalesforce",
+    );
+  });
+
+  it("keeps aggregator Microsoft Teams visible without exposing Microsoft Teams Bot when enableMicrosoftTeamsBot is disabled on Cloud", async () => {
+    fixtures.fullGallery = true;
+    fixtures.chatEnabled = true;
+    fixtures.microsoftTeamsBotEnabled = false;
+    await renderBrowseAt("/PAP/apps");
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('input[type="search"][aria-label="Search plugins"]')).not.toBeNull();
+    });
+    const search = host.querySelector<HTMLInputElement>('input[type="search"][aria-label="Search plugins"]')!;
+    const setNativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      setNativeValue.call(search, "microsoft teams");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    await vi.waitFor(() => {
+      const slugs = [...host.querySelectorAll('[role="listitem"][data-app-slug]')].map((el) =>
+        el.getAttribute("data-app-slug"),
+      );
+      expect(slugs).toContain("microsoft-teams");
+      expect(slugs).not.toContain("microsoft-teams-bot");
+    });
+  });
+
+  it("exposes Microsoft Teams Bot alongside aggregator Microsoft Teams when enableMicrosoftTeamsBot is enabled", async () => {
+    fixtures.fullGallery = true;
+    fixtures.chatEnabled = false;
+    fixtures.microsoftTeamsBotEnabled = true;
+    await renderBrowseAt("/PAP/apps");
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('input[type="search"][aria-label="Search plugins"]')).not.toBeNull();
+    });
+    const search = host.querySelector<HTMLInputElement>('input[type="search"][aria-label="Search plugins"]')!;
+    const setNativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      setNativeValue.call(search, "microsoft teams");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    await vi.waitFor(() => {
+      const slugs = [...host.querySelectorAll('[role="listitem"][data-app-slug]')].map((el) =>
+        el.getAttribute("data-app-slug"),
+      );
+      expect(slugs).toContain("microsoft-teams-bot");
+      expect(slugs).toContain("microsoft-teams");
+    });
+  });
+
+  it("connects Microsoft Teams Bot directly to chat setup and groups saved microsoft-teams chat endpoints under Microsoft Teams Bot", async () => {
+    fixtures.fullGallery = true;
+    fixtures.chatEnabled = false;
+    fixtures.microsoftTeamsBotEnabled = true;
+    fixtures.chatEndpoints = [{
+      id: "endpoint-teams-1",
+      companyId: "company-1",
+      provider: "microsoft-teams",
+      assignedAgentId: "agent-1",
+      assignedAgentName: "Maya",
+      allowUnlinkedPeople: false,
+      status: "active",
+      setup: { step: "complete" },
+    }];
+
+    await renderBrowseAt("/PAP/apps/plugin/gallery%3Amicrosoft-teams-bot");
+
+    await vi.waitFor(() => {
+      expect(host.querySelector("header")?.textContent).toContain("Microsoft Teams Bot");
+      expect(findButton("Maya · Chat", host)).toBeDefined();
+      expect(findButton("Add connection Microsoft Teams Bot", host)).toBeDefined();
+    });
+
+    await act(async () => {
+      findButton("Add connection Microsoft Teams Bot", host)!.click();
+    });
+    expect(`${window.location.pathname}${window.location.search}`).toBe(
+      "/PAP/apps/chat/connect?provider=microsoft-teams&purpose=chat",
     );
   });
 });

@@ -318,8 +318,36 @@ describeEmbeddedPostgres("connectionIntentService", () => {
       const slackbotOn = (await service.search(claims, "slackbot")).results.find(item => item.service === "slackbot");
       expect(slackbotOn?.state).toBe("available");
       expect(slackbotOn?.methods.some(method => method.purpose === "channel")).toBe(true);
+
+      // Cloud posture (enableChatConnectors: true, enableMicrosoftTeamsBot: false):
+      // Microsoft Teams Bot stays hidden while aggregator Microsoft Teams remains discoverable.
+      await settings.updateExperimental({ enableChatConnectors: true, enableMicrosoftTeamsBot: false });
+      const teamsToolsOff = await service.search(claims, "Microsoft Teams");
+      expect(teamsToolsOff.results.some(item => item.service === "microsoft-teams-bot")).toBe(false);
+      expect(teamsToolsOff.results.some(item => item.aggregator?.targetService === "microsoft-teams")).toBe(true);
+      const teamsBotOff = await service.search(claims, "Microsoft Teams Bot");
+      expect(teamsBotOff.results.some(item => item.service === "microsoft-teams-bot")).toBe(false);
+
+      // Teams-only opt-in (enableChatConnectors: false, enableMicrosoftTeamsBot: true):
+      // Microsoft Teams Bot is discoverable while aggregator Microsoft Teams routes also remain discoverable.
+      await settings.updateExperimental({ enableChatConnectors: false, enableMicrosoftTeamsBot: true });
+      const teamsBotOn = await service.search(claims, "Microsoft Teams Bot");
+      const nativeTeamsBot = teamsBotOn.results.find(item => item.service === "microsoft-teams-bot");
+      expect(nativeTeamsBot?.state).toBe("available");
+      expect(nativeTeamsBot?.methods).toEqual([
+        expect.objectContaining({
+          key: "chat-agent",
+          purpose: "channel",
+          setupPath: expect.stringContaining("provider=microsoft-teams"),
+        }),
+      ]);
+      const teamsToolsOn = await service.search(claims, "Microsoft Teams");
+      expect(teamsToolsOn.results.some(item => item.aggregator?.targetService === "microsoft-teams")).toBe(true);
     } finally {
-      await settings.updateExperimental({ enableChatConnectors: previous.enableChatConnectors });
+      await settings.updateExperimental({
+        enableChatConnectors: previous.enableChatConnectors,
+        enableMicrosoftTeamsBot: previous.enableMicrosoftTeamsBot,
+      });
     }
   });
 

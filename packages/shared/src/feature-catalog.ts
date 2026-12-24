@@ -160,6 +160,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: true,
     selfHostedDefault: false,
   },
+  enableMicrosoftTeamsBot: {
+    title: "Microsoft Teams Bot",
+    description:
+      "Show Microsoft Teams Bot setup and task conversation controls. Existing connections keep running when hidden; aggregator Microsoft Teams tool connections are unaffected.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableMemoryConnectors: {
     title: "Memory connectors (compatibility)",
     description: "Deprecated compatibility key. Memory connectors are always enabled; stored and managed values are ignored.",

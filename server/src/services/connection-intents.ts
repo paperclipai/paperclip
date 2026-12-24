@@ -574,7 +574,13 @@ function createConnectionIntentService(db: Db) {
     configured?: { connection: ToolConnection; application?: ToolApplication; grants: DiscoveryGrant[] };
   }) {
     if (!service.startsWith("connection:")) {
-      const app = getAppStoreDefinition(purpose === "ai" ? aiConnectionCatalogSlug(service) : service);
+      const catalogSlug =
+        purpose === "ai"
+          ? aiConnectionCatalogSlug(service)
+          : purpose === "channel" && service === "microsoft-teams"
+            ? "microsoft-teams-bot"
+            : service;
+      const app = getAppStoreDefinition(catalogSlug);
       if (!app) throw notFound("Connection service was not found");
       if (app.experimentalFeatureKey && !isConnectorFeatureEnabled(app, discovery?.settings ?? await instanceSettingsService(db).getExperimental())) {
         throw notFound("Connection service was not found");
@@ -609,7 +615,7 @@ function createConnectionIntentService(db: Db) {
     const definition = application.applicationKey != null
       ? getAppDefinitionForApplicationKey(application.applicationKey)
       : typeof connection.config?.sourceTemplateKey === "string"
-        ? getAppStoreDefinition(connection.config?.sourceTemplateKey) : null;
+        ? (getAppStoreDefinition(connection.config?.sourceTemplateKey) ?? getAppDefinitionForApplicationKey(connection.config?.sourceTemplateKey)) : null;
     if (definition?.experimentalFeatureKey && !isConnectorFeatureEnabled(definition,
       discovery?.settings ?? await instanceSettingsService(db).getExperimental())) {
       throw notFound("Configured connection was not found");
@@ -742,7 +748,8 @@ function createConnectionIntentService(db: Db) {
     const yieldingServices = new Set<string>();
     const discoveryMethods = (app: (typeof APP_STORE_DEFINITIONS)[number]) => getAvailableConnectionMethods(app)
       .filter(method => method.purpose !== "channel" || app.slug === "agentmail"
-        || method.provider === "github" || method.provider === "speko" || settings.enableChatConnectors);
+        || method.provider === "github" || method.provider === "speko"
+        || (method.provider === "microsoft-teams" ? settings.enableMicrosoftTeamsBot : settings.enableChatConnectors));
     const connectionsByService = new Map<string, ToolConnection[]>();
     for (const connection of inventory.connections) {
       if (connection.status === "archived") continue;
@@ -1407,7 +1414,7 @@ function createConnectionIntentService(db: Db) {
     if (options.action === "enter_credentials" && !credentialFields.length) throw unprocessable("Credential entry requires a supported verification field");
     const generations = chatCredentialEntryGenerations(endpoint.setup);
     const interaction = await interactions.createConnectionIntent(context.issue, {
-      payload: { version: 1, serviceSlug: endpoint.provider, serviceName: endpoint.provider === "github" ? "GitHub" : endpoint.provider === "slack" ? "Slack" : endpoint.provider,
+      payload: { version: 1, serviceSlug: endpoint.provider, serviceName: endpoint.provider === "github" ? "GitHub" : endpoint.provider === "slack" ? "Slack" : endpoint.provider === "microsoft-teams" ? "Microsoft Teams" : endpoint.provider,
         purpose: "channel", savedSetup: { endpointId: endpoint.id, connectionId: endpoint.connectionId,
           ...(options.action ? { action: options.action } : {}),
           ...(options.action === "enter_credentials" ? { credentialEntry: { previousGenerations: Object.fromEntries(credentialFields.map(field => [field, generations[field]])), requireAll: !!options.credentialFields } } : {}),

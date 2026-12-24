@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "slug": "microsoft-teams",
-  "name": "Microsoft Teams",
+  "slug": "microsoft-teams-bot",
+  "name": "Microsoft Teams Bot",
   "description": "Let people start and continue Paperclip work with an agent from Microsoft Teams.",
   "categories": [
     "communication"
@@ -10,9 +10,7 @@
   "branding": {
     "logoUrl": "/brands/apps/microsoft-teams.svg"
   },
-  "urlPatterns": [
-    "https://teams.microsoft.com/*"
-  ],
+  "urlPatterns": [],
   "methods": [
     {
       "key": "chat-agent",
@@ -63,5 +61,6 @@
         "chat"
       ]
     }
-  ]
+  ],
+  "experimentalFeatureKey": "enableMicrosoftTeamsBot"
 }

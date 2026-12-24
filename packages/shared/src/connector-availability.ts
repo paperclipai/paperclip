@@ -18,6 +18,7 @@ function channelMethodEnabled(
   settings: Partial<InstanceExperimentalSettings> | null | undefined,
 ): boolean {
   if (method.provider === "agentmail" || method.provider === "github" || method.provider === "speko") return true;
+  if (method.provider === "microsoft-teams") return settings?.enableMicrosoftTeamsBot === true;
   return settings?.enableChatConnectors === true;
 }
 

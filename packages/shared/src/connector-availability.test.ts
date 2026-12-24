@@ -81,6 +81,14 @@ describe("native connectors that need a customer-created OAuth app", () => {
     const githubBot = getConnectableAppDefinition("github-code-review-bot")!;
     expect(nativeConnectorRequiresCustomerOAuthApp(githubBot, {})).toBe(false);
     expect(nativeConnectorRequiresCustomerOAuthApp(githubBot, { enableGitHubReviewBots: false })).toBe(false);
+    const teamsBot = getConnectableAppDefinition("microsoft-teams-bot")!;
+    expect(teamsBot.experimentalFeatureKey).toBe("enableMicrosoftTeamsBot");
+    expect(isConnectorFeatureEnabled(teamsBot, { enableChatConnectors: true })).toBe(false);
+    expect(isConnectorFeatureEnabled(teamsBot, { enableChatConnectors: false, enableMicrosoftTeamsBot: true })).toBe(true);
+    expect(nativeConnectorRequiresCustomerOAuthApp(teamsBot, { enableChatConnectors: true })).toBe(false);
+    expect(nativeConnectorRequiresCustomerOAuthApp(teamsBot, { enableMicrosoftTeamsBot: true })).toBe(false);
+    expect(nativeConnectorYieldsToAggregators(teamsBot, { enableChatConnectors: true })).toBe(false);
+    expect(nativeConnectorYieldsToAggregators(teamsBot, { enableMicrosoftTeamsBot: true })).toBe(false);
   });
 
   it("does not flag connectors with a managed, dynamic-registration, or credential path", () => {

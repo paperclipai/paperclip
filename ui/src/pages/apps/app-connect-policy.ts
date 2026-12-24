@@ -51,12 +51,19 @@ export function resolveAppsConnectRouteKey(input: {
   appKey?: string | null;
   sourceSlug?: string | null;
 }): string | undefined {
-  return input.serviceSlug ?? input.appKey ?? input.sourceSlug ?? undefined;
+  const resolved = input.serviceSlug ?? input.appKey ?? input.sourceSlug ?? undefined;
+  return resolved === "microsoft-teams" ? "microsoft-teams-bot" : resolved;
 }
 
 export function canEnterAppsConnect(
   searchParams: URLSearchParams,
-  { chatConnectorsEnabled = false }: { chatConnectorsEnabled?: boolean } = {},
+  {
+    chatConnectorsEnabled = false,
+    microsoftTeamsBotEnabled = false,
+  }: {
+    chatConnectorsEnabled?: boolean;
+    microsoftTeamsBotEnabled?: boolean;
+  } = {},
 ): boolean {
   if (searchParams.get("aiLogin")?.trim()) return true;
   if (searchParams.get("byo") === "1") {
@@ -68,7 +75,8 @@ export function canEnterAppsConnect(
       && searchParams.get("link")?.trim(),
     );
   }
-  const source = searchParams.get("source") ?? "";
+  const rawSource = searchParams.get("source") ?? "";
+  const source = rawSource === "microsoft-teams" ? "microsoft-teams-bot" : rawSource;
   if (["google", "google-ai", "gateway"].includes(source)) return true;
   // Router connectors are registered by installed plugins, not the static
   // catalog. AppsConnect resolves this reserved slug against the host gallery
@@ -84,8 +92,13 @@ export function canEnterAppsConnect(
   // plugin instead of bouncing back to the catalog.
   if (isPluginAppSlug(source)) return true;
   const entry = getAppStoreDefinition(source);
+  if (entry?.experimentalFeatureKey === "enableMicrosoftTeamsBot" && !microsoftTeamsBotEnabled) {
+    return false;
+  }
   const alwaysAvailableChannel = source === "agentmail" || source === "github-code-review-bot" || source === "speko";
-  const channelEnabled = alwaysAvailableChannel || chatConnectorsEnabled;
+  const channelEnabled =
+    alwaysAvailableChannel ||
+    (source === "microsoft-teams-bot" ? microsoftTeamsBotEnabled : chatConnectorsEnabled);
   if (
     !channelEnabled &&
     entry?.methods.some((method) => method.purpose === "channel") &&
@@ -95,8 +108,10 @@ export function canEnterAppsConnect(
   // setup. Admit only known providers here; the setup flow then proves the
   // exact reconnect or incomplete-draft target belongs to the selected company
   // and matches this provider before resolving the hidden definition.
+  const connectable = getConnectableAppDefinition(source);
   if (
-    getConnectableAppDefinition(source)
+    connectable
+    && (connectable.experimentalFeatureKey !== "enableMicrosoftTeamsBot" || microsoftTeamsBotEnabled)
     && (searchParams.get("reconnect")?.trim() || searchParams.get("resume")?.trim())
   ) return true;
   return channelEnabled ? appSupportsCatalogSetup(entry) : appSupportsToolCatalogSetup(entry);

@@ -66,6 +66,10 @@ const APP_COPY: Record<string, AppCopy> = {
     tagline: "Let people start and continue Paperclip work with an agent from Slack.",
     short: "Chat with an agent in Slack.",
   },
+  "microsoft-teams-bot": {
+    tagline: "Let people start and continue Paperclip work with an agent from Microsoft Teams.",
+    short: "Chat with an agent in Microsoft Teams.",
+  },
   notion: {
     tagline: "Read and update pages in your workspace.",
     short: "Read and update pages in your workspace.",

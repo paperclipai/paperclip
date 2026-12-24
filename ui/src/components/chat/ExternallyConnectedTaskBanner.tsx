@@ -123,7 +123,7 @@ const filePhaseLabels: Record<ChatFileTransferPhase, string> = {
 };
 
 export function useIssueChatBinding(companyId: string, issueId: string, skipExternalBinding = false) {
-  const { enabled } = useChatConnectorsEnabled();
+  const { enabled, microsoftTeamsBotEnabled } = useChatConnectorsEnabled();
   const queryEnabled = !skipExternalBinding && Boolean(companyId && issueId) && !issueId.startsWith("chat:");
   const query = useQuery({
     queryKey: ["issue-chat-binding", companyId, issueId],
@@ -131,7 +131,10 @@ export function useIssueChatBinding(companyId: string, issueId: string, skipExte
     enabled: queryEnabled,
   });
   return {
-    binding: queryEnabled && chatProviderVisible(query.data?.provider, enabled) ? (query.data ?? null) : null,
+    binding:
+      queryEnabled && chatProviderVisible(query.data?.provider, enabled, microsoftTeamsBotEnabled)
+        ? (query.data ?? null)
+        : null,
     isLoading: queryEnabled && query.isLoading,
   };
 }
