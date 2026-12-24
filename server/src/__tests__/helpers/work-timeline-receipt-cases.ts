@@ -1,8 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Express } from "express";
 import { eq } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/postgres-js";
-import * as schema from "@paperclipai/db/schema/index";
 import request from "supertest";
 import { expect, it } from "vitest";
 import { activityLog, agents, authUsers, companies, companyMemberships, createDb, documents, documentRevisions, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues } from "@paperclipai/db";
@@ -10,18 +8,20 @@ import { activityLog, agents, authUsers, companies, companyMemberships, createDb
 import { childCreatedByRequest } from "../../services/issue-creation-source.js";
 import { issueService } from "../../services/issues.js";
 import { createAcceptedPlanDecompositionSchema, createChildIssueSchema } from "@paperclipai/shared";
+import type { meterDatabaseStatements } from "./database-statement-meter.js";
 
 type Seed = { companyId: string; userId: string; agentAId: string; agentBId: string };
 type Fixture = {
   getDb: () => ReturnType<typeof createDb>;
+  getMeter: () => ReturnType<typeof meterDatabaseStatements>;
   seedBase: () => Promise<Seed>;
   createApp: (userId?: string, includeIssues?: boolean, actor?: { companyId: string; agentId: string }) => Express;
 };
 
 /** Shares the owning suite's real PostgreSQL lifecycle and route actors. */
 export function registerTimelineReceiptBoundaryCases(f: Fixture) {
-  async function acceptedPlanContext(watchdog = false) {
-    const db = f.getDb(); const base = await f.seedBase();
+  async function acceptedPlanContext(watchdog = false, seeded?: Seed) {
+    const db = f.getDb(); const base = seeded ?? await f.seedBase();
     const sourceId = randomUUID(), documentId = randomUUID(), revisionId = randomUUID();
     await db.update(agents).set({ status: "paused" }).where(eq(agents.companyId, base.companyId));
     await db.insert(issues).values({ id: sourceId, companyId: base.companyId, title: "Approved plan", workMode: "planning",
@@ -128,16 +128,14 @@ export function registerTimelineReceiptBoundaryCases(f: Fixture) {
     expect((await svc.getRelationSummaries(dependentId!)).blockedBy).toEqual([expect.objectContaining({ id: existing.issue.id })]);
   });
 
-  it("reads remapped blocker statuses with each step's claim, without a query per child", async () => {
+  it("drops a remapped blocker that closes between plan steps", async () => {
     const db = f.getDb(); const ctx = await acceptedPlanContext(); const setup = issueService(db);
     const keyed = (title: string) => ({ id: randomUUID(), title, status: "todo" as const, assigneeAgentId: ctx.agentBId, idempotencyKey: randomUUID() });
     const closing = keyed("Closing keyed child"), open = keyed("Open keyed child");
     const existingClosing = await setup.createChild(ctx.sourceId, { ...closing, id: undefined, createdByUserId: ctx.userId });
     const existingOpen = await setup.createChild(ctx.sourceId, { ...open, id: undefined, createdByUserId: ctx.userId });
-    const queries: string[] = [];
-    const observed = drizzle(db.$client, { schema, logger: { logQuery(query) { queries.push(query); } } }) as typeof db;
     const dependent = (title: string) => ({ id: randomUUID(), title, status: "blocked" as const, assigneeAgentId: ctx.agentBId, blockedByIssueIds: [closing.id, open.id] });
-    const result = await issueService(observed).decomposeAcceptedPlan(ctx.sourceId, { acceptedPlanRevisionId: ctx.revisionId, actorUserId: ctx.userId, children: [
+    const result = await setup.decomposeAcceptedPlan(ctx.sourceId, { acceptedPlanRevisionId: ctx.revisionId, actorUserId: ctx.userId, children: [
       closing,
       // Closes the first blocker after its own step has committed.
       { ...open, assertCanReuseIssue: async () => { await db.update(issues).set({ status: "done" }).where(eq(issues.id, existingClosing.issue.id)); } },
@@ -148,10 +146,32 @@ export function registerTimelineReceiptBoundaryCases(f: Fixture) {
       expect((await setup.getById(id))!.status).toBe("blocked");
       expect((await setup.getRelationSummaries(id)).blockedBy).toEqual([expect.objectContaining({ id: existingOpen.issue.id })]);
     }
-    // Ignores the parent-scoped count that enforces the open-children limit.
-    const statusReads = queries.filter(query => query.includes('"status" not in') && !query.includes('"parent_id" = '));
-    expect(statusReads.filter(query => !query.includes("issue_plan_decompositions"))).toEqual([]);
-    expect(statusReads).toHaveLength(4);
+  });
+
+  it("remaps reused blockers without extra database calls per child", async () => {
+    const svc = issueService(f.getDb()), meter = f.getMeter(), base = await f.seedBase();
+    // Both plans store the same blockers. Only the remapped plan names them by
+    // the requested child id, so it has to look up the reused tasks' statuses.
+    const decompose = async (remapped: boolean) => {
+      const ctx = await acceptedPlanContext(false, base);
+      const keyed = { title: "Reused child", status: "todo" as const, assigneeAgentId: ctx.agentBId, idempotencyKey: randomUUID() };
+      const existing = await svc.createChild(ctx.sourceId, { ...keyed, createdByUserId: ctx.userId });
+      const requestedId = randomUUID();
+      const dependents = Array.from({ length: 4 }, (_, index) => ({ id: randomUUID(), title: `Dependent child ${index}`, status: "blocked" as const,
+        assigneeAgentId: ctx.agentBId, blockedByIssueIds: [remapped ? requestedId : existing.issue.id] }));
+      const before = meter.read();
+      const result = await svc.decomposeAcceptedPlan(ctx.sourceId, { acceptedPlanRevisionId: ctx.revisionId, actorUserId: ctx.userId,
+        children: [{ ...keyed, id: requestedId }, ...dependents] });
+      const after = meter.read();
+      for (const id of result.childIssueIds.slice(1)) {
+        expect((await svc.getRelationSummaries(id)).blockedBy).toEqual([expect.objectContaining({ id: existing.issue.id })]);
+      }
+      return { waits: after.waits - before.waits, statements: after.statements - before.statements };
+    };
+    await decompose(false); // Warms the connection and one-time reads.
+    const direct = await decompose(false);
+    expect(direct.statements).toBeGreaterThan(0);
+    expect(await decompose(true)).toEqual(direct);
   });
 
   it("projects actual public child creation receipts once, excluding keyed replays", async () => {
