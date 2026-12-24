@@ -33,9 +33,18 @@ issue, or human privacy system.
 
 V1 standard work remains company-visible by default: board users and in-company
 actors can inspect company work objects unless a separate access-control feature
-changes that behavior. Low-trust containment instead limits what the low-trust
-agent can read or mutate through the Paperclip API and prevents raw untrusted
-output from being automatically promoted into higher-trust agent context.
+changes that behavior. Low-trust containment applies in two directions:
+
+- **Inbound isolation:** limits what the low-trust agent can read or mutate
+  through the Paperclip API and requires sandboxed, isolated-workspace execution.
+- **Outbound quarantine:** tasks created by a low-trust agent (including tasks
+  created when a board user accepts a low-trust agent's `suggest_tasks`
+  proposal) carry `sourceTrust: { preset: "low_trust_review", disposition: "quarantined" }`
+  and are hidden from standard-trust agents across task lists, reads, comments,
+  and mutations until a human promotes them (`POST /api/issues/:id/low-trust/promotions`).
+  Board users can always inspect quarantined tasks and raw artifacts to review
+  and promote them. On non-quarantined or promoted tasks, unpromoted quarantined
+  comments and documents remain redacted when read by standard-trust agents.
 
 Low-trust agents cannot read or mutate privileged agent configuration or company
 skill configuration through direct grants. Persistent instruction edits are also
@@ -59,6 +68,14 @@ Agents must surface failed instruction-save receipts and explain when the curren
 run lacks direct-chat authority or the user lacks editing permission. The user
 can request the edit in their authorized chat or apply it directly. Creating
 another task does not authorize the instruction change.
+
+When a low-trust agent's task is in a project outside its boundary, setup fails
+the run with the typed `project_access_denied` code and the denied project ID
+before provider work starts. The task notice links Manage project access. That
+exact pre-dispatch shape is an owner action, so it stays on the task instead of
+the unexpected Sentry run-failure stream. The legacy `setup_failed` code and the
+denial message alone never suppress a report, and
+`PAPERCLIP_SENTRY_RUN_FAILURES=all` still reports it.
 
 ## Direct-chat instruction edits
 
@@ -118,8 +135,7 @@ company-boundary checks.
 
 ## Child→Parent Reporting Under Containment
 
-The direct-parent report comment (`doc/execution-semantics.md` §6, "Child→Parent
-Reporting") is **off by default** for `low_trust_review`: a contained run reads
+The direct-parent report comment is **off by default** for `low_trust_review`: a contained run reads
 untrusted input, so a free-prose comment into the higher-trust parent thread is
 a prompt-injection promotion path. Contained reviewers report by completing
 their own review issue (`done` — the verdict is the deliverable; the
@@ -140,6 +156,15 @@ runtime boundary:
 - inline sensitive environment values such as API keys and tokens are rejected
 - workspace runtime-service mutations are denied unless the boundary explicitly
   grants the `runtime.manage` tool class
+- company-wide `runtime:manage` stays denied, but the assignee may use
+  `set_task_monitor` to schedule or clear a self-wake on its own in-boundary
+  task; monitors that create recovery tasks or escalate to the board are denied
+- that self-wake is allowed only when the agent, project and task policies
+  alone resolve the same low-trust boundary as the run, so the woken run keeps
+  the same limits; a boundary carried only by the run snapshot is denied
+- the assignee cannot clear or replace a monitor it does not own: a
+  board-scheduled, recovery, escalation or provider-quota monitor still needs
+  `runtime:manage`
 
 When the task's project has no configured workspace and no layer specifies a
 workspace strategy, sandbox execution uses a private directory for that company

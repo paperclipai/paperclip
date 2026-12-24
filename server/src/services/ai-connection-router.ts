@@ -1,7 +1,8 @@
+import type { ConnectionManagementContext } from "./connection-management.js";
 import { randomUUID } from "node:crypto";
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { aiConnectionPools, aiConnectionRouterCursors, aiConnectionTaskPins, companySecrets, connectionGrants, instanceSettings, plugins, toolApplications, toolConnections, toolConnectionInstalls, type Db } from "@paperclipai/db";
-import { aiConnectionRouterAppDefinition, aiConnectionRouterSlug, aiConnectionPoolConfigSchema, isAiConnectionCompatible, type AiConnectionPool, type AiConnectionPoolMember, type AiConnectionRouterRequest, type AiConnectionRouterSelection, type AiConnectionPoolSaveInput, type AiConnectionUsage } from "@paperclipai/shared";
+import { aiConnectionRouterAppDefinition, aiConnectionRouterSlug, aiConnectionPoolConfigSchema, isAiConnectionCompatible, type AiConnectionPool, type AiConnectionPoolMember, type AiConnectionRouterRequest, type AiConnectionRouterSelection, type AiConnectionPoolSaveInput, type AiConnectionUsage, type AiManagedConnectionSummary } from "@paperclipai/shared";
 import { isCodexLocalKnownModel, codexLocalReasoningEffortsForModel } from "@paperclipai/adapter-codex-local";
 import { models as claudeModels, claudeLocalReasoningEffortsForModel } from "@paperclipai/adapter-claude-local";
 import { models as grokModels, grokLocalReasoningEffortsForModel } from "@paperclipai/adapter-grok-local";
@@ -11,6 +12,11 @@ import { logActivity } from "./activity-log.js";
 import { forbidden, notFound, conflict, unprocessable } from "../errors.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { resolvePaperclipRunnerProviderProfile, resolvePaperclipRunnerNativeProviderInput } from "./native-runtime/provider-profile.js";
+import {
+  findPoolSingleAgentStarterPluginKey,
+  findSingleAgentStarterPluginKey,
+  SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE,
+} from "./ai-provider-exhaustion-signal.js";
 
 const usageCache = new Map<string, { expires: number; value: AiConnectionUsage }>();
 const usageInFlight = new Map<string, Promise<AiConnectionUsage | undefined>>();
@@ -55,8 +61,7 @@ export function poolMemberRuntimeConfig(member: AiConnectionPoolMember, adapterT
   const efforts = provider === "openai" ? codexLocalReasoningEffortsForModel(model)
     : provider === "anthropic" ? claudeLocalReasoningEffortsForModel(model)
     : provider === "xai" ? grokLocalReasoningEffortsForModel(model) : [];
-  // ACPX currently has no qualified effort override; keep that host limitation explicit.
-  const effortKey = adapterType === "paperclip_runner" ? profile.provider === "codex" ? "modelReasoningEffort" : null
+  const effortKey = adapterType === "paperclip_runner" ? profile.provider === "codex" || (profile.provider === "acpx" && profile.acpxAgent === "claude") ? "modelReasoningEffort" : null
     : provider === "anthropic" ? "effort" : provider === "xai" ? "reasoningEffort" : provider === "openai" ? "modelReasoningEffort" : "variant";
   const requested = overrides.modelReasoningEffort ?? overrides.reasoningEffort ?? overrides.effort ?? overrides.variant;
   const effort = typeof requested === "string" && efforts.includes(requested) && effortKey ? requested
@@ -92,14 +97,35 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
       .where(and(eq(aiConnectionPools.companyId, companyId), ne(toolConnections.status, "archived")));
     return rows.map(({ pool: row }): AiConnectionPool => ({ ...row.config, id: row.id, companyId, pluginKey: row.pluginKey, revision: row.revision }));
   }
-  async function selectable(companyId: string, userId: string) {
+  async function selectable(
+    companyId: string,
+    userId: string,
+    preloadedAccounts?:
+      | readonly Pick<AiManagedConnectionSummary, "id" | "grantId">[]
+      | PromiseLike<readonly Pick<AiManagedConnectionSummary, "id" | "grantId">[]>,
+  ) {
     if (!(await instanceSettingsService(db).getExperimental()).enableAiConnectionRouters) return [];
-    const accounts = await aiConnectionService(db).list(companyId, userId);
+    const [accounts, allPools] = await Promise.all([
+      preloadedAccounts ?? aiConnectionService(db).list(companyId, userId),
+      list(companyId),
+    ]);
+    const enabledPools = allPools.filter((pool) => pool.enabled);
+    if (enabledPools.length === 0) return [];
+    const uniquePluginKeys = [...new Set(enabledPools.map((pool) => pool.pluginKey))];
+    const pluginRows = await db
+      .select({ pluginKey: plugins.pluginKey, status: plugins.status, manifestJson: plugins.manifestJson })
+      .from(plugins)
+      .where(inArray(plugins.pluginKey, uniquePluginKeys));
+    const readyPluginKeys = new Set(
+      pluginRows
+        .filter((plugin) => plugin.status === "ready" && plugin.manifestJson.capabilities.includes("ai.connections.route"))
+        .map((plugin) => plugin.pluginKey),
+    );
+    const accountKeys = new Set(accounts.map((account) => `${account.id}:${account.grantId}`));
     const result: AiConnectionPool[] = [];
-    for (const pool of await list(companyId)) {
-      if (!pool.enabled) continue;
-      try { await owner(pool.pluginKey); } catch { continue; }
-      const members = pool.members.filter(member => accounts.some(account => account.id === member.binding.connectionId && account.grantId === member.binding.grantId));
+    for (const pool of enabledPools) {
+      if (!readyPluginKeys.has(pool.pluginKey)) continue;
+      const members = pool.members.filter((member) => accountKeys.has(`${member.binding.connectionId}:${member.binding.grantId}`));
       if (members.length) result.push({ ...pool, members });
     }
     return result;
@@ -118,7 +144,7 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
     }
     return result;
   }
-  async function save(pluginKey: string, input: AiConnectionPoolSaveInput, userId: string) {
+  async function save(pluginKey: string, input: AiConnectionPoolSaveInput, userId: string, managementContext?: ConnectionManagementContext) {
     await enabled();
     const plugin = await owner(pluginKey);
     const config = aiConnectionPoolConfigSchema.parse(input.config);
@@ -127,7 +153,20 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
       if (!visible.some((v) => v.id === member.binding.connectionId && v.grantId === member.binding.grantId)) throw forbidden("Choose an account you may use in this company");
       poolMemberRuntimeConfig(member, "paperclip_runner");
     }
+    if (
+      await findPoolSingleAgentStarterPluginKey(
+        db,
+        input.companyId,
+        config.members.map((member) => member.binding.connectionId),
+      )
+    ) {
+      throw unprocessable(
+        "Starter inference connections cannot be added to a connection pool.",
+        { code: SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE },
+      );
+    }
     const id = input.id ?? randomUUID();
+    await managementContext?.reauthorize();
     await db.transaction(async (tx) => {
       if (input.id) {
         const [row] = await tx.select().from(aiConnectionPools).where(and(eq(aiConnectionPools.id, id), eq(aiConnectionPools.companyId, input.companyId), eq(aiConnectionPools.pluginKey, pluginKey))).for("update");
@@ -147,13 +186,14 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
         await tx.insert(aiConnectionRouterCursors).values({ poolId: id, companyId: input.companyId });
         await tx.insert(toolConnectionInstalls).values({ companyId: input.companyId, connectionId: id, targetType: "company", targetId: input.companyId, createdByUserId: userId });
       }
-      await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "user", actorId: userId, action: "ai_connection.pool_saved", entityType: "tool_connection", entityId: id, details: { enabled: config.enabled, memberCount: config.members.length, mode: config.mode } });
+      await logActivity(tx as unknown as Db, { companyId: input.companyId, ...(managementContext?.audit ?? { actorType: "user" as const, actorId: userId }), action: "ai_connection.pool_saved", entityType: "tool_connection", entityId: id, details: { enabled: config.enabled, memberCount: config.members.length, mode: config.mode } });
     });
     return (await list(input.companyId)).find((p) => p.id === id)!;
   }
-  async function remove(companyId: string, poolId: string, expectedRevision: number, userId: string) {
+  async function remove(companyId: string, poolId: string, expectedRevision: number, userId: string, managementContext?: ConnectionManagementContext) {
     // Archive the virtual connection; cascading deletion would erase task pins.
     // Cleanup remains available when the experimental flag or plugin is off.
+    await managementContext?.reauthorize();
     await db.transaction(async tx => {
       const [row] = await tx.select().from(aiConnectionPools).where(and(eq(aiConnectionPools.id, poolId), eq(aiConnectionPools.companyId, companyId))).for("update");
       if (!row) throw notFound("Connection pool not found");
@@ -162,7 +202,7 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
       if (row.revision !== expectedRevision) throw conflict("Pool changed; reload before deleting");
       await tx.update(aiConnectionPools).set({ config: { ...row.config, enabled: false }, revision: row.revision + 1, updatedAt: new Date() }).where(eq(aiConnectionPools.id, poolId));
       await tx.update(toolConnections).set({ status: "archived", enabled: false, updatedAt: new Date() }).where(and(eq(toolConnections.id, poolId), eq(toolConnections.companyId, companyId)));
-      await logActivity(tx as unknown as Db, { companyId, actorType: "user", actorId: userId, action: "ai_connection.pool_deleted", entityType: "tool_connection", entityId: poolId, details: { retainedTaskPins: true } });
+      await logActivity(tx as unknown as Db, { companyId, ...(managementContext?.audit ?? { actorType: "user" as const, actorId: userId }), action: "ai_connection.pool_deleted", entityType: "tool_connection", entityId: poolId, details: { retainedTaskPins: true } });
     });
     return { ok: true };
   }
@@ -205,7 +245,16 @@ export function aiConnectionRouterService(db: Db, workerManager?: PluginWorkerMa
 
   async function resolve(input: { companyId: string; poolId: string; agentId: string; userId: string | null; adapterType: string; taskKey: string; overrides?: Record<string, unknown>; existingGrantId?: string; requireExisting?: boolean; persisted?: AiConnectionRouterSelection }) {
     const pinWhere = and(eq(aiConnectionTaskPins.companyId, input.companyId), eq(aiConnectionTaskPins.poolId, input.poolId), eq(aiConnectionTaskPins.agentId, input.agentId), eq(aiConnectionTaskPins.taskKey, input.taskKey));
-    const validateSelection = async (selection: AiConnectionRouterSelection, client = db) => aiConnectionService(client).select({ companyId: input.companyId, agentId: input.agentId, userId: input.userId, adapterType: input.adapterType, binding: selection.binding, model: selection.runtimeConfig.model, runnerProvider: selection.runtimeConfig.provider, acpxAgent: selection.runtimeConfig.acpxAgent });
+    const validateSelection = async (selection: AiConnectionRouterSelection, client = db) => {
+      const selected = await aiConnectionService(client).select({ companyId: input.companyId, agentId: input.agentId, userId: input.userId, adapterType: input.adapterType, binding: selection.binding, model: selection.runtimeConfig.model, runnerProvider: selection.runtimeConfig.provider, acpxAgent: selection.runtimeConfig.acpxAgent });
+      if (await findSingleAgentStarterPluginKey(client, selected.connection)) {
+        throw unprocessable(
+          "Starter inference connections cannot be used in a connection pool.",
+          { code: SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE },
+        );
+      }
+      return selected;
+    };
     if (input.persisted) {
       if (input.persisted.poolId !== input.poolId) throw unprocessable("Persisted pool selection does not match this run");
       const [pin] = await db.select().from(aiConnectionTaskPins).where(pinWhere);

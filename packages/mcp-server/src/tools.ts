@@ -10,7 +10,9 @@ import {
   createApprovalSchema,
   createIssueInputSchema,
   issueThreadInteractionContinuationPolicySchema,
+  ISSUE_THREAD_INTERACTION_RESOLVER_POLICIES,
   requestCheckboxConfirmationPayloadSchema,
+  requestDecisionViewPayloadSchema,
   requestConfirmationPayloadSchema,
   suggestTasksPayloadSchema,
   updateIssueSchema,
@@ -190,6 +192,18 @@ const createRequestCheckboxConfirmationToolSchema = z.object({
   payload: requestCheckboxConfirmationPayloadSchema,
 });
 
+const createRequestDecisionViewToolSchema = z.object({
+  issueId: issueIdSchema,
+  idempotencyKey: z.string().trim().max(255).nullable().optional(),
+  sourceCommentId: z.string().guid().nullable().optional(),
+  sourceRunId: z.string().guid().nullable().optional(),
+  title: z.string().trim().max(240).nullable().optional(),
+  summary: z.string().trim().max(1000).nullable().optional(),
+  resolverPolicy: z.enum(ISSUE_THREAD_INTERACTION_RESOLVER_POLICIES).optional(),
+  continuationPolicy: issueThreadInteractionContinuationPolicySchema.optional().default("wake_assignee"),
+  payload: requestDecisionViewPayloadSchema,
+});
+
 const approvalDecisionSchema = z.object({
   approvalId: approvalIdSchema,
   action: z.enum(["approve", "reject", "requestRevision", "resubmit"]),
@@ -267,8 +281,20 @@ async function getIssueWorkspaceRuntime(client: PaperclipApiClient, issueId: str
   };
 }
 
-export function createToolDefinitions(client: PaperclipApiClient): ToolDefinition[] {
-  return [
+export interface CreateToolDefinitionsOptions {
+  /**
+   * @deprecated Compatibility key only. Interactive decision views graduated
+   * from Experimental and `paperclipRequestDecisionView` is always exposed;
+   * this option is ignored.
+   */
+  enableInteractiveDecisionViews?: boolean;
+}
+
+export function createToolDefinitions(
+  client: PaperclipApiClient,
+  _options: CreateToolDefinitionsOptions = {},
+): ToolDefinition[] {
+  const allTools: ToolDefinition[] = [
     makeTool(
       "connections_search",
       CONNECTIONS_SEARCH_TOOL_DESCRIPTION,
@@ -486,7 +512,7 @@ export function createToolDefinitions(client: PaperclipApiClient): ToolDefinitio
     ),
     makeTool(
       "paperclipCreateApproval",
-      "Create a board approval request, optionally linked to one or more issues",
+      "Request approval, optionally linked to one or more issues",
       createApprovalToolSchema,
       async ({ companyId, ...body }) =>
         client.requestJson("POST", `/companies/${client.resolveCompanyId(companyId)}/approvals`, {
@@ -564,7 +590,7 @@ export function createToolDefinitions(client: PaperclipApiClient): ToolDefinitio
     ),
     makeTool(
       "paperclipAskUserQuestions",
-      "Create an ask_user_questions interaction on an issue",
+      "Create an ask_user_questions interaction on an issue. Ask independent questions together in one interaction instead of one per card. Always include Markdown links in description, prompt, helpText, or option descriptions to any Paperclip Records (using their returned href), documents, issues, PRs, or URLs the human needs to inspect before deciding — never reference artifacts by name alone. Embed ![alt](url) image previews when asking the human to compare or approve visual assets.",
       createAskUserQuestionsToolSchema,
       async ({ issueId, ...body }) =>
         client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/interactions`, {
@@ -576,7 +602,7 @@ export function createToolDefinitions(client: PaperclipApiClient): ToolDefinitio
     ),
     makeTool(
       "paperclipRequestConfirmation",
-      "Create a request_confirmation interaction on an issue",
+      "Create a request_confirmation interaction on an issue. Include Markdown links in prompt or detailsMarkdown to any Paperclip Records (using their returned href), documents, issues, PRs, or URLs needed to review before deciding, and embed ![alt](url) image previews in detailsMarkdown for visual assets.",
       createRequestConfirmationToolSchema,
       async ({ issueId, ...body }) =>
         client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/interactions`, {
@@ -588,12 +614,24 @@ export function createToolDefinitions(client: PaperclipApiClient): ToolDefinitio
     ),
     makeTool(
       "paperclipRequestCheckboxConfirmation",
-      "Create a request_checkbox_confirmation interaction on an issue",
+      "Create a request_checkbox_confirmation interaction on an issue. Include Markdown links to any Paperclip Records, documents, issues, PRs, or URLs the human needs to inspect before choosing.",
       createRequestCheckboxConfirmationToolSchema,
       async ({ issueId, ...body }) =>
         client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/interactions`, {
           body: {
             kind: "request_checkbox_confirmation",
+            ...body,
+          },
+        }),
+    ),
+    makeTool(
+      "paperclipRequestDecisionView",
+      "Create an interactive sandboxed decision view (request_decision_view) on an issue when the user needs to review/edit multiple items side-by-side (copy, replies, visual picks, diffs, budgets). Use pre-injected .pv-* classes + var(--pv-*) tokens, never duplicate Paperclip's header/footer/submit, keep default inline view <=560px, and call window.paperclip.setDraft({ value, summary, valid }). See references/decision-view-design-guide.md for patterns.",
+      createRequestDecisionViewToolSchema,
+      async ({ issueId, ...body }) =>
+        client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/interactions`, {
+          body: {
+            kind: "request_decision_view",
             ...body,
           },
         }),
@@ -678,14 +716,11 @@ export function createToolDefinitions(client: PaperclipApiClient): ToolDefinitio
       "paperclipApiRequest",
       "Make a JSON request to an existing Paperclip /api endpoint for unsupported operations",
       apiRequestSchema,
-      async ({ method, path, jsonBody }) => {
-        if (!path.startsWith("/") || path.includes("..")) {
-          throw new Error("path must start with / and be relative to /api, and must not contain '..'");
-        }
-        return client.requestJson(method, path, {
+      async ({ method, path, jsonBody }) =>
+        client.requestJson(method, path, {
           body: parseOptionalJson(jsonBody),
-        });
-      },
+        }),
     ),
   ];
+  return allTools;
 }

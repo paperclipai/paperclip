@@ -1,25 +1,44 @@
 import { createHash } from "node:crypto";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { forbidden, HttpError } from "../../errors.js";
 import { authorizationService } from "../authorization.js";
 import { captureRunIdentity } from "../run-identity.js";
+import { boundRunIssueId } from "../run-task-binding.js";
 import { chatVoiceCallbacks, instanceUserRoles, companyMemberships } from "@paperclipai/db";
 import type { VoiceCaller } from "./voice-session-store.js";
 import { z } from "zod";
-import { instanceSettingsService } from "../instance-settings.js";
-const SPEKO_TOOLS = [{ name: "call_my_phone", description: "Call the responsible person's saved phone number to discuss this task with the assigned Paperclip agent. Requires that person's callback opt-in. Never chooses another recipient, cancels work or grants approvals. Do not redial an uncertain attempt.", inputSchema: { type: "object", properties: {}, additionalProperties: false }, risk: "write", scopes: [] }] as const;
+const SPEKO_TOOLS = [{
+  name: "call_my_phone",
+  description: "Call the responsible person's saved, opted-in phone number to tell them something or discuss this task with the assigned Paperclip agent. Pass message with the concise update or question to speak immediately when they answer. Requires that person's callback opt-in. Never chooses another recipient, cancels work or grants approvals. Do not redial an uncertain attempt.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      message: {
+        type: "string",
+        minLength: 1,
+        maxLength: 2000,
+        description: "Concise update, announcement, or question to tell the responsible person when they answer the phone.",
+      },
+    },
+    additionalProperties: false,
+  },
+  risk: "write",
+  scopes: [],
+}] as const;
+const callMyPhoneParametersSchema = z.object({
+  message: z.string().trim().min(1).max(2000).optional(),
+}).strict();
 type SpekoTaskSession = Pick<ToolGatewaySession, "companyId" | "agentId" | "runId" | "issueId" | "identityContextId">;
-interface Binding { companyId: string; endpointId: string; issueId: string; caller: VoiceCaller }
+interface Binding { companyId: string; endpointId: string; issueId: string; caller: VoiceCaller; openingMessage?: string }
 const runtimes = new WeakMap<Db, (binding: Binding, invocationId: string) => Promise<unknown>>();
 export function registerSpekoVoiceRuntime(db: Db, start: (binding: Binding, invocationId: string) => Promise<unknown>) {
   runtimes.set(db, start);
   return () => { if (runtimes.get(db) === start) runtimes.delete(db); };
 }
 async function resolveAuthority(db: Db, session: SpekoTaskSession, endpointId: string) {
-  if (!(await instanceSettingsService(db).getExperimental()).enableChatConnectors) throw forbidden("Voice connections are disabled");
   if (!runtimes.has(db) || !session.agentId || !session.runId || !session.issueId) throw forbidden("Speko tools require an active task run");
-  const { run, context } = await captureRunIdentity(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId });
-  if ((run.contextSnapshot?.issueId ?? run.contextSnapshot?.taskId) !== session.issueId || !run.responsibleUserId || session.identityContextId && session.identityContextId !== context?.id) throw forbidden("The accepted requester or task changed");
+  const { run, context } = await captureRunIdentity(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId }, { readScope: "task_authorization" });
+  if (boundRunIssueId(run) !== session.issueId || !run.responsibleUserId || session.identityContextId && session.identityContextId !== context?.id) throw forbidden("The accepted requester or task changed");
   const [endpoint] = await db.select().from(chatEndpoints).where(and(eq(chatEndpoints.companyId, session.companyId), eq(chatEndpoints.id, endpointId), eq(chatEndpoints.provider, "speko"), eq(chatEndpoints.assignedAgentId, session.agentId), eq(chatEndpoints.status, "active")));
   if (!endpoint) throw forbidden("This agent has no active Speko connection");
   const userId = run.responsibleUserId;
@@ -33,10 +52,27 @@ async function resolveAuthority(db: Db, session: SpekoTaskSession, endpointId: s
   return { endpoint, caller };
 }
 export async function executeSpekoVoiceTool(db: Db, session: SpekoTaskSession, endpointId: string, parameters: unknown, invocationId?: string) {
-  z.object({}).strict().parse(parameters);
   if (!invocationId || !z.string().uuid().safeParse(invocationId).success) throw forbidden("A durable invocation is required for phone calls");
   const authority = await resolveAuthority(db, session, endpointId);
-  return runtimes.get(db)!({ companyId: session.companyId, endpointId, issueId: session.issueId!, caller: authority.caller }, invocationId);
+  const [entry] = await db.select({ inputSchema: toolCatalogEntries.inputSchema })
+    .from(toolCatalogEntries)
+    .where(and(
+      eq(toolCatalogEntries.companyId, session.companyId),
+      eq(toolCatalogEntries.connectionId, authority.endpoint.connectionId),
+      eq(toolCatalogEntries.toolName, "call_my_phone"),
+      eq(toolCatalogEntries.status, "active"),
+      isNull(toolCatalogEntries.quarantinedAt),
+    ))
+    .limit(1);
+  if (!entry) throw forbidden("The call_my_phone tool is not active on this Speko connection");
+  const schemaProperties = entry.inputSchema && typeof entry.inputSchema === "object" && "properties" in entry.inputSchema
+    ? (entry.inputSchema as { properties?: Record<string, unknown> }).properties
+    : undefined;
+  const allowsMessage = Boolean(schemaProperties && typeof schemaProperties === "object" && "message" in schemaProperties);
+  const parsed = allowsMessage
+    ? callMyPhoneParametersSchema.parse(parameters ?? {})
+    : (z.object({}).strict().parse(parameters ?? {}) as { message?: undefined });
+  return runtimes.get(db)!({ companyId: session.companyId, endpointId, issueId: session.issueId!, caller: authority.caller, ...(parsed.message ? { openingMessage: parsed.message } : {}) }, invocationId);
 }
 import {
   chatEndpoints,
@@ -185,6 +221,7 @@ export async function syncSpekoVoiceTools(
     .from(toolProfileEntries)
     .where(
       and(
+        eq(toolProfileEntries.companyId, endpoint.companyId),
         eq(toolProfileEntries.profileId, profile!.id),
         eq(toolProfileEntries.connectionId, connection.id),
       ),
@@ -213,13 +250,14 @@ export async function syncSpekoVoiceTools(
     .onConflictDoNothing();
 }
 
-async function spekoToolsForEndpoint(db: Db, session: SpekoTaskSession, endpointId: string): Promise<ToolGatewayDescriptor[]> {
+async function spekoToolsForEndpoint(db: Db, session: SpekoTaskSession, endpointId: string, entryIds?: readonly string[]): Promise<ToolGatewayDescriptor[]> {
   let authority;
   try { authority = await resolveAuthority(db, session, endpointId); }
   catch (error) { if (error instanceof HttpError && [403, 404, 409].includes(error.status)) return []; throw error; }
   const entries = await db.select({ entry: toolCatalogEntries, applicationId: toolConnections.applicationId }).from(toolCatalogEntries)
     .innerJoin(toolConnections, eq(toolConnections.id, toolCatalogEntries.connectionId))
-    .where(and(eq(toolCatalogEntries.companyId, session.companyId), eq(toolCatalogEntries.connectionId, authority.endpoint.connectionId), eq(toolCatalogEntries.status, "active"), isNull(toolCatalogEntries.quarantinedAt), eq(toolConnections.enabled, true), eq(toolConnections.status, "active")));
+    .where(and(eq(toolCatalogEntries.companyId, session.companyId), eq(toolCatalogEntries.connectionId, authority.endpoint.connectionId),
+      entryIds && inArray(toolCatalogEntries.id, [...entryIds]), eq(toolCatalogEntries.status, "active"), isNull(toolCatalogEntries.quarantinedAt), eq(toolConnections.enabled, true), eq(toolConnections.status, "active")));
   return entries.filter(({entry}) => entry.toolName === "call_my_phone").map(({entry, applicationId}) => ({
     name: `speko-voice.${endpointId}:call_my_phone`, displayName: "Call my phone", description: entry.description ?? "", parametersSchema: entry.inputSchema,
     pluginId: `speko-voice:${endpointId}`, providerType: "paperclip_speko_voice", risk: "write", applicationId, applicationKey: "speko-voice",
@@ -227,24 +265,35 @@ async function spekoToolsForEndpoint(db: Db, session: SpekoTaskSession, endpoint
     upstreamToolName: "call_my_phone", providerMetadata: { endpointId },
   }));
 }
-export async function spekoToolsForSession(db: Db, session: SpekoTaskSession): Promise<ToolGatewayDescriptor[]> {
+export async function spekoToolsForSession(
+  db: Db,
+  session: SpekoTaskSession,
+  candidateConnectionIds?: ReadonlySet<string>,
+  entryIds?: readonly string[],
+): Promise<ToolGatewayDescriptor[]> {
   if (!session.agentId || !session.runId || !session.issueId || !runtimes.has(db)) return [];
-  const endpoints = await db.select({ id: chatEndpoints.id }).from(chatEndpoints).where(and(eq(chatEndpoints.companyId, session.companyId), eq(chatEndpoints.assignedAgentId, session.agentId), eq(chatEndpoints.provider, "speko"), eq(chatEndpoints.status, "active")));
-  const tools: ToolGatewayDescriptor[] = [];
-  for (const endpoint of endpoints) tools.push(...await spekoToolsForEndpoint(db, session, endpoint.id));
-  return tools;
+  if (candidateConnectionIds?.size === 0) return [];
+  const endpoints = await db.select({ id: chatEndpoints.id }).from(chatEndpoints).where(and(
+    eq(chatEndpoints.companyId, session.companyId),
+    eq(chatEndpoints.assignedAgentId, session.agentId),
+    eq(chatEndpoints.provider, "speko"),
+    eq(chatEndpoints.status, "active"),
+    ...(candidateConnectionIds ? [inArray(chatEndpoints.connectionId, [...candidateConnectionIds])] : []),
+  ));
+  if (!endpoints.length) return [];
+  const results = await Promise.all(endpoints.map((endpoint) => spekoToolsForEndpoint(db, session, endpoint.id, entryIds)));
+  return results.flat();
 }
 
 /** Instructions are assigned for browser voice as well as phone callbacks.
  * No caller phone number, provider identity, or credential enters the bundle. */
 export async function spekoAssignedResources(db: Db, binding: { companyId: string; agentId: string }) {
-  if (!(await instanceSettingsService(db).getExperimental()).enableChatConnectors) return [];
   return db.select({ id: chatEndpoints.id, connectionId: chatEndpoints.connectionId })
     .from(chatEndpoints)
     .innerJoin(toolConnections, and(eq(toolConnections.id, chatEndpoints.connectionId), eq(toolConnections.companyId, binding.companyId), eq(toolConnections.enabled, true), eq(toolConnections.status, "active")))
     .innerJoin(toolProfiles, and(eq(toolProfiles.companyId, binding.companyId), eq(toolProfiles.profileKey, sql`'speko-voice:' || ${chatEndpoints.id}::text`), eq(toolProfiles.status, "active")))
     .innerJoin(toolProfileBindings, and(eq(toolProfileBindings.companyId, binding.companyId), eq(toolProfileBindings.profileId, toolProfiles.id), eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, binding.agentId)))
-    .innerJoin(toolProfileEntries, and(eq(toolProfileEntries.profileId, toolProfiles.id), eq(toolProfileEntries.connectionId, chatEndpoints.connectionId), eq(toolProfileEntries.effect, "include")))
+    .innerJoin(toolProfileEntries, and(eq(toolProfileEntries.companyId, binding.companyId), eq(toolProfileEntries.profileId, toolProfiles.id), eq(toolProfileEntries.connectionId, chatEndpoints.connectionId), eq(toolProfileEntries.effect, "include")))
     .where(and(eq(chatEndpoints.companyId, binding.companyId), eq(chatEndpoints.assignedAgentId, binding.agentId), eq(chatEndpoints.provider, "speko"), eq(chatEndpoints.status, "active")))
     .then(rows => rows.map(row => ({ ...row, label: "Speko voice" })));
 }

@@ -1,23 +1,21 @@
 import { type ClassValue, clsx } from "clsx";
-import { twMerge } from "tailwind-merge";
+import { uiRefresh } from "./ui-refresh";
+import { extendTailwindMerge, twMerge } from "tailwind-merge";
 import { deriveAgentUrlKey, deriveProjectUrlKey, normalizeProjectUrlKey, hasNonAsciiContent } from "@paperclipai/shared";
 import type { BillingType, FinanceDirection, FinanceEventKind } from "@paperclipai/shared";
 
-export function cn(...inputs: ClassValue[]) {
-  return twMerge(clsx(inputs));
-}
+const mergeClasses = uiRefresh ? extendTailwindMerge({
+  extend: {
+    theme: {
+      text: ["nano", "micro", "compact", "label", "copy", "section", "onboarding-title"],
+      "font-weight": ["label"],
+    },
+  },
+}) : twMerge;
 
-/**
- * Classes for a sidebar row label when the sidebar is collapsed to the icon rail
- * (PAP-10676). Unlike `sr-only` (which is `position: absolute` and therefore
- * removes the label from flow), this keeps the label in flow so it still
- * contributes its line-height to the row. That guarantees a row is the *exact*
- * same height collapsed as expanded, so the icons never shift vertically between
- * states. The label is clipped to zero visible width and rendered transparent,
- * but stays in the DOM and the a11y tree as the link's accessible name.
- */
-export const SIDEBAR_RAIL_HIDDEN_LABEL =
-  "block w-0 min-w-0 overflow-hidden whitespace-nowrap text-transparent select-none";
+export function cn(...inputs: ClassValue[]) {
+  return mergeClasses(clsx(inputs));
+}
 
 export function asObject(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -65,7 +63,7 @@ export function formatDate(date: Date | string): string {
 
 export function formatDateTime(
   date: Date | string,
-  options: { includeSeconds?: boolean; includeYear?: boolean } = {},
+  options: { includeSeconds?: boolean; includeYear?: boolean; includeTimeZone?: boolean } = {},
 ): string {
   return new Date(date).toLocaleString("en-US", {
     month: "short",
@@ -74,6 +72,7 @@ export function formatDateTime(
     hour: "numeric",
     minute: "2-digit",
     ...(options.includeSeconds ? { second: "2-digit" as const } : {}),
+    ...(options.includeTimeZone ? { timeZoneName: "short" as const } : {}),
   });
 }
 
@@ -130,6 +129,11 @@ export function providerDisplayName(provider: string): string {
     aws_bedrock: "AWS Bedrock",
     openai: "OpenAI",
     openrouter: "OpenRouter",
+    boundless: "Boundless",
+    "microsoft-foundry": "Microsoft Foundry",
+    "youcom-inference": "You.com Inference Router",
+    ollama: "Ollama",
+    "ollama-cloud": "Ollama Cloud",
     chatgpt: "ChatGPT",
     google: "Google",
     cursor: "Cursor",
@@ -213,6 +217,17 @@ export function visibleRunTokenTotal(usage: Record<string, unknown> | null | und
   return input + output + (inputExcludesCached ? cached : 0);
 }
 
+/** Muse exposes Paperclip bridge events, not raw private provider traffic. */
+export function supportsRawProviderTrace(adapterType: string, adapterConfig: Record<string, unknown> | null | undefined): boolean {
+  return adapterType !== "paperclip_runner" || adapterConfig?.provider !== "muse";
+}
+
+/** Persisted accounting facts belong to this run, even after its agent changes provider. */
+export function hasUnavailableProviderAccounting(result: Record<string, unknown> | null | undefined): boolean {
+  const accounting = asObject(result?.providerAccounting);
+  return accounting.externallyBilled === true && accounting.usage === null && accounting.cost === null;
+}
+
 export function visibleRunCostUsd(
   usage: Record<string, unknown> | null,
   result: Record<string, unknown> | null = null,
@@ -249,6 +264,10 @@ export function financeDirectionDisplayName(direction: FinanceDirection): string
 /** Build an issue URL using the human-readable identifier when available. */
 export function issueUrl(issue: { id: string; identifier?: string | null }): string {
   return `/issues/${issue.identifier ?? issue.id}`;
+}
+
+export function issueOriginRoutineId(issue: { originKind?: string | null; originId?: string | null } | undefined): string | null {
+  return issue?.originKind === "routine_execution" ? issue.originId || null : null;
 }
 
 /** Build an agent route URL using the short URL key when available. */

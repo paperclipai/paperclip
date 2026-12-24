@@ -43,9 +43,58 @@ import {
   type PrpEvent,
   type PrpStructuredRunResult,
 } from "./codex-app-server-driver.test-support.js";
-import { RUNNERD_CANONICAL_ITEM } from "./codex-driver-values.js";
+import { RUNNERD_CANONICAL_ITEM, RUNNERD_SYNTHESIZED_FALLBACK } from "./codex-driver-values.js";
 
 describe("Codex app-server Codex driver", () => {
+  it.each([
+    ["monitor", false], ["monitor", true], ["same_agent", false], ["same_agent", true], ["same_agent", "explicit"],
+  ] as const)("uses saved %s continuation with nullable input=%s", async (kind, nullable) => {
+    const transport = new FakeCodexTransport();
+    const continuation = { kind, summary: "Continue from saved task state", idempotencyKey: "saved:task:receipt" };
+    const dynamicToolHandler = vi.fn().mockResolvedValue({ run: { id: "monitor-default" },
+      activeTask: { executionRunId: "monitor-default" }, completionContinuation: continuation });
+    const feedback = vi.fn().mockResolvedValue("Monitor wait accepted.");
+    const session = await makeDriver([transport], { dynamicToolHandler, completionFeedback: feedback }).openSession({
+      runId: "monitor-default", normalizedSessionId: "monitor-default", workingDirectory: WORKSPACE,
+    });
+    try {
+      await session.startTurn({ message: { role: "user", text: "Check the published PR later." } });
+      const report = { ...structuredClone(result), reportedWorkDisposition: "yielded", ...(nullable === "explicit" ? { continuation } : nullable ? { continuation: null } : {}) };
+      const response = await transport.invoke({ id: "finish-monitor", method: "item/tool/call", params: {
+        threadId: "thread-1", turnId: "turn-1", callId: "finish-monitor", tool: "paperclip_finish", arguments: report,
+      } });
+      expect(response).toMatchObject({ success: true });
+      expect(dynamicToolHandler).toHaveBeenCalledExactlyOnceWith({ tool: "get_task_context", callId: "finish-monitor:continuation",
+        threadId: "thread-1", turnId: "turn-1", arguments: {} });
+      expect(feedback).toHaveBeenCalledExactlyOnceWith({ ...report, continuation });
+      expect((await session.snapshot()).semanticResult?.result).toEqual({ ...report, continuation });
+    } finally { await session.close({ reason: "fixture complete" }); }
+  });
+
+  it.each([
+    { run: { id: "foreign" }, activeTask: { executionRunId: "saved-default" } },
+    { run: { id: "saved-default" }, activeTask: { executionRunId: "foreign" } },
+    { run: { id: "saved-default" }, activeTask: {} },
+  ])("rejects saved continuation without current run ownership %j", async context => {
+    const transport = new FakeCodexTransport();
+    const dynamicToolHandler = vi.fn().mockResolvedValue({ ...context,
+      completionContinuation: { kind: "same_agent", summary: "Continue checkout", idempotencyKey: "repository:receipt" } });
+    const feedback = vi.fn();
+    const session = await makeDriver([transport], { dynamicToolHandler, completionFeedback: feedback }).openSession({
+      runId: "saved-default", normalizedSessionId: "saved-default", workingDirectory: WORKSPACE,
+    });
+    try {
+      await session.startTurn({ message: { role: "user", text: "Continue the repository work." } });
+      const response = await transport.invoke({ id: "finish-saved", method: "item/tool/call", params: {
+        threadId: "thread-1", turnId: "turn-1", callId: "finish-saved", tool: "paperclip_finish",
+        arguments: { ...structuredClone(result), reportedWorkDisposition: "yielded" },
+      } });
+      expect(response).toMatchObject({ success: false });
+      expect(feedback).not.toHaveBeenCalled();
+      expect((await session.snapshot()).semanticResult).toBeNull();
+    } finally { await session.close({ reason: "fixture complete" }); }
+  });
+
   it("returns current approval feedback and permits correcting a rejected completion report", async () => {
     const transport = new FakeCodexTransport();
     const feedback = vi.fn()
@@ -62,7 +111,7 @@ describe("Codex app-server Codex driver", () => {
     expect(await call("corrected")).toMatchObject({ success: true,
       contentItems: [{ type: "inputText", text: expect.stringContaining("/approvals/approval-1") }] });
     expect((await session.snapshot()).semanticResult?.result).toEqual(result);
-    await session.close();
+    await session.close({ reason: "fixture complete" });
   });
 
   it("accepts an explicit response-wake yield through paperclip_finish", async () => {
@@ -145,7 +194,7 @@ describe("Codex app-server Codex driver", () => {
         },
       },
     })).toMatchObject({ success: false });
-    await otherSession.close();
+    await otherSession.close({ reason: "fixture complete" });
   });
 
   it("makes duplicate semantic completion idempotent and rejects changed payloads", async () => {
@@ -283,6 +332,206 @@ describe("Codex app-server Codex driver", () => {
     expect(events.some((event) => event.eventType === "session.failed")).toBe(
       false,
     );
+  });
+
+  it("ignores a runnerd-synthesized succeeded fallback paperclip/runResult after paperclip_finish was committed", async () => {
+    const transport = new FakeCodexTransport();
+    const session = await makeDriver([transport]).openSession({
+      runId: "run-result-runner-fallback-succeeded",
+      normalizedSessionId: "normalized-result-runner-fallback-succeeded",
+      workingDirectory: WORKSPACE,
+    });
+    await session.startTurn({ message: { role: "user", text: "Complete." } });
+    expect(
+      await transport.invoke({
+        id: "tool-result",
+        method: "item/tool/call",
+        params: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          callId: "tool-result",
+          tool: "paperclip_finish",
+          arguments: result,
+        },
+      }),
+    ).toMatchObject({ success: true });
+    // Simulate runnerd synthesizing a terminal fallback when semantic_tool.result
+    // did not reach runnerd before turn/completed.
+    transport.push("paperclip/runResult", {
+      [RUNNERD_SYNTHESIZED_FALLBACK]: true,
+      threadId: "thread-1",
+      turnId: "turn-1",
+      itemId: "item-run-result-runner-fallback-succeeded",
+      result: {
+        schema: "paperclip.run_result.v1",
+        reportedWorkDisposition: "done",
+        summary: "I submitted the pass result, but Paperclip did not confirm the task disposition.",
+        completionClaim: {
+          contractRevision: "1",
+          objectiveSatisfied: true,
+          criteria: [
+            {
+              criterionId: "objective",
+              status: "satisfied",
+              evidenceRefs: ["provider:codex:agent-message"],
+            },
+          ],
+          remainingWork: [],
+        },
+        evidence: [{ ref: "provider:codex:agent-message" }],
+        verification: [],
+        attentionRequests: [],
+        artifacts: [],
+      },
+    });
+    transport.push("turn/completed", {
+      threadId: "thread-1",
+      turn: { id: "turn-1", status: "completed", items: [] },
+    });
+
+    const events = await collectUntilTerminal(session.events());
+    expect(
+      events.filter((event) => event.eventType === "run.result.proposed"),
+    ).toHaveLength(1);
+    expect(events.some((event) => event.eventType === "session.failed")).toBe(
+      false,
+    );
+    expect(events.some((event) => event.eventType === "turn.completed")).toBe(
+      true,
+    );
+    expect(
+      events.find(
+        (event) =>
+          event.eventType === "harness.diagnostic" &&
+          (event.payload as Record<string, unknown>).code === "runner_fallback_result_ignored",
+      ),
+    ).toBeDefined();
+    expect((await session.snapshot()).semanticResult?.result).toEqual(result);
+  });
+
+  it("ignores a runnerd-synthesized fallback even when the accepted paperclip_finish report matches fallback shape", async () => {
+    const transport = new FakeCodexTransport();
+    const session = await makeDriver([transport]).openSession({
+      runId: "run-result-runner-fallback-same-shape",
+      normalizedSessionId: "normalized-result-runner-fallback-same-shape",
+      workingDirectory: WORKSPACE,
+    });
+    await session.startTurn({ message: { role: "user", text: "Complete." } });
+    const fallbackShapedToolResult: PrpStructuredRunResult = {
+      schema: "paperclip.run_result.v1",
+      reportedWorkDisposition: "done",
+      summary: "Accepted completion report with provider evidence ref.",
+      completionClaim: {
+        contractRevision: "1",
+        objectiveSatisfied: true,
+        criteria: [
+          {
+            criterionId: "objective",
+            status: "satisfied",
+            evidenceRefs: ["provider:codex:agent-message"],
+          },
+        ],
+        remainingWork: [],
+      },
+      evidence: [{ ref: "provider:codex:agent-message" }],
+      verification: [],
+      attentionRequests: [],
+      artifacts: [],
+    };
+    expect(
+      await transport.invoke({
+        id: "tool-result",
+        method: "item/tool/call",
+        params: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          callId: "tool-result",
+          tool: "paperclip_finish",
+          arguments: fallbackShapedToolResult,
+        },
+      }),
+    ).toMatchObject({ success: true });
+    transport.push("paperclip/runResult", {
+      [RUNNERD_SYNTHESIZED_FALLBACK]: true,
+      threadId: "thread-1",
+      turnId: "turn-1",
+      itemId: "item-run-result-runner-fallback-same-shape",
+      result: {
+        ...fallbackShapedToolResult,
+        summary: "Synthesized fallback from final agent message.",
+      },
+    });
+    transport.push("turn/completed", {
+      threadId: "thread-1",
+      turn: { id: "turn-1", status: "completed", items: [] },
+    });
+
+    const events = await collectUntilTerminal(session.events());
+    expect(events.some((event) => event.eventType === "session.failed")).toBe(
+      false,
+    );
+    expect((await session.snapshot()).semanticResult?.result).toEqual(
+      fallbackShapedToolResult,
+    );
+  });
+
+  it("still fails closed on an unmarked paperclip/runResult even if its payload resembles a fallback", async () => {
+    const transport = new FakeCodexTransport();
+    const session = await makeDriver([transport]).openSession({
+      runId: "run-result-non-fallback-conflict",
+      normalizedSessionId: "normalized-result-non-fallback-conflict",
+      workingDirectory: WORKSPACE,
+    });
+    await session.startTurn({ message: { role: "user", text: "Complete." } });
+    expect(
+      await transport.invoke({
+        id: "tool-result",
+        method: "item/tool/call",
+        params: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          callId: "tool-result",
+          tool: "paperclip_finish",
+          arguments: result,
+        },
+      }),
+    ).toMatchObject({ success: true });
+    transport.push("paperclip/runResult", {
+      threadId: "thread-1",
+      turnId: "turn-1",
+      itemId: "other-result",
+      result: {
+        schema: "paperclip.run_result.v1",
+        reportedWorkDisposition: "done",
+        summary: "Different provider proxy result without runner fallback marker.",
+        completionClaim: {
+          contractRevision: "1",
+          objectiveSatisfied: true,
+          criteria: [
+            {
+              criterionId: "objective",
+              status: "satisfied",
+              evidenceRefs: ["provider:codex:agent-message"],
+            },
+          ],
+          remainingWork: [],
+        },
+        evidence: [{ ref: "provider:codex:agent-message" }],
+        verification: [],
+        attentionRequests: [],
+        artifacts: [],
+      },
+    });
+
+    const events: PrpEvent[] = [];
+    for await (const event of session.events()) events.push(event);
+    expect(
+      events.find((event) => event.eventType === "session.failed")?.payload,
+    ).toMatchObject({
+      code: "conflicting_semantic_result",
+      recoverable: false,
+    });
+    expect((await session.snapshot()).semanticResult?.result).toEqual(result);
   });
 
   it("advertises and dispatches run-authorized control-plane tools", async () => {

@@ -5,6 +5,31 @@ import {
 } from "./document-annotation-hash";
 
 describe("parseDocumentAnnotationHash", () => {
+  it("retains an image position with the reviewed document identity", () => {
+    const target = { documentKey: "design", threadId: null, commentId: null, revisionId: "old", documentIssueId: "owner", viewer: "full" as const, image: 2 };
+    expect(parseDocumentAnnotationHash(buildDocumentAnnotationHash(target))).toEqual(target);
+  });
+
+  it.each(["0", "-1", "1.5", "text", "9007199254740992"])("ignores invalid image positions: %s", (image) => {
+    expect(parseDocumentAnnotationHash(`#document-design&image=${image}`)).not.toHaveProperty("image");
+  });
+
+  it("parses and round-trips positive revisionNumber targets", () => {
+    const target = {
+      documentKey: "teams-design-v1",
+      threadId: null,
+      commentId: null,
+      revisionNumber: 1,
+      viewer: null,
+    };
+    const hash = buildDocumentAnnotationHash(target);
+    expect(hash).toBe("#document-teams-design-v1&revisionNumber=1");
+    expect(parseDocumentAnnotationHash(hash)).toEqual(target);
+  });
+
+  it.each(["0", "-2", "1.5", "abc"])("ignores invalid revisionNumber values: %s", (value) => {
+    expect(parseDocumentAnnotationHash(`#document-design&revisionNumber=${value}`)).not.toHaveProperty("revisionNumber");
+  });
   it("returns null for non-document hashes", () => {
     expect(parseDocumentAnnotationHash("")).toBeNull();
     expect(parseDocumentAnnotationHash("#issue-foo")).toBeNull();

@@ -14,11 +14,14 @@ aws-sdk-sts.workspace = true
 aws-smithy-types.workspace = true
 aws-types.workspace = true
 base64.workspace = true
+flate2.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
 jsonschema.workspace = true
 num-bigint.workspace = true
 num-traits.workspace = true
+paperclip-process-table = { path = "../process-table" }
+notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -28,8 +31,10 @@ rustls-pemfile.workspace = true
 reqwest.workspace = true
 rustix.workspace = true
 sha1.workspace = true
+tar.workspace = true
 tungstenite.workspace = true
 toml_edit.workspace = true
+time.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 
@@ -52,3 +57,7 @@ path = "src/bin/fake-codex-app-server.rs"
 [[bin]]
 name = "fake-acpx-sidecar"
 path = "src/bin/fake-acpx-sidecar.rs"
+
+[[bin]]
+name = "fake-stdio-mcp"
+path = "src/bin/fake-stdio-mcp.rs"

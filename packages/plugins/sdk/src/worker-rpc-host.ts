@@ -1,7 +1,46 @@
+import { freshWorkspaceSchema } from "./workspace-provider.js";
+import { workspaceProviderBindingSchema } from "@paperclipai/shared";
+import { pluginWorkspaceParamsSchema, pluginWorkspacePrepareParamsSchema, parseWorkspacePrepareResult, parseWorkspaceProviderResult } from "./workspace-provider.js";
+import { environmentTaskOperationSchema, parseEnvironmentTaskResult, type PluginEnvironmentTaskParams } from "./environment-tasks.js";
 import type { AgentLifecycleRequest, AgentLifecycleResult } from "@paperclipai/shared";
-import type { AiConnectionRouterRequest, AiConnectionRouterResult } from "@paperclipai/shared";
+import type {
+  AiConnectionRouterRequest,
+  AiConnectionRouterResult,
+  AiProviderFastResponseRequest,
+  AiProviderRevokeRequest,
+  AiProviderRuntimeRequest,
+} from "@paperclipai/shared";
 import { environmentCreationCleanupErrorData } from "./environment-creation-cleanup.js";
 import { environmentSyncErrorData, withEnvironmentSyncErrorCapture } from "./environment-sync-error.js";
+import { environmentRunnerIngressErrorData } from "./environment-runner-ingress-error.js";
+import { environmentStopErrorData } from "./environment-stop-error.js";
+import { environmentResumeErrorData } from "./environment-resume-error.js";
+import { environmentAcquireErrorData } from "./environment-acquire-error.js";
+import { environmentTaskErrorCodeData, environmentTaskErrorData } from "./environment-task-error.js";
+import { workspaceOperationErrorData } from "./workspace-operation-error.js";
+import {
+  oauthBrokerErrorData,
+  type OAuthBrokerStatusParams,
+  type OAuthBrokerStartAuthorizationParams,
+  type OAuthBrokerStartMcpOAuthRelaySessionParams,
+  type OAuthBrokerClaimCredentialsParams,
+  type OAuthBrokerRefreshCredentialsParams,
+  type OAuthBrokerRevokeTokenParams,
+} from "./oauth-broker.js";
+import {
+  mcpBrokerErrorData,
+  type McpBrokerIdentityParams,
+  type McpBrokerSyncClientMirrorParams,
+  type McpBrokerSyncRevocationIndexParams,
+  type McpBrokerVerifySubscriptionAuthorityParams,
+} from "./mcp-broker.js";
+import type {
+  TrialInferenceGetStatusParams,
+  TrialInferenceResolveCredentialsParams,
+  TrialInferenceMarkExhaustedParams,
+  TrialInferenceOnAgentsMigratedParams,
+} from "./trial-inference.js";
+import { createInvocationTracer } from "./invocation-tracer.js";
 import { createPluginIdleDrain } from "./idle-drain.js";
 /**
  * Worker-side RPC host — runs inside the child process spawned by the host.
@@ -39,7 +78,8 @@ import { createPluginIdleDrain } from "./idle-drain.js";
  * @see PLUGIN_SPEC.md §14 — SDK Surface
  */
 
-import type { ResourceLifecycleEvent } from "./types.js";
+import type { ResourceLifecycleEvent, ConnectorToolRunContext, ConnectorToolListConnection, ConnectorToolDescriptor, TelemetryPluginEvent } from "./types.js";
+import type { ListConnectorToolsParams, ListConnectorToolsResult } from "./protocol.js";
 import fs from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
@@ -50,6 +90,7 @@ import type {
   AskUserQuestionsInteraction,
   PaperclipPluginManifestV1,
   RequestCheckboxConfirmationInteraction,
+  RequestDecisionViewInteraction,
   RequestConfirmationInteraction,
   SuggestTasksInteraction,
 } from "@paperclipai/shared";
@@ -93,6 +134,7 @@ import type {
   RefreshExternalObjectsParams,
   PluginEnvironmentAcquireLeaseParams,
   PluginEnvironmentDestroyLeaseParams,
+  PluginEnvironmentInspectLeaseParams,
   PluginEnvironmentExecuteParams,
   PluginEnvironmentRunnerIngressEndpointParams,
   PluginEnvironmentSyncInParams,
@@ -109,12 +151,18 @@ import type {
   PluginEnvironmentDeleteTemplateParams,
   PluginLoginPtyOpenParams,
   PluginLoginPtyInputParams,
+  PluginLoginPtyReadCredentialParams,
   PluginLoginPtyStopParams,
   PluginLoginPtyCloseParams,
   PluginDuplexChannelOpenParams,
   PluginDuplexChannelWriteParams,
   PluginDuplexChannelStopParams,
   PluginDuplexChannelCloseParams,
+  PluginWebhookBrokerSetBindingParams,
+  PluginWebhookBrokerLeaseEventsParams,
+  PluginWebhookBrokerAckEventsParams,
+  PluginChannelBrokerOperationParams,
+  PluginAvailabilityNotice,
   PluginInvocationContext,
   WorkerToHostMethodName,
   WorkerToHostMethods,
@@ -208,6 +256,45 @@ interface EventRegistration {
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
+
+const WEBHOOK_BROKER_RPC_METHODS = new Set([
+  "setWebhookBinding",
+  "leaseBrokerEvents",
+  "acknowledgeBrokerEvents",
+  "runChannelBrokerOperation",
+]);
+
+function webhookBrokerErrorData(err: unknown): Record<string, unknown> | undefined {
+  if (!err || typeof err !== "object") return undefined;
+  const rawData = (err as { data?: unknown }).data;
+  if (!rawData || typeof rawData !== "object" || Array.isArray(rawData)) return undefined;
+  const record = rawData as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  if (
+    typeof record.status === "number"
+    && Number.isSafeInteger(record.status)
+    && record.status >= 100
+    && record.status <= 599
+  ) {
+    out.status = record.status;
+  }
+  if (typeof record.brokerReason === "string" && record.brokerReason.length > 0 && record.brokerReason.length <= 120) {
+    out.brokerReason = record.brokerReason;
+  }
+  if (typeof record.brokerErrorCode === "string" && record.brokerErrorCode.length > 0 && record.brokerErrorCode.length <= 120) {
+    out.brokerErrorCode = record.brokerErrorCode;
+  }
+  if (typeof record.code === "string" && record.code.length > 0 && record.code.length <= 120) {
+    out.code = record.code;
+  }
+  if (
+    (typeof record.retryAt === "number" && Number.isFinite(record.retryAt) && record.retryAt > 0)
+    || (typeof record.retryAt === "string" && record.retryAt.length > 0 && record.retryAt.length <= 100)
+  ) {
+    out.retryAt = record.retryAt;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 
 /** Default timeout for worker→host RPC calls. */
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
@@ -348,6 +435,15 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
   let configCompanyId: string | null = null;
   let databaseNamespace: string | null = null;
   const invocationContextStorage = new AsyncLocalStorage<PluginInvocationContext>();
+  const finishedInvocations = new WeakSet<PluginInvocationContext>();
+  const canRecordSpans = () => Boolean(invocationContextStorage.getStore()?.traceparent)
+    && (manifest?.capabilities.includes("environment.drivers.register") === true
+      || manifest?.capabilities.includes("workspaces.manage") === true);
+  const invocationTracer = createInvocationTracer(
+    canRecordSpans,
+    span => { void callHostRaw("span.record", span).catch(() => undefined); },
+  );
+  const { withSpan } = invocationTracer;
 
   // Plugin handler registrations (populated during setup())
   const eventHandlers: EventRegistration[] = [];
@@ -362,6 +458,11 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     declaration: Pick<import("@paperclipai/shared").PluginToolDeclaration, "displayName" | "description" | "parametersSchema">;
     fn: (params: unknown, runCtx: ToolRunContext) => Promise<ToolResult>;
   }>();
+
+  // Plugin connector handlers, keyed by `${appSlug}\u0000${toolName}` and appSlug.
+  const connectorToolHandlers = new Map<string, (params: unknown, runCtx: ConnectorToolRunContext) => Promise<ToolResult>>();
+  const connectorToolListers = new Map<string, (connection: ConnectorToolListConnection) => Promise<ConnectorToolDescriptor[]>>();
+  const connectorKey = (appSlug: string, toolName: string) => `${appSlug}\u0000${toolName}`;
 
   // Agent session event callbacks (populated by sendMessage, cleared by close)
   const sessionEventCallbacks = new Map<string, (event: AgentSessionEvent) => void>();
@@ -384,10 +485,34 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     stdoutStream.write(serialized);
   }
 
+  function liveInvocation(): PluginInvocationContext | undefined {
+    const invocation = invocationContextStorage.getStore();
+    return invocation && !finishedInvocations.has(invocation) ? invocation : undefined;
+  }
+
+  async function runInInvocationScope<T>(
+    invocation: PluginInvocationContext,
+    fn: () => T | Promise<T>,
+  ): Promise<T> {
+    try {
+      return await invocationContextStorage.run(invocation, fn);
+    } finally {
+      finishedInvocations.add(invocation);
+    }
+  }
+
   /**
    * Send a typed JSON-RPC request to the host and await the response.
    */
-  function callHost<M extends WorkerToHostMethodName>(
+  function callHost<M extends WorkerToHostMethodName>(method: M, params: WorkerToHostMethods[M][0], timeoutMs?: number): Promise<WorkerToHostMethods[M][1]> {
+    const operation = method === "agents.getRuntimeIdentity" || method === "agents.getRuntime" ? "identity.read"
+      : method === "config.get" ? "config.read" : method === "entities.list" ? "progress.read"
+      : method === "entities.upsert" ? "progress.write" : undefined;
+    return operation ? withSpan(`plugin.host.${operation}`, () => callHostRaw(method, params, timeoutMs))
+      : callHostRaw(method, params, timeoutMs);
+  }
+
+  function callHostRaw<M extends WorkerToHostMethodName>(
     method: M,
     params: WorkerToHostMethods[M][0],
     timeoutMs?: number,
@@ -440,7 +565,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       });
 
       try {
-        const activeInvocation = invocationContextStorage.getStore();
+        const activeInvocation = liveInvocation();
         const request = {
           ...createRequest(method, params, id),
           ...(activeInvocation ? { paperclipInvocationId: activeInvocation.id } : {}),
@@ -459,7 +584,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
    */
   function notifyHost(method: string, params: unknown): void {
     try {
-      const activeInvocation = invocationContextStorage.getStore();
+      const activeInvocation = liveInvocation();
       sendMessage({
         ...createNotification(method, params),
         ...(activeInvocation ? { paperclipInvocationId: activeInvocation.id } : {}),
@@ -647,6 +772,12 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
         },
       },
 
+      environmentTasks: {
+        async reportStartupStage(input): Promise<void> {
+          await callHost("environmentTasks.reportStartupStage", { taskId: input.taskId, stage: input.stage });
+        },
+      },
+
       activity: {
         async log(entry): Promise<void> {
           await callHost("activity.log", {
@@ -715,6 +846,9 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       },
 
       projects: {
+        async resolveGitCredential(projectId, workspaceId, companyId) {
+          return callHost("projects.resolveGitCredential", { projectId, workspaceId, companyId });
+        },
         async list(input) {
           return callHost("projects.list", {
             companyId: input.companyId,
@@ -725,6 +859,17 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
 
         async get(projectId: string, companyId: string) {
           return callHost("projects.get", { projectId, companyId });
+        },
+        async getInstanceSecrets(projectId, companyId) {
+          return callHost("projects.getInstanceSecrets", { projectId, companyId });
+        },
+        async readSnapshots(projectIds, companyId, entityType) {
+          try {
+            return await callHost("projects.readSnapshots", { projectIds, companyId, entityType });
+          } catch (error) {
+            if (error instanceof JsonRpcCallError && error.code === JSONRPC_ERROR_CODES.METHOD_NOT_FOUND) return null;
+            throw error;
+          }
         },
 
         async listWorkspaces(projectId: string, companyId: string) {
@@ -1019,6 +1164,23 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
           }) as Promise<RequestCheckboxConfirmationInteraction>;
         },
 
+        async requestDecisionView(
+          issueId: string,
+          interaction,
+          companyId: string,
+          options?: { authorAgentId?: string },
+        ): Promise<RequestDecisionViewInteraction> {
+          return callHost("issues.createInteraction", {
+            issueId,
+            companyId,
+            interaction: {
+              ...interaction,
+              kind: "request_decision_view",
+            },
+            authorAgentId: options?.authorAgentId,
+          }) as Promise<RequestDecisionViewInteraction>;
+        },
+
         async listInteractions(issueId: string, companyId: string) {
           return callHost("issues.listInteractions", { issueId, companyId });
         },
@@ -1155,6 +1317,12 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       },
 
       agents: {
+        async getRuntimeIdentity(agentId, companyId) {
+          return callHost("agents.getRuntimeIdentity", { agentId, companyId });
+        },
+        async getRuntime(agentId, companyId, environmentId, installEnvironmentSkills) {
+          return callHost("agents.getRuntime", { agentId, companyId, ...(environmentId ? { environmentId } : {}), ...(installEnvironmentSkills ? { installEnvironmentSkills: true } : {}) });
+        },
         async list(input) {
           return callHost("agents.list", {
             companyId: input.companyId,
@@ -1480,6 +1648,15 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
         },
       },
 
+      connectors: {
+        register(appSlug, toolName, fn) {
+          connectorToolHandlers.set(connectorKey(appSlug, toolName), fn);
+        },
+        listTools(appSlug, fn) {
+          connectorToolListers.set(appSlug, fn);
+        },
+      },
+
       metrics: {
         async write(name: string, value: number, tags?: Record<string, string>): Promise<void> {
           await callHost("metrics.write", { name, value, tags });
@@ -1511,21 +1688,27 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       },
 
       tracer: {
+        withSpan,
+        now: invocationTracer.now,
+        isRecording: invocationTracer.isRecording,
+        recordSpan: invocationTracer.recordSpan,
         startSpan(
           name: string,
           options?: { attributes?: Record<string, string | number | boolean> },
         ) {
           // Read the active host trace context from the per-call invocation
-          // channel. A `traceparent` means a host span is active, so this span
-          // may record. No `traceparent` means tracing is off: the span is a
-          // no-op, so a lifecycle hook can always wrap work in a span.
-          const hasTraceContext = Boolean(invocationContextStorage.getStore()?.traceparent);
+          // channel. Only providers permitted to record receipts collect spans;
+          // other plugins and tracing-off invocations keep no-op behavior.
+          const recordSpan = invocationTracer.captureRecorder();
+          const spanInvocation = invocationContextStorage.getStore();
+          const hasTraceContext = canRecordSpans();
           const attributes: Record<string, string | number | boolean> = {
             ...(options?.attributes ?? {}),
           };
           // Capture the real start time once when the span opens. The host uses
           // it as the span start time, so the span shows its true native width.
-          const startTimeMs = Date.now();
+          const spanNow = invocationTracer.clock();
+          const startTimeMs = spanNow();
           let status: { code: number; message?: string } | undefined;
           let ended = false;
           return {
@@ -1538,21 +1721,22 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
             end(): void {
               if (ended) return;
               ended = true;
-              if (!hasTraceContext) return;
+              if (!hasTraceContext || invocationContextStorage.getStore()?.id !== spanInvocation?.id) return;
               // Capture the real end time once at the first end call. The host
               // uses the pair to record the span with its true wall-clock width.
-              const endTimeMs = Date.now();
+              const endTimeMs = spanNow();
               // Send the finished span to the host once. The host re-clamps the
               // name and the attributes, mints the parentage from its own
               // invocation record, and records the span through the real tracer.
               // Fire-and-forget: a span must never block or fail plugin work.
-              void callHost("span.record", {
+              const receipt = {
                 name,
                 attributes,
                 ...(status ? { status } : {}),
                 startTimeMs,
                 endTimeMs,
-              }).catch(() => undefined);
+              };
+              if (!recordSpan(receipt)) void callHost("span.record", receipt).catch(() => undefined);
             },
           };
         },
@@ -1585,25 +1769,62 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       if (method !== "prepareIdleSleep" && method !== "releaseIdleSleep" && method !== "shutdown") {
         done = idleDrain.begin();
       }
-      const invoke = () => dispatchMethod(method, params);
+      const invoke = () => withSpan("plugin.worker", () => dispatchMethod(method, params));
       const result = request.paperclipInvocation
-        ? await invocationContextStorage.run(request.paperclipInvocation, invoke)
+        ? await runInInvocationScope(request.paperclipInvocation, invoke)
         : await invoke();
       sendMessage(createSuccessResponse(id, result ?? null));
     } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : String(err);
-      // Propagate specific error codes from handler errors (e.g.
-      // METHOD_NOT_FOUND, METHOD_NOT_IMPLEMENTED) — fall back to
-      // WORKER_ERROR for untyped exceptions.
+      const input = params as Partial<PluginEnvironmentTaskParams> | undefined;
+      const taskError = method === "environmentTask" && input?.operation?.kind === "submit" && input.operation.resumeFrom
+        ? environmentTaskErrorData(err) : undefined;
+      const isOAuthBrokerMethod =
+        method === "getOAuthBrokerStatus"
+        || method === "startBrokerAuthorization"
+        || method === "startMcpOAuthRelaySession"
+        || method === "claimBrokerCredentials"
+        || method === "refreshBrokerCredentials"
+        || method === "revokeBrokerToken";
+      const isMcpBrokerMethod =
+        method === "getMcpBrokerIdentity"
+        || method === "syncMcpClientMirror"
+        || method === "syncMcpRevocationIndex"
+        || method === "verifyMcpSubscriptionAuthority";
+      const isTrialInferenceSensitiveMethod = method === "resolveTrialInferenceCredentials";
+      const brokerError = isOAuthBrokerMethod ? oauthBrokerErrorData(err) : undefined;
+      const mcpBrokerError = isMcpBrokerMethod ? mcpBrokerErrorData(err) : undefined;
       const errorCode =
         typeof (err as any)?.code === "number"
           ? (err as any).code
           : PLUGIN_RPC_ERROR_CODES.WORKER_ERROR;
+      const errorMessage = taskError
+        ? "Plugin Runner source state unavailable"
+        : isOAuthBrokerMethod && errorCode !== PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED
+          ? (brokerError ? `OAuth broker error (${brokerError.brokerErrorCode})` : "OAuth broker operation failed")
+          : isMcpBrokerMethod && errorCode !== PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED
+            ? (mcpBrokerError ? `MCP broker error (${mcpBrokerError.brokerErrorCode})` : "MCP broker operation failed")
+            : isTrialInferenceSensitiveMethod && errorCode !== PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED
+              ? "Trial inference credential resolution failed"
+              : err instanceof Error
+                ? err.message
+                : String(err);
 
       sendMessage(createErrorResponse(id, errorCode, errorMessage,
-        method === "environmentAcquireLease" || method === "environmentDestroyLease"
-          ? environmentCreationCleanupErrorData(err, method === "environmentAcquireLease")
-          : method === "environmentSyncOut" ? environmentSyncErrorData(err) : undefined));
+        // An interactive setup creates a sandbox the same way an acquisition does,
+        // so a failed create keeps the same ownership envelope and create status.
+        isOAuthBrokerMethod ? brokerError
+          : isMcpBrokerMethod ? mcpBrokerError
+          : isTrialInferenceSensitiveMethod ? undefined
+          : method === "environmentAcquireLease" || method === "environmentStartInteractiveSetup" ? environmentAcquireErrorData(err)
+          : method === "environmentDestroyLease" ? environmentCreationCleanupErrorData(err)
+          : method === "environmentSyncOut" ? environmentSyncErrorData(err)
+          : method === "environmentRunnerIngressEndpoint" ? environmentRunnerIngressErrorData(err)
+          : method === "environmentStopLease" ? environmentStopErrorData(err)
+          : method === "environmentResumeLease" ? environmentResumeErrorData(err)
+          : method === "environmentTask" ? taskError ?? environmentTaskErrorCodeData(err) ?? workspaceOperationErrorData(err)
+          : method === "workspaceOperation" || method === "workspacePrepare" ? workspaceOperationErrorData(err)
+          : WEBHOOK_BROKER_RPC_METHODS.has(method) ? webhookBrokerErrorData(err)
+          : undefined));
     } finally {
       done?.();
     }
@@ -1659,8 +1880,24 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
 
       case "executeTool":
         return handleExecuteTool(params as ExecuteToolParams);
+      case "listConnectorTools": {
+        const input = params as ListConnectorToolsParams;
+        const lister = connectorToolListers.get(input.appSlug);
+        if (!lister) throw methodNotImplemented("listConnectorTools");
+        return { tools: await lister(input.connection) } satisfies ListConnectorToolsResult;
+      }
       case "detectExternalObjects":
         return handleDetectExternalObjects(params as DetectExternalObjectsParams);
+      case "workspacePrepare": {
+        if (!plugin.definition.onWorkspacePrepare) throw methodNotImplemented("workspacePrepare");
+        const input = pluginWorkspacePrepareParamsSchema.parse(params);
+        return parseWorkspacePrepareResult(input, await plugin.definition.onWorkspacePrepare(input));
+      }
+      case "workspaceOperation": {
+        if (!plugin.definition.onWorkspaceOperation) throw methodNotImplemented("workspaceOperation");
+        const input = pluginWorkspaceParamsSchema.parse(params);
+        return parseWorkspaceProviderResult(input, await plugin.definition.onWorkspaceOperation(input));
+      }
       case "resourceLifecycle":
         if (!plugin.definition.onResourceLifecycle) throw methodNotImplemented("resourceLifecycle");
         return plugin.definition.onResourceLifecycle(params as ResourceLifecycleEvent);
@@ -1670,6 +1907,43 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       case "routeAiConnection":
         if (!plugin.definition.onRouteAiConnection) throw methodNotImplemented("routeAiConnection");
         return plugin.definition.onRouteAiConnection(params as AiConnectionRouterRequest);
+      case "getAiProviderCatalog":
+        if (!plugin.definition.onGetAiProviderCatalog) throw methodNotImplemented("getAiProviderCatalog");
+        return plugin.definition.onGetAiProviderCatalog();
+      case "prepareAiProviderRuntime":
+        if (!plugin.definition.onPrepareAiProviderRuntime) throw methodNotImplemented("prepareAiProviderRuntime");
+        return plugin.definition.onPrepareAiProviderRuntime(params as AiProviderRuntimeRequest);
+      case "revokeAiProviderRuntime":
+        if (!plugin.definition.onRevokeAiProviderRuntime) throw methodNotImplemented("revokeAiProviderRuntime");
+        return plugin.definition.onRevokeAiProviderRuntime(params as AiProviderRevokeRequest);
+      case "getOAuthBrokerStatus":
+        if (!plugin.definition.onGetOAuthBrokerStatus) throw methodNotImplemented("getOAuthBrokerStatus");
+        return plugin.definition.onGetOAuthBrokerStatus((params ?? {}) as OAuthBrokerStatusParams);
+      case "startBrokerAuthorization":
+        if (!plugin.definition.onStartBrokerAuthorization) throw methodNotImplemented("startBrokerAuthorization");
+        return plugin.definition.onStartBrokerAuthorization(params as OAuthBrokerStartAuthorizationParams);
+      case "startMcpOAuthRelaySession":
+        if (!plugin.definition.onStartMcpOAuthRelaySession) throw methodNotImplemented("startMcpOAuthRelaySession");
+        return plugin.definition.onStartMcpOAuthRelaySession(params as OAuthBrokerStartMcpOAuthRelaySessionParams);
+      case "claimBrokerCredentials":
+        if (!plugin.definition.onClaimBrokerCredentials) throw methodNotImplemented("claimBrokerCredentials");
+        return plugin.definition.onClaimBrokerCredentials(params as OAuthBrokerClaimCredentialsParams);
+      case "refreshBrokerCredentials":
+        if (!plugin.definition.onRefreshBrokerCredentials) throw methodNotImplemented("refreshBrokerCredentials");
+        return plugin.definition.onRefreshBrokerCredentials(params as OAuthBrokerRefreshCredentialsParams);
+      case "revokeBrokerToken":
+        if (!plugin.definition.onRevokeBrokerToken) throw methodNotImplemented("revokeBrokerToken");
+        return plugin.definition.onRevokeBrokerToken(params as OAuthBrokerRevokeTokenParams);
+      case "resolveFastResponseRuntime":
+        if (!plugin.definition.onResolveFastResponseRuntime) throw methodNotImplemented("resolveFastResponseRuntime");
+        return plugin.definition.onResolveFastResponseRuntime(params as AiProviderFastResponseRequest);
+      case "notifyPluginAvailability":
+        if (!plugin.definition.onPluginAvailabilityNotice) throw methodNotImplemented("notifyPluginAvailability");
+        return plugin.definition.onPluginAvailabilityNotice(params as PluginAvailabilityNotice);
+      case "emitTelemetryEvent":
+        if (!plugin.definition.onTelemetryEvent) throw methodNotImplemented("emitTelemetryEvent");
+        await plugin.definition.onTelemetryEvent(params as TelemetryPluginEvent);
+        return null;
       case "resolveExternalObject":
         return handleResolveExternalObject(params as ResolveExternalObjectParams);
       case "refreshExternalObjects":
@@ -1677,6 +1951,15 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
 
       case "environmentValidateConfig":
         return handleEnvironmentValidateConfig(params as PluginEnvironmentValidateConfigParams);
+
+      case "environmentTask": {
+        if (!plugin.definition.onEnvironmentTask) throw methodNotImplemented("environmentTask");
+        const input = params as PluginEnvironmentTaskParams;
+        if (input.workspace !== undefined) workspaceProviderBindingSchema.parse(input.workspace);
+        if (input.fresh !== undefined) freshWorkspaceSchema.parse(input.fresh);
+        const operation = environmentTaskOperationSchema.parse(input.operation);
+        return parseEnvironmentTaskResult(operation, input.taskId, await plugin.definition.onEnvironmentTask({ ...input, operation }));
+      }
 
       case "environmentProbe":
         return handleEnvironmentProbe(params as PluginEnvironmentProbeParams);
@@ -1695,6 +1978,10 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
 
       case "environmentDestroyLease":
         return handleEnvironmentDestroyLease(params as PluginEnvironmentDestroyLeaseParams);
+
+      case "environmentInspectLease":
+        if (!plugin.definition.onEnvironmentInspectLease) throw methodNotImplemented("environmentInspectLease");
+        return plugin.definition.onEnvironmentInspectLease(params as PluginEnvironmentInspectLeaseParams);
 
       case "environmentRealizeWorkspace":
         return handleEnvironmentRealizeWorkspace(params as PluginEnvironmentRealizeWorkspaceParams);
@@ -1734,6 +2021,9 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       case "loginPtyInput":
         return handleLoginPtyInput(params as PluginLoginPtyInputParams);
 
+      case "loginPtyReadCredential":
+        return handleLoginPtyReadCredential(params as PluginLoginPtyReadCredentialParams);
+
       case "loginPtyStop":
         return handleLoginPtyStop(params as PluginLoginPtyStopParams);
 
@@ -1751,6 +2041,54 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
 
       case "duplexChannelClose":
         return handleDuplexChannelClose(params as PluginDuplexChannelCloseParams);
+
+      case "setWebhookBinding":
+        if (!plugin.definition.onSetWebhookBinding) throw methodNotImplemented("setWebhookBinding");
+        return plugin.definition.onSetWebhookBinding(params as PluginWebhookBrokerSetBindingParams);
+
+      case "leaseBrokerEvents":
+        if (!plugin.definition.onLeaseBrokerEvents) throw methodNotImplemented("leaseBrokerEvents");
+        return plugin.definition.onLeaseBrokerEvents(params as PluginWebhookBrokerLeaseEventsParams);
+
+      case "acknowledgeBrokerEvents":
+        if (!plugin.definition.onAcknowledgeBrokerEvents) throw methodNotImplemented("acknowledgeBrokerEvents");
+        return plugin.definition.onAcknowledgeBrokerEvents(params as PluginWebhookBrokerAckEventsParams);
+
+      case "runChannelBrokerOperation":
+        if (!plugin.definition.onRunChannelBrokerOperation) throw methodNotImplemented("runChannelBrokerOperation");
+        return plugin.definition.onRunChannelBrokerOperation(params as PluginChannelBrokerOperationParams);
+
+      case "getMcpBrokerIdentity":
+        if (!plugin.definition.onGetMcpBrokerIdentity) throw methodNotImplemented("getMcpBrokerIdentity");
+        return plugin.definition.onGetMcpBrokerIdentity((params ?? {}) as McpBrokerIdentityParams);
+
+      case "syncMcpClientMirror":
+        if (!plugin.definition.onSyncMcpClientMirror) throw methodNotImplemented("syncMcpClientMirror");
+        return plugin.definition.onSyncMcpClientMirror(params as McpBrokerSyncClientMirrorParams);
+
+      case "syncMcpRevocationIndex":
+        if (!plugin.definition.onSyncMcpRevocationIndex) throw methodNotImplemented("syncMcpRevocationIndex");
+        return plugin.definition.onSyncMcpRevocationIndex(params as McpBrokerSyncRevocationIndexParams);
+
+      case "verifyMcpSubscriptionAuthority":
+        if (!plugin.definition.onVerifyMcpSubscriptionAuthority) throw methodNotImplemented("verifyMcpSubscriptionAuthority");
+        return plugin.definition.onVerifyMcpSubscriptionAuthority(params as McpBrokerVerifySubscriptionAuthorityParams);
+
+      case "getTrialInferenceStatus":
+        if (!plugin.definition.onGetTrialInferenceStatus) throw methodNotImplemented("getTrialInferenceStatus");
+        return plugin.definition.onGetTrialInferenceStatus(params as TrialInferenceGetStatusParams);
+
+      case "resolveTrialInferenceCredentials":
+        if (!plugin.definition.onResolveTrialInferenceCredentials) throw methodNotImplemented("resolveTrialInferenceCredentials");
+        return plugin.definition.onResolveTrialInferenceCredentials(params as TrialInferenceResolveCredentialsParams);
+
+      case "markTrialInferenceExhausted":
+        if (!plugin.definition.onMarkTrialInferenceExhausted) throw methodNotImplemented("markTrialInferenceExhausted");
+        return plugin.definition.onMarkTrialInferenceExhausted(params as TrialInferenceMarkExhaustedParams);
+
+      case "notifyTrialAgentsMigrated":
+        if (!plugin.definition.onNotifyTrialAgentsMigrated) throw methodNotImplemented("notifyTrialAgentsMigrated");
+        return plugin.definition.onNotifyTrialAgentsMigrated(params as TrialInferenceOnAgentsMigratedParams);
 
       default:
         throw Object.assign(
@@ -1770,11 +2108,31 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     }
 
     manifest = params.manifest;
+    if (manifest.workspaceProvider && (!plugin.definition.onWorkspaceOperation || !plugin.definition.onResourceLifecycle)) {
+      throw new Error("Workspace provider requires workspace operations and project lifecycle handlers");
+    }
     currentConfig = params.config;
     databaseNamespace = params.databaseNamespace ?? null;
 
     // Call the plugin's setup function
     await plugin.definition.setup(ctx);
+
+    // A declared static connector tool without a handler would fail every
+    // call; refuse to start instead, so the operator sees it at enable time.
+    for (const app of manifest.apps ?? []) {
+      for (const method of app.methods) {
+        if (method.transport !== "plugin" || !method.tools) continue;
+        if (method.tools.kind === "dynamic") {
+          if (!connectorToolListers.has(app.slug)) throw new Error(`Connector "${app.slug}" declares dynamic tools but registers no ctx.connectors.listTools handler`);
+          continue;
+        }
+        for (const tool of method.tools.list) {
+          if (!connectorToolHandlers.has(connectorKey(app.slug, tool.name))) {
+            throw new Error(`Connector "${app.slug}" declares tool "${tool.name}" but registers no ctx.connectors.register handler for it`);
+          }
+        }
+      }
+    }
 
     initialized = true;
 
@@ -1787,18 +2145,34 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     if (plugin.definition.onIdleDrain) supportedMethods.push("prepareIdleSleep", "releaseIdleSleep");
     if (plugin.definition.onApiRequest) supportedMethods.push("handleApiRequest");
     if (plugin.definition.onDetectExternalObjects) supportedMethods.push("detectExternalObjects");
+    if (plugin.definition.onWorkspacePrepare) supportedMethods.push("workspacePrepare");
+    if (plugin.definition.onWorkspaceOperation) supportedMethods.push("workspaceOperation");
     if (plugin.definition.onResourceLifecycle) supportedMethods.push("resourceLifecycle");
     if (plugin.definition.onAgentLifecycle) supportedMethods.push("agentLifecycle");
     if (plugin.definition.onRouteAiConnection) supportedMethods.push("routeAiConnection");
+    if (plugin.definition.onGetAiProviderCatalog) supportedMethods.push("getAiProviderCatalog");
+    if (plugin.definition.onPrepareAiProviderRuntime) supportedMethods.push("prepareAiProviderRuntime");
+    if (plugin.definition.onRevokeAiProviderRuntime) supportedMethods.push("revokeAiProviderRuntime");
+    if (plugin.definition.onGetOAuthBrokerStatus) supportedMethods.push("getOAuthBrokerStatus");
+    if (plugin.definition.onStartBrokerAuthorization) supportedMethods.push("startBrokerAuthorization");
+    if (plugin.definition.onStartMcpOAuthRelaySession) supportedMethods.push("startMcpOAuthRelaySession");
+    if (plugin.definition.onClaimBrokerCredentials) supportedMethods.push("claimBrokerCredentials");
+    if (plugin.definition.onRefreshBrokerCredentials) supportedMethods.push("refreshBrokerCredentials");
+    if (plugin.definition.onRevokeBrokerToken) supportedMethods.push("revokeBrokerToken");
+    if (plugin.definition.onResolveFastResponseRuntime) supportedMethods.push("resolveFastResponseRuntime");
+    if (plugin.definition.onPluginAvailabilityNotice) supportedMethods.push("notifyPluginAvailability");
+    if (plugin.definition.onTelemetryEvent) supportedMethods.push("emitTelemetryEvent");
     if (plugin.definition.onResolveExternalObject) supportedMethods.push("resolveExternalObject");
     if (plugin.definition.onRefreshExternalObjects) supportedMethods.push("refreshExternalObjects");
     if (plugin.definition.onEnvironmentValidateConfig) supportedMethods.push("environmentValidateConfig");
+    if (plugin.definition.onEnvironmentTask) supportedMethods.push("environmentTask");
     if (plugin.definition.onEnvironmentProbe) supportedMethods.push("environmentProbe");
     if (plugin.definition.onEnvironmentAcquireLease) supportedMethods.push("environmentAcquireLease");
     if (plugin.definition.onEnvironmentResumeLease) supportedMethods.push("environmentResumeLease");
     if (plugin.definition.onEnvironmentReleaseLease) supportedMethods.push("environmentReleaseLease");
     if (plugin.definition.onEnvironmentStopLease) supportedMethods.push("environmentStopLease");
     if (plugin.definition.onEnvironmentDestroyLease) supportedMethods.push("environmentDestroyLease");
+    if (plugin.definition.onEnvironmentInspectLease) supportedMethods.push("environmentInspectLease");
     if (plugin.definition.onEnvironmentRealizeWorkspace) supportedMethods.push("environmentRealizeWorkspace");
     if (plugin.definition.onEnvironmentExecute) supportedMethods.push("environmentExecute");
     if (plugin.definition.onEnvironmentRunnerIngressEndpoint) {
@@ -1813,12 +2187,25 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     if (plugin.definition.onEnvironmentDeleteTemplate) supportedMethods.push("environmentDeleteTemplate");
     if (plugin.definition.onLoginPtyOpen) supportedMethods.push("loginPtyOpen");
     if (plugin.definition.onLoginPtyInput) supportedMethods.push("loginPtyInput");
+    if (plugin.definition.onLoginPtyReadCredential) supportedMethods.push("loginPtyReadCredential");
     if (plugin.definition.onLoginPtyStop) supportedMethods.push("loginPtyStop");
     if (plugin.definition.onLoginPtyClose) supportedMethods.push("loginPtyClose");
     if (plugin.definition.onDuplexChannelOpen) supportedMethods.push("duplexChannelOpen");
     if (plugin.definition.onDuplexChannelWrite) supportedMethods.push("duplexChannelWrite");
     if (plugin.definition.onDuplexChannelStop) supportedMethods.push("duplexChannelStop");
     if (plugin.definition.onDuplexChannelClose) supportedMethods.push("duplexChannelClose");
+    if (plugin.definition.onSetWebhookBinding) supportedMethods.push("setWebhookBinding");
+    if (plugin.definition.onLeaseBrokerEvents) supportedMethods.push("leaseBrokerEvents");
+    if (plugin.definition.onAcknowledgeBrokerEvents) supportedMethods.push("acknowledgeBrokerEvents");
+    if (plugin.definition.onRunChannelBrokerOperation) supportedMethods.push("runChannelBrokerOperation");
+    if (plugin.definition.onGetMcpBrokerIdentity) supportedMethods.push("getMcpBrokerIdentity");
+    if (plugin.definition.onSyncMcpClientMirror) supportedMethods.push("syncMcpClientMirror");
+    if (plugin.definition.onSyncMcpRevocationIndex) supportedMethods.push("syncMcpRevocationIndex");
+    if (plugin.definition.onVerifyMcpSubscriptionAuthority) supportedMethods.push("verifyMcpSubscriptionAuthority");
+    if (plugin.definition.onGetTrialInferenceStatus) supportedMethods.push("getTrialInferenceStatus");
+    if (plugin.definition.onResolveTrialInferenceCredentials) supportedMethods.push("resolveTrialInferenceCredentials");
+    if (plugin.definition.onMarkTrialInferenceExhausted) supportedMethods.push("markTrialInferenceExhausted");
+    if (plugin.definition.onNotifyTrialAgentsMigrated) supportedMethods.push("notifyTrialAgentsMigrated");
 
     return { ok: true, supportedMethods };
   }
@@ -2025,6 +2412,15 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
   }
 
   async function handleExecuteTool(params: ExecuteToolParams): Promise<ToolResult> {
+    if (params.appSlug !== undefined || params.runContext.connection) {
+      const connection = params.runContext.connection;
+      if (!connection || !params.appSlug || connection.appSlug !== params.appSlug) {
+        throw new Error("A connector tool call requires its connection");
+      }
+      const handler = connectorToolHandlers.get(connectorKey(params.appSlug, params.toolName));
+      if (!handler) throw new Error(`No connector tool handler registered for "${params.appSlug}/${params.toolName}"`);
+      return handler(params.parameters, { ...params.runContext, connection });
+    }
     const entry = toolHandlers.get(params.toolName);
     if (!entry) {
       throw new Error(`No tool handler registered for "${params.toolName}"`);
@@ -2190,6 +2586,11 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     return plugin.definition.onLoginPtyInput(params);
   }
 
+  async function handleLoginPtyReadCredential(params: PluginLoginPtyReadCredentialParams) {
+    if (!plugin.definition.onLoginPtyReadCredential) throw methodNotImplemented("loginPtyReadCredential");
+    return plugin.definition.onLoginPtyReadCredential(params);
+  }
+
   async function handleLoginPtyStop(params: PluginLoginPtyStopParams) {
     if (!plugin.definition.onLoginPtyStop) {
       throw methodNotImplemented("loginPtyStop");
@@ -2331,7 +2732,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
       const runNotification = async (fn: () => void | Promise<void>) => {
         const done = idleDrain.begin();
         try {
-          await (notif.paperclipInvocation ? invocationContextStorage.run(notif.paperclipInvocation, fn) : fn());
+          await (notif.paperclipInvocation ? runInInvocationScope(notif.paperclipInvocation, fn) : fn());
         } finally { done(); }
       };
       if (notif.method === "releaseIdleSleep" && notif.params) {

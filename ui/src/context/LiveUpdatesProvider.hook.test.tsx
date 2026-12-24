@@ -7,19 +7,22 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { LiveEvent } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { queryKeys } from "../lib/queryKeys";
+import { isVisibilityReconciledQuery } from "../lib/live-reconcile";
 
-const { pushToast, companySelection } = vi.hoisted(() => ({
+const { pushToast, companySelection, locationState } = vi.hoisted(() => ({
   pushToast: vi.fn(() => "toast-id"),
   companySelection: { id: "company-1" },
+  locationState: { pathname: "/PAP/issues/PAP-204" },
 }));
 vi.mock("./CompanyContext", () => ({
   useCompany: () => ({ selectedCompanyId: companySelection.id, selectedCompany: { id: companySelection.id } }),
 }));
 vi.mock("./ToastContext", () => ({ useToastActions: () => ({ pushToast }) }));
-vi.mock("../lib/router", () => ({ useLocation: () => ({ pathname: "/PAP/issues/PAP-204" }) }));
+vi.mock("../lib/router", () => ({ useLocation: () => ({ pathname: locationState.pathname }) }));
 vi.mock("../api/auth", () => ({
   authApi: { getSession: async () => ({ user: { id: "viewer" }, session: { id: "session", userId: "viewer" } }) },
 }));
+import { DialogProvider, useDialogActions } from "./DialogContext";
 import {
   __liveUpdatesTestUtils,
   LiveUpdatesProvider,
@@ -132,11 +135,12 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
   let queryClient: QueryClient;
   let container: HTMLDivElement;
   let root: Root | null;
-  let sockets: Array<{ onmessage: ((event: MessageEvent) => void) | null }>;
+  let sockets: Array<{ onmessage: ((event: MessageEvent) => void) | null; onopen: ((event: Event) => void) | null }>;
 
   beforeEach(() => {
     pushToast.mockClear();
     companySelection.id = "company-1";
+    locationState.pathname = "/PAP/issues/PAP-204";
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
     queryClient.setQueryData(queryKeys.auth.session, { user: { id: "viewer" }, session: { id: "session", userId: "viewer" } });
     queryClient.setQueryData(queryKeys.issues.detail("PAP-204"), {
@@ -203,9 +207,15 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
     await reactAct(async () => sockets[0]!.onmessage!(new MessageEvent("message", {
       data: JSON.stringify({ id: 99, companyId: "company-1", type: "activity.logged",
         createdAt: "2026-09-09T18:00:00.000Z", toastEligible: eligibility,
-        payload: { entityType: "issue", entityId: "other-task", action: "issue.comment_added", actorType: "user", actorId: "another-user" } }),
+        payload: { entityType: "issue", entityId: "other-task", action: "issue.comment_added", actorType: "user", actorId: "another-user",
+          actorName: "Nibbler", issueTitle: "Fix task notifications", issueIdentifier: "PAP-1234",
+          notificationDetails: { commentId: "comment-1", bodySnippet: "Ready **for review**" } } }),
     })));
     expect(pushToast).toHaveBeenCalledTimes(eligibility === true ? 1 : 0);
+    if (eligibility === true) expect(pushToast).toHaveBeenCalledWith(expect.objectContaining({
+      title: "Nibbler", body: "Ready **for review**",
+      action: { label: "View task", href: "/issues/PAP-1234" },
+    }));
   });
 
   it("keeps generic agent errors quiet even with eligibility metadata", async () => {
@@ -253,6 +263,43 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
     }) })));
     expect(pushToast).not.toHaveBeenCalled();
     expect(queryClient.getQueryData(queryKeys.runDetail("stale-run"))).toBeUndefined();
+  });
+
+  it("treats returning to a previously opened company scope A -> B -> A as a reconnect rather than an initial healthy open", async () => {
+    await receiveStatus({ runId: "setup-a", agentId: "other-agent", status: "running" });
+    await reactAct(async () => sockets[0]!.onopen?.(new Event("open")));
+
+    await reactAct(async () => {
+      companySelection.id = "company-2";
+      root!.render(<QueryClientProvider client={queryClient}><LiveUpdatesProvider><span>Company B</span></LiveUpdatesProvider></QueryClientProvider>);
+    });
+    await vi.waitFor(() => expect(sockets).toHaveLength(2));
+    await reactAct(async () => sockets[1]!.onopen?.(new Event("open")));
+
+    const auditQueryKey = queryKeys.audit.agentActions("company-1", { actorScope: "all" });
+    queryClient.setQueryData(auditQueryKey, { pages: [], pageParams: [] }, { updatedAt: Date.now() });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+    await reactAct(async () => {
+      companySelection.id = "company-1";
+      root!.render(<QueryClientProvider client={queryClient}><LiveUpdatesProvider><span>Company A again</span></LiveUpdatesProvider></QueryClientProvider>);
+    });
+    await vi.waitFor(() => expect(sockets).toHaveLength(3));
+    invalidateSpy.mockClear();
+
+    await reactAct(async () => sockets[2]!.onopen?.(new Event("open")));
+
+    const activeInvalidationCall = invalidateSpy.mock.calls.find(
+      ([filters]) => (filters as { type?: string } | undefined)?.type === "active",
+    );
+    expect(activeInvalidationCall).toBeDefined();
+    const predicate = (activeInvalidationCall?.[0] as { predicate?: (q: { queryKey: readonly unknown[]; state: { data: unknown; dataUpdatedAt: number; fetchStatus: string } }) => boolean } | undefined)?.predicate;
+    expect(
+      predicate?.({
+        queryKey: auditQueryKey,
+        state: { data: { pages: [], pageParams: [] }, dataUpdatedAt: Date.now(), fetchStatus: "idle" },
+      }),
+    ).toBe(true);
   });
 
   it("announces a run outcome once across minute-apart redeliveries but still refreshes caches", async () => {
@@ -317,7 +364,7 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
       document.dispatchEvent(new Event("visibilitychange"));
     });
     await vi.waitFor(() => expect(sockets).toHaveLength(2));
-    expect(invalidate).toHaveBeenCalledExactlyOnceWith({ type: "active" }, { cancelRefetch: false });
+    expect(invalidate).toHaveBeenCalledExactlyOnceWith({ type: "active", predicate: isVisibilityReconciledQuery }, { cancelRefetch: false });
   });
 
   it.each(["parent-agent", "child-agent"])("shows an unrelated retryable failure without issueId for %s", async (agentId) => {
@@ -635,4 +682,142 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
         );
     },
   );
+
+  it.each(["/onboarding", "/PAP/onboarding"])(
+    "suppresses live activity and run toasts on %s while still updating caches",
+    async (pathname) => {
+      locationState.pathname = pathname;
+      queryClient.setQueryData(queryKeys.runDetail("onboarding-run"), { id: "onboarding-run", status: "running" });
+      await receiveStatus({ runId: "setup", agentId: "other-agent", status: "running" });
+
+      await reactAct(async () => sockets[0]!.onmessage!(new MessageEvent("message", {
+        data: JSON.stringify({
+          id: 201,
+          companyId: "company-1",
+          type: "activity.logged",
+          createdAt: "2026-09-09T18:00:00.000Z",
+          toastEligible: true,
+          payload: {
+            entityType: "issue",
+            entityId: "onboarding-issue",
+            action: "issue.created",
+            actorType: "agent",
+            actorId: "other-agent",
+            actorName: "Ava",
+            issueTitle: "Chat with Ava",
+            issueIdentifier: "PAP-1",
+          },
+        }),
+      })));
+      await reactAct(async () => sockets[0]!.onmessage!(new MessageEvent("message", {
+        data: JSON.stringify({
+          id: 202,
+          companyId: "company-1",
+          type: "activity.logged",
+          createdAt: "2026-09-09T18:00:01.000Z",
+          toastEligible: true,
+          payload: {
+            entityType: "issue",
+            entityId: "onboarding-issue",
+            action: "issue.comment_added",
+            actorType: "system",
+            actorId: "onboarding",
+            issueTitle: "Chat with Ava",
+            issueIdentifier: "PAP-1",
+            notificationDetails: {
+              commentId: "welcome-1",
+              bodySnippet: "Welcome to Paperclip! I'm Ava, your first agent teammate.",
+            },
+          },
+        }),
+      })));
+      await reactAct(async () => sockets[0]!.onmessage!(new MessageEvent("message", {
+        data: JSON.stringify({
+          id: 203,
+          companyId: "company-1",
+          type: "heartbeat.run.status",
+          createdAt: "2026-09-09T18:00:02.000Z",
+          toastEligible: true,
+          payload: {
+            runId: "onboarding-run",
+            agentId: "other-agent",
+            status: "failed",
+            finishedAt: "2026-09-09T18:00:02.000Z",
+          },
+        }),
+      })));
+
+      expect(pushToast).not.toHaveBeenCalled();
+      expect(queryClient.getQueryData(queryKeys.runDetail("onboarding-run"))).toMatchObject({ status: "failed" });
+    },
+  );
+
+  it("suppresses live toasts while DialogProvider onboarding modal is open without reconnecting the socket", async () => {
+    let controls: { openOnboarding: () => void; closeOnboarding: () => void } | null = null;
+    function Controls() {
+      const { openOnboarding, closeOnboarding } = useDialogActions();
+      controls = { openOnboarding, closeOnboarding };
+      return null;
+    }
+    await reactAct(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <DialogProvider>
+            <LiveUpdatesProvider>
+              <Controls />
+            </LiveUpdatesProvider>
+          </DialogProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+
+    await reactAct(async () => controls!.openOnboarding());
+    expect(sockets).toHaveLength(1);
+
+    await reactAct(async () => sockets[0]!.onmessage!(new MessageEvent("message", {
+      data: JSON.stringify({
+        id: 301,
+        companyId: "company-1",
+        type: "activity.logged",
+        createdAt: "2026-09-09T18:00:00.000Z",
+        toastEligible: true,
+        payload: {
+          entityType: "issue",
+          entityId: "other-task",
+          action: "issue.created",
+          actorType: "agent",
+          actorId: "other-agent",
+          actorName: "Ava",
+          issueTitle: "Welcome task",
+          issueIdentifier: "PAP-9",
+        },
+      }),
+    })));
+    expect(pushToast).not.toHaveBeenCalled();
+
+    await reactAct(async () => controls!.closeOnboarding());
+    expect(sockets).toHaveLength(1);
+
+    await reactAct(async () => sockets[0]!.onmessage!(new MessageEvent("message", {
+      data: JSON.stringify({
+        id: 302,
+        companyId: "company-1",
+        type: "activity.logged",
+        createdAt: "2026-09-09T18:00:05.000Z",
+        toastEligible: true,
+        payload: {
+          entityType: "issue",
+          entityId: "other-task-2",
+          action: "issue.created",
+          actorType: "agent",
+          actorId: "other-agent",
+          actorName: "Ava",
+          issueTitle: "Post-onboarding task",
+          issueIdentifier: "PAP-10",
+        },
+      }),
+    })));
+    expect(pushToast).toHaveBeenCalledTimes(1);
+  });
 });

@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { Clock, EyeOff, ShieldX, UserCog } from "lucide-react";
 import {
   describeIssueWriteDenial,
@@ -30,23 +31,23 @@ const TONE_CLASSES: Record<IssueWriteDenialTone, { surface: string; icon: string
   // A real authorization wall — the strongest signal.
   boundary: {
     surface:
-      "border-red-300/70 bg-red-50/90 text-red-950 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-100",
-    icon: "text-red-600 dark:text-red-300",
-    action: "text-red-800 dark:text-red-200",
+      uiStyle("border-red-300/70 bg-red-50/90 text-red-950 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-100", "border-destructive/50 bg-danger-surface text-destructive"),
+    icon: uiStyle("text-red-600 dark:text-red-300", "text-destructive"),
+    action: uiStyle("text-red-800 dark:text-red-200", "text-destructive"),
   },
   // Run-lifecycle machinery that clears on its own; not a permission problem.
   lock: {
     surface:
-      "border-amber-300/70 bg-amber-50/90 text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100",
-    icon: "text-amber-600 dark:text-amber-300",
-    action: "text-amber-800 dark:text-amber-200",
+      uiStyle("border-amber-300/70 bg-amber-50/90 text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100", "border-warning/50 bg-warning-surface text-warning"),
+    icon: uiStyle("text-amber-600 dark:text-amber-300", "text-warning"),
+    action: uiStyle("text-amber-800 dark:text-amber-200", "text-warning"),
   },
   // A rate backstop — the write was allowed, the budget was not.
   cap: {
     surface:
-      "border-amber-300/70 bg-amber-50/90 text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100",
-    icon: "text-amber-600 dark:text-amber-300",
-    action: "text-amber-800 dark:text-amber-200",
+      uiStyle("border-amber-300/70 bg-amber-50/90 text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100", "border-warning/50 bg-warning-surface text-warning"),
+    icon: uiStyle("text-amber-600 dark:text-amber-300", "text-warning"),
+    action: uiStyle("text-amber-800 dark:text-amber-200", "text-warning"),
   },
   // Rejected attribution: the write is fine, the claimed identity is not.
   // Neutral surface, but the action lines stay near-foreground — on a muted

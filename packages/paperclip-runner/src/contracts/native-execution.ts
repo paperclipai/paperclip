@@ -1,7 +1,12 @@
-import type { DotBindingSnapshot, ExternalBotProviderKind } from "./external-provider.js";
-import { QUALIFIED_ACPX_VERSION } from "../drivers/acpx/generated-profiles.js";
-import { isSupportedAcpxProfileVersion, type AcpxProfileVersion } from "../drivers/acpx/profile-compatibility.js";
+import { parseNativeCursorCloudConfig, type NativeCursorCloudConfig } from "./cursor-cloud.js";
+import { resolveGrokDisableWebSearch } from "../drivers/acpx/grok-web-search.js";
+import { resolveGrokEffort } from "../drivers/acpx/grok-effort.js";
+import { resolveClaudeEffort } from "../drivers/acpx/claude-effort.js";
+import type { DotBindingSnapshot, MuseBindingSnapshot, ExternalBotProviderKind } from "./external-provider.js";
+import { QUALIFIED_ACPX_VERSION, QUALIFIED_ACPX_PROFILE_DATA } from "../drivers/acpx/generated-profiles.js";
+import { isDecodableAcpxVersion, isSupportedAcpxProfileVersion, type AcpxProfileVersion } from "../drivers/acpx/profile-compatibility.js";
 import { isProviderMode } from "./provider-mode.js";
+import { GENERATED_ANTIGRAVITY_SWARM_PROVIDER_MODE, GENERATED_ANTIGRAVITY_SWARM_REQUEST_MAX_CHARS } from "../drivers/acpx/generated-sidecar-contract.js";
 import { createHash } from "node:crypto";
 import type { PrpStructuredRunResult, PrpTerminalState } from "../protocol/replay-contract.js";
 import { explicitTaskSkillNames, parseNativeRuntimeContext, type NativeRuntimeContextSnapshot } from "./runtime-context.js";
@@ -9,13 +14,22 @@ import { explicitTaskSkillNames, parseNativeRuntimeContext, type NativeRuntimeCo
 export const NATIVE_EXECUTION_INPUT_SCHEMA_V1 = "paperclip.native-execution-input.v1" as const;
 export const NATIVE_EXECUTION_INPUT_SCHEMA_V2 = "paperclip.native-execution-input.v2" as const;
 export const NATIVE_EXECUTION_INPUT_SCHEMA_V3 = "paperclip.native-execution-input.v3" as const;
+export const NATIVE_EXECUTION_INPUT_SCHEMA_V10 = "paperclip.native-execution-input.v10" as const;
+export const NATIVE_EXECUTION_INPUT_SCHEMA_V9 = "paperclip.native-execution-input.v9" as const;
+export const NATIVE_EXECUTION_INPUT_SCHEMA_V8 = "paperclip.native-execution-input.v8" as const;
 export const NATIVE_EXECUTION_INPUT_SCHEMA_V6 = "paperclip.native-execution-input.v6" as const;
 export const NATIVE_EXECUTION_INPUT_SCHEMA_V4 = "paperclip.native-execution-input.v4" as const;
 export const NATIVE_EXECUTION_INPUT_SCHEMA = "paperclip.native-execution-input.v5" as const;
+export const NATIVE_EXECUTION_INPUT_SCHEMA_V7 = "paperclip.native-execution-input.v7" as const;
+export type NativeHomeMode = "isolated" | "preconfigured";
 export const NATIVE_MODEL_ENVELOPE_SCHEMA_V1 = "paperclip.native-model-envelope.v1" as const;
 export const NATIVE_MODEL_ENVELOPE_SCHEMA_V2 = "paperclip.native-model-envelope.v2" as const;
 export const NATIVE_MODEL_ENVELOPE_SCHEMA = "paperclip.native-model-envelope.v3" as const;
 export const NATIVE_SESSION_IDLE_TIMEOUT_MAX_MS = 86_400_000;
+/** Antigravity's native swarm provider mode; its request travels in `provider.swarmRequest` (protocol/provider-schemas/acpx-sidecar.schema.json). */
+export const ANTIGRAVITY_SWARM_PROVIDER_MODE = GENERATED_ANTIGRAVITY_SWARM_PROVIDER_MODE;
+/** The longest /swarm request the swarm route sends (the server refuses longer ones up front). */
+export const NATIVE_SWARM_REQUEST_MAX_CHARS = GENERATED_ANTIGRAVITY_SWARM_REQUEST_MAX_CHARS;
 
 export type NativeExecutionMode = "default" | "plan";
 
@@ -42,7 +56,8 @@ export interface NativeInteractionResponseEnvelope {
     | "ask_user_questions"
     | "request_confirmation"
     | "request_checkbox_confirmation"
-    | "request_item_verdicts";
+    | "request_item_verdicts"
+    | "request_decision_view";
   response: Record<string, unknown>;
 }
 
@@ -85,11 +100,30 @@ export interface NativeAwsAgentCoreProfileSnapshot {
   eventExpiryDays: 90;
 }
 
-export type NativeAcpxAgent = "pi" | "claude" | "codex" | "grok" | "cursor" | "copilot";
+export interface NativeAzureFoundryProfileSnapshot {
+  profileId: string;
+  connectionId: string;
+  projectEndpoint: string;
+  agentName: string;
+  agentVersion?: string;
+  protocol: "responses" | "a2a";
+  foundryPortalUrl?: string;
+  enablePaperclipMcp: boolean;
+  companyContextInstructions?: string;
+}
+
+export type NativeAcpxAgent = keyof typeof QUALIFIED_ACPX_PROFILE_DATA;
+
+function isNativeAcpxAgent(value: unknown): value is NativeAcpxAgent {
+  return typeof value === "string" && Object.hasOwn(QUALIFIED_ACPX_PROFILE_DATA, value);
+}
 export type NativeCodexApprovalPolicy = "never" | "on-request" | "untrusted";
 export type NativeOpenCodePermissionMode = "allow" | "ask" | "deny";
 export type NativeAcpxPermissionMode = "approve-all" | "approve-paperclip" | "approve-reads" | "deny-all";
 export type NativeCursorMode = "agent" | "plan" | "ask";
+
+/** Decodable history; current immutable admission comes from the shared manifest. */
+export type NativeAcpxProfileVersion = AcpxProfileVersion;
 
 export interface NativeAcpxProfileSnapshot {
   driverKind: "acpx_runtime";
@@ -105,6 +139,7 @@ export interface NativeAcpxProfileSnapshot {
 }
 
 export type NativeProviderConfig =
+  | { kind: "cursor_cloud"; model: string; cursorCloud: NativeCursorCloudConfig }
   | { kind: "codex"; model: string | null; approvalPolicy?: NativeCodexApprovalPolicy }
   | { kind: "opencode"; model: string; permissionMode?: NativeOpenCodePermissionMode }
   | {
@@ -125,11 +160,18 @@ export type NativeProviderConfig =
       };
     }
   | {
+      kind: "azure_foundry";
+      model: string | null;
+      azureFoundryProfile: NativeAzureFoundryProfileSnapshot;
+      maxEstimatedSessionCostUsd: number;
+    }
+  | {
       kind: "acpx";
       agent: NativeAcpxAgent;
       model: string;
       permissionMode?: NativeAcpxPermissionMode;
       mode?: string;
+      swarmRequest?: string;
       piThinkingLevel?: "off" | "low" | "high" | "max";
       /** Present only in persisted v1-v3 inputs. */
       permissionPolicy?: "interactive";
@@ -139,20 +181,22 @@ export type NativeProviderConfig =
 export type NativeProviderConfigV4 =
   | { kind: "codex"; model: string | null; approvalPolicy: NativeCodexApprovalPolicy }
   | { kind: "opencode"; model: string; permissionMode: NativeOpenCodePermissionMode }
-  | Extract<NativeProviderConfig, { kind: "claude_managed" | "aws_agentcore" }>
+  | Extract<NativeProviderConfig, { kind: "claude_managed" | "aws_agentcore" | "azure_foundry" | "cursor_cloud" }>
   | {
       kind: "acpx";
       agent: NativeAcpxAgent;
       model: string;
       permissionMode: NativeAcpxPermissionMode;
       mode?: string;
+      /** The signed-in user's recorded /swarm request, verbatim; present only for Antigravity's swarm mode. */
+      swarmRequest?: string;
       piThinkingLevel?: "off" | "low" | "high" | "max";
       profile: NativeAcpxProfileSnapshot;
     };
 
 export type NativeProviderConfigV5 =
   | Exclude<NativeProviderConfigV4, { kind: "codex" }>
-  | (Extract<NativeProviderConfigV4, { kind: "codex" }> & { reasoningEffort?: string });
+  | (Extract<NativeProviderConfigV4, { kind: "codex" }> & { reasoningEffort?: string; webSearch?: "disabled" });
 
 export interface NativeExecutionInputV1 {
   schema: typeof NATIVE_EXECUTION_INPUT_SCHEMA_V1;
@@ -180,7 +224,7 @@ export interface NativeExecutionInputV1 {
   };
   session: {
     normalizedSessionId: string | null;
-    driverKind: "codex_app_server" | "opencode_server" | "claude_managed_agents_api" | "aws_agentcore_harness_api" | "acpx_runtime";
+    driverKind: "cursor_cloud_api" | "codex_app_server" | "opencode_server" | "claude_managed_agents_api" | "aws_agentcore_harness_api" | "azure_foundry_agent_api" | "acpx_runtime";
     protocolVersion: 1;
     lifecyclePolicy: NativeSessionLifecyclePolicy;
   };
@@ -199,7 +243,7 @@ export interface NativeExecutionInputV2 extends Omit<NativeExecutionInputV1, "sc
   schema: typeof NATIVE_EXECUTION_INPUT_SCHEMA_V2;
   executionMode: NativeExecutionMode;
   task: Omit<NativeExecutionInputV1["task"], "workMode"> & {
-    workMode: "standard" | "planning" | "ask";
+    workMode: "standard" | "planning" | "ask" | "skill_test";
   };
   planningContext: NativePlanningContext | null;
 }
@@ -214,6 +258,8 @@ export interface NativeExecutionInputV4 extends Omit<NativeExecutionInputV3, "sc
   provider: NativeProviderConfigV4;
   /** Used only after the runtime proves provider-session recovery succeeded. */
   continuationPrompt?: string | null;
+  /** A wake that needs the full model envelope but can omit previously delivered history. */
+  resumedTaskPrompt?: string;
   /** Restored only when starting a fresh provider session, never on a resume. */
   initialCommunicationGuidance?: string | null;
 }
@@ -245,7 +291,32 @@ export interface NativeExecutionInputV6 extends Omit<NativeExecutionInputV5, "sc
   session: Omit<NativeExecutionInputV5["session"], "driverKind"> & { driverKind: "openai_dot_mcp" | "grok_bot_mcp" };
 }
 
-export type NativeExecutionInput = NativeExecutionInputV1 | NativeExecutionInputV2 | NativeExecutionInputV3 | NativeExecutionInputV4 | NativeExecutionInputV5 | NativeExecutionInputV6;
+export interface NativeExecutionInputV7 extends Omit<NativeExecutionInputV5, "schema"> {
+  schema: typeof NATIVE_EXECUTION_INPUT_SCHEMA_V7;
+  homeMode: NativeHomeMode;
+}
+
+export type NativeProviderConfigV9 = Exclude<NativeProviderConfigV5, { kind: "acpx" }>
+  | (Extract<NativeProviderConfigV5, { kind: "acpx" }> & { claudeEffort?: "low" | "medium" | "high" | "xhigh" | "max" });
+export interface NativeExecutionInputV9 extends Omit<NativeExecutionInputV7, "schema" | "provider"> {
+  schema: typeof NATIVE_EXECUTION_INPUT_SCHEMA_V9;
+  provider: NativeProviderConfigV9;
+}
+
+export type NativeProviderConfigV10 = Exclude<NativeProviderConfigV9, { kind: "acpx" }>
+  | (Extract<NativeProviderConfigV9, { kind: "acpx" }> & { grokEffort?: "minimal" | "low" | "medium" | "high" | "xhigh"; grokDisableWebSearch?: boolean });
+export interface NativeExecutionInputV10 extends Omit<NativeExecutionInputV9, "schema" | "provider"> {
+  schema: typeof NATIVE_EXECUTION_INPUT_SCHEMA_V10;
+  provider: NativeProviderConfigV10;
+}
+
+export interface NativeExecutionInputV8 extends Omit<NativeExecutionInputV6, "schema" | "provider" | "session"> {
+  schema: typeof NATIVE_EXECUTION_INPUT_SCHEMA_V8;
+  provider: { kind: "muse"; model: null; binding: MuseBindingSnapshot; bridgeRevision: "muse-v1" };
+  session: Omit<NativeExecutionInputV6["session"], "driverKind"> & { driverKind: "muse_external" };
+}
+
+export type NativeExecutionInput = NativeExecutionInputV1 | NativeExecutionInputV2 | NativeExecutionInputV3 | NativeExecutionInputV4 | NativeExecutionInputV5 | NativeExecutionInputV6 | NativeExecutionInputV7 | NativeExecutionInputV8 | NativeExecutionInputV9 | NativeExecutionInputV10;
 
 /** The only task data that may enter provider-visible model input. */
 export interface NativeModelEnvelopeV1 {
@@ -272,6 +343,11 @@ export interface NativeModelEnvelopeV2 {
 export interface NativeModelEnvelopeV3 extends Omit<NativeModelEnvelopeV2, "schema" | "task" | "completionContract"> {
   requestedSkills: string[];
   constraints?: string[];
+  /**
+   * The user's recorded /swarm request, carried apart from `task.prompt` (which
+   * holds rendered wake and task context). The swarm route sends only this.
+   */
+  swarmRequest?: string;
   schema: typeof NATIVE_MODEL_ENVELOPE_SCHEMA;
   task: Pick<NativeExecutionInputV2["task"], "identifier" | "title" | "prompt" | "workMode">;
   completionContract: Omit<StrictCompletionContractInput, "criteria"> & {
@@ -370,10 +446,29 @@ function parseExternalNativeExecutionInput(input: Record<string, unknown>): Nati
     session: { ...common.session, driverKind } };
 }
 
+function parseMuseNativeExecutionInput(input: Record<string, unknown>): NativeExecutionInputV8 {
+  const provider = record(input.provider, "input.provider");
+  exactKeys(provider, ["kind", "model", "binding", "bridgeRevision"], "input.provider");
+  const session = record(input.session, "input.session");
+  if (provider.kind !== "muse" || provider.bridgeRevision !== "muse-v1" || session.driverKind !== "muse_external") {
+    throw new NativeExecutionInputError("Muse v8 requires the muse-v1 bridge and muse_external driver");
+  }
+  const common = parseExternalNativeExecutionInput({ ...input, schema: NATIVE_EXECUTION_INPUT_SCHEMA_V6,
+    provider: { kind: "openai_dot", model: provider.model, binding: provider.binding },
+    session: { ...session, driverKind: "openai_dot_mcp" } });
+  return { ...common, schema: NATIVE_EXECUTION_INPUT_SCHEMA_V8,
+    provider: { kind: "muse", model: null, binding: common.provider.binding, bridgeRevision: "muse-v1" },
+    session: { ...common.session, driverKind: "muse_external" } };
+}
+
 export function parseNativeExecutionInput(value: unknown): NativeExecutionInput {
   const input = record(value, "input");
+  if (input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V8) return parseMuseNativeExecutionInput(input);
   if (input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V6) return parseExternalNativeExecutionInput(input);
-  const isV5 = input.schema === NATIVE_EXECUTION_INPUT_SCHEMA;
+  const isV10 = input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V10;
+  const isV9 = isV10 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V9;
+  const isV7 = isV9 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V7;
+  const isV5 = isV7 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA;
   const isV4 = isV5 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V4;
   const isV3 = isV4 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V3;
   const isV2 = isV3 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V2;
@@ -389,8 +484,9 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     "credentialBindings",
     ...(isV2 ? ["executionMode", "planningContext"] : []),
     ...(isV3 ? ["runtimeContext"] : []),
-    ...(isV4 ? ["continuationPrompt", "initialCommunicationGuidance"] : []),
+    ...(isV4 ? ["continuationPrompt", "resumedTaskPrompt", "initialCommunicationGuidance"] : []),
     ...(isV5 ? ["completionSources"] : []),
+    ...(isV7 ? ["homeMode"] : []),
   ], "input");
   if (!isV2 && input.schema !== NATIVE_EXECUTION_INPUT_SCHEMA_V1) {
     throw new NativeExecutionInputError(
@@ -398,6 +494,25 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     );
   }
 
+  if (isV7) {
+    if (input.homeMode !== "isolated" && input.homeMode !== "preconfigured") {
+      throw new NativeExecutionInputError("input.homeMode must be isolated or preconfigured");
+    }
+    const selected = record(input.provider, "input.provider");
+    if (input.homeMode === "preconfigured" && selected.kind === "acpx" && input.executionMode === "plan") {
+      throw new NativeExecutionInputError("preconfigured ACPX read-only execution is not supported; use isolated mode or native Codex");
+    }
+    if (input.homeMode === "preconfigured" && selected.kind === "acpx" && selected.permissionMode !== "approve-all") {
+      throw new NativeExecutionInputError("preconfigured home currently requires ACPX approve-all; local permission rules still apply");
+    }
+    if (input.homeMode === "preconfigured" && selected.kind === "acpx" && selected.agent === "codex") {
+      throw new NativeExecutionInputError("preconfigured ACPX Codex cannot protect Runner state; use native Codex or isolated mode");
+    }
+    if (input.homeMode === "preconfigured" && selected.kind !== "codex"
+      && !(selected.kind === "acpx" && selected.agent === "claude")) {
+      throw new NativeExecutionInputError("preconfigured home supports native Codex and ACPX Claude only");
+    }
+  }
   const binding = record(input.binding, "input.binding");
   exactKeys(binding, ["companyId", "runId", "issueId", "agentId", "agentKeyId", "executionWorkspaceId"], "input.binding");
   const task = record(input.task, "input.task");
@@ -411,8 +526,8 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
   const contract = record(completionContract.contract, "input.completionContract.contract");
   exactKeys(contract, ["revision", "objective", "criteria"], "input.completionContract.contract");
 
-  if (task.workMode !== "standard" && (!isV2 || task.workMode !== "planning" && task.workMode !== "ask")) {
-    throw new NativeExecutionInputError("input.task.workMode must be standard, planning, or ask");
+  if (task.workMode !== "standard" && (!isV2 || task.workMode !== "planning" && task.workMode !== "ask" && task.workMode !== "skill_test")) {
+    throw new NativeExecutionInputError("input.task.workMode must be standard, planning, ask, or skill_test");
   }
   const executionMode: NativeExecutionMode = isV2 && input.executionMode === "plan" ? "plan" : "default";
   if (isV2 && input.executionMode !== "default" && input.executionMode !== "plan") {
@@ -451,10 +566,12 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
   }
   if (
     (
-      session.driverKind !== "codex_app_server"
+      session.driverKind !== "cursor_cloud_api"
+      && session.driverKind !== "codex_app_server"
       && session.driverKind !== "opencode_server"
       && session.driverKind !== "claude_managed_agents_api"
       && session.driverKind !== "aws_agentcore_harness_api"
+      && session.driverKind !== "azure_foundry_agent_api"
       && session.driverKind !== "acpx_runtime"
     )
     || session.protocolVersion !== 1
@@ -490,34 +607,42 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     ? { kind: "codex", model: null }
     : record(input.provider, "input.provider");
   if (
-    provider.kind !== "codex"
+    provider.kind !== "cursor_cloud"
+    && provider.kind !== "codex"
     && provider.kind !== "opencode"
     && provider.kind !== "claude_managed"
     && provider.kind !== "aws_agentcore"
+    && provider.kind !== "azure_foundry"
     && provider.kind !== "acpx"
   ) {
-    throw new NativeExecutionInputError("input.provider.kind must be codex, opencode, claude_managed, aws_agentcore, or acpx");
+    throw new NativeExecutionInputError("input.provider.kind must be cursor_cloud, codex, opencode, claude_managed, aws_agentcore, azure_foundry, or acpx");
   }
   exactKeys(
     provider,
-    provider.kind === "claude_managed"
+    provider.kind === "cursor_cloud"
+      ? ["kind", "model", "cursorCloud"]
+      : provider.kind === "claude_managed"
       ? ["kind", "model", "managedProfile", "maxSessionListCostUsd"]
       : provider.kind === "aws_agentcore"
         ? ["kind", "model", "agentCoreProfile", "maxEstimatedSessionCostUsd", "invocationLimits"]
+      : provider.kind === "azure_foundry"
+        ? ["kind", "model", "azureFoundryProfile", "maxEstimatedSessionCostUsd"]
       : provider.kind === "acpx"
-        ? ["kind", "agent", "model", isV4 ? "permissionMode" : "permissionPolicy", "profile", "piThinkingLevel", ...(isV4 ? ["mode"] : [])]
+        ? ["kind", "agent", "model", isV4 ? "permissionMode" : "permissionPolicy", "profile", "piThinkingLevel", ...(isV4 ? ["mode", "swarmRequest"] : []), ...(isV9 ? ["claudeEffort"] : []), ...(isV10 ? ["grokEffort", "grokDisableWebSearch"] : [])]
       : provider.kind === "codex" && isV4
-        ? ["kind", "model", "approvalPolicy", ...(isV5 ? ["reasoningEffort"] : [])]
+        ? ["kind", "model", "approvalPolicy", ...(isV5 ? ["reasoningEffort", "webSearch"] : [])]
         : provider.kind === "opencode" && isV4
           ? ["kind", "model", "permissionMode"]
           : ["kind", "model"],
     "input.provider",
   );
   if (
-    (provider.kind === "codex" && session.driverKind !== "codex_app_server")
+    (provider.kind === "cursor_cloud" && session.driverKind !== "cursor_cloud_api")
+    || (provider.kind === "codex" && session.driverKind !== "codex_app_server")
     || (provider.kind === "opencode" && session.driverKind !== "opencode_server")
     || (provider.kind === "claude_managed" && session.driverKind !== "claude_managed_agents_api")
     || (provider.kind === "aws_agentcore" && session.driverKind !== "aws_agentcore_harness_api")
+    || (provider.kind === "azure_foundry" && session.driverKind !== "azure_foundry_agent_api")
     || (provider.kind === "acpx" && session.driverKind !== "acpx_runtime")
   ) {
     throw new NativeExecutionInputError("input.provider.kind does not match input.session.driverKind");
@@ -528,8 +653,13 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
   if (provider.kind === "opencode" && (providerModel === null || !providerModel.includes("/"))) {
     throw new NativeExecutionInputError("input.provider.model is required for opencode in provider/model form");
   }
-  let parsedProvider: NativeProviderConfig | NativeProviderConfigV5;
-  if (provider.kind === "claude_managed") {
+  let parsedProvider: NativeProviderConfigV9 | NativeProviderConfig | NativeProviderConfigV5;
+  if (provider.kind === "cursor_cloud") {
+    if (!isV5 || !providerModel || providerModel.length > 240 || /[\x00-\x1f\x7f]/.test(providerModel) || lifecyclePolicy.mode !== "per_turn") {
+      throw new NativeExecutionInputError("Cursor Cloud requires a model and per-turn lifecycle in a v5 or later input");
+    }
+    parsedProvider = { kind: "cursor_cloud", model: providerModel, cursorCloud: parseNativeCursorCloudConfig(provider.cursorCloud) };
+  } else if (provider.kind === "claude_managed") {
     if (providerModel === null) {
       throw new NativeExecutionInputError("input.provider.model is required for claude_managed");
     }
@@ -624,6 +754,54 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
       maxEstimatedSessionCostUsd: provider.maxEstimatedSessionCostUsd,
       invocationLimits: { maxIterations, maxOutputTokens, timeoutSeconds },
     };
+  } else if (provider.kind === "azure_foundry") {
+    const profile = record(provider.azureFoundryProfile, "input.provider.azureFoundryProfile");
+    exactKeys(
+      profile,
+      [
+        "profileId",
+        "connectionId",
+        "projectEndpoint",
+        "agentName",
+        "agentVersion",
+        "protocol",
+        "foundryPortalUrl",
+        "enablePaperclipMcp",
+        "companyContextInstructions",
+      ],
+      "input.provider.azureFoundryProfile",
+    );
+    if (profile.protocol !== "responses" && profile.protocol !== "a2a") {
+      throw new NativeExecutionInputError("input.provider.azureFoundryProfile.protocol must be responses or a2a");
+    }
+    if (typeof profile.enablePaperclipMcp !== "boolean") {
+      throw new NativeExecutionInputError("input.provider.azureFoundryProfile.enablePaperclipMcp must be a boolean");
+    }
+    if (
+      typeof provider.maxEstimatedSessionCostUsd !== "number"
+      || !Number.isFinite(provider.maxEstimatedSessionCostUsd)
+      || provider.maxEstimatedSessionCostUsd <= 0
+    ) {
+      throw new NativeExecutionInputError("input.provider.maxEstimatedSessionCostUsd must be a positive finite number");
+    }
+    parsedProvider = {
+      kind: "azure_foundry",
+      model: providerModel,
+      azureFoundryProfile: {
+        profileId: text(profile.profileId, "input.provider.azureFoundryProfile.profileId"),
+        connectionId: text(profile.connectionId, "input.provider.azureFoundryProfile.connectionId"),
+        projectEndpoint: text(profile.projectEndpoint, "input.provider.azureFoundryProfile.projectEndpoint"),
+        agentName: text(profile.agentName, "input.provider.azureFoundryProfile.agentName"),
+        ...(profile.agentVersion !== undefined ? { agentVersion: text(profile.agentVersion, "input.provider.azureFoundryProfile.agentVersion") } : {}),
+        protocol: profile.protocol,
+        ...(profile.foundryPortalUrl !== undefined ? { foundryPortalUrl: text(profile.foundryPortalUrl, "input.provider.azureFoundryProfile.foundryPortalUrl") } : {}),
+        enablePaperclipMcp: profile.enablePaperclipMcp,
+        ...(typeof profile.companyContextInstructions === "string" && profile.companyContextInstructions.length > 0
+          ? { companyContextInstructions: profile.companyContextInstructions }
+          : {}),
+      },
+      maxEstimatedSessionCostUsd: provider.maxEstimatedSessionCostUsd,
+    };
   } else if (provider.kind === "acpx") {
     if (provider.piThinkingLevel !== undefined && (provider.agent !== "pi" || (typeof provider.piThinkingLevel !== "string" || !["off", "low", "high", "max"].includes(provider.piThinkingLevel)))) {
       throw new NativeExecutionInputError("input.provider.piThinkingLevel must be off, low, high, or max and is supported only for Pi");
@@ -631,11 +809,19 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     if (provider.mode !== undefined && !isProviderMode(provider.mode)) {
       throw new NativeExecutionInputError("input.provider.mode must be a bounded nonempty provider mode identifier");
     }
+    const swarmMode = provider.agent === "antigravity" && provider.mode === ANTIGRAVITY_SWARM_PROVIDER_MODE;
+    if (swarmMode !== (provider.swarmRequest !== undefined)) {
+      throw new NativeExecutionInputError("input.provider.swarmRequest is required for, and only for, the Antigravity swarm mode");
+    }
+    if (provider.swarmRequest !== undefined && (typeof provider.swarmRequest !== "string" || provider.swarmRequest.trim().length === 0
+      || provider.swarmRequest.length > NATIVE_SWARM_REQUEST_MAX_CHARS)) {
+      throw new NativeExecutionInputError(`input.provider.swarmRequest must be non-empty text of at most ${NATIVE_SWARM_REQUEST_MAX_CHARS} characters`);
+    }
     if (providerModel === null) {
       throw new NativeExecutionInputError("input.provider.model is required for acpx");
     }
-    if (provider.agent !== "pi" && provider.agent !== "claude" && provider.agent !== "codex" && provider.agent !== "grok" && provider.agent !== "cursor" && provider.agent !== "copilot") {
-      throw new NativeExecutionInputError("input.provider.agent must be pi, claude, codex, grok, cursor, or copilot");
+    if (!isNativeAcpxAgent(provider.agent)) {
+      throw new NativeExecutionInputError("input.provider.agent must name a registered ACPX profile");
     }
     if (isV4) {
       if (provider.permissionMode !== "approve-all" && provider.permissionMode !== "approve-paperclip" && provider.permissionMode !== "approve-reads" && provider.permissionMode !== "deny-all") {
@@ -644,6 +830,9 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     } else if (provider.permissionPolicy !== "interactive") {
       throw new NativeExecutionInputError("input.provider.permissionPolicy must be interactive");
     }
+    const claudeEffort = resolveClaudeEffort(provider.agent, provider.claudeEffort);
+    const grokEffort = resolveGrokEffort(provider.agent, provider.grokEffort);
+    const grokDisableWebSearch = resolveGrokDisableWebSearch(provider.agent, provider.grokDisableWebSearch);
     const profile = record(provider.profile, "input.provider.profile");
     exactKeys(profile, [
       "driverKind",
@@ -660,7 +849,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     if (
       profile.driverKind !== "acpx_runtime"
       || profile.protocolVersion !== 1
-      || profile.acpxVersion !== QUALIFIED_ACPX_VERSION
+      || !isDecodableAcpxVersion(profile.acpxVersion)
       || profile.agent !== provider.agent
       || !isSupportedAcpxProfileVersion(provider.agent, profile.agentProfileVersion)
     ) {
@@ -682,6 +871,10 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
         ? { permissionMode: provider.permissionMode as NativeAcpxPermissionMode }
         : { permissionPolicy: "interactive" as const }),
       ...(provider.mode === undefined ? {} : { mode: provider.mode as string }),
+      ...(provider.swarmRequest === undefined ? {} : { swarmRequest: provider.swarmRequest as string }),
+      ...(claudeEffort === undefined ? {} : { claudeEffort }),
+      ...(grokEffort === undefined ? {} : { grokEffort }),
+      ...(grokDisableWebSearch === undefined ? {} : { grokDisableWebSearch }),
       ...(provider.piThinkingLevel === undefined ? {} : { piThinkingLevel: provider.piThinkingLevel as "off" | "low" | "high" | "max" }),
       profile: {
         driverKind: "acpx_runtime",
@@ -714,6 +907,9 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     if (isV5 && provider.reasoningEffort !== undefined && !["minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(String(provider.reasoningEffort))) {
       throw new NativeExecutionInputError("input.provider.reasoningEffort is unsupported");
     }
+    if (isV5 && provider.webSearch !== undefined && provider.webSearch !== "disabled") {
+      throw new NativeExecutionInputError("input.provider.webSearch must be disabled when specified");
+    }
     parsedProvider = {
       kind: "codex",
       model: providerModel,
@@ -723,6 +919,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
       ...(isV5 && provider.reasoningEffort !== undefined
         ? { reasoningEffort: text(provider.reasoningEffort, "input.provider.reasoningEffort") }
         : {}),
+      ...(isV5 && provider.webSearch === "disabled" ? { webSearch: "disabled" as const } : {}),
     };
   }
   if (!Array.isArray(contract.criteria) || contract.criteria.length === 0) {
@@ -747,6 +944,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
       "request_confirmation",
       "request_checkbox_confirmation",
       "request_item_verdicts",
+      "request_decision_view",
     ].includes(String(response.kind))) {
       throw new NativeExecutionInputError(`input.interactionResponses[${index}].kind is unsupported`);
     }
@@ -786,7 +984,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
       // Recovery must retain those runs, so derive the same bounded model
       // prompt from their task fields instead of making them unrecoverable.
       prompt: text(task.prompt ?? task.description ?? task.title, "input.task.prompt"),
-      workMode: task.workMode as "standard" | "planning" | "ask",
+      workMode: task.workMode as "standard" | "planning" | "ask" | "skill_test",
     },
     workspace: {
       cwd: text(workspace.cwd, "input.workspace.cwd"),
@@ -832,13 +1030,24 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
   const withPermissions = {
     ...withRuntimeContext,
     ...(input.continuationPrompt !== undefined ? { continuationPrompt: nullableText(input.continuationPrompt, "input.continuationPrompt") } : {}),
+    ...(input.resumedTaskPrompt !== undefined ? { resumedTaskPrompt: text(input.resumedTaskPrompt, "input.resumedTaskPrompt") } : {}),
     ...(input.initialCommunicationGuidance !== undefined ? { initialCommunicationGuidance: nullableText(input.initialCommunicationGuidance, "input.initialCommunicationGuidance") } : {}),
     provider: parsedProvider as NativeProviderConfigV4,
   };
   if (!isV5) return { ...withPermissions, schema: NATIVE_EXECUTION_INPUT_SCHEMA_V4 };
+  if (isV10) return {
+    ...withPermissions, schema: NATIVE_EXECUTION_INPUT_SCHEMA_V10, homeMode: input.homeMode as NativeHomeMode,
+    provider: parsedProvider as NativeProviderConfigV10,
+    ...(input.completionSources !== undefined ? { completionSources: parseCompletionSources(input.completionSources) } : {}),
+  };
+  if (isV9) return {
+    ...withPermissions, schema: NATIVE_EXECUTION_INPUT_SCHEMA_V9, homeMode: input.homeMode as NativeHomeMode,
+    provider: parsedProvider as NativeProviderConfigV9,
+    ...(input.completionSources !== undefined ? { completionSources: parseCompletionSources(input.completionSources) } : {}),
+  };
   return {
     ...withPermissions,
-    schema: NATIVE_EXECUTION_INPUT_SCHEMA,
+    ...(isV7 ? { schema: NATIVE_EXECUTION_INPUT_SCHEMA_V7, homeMode: input.homeMode as NativeHomeMode } : { schema: NATIVE_EXECUTION_INPUT_SCHEMA }),
     provider: parsedProvider as NativeProviderConfigV5,
     ...(input.completionSources !== undefined ? { completionSources: parseCompletionSources(input.completionSources) } : {}),
   };
@@ -891,18 +1100,24 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       },
     };
   }
+  // Source references are bound to task.prompt. Keep that text and its
+  // references together if an input supplies both forms.
+  const taskPrompt = options?.resumedSession && "resumedTaskPrompt" in input &&
+    !("completionSources" in input && input.completionSources)
+    ? input.resumedTaskPrompt ?? input.task.prompt
+    : input.task.prompt;
   if (input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V1) {
     return {
       schema: NATIVE_MODEL_ENVELOPE_SCHEMA_V1,
       task: structuredClone(input.task),
-      workspace: input.provider.kind === "claude_managed" || input.provider.kind === "aws_agentcore"
+      workspace: input.provider.kind === "cursor_cloud" || input.provider.kind === "claude_managed" || input.provider.kind === "aws_agentcore"
         ? null
         : { cwd: input.workspace.cwd },
       completionContract: structuredClone(input.completionContract.contract),
       interactionResponses: structuredClone(input.interactionResponses),
     };
   }
-  if (input.schema === NATIVE_EXECUTION_INPUT_SCHEMA || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V6) {
+  if (input.schema === NATIVE_EXECUTION_INPUT_SCHEMA || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V6 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V7 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V8 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V9 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V10) {
     const sourceBinding = input.completionSources;
     const references = sourceBinding?.contractRevision === input.completionContract.contract.revision
       && sourceBinding.promptSha256 === createHash("sha256").update(input.task.prompt).digest("hex")
@@ -916,12 +1131,14 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
         title: input.task.title,
         prompt: !options?.resumedSession && input.initialCommunicationGuidance
           ? `${input.initialCommunicationGuidance}\n\n${input.task.prompt}`
-          : input.task.prompt,
+          : taskPrompt,
         workMode: input.task.workMode,
       },
+      ...(input.provider.kind === "acpx" && "swarmRequest" in input.provider && input.provider.swarmRequest !== undefined
+        ? { swarmRequest: input.provider.swarmRequest } : {}),
       executionMode: input.executionMode,
       planningContext: structuredClone(input.planningContext),
-      workspace: input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V6 || input.provider.kind === "claude_managed" || input.provider.kind === "aws_agentcore" ? null : { cwd: input.workspace.cwd },
+      workspace: input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V6 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V8 || input.provider.kind === "cursor_cloud" || input.provider.kind === "claude_managed" || input.provider.kind === "aws_agentcore" ? null : { cwd: input.workspace.cwd },
       completionContract: {
         ...structuredClone(input.completionContract.contract),
         criteria: input.completionContract.contract.criteria.map((criterion) => {
@@ -940,11 +1157,11 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       ...structuredClone(input.task),
       prompt: !options?.resumedSession && "initialCommunicationGuidance" in input && input.initialCommunicationGuidance
         ? `${input.initialCommunicationGuidance}\n\n${input.task.prompt}`
-        : input.task.prompt,
+        : taskPrompt,
     },
     executionMode: input.executionMode,
     planningContext: structuredClone(input.planningContext),
-    workspace: input.provider.kind === "claude_managed" || input.provider.kind === "aws_agentcore"
+    workspace: input.provider.kind === "cursor_cloud" || input.provider.kind === "claude_managed" || input.provider.kind === "aws_agentcore"
       ? null
       : { cwd: input.workspace.cwd },
     completionContract: structuredClone(input.completionContract.contract),

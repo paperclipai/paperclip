@@ -1,5 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, inArray, like, ne, notInArray, notLike, or, sql } from "drizzle-orm";
+import { types as utilTypes } from "node:util";
+import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
+import {
+  cacheInvalidationBus,
+  installDrizzleTableSettlementHooks,
+  publishCacheInvalidation,
+} from "./cache-invalidation-bus.js";
+import {
+  getUserSecretDefinitionCoverageSummary,
+  listUserSecretDefinitionsWithCoverage,
+} from "./user-secret-coverage.js";
+import { and, desc, eq, inArray, isNull, like, ne, notInArray, notLike, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -9,16 +20,19 @@ import {
   companySecrets,
   companySecretVersions,
   companyMemberships,
+  connectionGrants,
   environments,
   heartbeatRuns,
   issues,
   projects,
   routines,
   secretAccessEvents,
+  toolConnections,
   userSecretDeclarations,
   userSecretDefinitions,
 } from "@paperclipai/db";
 import type {
+  ToolCredentialSecretRef,
   AgentApiKeyScope,
   AgentEnvConfig,
   CompanySecretBindingTarget,
@@ -36,12 +50,17 @@ import type {
   SecretVersionSelector,
 } from "@paperclipai/shared";
 import {
+  agentHarnessType,
   CLASS3_STATIC_LEASE_ALLOWLIST,
   createSecretProviderConfigSchema,
   deriveProjectUrlKey,
+  ENV_VAR_NAME_RE,
   envBindingSchema,
   isUuidLike,
+  looksLikeCredentialToken,
   normalizeAgentUrlKey,
+  SECRET_SHAPED_ACCESS_ALIAS_ERROR,
+  SECRET_SHAPED_ENV_NAME_ERROR,
   secretProviderConfigPayloadSchema,
   secretProviderConfigDiscoveryPreviewSchema,
   updateSecretProviderConfigSchema,
@@ -62,9 +81,16 @@ import type {
   SecretProviderWriteContext,
 } from "../secrets/types.js";
 import { isSecretProviderClientError } from "../secrets/types.js";
+import { isRemoteSecretProviderOutageCause, markRemoteSecretProviderOutage } from "../secrets/remote-provider-outage.js";
 import { authorizationDeniedDetails, authorizationService } from "./authorization.js";
 import { findActiveServerAdapter } from "../adapters/index.js";
+import {
+  listSecretRuntimeBindings, lockSecretRuntimeTargets, removeSecretRuntimeBindings,
+  secretRuntimeTargetKey, type SecretRuntimeBindings,
+} from "./secret-runtime-binding-removal.js";
 import { logActivity } from "./activity-log.js";
+import { retireTailscaleSecret } from "./connectors/tailscale/deletion.js";
+import { isTailscaleNodeState } from "./connectors/tailscale/network.js";
 // Only a `local_encrypted` secret can hold a literal directory path, so only a
 // `local_encrypted` secret can ever name a Codex account-home directory. A
 // create or a rotate that writes a new `local_encrypted` value runs inside
@@ -85,12 +111,54 @@ import {
   withAccountHomeSecretMutationLock,
 } from "@paperclipai/adapter-codex-local/server";
 
-const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+function latestDate(a: Date | null, b: Date | null): Date | null {
+  if (!a) return b;
+  if (!b) return a;
+  return a.getTime() >= b.getTime() ? a : b;
+}
+
+const ENV_KEY_RE = ENV_VAR_NAME_RE;
 const AGENT_ACCESS_CONFIG_PATH_PREFIX = "access.";
 // System consumer id for a durable orphan-sandbox teardown. The cleanup sweep
 // resolves the recorded connection secret under this id so the audit trail
 // marks the read as an orphan-sandbox teardown, not a normal environment read.
 export const SANDBOX_CLEANUP_CONSUMER_ID = "environment-sandbox-cleanup";
+
+export type SecretSystemPurpose = "tailscale_network" | "connection_oauth";
+
+export const CONNECTION_OAUTH_TOKEN_CONFIG_PATHS = ["oauth.access_token", "oauth.refresh_token"] as const;
+const CONNECTION_SYSTEM_CONSUMER_IDS: ReadonlySet<string> = new Set(["workspace-git-credential"]);
+
+function connectionCredentialRefsMatch(
+  refs: typeof toolConnections.credentialSecretRefs | typeof connectionGrants.credentialSecretRefs,
+  secretIds: readonly string[],
+  configPaths?: readonly string[],
+) {
+  const ids = sql.join(secretIds.map((id) => sql`${id}`), sql`, `);
+  const pathFilter = configPaths
+    ? sql` and ref->>'configPath' in (${sql.join(configPaths.map((path) => sql`${path}`), sql`, `)})`
+    : sql``;
+  return sql`exists (select 1 from jsonb_array_elements(${refs}) as ref where ref->>'secretId' in (${ids})${pathFilter})`;
+}
+
+type ResolutionConsumer = { consumerType: string; consumerId: string } | undefined;
+
+function isConnectionConsumer(consumer: { consumerType: string; consumerId: string }): boolean {
+  return consumer.consumerType === "tool_connection" ||
+    (consumer.consumerType === "system" && CONNECTION_SYSTEM_CONSUMER_IDS.has(consumer.consumerId));
+}
+
+export function systemPurposeAllowsResolution(
+  secretPurpose: string | null,
+  requestedPurpose: SecretSystemPurpose | null,
+  consumers: ReadonlyArray<ResolutionConsumer>,
+): boolean {
+  if (secretPurpose === requestedPurpose) return true;
+  if (secretPurpose !== "connection_oauth" || requestedPurpose !== null) return false;
+  const present = consumers.filter((consumer): consumer is NonNullable<ResolutionConsumer> => consumer !== undefined);
+  return present.length > 0 && present.every(isConnectionConsumer);
+}
+
 // System consumer id for a device-login account-home secret check. A device
 // login resolves a pre-existing secret's value under this id, so the audit
 // trail marks the read as a same-account idempotency check, not a normal
@@ -279,7 +347,7 @@ export interface ClaudeOAuthBindingInvariantDecision {
 export function assertClaudeOAuthBindingInvariant(
   input: ClaudeOAuthBindingInvariantInput,
 ): ClaudeOAuthBindingInvariantDecision {
-  const isClaudeLocal = input.adapterType === CLAUDE_LOCAL_ADAPTER_TYPE;
+  const isClaudeLocal = agentHarnessType(input.adapterType ?? "", asRecord(input.nextConfig) ?? {}) === CLAUDE_LOCAL_ADAPTER_TYPE;
   const nextIsFixed = hasFixedClaudeOAuthBinding(input.nextConfig);
   const priorIsFixed = hasFixedClaudeOAuthBinding(input.priorConfig);
 
@@ -346,7 +414,8 @@ function remoteProviderHttpError(error: unknown, context: {
       },
       "remote secret provider request failed",
     );
-    return new HttpError(error.status, error.message, safeRemoteProviderErrorDetails(error, context));
+    const httpError = new HttpError(error.status, error.message, safeRemoteProviderErrorDetails(error, context));
+    return isRemoteSecretProviderOutageCause(error) ? markRemoteSecretProviderOutage(httpError) : httpError;
   }
   if (error instanceof HttpError) return error;
   logger.warn(
@@ -504,7 +573,7 @@ function safeRemoteProviderErrorDetails(
       if (context.operation === "secret.create") {
         details.requiredCapability = "secretsmanager:CreateSecret";
         details.actionableMessage =
-          "AWS managed secret creation needs secretsmanager:CreateSecret in the selected region for this provider vault. If the vault config uses a KMS key, the runtime credentials also need KMS write permissions for that key.";
+          "Ensure the Paperclip server runtime can resolve valid AWS credentials, then grant them secretsmanager:CreateSecret in the selected region for this provider vault. If the vault config uses a KMS key, those credentials also need KMS write permissions for that key.";
         details.safeAlternative =
           "If the secret already exists in AWS, link it as an external reference instead of creating a Paperclip-managed value.";
       } else if (context.operation === "secret.rotate") {
@@ -639,15 +708,20 @@ type SecretConsumerContext = {
   allowedBindingIds?: string[] | null;
 };
 
+const UNATTRIBUTED_SECRET_READ: SecretConsumerContext = { consumerType: "system", consumerId: "system", actorType: "system" };
+
 type SecretBindingContext = Omit<SecretConsumerContext, "consumerType"> & {
   consumerType: SecretBindingTargetType;
 };
+
+type InstanceSecretOwner = { pluginId: string } & ({ agentId: string; projectId?: never } | { projectId: string; agentId?: never });
+type InstanceSecretScope = InstanceSecretOwner & { companyId: string };
 
 type SecretResolutionOptions = {
   bindingContext?: SecretBindingContext;
   accessContext?: SecretConsumerContext;
   allowUserSecretScope?: boolean;
-  instanceOwner?: { agentId: string; pluginId: string };
+  instanceOwner?: InstanceSecretOwner;
 };
 
 export type AgentSecretReadContext = {
@@ -740,6 +814,7 @@ type SecretResolutionErrorCode =
   | "secret_deleted"
   | "secret_inactive"
   | "secret_scope_invalid"
+  | "secret_system_only"
   | "responsible_user_missing"
   | "user_secret_definition_missing"
   | "user_secret_definition_inactive"
@@ -840,6 +915,7 @@ function secretResolutionErrorCode(error: unknown): SecretResolutionErrorCode {
       case "binding_missing":
       case "secret_deleted":
       case "secret_inactive":
+      case "secret_system_only":
       case "version_missing":
       case "version_inactive":
       case "provider_error":
@@ -870,6 +946,32 @@ function secretResolutionErrorCode(error: unknown): SecretResolutionErrorCode {
   return "provider_error";
 }
 
+const RESERVED_INTERNAL_USER_SECRET_KEY_RE = /^(?:tool_app\.|tool_oauth\.|ai_[0-9a-f]{8}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{12}$)/i;
+
+export function assertBindableUserSecretKey(key: string) {
+  if (RESERVED_INTERNAL_USER_SECRET_KEY_RE.test(key.trim())) {
+    throw unprocessable(`Reserved internal user secret key cannot be bound: ${key}`);
+  }
+}
+
+function assertSafeEnvName(key: string) {
+  if (looksLikeCredentialToken(key)) {
+    throw unprocessable(SECRET_SHAPED_ENV_NAME_ERROR);
+  }
+  if (!ENV_KEY_RE.test(key)) {
+    throw unprocessable(`Invalid environment variable name: ${key}`);
+  }
+}
+
+function assertSafeAccessAlias(alias: string) {
+  if (looksLikeCredentialToken(alias)) {
+    throw unprocessable(SECRET_SHAPED_ACCESS_ALIAS_ERROR);
+  }
+  if (!ENV_KEY_RE.test(alias)) {
+    throw unprocessable(`Invalid agent secret access alias: ${alias || "(empty)"}`);
+  }
+}
+
 function assertSecretBindingConfigPath(input: {
   targetType: SecretBindingTargetType;
   configPath: string;
@@ -879,9 +981,7 @@ function assertSecretBindingConfigPath(input: {
     throw unprocessable("API-only secret access bindings must target an agent");
   }
   const alias = input.configPath.slice(AGENT_ACCESS_CONFIG_PATH_PREFIX.length);
-  if (!ENV_KEY_RE.test(alias)) {
-    throw unprocessable(`Invalid agent secret access alias: ${alias || "(empty)"}`);
-  }
+  assertSafeAccessAlias(alias);
 }
 
 function missingUserSecretDefinitionRuntimeBinding(
@@ -966,8 +1066,178 @@ function assertSelectableProviderConfig(config: {
   }
 }
 
+export type RemoveSecretOptions = {
+  /** Check access to affected settings in the claim transaction. Omit during cleanup to retain runtime-bound secrets. */
+  authorizeRuntimeRemoval?: (db: Db | DbTransaction, bindings: SecretRuntimeBindings) => Promise<void>;
+  /** Runs after the secret is marked deleted and before its row is removed. */
+  beforeDelete?: (secret: typeof companySecrets.$inferSelect) => Promise<void>;
+  expectedVersion?: number;
+  protectConnectionSignIn?: boolean;
+};
+
+const RUNTIME_TARGETS_CHANGED = new Error("Secret runtime targets changed during removal");
+const SECRET_READ_CACHE_TTL_MS = 15_000;
+const MAX_SECRET_VERSION_CACHE_ENTRIES = 512;
+const MAX_SECRET_BINDING_CACHE_ENTRIES = 1024;
+const MAX_SECRET_BY_NAME_CACHE_ENTRIES = 1024;
+const SECRET_READ_CACHE_MUTATION_TABLES = new Set<unknown>([
+  companySecrets,
+  companySecretVersions,
+  companySecretBindings,
+  companySecretProviderConfigs,
+]);
+
+type CachedSecretVersionEntry = {
+  companyId: string;
+  secret: typeof companySecrets.$inferSelect;
+  version: typeof companySecretVersions.$inferSelect | null;
+  expiresAtMs: number;
+  peerEpoch: number;
+};
+
+type CachedSecretBindingEntry = {
+  companyId: string;
+  binding: typeof companySecretBindings.$inferSelect;
+  expiresAtMs: number;
+  peerEpoch: number;
+};
+
+type CachedSecretByNameEntry = {
+  companyId: string;
+  secret: typeof companySecrets.$inferSelect | null;
+  expiresAtMs: number;
+  peerEpoch: number;
+};
+
+type InFlightSecretByNameEntry = {
+  promise: Promise<typeof companySecrets.$inferSelect | null>;
+  version: number;
+  peerEpoch: number;
+};
+
+type SecretReadCacheState = {
+  version: number;
+  secretVersions: Map<string, CachedSecretVersionEntry>;
+  bindings: Map<string, CachedSecretBindingEntry>;
+  byName: Map<string, CachedSecretByNameEntry>;
+  byNameInFlight: Map<string, InFlightSecretByNameEntry>;
+};
+
+let globalSecretReadCachePeerEpoch = 0;
+const secretReadCaches = new WeakMap<object, SecretReadCacheState>();
+const hookedSecretReadCacheDbs = new WeakSet<object>();
+
+cacheInvalidationBus.subscribe(
+  "company_secrets",
+  () => {
+    globalSecretReadCachePeerEpoch += 1;
+  },
+  { includeLocal: false },
+);
+
+function isCacheableDrizzleDbHandle(db: unknown): boolean {
+  if (!db || typeof db !== "object" || utilTypes.isProxy(db)) return false;
+  try {
+    if (!Object.isExtensible(db)) return false;
+    if (typeof (db as { rollback?: unknown }).rollback === "function") return false;
+    if (!Object.prototype.hasOwnProperty.call(db, "$client")) return false;
+    const candidate = db as Record<string, unknown>;
+    for (const method of ["insert", "update", "delete", "transaction"] as const) {
+      const fn = candidate[method];
+      if (typeof fn !== "function" || "mock" in fn) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function invalidateSecretReadCacheState(cache: SecretReadCacheState, companyId?: string): void {
+  cache.version += 1;
+  if (!companyId) {
+    cache.secretVersions.clear();
+    cache.bindings.clear();
+    cache.byName.clear();
+    cache.byNameInFlight.clear();
+    return;
+  }
+  for (const [key, entry] of cache.secretVersions) {
+    if (entry.companyId === companyId) cache.secretVersions.delete(key);
+  }
+  for (const [key, entry] of cache.bindings) {
+    if (entry.companyId === companyId) cache.bindings.delete(key);
+  }
+  for (const [key, entry] of cache.byName) {
+    if (entry.companyId === companyId) cache.byName.delete(key);
+  }
+  const companyPrefix = `${companyId}:`;
+  for (const key of cache.byNameInFlight.keys()) {
+    if (key.startsWith(companyPrefix)) cache.byNameInFlight.delete(key);
+  }
+}
+
+function getSecretReadCache(db: Db | DbTransaction): SecretReadCacheState | null {
+  if (!isCacheableDrizzleDbHandle(db)) {
+    return null;
+  }
+  let cache = secretReadCaches.get(db);
+  if (!cache) {
+    cache = {
+      version: 0,
+      secretVersions: new Map(),
+      bindings: new Map(),
+      byName: new Map(),
+      byNameInFlight: new Map(),
+    };
+    secretReadCaches.set(db, cache);
+    const cacheRef = cache;
+    installDrizzleTableSettlementHooks(db, {
+      watchedTables: SECRET_READ_CACHE_MUTATION_TABLES,
+      hookedDbs: hookedSecretReadCacheDbs,
+      onSettled: (hint) => {
+        invalidateSecretReadCacheState(cacheRef, hint.companyId);
+        publishCacheInvalidation({
+          scope: "company_secrets",
+          ...(hint.companyId ? { companyId: hint.companyId } : {}),
+          ...(hint.reason ? { reason: hint.reason } : {}),
+        });
+      },
+    });
+  }
+  return cache;
+}
+
+function setBoundedLruEntry<V>(map: Map<string, V>, key: string, value: V, maxEntries: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, value);
+}
+
+const secretServiceCache = new WeakMap<object, ReturnType<typeof createSecretService>>();
+
 export function secretService(db: Db | DbTransaction) {
+  if (db && typeof db === "object") {
+    const cached = secretServiceCache.get(db);
+    if (cached) return cached;
+    const created = createSecretService(db);
+    secretServiceCache.set(db, created);
+    return created;
+  }
+  return createSecretService(db);
+}
+
+function createSecretService(db: Db | DbTransaction) {
   const authorization = authorizationService(db);
+  // Install Drizzle write hooks eagerly for real non-Proxy Db handles so a
+  // fresh replica publishes peer invalidations even if its first secret
+  // operation is a write (e.g. updateProviderConfig / disableProviderConfig)
+  // before any secret read. Proxy/mock/transactional handles return null
+  // without accessing any properties.
+  const readCache = getSecretReadCache(db);
 
   type NormalizeEnvOptions = {
     strictMode?: boolean;
@@ -979,25 +1249,81 @@ export function secretService(db: Db | DbTransaction) {
     actor?: { userId?: string | null; agentId?: string | null };
   };
 
-  async function getById(id: string, source: Pick<Db | DbTransaction, "select"> = db) {
-    return source
+  async function getById(id: string, source: Pick<Db | DbTransaction, "select"> = db, lock?: "key share") {
+    const query = source
       .select()
       .from(companySecrets)
-      .where(eq(companySecrets.id, id))
-      .then((rows) => rows[0] ?? null);
+      .where(eq(companySecrets.id, id));
+    const [secret] = await (lock ? query.for(lock) : query);
+    return secret ?? null;
   }
 
-  async function getByName(companyId: string, name: string) {
+  async function getByNameUncached(companyId: string, name: string) {
     return db
       .select()
       .from(companySecrets)
       .where(and(
         eq(companySecrets.companyId, companyId),
         eq(companySecrets.scope, "company"),
+        isNull(companySecrets.systemPurpose),
         eq(companySecrets.name, name),
         ne(companySecrets.status, "deleted"),
       ))
       .then((rows) => rows[0] ?? null);
+  }
+
+  async function getByName(companyId: string, name: string) {
+    if (!readCache) {
+      return getByNameUncached(companyId, name);
+    }
+    const cacheKey = `${companyId}:${name}`;
+    const nowMs = Date.now();
+    const cached = readCache.byName.get(cacheKey);
+    if (cached) {
+      if (cached.peerEpoch === globalSecretReadCachePeerEpoch && cached.expiresAtMs > nowMs) {
+        readCache.byName.delete(cacheKey);
+        readCache.byName.set(cacheKey, cached);
+        return cached.secret ? { ...cached.secret } : null;
+      }
+      readCache.byName.delete(cacheKey);
+    }
+    const readVersion = readCache.version;
+    const readPeerEpoch = globalSecretReadCachePeerEpoch;
+    const inFlight = readCache.byNameInFlight.get(cacheKey);
+    if (inFlight) {
+      if (inFlight.version === readVersion && inFlight.peerEpoch === readPeerEpoch) {
+        const resolved = await inFlight.promise;
+        return resolved ? { ...resolved } : null;
+      }
+      readCache.byNameInFlight.delete(cacheKey);
+    }
+    let flightEntry: InFlightSecretByNameEntry;
+    const pending = getByNameUncached(companyId, name)
+      .then((row) => {
+        if (readCache.version === readVersion && globalSecretReadCachePeerEpoch === readPeerEpoch) {
+          setBoundedLruEntry(
+            readCache.byName,
+            cacheKey,
+            {
+              companyId,
+              secret: row ? { ...row } : null,
+              expiresAtMs: Date.now() + SECRET_READ_CACHE_TTL_MS,
+              peerEpoch: readPeerEpoch,
+            },
+            MAX_SECRET_BY_NAME_CACHE_ENTRIES,
+          );
+        }
+        return row;
+      })
+      .finally(() => {
+        if (readCache.byNameInFlight.get(cacheKey) === flightEntry) {
+          readCache.byNameInFlight.delete(cacheKey);
+        }
+      });
+    flightEntry = { promise: pending, version: readVersion, peerEpoch: readPeerEpoch };
+    readCache.byNameInFlight.set(cacheKey, flightEntry);
+    const resolved = await pending;
+    return resolved ? { ...resolved } : null;
   }
 
   async function getByKey(companyId: string, key: string) {
@@ -1008,6 +1334,7 @@ export function secretService(db: Db | DbTransaction) {
         eq(companySecrets.companyId, companyId),
         eq(companySecrets.key, key),
         eq(companySecrets.scope, "company"),
+        isNull(companySecrets.systemPurpose),
         ne(companySecrets.status, "deleted"),
       ))
       .then((rows) => rows[0] ?? null);
@@ -1064,6 +1391,65 @@ export function secretService(db: Db | DbTransaction) {
     return definition;
   }
 
+  async function getSecretWithVersion(
+    secretId: string,
+    version: number | "latest",
+    source: Pick<Db | DbTransaction, "select"> = db,
+  ) {
+    const useCache = source === db && readCache !== null;
+    const cacheKey = useCache ? `${secretId.toLowerCase()}\0${version === "latest" ? "latest" : String(version)}` : "";
+    const now = useCache ? Date.now() : 0;
+    if (useCache) {
+      const cached = readCache.secretVersions.get(cacheKey);
+      if (cached) {
+        if (cached.expiresAtMs > now && cached.peerEpoch === globalSecretReadCachePeerEpoch) {
+          readCache.secretVersions.delete(cacheKey);
+          readCache.secretVersions.set(cacheKey, cached);
+          return {
+            secret: { ...cached.secret },
+            version: cached.version ? { ...cached.version } : null,
+          };
+        }
+        readCache.secretVersions.delete(cacheKey);
+      }
+    }
+    const cacheVersion = useCache ? readCache.version : 0;
+    const peerEpoch = useCache ? globalSecretReadCachePeerEpoch : 0;
+    const versionCondition = version === "latest"
+      ? eq(companySecretVersions.version, companySecrets.latestVersion)
+      : eq(companySecretVersions.version, version);
+    const [row] = await source
+      .select({ secret: companySecrets, version: companySecretVersions })
+      .from(companySecrets)
+      .leftJoin(
+        companySecretVersions,
+        and(eq(companySecretVersions.secretId, companySecrets.id), versionCondition),
+      )
+      .where(eq(companySecrets.id, secretId));
+    if (
+      useCache &&
+      row &&
+      row.secret.status === "active" &&
+      (!row.version || (row.version.status !== "disabled" && row.version.status !== "destroyed" && !row.version.revokedAt)) &&
+      readCache.version === cacheVersion &&
+      globalSecretReadCachePeerEpoch === peerEpoch
+    ) {
+      setBoundedLruEntry(
+        readCache.secretVersions,
+        cacheKey,
+        {
+          companyId: row.secret.companyId,
+          secret: { ...row.secret },
+          version: row.version ? { ...row.version } : null,
+          expiresAtMs: Date.now() + SECRET_READ_CACHE_TTL_MS,
+          peerEpoch,
+        },
+        MAX_SECRET_VERSION_CACHE_ENTRIES,
+      );
+    }
+    return row ?? null;
+  }
+
   async function getUserSecretValue(input: {
     companyId: string;
     ownerUserId: string;
@@ -1080,6 +1466,32 @@ export function secretService(db: Db | DbTransaction) {
         ne(companySecrets.status, "deleted"),
       ))
       .then((rows) => rows[0] ?? null);
+  }
+
+  async function getUserSecretValueWithVersion(input: {
+    companyId: string;
+    ownerUserId: string;
+    definitionId: string;
+    version: number | "latest";
+  }) {
+    const versionCondition = input.version === "latest"
+      ? eq(companySecretVersions.version, companySecrets.latestVersion)
+      : eq(companySecretVersions.version, input.version);
+    const [row] = await db
+      .select({ secret: companySecrets, version: companySecretVersions })
+      .from(companySecrets)
+      .leftJoin(
+        companySecretVersions,
+        and(eq(companySecretVersions.secretId, companySecrets.id), versionCondition),
+      )
+      .where(and(
+        eq(companySecrets.companyId, input.companyId),
+        eq(companySecrets.scope, "user"),
+        eq(companySecrets.ownerUserId, input.ownerUserId),
+        eq(companySecrets.userSecretDefinitionId, input.definitionId),
+        ne(companySecrets.status, "deleted"),
+      ));
+    return row ?? null;
   }
 
   async function getUserSecretValueById(companyId: string, ownerUserId: string, secretId: string) {
@@ -1113,7 +1525,24 @@ export function secretService(db: Db | DbTransaction) {
     consumerId: string;
     configPath: string;
   }) {
-    return db
+    const useCache = readCache !== null;
+    const cacheKey = useCache
+      ? `${input.companyId}\0${input.secretId.toLowerCase()}\0${input.consumerType}\0${input.consumerId}\0${input.configPath}`
+      : "";
+    if (useCache) {
+      const cached = readCache.bindings.get(cacheKey);
+      if (cached) {
+        if (cached.expiresAtMs > Date.now() && cached.peerEpoch === globalSecretReadCachePeerEpoch) {
+          readCache.bindings.delete(cacheKey);
+          readCache.bindings.set(cacheKey, cached);
+          return { ...cached.binding };
+        }
+        readCache.bindings.delete(cacheKey);
+      }
+    }
+    const cacheVersion = useCache ? readCache.version : 0;
+    const peerEpoch = useCache ? globalSecretReadCachePeerEpoch : 0;
+    const binding = await db
       .select()
       .from(companySecretBindings)
       .where(
@@ -1126,24 +1555,58 @@ export function secretService(db: Db | DbTransaction) {
         ),
       )
       .then((rows) => rows[0] ?? null);
+    if (
+      useCache &&
+      binding &&
+      readCache.version === cacheVersion &&
+      globalSecretReadCachePeerEpoch === peerEpoch
+    ) {
+      setBoundedLruEntry(
+        readCache.bindings,
+        cacheKey,
+        {
+          companyId: binding.companyId,
+          binding: { ...binding },
+          expiresAtMs: Date.now() + SECRET_READ_CACHE_TTL_MS,
+          peerEpoch,
+        },
+        MAX_SECRET_BINDING_CACHE_ENTRIES,
+      );
+    }
+    return binding;
   }
+
+  type SecretAccessEventInsert = typeof secretAccessEvents.$inferInsert;
+
+  type PreloadedSecretResolution = {
+    secret?: typeof companySecrets.$inferSelect | null;
+    secretLoaded?: boolean;
+    version?: typeof companySecretVersions.$inferSelect | null;
+    versionLoaded?: boolean;
+    binding?: typeof companySecretBindings.$inferSelect | null;
+    bindingLoaded?: boolean;
+    accessEventBatch?: SecretAccessEventInsert[];
+  };
 
   async function assertBindingContext(
     companyId: string,
     secretId: string,
     context: SecretBindingContext | undefined,
+    preloaded?: { loaded: boolean; binding: typeof companySecretBindings.$inferSelect | null },
   ) {
     if (!context) return null;
     if (!context.configPath) {
       throw unprocessable("Secret resolution requires a binding config path", { code: "binding_missing" });
     }
-    const binding = await getBinding({
-      companyId,
-      secretId,
-      consumerType: context.consumerType,
-      consumerId: context.consumerId,
-      configPath: context.configPath,
-    });
+    const binding = preloaded?.loaded
+      ? preloaded.binding
+      : await getBinding({
+          companyId,
+          secretId,
+          consumerType: context.consumerType,
+          consumerId: context.consumerId,
+          configPath: context.configPath,
+        });
     if (!binding) {
       throw unprocessable(
         `Secret is not bound to ${context.consumerType}:${context.consumerId} at ${context.configPath}`,
@@ -1168,7 +1631,7 @@ export function secretService(db: Db | DbTransaction) {
     return binding;
   }
 
-  async function recordAccessEvent(input: {
+  function buildAccessEventRow(input: {
     companyId: string;
     secretId: string;
     userSecretDefinitionId?: string | null;
@@ -1181,9 +1644,9 @@ export function secretService(db: Db | DbTransaction) {
     credentialSubjectId?: string | null;
     outcome: "success" | "failure";
     errorCode?: string | null;
-  }) {
-    if (!input.context) return;
-    await db.insert(secretAccessEvents).values({
+  }): SecretAccessEventInsert | null {
+    if (!input.context) return null;
+    return {
       companyId: input.companyId,
       secretId: input.secretId,
       userSecretDefinitionId: input.userSecretDefinitionId ?? null,
@@ -1204,7 +1667,36 @@ export function secretService(db: Db | DbTransaction) {
       pluginId: input.context.pluginId ?? null,
       outcome: input.outcome,
       errorCode: input.errorCode ?? null,
-    });
+    };
+  }
+
+  function normalizeUuidKey(id: string): string {
+    return id.toLowerCase();
+  }
+
+  async function flushAccessEventBatch(batch: SecretAccessEventInsert[]) {
+    if (batch.length === 0) return;
+    try {
+      await db.insert(secretAccessEvents).values(batch);
+    } catch {
+      if (batch.length === 1) return;
+      await Promise.all(
+        batch.map((row) => db.insert(secretAccessEvents).values(row).catch(() => undefined)),
+      );
+    }
+  }
+
+  async function recordAccessEvent(
+    input: Parameters<typeof buildAccessEventRow>[0],
+    batch?: SecretAccessEventInsert[],
+  ) {
+    const row = buildAccessEventRow(input);
+    if (!row) return;
+    if (batch) {
+      batch.push(row);
+      return;
+    }
+    await db.insert(secretAccessEvents).values(row);
   }
 
   async function assertSecretInCompany(
@@ -1212,12 +1704,111 @@ export function secretService(db: Db | DbTransaction) {
     secretId: string,
     source: Pick<Db | DbTransaction, "select"> = db,
   ) {
-    const secret = await getById(secretId, source);
-    if (!secret) throw notFound("Secret not found");
-    if (secret.status === "deleted") throw notFound("Secret not found");
-    if (secret.companyId !== companyId) throw unprocessable("Secret must belong to same company");
-    if (secret.scope !== "company") throw unprocessable("Secret references require company-scoped secrets");
+    const [secret] = await assertSecretsBindable(companyId, [secretId], source);
     return secret;
+  }
+
+  async function assertSecretsBindable(
+    companyId: string,
+    secretIds: string[],
+    source: Pick<Db | DbTransaction, "select"> = db,
+    lock?: "key share",
+  ) {
+    if (secretIds.length === 0) return [];
+    const uniqueIds = [...new Set(secretIds)];
+    const query = source
+      .select()
+      .from(companySecrets)
+      .where(inArray(companySecrets.id, uniqueIds));
+    const rows = await (lock ? query.orderBy(companySecrets.id).for(lock) : query);
+    const byId = new Map(rows.map((row) => [normalizeUuidKey(row.id), row]));
+    const secrets = [];
+    for (const secretId of secretIds) {
+      const secret = byId.get(normalizeUuidKey(secretId)) ?? null;
+      if (!secret) throw notFound("Secret not found");
+      if (secret.status === "deleted") throw notFound("Secret not found");
+      if (secret.companyId !== companyId) throw unprocessable("Secret must belong to same company");
+      if (secret.scope !== "company") throw unprocessable("Secret references require company-scoped secrets");
+      if (secret.systemPurpose) throw forbidden("System-owned secrets cannot be bound to agent or environment credentials");
+      secrets.push(secret);
+    }
+    await assertNoConnectionOAuthTokens(companyId, secretIds, source);
+    return secrets;
+  }
+
+  /**
+   * A connection's sign-in token may be read without a binding only by that
+   * connection. Tagged tokens are already held to this by their system purpose;
+   * this covers tokens that predate the tag.
+   */
+  async function assertNoContextFreeConnectionTokenRead(
+    companyId: string,
+    secret: { id: string; systemPurpose?: string | null },
+    bindingContext: unknown,
+    accessContext: { consumerType: string; consumerId: string } | null | undefined,
+  ) {
+    if (secret.systemPurpose || bindingContext || accessContext?.consumerType !== "system") return;
+    if (isConnectionConsumer(accessContext)) return;
+    if ((await findConnectionOAuthTokenSecretIds(companyId, [secret.id])).size > 0) {
+      throw forbidden("Connection sign-in tokens are used only by their connection", { code: "secret_connection_oauth" });
+    }
+  }
+
+  // A release without the label can create connection tokens while a deploy
+  // overlaps; the first read by this release labels them.
+  async function labelUnlabelledConnectionToken(
+    companyId: string,
+    secret: { id: string; scope: string; systemPurpose?: string | null },
+    accessContext: { consumerType: string; consumerId: string; configPath?: string | null } | null | undefined,
+  ) {
+    if (secret.systemPurpose || secret.scope !== "company" || !accessContext || !isConnectionConsumer(accessContext)) return;
+    if (!(CONNECTION_OAUTH_TOKEN_CONFIG_PATHS as readonly string[]).includes(accessContext.configPath ?? "")) return;
+    if ((await findConnectionOAuthTokenSecretIds(companyId, [secret.id])).size === 0) return;
+    await db.update(companySecrets).set({ systemPurpose: "connection_oauth" }).where(and(
+      eq(companySecrets.id, secret.id), eq(companySecrets.companyId, companyId), isNull(companySecrets.systemPurpose),
+    ));
+  }
+
+  async function assertNoConnectionOAuthTokens(
+    companyId: string,
+    secretIds: string[],
+    source: Pick<Db | DbTransaction, "select"> = db,
+  ) {
+    if ((await findConnectionOAuthTokenSecretIds(companyId, secretIds, source)).size > 0) {
+      throw forbidden("Connection sign-in tokens cannot be bound to agent or environment credentials", {
+        code: "secret_connection_oauth",
+      });
+    }
+  }
+
+  async function findConnectionOAuthTokenSecretIds(
+    companyId: string,
+    secretIds: string[],
+    source: Pick<Db | DbTransaction, "select"> = db,
+  ): Promise<Set<string>> {
+    const ids = [...new Set(secretIds)];
+    const found = new Set<string>();
+    if (ids.length === 0) return found;
+    const paths: readonly string[] = CONNECTION_OAUTH_TOKEN_CONFIG_PATHS;
+    const collect = (rows: Array<{ refs: ToolCredentialSecretRef[] }>) => {
+      for (const row of rows) {
+        for (const ref of row.refs) {
+          if (ids.includes(ref.secretId) && paths.includes(ref.configPath)) found.add(ref.secretId);
+        }
+      }
+    };
+    collect(await source.select({ refs: toolConnections.credentialSecretRefs }).from(toolConnections)
+      .where(and(eq(toolConnections.companyId, companyId),
+        connectionCredentialRefsMatch(toolConnections.credentialSecretRefs, ids, CONNECTION_OAUTH_TOKEN_CONFIG_PATHS))));
+    collect(await source.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants)
+      .where(and(eq(connectionGrants.companyId, companyId),
+        connectionCredentialRefsMatch(connectionGrants.credentialSecretRefs, ids, CONNECTION_OAUTH_TOKEN_CONFIG_PATHS))));
+    return found;
+  }
+
+  async function lockCompanySecretsForBindings(executor: SecretBindingDb, companyId: string, refs: Array<{ secretId: string }>) {
+    const secretIds = [...new Set(refs.map((ref) => ref.secretId))].sort();
+    await assertSecretsBindable(companyId, secretIds, executor, "key share");
   }
 
   async function getProviderConfigById(id: string) {
@@ -1354,14 +1945,55 @@ export function secretService(db: Db | DbTransaction) {
     secretId: string,
     version: number | "latest",
     options?: SecretResolutionOptions,
+    readOnlyEnvironmentInspection = false,
+    preloaded?: PreloadedSecretResolution,
+    systemPurpose?: SecretSystemPurpose,
   ): Promise<RuntimeSecretResolution> {
     const bindingContext = options?.bindingContext;
     const accessContext = options?.accessContext ?? bindingContext;
-    const secret = await getById(secretId);
+    let secret: typeof companySecrets.$inferSelect | null;
+    let joinedVersion: typeof companySecretVersions.$inferSelect | null = null;
+    let joinedVersionLoaded = false;
+    let prefetchedBindingResult: PromiseSettledResult<typeof companySecretBindings.$inferSelect | null> | null = null;
+    const shouldPrefetchBinding = Boolean(
+      !preloaded?.bindingLoaded
+      && bindingContext?.configPath
+      && !preloaded?.secretLoaded
+      && !(preloaded?.secret && normalizeUuidKey(preloaded.secret.id) === normalizeUuidKey(secretId)),
+    );
+    if (preloaded?.secretLoaded) {
+      secret = preloaded.secret && normalizeUuidKey(preloaded.secret.id) === normalizeUuidKey(secretId)
+        ? preloaded.secret
+        : null;
+    } else if (preloaded?.secret && normalizeUuidKey(preloaded.secret.id) === normalizeUuidKey(secretId)) {
+      secret = preloaded.secret;
+    } else if (shouldPrefetchBinding) {
+      const [loadedResult, bindingResult] = await Promise.allSettled([
+        getSecretWithVersion(secretId, version),
+        getBinding({
+          companyId,
+          secretId,
+          consumerType: bindingContext!.consumerType,
+          consumerId: bindingContext!.consumerId,
+          configPath: bindingContext!.configPath!,
+        }),
+      ]);
+      if (loadedResult.status === "rejected") throw loadedResult.reason;
+      secret = loadedResult.value?.secret ?? null;
+      joinedVersion = loadedResult.value?.version ?? null;
+      joinedVersionLoaded = true;
+      prefetchedBindingResult = bindingResult;
+    } else {
+      const loaded = await getSecretWithVersion(secretId, version);
+      secret = loaded?.secret ?? null;
+      joinedVersion = loaded?.version ?? null;
+      joinedVersionLoaded = true;
+    }
     if (!secret) throw notFound("Secret not found");
     if (secret.companyId !== companyId) throw unprocessable("Secret must belong to same company");
     const instanceOwned = secret.scope === "instance" && options?.instanceOwner &&
-      secret.ownerAgentId === options.instanceOwner.agentId && secret.ownerPluginId === options.instanceOwner.pluginId;
+      secret.ownerAgentId === (options.instanceOwner.agentId ?? null) &&
+      secret.ownerProjectId === (options.instanceOwner.projectId ?? null) && secret.ownerPluginId === options.instanceOwner.pluginId;
     if (secret.scope !== "company" && !(secret.scope === "user" && options?.allowUserSecretScope) && !instanceOwned) {
       throw unprocessable("User-scoped secrets must be resolved through user secret declarations", {
         code: "secret_scope_invalid",
@@ -1370,6 +2002,7 @@ export function secretService(db: Db | DbTransaction) {
     const resolvedVersion = version === "latest" ? secret.latestVersion : version;
     const providerId = secret.provider as SecretProvider;
     const configPath = accessContext?.configPath ?? null;
+    const accessEventBatch = preloaded?.accessEventBatch;
     try {
       if (secret.status === "deleted") {
         throw new HttpError(404, "Secret not found", { code: "secret_deleted" });
@@ -1377,8 +2010,35 @@ export function secretService(db: Db | DbTransaction) {
       if (secret.status !== "active") {
         throw unprocessable("Secret is not active", { code: "secret_inactive" });
       }
-      const binding = await assertBindingContext(companyId, secret.id, bindingContext);
-      const versionRow = await getSecretVersion(secret.id, resolvedVersion);
+      if (!systemPurposeAllowsResolution(secret.systemPurpose ?? null, systemPurpose ?? null, [
+        bindingContext,
+        accessContext,
+      ])) {
+        throw forbidden("System-owned secrets require their server-only consumer", { code: "secret_system_only" });
+      }
+      const trustPreloaded = secret.provider === "local_encrypted" && !secret.providerConfigId;
+      await assertNoContextFreeConnectionTokenRead(companyId, secret, bindingContext, accessContext);
+      let preloadedBindingForCheck: { loaded: boolean; binding: typeof companySecretBindings.$inferSelect | null } | undefined;
+      if (prefetchedBindingResult && normalizeUuidKey(secret.id) === normalizeUuidKey(secretId)) {
+        if (prefetchedBindingResult.status === "rejected") throw prefetchedBindingResult.reason;
+        preloadedBindingForCheck = { loaded: true, binding: prefetchedBindingResult.value };
+      } else if (trustPreloaded && preloaded?.bindingLoaded) {
+        preloadedBindingForCheck = { loaded: true, binding: preloaded.binding ?? null };
+      }
+      const binding = await assertBindingContext(
+        companyId,
+        secret.id,
+        bindingContext,
+        preloadedBindingForCheck,
+      );
+      if (!readOnlyEnvironmentInspection) await labelUnlabelledConnectionToken(companyId, secret, accessContext);
+      const versionRow = joinedVersionLoaded
+        ? joinedVersion
+        : trustPreloaded && preloaded?.versionLoaded
+          ? (preloaded.version?.version === resolvedVersion ? preloaded.version : null)
+          : trustPreloaded && preloaded?.secret === secret && preloaded.version?.version === resolvedVersion
+            ? preloaded.version
+            : await getSecretVersion(secret.id, resolvedVersion);
       if (!versionRow) throw new HttpError(404, "Secret version not found", { code: "version_missing" });
       if (versionRow.status === "disabled" || versionRow.status === "destroyed" || versionRow.revokedAt) {
         throw unprocessable("Secret version is not active", { code: "version_inactive" });
@@ -1401,12 +2061,10 @@ export function secretService(db: Db | DbTransaction) {
           version: resolvedVersion,
         },
       });
-      await Promise.all([
-        db
-          .update(companySecrets)
-          .set({ lastResolvedAt: new Date(), updatedAt: new Date() })
-          .where(eq(companySecrets.id, secret.id))
-          .catch(() => undefined),
+      if (isTailscaleNodeState(value) && systemPurpose !== "tailscale_network") {
+        throw forbidden("Network node state requires its server-only consumer", { code: "secret_system_only" });
+      }
+      if (!readOnlyEnvironmentInspection) await Promise.all([
         recordAccessEvent({
           companyId,
           secretId: secret.id,
@@ -1414,12 +2072,12 @@ export function secretService(db: Db | DbTransaction) {
           secretScope: secret.scope,
           version: resolvedVersion,
           provider: providerId,
-          context: accessContext,
+          context: accessContext ?? UNATTRIBUTED_SECRET_READ,
           credentialOwnerUserId: secret.ownerUserId ?? null,
           credentialSubjectType: secret.scope === "user" ? "user" : null,
           credentialSubjectId: secret.ownerUserId ?? null,
           outcome: "success",
-        }).catch(() => undefined),
+        }, accessEventBatch).catch(() => undefined),
       ]);
       return {
         value,
@@ -1437,7 +2095,7 @@ export function secretService(db: Db | DbTransaction) {
       };
     } catch (err) {
       const errorCode = secretResolutionErrorCode(err);
-      await recordAccessEvent({
+      if (!readOnlyEnvironmentInspection) await recordAccessEvent({
         companyId,
         secretId: secret.id,
         userSecretDefinitionId: secret.userSecretDefinitionId ?? null,
@@ -1450,7 +2108,7 @@ export function secretService(db: Db | DbTransaction) {
         credentialSubjectId: secret.ownerUserId ?? null,
         outcome: "failure",
         errorCode,
-      }).catch(() => undefined);
+      }, accessEventBatch).catch(() => undefined);
       throw err;
     }
   }
@@ -1471,6 +2129,23 @@ export function secretService(db: Db | DbTransaction) {
       ? contextOrOptions
       : { bindingContext: contextOrOptions, accessContext: contextOrOptions };
     return (await resolveSecretValueInternal(companyId, secretId, version, options)).value;
+  }
+
+  // Cloud consumes and audits the signed inspection permit before the tenant
+  // opens its read-only transaction. Keep the ordinary environment binding and
+  // version checks, without attempting tenant audit writes inside that transaction.
+  async function resolveSecretValueForReadOnlyEnvironmentInspection(
+    companyId: string,
+    secretId: string,
+    version: number | "latest",
+    context: { environmentId: string; configPath: string; issueId?: string | null; heartbeatRunId?: string | null },
+  ): Promise<string> {
+    if (!context.environmentId || !context.configPath) throw unprocessable("Environment secret binding required");
+    return (await resolveSecretValueInternal(companyId, secretId, version, {
+      bindingContext: { consumerType: "environment", consumerId: context.environmentId,
+        actorType: "system", actorId: null, configPath: context.configPath,
+        issueId: context.issueId ?? null, heartbeatRunId: context.heartbeatRunId ?? null },
+    }, true)).value;
   }
 
   async function resolveSecretValueForEphemeralAccess(
@@ -1858,13 +2533,14 @@ export function secretService(db: Db | DbTransaction) {
     }).sort((left, right) => left.key.localeCompare(right.key));
   }
 
-  async function resolveSecretVersion(
+  async function resolveSecretVersionIdentity(
     companyId: string,
     secretId: string,
     version: number | "latest",
     context?: SecretBindingContext,
-  ): Promise<number> {
-    const secret = await getById(secretId);
+  ): Promise<{ version: number; identityEpoch: number }> {
+    const loaded = await getSecretWithVersion(secretId, version);
+    const secret = loaded?.secret ?? null;
     if (!secret) throw notFound("Secret not found");
     if (secret.companyId !== companyId) throw unprocessable("Secret must belong to same company");
     const resolvedVersion = version === "latest" ? secret.latestVersion : version;
@@ -1875,12 +2551,74 @@ export function secretService(db: Db | DbTransaction) {
       throw unprocessable("Secret is not active", { code: "secret_inactive" });
     }
     await assertBindingContext(companyId, secret.id, context);
-    const versionRow = await getSecretVersion(secret.id, resolvedVersion);
+    const versionRow = loaded?.version ?? null;
     if (!versionRow) throw new HttpError(404, "Secret version not found", { code: "version_missing" });
     if (versionRow.status === "disabled" || versionRow.status === "destroyed" || versionRow.revokedAt) {
       throw unprocessable("Secret version is not active", { code: "version_inactive" });
     }
-    return resolvedVersion;
+    return { version: resolvedVersion, identityEpoch: secret.aiSessionEpoch };
+  }
+
+  async function resolveSecretVersionIdentities(
+    companyId: string,
+    items: ReadonlyArray<{ secretId: string; version: number | "latest" }>,
+  ): Promise<Array<{ ok: true; version: number; identityEpoch: number } | { ok: false; error: unknown }>> {
+    if (items.length === 0) return [];
+    const uniqueIds = [...new Set(items.map((item) => item.secretId))];
+    const secretRows = await db
+      .select()
+      .from(companySecrets)
+      .where(inArray(companySecrets.id, uniqueIds));
+    const secretsById = new Map(secretRows.map((row) => [normalizeUuidKey(row.id), row]));
+
+    const versionPairs: Array<{ secretId: string; version: number }> = [];
+    for (const item of items) {
+      const secret = secretsById.get(normalizeUuidKey(item.secretId));
+      if (!secret || secret.companyId !== companyId || secret.status !== "active") continue;
+      const resolvedVersion = item.version === "latest" ? secret.latestVersion : item.version;
+      versionPairs.push({ secretId: secret.id, version: resolvedVersion });
+    }
+    const versionSecretIds = [...new Set(versionPairs.map((pair) => pair.secretId))];
+    const versionNumbers = [...new Set(versionPairs.map((pair) => pair.version))];
+    const versionRows = versionSecretIds.length > 0 && versionNumbers.length > 0
+      ? await db
+          .select()
+          .from(companySecretVersions)
+          .where(and(
+            inArray(companySecretVersions.secretId, versionSecretIds),
+            inArray(companySecretVersions.version, versionNumbers),
+          ))
+      : [];
+    const versionsByKey = new Map(versionRows.map((row) => [`${normalizeUuidKey(row.secretId)}:${row.version}`, row]));
+
+    return items.map((item) => {
+      try {
+        const secret = secretsById.get(normalizeUuidKey(item.secretId)) ?? null;
+        if (!secret) throw notFound("Secret not found");
+        if (secret.companyId !== companyId) throw unprocessable("Secret must belong to same company");
+        const resolvedVersion = item.version === "latest" ? secret.latestVersion : item.version;
+        if (secret.status === "deleted") {
+          throw new HttpError(404, "Secret not found", { code: "secret_deleted" });
+        }
+        if (secret.status !== "active") {
+          throw unprocessable("Secret is not active", { code: "secret_inactive" });
+        }
+        const versionRow = versionsByKey.get(`${normalizeUuidKey(secret.id)}:${resolvedVersion}`) ?? null;
+        if (!versionRow) throw new HttpError(404, "Secret version not found", { code: "version_missing" });
+        if (versionRow.status === "disabled" || versionRow.status === "destroyed" || versionRow.revokedAt) {
+          throw unprocessable("Secret version is not active", { code: "version_inactive" });
+        }
+        return { ok: true as const, version: resolvedVersion, identityEpoch: secret.aiSessionEpoch };
+      } catch (error) {
+        return { ok: false as const, error };
+      }
+    });
+  }
+
+  async function resolveSecretVersion(
+    companyId: string, secretId: string, version: number | "latest", context?: SecretBindingContext,
+  ): Promise<number> {
+    return (await resolveSecretVersionIdentity(companyId, secretId, version, context)).version;
   }
 
   async function normalizeEnvConfig(
@@ -1892,10 +2630,9 @@ export function secretService(db: Db | DbTransaction) {
     if (!record) throw unprocessable(`${opts?.fieldPath ?? "env"} must be an object`);
 
     const normalized: AgentEnvConfig = {};
+    const referencedSecretIds: string[] = [];
     for (const [key, rawBinding] of Object.entries(record)) {
-      if (!ENV_KEY_RE.test(key)) {
-        throw unprocessable(`Invalid environment variable name: ${key}`);
-      }
+      assertSafeEnvName(key);
 
       const parsed = envBindingSchema.safeParse(rawBinding);
       if (!parsed.success) {
@@ -1916,11 +2653,12 @@ export function secretService(db: Db | DbTransaction) {
         continue;
       }
       if (binding.type === "user_secret_ref") {
+        assertBindableUserSecretKey(binding.key);
         normalized[key] = binding;
         continue;
       }
 
-      await assertSecretInCompany(companyId, binding.secretId);
+      referencedSecretIds.push(binding.secretId);
       normalized[key] = {
         type: "secret_ref",
         secretId: binding.secretId,
@@ -1929,6 +2667,7 @@ export function secretService(db: Db | DbTransaction) {
         projectionAllowlistKey: binding.projectionAllowlistKey,
       };
     }
+    await assertSecretsBindable(companyId, referencedSecretIds);
     return normalized;
   }
 
@@ -1938,6 +2677,10 @@ export function secretService(db: Db | DbTransaction) {
     opts?: NormalizeAdapterConfigOptions,
   ) {
     const normalized = { ...adapterConfig };
+    for (const [key, rawValue] of Object.entries(adapterConfig)) {
+      if (!key.startsWith(AGENT_ACCESS_CONFIG_PATH_PREFIX) || rawValue === undefined) continue;
+      assertSafeAccessAlias(key.slice(AGENT_ACCESS_CONFIG_PATH_PREFIX.length));
+    }
     if (Object.prototype.hasOwnProperty.call(adapterConfig, "env")) {
       normalized.env = await normalizeEnvConfig(companyId, adapterConfig.env, opts);
     }
@@ -2060,7 +2803,7 @@ export function secretService(db: Db | DbTransaction) {
     },
     actor?: { userId?: string | null; agentId?: string | null },
   ) {
-    const existing = await getByName(companyId, input.name);
+    const existing = await getByNameUncached(companyId, input.name);
     if (existing) throw conflict(`Secret already exists: ${input.name}`);
     const key = normalizeSecretKey(input.key);
     if (!key) throw unprocessable("Secret key is required");
@@ -2187,9 +2930,10 @@ export function secretService(db: Db | DbTransaction) {
       providerMetadata?: Record<string, unknown> | null;
     },
     actor?: { userId?: string | null; agentId?: string | null },
-    instanceOwner?: { agentId: string; pluginId: string },
+    instanceOwner?: InstanceSecretOwner,
+    systemPurpose?: SecretSystemPurpose,
   ) {
-    const existing = instanceOwner ? null : await getByName(companyId, input.name);
+    const existing = instanceOwner ? null : await getByNameUncached(companyId, input.name);
     if (existing) throw conflict(`Secret already exists: ${input.name}`);
     const key = normalizeSecretKey(input.key ?? input.name);
     if (!key) throw unprocessable("Secret key is required");
@@ -2232,7 +2976,9 @@ export function secretService(db: Db | DbTransaction) {
       .values({
         companyId,
         scope: instanceOwner ? "instance" : "company",
+        systemPurpose: systemPurpose ?? null,
         ownerAgentId: instanceOwner?.agentId ?? null,
+        ownerProjectId: instanceOwner?.projectId ?? null,
         ownerPluginId: instanceOwner?.pluginId ?? null,
         key,
         name: input.name,
@@ -2632,7 +3378,7 @@ export function secretService(db: Db | DbTransaction) {
     if (secret.status === "deleted") throw notFound("Secret not found");
 
     if (patch.name && patch.name !== secret.name) {
-      const duplicate = await getByName(secret.companyId, patch.name);
+      const duplicate = await getByNameUncached(secret.companyId, patch.name);
       if (duplicate && duplicate.id !== secret.id) {
         throw conflict(`Secret already exists: ${patch.name}`);
       }
@@ -3372,38 +4118,87 @@ export function secretService(db: Db | DbTransaction) {
   // delete inside `withAccountHomeSecretMutationLock`, keyed by the company a
   // pre-check read, so a delete can never land in the gap between the
   // promotion's terminal-commit re-check and the commit it guards.
-  // `removeSecretUnlocked` re-reads the secret under the lock, so a delete
-  // that lost a race between the pre-check and the lock still sees current
-  // state, not the pre-check's stale read.
-  async function removeSecretInternal(secretId: string) {
+  async function removeSecretInternal(secretId: string, options: RemoveSecretOptions = {}) {
     const preCheckSecret = await getById(secretId);
     if (!preCheckSecret) return null;
-    return withAccountHomeSecretMutationLock(undefined, preCheckSecret.companyId, () =>
-      removeSecretUnlocked(secretId),
-    );
+    return withAccountHomeSecretMutationLock(undefined, preCheckSecret.companyId, async () => {
+      if (options.protectConnectionSignIn) {
+        await assertNoConnectionSignsInWith(preCheckSecret.companyId, { secretId }, "deleting");
+      }
+      return removeSecretUnlocked(preCheckSecret, options);
+    });
   }
 
-  // The body of `removeSecretInternal` above, unchanged. Extracted to a named
-  // function so that wrapper can hold the lock across this whole delete
-  // sequence without duplicating it.
-  async function removeSecretUnlocked(secretId: string) {
-    const secret = await getById(secretId);
-    if (!secret) return null;
-    const versionRow = await getSecretVersion(secret.id, secret.latestVersion);
-    const providerId = secret.provider as SecretProvider;
-    const provider = getSecretProvider(providerId);
-    if (secret.status !== "deleted") {
-      await db
-        .update(companySecrets)
-        .set({
-          key: `${secret.key}__deleted__${secret.id}`,
-          name: `${secret.name}__deleted__${secret.id}`,
-          status: "deleted",
-          deletedAt: secret.deletedAt ?? new Date(),
-          updatedAt: new Date(),
-        })
-        .where(eq(companySecrets.id, secretId));
+  async function removeSecretUnlocked(preCheckSecret: CompanySecretRow, options: RemoveSecretOptions = {}) {
+    const claimed = await claimSecretRemoval(preCheckSecret, options);
+    if (!claimed) return null;
+    await finishSecretRemoval(claimed.secret, options);
+    return { ...claimed.secret, removedRuntimeBindings: claimed.removedRuntimeBindings };
+  }
+
+  async function withSecretRemovalRetry<T>(apply: () => Promise<T>): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await apply();
+      } catch (error) {
+        const failure = error as { code?: string; cause?: { code?: string } };
+        const code = failure?.cause?.code ?? failure?.code;
+        if (error !== RUNTIME_TARGETS_CHANGED && code !== "55P03" && code !== "40P01") throw error;
+        if (attempt >= 2) throw conflict("Secret changed during removal. Retry removal.", { retryable: true });
+      }
     }
+  }
+
+  function lockSecretRemovalAgents(tx: DbTransaction, companyId: string) {
+    return lockAgentRuntimeEvents(tx, companyId, { includeAllStatuses: true });
+  }
+
+  async function claimSecretRemoval(preCheckSecret: CompanySecretRow, options: RemoveSecretOptions) {
+    const { companyId, id: secretId, scope } = preCheckSecret;
+    return withSecretRemovalRetry(() => db.transaction(async (tx) => {
+      const knownTargets = new Set<string>();
+      if (scope === "company") {
+        // Settings saves lock the target before taking a key-share lock on the secret.
+        // Follow that order and restart if a new target commits during discovery.
+        const initial = await listSecretRuntimeBindings(tx, companyId, secretId);
+        await lockSecretRemovalAgents(tx, companyId);
+        await lockSecretRuntimeTargets(tx, companyId, initial);
+        for (const binding of initial) knownTargets.add(secretRuntimeTargetKey(binding));
+      }
+      const [secret] = await tx.select().from(companySecrets)
+        .where(eq(companySecrets.id, secretId)).for("update", { noWait: true });
+      if (!secret || (options.expectedVersion !== undefined &&
+        (secret.deletedAt != null || secret.latestVersion !== options.expectedVersion))) return null;
+
+      const bindings = scope === "company" ? await listSecretRuntimeBindings(tx, companyId, secretId) : [];
+      if (bindings.length) {
+        if (!options.authorizeRuntimeRemoval) return null;
+        if (bindings.some((binding) => !knownTargets.has(secretRuntimeTargetKey(binding)))) throw RUNTIME_TARGETS_CHANGED;
+        await options.authorizeRuntimeRemoval(tx, bindings.map(({ id: _id, ...binding }) => binding));
+      }
+      const removedRuntimeBindings = await removeSecretRuntimeBindings(tx, companyId, secretId, bindings);
+      if (secret.status !== "deleted") {
+        const now = new Date();
+        await tx.update(companySecrets).set({
+          key: `${secret.key}__deleted__${secretId}`,
+          name: `${secret.name}__deleted__${secretId}`,
+          status: "deleted",
+          deletedAt: secret.deletedAt ?? now,
+          updatedAt: now,
+        }).where(eq(companySecrets.id, secretId));
+      }
+      return { secret, removedRuntimeBindings };
+    }));
+  }
+
+  async function finishSecretRemoval(secret: CompanySecretRow, options: RemoveSecretOptions) {
+    const secretId = secret.id;
+    const versionRow = await getSecretVersion(secretId, secret.latestVersion);
+    const provider = getSecretProvider(secret.provider as SecretProvider);
+    // New references now see the deleted status, so the caller can settle
+    // every reference that exists before the row and its cascades go.
+    await options.beforeDelete?.(secret);
+    await retireTailscaleSecret(db, secret.companyId, secretId);
     const providerConfig = secret.providerConfigId
       ? await getProviderConfigById(secret.providerConfigId)
       : null;
@@ -3431,8 +4226,68 @@ export function secretService(db: Db | DbTransaction) {
         }
       }
     }
-    await db.delete(companySecrets).where(eq(companySecrets.id, secretId));
-    return secret;
+    // Preserve the lock order for the remaining binding cascades and their triggers.
+    await withSecretRemovalRetry(() => db.transaction(async (tx) => {
+      if (secret.scope !== "instance") await lockSecretRemovalAgents(tx, secret.companyId);
+      await tx.select({ id: companySecrets.id }).from(companySecrets)
+        .where(eq(companySecrets.id, secretId)).for("update", { noWait: true });
+      await tx.delete(companySecrets).where(eq(companySecrets.id, secretId));
+    }));
+  }
+
+  async function assertNoConnectionSignsInWith(
+    companyId: string,
+    target: { definitionId: string } | { secretId: string },
+    change: "deleting" | "disabling",
+  ) {
+    const values = await db
+      .select({ id: companySecrets.id })
+      .from(companySecrets)
+      .where(and(
+        eq(companySecrets.companyId, companyId),
+        "definitionId" in target
+          ? eq(companySecrets.userSecretDefinitionId, target.definitionId)
+          : eq(companySecrets.id, target.secretId),
+        ne(companySecrets.status, "deleted"),
+      ));
+    if (values.length === 0) return;
+    const valueIds = values.map((value) => value.id);
+    const refersToValue = (refs: typeof toolConnections.credentialSecretRefs | typeof connectionGrants.credentialSecretRefs) =>
+      connectionCredentialRefsMatch(refs, valueIds);
+    const [connection] = await db
+      .select({ name: toolConnections.name })
+      .from(toolConnections)
+      .where(and(
+        eq(toolConnections.companyId, companyId),
+        ne(toolConnections.status, "archived"),
+        or(
+          refersToValue(toolConnections.credentialSecretRefs),
+          sql`exists (select 1 from ${connectionGrants}
+            where ${connectionGrants.companyId} = ${toolConnections.companyId}
+              and ${connectionGrants.connectionId} = ${toolConnections.id}
+              and ${connectionGrants.status} <> 'revoked'
+              and ${refersToValue(connectionGrants.credentialSecretRefs)})`,
+        ),
+      ))
+      .limit(1);
+    if (connection) {
+      throw conflict(
+        `This secret is the saved sign-in for "${connection.name}". Disconnect that account instead of ${change} its secret.`,
+        { code: "secret_used_by_connection" },
+      );
+    }
+  }
+
+  function withoutConnectionSignIn<T>(
+    companyId: string,
+    target: { definitionId: string } | { secretId: string },
+    change: "deleting" | "disabling",
+    apply: () => Promise<T>,
+  ) {
+    return withAccountHomeSecretMutationLock(undefined, companyId, async () => {
+      await assertNoConnectionSignsInWith(companyId, target, change);
+      return apply();
+    });
   }
 
   async function removeUserSecretDefinitionInternal(
@@ -3441,33 +4296,573 @@ export function secretService(db: Db | DbTransaction) {
     actor?: { userId?: string | null; agentId?: string | null },
   ) {
     const existing = await resolveUserSecretDefinition(companyId, { definitionId });
-    const values = await db
-      .select({ id: companySecrets.id })
-      .from(companySecrets)
-      .where(and(
-        eq(companySecrets.companyId, companyId),
-        eq(companySecrets.scope, "user"),
-        eq(companySecrets.userSecretDefinitionId, definitionId),
-      ));
-    for (const value of values) {
-      await removeSecretInternal(value.id);
+    return withoutConnectionSignIn(companyId, { definitionId }, "deleting", async () => {
+      const values = await db
+        .select({ id: companySecrets.id })
+        .from(companySecrets)
+        .where(and(
+          eq(companySecrets.companyId, companyId),
+          eq(companySecrets.scope, "user"),
+          eq(companySecrets.userSecretDefinitionId, definitionId),
+        ));
+      for (const value of values) {
+        await removeSecretInternal(value.id);
+      }
+      return db
+        .update(userSecretDefinitions)
+        .set({
+          key: `${existing.key}__deleted__${existing.id}`,
+          status: "deleted",
+          deletedAt: existing.deletedAt ?? new Date(),
+          updatedByAgentId: actor?.agentId ?? null,
+          updatedByUserId: actor?.userId ?? null,
+          updatedAt: new Date(),
+        })
+        .where(and(
+          eq(userSecretDefinitions.companyId, companyId),
+          eq(userSecretDefinitions.id, definitionId),
+        ))
+        .returning()
+        .then((rows) => rows[0] ?? null);
+    });
+  }
+
+  const instanceSecrets = {
+    async read(scope: InstanceSecretScope): Promise<Record<string, string>> {
+      const rows = await db.select({ secret: companySecrets, version: companySecretVersions }).from(companySecrets)
+        .leftJoin(companySecretVersions, and(eq(companySecretVersions.secretId, companySecrets.id), eq(companySecretVersions.version, companySecrets.latestVersion)))
+        .where(and(eq(companySecrets.companyId, scope.companyId),
+          eq(companySecrets.scope, "instance"), scope.agentId !== undefined ? eq(companySecrets.ownerAgentId, scope.agentId) : eq(companySecrets.ownerProjectId, scope.projectId),
+          eq(companySecrets.ownerPluginId, scope.pluginId), ne(companySecrets.status, "deleted")));
+      const values: Record<string, string> = Object.create(null);
+      const allLocal = rows.every((row) => row.secret.provider === "local_encrypted" && !row.secret.providerConfigId);
+      const accessEventBatch: SecretAccessEventInsert[] = [];
+      try {
+        for (const row of rows) {
+          const resolved = await resolveSecretValueInternal(scope.companyId, row.secret.id, "latest", {
+            instanceOwner: scope, accessContext: { consumerType: "plugin_worker", consumerId: scope.pluginId,
+              actorType: "plugin", actorId: scope.pluginId, pluginId: scope.pluginId },
+          }, false, allLocal
+            ? {
+                secret: row.secret,
+                secretLoaded: true,
+                version: row.version,
+                versionLoaded: true,
+                accessEventBatch,
+              }
+            : { accessEventBatch });
+          values[row.secret.name] = resolved.value;
+        }
+      } finally {
+        await flushAccessEventBatch(accessEventBatch);
+      }
+      return values;
+    },
+    async set(scope: InstanceSecretScope, key: string, value: string | null) {
+      return withAccountHomeSecretMutationLock(undefined, scope.companyId, async () => {
+        if (value) await assertAccountHomeCacheDirStillValid(undefined, scope.companyId, value);
+        const normalizedKey = normalizeSecretKey(key);
+        const [existing] = await db.select().from(companySecrets).where(and(eq(companySecrets.companyId, scope.companyId),
+          eq(companySecrets.scope, "instance"), scope.agentId !== undefined ? eq(companySecrets.ownerAgentId, scope.agentId) : eq(companySecrets.ownerProjectId, scope.projectId),
+          eq(companySecrets.ownerPluginId, scope.pluginId), eq(companySecrets.key, normalizedKey), ne(companySecrets.status, "deleted")));
+        if (value === null) {
+          if (existing) await removeSecretUnlocked(existing);
+        } else if (existing) {
+          await rotateUnlocked(existing.id, { value, expectedLatestVersion: existing.latestVersion });
+        } else {
+          await createSecretUnlocked(scope.companyId, { name: key, key, provider: "local_encrypted", value }, undefined, scope);
+        }
+      });
+    },
+  };
+
+  type PreloadedUserSecretResolution = {
+    definition?: typeof userSecretDefinitions.$inferSelect | null;
+    definitionLoaded?: boolean;
+    declaration?: typeof userSecretDeclarations.$inferSelect | null;
+    declarationLoaded?: boolean;
+    secret?: typeof companySecrets.$inferSelect | null;
+    secretLoaded?: boolean;
+    version?: typeof companySecretVersions.$inferSelect | null;
+    versionLoaded?: boolean;
+    accessEventBatch?: SecretAccessEventInsert[];
+  };
+
+  async function resolveUserSecretValueInternal(
+    companyId: string,
+    input: {
+      definitionKey?: string | null;
+      definitionId?: string | null;
+      responsibleUserId?: string | null;
+      version?: SecretVersionSelector;
+      required?: boolean;
+      allowMissingOverride?: boolean;
+    },
+    context?: SecretConsumerContext,
+    preloaded?: PreloadedUserSecretResolution,
+  ): Promise<RuntimeSecretResolution | null> {
+    const responsibleUserId = input.responsibleUserId ?? context?.responsibleUserId ?? null;
+    const optionalBinding = input.allowMissingOverride || input.required === false;
+    let definition: typeof userSecretDefinitions.$inferSelect;
+    try {
+      if (preloaded?.definitionLoaded) {
+        const candidate = preloaded.definition ?? null;
+        if (!candidate || candidate.deletedAt || candidate.status === "deleted") {
+          throw notFound(userSecretDefinitionNotFoundMessage(input, {
+            configPath: context?.configPath ?? null,
+            consumerType: context?.consumerType ?? null,
+            consumerId: context?.consumerId ?? null,
+          }));
+        }
+        if (candidate.companyId !== companyId) {
+          throw unprocessable("User secret definition must belong to same company");
+        }
+        definition = candidate;
+      } else {
+        definition = await resolveUserSecretDefinition(companyId, input, db, {
+          configPath: context?.configPath ?? null,
+          consumerType: context?.consumerType ?? null,
+          consumerId: context?.consumerId ?? null,
+        });
+      }
+    } catch (error) {
+      if (optionalBinding && error instanceof HttpError && error.status === 404) return null;
+      throw error;
     }
-    return db
-      .update(userSecretDefinitions)
-      .set({
-        key: `${existing.key}__deleted__${existing.id}`,
-        status: "deleted",
-        deletedAt: existing.deletedAt ?? new Date(),
-        updatedByAgentId: actor?.agentId ?? null,
-        updatedByUserId: actor?.userId ?? null,
-        updatedAt: new Date(),
-      })
-      .where(and(
-        eq(userSecretDefinitions.companyId, companyId),
-        eq(userSecretDefinitions.id, definitionId),
-      ))
-      .returning()
-      .then((rows) => rows[0] ?? null);
+    if (definition.status !== "active") {
+      if (optionalBinding) return null;
+      throw unprocessable("User secret definition is not active");
+    }
+    if (!responsibleUserId?.trim()) {
+      if (optionalBinding) return null;
+      throw unprocessable("Responsible user is required for user secret resolution", {
+        code: "responsible_user_missing",
+      });
+    }
+    let declaration: typeof userSecretDeclarations.$inferSelect | null = null;
+    if (context?.configPath) {
+      declaration = preloaded?.declarationLoaded
+        ? (preloaded.declaration ?? null)
+        : await db
+            .select()
+            .from(userSecretDeclarations)
+            .where(and(
+              eq(userSecretDeclarations.companyId, companyId),
+              eq(userSecretDeclarations.userSecretDefinitionId, definition.id),
+              eq(userSecretDeclarations.targetType, context.consumerType),
+              eq(userSecretDeclarations.targetId, context.consumerId),
+              eq(userSecretDeclarations.configPath, context.configPath),
+            ))
+            .then((rows) => rows[0] ?? null);
+      if (!declaration) {
+        if (optionalBinding) return null;
+        throw unprocessable(
+          `User secret is not declared for ${context.consumerType}:${context.consumerId} at ${context.configPath}`,
+          { code: "binding_missing" },
+        );
+      }
+    }
+    if (
+      Array.isArray(context?.allowedBindingIds) &&
+      (!declaration || !context.allowedBindingIds.includes(declaration.id))
+    ) {
+      throw unprocessable(
+        "User secret declaration is outside the active low-trust boundary",
+        { code: "binding_not_allowed" },
+      );
+    }
+    const requestedVersion = input.version ?? "latest";
+    let secret: typeof companySecrets.$inferSelect | null;
+    let versionRow: typeof companySecretVersions.$inferSelect | null = null;
+    let versionLoaded = false;
+    if (preloaded?.secretLoaded) {
+      secret = preloaded.secret ?? null;
+      versionRow = preloaded.version ?? null;
+      versionLoaded = Boolean(preloaded.versionLoaded);
+    } else {
+      const loaded = await getUserSecretValueWithVersion({
+        companyId,
+        ownerUserId: responsibleUserId,
+        definitionId: definition.id,
+        version: requestedVersion,
+      });
+      secret = loaded?.secret ?? null;
+      versionRow = loaded?.version ?? null;
+      versionLoaded = true;
+    }
+    if (!secret) {
+      if (optionalBinding) return null;
+      throw unprocessable("User secret value is not configured", {
+        code: "user_secret_missing",
+        definitionId: definition.id,
+        responsibleUserId,
+      });
+    }
+    const resolution = await resolveSecretValueInternal(
+      companyId,
+      secret.id,
+      requestedVersion,
+      {
+        accessContext: context ? { ...context, responsibleUserId } : undefined,
+        allowUserSecretScope: true,
+      },
+      false,
+      {
+        secret,
+        secretLoaded: true,
+        version: versionRow,
+        versionLoaded,
+        accessEventBatch: preloaded?.accessEventBatch,
+      },
+    );
+    return {
+      ...resolution,
+      manifestEntry: {
+        ...resolution.manifestEntry,
+        bindingId: declaration?.id ?? resolution.manifestEntry.bindingId ?? null,
+      },
+    };
+  }
+
+  async function preloadRuntimeSecretBatch(input: {
+    companyId: string;
+    secretRefs: ReadonlyArray<{ secretId: string; version: SecretVersionSelector; configPath: string }>;
+    userSecretRefs: ReadonlyArray<{ definitionKey: string; version: SecretVersionSelector; configPath: string }>;
+    context?: Omit<SecretBindingContext, "configPath">;
+    loadBindings: boolean;
+    loadDeclarations: boolean;
+  }) {
+    if (Array.isArray(input.context?.allowedBindingIds)) {
+      return null;
+    }
+    const validSecretIds = [...new Set(
+      input.secretRefs
+        .map((ref) => ref.secretId)
+        .filter((id) => isUuidLike(id))
+        .map((id) => normalizeUuidKey(id)),
+    )];
+    const secretConfigPaths = [...new Set(input.secretRefs.map((ref) => ref.configPath))];
+    const uniqueDefKeys = [...new Set(input.userSecretRefs.map((ref) => ref.definitionKey))];
+    const userConfigPaths = [...new Set(input.userSecretRefs.map((ref) => ref.configPath))];
+
+    const [secretRows, bindingRows, definitionRows] = await Promise.all([
+      validSecretIds.length > 0
+        ? db.select().from(companySecrets).where(inArray(companySecrets.id, validSecretIds))
+        : Promise.resolve([]),
+      input.loadBindings && input.context && validSecretIds.length > 0 && secretConfigPaths.length > 0
+        ? db
+            .select()
+            .from(companySecretBindings)
+            .where(and(
+              eq(companySecretBindings.companyId, input.companyId),
+              eq(companySecretBindings.targetType, input.context.consumerType),
+              eq(companySecretBindings.targetId, input.context.consumerId),
+              inArray(companySecretBindings.secretId, validSecretIds),
+              inArray(companySecretBindings.configPath, secretConfigPaths),
+            ))
+        : Promise.resolve([]),
+      uniqueDefKeys.length > 0
+        ? db
+            .select()
+            .from(userSecretDefinitions)
+            .where(and(
+              eq(userSecretDefinitions.companyId, input.companyId),
+              inArray(userSecretDefinitions.key, uniqueDefKeys),
+              ne(userSecretDefinitions.status, "deleted"),
+            ))
+        : Promise.resolve([]),
+    ]);
+
+    const secretsById = new Map(secretRows.map((row) => [normalizeUuidKey(row.id), row]));
+    const bindingsByKey = new Map(bindingRows.map((row) => [`${normalizeUuidKey(row.secretId)}\0${row.configPath}`, row]));
+    const defsByKey = new Map(definitionRows.map((row) => [row.key, row]));
+
+    const activeDefIds = definitionRows
+      .filter((def) => !def.deletedAt && def.status === "active")
+      .map((def) => def.id);
+    const responsibleUserId = input.context?.responsibleUserId?.trim() || null;
+
+    const [declarationRows, userSecretRows] = activeDefIds.length > 0
+      ? await Promise.all([
+          input.loadDeclarations && input.context && userConfigPaths.length > 0
+            ? db
+                .select()
+                .from(userSecretDeclarations)
+                .where(and(
+                  eq(userSecretDeclarations.companyId, input.companyId),
+                  eq(userSecretDeclarations.targetType, input.context.consumerType),
+                  eq(userSecretDeclarations.targetId, input.context.consumerId),
+                  inArray(userSecretDeclarations.userSecretDefinitionId, activeDefIds),
+                  inArray(userSecretDeclarations.configPath, userConfigPaths),
+                ))
+            : Promise.resolve([]),
+          responsibleUserId
+            ? db
+                .select()
+                .from(companySecrets)
+                .where(and(
+                  eq(companySecrets.companyId, input.companyId),
+                  eq(companySecrets.scope, "user"),
+                  eq(companySecrets.ownerUserId, responsibleUserId),
+                  inArray(companySecrets.userSecretDefinitionId, activeDefIds),
+                  ne(companySecrets.status, "deleted"),
+                ))
+            : Promise.resolve([]),
+        ])
+      : [[], []];
+
+    const declarationsByKey = new Map(
+      declarationRows.map((row) => [`${normalizeUuidKey(row.userSecretDefinitionId)}\0${row.configPath}`, row]),
+    );
+    const userSecretsByDefId = new Map(
+      userSecretRows
+        .filter((row) => typeof row.userSecretDefinitionId === "string")
+        .map((row) => [normalizeUuidKey(row.userSecretDefinitionId!), row]),
+    );
+
+    const versionPairs: Array<{ secretId: string; version: number }> = [];
+    for (const ref of input.secretRefs) {
+      const secret = secretsById.get(normalizeUuidKey(ref.secretId));
+      if (!secret) continue;
+      const resolvedVersion = ref.version === "latest" ? secret.latestVersion : ref.version;
+      versionPairs.push({ secretId: secret.id, version: resolvedVersion });
+    }
+    for (const ref of input.userSecretRefs) {
+      const def = defsByKey.get(ref.definitionKey);
+      if (!def) continue;
+      const secret = userSecretsByDefId.get(normalizeUuidKey(def.id));
+      if (!secret) continue;
+      const resolvedVersion = ref.version === "latest" ? secret.latestVersion : ref.version;
+      versionPairs.push({ secretId: secret.id, version: resolvedVersion });
+    }
+
+    const versionSecretIds = [...new Set(versionPairs.map((pair) => pair.secretId))];
+    const versionNumbers = [...new Set(versionPairs.map((pair) => pair.version))];
+    const versionRows = versionSecretIds.length > 0 && versionNumbers.length > 0
+      ? await db
+          .select()
+          .from(companySecretVersions)
+          .where(and(
+            inArray(companySecretVersions.secretId, versionSecretIds),
+            inArray(companySecretVersions.version, versionNumbers),
+          ))
+      : [];
+    const versionsByKey = new Map(versionRows.map((row) => [`${normalizeUuidKey(row.secretId)}:${row.version}`, row]));
+
+    const hasRemoteProvider = [...secretRows, ...userSecretRows].some(
+      (row) => row.provider !== "local_encrypted" || Boolean(row.providerConfigId),
+    );
+    if (hasRemoteProvider) {
+      return null;
+    }
+
+    return {
+      secretsById,
+      bindingsByKey,
+      defsByKey,
+      declarationsByKey,
+      userSecretsByDefId,
+      versionsByKey,
+    };
+  }
+
+  async function collectMissingBindingsForRefs(
+    companyId: string,
+    secretRefs: ReadonlyArray<{ key: string; configPath: string; secretId: string }>,
+    userSecretRefs: ReadonlyArray<{
+      key: string;
+      configPath: string;
+      binding: Extract<ReturnType<typeof canonicalizeBinding>, { type: "user_secret_ref" }>;
+    }>,
+    context: Omit<SecretBindingContext, "configPath">,
+  ): Promise<MissingRuntimeBinding[]> {
+    if (secretRefs.length === 0 && userSecretRefs.length === 0) return [];
+
+    const uniqueSecretIds = [...new Set(
+      secretRefs
+        .map((entry) => entry.secretId)
+        .filter((id) => isUuidLike(id))
+        .map((id) => normalizeUuidKey(id)),
+    )];
+    const uniqueSecretPaths = [...new Set(secretRefs.map((entry) => entry.configPath))];
+    const uniqueDefKeys = [...new Set(userSecretRefs.map((entry) => entry.binding.key))];
+    const uniqueUserPaths = [...new Set(userSecretRefs.map((entry) => entry.configPath))];
+
+    const [bindingRows, definitionRows] = await Promise.all([
+      uniqueSecretIds.length > 0 && uniqueSecretPaths.length > 0
+        ? db
+            .select()
+            .from(companySecretBindings)
+            .where(and(
+              eq(companySecretBindings.companyId, companyId),
+              eq(companySecretBindings.targetType, context.consumerType),
+              eq(companySecretBindings.targetId, context.consumerId),
+              inArray(companySecretBindings.secretId, uniqueSecretIds),
+              inArray(companySecretBindings.configPath, uniqueSecretPaths),
+            ))
+        : Promise.resolve([]),
+      uniqueDefKeys.length > 0
+        ? db
+            .select()
+            .from(userSecretDefinitions)
+            .where(and(
+              eq(userSecretDefinitions.companyId, companyId),
+              inArray(userSecretDefinitions.key, uniqueDefKeys),
+              ne(userSecretDefinitions.status, "deleted"),
+            ))
+        : Promise.resolve([]),
+    ]);
+
+    const bindingKeys = new Set(bindingRows.map((row) => `${normalizeUuidKey(row.secretId)}\0${row.configPath}`));
+    const missingEntries = secretRefs.filter(
+      (entry) => !bindingKeys.has(`${normalizeUuidKey(entry.secretId)}\0${entry.configPath}`),
+    );
+    const missingSecretIds = [...new Set(
+      missingEntries
+        .map((entry) => entry.secretId)
+        .filter((id) => isUuidLike(id))
+        .map((id) => normalizeUuidKey(id)),
+    )];
+
+    const defsByKey = new Map(definitionRows.map((row) => [row.key, row]));
+    const activeDefIds = definitionRows
+      .filter((def) => !def.deletedAt && def.status === "active")
+      .map((def) => def.id);
+    const responsibleUserId = context.responsibleUserId?.trim() || null;
+
+    const [missingSecretRows, declarationRows, userSecretRows] = await Promise.all([
+      missingSecretIds.length > 0
+        ? db.select().from(companySecrets).where(inArray(companySecrets.id, missingSecretIds))
+        : Promise.resolve([]),
+      activeDefIds.length > 0 && uniqueUserPaths.length > 0
+        ? db
+            .select()
+            .from(userSecretDeclarations)
+            .where(and(
+              eq(userSecretDeclarations.companyId, companyId),
+              eq(userSecretDeclarations.targetType, context.consumerType),
+              eq(userSecretDeclarations.targetId, context.consumerId),
+              inArray(userSecretDeclarations.userSecretDefinitionId, activeDefIds),
+              inArray(userSecretDeclarations.configPath, uniqueUserPaths),
+            ))
+        : Promise.resolve([]),
+      activeDefIds.length > 0 && responsibleUserId
+        ? db
+            .select()
+            .from(companySecrets)
+            .where(and(
+              eq(companySecrets.companyId, companyId),
+              eq(companySecrets.scope, "user"),
+              eq(companySecrets.ownerUserId, responsibleUserId),
+              inArray(companySecrets.userSecretDefinitionId, activeDefIds),
+              ne(companySecrets.status, "deleted"),
+            ))
+        : Promise.resolve([]),
+    ]);
+
+    const secretsById = new Map(missingSecretRows.map((row) => [normalizeUuidKey(row.id), row]));
+    const missingSecretBindings: MissingRuntimeBinding[] = missingEntries.map((entry) => ({
+      consumerType: context.consumerType,
+      consumerId: context.consumerId,
+      configPath: entry.configPath,
+      envKey: entry.key,
+      bindingType: "secret_ref",
+      secretId: entry.secretId,
+      secretName: secretsById.get(normalizeUuidKey(entry.secretId))?.name ?? null,
+    }));
+
+    const declarationsByKey = new Map(
+      declarationRows.map((row) => [`${normalizeUuidKey(row.userSecretDefinitionId)}\0${row.configPath}`, row]),
+    );
+    const userSecretsByDefId = new Map(
+      userSecretRows
+        .filter((row) => typeof row.userSecretDefinitionId === "string")
+        .map((row) => [normalizeUuidKey(row.userSecretDefinitionId!), row]),
+    );
+
+    const missingUserSecretBindings: MissingRuntimeBinding[] = [];
+    for (const entry of userSecretRefs) {
+      const definition = defsByKey.get(entry.binding.key) ?? null;
+      if (!definition || definition.deletedAt || definition.status === "deleted") {
+        missingUserSecretBindings.push(
+          missingUserSecretDefinitionRuntimeBinding(
+            entry,
+            context,
+            null,
+            "user_secret_definition_missing",
+          ),
+        );
+        continue;
+      }
+      if (definition.status !== "active") {
+        missingUserSecretBindings.push(
+          missingUserSecretDefinitionRuntimeBinding(
+            entry,
+            context,
+            definition,
+            "user_secret_definition_inactive",
+          ),
+        );
+        continue;
+      }
+
+      const declaration = declarationsByKey.get(`${normalizeUuidKey(definition.id)}\0${entry.configPath}`) ?? null;
+      if (!declaration) {
+        missingUserSecretBindings.push({
+          consumerType: context.consumerType,
+          consumerId: context.consumerId,
+          configPath: entry.configPath,
+          envKey: entry.key,
+          bindingType: "user_secret_ref",
+          secretId: null,
+          secretName: null,
+          userSecretDefinitionId: definition.id,
+          userSecretDefinitionKey: definition.key,
+          userSecretDefinitionName: definition.name,
+          responsibleUserId: context.responsibleUserId ?? null,
+          errorCode: "binding_missing",
+        });
+        continue;
+      }
+
+      if (!responsibleUserId) {
+        missingUserSecretBindings.push({
+          consumerType: context.consumerType,
+          consumerId: context.consumerId,
+          configPath: entry.configPath,
+          envKey: entry.key,
+          bindingType: "user_secret_ref",
+          secretId: null,
+          secretName: null,
+          userSecretDefinitionId: definition.id,
+          userSecretDefinitionKey: definition.key,
+          userSecretDefinitionName: definition.name,
+          responsibleUserId: null,
+          errorCode: "responsible_user_missing",
+        });
+        continue;
+      }
+
+      const secret = userSecretsByDefId.get(normalizeUuidKey(definition.id)) ?? null;
+      if (!secret || secret.status !== "active") {
+        missingUserSecretBindings.push({
+          consumerType: context.consumerType,
+          consumerId: context.consumerId,
+          configPath: entry.configPath,
+          envKey: entry.key,
+          bindingType: "user_secret_ref",
+          secretId: secret?.id ?? null,
+          secretName: null,
+          userSecretDefinitionId: definition.id,
+          userSecretDefinitionKey: definition.key,
+          userSecretDefinitionName: definition.name,
+          responsibleUserId: context.responsibleUserId ?? null,
+          errorCode: secret ? "secret_inactive" : "user_secret_missing",
+        });
+      }
+    }
+
+    return [...missingSecretBindings, ...missingUserSecretBindings];
   }
 
   return {
@@ -3475,53 +4870,46 @@ export function secretService(db: Db | DbTransaction) {
 
     async hasInstanceAccountHomeClaim(companyId: string, accountHomeDir: string): Promise<boolean> {
       try {
-        const rows = await db.select().from(companySecrets).where(and(eq(companySecrets.companyId, companyId),
-          eq(companySecrets.scope, "instance"), ne(companySecrets.status, "deleted")));
-        for (const row of rows) {
-          if (!row.ownerAgentId || !row.ownerPluginId) return true;
-          const resolved = await resolveSecretValueInternal(companyId, row.id, "latest", {
-            instanceOwner: { agentId: row.ownerAgentId, pluginId: row.ownerPluginId },
-            accessContext: { consumerType: "system", consumerId: DEVICE_LOGIN_SECRET_CHECK_CONSUMER_ID,
-              actorType: "system", actorId: null },
-          });
-          if (resolved.value === accountHomeDir) return true;
+        const rows = await db
+          .select({ secret: companySecrets, version: companySecretVersions })
+          .from(companySecrets)
+          .leftJoin(
+            companySecretVersions,
+            and(eq(companySecretVersions.secretId, companySecrets.id), eq(companySecretVersions.version, companySecrets.latestVersion)),
+          )
+          .where(and(eq(companySecrets.companyId, companyId),
+            eq(companySecrets.scope, "instance"), ne(companySecrets.status, "deleted")));
+        const allLocal = rows.every((row) => row.secret.provider === "local_encrypted" && !row.secret.providerConfigId);
+        const accessEventBatch: SecretAccessEventInsert[] = [];
+        try {
+          for (const row of rows) {
+            if ((!row.secret.ownerAgentId && !row.secret.ownerProjectId) || !row.secret.ownerPluginId) return true;
+            const resolved = await resolveSecretValueInternal(companyId, row.secret.id, "latest", {
+              instanceOwner: row.secret.ownerAgentId
+                ? { agentId: row.secret.ownerAgentId, pluginId: row.secret.ownerPluginId }
+                : { projectId: row.secret.ownerProjectId!, pluginId: row.secret.ownerPluginId },
+              accessContext: { consumerType: "system", consumerId: DEVICE_LOGIN_SECRET_CHECK_CONSUMER_ID,
+                actorType: "system", actorId: null },
+            }, false, allLocal
+              ? {
+                  secret: row.secret,
+                  secretLoaded: true,
+                  version: row.version,
+                  versionLoaded: true,
+                  accessEventBatch,
+                }
+              : { accessEventBatch });
+            if (resolved.value === accountHomeDir) return true;
+          }
+          return false;
+        } finally {
+          await flushAccessEventBatch(accessEventBatch);
         }
-        return false;
       } catch { return true; }
     },
 
-    agentInstance: {
-      async read(scope: { companyId: string; agentId: string; pluginId: string }): Promise<Record<string, string>> {
-        const rows = await db.select().from(companySecrets).where(and(eq(companySecrets.companyId, scope.companyId),
-          eq(companySecrets.scope, "instance"), eq(companySecrets.ownerAgentId, scope.agentId),
-          eq(companySecrets.ownerPluginId, scope.pluginId), ne(companySecrets.status, "deleted")));
-        const values: Record<string, string> = Object.create(null);
-        for (const row of rows) {
-          const resolved = await resolveSecretValueInternal(scope.companyId, row.id, "latest", {
-            instanceOwner: scope, accessContext: { consumerType: "plugin_worker", consumerId: scope.pluginId,
-              actorType: "plugin", actorId: scope.pluginId, pluginId: scope.pluginId },
-          });
-          values[row.name] = resolved.value;
-        }
-        return values;
-      },
-      async set(scope: { companyId: string; agentId: string; pluginId: string }, key: string, value: string | null) {
-        return withAccountHomeSecretMutationLock(undefined, scope.companyId, async () => {
-          if (value) await assertAccountHomeCacheDirStillValid(undefined, scope.companyId, value);
-          const normalizedKey = normalizeSecretKey(key);
-          const [existing] = await db.select().from(companySecrets).where(and(eq(companySecrets.companyId, scope.companyId),
-            eq(companySecrets.scope, "instance"), eq(companySecrets.ownerAgentId, scope.agentId),
-            eq(companySecrets.ownerPluginId, scope.pluginId), eq(companySecrets.key, normalizedKey), ne(companySecrets.status, "deleted")));
-          if (value === null) {
-            if (existing) await removeSecretUnlocked(existing.id);
-          } else if (existing) {
-            await rotateUnlocked(existing.id, { value, expectedLatestVersion: existing.latestVersion });
-          } else {
-            await createSecretUnlocked(scope.companyId, { name: key, key, provider: "local_encrypted", value }, undefined, scope);
-          }
-        });
-      },
-    },
+    agentInstance: instanceSecrets,
+    projectInstance: instanceSecrets,
 
     checkProviders: () => checkSecretProviders(),
 
@@ -3773,13 +5161,22 @@ export function secretService(db: Db | DbTransaction) {
     },
 
     list: async (companyId: string) => {
-      const [secrets, referenceCounts] = await Promise.all([
+      const [secretRows, referenceCounts] = await Promise.all([
         db
-          .select()
+          .select({
+            secret: companySecrets,
+            lastSuccessfulResolutionAt: sql<Date | string | null>`(
+              select e.created_at from ${secretAccessEvents} e
+              where e.secret_id = ${companySecrets}."id" and e.outcome = 'success'
+              order by e.created_at desc
+              limit 1
+            )`,
+          })
           .from(companySecrets)
           .where(and(
             eq(companySecrets.companyId, companyId),
             eq(companySecrets.scope, "company"),
+            isNull(companySecrets.systemPurpose),
             ne(companySecrets.status, "deleted"),
           ))
           .orderBy(desc(companySecrets.createdAt)),
@@ -3793,11 +5190,32 @@ export function secretService(db: Db | DbTransaction) {
           .groupBy(companySecretBindings.secretId),
       ]);
       const countsBySecretId = new Map(referenceCounts.map((row) => [row.secretId, row.count]));
-      return secrets.map((secret) => ({
+      return secretRows.map(({ secret, lastSuccessfulResolutionAt }) => ({
         ...secret,
+        lastResolvedAt: latestDate(
+          secret.lastResolvedAt,
+          lastSuccessfulResolutionAt ? new Date(lastSuccessfulResolutionAt) : null,
+        ),
         referenceCount: countsBySecretId.get(secret.id) ?? 0,
       }));
     },
+
+    listCatalog: async (companyId: string) =>
+      db
+        .select({
+          id: companySecrets.id,
+          name: companySecrets.name,
+          key: companySecrets.key,
+          status: companySecrets.status,
+        })
+        .from(companySecrets)
+        .where(and(
+          eq(companySecrets.companyId, companyId),
+          eq(companySecrets.scope, "company"),
+          isNull(companySecrets.systemPurpose),
+          ne(companySecrets.status, "deleted"),
+        ))
+        .orderBy(desc(companySecrets.createdAt)),
 
     listBindings: (companyId: string, secretId?: string) =>
       db
@@ -3832,12 +5250,14 @@ export function secretService(db: Db | DbTransaction) {
         .where(and(eq(secretAccessEvents.companyId, companyId), eq(secretAccessEvents.secretId, secretId)))
         .orderBy(desc(secretAccessEvents.createdAt)),
 
-    listUserSecretDefinitions: (companyId: string) =>
-      db
-        .select()
-        .from(userSecretDefinitions)
-        .where(and(eq(userSecretDefinitions.companyId, companyId), ne(userSecretDefinitions.status, "deleted")))
-        .orderBy(desc(userSecretDefinitions.createdAt)),
+    listUserSecretDefinitions: (companyId: string, options?: { includeCoverage?: boolean }) =>
+      options?.includeCoverage
+        ? listUserSecretDefinitionsWithCoverage(db, companyId)
+        : db
+            .select()
+            .from(userSecretDefinitions)
+            .where(and(eq(userSecretDefinitions.companyId, companyId), ne(userSecretDefinitions.status, "deleted")))
+            .orderBy(desc(userSecretDefinitions.createdAt)),
 
     getUserSecretDefinitionById: (companyId: string, definitionId: string) =>
       getUserSecretDefinitionById(companyId, definitionId),
@@ -3922,7 +5342,7 @@ export function secretService(db: Db | DbTransaction) {
           patch.providerConfigId,
         );
       }
-      return db
+      const update = () => db
         .update(userSecretDefinitions)
         .set({
           key: nextKey,
@@ -3946,6 +5366,10 @@ export function secretService(db: Db | DbTransaction) {
         ))
         .returning()
         .then((rows) => rows[0] ?? null);
+      if (patch.status && patch.status !== "active" && patch.status !== existing.status) {
+        return withoutConnectionSignIn(companyId, { definitionId: existing.id }, "disabling", update);
+      }
+      return update();
     },
 
     removeUserSecretDefinition: async (
@@ -3956,55 +5380,26 @@ export function secretService(db: Db | DbTransaction) {
 
     getUserSecretDefinitionCoverage: async (companyId: string, definitionId: string) => {
       await resolveUserSecretDefinition(companyId, { definitionId });
-      const [members, values] = await Promise.all([
+      return getUserSecretDefinitionCoverageSummary(db, companyId, definitionId);
+    },
+
+    listCurrentUserSecretValues: async (companyId: string, ownerUserId: string) => {
+      const [definitions, values] = await Promise.all([
         db
-          .select({ principalId: companyMemberships.principalId })
-          .from(companyMemberships)
-          .where(and(
-            eq(companyMemberships.companyId, companyId),
-            eq(companyMemberships.principalType, "user"),
-            eq(companyMemberships.status, "active"),
-          )),
+          .select()
+          .from(userSecretDefinitions)
+          .where(and(eq(userSecretDefinitions.companyId, companyId), ne(userSecretDefinitions.status, "deleted")))
+          .orderBy(desc(userSecretDefinitions.createdAt)),
         db
-          .select({ status: companySecrets.status, ownerUserId: companySecrets.ownerUserId })
+          .select()
           .from(companySecrets)
           .where(and(
             eq(companySecrets.companyId, companyId),
             eq(companySecrets.scope, "user"),
-            eq(companySecrets.userSecretDefinitionId, definitionId),
+            eq(companySecrets.ownerUserId, ownerUserId),
             ne(companySecrets.status, "deleted"),
           )),
       ]);
-      const memberIds = new Set(members.map((member) => member.principalId));
-      const configuredCount = values.filter((value) =>
-        value.status === "active" && value.ownerUserId && memberIds.has(value.ownerUserId)
-      ).length;
-      const inactiveCount = values.filter((value) =>
-        value.status !== "active" && value.ownerUserId && memberIds.has(value.ownerUserId)
-      ).length;
-      return {
-        definitionId,
-        configuredCount,
-        inactiveCount,
-        missingCount: Math.max(0, memberIds.size - configuredCount - inactiveCount),
-      };
-    },
-
-    listCurrentUserSecretValues: async (companyId: string, ownerUserId: string) => {
-      const definitions = await db
-        .select()
-        .from(userSecretDefinitions)
-        .where(and(eq(userSecretDefinitions.companyId, companyId), ne(userSecretDefinitions.status, "deleted")))
-        .orderBy(desc(userSecretDefinitions.createdAt));
-      const values = await db
-        .select()
-        .from(companySecrets)
-        .where(and(
-          eq(companySecrets.companyId, companyId),
-          eq(companySecrets.scope, "user"),
-          eq(companySecrets.ownerUserId, ownerUserId),
-          ne(companySecrets.status, "deleted"),
-        ));
       const valuesByDefinitionId = new Map(values.map((value) => [value.userSecretDefinitionId, value]));
       return definitions.map((definition) => ({
         definition,
@@ -4042,6 +5437,8 @@ export function secretService(db: Db | DbTransaction) {
         externalRef?: string | null;
         providerVersionRef?: string | null;
         providerConfigId?: string | null;
+        /** Internal authenticated refresh only; HTTP schemas cannot set this. */
+        preserveAiSessionEpoch?: boolean;
       },
       actor?: { userId?: string | null; agentId?: string | null },
     ) => {
@@ -4083,7 +5480,7 @@ export function secretService(db: Db | DbTransaction) {
       if (patch.status === "deleted") {
         return await secretService(db).removeCurrentUserSecretValue(companyId, ownerUserId, secret.id);
       }
-      return db
+      const update = () => db
         .update(companySecrets)
         .set({
           status: patch.status ?? secret.status,
@@ -4092,11 +5489,16 @@ export function secretService(db: Db | DbTransaction) {
         .where(eq(companySecrets.id, secret.id))
         .returning()
         .then((rows) => rows[0] ?? null);
+      if (patch.status && patch.status !== "active" && patch.status !== secret.status) {
+        return withoutConnectionSignIn(companyId, { secretId: secret.id }, "disabling", update);
+      }
+      return update();
     },
 
     removeCurrentUserSecretValue: async (companyId: string, ownerUserId: string, secretId: string) => {
       const secret = await getUserSecretValueById(companyId, ownerUserId, secretId);
-      return await secretService(db).remove(secret.id);
+      return withoutConnectionSignIn(companyId, { secretId: secret.id }, "deleting",
+        () => secretService(db).remove(secret.id));
     },
 
     syncUserSecretDeclarationsForTarget: async (
@@ -4202,90 +5604,8 @@ export function secretService(db: Db | DbTransaction) {
         allowMissingOverride?: boolean;
       },
       context?: SecretConsumerContext,
-    ): Promise<RuntimeSecretResolution | null> => {
-      const responsibleUserId = input.responsibleUserId ?? context?.responsibleUserId ?? null;
-      const optionalBinding = input.allowMissingOverride || input.required === false;
-      let definition: typeof userSecretDefinitions.$inferSelect;
-      try {
-        definition = await resolveUserSecretDefinition(companyId, input, db, {
-          configPath: context?.configPath ?? null,
-          consumerType: context?.consumerType ?? null,
-          consumerId: context?.consumerId ?? null,
-        });
-      } catch (error) {
-        if (optionalBinding && error instanceof HttpError && error.status === 404) return null;
-        throw error;
-      }
-      if (definition.status !== "active") {
-        if (optionalBinding) return null;
-        throw unprocessable("User secret definition is not active");
-      }
-      if (!responsibleUserId?.trim()) {
-        if (optionalBinding) return null;
-        throw unprocessable("Responsible user is required for user secret resolution", {
-          code: "responsible_user_missing",
-        });
-      }
-      let declaration: typeof userSecretDeclarations.$inferSelect | null = null;
-      if (context?.configPath) {
-        declaration = await db
-          .select()
-          .from(userSecretDeclarations)
-          .where(and(
-            eq(userSecretDeclarations.companyId, companyId),
-            eq(userSecretDeclarations.userSecretDefinitionId, definition.id),
-            eq(userSecretDeclarations.targetType, context.consumerType),
-            eq(userSecretDeclarations.targetId, context.consumerId),
-            eq(userSecretDeclarations.configPath, context.configPath),
-          ))
-          .then((rows) => rows[0] ?? null);
-        if (!declaration) {
-          if (optionalBinding) return null;
-          throw unprocessable(
-            `User secret is not declared for ${context.consumerType}:${context.consumerId} at ${context.configPath}`,
-            { code: "binding_missing" },
-          );
-        }
-      }
-      if (
-        Array.isArray(context?.allowedBindingIds) &&
-        (!declaration || !context.allowedBindingIds.includes(declaration.id))
-      ) {
-        throw unprocessable(
-          "User secret declaration is outside the active low-trust boundary",
-          { code: "binding_not_allowed" },
-        );
-      }
-      const secret = await getUserSecretValue({
-        companyId,
-        ownerUserId: responsibleUserId,
-        definitionId: definition.id,
-      });
-      if (!secret) {
-        if (optionalBinding) return null;
-        throw unprocessable("User secret value is not configured", {
-          code: "user_secret_missing",
-          definitionId: definition.id,
-          responsibleUserId,
-        });
-      }
-      const resolution = await resolveSecretValueInternal(
-        companyId,
-        secret.id,
-        input.version ?? "latest",
-        {
-          accessContext: context ? { ...context, responsibleUserId } : undefined,
-          allowUserSecretScope: true,
-        },
-      );
-      return {
-        ...resolution,
-        manifestEntry: {
-          ...resolution.manifestEntry,
-          bindingId: declaration?.id ?? resolution.manifestEntry.bindingId ?? null,
-        },
-      };
-    },
+    ): Promise<RuntimeSecretResolution | null> =>
+      resolveUserSecretValueInternal(companyId, input, context),
 
     previewRemoteImport: async (
       companyId: string,
@@ -4588,10 +5908,23 @@ export function secretService(db: Db | DbTransaction) {
     getByName,
     getByKey,
     resolveSecretValue,
+    resolveSystemSecretValue: async (companyId: string, secretId: string, version: number | "latest", purpose: Exclude<SecretSystemPurpose, "connection_oauth">, consumerId: string) =>
+      (await resolveSecretValueInternal(companyId, secretId, version, {
+        accessContext: { consumerType: "system", consumerId, actorType: "system", actorId: null },
+      }, false, undefined, purpose)).value,
+    createSystemSecret: async (companyId: string, input: Parameters<typeof createSecretUnlocked>[1], purpose: SecretSystemPurpose,
+      actor?: { userId?: string | null; agentId?: string | null }) =>
+      withAccountHomeSecretMutationLock(undefined, companyId, async () => {
+        if (input.value) await assertAccountHomeCacheDirStillValid(undefined, companyId, input.value);
+        return createSecretUnlocked(companyId, input, actor, undefined, purpose);
+      }),
     resolveSecretVersion,
+    resolveSecretVersionIdentity,
+    resolveSecretVersionIdentities,
     resolveSecretValueForAgentAccess,
     listAgentSecretAccess,
     resolveSecretValueForEphemeralAccess,
+    resolveSecretValueForReadOnlyEnvironmentInspection,
     resolveSecretValueForSandboxCleanup,
     resolveSecretValueForDeviceLoginCheck,
 
@@ -4774,7 +6107,6 @@ export function secretService(db: Db | DbTransaction) {
         projectionAllowlistKey: string | null;
       }> = [];
       for (const ref of refs) {
-        await assertSecretInCompany(companyId, ref.secretId);
         assertSecretBindingConfigPath({ targetType: target.targetType, configPath: ref.configPath });
         const projectionClass = ref.projectionClass ?? "unclassified";
         const projectionAllowlistKey = ref.projectionAllowlistKey ?? null;
@@ -4798,6 +6130,7 @@ export function secretService(db: Db | DbTransaction) {
       const pathPrefixes = [...new Set(normalizedRefs.map((ref) => ref.configPath.split(".")[0]))];
 
       await db.transaction(async (tx) => {
+        await lockCompanySecretsForBindings(tx, companyId, normalizedRefs);
         if (options?.replaceAll) {
           await tx
             .delete(companySecretBindings)
@@ -4893,13 +6226,26 @@ export function secretService(db: Db | DbTransaction) {
         projectionAllowlistKey: string | null;
       }> = [];
       const readDb = options?.db ?? db;
+      const uniqueRefSecretIds = [...new Set(
+        refs
+          .map((ref) => ref.secretId)
+          .filter((id) => isUuidLike(id))
+          .map((id) => normalizeUuidKey(id)),
+      )];
+      const loadedSecrets = uniqueRefSecretIds.length > 0
+        ? await readDb.select().from(companySecrets).where(inArray(companySecrets.id, uniqueRefSecretIds))
+        : [];
+      const loadedSecretsById = new Map(loadedSecrets.map((row) => [normalizeUuidKey(row.id), row]));
       for (const ref of refs) {
-        const secret = await getById(ref.secretId, readDb);
+        const secret = loadedSecretsById.get(normalizeUuidKey(ref.secretId)) ?? null;
         if (!secret || secret.status === "deleted") {
           throw unprocessable(
             `Secret referenced at ${ref.configPath} was not found`,
             { code: "secret_missing", configPath: ref.configPath },
           );
+        }
+        if (secret.systemPurpose) {
+          throw forbidden("System-owned secrets cannot be bound to agent or environment credentials");
         }
         assertSecretBindingConfigPath({ targetType: target.targetType, configPath: ref.configPath });
         const projectionClass = ref.projectionClass ?? "unclassified";
@@ -4920,6 +6266,14 @@ export function secretService(db: Db | DbTransaction) {
           projectionClass,
           projectionAllowlistKey,
         });
+      }
+
+      const secretIdsByCompany = new Map<string, string[]>();
+      for (const ref of normalizedRefs) {
+        secretIdsByCompany.set(ref.companyId, [...(secretIdsByCompany.get(ref.companyId) ?? []), ref.secretId]);
+      }
+      for (const [companyId, secretIds] of secretIdsByCompany) {
+        await assertNoConnectionOAuthTokens(companyId, secretIds, readDb);
       }
 
       const writeBindings = async (executor: SecretBindingDb) => {
@@ -5047,6 +6401,7 @@ export function secretService(db: Db | DbTransaction) {
         if (!parsed.success) continue;
         const binding = canonicalizeBinding(parsed.data as EnvBinding);
         if (binding.type === "user_secret_ref") {
+          assertBindableUserSecretKey(binding.key);
           await resolveUserSecretDefinition(companyId, { definitionKey: binding.key }, bindingDb, {
             envKey: key,
             configPath: `${pathPrefix}.${key}`,
@@ -5064,7 +6419,6 @@ export function secretService(db: Db | DbTransaction) {
           continue;
         }
         if (binding.type !== "secret_ref") continue;
-        await assertSecretInCompany(companyId, binding.secretId, bindingDb);
         const configPath = `${pathPrefix}.${key}`;
         assertClass3StaticLeaseAllowed({
           targetType: target.targetType,
@@ -5082,6 +6436,7 @@ export function secretService(db: Db | DbTransaction) {
       }
 
       const writeBindings = async (targetDb: SecretBindingDb) => {
+        await lockCompanySecretsForBindings(targetDb, companyId, refs);
         await targetDb
           .delete(companySecretBindings)
           .where(
@@ -5204,63 +6559,159 @@ export function secretService(db: Db | DbTransaction) {
       const secretKeys = new Set<string>();
       const manifest: RuntimeSecretManifestEntry[] = [];
 
-      for (const [key, rawBinding] of Object.entries(record)) {
-        if (!ENV_KEY_RE.test(key)) {
-          throw unprocessable(`Invalid environment variable name: ${key}`);
-        }
+      const entries = Object.entries(record);
+      const preloadSecretRefs: Array<{ secretId: string; version: SecretVersionSelector; configPath: string }> = [];
+      const preloadUserRefs: Array<{ definitionKey: string; version: SecretVersionSelector; configPath: string }> = [];
+      for (const [key, rawBinding] of entries) {
+        if (looksLikeCredentialToken(key) || !ENV_KEY_RE.test(key)) continue;
         const parsed = envBindingSchema.safeParse(rawBinding);
-        if (!parsed.success) {
-          throw unprocessable(`Invalid environment binding for key: ${key}`);
-        }
+        if (!parsed.success) continue;
         const binding = canonicalizeBinding(parsed.data as EnvBinding);
-        if (binding.type === "plain") {
-          resolved[key] = binding.value;
-        } else if (binding.type === "secret_ref") {
-          const secretResolution = await resolveSecretValueInternal(
+        if (binding.type === "secret_ref") {
+          preloadSecretRefs.push({ secretId: binding.secretId, version: binding.version, configPath: `env.${key}` });
+        } else if (binding.type === "user_secret_ref") {
+          assertBindableUserSecretKey(binding.key);
+          preloadUserRefs.push({ definitionKey: binding.key, version: binding.version, configPath: `env.${key}` });
+        }
+      }
+
+      const preloaded = (preloadSecretRefs.length > 0 || preloadUserRefs.length > 0)
+        ? await preloadRuntimeSecretBatch({
             companyId,
-            binding.secretId,
-            binding.version,
-            context
-              ? {
-                  bindingContext: { ...context, configPath: `env.${key}` },
-                  accessContext: { ...context, configPath: `env.${key}` },
-                }
-              : undefined,
-          );
-          resolved[key] = secretResolution.value;
-          manifest.push(secretResolution.manifestEntry);
-          secretKeys.add(key);
-        } else {
-          const secretResolution = await secretService(db).resolveUserSecretValue(
-            companyId,
-            {
-              definitionKey: binding.key,
-              version: binding.version,
-              required: binding.required,
-              allowMissingOverride: binding.allowMissingOverride,
-            },
-            context
-              ? {
-                  ...context,
-                  configPath: `env.${key}`,
-                  responsibleUserId: context.responsibleUserId ?? null,
-                }
-              : undefined,
-          );
-          if (secretResolution) {
+            secretRefs: preloadSecretRefs,
+            userSecretRefs: preloadUserRefs,
+            context,
+            loadBindings: Boolean(context),
+            loadDeclarations: Boolean(context),
+          })
+        : null;
+
+      const accessEventBatch: SecretAccessEventInsert[] = [];
+      let remoteWaitOccurred = false;
+      try {
+        for (const [key, rawBinding] of entries) {
+          if (looksLikeCredentialToken(key)) {
+            logger.warn(
+              { companyId },
+              "skipping legacy credential-shaped environment variable name during runtime env resolution",
+            );
+            continue;
+          }
+          if (!ENV_KEY_RE.test(key)) {
+            throw unprocessable(`Invalid environment variable name: ${key}`);
+          }
+          const parsed = envBindingSchema.safeParse(rawBinding);
+          if (!parsed.success) {
+            throw unprocessable(`Invalid environment binding for key: ${key}`);
+          }
+          const binding = canonicalizeBinding(parsed.data as EnvBinding);
+          if (binding.type === "plain") {
+            resolved[key] = binding.value;
+          } else if (binding.type === "secret_ref") {
+            const configPath = `env.${key}`;
+            const normalizedSecretId = normalizeUuidKey(binding.secretId);
+            const activePreloaded = remoteWaitOccurred ? null : preloaded;
+            const preloadedSecret = activePreloaded?.secretsById.get(normalizedSecretId) ?? null;
+            const resolvedVersion = preloadedSecret
+              ? (binding.version === "latest" ? preloadedSecret.latestVersion : binding.version)
+              : null;
+            const preloadedVersion = preloadedSecret && resolvedVersion !== null
+              ? (activePreloaded?.versionsByKey.get(`${normalizeUuidKey(preloadedSecret.id)}:${resolvedVersion}`) ?? null)
+              : null;
+            const secretResolution = await resolveSecretValueInternal(
+              companyId,
+              binding.secretId,
+              binding.version,
+              context
+                ? {
+                    bindingContext: { ...context, configPath },
+                    accessContext: { ...context, configPath },
+                  }
+                : undefined,
+              false,
+              activePreloaded
+                ? {
+                    secret: preloadedSecret,
+                    secretLoaded: true,
+                    version: preloadedVersion,
+                    versionLoaded: Boolean(preloadedSecret),
+                    binding: context
+                      ? (activePreloaded.bindingsByKey.get(`${normalizedSecretId}\0${configPath}`) ?? null)
+                      : null,
+                    bindingLoaded: Boolean(context),
+                    accessEventBatch,
+                  }
+                : { accessEventBatch },
+            );
+            if (secretResolution.manifestEntry.provider !== "local_encrypted") {
+              remoteWaitOccurred = true;
+            }
             resolved[key] = secretResolution.value;
             manifest.push(secretResolution.manifestEntry);
             secretKeys.add(key);
+          } else {
+            const configPath = `env.${key}`;
+            const activePreloaded = remoteWaitOccurred ? null : preloaded;
+            const preloadedDef = activePreloaded?.defsByKey.get(binding.key) ?? null;
+            const preloadedDefKey = preloadedDef ? normalizeUuidKey(preloadedDef.id) : null;
+            const preloadedDecl = preloadedDefKey && context
+              ? (activePreloaded?.declarationsByKey.get(`${preloadedDefKey}\0${configPath}`) ?? null)
+              : null;
+            const preloadedSecret = preloadedDefKey
+              ? (activePreloaded?.userSecretsByDefId.get(preloadedDefKey) ?? null)
+              : null;
+            const requestedVersion = binding.version ?? "latest";
+            const resolvedVersion = preloadedSecret
+              ? (requestedVersion === "latest" ? preloadedSecret.latestVersion : requestedVersion)
+              : null;
+            const preloadedVersion = preloadedSecret && resolvedVersion !== null
+              ? (activePreloaded?.versionsByKey.get(`${normalizeUuidKey(preloadedSecret.id)}:${resolvedVersion}`) ?? null)
+              : null;
+            const secretResolution = await resolveUserSecretValueInternal(
+              companyId,
+              {
+                definitionKey: binding.key,
+                version: binding.version,
+                required: binding.required,
+                allowMissingOverride: binding.allowMissingOverride,
+              },
+              context
+                ? {
+                    ...context,
+                    configPath,
+                    responsibleUserId: context.responsibleUserId ?? null,
+                  }
+                : undefined,
+              activePreloaded
+                ? {
+                    definition: preloadedDef,
+                    definitionLoaded: true,
+                    declaration: preloadedDecl,
+                    declarationLoaded: Boolean(context && preloadedDef && !preloadedDef.deletedAt && preloadedDef.status === "active"),
+                    secret: preloadedSecret,
+                    secretLoaded: Boolean(preloadedDef && !preloadedDef.deletedAt && preloadedDef.status === "active" && context?.responsibleUserId?.trim()),
+                    version: preloadedVersion,
+                    versionLoaded: Boolean(preloadedSecret),
+                    accessEventBatch,
+                  }
+                : { accessEventBatch },
+            );
+            if (secretResolution) {
+              if (secretResolution.manifestEntry.provider !== "local_encrypted") {
+                remoteWaitOccurred = true;
+              }
+              resolved[key] = secretResolution.value;
+              manifest.push(secretResolution.manifestEntry);
+              secretKeys.add(key);
+            }
           }
         }
+      } finally {
+        await flushAccessEventBatch(accessEventBatch);
       }
       return { env: resolved, secretKeys, manifest };
     },
 
-    // Pre-dispatch validation: list declared secret refs in an env-like config
-    // that have no binding for the given consumer, WITHOUT resolving any secret
-    // values. Callers use this to surface a configuration-incomplete blocker
-    // before a run is dispatched instead of letting resolution throw mid-setup.
     collectMissingRuntimeBindings: async (
       companyId: string,
       envValue: unknown,
@@ -5285,139 +6736,7 @@ export function secretService(db: Db | DbTransaction) {
         if (!binding.required || binding.allowMissingOverride) return [];
         return [{ key, configPath: `env.${key}`, binding }];
       });
-      if (secretRefs.length === 0 && userSecretRefs.length === 0) return [];
-
-      const bindingChecks = await Promise.all(secretRefs.map(async (entry) => ({
-        entry,
-        found: await getBinding({
-          companyId,
-          secretId: entry.secretId,
-          consumerType: context.consumerType,
-          consumerId: context.consumerId,
-          configPath: entry.configPath,
-        }),
-      })));
-      const missingEntries = bindingChecks
-        .filter((check) => !check.found)
-        .map((check) => check.entry);
-
-      const secretRows = await Promise.all(
-        [...new Set(missingEntries.map((entry) => entry.secretId))].map(async (secretId) => [
-          secretId,
-          await getById(secretId).catch(() => null),
-        ] as const),
-      );
-      const secretsById = new Map(secretRows);
-
-      const missingSecretBindings: MissingRuntimeBinding[] = missingEntries.map((entry) => ({
-          consumerType: context.consumerType,
-          consumerId: context.consumerId,
-          configPath: entry.configPath,
-          envKey: entry.key,
-          bindingType: "secret_ref",
-          secretId: entry.secretId,
-          secretName: secretsById.get(entry.secretId)?.name ?? null,
-        }));
-
-      const missingUserSecretBindings: MissingRuntimeBinding[] = [];
-      for (const entry of userSecretRefs) {
-        let definition: typeof userSecretDefinitions.$inferSelect | null = null;
-        try {
-          definition = await resolveUserSecretDefinition(companyId, { definitionKey: entry.binding.key });
-        } catch {
-          missingUserSecretBindings.push(
-            missingUserSecretDefinitionRuntimeBinding(
-              entry,
-              context,
-              null,
-              "user_secret_definition_missing",
-            ),
-          );
-          continue;
-        }
-        if (definition.status !== "active") {
-          missingUserSecretBindings.push(
-            missingUserSecretDefinitionRuntimeBinding(
-              entry,
-              context,
-              definition,
-              "user_secret_definition_inactive",
-            ),
-          );
-          continue;
-        }
-
-        const declaration = await db
-          .select()
-          .from(userSecretDeclarations)
-          .where(and(
-            eq(userSecretDeclarations.companyId, companyId),
-            eq(userSecretDeclarations.userSecretDefinitionId, definition.id),
-            eq(userSecretDeclarations.targetType, context.consumerType),
-            eq(userSecretDeclarations.targetId, context.consumerId),
-            eq(userSecretDeclarations.configPath, entry.configPath),
-          ))
-          .then((rows) => rows[0] ?? null);
-        if (!declaration) {
-          missingUserSecretBindings.push({
-            consumerType: context.consumerType,
-            consumerId: context.consumerId,
-            configPath: entry.configPath,
-            envKey: entry.key,
-            bindingType: "user_secret_ref",
-            secretId: null,
-            secretName: null,
-            userSecretDefinitionId: definition.id,
-            userSecretDefinitionKey: definition.key,
-            userSecretDefinitionName: definition.name,
-            responsibleUserId: context.responsibleUserId ?? null,
-            errorCode: "binding_missing",
-          });
-          continue;
-        }
-
-        if (!context.responsibleUserId?.trim()) {
-          missingUserSecretBindings.push({
-            consumerType: context.consumerType,
-            consumerId: context.consumerId,
-            configPath: entry.configPath,
-            envKey: entry.key,
-            bindingType: "user_secret_ref",
-            secretId: null,
-            secretName: null,
-            userSecretDefinitionId: definition.id,
-            userSecretDefinitionKey: definition.key,
-            userSecretDefinitionName: definition.name,
-            responsibleUserId: null,
-            errorCode: "responsible_user_missing",
-          });
-          continue;
-        }
-
-        const secret = await getUserSecretValue({
-          companyId,
-          ownerUserId: context.responsibleUserId,
-          definitionId: definition.id,
-        });
-        if (!secret || secret.status !== "active") {
-          missingUserSecretBindings.push({
-            consumerType: context.consumerType,
-            consumerId: context.consumerId,
-            configPath: entry.configPath,
-            envKey: entry.key,
-            bindingType: "user_secret_ref",
-            secretId: secret?.id ?? null,
-            secretName: null,
-            userSecretDefinitionId: definition.id,
-            userSecretDefinitionKey: definition.key,
-            userSecretDefinitionName: definition.name,
-            responsibleUserId: context.responsibleUserId,
-            errorCode: secret ? "secret_inactive" : "user_secret_missing",
-          });
-        }
-      }
-
-      return [...missingSecretBindings, ...missingUserSecretBindings];
+      return collectMissingBindingsForRefs(companyId, secretRefs, userSecretRefs, context);
     },
 
     collectMissingAdapterConfigRuntimeBindings: async (
@@ -5442,139 +6761,7 @@ export function secretService(db: Db | DbTransaction) {
         if (!binding.required || binding.allowMissingOverride) return [];
         return [{ key, configPath: key, binding }];
       });
-      if (secretRefs.length === 0 && userSecretRefs.length === 0) return [];
-
-      const bindingChecks = await Promise.all(secretRefs.map(async (entry) => ({
-        entry,
-        found: await getBinding({
-          companyId,
-          secretId: entry.secretId,
-          consumerType: context.consumerType,
-          consumerId: context.consumerId,
-          configPath: entry.configPath,
-        }),
-      })));
-      const missingEntries = bindingChecks
-        .filter((check) => !check.found)
-        .map((check) => check.entry);
-
-      const secretRows = await Promise.all(
-        [...new Set(missingEntries.map((entry) => entry.secretId))].map(async (secretId) => [
-          secretId,
-          await getById(secretId).catch(() => null),
-        ] as const),
-      );
-      const secretsById = new Map(secretRows);
-
-      const missingSecretBindings: MissingRuntimeBinding[] = missingEntries.map((entry) => ({
-        consumerType: context.consumerType,
-        consumerId: context.consumerId,
-        configPath: entry.configPath,
-        envKey: entry.key,
-        bindingType: "secret_ref",
-        secretId: entry.secretId,
-        secretName: secretsById.get(entry.secretId)?.name ?? null,
-      }));
-
-      const missingUserSecretBindings: MissingRuntimeBinding[] = [];
-      for (const entry of userSecretRefs) {
-        let definition: typeof userSecretDefinitions.$inferSelect | null = null;
-        try {
-          definition = await resolveUserSecretDefinition(companyId, { definitionKey: entry.binding.key });
-        } catch {
-          missingUserSecretBindings.push(
-            missingUserSecretDefinitionRuntimeBinding(
-              entry,
-              context,
-              null,
-              "user_secret_definition_missing",
-            ),
-          );
-          continue;
-        }
-        if (definition.status !== "active") {
-          missingUserSecretBindings.push(
-            missingUserSecretDefinitionRuntimeBinding(
-              entry,
-              context,
-              definition,
-              "user_secret_definition_inactive",
-            ),
-          );
-          continue;
-        }
-
-        const declaration = await db
-          .select()
-          .from(userSecretDeclarations)
-          .where(and(
-            eq(userSecretDeclarations.companyId, companyId),
-            eq(userSecretDeclarations.userSecretDefinitionId, definition.id),
-            eq(userSecretDeclarations.targetType, context.consumerType),
-            eq(userSecretDeclarations.targetId, context.consumerId),
-            eq(userSecretDeclarations.configPath, entry.configPath),
-          ))
-          .then((rows) => rows[0] ?? null);
-        if (!declaration) {
-          missingUserSecretBindings.push({
-            consumerType: context.consumerType,
-            consumerId: context.consumerId,
-            configPath: entry.configPath,
-            envKey: entry.key,
-            bindingType: "user_secret_ref",
-            secretId: null,
-            secretName: null,
-            userSecretDefinitionId: definition.id,
-            userSecretDefinitionKey: definition.key,
-            userSecretDefinitionName: definition.name,
-            responsibleUserId: context.responsibleUserId ?? null,
-            errorCode: "binding_missing",
-          });
-          continue;
-        }
-
-        if (!context.responsibleUserId?.trim()) {
-          missingUserSecretBindings.push({
-            consumerType: context.consumerType,
-            consumerId: context.consumerId,
-            configPath: entry.configPath,
-            envKey: entry.key,
-            bindingType: "user_secret_ref",
-            secretId: null,
-            secretName: null,
-            userSecretDefinitionId: definition.id,
-            userSecretDefinitionKey: definition.key,
-            userSecretDefinitionName: definition.name,
-            responsibleUserId: null,
-            errorCode: "responsible_user_missing",
-          });
-          continue;
-        }
-
-        const secret = await getUserSecretValue({
-          companyId,
-          ownerUserId: context.responsibleUserId,
-          definitionId: definition.id,
-        });
-        if (!secret || secret.status !== "active") {
-          missingUserSecretBindings.push({
-            consumerType: context.consumerType,
-            consumerId: context.consumerId,
-            configPath: entry.configPath,
-            envKey: entry.key,
-            bindingType: "user_secret_ref",
-            secretId: secret?.id ?? null,
-            secretName: null,
-            userSecretDefinitionId: definition.id,
-            userSecretDefinitionKey: definition.key,
-            userSecretDefinitionName: definition.name,
-            responsibleUserId: context.responsibleUserId,
-            errorCode: secret ? "secret_inactive" : "user_secret_missing",
-          });
-        }
-      }
-
-      return [...missingSecretBindings, ...missingUserSecretBindings];
+      return collectMissingBindingsForRefs(companyId, secretRefs, userSecretRefs, context);
     },
 
     resolveAdapterConfigForRuntime: async (
@@ -5584,14 +6771,6 @@ export function secretService(db: Db | DbTransaction) {
       opts?: ResolveAdapterConfigForRuntimeOptions,
     ): Promise<{ config: Record<string, unknown>; secretKeys: Set<string>; manifest: RuntimeSecretManifestEntry[] }> => {
       const ownerScoped = opts?.userSecretMediation === "owner_scoped";
-      // Fail closed: owner_scoped skips declaration mediation, so an
-      // allowedBindingIds allowlist has no declaration to enforce against.
-      // Rejecting (rather than silently stripping) prevents a future low-trust
-      // owner_scoped caller from bypassing an allowlist by choosing this mode.
-      // Any supplied array — including an empty one, which requests "allow
-      // nothing" — is rejected: owner_scoped cannot honor either intent, and
-      // letting `[]` slip through would resolve every owner secret, the exact
-      // opposite of what an empty allowlist asks for.
       if (ownerScoped && Array.isArray(context?.allowedBindingIds)) {
         throw unprocessable(
           "allowedBindingIds is not supported with owner_scoped user-secret mediation",
@@ -5601,144 +6780,303 @@ export function secretService(db: Db | DbTransaction) {
       const resolved = { ...adapterConfig };
       const secretKeys = new Set<string>();
       const manifest: RuntimeSecretManifestEntry[] = [];
-      if (Object.prototype.hasOwnProperty.call(adapterConfig, "env")) {
-        const record = asRecord(adapterConfig.env);
-        if (!record) {
-          resolved.env = {};
-        } else {
-          const env: Record<string, string> = {};
-          for (const [key, rawBinding] of Object.entries(record)) {
-            if (!ENV_KEY_RE.test(key)) {
-              throw unprocessable(`Invalid environment variable name: ${key}`);
-            }
-            const parsed = envBindingSchema.safeParse(rawBinding);
-            if (!parsed.success) {
-              throw unprocessable(`Invalid environment binding for key: ${key}`);
-            }
-            const binding = canonicalizeBinding(parsed.data as EnvBinding);
-            if (binding.type === "plain") {
-              env[key] = binding.value;
-            } else if (binding.type === "secret_ref") {
-              const secretResolution = await resolveSecretValueInternal(
-                companyId,
-                binding.secretId,
-                binding.version,
-                context
-                  ? ownerScoped
-                    ? {
-                        // owner_scoped: omit bindingContext so assertBindingContext
-                        // returns null (no binding enforcement) — preserves today's
-                        // undefined-context behavior for a prospective config —
-                        // while still carrying the actor via accessContext for audit.
-                        accessContext: { ...context, configPath: `env.${key}` },
-                      }
-                    : {
-                        bindingContext: { ...context, configPath: `env.${key}` },
-                        accessContext: { ...context, configPath: `env.${key}` },
-                      }
-                  : undefined,
-              );
-              env[key] = secretResolution.value;
-              manifest.push(secretResolution.manifestEntry);
-              secretKeys.add(key);
-            } else {
-              if (opts?.skipUserSecrets) continue;
-              const secretResolution = await secretService(db).resolveUserSecretValue(
-                companyId,
-                {
-                  definitionKey: binding.key,
-                  version: binding.version,
-                  required: binding.required,
-                  allowMissingOverride: binding.allowMissingOverride,
-                },
-                context
-                  ? ownerScoped
-                    ? {
-                        // owner_scoped: omit configPath so resolveUserSecretValue's
-                        // `if (context?.configPath)` declaration guard stays false —
-                        // resolution proceeds by definition + owner boundary, with no
-                        // declaration row required for a prospective config.
-                        ...context,
-                        responsibleUserId: context.responsibleUserId ?? null,
-                      }
-                    : {
-                        ...context,
-                        configPath: `env.${key}`,
-                        responsibleUserId: context.responsibleUserId ?? null,
-                      }
-                  : undefined,
-              );
-              if (secretResolution) {
-                env[key] = secretResolution.value;
-                manifest.push(secretResolution.manifestEntry);
-                secretKeys.add(key);
-              }
-            }
-          }
-          resolved.env = env;
+      const hasEnv = Object.prototype.hasOwnProperty.call(adapterConfig, "env");
+      const envRecord = hasEnv ? asRecord(adapterConfig.env) : null;
+      const envEntries = envRecord ? Object.entries(envRecord) : [];
+      const secretFieldKeys = await listAdapterSchemaSecretFieldKeys(opts?.adapterType);
+
+      const preloadSecretRefs: Array<{ secretId: string; version: SecretVersionSelector; configPath: string }> = [];
+      const preloadUserRefs: Array<{ definitionKey: string; version: SecretVersionSelector; configPath: string }> = [];
+      for (const [key, rawBinding] of envEntries) {
+        if (looksLikeCredentialToken(key) || !ENV_KEY_RE.test(key)) continue;
+        const parsed = envBindingSchema.safeParse(rawBinding);
+        if (!parsed.success) continue;
+        const binding = canonicalizeBinding(parsed.data as EnvBinding);
+        if (binding.type === "secret_ref") {
+          preloadSecretRefs.push({ secretId: binding.secretId, version: binding.version, configPath: `env.${key}` });
+        } else if (binding.type === "user_secret_ref" && !opts?.skipUserSecrets) {
+          assertBindableUserSecretKey(binding.key);
+          preloadUserRefs.push({ definitionKey: binding.key, version: binding.version, configPath: `env.${key}` });
         }
       }
-      const secretFieldKeys = await listAdapterSchemaSecretFieldKeys(opts?.adapterType);
       for (const key of secretFieldKeys) {
         const parsed = envBindingSchema.safeParse(adapterConfig[key]);
         if (!parsed.success) continue;
         const binding = canonicalizeBinding(parsed.data as EnvBinding);
-        if (binding.type === "plain") continue;
-        if (binding.type === "user_secret_ref") {
-          if (opts?.skipUserSecrets) {
-            delete resolved[key];
+        if (binding.type === "secret_ref") {
+          preloadSecretRefs.push({ secretId: binding.secretId, version: binding.version, configPath: key });
+        } else if (binding.type === "user_secret_ref" && !opts?.skipUserSecrets) {
+          assertBindableUserSecretKey(binding.key);
+          preloadUserRefs.push({ definitionKey: binding.key, version: binding.version, configPath: key });
+        }
+      }
+
+      const preloaded = (preloadSecretRefs.length > 0 || preloadUserRefs.length > 0)
+        ? await preloadRuntimeSecretBatch({
+            companyId,
+            secretRefs: preloadSecretRefs,
+            userSecretRefs: preloadUserRefs,
+            context,
+            loadBindings: Boolean(context && !ownerScoped),
+            loadDeclarations: Boolean(context && !ownerScoped),
+          })
+        : null;
+
+      const accessEventBatch: SecretAccessEventInsert[] = [];
+      let remoteWaitOccurred = false;
+      try {
+        if (hasEnv) {
+          if (!envRecord) {
+            resolved.env = {};
+          } else {
+            const env: Record<string, string> = {};
+            for (const [key, rawBinding] of envEntries) {
+              if (looksLikeCredentialToken(key)) {
+                logger.warn(
+                  { companyId },
+                  "skipping legacy credential-shaped environment variable name during runtime adapter resolution",
+                );
+                continue;
+              }
+              if (!ENV_KEY_RE.test(key)) {
+                throw unprocessable(`Invalid environment variable name: ${key}`);
+              }
+              const parsed = envBindingSchema.safeParse(rawBinding);
+              if (!parsed.success) {
+                throw unprocessable(`Invalid environment binding for key: ${key}`);
+              }
+              const binding = canonicalizeBinding(parsed.data as EnvBinding);
+              if (binding.type === "plain") {
+                env[key] = binding.value;
+              } else if (binding.type === "secret_ref") {
+                const configPath = `env.${key}`;
+                const normalizedSecretId = normalizeUuidKey(binding.secretId);
+                const activePreloaded = remoteWaitOccurred ? null : preloaded;
+                const preloadedSecret = activePreloaded?.secretsById.get(normalizedSecretId) ?? null;
+                const resolvedVersion = preloadedSecret
+                  ? (binding.version === "latest" ? preloadedSecret.latestVersion : binding.version)
+                  : null;
+                const preloadedVersion = preloadedSecret && resolvedVersion !== null
+                  ? (activePreloaded?.versionsByKey.get(`${normalizeUuidKey(preloadedSecret.id)}:${resolvedVersion}`) ?? null)
+                  : null;
+                const secretResolution = await resolveSecretValueInternal(
+                  companyId,
+                  binding.secretId,
+                  binding.version,
+                  context
+                    ? ownerScoped
+                      ? {
+                          accessContext: { ...context, configPath },
+                        }
+                      : {
+                          bindingContext: { ...context, configPath },
+                          accessContext: { ...context, configPath },
+                        }
+                    : undefined,
+                  false,
+                  activePreloaded
+                    ? {
+                        secret: preloadedSecret,
+                        secretLoaded: true,
+                        version: preloadedVersion,
+                        versionLoaded: Boolean(preloadedSecret),
+                        binding: context && !ownerScoped
+                          ? (activePreloaded.bindingsByKey.get(`${normalizedSecretId}\0${configPath}`) ?? null)
+                          : null,
+                        bindingLoaded: Boolean(context && !ownerScoped),
+                        accessEventBatch,
+                      }
+                    : { accessEventBatch },
+                );
+                if (secretResolution.manifestEntry.provider !== "local_encrypted") {
+                  remoteWaitOccurred = true;
+                }
+                env[key] = secretResolution.value;
+                manifest.push(secretResolution.manifestEntry);
+                secretKeys.add(key);
+              } else {
+                if (opts?.skipUserSecrets) continue;
+                const configPath = `env.${key}`;
+                const activePreloaded = remoteWaitOccurred ? null : preloaded;
+                const preloadedDef = activePreloaded?.defsByKey.get(binding.key) ?? null;
+                const preloadedDefKey = preloadedDef ? normalizeUuidKey(preloadedDef.id) : null;
+                const preloadedDecl = preloadedDefKey && context && !ownerScoped
+                  ? (activePreloaded?.declarationsByKey.get(`${preloadedDefKey}\0${configPath}`) ?? null)
+                  : null;
+                const preloadedSecret = preloadedDefKey
+                  ? (activePreloaded?.userSecretsByDefId.get(preloadedDefKey) ?? null)
+                  : null;
+                const requestedVersion = binding.version ?? "latest";
+                const resolvedVersion = preloadedSecret
+                  ? (requestedVersion === "latest" ? preloadedSecret.latestVersion : requestedVersion)
+                  : null;
+                const preloadedVersion = preloadedSecret && resolvedVersion !== null
+                  ? (activePreloaded?.versionsByKey.get(`${normalizeUuidKey(preloadedSecret.id)}:${resolvedVersion}`) ?? null)
+                  : null;
+                const secretResolution = await resolveUserSecretValueInternal(
+                  companyId,
+                  {
+                    definitionKey: binding.key,
+                    version: binding.version,
+                    required: binding.required,
+                    allowMissingOverride: binding.allowMissingOverride,
+                  },
+                  context
+                    ? ownerScoped
+                      ? {
+                          ...context,
+                          responsibleUserId: context.responsibleUserId ?? null,
+                        }
+                      : {
+                          ...context,
+                          configPath,
+                          responsibleUserId: context.responsibleUserId ?? null,
+                        }
+                    : undefined,
+                  activePreloaded
+                    ? {
+                        definition: preloadedDef,
+                        definitionLoaded: true,
+                        declaration: preloadedDecl,
+                        declarationLoaded: Boolean(context && !ownerScoped && preloadedDef && !preloadedDef.deletedAt && preloadedDef.status === "active"),
+                        secret: preloadedSecret,
+                        secretLoaded: Boolean(preloadedDef && !preloadedDef.deletedAt && preloadedDef.status === "active" && context?.responsibleUserId?.trim()),
+                        version: preloadedVersion,
+                        versionLoaded: Boolean(preloadedSecret),
+                        accessEventBatch,
+                      }
+                    : { accessEventBatch },
+                );
+                if (secretResolution) {
+                  if (secretResolution.manifestEntry.provider !== "local_encrypted") {
+                    remoteWaitOccurred = true;
+                  }
+                  env[key] = secretResolution.value;
+                  manifest.push(secretResolution.manifestEntry);
+                  secretKeys.add(key);
+                }
+              }
+            }
+            resolved.env = env;
+          }
+        }
+        for (const key of secretFieldKeys) {
+          const parsed = envBindingSchema.safeParse(adapterConfig[key]);
+          if (!parsed.success) continue;
+          const binding = canonicalizeBinding(parsed.data as EnvBinding);
+          if (binding.type === "plain") continue;
+          if (binding.type === "user_secret_ref") {
+            if (opts?.skipUserSecrets) {
+              delete resolved[key];
+              continue;
+            }
+            const activePreloaded = remoteWaitOccurred ? null : preloaded;
+            const preloadedDef = activePreloaded?.defsByKey.get(binding.key) ?? null;
+            const preloadedDefKey = preloadedDef ? normalizeUuidKey(preloadedDef.id) : null;
+            const preloadedDecl = preloadedDefKey && context && !ownerScoped
+              ? (activePreloaded?.declarationsByKey.get(`${preloadedDefKey}\0${key}`) ?? null)
+              : null;
+            const preloadedSecret = preloadedDefKey
+              ? (activePreloaded?.userSecretsByDefId.get(preloadedDefKey) ?? null)
+              : null;
+            const requestedVersion = binding.version ?? "latest";
+            const resolvedVersion = preloadedSecret
+              ? (requestedVersion === "latest" ? preloadedSecret.latestVersion : requestedVersion)
+              : null;
+            const preloadedVersion = preloadedSecret && resolvedVersion !== null
+              ? (activePreloaded?.versionsByKey.get(`${normalizeUuidKey(preloadedSecret.id)}:${resolvedVersion}`) ?? null)
+              : null;
+            const secretResolution = await resolveUserSecretValueInternal(
+              companyId,
+              {
+                definitionKey: binding.key,
+                version: binding.version,
+                required: binding.required,
+                allowMissingOverride: binding.allowMissingOverride,
+              },
+              context
+                ? ownerScoped
+                  ? {
+                      ...context,
+                      responsibleUserId: context.responsibleUserId ?? null,
+                    }
+                  : {
+                      ...context,
+                      configPath: key,
+                      responsibleUserId: context.responsibleUserId ?? null,
+                    }
+                : undefined,
+              activePreloaded
+                ? {
+                    definition: preloadedDef,
+                    definitionLoaded: true,
+                    declaration: preloadedDecl,
+                    declarationLoaded: Boolean(context && !ownerScoped && preloadedDef && !preloadedDef.deletedAt && preloadedDef.status === "active"),
+                    secret: preloadedSecret,
+                    secretLoaded: Boolean(preloadedDef && !preloadedDef.deletedAt && preloadedDef.status === "active" && context?.responsibleUserId?.trim()),
+                    version: preloadedVersion,
+                    versionLoaded: Boolean(preloadedSecret),
+                    accessEventBatch,
+                  }
+                : { accessEventBatch },
+            );
+            if (secretResolution) {
+              if (secretResolution.manifestEntry.provider !== "local_encrypted") {
+                remoteWaitOccurred = true;
+              }
+              resolved[key] = secretResolution.value;
+              manifest.push(secretResolution.manifestEntry);
+              secretKeys.add(key);
+            }
             continue;
           }
-          const secretResolution = await secretService(db).resolveUserSecretValue(
+          const normalizedSecretId = normalizeUuidKey(binding.secretId);
+          const activePreloaded = remoteWaitOccurred ? null : preloaded;
+          const preloadedSecret = activePreloaded?.secretsById.get(normalizedSecretId) ?? null;
+          const resolvedVersion = preloadedSecret
+            ? (binding.version === "latest" ? preloadedSecret.latestVersion : binding.version)
+            : null;
+          const preloadedVersion = preloadedSecret && resolvedVersion !== null
+            ? (activePreloaded?.versionsByKey.get(`${normalizeUuidKey(preloadedSecret.id)}:${resolvedVersion}`) ?? null)
+            : null;
+          const secretResolution = await resolveSecretValueInternal(
             companyId,
-            {
-              definitionKey: binding.key,
-              version: binding.version,
-              required: binding.required,
-              allowMissingOverride: binding.allowMissingOverride,
-            },
+            binding.secretId,
+            binding.version,
             context
               ? ownerScoped
                 ? {
-                    // owner_scoped: omit configPath so the declaration guard stays
-                    // false — resolve by definition + owner boundary.
-                    ...context,
-                    responsibleUserId: context.responsibleUserId ?? null,
+                    accessContext: { ...context, configPath: key },
                   }
                 : {
-                    ...context,
-                    configPath: key,
-                    responsibleUserId: context.responsibleUserId ?? null,
+                    bindingContext: { ...context, configPath: key },
+                    accessContext: { ...context, configPath: key },
                   }
               : undefined,
-          );
-          if (secretResolution) {
-            resolved[key] = secretResolution.value;
-            manifest.push(secretResolution.manifestEntry);
-            secretKeys.add(key);
-          }
-          continue;
-        }
-        const secretResolution = await resolveSecretValueInternal(
-          companyId,
-          binding.secretId,
-          binding.version,
-          context
-            ? ownerScoped
+            false,
+            activePreloaded
               ? {
-                  // owner_scoped: omit bindingContext (no binding enforcement),
-                  // carry the actor via accessContext for audit only.
-                  accessContext: { ...context, configPath: key },
+                  secret: preloadedSecret,
+                  secretLoaded: true,
+                  version: preloadedVersion,
+                  versionLoaded: Boolean(preloadedSecret),
+                  binding: context && !ownerScoped
+                    ? (activePreloaded.bindingsByKey.get(`${normalizedSecretId}\0${key}`) ?? null)
+                    : null,
+                  bindingLoaded: Boolean(context && !ownerScoped),
+                  accessEventBatch,
                 }
-              : {
-                  bindingContext: { ...context, configPath: key },
-                  accessContext: { ...context, configPath: key },
-                }
-            : undefined,
-        );
-        resolved[key] = secretResolution.value;
-        manifest.push(secretResolution.manifestEntry);
-        secretKeys.add(key);
+              : { accessEventBatch },
+          );
+          if (secretResolution.manifestEntry.provider !== "local_encrypted") {
+            remoteWaitOccurred = true;
+          }
+          resolved[key] = secretResolution.value;
+          manifest.push(secretResolution.manifestEntry);
+          secretKeys.add(key);
+        }
+      } finally {
+        await flushAccessEventBatch(accessEventBatch);
       }
       return { config: resolved, secretKeys, manifest };
     },

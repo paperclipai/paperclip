@@ -1,5 +1,7 @@
+import { prepareSlackEndpoints } from "./slack-endpoint-preparation.js";
 import { createHash } from "node:crypto";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { measureRunPhase } from "../execution-preparation-timing.js";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { SLACK_TOOLS } from "@paperclipai/shared";
 import {
   chatEndpoints,
@@ -16,9 +18,74 @@ import type {
   ToolGatewaySession,
 } from "../tool-gateway.js";
 import {
-  resolveSlackTaskAuthority,
+  resolveSlackTaskAuthorization,
   slackEndpointCandidates,
+  type SlackTaskAuthorization,
 } from "./slack-authority.js";
+const catalogDefinitions = SLACK_TOOLS.map(tool => ({
+  tool,
+  hash: createHash("sha256").update(JSON.stringify({
+    name: tool.name,
+    description: tool.description,
+    inputSchema: tool.inputSchema,
+    risk: tool.risk,
+    scopes: tool.scopes,
+  })).digest("hex"),
+}));
+
+export async function slackBotCatalogEntriesByConnection(
+  db: Db,
+  companyId: string,
+  connectionIds: readonly string[],
+): Promise<Map<string, boolean>> {
+  const uniqueConnectionIds = [...new Set(connectionIds.filter(Boolean))];
+  const result = new Map<string, boolean>();
+  if (uniqueConnectionIds.length === 0) return result;
+  const entries = await db
+    .select({
+      connectionId: toolCatalogEntries.connectionId,
+      name: toolCatalogEntries.name,
+      versionHash: toolCatalogEntries.versionHash,
+    })
+    .from(toolCatalogEntries)
+    .where(and(
+      eq(toolCatalogEntries.companyId, companyId),
+      inArray(toolCatalogEntries.connectionId, uniqueConnectionIds),
+    ));
+  const hashesByConnection = new Map<string, Map<string, string | null>>();
+  for (const entry of entries) {
+    if (!entry.connectionId) continue;
+    let map = hashesByConnection.get(entry.connectionId);
+    if (!map) {
+      map = new Map();
+      hashesByConnection.set(entry.connectionId, map);
+    }
+    map.set(entry.name, entry.versionHash);
+  }
+  for (const connectionId of uniqueConnectionIds) {
+    const hashes = hashesByConnection.get(connectionId);
+    result.set(
+      connectionId,
+      Boolean(hashes && catalogDefinitions.every(({ tool, hash }) => hashes.get(`slack_bot:${tool.name}`) === hash)),
+    );
+  }
+  return result;
+}
+
+export async function slackBotCatalogIsCurrent(
+  db: Db,
+  endpoint: { id: string; companyId: string; connectionId: string },
+): Promise<boolean> {
+  const [entriesCurrent, profiles] = await Promise.all([
+    slackBotCatalogEntriesByConnection(db, endpoint.companyId, [endpoint.connectionId]),
+    db.select({ id: toolProfiles.id }).from(toolProfiles).where(and(
+      eq(toolProfiles.companyId, endpoint.companyId),
+      eq(toolProfiles.profileKey, `slack-bot:${endpoint.id}`),
+    )).limit(1),
+  ]);
+  return profiles.length > 0 && entriesCurrent.get(endpoint.connectionId) === true;
+}
+
 export async function syncSlackBotTools(
   tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
   endpoint: typeof chatEndpoints.$inferSelect,
@@ -35,28 +102,17 @@ export async function syncSlackBotTools(
       ),
     );
   if (!connection) return;
-  await tx.execute(
+  await measureRunPhase("connectors.slack.catalog.lock", () => tx.execute(
     sql`select pg_advisory_xact_lock(hashtextextended(${`slack-catalog:${endpoint.id}`}, 0))`,
-  );
-  const existingEntries = await tx
+  ));
+  const existingEntries = await measureRunPhase("connectors.slack.catalog.entries", () => tx
     .select()
     .from(toolCatalogEntries)
-    .where(eq(toolCatalogEntries.connectionId, connection.id));
+    .where(eq(toolCatalogEntries.connectionId, connection.id)));
   const entriesByName = new Map(
     existingEntries.map((entry) => [entry.name, entry]),
   );
-  for (const tool of SLACK_TOOLS) {
-    const hash = createHash("sha256")
-      .update(
-        JSON.stringify({
-          name: tool.name,
-          description: tool.description,
-          inputSchema: tool.inputSchema,
-          risk: tool.risk,
-          scopes: tool.scopes,
-        }),
-      )
-      .digest("hex");
+  for (const { tool, hash } of catalogDefinitions) {
     const values = {
       companyId: endpoint.companyId,
       applicationId: connection.applicationId,
@@ -79,7 +135,7 @@ export async function syncSlackBotTools(
     };
     const existing = entriesByName.get(values.name);
     if (existing?.versionHash === hash) continue;
-    await tx
+    await measureRunPhase("connectors.slack.catalog.write", () => tx
       .insert(toolCatalogEntries)
       .values(values)
       .onConflictDoUpdate({
@@ -94,10 +150,10 @@ export async function syncSlackBotTools(
               }
             : {}),
         },
-      });
+      }));
   }
   const profileKey = `slack-bot:${endpoint.id}`;
-  const [priorProfile] = await tx
+  const [priorProfile] = await measureRunPhase("connectors.slack.catalog.profile", () => tx
     .select()
     .from(toolProfiles)
     .where(
@@ -105,7 +161,7 @@ export async function syncSlackBotTools(
         eq(toolProfiles.companyId, endpoint.companyId),
         eq(toolProfiles.profileKey, profileKey),
       ),
-    );
+    ));
   if (priorProfile) return;
   const [profile] = await tx
     .insert(toolProfiles)
@@ -145,6 +201,7 @@ export async function syncSlackBotTools(
     .from(toolProfileEntries)
     .where(
       and(
+        eq(toolProfileEntries.companyId, endpoint.companyId),
         eq(toolProfileEntries.profileId, profile!.id),
         eq(toolProfileEntries.connectionId, connection.id),
       ),
@@ -185,11 +242,12 @@ async function slackToolsForEndpoint(
     | "approvedSlackInvocationId"
   >,
   endpointId: string,
+  entryIds?: readonly string[],
 ): Promise<ToolGatewayDescriptor[]> {
   if (!session.agentId || !session.runId || !session.issueId) return [];
-  let authority;
+  let authority: SlackTaskAuthorization;
   try {
-    authority = await resolveSlackTaskAuthority(db, {
+    authority = await resolveSlackTaskAuthorization(db, {
       endpointId,
       companyId: session.companyId,
       agentId: session.agentId,
@@ -222,6 +280,7 @@ async function slackToolsForEndpoint(
       and(
         eq(toolCatalogEntries.companyId, session.companyId),
         eq(toolCatalogEntries.connectionId, authority.endpoint.connectionId),
+        entryIds && inArray(toolCatalogEntries.id, [...entryIds]),
         eq(toolCatalogEntries.status, "active"),
         isNull(toolCatalogEntries.quarantinedAt),
       ),
@@ -249,14 +308,18 @@ async function slackToolsForEndpoint(
 export async function slackToolsForSession(
   db: Db,
   session: Parameters<typeof slackToolsForEndpoint>[1],
+  candidateConnectionIds?: ReadonlySet<string>,
+  entryIds?: readonly string[],
 ): Promise<ToolGatewayDescriptor[]> {
   if (!session.agentId || !session.runId || !session.issueId) return [];
-  const tools: ToolGatewayDescriptor[] = [];
-  for (const endpoint of await slackEndpointCandidates(db, {
+  if (candidateConnectionIds?.size === 0) return [];
+  const endpoints = await slackEndpointCandidates(db, {
     companyId: session.companyId,
     agentId: session.agentId,
-  })) {
-    tools.push(...(await slackToolsForEndpoint(db, session, endpoint.id)));
-  }
-  return tools;
+  });
+  const filtered = candidateConnectionIds
+    ? endpoints.filter((endpoint) => candidateConnectionIds.has(endpoint.connectionId))
+    : endpoints;
+  if (!filtered.length) return [];
+  return prepareSlackEndpoints(filtered, endpoint => slackToolsForEndpoint(db, session, endpoint.id, entryIds));
 }

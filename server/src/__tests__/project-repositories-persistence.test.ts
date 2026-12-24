@@ -33,6 +33,14 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(fetched?.workspaces.filter((workspace) => workspace.isPrimary)).toHaveLength(1);
     expect(fetched?.workspaces.every((workspace) => workspace.companyId === companyId)).toBe(true);
   });
+  it("retains and refreshes repository visibility without replacing the workspace", async () => {
+    const svc = projectService(db);
+    const source = { ...repo("30"), private: true };
+    const created = await svc.createWithRepositories(companyId, { name: "Visibility" }, [source]);
+    expect(created.workspaces[0].metadata).toMatchObject({ githubRepositoryPrivate: true, githubRepositoryUrl: source.url });
+    const updated = await svc.replaceRepositories(created.id, [{ ...source, private: false }]);
+    expect(updated?.workspaces[0]).toMatchObject({ id: created.workspaces[0].id, metadata: { githubRepositoryPrivate: false, githubRepositoryUrl: source.url } });
+  });
   it("adds/removes repos, promotes the remaining primary, and preserves legacy and local config", async () => {
     const svc = projectService(db);
     const created = await svc.createWithRepositories(companyId, { name: "Edit" }, [repo("3"), repo("4")]);
@@ -45,6 +53,16 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(updated?.workspaces.filter((workspace) => workspace.isPrimary)).toHaveLength(1);
     const repeated = await svc.replaceRepositories(created.id, [repo("4"), repo("6")]);
     expect(repeated?.workspaces).toHaveLength(updated!.workspaces.length);
+  });
+  it("moves the default repo with defaultRepositoryId and leaves it alone when omitted", async () => {
+    const svc = projectService(db);
+    const created = await svc.createWithRepositories(companyId, { name: "Default" }, [repo("40"), repo("41")]);
+    const primaryRepoId = (project: typeof created | null) =>
+      project?.workspaces.filter((workspace) => workspace.isPrimary).map((workspace) => workspace.metadata?.githubRepositoryId);
+    expect(primaryRepoId(created)).toEqual(["40"]);
+    expect(primaryRepoId(await svc.replaceRepositories(created.id, [repo("40"), repo("41")], "41"))).toEqual(["41"]);
+    expect(primaryRepoId(await svc.replaceRepositories(created.id, [repo("40"), repo("41"), repo("42")]))).toEqual(["41"]);
+    expect(primaryRepoId(await svc.replaceRepositories(created.id, [repo("40"), repo("42")], "42"))).toEqual(["42"]);
   });
   it("handles a repo recreated at the same URL with a new GitHub identity", async () => {
     const svc = projectService(db);

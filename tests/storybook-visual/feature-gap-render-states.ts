@@ -72,19 +72,6 @@ const states: Record<string, Record<string, State>> = {
       text: "Budget data could not be loaded. Please try again shortly.",
     },
   },
-  // Cases currently uses its empty presentation after a failed list query.
-  "feature-case-browse": {
-    loading: skeleton,
-    empty: { text: "No cases yet" },
-    failed: { text: "No cases yet" },
-    "permission-denied": { text: "No cases yet" },
-  },
-  "feature-case-detail": {
-    loading: skeleton,
-    failed: { text: "Case not found." },
-    "permission-denied": { text: "Case not found." },
-    "arbitrary-fields": { text: "0.3.1" },
-  },
   "feature-channel-attachments": {
     "no-files": { text: "Here is the release report.", absent: /Files ·/ },
     "multiple-files": { text: "Files · 2" },
@@ -170,31 +157,6 @@ const states: Record<string, Record<string, State>> = {
       selector: '[data-testid="onboarding-wizard"]',
     },
   },
-  "feature-pipeline-learnings": {
-    loading: skeleton,
-    empty: { text: "No learnings yet." },
-    failed: { text: "Could not load learnings." },
-    "permission-denied": { text: "Could not load learnings." },
-  },
-  "feature-pipeline-board": {
-    loading: skeleton,
-    empty: { text: "0 total items", absent: "Ship the release notes" },
-    failed: { text: "Pipeline not found." },
-    "permission-denied": { text: "Pipeline not found." },
-  },
-  "feature-pipeline-review": {
-    loading: skeleton,
-    empty: { text: "Nothing needs you right now." },
-    failed: { text: "Some items need attention. Try again in a moment." },
-    "permission-denied": {
-      text: "Some items need attention. Try again in a moment.",
-    },
-  },
-  "feature-pipeline-stages": {
-    loading: skeleton,
-    failed,
-    "permission-denied": denied,
-  },
   "feature-plugin-configuration": {
     configured: {
       text: "Preview plugin",
@@ -210,7 +172,7 @@ const states: Record<string, Record<string, State>> = {
   },
   "feature-plugin-management": {
     installed: { text: "Preview plugin" },
-    empty: { text: "No plugins installed" },
+    empty: { text: "No system plugins installed" },
     loading: { text: "Loading plugins..." },
     failed: { text: "Failed to load plugins." },
     "permission-denied": { text: "Failed to load plugins." },
@@ -223,9 +185,9 @@ const states: Record<string, Record<string, State>> = {
   },
   "feature-secret-proposal-review": {
     pending: { text: "dev/github/token" },
-    loading: { text: "Loading proposals…" },
-    empty: { text: "No pending proposals" },
-    failed: { text: "Couldn’t load proposals. Try again." },
+    loading: { text: "Loading requests…" },
+    empty: { text: "Nothing to review" },
+    failed: { text: "Couldn’t load requests. Try again." },
   },
   "feature-skill-test-runs": {
     "completed-test": { text: "succeeded" },
@@ -236,17 +198,6 @@ const states: Record<string, Record<string, State>> = {
     loading: { text: "Loading skill…" },
     "load-failed": { text: "Skill not found." },
     "permission-denied": { text: "Skill not found." },
-  },
-  "feature-status-card-states": {
-    loading: { text: "Loading cards…" },
-    empty: { text: "No status cards yet" },
-    "load-failed": { text: "Could not load status cards" },
-    "permission-denied": {
-      text: "You do not have permission to perform this action.",
-    },
-    "setting-up": { text: "Setting up your card…" },
-    "generation-failed": { text: "Last update failed" },
-    "stale-summary": { text: "3 changes since last update" },
   },
   "feature-composer-draft-recovery": {
     restored: { text: "Review the release before publishing.", editable: true },

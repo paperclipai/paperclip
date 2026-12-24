@@ -24,6 +24,7 @@ import {
   type CapabilityCommandResult,
   type CapabilityFixtureState,
   type CapabilityRunContext,
+  type CapabilitySchemaBlock,
   type CapabilitySemanticCommand,
   type SemanticConformanceAdapter,
   type SemanticConformanceObservation,
@@ -51,7 +52,7 @@ interface IdempotencyRecord {
 
 interface ProductionWorld {
   readonly port: PaperclipRouteSemanticPort;
-  readonly dispatcher: CapabilitySemanticDispatcher;
+  readonly dispatcher: InstanceType<typeof CapabilitySemanticDispatcher>;
   readonly taskId: string;
   readonly runId: string;
 }
@@ -291,12 +292,16 @@ class PaperclipRouteSemanticPort {
       tasks: [{
         id: issue.id,
         companyId: issue.companyId,
-        identifier: issue.identifier,
+        identifier: issue.identifier ?? "",
         title: issue.title,
         description: issue.description,
         status: issue.status as CapabilityFixtureState["tasks"][number]["status"],
         priority: issue.priority as CapabilityFixtureState["tasks"][number]["priority"],
         workMode: issue.workMode as CapabilityFixtureState["tasks"][number]["workMode"],
+        ...(issue.resultSchemaRef !== null ? { resultSchemaRef: issue.resultSchemaRef } : {}),
+        ...(Array.isArray(issue.schemaBlocks) && issue.schemaBlocks.length > 0
+          ? { schemaBlocks: issue.schemaBlocks as CapabilitySchemaBlock[] }
+          : {}),
         parentId: issue.parentId,
         assigneeActorId: issue.assigneeAgentId,
         checkoutRunId: issue.checkoutRunId,
@@ -309,6 +314,9 @@ class PaperclipRouteSemanticPort {
         taskId: comment.issueId,
         authorActorId: comment.authorAgentId,
         body: comment.body,
+        ...(Array.isArray(comment.schemaBlocks) && comment.schemaBlocks.length > 0
+          ? { schemaBlocks: comment.schemaBlocks as CapabilitySchemaBlock[] }
+          : {}),
         createdAt: comment.createdAt.toISOString(),
       })),
       documents: linkedDocuments.map(({ link, document }) => ({
@@ -336,10 +344,10 @@ class PaperclipRouteSemanticPort {
         status: interaction.status as CapabilityFixtureState["interactions"][number]["status"],
         title: interaction.title ?? "",
         prompt: readPrompt(interaction.payload),
-        payload: interaction.payload,
+        payload: interaction.payload as unknown as CapabilityFixtureState["interactions"][number]["payload"],
         targetRevisionId: readTargetRevisionId(interaction.payload),
         continuationPolicy: interaction.continuationPolicy as CapabilityFixtureState["interactions"][number]["continuationPolicy"],
-        result: interaction.result ?? null,
+        result: (interaction.result ?? null) as unknown as CapabilityFixtureState["interactions"][number]["result"],
         createdAt: interaction.createdAt.toISOString(),
         resolvedAt: interaction.resolvedAt?.toISOString() ?? null,
       })),
@@ -446,6 +454,13 @@ class PaperclipRouteSemanticPort {
         const response = await this.patch(`/api/issues/${taskId}`, {
           status: "done",
           comment: command.summary,
+          ...(command.output !== undefined ? { output: command.output } : {}),
+          ...(command.schemaBlocks !== undefined
+            ? {
+                schemaBlocks: command.schemaBlocks,
+                commentSchemaBlocks: command.schemaBlocks,
+              }
+            : {}),
         });
         if (!isSuccess(response.status)) return this.routeDenial(command, response.status, response.body);
         return this.success(command, [`task:${taskId}`, `comment:${taskId}`]);
@@ -501,15 +516,15 @@ class PaperclipRouteSemanticPort {
     };
   }
 
-  private post(path: string, body: unknown) {
+  private post(path: string, body: object) {
     return request(this.app).post(path).set("X-Paperclip-Run-Id", this.binding.runId).send(body);
   }
 
-  private put(path: string, body: unknown) {
+  private put(path: string, body: object) {
     return request(this.app).put(path).set("X-Paperclip-Run-Id", this.binding.runId).send(body);
   }
 
-  private patch(path: string, body: unknown) {
+  private patch(path: string, body: object) {
     return request(this.app).patch(path).set("X-Paperclip-Run-Id", this.binding.runId).send(body);
   }
 }

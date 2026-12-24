@@ -16,9 +16,11 @@ import {
   ensurePathInEnv,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   maybeRunSandboxInstallCommand,
   ensureAdapterExecutionTargetDirectory,
+  isAdapterExecutionTargetUnavailableError,
   runAdapterExecutionTargetProcess,
   describeAdapterExecutionTarget,
   resolveAdapterExecutionTargetCwd,
@@ -26,7 +28,7 @@ import {
   overrideAdapterExecutionTargetRemoteCwd,
 } from "@paperclipai/adapter-utils/execution-target";
 import { discoverOpenCodeModels, ensureOpenCodeModelConfiguredAndAvailable, requireOpenCodeModelId } from "./models.js";
-import { parseOpenCodeJsonl } from "./parse.js";
+import { openCodeErrorStatusCodes, parseOpenCodeJsonl } from "./parse.js";
 import { SANDBOX_INSTALL_COMMAND } from "../index.js";
 import { prepareOpenCodeRuntimeConfig, prepareManagedOpenCodeRemoteHomes } from "./runtime-config.js";
 
@@ -102,6 +104,7 @@ export async function testEnvironment(
   } catch (err) {
     checks.push({
       code: "opencode_cwd_invalid",
+      ...(isAdapterExecutionTargetUnavailableError(err) ? { retryable: true } : {}),
       level: "error",
       message: err instanceof Error ? err.message : "Invalid working directory",
       detail: cwd,
@@ -126,7 +129,11 @@ export async function testEnvironment(
 
   // Prevent OpenCode from writing an opencode.json into the working directory.
   env.OPENCODE_DISABLE_PROJECT_CONFIG = "true";
-  const preparedRuntimeConfig = await prepareOpenCodeRuntimeConfig({ env, config });
+  const preparedRuntimeConfig = await prepareOpenCodeRuntimeConfig({
+    env,
+    config,
+    useSourceGlobalPaths: !targetIsRemote,
+  });
   const localRuntimeConfigHome =
     preparedRuntimeConfig.notes.length > 0 ? preparedRuntimeConfig.env.XDG_CONFIG_HOME : "";
   if (asBoolean(config.dangerouslySkipPermissions, true)) {
@@ -142,6 +149,7 @@ export async function testEnvironment(
   // `fs.mkdtemp` directory leaks on the early-throw path.
   let preparedRuntimeWorkspaceLocalDir: string | null = null;
   let nativeProbeWorkspaceLocalDir: string | null = null;
+  let nativeProbeHomeLocalDir: string | null = null;
   try {
     let runtimeTarget: AdapterExecutionTarget | null = target ?? null;
     let runtimeCwd = cwd;
@@ -151,25 +159,57 @@ export async function testEnvironment(
       nativeProbeWorkspaceLocalDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-opencode-native-probe-"));
       runtimeCwd = nativeProbeWorkspaceLocalDir;
     }
+    // The native runner gives every OpenCode process its own home and data
+    // directory. The probe must too: OpenCode keeps one SQLite database per
+    // data directory, and concurrent processes sharing the host user's
+    // database fail with "database is locked".
+    if (!targetIsRemote && ctx.adapterType === "paperclip_runner") {
+      nativeProbeHomeLocalDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-opencode-native-probe-home-"));
+      Object.assign(preparedRuntimeConfig.env, {
+        HOME: nativeProbeHomeLocalDir,
+        XDG_DATA_HOME: path.join(nativeProbeHomeLocalDir, "data"),
+        XDG_CACHE_HOME: path.join(nativeProbeHomeLocalDir, "cache"),
+        XDG_STATE_HOME: path.join(nativeProbeHomeLocalDir, "state"),
+        // Match the native driver: a fresh cache must not fetch a catalog or
+        // install default plugins before the pinned model answers.
+        OPENCODE_DISABLE_MODELS_FETCH: "true",
+        OPENCODE_DISABLE_DEFAULT_PLUGINS: "true",
+      });
+    }
     if (targetIsRemote) {
       preparedRuntimeWorkspaceLocalDir = await fs.mkdtemp(path.join(os.tmpdir(), `paperclip-opencode-envtest-${runId}-`));
-      const preparedExecutionTargetRuntime = await prepareAdapterExecutionTargetRuntime({
-        runId,
-        target,
-        adapterKey: "opencode",
-        workspaceLocalDir: preparedRuntimeWorkspaceLocalDir,
-        workspaceRemoteDir: cwd,
-        installCommand: SANDBOX_INSTALL_COMMAND,
-        detectCommand: command,
-        // The probe workspace is a throwaway temp dir; never wait on copy-back retries.
-        workspaceRestoreRetryDelaysMs: [],
-        assets: localRuntimeConfigHome
-          ? [{
-            key: "xdgConfig",
-            localDir: localRuntimeConfigHome,
-          }]
-          : [],
-      });
+      let preparedExecutionTargetRuntime: Awaited<ReturnType<typeof prepareAdapterExecutionTargetRuntime>>;
+      try {
+        preparedExecutionTargetRuntime = await prepareAdapterExecutionTargetRuntime({
+          runId,
+          target,
+          adapterKey: "opencode",
+          workspaceLocalDir: preparedRuntimeWorkspaceLocalDir,
+          workspaceRemoteDir: cwd,
+          installCommand: SANDBOX_INSTALL_COMMAND,
+          detectCommand: command,
+          // The probe workspace is a throwaway temp dir; never wait on copy-back retries.
+          workspaceRestoreRetryDelaysMs: [],
+          assets: localRuntimeConfigHome
+            ? [{
+              key: "xdgConfig",
+              localDir: localRuntimeConfigHome,
+            }]
+            : [],
+        });
+      } catch {
+        // The environment test reports what is wrong with the environment. A
+        // failed upload (for example an SSH connection the host closes) is a
+        // finding, not a server crash. The raw transport text can name hosts
+        // and ports, so the check carries a fixed message.
+        checks.push({
+          code: "opencode_environment_unprepared",
+          level: "error",
+          message: `Could not prepare the probe workspace inside ${targetLabel ?? "the environment"}.`,
+          hint: "Check that the environment is reachable and has free disk space, then retry the test.",
+        });
+        return { adapterType: ctx.adapterType, status: summarizeStatus(checks), checks, testedAt: new Date().toISOString() };
+      }
       restoreWorkspace = async () => {
         await preparedExecutionTargetRuntime.restoreWorkspace().catch(() => {});
         if (preparedRuntimeWorkspaceLocalDir) {
@@ -190,6 +230,7 @@ export async function testEnvironment(
       });
     }
     const runtimeEnv = normalizeEnv(ensurePathInEnv({ ...process.env, ...preparedRuntimeConfig.env }));
+    const setupEnv = await adapterExecutionTargetSetupEnv(target, preparedRuntimeConfig.env, runtimeEnv);
 
     const cwdInvalid = checks.some((check) => check.code === "opencode_cwd_invalid");
     if (cwdInvalid) {
@@ -210,7 +251,7 @@ export async function testEnvironment(
       });
       if (installCheck) checks.push(installCheck);
       try {
-        await ensureAdapterExecutionTargetCommandResolvable(command, runtimeTarget, runtimeCwd, runtimeEnv);
+        await ensureAdapterExecutionTargetCommandResolvable(command, runtimeTarget, runtimeCwd, setupEnv);
         checks.push({
           code: "opencode_command_resolvable",
           level: "info",
@@ -219,6 +260,7 @@ export async function testEnvironment(
       } catch (err) {
         checks.push({
           code: "opencode_command_unresolvable",
+          ...(isAdapterExecutionTargetUnavailableError(err) ? { retryable: true } : {}),
           level: "error",
           message: err instanceof Error ? err.message : "Command is not executable",
           detail: command,
@@ -386,7 +428,7 @@ export async function testEnvironment(
           args,
           {
             cwd: runtimeCwd,
-            env: runtimeEnv,
+            env: setupEnv,
             timeoutSec: helloProbeTimeoutSec,
             graceSec: 5,
             stdin: "Respond with hello.",
@@ -397,6 +439,7 @@ export async function testEnvironment(
         const parsed = parseOpenCodeJsonl(probe.stdout);
         const detail = summarizeProbeDetail(probe.stdout, probe.stderr, parsed.errorMessage);
         const authEvidence = `${parsed.errorMessage ?? ""}\n${probe.stdout}\n${probe.stderr}`.trim();
+        const providerRejectedAuth = openCodeErrorStatusCodes(probe.stdout).includes(401);
 
         if (probe.timedOut) {
           checks.push({
@@ -429,7 +472,7 @@ export async function testEnvironment(
             ...(detail ? { detail } : {}),
             hint: "Run `opencode models` and choose an available provider/model ID.",
           });
-        } else if (OPENCODE_AUTH_REQUIRED_RE.test(authEvidence)) {
+        } else if (providerRejectedAuth || OPENCODE_AUTH_REQUIRED_RE.test(authEvidence)) {
           checks.push({
             code: "opencode_hello_probe_auth_required",
             level: "warn",
@@ -457,8 +500,8 @@ export async function testEnvironment(
       }
     }
   } finally {
-    if (nativeProbeWorkspaceLocalDir) {
-      await fs.rm(nativeProbeWorkspaceLocalDir, { recursive: true, force: true }).catch(() => {});
+    for (const dir of [nativeProbeWorkspaceLocalDir, nativeProbeHomeLocalDir]) {
+      if (dir) await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
     }
     await restoreWorkspace?.();
     if (!restoreWorkspace && preparedRuntimeWorkspaceLocalDir) {

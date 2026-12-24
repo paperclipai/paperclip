@@ -19,6 +19,7 @@ export type CapabilitySemanticOperationId =
   | "search_api"
   | "call_api"
   | "set_task_title"
+  | "send_chat_message"
   | "set_task_monitor"
   | "get_task_context"
   | "get_task_history"
@@ -56,6 +57,33 @@ export type CapabilitySemanticOperationId =
   | "create_project"
   | "list_project_repositories"
   | "list_projects"
+  | "list_responsibilities"
+  | "get_responsibility"
+  | "find_responsibilities_for"
+  | "create_area"
+  | "update_area"
+  | "delete_area"
+  | "create_responsibility"
+  | "update_responsibility"
+  | "delete_responsibility"
+  | "file_under_responsibility"
+  | "remove_from_responsibility"
+  | "list_routines"
+  | "update_routine"
+  | "update_skill_details"
+  | "list_record_databases"
+  | "get_record_database"
+  | "create_record_database"
+  | "update_record_database"
+  | "query_records"
+  | "get_record"
+  | "upsert_record"
+  | "update_record"
+  | "attach_record_file"
+  | "upsert_requirement"
+  | "set_record_requirements"
+  | "inspect_work_frontier"
+  | "create_coordinated_tasks"
   | "create_task"
   | "request_approval"
   | "decide_approval"
@@ -112,6 +140,7 @@ export interface CapabilitySemanticScenarioPolicy {
   readonly allowOperations?: readonly CapabilitySemanticOperationId[];
   readonly denyOperations?: readonly CapabilitySemanticOperationId[];
   readonly allowedInteractionKinds?: readonly CapabilityInteractionKind[];
+  readonly enableInteractiveDecisionViews?: boolean;
   readonly enableGenericApiRequest?: boolean;
 }
 
@@ -235,6 +264,7 @@ export interface PaperclipSemanticRunContext {
   readonly policy?: {
     readonly deniedOperationIds?: readonly PaperclipSemanticActionId[];
     readonly allowedInteractionKinds?: readonly string[];
+    readonly enableInteractiveDecisionViews?: boolean;
   };
 }
 

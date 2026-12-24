@@ -1,15 +1,16 @@
+/// <reference lib="es2024.string" />
 import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { validateAcpxRichEvent } from "./profile-extensions.js";
-import { PAPERCLIP_QUESTION_RESPONSE_SCHEMA } from "../../contracts/question-set.js";
+import { PAPERCLIP_QUESTION_RESPONSE_SCHEMA, type PaperclipQuestionAnswer } from "../../contracts/question-set.js";
 import {
-  createCursorNotificationNormalizer, createCursorProfileExtensionAdapter, createCursorSubagentNormalizer, cursorWorkspaceArtifactReference,
-  normalizeCursorPlanRequest, normalizeCursorQuestionRequest, normalizeCursorSubagentUpdate,
+  createCursorNotificationNormalizer, createCursorProfileExtensionAdapter, createCursorSubagentNormalizer, createCursorTaskSubagentTracker,
+  cursorDelegationId, cursorWorkspaceArtifactReference, normalizeCursorPlanRequest, normalizeCursorQuestionRequest, normalizeCursorSubagentUpdate,
 } from "./cursor-extensions.js";
 
-const response = (answers: Record<string, unknown>) => ({ schema: PAPERCLIP_QUESTION_RESPONSE_SCHEMA, answers });
+const response = (answers: Record<string, PaperclipQuestionAnswer>) => ({ schema: PAPERCLIP_QUESTION_RESPONSE_SCHEMA, answers });
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 async function workspace() { const root = await mkdtemp(join(tmpdir(), "cursor-extension-")); roots.push(root); return root; }
@@ -120,10 +121,79 @@ describe("Cursor rich notifications", () => {
     expect(restored[0]!.payload).toMatchObject({ revision: 17, steps: [{ stepId: steps[0]!.stepId, body: content }, ...Array.from({ length: 255 }, () => ({ body: "Done", status: "completed" }))] });
   });
 
-  it("preserves delegation role/model/task and native duration", async () => {
+  it("preserves delegation role/model/task, prompt, consistent childId, and native duration", async () => {
     const normalize = createCursorNotificationNormalizer({ workspacePath: await workspace(), turnId: "turn" });
     const [event] = await normalize("cursor/task", { toolCallId: "call", description: "Find references", prompt: "Search src", subagentType: { custom: "research" }, model: "model-1", agentId: "child-1", durationMs: 312 });
-    expect(event).toMatchObject({ eventType: "delegation.completed", payload: { children: [{ role: "research", model: "model-1", summary: "Find references", activitySummary: "Search src\nDuration: 312 ms" }] } });
+    expect(event).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: cursorDelegationId("call"),
+      payload: {
+        delegationId: cursorDelegationId("call"),
+        children: [{
+          childId: cursorDelegationId("call"),
+          role: "research",
+          model: "model-1",
+          summary: "Find references",
+          prompt: "Search src",
+          activitySummary: "Duration: 312 ms",
+          result: null,
+        }],
+      },
+    });
+    expect(() => validateAcpxRichEvent(event!)).not.toThrow();
+  });
+
+  it("handles nested unspecified and named subagentType objects in cursor/task without throwing", async () => {
+    const normalize = createCursorNotificationNormalizer({ workspacePath: await workspace(), turnId: "turn" });
+    const [nestedUnspecified] = await normalize("cursor/task", {
+      toolCallId: "call-nested-unspecified",
+      description: "Read alpha.txt",
+      prompt: "Read alpha.txt",
+      subagentType: { custom: { unspecified: {} } },
+    });
+    expect(nestedUnspecified).toMatchObject({
+      eventType: "delegation.completed",
+      payload: {
+        children: [{
+          childId: cursorDelegationId("call-nested-unspecified"),
+          role: null,
+          summary: "Read alpha.txt",
+          prompt: "Read alpha.txt",
+          activitySummary: null,
+          result: null,
+        }],
+      },
+    });
+    expect(() => validateAcpxRichEvent(nestedUnspecified!)).not.toThrow();
+
+    const [namedKey] = await normalize("cursor/task", {
+      toolCallId: "call-named-key",
+      description: "Explore repo",
+      prompt: "List files",
+      subagentType: { explore: {} },
+    });
+    expect(namedKey).toMatchObject({
+      payload: { children: [{ role: "explore" }] },
+    });
+
+    const [nestedCustom] = await normalize("cursor/task", {
+      toolCallId: "call-nested-custom",
+      description: "Custom agent",
+      prompt: "Check logs",
+      subagentType: { custom: { reviewer: {} } },
+    });
+    expect(nestedCustom).toMatchObject({
+      payload: { children: [{ role: "reviewer" }] },
+    });
+
+    const [missingSubtype] = await normalize("cursor/task", {
+      toolCallId: "call-missing",
+      description: "No subtype",
+      prompt: "Do work",
+    });
+    expect(missingSubtype).toMatchObject({
+      payload: { children: [{ role: null }] },
+    });
   });
   it("verifies generated image references and refuses symlinks, escapes, directories and missing files", async () => {
     const root = await workspace();
@@ -224,5 +294,130 @@ describe("Cursor active-turn extension adapter", () => {
     const disconnected = await adapter.notification("cursor/subagent_update", { sessionId: "parent", update: { ...child, sessionUpdate: "subagent_state_update", state: "disconnected" } });
     expect(disconnected).toMatchObject([{ payload: { status: "failed", children: [{ status: "failed", activitySummary: expect.stringContaining("disconnected before settling") }] } }]);
     await expect(adapter.notification("cursor/subagent_update", { sessionId: "parent", childSessionId: "grandchild", parentSessionId: "wrong", update: {} })).rejects.toThrow("unknown parent");
+  });
+
+  it("maps live Cursor task tool_call frames to delegation.started/updated/completed keyed identically to cursor/task", async () => {
+    const toolCallId = "0_tool_57cf4165-6295-4ada-b751-5588de3fb";
+    const track = createCursorTaskSubagentTracker();
+    const normalize = createCursorNotificationNormalizer({ workspacePath: await workspace(), turnId: "turn" });
+
+    // Non-task tool calls are ignored.
+    expect(track({
+      type: "tool_call", tag: "tool_call", toolCallId: "read-1", title: "Read alpha.txt",
+      kind: "read", status: "pending", rawInput: { _toolName: "read_file", path: "alpha.txt" },
+    })).toBeNull();
+
+    // Live captured Cursor task tool_call -> delegation.started.
+    const started = track({
+      type: "tool_call", tag: "tool_call", toolCallId,
+      title: "Task: Read alpha.txt for secret word", kind: "other", status: "pending",
+      rawInput: {
+        _toolName: "task",
+        prompt: "Read the file `/tmp/ws/alpha.txt` and report its secret code word and line count.",
+        description: "Read alpha.txt for secret word",
+        subagentType: { unspecified: {} },
+      },
+    });
+    expect(started).toMatchObject({
+      eventType: "delegation.started",
+      itemId: cursorDelegationId(toolCallId),
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: cursorDelegationId(toolCallId),
+        action: "spawn",
+        status: "running",
+        children: [{
+          childId: cursorDelegationId(toolCallId),
+          role: null,
+          model: null,
+          status: "running",
+          summary: "Read alpha.txt for secret word",
+          prompt: "Read the file `/tmp/ws/alpha.txt` and report its secret code word and line count.",
+          activitySummary: null,
+          result: null,
+        }],
+      },
+    });
+    expect(() => validateAcpxRichEvent(started!)).not.toThrow();
+
+    // Delta tool_call_update with synthetic "tool call" title preserves existing summary.
+    const inProgress = track({
+      type: "tool_call", tag: "tool_call_update", toolCallId, title: "tool call", status: "in_progress",
+    });
+    expect(inProgress).toMatchObject({
+      eventType: "delegation.updated",
+      itemId: cursorDelegationId(toolCallId),
+      payload: {
+        delegationId: cursorDelegationId(toolCallId),
+        status: "running",
+        children: [{ summary: "Read alpha.txt for secret word", status: "running" }],
+      },
+    });
+    expect(() => validateAcpxRichEvent(inProgress!)).not.toThrow();
+
+    // Completed tool_call_update with synthetic "tool call" title preserves summary and settles with duration.
+    const toolDone = track({
+      type: "tool_call", tag: "tool_call_update", toolCallId, title: "tool call", status: "completed",
+      rawOutput: { durationMs: 31898, isBackground: false },
+    });
+    expect(toolDone).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: cursorDelegationId(toolCallId),
+      payload: {
+        delegationId: cursorDelegationId(toolCallId),
+        status: "completed",
+        children: [{
+          childId: cursorDelegationId(toolCallId),
+          status: "completed",
+          summary: "Read alpha.txt for secret word",
+          activitySummary: expect.stringContaining("Duration: 31898 ms"),
+        }],
+      },
+    });
+    expect(() => validateAcpxRichEvent(toolDone!)).not.toThrow();
+
+    // cursor/task arrival uses the exact same delegationId, itemId, and childId, with prompt separated from activitySummary.
+    const [taskDone] = await normalize("cursor/task", {
+      toolCallId,
+      description: "Read alpha.txt for secret word",
+      prompt: "Read the file `/tmp/ws/alpha.txt` and report its secret code word and line count.",
+      subagentType: { custom: { unspecified: {} } },
+      agentId: "native-agent-uuid",
+      durationMs: 31898,
+    });
+    expect(taskDone!.itemId).toBe(started!.itemId);
+    expect(taskDone!.payload.delegationId).toBe(started!.payload.delegationId);
+    expect(taskDone!.eventType).toBe("delegation.completed");
+    expect(taskDone!.payload.children).toMatchObject([{
+      childId: cursorDelegationId(toolCallId),
+      role: null,
+      summary: "Read alpha.txt for secret word",
+      prompt: "Read the file `/tmp/ws/alpha.txt` and report its secret code word and line count.",
+      activitySummary: "Duration: 31898 ms",
+      result: null,
+    }]);
+    expect(() => validateAcpxRichEvent(taskDone!)).not.toThrow();
+  });
+
+  it("keeps background Cursor task tool_call running until cursor/task settles it", () => {
+    const toolCallId = "bg_tool_1";
+    const track = createCursorTaskSubagentTracker();
+    track({
+      type: "tool_call", tag: "tool_call", toolCallId,
+      title: "Task: Background audit", status: "pending",
+      rawInput: { _toolName: "task", prompt: "Audit", description: "Background audit", subagentType: { custom: "research" } },
+    });
+    const launched = track({
+      type: "tool_call", tag: "tool_call_update", toolCallId, status: "completed",
+      rawOutput: { durationMs: 120, isBackground: true },
+    });
+    expect(launched).toMatchObject({
+      eventType: "delegation.updated",
+      payload: {
+        delegationId: cursorDelegationId(toolCallId),
+        status: "running",
+        children: [{ role: "research", status: "running", summary: "Background audit" }],
+      },
+    });
   });
 });

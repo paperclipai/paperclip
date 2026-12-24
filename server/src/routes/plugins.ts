@@ -19,13 +19,20 @@
  * @see doc/plugins/PLUGIN_SPEC.md for the full plugin specification
  */
 
+import { assertNotSupportSession, assertSupportSessionMayReadRun } from "../services/cloud-support-session.js";
+import { LOCAL_OPERATOR_SOCKET_PARAM } from "@paperclipai/shared/local-operator-constants";
 import { access, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { pluginApiUpgrade, proxyPluginApiWebSocket } from "../realtime/plugin-api-ws.js";
+import { trustedBoardMutationOrigin } from "../middleware/board-mutation-guard.js";
+import { isCredentialHeaderName, REDACTED_HEADER_VALUE } from "../middleware/http-log-redaction.js";
+import { authorizationService } from "../services/authorization.js";
+import { clearDeclaredAgentSlotActivationsCache } from "../services/plugin-task-panels.js";
 import { fileURLToPath } from "node:url";
 import { Router } from "express";
 import type { Request, Response } from "express";
-import { and, desc, eq, gte } from "drizzle-orm";
+import { and, desc, eq, gte, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -64,6 +71,7 @@ import type { PluginToolDispatcher } from "../services/plugin-tool-dispatcher.js
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
 import type { PluginPerformActionActorContext, ToolRunContext } from "@paperclipai/plugin-sdk";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
+import { findPluginWorkerUnavailableError } from "../services/plugin-worker-unavailable-error.js";
 import {
   assertAuthenticated,
   assertBoard,
@@ -72,6 +80,7 @@ import {
   assertCompanyAccess,
   assertInstanceAdmin,
   getActorInfo,
+  hasCompanyAccess,
 } from "./authz.js";
 import { validateInstanceConfig } from "../services/plugin-config-validator.js";
 import {
@@ -466,6 +475,7 @@ interface PluginScopedApiRequest {
 }
 
 interface PluginScopedApiResponse {
+  websocket?: { url: string; headers?: Record<string, string> };
   status?: number;
   headers?: Record<string, string>;
   body?: unknown;
@@ -477,8 +487,17 @@ interface PluginToolExecuteRequest {
   tool: string;
   /** Parameters matching the tool's declared JSON Schema. */
   parameters?: unknown;
-  /** Agent run context. */
-  runContext: ToolRunContext;
+  /** Agent run context. projectId may be omitted or null when the run has no project. */
+  runContext: Omit<ToolRunContext, "projectId"> & { projectId?: string | null };
+}
+
+export function pluginWebhookJsonbValue<T>(value: T): T {
+  const json = JSON.stringify(value);
+  if (json === undefined || !/\\u(?:0000|d[89a-f])/i.test(json)) return value;
+  return JSON.parse(json.replace(
+    /(?<!\\)((?:\\\\)*)\\u(0000|d[89a-f][0-9a-f]{2})/gi,
+    (_match, backslashes: string, code: string) => `${backslashes}${code === "0000" ? "" : "\\ufffd"}`,
+  )) as T;
 }
 
 /**
@@ -541,6 +560,18 @@ export function pluginRoutes(
     workerManager: bridgeDeps?.workerManager ?? webhookDeps?.workerManager,
   });
   const issuesSvc = issueService(db);
+  const configSyncQueues = new Map<string, Promise<void>>();
+  function enqueueConfigSync(pluginId: string, run: () => Promise<void>): Promise<void> {
+    const prev = configSyncQueues.get(pluginId) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(run);
+    const tracked = next.finally(() => {
+      if (configSyncQueues.get(pluginId) === tracked) {
+        configSyncQueues.delete(pluginId);
+      }
+    });
+    configSyncQueues.set(pluginId, tracked);
+    return next;
+  }
 
   function matchScopedApiRoute(route: PluginApiRouteDeclaration, method: string, requestPath: string) {
     if (route.method !== method) return null;
@@ -627,6 +658,17 @@ export function pluginRoutes(
       return typeof value === "string" ? value : null;
     }
 
+    if (resolution.from === "agent") {
+      const id = params[resolution.param];
+      if (!id) return null;
+      const [agent] = await db.select({ id: agents.id, companyId: agents.companyId }).from(agents).where(eq(agents.id, id)).limit(1);
+      if (!agent || !hasCompanyAccess(req, agent.companyId)) throw notFound("Agent not found");
+      assertCompanyAccess(req, agent.companyId);
+      const decision = await authorizationService(db).decide({ actor: req.actor, action: "agent:read", resource: { type: "agent", companyId: agent.companyId, agentId: agent.id } });
+      if (!decision.allowed) throw notFound("Agent not found");
+      return agent.companyId;
+    }
+
     const issueId = params[resolution.param ?? ""];
     if (!issueId) return null;
     const issue = await issuesSvc.getById(issueId);
@@ -648,7 +690,7 @@ export function pluginRoutes(
     }
     assertAuthenticated(req);
     if (req.actor.type !== "board" && req.actor.type !== "agent") {
-      throw forbidden("Board or agent access required");
+      throw forbidden("User or agent access required");
     }
   }
 
@@ -679,6 +721,27 @@ export function pluginRoutes(
       throw forbidden("Agent authentication required");
     }
     await issuesSvc.assertCheckoutOwner(issueId, req.actor.agentId, runId);
+  }
+
+  /**
+   * Company ids that bound tenant-attributed plugin reads.
+   *
+   * `plugin_logs`, `plugin_job_runs` and `plugin_webhook_deliveries` carry a
+   * `company_id` attribution (NULL for instance-scope rows). Instance
+   * administrators (and the local implicit board) keep the instance-wide view;
+   * every other board actor is restricted to its own companies, so a member of
+   * one company cannot read another company's operational rows.
+   *
+   * Returns `null` for the unscoped instance-wide view.
+   */
+  function pluginOperationalReadCompanyIds(req: Request): string[] | null {
+    if (req.actor.type !== "board") {
+      return [];
+    }
+    if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) {
+      return null;
+    }
+    return req.actor.companyIds ?? [];
   }
 
   async function resolvePluginAuditCompanyIds(req: Request): Promise<string[]> {
@@ -825,13 +888,15 @@ export function pluginRoutes(
       return '"runContext.runId" does not belong to "runContext.agentId"';
     }
 
-    const [project] = await db
-      .select({ companyId: projects.companyId })
-      .from(projects)
-      .where(eq(projects.id, runContext.projectId))
-      .limit(1);
-    if (!project || project.companyId !== runContext.companyId) {
-      return '"runContext.projectId" does not belong to "runContext.companyId"';
+    if (runContext.projectId) {
+      const [project] = await db
+        .select({ companyId: projects.companyId })
+        .from(projects)
+        .where(eq(projects.id, runContext.projectId))
+        .limit(1);
+      if (!project || project.companyId !== runContext.companyId) {
+        return '"runContext.projectId" does not belong to "runContext.companyId"';
+      }
     }
 
     return null;
@@ -1023,7 +1088,7 @@ export function pluginRoutes(
       return;
     }
 
-    const { tool, parameters, runContext } = body;
+    const { tool, parameters, runContext: requestedRunContext } = body;
 
     // Validate required fields
     if (!tool || typeof tool !== "string") {
@@ -1031,17 +1096,26 @@ export function pluginRoutes(
       return;
     }
 
-    if (!runContext || typeof runContext !== "object") {
+    if (!requestedRunContext || typeof requestedRunContext !== "object") {
       res.status(400).json({ error: '"runContext" is required and must be an object' });
       return;
     }
 
-    if (!runContext.agentId || !runContext.runId || !runContext.companyId || !runContext.projectId) {
+    if (!requestedRunContext.agentId || !requestedRunContext.runId || !requestedRunContext.companyId) {
       res.status(400).json({
-        error: '"runContext" must include agentId, runId, companyId, and projectId',
+        error: '"runContext" must include agentId, runId, and companyId',
       });
       return;
     }
+
+    const requestedProjectId: unknown = requestedRunContext.projectId;
+    if (requestedProjectId != null && typeof requestedProjectId !== "string") {
+      res.status(400).json({ error: '"runContext.projectId" must be a string when present' });
+      return;
+    }
+    // A run can have no project. Plugins then get an empty projectId, the same
+    // value the tool gateway sends, so both paths give plugins one contract.
+    const runContext: ToolRunContext = { ...requestedRunContext, projectId: requestedProjectId ?? "" };
 
     assertCompanyAccess(req, runContext.companyId);
     const scopeError = await validateToolRunContextScope(runContext);
@@ -1049,6 +1123,9 @@ export function pluginRoutes(
       res.status(403).json({ error: scopeError });
       return;
     }
+    // A tool runs with the named run's context, so a support session may only
+    // name a run whose content it may read. An agent only ever names its own.
+    if (req.actor.type === "board") await assertSupportSessionMayReadRun(db, req.actor, { id: runContext.runId, companyId: runContext.companyId });
 
     if (req.actor.type === "agent" && toolGatewayDeps) {
       try {
@@ -1226,6 +1303,7 @@ export function pluginRoutes(
           version: updated?.version ?? existingPlugin.version,
           source: isLocalPath ? "local_path" : "npm",
         });
+        clearDeclaredAgentSlotActivationsCache();
         publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: existingPlugin.id, action: "installed" } });
         res.json(updated);
       } else {
@@ -1326,7 +1404,11 @@ export function pluginRoutes(
     const message = err instanceof Error ? err.message : String(err);
 
     // Worker not running — surface as WORKER_UNAVAILABLE
-    if (message.includes("not running") || message.includes("not registered")) {
+    if (
+      findPluginWorkerUnavailableError(err) ||
+      message.includes("not running") ||
+      message.includes("not registered")
+    ) {
       return {
         code: "WORKER_UNAVAILABLE",
         message,
@@ -1766,6 +1848,7 @@ export function pluginRoutes(
    */
   router.get("/plugins/:pluginId/bridge/stream/:channel", async (req, res) => {
     assertBoardOrgAccess(req);
+    assertNotSupportSession(req.actor);
 
     if (!bridgeDeps?.streamBus) {
       res.status(501).json({ error: "Plugin stream bridge is not enabled" });
@@ -1869,6 +1952,20 @@ export function pluginRoutes(
     }
 
     try {
+      const upgrade = (req as Request & { [pluginApiUpgrade]?: unknown })[pluginApiUpgrade];
+      if (match.route.transport === "websocket") {
+        if (!upgrade || req.method !== "GET" || match.route.auth !== "board" || !plugin.manifestJson.capabilities.includes("http.outbound")) {
+          res.status(426).json({ error: "Browser WebSocket required" });
+          return;
+        }
+        if (!req.header("origin") || trustedBoardMutationOrigin(req) !== req.header("origin")?.toLowerCase()) {
+          res.status(403).json({ error: "Trusted browser origin required" });
+          return;
+        }
+      } else if (upgrade) {
+        res.status(400).json({ error: "Route does not accept WebSockets" });
+        return;
+      }
       assertScopedApiAuth(req, match.route);
       const companyId = await resolveScopedApiCompanyId(match.route, match.params, req);
       if (!companyId) {
@@ -1894,7 +1991,10 @@ export function pluginRoutes(
         method: req.method,
         path: requestPath,
         params: match.params,
-        query: normalizeQuery(req.query),
+        // The board page's operator token authenticates the socket; it never reaches plugin code.
+        query: normalizeQuery(Object.fromEntries(
+          Object.entries(req.query).filter(([key]) => key !== LOCAL_OPERATOR_SOCKET_PARAM),
+        ) as typeof req.query),
         body: requestBody,
         actor: {
           actorType: actor.actorType,
@@ -1912,6 +2012,14 @@ export function pluginRoutes(
         "handleApiRequest",
         input,
       ) as PluginScopedApiResponse;
+      if (match.route.transport === "websocket") {
+        if (result.websocket) {
+          proxyPluginApiWebSocket(req, res, result.websocket, () => bridgeDeps.workerManager.isRunning(plugin.id));
+        } else {
+          res.status(result.status && result.status >= 400 && result.status <= 599 ? result.status : 502).json({ error: "Plugin connection unavailable" });
+        }
+        return;
+      }
       const status = Number.isInteger(result.status) && Number(result.status) >= 200 && Number(result.status) <= 599
         ? Number(result.status)
         : 200;
@@ -2001,6 +2109,7 @@ export function pluginRoutes(
         pluginKey: plugin.pluginKey,
         purge,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "uninstalled" } });
       res.json(result);
     } catch (err) {
@@ -2037,6 +2146,7 @@ export function pluginRoutes(
         pluginKey: plugin.pluginKey,
         version: result?.version ?? plugin.version,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "enabled" } });
       res.json(result);
     } catch (err) {
@@ -2078,6 +2188,7 @@ export function pluginRoutes(
         pluginKey: plugin.pluginKey,
         reason: reason ?? null,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "disabled" } });
       res.json(result);
     } catch (err) {
@@ -2182,7 +2293,16 @@ export function pluginRoutes(
     const level = req.query.level as string | undefined;
     const since = req.query.since as string | undefined;
 
+    const companyIds = pluginOperationalReadCompanyIds(req);
+    if (companyIds && companyIds.length === 0) {
+      res.json([]);
+      return;
+    }
+
     const conditions = [eq(pluginLogs.pluginId, plugin.id)];
+    if (companyIds) {
+      conditions.push(inArray(pluginLogs.companyId, companyIds));
+    }
     if (level) {
       conditions.push(eq(pluginLogs.level, level));
     }
@@ -2248,6 +2368,7 @@ export function pluginRoutes(
         version: result?.version ?? plugin.version,
         targetVersion: version ?? null,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "upgraded" } });
       res.json(result);
     } catch (err) {
@@ -2359,6 +2480,7 @@ export function pluginRoutes(
         companyId,
         configJson: body.configJson,
       });
+      bridgeDeps?.workerManager.markConfigPersisted?.(plugin.id);
       await logPluginMutationActivity(req, "plugin.config.updated", plugin.id, {
         pluginId: plugin.id,
         pluginKey: plugin.pluginKey,
@@ -2368,45 +2490,53 @@ export function pluginRoutes(
       });
 
       // Notify the running worker about the config change (PLUGIN_SPEC §25.4.4).
-      // If the worker implements onConfigChanged, send the new config via RPC.
-      // If it doesn't (METHOD_NOT_IMPLEMENTED), restart the worker so it picks
-      // up the new config on re-initialize. If no worker is running, skip.
-      if (bridgeDeps?.workerManager.isRunning(plugin.id)) {
-        // Refresh the worker's authorized proactive company scopes so the
-        // just-configured company can be acted on from proactive loops (e.g.
-        // the chat gateway's notifier drain) without requiring a restart
-        // (LOOA-629). The set is exactly the plugin's configured companies.
-        try {
-          const configRows = await registry.listConfigs(plugin.id);
-          bridgeDeps.workerManager.setProactiveCompanyScopes(
-            plugin.id,
-            configRows.map((row) => row.companyId),
-          );
-        } catch {
-          // Non-fatal: the set is rebuilt from the DB on the next worker start.
-        }
-
-        try {
-          await bridgeDeps.workerManager.call(
-            plugin.id,
-            "configChanged",
-            { config: body.configJson, companyId },
-          );
-        } catch (rpcErr) {
-          if (
-            rpcErr instanceof JsonRpcCallError &&
-            rpcErr.code === PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED
-          ) {
-            // Worker doesn't handle live config — restart it.
-            try {
-              await lifecycle.restartWorker(plugin.id);
-            } catch {
-              // Restart failure is non-fatal for the config save response.
+      // Serialize per-plugin notifications and re-read the persisted config row
+      // inside the serialized step so overlapping HTTP saves never push an older
+      // payload over a newer saved configuration.
+      if (bridgeDeps) {
+        await enqueueConfigSync(plugin.id, async () => {
+          if (!bridgeDeps.workerManager.isRunning(plugin.id)) return;
+          // Refresh the worker's authorized proactive company scopes so the
+          // just-configured company can be acted on from proactive loops (e.g.
+          // the chat gateway's notifier drain) without requiring a restart
+          // (LOOA-629). The set is exactly the plugin's configured companies.
+          let latestConfigJson: Record<string, unknown> = body.configJson ?? {};
+          try {
+            const configRows = await registry.listConfigs(plugin.id);
+            bridgeDeps.workerManager.setProactiveCompanyScopes(
+              plugin.id,
+              configRows.map((row) => row.companyId),
+            );
+            const storedRow = configRows.find((row) => row.companyId === companyId);
+            if (storedRow) {
+              latestConfigJson = (storedRow.configJson ?? {}) as Record<string, unknown>;
             }
+          } catch {
+            // Non-fatal: the set is rebuilt from the DB on the next worker start.
           }
-          // Other RPC errors (timeout, unavailable) are non-fatal — config is
-          // already persisted and will take effect on next worker restart.
-        }
+
+          try {
+            await bridgeDeps.workerManager.call(
+              plugin.id,
+              "configChanged",
+              { config: latestConfigJson, companyId },
+            );
+          } catch (rpcErr) {
+            if (
+              rpcErr instanceof JsonRpcCallError &&
+              rpcErr.code === PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED
+            ) {
+              // Worker doesn't handle live config — restart it.
+              try {
+                await lifecycle.restartWorker(plugin.id);
+              } catch {
+                // Restart failure is non-fatal for the config save response.
+              }
+            }
+            // Other RPC errors (timeout, unavailable) are non-fatal — config is
+            // already persisted and will take effect on next worker restart.
+          }
+        });
       }
 
       res.json(result);
@@ -2611,7 +2741,11 @@ export function pluginRoutes(
     }
 
     try {
-      const runs = await jobDeps.jobStore.listRunsByJob(jobId, limit);
+      const runs = await jobDeps.jobStore.listRunsByJob(
+        jobId,
+        limit,
+        pluginOperationalReadCompanyIds(req),
+      );
       res.json(runs);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -2741,12 +2875,13 @@ export function pluginRoutes(
 
     // Step 5: Extract request data
     const requestId = randomUUID();
-    const rawHeaders: Record<string, string> = {};
+    const storedHeaders: Record<string, string> = {};
     for (const [key, value] of Object.entries(req.headers)) {
+      const redact = isCredentialHeaderName(key) || /signature/i.test(key);
       if (typeof value === "string") {
-        rawHeaders[key] = value;
+        storedHeaders[key] = redact ? REDACTED_HEADER_VALUE : value;
       } else if (Array.isArray(value)) {
-        rawHeaders[key] = value.join(", ");
+        storedHeaders[key] = redact ? REDACTED_HEADER_VALUE : value.join(", ");
       }
     }
 
@@ -2757,6 +2892,15 @@ export function pluginRoutes(
     const rawBody = stashedRaw ? stashedRaw.toString("utf-8") : "";
     const parsedBody = req.body as unknown;
     const payload = (req.body as Record<string, unknown> | undefined) ?? {};
+    const MAX_STORED_WEBHOOK_PAYLOAD_BYTES = 64 * 1024;
+    const sanitizedPayload = pluginWebhookJsonbValue(payload);
+    const rawByteLength = stashedRaw ? stashedRaw.byteLength : Buffer.byteLength(rawBody, "utf-8");
+    const serializedSanitizedBytes = Buffer.byteLength(JSON.stringify(sanitizedPayload), "utf-8");
+    const storedPayload =
+      rawByteLength > MAX_STORED_WEBHOOK_PAYLOAD_BYTES ||
+      serializedSanitizedBytes > MAX_STORED_WEBHOOK_PAYLOAD_BYTES
+        ? { _truncated: true, originalBytes: Math.max(rawByteLength, serializedSanitizedBytes) }
+        : sanitizedPayload;
 
     // Step 6: Record the delivery in the database
     const startedAt = new Date();
@@ -2766,8 +2910,8 @@ export function pluginRoutes(
         pluginId: plugin.id,
         webhookKey: endpointKey,
         status: "pending",
-        payload,
-        headers: rawHeaders,
+        payload: storedPayload,
+        headers: pluginWebhookJsonbValue(storedHeaders),
         startedAt,
       })
       .returning({ id: pluginWebhookDeliveries.id });
@@ -2995,6 +3139,8 @@ export function pluginRoutes(
       return;
     }
 
+    const companyIds = pluginOperationalReadCompanyIds(req);
+
     // --- Worker diagnostics ---
     let worker: {
       status: string;
@@ -3042,7 +3188,7 @@ export function pluginRoutes(
 
     if (jobDeps) {
       try {
-        const runs = await jobDeps.jobStore.listRunsByPlugin(plugin.id, undefined, 10);
+        const runs = await jobDeps.jobStore.listRunsByPlugin(plugin.id, undefined, 10, companyIds);
         // Also fetch job definitions so we can include jobKey
         const jobs = await jobDeps.jobStore.listJobs(plugin.id);
         const jobKeyMap = new Map(jobs.map((j) => [j.id, j.jobKey]));
@@ -3079,6 +3225,10 @@ export function pluginRoutes(
     }> = [];
 
     try {
+      const deliveryConditions = [eq(pluginWebhookDeliveries.pluginId, plugin.id)];
+      if (companyIds) {
+        deliveryConditions.push(inArray(pluginWebhookDeliveries.companyId, companyIds));
+      }
       const deliveries = await db
         .select({
           id: pluginWebhookDeliveries.id,
@@ -3091,7 +3241,7 @@ export function pluginRoutes(
           createdAt: pluginWebhookDeliveries.createdAt,
         })
         .from(pluginWebhookDeliveries)
-        .where(eq(pluginWebhookDeliveries.pluginId, plugin.id))
+        .where(and(...deliveryConditions))
         .orderBy(desc(pluginWebhookDeliveries.createdAt))
         .limit(10);
 

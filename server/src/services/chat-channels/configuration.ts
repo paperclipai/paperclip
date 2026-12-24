@@ -1,15 +1,23 @@
-import { preparePhotonConfiguration, createPhotonConfiguration } from "./imessage-photon/setup.js";
+import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "../cloud-support-session.js";
+import { isLeasedChatEndpoint } from "./runtime/receiver-policy.js";
+import { notifyChatEndpointConfiguration } from "./configuration-work-notifications.js";
+import { notifyChatConnectionHealth } from "./connection-health-notifications.js";
+import {
+  emitChatChannelConnectedAfterCommit,
+  emitChatChannelDisconnectedAfterCommit,
+} from "./telemetry.js";
+import type { ConnectionManagementContext } from "../connection-management.js";
+import { CHAT_HUMAN_CREDENTIAL_FIELDS } from "./credentials.js";
+import { preparePhotonConfiguration, createPhotonConfiguration, photonIntakeAfter } from "./imessage-photon/setup.js";
 import { slackRuntimeConfig } from "./slack/setup.js";
-import { createTelegramSetup } from "./telegram/setup.js";
+import { createTelegramSetup, resolveTelegramTransportMode } from "./telegram/setup.js";
 import { createGitHubSetup } from "./github/setup.js";
 import { createSpekoSetup } from "./speko/setup.js";
 import { createGitHubAppSetup } from "./github/app-setup.js";
 
 import type { VerifiedProviderIdentity } from "./runtime-types.js";
 
-import { isProvisionedSlackSetup } from "@paperclipai/shared";
-
-import { slackCallbackMatchesPublicUrl } from "./slack/callback-verification.js";
+import { preservesProvisionedSlackVerification } from "./slack/callback-verification.js";
 
 import { createDiscordCommands } from "./discord/commands.js";
 
@@ -26,9 +34,6 @@ import { chatCredentialMutationLease, type CredentialMutationLeaseGuard } from "
 
 import { slackChatRegistrationService } from "../chat-slack-registration.js";
 
-import {
-  createHash,
-} from "node:crypto";
 import {
   and,
   eq,
@@ -61,6 +66,7 @@ import {
 import {
   badRequest,
   conflict,
+  forbidden,
   notFound,
   unprocessable,
 } from "../../errors.js";
@@ -80,6 +86,9 @@ type ChatConfigurationOptions = Pick<ReturnType<typeof createChatCredentials>, "
   withCredentialMutationLease: ReturnType<typeof chatCredentialMutationLease>;
   getWebhookPublicBaseUrl: () => string | null;
   invalidateRuntime: (endpointId: string) => Promise<boolean>;
+  /** Provider-owned durable/resource settlement before destroying credentials. */
+  prepareCredentialRemoval?: (endpointId: string, authority: { responsibleUserId?: string | null; preserveQueuedDeliveries?: true; reauthorize(): Promise<void> }) => Promise<"settled" | "unhandled">;
+  prepareResume?: (endpointId: string, authority: { responsibleUserId?: string | null; reauthorize(): Promise<void> }) => Promise<void>;
   reconcileProviderResourceRows: ReturnType<typeof createChatResourceReconciliation>["reconcileProviderResourceRows"];
   reconcileDiscordCommands: ReturnType<typeof createDiscordCommands>["reconcileDiscordCommands"];
   runtimeFor: (endpoint: EndpointRow, input?: { requireDiscordOwnership?: boolean; waitForDiscordOwnership?: boolean }) => Promise<ChatEndpointRuntime>;
@@ -93,17 +102,23 @@ type ChatConfigurationOptions = Pick<ReturnType<typeof createChatCredentials>, "
   leasedChatProvider: (provider: string) => boolean;
   PROVIDER_LABELS: Record<ChatProvider, string>;
   SUPPLIED_CREDENTIAL_KEYS: Record<ChatProvider, readonly string[]>;
+  RECONNECT_CREDENTIAL_KEYS?: Partial<Record<ChatProvider, readonly string[]>>;
   PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS: number;
   isSupportedTelegramWebhookBaseUrl: (url: string | null) => boolean;
   slackRegistration: Pick<ReturnType<typeof slackChatRegistrationService>, "cleanup">;
   githubWizard: Pick<ReturnType<typeof createGitHubAppSetup>["githubWizard"], "repairCloud">;
   nativeBotIdentityClaimBarrier?: () => Promise<void>;
   allowLocalVoiceBoard?: boolean;
+  stageConfigurationEffects?: (transaction: Db, endpointId: string, actorUserId: string | null | undefined) => Promise<void>;
 };
 export function createChatConfiguration(db: Db, options: ChatConfigurationOptions) {
-  const { endpointRecord, get, withCredentialMutationLease, getWebhookPublicBaseUrl, invalidateRuntime, nativeBotIdentityMatches, assertNativeBotIdentityAvailable, isNativeBotIdentityUniqueViolation, nativeBotIdentityConflict, legacyGitHubLabelsMatchVerifiedCredentials, normalizedCredentials, verifyCredentials, persistCredentials, clearCredentials, resolveCredentials, prepareProviderInventory, reconcileProviderResourceRows, reconcileDiscordCommands, runtimeFor, runtimeContextForRecord, stageTelegramMaintenance, processTelegramMaintenance, recordTelegramStopSubscription, fetchImpl, redactError, runtimeGeneration, leasedChatProvider, PROVIDER_LABELS, SUPPLIED_CREDENTIAL_KEYS, PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS, isSupportedTelegramWebhookBaseUrl } = options;
+  const { endpointRecord, get, withCredentialMutationLease, getWebhookPublicBaseUrl, invalidateRuntime, nativeBotIdentityMatches, assertNativeBotIdentityAvailable, isNativeBotIdentityUniqueViolation, nativeBotIdentityConflict, legacyGitHubLabelsMatchVerifiedCredentials, normalizedCredentials, verifyCredentials, persistCredentials, clearCredentials, resolveCredentials, prepareProviderInventory, reconcileProviderResourceRows, reconcileDiscordCommands, runtimeFor, runtimeContextForRecord, stageTelegramMaintenance, processTelegramMaintenance, recordTelegramStopSubscription, fetchImpl, redactError, runtimeGeneration, PROVIDER_LABELS, SUPPLIED_CREDENTIAL_KEYS, PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS, isSupportedTelegramWebhookBaseUrl } = options;
   const { persistPhotonConfiguration } = createPhotonConfiguration(db, { invalidateRuntime });
-  const { registerTelegramWebhook } = createTelegramSetup(db, { fetchImpl, getWebhookPublicBaseUrl, PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS, runtimeContextForRecord, recordTelegramStopSubscription, stageTelegramMaintenance, processTelegramMaintenance });
+  const {
+    registerTelegramWebhook,
+    configureTelegramPolling,
+    dropTelegramPendingUpdatesOnResume,
+  } = createTelegramSetup(db, { fetchImpl, getWebhookPublicBaseUrl, PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS, runtimeContextForRecord, recordTelegramStopSubscription, stageTelegramMaintenance, processTelegramMaintenance });
   const { repairGitHubCloudSetup, repairGitHubWebhookSetup } = createGitHubSetup(db, { fetchImpl, getWebhookPublicBaseUrl, get githubWizard() { return options.githubWizard; } });
   const { installSpekoVoiceTools, configureSpekoTools } = createSpekoSetup(db, { fetchImpl, getWebhookPublicBaseUrl, get allowLocalVoiceBoard() { return options.allowLocalVoiceBoard; } });
 
@@ -113,7 +128,9 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
     endpointId: string,
     input: ConfigureChatEndpointInput,
     actorUserId?: string | null,
+    managementContext?: ConnectionManagementContext,
   ) {
+    await managementContext?.reauthorize();
     const record = await endpointRecord(endpointId);
     if (!record) throw notFound("Chat endpoint not found");
     if (record.endpoint.provider === "agentmail") throw badRequest("Use the email inbox API for AgentMail");
@@ -124,7 +141,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
         input.action === "configure" || input.action === "reconnect";
       const allowedKeys = new Set(
         credentialAction
-          ? SUPPLIED_CREDENTIAL_KEYS[record.endpoint.provider]
+          ? (input.action === "reconnect" ? options.RECONNECT_CREDENTIAL_KEYS?.[record.endpoint.provider] : undefined) ?? SUPPLIED_CREDENTIAL_KEYS[record.endpoint.provider]
           : [],
       );
       const unsupportedKeys = suppliedCredentialKeys.filter(
@@ -141,6 +158,15 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
           },
         );
       }
+      // These keys establish provider authentication or inbound trust. They
+      // must come from the human setup step or a verified provider handoff.
+      const credentialFields = CHAT_HUMAN_CREDENTIAL_FIELDS.filter(key => suppliedCredentialKeys.includes(key));
+      if (managementContext?.actor.type === "agent" && credentialFields.length) {
+        throw forbidden("The responsible user must enter provider verification credentials in the saved setup", {
+          code: "chat_endpoint_credential_entry_requires_human",
+          credentialFields,
+        });
+      }
     }
     return withCredentialMutationLease(record.endpoint, (credentialLease) =>
       configureWithCredentialLease(
@@ -148,6 +174,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
         input,
         credentialLease,
         actorUserId,
+        managementContext,
       ),
     );
   }
@@ -157,17 +184,30 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
     input: ConfigureChatEndpointInput,
     credentialLease: CredentialMutationLeaseGuard,
     actorUserId?: string | null,
+    managementContext?: ConnectionManagementContext,
+    /** Who asked. `null` when the provider or the server itself did. */
+    requester: SupportSessionActor | null = managementContext?.actor ?? null,
   ) {
+    await managementContext?.reauthorize();
     const record = await endpointRecord(endpointId);
     if (!record) throw notFound("Chat endpoint not found");
     const endpoint = record.endpoint;
+    const mutate = <T>(work: (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => Promise<T>) => db.transaction(async tx => {
+      const result = await work(tx);
+      if ((endpoint.provider === "slack" || endpoint.provider === "imessage-photon") && options.stageConfigurationEffects) {
+        await options.stageConfigurationEffects(tx as unknown as Db, endpointId, actorUserId);
+        await credentialLease.assertOwned(tx);
+      }
+      return result;
+    });
     if (input.action === "pause") {
       if (endpoint.status !== "active") {
         throw conflict("Only an active chat connection can be paused", {
           code: "chat_endpoint_not_active",
         });
       }
-      await db.transaction(async (tx) => {
+      await managementContext?.reauthorize();
+      await mutate(async (tx) => {
         await credentialLease.assertOwned(tx);
         const pausedAt = new Date();
         const current = await tx
@@ -181,7 +221,8 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
             code: "chat_endpoint_not_active",
           });
         }
-        await notifyChatEndpointWork(tx, endpoint.connectionId);
+        await notifyChatEndpointConfiguration(tx, endpoint);
+        await notifyChatEndpointWork(tx, endpoint.connectionId, endpoint.companyId);
         await tx
           .update(chatEndpoints)
           .set({
@@ -193,6 +234,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
             updatedAt: pausedAt,
           })
           .where(eq(chatEndpoints.id, endpoint.id));
+        await notifyChatConnectionHealth(tx, endpoint);
         await tx
           .update(toolConnections)
           .set({ status: "disabled", enabled: false, updatedAt: new Date() })
@@ -215,12 +257,17 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
             ),
           );
         await credentialLease.assertOwned(tx);
+        emitChatChannelDisconnectedAfterCommit({
+          endpoint,
+          reason: "paused",
+          previousStatus: current.status,
+          actorUserId,
+        });
       });
       await invalidateRuntime(endpoint.id);
       await logActivity(db, {
         companyId: endpoint.companyId,
-        actorType: "user",
-        actorId: actorUserId ?? "board",
+        ...(managementContext?.audit ?? { actorType: "user" as const, actorId: actorUserId ?? "board" }),
         action: "chat_endpoint.paused",
         entityType: "tool_connection",
         entityId: endpoint.connectionId,
@@ -237,6 +284,13 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
           },
         );
       }
+      await credentialLease.assertOwned();
+      await options.prepareResume?.(endpoint.id, {
+        responsibleUserId: managementContext?.responsibleUserId ?? actorUserId,
+        reauthorize: async () => { await managementContext?.reauthorize(); await credentialLease.assertOwned(); },
+      });
+      await managementContext?.reauthorize();
+      await credentialLease.assertOwned();
       let credentials = await resolveCredentials(endpoint).catch(() => {
         throw conflict("Reconnect the provider credentials before resuming", {
           code: "chat_endpoint_credentials_missing",
@@ -269,6 +323,8 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
           prepared.credentials,
           credentialLease,
           actorUserId,
+          requester,
+          managementContext ? async () => managementContext.reauthorize() : undefined,
         );
       }
       credentials = prepared.credentials;
@@ -280,7 +336,15 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
         );
       let activatedEndpoint!: EndpointRow;
       try {
-        await db.transaction(async (tx) => {
+        await managementContext?.reauthorize();
+        if (endpoint.provider === "telegram") {
+          await dropTelegramPendingUpdatesOnResume(
+            endpoint,
+            credentials,
+            credentialLease,
+          );
+        }
+        await mutate(async (tx) => {
           await credentialLease.assertOwned(tx);
           const resumedAt = new Date();
           const current = await tx
@@ -317,7 +381,8 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
                 inArray(chatDeliveries.state, ["received", "retry"]),
               ),
             );
-          await notifyChatEndpointWork(tx, endpoint.connectionId);
+          await notifyChatEndpointConfiguration(tx, endpoint);
+          await notifyChatEndpointWork(tx, endpoint.connectionId, endpoint.companyId);
           [activatedEndpoint] = await tx
             .update(chatEndpoints)
             .set({
@@ -336,6 +401,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
             })
             .where(eq(chatEndpoints.id, endpoint.id))
             .returning();
+          await notifyChatConnectionHealth(tx, endpoint);
           await tx
             .update(toolConnections)
             .set({
@@ -354,17 +420,19 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
         if (activatedEndpoint.provider === "discord")
           await reconcileDiscordCommands(endpoint.id, credentialLease, true);
         await runtimeFor(activatedEndpoint, {
-          requireDiscordOwnership: leasedChatProvider(activatedEndpoint.provider),
-          waitForDiscordOwnership: leasedChatProvider(activatedEndpoint.provider),
+          requireDiscordOwnership: isLeasedChatEndpoint(activatedEndpoint),
+          waitForDiscordOwnership: isLeasedChatEndpoint(activatedEndpoint),
         });
       } catch (error) {
         await invalidateRuntime(endpoint.id).catch(() => undefined);
         if (activatedEndpoint) {
           const failure = redactError(error);
           const failedAt = new Date();
-          await db.transaction(async (tx) => {
+          await managementContext?.reauthorize();
+          await mutate(async (tx) => {
             await credentialLease.assertOwned(tx);
-            await notifyChatEndpointWork(tx, endpoint.connectionId);
+            await notifyChatEndpointConfiguration(tx, endpoint);
+            await notifyChatEndpointWork(tx, endpoint.connectionId, endpoint.companyId);
             await tx
               .update(chatEndpoints)
               .set({
@@ -380,6 +448,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
                   sql`coalesce((${chatEndpoints.setup}->>'runtimeGeneration')::integer, 0) = ${runtimeGeneration(activatedEndpoint.setup)}`,
                 ),
               );
+            await notifyChatConnectionHealth(tx, endpoint);
             await tx
               .update(toolConnections)
               .set({
@@ -413,10 +482,14 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
         }
         throw error;
       }
+      emitChatChannelConnectedAfterCommit({
+        endpoint: activatedEndpoint,
+        transition: "resumed",
+        actorUserId,
+      });
       await logActivity(db, {
         companyId: endpoint.companyId,
-        actorType: "user",
-        actorId: actorUserId ?? "board",
+        ...(managementContext?.audit ?? { actorType: "user" as const, actorId: actorUserId ?? "board" }),
         action: "chat_endpoint.resumed",
         entityType: "tool_connection",
         entityId: endpoint.connectionId,
@@ -425,14 +498,25 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
       return get(endpoint.id);
     }
     if (input.action === "remove") {
+      const settleRemovalRuntime = async (invalidateUnhandled = true) => {
+        await credentialLease.assertOwned();
+        const result = await options.prepareCredentialRemoval?.(endpoint.id, {
+          responsibleUserId: managementContext?.responsibleUserId ?? actorUserId,
+          reauthorize: async () => { await managementContext?.reauthorize(); await credentialLease.assertOwned(); },
+        });
+        await credentialLease.assertOwned();
+        if (result !== "settled" && invalidateUnhandled) await invalidateRuntime(endpoint.id).catch(() => undefined);
+      };
       if (endpoint.status === "archived") {
         if (endpoint.provider === "slack") await options.slackRegistration.cleanup(endpoint.id, credentialLease);
         // Archival is the durable ingress fence and intentionally commits
         // before secret-store cleanup. If that cleanup failed, a repeated
         // remove is the recovery operation; once refs are empty, retain the
         // normal already-removed conflict contract.
+        // Repeated removal is an authorized retry even when an earlier caller
+        // already removed refs; unresolved provider responsibility still joins.
+        await settleRemovalRuntime(record.credentialSecretRefs.length > 0);
         if (record.credentialSecretRefs.length > 0) {
-          await invalidateRuntime(endpoint.id).catch(() => undefined);
           if (endpoint.provider === "telegram") {
             await credentialLease.assertOwned();
             const action = await stageTelegramMaintenance(
@@ -454,7 +538,8 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
           code: "chat_endpoint_already_removed",
         });
       }
-      await db.transaction(async (tx) => {
+      await managementContext?.reauthorize();
+      await mutate(async (tx) => {
         await credentialLease.assertOwned(tx);
         const current = await tx
           .select({ setup: chatEndpoints.setup, status: chatEndpoints.status })
@@ -467,7 +552,8 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
             code: "chat_endpoint_already_removed",
           });
         }
-        await notifyChatEndpointWork(tx, endpoint.connectionId);
+        await notifyChatEndpointConfiguration(tx, endpoint);
+        await notifyChatEndpointWork(tx, endpoint.connectionId, endpoint.companyId);
         await tx
           .update(chatEndpoints)
           .set({
@@ -484,6 +570,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
           .update(chatConversations)
           .set({ state: "endpoint_removed", updatedAt: new Date() })
           .where(eq(chatConversations.endpointId, endpoint.id));
+        await notifyChatConnectionHealth(tx, endpoint);
         await tx
           .update(toolConnections)
           .set({ status: "archived", enabled: false, updatedAt: new Date() })
@@ -512,9 +599,15 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
             .where(eq(toolApplications.id, record.applicationId));
         }
         await credentialLease.assertOwned(tx);
+        emitChatChannelDisconnectedAfterCommit({
+          endpoint,
+          reason: "removed",
+          previousStatus: current.status,
+          actorUserId,
+        });
       });
       if (endpoint.provider === "slack") await options.slackRegistration.cleanup(endpoint.id, credentialLease);
-      await invalidateRuntime(endpoint.id).catch(() => undefined);
+      await settleRemovalRuntime();
       if (endpoint.provider === "telegram") {
         await credentialLease.assertOwned();
         const action = await stageTelegramMaintenance(
@@ -536,15 +629,22 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
     ) {
       throw unprocessable("Unsupported chat endpoint setup action");
     }
-    if (!getWebhookPublicBaseUrl() && endpoint.provider !== "discord" && endpoint.provider !== "imessage-photon" && !(endpoint.provider === "github" && endpoint.setup.github?.cloudRegistrationId)) {
+    if (!getWebhookPublicBaseUrl() && endpoint.provider !== "discord" && endpoint.provider !== "imessage-photon" && endpoint.provider !== "telegram" && !(endpoint.provider === "github" && endpoint.setup.github?.cloudRegistrationId)) {
       throw unprocessable(
         `A public HTTPS Paperclip URL is required before connecting ${PROVIDER_LABELS[endpoint.provider]}`,
       );
     }
+    const telegramTransportMode =
+      endpoint.provider === "telegram"
+        ? resolveTelegramTransportMode(
+            getWebhookPublicBaseUrl(),
+            isSupportedTelegramWebhookBaseUrl,
+          )
+        : null;
     if (
       endpoint.provider === "telegram" &&
       (input.action === "configure" || input.action === "reconnect") &&
-      !isSupportedTelegramWebhookBaseUrl(getWebhookPublicBaseUrl())
+      telegramTransportMode === "unsupported_webhook_url"
     ) {
       throw unprocessable(
         "Telegram webhooks require PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL to use HTTPS on port 443, 80, 88, or 8443",
@@ -658,6 +758,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
               `${PROVIDER_LABELS[endpoint.provider]} credentials are required`,
             );
           });
+    await managementContext?.reauthorize();
     if (endpoint.provider === "imessage-photon") {
       credentials = preparePhotonConfiguration(endpoint, input, credentials);
     }
@@ -687,6 +788,9 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
       endpoint.provider === "github" &&
       prepared.credentials.installationId !== credentials.installationId;
     credentials = prepared.credentials;
+    // Refuse before the bot identity is claimed, not when the credentials are saved.
+    if ((input.credentials && Object.keys(input.credentials).length > 0) || credentialsChangedByDiscovery)
+      assertSupportSessionMayMintCredentials(requester);
     await options.nativeBotIdentityClaimBarrier?.();
     // Claim a fresh provider identity before any newly supplied secrets are
     // persisted. The provider-global unique indexes are the multi-process
@@ -696,9 +800,11 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
     // it never leaves credentials bound to the losing endpoint.
     if (!endpoint.botExternalId) {
       try {
-        const claimed = await db.transaction(async (tx) => {
+        await managementContext?.reauthorize();
+        const claimed = await mutate(async (tx) => {
           await credentialLease.assertOwned(tx);
-          await notifyChatEndpointWork(tx, endpoint.connectionId);
+          await notifyChatEndpointConfiguration(tx, endpoint);
+          await notifyChatEndpointWork(tx, endpoint.connectionId, endpoint.companyId);
           const rows = await tx
             .update(chatEndpoints)
             .set({
@@ -738,18 +844,39 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
         throw error;
       }
     }
+    let commitProviderConfiguration: {
+      credentialsCommitted(tx: Db): Promise<void>;
+      commit(tx: Db, nextGeneration: number, credentialRefs: EndpointRecord["credentialSecretRefs"]): Promise<void>;
+    } | undefined;
+    let configurationCredentialRefs = record.credentialSecretRefs;
     if (endpoint.provider === "imessage-photon") {
-      await persistPhotonConfiguration(endpoint, credentials, credentialLease);
+      if (endpoint.botExternalId) {
+        await credentialLease.assertOwned();
+        const settled = await options.prepareCredentialRemoval?.(endpoint.id, {
+          responsibleUserId: managementContext?.responsibleUserId ?? actorUserId,
+          preserveQueuedDeliveries: true,
+          reauthorize: async () => { await managementContext?.reauthorize(); await credentialLease.assertOwned(); },
+        });
+        if (settled !== "settled") throw conflict("The original provider owner must settle before reconnect");
+        await managementContext?.reauthorize();
+        await credentialLease.assertOwned();
+      }
+      commitProviderConfiguration = await persistPhotonConfiguration(record, credentials, credentialLease);
     }
     if (
       (input.credentials && Object.keys(input.credentials).length > 0) ||
       credentialsChangedByDiscovery
     )
-      await persistCredentials(
+      configurationCredentialRefs = await persistCredentials(
         endpoint,
         credentials,
         credentialLease,
         actorUserId,
+        requester,
+        managementContext || commitProviderConfiguration ? async tx => {
+          await managementContext?.reauthorize();
+          await commitProviderConfiguration?.credentialsCommitted(tx);
+        } : undefined,
       );
     if (prepared.inventory)
       await reconcileProviderResourceRows(
@@ -762,7 +889,8 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
       endpoint.provider === "slack" &&
       (input.action === "configure" || input.action === "reconnect");
     try {
-      await db.transaction(async (tx) => {
+      await managementContext?.reauthorize();
+      await mutate(async (tx) => {
         await credentialLease.assertOwned(tx);
         const current = await tx
           .select({ setup: chatEndpoints.setup })
@@ -774,11 +902,11 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
         if (endpoint.provider === "speko") {
         await installSpekoVoiceTools(tx, endpoint, actorUserId);
       }
-        const observedSlackUrl = (current.setup as InternalSetupState).slackCallbackSurfaces?.events?.url;
-        const preserveSlackVerification = isProvisionedSlackSetup(current.setup.slackSetupMethod)
-          && (current.setup as InternalSetupState).slackVerificationSigningFingerprint === createHash("sha256").update(credentials.signingSecret ?? "").digest("hex")
-          && Boolean(observedSlackUrl && slackCallbackMatchesPublicUrl(observedSlackUrl, `${getWebhookPublicBaseUrl()}/api/chat-webhooks/${endpoint.publicId}/slack`));
-        await notifyChatEndpointWork(tx, endpoint.connectionId);
+        const nextGeneration = runtimeGeneration(current.setup) + 1;
+        await commitProviderConfiguration?.commit(tx as unknown as Db, nextGeneration, configurationCredentialRefs);
+        const preserveSlackVerification = preservesProvisionedSlackVerification(current.setup, credentials.signingSecret ?? "", `${getWebhookPublicBaseUrl()}/api/chat-webhooks/${endpoint.publicId}/slack`);
+        await notifyChatEndpointConfiguration(tx, endpoint);
+        await notifyChatEndpointWork(tx, endpoint.connectionId, endpoint.companyId);
         await tx
           .update(chatEndpoints)
           .set({
@@ -806,12 +934,23 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
                 : updatedAt.toISOString(),
               webhookVerifiedAt: waitingForSlackConfiguration
                 ? preserveSlackVerification ? (current.setup.webhookVerifiedAt ?? null) : null
-                : (current.setup.webhookVerifiedAt ?? null),
-              runtimeGeneration: runtimeGeneration(current.setup) + 1,
+                : endpoint.provider === "telegram"
+                  ? null
+                  : (current.setup.webhookVerifiedAt ?? null),
+              ...(endpoint.provider === "telegram"
+                ? {
+                    telegramTransport:
+                      telegramTransportMode === "long_polling"
+                        ? ("long_polling" as const)
+                        : ("webhook" as const),
+                  }
+                : {}),
+              runtimeGeneration: nextGeneration,
             } as InternalSetupState,
             updatedAt,
           })
           .where(eq(chatEndpoints.id, endpoint.id));
+        await notifyChatConnectionHealth(tx, endpoint);
         await tx
           .update(toolConnections)
           .set({
@@ -850,20 +989,29 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
       }
       if (next.endpoint.provider === "discord")
         await reconcileDiscordCommands(endpoint.id, credentialLease, true);
-      await runtimeFor(next.endpoint, {
-        requireDiscordOwnership: next.endpoint.provider === "discord",
-        waitForDiscordOwnership: next.endpoint.provider === "discord",
+      if (endpoint.provider === "telegram" && telegramTransportMode === "long_polling") {
+        await configureTelegramPolling(endpoint, input, credentials, credentialLease, next);
+      }
+      const runtimeRecord =
+        endpoint.provider === "telegram" && telegramTransportMode === "long_polling"
+          ? (await endpointRecord(endpoint.id)) ?? next
+          : next;
+      await runtimeFor(runtimeRecord.endpoint, {
+        requireDiscordOwnership: isLeasedChatEndpoint(runtimeRecord.endpoint),
+        waitForDiscordOwnership: isLeasedChatEndpoint(runtimeRecord.endpoint),
       });
 
-      if (endpoint.provider === "telegram" && getWebhookPublicBaseUrl()) {
+      if (endpoint.provider === "telegram" && telegramTransportMode === "webhook") {
         await registerTelegramWebhook(endpoint, input, credentials, credentialLease, next);
       }
     } catch (error) {
       const failure = redactError(error);
       await invalidateRuntime(endpoint.id).catch(() => undefined);
-      await db.transaction(async (tx) => {
+      await managementContext?.reauthorize();
+      await mutate(async (tx) => {
         await credentialLease.assertOwned(tx);
-        await notifyChatEndpointWork(tx, endpoint.connectionId);
+        await notifyChatEndpointConfiguration(tx, endpoint);
+        await notifyChatEndpointWork(tx, endpoint.connectionId, endpoint.companyId);
         await tx
           .update(chatEndpoints)
           .set({
@@ -873,6 +1021,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
             updatedAt: new Date(),
           })
           .where(eq(chatEndpoints.id, endpoint.id));
+        await notifyChatConnectionHealth(tx, endpoint);
         await tx
           .update(toolConnections)
           .set({
@@ -888,12 +1037,12 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
       throw unprocessable(failure, { code: "chat_provider_setup_failed" });
     }
 
-    await db.transaction(async (tx) => {
+    await managementContext?.reauthorize();
+      await mutate(async (tx) => {
       await credentialLease.assertOwned(tx);
       await logActivity(tx as unknown as Db, {
         companyId: endpoint.companyId,
-        actorType: "user",
-        actorId: actorUserId ?? "board",
+        ...(managementContext?.audit ?? { actorType: "user" as const, actorId: actorUserId ?? "board" }),
         action:
           input.action === "reconnect"
             ? "chat_endpoint.reconnected"
@@ -915,7 +1064,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
     if (endpoint.provider === "speko") throw conflict("Speko uses the voice runtime");
     if (endpoint.provider === "imessage-photon") return {
       provider: "imessage-photon", userName,
-      intakeAfter: Date.parse(String((endpoint.setup as InternalSetupState).photonIntakeAfter ?? endpoint.setup.testStartedAt ?? endpoint.createdAt.toISOString())),
+      intakeAfter: photonIntakeAfter(endpoint),
       credentials: { allocation: credentials.allocation === "shared" ? "shared" : "dedicated", projectId: credentials.projectId, lineId: credentials.lineId, projectSecret: credentials.projectSecret, phoneNumber: endpoint.botExternalId! },
     };
     if (endpoint.provider === "slack")
@@ -925,6 +1074,10 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
         provider: "telegram",
         userName,
         maxDownloadBytes: MAX_ATTACHMENT_BYTES,
+        transport:
+          endpoint.setup.telegramTransport === "long_polling"
+            ? "long_polling"
+            : "webhook",
         credentials: {
           botToken: credentials.botToken,
           secretToken: credentials.webhookSecret,

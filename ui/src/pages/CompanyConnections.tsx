@@ -1,16 +1,22 @@
 import { useEffect } from "react";
 import { Link2 } from "lucide-react";
+import { hidesCompanySection } from "@paperclipai/shared";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { DecisionModelSettingsSection } from "../components/decision-models/DecisionModelSettings";
 import { FastResponseSettingsSection } from "../components/fast-responses/FastResponseSettings";
-import { useFastResponsesEnabled } from "../hooks/useFastResponsesEnabled";
-import { Navigate } from "@/lib/router";
+import { useCloudInstance } from "../hooks/useCloudInstance";
+import { useHiddenSettings } from "../hooks/useHiddenSettings";
+import { PromptInjectionPreventionSettingsSection } from "../components/prompt-injection-prevention/PromptInjectionPreventionSettings";
 
 export function CompanyConnections() {
   const { selectedCompany, selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
-  const { enabled, loaded } = useFastResponsesEnabled();
+  const cloudInstance = useCloudInstance();
+  const { hidden: hiddenSettings } = useHiddenSettings();
+  const showFastResponseSettings =
+    cloudInstance?.managed !== true &&
+    !hidesCompanySection(hiddenSettings, "company.connections.fastResponses");
 
   useEffect(() => {
     setBreadcrumbs([
@@ -19,9 +25,6 @@ export function CompanyConnections() {
       { label: "Connections" },
     ]);
   }, [setBreadcrumbs, selectedCompany?.name]);
-
-  if (!loaded) return null;
-  if (!enabled) return <Navigate to="/company/settings" replace />;
 
   if (!selectedCompanyId) {
     return (
@@ -39,8 +42,11 @@ export function CompanyConnections() {
       </div>
       <DecisionModelSettingsSection key={selectedCompanyId} companyId={selectedCompanyId} />
       <div className="max-w-2xl border-t border-border pt-8">
-        <FastResponseSettingsSection key={`fast-${selectedCompanyId}`} companyId={selectedCompanyId} />
+        <PromptInjectionPreventionSettingsSection key={`injection-${selectedCompanyId}`} companyId={selectedCompanyId} />
       </div>
+      {showFastResponseSettings && <div className="max-w-2xl border-t border-border pt-8">
+        <FastResponseSettingsSection key={`fast-${selectedCompanyId}`} companyId={selectedCompanyId} />
+      </div>}
     </div>
   );
 }

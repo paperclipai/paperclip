@@ -1,3 +1,4 @@
+import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -18,7 +19,8 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { emitInteractionCreatedTelemetry, issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { scopedTelemetryCompanyId, scopedTelemetryPerson, scopedTelemetryTaskId } from "../telemetry-company-scope.js";
 
 const telemetryMocks = vi.hoisted(() => ({
   track: vi.fn(),
@@ -29,7 +31,8 @@ vi.mock("../telemetry.js", () => ({
   getTelemetryClient: telemetryMocks.getTelemetryClient,
 }));
 
-const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_INTERACTION_TELEMETRY_TEST_DATABASE_URL");
+const embeddedPostgresSupport = externalUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 describeEmbeddedPostgres("issueThreadInteractionService telemetry", () => {
@@ -38,13 +41,22 @@ describeEmbeddedPostgres("issueThreadInteractionService telemetry", () => {
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
   beforeAll(async () => {
-    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-issue-interaction-telemetry-");
-    db = createDb(tempDb.connectionString);
+    if (!externalUrl) tempDb = await startEmbeddedPostgresTestDatabase("paperclip-issue-interaction-telemetry-");
+    db = createDb(externalUrl ?? tempDb!.connectionString);
     interactionsSvc = issueThreadInteractionService(db);
   }, 20_000);
 
+  function useCloudDirectClient() {
+    telemetryMocks.getTelemetryClient.mockReturnValue({
+      track: telemetryMocks.track,
+      privateRefsHashed: false,
+      hashPrivateRef: vi.fn((value: string) => `hashed:${value}`),
+    });
+  }
+
   beforeEach(() => {
     telemetryMocks.track.mockClear();
+    telemetryMocks.track.mockImplementation(() => scopedTelemetryCompanyId());
     telemetryMocks.getTelemetryClient.mockReturnValue({
       track: telemetryMocks.track,
       hashPrivateRef: vi.fn((value: string) => `hashed:${value}`),
@@ -65,6 +77,7 @@ describeEmbeddedPostgres("issueThreadInteractionService telemetry", () => {
   });
 
   afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
     await tempDb?.cleanup();
   });
 
@@ -132,6 +145,11 @@ describeEmbeddedPostgres("issueThreadInteractionService telemetry", () => {
     return calls.at(-1)?.[1] as Record<string, unknown>;
   }
 
+  function scopesOf(name: string) {
+    return telemetryMocks.track.mock.calls.flatMap(([eventName], index) =>
+      eventName === name ? [telemetryMocks.track.mock.results[index]?.value] : []);
+  }
+
   it("emits deprecated resolver alias use at creation without interaction content", async () => {
     const { companyId, issueId } = await seedIssue("Deprecated alias telemetry issue title");
 
@@ -158,6 +176,95 @@ describeEmbeddedPostgres("issueThreadInteractionService telemetry", () => {
       interaction_kind: "request_confirmation",
       used_deprecated_resolver_policy_alias: true,
     });
+    expect(scopesOf("interaction.created")).toEqual([companyId]);
+  });
+
+  it("on Cloud direct delivery, attributes interaction.created to the task's person and scopes the raw task id", async () => {
+    useCloudDirectClient();
+    telemetryMocks.track.mockImplementation(() => ({
+      companyId: scopedTelemetryCompanyId(),
+      person: scopedTelemetryPerson() ?? null,
+      taskId: scopedTelemetryTaskId() ?? null,
+    }));
+    const createQuestion = (issue: { companyId: string; issueId: string }) =>
+      interactionsSvc.create({ id: issue.issueId, companyId: issue.companyId }, {
+        kind: "request_confirmation",
+        payload: { version: 1, prompt: "Proceed?" },
+      }, { userId: "local-board" });
+
+    const fromCreator = await seedIssue("Creator-owned task");
+    await db.update(issues).set({ createdByUserId: "creator-1", responsibleUserId: "owner-1" }).where(eq(issues.id, fromCreator.issueId));
+    const fromOwner = await seedIssue("Owner-only task");
+    await db.update(issues).set({ responsibleUserId: "owner-1" }).where(eq(issues.id, fromOwner.issueId));
+    const unowned = await seedIssue("Unowned task");
+
+    for (const issue of [fromCreator, fromOwner, unowned]) await createQuestion(issue);
+
+    const created = telemetryMocks.track.mock.calls.flatMap(([eventName, dimensions], index) =>
+      eventName === "interaction.created"
+        ? [{ dimensions, scope: telemetryMocks.track.mock.results[index]?.value }]
+        : []);
+    expect(created).toEqual([
+      {
+        dimensions: { interaction_kind: "request_confirmation", used_deprecated_resolver_policy_alias: false },
+        scope: { companyId: fromCreator.companyId, person: { userId: "creator-1", attributedVia: "task_creator" }, taskId: fromCreator.issueId },
+      },
+      {
+        dimensions: { interaction_kind: "request_confirmation", used_deprecated_resolver_policy_alias: false },
+        scope: { companyId: fromOwner.companyId, person: { userId: "owner-1", attributedVia: "task_assigner" }, taskId: fromOwner.issueId },
+      },
+      {
+        dimensions: { interaction_kind: "request_confirmation", used_deprecated_resolver_policy_alias: false },
+        scope: { companyId: unowned.companyId, person: null, taskId: unowned.issueId },
+      },
+    ]);
+  });
+
+  it("on self-hosted delivery, emits interaction.created unchanged: no owner read, person or task id", async () => {
+    telemetryMocks.track.mockImplementation(() => ({
+      companyId: scopedTelemetryCompanyId(),
+      person: scopedTelemetryPerson() ?? null,
+    }));
+    const owned = await seedIssue("Self-hosted owned task");
+    await db.update(issues).set({ createdByUserId: "creator-1", responsibleUserId: "owner-1" }).where(eq(issues.id, owned.issueId));
+    await interactionsSvc.create({ id: owned.issueId, companyId: owned.companyId }, {
+      kind: "request_confirmation",
+      payload: { version: 1, prompt: "Proceed?" },
+    }, { userId: "local-board" });
+
+    const created = telemetryMocks.track.mock.calls.flatMap(([eventName, dimensions], index) =>
+      eventName === "interaction.created"
+        ? [{ dimensions, scope: telemetryMocks.track.mock.results[index]?.value }]
+        : []);
+    expect(created).toEqual([{
+      dimensions: { interaction_kind: "request_confirmation", used_deprecated_resolver_policy_alias: false },
+      scope: { companyId: owned.companyId, person: null },
+    }]);
+
+    const transaction = vi.fn();
+    await emitInteractionCreatedTelemetry({ transaction } as never, {
+      issue: { id: owned.issueId, companyId: owned.companyId },
+      interactionKind: "request_confirmation",
+      usedDeprecatedResolverPolicyAlias: false,
+    });
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
+  it("keeps the caller's transaction usable when the task owner read fails", async () => {
+    useCloudDirectClient();
+    const { issueId } = await seedIssue("Owner read failure task");
+    await db.transaction(async (tx) => {
+      await tx.update(issues).set({ title: "Renamed in transaction" }).where(eq(issues.id, issueId));
+      // An invalid uuid makes Postgres reject the owner read inside the open transaction.
+      await emitInteractionCreatedTelemetry(tx, {
+        issue: { id: issueId, companyId: "not-a-uuid" },
+        interactionKind: "request_confirmation",
+        usedDeprecatedResolverPolicyAlias: false,
+      });
+      await tx.update(issues).set({ updatedAt: new Date() }).where(eq(issues.id, issueId));
+    });
+    const [row] = await db.select({ title: issues.title }).from(issues).where(eq(issues.id, issueId));
+    expect(row?.title).toBe("Renamed in transaction");
   });
 
   it("emits skipped resolution telemetry for composer Skip", async () => {
@@ -194,6 +301,7 @@ describeEmbeddedPostgres("issueThreadInteractionService telemetry", () => {
       target_type: "none",
     });
     expectNoRawInteractionIds(dimensions);
+    expect(scopesOf("interaction.resolved")).toEqual([companyId]);
   });
 
   it("emits accepted suggested-task telemetry with created and skipped task counts", async () => {

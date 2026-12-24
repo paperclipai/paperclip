@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Globe, Lock, Users } from "lucide-react";
 import type { Issue, IssueVisibility } from "@paperclipai/shared";
@@ -14,10 +14,16 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { issuesApi } from "@/api/issues";
+import { describeError } from "@/api/errors";
 import { useToastActions } from "@/context/ToastContext";
 import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
-import { IssueShareSheet, type ShareSheetImplicitPrincipal } from "./IssueShareSheet";
+import { useQueryView } from "./QueryView";
+import type { ShareSheetImplicitPrincipal } from "./IssueShareSheet";
+
+const LazyIssueShareSheet = lazy(() =>
+  import("./IssueShareSheet").then((m) => ({ default: m.IssueShareSheet })),
+);
 
 const MENU_ITEM_CLASS =
   "flex items-center gap-2 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent";
@@ -62,13 +68,14 @@ export function IssuePrivacyActions({
     queryFn: () => issuesApi.privacyConstraints(issue.id),
     enabled: canManage && isPrivate,
   });
-  const publicBlockedReason = constraintsQuery.isError
+  const constraintsView = useQueryView(constraintsQuery);
+  const publicBlockedReason = constraintsView.kind === "error"
     ? "Couldn't check task privacy. Retry before making this task public."
-    : !constraintsQuery.data || constraintsQuery.isFetching
+    : constraintsView.kind === "loading" || constraintsView.kind === "reconnecting" || constraintsView.isFetching
       ? "Checking task privacy…"
-      : constraintsQuery.data.publicBlockedBy === "parent"
+      : constraintsView.data?.publicBlockedBy === "parent"
         ? "Move this task out of its private parent before making it public."
-        : constraintsQuery.data.publicBlockedBy === "project"
+        : constraintsView.data?.publicBlockedBy === "project"
           ? "Move this task out of its private project before making it public."
           : null;
 
@@ -89,7 +96,7 @@ export function IssuePrivacyActions({
       });
     },
     onError: (error) => {
-      pushToast({ title: "Couldn't change visibility", body: (error as Error).message, tone: "error" });
+      pushToast({ title: "Couldn't change visibility", body: describeError(error).body, tone: "error" });
     },
   });
 
@@ -136,9 +143,9 @@ export function IssuePrivacyActions({
             </button>,
             publicBlockedReason,
           )}
-          {canManage && constraintsQuery.isError ? (
+          {canManage && constraintsView.kind === "error" ? (
             <button type="button" className={MENU_ITEM_CLASS} onClick={() => {
-              void constraintsQuery.refetch();
+              constraintsView.retry();
             }}>Retry access check</button>
           ) : null}
         </>
@@ -158,14 +165,18 @@ export function IssuePrivacyActions({
         )
       ))}
 
-      <IssueShareSheet
-        issueId={issue.id}
-        companyId={companyId}
-        canManage={canManage}
-        open={shareOpen}
-        onOpenChange={setShareOpen}
-        implicitPrincipals={implicitPrincipals}
-      />
+      {shareOpen ? (
+        <Suspense fallback={null}>
+          <LazyIssueShareSheet
+            issueId={issue.id}
+            companyId={companyId}
+            canManage={canManage}
+            open={shareOpen}
+            onOpenChange={setShareOpen}
+            implicitPrincipals={implicitPrincipals}
+          />
+        </Suspense>
+      ) : null}
 
       <AlertDialog open={makePublicOpen} onOpenChange={setMakePublicOpen}>
         <AlertDialogContent>

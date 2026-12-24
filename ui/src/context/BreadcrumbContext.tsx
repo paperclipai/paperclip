@@ -2,6 +2,8 @@ import { createContext, useCallback, useContext, useEffect, useState, type React
 
 export interface Breadcrumb {
   label: string;
+  documentTitle?: string;
+  taskHeaderRef?: (node: HTMLElement | null) => void;
   href?: string;
   /** Optional handler for preserving local work before navigating. */
   onClick?: MouseEventHandler<HTMLAnchorElement>;
@@ -22,6 +24,10 @@ export interface Breadcrumb {
   trailing?: ReactNode;
   /** Stable identity for the action, following leadingKey semantics. */
   trailingKey?: string;
+  /** Optional control that replaces the visible label and its leading/trailing nodes. */
+  control?: ReactNode;
+  /** Stable identity for the control, following leadingKey semantics. */
+  controlKey?: string;
 }
 
 interface BreadcrumbContextValue {
@@ -47,17 +53,22 @@ interface BreadcrumbProviderProps {
 
 const BreadcrumbContext = createContext<BreadcrumbContextValue | null>(null);
 
+export const DOCUMENT_TITLE_SEPARATOR = " • ";
+
 function breadcrumbsEqual(left: Breadcrumb[], right: Breadcrumb[]) {
   if (left === right) return true;
   if (left.length !== right.length) return false;
   for (let index = 0; index < left.length; index += 1) {
     if (
       left[index]?.label !== right[index]?.label
+      || left[index]?.documentTitle !== right[index]?.documentTitle
+      || left[index]?.taskHeaderRef !== right[index]?.taskHeaderRef
       || left[index]?.onClick !== right[index]?.onClick
       || left[index]?.href !== right[index]?.href
       || left[index]?.identifier !== right[index]?.identifier
       || left[index]?.leadingKey !== right[index]?.leadingKey
       || left[index]?.trailingKey !== right[index]?.trailingKey
+      || left[index]?.controlKey !== right[index]?.controlKey
     ) {
       return false;
     }
@@ -68,10 +79,16 @@ function breadcrumbsEqual(left: Breadcrumb[], right: Breadcrumb[]) {
 export function buildDocumentTitle(breadcrumbs: Breadcrumb[], companyName?: string | null) {
   const pageParts = breadcrumbs.length === 0
     ? []
-    : [...breadcrumbs].reverse().map((breadcrumb) => breadcrumb.label);
+    : [...breadcrumbs].reverse().map((breadcrumb) => {
+      const title = breadcrumb.documentTitle?.trim() || breadcrumb.label;
+      const identifier = breadcrumb.identifier?.trim();
+      return identifier && identifier !== title.trim()
+        ? `${identifier} — ${title}`
+        : title;
+    });
   const companyPart = companyName?.trim() ? [companyName.trim()] : [];
   const parts = [...pageParts, ...companyPart, "Paperclip"];
-  return parts.join(" • ");
+  return parts.join(DOCUMENT_TITLE_SEPARATOR);
 }
 
 export function BreadcrumbProvider({ children, companyName }: BreadcrumbProviderProps) {
@@ -117,6 +134,10 @@ export function BreadcrumbProvider({ children, companyName }: BreadcrumbProvider
       {children}
     </BreadcrumbContext.Provider>
   );
+}
+
+export function useOptionalBreadcrumbs() {
+  return useContext(BreadcrumbContext);
 }
 
 export function useBreadcrumbs() {

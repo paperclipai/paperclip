@@ -27,7 +27,7 @@
       "defaults": {
         "serverUrl": "https://api.githubcopilot.com/mcp/"
       },
-      "guidanceMd": "Authorize Paperclip, then choose selected repositories in GitHub. You can edit repository access later from GitHub's installation settings.",
+      "guidanceMd": "Paperclip connects through the Paperclip for GitHub app. Sign in to GitHub, then install the app on the account or organization that owns your repositories and choose which repositories agents can use. An organization owner may need to approve the install. You can change repository access later in GitHub's installation settings.",
       "riskTier": "S3",
       "label": "Connect GitHub",
       "purpose": "tool",
@@ -76,6 +76,73 @@
         "name": "Authorization",
         "prefix": "Bearer "
       },
+      "requiredResourceFilters": [
+        "organization",
+        "repository"
+      ]
+    },
+    {
+      "key": "github-app",
+      "label": "GitHub App (Bot identity)",
+      "purpose": "tool",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "credentialMinter": "github_app",
+      "ownershipModes": [
+        "customer"
+      ],
+      "grantKinds": [
+        "agent",
+        "organization"
+      ],
+      "whenToUse": "Give an agent its own GitHub bot identity (my-bot[bot]) instead of your personal account. Recommended for low-trust agents so branch protection blocks it from merging its own PRs.",
+      "defaults": {
+        "serverUrl": "https://api.githubcopilot.com/mcp/"
+      },
+      "tenantFields": [
+        {
+          "key": "appId",
+          "label": "GitHub App ID",
+          "type": "text",
+          "required": true,
+          "placeholder": "123456",
+          "helperMd": "Numeric App ID from your GitHub App settings page (not the Client ID or Installation ID).",
+          "validation": {
+            "pattern": "^[1-9][0-9]{0,19}$",
+            "maxLength": 20
+          }
+        },
+        {
+          "key": "installationId",
+          "label": "Installation ID (optional)",
+          "type": "text",
+          "required": false,
+          "placeholder": "12345678",
+          "helperMd": "Leave blank to auto-resolve the installation for each target repository, or pin a specific installation ID when the App is installed on multiple accounts.",
+          "validation": {
+            "pattern": "^[1-9][0-9]{0,19}$",
+            "maxLength": 20
+          }
+        }
+      ],
+      "credentialFields": [
+        {
+          "key": "privateKey",
+          "label": "GitHub App Private Key (PEM)",
+          "type": "textarea",
+          "required": true,
+          "secret": true,
+          "placeholder": "-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----",
+          "helperMd": "Paste the .pem private key generated in GitHub App settings. Stored encrypted in the Paperclip vault; Paperclip mints short-lived 1-hour installation tokens server-side and never exposes the key or raw tokens to low-trust sandboxes."
+        }
+      ],
+      "guidanceMd": "Create a GitHub App with **Contents: Read & Write**, **Pull requests: Read & Write**, **Metadata: Read**, and **Workflows: No access** (so GitHub itself blocks `.github/workflows/**` changes). Install the App only on the repositories this agent should access. To prevent the bot from merging its own PRs at the GitHub layer, protect `master`/`main` with a branch ruleset requiring human or CODEOWNER approval without adding the bot to the bypass list.",
+      "consoleLinks": {
+        "register": "https://github.com/settings/apps/new",
+        "settings": "https://github.com/settings/apps",
+        "docs": "https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps"
+      },
+      "riskTier": "S3",
       "requiredResourceFilters": [
         "organization",
         "repository"

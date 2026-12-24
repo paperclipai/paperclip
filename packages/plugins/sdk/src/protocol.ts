@@ -1,5 +1,91 @@
-import type { AgentLifecycleRequest, AgentLifecycleResult } from "@paperclipai/shared";
-import type { AiConnectionRouterRequest, AiConnectionRouterResult } from "@paperclipai/shared";
+import type { PluginWorkspaceParams, PluginWorkspacePrepareParams, PluginWorkspacePrepareResult, PluginWorkspaceResult } from "./workspace-provider.js";
+import type { PluginEnvironmentTaskParams, PluginEnvironmentTaskResult } from "./environment-tasks.js";
+import type { PluginAgentRuntimeState, PluginAgentRuntimeIdentity, TelemetryPluginEvent } from "./types.js";
+import type { AgentLifecycleRequest, AgentLifecycleResult, RunStartupStage } from "@paperclipai/shared";
+import type {
+  AiConnectionRouterRequest,
+  AiConnectionRouterResult,
+  AiProviderCatalogResult,
+  AiProviderFastResponseRequest,
+  AiProviderFastResponseResult,
+  AiProviderRevokeRequest,
+  AiProviderRuntimeRequest,
+  AiProviderRuntimeResult,
+} from "@paperclipai/shared";
+import type {
+  OAuthBrokerStatusParams,
+  OAuthBrokerStatusResult,
+  OAuthBrokerStartAuthorizationParams,
+  OAuthBrokerStartAuthorizationResult,
+  OAuthBrokerStartMcpOAuthRelaySessionParams,
+  OAuthBrokerStartMcpOAuthRelaySessionResult,
+  OAuthBrokerClaimCredentialsParams,
+  OAuthBrokerClaimCredentialsResult,
+  OAuthBrokerRefreshCredentialsParams,
+  OAuthBrokerCredentialsPayload,
+  OAuthBrokerRevokeTokenParams,
+  OAuthBrokerRevokeTokenResult,
+} from "./oauth-broker.js";
+export type {
+  OAuthBrokerMcpRelayConfig,
+  OAuthBrokerInstanceIdentity,
+  OAuthBrokerStatusParams,
+  OAuthBrokerStatusResult,
+  OAuthBrokerStartAuthorizationParams,
+  OAuthBrokerAuthorizationHandoff,
+  OAuthBrokerStartAuthorizationResult,
+  OAuthBrokerStartMcpOAuthRelaySessionParams,
+  OAuthBrokerStartMcpOAuthRelaySessionResult,
+  OAuthBrokerClaimCredentialsParams,
+  OAuthBrokerCredentialsPayload,
+  OAuthBrokerMcpRelayCallbackPayload,
+  OAuthBrokerClaimCredentialsResult,
+  OAuthBrokerRefreshCredentialsParams,
+  OAuthBrokerRevokeTokenParams,
+  OAuthBrokerRevokeTokenResult,
+  OAuthBrokerErrorData,
+} from "./oauth-broker.js";
+export { oauthBrokerErrorData } from "./oauth-broker.js";
+import type {
+  McpBrokerIdentityParams,
+  McpBrokerIdentityResult,
+  McpBrokerSyncClientMirrorParams,
+  McpBrokerSyncClientMirrorResult,
+  McpBrokerSyncRevocationIndexParams,
+  McpBrokerSyncRevocationIndexResult,
+  McpBrokerVerifySubscriptionAuthorityParams,
+  McpBrokerVerifySubscriptionAuthorityResult,
+} from "./mcp-broker.js";
+export type {
+  McpBrokerIdentityParams,
+  McpBrokerIdentityResult,
+  McpBrokerSyncClientMirrorParams,
+  McpBrokerSyncClientMirrorResult,
+  McpBrokerSyncRevocationIndexParams,
+  McpBrokerSyncRevocationIndexResult,
+  McpBrokerVerifySubscriptionAuthorityParams,
+  McpBrokerVerifySubscriptionAuthorityResult,
+  McpBrokerErrorData,
+} from "./mcp-broker.js";
+export { mcpBrokerErrorData } from "./mcp-broker.js";
+import type {
+  TrialInferenceGetStatusParams,
+  TrialInferenceStatusResult,
+  TrialInferenceResolveCredentialsParams,
+  TrialInferenceCredentialsResult,
+  TrialInferenceMarkExhaustedParams,
+  TrialInferenceOnAgentsMigratedParams,
+  TrialInferenceAckResult,
+} from "./trial-inference.js";
+export type {
+  TrialInferenceGetStatusParams,
+  TrialInferenceStatusResult,
+  TrialInferenceResolveCredentialsParams,
+  TrialInferenceCredentialsResult,
+  TrialInferenceMarkExhaustedParams,
+  TrialInferenceOnAgentsMigratedParams,
+  TrialInferenceAckResult,
+} from "./trial-inference.js";
 /**
  * JSON-RPC 2.0 message types and protocol helpers for the host ↔ worker IPC
  * channel.
@@ -23,6 +109,7 @@ import type {
   PluginLauncherRenderContextSnapshot,
   PluginLauncherRenderEnvironment,
   PluginStateScopeKind,
+  PluginEntityQuery,
   Company,
   Project,
   Issue,
@@ -50,6 +137,7 @@ import type {
   ExternalObjectMentionConfidence,
   ExternalObjectMentionSourceKind,
   EnvSecretRefBinding,
+  WebhookBrokerChannel,
 } from "@paperclipai/shared";
 export type { PluginLauncherRenderContextSnapshot } from "@paperclipai/shared";
 
@@ -67,6 +155,7 @@ import type {
   PluginJobContext,
   PluginExecutionWorkspaceMetadata,
   PluginWorkspace,
+  PluginProjectSnapshot,
   ToolRunContext,
   ToolResult,
   PluginLocalFolderListing,
@@ -286,6 +375,8 @@ export type PluginRpcErrorCode =
  */
 export interface PluginInvocationScope {
   companyId: string;
+  agentOrigin?: { agentId: string; runId?: string | null };
+  projectGit?: { projectId: string; workspaceId?: string; runId?: string; agentId?: string; operation?: "prepare" | "inspect" | "remove" };
 }
 
 /**
@@ -305,11 +396,22 @@ export interface PluginInvocationContext {
   traceparent?: string;
 }
 
+export function validateProjectSnapshotRequest(projectIds: unknown, entityType: unknown): void {
+  if (!Array.isArray(projectIds) || !projectIds.length || projectIds.length > 64 ||
+      new Set(projectIds).size !== projectIds.length ||
+      projectIds.some(id => typeof id !== "string" || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) ||
+      typeof entityType !== "string" || !/^[a-zA-Z0-9._-]{1,128}$/.test(entityType)) {
+    throw new Error("Invalid project snapshot scope");
+  }
+}
+
 /**
  * Context provided to host-side worker→host handlers after the worker echoes a
  * host-issued invocation id.
  */
 export interface WorkerHostCallContext {
+  /** Host-owned aggregate timing budget; never received from the worker. */
+  providerSpanBudget?: { remaining: number };
   invocationScope?: PluginInvocationScope | null;
   invalidInvocationScope?: boolean;
   /**
@@ -467,6 +569,53 @@ export interface ExecuteToolParams {
   parameters: unknown;
   /** Agent run context. */
   runContext: ToolRunContext;
+  /** For a plugin connector tool: the app slug as declared in the manifest. */
+  appSlug?: string;
+}
+
+/**
+ * Input for the `listConnectorTools` RPC method: the tools a dynamic plugin
+ * connector offers for one connection.
+ */
+export interface ListConnectorToolsParams {
+  /** The company of the connection; host calls made while listing are scoped to it. */
+  companyId: string;
+  appSlug: string;
+  connection: import("./types.js").ConnectorToolListConnection;
+}
+
+export interface ListConnectorToolsResult {
+  tools: import("./types.js").ConnectorToolDescriptor[];
+}
+
+/**
+ * Input for the `notifyPluginAvailability` RPC method.
+ * Delivered when a requested plugin or integration becomes available.
+ */
+export interface PluginAvailabilityNotice {
+  /** UUID of the company that owns the availability subscription. */
+  companyId: string;
+  /**
+   * Stable delivery key identifying this availability notification (carried as
+   * `issueId` on the wire). The host may retry delivery after an RPC timeout,
+   * worker crash, or transient failure even if the plugin already sent the
+   * email before the acknowledgement reached the host. Plugin authors MUST
+   * pass `issueId` as the downstream provider's idempotency key to prevent
+   * duplicate emails.
+   */
+  issueId: string;
+  /** Display name of the plugin or integration that is now available. */
+  pluginName: string;
+  /** Verified recipient email address for the availability notification. */
+  email: string;
+}
+
+/**
+ * Result returned by the `notifyPluginAvailability` RPC method.
+ * The host marks the subscription sent only when `accepted` is `true`.
+ */
+export interface PluginAvailabilityNotifyResult {
+  accepted: boolean;
 }
 
 export interface PluginExternalObjectUrlCandidate {
@@ -612,6 +761,12 @@ export interface PluginEnvironmentProbeResult {
   metadata?: Record<string, unknown>;
 }
 
+export interface PluginEnvironmentWorkspaceAllocationFiles {
+  providerLeaseId: string;
+  remoteCwd: string;
+  files: Array<{ relativePath: string; sha256: string }>;
+}
+
 export interface PluginEnvironmentLease {
   providerLeaseId: string | null;
   metadata?: Record<string, unknown>;
@@ -634,7 +789,18 @@ export interface PluginEnvironmentRunnerIngressEndpointParams
 }
 
 export interface PluginEnvironmentAcquireLeaseParams extends PluginEnvironmentDriverBaseParams {
+  /** Omitted means ordinary execution. A login allocation targets a saved agent,
+   * requires requestedExpiresAt, and releases only that login, never its computer. */
+  purpose?: "run" | "login";
+  /** Host-resolved fixed command identity for a login allocation. */
+  loginCommandKey?: PluginLoginCommandKey;
   runId: string;
+  creationOperationId?: string;
+  /** Explicit platform probes may request a provider-owned immutable snapshot
+   * identity. Supporting providers create by that ID and return snapshotIdentity
+   * in lease metadata. Older providers may omit it; the host then cannot qualify
+   * a mutable snapshot name. Ordinary discovery must not allocate a sandbox. */
+  resolveSnapshotIdentity?: boolean;
   workspaceMode?: string;
   requestedCwd?: string;
   agentId?: string;
@@ -658,11 +824,15 @@ export interface PluginEnvironmentAcquireLeaseParams extends PluginEnvironmentDr
    * lifetime.
    */
   requestedExpiresAt?: string | null;
+  runnerLifecyclePolicy?: { mode: "warm"; idleTimeoutMs: number };
 }
 
 export interface PluginEnvironmentResumeLeaseParams extends PluginEnvironmentDriverBaseParams {
+  /** New run authority for a retained task; omitted by legacy environment consumers. */
+  runId?: string;
   providerLeaseId: string;
   leaseMetadata?: Record<string, unknown>;
+  requestedCwd?: string;
 }
 
 export interface PluginEnvironmentReleaseLeaseParams extends PluginEnvironmentDriverBaseParams {
@@ -684,6 +854,21 @@ export interface PluginEnvironmentTerminationReceipt {
 }
 
 export interface PluginEnvironmentDestroyLeaseParams extends PluginEnvironmentReleaseLeaseParams {}
+
+/** Observe this exact allocation without starting, stopping or deleting it.
+ * Missing resources must be distinguished from permission/transport failures. */
+export interface PluginEnvironmentInspectLeaseParams extends PluginEnvironmentDriverBaseParams {
+  creationOperation?: { id: string; runId: string };
+  providerLeaseId: string;
+  leaseMetadata?: Record<string, unknown>;
+}
+
+export interface PluginEnvironmentLeaseObservation {
+  creationLease?: PluginEnvironmentLease;
+  creationCleanup?: import("./environment-creation-cleanup.js").PluginEnvironmentCreationCleanup;
+  providerLeaseId: string;
+  state: "active" | "stopped" | "destroyed" | "unknown";
+}
 
 export interface PluginEnvironmentRealizeWorkspaceParams extends PluginEnvironmentDriverBaseParams {
   lease: PluginEnvironmentLease;
@@ -774,13 +959,21 @@ export interface PluginSyncFileMapping {
    * shows the bytes only to code that already runs in that sandbox.
    */
   mode?: number;
-  /** Glob patterns to exclude when `kind` is `"directory"`. */
+  /** Directory glob patterns; literal root-relative paths when preserving source entries. */
   exclude?: string[];
   /**
    * Symlink handling for `kind: "directory"` transfers. Falsy preserves symlinks
    * as links; `true` dereferences them to their target bytes. Mirrors tar's `-h`.
    */
   followSymlinks?: boolean;
+  /**
+   * Outbound directory transfers preserve source entry names, including `._*`
+   * and provider scratch-like names. In this mode `exclude` contains literal
+   * root-relative paths; providers omit only those paths and scratch paths
+   * created by this exact transfer. Archive member and symlink validation stay
+   * unchanged. Ignored for syncIn/files.
+   */
+  preserveSourceEntries?: boolean;
   /**
    * Advisory read-write intent for the sandbox target. `"rw"` means the author
    * expects the agent to change the bytes at the target and keep the change.
@@ -862,11 +1055,13 @@ export interface PluginSyncOperation {
 export interface PluginEnvironmentSyncInParams extends PluginEnvironmentDriverBaseParams {
   lease: PluginEnvironmentLease;
   operations: PluginSyncOperation[];
+  minimumTimeoutMs?: number;
 }
 
 export interface PluginEnvironmentSyncOutParams extends PluginEnvironmentDriverBaseParams {
   lease: PluginEnvironmentLease;
   operations: PluginSyncOperation[];
+  minimumTimeoutMs?: number;
 }
 
 /** Per-operation transfer accounting returned by a sync hook, for observability. */
@@ -1040,6 +1235,8 @@ export type PluginLoginCommandKey = "claude" | "codex" | "grok";
 
 /** The open request for one live login pseudo-terminal. The worker registers the terminal by `hostRouteId`. */
 export interface PluginLoginPtyOpenParams {
+  /** Independent absolute deadline, required by providers hosting login on an existing computer. */
+  expiresAt?: string;
   /** The host-owned opaque route identifier. The worker registers the terminal by it. */
   hostRouteId: string;
   /** The environment driver key, for the worker sandbox scope. It routes the worker; it confers no command authority. */
@@ -1071,20 +1268,42 @@ export interface PluginLoginPtyOpenResult {
 
 /** The input request. It carries the worker session identifier and the raw input bytes. */
 export interface PluginLoginPtyInputParams {
+  /** Host-bound company context for provider callbacks during this lifecycle call. */
+  companyId?: string;
+  /** Stable identity of this input write. Retries retain the identity and bytes. */
+  inputId?: string;
   /** The worker session identifier that the open reply returned. */
   workerSessionId: string;
   /** The raw input bytes to write to the terminal. */
   data: string;
 }
 
+/** Read the fixed result of a bound login allocation; never an arbitrary path. */
+export interface PluginLoginPtyReadCredentialParams {
+  driverKey: string;
+  companyId: string;
+  environmentId: string;
+  providerLeaseId: string;
+  loginCommandKey: PluginLoginCommandKey;
+}
+
+export interface PluginLoginPtyReadCredentialResult {
+  kind: "auth-file";
+  content: string;
+}
+
 /** The stop request. It carries the worker session identifier. */
 export interface PluginLoginPtyStopParams {
+  /** Host-bound company context for provider callbacks during this lifecycle call. */
+  companyId?: string;
   /** The worker session identifier that the open reply returned. */
   workerSessionId: string;
 }
 
 /** The close request. The host route identifier is the authoritative key. */
 export interface PluginLoginPtyCloseParams {
+  /** Host-bound company context for provider callbacks during this lifecycle call. */
+  companyId?: string;
   /**
    * The host-owned opaque route identifier. This is the authoritative close key,
    * so the host closes the terminal even when no worker session identifier
@@ -1322,6 +1541,150 @@ export const DUPLEX_CHANNEL_DATA_NOTIFICATION = "duplexChannel.data";
 /** The worker→host notification method for one duplex channel exit. */
 export const DUPLEX_CHANNEL_EXIT_NOTIFICATION = "duplexChannel.exit";
 
+// ---------------------------------------------------------------------------
+// Generic webhook & channel broker worker methods (`webhooks.broker.provide`)
+// ---------------------------------------------------------------------------
+//
+// SECURITY MODEL: A `webhooks.broker.provide` plugin is strictly an UNTRUSTED
+// transport and cryptography broker. It relays signed requests, unseals
+// broker envelopes, and returns raw/normalized event batches over JSON-RPC.
+// Core ALWAYS enforces cryptographic authenticity before applying side effects:
+//   1. Events carrying canonical provider signatures over raw bytes (`slack`
+//      events/callbacks/form-opens with Slack `v0=` HMAC over `rawBody` +
+//      `timestamp`, and `github` bot events carrying `githubApp` raw bytes +
+//      `x-hub-signature-256`) are forwarded to Core's canonical provider
+//      signature verifiers.
+//   2. Provider event types without a tenant-verifiable provider signature
+//      (ordinary normalized `github` connection events such as `installation`
+//      or `pull_request`, and `imessage-photon` events) MUST carry a valid
+//      host-verified Ed25519 `brokerEventJws` signed by a host-pinned broker
+//      key (configured via `PAPERCLIP_WEBHOOK_BROKER_JWKS` or
+//      `PAPERCLIP_CLOUD_RUNTIME_IDENTITY_JWKS`) and bound to the host's pinned
+//      instance ID, `leaseId`, and canonical event digest. Any event lacking
+//      both a Core-verifiable provider signature and a valid host-verified
+//      `brokerEventJws` fails closed (rejected into `failedEventIds`, never
+//      applied or acknowledged).
+// Core also retains all DB delivery idempotency and DB-only idle-wake checks.
+// A broker plugin NEVER becomes an authority for webhook authenticity or
+// idle-sleep readiness.
+
+/**
+ * Parameters for `setWebhookBinding`: register or deactivate one provider
+ * webhook binding through a `webhooks.broker.provide` plugin.
+ */
+export interface PluginWebhookBrokerSetBindingParams {
+  /** Subject identifier authorizing the binding mutation. */
+  subject: string;
+  /** Company scope of the binding. */
+  companyId: string;
+  /** Stable binding identifier. */
+  id: string;
+  /** Provider installation identifier. */
+  installationId: string;
+  /** Owning connection identifier. */
+  connectionId: string;
+  /** Owning grant identifier. */
+  grantId: string;
+  /** Whether the binding is active (`true`) or deactivated (`false`). */
+  active: boolean;
+  /** Short-lived provider access token required when `active` is `true`. */
+  accessToken?: string;
+}
+
+/**
+ * One leased provider event returned by `leaseBrokerEvents`.
+ *
+ * Core treats every field as untrusted input:
+ * - `slack` events (`slackEvent`, `slackCallback`, `slackFormOpen`) and
+ *   `github` bot events (`payload.githubApp`) must carry canonical raw bytes
+ *   and provider HMAC headers verified independently by Core.
+ * - Normalized `github` connection events and `imessage-photon` events lack a
+ *   tenant-verifiable provider HMAC and MUST carry a host-verifiable Ed25519
+ *   compact JWS in `brokerEventJws` (typ `paperclip-webhook-broker-event+jwt`,
+ *   aud `paperclip-webhook-broker-event/v1`) binding the host-pinned instance
+ *   ID, `leaseId`, and canonical SHA-256 digest of the event; otherwise Core
+ *   fails closed and rejects the event into `failedEventIds`.
+ */
+export interface PluginWebhookBrokerEvent {
+  id: string;
+  provider: "github" | "slack" | "imessage-photon";
+  event: string;
+  action: string | null;
+  installationId: string | null;
+  repositoryId: string | null;
+  payload: Record<string, unknown>;
+  createdAt: string;
+  bindingIds: string[];
+  /**
+   * Optional Ed25519 compact JWS signed by a host-pinned broker key attesting
+   * to the authenticity of this event for the current lease and instance.
+   * Required for event types without a tenant-verifiable provider signature
+   * (ordinary normalized `github` connection events and `imessage-photon`).
+   */
+  brokerEventJws?: string;
+}
+
+/**
+ * Parameters for `leaseBrokerEvents`: request one batch of pending webhook
+ * events for the instance from an operator-managed `webhooks.broker.provide`
+ * plugin.
+ */
+export interface PluginWebhookBrokerLeaseEventsParams {
+  subject: string;
+  companyId: string;
+  /** Requested push-wake protocol version (`0` forces polling fallback, `1` negotiates push wake). */
+  eventWakeVersion?: 0 | 1;
+}
+
+/**
+ * Result of `leaseBrokerEvents`. Returning `null` (or `events: []` with
+ * `leaseId: null`) indicates no queued events. Optional `eventWakeVersion`
+ * reports broker push-wake acceptance even on an empty lease.
+ */
+export interface PluginWebhookBrokerLeaseEventsResult {
+  leaseId: string | null;
+  events: PluginWebhookBrokerEvent[];
+  failedEventIds?: string[];
+  eventWakeVersion?: 1 | null;
+}
+
+/**
+ * Parameters for `acknowledgeBrokerEvents`: acknowledge processed delivery IDs
+ * for a previously leased batch.
+ */
+export interface PluginWebhookBrokerAckEventsParams {
+  subject: string;
+  companyId: string;
+  leaseId: string;
+  deliveryIds: string[];
+  /** When true, request signed form acknowledgement receipts for form deliveries. */
+  includeFormReceipts?: boolean;
+}
+
+/** One signed form acknowledgement receipt returned by `acknowledgeBrokerEvents`. */
+export interface PluginWebhookBrokerFormReceipt {
+  deliveryId: string;
+  receiptJws: string;
+}
+
+/** Result of `acknowledgeBrokerEvents`. */
+export interface PluginWebhookBrokerAckEventsResult {
+  acknowledged: number;
+  formReceipts?: PluginWebhookBrokerFormReceipt[];
+}
+
+/**
+ * Parameters for `runChannelBrokerOperation`: generic opaque signed transport
+ * for channel-specific broker operations. Core validates every returned
+ * receipt, signature, and identity field against local DB state.
+ */
+export interface PluginChannelBrokerOperationParams {
+  channel: WebhookBrokerChannel;
+  subject: string;
+  companyId: string;
+  operation: Record<string, unknown>;
+}
+
 /**
  * Map of host→worker RPC method names to their `[params, result]` types.
  *
@@ -1358,11 +1721,51 @@ export interface HostToWorkerMethods {
   performAction: [params: PerformActionParams, result: unknown];
   /** @see PLUGIN_SPEC.md §13.10 */
   executeTool: [params: ExecuteToolParams, result: ToolResult];
+  listConnectorTools: [params: ListConnectorToolsParams, result: ListConnectorToolsResult];
   detectExternalObjects: [
     params: DetectExternalObjectsParams,
     result: DetectExternalObjectsResult,
   ];
   routeAiConnection: [params: AiConnectionRouterRequest, result: AiConnectionRouterResult];
+  getAiProviderCatalog: [params: Record<string, never>, result: AiProviderCatalogResult];
+  prepareAiProviderRuntime: [params: AiProviderRuntimeRequest, result: AiProviderRuntimeResult];
+  revokeAiProviderRuntime: [params: AiProviderRevokeRequest, result: void];
+  /** Read OAuth broker availability, advertised profiles, and MCP OAuth relay endpoints. */
+  getOAuthBrokerStatus: [params: OAuthBrokerStatusParams, result: OAuthBrokerStatusResult];
+  /** Start a brokered OAuth authorization session. Sensitive: never log params or handoff tokens. */
+  startBrokerAuthorization: [
+    params: OAuthBrokerStartAuthorizationParams,
+    result: OAuthBrokerStartAuthorizationResult,
+  ];
+  /** Start a brokered MCP OAuth callback relay session. Sensitive: never log state values. */
+  startMcpOAuthRelaySession: [
+    params: OAuthBrokerStartMcpOAuthRelaySessionParams,
+    result: OAuthBrokerStartMcpOAuthRelaySessionResult,
+  ];
+  /** Redeem an authorization claim for plaintext credentials or MCP relay callback data. Sensitive: never log. */
+  claimBrokerCredentials: [
+    params: OAuthBrokerClaimCredentialsParams,
+    result: OAuthBrokerClaimCredentialsResult,
+  ];
+  /** Refresh an OAuth grant via the broker. Sensitive: never log refreshToken or credentials. */
+  refreshBrokerCredentials: [
+    params: OAuthBrokerRefreshCredentialsParams,
+    result: OAuthBrokerCredentialsPayload,
+  ];
+  /** Revoke an upstream OAuth token via the broker. Sensitive: never log token. */
+  revokeBrokerToken: [
+    params: OAuthBrokerRevokeTokenParams,
+    result: OAuthBrokerRevokeTokenResult,
+  ];
+  resolveFastResponseRuntime: [
+    params: AiProviderFastResponseRequest,
+    result: AiProviderFastResponseResult | null,
+  ];
+  notifyPluginAvailability: [
+    params: PluginAvailabilityNotice,
+    result: PluginAvailabilityNotifyResult,
+  ];
+  emitTelemetryEvent: [params: TelemetryPluginEvent, result: null];
   resolveExternalObject: [
     params: ResolveExternalObjectParams,
     result: PluginExternalObjectResolveResult,
@@ -1375,6 +1778,9 @@ export interface HostToWorkerMethods {
     params: PluginEnvironmentValidateConfigParams,
     result: PluginEnvironmentValidationResult,
   ];
+  workspacePrepare: [params: PluginWorkspacePrepareParams, result: PluginWorkspacePrepareResult];
+  workspaceOperation: [params: PluginWorkspaceParams, result: PluginWorkspaceResult];
+  environmentTask: [params: PluginEnvironmentTaskParams, result: PluginEnvironmentTaskResult];
   environmentProbe: [
     params: PluginEnvironmentProbeParams,
     result: PluginEnvironmentProbeResult,
@@ -1398,6 +1804,10 @@ export interface HostToWorkerMethods {
   environmentDestroyLease: [
     params: PluginEnvironmentDestroyLeaseParams,
     result: PluginEnvironmentTerminationReceipt | void,
+  ];
+  environmentInspectLease: [
+    params: PluginEnvironmentInspectLeaseParams,
+    result: PluginEnvironmentLeaseObservation,
   ];
   environmentRealizeWorkspace: [
     params: PluginEnvironmentRealizeWorkspaceParams,
@@ -1446,6 +1856,8 @@ export interface HostToWorkerMethods {
   ];
   /** Write delayed input to a live login pseudo-terminal, keyed by the worker session identifier. */
   loginPtyInput: [params: PluginLoginPtyInputParams, result: void];
+  /** Read the fixed credential artifact after the bound login process succeeds. */
+  loginPtyReadCredential: [params: PluginLoginPtyReadCredentialParams, result: PluginLoginPtyReadCredentialResult];
   /** Stop a live login pseudo-terminal child, keyed by the worker session identifier. */
   loginPtyStop: [params: PluginLoginPtyStopParams, result: void];
   /** Close a live login pseudo-terminal by the host route identifier and return a bound acknowledgement. */
@@ -1467,20 +1879,78 @@ export interface HostToWorkerMethods {
     params: PluginDuplexChannelCloseParams,
     result: PluginDuplexChannelCloseResult,
   ];
+  /** Register or deactivate a webhook binding via a `webhooks.broker.provide` plugin. */
+  setWebhookBinding: [
+    params: PluginWebhookBrokerSetBindingParams,
+    result: void,
+  ];
+  /** Lease pending webhook events via an operator-managed `webhooks.broker.provide` plugin. */
+  leaseBrokerEvents: [
+    params: PluginWebhookBrokerLeaseEventsParams,
+    result: PluginWebhookBrokerLeaseEventsResult | null,
+  ];
+  /** Acknowledge leased webhook events (optionally returning signed form receipts). */
+  acknowledgeBrokerEvents: [
+    params: PluginWebhookBrokerAckEventsParams,
+    result: PluginWebhookBrokerAckEventsResult,
+  ];
+  /** Execute an opaque channel broker transport operation (`slack-events`, `slack-forms`, `github-app`, `photon-receiver`). */
+  runChannelBrokerOperation: [
+    params: PluginChannelBrokerOperationParams,
+    result: unknown,
+  ];
+  /** Read MCP broker instance identity and credential generation via an operator-trusted `mcp.broker.provide` plugin. */
+  getMcpBrokerIdentity: [
+    params: McpBrokerIdentityParams,
+    result: McpBrokerIdentityResult,
+  ];
+  /** Publish an MCP client mirror page via an operator-trusted `mcp.broker.provide` plugin. Sensitive: never log. */
+  syncMcpClientMirror: [
+    params: McpBrokerSyncClientMirrorParams,
+    result: McpBrokerSyncClientMirrorResult,
+  ];
+  /** Publish an MCP revocation index page via an operator-trusted `mcp.broker.provide` plugin. Sensitive: never log. */
+  syncMcpRevocationIndex: [
+    params: McpBrokerSyncRevocationIndexParams,
+    result: McpBrokerSyncRevocationIndexResult,
+  ];
+  /** Verify a hosted MCP subscription authority proof via an operator-trusted `mcp.broker.provide` plugin. Sensitive: never log. */
+  verifyMcpSubscriptionAuthority: [
+    params: McpBrokerVerifySubscriptionAuthorityParams,
+    result: McpBrokerVerifySubscriptionAuthorityResult,
+  ];
+  /** Read managed trial inference status for a company via an operator-trusted `ai.trial.provide` plugin. */
+  getTrialInferenceStatus: [
+    params: TrialInferenceGetStatusParams,
+    result: TrialInferenceStatusResult | null,
+  ];
+  /** Resolve managed trial inference upstream credentials via an operator-trusted `ai.trial.provide` plugin. Sensitive: never log. */
+  resolveTrialInferenceCredentials: [
+    params: TrialInferenceResolveCredentialsParams,
+    result: TrialInferenceCredentialsResult | null,
+  ];
+  /** Notify an operator-trusted `ai.trial.provide` plugin that trial inference has been exhausted. */
+  markTrialInferenceExhausted: [
+    params: TrialInferenceMarkExhaustedParams,
+    result: TrialInferenceAckResult,
+  ];
+  /** Notify an operator-trusted `ai.trial.provide` plugin that trial agents have been migrated off starter inference. */
+  notifyTrialAgentsMigrated: [
+    params: TrialInferenceOnAgentsMigratedParams,
+    result: TrialInferenceAckResult,
+  ];
 }
 
 /** Union of all host→worker method names. */
 export type HostToWorkerMethodName = keyof HostToWorkerMethods;
 
-/** Required methods the worker MUST implement. */
-export const HOST_TO_WORKER_REQUIRED_METHODS: readonly HostToWorkerMethodName[] = [
+const requiredWorkerMethods = [
   "initialize",
   "health",
   "shutdown",
 ] as const;
 
-/** Optional methods the worker MAY implement. */
-export const HOST_TO_WORKER_OPTIONAL_METHODS: readonly HostToWorkerMethodName[] = [
+const optionalWorkerMethods = [
   "prepareIdleSleep",
   "releaseIdleSleep",
   "validateConfig",
@@ -1491,20 +1961,37 @@ export const HOST_TO_WORKER_OPTIONAL_METHODS: readonly HostToWorkerMethodName[] 
   "handleApiRequest",
   "agentLifecycle",
   "resourceLifecycle",
+  "workspacePrepare",
+  "workspaceOperation",
   "getData",
   "performAction",
   "executeTool",
+  "listConnectorTools",
   "detectExternalObjects",
   "routeAiConnection",
+  "getAiProviderCatalog",
+  "prepareAiProviderRuntime",
+  "revokeAiProviderRuntime",
+  "getOAuthBrokerStatus",
+  "startBrokerAuthorization",
+  "startMcpOAuthRelaySession",
+  "claimBrokerCredentials",
+  "refreshBrokerCredentials",
+  "revokeBrokerToken",
+  "resolveFastResponseRuntime",
+  "notifyPluginAvailability",
+  "emitTelemetryEvent",
   "resolveExternalObject",
   "refreshExternalObjects",
   "environmentValidateConfig",
+  "environmentTask",
   "environmentProbe",
   "environmentAcquireLease",
   "environmentResumeLease",
   "environmentReleaseLease",
   "environmentStopLease",
   "environmentDestroyLease",
+  "environmentInspectLease",
   "environmentRealizeWorkspace",
   "environmentExecute",
   "environmentRunnerIngressEndpoint",
@@ -1517,13 +2004,39 @@ export const HOST_TO_WORKER_OPTIONAL_METHODS: readonly HostToWorkerMethodName[] 
   "environmentDeleteTemplate",
   "loginPtyOpen",
   "loginPtyInput",
+  "loginPtyReadCredential",
   "loginPtyStop",
   "loginPtyClose",
   "duplexChannelOpen",
   "duplexChannelWrite",
   "duplexChannelStop",
   "duplexChannelClose",
+  "setWebhookBinding",
+  "leaseBrokerEvents",
+  "acknowledgeBrokerEvents",
+  "runChannelBrokerOperation",
+  "getMcpBrokerIdentity",
+  "syncMcpClientMirror",
+  "syncMcpRevocationIndex",
+  "verifyMcpSubscriptionAuthority",
+  "getTrialInferenceStatus",
+  "resolveTrialInferenceCredentials",
+  "markTrialInferenceExhausted",
+  "notifyTrialAgentsMigrated",
 ] as const;
+
+// Classify every RPC exactly once while keeping the public arrays usable with any method name.
+type RequiredWorkerMethod = typeof requiredWorkerMethods[number];
+type OptionalWorkerMethod = typeof optionalWorkerMethods[number];
+type AssertNever<T extends never> = T;
+type UnclassifiedWorkerMethod = AssertNever<Exclude<HostToWorkerMethodName, RequiredWorkerMethod | OptionalWorkerMethod>>;
+type DuplicateWorkerClassification = AssertNever<RequiredWorkerMethod & OptionalWorkerMethod>;
+
+/** Required methods the worker MUST implement. */
+export const HOST_TO_WORKER_REQUIRED_METHODS: readonly HostToWorkerMethodName[] = requiredWorkerMethods;
+
+/** Optional methods the worker MAY implement. */
+export const HOST_TO_WORKER_OPTIONAL_METHODS: readonly HostToWorkerMethodName[] = optionalWorkerMethods;
 
 // ---------------------------------------------------------------------------
 // Worker → Host Method Signatures (SDK client calls)
@@ -1535,6 +2048,18 @@ export const HOST_TO_WORKER_OPTIONAL_METHODS: readonly HostToWorkerMethodName[] 
  * These represent the SDK client calls that the worker makes back to the
  * host to access platform services (state, entities, config, etc.).
  */
+export interface PluginSpanRecord {
+  name: string;
+  /** A completed remote lifecycle is linked to its observer, never made its child. */
+  relationship?: "linked";
+  attributes?: Record<string, string | number | boolean>;
+  status?: { code: number; message?: string };
+  startTimeMs?: number;
+  endTimeMs?: number;
+  /** Nested timing receipts, bounded and validated again by the host. */
+  children?: PluginSpanRecord[];
+}
+
 export interface WorkerToHostMethods {
   // Config
   "config.get": [params: { companyId?: string }, result: Record<string, unknown>];
@@ -1634,14 +2159,7 @@ export interface WorkerToHostMethods {
     },
   ];
   "entities.list": [
-    params: {
-      entityType?: string;
-      scopeKind?: PluginStateScopeKind;
-      scopeId?: string;
-      externalId?: string;
-      limit?: number;
-      offset?: number;
-    },
+    params: PluginEntityQuery,
     result: Array<{
       id: string;
       entityType: string;
@@ -1692,6 +2210,12 @@ export interface WorkerToHostMethods {
     result: void,
   ];
 
+  // Environment tasks
+  "environmentTasks.reportStartupStage": [
+    params: { taskId: string; stage: RunStartupStage },
+    result: void,
+  ];
+
   // Metrics
   "metrics.write": [
     params: {
@@ -1728,25 +2252,7 @@ export interface WorkerToHostMethods {
   // real tracer. The worker never sends the parent `traceparent`; the host
   // recovers it from the echoed invocation id. The RPC is capability-gated.
   "span.record": [
-    params: {
-      /** The bounded span name (for example `pack` or `transfer`). The host
-       * clamps it to a closed set, so a name never carries free-form data. */
-      name: string;
-      /** The span attributes. The host drops every key that is not on the closed
-       * plugin-span allowlist and re-clamps each remaining value. */
-      attributes?: Record<string, string | number | boolean>;
-      /** The optional span status. */
-      status?: { code: number; message?: string };
-      /** The optional span start time as epoch milliseconds (`Date.now()`).
-       * The worker captures it when it opens the span. The host validates the
-       * pair and records the span with its true native width. An omitted value
-       * makes the host fall back to a synchronous open-and-end. */
-      startTimeMs?: number;
-      /** The optional span end time as epoch milliseconds (`Date.now()`). The
-       * worker captures it when it ends the span. The host uses it as the span
-       * end time when the pair passes the clock-safety check. */
-      endTimeMs?: number;
-    },
+    params: PluginSpanRecord,
     result: void,
   ];
 
@@ -1764,6 +2270,18 @@ export interface WorkerToHostMethods {
   "projects.list": [
     params: { companyId: string; limit?: number; offset?: number },
     result: Project[],
+  ];
+  "projects.resolveGitCredential": [
+    params: { projectId: string; workspaceId: string; companyId: string },
+    result: string | null,
+  ];
+  "projects.getInstanceSecrets": [
+    params: { projectId: string; companyId: string },
+    result: Record<string, string>,
+  ];
+  "projects.readSnapshots": [
+    params: { projectIds: string[]; companyId: string; entityType: string },
+    result: PluginProjectSnapshot[],
   ];
   "projects.get": [
     params: { projectId: string; companyId: string },
@@ -2112,6 +2630,14 @@ export interface WorkerToHostMethods {
   "agents.list": [
     params: { companyId: string; status?: string; limit?: number; offset?: number },
     result: Agent[],
+  ];
+  "agents.getRuntimeIdentity": [
+    params: { agentId: string; companyId: string },
+    result: PluginAgentRuntimeIdentity | null,
+  ];
+  "agents.getRuntime": [
+    params: { agentId: string; companyId: string; environmentId?: string; installEnvironmentSkills?: boolean },
+    result: PluginAgentRuntimeState | null,
   ];
   "agents.get": [
     params: { agentId: string; companyId: string },

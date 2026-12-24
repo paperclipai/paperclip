@@ -1,3 +1,8 @@
+import { isPluginWorkspaceReplay } from "./plugin-workspace-replay-context.js";
+import { withPluginInteractionOrigin } from "./plugin-interaction-context.js";
+import { pluginIdleManifestGeneration, type IdlePluginCatalogEntry } from "./plugin-idle-catalog.js";
+import { createHash, randomUUID } from "node:crypto";
+import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 /**
  * PluginWorkerManager — spawns and manages out-of-process plugin worker child
  * processes, routes JSON-RPC 2.0 calls over stdio, and handles lifecycle
@@ -19,7 +24,6 @@
  */
 
 import { fork, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { beginIdleTrackedWork, readTaskDrain, trackIdleWork } from "./task-admission.js";
 import { EventEmitter } from "node:events";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
@@ -44,6 +48,9 @@ import {
   DUPLEX_CHANNEL_EXIT_NOTIFICATION,
   encodeChannelBytes,
   decodeChannelBytes,
+  hostCallRefusalErrorData,
+  oauthBrokerErrorData,
+  mcpBrokerErrorData,
 } from "@paperclipai/plugin-sdk";
 import type {
   JsonRpcId,
@@ -66,11 +73,28 @@ import {
   type LoginCommandKey,
 } from "./login-command.js";
 import { logger } from "../middleware/logger.js";
+import { measureRunPhase } from "./execution-preparation-timing.js";
+import { context as otelContext } from "@opentelemetry/api";
 import { traceparentFromContextToken } from "../instrumentation.js";
 
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
+
+/** Maximum grace period before retiring a worker whose bounded lookup/trial RPC hung past its timeout. */
+const FAST_RESPONSE_ABANDON_RETIRE_GRACE_MS = 2_000;
+
+const BOUNDED_LOOKUP_RECOVERY_METHODS = new Set<HostToWorkerMethodName>([
+  "resolveFastResponseRuntime",
+  "getTrialInferenceStatus",
+  "resolveTrialInferenceCredentials",
+  "markTrialInferenceExhausted",
+  "notifyTrialAgentsMigrated",
+]);
+
+function isBoundedLookupRecoveryMethod(method: HostToWorkerMethodName): boolean {
+  return BOUNDED_LOOKUP_RECOVERY_METHODS.has(method);
+}
 
 /** Default timeout for RPC calls in milliseconds. */
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
@@ -115,6 +139,14 @@ const MAX_CONSECUTIVE_CRASHES = 10;
 
 /** Time window in which crashes are considered consecutive (10 minutes). */
 const CRASH_WINDOW_MS = 10 * 60 * 1_000;
+
+/**
+ * Maximum fail-closed retirements within {@link CRASH_WINDOW_MS} before the host
+ * stops replacing the worker. Unlike the crash counter, a successful restart does
+ * not reset this count, so a worker that initializes cleanly and is then retired
+ * again cannot restart in an unbounded loop.
+ */
+const MAX_CONSECUTIVE_RETIREMENTS = 5;
 
 /** Maximum number of stderr characters retained for worker failure context. */
 const MAX_STDERR_EXCERPT_CHARS = 8_000;
@@ -301,6 +333,70 @@ const MAX_DUPLEX_ROUTE_TOMBSTONES = 4096;
  * per window with a running count. */
 const EXECUTE_LOG_DROP_LOG_INTERVAL_MS = 1_000;
 
+/**
+ * Host→worker RPC methods whose parameters and responses carry live OAuth
+ * tokens, authorization codes, or single-use handoff/state secrets. Neither
+ * params, results, nor raw worker output may ever be logged in plaintext.
+ */
+export const SENSITIVE_PLUGIN_RPC_METHODS: ReadonlySet<string> = new Set([
+  "startBrokerAuthorization",
+  "startMcpOAuthRelaySession",
+  "claimBrokerCredentials",
+  "refreshBrokerCredentials",
+  "revokeBrokerToken",
+  "syncMcpClientMirror",
+  "syncMcpRevocationIndex",
+  "verifyMcpSubscriptionAuthority",
+  "resolveTrialInferenceCredentials",
+]);
+
+const MCP_BROKER_SENSITIVE_RPC_METHODS: ReadonlySet<string> = new Set([
+  "syncMcpClientMirror",
+  "syncMcpRevocationIndex",
+  "verifyMcpSubscriptionAuthority",
+]);
+
+const TRIAL_INFERENCE_SENSITIVE_RPC_METHODS: ReadonlySet<string> = new Set([
+  "resolveTrialInferenceCredentials",
+]);
+
+const SENSITIVE_RAW_LINE_PATTERN = /"(?:accessToken|refreshToken|apiKey|token|code|state|returnState|redemptionId|session|claimId|deviceKey|proof)"\s*:/i;
+
+export function isSensitivePluginRpcMethod(method: string): boolean {
+  return SENSITIVE_PLUGIN_RPC_METHODS.has(method);
+}
+
+export function sanitizeSensitiveRpcError(
+  method: string,
+  error: { code: number; message: string; data?: unknown },
+): { code: number; message: string; data?: unknown } {
+  if (!isSensitivePluginRpcMethod(method)) return error;
+  if (TRIAL_INFERENCE_SENSITIVE_RPC_METHODS.has(method)) {
+    return {
+      code: error.code,
+      message: `Trial inference RPC "${method}" failed`,
+    };
+  }
+  if (MCP_BROKER_SENSITIVE_RPC_METHODS.has(method)) {
+    const brokerData = mcpBrokerErrorData(error.data);
+    return {
+      code: error.code,
+      message: brokerData
+        ? `MCP broker RPC "${method}" failed (${brokerData.brokerErrorCode})`
+        : `MCP broker RPC "${method}" failed`,
+      ...(brokerData ? { data: brokerData } : {}),
+    };
+  }
+  const brokerData = oauthBrokerErrorData(error.data);
+  return {
+    code: error.code,
+    message: brokerData
+      ? `OAuth broker RPC "${method}" failed (${brokerData.brokerErrorCode})`
+      : `OAuth broker RPC "${method}" failed`,
+    ...(brokerData ? { data: brokerData } : {}),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -425,6 +521,16 @@ export interface WorkerStartOptions {
   rpcTimeoutMs?: number;
   /** Whether to auto-restart on crash. Defaults to true. */
   autoRestart?: boolean;
+  /**
+   * Crash-recovery tuning. A test shortens the backoff and the retirement bound
+   * to exercise replacement without long waits.
+   */
+  crashRecovery?: {
+    /** The first restart delay, in milliseconds. Later attempts double it. */
+    minBackoffMs?: number;
+    /** Max fail-closed retirements in the crash window before restarts stop. */
+    maxConsecutiveRetirements?: number;
+  };
   /** Node.js execArgv passed to the child process. */
   execArgv?: string[];
   /** Environment variables passed to the child process. */
@@ -447,6 +553,14 @@ export interface WorkerStartOptions {
    * config change). Never widens access beyond the listed companies (LOOA-695).
    */
   proactiveCompanyScopes?: readonly string[];
+  /**
+   * Optional authoritative loader for persisted company-scoped plugin
+   * configurations. When supplied, automatic restart recovery reloads current
+   * saved rows (and refreshes `proactiveCompanyScopes`) so saves persisted
+   * during restart backoff or overlapping live updates are never reverted by
+   * stale in-memory state.
+   */
+  loadStoredConfigs?: () => Promise<HostToWorkerMethods["configChanged"][0][]>;
   /**
    * Callback for stream notifications from the worker (streams.open/emit/close).
    * The host wires this to the PluginStreamBus to fan out events to SSE clients.
@@ -539,6 +653,8 @@ interface PendingRequest {
 }
 
 interface ActiveInvocation {
+  startupContextId?: string;
+  providerSpanBudget: {remaining:number};
   scope: PluginInvocationScope;
   timer?: ReturnType<typeof setTimeout>;
   // The host-minted W3C `traceparent` for the active startup span, or undefined
@@ -566,6 +682,7 @@ export type ExecuteLogSink = (
  * carries no command string, so a caller cannot select the command.
  */
 export interface LoginPtyOpenInput {
+  expiresAt?: string;
   /** The environment driver key. It routes the worker; it confers no command authority. */
   driverKey: string;
   companyId: string;
@@ -677,10 +794,17 @@ interface ExecuteLogRoute {
  * with exponential backoff automatically when `autoRestart` is enabled.
  */
 export interface PluginWorkerHandle {
+  hasStartupWork?(): boolean;
+  drainStartup?(contextId: string): Promise<void>;
+  recoverStartupAcquisition?(contextId: string, creationOperationId: string): void;
+  retireStartup?(contextId: string): Promise<void>;
   prepareIdleSleep?(hold: { ownerId: string; expiresAt: number }): Promise<"none" | "present" | "unknown">;
   releaseIdleSleep?(): void;
   /** The plugin ID this worker serves. */
   readonly pluginId: string;
+
+  /** Unique to this child process, including restarts on the same handle. */
+  readonly processToken: symbol | null;
 
   /** Current worker status. */
   readonly status: WorkerStatus;
@@ -716,6 +840,9 @@ export interface PluginWorkerHandle {
     params: HostToWorkerMethods[M][0],
     timeoutMs?: number,
     executeLogSink?: ExecuteLogSink,
+    onWorkerSettled?: () => void,
+    startupContextId?: string,
+    observeResult?: (result: HostToWorkerMethods[M][1]) => Promise<void>,
   ): Promise<HostToWorkerMethods[M][1]>;
 
   /**
@@ -750,6 +877,8 @@ export interface PluginWorkerHandle {
    * proactive-company-scope note in `createPluginWorkerHandle` for rationale.
    */
   setProactiveCompanyScopes(companyIds: readonly string[]): void;
+  /** Record that persisted plugin configuration changed so an in-flight restart re-reads before going live. */
+  markConfigPersisted?(): void;
 
   /** Subscribe to worker events. */
   on<K extends WorkerHandleEventName>(
@@ -765,6 +894,9 @@ export interface PluginWorkerHandle {
 
   /** Optional methods the worker reported during initialization. */
   readonly supportedMethods: string[];
+
+  /** Manifest this worker was started with, when available. */
+  readonly manifest?: PaperclipPluginManifestV1;
 
   /** Get diagnostic info about the worker. */
   diagnostics(): WorkerDiagnostics;
@@ -796,10 +928,25 @@ export interface WorkerDiagnostics {
  * for starting/stopping all workers and routing RPC calls.
  */
 export interface PluginWorkerManager {
+  /** Installs the loader's on-demand re-activation for plugins errored by activation timeouts. */
+  setActivationTimeoutRecovery?(handler: ((plugin: { id: string; status: string; lastError: string | null }) => boolean) | null): void;
+  /** Whether a re-activation of a plugin errored by activation timeouts is now in flight. */
+  requestActivationTimeoutRecovery?(plugin: { id: string; status: string; lastError: string | null }): boolean;
+  drainStartup?(contextId: string): Promise<void>;
+  recoverStartupAcquisition?(contextId: string, creationOperationId: string): void;
+  retireStartup?(contextId: string): Promise<void>;
   /** Subscribe after a worker successfully applies live company configuration. */
   onConfigApplied(listener: () => void): () => void;
+  /**
+   * Subscribe to every worker `ready`: first start, crash respawn, and a
+   * replacement handle from a restart. Unlike `getWorker(id).on("ready")`, it
+   * survives the handle being replaced. Returns the unsubscribe function.
+   */
+  onWorkerReady?(listener: (pluginId: string) => void): () => void;
   inspectIdleSleep?(hold: { ownerId: string; expiresAt: number }): Promise<{
     backgroundWork: "none" | "present" | "unknown"; pluginIds: string[];
+    catalogGeneration?: string;
+    catalog?: IdlePluginCatalogEntry[];
   }>;
   releaseIdleSleep?(): void;
   /**
@@ -826,10 +973,17 @@ export interface PluginWorkerManager {
   isRunning(pluginId: string): boolean;
 
   /**
+   * List handles for all currently running plugin workers.
+   */
+  listRunningWorkers?(): PluginWorkerHandle[];
+
+  /**
    * Authorize the companies a plugin's worker may act on from proactive
    * (non-invocation) context. No-op if the worker is not registered.
    */
   setProactiveCompanyScopes(pluginId: string, companyIds: readonly string[]): void;
+  /** Record that persisted plugin configuration changed for a plugin, even while its worker is not running. */
+  markConfigPersisted?(pluginId: string): void;
 
   /**
    * Stop all managed workers. Called during server shutdown.
@@ -852,6 +1006,9 @@ export interface PluginWorkerManager {
     params: HostToWorkerMethods[M][0],
     timeoutMs?: number,
     executeLogSink?: ExecuteLogSink,
+    onWorkerSettled?: () => void,
+    startupContextId?: string,
+    observeResult?: (result: HostToWorkerMethods[M][1]) => Promise<void>,
   ): Promise<HostToWorkerMethods[M][1]>;
 
   /**
@@ -878,6 +1035,7 @@ export interface PluginWorkerManager {
 export function createPluginWorkerHandle(
   pluginId: string,
   options: WorkerStartOptions,
+  onStartupWorkChanged?: () => void,
 ): PluginWorkerHandle {
   const log = logger.child({ service: "plugin-worker", pluginId });
   const emitter = new EventEmitter();
@@ -889,6 +1047,7 @@ export function createPluginWorkerHandle(
 
   // Worker process state
   let childProcess: ChildProcess | null = null;
+  let processToken: symbol | null = null;
   let readline: ReadlineInterface | null = null;
   let stderrReadline: ReadlineInterface | null = null;
   let status: WorkerStatus = "stopped";
@@ -900,6 +1059,39 @@ export function createPluginWorkerHandle(
   // Unlike RPC promises, these survive timeouts. A late response is the
   // completion receipt. A worker crash cannot manufacture one.
   const unsettledCalls = new Map<string | number, () => void>();
+  const observedResults = new Map<string | number, {
+    contextId: string; response?: JsonRpcResponse; running?: Promise<void>;
+    creationOperationId?: string; track: () => void;
+    observe: (result: unknown) => Promise<void>; finish: () => void;
+  }>();
+  const activeObservedResults = new Set<string | number>();
+  const startupCalls = new Map<string, Set<() => void>>();
+  const startupRetirements = new Map<string, Promise<void>>();
+  const startupHostHandlers = new Map<string, Set<Promise<void>>>();
+  const revokeStartupInvocations = (contextId: string) => {
+    for (const [id, invocation] of activeInvocations) {
+      if (invocation.startupContextId !== contextId) continue;
+      if (invocation.timer) clearTimeout(invocation.timer);
+      activeInvocations.delete(id);
+    }
+  };
+  const waitForStartupHandlers = async (contextId: string) => {
+    if (!startupHostHandlers.get(contextId)?.size) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        (async () => { while (startupHostHandlers.get(contextId)?.size) await Promise.all([...startupHostHandlers.get(contextId)!]); })(),
+        new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error("Task cleanup is still pending")), 15_000); timer.unref?.(); }),
+      ]);
+    } finally { clearTimeout(timer); }
+  };
+  const unsettledInspections = new Set<() => void>();
+  const unsettledFastResponseLookups = new Set<() => void>();
+  const timedOutFastResponseLookups = new Set<string | number>();
+  const readyToRetireFastResponseLookups = new Set<string | number>();
+  const appliedConfigs = new Map<string, { seq: number; params: HostToWorkerMethods["configChanged"][0] }>();
+  let nextConfigSequence = 0;
+  let persistedConfigVersion = 0;
   let activeHostHandlers = 0;
   let idleHold: { ownerId: string; expiresAt: number; ready: boolean } | null = null;
 
@@ -1032,9 +1224,20 @@ export function createPluginWorkerHandle(
   // Crash tracking for exponential backoff
   let consecutiveCrashes = 0;
   let totalCrashes = 0;
+  let untrustedCrashes = 0;
   let lastCrashAt: number | null = null;
   let backoffTimer: ReturnType<typeof setTimeout> | null = null;
   let nextRestartAt: number | null = null;
+
+  // Fail-closed retirement tracking. A retirement kills the current process
+  // because the host cannot prove one of its routes is gone. The exit that
+  // follows replaces the process with a fresh one, bounded by
+  // `maxConsecutiveRetirements` within the crash window.
+  let retirementPending = false;
+  let readOnlyRetirementPending = false;
+  let nonReadOnlyRetirementPending = false;
+  let consecutiveRetirements = 0;
+  let lastRetirementAt: number | null = null;
 
   // Track open stream channels so we can emit synthetic close on crash.
   // Maps channel → companyId.
@@ -1045,6 +1248,9 @@ export function createPluginWorkerHandle(
 
   const rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
   const autoRestart = options.autoRestart ?? true;
+  const minBackoffMs = options.crashRecovery?.minBackoffMs ?? MIN_BACKOFF_MS;
+  const maxConsecutiveRetirements =
+    options.crashRecovery?.maxConsecutiveRetirements ?? MAX_CONSECUTIVE_RETIREMENTS;
 
   // -----------------------------------------------------------------------
   // Status management
@@ -1099,10 +1305,24 @@ export function createPluginWorkerHandle(
     try {
       message = parseMessage(line);
     } catch (err) {
+      const hasPendingSensitive = [...pendingRequests.values()].some((pending) =>
+        isSensitivePluginRpcMethod(pending.method),
+      );
+      const redactRaw = hasPendingSensitive || SENSITIVE_RAW_LINE_PATTERN.test(line);
       if (err instanceof JsonRpcParseError) {
-        log.warn({ rawLine: line.slice(0, 200) }, "unparseable message from worker");
+        log.warn(
+          redactRaw
+            ? { rawLineLength: line.length, redacted: true }
+            : { rawLine: line.slice(0, 200) },
+          "unparsable message from worker",
+        );
       } else {
-        log.warn({ err }, "error parsing worker message");
+        log.warn(
+          redactRaw
+            ? { errName: err instanceof Error ? err.name : typeof err, redacted: true }
+            : { err },
+          "error parsing worker message",
+        );
       }
       return;
     }
@@ -1121,24 +1341,56 @@ export function createPluginWorkerHandle(
   /**
    * Handle a JSON-RPC response from the worker (matching a pending request).
    */
+  function settleResponse(response: JsonRpcResponse): void {
+    const id = response.id!;
+    unsettledCalls.get(id)?.();
+    unsettledCalls.delete(id);
+    const pending = pendingRequests.get(id);
+    if (!pending) {
+      log.warn({ id }, "received response for unknown request id");
+      maybeRetireAbandonedFastResponseWorker();
+      return;
+    }
+    clearTimeout(pending.timer);
+    pendingRequests.delete(id);
+    pending.resolve(response);
+    maybeRetireAbandonedFastResponseWorker();
+  }
+
+  function processObservedResult(id: string | number): Promise<void> {
+    const observer = observedResults.get(id);
+    if (!observer?.response) return Promise.resolve();
+    if (observer.running) return observer.running;
+    const response = observer.response;
+    const processing = (async () => {
+      if (isJsonRpcSuccessResponse(response)) await observer.observe(response.result);
+      observedResults.delete(id);
+      observer.finish();
+      settleResponse(response);
+    })();
+    observer.running = processing;
+    void processing.catch(() => {
+      const pending = pendingRequests.get(id);
+      pending?.resolve(createErrorResponse(id, JSONRPC_ERROR_CODES.INTERNAL_ERROR, "Plugin result could not be recorded"));
+    }).finally(() => { if (observer.running === processing) observer.running = undefined; });
+    return processing;
+  }
+
   function handleResponse(response: JsonRpcResponse): void {
     const id = response.id;
     if (id === null || id === undefined) {
       log.warn("received response with null/undefined id");
       return;
     }
-
-    unsettledCalls.get(id)?.();
-    unsettledCalls.delete(id);
-    const pending = pendingRequests.get(id);
-    if (!pending) {
-      log.warn({ id }, "received response for unknown request id");
+    const observer = observedResults.get(id);
+    if (observer) {
+      if (observer.response) return;
+      observer.track();
+      observer.response = response;
+      void processObservedResult(id).catch(() => log.warn({ id }, "plugin result recording will retry during cleanup"));
       return;
     }
-
-    clearTimeout(pending.timer);
-    pendingRequests.delete(id);
-    pending.resolve(response);
+    settleResponse(response);
   }
 
   function readNonEmptyString(value: unknown): string | null {
@@ -1155,17 +1407,55 @@ export function createPluginWorkerHandle(
   ): PluginInvocationScope | null {
     if (!isRecord(params)) return null;
 
-    const directCompanyId = readNonEmptyString(params.companyId);
-    if (directCompanyId) return { companyId: directCompanyId };
-
-    if (method === "performAction" && isRecord(params.actorContext)) {
-      const companyId = readNonEmptyString(params.actorContext.companyId);
-      return companyId ? { companyId } : null;
-    }
-
     if (method === "executeTool" && isRecord(params.runContext)) {
       const companyId = readNonEmptyString(params.runContext.companyId);
-      return companyId ? { companyId } : null;
+      const agentId = readNonEmptyString(params.runContext.agentId);
+      const runId = readNonEmptyString(params.runContext.runId);
+      return companyId ? { companyId, ...(agentId ? { agentOrigin: { agentId, runId } } : {}) } : null;
+    }
+    if (method === "performAction" && isRecord(params.actorContext)) {
+      const companyId = readNonEmptyString(params.actorContext.companyId);
+      const agentId = params.actorContext.type === "agent" ? readNonEmptyString(params.actorContext.agentId) : null;
+      const runId = readNonEmptyString(params.actorContext.runId);
+      return companyId ? { companyId, ...(agentId ? { agentOrigin: { agentId, runId } } : {}) } : null;
+    }
+
+    if (method === "emitTelemetryEvent") {
+      const companyId = readNonEmptyString(params.companyId);
+      const propertyCompanyId = isRecord(params.properties)
+        ? readNonEmptyString(params.properties.company_id)
+        : null;
+      if (companyId && propertyCompanyId && companyId !== propertyCompanyId) {
+        return null;
+      }
+      const resolved = companyId ?? propertyCompanyId;
+      return resolved ? { companyId: resolved } : null;
+    }
+
+    const directCompanyId = readNonEmptyString(params.companyId);
+    if (directCompanyId) {
+      if (method === "resourceLifecycle" && params.resourceType === "project" && readNonEmptyString(params.resourceId)) {
+        return { companyId: directCompanyId, projectGit: { projectId: params.resourceId as string } };
+      }
+      if ((method === "workspaceOperation" || method === "workspacePrepare") && isRecord(params.operation)) {
+        const operation = params.operation;
+        const source = operation.kind === "prepare" ? operation.source : operation.binding;
+        const workspaceId = isRecord(source) ? readNonEmptyString(operation.kind === "prepare" ? source.id : source.projectWorkspaceId) : null;
+        const projectId = readNonEmptyString(params.projectId);
+        if (projectId && workspaceId && (operation.kind === "prepare" || operation.kind === "inspect" || operation.kind === "remove")) {
+          const executionWorkspaceId = readNonEmptyString(params.executionWorkspaceId);
+          // Reconciliation preserves the provider's request identity while Git uses project consent.
+          const foreground = operation.kind === "prepare" && !(executionWorkspaceId && isPluginWorkspaceReplay({
+            pluginId, companyId: directCompanyId, projectId, projectWorkspaceId: workspaceId, executionWorkspaceId,
+          }));
+          const runId = foreground ? readNonEmptyString(params.runId) : null;
+          const agentId = foreground ? readNonEmptyString(params.agentId) : null;
+          if (Boolean(runId) !== Boolean(agentId)) return { companyId: directCompanyId };
+          return { companyId: directCompanyId, projectGit: { projectId, workspaceId, operation: operation.kind,
+            ...(runId && agentId ? { runId, agentId } : {}) } };
+        }
+      }
+      return { companyId: directCompanyId };
     }
 
     if (method === "onEvent" && isRecord(params.event)) {
@@ -1177,20 +1467,18 @@ export function createPluginWorkerHandle(
   }
 
   function registerInvocation(scope: PluginInvocationScope, ttlMs?: number): PluginInvocationContext {
-    // Mint a W3C `traceparent` from the active startup span, so the worker's
-    // provider span can parent to it. The host keeps the value on its own record
-    // (below) and never trusts the worker to supply the parent. Outside a
-    // measured startup step there is no active span, so this is undefined.
+    // Keep the owning operation's parent host-side; workspace/runtime operations
+    // use the same per-invocation contract as measured provider startup.
     const activeStep = getActiveStepContext();
     const traceparent = activeStep
       ? traceparentFromContextToken(activeStep.parentContext)
-      : undefined;
+      : process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? traceparentFromContextToken(otelContext.active()) : undefined;
     const invocation: PluginInvocationContext = {
       id: randomUUID(),
       scope,
       ...(traceparent ? { traceparent } : {}),
     };
-    const entry: ActiveInvocation = { scope, traceparent };
+    const entry: ActiveInvocation = { scope, traceparent, providerSpanBudget:{remaining:256} };
     if (ttlMs !== undefined) {
       entry.timer = setTimeout(() => {
         activeInvocations.delete(invocation.id);
@@ -1437,7 +1725,9 @@ export function createPluginWorkerHandle(
   type LoginPtyPreBindRecord = LoginPtyPreBindOutputRecord | LoginPtyPreBindExitRecord;
 
   interface LoginPtyRoute {
+    companyId: string;
     hostRouteId: string;
+    closePromise: Promise<void> | null;
     state: LoginPtyRouteState;
     workerSessionId: string | null;
     listener: ((chunk: string) => void) | null;
@@ -1499,11 +1789,11 @@ export function createPluginWorkerHandle(
   // that carries the exact host route identifier. An absent, malformed,
   // mismatched, or timed-out acknowledgement returns false, so the caller fails
   // closed.
-  async function closeLoginPtyTerminal(hostRouteId: string): Promise<boolean> {
+  async function closeLoginPtyTerminal(hostRouteId: string, companyId: string): Promise<boolean> {
     try {
       const ack = await callInternal(
         "loginPtyClose",
-        { hostRouteId },
+        { hostRouteId, companyId },
         loginPtyCloseTimeoutMs,
       );
       return isRecord(ack) && readNonEmptyString(ack.hostRouteId) === hostRouteId;
@@ -1520,6 +1810,9 @@ export function createPluginWorkerHandle(
   // every other route this worker still holds settles through the worker-exit
   // path that follows.
   async function terminalizeLoginPtyRoute(route: LoginPtyRoute): Promise<void> {
+    // A notification may already have started close. Every later disposer must
+    // join that acknowledgement before its owner can release the allocation.
+    if (route.closePromise) return route.closePromise;
     if (route.terminalized) return;
     route.terminalized = true;
     route.state = "closed";
@@ -1533,20 +1826,24 @@ export function createPluginWorkerHandle(
       loginPtyRoutesByWorkerSessionId.delete(route.workerSessionId);
     }
     releaseLoginPtyRouteSlot(route);
-    // A terminalized route reports a null exit code, which the runner treats as a
-    // failure.
+    route.closePromise = (async () => {
+      const confirmed = await closeLoginPtyTerminal(route.hostRouteId, route.companyId);
+      if (!confirmed) {
+        // The worker did not acknowledge the close, so the host cannot prove the
+        // terminal is gone. Retire the worker before any reuse.
+        log.error(
+          { pluginId },
+          "login pseudo-terminal close not acknowledged; retiring worker",
+        );
+        retireWorkerProcess();
+      } else {
+        maybeRetireAbandonedFastResponseWorker();
+      }
+    })();
+    // Report failure promptly, but retain the shared close barrier so the
+    // runner's following dispose waits for confirmed stop (or worker retirement).
     settleRouteWait(route, { exitCode: null });
-    const confirmed = await closeLoginPtyTerminal(route.hostRouteId);
-    if (!confirmed) {
-      // The worker did not acknowledge the close, so the host cannot prove the
-      // terminal is gone. Fail closed: retire the worker before any reuse. This
-      // also settles and clears every other route the worker still holds.
-      log.error(
-        { pluginId },
-        "login pseudo-terminal close not acknowledged; retiring worker",
-      );
-      void killProcess();
-    }
+    return route.closePromise;
   }
 
   // Resolve one login pseudo-terminal notification to its route. Return null
@@ -1793,7 +2090,9 @@ export function createPluginWorkerHandle(
       settleWait = resolve;
     });
     const route: LoginPtyRoute = {
+      companyId: input.companyId,
       hostRouteId,
+      closePromise: null,
       state: "reserved",
       workerSessionId: null,
       listener: null,
@@ -1830,6 +2129,7 @@ export function createPluginWorkerHandle(
           providerLeaseId: input.providerLeaseId,
           loginCommandKey: input.loginCommandKey,
           sessionHome: input.sessionHome,
+          ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
         },
         loginPtyOpenTimeoutMs,
       );
@@ -1874,9 +2174,9 @@ export function createPluginWorkerHandle(
         if (route.state !== "open" || !sid) return;
         void callInternal(
           "loginPtyInput",
-          { workerSessionId: sid, data },
+          { companyId: route.companyId, workerSessionId: sid, data, inputId: randomUUID() },
           loginPtyOpenTimeoutMs,
-        ).catch(() => {});
+        ).catch(() => terminalizeLoginPtyRoute(route));
       },
       wait(): Promise<{ exitCode: number | null }> {
         return waitPromise;
@@ -1886,7 +2186,7 @@ export function createPluginWorkerHandle(
         if (!sid) return;
         void callInternal(
           "loginPtyStop",
-          { workerSessionId: sid },
+          { companyId: route.companyId, workerSessionId: sid },
           loginPtyOpenTimeoutMs,
         ).catch(() => {});
       },
@@ -2036,7 +2336,7 @@ export function createPluginWorkerHandle(
   // overflow. The host never logs the raw frame content on a violation.
   function retireDuplexWorkerOnViolation(reason: string): void {
     log.error({ pluginId }, `duplex channel ownership violation (${reason}); retiring worker`);
-    void killProcess();
+    retireWorkerProcess();
   }
 
   // Install a tombstone for a bound pair atomically with the removal of its live
@@ -2143,7 +2443,9 @@ export function createPluginWorkerHandle(
         { pluginId },
         "duplex channel close not acknowledged; retiring worker",
       );
-      void killProcess();
+      retireWorkerProcess();
+    } else {
+      maybeRetireAbandonedFastResponseWorker();
     }
   }
 
@@ -2626,6 +2928,7 @@ export function createPluginWorkerHandle(
           // The buffered records are gone, so the route no longer holds terminal
           // bytes for a late listener.
           terminalDuplexRoutes.delete(route);
+          maybeRetireAbandonedFastResponseWorker();
         }
       },
       write(data: Uint8Array): void {
@@ -2705,6 +3008,9 @@ export function createPluginWorkerHandle(
       (message as { paperclipInvocationId?: unknown }).paperclipInvocationId,
     );
     if (!invocationId) {
+      if (Array.from(activeInvocations.values()).some(entry => entry.scope.agentOrigin)) {
+        return { invalidInvocationScope: true };
+      }
       // No host-issued invocation is being echoed. This is a genuinely
       // proactive worker→host call (timer/loop). If it references a company the
       // plugin is authorized to act on proactively, resolve it to that
@@ -2725,7 +3031,7 @@ export function createPluginWorkerHandle(
     }
     const entry = activeInvocations.get(invocationId);
     if (!entry) return { invalidInvocationScope: true };
-    return { invocationScope: entry.scope, traceparent: entry.traceparent };
+    return { invocationScope: entry.scope, traceparent: entry.traceparent, providerSpanBudget:entry.providerSpanBudget };
   }
 
   /**
@@ -2734,6 +3040,15 @@ export function createPluginWorkerHandle(
   async function handleWorkerRequest(request: JsonRpcRequest): Promise<void> {
     const done = beginIdleTrackedWork();
     activeHostHandlers++;
+    const invocationId = readNonEmptyString((request as { paperclipInvocationId?: unknown }).paperclipInvocationId);
+    const startupId = invocationId ? activeInvocations.get(invocationId)?.startupContextId : undefined;
+    let complete = () => {}, pending: Promise<void> | undefined;
+    if (startupId) {
+      pending = new Promise<void>(resolve => { complete = resolve; });
+      let handlers = startupHostHandlers.get(startupId);
+      if (!handlers) { handlers = new Set(); startupHostHandlers.set(startupId, handlers); }
+      handlers.add(pending);
+    }
     try {
       // A queued notification may already be running in the worker while its
       // prepare request is in flight. Let its writes finish until that worker
@@ -2745,7 +3060,13 @@ export function createPluginWorkerHandle(
         return;
       }
       await dispatchWorkerRequest(request);
-    } finally { activeHostHandlers--; done(); }
+    } finally {
+      if (pending) startupHostHandlers.get(startupId ?? "")?.delete(pending);
+      if (startupId && startupHostHandlers.get(startupId)?.size === 0) startupHostHandlers.delete(startupId);
+      complete(); activeHostHandlers--; done();
+      if (startupId) onStartupWorkChanged?.();
+      maybeRetireAbandonedFastResponseWorker();
+    }
   }
 
   async function dispatchWorkerRequest(request: JsonRpcRequest): Promise<void> {
@@ -2771,7 +3092,13 @@ export function createPluginWorkerHandle(
     }
 
     try {
-      const result = await handler(request.params, contextForWorkerMessage(request));
+      const context = contextForWorkerMessage(request);
+      if (context.invalidInvocationScope) throw Object.assign(new Error("Missing or unknown invocation scope"), {
+        code: PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED,
+      });
+      const source = context.invocationScope?.agentOrigin;
+      const origin = source && context.invocationScope ? { ...source, companyId: context.invocationScope.companyId } : undefined;
+      const result = await withPluginInteractionOrigin(origin, () => handler(request.params, context));
       sendMessage({
         jsonrpc: JSONRPC_VERSION,
         id: request.id,
@@ -2786,6 +3113,9 @@ export function createPluginWorkerHandle(
             request.id,
             errorCodeForWorkerHostError(err),
             errorMessage,
+            // Only a closed refusal reason crosses the bridge, so a plugin can
+            // classify the refusal without reading Core's message text.
+            hostCallRefusalErrorData(err),
           ),
         );
       } catch {
@@ -2997,6 +3327,11 @@ export function createPluginWorkerHandle(
     signal: NodeJS.Signals | null,
   ): void {
     const wasIntentional = intentionalStop;
+    const wasRetired = retirementPending;
+    const wasReadOnlyRetirement = readOnlyRetirementPending && !nonReadOnlyRetirementPending;
+    retirementPending = false;
+    readOnlyRetirementPending = false;
+    nonReadOnlyRetirementPending = false;
 
     // Clean up readline interfaces
     if (readline) {
@@ -3008,6 +3343,7 @@ export function createPluginWorkerHandle(
       stderrReadline = null;
     }
     childProcess = null;
+    processToken = null;
     startedAt = null;
 
     // Reject all pending requests
@@ -3017,6 +3353,24 @@ export function createPluginWorkerHandle(
         stderrExcerpt,
       )),
     );
+
+    // Read-only requests cannot continue in an exited worker. Do not infer
+    // completion for execute/cleanup calls, whose provider work may outlive it.
+    for (const finish of [...unsettledInspections]) finish();
+    for (const finish of [...unsettledFastResponseLookups]) finish();
+    const hadOtherInFlightWork =
+      unsettledCalls.size > 0 ||
+      activeHostHandlers > 0 ||
+      loginPtyRoutesByHostRouteId.size > 0 ||
+      liveDuplexRoutes.size > 0 ||
+      openingDuplexRoutes.size > 0 ||
+      terminalDuplexRoutes.size > 0;
+    const cleanReadOnlyRetirement = wasReadOnlyRetirement && !hadOtherInFlightWork;
+    for (const [id, observer] of observedResults) {
+      if (observer.response) continue;
+      observedResults.delete(id);
+      observer.finish();
+    }
 
     // Close the one login pseudo-terminal route with a fixed non-secret exit and
     // clear the route one time. The pending pseudo-terminal calls
@@ -3043,14 +3397,21 @@ export function createPluginWorkerHandle(
     emitter.emit("exit", { pluginId, code, signal });
 
     if (wasIntentional) {
-      // Graceful stop — status is already "stopping" or will be set to "stopped"
+      // Graceful stop — status is already "stopping" or will be set to "stopped".
+      // A deliberate stop that races a retirement stays stopped.
       setStatus("stopped");
       log.info({ code, signal }, "worker process stopped");
       return;
     }
 
+    if (wasRetired) {
+      handleRetiredProcessExit(code, signal, cleanReadOnlyRetirement);
+      return;
+    }
+
     // Unexpected exit — crash recovery
     totalCrashes++;
+    untrustedCrashes++;
     const now = Date.now();
 
     // Reset consecutive crash counter if enough time passed
@@ -3072,11 +3433,53 @@ export function createPluginWorkerHandle(
     emitter.emit("crash", { pluginId, code, signal, willRestart });
 
     if (willRestart) {
-      scheduleRestart();
+      scheduleRestart(consecutiveCrashes);
     } else {
       log.error(
         { consecutiveCrashes, maxCrashes: MAX_CONSECUTIVE_CRASHES },
         "max consecutive crashes reached, not restarting",
+      );
+    }
+  }
+
+  // The retired process is gone, together with every route, reservation, and
+  // tombstone it held (the exit path above already settled them as failed).
+  // Replace it with a fresh process through the same backoff timer a crash uses.
+  // The fresh process starts with empty route state, and host route ids are
+  // monotonic, so no retired route can resolve against it. The retirement count
+  // survives a successful restart, so repeated retirements stop restarting after
+  // `maxConsecutiveRetirements` within the crash window.
+  function handleRetiredProcessExit(
+    code: number | null,
+    signal: NodeJS.Signals | null,
+    cleanReadOnlyRetirement = false,
+  ): void {
+    totalCrashes++;
+    if (!cleanReadOnlyRetirement) {
+      untrustedCrashes++;
+    }
+    const now = Date.now();
+    if (lastRetirementAt !== null && now - lastRetirementAt > CRASH_WINDOW_MS) {
+      consecutiveRetirements = 0;
+    }
+    consecutiveRetirements++;
+    lastRetirementAt = now;
+
+    const willRestart = autoRestart && consecutiveRetirements <= maxConsecutiveRetirements;
+    log.error(
+      { code, signal, consecutiveRetirements, totalCrashes, willRestart },
+      "retired worker process exited",
+    );
+
+    setStatus("crashed");
+    emitter.emit("crash", { pluginId, code, signal, willRestart });
+
+    if (willRestart) {
+      scheduleRestart(consecutiveRetirements);
+    } else {
+      log.error(
+        { consecutiveRetirements, maxRetirements: maxConsecutiveRetirements },
+        "max consecutive worker retirements reached, not restarting",
       );
     }
   }
@@ -3103,23 +3506,23 @@ export function createPluginWorkerHandle(
   // Crash recovery with exponential backoff
   // -----------------------------------------------------------------------
 
-  function computeBackoffMs(): number {
-    // Exponential backoff: MIN_BACKOFF * MULTIPLIER^(consecutiveCrashes - 1)
+  function computeBackoffMs(attempt: number): number {
+    // Exponential backoff: MIN_BACKOFF * MULTIPLIER^(attempt - 1)
     const delay =
-      MIN_BACKOFF_MS * Math.pow(BACKOFF_MULTIPLIER, consecutiveCrashes - 1);
+      minBackoffMs * Math.pow(BACKOFF_MULTIPLIER, Math.max(attempt, 1) - 1);
     // Add jitter: ±25%
     const jitter = delay * 0.25 * (Math.random() * 2 - 1);
     return Math.min(Math.round(delay + jitter), MAX_BACKOFF_MS);
   }
 
-  function scheduleRestart(): void {
-    const delay = computeBackoffMs();
+  function scheduleRestart(attempt: number): void {
+    const delay = computeBackoffMs(attempt);
     nextRestartAt = Date.now() + delay;
 
     setStatus("backoff");
 
     log.info(
-      { delayMs: delay, consecutiveCrashes },
+      { delayMs: delay, attempt },
       "scheduling restart with backoff",
     );
 
@@ -3129,11 +3532,11 @@ export function createPluginWorkerHandle(
       // A temporary idle hold must not consume the crash-recovery attempt.
       // Keep the bounded backoff until admission reopens.
       if (readTaskDrain(new Date())?.ownerId) {
-        scheduleRestart();
+        scheduleRestart(attempt);
         return;
       }
       try {
-        await startInternal();
+        await startInternal(true);
       } catch (err) {
         log.error(
           { err: err instanceof Error ? err.message : String(err) },
@@ -3155,17 +3558,53 @@ export function createPluginWorkerHandle(
   // Start / Stop
   // -----------------------------------------------------------------------
 
-  async function startInternal(): Promise<void> {
+  function applyProactiveCompanyScopes(companyIds: readonly string[]): void {
+    proactiveCompanyScopes.clear();
+    for (const id of companyIds) {
+      const trimmed = readNonEmptyString(id);
+      if (trimmed) proactiveCompanyScopes.add(trimmed);
+    }
+  }
+
+  async function startInternal(isRestart = false): Promise<void> {
     if (status === "running" || status === "starting") {
       throw new Error(`Worker for plugin "${pluginId}" is already ${status}`);
     }
 
     intentionalStop = false;
+    retirementPending = false;
+    readOnlyRetirementPending = false;
+    nonReadOnlyRetirementPending = false;
+    timedOutFastResponseLookups.clear();
+    readyToRetireFastResponseLookups.clear();
     setStatus("starting");
     stderrExcerpt = "";
 
+    let preSpawnStoredConfigs: HostToWorkerMethods["configChanged"][0][] | null = null;
+    if (isRestart && options.loadStoredConfigs) {
+      try {
+        const fresh = await options.loadStoredConfigs();
+        preSpawnStoredConfigs = fresh.map((entry) => structuredClone(entry));
+        applyProactiveCompanyScopes(
+          fresh
+            .map((entry) => entry.companyId)
+            .filter((id): id is string => typeof id === "string" && id.trim().length > 0),
+        );
+      } catch (loadErr) {
+        log.warn(
+          { pluginId, err: loadErr instanceof Error ? loadErr.message : String(loadErr) },
+          "worker restart could not refresh stored configs before spawn",
+        );
+      }
+      if (intentionalStop) {
+        setStatus("stopped");
+        return;
+      }
+    }
+
     const child = spawnProcess();
     childProcess = child;
+    processToken = Symbol();
     attachStdioHandlers(child);
     startedAt = Date.now();
 
@@ -3194,6 +3633,116 @@ export function createPluginWorkerHandle(
       log.error({ err: msg }, "worker initialize failed");
       await killProcess();
       setStatus("crashed");
+      throw new Error(`Worker initialize failed for "${pluginId}": ${msg}`, { cause: err });
+    }
+
+    // Replay persisted company configurations after automatic restart outside
+    // the fatal initialize catch so a per-company rejection (such as
+    // CROSS_TENANT_CONFIG on a single-tenant plugin) never kills the
+    // replacement worker.
+    if (isRestart && supportedMethods.includes("configChanged")) {
+      const MAX_REPLAY_PASSES = 8;
+      for (let pass = 0; pass < MAX_REPLAY_PASSES; pass += 1) {
+        const versionBeforeLoad = persistedConfigVersion;
+        let replayList: HostToWorkerMethods["configChanged"][0][] | null = null;
+        if (options.loadStoredConfigs) {
+          try {
+            const fresh = await options.loadStoredConfigs();
+            replayList = fresh.map((entry) => structuredClone(entry));
+            applyProactiveCompanyScopes(
+              fresh
+                .map((entry) => entry.companyId)
+                .filter((id): id is string => typeof id === "string" && id.trim().length > 0),
+            );
+          } catch (loadErr) {
+            log.warn(
+              { pluginId, err: loadErr instanceof Error ? loadErr.message : String(loadErr) },
+              "worker restart could not reload stored configs; falling back to cached snapshot",
+            );
+            if (preSpawnStoredConfigs) {
+              replayList = preSpawnStoredConfigs.map((entry) => structuredClone(entry));
+            }
+          }
+          if (replayList) {
+            // Prune deleted company scopes from the accepted-config fallback
+            // cache without pre-seeding unaccepted rows before configChanged
+            // succeeds.
+            const liveScopes = new Set(
+              replayList.map((entry) => (typeof entry.companyId === "string" ? entry.companyId : "")),
+            );
+            for (const key of appliedConfigs.keys()) {
+              if (!liveScopes.has(key)) appliedConfigs.delete(key);
+            }
+          }
+        }
+        if (!replayList) {
+          replayList = [...appliedConfigs.values()]
+            .sort((a, b) => a.seq - b.seq)
+            .map((entry) => structuredClone(entry.params));
+        }
+
+        for (const savedConfig of replayList) {
+          if (intentionalStop) {
+            await killProcess();
+            setStatus("stopped");
+            return;
+          }
+          if (childProcess !== child) {
+            const msg = "Worker exited during restart config replay";
+            log.error({ pluginId }, msg);
+            setStatus("crashed");
+            throw new Error(`Worker initialize failed for "${pluginId}": ${msg}`);
+          }
+          try {
+            await callInternal("configChanged", savedConfig, INITIALIZE_TIMEOUT_MS);
+          } catch (configErr) {
+            if (intentionalStop) {
+              await killProcess();
+              setStatus("stopped");
+              return;
+            }
+            if (childProcess !== child) {
+              const msg = configErr instanceof Error ? configErr.message : String(configErr);
+              log.error({ pluginId, err: msg }, "worker exited during restart config replay");
+              setStatus("crashed");
+              throw new Error(`Worker initialize failed for "${pluginId}": ${msg}`, { cause: configErr });
+            }
+            const code = (configErr as { code?: number } | null)?.code;
+            const details = {
+              pluginId,
+              companyId: savedConfig.companyId,
+              code,
+              err: configErr instanceof Error ? configErr.message : String(configErr),
+            };
+            if (code === PLUGIN_RPC_ERROR_CODES.CROSS_TENANT_CONFIG) {
+              const rejectedScope = typeof savedConfig.companyId === "string" ? savedConfig.companyId : "";
+              appliedConfigs.delete(rejectedScope);
+              log.warn(
+                details,
+                "worker restart config replay rejected — single-tenant plugin configured for multiple companies",
+              );
+            } else {
+              log.debug(details, "worker restart config replay skipped for company");
+            }
+          }
+        }
+
+        if (!options.loadStoredConfigs || persistedConfigVersion === versionBeforeLoad) {
+          break;
+        }
+      }
+    }
+
+    if (intentionalStop) {
+      await killProcess();
+      setStatus("stopped");
+      return;
+    }
+
+    if (childProcess !== child) {
+      const msg = "Worker exited before restart completed";
+      log.error({ pluginId }, msg);
+      setStatus("crashed");
       throw new Error(`Worker initialize failed for "${pluginId}": ${msg}`);
     }
 
@@ -3212,6 +3761,7 @@ export function createPluginWorkerHandle(
     }
 
     intentionalStop = true;
+    appliedConfigs.clear();
     setStatus("stopping");
 
     if (!childProcess) {
@@ -3318,6 +3868,55 @@ export function createPluginWorkerHandle(
     });
   }
 
+  function hasOtherWorkBlockingFastResponseRetirement(): boolean {
+    if (pendingRequests.size > 0) return true;
+    for (const callId of unsettledCalls.keys()) {
+      if (!readyToRetireFastResponseLookups.has(callId)) return true;
+    }
+    return (
+      activeHostHandlers > 0 ||
+      activeObservedResults.size > 0 ||
+      loginPtyRoutesByHostRouteId.size > 0 ||
+      liveDuplexRoutes.size > 0 ||
+      openingDuplexRoutes.size > 0 ||
+      terminalDuplexRoutes.size > 0
+    );
+  }
+
+  function maybeRetireAbandonedFastResponseWorker(): boolean {
+    if (readyToRetireFastResponseLookups.size === 0) return false;
+    if (!childProcess || intentionalStop || retirementPending) return false;
+    if (hasOtherWorkBlockingFastResponseRetirement()) return false;
+    log.warn(
+      { pluginId, abandonedLookups: readyToRetireFastResponseLookups.size },
+      "fast-response runtime lookup remained unsettled past grace period; retiring worker",
+    );
+    retireWorkerProcess({ readOnlyLookupTimeout: true });
+    return true;
+  }
+
+  // Retire the current process on a fail-closed route violation. Unlike
+  // `killProcess`, this is not a deliberate stop: the exit replaces the process
+  // with a fresh one. A deliberate stop already in progress wins, so a plugin
+  // disable, upgrade, or shutdown still ends stopped.
+  function retireWorkerProcess(retireOptions?: { readOnlyLookupTimeout?: boolean }): void {
+    if (!childProcess) return;
+    if (!intentionalStop) {
+      retirementPending = true;
+      if (retireOptions?.readOnlyLookupTimeout && !nonReadOnlyRetirementPending) {
+        readOnlyRetirementPending = true;
+      } else {
+        nonReadOnlyRetirementPending = true;
+        readOnlyRetirementPending = false;
+      }
+    }
+    try {
+      childProcess.kill("SIGKILL");
+    } catch {
+      // Process may already be dead; its exit event still runs the exit path.
+    }
+  }
+
   async function killProcess(): Promise<void> {
     if (!childProcess) return;
     intentionalStop = true;
@@ -3351,27 +3950,122 @@ export function createPluginWorkerHandle(
     params: HostToWorkerMethods[M][0],
     timeoutMs?: number,
     executeLogSink?: ExecuteLogSink,
+    onWorkerSettled?: () => void,
+    startupContextId?: string,
+    observeResult?: (result: HostToWorkerMethods[M][1]) => Promise<void>,
+  ): Promise<HostToWorkerMethods[M][1]> {
+    const dispatched = measureRunPhase("execution.plugin_dispatch", () => callInternalRaw(method, params, timeoutMs, executeLogSink, onWorkerSettled, startupContextId, observeResult));
+    // Tracing wraps the RPC in a new promise. Guard the promise handed to the
+    // caller as well, without swallowing its eventual rejection for that caller.
+    void dispatched.catch(() => undefined);
+    return dispatched;
+  }
+
+  function callInternalRaw<M extends HostToWorkerMethodName>(
+    method: M,
+    params: HostToWorkerMethods[M][0],
+    timeoutMs?: number,
+    executeLogSink?: ExecuteLogSink,
+    onWorkerSettled?: () => void,
+    startupContextId?: string,
+    observeResult?: (result: HostToWorkerMethods[M][1]) => Promise<void>,
   ): Promise<HostToWorkerMethods[M][1]> {
     const rpcPromise = new Promise<HostToWorkerMethods[M][1]>((resolve, reject) => {
+      if (startupContextId && startupRetirements.has(startupContextId)) {
+        onWorkerSettled?.();
+        reject(new Error("Plugin startup group is retiring"));
+        return;
+      }
       const idleControl = method === "prepareIdleSleep" || method === "releaseIdleSleep";
       if (!idleControl && method !== "shutdown" && idleSleepHeld()) {
+        onWorkerSettled?.();
         reject(new Error("Plugin is held for idle sleep"));
         return;
       }
       if (!childProcess?.stdin?.writable) {
+        onWorkerSettled?.();
         reject(
-          new Error(
-            `Cannot call "${method}" — worker for "${pluginId}" is not running`,
-          ),
+          // The status can still read "running" while the child's stdin is
+          // closed, so no status is reported for this refusal.
+          new PluginWorkerUnavailableError({ pluginId, workerStatus: null,
+            message: `Cannot call "${method}" — worker for "${pluginId}" is not running` }),
+        );
+        return;
+      }
+      if (isBoundedLookupRecoveryMethod(method) && timedOutFastResponseLookups.size > 0) {
+        onWorkerSettled?.();
+        reject(
+          new JsonRpcCallError({
+            code: PLUGIN_RPC_ERROR_CODES.TIMEOUT,
+            message:
+              method === "resolveFastResponseRuntime"
+                ? `Worker for "${pluginId}" has an unsettled timed-out fast-response lookup`
+                : `Worker for "${pluginId}" has an unsettled timed-out "${method}" call`,
+          }),
         );
         return;
       }
 
       const id = nextRequestId++;
-      if (!idleControl) unsettledCalls.set(id, beginIdleTrackedWork());
+      let abandonRetireTimer: ReturnType<typeof setTimeout> | null = null;
+      if (!idleControl) {
+        const finishIdle = beginIdleTrackedWork();
+        let completed = false;
+        const finish = () => {
+          if (completed) return;
+          completed = true;
+          if (abandonRetireTimer !== null) {
+            clearTimeout(abandonRetireTimer);
+            abandonRetireTimer = null;
+          }
+          finishIdle();
+          unsettledInspections.delete(finish);
+          unsettledFastResponseLookups.delete(finish);
+          timedOutFastResponseLookups.delete(id);
+          readyToRetireFastResponseLookups.delete(id);
+          unsettledCalls.delete(id);
+          startupCalls.get(startupContextId ?? "")?.delete(finish);
+          if (startupContextId && startupCalls.get(startupContextId)?.size === 0) startupCalls.delete(startupContextId);
+          onWorkerSettled?.();
+          if (startupContextId) onStartupWorkChanged?.();
+        };
+        unsettledCalls.set(id, finish);
+        if (startupContextId) {
+          let calls = startupCalls.get(startupContextId);
+          if (!calls) { calls = new Set(); startupCalls.set(startupContextId, calls); }
+          calls.add(finish);
+        }
+        if (method === "environmentInspectLease") unsettledInspections.add(finish);
+        if (isBoundedLookupRecoveryMethod(method)) unsettledFastResponseLookups.add(finish);
+      }
+      if (observeResult && startupContextId) {
+        let processing: Promise<void> | undefined, finish!: () => void;
+        const track = () => {
+          if (processing) return;
+          activeObservedResults.add(id);
+          processing = new Promise<void>(resolve => { finish = resolve; });
+          let handlers = startupHostHandlers.get(startupContextId);
+          if (!handlers) { handlers = new Set(); startupHostHandlers.set(startupContextId, handlers); }
+          handlers.add(processing);
+        };
+        track();
+        observedResults.set(id, { contextId: startupContextId,
+          creationOperationId: method === "environmentAcquireLease" && isRecord(params) ? readNonEmptyString((params as Record<string, unknown>).creationOperationId) ?? undefined : undefined,
+          track, observe: observeResult as (result: unknown) => Promise<void>, finish: () => {
+            if (!processing) return;
+            activeObservedResults.delete(id);
+            startupHostHandlers.get(startupContextId)?.delete(processing);
+            if (startupHostHandlers.get(startupContextId)?.size === 0) startupHostHandlers.delete(startupContextId);
+            processing = undefined;
+            finish();
+            onStartupWorkChanged?.();
+            maybeRetireAbandonedFastResponseWorker();
+          } });
+      }
       const timeout = resolveRpcCallTimeoutMs(timeoutMs, rpcTimeoutMs);
       const invocationScope = deriveInvocationScope(method, params);
       const invocation = invocationScope ? registerInvocation(invocationScope) : null;
+      if (invocation && startupContextId) activeInvocations.get(invocation.id)!.startupContextId = startupContextId;
       // Register the host-owned execute route only for an execute call that
       // carries a log sink. The company id comes from the host-derived
       // invocation scope, never from the worker. This binds the sink to the
@@ -3404,16 +4098,41 @@ export function createPluginWorkerHandle(
             message: `RPC call "${method}" timed out after ${timeout}ms`,
           }),
         );
+        if (isBoundedLookupRecoveryMethod(method) && unsettledCalls.has(id)) {
+          timedOutFastResponseLookups.add(id);
+          const abandonGraceMs = Math.min(timeout, FAST_RESPONSE_ABANDON_RETIRE_GRACE_MS);
+          abandonRetireTimer = setTimeout(() => {
+            abandonRetireTimer = null;
+            if (!unsettledCalls.has(id)) return;
+            readyToRetireFastResponseLookups.add(id);
+            if (!maybeRetireAbandonedFastResponseWorker()) {
+              log.warn(
+                { pluginId, method, requestId: id, timeoutMs: timeout, graceMs: abandonGraceMs },
+                "bounded plugin lookup remained unsettled past grace period; deferring worker retirement until in-flight work settles",
+              );
+            }
+          }, abandonGraceMs);
+          abandonRetireTimer.unref?.();
+        }
       }, timeout);
 
+      const configSequence = method === "configChanged" ? ++nextConfigSequence : 0;
       const pending: PendingRequest = {
         id,
         method,
         resolve: (response: JsonRpcResponse) => {
           if (isJsonRpcSuccessResponse(response)) {
+            if (method === "configChanged" && isRecord(params)) {
+              const configParams = params as HostToWorkerMethods["configChanged"][0];
+              const scopeKey = typeof configParams.companyId === "string" ? configParams.companyId : "";
+              const existing = appliedConfigs.get(scopeKey);
+              if (!existing || configSequence >= existing.seq) {
+                appliedConfigs.set(scopeKey, { seq: configSequence, params: structuredClone(configParams) });
+              }
+            }
             settle(resolve, response.result as HostToWorkerMethods[M][1]);
           } else if ("error" in response && response.error) {
-            settle(reject, new JsonRpcCallError(response.error));
+            settle(reject, new JsonRpcCallError(sanitizeSensitiveRpcError(method, response.error)));
           } else {
             settle(reject, new Error(`Unexpected response format for "${method}"`));
           }
@@ -3434,17 +4153,22 @@ export function createPluginWorkerHandle(
       } catch (err) {
         clearTimeout(timer);
         pendingRequests.delete(id);
+        observedResults.get(id)?.finish();
+        observedResults.delete(id);
         unsettledCalls.get(id)?.();
         unsettledCalls.delete(id);
         clearInvocation(invocation);
         clearExecuteRoute(invocation?.id);
         reject(
           new Error(
-            `Failed to send "${method}" to worker: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
+            isSensitivePluginRpcMethod(method)
+              ? `Failed to send "${method}" to worker`
+              : `Failed to send "${method}" to worker: ${
+                  err instanceof Error ? err.message : String(err)
+                }`,
           ),
         );
+        maybeRetireAbandonedFastResponseWorker();
       }
     });
 
@@ -3470,8 +4194,9 @@ export function createPluginWorkerHandle(
       // Clear a previous hold even when this idle worker received no ordinary
       // call between two controller attempts.
       idleSleepHeld();
-      if (status !== "running" || totalCrashes > 0) return "unknown";
+      if (status !== "running" || untrustedCrashes > 0) return "unknown";
       if (!supportedMethods.includes("prepareIdleSleep")) return "present";
+      if (maybeRetireAbandonedFastResponseWorker()) return "unknown";
       if (unsettledCalls.size || activeHostHandlers || loginPtyRoutesByHostRouteId.size ||
           liveDuplexRoutes.size || openingDuplexRoutes.size || terminalDuplexRoutes.size) return "present";
       if (idleHold && (idleHold.ownerId !== hold.ownerId || idleHold.expiresAt !== hold.expiresAt)) return "unknown";
@@ -3502,8 +4227,16 @@ export function createPluginWorkerHandle(
       return status;
     },
 
+    get processToken() {
+      return processToken;
+    },
+
     get supportedMethods() {
       return supportedMethods;
+    },
+
+    get manifest() {
+      return options.manifest;
     },
 
     async start() {
@@ -3516,7 +4249,36 @@ export function createPluginWorkerHandle(
 
     async restart() {
       await stopInternal();
-      await startInternal();
+      await startInternal(true);
+    },
+    hasStartupWork() { return startupCalls.size > 0 || startupHostHandlers.size > 0 || startupRetirements.size > 0; },
+    recoverStartupAcquisition(contextId: string, creationOperationId: string) {
+      for (const observer of observedResults.values()) {
+        if (observer.contextId === contextId && observer.creationOperationId === creationOperationId && !observer.response) observer.finish();
+      }
+      maybeRetireAbandonedFastResponseWorker();
+    },
+    async drainStartup(contextId: string) {
+      revokeStartupInvocations(contextId);
+      for (const [id, observer] of observedResults) if (observer.contextId === contextId) void processObservedResult(id).catch(() => undefined);
+      await waitForStartupHandlers(contextId);
+    },
+    async retireStartup(contextId: string) {
+      const current = startupRetirements.get(contextId);
+      if (current) return current;
+      const retiring = (async () => {
+        revokeStartupInvocations(contextId);
+        for (const [id, observer] of observedResults) if (observer.contextId === contextId) void processObservedResult(id).catch(() => undefined);
+        await waitForStartupHandlers(contextId);
+        for (const finish of [...startupCalls.get(contextId) ?? []]) finish();
+        maybeRetireAbandonedFastResponseWorker();
+      })();
+      startupRetirements.set(contextId, retiring);
+      try { await retiring; }
+      finally {
+        if (startupRetirements.get(contextId) === retiring) startupRetirements.delete(contextId);
+        onStartupWorkChanged?.();
+      }
     },
 
     call<M extends HostToWorkerMethodName>(
@@ -3524,15 +4286,18 @@ export function createPluginWorkerHandle(
       params: HostToWorkerMethods[M][0],
       timeoutMs?: number,
       executeLogSink?: ExecuteLogSink,
+      onWorkerSettled?: () => void,
+      startupContextId?: string,
+      observeResult?: (result: HostToWorkerMethods[M][1]) => Promise<void>,
     ): Promise<HostToWorkerMethods[M][1]> {
       if (status !== "running" && status !== "starting") {
+        onWorkerSettled?.();
         return Promise.reject(
-          new Error(
-            `Cannot call "${method}" — worker for "${pluginId}" is ${status}`,
-          ),
+          new PluginWorkerUnavailableError({ pluginId, workerStatus: status,
+            message: `Cannot call "${method}" — worker for "${pluginId}" is ${status}` }),
         );
       }
-      return callInternal(method, params, timeoutMs, executeLogSink);
+      return callInternal(method, params, timeoutMs, executeLogSink, onWorkerSettled, startupContextId, observeResult);
     },
 
     openLoginPtySession(input: LoginPtyOpenInput) {
@@ -3593,11 +4358,11 @@ export function createPluginWorkerHandle(
     },
 
     setProactiveCompanyScopes(companyIds: readonly string[]): void {
-      proactiveCompanyScopes.clear();
-      for (const id of companyIds) {
-        const trimmed = readNonEmptyString(id);
-        if (trimmed) proactiveCompanyScopes.add(trimmed);
-      }
+      applyProactiveCompanyScopes(companyIds);
+    },
+
+    markConfigPersisted(): void {
+      persistedConfigVersion += 1;
     },
 
     diagnostics(): WorkerDiagnostics {
@@ -3728,7 +4493,17 @@ export function createPluginWorkerManager(
 ): PluginWorkerManager {
   const log = logger.child({ service: "plugin-worker-manager" });
   const workers = new Map<string, PluginWorkerHandle>();
+  const retiredStartupWorkers = new Set<PluginWorkerHandle>();
+  const retainStartupWorker = (handle: PluginWorkerHandle) => {
+    if (handle.hasStartupWork?.()) retiredStartupWorkers.add(handle);
+  };
+  const pruneStartupWorker = (handle: PluginWorkerHandle) => {
+    if (!handle.hasStartupWork?.()) retiredStartupWorkers.delete(handle);
+  };
+  const startupWorkers = () => new Set([...workers.values(), ...retiredStartupWorkers]);
   const configApplied = new Set<() => void>();
+  const workerReady = new Set<(pluginId: string) => void>();
+  let activeInspections = 0;
   /** Per-plugin startup locks to prevent concurrent spawn races. */
   const startupLocks = new Map<string, Promise<PluginWorkerHandle>>();
   // The one shared, process-scoped aggregate route-slot controller. The manager
@@ -3738,10 +4513,25 @@ export function createPluginWorkerManager(
     managerOptions?.maxConcurrentDuplexRoutes,
   );
 
+  const idleWorkerIdentities = new WeakMap<PluginWorkerHandle, string>();
+  const idleWorkerManifests = new WeakMap<PluginWorkerHandle, string>();
+  const idleManagerGeneration = randomUUID();
+  let nextIdleWorkerIdentity = 0;
+  let activationTimeoutRecovery: ((plugin: { id: string; status: string; lastError: string | null }) => boolean) | null = null;
   return {
+    setActivationTimeoutRecovery(handler) {
+      activationTimeoutRecovery = handler;
+    },
+    requestActivationTimeoutRecovery(plugin) {
+      return activationTimeoutRecovery?.(plugin) ?? false;
+    },
     onConfigApplied(listener) {
       configApplied.add(listener);
       return () => { configApplied.delete(listener); };
+    },
+    onWorkerReady(listener) {
+      workerReady.add(listener);
+      return () => { workerReady.delete(listener); };
     },
     async inspectIdleSleep(hold) {
       if (startupLocks.size) return { backgroundWork: "unknown", pluginIds: [] };
@@ -3752,7 +4542,16 @@ export function createPluginWorkerManager(
         return { backgroundWork: "unknown", pluginIds: [] };
       }
       const backgroundWork = results.includes("present") ? "present" : results.includes("unknown") ? "unknown" : "none";
-      return { backgroundWork, pluginIds: backgroundWork === "none" ? snapshot.map(([id]) => id) : [] };
+      const catalogGeneration = createHash("sha256").update(JSON.stringify([idleManagerGeneration, snapshot.map(([id, worker]) => {
+        let identity = idleWorkerIdentities.get(worker);
+        if (!identity) { identity = String(++nextIdleWorkerIdentity); idleWorkerIdentities.set(worker, identity); }
+        return [id, identity, idleWorkerManifests.get(worker)];
+      })])).digest("hex");
+      const catalog = snapshot.flatMap(([pluginId, worker]) => {
+        const manifestGeneration = idleWorkerManifests.get(worker);
+        return manifestGeneration ? [{ pluginId, manifestGeneration }] : [];
+      });
+      return { backgroundWork, pluginIds: backgroundWork === "none" ? snapshot.map(([id]) => id) : [], catalogGeneration, catalog };
     },
     releaseIdleSleep() {
       for (const worker of workers.values()) worker.releaseIdleSleep?.();
@@ -3780,8 +4579,16 @@ export function createPluginWorkerManager(
         // caller already supplied its own (a test may inject its own).
         duplexRouteSlots,
         ...options,
-      });
+      }, () => pruneStartupWorker(handle));
+      idleWorkerManifests.set(handle, pluginIdleManifestGeneration(options.manifest));
+      if (existing) retainStartupWorker(existing);
       workers.set(pluginId, handle);
+      handle.on("ready", (payload) => {
+        for (const listener of [...workerReady]) {
+          try { listener(payload.pluginId); }
+          catch (err) { log.warn({ err, pluginId: payload.pluginId }, "worker ready listener failed"); }
+        }
+      });
 
       // Subscribe to crash/ready events for live event forwarding
       if (managerOptions?.onWorkerEvent) {
@@ -3827,11 +4634,21 @@ export function createPluginWorkerManager(
 
       log.info({ pluginId }, "stopping plugin worker");
       await trackIdleWork(handle.stop());
-      workers.delete(pluginId);
+      retainStartupWorker(handle);
+      if (workers.get(pluginId) === handle) workers.delete(pluginId);
     },
 
     getWorker(pluginId: string): PluginWorkerHandle | undefined {
       return workers.get(pluginId);
+    },
+    async retireStartup(contextId: string) {
+      await Promise.all([...startupWorkers()].map(worker => worker.retireStartup?.(contextId)));
+    },
+    recoverStartupAcquisition(contextId: string, creationOperationId: string) {
+      for (const worker of startupWorkers()) worker.recoverStartupAcquisition?.(contextId, creationOperationId);
+    },
+    async drainStartup(contextId: string) {
+      await Promise.all([...startupWorkers()].map(worker => worker.drainStartup?.(contextId)));
     },
 
     isRunning(pluginId: string): boolean {
@@ -3839,8 +4656,16 @@ export function createPluginWorkerManager(
       return handle?.status === "running";
     },
 
+    listRunningWorkers(): PluginWorkerHandle[] {
+      return Array.from(workers.values()).filter((handle) => handle.status === "running");
+    },
+
     setProactiveCompanyScopes(pluginId: string, companyIds: readonly string[]): void {
       workers.get(pluginId)?.setProactiveCompanyScopes(companyIds);
+    },
+
+    markConfigPersisted(pluginId: string): void {
+      workers.get(pluginId)?.markConfigPersisted?.();
     },
 
     async stopAll(): Promise<void> {
@@ -3856,10 +4681,12 @@ export function createPluginWorkerManager(
             },
             "error stopping worker during shutdown",
           );
+        } finally {
+          retainStartupWorker(handle);
+          if (workers.get(handle.pluginId) === handle) workers.delete(handle.pluginId);
         }
       });
       await Promise.all(promises);
-      workers.clear();
     },
 
     diagnostics(): WorkerDiagnostics[] {
@@ -3872,14 +4699,36 @@ export function createPluginWorkerManager(
       params: HostToWorkerMethods[M][0],
       timeoutMs?: number,
       executeLogSink?: ExecuteLogSink,
+      onWorkerSettled?: () => void,
+      startupContextId?: string,
+      observeResult?: (result: HostToWorkerMethods[M][1]) => Promise<void>,
     ): Promise<HostToWorkerMethods[M][1]> {
       const handle = workers.get(pluginId);
+      if (!startupContextId && ["environmentReleaseLease", "environmentDestroyLease"].includes(method)) {
+        const cleanup = (params as { leaseMetadata?: { runnerTaskStartupCleanup?: { contextId?: unknown; requiresPreparationStop?: unknown } } }).leaseMetadata?.runnerTaskStartupCleanup;
+        if (typeof cleanup?.requiresPreparationStop === "boolean" && typeof cleanup.contextId === "string" && cleanup.contextId.trim()) startupContextId = cleanup.contextId.trim();
+      }
       if (!handle) {
+        onWorkerSettled?.();
         return Promise.reject(
-          new Error(`No worker registered for plugin "${pluginId}"`),
+          new PluginWorkerUnavailableError({ pluginId, workerStatus: null,
+            message: `No worker registered for plugin "${pluginId}"` }),
         );
       }
-      const result = handle.call(method, params, timeoutMs, executeLogSink);
+      let finishInspection: (() => void) | undefined;
+      if (method === "environmentInspectLease") {
+        if (activeInspections >= 2) {
+          onWorkerSettled?.();
+          return Promise.reject(new Error("Provider inspection concurrency limit reached"));
+        }
+        activeInspections += 1;
+        let finished = false;
+        finishInspection = () => { if (!finished) { finished = true; activeInspections -= 1; } };
+      }
+      // A caller timeout is not worker completion. Inspection capacity is
+      // released only by its actual reply, send failure, or worker exit.
+      const finish = onWorkerSettled ? () => { finishInspection?.(); onWorkerSettled(); } : finishInspection;
+      const result = handle.call(method, params, timeoutMs, executeLogSink, finish, startupContextId, observeResult);
       if (method === "configChanged") void result.then(() => {
         for (const listener of configApplied) {
           try { listener(); }
@@ -3893,7 +4742,8 @@ export function createPluginWorkerManager(
       const handle = workers.get(pluginId);
       if (!handle) {
         return Promise.reject(
-          new Error(`No worker registered for plugin "${pluginId}"`),
+          new PluginWorkerUnavailableError({ pluginId, workerStatus: null,
+            message: `No worker registered for plugin "${pluginId}"` }),
         );
       }
       return handle.openLoginPtySession(input);

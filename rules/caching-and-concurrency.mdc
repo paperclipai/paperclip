@@ -1,0 +1,86 @@
+---
+description: Verify live entrypoint reachability before refactoring, audit cross-module writers when caching, and preserve concealed-404 vs request-scope access semantics, promise settlement, and deterministic side effects under concurrency.
+globs: "ui/src/**,server/src/**"
+alwaysApply: false
+---
+
+# Caching, concurrency, and live reachability
+
+Applies to UI and server refactors under `ui/src/**` and `server/src/**` that
+modify existing code paths, extend cache lifetimes, or batch and parallelize
+operations. For UI query-factory, `LiveUpdatesProvider`, and `AbortSignal`
+mechanics see [`ui-page-data-and-assets.mdc`](ui-page-data-and-assets.mdc); for
+database batching, overlapped SQL read waves, and multi-instance server cache
+rules see [`server-query-performance.mdc`](server-query-performance.mdc).
+
+## Requirements
+
+1. **Trace from a live entrypoint before changing behavior.**
+   - Confirm that the target route, service method, worker, component, or hook
+     is reachable from an active API router mount, server startup/worker
+     entrypoint, or live UI route before refactoring or optimizing it.
+   - Do not modify retired or unmounted code paths as if they were live; target
+     the active entrypoint instead (and remove dead paths when cleanup is in
+     scope).
+
+2. **Audit cross-module writers before extending cache lifetimes.**
+   - Before adding a cache or lengthening a freshness window, search across
+     sibling modules (such as plugin, permission, membership, or settings
+     lifecycle mutations) for every writer that can change the underlying data,
+     not only mutations in the reading file.
+   - Ensure every mutating path invalidates affected cache keys or prefixes
+     directly, or remains covered by the bounded refresh mechanisms required by
+     [`ui-page-data-and-assets.mdc`](ui-page-data-and-assets.mdc) and
+     [`server-query-performance.mdc`](server-query-performance.mdc).
+
+3. **Preserve access-denial contracts, promise settlement, and deterministic side effects.**
+   - Parallelizing or batching work must preserve existing authorization and
+     existence-concealment contracts (`server/src/routes/authz.ts`):
+     - When company scope comes from request input (`:companyId`), enforce `401`
+       and `403` scope/permission gates before broad collection, count, or
+       enrichment reads.
+     - When looking up a resource by ID, fold company access into the existence
+       gate (`getAccessibleResource` / `hasCompanyAccess`) so missing and
+       cross-company resources return the same concealed `404` without revealing
+       whether the ID exists in another company.
+   - Never start a promise before an early `return` or `throw` and leave it
+     unawaited without a rejection handler. Pass concurrent fail-fast work
+     directly to `await Promise.all(...)` (which handles every input promise),
+     or use `Promise.allSettled(...)` when multiple outcomes must be inspected
+     to enforce explicit error precedence.
+   - When replacing sequential loops with `Map`/`Set` diffs or concurrent waves,
+     sort persisted writes, emitted activity or event logs, and returned
+     collections by a stable key rather than relying on hash-iteration or
+     completion order.
+
+## Examples
+
+- **Cross-module invalidation:** Extending a connection query's `staleTime`
+  requires invalidating its query-key prefix from sibling plugin
+  install/enable/disable mutations so newly enabled providers appear
+  immediately.
+- **Access semantics & deterministic batching:** Enforcing request-scoped
+  permission checks before running table/count queries avoids unauthorized work,
+  using `getAccessibleResource` on by-ID routes preserves concealed `404`
+  responses across companies, and sorting a `Map` diff by stable IDs before
+  writing `activity_log` entries keeps audit event order deterministic.
+
+## Exceptions
+
+- Immutable data addressed by content digest or write-once identifier after
+  creation does not require cross-module invalidation wiring.
+- Internal intermediate sets consumed solely by order-independent aggregates
+  (`COUNT`, `SUM`) or followed immediately by an explicit sort do not need
+  extra sorting.
+
+## Review criteria
+
+- Flag refactors or optimizations applied only to unmounted UI components or
+  unreachable server helpers rather than the active route or entrypoint.
+- Flag new or lengthened caches that omit invalidation from sibling-module
+  mutations capable of changing the cached resource.
+- Flag concurrent or batched rewrites that turn concealed by-ID `404` checks
+  into cross-tenant `403` existence oracles, run broad unauthorized reads before
+  request-scoped `401`/`403` gates, abandon pre-started promises before an early
+  exit without a rejection handler, or emit side effects and results in
+  non-deterministic order.

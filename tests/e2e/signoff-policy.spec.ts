@@ -239,9 +239,13 @@ async function invokeHeartbeat(
         if (
           typeof recentRun.id === "string" &&
           recentRun.agentId === agentId &&
-          (context.issueId === issueId || context.taskId === issueId)
+          (context.issueId === issueId || context.taskId === issueId) &&
+          ["queued", "running", "succeeded"].includes(recentRun.status)
         ) {
-          return recentRun.id;
+          // A prior signoff stage can leave a cancelled run in recent history.
+          // Re-read a viable candidate: it may have settled since the list read.
+          const verified = await fetchVerifiedRun(board, recentRun.id, agentId, issueId);
+          if (verified && ["queued", "running", "succeeded"].includes(verified.status)) return verified.id;
         }
       }
     }
@@ -327,8 +331,6 @@ async function retryAgentPatchWithCurrentLockOnConflict(
 }
 
 /**
- * PATCH an issue as an agent, using a freshly invoked heartbeat run.
- *
  * Invoking a heartbeat starts a background run that races this PATCH for the
  * issue's run-lock: the background run may check the issue out (flipping it to
  * `in_progress` under its own run id) a moment before — or after — this PATCH
@@ -356,7 +358,13 @@ async function agentPatch(
     maxBackoffMs = 500,
   }: { maxAttempts?: number; backoffMs?: number; maxBackoffMs?: number } = {},
 ) {
-  const runId = await invokeHeartbeat(board, agent.agentId, issueId);
+  const lock = await getIssueRunLockState(board, issueId);
+  const assignedRun = lock.assigneeAgentId === agent.agentId
+    ? await fetchVerifiedRun(board, lock.checkoutRunId ?? lock.executionRunId, agent.agentId, issueId)
+    : null;
+  const runId = assignedRun && ["queued", "running", "succeeded"].includes(assignedRun.status)
+    ? assignedRun.id
+    : await invokeHeartbeat(board, agent.agentId, issueId);
   // The fixture process only prints "done". Let its startup and cleanup settle
   // before a simulated decision reassigns the issue and cancels that process.
   await waitForFixtureRun(board, agent.agentId, issueId, runId);
@@ -550,15 +558,47 @@ async function createIssueWithPolicy(ctx: TestContext, title: string, stages?: u
   return issue;
 }
 
+test("a deferred signoff wake ignores cancelled history from an earlier stage", async () => {
+  const actingAgent = "executor";
+  const issueId = "returning-task";
+  const json = (body: unknown) => ({ ok: () => true, json: async () => body });
+  const reads: string[] = [];
+  let wakes = 0;
+  const board = {
+    post: async (url: string) => {
+      expect(url).toBe(`${BASE_URL}/api/agents/${actingAgent}/wakeup`);
+      wakes++;
+      return json({ reason: "issue_execution_deferred", executionRunId: "reviewer-turn", executionAgentId: "reviewer" });
+    },
+    get: async (url: string) => {
+      reads.push(url);
+      if (url === `${BASE_URL}/api/heartbeat-runs/reviewer-turn`) return json({ status: "succeeded" });
+      if (url === `${BASE_URL}/api/issues/${issueId}`) return json({ companyId: "company", assigneeAgentId: actingAgent });
+      if (url === `${BASE_URL}/api/companies/company/heartbeat-runs?agentId=${actingAgent}&limit=20`) return json([
+        { id: "cancelled-earlier-stage", agentId: actingAgent, status: "cancelled", errorCode: "issue_assignee_changed", contextSnapshot: { issueId } },
+        { id: "current-executor-turn", agentId: actingAgent, status: "running", contextSnapshot: { issueId } },
+      ]);
+      if (url === `${BASE_URL}/api/heartbeat-runs/current-executor-turn`) return json({
+        id: "current-executor-turn", agentId: actingAgent, status: "running", contextSnapshot: { issueId },
+      });
+      throw new Error(`Unexpected fixture read: ${url}`);
+    },
+  } as unknown as APIRequestContext;
+  expect(await invokeHeartbeat(board, actingAgent, issueId)).toBe("current-executor-turn");
+  expect(wakes).toBe(1);
+  expect(reads).toContain(`${BASE_URL}/api/heartbeat-runs/current-executor-turn`);
+  expect(reads).toContain(`${BASE_URL}/api/companies/company/heartbeat-runs?agentId=${actingAgent}&limit=20`);
+});
+
 test.describe("Signoff execution policy", () => {
   let ctx: TestContext;
 
-  test.beforeAll(async () => {
+  test.beforeEach(async () => {
     const boardRequest = await pwRequest.newContext({ baseURL: BASE_URL });
     ctx = await setupCompany(boardRequest);
   });
 
-  test.afterAll(async () => {
+  test.afterEach(async () => {
     if (!ctx) return;
     const board = ctx.boardRequest;
 
@@ -591,6 +631,12 @@ test.describe("Signoff execution policy", () => {
     expect(issue.executionPolicy.stages[0].type).toBe("review");
     expect(issue.executionPolicy.stages[1].type).toBe("approval");
 
+    await page.route("**/api/workspace-preferences/me", route => route.fulfill({ json: {
+      userId: "local-board", coordinatorWorkspaceEnabled: false, updatedAt: null,
+    } }));
+    await page.goto(`/${ctx.companyPrefix}/issues/${issue.identifier}`);
+    await expect(page.getByRole("heading", { name: issue.title, exact: true })).toBeVisible();
+
     // Step 1: Executor marks done → should route to reviewer
     const step1Res = await agentCheckoutAndPatch(
       ctx.boardRequest, ctx.executor, issueId, ["in_progress"],
@@ -609,8 +655,6 @@ test.describe("Signoff execution policy", () => {
       agentId: ctx.executor.agentId,
     });
 
-    // Step 2: Navigate to issue in UI and verify execution label
-    await page.goto(`/${ctx.companyPrefix}/issues/${issue.identifier}`);
     await expect(page.locator("text=Review pending")).toBeVisible({ timeout: 10_000 });
 
     // Step 3: Reviewer approves → should route to approver
@@ -628,7 +672,6 @@ test.describe("Signoff execution policy", () => {
     expect(step3Issue.executionState.completedStageIds).toHaveLength(1);
 
     // Step 4: Verify UI shows approval pending
-    await page.reload();
     await expect(page.locator("text=Approval pending")).toBeVisible({ timeout: 10_000 });
 
     // Step 5: Approver approves → should complete

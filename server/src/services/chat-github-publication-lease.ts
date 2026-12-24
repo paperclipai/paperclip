@@ -2,6 +2,31 @@ import { randomUUID } from "node:crypto";
 import { and, eq, gt, lte, sql } from "drizzle-orm";
 import { chatEndpointLeases, type Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { traceGitHubPublication } from "./chat-github-publication-tracing.js";
+import { preparedStatement } from "./prepared-statements.js";
+
+const claimGitHubPublicationLeaseStatement = preparedStatement((db) => {
+  const expiresAt = sql`now() + interval '90 seconds'`;
+  return db
+    .insert(chatEndpointLeases)
+    .values({
+      companyId: sql.placeholder("companyId"),
+      endpointId: sql.placeholder("endpointId"),
+      leaseKey: sql.placeholder("leaseKey"),
+      token: sql.placeholder("token"),
+      expiresAt,
+    })
+    .onConflictDoUpdate({
+      target: [chatEndpointLeases.endpointId, chatEndpointLeases.leaseKey],
+      set: { token: sql`${sql.placeholder("token")}`, expiresAt, updatedAt: sql`now()` },
+      setWhere: and(
+        eq(chatEndpointLeases.companyId, sql.placeholder("companyId")),
+        lte(chatEndpointLeases.expiresAt, sql`now()`),
+      ),
+    })
+    .returning({ id: chatEndpointLeases.id })
+    .prepare("chat_github_publication_lease_claim");
+});
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 const TTL_SECONDS = 90;
@@ -33,24 +58,14 @@ export async function withGitHubPublicationLease<T>(
   const token = randomUUID();
   const leaseKey = `github-publication:${scope.repositoryId}:${scope.number}`;
   const expiresAt = sql`now() + interval '90 seconds'`;
-  const [claimed] = await db
-    .insert(chatEndpointLeases)
-    .values({
+  const [claimed] = await traceGitHubPublication("lease.claim", async () =>
+    claimGitHubPublicationLeaseStatement(db).execute({
       companyId: scope.companyId,
       endpointId: scope.endpointId,
       leaseKey,
       token,
-      expiresAt,
-    })
-    .onConflictDoUpdate({
-      target: [chatEndpointLeases.endpointId, chatEndpointLeases.leaseKey],
-      set: { token, expiresAt, updatedAt: sql`now()` },
-      setWhere: and(
-        eq(chatEndpointLeases.companyId, scope.companyId),
-        lte(chatEndpointLeases.expiresAt, sql`now()`),
-      ),
-    })
-    .returning({ id: chatEndpointLeases.id });
+    }),
+  );
   if (!claimed) return;
 
   const controller = new AbortController();
@@ -114,9 +129,12 @@ export async function withGitHubPublicationLease<T>(
   } finally {
     clearInterval(timer);
     await renewal;
-    await db.transaction(async tx => {
+    await traceGitHubPublication("lease.release", () => db.transaction(async tx => {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubReviewChecks, JSON.stringify(scope));
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubPublications);
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubTerminalResponses, JSON.stringify(scope));
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatGitHubAcknowledgements, JSON.stringify(scope));
       await tx.delete(chatEndpointLeases).where(and(eq(chatEndpointLeases.id, claimed.id), eq(chatEndpointLeases.token, token)));
-    });
+    }));
   }
 }

@@ -1,10 +1,12 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Db } from "@paperclipai/db";
+import { companies, type Db } from "@paperclipai/db";
+import { eq } from "drizzle-orm";
 import type {
   CatalogManifest,
   CatalogTeam,
+  CatalogTeamInstallResult as SharedCatalogTeamInstallResult,
   CatalogTeamFileKind,
   CatalogTeamKind,
   CatalogTeamSkillRequirement,
@@ -105,6 +107,7 @@ export interface CatalogTeamImportPreviewResult {
 }
 
 export interface CatalogTeamInstallResult {
+  resourceLinks: SharedCatalogTeamInstallResult["resourceLinks"];
   team: CatalogTeam;
   portabilityImport: CompanyPortabilityImportResult;
   skillPreparations: CatalogTeamSkillPreparation[];
@@ -628,6 +631,13 @@ export function collectCatalogTeamSkillPreparations(
       continue;
     }
 
+    if (requirement.type === "skills_sh") {
+      const reason = `skills.sh skill source "${requirement.ref}" is not supported. Use a GitHub URL, HTTPS URL, or local path instead.`;
+      preparations.push(preparation(requirement, "blocked", reason));
+      errors.push(reason);
+      continue;
+    }
+
     if (!sourcePolicy.allowExternalSources) {
       const reason = `External skill source "${requirement.ref}" requires explicit source policy approval.`;
       preparations.push(preparation(requirement, "blocked", reason));
@@ -635,14 +645,14 @@ export function collectCatalogTeamSkillPreparations(
       continue;
     }
 
-    if (team.kind === "bundled" && (requirement.type === "github" || requirement.type === "skills_sh") && !isPinnedSourceRef(requirement.sourceRef)) {
+    if (team.kind === "bundled" && requirement.type === "github" && !isPinnedSourceRef(requirement.sourceRef)) {
       const reason = `Bundled catalog team external skill source "${requirement.ref}" must be pinned to a commit.`;
       preparations.push(preparation(requirement, "blocked", reason));
       errors.push(reason);
       continue;
     }
 
-    if (team.kind === "optional" && (requirement.type === "github" || requirement.type === "skills_sh") && !isPinnedSourceRef(requirement.sourceRef)) {
+    if (team.kind === "optional" && requirement.type === "github" && !isPinnedSourceRef(requirement.sourceRef)) {
       const reason = `Optional catalog team external skill source "${requirement.ref}" is not pinned to a commit.`;
       if (!sourcePolicy.allowUnpinnedOptionalSources) {
         preparations.push(preparation(requirement, "blocked", reason));
@@ -904,6 +914,8 @@ export function teamsCatalogService(db: Db) {
     catalogRef: string,
     options: CatalogTeamImportOptions = {},
   ): Promise<CatalogTeamInstallResult> {
+    const [company] = await db.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId)).limit(1);
+    if (!company) throw notFound("Company not found");
     const prepared = await prepareCatalogTeamSource(companyId, catalogRef, options);
     if (prepared.errors.length > 0) {
       throw unprocessable(`Catalog team source preparation failed: ${prepared.errors.join("; ")}`);
@@ -957,6 +969,14 @@ export function teamsCatalogService(db: Db) {
     return {
       team: prepared.team,
       portabilityImport: result,
+      resourceLinks: [
+        ...result.agents.flatMap(agent => agent.id ? [{ kind: "agent" as const, id: agent.id, name: agent.name,
+          href: `/${encodeURIComponent(company.issuePrefix)}/agents/${encodeURIComponent(agent.id)}` }] : []),
+        ...result.projects.flatMap(project => project.id ? [{ kind: "project" as const, id: project.id, name: project.name,
+          href: `/${encodeURIComponent(company.issuePrefix)}/projects/${encodeURIComponent(project.id)}` }] : []),
+        ...(result.routines ?? []).flatMap(routine => routine.id ? [{ kind: "routine" as const, id: routine.id, name: routine.title,
+          href: `/${encodeURIComponent(company.issuePrefix)}/routines/${encodeURIComponent(routine.id)}` }] : []),
+      ],
       skillPreparations: prepared.skillPreparations,
       warnings: result.warnings,
     };

@@ -114,6 +114,16 @@ function diffIssueSummaries(
 }
 
 export function issueReferenceService(db: Db) {
+  const plainNewComments = new Set<string>();
+
+  function noteNewPlainComment(commentId: string) {
+    if (plainNewComments.size >= 256) {
+      const oldest = plainNewComments.values().next().value;
+      if (oldest !== undefined) plainNewComments.delete(oldest);
+    }
+    plainNewComments.add(commentId);
+  }
+
   async function replaceSourceMentions(
     input: {
       companyId: string;
@@ -174,8 +184,8 @@ export function issueReferenceService(db: Db) {
     }
   }
 
-  async function issueById(issueId: string, dbOrTx: any = db) {
-    return dbOrTx
+  async function issueById(issueId: string, dbOrTx: any = db, lock = false) {
+    const query = dbOrTx
       .select({
         id: issues.id,
         companyId: issues.companyId,
@@ -183,13 +193,14 @@ export function issueReferenceService(db: Db) {
         description: issues.description,
       })
       .from(issues)
-      .where(eq(issues.id, issueId))
+      .where(eq(issues.id, issueId));
+    return (lock ? query.for("no key update") : query)
       .then((rows: Array<{ id: string; companyId: string; title: string; description: string | null }>) => rows[0] ?? null);
   }
 
   async function syncIssue(issueId: string, dbOrTx: any = db) {
     const runSync = async (tx: any) => {
-      const issue = await issueById(issueId, tx);
+      const issue = await issueById(issueId, tx, true);
       if (!issue) throw notFound("Issue not found");
 
       await replaceSourceMentions({
@@ -215,6 +226,7 @@ export function issueReferenceService(db: Db) {
   }
 
   async function syncComment(commentId: string, dbOrTx: any = db) {
+    if (plainNewComments.delete(commentId)) return;
     const comment = await dbOrTx
       .select({
         id: issueComments.id,
@@ -342,8 +354,12 @@ export function issueReferenceService(db: Db) {
     }
   }
 
-  async function listIssueReferenceSummary(issueId: string, dbOrTx: any = db): Promise<IssueRelatedWorkSummary> {
-      const issue = await issueById(issueId, dbOrTx);
+  async function listIssueReferenceSummary(
+    issueId: string,
+    dbOrTx: any = db,
+    known?: { companyId: string },
+  ): Promise<IssueRelatedWorkSummary> {
+      const issue = known ? { id: issueId, companyId: known.companyId } : await issueById(issueId, dbOrTx);
       if (!issue) throw notFound("Issue not found");
 
       const [outboundRows, inboundRows] = await Promise.all([
@@ -431,6 +447,7 @@ export function issueReferenceService(db: Db) {
   }
 
   return {
+    noteNewPlainComment,
     syncIssue,
     syncComment,
     syncAnnotationComment,

@@ -5,14 +5,15 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readPaperclipSkillSyncPreference, writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
-import { and, desc, eq, ne } from "drizzle-orm";
+import { and, desc, eq, inArray, ne } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, builtInManagedResources, companies, issueThreadInteractions, issues, routines, routineTriggers } from "@paperclipai/db";
-import { agentHarnessType, agentRunner, syncRoutineVariablesWithTemplate, type AgentRunnerChoice } from "@paperclipai/shared";
+import { activityLog, agents, builtInManagedResources, companies, issueThreadInteractions, issues, routines, routineTriggers, fileStorageDb } from "@paperclipai/db";
+import { agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, syncRoutineVariablesWithTemplate, type AgentRunnerChoice } from "@paperclipai/shared";
 import type { Agent, Approval, CompanySkill, PermissionKey, Routine, RoutineTrigger, RoutineVariable } from "@paperclipai/shared";
 import { conflict, HttpError, notFound, unprocessable } from "../errors.js";
 import { logActivity } from "./activity-log.js";
 import { adoptAgentFiles, agentFilePath, fileHash, readAgentFile, snapshotAgentFiles } from "./agent-file-store.js";
+import { invalidateAgentFileProjection, persistDurableAgentFiles } from "./agent-file-durability.js";
 import { assertInstructionPathSafe, instructionBytes, materializeInstructionBytes } from "./agent-instruction-files.js";
 import { agentInstructionRevisionService } from "./agent-instruction-revisions.js";
 import type { AuthorizationActor } from "./authorization.js";
@@ -186,35 +187,6 @@ const FALLBACK_REFLECTION_COACH_SKILL = [
   "",
 ].join("\n");
 
-const FALLBACK_SUMMARIZER_INSTRUCTIONS = [
-  "You are Summarizer, a built-in reporting agent at Paperclip.",
-  "",
-  "Turn the current state of a Paperclip scope (project, workspaces overview, project workspace, or execution workspace) into a short, honest, human-readable Markdown summary and write it back to that scope's summary slot as a new revision. Use the `summarize-status` skill as your operating procedure.",
-  "",
-  "Read-and-report only: never change issues, workspaces, or code. Cite issue identifiers, never fabricate status, keep every read company-scoped, and run on the low-cost model profile lane by default.",
-  "",
-].join("\n");
-
-const FALLBACK_SUMMARIZER_ROUTINE = [
-  "Regenerate summary slots whose scope has changed since their last revision.",
-  "",
-  "Paused by default; spends no tokens until an operator enables the schedule or runs it manually. Read-and-report only — the only write is the summary revision.",
-  "",
-].join("\n");
-
-const FALLBACK_SUMMARIZER_SKILL = [
-  "---",
-  "name: summarize-status",
-  "description: Write a short, colloquial summary for a Paperclip summary slot: open with the 1–3 specific, concrete actions the reader needs to take right now to unblock the work, then a brief plain-language status, streaming progress as it works.",
-  "key: paperclipai/bundled/paperclip-operations/summarize-status",
-  "---",
-  "",
-  "# Summarize status",
-  "",
-  "Turn a Paperclip scope's current state into a short, colloquial Markdown summary and write it back to the scope's summary slot. Open with the 1–3 specific, concrete, actionable items the reader should do right now to unblock the work — each saying what to do and why it's the thing holding up progress, with an inline link — then a brief plain-prose status of where things stand, written for a reader who has not memorized issue ids or threads. Read whatever issues you need to understand the state, then focus on what's most important; never a task list or a dump of issue links. If genuinely nothing needs the reader, say so plainly in one line and name the next thing worth watching. Post the first `STATUS:` line immediately from the first task in context, keep streaming `STATUS:` lines while working, and emit the final Markdown between the summary-draft sentinels before the slot write. Read-and-report only; never fabricate status.",
-  "",
-].join("\n");
-
 const warnedBuiltInTextFallbacks = new Set<string>();
 const warnedBuiltInTextReadErrors = new Set<string>();
 
@@ -289,33 +261,14 @@ const REFLECTION_COACH_SKILL = readBuiltInTextWithFallback(
   FALLBACK_REFLECTION_COACH_SKILL,
 );
 
-const SUMMARIZER_INSTRUCTIONS = readBuiltInText("summarizer/AGENTS.md", FALLBACK_SUMMARIZER_INSTRUCTIONS);
-const SUMMARIZER_ROUTINE = readBuiltInText(
-  "summarizer/routines/refresh-stale-summaries.md",
-  FALLBACK_SUMMARIZER_ROUTINE,
-);
-const SUMMARIZER_SKILL = readBuiltInTextWithFallback(
-  "summarizer/SKILL.md",
-  [
-    path.resolve(
-      moduleDir,
-      "../../../packages/skills-catalog/catalog/bundled/paperclip-operations/summarize-status/SKILL.md",
-    ),
-    ...(skillsCatalogRoot
-      ? [path.join(skillsCatalogRoot, "catalog/bundled/paperclip-operations/summarize-status/SKILL.md")]
-      : []),
-  ],
-  FALLBACK_SUMMARIZER_SKILL,
-);
-
 const DEFINITIONS = validateBuiltInAgentDefinitions([
   {
     key: "briefs",
     displayName: "Briefs Agent",
     featureKeys: ["briefs"],
-    shortPurpose: "Prepares concise operational briefs for the board and agent company.",
+    shortPurpose: "Prepares concise operational briefs for users and agents in the organization.",
     defaultInstructions:
-      "You are Paperclip's built-in Briefs agent. Produce concise, sourced operational briefs that help the board understand current company work, risks, and next actions.",
+      "You are Paperclip's built-in Briefs agent. Produce concise, sourced operational briefs that help users understand current company work, risks, and next actions.",
     defaultRole: "general",
     allowedAdapterTypes: ["codex_local", "claude_local", "gemini_local", "opencode_local", "process"],
     defaultBudgetMonthlyCents: 0,
@@ -398,77 +351,6 @@ const DEFINITIONS = validateBuiltInAgentDefinitions([
             label: "Weekly reflection review",
             enabled: false,
             cronExpression: "0 9 * * 1",
-            timezone: "UTC",
-          },
-        ],
-      },
-    },
-  },
-  {
-    key: "summarizer",
-    displayName: "Summarizer",
-    featureKeys: ["summarizer"],
-    shortPurpose:
-      "Writes short, human-readable Markdown status summaries into project, workspaces-overview, project-workspace, and execution-workspace summary slots on demand.",
-    defaultInstructions: SUMMARIZER_INSTRUCTIONS,
-    defaultRole: "general",
-    defaultTitle: "Summarizer",
-    defaultIcon: "sparkles",
-    defaultPermissions: {
-      canCreateAgents: false,
-      canCreateSkills: false,
-    },
-    defaultStatus: "paused",
-    defaultManager: "single_root_agent",
-    allowedAdapterTypes: ["claude_local", "codex_local", "gemini_local", "opencode_local", "process"],
-    defaultAdapterType: "claude_local",
-    defaultAdapterConfig: {
-      model: "claude-haiku-4-5",
-    },
-    defaultBudgetMonthlyCents: 0,
-    bundle: {
-      stockVersion: "2026-08-02",
-      instructions: {
-        entryFile: "AGENTS.md",
-        files: {
-          "AGENTS.md": SUMMARIZER_INSTRUCTIONS,
-        },
-      },
-      skill: {
-        skillKey: "summarize-status",
-        displayName: "Summarize status",
-        slug: "summarize-status",
-        canonicalKey: "paperclipai/bundled/paperclip-operations/summarize-status",
-        files: {
-          "summarize-status/SKILL.md": SUMMARIZER_SKILL,
-        },
-      },
-      routine: {
-        routineKey: "refresh-stale-summaries",
-        title: "Refresh stale summary slots",
-        description: SUMMARIZER_ROUTINE,
-        status: "paused",
-        priority: "medium",
-        concurrencyPolicy: "coalesce_if_active",
-        catchUpPolicy: "skip_missed",
-        variables: [
-          { name: "staleAfterHours", label: "Refresh slots older than (hours)", type: "number", defaultValue: 24, required: true, options: [] },
-          { name: "maxSlots", label: "Max slots to refresh per run", type: "number", defaultValue: 10, required: true, options: [] },
-          {
-            name: "scopeKinds",
-            label: "Scope kinds to include",
-            type: "select",
-            defaultValue: "all",
-            required: true,
-            options: ["all", "project", "workspaces_overview", "project_workspace", "execution_workspace"],
-          },
-        ],
-        triggers: [
-          {
-            kind: "schedule",
-            label: "Daily stale-summary refresh",
-            enabled: false,
-            cronExpression: "0 8 * * *",
             timezone: "UTC",
           },
         ],
@@ -809,7 +691,7 @@ function isBuiltInAgentMarkerConflict(error: unknown): boolean {
 
 export function builtInAgentService(db: Db) {
   const agentSvc = agentService(db);
-  const agentSvcLifecycle = createAgentLifecycle(db);
+  const agentSvcLifecycle = () => createAgentLifecycle(db);
   const accessSvc = accessService(db);
   const approvalSvc = approvalService(db);
   const instructionsSvc = agentInstructionsService(db);
@@ -994,7 +876,7 @@ export function builtInAgentService(db: Db) {
       // Persist only the pending operation's baseline hashes before touching
       // files. If a write or DB commit fails, the next reconciliation can accept
       // already-applied bytes and retry. This is not instruction revision history.
-      const prepared = await db.transaction(async (tx) => {
+      const prepared = await fileStorageDb(db).transaction(async (tx) => {
         const [current] = await tx.select().from(agents).where(and(eq(agents.companyId, agent.companyId), eq(agents.id, agent.id))).for("update");
         if (!current) throw notFound("Built-in agent not found");
         if (agentInstructionsBundleMode(current) !== "managed") return false;
@@ -1024,7 +906,7 @@ export function builtInAgentService(db: Db) {
         } else {
           const previousFiles: Record<string, string | null> = {};
           for (const file of previousPaths) {
-            try { previousFiles[file] = (await instructionsSvc.readFile(current, file)).content; }
+            try { previousFiles[file] = (await readAgentFile(root, agentFilePath(file)))?.toString("utf8") ?? null; }
             catch { previousFiles[file] = null; }
           }
           if (stockHash(previousFiles) !== latest.stockHash) return false;
@@ -1044,7 +926,7 @@ export function builtInAgentService(db: Db) {
         return true;
       });
       if (!prepared) return currentState;
-      return db.transaction(async (tx) => {
+      return fileStorageDb(db).transaction(async (tx) => {
         const [current] = await tx.select().from(agents).where(and(eq(agents.companyId, agent.companyId), eq(agents.id, agent.id))).for("update");
         if (!current) throw notFound("Built-in agent not found");
         if (agentInstructionsBundleMode(current) !== "managed") return currentState;
@@ -1061,10 +943,12 @@ export function builtInAgentService(db: Db) {
           const nextHash = incoming[file] ? fileHash(incoming[file]) : null;
           if (hash !== baseHash && hash !== nextHash) return currentState;
         }
+        await invalidateAgentFileProjection(root);
         for (const [file, bytes] of Object.entries(incoming)) await materializeInstructionBytes(root, file, bytes);
         for (const file of Object.keys(pending.baseHashes)) {
           if (!(file in incoming)) await fs.rm(await assertInstructionPathSafe(root, file), { force: true });
         }
+        await persistDurableAgentFiles(tx, current, root);
         await upsertManagedResourceBinding({ companyId: agent.companyId, bundleKey: definition.key,
           resourceKind: "instructions", resourceKey: "AGENTS.md", resourceId: agent.id,
           stockVersion: bundle.stockVersion, stockHash: stock,
@@ -1409,14 +1293,14 @@ export function builtInAgentService(db: Db) {
 
   async function ensureBuiltInAgentAssignable(agent: Agent) {
     if (agent.status !== "paused" || ["preparing", "verifying", "resuming"].includes(agent.lifecycleState ?? "")) return agent;
-    const resumed = await agentSvcLifecycle.resumeAgent(agent.id);
+    const resumed = await agentSvcLifecycle().resumeAgent(agent.id);
     if (!resumed) throw notFound("Built-in agent not found");
     return resumed as Agent;
   }
 
   async function createOrResetRoutine(agent: Agent, definition: BuiltInAgentDefinition, existing: Routine | null, mode: "reconcile" | "reset") {
     const routine = definition.bundle!.routine;
-    const actor = { agentId: null, userId: "built-in-bundles" };
+    const actor = { agentId: null, userId: "built-in-bundles", requester: null };
     const nextRoutine = existing
       ? await routineSvc.update(existing.id, {
         title: routine.title,
@@ -1669,7 +1553,7 @@ export function builtInAgentService(db: Db) {
     const [keep, ...duplicates] = markedRows;
     for (const duplicate of duplicates) {
       const openApproval = await approvalSvc.findOpenHireApprovalForAgent(companyId, duplicate.id);
-      await agentSvcLifecycle.terminateAgent(duplicate.id);
+      await agentSvcLifecycle().terminateAgent(duplicate.id);
       if (openApproval) {
         await approvalSvc.cancel(
           openApproval.id,
@@ -1729,7 +1613,7 @@ export function builtInAgentService(db: Db) {
     companyId: string,
     key: string,
     input: BuiltInAgentProvisionInput = {},
-    options: { isRaceRetry?: boolean; createdByUserId?: string | null } = {},
+    options: { isRaceRetry?: boolean; createdByUserId?: string | null; createdByAgentId?: string | null } = {},
   ) {
     const definition = requireBuiltInAgentDefinition(key);
     await ensureCompany(companyId);
@@ -1761,11 +1645,12 @@ export function builtInAgentService(db: Db) {
         const adapterType = resolvedInput.adapterType ?? existing.adapterType;
         const adapterConfig = resolvedInput.adapterConfig ?? existing.adapterConfig;
         assertAdapterAllowed(definition, adapterType, adapterConfig);
-        const sameCodexHarness = agentHarnessType(adapterType, adapterConfig) === "codex_local"
-          && agentHarnessType(existing.adapterType, existing.adapterConfig) === "codex_local";
-        const runner = resolvedInput.runner ?? (sameCodexHarness && existing.metadata?.paperclipBuiltInSetupRequired !== true
+        const selectedHarness = agentHarnessType(adapterType, adapterConfig);
+        const sameQualifiedHarness = Boolean(paperclipRunnerProfileForHarness(selectedHarness))
+          && agentHarnessType(existing.adapterType, existing.adapterConfig) === selectedHarness;
+        const runner = resolvedInput.runner ?? (sameQualifiedHarness && existing.metadata?.paperclipBuiltInSetupRequired !== true
           ? agentRunner(existing.adapterType) : undefined);
-        const retainedNative = sameCodexHarness && runner === "paperclip" && existing.adapterType === "paperclip_runner";
+        const retainedNative = sameQualifiedHarness && runner === "paperclip" && existing.adapterType === "paperclip_runner";
         const resolvedAdapterConfig = { ...adapterConfig };
         if (retainedNative) {
           for (const field of ["provider", "acpxAgent", "acpxMode"]) {
@@ -1796,7 +1681,7 @@ export function builtInAgentService(db: Db) {
       }
       const updated = await agentSvc.update(existing.id, patch, {
         allowBuiltInAgentMetadata: true,
-        recordRevision: { source: "built-in-agent:ensure" },
+        recordRevision: { source: "built-in-agent:ensure", createdByUserId: options.createdByUserId, createdByAgentId: options.createdByAgentId },
       });
       if (!updated) throw notFound("Built-in agent not found");
       if (existingPendingApproval) {
@@ -1812,7 +1697,7 @@ export function builtInAgentService(db: Db) {
       : null;
     let created: Agent;
     try {
-      created = await agentSvcLifecycle.requestHire(companyId, {
+      created = await agentSvcLifecycle().requestHire(companyId, {
         ...definitionPatch(definition, resolvedInput),
         status: definition.defaultStatus ?? "idle",
         pauseReason: definition.defaultStatus === "paused"
@@ -1831,13 +1716,14 @@ export function builtInAgentService(db: Db) {
         permissions: definition.defaultPermissions ?? {},
         spentMonthlyCents: 0,
         lastHeartbeatAt: null,
-      }, { allowBuiltInAgentMetadata: true, createdByUserId: options.createdByUserId ?? null }) as Agent;
+      }, { allowBuiltInAgentMetadata: true, createdByUserId: options.createdByUserId ?? null,
+        ...(options.createdByUserId && resolvedInput.budgetMonthlyCents ? { initialBudgetPolicyUserId: options.createdByUserId } : {}) }) as Agent;
     } catch (error) {
       // Lost the provisioning race: a concurrent writer inserted the row first
       // and the partial unique index rejected ours. Re-run once; the winning
       // row now exists, so we take the update path instead of inserting again.
       if (!options.isRaceRetry && isBuiltInAgentMarkerConflict(error)) {
-        return ensure(companyId, key, input, { isRaceRetry: true, createdByUserId: options.createdByUserId });
+        return ensure(companyId, key, input, { isRaceRetry: true, createdByUserId: options.createdByUserId, createdByAgentId: options.createdByAgentId });
       }
       throw error;
     }
@@ -1870,7 +1756,7 @@ export function builtInAgentService(db: Db) {
     const definition = requireBuiltInAgentDefinition(key);
     const company = await ensureCompany(companyId);
     if (!company.requireBoardApprovalForNewAgents) {
-      return { state: await ensure(companyId, key, input, { createdByUserId: actor.requestedByUserId ?? null }), approval: null };
+      return { state: await ensure(companyId, key, input, { createdByUserId: actor.requestedByUserId ?? null, createdByAgentId: actor.requestedByAgentId ?? null }), approval: null };
     }
     await assertKnownBuiltInAgentModel(definition, input);
 
@@ -1878,7 +1764,7 @@ export function builtInAgentService(db: Db) {
     if (existing) {
       if (existing.status === "pending_approval") {
         if (hasProvisionSetupInput(input)) {
-          throw conflict("Built-in agent setup is already pending board approval.", {
+          throw conflict("Built-in agent setup is already pending approval.", {
             code: "built_in_agent_pending_approval",
             key: definition.key,
             agentId: existing.id,
@@ -1902,13 +1788,13 @@ export function builtInAgentService(db: Db) {
       // it does when board approval is not required, instead of dead-ending on a
       // fresh board-approval requirement the operator can never satisfy.
       if (providesAdapterSetup && (existing.metadata?.paperclipBuiltInSetupRequired === true || !hasCompleteAdapterConfig(existing.adapterType, existing.adapterConfig))) {
-        return { state: await ensure(companyId, key, input), approval: null };
+        return { state: await ensure(companyId, key, input, { createdByUserId: actor.requestedByUserId ?? null, createdByAgentId: actor.requestedByAgentId ?? null }), approval: null };
       }
 
       // Changing the adapter of an already-configured (`ready`/`paused`)
       // built-in agent is a genuine reconfiguration and stays gated.
       if (providesAdapterSetup) {
-        throw conflict("Built-in agent adapter changes require board approval before they can be applied.", {
+        throw conflict("Built-in agent adapter changes require approval before they can be applied.", {
           code: "built_in_agent_reconfiguration_requires_approval",
           key: definition.key,
           agentId: existing.id,
@@ -1923,7 +1809,7 @@ export function builtInAgentService(db: Db) {
       : null;
     let pending: Agent;
     try {
-      pending = await agentSvcLifecycle.requestHire(companyId, {
+      pending = await agentSvcLifecycle().requestHire(companyId, {
         ...definitionPatch(definition, input),
         status: "pending_approval",
         reportsTo,
@@ -2141,8 +2027,51 @@ export function builtInAgentService(db: Db) {
   };
 }
 
-export async function reconcileBuiltInAgentsOnStartup(db: Db) {
+const RETIRED_BUILT_IN_ROUTINE_ORIGIN_IDS = ["summarizer:refresh-stale-summaries"] as const;
+
+async function retireRemovedBuiltInRoutines(db: Db) {
+  const retired = await db
+    .select({ id: routines.id, status: routines.status })
+    .from(routines)
+    .where(
+      and(
+        eq(routines.originKind, "built_in_agent_bundle"),
+        inArray(routines.originId, [...RETIRED_BUILT_IN_ROUTINE_ORIGIN_IDS]),
+      ),
+    );
+  if (retired.length === 0) return 0;
+  const routineIds = retired.map((row) => row.id);
+  const now = new Date();
+  await db.transaction(async (tx) => {
+    await tx
+      .update(routines)
+      .set({ status: "paused", updatedAt: now })
+      .where(and(inArray(routines.id, routineIds), eq(routines.status, "active")));
+    await tx
+      .update(routineTriggers)
+      .set({ enabled: false, nextRunAt: null, updatedAt: now })
+      .where(and(inArray(routineTriggers.routineId, routineIds), eq(routineTriggers.enabled, true)));
+  });
+  return routineIds.length;
+}
+
+export async function reconcileBuiltInAgentsOnStartup(
+  db: Db,
+  options: {
+    /**
+     * Companies this pass leaves alone, such as a Cloud warm standby's own
+     * company, whose skills its standby seed refreshes without storage.
+     */
+    skipCompany?: (companyId: string) => boolean;
+  } = {},
+) {
   const svc = builtInAgentService(db);
+  const skills = companySkillService(db);
+  try {
+    await retireRemovedBuiltInRoutines(db);
+  } catch (err) {
+    console.error("retiring removed built-in routines failed; continuing startup reconciliation", err);
+  }
   const companyRows = await db
     .select({ id: companies.id })
     .from(companies);
@@ -2153,7 +2082,9 @@ export async function reconcileBuiltInAgentsOnStartup(db: Db) {
   // problem) can no longer abort reconciliation for every company after it.
   let companyFailures = 0;
   for (const company of companyRows) {
+    if (options.skipCompany?.(company.id)) continue;
     try {
+      await skills.syncBundledSkills(company.id);
       const result = await svc.autoProvisionBundledAgents(company.id);
       autoEnsured += result.autoEnsured;
       pendingApprovals += result.pendingApprovals;

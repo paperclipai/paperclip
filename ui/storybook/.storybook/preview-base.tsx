@@ -1,3 +1,4 @@
+import { bindDesignProposal } from "@/lib/design-proposal";
 import { activatePreparedFixtures } from "../support/capability-gaps/api";
 import { useLayoutEffect, useState, type ReactNode } from "react";
 import type { Preview } from "@storybook/react-vite";
@@ -9,6 +10,7 @@ import {
   instanceGeneralSettingsSchema,
   type WorkTimelineResult,
 } from "@paperclipai/shared";
+import { uiRefresh } from "@/lib/ui-refresh";
 import { MemoryRouter } from "@/lib/router";
 import { ONBOARDING_STORAGE_KEY } from "@/components/OnboardingWizard";
 import { STORYBOOK_COMPANY_ID } from "../fixtures/onboardingDraft";
@@ -29,6 +31,7 @@ import { SidebarProvider } from "@/context/SidebarContext";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { ToastProvider } from "@/context/ToastContext";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { AvatarInitialProvider } from "@/components/ui/avatar-initials";
 import {
   storybookAgents,
   storybookApprovals,
@@ -162,6 +165,9 @@ function installStorybookApiFixtures() {
     });
     if (url.pathname === "/api/instance/settings/experimental") {
       return Response.json(experimentalSettings());
+    }
+    if (url.pathname === "/api/instance/settings/general") {
+      return Response.json(instanceGeneralSettingsSchema.parse({}));
     }
 
     if (url.pathname === "/api/health") {
@@ -483,9 +489,11 @@ function installStorybookApiFixtures() {
           type: "claude_local",
           label: "Claude Code",
           source: "builtin",
-          modelsCount: 2,
+          modelsCount: 4,
           loaded: true,
           disabled: false,
+          supportedRunners: ["paperclip", "legacy"],
+          defaultRunner: "legacy",
           capabilities: {
             supportsInstructionsBundle: true,
             supportsSkills: true,
@@ -511,6 +519,8 @@ function installStorybookApiFixtures() {
           modelsCount: 3,
           loaded: true,
           disabled: false,
+          supportedRunners: ["paperclip", "legacy"],
+          defaultRunner: "legacy",
           capabilities: {
             supportsInstructionsBundle: true,
             supportsSkills: true,
@@ -523,6 +533,16 @@ function installStorybookApiFixtures() {
             },
           },
         },
+        {
+          type: "paperclip_runner",
+          label: "Paperclip Runner",
+          source: "builtin",
+          modelsCount: 0,
+          loaded: true,
+          disabled: false,
+          supportedRunners: ["paperclip"],
+          defaultRunner: "paperclip",
+        },
       ]);
     }
 
@@ -533,6 +553,7 @@ function installStorybookApiFixtures() {
       const [, , resource] = adapterModelsMatch;
       if (resource === "models") {
         return Response.json([
+          { id: "claude-opus-5-5", label: "Claude Opus 5.5" },
           { id: "claude-opus-4-7", label: "Claude Opus 4.7" },
           { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
           { id: "claude-haiku-4-5", label: "Claude Haiku 4.5" },
@@ -614,9 +635,19 @@ function installStorybookApiFixtures() {
       const [, secretId] = secretUsageMatch;
       return Response.json({
         secretId,
-        bindings: storybookSecretBindings.filter(
-          (binding) => binding.secretId === secretId,
-        ),
+        // The usage endpoint resolves each binding's target; mirror that shape.
+        bindings: storybookSecretBindings
+          .filter((binding) => binding.secretId === secretId)
+          .map((binding) => ({
+            ...binding,
+            target: {
+              type: binding.targetType,
+              id: binding.targetId,
+              label: binding.label ?? binding.targetId,
+              href: null,
+              status: null,
+            },
+          })),
       });
     }
 
@@ -736,6 +767,7 @@ if (typeof window !== "undefined") {
 
 function applyStorybookTheme(theme: "light" | "dark") {
   if (typeof document === "undefined") return;
+  document.documentElement.toggleAttribute("data-ui-refresh", uiRefresh);
   document.documentElement.classList.toggle("dark", theme === "dark");
   document.documentElement.style.colorScheme = theme;
 }
@@ -831,7 +863,7 @@ const preview: Preview = {
         ? Number.parseInt(width, 10) : undefined;
       return (
         <StorybookProviders key={`${context.id}:${theme}`} theme={theme} initialViewportWidth={initialViewportWidth} initialEntries={context.parameters.initialEntries}>
-          <Story />
+          {context.parameters.paperclip?.home === "design-proposals" && context.parameters.designProposalTheme !== false ? <AvatarInitialProvider><div ref={bindDesignProposal} className="design-proposal-theme"><Story /></div></AvatarInitialProvider> : <Story />}
         </StorybookProviders>
       );
     },

@@ -32,6 +32,7 @@ import path from "node:path";
 import fs from "node:fs";
 import crypto from "node:crypto";
 import type { Db } from "@paperclipai/db";
+import type { PluginRecord } from "@paperclipai/shared";
 import { pluginRegistryService } from "../services/plugin-registry.js";
 import { logger } from "../middleware/logger.js";
 import { assertCompanyAccess } from "./authz.js";
@@ -52,6 +53,7 @@ import { badRequest } from "../errors.js";
  * The hash portion must be at least 8 hex characters to avoid false positives.
  */
 const CONTENT_HASH_PATTERN = /[.-][a-fA-F0-9]{8,}\.\w+$/;
+const UUID_INPUT_PATTERN = /^[0-9a-f]{4}(?:-?[0-9a-f]{4}){7}$/i;
 
 /**
  * Cache-Control header for content-hashed files.
@@ -192,6 +194,8 @@ export interface PluginUiStaticRouteOptions {
    * Defaults to the standard `~/.paperclip/plugins/` location.
    */
   localPluginDir: string;
+  resolvePackageRoot?: (plugin: PluginRecord) => string;
+  allowDevFeatures?: boolean;
 }
 
 /**
@@ -211,6 +215,9 @@ export function pluginUiStaticRoutes(db: Db, options: PluginUiStaticRouteOptions
   const router = Router();
   const registry = pluginRegistryService(db);
   const log = logger.child({ service: "plugin-ui-static" });
+  const isExplicitDevelopment = () =>
+    process.env.NODE_ENV !== "production" &&
+    (options.allowDevFeatures === true || process.env.NODE_ENV === "development");
 
   /**
    * GET /_plugins/:pluginId/ui/*
@@ -245,16 +252,11 @@ export function pluginUiStaticRoutes(db: Db, options: PluginUiStaticRouteOptions
 
     // Step 1: Look up the plugin
     let plugin = null;
-    try {
+    const uuidInput = pluginId.startsWith("{") && pluginId.endsWith("}")
+      ? pluginId.slice(1, -1)
+      : pluginId;
+    if (UUID_INPUT_PATTERN.test(uuidInput)) {
       plugin = await registry.getById(pluginId);
-    } catch (error) {
-      const maybeCode =
-        typeof error === "object" && error !== null && "code" in error
-          ? (error as { code?: unknown }).code
-          : undefined;
-      if (maybeCode !== "22P02") {
-        throw error;
-      }
     }
     if (!plugin) {
       plugin = await registry.getByKey(pluginId);
@@ -304,7 +306,7 @@ export function pluginUiStaticRoutes(db: Db, options: PluginUiStaticRouteOptions
 
       if (typeof devUiUrl === "string" && devUiUrl.length > 0) {
         // Dev proxy is only available in development mode
-        if (process.env.NODE_ENV === "production") {
+        if (options.resolvePackageRoot || process.env.NODE_ENV === "production") {
           log.warn(
             { pluginId: plugin.id },
             "plugin-ui-static: devUiUrl ignored in production",
@@ -380,6 +382,7 @@ export function pluginUiStaticRoutes(db: Db, options: PluginUiStaticRouteOptions
               const contentType = upstream.headers.get("content-type");
               if (contentType) res.set("Content-Type", contentType);
               res.set("Cache-Control", "no-cache, no-store, must-revalidate");
+              res.set("X-Content-Type-Options", "nosniff");
 
               const body = await upstream.arrayBuffer();
               res.send(Buffer.from(body));
@@ -405,12 +408,15 @@ export function pluginUiStaticRoutes(db: Db, options: PluginUiStaticRouteOptions
     }
 
     // Step 3: Resolve the plugin's UI directory
-    const uiDir = resolvePluginUiDir(
-      options.localPluginDir,
-      plugin.packageName,
-      manifest.entrypoints.ui,
-      plugin.packagePath,
-    );
+    let uiDir: string | null;
+    try {
+      uiDir = options.resolvePackageRoot
+        ? path.resolve(options.resolvePackageRoot(plugin), manifest.entrypoints.ui)
+        : resolvePluginUiDir(options.localPluginDir, plugin.packageName, manifest.entrypoints.ui, plugin.packagePath);
+    } catch {
+      res.status(503).json({ error: "Plugin package is unavailable in the current image" });
+      return;
+    }
 
     if (!uiDir) {
       log.warn(
@@ -423,6 +429,13 @@ export function pluginUiStaticRoutes(db: Db, options: PluginUiStaticRouteOptions
 
     // Step 4: Resolve the requested file path and prevent traversal (including symlinks)
     const resolvedFilePath = path.resolve(uiDir, rawFilePath);
+    if (
+      !isExplicitDevelopment() &&
+      path.extname(resolvedFilePath).toLowerCase() === ".map"
+    ) {
+      res.status(404).json({ error: "File not found" });
+      return;
+    }
 
     // Step 5: Check that the file exists and is a regular file
     let fileStat: fs.Stats;
@@ -461,6 +474,7 @@ export function pluginUiStaticRoutes(db: Db, options: PluginUiStaticRouteOptions
     const isContentHashed = CONTENT_HASH_PATTERN.test(basename);
 
     // Step 7: Set cache headers
+    res.set("X-Content-Type-Options", "nosniff");
     if (isContentHashed) {
       res.set("Cache-Control", CACHE_CONTROL_IMMUTABLE);
     } else {
@@ -486,7 +500,9 @@ export function pluginUiStaticRoutes(db: Db, options: PluginUiStaticRouteOptions
     }
 
     // Step 9: Set CORS headers (plugin UI may be loaded from different origin in dev)
-    res.set("Access-Control-Allow-Origin", "*");
+    if (isExplicitDevelopment()) {
+      res.set("Access-Control-Allow-Origin", "*");
+    }
 
     // Step 10: Send the file
     // The plugin source can live in Git worktrees (e.g. ".worktrees/...").

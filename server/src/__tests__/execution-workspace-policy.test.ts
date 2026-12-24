@@ -11,6 +11,7 @@ import {
   isUnrunnableWorktreeCombo,
   issueExecutionWorkspaceModeForPersistedWorkspace,
   parseIssueExecutionWorkspaceSettings,
+  parseIssueAssigneeAdapterOverrides,
   parseProjectExecutionWorkspacePolicy,
   ManagedSandboxUnavailableError,
   resolveEffectiveWorkspaceStrategyType,
@@ -22,6 +23,10 @@ import {
 } from "../services/execution-workspace-policy.ts";
 
 describe("execution workspace policy helpers", () => {
+  it("ignores operator-owned homeMode in stored task overrides while retaining task settings", () => {
+    expect(parseIssueAssigneeAdapterOverrides({ adapterConfig: { homeMode: "preconfigured", model: "task-model" } }))
+      .toEqual({ adapterConfig: { model: "task-model" }, useProjectWorkspace: null });
+  });
   it("defaults new issue settings from enabled project policy", () => {
     expect(
       defaultIssueExecutionWorkspaceSettingsForProject({
@@ -36,6 +41,23 @@ describe("execution workspace policy helpers", () => {
       }),
     ).toEqual({ mode: "shared_workspace" });
     expect(defaultIssueExecutionWorkspaceSettingsForProject(null)).toBeNull();
+    expect(defaultIssueExecutionWorkspaceSettingsForProject({ enabled: true })).toBeNull();
+  });
+
+  it.each(["shared_workspace", "operator_branch"] as const)("keeps declared provider strategy for %s", mode => {
+    const config = buildExecutionWorkspaceAdapterConfig({ agentConfig: {}, issueSettings: null, mode, legacyUseProjectWorkspace: null,
+      projectPolicy: { enabled: true, storageProviderPluginId: "10000000-0000-4000-8000-000000000001", defaultMode: mode,
+        workspaceStrategy: { type: "git_worktree", baseRef: "release" } } });
+    expect(config.workspaceStrategy).toEqual({ type: "git_worktree", baseRef: "release" });
+    expect(resolveEffectiveWorkspaceStrategyType(mode, config)).toBe("git_worktree");
+  });
+
+  it.each(["shared_workspace", "operator_branch"] as const)("keeps the primary-source fallback for %s providers without a project strategy", mode => {
+    const config = buildExecutionWorkspaceAdapterConfig({ agentConfig: { workspaceStrategy: { type: "git_worktree", baseRef: "agent-branch" } },
+      issueSettings: null, mode, legacyUseProjectWorkspace: null,
+      projectPolicy: { enabled: true, storageProviderPluginId: "10000000-0000-4000-8000-000000000001" } });
+    expect(config.workspaceStrategy).toEqual({ type: "project_primary" });
+    expect(resolveEffectiveWorkspaceStrategyType(mode, config)).toBe("project_primary");
   });
 
   it("prefers explicit issue mode over project policy and legacy overrides", () => {
@@ -130,6 +152,14 @@ describe("execution workspace policy helpers", () => {
         workspaceStrategy: { type: "git_worktree", existingBranch: " PAP-14754-run-redaction " },
       })?.workspaceStrategy,
     ).toEqual({ type: "git_worktree", existingBranch: "PAP-14754-run-redaction" });
+  });
+
+  it("admits a fresh isolated continuation of a projectless task whose binding the fallback cleared", () => {
+    const issue = { projectId: null, projectWorkspaceId: null, executionWorkspaceId: null,
+      executionWorkspacePreference: "reuse_existing" };
+    expect(isUnrunnableWorktreeCombo({ issue, resolvedMode: "isolated_workspace", resolvedStrategy: "git_worktree" })).toBe(true);
+    expect(isUnrunnableWorktreeCombo({ issue, resolvedMode: "isolated_workspace", resolvedStrategy: "git_worktree",
+      freshIsolatedContinuation: true })).toBe(false);
   });
 
   it("centralizes unrunnable isolated worktree detection", () => {
@@ -298,6 +328,65 @@ describe("execution workspace policy helpers", () => {
     expect(result.workspaceRuntime).toEqual({
       services: [{ name: "web", command: "pnpm dev" }],
     });
+  });
+
+  it("merges issue-level adapter override env per key instead of replacing the agent env", () => {
+    const result = buildExecutionWorkspaceAdapterConfig({
+      agentConfig: {
+        env: {
+          ZHIPU_API_KEY: { secret_ref: "zhipu-key" },
+          PAPERCLIP_OPENCODE_SMALL_MODEL: "glm-4.6",
+        },
+      },
+      adapterConfigOverrides: {
+        env: { OPENCODE_CONFIG_CONTENT: "{}" },
+        model: "task-model",
+      },
+      projectPolicy: null,
+      issueSettings: null,
+      mode: "agent_default",
+      legacyUseProjectWorkspace: null,
+    });
+
+    expect(result.env).toEqual({
+      ZHIPU_API_KEY: { secret_ref: "zhipu-key" },
+      PAPERCLIP_OPENCODE_SMALL_MODEL: "glm-4.6",
+      OPENCODE_CONFIG_CONTENT: "{}",
+    });
+    expect(result.model).toBe("task-model");
+  });
+
+  it("lets an issue-level adapter override env key win over the agent env", () => {
+    const result = buildExecutionWorkspaceAdapterConfig({
+      agentConfig: {
+        env: { SHARED_KEY: "agent-value", AGENT_ONLY: "kept" },
+      },
+      adapterConfigOverrides: {
+        env: { SHARED_KEY: "override-value" },
+      },
+      projectPolicy: null,
+      issueSettings: null,
+      mode: "agent_default",
+      legacyUseProjectWorkspace: null,
+    });
+
+    expect(result.env).toEqual({ SHARED_KEY: "override-value", AGENT_ONLY: "kept" });
+  });
+
+  it("keeps the agent env when the adapter override has no env", () => {
+    const result = buildExecutionWorkspaceAdapterConfig({
+      agentConfig: {
+        env: { ZHIPU_API_KEY: { secret_ref: "zhipu-key" } },
+      },
+      adapterConfigOverrides: { model: "task-model" },
+      projectPolicy: null,
+      issueSettings: null,
+      mode: "agent_default",
+      legacyUseProjectWorkspace: null,
+    });
+
+    expect(result.env).toEqual({ ZHIPU_API_KEY: { secret_ref: "zhipu-key" } });
+    expect(result.model).toBe("task-model");
   });
 
   describe("partial issue workspace strategies", () => {

@@ -1,3 +1,4 @@
+import { parseAcpxCandidateAdmission } from "../drivers/acpx/candidate-admission.js";
 import { ACPX_CAPABILITY_PROFILES } from "../drivers/acpx/capability-profiles.js";
 import { resolvePiThinkingLevel } from "../drivers/acpx/pi-thinking.js";
 import { normalizeProviderNotice } from "../drivers/provider-notices.js";
@@ -907,9 +908,13 @@ export class CapabilityLiveSessionService {
 
   async create(input: CreateCapabilityLiveSessionInput = {}): Promise<CapabilityLiveSession> {
     resolvePiThinkingLevel(input.provider === "acpx" ? input.acpxAgent ?? "codex" : "", input.piThinkingLevel);
+    if (this.#transportOptions.acpxCandidateAdmission) {
+      parseAcpxCandidateAdmission(this.#transportOptions.acpxCandidateAdmission, { companyId: input.companyId ?? "", agent: input.acpxAgent ?? "", model: input.requestedModel ?? "" });
+    }
     if (input.provider === "acpx" && input.acpxAgent !== undefined
       && ACPX_CAPABILITY_PROFILES[input.acpxAgent].qualification === "pending"
-      && this.#transportOptions.acpxCandidateProfile !== input.acpxAgent) {
+      && this.#transportOptions.acpxCandidateProfile !== input.acpxAgent
+      && !(input.acpxAgent === "antigravity" && this.#transportOptions.acpxCandidateAdmission)) {
       throw new Error("The candidate ACPX profile requires explicit evaluation opt-in");
     }
     if (input.provider === "claude_managed" && !input.managedProfile) {
@@ -3149,11 +3154,12 @@ export class CapabilityLiveSession {
 
 export function capabilityInteractionKindFromMock(
   kind: CapabilityInteractionKind,
-): "ask_user_questions" | "request_confirmation" | "request_checkbox_confirmation" | "request_item_verdicts" | "suggest_tasks" {
+): "ask_user_questions" | "request_confirmation" | "request_checkbox_confirmation" | "request_item_verdicts" | "request_decision_view" | "suggest_tasks" {
   if (kind === "questions") return "ask_user_questions";
   if (kind === "confirmation") return "request_confirmation";
   if (kind === "checkbox") return "request_checkbox_confirmation";
   if (kind === "item_verdicts") return "request_item_verdicts";
+  if (kind === "decision_view") return "request_decision_view";
   return "suggest_tasks";
 }
 

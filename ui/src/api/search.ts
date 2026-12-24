@@ -1,12 +1,12 @@
-import type { CompanySearchResponse, CompanySearchScope, CompanySearchSort, IssuePriority, IssueStatus } from "@paperclipai/shared";
-import { api } from "./client";
+import type { CompanySearchResponse, CompanySearchScope, CompanySearchSort, IssuePriority, IssueDisplayStatus } from "@paperclipai/shared";
+import { api, type RequestOptions } from "./client";
 
 export interface CompanySearchParams {
   q: string;
   scope?: CompanySearchScope;
   limit?: number;
   offset?: number;
-  status?: IssueStatus[];
+  status?: IssueDisplayStatus[];
   priority?: IssuePriority[];
   assigneeAgentId?: string | null;
   assigneeUserId?: string;
@@ -22,13 +22,13 @@ function appendMulti(search: URLSearchParams, key: string, values: readonly stri
 }
 
 export const searchApi = {
-  search: (companyId: string, params: CompanySearchParams) => {
+  search: (companyId: string, params: CompanySearchParams, options?: RequestOptions) => {
     const search = new URLSearchParams();
     search.set("q", params.q);
     if (params.scope) search.set("scope", params.scope);
     if (params.limit !== undefined) search.set("limit", String(params.limit));
     if (params.offset !== undefined) search.set("offset", String(params.offset));
-    appendMulti(search, "status", params.status);
+    appendMulti(search, "displayStatus", params.status);
     appendMulti(search, "priority", params.priority);
     if (params.assigneeAgentId !== undefined) search.set("assigneeAgentId", params.assigneeAgentId ?? "null");
     if (params.assigneeUserId !== undefined) search.set("assigneeUserId", params.assigneeUserId);
@@ -38,8 +38,9 @@ export const searchApi = {
     if (params.updatedAfter !== undefined) search.set("updatedAfter", params.updatedAfter);
     if (params.sort !== undefined) search.set("sort", params.sort);
     const qs = search.toString();
-    return api.get<CompanySearchResponse>(
-      `/companies/${companyId}/search${qs ? `?${qs}` : ""}`,
-    );
+    const path = `/companies/${companyId}/search${qs ? `?${qs}` : ""}`;
+    return options
+      ? api.get<CompanySearchResponse>(path, options)
+      : api.get<CompanySearchResponse>(path);
   },
 };

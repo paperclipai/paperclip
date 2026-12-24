@@ -1,4 +1,4 @@
-import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import type { AiProvider } from "@paperclipai/shared";
 import { useQuery } from "@tanstack/react-query";
 import { agentsApi } from "@/api/agents";
@@ -17,25 +17,22 @@ export function useSavedProviderKeys(
   envKey: string,
   enabled = true,
 ) {
-  const provider = ({ ANTHROPIC_API_KEY: "anthropic", OPENAI_API_KEY: "openai", OPENROUTER_API_KEY: "openrouter", XAI_API_KEY: "xai" } as Record<string, AiProvider>)[envKey];
-  const managed = useQuery({
-    queryKey: ["ai-connections", companyId],
-    queryFn: () => aiConnectionsApi.list(companyId!),
-    enabled: Boolean(companyId && provider) && enabled,
-    retry: false,
-  });
+  const provider = ({ ANTHROPIC_API_KEY: "anthropic", OPENAI_API_KEY: "openai", OPENROUTER_API_KEY: "openrouter", XAI_API_KEY: "xai", GEMINI_API_KEY: "google" } as Record<string, AiProvider>)[envKey];
+  const managed = useQuery(
+    aiConnectionsQueryOptions(companyId, {
+      enabled: Boolean(provider) && enabled,
+    }),
+  );
   const managedAccounts = provider && managed.data ? savedManagedProviderAccounts(companyId!, provider, managed.data.currentUserId, managed.data.connections) : [];
   const personal = useQuery({
     queryKey: queryKeys.secrets.myUserSecrets(companyId ?? ""),
     queryFn: () => secretsApi.listMyUserSecrets(companyId!),
     enabled: Boolean(companyId) && enabled,
-    retry: false,
   });
   const organization = useQuery({
     queryKey: queryKeys.secrets.list(companyId ?? ""),
     queryFn: () => secretsApi.list(companyId!),
     enabled: Boolean(companyId) && enabled,
-    retry: false,
   });
   const storedLogin = useQuery({
     // Disabled queries still return cached data. Keep other providers away
@@ -50,7 +47,6 @@ export function useSavedProviderKeys(
       }
     },
     enabled: Boolean(companyId) && enabled && envKey === "ANTHROPIC_API_KEY",
-    retry: false,
   });
   return {
     storedLogin,
@@ -88,7 +84,7 @@ export function SavedProviderKeySelect({
   kind?: "api" | "subscription";
 }) {
   return (
-    <div className="space-y-2">
+    <div className="space-y-2 empty:hidden">
       {options.length > 0 && (
         <label className="block space-y-2 text-sm">
           <span>{kind === "api" ? "API key" : "Subscription"}</span>

@@ -1,12 +1,37 @@
+import { uiStyle } from "@/lib/ui-refresh";
+import { captureClientOnlyConnectionError } from "@/lib/analytics/connection-error-analytics";
+import { connectionIntentsApi } from "@/api/connection-intents";
+import { useAwsRoleSetupStep } from "./useAwsRoleSetupStep";
+import { readOAuthWindowFailureDetails, readOAuthWindowOutcome } from "@/lib/oauthWindowOutcome";
+import {
+  allowlistedOAuthProviderError,
+  oauthCallbackErrorMessage,
+  oauthFailureMessage,
+  oauthStartFailureMessage,
+  readConnectionIntentOAuthFailureCode,
+  readConnectionIntentOAuthProviderError,
+  readOAuthApiErrorDetails,
+} from "./oauthFailureMessages";
+export {
+  oauthCallbackErrorMessage,
+  oauthFailureMessage,
+  readConnectionIntentOAuthFailureCode,
+  readConnectionIntentOAuthProviderError,
+} from "./oauthFailureMessages";
+import { bindAccount } from "@/lib/account-scope";
 import { StepHeader } from "./ConnectionSetupHeader";
+import { GoogleOAuthAgentSetup } from "./GoogleOAuthAgentSetup";
+import { GoogleWorkspaceServicesDialog } from "./GoogleWorkspaceServices";
+import type { GenericMcpProbeResult, GoogleWorkspaceServiceSelection } from "@paperclipai/shared";
 export { StepHeader } from "./ConnectionSetupHeader";
-import { ConnectionInstructionsEditor } from "./ConnectionInstructions";
-import { connectionInstructionsConfig, defaultConnectionAgentInstructions, type ConnectionAgentInstructions } from "@paperclipai/shared";
+import { connectionInstructionsConfig } from "@paperclipai/shared";
 import { RemoteMcpProductionSetup } from "./remote-mcp/RemoteMcpProductionSetup";
 import { findAggregatorApp } from "@paperclipai/shared/aggregator-app-catalog";
-import { useMemoryConnectorsEnabled } from "@/hooks/useMemoryConnectorsEnabled";
+import { useConnectorAvailability } from "@/hooks/useConnectorAvailability";
 import { AiConnectionCredentialStep } from "@/components/ai-connections/AiConnectionCredentialStep";
 import { ConnectionChoiceList } from "./ConnectionChoiceList";
+import { GenericMcpConnectStep } from "./GenericMcpConnectStep";
+import { ManualOAuthCodePanel, type ManualOAuthCodeCompletionProps } from "./ManualOAuthCodePanel";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -14,7 +39,6 @@ import {
   Bot,
   Building2,
   Check,
-  ChevronDown,
   ChevronRight,
   Cloud,
   Copy,
@@ -24,6 +48,7 @@ import {
   Search,
   UserRound,
   UsersRound,
+  X,
 } from "lucide-react";
 import type {
   AppDefinition,
@@ -42,31 +67,47 @@ import type {
 import {
   aiConnectionMetadataSchema,
   isRemoteMcpConnectorId,
-  isMemoryConnectorId,
   isRemoteMcpConnectorMethod,
   connectionMethodAcceptsCustomerOAuthClient,
   connectionMethodRequiresConfiguration,
   connectionMethodSupportsAutomaticOAuth,
+  connectionMethodUsesManagedConnector,
   credentialConfigPath,
   getAppDefinitionForUrl,
+  getAppDefinitionForApplicationKey,
   getConnectableAppDefinition,
   getAvailableConnectionMethods,
+  getManagedConnectorFallbackMethod,
   getRecommendedConnectionMethod,
   isGoogleWorkspaceConnectorProfileId,
+  appDefinitionForDeployment,
+  isCloudOnlyConnectionMethod,
+  GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE,
+  GOOGLE_WORKSPACE_CLOSED_BETA_ALPHA_NOTICE,
+  GOOGLE_WORKSPACE_CLOSED_BETA_SLUG,
+  GOOGLE_WORKSPACE_DEFAULT_SELECTION,
+  isGoogleWorkspaceUnifiedSlug,
 } from "@paperclipai/shared";
+import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useNavigate, useParams, useSearchParams } from "@/lib/router";
+import { ONE_CLICK_PARAM, SIGN_IN_GUIDANCE_SLUGS, availableToolConnectionMethods, canUseAutomaticOAuthFastPath, hasOneClickPopup, releaseOneClickPopup, takeOneClickPopup } from "./one-click-oauth";
 import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useToast } from "@/context/ToastContext";
 import { useChatConnectorsEnabled, chatProviderVisible } from "@/hooks/useChatConnectorsEnabled";
 import { queryKeys } from "@/lib/queryKeys";
+import { toolApplicationsQuery, toolConnectionsQuery } from "@/lib/tools-queries";
 import { RadioCardGroup } from "@/components/ui/radio-card";
-import { ApiError } from "@/api/client";
 import { toolsApi } from "@/api/tools";
 import { agentsApi } from "@/api/agents";
 import { appCopyFor, credentialFieldLabel } from "@/lib/app-gallery-copy";
-import { AgentMultiSelect, type AgentMultiSelectOption } from "@/components/AgentMultiSelect";
+import { JsonSchemaForm, validateJsonSchemaForm, type JsonSchemaNode } from "@/components/JsonSchemaForm";
+import { partitionCredentialAgents } from "./credential-access-badges";
+import { AgentIdentityChipContent, agentIdentityChipClass } from "@/components/agents/AgentIdentityChip";
+import { AgentMultiSelect, AgentSelect, type AgentMultiSelectOption } from "@/components/AgentMultiSelect";
+import { describeError, errorStatus } from "@/api/errors";
 import { InlineBanner } from "@/components/InlineBanner";
+import { useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
@@ -76,12 +117,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import { useCopyAction } from "@/lib/use-copy-action";
 import { resolveAuthorizationTarget } from "@/lib/authorizationUrl";
-import { navigateTopLevel } from "@/lib/browserNavigation";
 import { prepareOAuthNavigation, savePendingCloudHandoff } from "@/lib/oauthHandoff";
-import { redactUrlSecrets } from "@/lib/redact-url-secrets";
 import { askFirstCatalogEntryIdsFor } from "./connection-defaults";
+import { oauthConnectionMatchesMethod, reusableOAuthConnection } from "./oauthDraftMatching";
 import { AppLogo } from "@/pages/apps/AppLogo";
-import { appApplicationSourceSlug, appConnectionSourceSlug } from "@/pages/apps/app-definition-display";
+import { aiConnectionSourceSlug, appApplicationSourceSlug, appConnectionSourceSlug } from "@/pages/apps/app-definition-display";
 import { UnverifiedServerBadge } from "@/pages/apps/UnverifiedServerBadge";
 import {
   appSourceConnectHref,
@@ -91,22 +131,27 @@ import {
   vercelConnectSourceHref,
 } from "@/pages/apps/app-connect-policy";
 import { parseGoogleSheetIds } from "@/pages/apps/google-sheets";
+import { GitHubAppAgentSetup } from "./GitHubAppAgentSetup";
+import { withoutUnavailableActions } from "@/pages/apps/app-detail/action-permissions";
 import { connectionNameForGrantKind } from "@/pages/apps/connection-identity";
 import {
-  canSubmitGenericConnect,
-  customHeaderError,
   defaultGenericMcpName,
   endpointHost,
   genericConnectGuidance,
   genericConnectPayload,
+  genericGuidanceFormPatch,
   newCustomHeaderRow,
   oauthCallbackUrlForBrowser,
   type CustomHeaderRow,
-  type GenericConnectDraft,
   type GenericConnectGuidance,
   type GenericMcpAuthMode,
 } from "@/pages/apps/generic-mcp-connect";
+import {
+  grantKindFromConnection,
+  useGenericDraftResume,
+} from "./useGenericDraftResume";
 import { autoExtendNotice, INSTALL_ALL_WARNING, installInfoNotice, installPayload } from "@/lib/tool-installs";
+import { settleEnrollmentWindow } from "./enrollment-window";
 
 type Step = "gallery" | "key" | "success";
 export type OAuthConnectPhase = "entry" | "starting" | "redirecting" | "error";
@@ -179,16 +224,6 @@ function githubRecoveryUrl(value: string | null): string | null {
   }
 }
 
-function oauthCallbackErrorMessage(outcome: string | null, code: string | null): string {
-  if (outcome === "denied") {
-    return "Authorization was cancelled or declined. Your saved connection was not changed.";
-  }
-  if (code === "github_installation_required") {
-    return "GitHub access is required. Install Paperclip and grant at least one repository, then try again.";
-  }
-  return "Authorization did not complete. Your saved connection is still here, so you can try again.";
-}
-
 const ROUTE_STAGE_BY_STEP: Partial<Record<Step, string>> = {
   key: "setup",
   success: "complete",
@@ -230,6 +265,13 @@ export function requestedConnectionEntry(input: {
   return getConnectableAppDefinition(input.requestedAppKey);
 }
 
+// AI accounts saved before their provider had its own catalog entry stay on
+// the earlier application, so their AI metadata also identifies the source.
+function retainedApplicationMatches(application: ToolApplication, connection: ToolConnection, requestedAppKey: string) {
+  return appApplicationSourceSlug(application) === requestedAppKey
+    || aiConnectionSourceSlug(connection) === requestedAppKey;
+}
+
 export function retainedResumeMatches(input: {
   requestedAppKey: string;
   resumeConnection: ToolConnection | null;
@@ -246,7 +288,7 @@ export function retainedResumeMatches(input: {
     && resumeApplication
     && resumeConnection.applicationId === resumeApplication.id
     && resumeConnection.companyId === resumeApplication.companyId
-    && appApplicationSourceSlug(resumeApplication) === requestedAppKey
+    && retainedApplicationMatches(resumeApplication, resumeConnection, requestedAppKey)
     && appConnectionSourceSlug(resumeConnection) === requestedAppKey,
   );
 }
@@ -264,11 +306,15 @@ export function retainedReconnectMatches(input: {
     || input.reconnectConnection.applicationId !== input.reconnectApplication.id
   ) return false;
   if (input.requestedAppKey) {
-    return appApplicationSourceSlug(input.reconnectApplication) === input.requestedAppKey;
+    return retainedApplicationMatches(input.reconnectApplication, input.reconnectConnection, input.requestedAppKey);
   }
   // Generic MCP applications intentionally have no provider slug. Their
-  // reconnect URL instead carries the exact retained application identity.
-  return input.byo && input.applicationId === input.reconnectApplication.id;
+  // reconnect URL instead carries the exact retained application identity,
+  // or omits applicationId when linking directly from the custom MCP detail page.
+  return input.byo
+    && (!input.reconnectConnection.transport || input.reconnectConnection.transport === "mcp_remote")
+    && !appConnectionSourceSlug(input.reconnectConnection)
+    && (!input.applicationId || input.applicationId === input.reconnectApplication.id);
 }
 
 export function isVercelConnectUnavailable(input: {
@@ -341,7 +387,8 @@ type AppAccessSelection = "all_agents" | { agentIds: string[] };
 // PAP-659: identity and agent reach are no longer a step. They are resolved to
 // a default, stated in one line above the primary action, and changed either in
 // the Advanced disclosure on this screen or on the Permissions tab afterwards.
-const STEP_LABELS = ["Pick app", "Add your key"];
+const STEP_LABELS = ["Pick app", "Connect"];
+const BYO_STEP_LABELS = ["Server URL", "Connect"];
 const STEP_INDEX: Record<Exclude<Step, "success">, number> = {
   gallery: 0,
   key: 1,
@@ -364,16 +411,30 @@ const OAUTH_SIGN_IN_STEP_LABELS = ["Sign in"];
  * original identity through the explicit reconnect hint.
  */
 function defaultGrantKindFor(method: ConnectionMethodDef | null, preferPersonal = false): ConnectionGrantKind {
+  // A Copilot PAT represents a person's paid runtime account. Sharing it must
+  // be an explicit choice, independent of GitHub repository connections.
+  if (method?.ai?.provider === "github") return "user";
   if (preferPersonal && method?.auth !== "none" && (!method?.grantKinds || method.grantKinds.includes("user"))) return "user";
   if (method?.grantKinds?.length === 1) return method.grantKinds[0]!;
   if (method?.grantKinds && !method.grantKinds.includes("organization")) return method.grantKinds[0]!;
   return "organization";
 }
 
-function configuredAgentIdentity(connection: ToolConnection): string | undefined {
+function defaultInstallChoiceFor(method: ConnectionMethodDef | null, requestedAgentId?: string): "specific" | "all" {
+  // A dedicated agent identity belongs to exactly one chosen agent.
+  return requestedAgentId || method?.ai?.provider === "github" || defaultGrantKindFor(method) === "agent" ? "specific" : "all";
+}
+
+function oauthConfigRecord(
+  connection: Pick<ToolConnection, "config">,
+): Record<string, unknown> | null {
   const oauth = connection.config?.oauth;
-  if (!oauth || typeof oauth !== "object" || Array.isArray(oauth)) return undefined;
-  const value = (oauth as Record<string, unknown>).connectorSubjectAgentId;
+  if (!oauth || typeof oauth !== "object" || Array.isArray(oauth)) return null;
+  return oauth as Record<string, unknown>;
+}
+
+function configuredAgentIdentity(connection: ToolConnection): string | undefined {
+  const value = oauthConfigRecord(connection)?.connectorSubjectAgentId;
   return typeof value === "string" ? value : undefined;
 }
 
@@ -403,14 +464,6 @@ function connectionMethodsForCredentialSource(
   return credentialSource === "vercel_connect"
     ? methods.filter((method) => Boolean(method.credentialSources?.vercelConnect))
     : methods;
-}
-
-function availableToolConnectionMethods(
-  entry: AppDefinition,
-): ConnectionMethodDef[] {
-  return getAvailableConnectionMethods(entry).filter(
-    (method) => (method.purpose ?? "tool") !== "channel",
-  );
 }
 
 function availableToolConnectionMethod(
@@ -443,21 +496,9 @@ function recommendedManagedConnectorMethod(
       ? entry.methods.filter(
           (candidate) =>
             (candidate.purpose ?? "tool") === "tool" &&
-            (candidate.oauthStrategy === "paperclip_cloud_connector" ||
-              candidate.oauthStrategy === "paperclip_id_connector"),
+            connectionMethodUsesManagedConnector(candidate),
         )
       : [],
-  );
-}
-
-function canUseAutomaticOAuthFastPath(entry: AppDefinition | null | undefined): boolean {
-  if (!entry) return false;
-  const methods = availableToolConnectionMethods(entry);
-  const method = methods.length === 1 ? methods[0] : null;
-  return Boolean(
-    method
-    && connectionMethodSupportsAutomaticOAuth(method)
-    && !connectionMethodRequiresConfiguration(method),
   );
 }
 
@@ -466,45 +507,6 @@ function automaticOAuthMethod(entry: AppDefinition | null | undefined): Connecti
   const methods = availableToolConnectionMethods(entry);
   const method = methods.length === 1 ? methods[0] : null;
   return method && connectionMethodSupportsAutomaticOAuth(method) ? method : null;
-}
-
-function appSourceSlug(application: ToolApplication): string | null {
-  const metadata = application.metadata;
-  if (!metadata) return null;
-  const source = metadata.sourceTemplateKey ?? metadata.galleryKey;
-  return typeof source === "string" ? source : null;
-}
-
-function connectionSourceSlug(connection: ToolConnection): string | null {
-  const source = connection.config?.sourceTemplateKey ?? connection.transportConfig.sourceTemplateKey;
-  return typeof source === "string" ? source : null;
-}
-
-function reusableOAuthConnection(
-  sourceSlug: string | null,
-  applications: ToolApplication[],
-  connections: ToolConnection[],
-  options: { applicationId?: string; draftOnly?: boolean } = {},
-): ToolConnection | null {
-  if (!sourceSlug) return null;
-  const matchingApplicationIds = new Set(
-    applications
-      .filter((application) =>
-        application.status !== "archived" &&
-        appSourceSlug(application) === sourceSlug &&
-        (!options.applicationId || application.id === options.applicationId)
-      )
-      .map((application) => application.id),
-  );
-  return connections.find((connection) => {
-    const matchesApplication = options.applicationId
-      ? connection.applicationId === options.applicationId
-      : matchingApplicationIds.has(connection.applicationId) || connectionSourceSlug(connection) === sourceSlug;
-    return connection.status !== "archived" &&
-      (!options.draftOnly || connection.status === "draft") &&
-      connection.authKind === "oauth" &&
-      matchesApplication;
-  }) ?? null;
 }
 
 export type ConnectionSetupCompletion =
@@ -536,6 +538,30 @@ export function readConnectionIntentOAuthOutcome(
     : null;
 }
 
+export function readConnectionIntentGitHubRecovery(data: unknown): { installationUrl: string | null; managementUrl: string | null } | null {
+  if (!data || typeof data !== "object") return null;
+  const message = data as { code?: unknown; recovery?: unknown };
+  if (message.code !== "github_installation_required" || !message.recovery || typeof message.recovery !== "object") return null;
+  const recovery = message.recovery as { installationUrl?: unknown; managementUrl?: unknown };
+  const installationUrl = githubRecoveryUrl(typeof recovery.installationUrl === "string" ? recovery.installationUrl : null);
+  const managementUrl = githubRecoveryUrl(typeof recovery.managementUrl === "string" ? recovery.managementUrl : null);
+  return installationUrl || managementUrl ? { installationUrl, managementUrl } : null;
+}
+
+export function isMissingOAuthStateMessage(
+  event: Pick<MessageEvent, "origin" | "data" | "source">,
+  expectedOrigin: string,
+  activePopup: Window | null,
+): boolean {
+  if (!activePopup || event.source !== activePopup) return false;
+  if (event.origin !== expectedOrigin || !event.data || typeof event.data !== "object") return false;
+  const message = event.data as { type?: unknown; interactionId?: unknown; outcome?: unknown; code?: unknown };
+  return message.type === "paperclip.connection-intent.oauth"
+    && message.interactionId === undefined
+    && message.outcome === "failed"
+    && message.code === "oauth_state_missing";
+}
+
 export interface ConnectionSetupFlowProps {
   /** Optional settings composed into the standard credential form above its footer. */
   additionalSettings?: ReactNode;
@@ -553,6 +579,9 @@ export interface ConnectionSetupFlowProps {
   host?: "page" | "dialog";
   serviceSlug?: string;
   requestedAgentId?: string;
+  /** Task requester must be included without restricting the audience to it. */
+  requiredAgentId?: string;
+  setupAccess?: import("@paperclipai/shared").ConnectionIntentInteraction["payload"]["setupAccess"];
   interactionId?: string;
   forceNewConnection?: boolean;
   existingConnections?: ConnectionIntentSetupConnection[];
@@ -562,6 +591,42 @@ export interface ConnectionSetupFlowProps {
   onOAuthDeclined?: () => void;
   onPhaseChange?: (phase: "requested" | "authorizing" | "needs_retry") => void;
   onCancel?: () => void;
+}
+
+export interface DialogOAuthBaseline {
+  connectionId: string;
+  wasActive: boolean;
+  connectedAt: string | null;
+}
+
+export function connectionOAuthConnectedAt(
+  connection: Pick<ToolConnection, "config">,
+): string | null {
+  const connectedAt = oauthConfigRecord(connection)?.connectedAt;
+  return typeof connectedAt === "string" && connectedAt.trim() ? connectedAt : null;
+}
+
+export function dialogOAuthBaselineFor(
+  connection: Pick<ToolConnection, "id" | "status" | "firstSignInPending" | "config">,
+): DialogOAuthBaseline {
+  return {
+    connectionId: connection.id,
+    wasActive: connection.status === "active" && connection.firstSignInPending !== true,
+    connectedAt: connectionOAuthConnectedAt(connection),
+  };
+}
+
+export function hasDialogOAuthCompleted(
+  connection: Pick<ToolConnection, "id" | "status" | "firstSignInPending" | "config">,
+  baseline: DialogOAuthBaseline | null,
+  hasPopupReturnProof: boolean,
+): boolean {
+  if (connection.status !== "active" || connection.firstSignInPending === true) return false;
+  if (hasPopupReturnProof) return true;
+  if (!baseline || baseline.connectionId !== connection.id) return false;
+  if (!baseline.wasActive) return true;
+  const nextConnectedAt = connectionOAuthConnectedAt(connection);
+  return Boolean(nextConnectedAt && nextConnectedAt !== baseline.connectedAt);
 }
 
 /**
@@ -574,9 +639,9 @@ export function ConnectionSetupFlow(props: ConnectionSetupFlowProps = {}) {
   const [searchParams] = useSearchParams();
   const params = useParams<{ appKey?: string }>();
   const { selectedCompanyId } = useCompany();
-  const memory = useMemoryConnectorsEnabled();
+  const availability = useConnectorAvailability();
   const interactionId = props.interactionId || searchParams.get("intent") || undefined;
-  const source = props.serviceSlug || searchParams.get("source") || params.appKey || searchParams.get("appKey");
+  const source = (props.serviceSlug || searchParams.get("source") || params.appKey || searchParams.get("appKey"))?.trim() || undefined;
   const draftId = useMemo(() => {
     if (interactionId && isRemoteMcpConnectorId(source)) {
       try { return sessionStorage.getItem(`paperclip:mcp-intent-draft:${selectedCompanyId}:${interactionId}`); } catch { /* Storage may be disabled. */ }
@@ -584,15 +649,27 @@ export function ConnectionSetupFlow(props: ConnectionSetupFlowProps = {}) {
     return null;
   }, [interactionId, selectedCompanyId, source]);
   const existingId = props.configuredConnection?.id || searchParams.get("resume") || searchParams.get("reconnect") || draftId;
-  const lookup = Boolean(existingId && (!source || isRemoteMcpConnectorId(source) || isMemoryConnectorId(source)));
+  const requestedDefinition = getConnectableAppDefinition(source ?? "");
+  const lookup = Boolean(existingId && (!source || isRemoteMcpConnectorId(source) || requestedDefinition?.experimentalFeatureKey));
   const existing = useQuery({ queryKey: ["tools", "connection", existingId], queryFn: () => toolsApi.getConnection(existingId!), enabled: lookup });
+  const applications = useQuery({ ...toolApplicationsQuery(selectedCompanyId ?? "__none__"), enabled: Boolean(existingId && selectedCompanyId) });
+  const connections = useQuery({ ...toolConnectionsQuery(selectedCompanyId ?? "__none__"), enabled: Boolean(existingId && selectedCompanyId) });
+  const retained = existing.data ?? connections.data?.connections.find(item => item.id === existingId);
+  const application = applications.data?.applications.find(item => item.id === (retained?.applicationId ?? props.configuredConnection?.applicationId));
+  const persistedDefinition = application?.applicationKey != null
+    ? getAppDefinitionForApplicationKey(application.applicationKey)
+    : getConnectableAppDefinition(String(retained?.config?.sourceTemplateKey ?? ""));
+  const gatedDefinitions = [persistedDefinition, requestedDefinition].filter(app => app?.experimentalFeatureKey);
+  const existingView = useQueryView(existing);
   const provider = source || existing.data?.config?.sourceTemplateKey;
   const method = searchParams.get("method") || existing.data?.config?.connectionMethodKey;
-  if (lookup && existing.isPending) return <p className="p-6 text-sm text-muted-foreground">Loading connection…</p>;
-  if (lookup && existing.isError) return <div role="alert" className="space-y-3 p-6"><p>Could not load this connection. Your saved access and credentials have not changed.</p><Button variant="outline" onClick={() => void existing.refetch()}>Try again</Button></div>;
-  if (isMemoryConnectorId(provider) && !(existing.data && existing.data.status !== "draft" && existing.data.config?.sourceTemplateKey === provider)) {
-    if (!memory.loaded) return <p className="p-6 text-sm text-muted-foreground">Loading connection settings…</p>;
-    if (!memory.enabled) return <p role="status" className="p-6 text-sm text-muted-foreground">Enable memory connectors in Settings → Experimental to set up this connection.</p>;
+  if (lookup && (existingView.kind === "loading" || existingView.kind === "reconnecting")) return <p className="p-6 text-sm text-muted-foreground">Loading connection…</p>;
+  if (lookup && existingView.kind === "error") return <div role="alert" className="space-y-3 p-6"><p>Could not load this connection. Your saved access and credentials have not changed.</p><Button variant="outline" onClick={() => void existing.refetch()}>Try again</Button></div>;
+  if (gatedDefinitions.length) {
+    if (!availability.loaded) return <p role="status" className="p-6 text-sm text-muted-foreground">Loading connection settings…</p>;
+    if (availability.failed) return <p role="alert" className="p-6 text-destructive text-sm">Could not load connector availability. Refresh to try again.</p>;
+    const disabled = gatedDefinitions.find(app => !availability.enabled(app));
+    if (disabled) return <p role="status" className="p-6 text-sm text-muted-foreground">{disabled.name} is not available on this instance.</p>;
   }
   if (!props.byoOnly && (props.credentialSource ?? "paperclip_vault") === "paperclip_vault"
     && isRemoteMcpConnectorId(provider) && (!method || isRemoteMcpConnectorMethod(provider, method))) {
@@ -611,6 +688,7 @@ function StandardConnectionSetupFlow({
   host = "page",
   serviceSlug,
   requestedAgentId,
+  requiredAgentId,
   interactionId,
   forceNewConnection = false,
   existingConnections = [],
@@ -624,6 +702,10 @@ function StandardConnectionSetupFlow({
   onCancel,
   renderCredentialStep,
 }: ConnectionSetupFlowProps = {}) {
+  const workspaceSelectionRef = useRef<GoogleWorkspaceServiceSelection | null>(null);
+  const [workspaceConsent, setWorkspaceConsent] = useState<(() => void) | null>(null);
+  const [workspaceConnection, setWorkspaceConnection] = useState<ToolConnection | undefined>();
+  const [workspaceDraft, setWorkspaceDraft] = useState<GoogleWorkspaceServiceSelection | undefined>();
   const queryClient = useQueryClient();
   const routeNavigate = useNavigate();
   const navigate = useCallback((to: string, options?: { replace?: boolean }) => {
@@ -633,8 +715,8 @@ function StandardConnectionSetupFlow({
   }, [host, routeNavigate]);
   const routeParams = useParams<{ appKey?: string }>();
   const { selectedCompany, selectedCompanyId } = useCompany();
-  const { enabled: chatConnectorsEnabled, githubEnabled } = useChatConnectorsEnabled();
-  const { enabled: memoryConnectorsEnabled } = useMemoryConnectorsEnabled();
+  const { enabled: chatConnectorsEnabled } = useChatConnectorsEnabled();
+  const connectorAvailability = useConnectorAvailability();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToast();
   const [searchParams] = useSearchParams();
@@ -647,8 +729,10 @@ function StandardConnectionSetupFlow({
   const routeStage = searchParams.get("stage")?.trim() || null;
   const requestedMethodKey = searchParams.get("method")?.trim() || null;
   const resumeConnectionId = searchParams.get("resume")?.trim() || null;
+  const editAuthRequested = searchParams.get("editAuth") === "1";
   const oauthCallbackOutcome = searchParams.get("oauth");
   const oauthCallbackCode = searchParams.get("code");
+  const oauthCallbackProviderError = allowlistedOAuthProviderError(searchParams.get("provider_error"));
   const githubInstallationUrl = githubRecoveryUrl(searchParams.get("installation_url"));
   const githubManagementUrl = githubRecoveryUrl(searchParams.get("management_url"));
   const reconnectConnectionId = configuredConnection?.id ?? (searchParams.get("reconnect")?.trim() || null);
@@ -708,16 +792,21 @@ function StandardConnectionSetupFlow({
   const [linkHeaders, setLinkHeaders] = useState<CustomHeaderRow[]>(() => [newCustomHeaderRow()]);
   const [linkOAuthClientId, setLinkOAuthClientId] = useState("");
   const [linkOAuthClientSecret, setLinkOAuthClientSecret] = useState("");
-  const [linkAdvancedOpen, setLinkAdvancedOpen] = useState(false);
+  const [linkAdvancedOpen, setLinkAdvancedOpen] = useState(editAuthRequested);
   const [linkGuidance, setLinkGuidance] = useState<GenericConnectGuidance | null>(null);
+  const [linkProbing, setLinkProbing] = useState(false);
+  const [linkProbeResult, setLinkProbeResult] = useState<GenericMcpProbeResult | null>(null);
+  const linkNameEditedRef = useRef(Boolean(prefill.name));
+  const linkAuthManuallyChangedRef = useRef(false);
+  const probeGuidanceActiveRef = useRef(false);
   const [genericOAuthPending, setGenericOAuthPending] = useState(false);
   const [credentials, setCredentials] = useState<Record<string, string>>({});
   const [curatedOAuthClientId, setCuratedOAuthClientId] = useState("");
   const [curatedOAuthClientSecret, setCuratedOAuthClientSecret] = useState("");
   const [vercelConnector, setVercelConnector] = useState("");
   const [connectionMethodKey, setConnectionMethodKey] = useState(aiConnection && aiConnection.mode !== "responsible_user" ? `ai-${aiConnection.method}` : "");
-  const [instructionDraft, setInstructionDraft] = useState<{ slug: string; value: ConnectionAgentInstructions } | null>(null);
   const [configValues, setConfigValues] = useState<Record<string, string | boolean>>({});
+  const [pluginSettings, setPluginSettings] = useState<Record<string, unknown>>({});
   const [googleSheetsLinks, setGoogleSheetsLinks] = useState("");
   const [googleSheetsError, setGoogleSheetsError] = useState<string | null>(null);
   const [connectResult, setConnectResult] = useState<ConnectToolAppResult | null>(null);
@@ -747,8 +836,9 @@ function StandardConnectionSetupFlow({
   );
   const [oauthError, setOAuthError] = useState<string | null>(() => {
     if (!resumingAfterOAuthFailure) return null;
-    return oauthCallbackErrorMessage(oauthCallbackOutcome, oauthCallbackCode);
+    return oauthCallbackErrorMessage(oauthCallbackOutcome, oauthCallbackCode, oauthCallbackProviderError);
   });
+  const [intentGitHubRecovery, setIntentGitHubRecovery] = useState<{ installationUrl: string | null; managementUrl: string | null } | null>(null);
   /** Host of the page the operator is about to be sent to, shown while redirecting. */
   const [authorizationHost, setAuthorizationHost] = useState<string | null>(null);
   const directOAuthAccessConfirmedRef = useRef(false);
@@ -756,6 +846,7 @@ function StandardConnectionSetupFlow({
   // A draft that sign-in already created, to be resumed with an operator's own
   // OAuth client when automatic registration was refused.
   const customerClientResumeRef = useRef<string | null>(null);
+  const genericDraftResume = useGenericDraftResume({ reconnectConnectionId });
   const hydratedResumeConnectionIdRef = useRef<string | null>(null);
   const [hydratedResumeConnectionId, setHydratedResumeConnectionId] = useState<string | null>(null);
   // Finishing a resumed unauthenticated/API-key draft activates that exact row.
@@ -764,8 +855,69 @@ function StandardConnectionSetupFlow({
   const [completedResumeConnectionId, setCompletedResumeConnectionId] = useState<string | null>(null);
   const oauthPopupRef = useRef<Window | null>(null);
   const [dialogOAuthConnectionId, setDialogOAuthConnectionId] = useState<string | null>(null);
+  const dialogOAuthBaselineRef = useRef<DialogOAuthBaseline | null>(null);
+  const beginDialogOAuthTracking = useCallback((connection: ToolConnection) => {
+    dialogOAuthBaselineRef.current = dialogOAuthBaselineFor(connection);
+    setDialogOAuthConnectionId(connection.id);
+  }, []);
   const [authorizationFallbackUrl, setAuthorizationFallbackUrl] = useState<string | null>(null);
+  const [manualOAuthContext, setManualOAuthContext] = useState<{ connectionId: string; state: string; attemptId: number } | null>(null);
+  const [manualOAuthError, setManualOAuthError] = useState<string | null>(null);
+  const manualOAuthAttemptSeqRef = useRef(0);
+  const activeManualOAuthAttemptRef = useRef<number | null>(null);
+  const clearManualOAuthContext = useCallback(() => {
+    activeManualOAuthAttemptRef.current = null;
+    setManualOAuthContext(null);
+    setManualOAuthError(null);
+  }, []);
   const oauthHandoffAbortRef = useRef<AbortController | null>(null);
+  const oauthLookupScope = JSON.stringify([selectedCompanyId, requestedAppKey, resumeConnectionId, connectionIntentId, credentialSource, host, createNewConnection]);
+  const oauthLookupScopeRef = useRef(oauthLookupScope);
+  oauthLookupScopeRef.current = oauthLookupScope;
+  const pendingOAuthLookupRef = useRef<{ scope: string; account: ReturnType<typeof bindAccount> } | null>(null);
+  const cancelOAuthLookup = useCallback(() => {
+    if (!pendingOAuthLookupRef.current) return false;
+    pendingOAuthLookupRef.current = null;
+    directOAuthRetryingRef.current = false;
+    oauthPopupRef.current?.close();
+    oauthPopupRef.current = null;
+    return true;
+  }, []);
+  const firstSignInDraftRef = useRef<string | null>(null);
+  const trackFirstSignInDraft = useCallback((connection: Pick<ToolConnection, "id" | "status"> | undefined) => {
+    firstSignInDraftRef.current = connection?.status === "draft" && !resumeConnectionId && !reconnectConnectionId && !connectionIntentId
+      ? connection.id
+      : null;
+  }, [connectionIntentId, reconnectConnectionId, resumeConnectionId]);
+  const [cancellingSignIn, setCancellingSignIn] = useState(false);
+  const cancelFirstSignInDraft = useCallback(async (): Promise<boolean> => {
+    const connectionId = firstSignInDraftRef.current;
+    if (!connectionId || !selectedCompanyId) return true;
+    setCancellingSignIn(true);
+    try {
+      await toolsApi.cancelFirstSignIn(connectionId);
+    } catch (error) {
+      pushToast({ title: "Couldn’t cancel sign-in", body: `${describeError(error).body} Click Cancel to try again.`, tone: "error" });
+      return false;
+    } finally {
+      setCancellingSignIn(false);
+    }
+    firstSignInDraftRef.current = null;
+    genericDraftResume.clear(connectionId);
+    setConnectResult((current) => current?.connectionId === connectionId ? null : current);
+    void queryClient.invalidateQueries({ queryKey: queryKeys.tools.connections(selectedCompanyId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.tools.applications(selectedCompanyId) });
+    return true;
+  }, [genericDraftResume, pushToast, queryClient, selectedCompanyId]);
+  useEffect(() => {
+    if (pendingOAuthLookupRef.current && pendingOAuthLookupRef.current.scope !== oauthLookupScope) {
+      cancelOAuthLookup();
+      setOAuthPhase("entry");
+      setOAuthError(null);
+    }
+  }, [cancelOAuthLookup, oauthLookupScope]);
+  useEffect(() => () => { cancelOAuthLookup(); }, [cancelOAuthLookup]);
+
   const [showConnectionChoice, setShowConnectionChoice] = useState(
     existingConnections.length > 0 && Boolean(onUseExisting),
   );
@@ -774,19 +926,40 @@ function StandardConnectionSetupFlow({
   const [unavailableReconnectId, setUnavailableReconnectId] = useState<string | null>(null);
 
   const reserveOAuthPopup = useCallback(() => {
-    if (host !== "dialog" || oauthPopupRef.current?.closed === false) return;
-    oauthPopupRef.current = window.open(
-      "about:blank",
-      "paperclip-connection-oauth",
-      "popup,width=720,height=760,resizable=yes,scrollbars=yes",
-    );
-  }, [host]);
-
-  const openAuthorization = useCallback((url: string) => {
-    if (host !== "dialog") {
-      navigateTopLevel(url);
+    if (oauthPopupRef.current?.closed === false) return;
+    const handedOver = takeOneClickPopup();
+    if (handedOver) {
+      oauthPopupRef.current = handedOver;
       return;
     }
+    try {
+      oauthPopupRef.current = window.open("about:blank", "_blank", "popup,width=720,height=760,resizable=yes,scrollbars=yes");
+      // Task-bound setup can resume in either host and needs its existing
+      // origin-checked callback. Standalone flows verify saved state instead.
+      if (oauthPopupRef.current && !connectionIntentId) oauthPopupRef.current.opener = null;
+    } catch { oauthPopupRef.current = null; }
+  }, [connectionIntentId]);
+
+  // One-click connect: Browse asked for sign-in to start without the
+  // confirmation screen and already opened the window. The render below says
+  // whether this app really qualifies; anything else keeps the screen and
+  // closes the window Browse opened.
+  const oneClickRequested = searchParams.get(ONE_CLICK_PARAM) === "1";
+  const oneClickRef = useRef<{ eligible: boolean; begin: () => void } | null>(null);
+  const oneClickHandledRef = useRef(false);
+  oneClickRef.current = null;
+  useEffect(() => {
+    if (!oneClickRequested || oneClickHandledRef.current) return;
+    const decision = oneClickRef.current;
+    if (!decision) return;
+    oneClickHandledRef.current = true;
+    // Only a window opened by the card's own click can carry sign-in. After a
+    // reload there is none, and the ordinary confirmation screen stays.
+    if (decision.eligible && hasOneClickPopup()) decision.begin();
+    else releaseOneClickPopup();
+  });
+
+  const openAuthorization = useCallback((url: string) => {
     setAuthorizationFallbackUrl(url);
     const popup = oauthPopupRef.current;
     if (!popup || popup.closed) {
@@ -804,12 +977,13 @@ function StandardConnectionSetupFlow({
     // proxy from window.open without opening a usable authorization tab.
     oauthPopupRef.current = null;
     setOAuthError(null);
+    setIntentGitHubRecovery(null);
     setOAuthPhase("redirecting");
     onPhaseChange?.("authorizing");
   }, [onPhaseChange]);
 
   useEffect(() => {
-    if (host !== "dialog" || oauthPhase !== "redirecting") return;
+    if (oauthPhase !== "redirecting" || dialogOAuthConnectionId) return;
     const timer = window.setInterval(() => {
       if (!oauthPopupRef.current?.closed) return;
       setOAuthPhase("error");
@@ -818,108 +992,209 @@ function StandardConnectionSetupFlow({
       onPhaseChange?.("needs_retry");
     }, 1_000);
     return () => window.clearInterval(timer);
-  }, [host, oauthPhase, onPhaseChange]);
+  }, [dialogOAuthConnectionId, host, oauthPhase, onPhaseChange]);
 
   const prepareAndOpenOAuth = useCallback(async (
-    start: Pick<ToolOAuthStartResult, "authorizationUrl" | "handoff">,
+    start: Pick<ToolOAuthStartResult, "authorizationUrl" | "handoff"> & { connectionId?: string },
   ) => {
+    setIntentGitHubRecovery(null);
+    setManualOAuthError(null);
     oauthHandoffAbortRef.current?.abort();
     const controller = new AbortController();
     oauthHandoffAbortRef.current = controller;
     try {
       const target = await prepareOAuthNavigation(start, { signal: controller.signal });
       if (target.kind === "reauthentication") {
-        const destination = host === "dialog" ? oauthPopupRef.current : window;
+        const destination = oauthPopupRef.current;
         if (!destination || destination.closed || !start.handoff) {
           throw new Error("Paperclip couldn’t preserve this sign-in while refreshing your account.");
         }
-        savePendingCloudHandoff(start.handoff.session, destination.sessionStorage);
+        const pendingHandoff = start.handoff.kind !== "paperclip_cloud"
+          || start.handoff.handoffPath !== undefined
+          || start.handoff.reauthPath !== undefined
+          ? start.handoff
+          : start.handoff.session;
+        savePendingCloudHandoff(pendingHandoff, destination.sessionStorage);
+        clearManualOAuthContext();
         setOAuthPhase("starting");
       } else {
         setAuthorizationHost(target.host);
+        let parsedState: string | null = null;
+        let isDirectLocalCallback = false;
+        if (!start.handoff) {
+          try {
+            const parsedTarget = new URL(target.url);
+            parsedState = parsedTarget.searchParams.get("state");
+            const redirectParam = parsedTarget.searchParams.get("redirect_uri");
+            isDirectLocalCallback = Boolean(
+              redirectParam
+              && new URL(redirectParam).pathname === "/api/tools/oauth/callback",
+            );
+          } catch {
+            parsedState = null;
+            isDirectLocalCallback = false;
+          }
+        }
+        const activeConnectionId = start.connectionId ?? dialogOAuthConnectionId ?? null;
+        if (!start.handoff && isDirectLocalCallback && activeConnectionId && parsedState) {
+          manualOAuthAttemptSeqRef.current += 1;
+          const attemptId = manualOAuthAttemptSeqRef.current;
+          activeManualOAuthAttemptRef.current = attemptId;
+          setManualOAuthContext({ connectionId: activeConnectionId, state: parsedState, attemptId });
+          setManualOAuthError(null);
+        } else {
+          clearManualOAuthContext();
+        }
         setOAuthPhase("redirecting");
       }
       openAuthorization(target.url);
+      if (target.kind === "reauthentication") setAuthorizationFallbackUrl(null);
     } catch (error) {
       if (controller.signal.aborted) return;
+      oauthPopupRef.current?.close();
+      oauthPopupRef.current = null;
+      clearManualOAuthContext();
       setOAuthPhase("error");
-      setOAuthError(error instanceof Error ? error.message : "Paperclip couldn’t start secure sign-in. Try again.");
+      setOAuthError(describeError(error).body);
       onPhaseChange?.("needs_retry");
     } finally {
       if (oauthHandoffAbortRef.current === controller) oauthHandoffAbortRef.current = null;
     }
-  }, [host, onPhaseChange, openAuthorization]);
+  }, [clearManualOAuthContext, dialogOAuthConnectionId, host, onPhaseChange, openAuthorization]);
 
-  useEffect(() => () => oauthHandoffAbortRef.current?.abort(), []);
+  useEffect(() => () => {
+    oauthHandoffAbortRef.current?.abort();
+    activeManualOAuthAttemptRef.current = null;
+  }, []);
 
   useEffect(() => {
-    if (host !== "dialog" || !connectionIntentId) return;
-    const receiveOAuthOutcome = (event: MessageEvent) => {
+    if (!connectionIntentId) return;
+    let disposed = false;
+    const receiveOAuthOutcome = async (event: MessageEvent) => {
       const outcome = readConnectionIntentOAuthOutcome(event, window.location.origin, connectionIntentId);
+      if (!outcome && isMissingOAuthStateMessage(event, window.location.origin, oauthPopupRef.current)) {
+        setOAuthPhase("error");
+        setOAuthError(oauthFailureMessage("oauth_state_missing"));
+        return;
+      }
       if (outcome === "connected") {
         setOAuthPhase("entry");
         setAuthorizationFallbackUrl(null);
-        onComplete?.({ resolvedByCallback: true });
+        if (onComplete) onComplete({ resolvedByCallback: true });
+        else if (host === "page") {
+          const account = bindAccount(queryClient);
+          try {
+            const verified = await connectionIntentsApi.setupOptions(connectionIntentId);
+            if (disposed || !account.isCurrentScope()) return;
+            if (verified.interaction.status !== "accepted") throw new Error("Authorization has not been confirmed yet. Try again.");
+            navigate(`/issues/${verified.interaction.issueId}`);
+          } catch (error) {
+            if (disposed || !account.isCurrentScope()) return;
+            setOAuthPhase("error");
+            setOAuthError(describeError(error).body);
+          }
+        }
         return;
       }
       if (outcome === "declined") {
+        setAuthorizationFallbackUrl(null);
         setOAuthPhase("error");
-        setOAuthError("Authorization was cancelled. You can try again.");
+        const providerError = readConnectionIntentOAuthProviderError(event.data);
+        setOAuthError(
+          providerError && providerError !== "access_denied"
+            ? oauthFailureMessage(readConnectionIntentOAuthFailureCode(event.data), providerError)
+            : "Authorization was cancelled. You can try again.",
+        );
         onPhaseChange?.("needs_retry");
         return;
       }
       if (outcome !== "failed") return;
+      setAuthorizationFallbackUrl(null);
       setOAuthPhase("error");
-      setOAuthError("Authorization did not complete. Try again when you’re ready.");
+      setIntentGitHubRecovery(readConnectionIntentGitHubRecovery(event.data));
+      setOAuthError(oauthFailureMessage(
+        readConnectionIntentOAuthFailureCode(event.data),
+        readConnectionIntentOAuthProviderError(event.data),
+      ));
     };
     window.addEventListener("message", receiveOAuthOutcome);
-    return () => window.removeEventListener("message", receiveOAuthOutcome);
-  }, [connectionIntentId, host, onComplete, onOAuthDeclined]);
+    return () => { disposed = true; window.removeEventListener("message", receiveOAuthOutcome); };
+  }, [connectionIntentId, host, onComplete, onOAuthDeclined, navigate, queryClient, selectedCompanyId]);
 
   // Standalone dialog hosts have no task interaction to receive a callback.
   // Wait for this popup to return to our origin, then verify durable state via
   // the API. Provider-window contents never determine the saved connection.
   useEffect(() => {
-    if (host !== "dialog" || connectionIntentId || !dialogOAuthConnectionId) return;
+    if (connectionIntentId || !dialogOAuthConnectionId) return;
     let cancelled = false;
     let checking = false;
-    const timer = window.setInterval(async () => {
-      if (checking || cancelled) return;
-      const popup = oauthPopupRef.current;
-      if (!popup || popup.closed) {
-        setDialogOAuthConnectionId(null);
-        setOAuthPhase("error");
-        setOAuthError("The sign-in window closed. Try again to finish connecting GitHub.");
-        return;
-      }
-      let returned: URL;
-      try { returned = new URL(popup.location.href); } catch { return; }
-      if (returned.origin !== window.location.origin || !returned.pathname.includes(dialogOAuthConnectionId)) return;
-      if (returned.searchParams.has("oauth")) {
-        setDialogOAuthConnectionId(null);
-        setOAuthPhase("error");
-        setOAuthError("Authorization did not complete. Finish setup in the sign-in window or try again.");
-        return;
-      }
-      if (returned.searchParams.get("success") !== "1") return;
+    let detachedTicks = 0;
+    const finishIfActivated = async (popupToClose: Window | null) => {
       checking = true;
       try {
-        const connection = await toolsApi.getConnection(dialogOAuthConnectionId);
-        if (!cancelled && connection.status === "active") {
+        const connection = await toolsApi.getConnection(dialogOAuthConnectionId, { fresh: true });
+        if (
+          !cancelled &&
+          hasDialogOAuthCompleted(connection, dialogOAuthBaselineRef.current, Boolean(popupToClose))
+        ) {
+          dialogOAuthBaselineRef.current = null;
           setDialogOAuthConnectionId(null);
-          popup.close();
-          onComplete?.({ connectionId: connection.id });
+          setAuthorizationFallbackUrl(null);
+          popupToClose?.close();
+          if (selectedCompanyId) {
+            queryClient.invalidateQueries({ queryKey: queryKeys.tools.connection(connection.id) });
+            queryClient.invalidateQueries({ queryKey: queryKeys.tools.connections(selectedCompanyId) });
+            queryClient.invalidateQueries({ queryKey: queryKeys.apps.attention(selectedCompanyId) });
+          }
+          if (onComplete) onComplete({ connectionId: connection.id });
+          else navigate(`/apps/${connection.id}/permissions`);
+          return true;
         }
       } catch {
-        if (!cancelled) {
+        if (!cancelled && popupToClose) {
           setDialogOAuthConnectionId(null);
           setOAuthPhase("error");
           setOAuthError("Could not confirm the connection. Try again.");
         }
-      } finally { checking = false; }
+      } finally {
+        checking = false;
+      }
+      return false;
+    };
+    const timer = window.setInterval(async () => {
+      if (checking || cancelled) return;
+      const popup = oauthPopupRef.current;
+      // When the user opened sign-in via the native new-tab link, there is no
+      // Window handle to inspect; poll the connection record directly instead.
+      if (!popup) {
+        detachedTicks += 1;
+        if (detachedTicks % 2 !== 0) return;
+        await finishIfActivated(null);
+        return;
+      }
+      if (popup.closed) {
+        oauthPopupRef.current = null;
+        await finishIfActivated(null);
+        return;
+      }
+      const outcome = readOAuthWindowOutcome(popup, dialogOAuthConnectionId);
+      if (outcome === "waiting") return;
+      if (outcome !== "connected") {
+        const failure = readOAuthWindowFailureDetails(popup, dialogOAuthConnectionId);
+        setDialogOAuthConnectionId(null);
+        setAuthorizationFallbackUrl(null);
+        setOAuthPhase("error");
+        setOAuthError(
+          outcome === "denied" || outcome === "failed"
+            ? oauthCallbackErrorMessage(outcome, failure?.code ?? null, failure?.providerError ?? null)
+            : "Authorization did not complete. Finish setup in the sign-in window or try again.",
+        );
+        return;
+      }
+      await finishIfActivated(popup);
     }, 1000);
     return () => { cancelled = true; window.clearInterval(timer); };
-  }, [connectionIntentId, dialogOAuthConnectionId, host, onComplete]);
+  }, [connectionIntentId, dialogOAuthConnectionId, host, navigate, onComplete, queryClient, selectedCompanyId]);
 
   const resetGenericAuthState = () => {
     setLinkAuthMode("auto");
@@ -929,6 +1204,7 @@ function StandardConnectionSetupFlow({
     setLinkAdvancedOpen(false);
     setLinkGuidance(null);
     setGenericOAuthPending(false);
+    clearManualOAuthContext();
   };
 
   /**
@@ -978,7 +1254,7 @@ function StandardConnectionSetupFlow({
     setGoogleSheetsError(null);
     setConnectResult(null);
     setInstallAgentIds(new Set(requestedAgentId ? [requestedAgentId] : []));
-    setInstallChoice(requestedAgentId ? "specific" : "all");
+    setInstallChoice(defaultInstallChoiceFor(initialMethod, requestedAgentId));
     setGrantKind(reconnectGrantKind ?? defaultGrantKindFor(initialMethod, Boolean(requestedAgentId)));
     setStep("key");
     navigate(
@@ -989,6 +1265,7 @@ function StandardConnectionSetupFlow({
   };
 
   const backToGallery = () => {
+    cancelOAuthLookup();
     // Back is a wizard transition, so keep the selected app and entered draft
     // intact. Picking another connector will replace that state explicitly.
     setStep("gallery");
@@ -1003,7 +1280,7 @@ function StandardConnectionSetupFlow({
   useEffect(() => {
     if (host !== "page") return;
     setBreadcrumbs([
-      { label: "Connectors", href: "/apps" },
+      { label: "Plugins", href: "/apps" },
       { label: vercelConnectMode ? "Vercel Connect" : byoOnly ? "Connect your own tool" : "Connect an app" },
     ]);
     return () => setBreadcrumbs([]);
@@ -1018,6 +1295,7 @@ function StandardConnectionSetupFlow({
     } : data, [connectionIntentId, aiConnection?.provider, aiConnection?.method, aiConnection?.mode]),
     enabled: !!selectedCompanyId,
   });
+  const galleryView = useQueryView(galleryQuery);
   const callbackUrlForSetup = oauthCallbackUrlForBrowser(
     window.location.origin,
     galleryQuery.data?.oauthCallbackUrl,
@@ -1025,32 +1303,43 @@ function StandardConnectionSetupFlow({
   // Use the same visible catalog for cards and every branded URL shortcut.
   // Generic custom URLs remain usable without selecting a hidden provider.
   const visibleGalleryApps = useMemo(
-    () => (galleryQuery.data?.apps ?? []).filter((app) => memoryConnectorsEnabled || !isMemoryConnectorId(app.slug)).filter((app) =>
-      chatProviderVisible(app.slug, chatConnectorsEnabled, githubEnabled) ||
+    () => (galleryQuery.data?.apps ?? []).filter((app) => connectorAvailability.enabled(app)).filter((app) =>
+      chatProviderVisible(app.slug, chatConnectorsEnabled) ||
       !app.methods.some((method) => method.purpose === "channel") ||
       appSupportsToolCatalogSetup(app),
     ),
-    [galleryQuery.data, chatConnectorsEnabled, githubEnabled, memoryConnectorsEnabled],
+    [galleryQuery.data, chatConnectorsEnabled, connectorAvailability.enabled],
   );
-  const fullRequestedDefinition = requestedAppKey
+  const cloudInstance = useCloudInstance();
+  const bundledRequestedDefinition = requestedAppKey
     ? getConnectableAppDefinition(requestedAppKey)
     : null;
-  const customOAuthMethod = fullRequestedDefinition?.methods.find((candidate) =>
-    connectionMethodAcceptsCustomerOAuthClient(candidate)
-    && !connectionMethodSupportsAutomaticOAuth(candidate),
-  );
-  const selectedCustomOAuth = Boolean(customOAuthMethod && connectionMethodKey === customOAuthMethod.key);
-  const requestedDefinitionUsesManagedConnector = !selectedCustomOAuth && Boolean(
-    fullRequestedDefinition?.methods.some((candidate) =>
-      candidate.oauthStrategy === "paperclip_cloud_connector"
-      || candidate.oauthStrategy === "paperclip_id_connector"
-    ),
-  );
+  const fullRequestedDefinition = bundledRequestedDefinition
+    ? appDefinitionForDeployment(bundledRequestedDefinition, { cloudHosted: Boolean(cloudInstance) })
+    : null;
+  const fallbackNonManagedMethod = getManagedConnectorFallbackMethod(entry);
+  const fallbackNonManagedMethods = useMemo(() => {
+    if (!entry) return [];
+    const nonManaged = availableToolConnectionMethods(entry).filter(
+      (candidate) => candidate.oauthStrategy !== "paperclip_cloud_connector",
+    );
+    if (!fallbackNonManagedMethod) return nonManaged;
+    return [
+      fallbackNonManagedMethod,
+      ...nonManaged.filter((candidate) => candidate.key !== fallbackNonManagedMethod.key),
+    ];
+  }, [entry, fallbackNonManagedMethod]);
+  const activeMethodKey = connectionMethodKey || requestedMethodKey;
+  const activeMethod = activeMethodKey
+    ? fullRequestedDefinition?.methods.find((candidate) => candidate.key === activeMethodKey)
+      ?? entry?.methods.find((candidate) => candidate.key === activeMethodKey)
+      ?? null
+    : null;
+  const requestedDefinitionUsesManagedConnector = activeMethod
+    ? connectionMethodUsesManagedConnector(activeMethod)
+    : Boolean(fullRequestedDefinition?.methods.some(connectionMethodUsesManagedConnector));
   const entryAdvertisesManagedConnector = Boolean(
-    entry?.methods.some((candidate) =>
-      candidate.oauthStrategy === "paperclip_cloud_connector"
-      || candidate.oauthStrategy === "paperclip_id_connector"
-    ),
+    entry?.methods.some(connectionMethodUsesManagedConnector),
   );
   // Before a self-hosted instance enrolls, the server intentionally withholds
   // platform-managed methods from the advertised gallery. The setup route still
@@ -1073,7 +1362,9 @@ function StandardConnectionSetupFlow({
       && !entryAdvertisesManagedConnector
     ),
   });
+  const connectorEnrollmentView = useQueryView(connectorEnrollmentQuery);
   const [connectorEnrollmentError, setConnectorEnrollmentError] = useState<string | null>(null);
+  const [connectorEnrollmentAdvancedOpen, setConnectorEnrollmentAdvancedOpen] = useState(false);
   const closeEnrollmentPopup = useCallback(() => {
     oauthPopupRef.current?.close();
     oauthPopupRef.current = null;
@@ -1094,27 +1385,29 @@ function StandardConnectionSetupFlow({
       setConnectorEnrollmentError(target.message);
       return;
     }
-    if (host === "dialog") {
-      setEnrollmentAuthorizationUrl(target.url);
-      const popup = oauthPopupRef.current;
-      if (popup && !popup.closed) {
-        popup.location.assign(target.url);
-        popup.focus();
-      } else {
-        setConnectorEnrollmentError("Open authorization in a new tab to continue.");
-      }
-      return;
+    setEnrollmentAuthorizationUrl(target.url);
+    const popup = oauthPopupRef.current;
+    if (popup && !popup.closed) {
+      popup.location.assign(target.url);
+      popup.focus();
+    } else {
+      setConnectorEnrollmentError("Open authorization in a new tab to continue.");
     }
-    navigateTopLevel(target.url);
   }, [host, closeEnrollmentPopup]);
   useEffect(() => {
     if (!enrollmentAuthorizationUrl || connectorEnrollmentQuery.data?.status !== "active") return;
     // Enrollment is only a prerequisite. Re-read the server catalog and keep
     // the task's access selection and interaction binding in this dialog.
-    closeEnrollmentPopup();
+    // The enrollment window is released, not reused: it closes if it came
+    // back here and stays open if the provider still shows its own page.
+    // The next sign-in opens a new window.
+    const enrollmentWindow = oauthPopupRef.current;
+    oauthPopupRef.current = null;
+    setEnrollmentAuthorizationUrl(null);
+    settleEnrollmentWindow(enrollmentWindow, window.location.origin);
     setConnectorEnrollmentError(null);
     void galleryQuery.refetch();
-  }, [enrollmentAuthorizationUrl, connectorEnrollmentQuery.data?.status, galleryQuery.refetch, closeEnrollmentPopup]);
+  }, [enrollmentAuthorizationUrl, connectorEnrollmentQuery.data?.status, galleryQuery.refetch]);
   const startConnectorEnrollment = useMutation({
     mutationFn: () => toolsApi.startCloudConnectorEnrollment(
       selectedCompanyId!,
@@ -1138,32 +1431,45 @@ function StandardConnectionSetupFlow({
     onError: (error) => {
       closeEnrollmentPopup();
       setConnectorEnrollmentError(
-        error instanceof Error ? error.message : "Paperclip couldn’t reach Paperclip Cloud. Try again.",
+        describeError(error).body,
       );
     },
   });
   const applicationsQuery = useQuery({
-    queryKey: queryKeys.tools.applications(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listApplications(selectedCompanyId!),
+    ...toolApplicationsQuery(selectedCompanyId ?? "__none__"),
     enabled: !!selectedCompanyId && (!!directOAuthSource || !!resumeConnectionId || !!reconnectConnectionId),
     refetchOnMount: "always",
   });
   const connectionsQuery = useQuery({
-    queryKey: queryKeys.tools.connections(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listConnections(selectedCompanyId!),
+    ...toolConnectionsQuery(selectedCompanyId ?? "__none__"),
     enabled: !!selectedCompanyId && (!!directOAuthSource || !!resumeConnectionId || !!reconnectConnectionId),
     refetchOnMount: "always",
   });
+  const applicationsView = useQueryView(applicationsQuery);
+  const connectionsView = useQueryView(connectionsQuery);
+  const selectedSetupMethod = useMemo(
+    () => (entry ? availableToolConnectionMethod(entry, connectionMethodKey || null) : null),
+    [entry, connectionMethodKey],
+  );
   const existingOAuthConnection = useMemo(
     () => forceNewConnection ? null : reusableOAuthConnection(
       directOAuthSource,
       applicationsQuery.data?.applications ?? [],
       connectionsQuery.data?.connections ?? [],
-      createNewConnection
-        ? { applicationId: prefill.applicationId, draftOnly: true }
-        : {},
+      {
+        ...(createNewConnection ? { applicationId: prefill.applicationId, draftOnly: true } : {}),
+        method: selectedSetupMethod,
+      },
     ),
-    [applicationsQuery.data, connectionsQuery.data, createNewConnection, directOAuthSource, prefill.applicationId, forceNewConnection],
+    [
+      applicationsQuery.data,
+      connectionsQuery.data,
+      createNewConnection,
+      directOAuthSource,
+      prefill.applicationId,
+      forceNewConnection,
+      selectedSetupMethod,
+    ],
   );
   const reconnectConnection = useMemo(
     () => reconnectConnectionId
@@ -1206,6 +1512,9 @@ function StandardConnectionSetupFlow({
       : null,
     [connectionsQuery.data, resumeConnectionId],
   );
+  const awsRoleSetup = useAwsRoleSetupStep({
+    appSlug: entry?.slug, methodKey: connectionMethodKey, reconnectConnectionId: reconnectConnectionId ?? null, resumeConnection,
+  });
   const resumeApplication = useMemo(
     () => resumeConnection
       ? (applicationsQuery.data?.applications ?? []).find(
@@ -1225,8 +1534,48 @@ function StandardConnectionSetupFlow({
       resumeApplication,
       completedResumeConnectionId: completedResumeConnectionId ?? completedRouteResumeConnectionId,
     })
-    : false;
+    : Boolean(
+      byo
+      && resumeConnection
+      && resumeApplication
+      && resumeConnection.transport === "mcp_remote"
+      && !appConnectionSourceSlug(resumeConnection)
+      && !appApplicationSourceSlug(resumeApplication)
+      && resumeConnection.applicationId === resumeApplication.id
+      && resumeConnection.companyId === resumeApplication.companyId
+      && (
+        resumeConnection.status === "draft"
+        || (resumeConnection.status === "active" && resumeConnection.id === (completedResumeConnectionId ?? completedRouteResumeConnectionId))
+      ),
+    );
   const identityConnection = resumeConnection ?? reconnectConnection;
+  const retainedManualOAuth = identityConnection
+    && identityConnection.ownership !== "dcr"
+    && identityConnection.config?.oauth
+    && typeof identityConnection.config.oauth === "object"
+    && !Array.isArray(identityConnection.config.oauth)
+    ? (identityConnection.config.oauth as {
+        clientId?: unknown;
+        clientRegistrationSource?: unknown;
+        clientRedirectUri?: unknown;
+      })
+    : null;
+  const reusingRetainedManualClient =
+    retainedManualOAuth?.clientRegistrationSource === "manual"
+    && typeof retainedManualOAuth.clientId === "string"
+    && retainedManualOAuth.clientId.trim().length > 0
+    && linkOAuthClientId.trim() === retainedManualOAuth.clientId.trim();
+  const genericMcpCallbackUrl = reusingRetainedManualClient
+    ? (typeof retainedManualOAuth.clientRedirectUri === "string" && retainedManualOAuth.clientRedirectUri.trim()
+        ? retainedManualOAuth.clientRedirectUri.trim()
+        : callbackUrlForSetup)
+    : (linkProbeResult?.oauthCallbackUrl ?? galleryQuery.data?.mcpOAuthCallbackUrl ?? callbackUrlForSetup);
+  useEffect(() => {
+    workspaceSelectionRef.current = null;
+    setWorkspaceConsent(null);
+    setWorkspaceConnection(undefined);
+    setWorkspaceDraft(undefined);
+  }, [selectedCompanyId, requestedAppKey, identityConnection?.id]);
   const reconnectGrantKind: ConnectionGrantKind | null = identityConnection
     ? identityConnection.credentialPolicy === "per_user"
       ? "user"
@@ -1235,15 +1584,17 @@ function StandardConnectionSetupFlow({
       : "organization"
     : reconnectGrantKindHint;
   const resumableOAuthConnection = resumeConnection?.authKind === "oauth"
+    && (!entry || (selectedSetupMethod !== null && oauthConnectionMatchesMethod(resumeConnection, selectedSetupMethod)))
     ? resumeConnection
     : existingOAuthConnection;
-  const existingOAuthGrantKind: ConnectionGrantKind | null = existingOAuthConnection
-    ? existingOAuthConnection.credentialPolicy === "per_user"
-      ? "user"
-      : existingOAuthConnection.credentialPolicy === "per_agent"
-        ? "agent"
-      : "organization"
-    : null;
+  const existingOAuthGrantKind: ConnectionGrantKind | null =
+    selectedSetupMethod?.auth === "oauth" && existingOAuthConnection
+      ? existingOAuthConnection.credentialPolicy === "per_user"
+        ? "user"
+        : existingOAuthConnection.credentialPolicy === "per_agent"
+          ? "agent"
+        : "organization"
+      : null;
   const fixedGrantKind = reconnectGrantKind ?? existingOAuthGrantKind ?? (requiredAiOwnership === "shared" ? "organization" : null);
 
   useEffect(() => {
@@ -1257,9 +1608,6 @@ function StandardConnectionSetupFlow({
     [entry, visibleGalleryApps, linkUrl],
   );
 
-  const selectedSetupMethod = entry
-    ? availableToolConnectionMethod(entry, connectionMethodKey || null)
-    : null;
   // Apps with an advanced PAT option still need OAuth progress and recovery
   // screens when their selected method is managed sign-in.
   const entryAutomaticOAuthMethod = selectedSetupMethod && connectionMethodSupportsAutomaticOAuth(selectedSetupMethod)
@@ -1283,25 +1631,33 @@ function StandardConnectionSetupFlow({
     }
   };
 
-  const instructionConnection = resumeConnection ?? reconnectConnection ?? resumableOAuthConnection;
-  const instructionTemplate = entry?.agentInstructions;
-  const instructionValue = entry && instructionTemplate
-    ? instructionDraft?.slug === entry.slug ? instructionDraft.value
-      : instructionConnection ? instructionConnection.agentInstructions ?? { ...defaultConnectionAgentInstructions(instructionTemplate)!, enabled: false }
-      : defaultConnectionAgentInstructions(instructionTemplate)
-    : null;
-  const instructionsValid = !instructionValue || Boolean(instructionValue.text.trim());
+  const applyGenericConnectGuidance = useCallback((guidance: GenericConnectGuidance) => {
+    const patch = genericGuidanceFormPatch(guidance);
+    setLinkGuidance(patch.guidance);
+    setGenericOAuthPending(patch.genericOAuthPending);
+    if (patch.authMode !== undefined) setLinkAuthMode(patch.authMode);
+    if (patch.needsKey !== undefined) setLinkNeedsKey(patch.needsKey);
+    if (patch.advancedOpen !== undefined) setLinkAdvancedOpen(patch.advancedOpen);
+  }, []);
 
   const oauthStartMutation = useMutation({
     // Retry/reconnect reads identity from the durable connection. Provider is
     // not identity: an organization Notion connection must stay organization-
     // scoped, while a personal one must put its token back on that user grant.
     mutationFn: async (connection: ToolConnection) => {
-      // Persist before navigation, including retries that reuse an existing OAuth draft.
-      if (instructionValue && JSON.stringify(instructionValue) !== JSON.stringify(connection.agentInstructions)) {
-        await toolsApi.updateConnection(connection.id, { agentInstructions: instructionValue });
+      // Resumed setup hides audience controls and promises to retain access.
+      // Leave the durable selection untouched instead of saving form defaults.
+      if (connectionIntentId && !aiConnection && !resumeConnectionId && !reconnectConnection && !resumableOAuthConnection) {
+        if (requiredAgentId && installChoice !== "all" && !installAgentIds.has(requiredAgentId)) {
+          throw new Error("Include the requesting agent or choose all agents to continue this task.");
+        }
+        await connectionIntentsApi.setPhase(connectionIntentId, "authorizing", {
+          connectionId: connection.id,
+          access: installChoice === "all" ? "all_agents" : { agentIds: [...installAgentIds] },
+        });
       }
       return toolsApi.startOAuth(connection.id, {
+      ...(isGoogleWorkspaceUnifiedSlug(connection.config?.sourceTemplateKey) && workspaceSelectionRef.current ? { workspaceServices: workspaceSelectionRef.current } : {}),
       asCurrentUser: connection.credentialPolicy === "per_user",
       ...(connection.credentialPolicy === "per_agent"
         ? { asAgentId: configuredAgentIdentity(connection) ?? [...installAgentIds][0] }
@@ -1310,28 +1666,122 @@ function StandardConnectionSetupFlow({
       });
     },
     onSuccess: (start) => void prepareAndOpenOAuth(start),
-    onError: (error) => {
-      const details = error instanceof ApiError && error.body && typeof error.body === "object"
-        ? (error.body as { details?: { code?: unknown } }).details
-        : null;
+    onError: (error, connection) => {
+      oauthPopupRef.current?.close();
+      oauthPopupRef.current = null;
+      workspaceSelectionRef.current = null;
+      captureClientOnlyConnectionError(error, {
+        companyId: selectedCompanyId,
+        connectorKind: "tool",
+        connectorKey: entry?.slug ?? "custom",
+        authMethod: "oauth",
+        stage: "start",
+        flow: "connections",
+        fallbackCode: "oauth_start_failed",
+      });
+      if (!entry && linkUrl) {
+        const { code, providerError, upstreamStatus, connectionId } = readOAuthApiErrorDetails(error);
+        const draftConnectionId = connectionId ?? (connection.status === "draft" ? connection.id : null);
+        genericDraftResume.remember(draftConnectionId, {
+          linkUrl,
+          companyId: selectedCompanyId,
+          grantKind: grantKindFromConnection(connection),
+          subjectAgentId: configuredAgentIdentity(connection) ?? ([...installAgentIds][0] ?? null),
+        });
+        const guidance = genericConnectGuidance(code, describeError(error).body, { providerError, upstreamStatus });
+        if (guidance.focus === "oauth_client") {
+          applyGenericConnectGuidance(guidance);
+          setOAuthPhase("entry");
+          setOAuthError(null);
+          onPhaseChange?.("needs_retry");
+          return;
+        }
+      }
       setOAuthPhase("error");
       onPhaseChange?.("needs_retry");
-      setOAuthError(
-        details?.code === "invalid_grant"
-          ? "Your authorization expired or was revoked. Reconnect to continue."
-          : error instanceof Error
-            ? error.message
-            : "Paperclip couldn’t start secure sign-in. Try again.",
-      );
+      setOAuthError(oauthStartFailureMessage(error, describeError(error).body));
     },
   });
+  const completeOAuthCodeMutation = useMutation({
+    mutationFn: async (variables: { input: string; connectionId: string; state: string; attemptId: number }) => {
+      return toolsApi.completeOAuthCode(variables.connectionId, {
+        input: variables.input,
+        state: variables.state,
+      });
+    },
+    onSuccess: (result, variables) => {
+      if (activeManualOAuthAttemptRef.current !== variables.attemptId) return;
+      oauthPopupRef.current?.close();
+      oauthPopupRef.current = null;
+      firstSignInDraftRef.current = null;
+      setDialogOAuthConnectionId(null);
+      setAuthorizationFallbackUrl(null);
+      clearManualOAuthContext();
+      setGenericOAuthPending(false);
+      setOAuthPhase("entry");
+      if (selectedCompanyId) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.tools.applications(selectedCompanyId) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.tools.connections(selectedCompanyId) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.apps.attention(selectedCompanyId) });
+      }
+      if (connectionIntentId) {
+        if (onComplete) onComplete({ resolvedByCallback: true });
+        else navigate(`/apps/${result.connection.id}/permissions?success=1`);
+        return;
+      }
+      if (onComplete) onComplete({ connectionId: result.connection.id });
+      else navigate(`/apps/${result.connection.id}/permissions?success=1`);
+    },
+    onError: (error, variables) => {
+      if (activeManualOAuthAttemptRef.current !== variables.attemptId) return;
+      captureClientOnlyConnectionError(error, {
+        companyId: selectedCompanyId,
+        connectorKind: "tool",
+        connectorKey: entry?.slug ?? "custom",
+        authMethod: "oauth",
+        stage: "callback",
+        flow: "connections",
+        fallbackCode: "oauth_code_failed",
+      });
+      setManualOAuthError(describeError(error).body);
+    },
+  });
+  const manualCodeCompletionProp: ManualOAuthCodeCompletionProps | undefined = manualOAuthContext
+    ? {
+        state: manualOAuthContext.state,
+        submitting: completeOAuthCodeMutation.isPending
+          && completeOAuthCodeMutation.variables?.attemptId === manualOAuthContext.attemptId,
+        error: manualOAuthError,
+        onClearError: () => setManualOAuthError(null),
+        onSubmit: (input) => {
+          setManualOAuthError(null);
+          completeOAuthCodeMutation.mutate({
+            input,
+            connectionId: manualOAuthContext.connectionId,
+            state: manualOAuthContext.state,
+            attemptId: manualOAuthContext.attemptId,
+          });
+        },
+      }
+    : undefined;
   const mutateOAuthStart = oauthStartMutation.mutate;
   const startOAuth = useCallback((connection: ToolConnection) => {
+    trackFirstSignInDraft(connection);
+    if (isGoogleWorkspaceUnifiedSlug(connection.config?.sourceTemplateKey) && !workspaceSelectionRef.current) {
+      setWorkspaceConnection(connection);
+      setWorkspaceConsent(() => () => {
+        onPhaseChange?.("authorizing");
+        reserveOAuthPopup();
+        if (!connectionIntentId) beginDialogOAuthTracking(connection);
+        mutateOAuthStart(connection);
+      });
+      return;
+    }
     onPhaseChange?.("authorizing");
     reserveOAuthPopup();
-    if (host === "dialog" && !connectionIntentId) setDialogOAuthConnectionId(connection.id);
+    if (!connectionIntentId) beginDialogOAuthTracking(connection);
     mutateOAuthStart(connection);
-  }, [mutateOAuthStart, onPhaseChange, reserveOAuthPopup, host, connectionIntentId]);
+  }, [mutateOAuthStart, onPhaseChange, reserveOAuthPopup, host, connectionIntentId, trackFirstSignInDraft, beginDialogOAuthTracking]);
 
   /**
    * Commit the Access step's agent reach for a connection. Shared by the
@@ -1340,8 +1790,8 @@ function StandardConnectionSetupFlow({
    */
   const applyAccessInstalls = async (connectionId: string) => {
     // The task completion endpoint adds the requester atomically with resolution.
-    if (requestedAgentId) return;
-    const dedicatedIdentity = (fixedGrantKind ?? grantKind) === "agent";
+    if (connectionIntentId) return;
+    const dedicatedIdentity = effectiveGrantKind === "agent";
     const installState = !dedicatedIdentity && installChoice === "all"
       ? { onAll: true, agentIds: new Set<string>() }
       : { onAll: false, agentIds: installAgentIds };
@@ -1349,13 +1799,41 @@ function StandardConnectionSetupFlow({
     await toolsApi.putConnectionInstalls(connectionId, desired);
   };
 
-  const effectiveGrantKind = fixedGrantKind ?? grantKind;
+  const effectiveGrantKind =
+    fixedGrantKind ??
+    (selectedSetupMethod?.grantKinds && !selectedSetupMethod.grantKinds.includes(grantKind)
+      ? defaultGrantKindFor(selectedSetupMethod, Boolean(requestedAgentId))
+      : grantKind);
+  const effectiveSubjectAgentId = effectiveGrantKind === "agent" ? ([...installAgentIds][0] ?? null) : null;
+  // A dedicated agent identity is never "all agents": keep the picker on so
+  // the connect request can name its one agent.
+  useEffect(() => {
+    if (effectiveGrantKind === "agent" && installChoice !== "specific") setInstallChoice("specific");
+  }, [effectiveGrantKind, installChoice]);
+  // A connected result (from the link probe or machine sign-in) goes straight to
+  // review with every discovered action enabled by default.
+  function acceptConnectedResult(result: ConnectToolAppResult) {
+    genericDraftResume.clear();
+    setLinkGuidance(null);
+    setConnectResult(result);
+    const defaults: Record<string, boolean> = {};
+    for (const a of result.actions.readOnly) defaults[a.catalogEntryId] = true;
+    for (const a of result.actions.canMakeChanges) defaults[a.catalogEntryId] = true;
+    setEnabled(defaults);
+    finishMutation.mutate({ result, enabled: defaults });
+  }
+  const acceptMachineSignInResult = acceptConnectedResult;
+
   const connectMutation = useMutation({
     mutationFn: async (entryOverride?: AppDefinition) => {
+      if (requiredAgentId && !resumeConnectionId && !reconnectConnectionId
+        && installChoice !== "all" && !installAgentIds.has(requiredAgentId)) {
+        throw new Error("Include the requesting agent or choose all agents to continue this task.");
+      }
       const connectEntry = entryOverride ?? entry;
       let result: ConnectToolAppResult;
       if (connectEntry) {
-        const requestedGrantKind = fixedGrantKind ?? grantKind;
+        const requestedGrantKind = effectiveGrantKind;
         const selectedMethod = availableToolConnectionMethod(
           connectEntry,
           connectionMethodKey || null,
@@ -1368,13 +1846,16 @@ function StandardConnectionSetupFlow({
           trimmedGalleryName || connectEntry.name,
           requestedGrantKind,
         );
+        const awsRole = awsRoleSetup.requestOptions(resumeConnectionId);
         result = await toolsApi.connectApp(selectedCompanyId!, {
+          ...(awsRole.saveDraft ? { saveDraft: true } : {}),
+          ...(isGoogleWorkspaceUnifiedSlug(connectEntry.slug) && workspaceSelectionRef.current ? { workspaceServices: workspaceSelectionRef.current } : {}),
           galleryKey: connectEntry.slug,
-          ...(instructionValue ? { agentInstructions: instructionValue } : {}),
           ...(connectionMethodKey ? { connectionMethodKey } : {}),
           name: connectionName,
           credentialSource,
           ...(credentialSource === "paperclip_vault" ? { credentialValues: credentials } : {}),
+          ...(selectedMethod?.settingsSchema ? { settings: pluginSettings } : {}),
           ...(credentialSource === "vercel_connect"
             ? { vercelConnect: { connector: vercelConnector.trim() } }
             : {}),
@@ -1388,12 +1869,14 @@ function StandardConnectionSetupFlow({
             : {}),
           configValues: isGoogleSheetsRobotMethod(connectEntry, selectedMethod)
             ? { allowedSpreadsheetIds: sheetIds }
-            : Object.keys(configValues).length > 0
-              ? configValues
-              : undefined,
+            : awsRole.configValues
+              ? { ...configValues, ...awsRole.configValues }
+              : Object.keys(configValues).length > 0
+                ? configValues
+                : undefined,
           applicationId: prefill.applicationId,
-          ...((resumeConnectionId ?? customerClientResumeRef.current)
-            ? { resumeConnectionId: resumeConnectionId ?? customerClientResumeRef.current! }
+          ...((resumeConnectionId ?? customerClientResumeRef.current ?? awsRole.resumeConnectionId)
+            ? { resumeConnectionId: resumeConnectionId ?? customerClientResumeRef.current ?? awsRole.resumeConnectionId! }
             : reconnectConnectionId ? { reconnectConnectionId } : {}),
           ...(requestedGrantKind !== "organization" ? { grantKind: requestedGrantKind } : {}),
           ...(requestedGrantKind === "agent" ? { subjectAgentId: [...installAgentIds][0] } : {}),
@@ -1414,9 +1897,21 @@ function StandardConnectionSetupFlow({
           genericPayload.name ?? defaultGenericMcpName(linkUrl) ?? "Custom app",
           effectiveGrantKind,
         );
+        const genericResumeId = genericDraftResume.resolve({
+          resumeConnectionId,
+          reconnectConnectionId,
+          linkUrl,
+          companyId: selectedCompanyId,
+          grantKind: effectiveGrantKind,
+          subjectAgentId: effectiveSubjectAgentId,
+        });
         result = await toolsApi.connectApp(selectedCompanyId!, {
           ...genericPayload,
-          ...(reconnectConnectionId ? { reconnectConnectionId } : {}),
+          ...(genericResumeId
+            ? { resumeConnectionId: genericResumeId }
+            : reconnectConnectionId
+              ? { reconnectConnectionId }
+              : {}),
           // Zapier issues a credential-bearing URL, so its branded setup keeps
           // the compact pasted-URL step. It is still a curated app, though: the
           // gallery identity must reach the server or Browse can only see a
@@ -1451,75 +1946,84 @@ function StandardConnectionSetupFlow({
         // operator registers themselves. Keep the draft and ask for it in place
         // rather than sending them back to the start.
         if (result.auth.manualClientRequired) {
-          setLinkGuidance(genericConnectGuidance("oauth_manual_client_required", null));
-          setLinkAuthMode("oauth");
-          setLinkAdvancedOpen(true);
-          setGenericOAuthPending(false);
+          oauthPopupRef.current?.close();
+          oauthPopupRef.current = null;
+          if (!entry && linkUrl && result.connection.status === "draft") {
+            genericDraftResume.remember(result.connectionId, {
+              linkUrl,
+              companyId: selectedCompanyId,
+              grantKind: grantKindFromConnection(result.connection),
+              subjectAgentId: configuredAgentIdentity(result.connection) ?? effectiveSubjectAgentId,
+            });
+          }
+          const guidance = genericConnectGuidance("oauth_manual_client_required", null);
+          applyGenericConnectGuidance(
+            result.auth.manualClientReason ? { ...guidance, body: result.auth.manualClientReason } : guidance,
+          );
           return;
         }
-        if (host === "dialog" || connectionIntentId) {
-          setOAuthPhase("starting");
-          setGenericOAuthPending(!entry);
-          startOAuth(result.connection);
-          return;
-        }
+        genericDraftResume.clear();
+        setOAuthPhase("starting");
+        setGenericOAuthPending(!entry);
         const startUrl = result.auth.startUrl?.trim();
-        if (!startUrl) {
-          setOAuthPhase("starting");
-          setGenericOAuthPending(true);
-          startOAuth(result.connection);
-          return;
-        }
-        setGenericOAuthPending(true);
-        void prepareAndOpenOAuth({
-          authorizationUrl: startUrl,
-          handoff: result.auth.handoff,
-        });
+        if (startUrl && !connectionIntentId) {
+          trackFirstSignInDraft(result.connection);
+          beginDialogOAuthTracking(result.connection);
+          void prepareAndOpenOAuth({
+            connectionId: result.connection.id,
+            authorizationUrl: startUrl,
+            handoff: result.auth.handoff,
+          });
+        } else startOAuth(result.connection);
         return;
       }
-      setLinkGuidance(null);
-      setConnectResult(result);
-      const defaults: Record<string, boolean> = {};
-      for (const a of result.actions.readOnly) defaults[a.catalogEntryId] = true;
-      for (const a of result.actions.canMakeChanges) defaults[a.catalogEntryId] = true;
-      setEnabled(defaults);
-      finishMutation.mutate({ result, enabled: defaults });
+      oauthPopupRef.current?.close();
+      oauthPopupRef.current = null;
+      if (awsRoleSetup.acceptResult(result)) return;
+      acceptConnectedResult(result);
     },
     onError: (error) => {
-      const details = error instanceof ApiError && error.body && typeof error.body === "object"
-        ? (error.body as { details?: { code?: unknown } }).details
-        : null;
+      oauthPopupRef.current?.close();
+      oauthPopupRef.current = null;
+      captureClientOnlyConnectionError(error, {
+        companyId: selectedCompanyId,
+        connectorKind: "tool",
+        connectorKey: entry?.slug ?? "custom",
+        authMethod: automaticOAuthEntry ? "oauth" : "unknown",
+        stage: "save",
+        flow: "connections",
+        fallbackCode: "tool_connect_failed",
+      });
+      if (awsRoleSetup.acceptError(error)) return;
+      if (isGoogleWorkspaceUnifiedSlug(entry?.slug)) workspaceSelectionRef.current = null;
       if (automaticOAuthEntry) {
         setOAuthPhase("error");
         onPhaseChange?.("needs_retry");
-        setOAuthError(
-          details?.code === "invalid_grant"
-            ? "Your authorization expired or was revoked. Reconnect to continue."
-            : error instanceof Error
-              ? error.message
-              : "Paperclip couldn’t start secure sign-in. Try again.",
-        );
+        setOAuthError(oauthStartFailureMessage(error, describeError(error).body));
         return;
       }
       // The generic URL path explains the specific corrective action inline,
       // beside the fields the operator has to change. A toast can't do that, and
       // for a pasted address "check your key" is usually the wrong advice.
       if (!entry && linkUrl) {
-        const code = typeof details?.code === "string" ? details.code : null;
-        const guidance = genericConnectGuidance(code, error instanceof Error ? error.message : null);
-        setLinkGuidance(guidance);
-        setGenericOAuthPending(false);
-        if (guidance.focus === "credentials") {
-          // The probe is the answer to "does it need a key?", so the field
-          // appears now rather than being offered as a guess beforehand.
-          setLinkNeedsKey(true);
-          setLinkAdvancedOpen(true);
+        const { code, providerError, upstreamStatus, connectionId } = readOAuthApiErrorDetails(error);
+        if (errorStatus(error) === 404 || code === "connection_setup_not_incomplete") {
+          genericDraftResume.clear();
+        } else if (connectionId) {
+          genericDraftResume.remember(connectionId, {
+            linkUrl,
+            companyId: selectedCompanyId,
+            grantKind: effectiveGrantKind,
+            subjectAgentId: effectiveSubjectAgentId,
+          });
         }
+        const guidance = genericConnectGuidance(code, describeError(error).body, { providerError, upstreamStatus });
+        applyGenericConnectGuidance(guidance);
         return;
       }
       pushToast({
         title: "Couldn’t connect",
-        body: error instanceof Error ? error.message : "Please check your key and try again.",
+        body: describeError(error).body,
         tone: "error",
       });
     },
@@ -1530,11 +2034,20 @@ function StandardConnectionSetupFlow({
     const method = connectEntry
       ? availableToolConnectionMethod(connectEntry, connectionMethodKey || null)
       : null;
-    if (method?.auth === "oauth") {
+    if (awsRoleSetup.openForReconnect()) return;
+    if (isGoogleWorkspaceUnifiedSlug(connectEntry?.slug) && !workspaceSelectionRef.current) {
+      setWorkspaceConnection(identityConnection ?? undefined);
+      setWorkspaceConsent(() => () => {
+        reserveOAuthPopup();
+        mutateConnect(entryOverride);
+      });
+      return;
+    }
+    if (method?.auth === "oauth" || (!connectEntry && !zapierSource && (linkAuthMode === "auto" || linkAuthMode === "oauth"))) {
       reserveOAuthPopup();
     }
     mutateConnect(entryOverride);
-  }, [connectionMethodKey, entry, mutateConnect, reserveOAuthPopup]);
+  }, [awsRoleSetup, connectionMethodKey, entry, identityConnection, linkAuthMode, zapierSource, mutateConnect, reserveOAuthPopup]);
 
   useEffect(() => {
     if (!requestedAppKey || galleryQuery.isLoading || !galleryQuery.data) return;
@@ -1569,10 +2082,7 @@ function StandardConnectionSetupFlow({
       applications: applicationsQuery.data?.applications ?? [],
     });
     const requestedEntryAdvertisesManagedConnector = Boolean(
-      requestedEntry?.methods.some((candidate) =>
-        candidate.oauthStrategy === "paperclip_cloud_connector"
-        || candidate.oauthStrategy === "paperclip_id_connector"
-      ),
+      requestedEntry?.methods.some(connectionMethodUsesManagedConnector),
     );
     // The enrollment lookup decides whether a hidden managed method means
     // "enroll this instance" or "that Cloud profile is unavailable here".
@@ -1659,7 +2169,7 @@ function StandardConnectionSetupFlow({
       setInstallAgentIds(new Set(
         matchingEnrollmentAccess?.agentIds ?? (requestedAgentId ? [requestedAgentId] : []),
       ));
-      setInstallChoice(matchingEnrollmentAccess?.installChoice ?? (requestedAgentId ? "specific" : "all"));
+      setInstallChoice(matchingEnrollmentAccess?.installChoice ?? defaultInstallChoiceFor(initialMethod, requestedAgentId));
       // Route/service selection initializes the wizard once. Later renders must
       // preserve the user's current step in both hosts instead of snapping back
       // to Access after they continue.
@@ -1683,7 +2193,7 @@ function StandardConnectionSetupFlow({
       !connectionsQuery.isFetchedAfterMount
     )) return;
     if (automaticOAuth && directOAuthRetryingRef.current) return;
-    if (automaticOAuth && (applicationsQuery.isError || connectionsQuery.isError)) {
+    if (automaticOAuth && (applicationsView.kind === "error" || connectionsView.kind === "error")) {
       setOAuthPhase("error");
       setOAuthError("Paperclip couldn’t check for an existing connection. Try again.");
       setStep("key");
@@ -1692,10 +2202,10 @@ function StandardConnectionSetupFlow({
   }, [
     aiConnection,
     requestedMethodKey,
-    applicationsQuery.isError,
+    applicationsView.kind,
     applicationsQuery.isFetchedAfterMount,
     applicationsQuery.data,
-    connectionsQuery.isError,
+    connectionsView.kind,
     connectionsQuery.isFetchedAfterMount,
     connectorEnrollmentQuery.data?.configured,
     connectorEnrollmentQuery.isLoading,
@@ -1737,6 +2247,123 @@ function StandardConnectionSetupFlow({
     const savedConnection = resumeConnection ?? reconnectConnection;
     if (
       !savedConnection
+      || requestedAppKey
+      || !byo
+      || savedConnection.transport !== "mcp_remote"
+      || hydratedResumeConnectionIdRef.current === savedConnection.id
+    ) return;
+    const savedUrl = savedConnection.config?.url
+      ?? savedConnection.transportConfig?.url
+      ?? savedConnection.config?.endpoint
+      ?? savedConnection.transportConfig?.endpoint
+      ?? savedConnection.config?.remoteUrl
+      ?? savedConnection.transportConfig?.remoteUrl;
+    if (typeof savedUrl === "string" && /^https?:\/\//i.test(savedUrl.trim())) {
+      setLinkUrl(savedUrl.trim());
+    }
+    if (savedConnection.name?.trim()) {
+      setLinkName(savedConnection.name.trim());
+      linkNameEditedRef.current = true;
+    }
+    const hasCustomHeaderRefs = (savedConnection.credentialRefs ?? []).some(
+      (ref) => ref.placement === "header" && ref.key?.toLowerCase() !== "authorization",
+    );
+    const shouldPrefillExplicitAuth = editAuthRequested || savedConnection.status === "draft";
+    const mappedAuth: GenericMcpAuthMode = savedConnection.authKind === "oauth"
+      ? "oauth"
+      : shouldPrefillExplicitAuth && hasCustomHeaderRefs
+        ? "custom_headers"
+        : shouldPrefillExplicitAuth && savedConnection.authKind === "api_key"
+          ? "bearer"
+          : shouldPrefillExplicitAuth && savedConnection.authKind === "none"
+            ? "none"
+            : "auto";
+    setLinkAuthMode(mappedAuth);
+    linkAuthManuallyChangedRef.current = mappedAuth !== "auto";
+    const oauthRecord = savedConnection.config?.oauth && typeof savedConnection.config.oauth === "object"
+      ? (savedConnection.config.oauth as { clientId?: unknown; clientRegistrationSource?: unknown })
+      : null;
+    if (oauthRecord?.clientRegistrationSource === "manual" && typeof oauthRecord.clientId === "string") {
+      setLinkOAuthClientId(oauthRecord.clientId);
+    }
+    setGrantKind(grantKindFromConnection(savedConnection));
+    if (editAuthRequested) setLinkAdvancedOpen(true);
+    setStep("key");
+    hydratedResumeConnectionIdRef.current = savedConnection.id;
+    setHydratedResumeConnectionId(savedConnection.id);
+  }, [byo, editAuthRequested, reconnectConnection, requestedAppKey, resumeConnection]);
+
+  // Read-only background probe for pasted custom MCP URLs: detects OAuth,
+  // manual OAuth client requirements, bearer keys, or open servers upfront
+  // without writing any draft rows or triggering dynamic client registration.
+  useEffect(() => {
+    const trimmedLink = linkUrl.trim();
+    const isValidHttpUrl = (() => {
+      if (!trimmedLink) return false;
+      try {
+        const parsed = new URL(trimmedLink);
+        return (parsed.protocol === "https:" || parsed.protocol === "http:") && Boolean(parsed.hostname);
+      } catch {
+        return false;
+      }
+    })();
+    if (
+      step !== "key"
+      || entry
+      || zapierSource
+      || !isValidHttpUrl
+      || !selectedCompanyId
+      || typeof toolsApi.probeGenericMcp !== "function"
+    ) {
+      setLinkProbing(false);
+      return;
+    }
+    let cancelled = false;
+    setLinkProbing(true);
+    setLinkProbeResult(null);
+    void toolsApi
+      .probeGenericMcp(selectedCompanyId, { link: trimmedLink })
+      .then((result) => {
+        if (cancelled || !result) return;
+        setLinkProbeResult(result);
+        if (probeGuidanceActiveRef.current) {
+          probeGuidanceActiveRef.current = false;
+          setLinkGuidance(null);
+        }
+        if (result.suggestedName && !linkNameEditedRef.current) {
+          setLinkName(result.suggestedName);
+        }
+        if (!linkAuthManuallyChangedRef.current) {
+          if (result.detectedAuth === "bearer") {
+            setLinkNeedsKey(true);
+          } else if (result.detectedAuth === "oauth_manual") {
+            probeGuidanceActiveRef.current = true;
+            applyGenericConnectGuidance(genericConnectGuidance("oauth_manual_client_required", null));
+          }
+        }
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        const { code, providerError, upstreamStatus } = readOAuthApiErrorDetails(error);
+        const guidance = genericConnectGuidance(code, describeError(error).body, { providerError, upstreamStatus });
+        setLinkGuidance((current) => {
+          if (current) return current;
+          probeGuidanceActiveRef.current = true;
+          return guidance;
+        });
+      })
+      .finally(() => {
+        if (!cancelled) setLinkProbing(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [entry, linkUrl, selectedCompanyId, step, zapierSource]);
+
+  useEffect(() => {
+    const savedConnection = resumeConnection ?? reconnectConnection;
+    if (
+      !savedConnection
       || !entry
       || hydratedResumeConnectionIdRef.current === savedConnection.id
     ) return;
@@ -1769,6 +2396,10 @@ function StandardConnectionSetupFlow({
           ),
         ),
       });
+      // A plugin connector's saved settings come back for resume and reconnect.
+      if (resumedMethod.settingsSchema && storedConfig.settings && typeof storedConfig.settings === "object" && !Array.isArray(storedConfig.settings)) {
+        setPluginSettings(storedConfig.settings as Record<string, unknown>);
+      }
     }
     const storedOAuth = storedConfig.oauth && typeof storedConfig.oauth === "object"
       ? storedConfig.oauth as Record<string, unknown>
@@ -1789,7 +2420,7 @@ function StandardConnectionSetupFlow({
     // intentionally blank.
     if (oauthCallbackOutcome === "failed" || oauthCallbackOutcome === "denied") {
       setOAuthPhase("error");
-      setOAuthError(oauthCallbackErrorMessage(oauthCallbackOutcome, oauthCallbackCode));
+      setOAuthError(oauthCallbackErrorMessage(oauthCallbackOutcome, oauthCallbackCode, oauthCallbackProviderError));
     } else {
       setOAuthPhase("entry");
       setOAuthError(null);
@@ -1797,7 +2428,7 @@ function StandardConnectionSetupFlow({
     setStep("key");
     hydratedResumeConnectionIdRef.current = savedConnection.id;
     setHydratedResumeConnectionId(savedConnection.id);
-  }, [credentialSource, entry, oauthCallbackCode, oauthCallbackOutcome, resumeConnection, reconnectConnection]);
+  }, [credentialSource, entry, oauthCallbackCode, oauthCallbackOutcome, oauthCallbackProviderError, resumeConnection, reconnectConnection]);
 
   /**
    * Commit the connection: action defaults, agent reach, and installs.
@@ -1810,27 +2441,41 @@ function StandardConnectionSetupFlow({
   const finishMutation = useMutation({
     mutationFn: async (input: { result: ConnectToolAppResult; enabled: Record<string, boolean> }) => {
       const { result: connected, enabled: enabledMap } = input;
-      const enabledIds = Object.entries(enabledMap)
-        .filter(([, on]) => on)
-        .map(([id]) => id);
+      const enabledIds = withoutUnavailableActions(
+        Object.entries(enabledMap).filter(([, on]) => on).map(([id]) => id),
+        connected.catalog,
+      );
       const askFirstIds = askFirstCatalogEntryIdsFor(
         connected,
-        (catalogEntryId) => Boolean(enabledMap[catalogEntryId]),
+        (catalogEntryId) => enabledIds.includes(catalogEntryId),
       );
+      if (requiredAgentId && installChoice !== "all" && !installAgentIds.has(requiredAgentId)) {
+        throw new Error("Include the requesting agent or choose all agents to continue this task.");
+      }
       // The Access step asks one question about agent reach, so profile access
       // and installs are committed to the same target set instead of drifting
       // apart behind two separate wizard screens.
-      const selection: AppAccessSelection = installChoice === "all"
+      const selection: AppAccessSelection = installChoice === "all" && effectiveGrantKind !== "agent"
         ? "all_agents"
         : { agentIds: Array.from(installAgentIds) };
+      const preservingSavedAccess = Boolean(
+        connected.connection.config?.mcpPreserveAccess === true
+        || (
+          editAuthRequested
+          && reconnectConnection
+          && reconnectConnection.status !== "archived"
+          && reconnectConnection.firstSignInPending !== true
+        ),
+      );
       const finished = await toolsApi.finishApp(selectedCompanyId!, connected.connectionId, {
         enabledCatalogEntryIds: enabledIds,
         askFirstCatalogEntryIds: askFirstIds,
-        ...(instructionValue ? { agentInstructions: instructionValue } : {}),
         access: selection,
-        ...(requestedAgentId ? { preserveExistingAccess: true } : {}),
+        ...(requestedAgentId || preservingSavedAccess ? { preserveExistingAccess: true } : {}),
       });
-      await applyAccessInstalls(connected.connectionId);
+      if (!preservingSavedAccess) {
+        await applyAccessInstalls(connected.connectionId);
+      }
       return finished;
     },
     onSuccess: async (_finished, input) => {
@@ -1849,7 +2494,7 @@ function StandardConnectionSetupFlow({
       setAppStep("key");
       pushToast({
         title: "Couldn’t finish setup",
-        body: error instanceof Error ? error.message : "Please try again.",
+        body: describeError(error).body,
         tone: "error",
       });
     },
@@ -1861,7 +2506,7 @@ function StandardConnectionSetupFlow({
 
   if (
     (resumeConnectionId || reconnectConnectionId)
-    && (connectionsQuery.isError || applicationsQuery.isError)
+    && (connectionsView.kind === "error" || applicationsView.kind === "error")
   ) {
     return (
       <div className="mx-auto max-w-xl rounded-xl border border-border bg-card p-6">
@@ -1877,7 +2522,7 @@ function StandardConnectionSetupFlow({
                 connectionsQuery.refetch(),
                 applicationsQuery.refetch(),
               ]);
-              if (!connectionsResult.isError && !applicationsResult.isError) {
+              if (connectionsResult.isSuccess && applicationsResult.isSuccess) {
                 setOAuthError(null);
                 setOAuthPhase("entry");
               }
@@ -1889,6 +2534,20 @@ function StandardConnectionSetupFlow({
             Back to apps
           </Button>
         </div>
+      </div>
+    );
+  }
+
+  // An outage before the retained connection has loaded is not a missing
+  // connection: keep the placeholder until the server is back.
+  if (
+    (resumeConnectionId || reconnectConnectionId)
+    && [connectionsView, applicationsView, galleryView].some((view) => view.kind === "reconnecting")
+  ) {
+    return (
+      <div className="mx-auto max-w-xl space-y-4" aria-label={resumeConnectionId ? "Loading saved connection setup" : "Loading retained connection setup"}>
+        <Skeleton className="h-8 w-48" />
+        <Skeleton className="h-40 w-full rounded-xl" />
       </div>
     );
   }
@@ -1948,7 +2607,7 @@ function StandardConnectionSetupFlow({
     );
   }
 
-  if ((resumeConnectionId || reconnectConnectionId) && galleryQuery.isError) {
+  if ((resumeConnectionId || reconnectConnectionId) && galleryView.kind === "error") {
     return (
       <div className="mx-auto max-w-xl rounded-xl border border-border bg-card p-6">
         <h2 className="text-lg font-semibold text-foreground">Couldn’t load connection setup</h2>
@@ -1956,7 +2615,7 @@ function StandardConnectionSetupFlow({
           Paperclip couldn’t load the provider details needed to restore this connection. The retained connection was not changed.
         </p>
         <div className="mt-5 flex flex-wrap gap-2">
-          <Button type="button" onClick={() => void galleryQuery.refetch()}>
+          <Button type="button" onClick={galleryView.retry} disabled={galleryView.isFetching}>
             Try again
           </Button>
           <Button type="button" variant="outline" onClick={() => navigate("/apps")}>
@@ -1984,7 +2643,7 @@ function StandardConnectionSetupFlow({
   if (resumeConnectionId && (
     !connectionsQuery.isFetchedAfterMount
     || galleryQuery.isLoading
-    || !entry
+    || (Boolean(requestedAppKey) && !entry)
     || hydratedResumeConnectionId !== resumeConnection?.id
   )) {
     return (
@@ -2031,7 +2690,7 @@ function StandardConnectionSetupFlow({
             setExistingConnectionError(null);
             try { await onUseExisting(id); }
             catch (error) {
-              setExistingConnectionError(error instanceof Error ? error.message : "Couldn’t use this connection.");
+              setExistingConnectionError(describeError(error).body);
               setExistingConnectionPendingId(null);
             }
           }}
@@ -2050,6 +2709,26 @@ function StandardConnectionSetupFlow({
   }
 
   const credentialSourceMethods = connectionMethodsForCredentialSource(entry, credentialSource);
+  const changeConnectionMethod = (nextMethod: ConnectionMethodDef | null) => {
+    setConnectionMethodKey(nextMethod?.key ?? "");
+    setOAuthError(null);
+    setAuthorizationFallbackUrl(null);
+    // Capability/auth changes must not broaden the audience selected
+    // on Access (including choices restored after Cloud enrollment).
+    if (
+      !reconnectGrantKind
+      && nextMethod?.grantKinds
+      && !nextMethod.grantKinds.includes(grantKind)
+    ) {
+      setGrantKind(defaultGrantKindFor(nextMethod, Boolean(requestedAgentId)));
+    }
+    setCredentials({});
+    setCuratedOAuthClientId("");
+    setCuratedOAuthClientSecret("");
+    setVercelConnector("");
+    setConfigValues(defaultMethodConfig(nextMethod));
+    setPluginSettings({});
+  };
   const setupCredentialSourceMethods = preEnrollmentManagedMethod
     ? [preEnrollmentManagedMethod]
     : credentialSourceMethods;
@@ -2070,13 +2749,17 @@ function StandardConnectionSetupFlow({
         : "api_key";
   // PAP-659 C0: the resolved default is stated, not asked. `Change` opens the
   // same controls the deleted Access step owned, inline and never blocking.
+  // Reconnecting a signed-in account keeps its agent; any other dedicated
+  // agent identity must name exactly one agent before it can connect.
+  const preservesAgentAccess = Boolean((automaticOAuthEntry && (resumableOAuthConnection || reconnectConnection)) || reconnectConnection?.connectionPurpose === "ai");
+  const dedicatedAgentMissing = effectiveGrantKind === "agent" && !requestedAgentId && !preservesAgentAccess && installAgentIds.size !== 1;
   const renderConnectionDefaults = step === "key" ? (
     (extra?: ReactNode, forceOpen?: boolean) => (
     <>
     <ConnectionAccessDefaults
       key="connection-defaults"
       extra={extra}
-      forceOpen={forceOpen}
+      forceOpen={forceOpen || dedicatedAgentMissing}
       companyId={selectedCompanyId}
       sentence={connectionDefaultSummarySentence({
         grantKind: effectiveGrantKind,
@@ -2096,6 +2779,7 @@ function StandardConnectionSetupFlow({
             ?? "Only someone who can configure this connection can give every agent access."
           : null,
         requestedAgentId ? "This task grants access only to the agent that asked for it." : null,
+        requiredAgentId ? "Include the requesting agent when choosing specific agents." : null,
       ].filter((reason): reason is string => Boolean(reason))}
       authKind={accessStepAuthKind}
       grantKinds={fixedGrantKind ? [fixedGrantKind] : accessStepMethod?.grantKinds}
@@ -2107,12 +2791,11 @@ function StandardConnectionSetupFlow({
       setInstallAgentIds={setInstallAgentIds}
       lockedAgentId={requestedAgentId}
       capabilities={galleryQuery.data?.capabilities}
-      githubIdentity={entry?.slug === "github"}
+      githubIdentity={entry?.slug === "github" || entry?.slug === "github-copilot"}
       identityLoading={Boolean(automaticOAuthEntry) && directOAuthLookupPending}
-      preserveAgentAccess={Boolean(automaticOAuthEntry && (resumableOAuthConnection || reconnectConnection))}
+      preserveAgentAccess={preservesAgentAccess}
       disabled={connectMutation.isPending || oauthStartMutation.isPending}
     />
-    {entry && instructionTemplate && instructionValue && <div className="mt-6"><ConnectionInstructionsEditor provider={entry.name} template={instructionTemplate} value={instructionValue} onChange={(value) => setInstructionDraft({ slug: entry.slug, value })} disabled={connectMutation.isPending || oauthStartMutation.isPending} /></div>}
     {additionalSettings && <div className="mt-6">{additionalSettings}</div>}
     </>
     )
@@ -2152,12 +2835,19 @@ function StandardConnectionSetupFlow({
     && (directOAuthEntry || oauthPhase !== "entry"),
   );
 
+  // "unreachable" means Cloud did not answer the check, not that this instance
+  // is unenrolled. Offering enrollment there sends a Cloud workspace (or an
+  // already-enrolled instance) into a flow that cannot succeed; a retry can.
+  const cloudConnectorUnreachable = connectorEnrollmentQuery.data?.status === "unreachable";
+  // Incomplete managed identity settings: registration cannot run here, and
+  // only an administrator can finish the settings.
+  const cloudConnectorMisconfigured = connectorEnrollmentQuery.data?.status === "misconfigured";
   const managedConnectorUnavailable = Boolean(
     step === "key"
     && entry
     && requestedDefinitionUsesManagedConnector
     && !entryAdvertisesManagedConnector
-    && connectorEnrollmentQuery.data?.configured === true
+    && (connectorEnrollmentQuery.data?.configured === true || cloudConnectorUnreachable || cloudConnectorMisconfigured)
   );
 
   const showConnectorEnrollmentStep = Boolean(
@@ -2165,12 +2855,129 @@ function StandardConnectionSetupFlow({
     && entry
     && requestedDefinitionUsesManagedConnector
     && !entryAdvertisesManagedConnector
+    && !cloudConnectorUnreachable
+    && !cloudConnectorMisconfigured
     && (
       connectorEnrollmentQuery.isLoading
-      || connectorEnrollmentQuery.isError
+      || connectorEnrollmentView.kind === "error"
       || connectorEnrollmentQuery.data?.configured !== true
     )
   );
+
+  if (workspaceConsent) return <GoogleWorkspaceServicesDialog
+    connection={workspaceConnection}
+    initial={workspaceDraft}
+    onCancel={selection => { if (selection) setWorkspaceDraft(selection); setWorkspaceConsent(null); setOAuthPhase("entry"); onPhaseChange?.("requested"); }}
+    onContinue={selection => {
+      workspaceSelectionRef.current = selection;
+      setWorkspaceDraft(selection);
+      const proceed = workspaceConsent;
+      setWorkspaceConsent(null);
+      proceed();
+    }}
+  />;
+
+  const beginDirectOAuth = async () => {
+    if (!automaticOAuthEntry) return;
+    if (pendingOAuthLookupRef.current) return;
+    directOAuthAccessConfirmedRef.current = true;
+    setOAuthError(null);
+    setOAuthPhase("starting");
+    const connection = connectResult?.connection ?? resumableOAuthConnection;
+    if (connection && automaticCustomerClientFields && curatedOAuthClientId.trim()) {
+      // The draft exists but its client must change: resume it through
+      // connect so the operator's client replaces the refused registration.
+      customerClientResumeRef.current = connection.id;
+      connectApp(automaticOAuthEntry);
+      return;
+    }
+    if (connection) {
+      startOAuth(connection);
+      return;
+    }
+    // Cached empty lists cannot authorize creation. A fresh lookup also
+    // recovers an earlier create whose response never reached this tab.
+    // Reserve the dialog window while this click still has user activation.
+    if (!isGoogleWorkspaceUnifiedSlug(automaticOAuthEntry?.slug) || workspaceSelectionRef.current) reserveOAuthPopup();
+    const lookup = { scope: oauthLookupScope, account: bindAccount(queryClient) };
+    pendingOAuthLookupRef.current = lookup;
+    const isCurrentLookup = () => pendingOAuthLookupRef.current === lookup && oauthLookupScopeRef.current === lookup.scope && lookup.account.isCurrentScope();
+    directOAuthRetryingRef.current = true;
+    try {
+      const [applications, connections] = await Promise.all([
+        toolsApi.listApplications(selectedCompanyId!, { cache: "no-store", fresh: true }),
+        toolsApi.listConnections(selectedCompanyId!, { cache: "no-store", fresh: true }),
+      ]);
+      if (!isCurrentLookup()) return;
+      queryClient.setQueryData(queryKeys.tools.applications(selectedCompanyId!), applications);
+      queryClient.setQueryData(queryKeys.tools.connections(selectedCompanyId!), connections);
+      const refreshedResumeConnection = resumeConnectionId
+        ? (connections.connections ?? []).find(
+            (candidate) =>
+              candidate.id === resumeConnectionId
+              && candidate.authKind === "oauth"
+              && (!entry || (selectedSetupMethod !== null && oauthConnectionMatchesMethod(candidate, selectedSetupMethod))),
+          ) ?? null
+        : null;
+      const refreshedConnection = refreshedResumeConnection ?? reusableOAuthConnection(
+        directOAuthSource,
+        applications.applications ?? [],
+        connections.connections ?? [],
+        {
+          ...(createNewConnection ? { applicationId: prefill.applicationId, draftOnly: true } : {}),
+          method: selectedSetupMethod,
+        },
+      );
+      if (refreshedConnection && !resumeConnectionId) {
+        // Adopt the durable draft's identity before resuming it, so the
+        // stated default on screen matches what is about to be authorized.
+        setGrantKind(
+          refreshedConnection.credentialPolicy === "per_user"
+            ? "user"
+            : refreshedConnection.credentialPolicy === "per_agent"
+              ? "agent"
+              : "organization",
+        );
+      }
+      if (refreshedConnection) {
+        startOAuth(refreshedConnection);
+      } else {
+        connectApp(automaticOAuthEntry);
+      }
+    } catch {
+      if (!isCurrentLookup()) return;
+      oauthPopupRef.current?.close();
+      oauthPopupRef.current = null;
+      setOAuthPhase("error");
+      setOAuthError("Paperclip couldn’t check for an existing connection. Try again.");
+    } finally {
+      if (pendingOAuthLookupRef.current === lookup) {
+        if (!isCurrentLookup()) {
+          cancelOAuthLookup();
+          setOAuthPhase("entry");
+          setOAuthError(null);
+        } else {
+          pendingOAuthLookupRef.current = null;
+          directOAuthRetryingRef.current = false;
+        }
+      }
+    }
+  };
+  if (entry && !directOAuthLookupPending) {
+    oneClickRef.current = {
+      eligible: Boolean(
+        showCuratedOAuthState
+        && automaticOAuthEntry
+        && directOAuthEntry
+        && oauthPhase === "entry"
+        && !resumeConnectionId
+        && !SIGN_IN_GUIDANCE_SLUGS.has(entry.slug)
+        && !isGoogleWorkspaceUnifiedSlug(entry.slug)
+        && additionalSettingsValid,
+      ),
+      begin: () => void beginDirectOAuth(),
+    };
+  }
 
   if (showCuratedOAuthState && automaticOAuthEntry) {
     return (
@@ -2182,10 +2989,11 @@ function StandardConnectionSetupFlow({
         recoveryActions={oauthCallbackCode === "github_installation_required" ? {
           installationUrl: githubInstallationUrl,
           managementUrl: githubManagementUrl,
-        } : undefined}
+        } : intentGitHubRecovery ?? undefined}
         authorizationHost={authorizationHost}
         authorizationUrl={authorizationFallbackUrl}
-        guidance={entry?.slug === "railway" && accessStepMethod ? (
+        manualCodeCompletion={manualCodeCompletionProp}
+        guidance={entry && SIGN_IN_GUIDANCE_SLUGS.has(entry.slug) && accessStepMethod ? (
           <div className="space-y-3 text-sm text-muted-foreground">
             <p>{accessStepMethod.guidanceMd}</p>
             <ul className="list-disc space-y-2 pl-5">
@@ -2194,91 +3002,23 @@ function StandardConnectionSetupFlow({
           </div>
         ) : null}
         defaults={curatedOAuthDefaults}
-        settingsValid={additionalSettingsValid && instructionsValid}
+        settingsValid={additionalSettingsValid}
         onOpenAuthorization={openAuthorizationTab}
-        onRetry={async () => {
-          const firstAttempt = !directOAuthAccessConfirmedRef.current;
-          directOAuthAccessConfirmedRef.current = true;
-          setOAuthError(null);
-          setOAuthPhase("starting");
-          const connection = connectResult?.connection ?? resumableOAuthConnection;
-          if (connection && automaticCustomerClientFields && curatedOAuthClientId.trim()) {
-            // The draft exists but its client must change: resume it through
-            // connect so the operator's client replaces the refused registration.
-            customerClientResumeRef.current = connection.id;
-            connectApp(automaticOAuthEntry);
-            return;
-          }
-          if (connection) {
-            startOAuth(connection);
-            return;
-          }
-          if (
-            firstAttempt
-            && !resumeConnectionId
-            && !applicationsQuery.isError
-            && !connectionsQuery.isError
-          ) {
-            connectApp(automaticOAuthEntry);
-            return;
-          }
-
-          // The create request may have reached the server even when its
-          // response did not reach the browser. Re-read both resources before
-          // creating again so Retry resumes that durable draft instead of
-          // duplicating it.
-          directOAuthRetryingRef.current = true;
-          try {
-            const [applicationsResult, connectionsResult] = await Promise.all([
-              applicationsQuery.refetch(),
-              connectionsQuery.refetch(),
-            ]);
-            if (applicationsResult.isError || connectionsResult.isError) {
-              setOAuthPhase("error");
-              setOAuthError("Paperclip couldn’t check for an existing connection. Try again.");
-              return;
-            }
-            const refreshedResumeConnection = resumeConnectionId
-              ? (connectionsResult.data?.connections ?? []).find(
-                  (candidate) => candidate.id === resumeConnectionId && candidate.authKind === "oauth",
-                ) ?? null
-              : null;
-            const refreshedConnection = refreshedResumeConnection ?? reusableOAuthConnection(
-              directOAuthSource,
-              applicationsResult.data?.applications ?? [],
-              connectionsResult.data?.connections ?? [],
-              createNewConnection
-                ? { applicationId: prefill.applicationId, draftOnly: true }
-                : {},
-            );
-            if (refreshedConnection && !resumeConnectionId) {
-              // Adopt the durable draft's identity before resuming it, so the
-              // stated default on screen matches what is about to be authorized.
-              setGrantKind(
-                refreshedConnection.credentialPolicy === "per_user"
-                  ? "user"
-                  : refreshedConnection.credentialPolicy === "per_agent"
-                    ? "agent"
-                    : "organization",
-              );
-            }
-            if (refreshedConnection) {
-              startOAuth(refreshedConnection);
-            } else {
-              connectMutation.mutate(automaticOAuthEntry);
-            }
-          } finally {
-            directOAuthRetryingRef.current = false;
-          }
-        }}
+        cancelling={cancellingSignIn}
+        onRetry={beginDirectOAuth}
         onBack={() => {
           oauthHandoffAbortRef.current?.abort();
+          clearManualOAuthContext();
           setOAuthPhase("entry");
           setOAuthError(null);
           backToGallery();
         }}
-        onCancel={() => {
+        onCancel={async () => {
+          if (cancellingSignIn) return;
+          cancelOAuthLookup();
           oauthHandoffAbortRef.current?.abort();
+          clearManualOAuthContext();
+          if (!await cancelFirstSignInDraft()) return;
           (onCancel ?? (() => navigate("/apps")))();
         }}
       />
@@ -2294,17 +3034,20 @@ function StandardConnectionSetupFlow({
           name: linkName.trim() || endpointHost(linkUrl) || "this server",
           unverifiedHost: endpointHost(linkUrl),
         }}
-        // A pasted endpoint walks the generic three-step wizard, so keep that
-        // model rather than dropping to the curated two-step one.
-        steps={{ labels: STEP_LABELS, activeIndex: STEP_INDEX.key }}
+        // A pasted endpoint walks the generic wizard, so keep that model rather
+        // than dropping to the curated one.
+        steps={{ labels: byo ? BYO_STEP_LABELS : STEP_LABELS, activeIndex: STEP_INDEX.key }}
         phase={oauthPhase}
         error={oauthError}
         authorizationHost={authorizationHost}
         authorizationUrl={authorizationFallbackUrl}
+        manualCodeCompletion={manualCodeCompletionProp}
         defaults={connectionDefaults}
         onOpenAuthorization={openAuthorizationTab}
+        cancelling={cancellingSignIn}
         onRetry={() => {
           setOAuthError(null);
+          clearManualOAuthContext();
           const connection = connectResult?.connection;
           if (connection) {
             setOAuthPhase("starting");
@@ -2318,12 +3061,17 @@ function StandardConnectionSetupFlow({
         }}
         onBack={() => {
           oauthHandoffAbortRef.current?.abort();
+          clearManualOAuthContext();
           setGenericOAuthPending(false);
           setOAuthPhase("entry");
           setOAuthError(null);
         }}
-        onCancel={() => {
+        onCancel={async () => {
+          if (cancellingSignIn) return;
+          cancelOAuthLookup();
           oauthHandoffAbortRef.current?.abort();
+          clearManualOAuthContext();
+          if (!await cancelFirstSignInDraft()) return;
           (onCancel ?? (() => navigate("/apps")))();
         }}
       />
@@ -2347,16 +3095,67 @@ function StandardConnectionSetupFlow({
     : undefined;
   const aiMethod = reconnectAiMethod ?? entry?.methods.find(method => method.key === connectionMethodKey)?.ai
     ?? (!connectionMethodKey && entry?.methods.every(method => method.ai) ? entry.methods[0]?.ai : undefined);
-  const credentialStep = entry ? renderCredentialStep?.({ app: entry, name: galleryName || entry.name, grantKind: effectiveGrantKind, agentIds: [...installAgentIds], allAgents: installChoice === "all", onBack: () => backToGallery() }) ?? (aiMethod && selectedCompanyId ? <><AiConnectionCredentialStep
+  const awsRoleStep = awsRoleSetup.renderStep({
+    testing: connectMutation.isPending, connect: connectApp,
+    selectMethod: (key) => {
+      const nextMethod = credentialSourceMethods.find((candidate) => candidate.key === key);
+      if (nextMethod) changeConnectionMethod(nextMethod);
+    },
+    accessLevel: configValues.accessLevel === "full" || configValues.accessLevel === "read_only" ? configValues.accessLevel : undefined,
+  });
+  const githubAppStep =
+    step === "key" &&
+    entry?.slug === "github" &&
+    activeMethod?.key === "github-app" &&
+    !managedConnectorUnavailable &&
+    !showConnectorEnrollmentStep ? (
+      <GitHubAppAgentSetup
+        companyId={selectedCompanyId}
+        appId={typeof configValues.appId === "string" ? configValues.appId : ""}
+        installationId={typeof configValues.installationId === "string" ? configValues.installationId : ""}
+        privateKey={credentials["credentials.privateKey"] ?? ""}
+        onAppIdChange={(value) => setConfigValues((prev) => ({ ...prev, appId: value }))}
+        onInstallationIdChange={(value) => setConfigValues((prev) => ({ ...prev, installationId: value }))}
+        onPrivateKeyChange={(value) => setCredentials((prev) => ({ ...prev, "credentials.privateKey": value }))}
+        error={connectMutation.error ? describeError(connectMutation.error).body : oauthError}
+        submitting={connectMutation.isPending}
+        canSubmit={
+          /^[1-9][0-9]{0,19}$/.test(typeof configValues.appId === "string" ? configValues.appId.trim() : "") &&
+          (!configValues.installationId ||
+            (typeof configValues.installationId === "string" &&
+              (configValues.installationId.trim() === "" || /^[1-9][0-9]{0,19}$/.test(configValues.installationId.trim())))) &&
+          Boolean((credentials["credentials.privateKey"] ?? "").trim()) &&
+          !dedicatedAgentMissing
+        }
+        defaults={connectionDefaults}
+        onBack={() => {
+          const defaultMethod = entry.methods.find((candidate) => candidate.oauthStrategy === "paperclip_cloud_connector");
+          if (defaultMethod) {
+            changeConnectionMethod(defaultMethod);
+          } else {
+            backToGallery();
+          }
+        }}
+        onSubmit={() => connectApp()}
+      />
+    ) : undefined;
+  const customCredentialStep = awsRoleStep ?? githubAppStep ?? (entry ? renderCredentialStep?.({ app: entry, name: galleryName || entry.name, grantKind: effectiveGrantKind, agentIds: [...installAgentIds], allAgents: installChoice === "all", onBack: () => backToGallery() }) : undefined);
+  const openAiPageIntro = host === "page" && step === "key" && aiMethod?.provider === "openai"
+    && Boolean(selectedCompanyId) && customCredentialStep == null
+    && !managedConnectorUnavailable && !showConnectorEnrollmentStep;
+  const cancelSetup = onCancel ?? (() => navigate("/apps"));
+  const credentialStep = customCredentialStep ?? (entry && aiMethod && selectedCompanyId ? <AiConnectionCredentialStep
+    connectPage
+    renderPageIntro={openAiPageIntro ? (showCancel) => <>{renderHeader(showCancel)}{settingsStep}</> : undefined}
     defaults={reconnectConnection ? undefined : connectionDefaults}
     companyId={selectedCompanyId} provider={aiMethod.provider} fixedMethod={Boolean(aiConnection && aiConnection.mode !== "responsible_user")} initialMethod={reconnectConnection?.connectionPurpose === "ai" ? (reconnectConnection.config?.ai as { method: "subscription" | "api_key" }).method : aiMethod.method}
     connectionId={reconnectConnection?.connectionPurpose === "ai" ? reconnectConnection.id : undefined}
     name={reconnectConnection?.connectionPurpose === "ai" ? reconnectConnection.name : galleryName || `My ${entry.name} ${aiMethod.method === "subscription" ? "subscription" : "API"}`}
     ownership={(reconnectConnection?.connectionPurpose === "ai" ? reconnectConnection.credentialPolicy === "shared" : effectiveGrantKind === "organization") ? "shared" : "personal"}
     agentIds={[...installAgentIds]} allAgents={installChoice === "all"}
-    onCancel={() => onCancel ? onCancel() : navigate("/apps")}
+    onCancel={cancelSetup}
     onComplete={result => { onComplete?.({ connectionId: result.connectionId }); if (!onComplete) navigate(`/apps/${result.connectionId}/permissions`); }}
-  /></> : undefined) : undefined;
+  /> : undefined);
   // One screen per connector (PAP-659): a selected app has a single step, so
   // its stepper collapses to nothing rather than showing one lonely dot.
   const stepLabels = reconnectConnection?.connectionPurpose === "ai" ? ["Reconnect account"] : credentialStep !== undefined
@@ -2371,6 +3170,8 @@ function StandardConnectionSetupFlow({
       ? ["Share sheet"]
       : entry
         ? ["Add your key"]
+      : byo
+        ? BYO_STEP_LABELS
       : STEP_LABELS;
   const stepIndex = reconnectConnection?.connectionPurpose === "ai" ? 0 : (zapierSource || entry) && step !== "gallery" && step !== "success"
     ? SELECTED_APP_STEP_INDEX[step]
@@ -2378,41 +3179,42 @@ function StandardConnectionSetupFlow({
       ? stepLabels.length
       : STEP_INDEX[step];
 
+  function renderHeader(showCancel: boolean) {
+    if (step === "success" || (byoOnly && step === "gallery")) return null;
+    return <StepHeader
+      subtitle={
+        step === "gallery"
+          ? vercelConnectMode
+            ? "Choose a reviewed app to connect through Vercel."
+            : "Pick the app you want your agents to use."
+          : stepLabels.length <= 1
+            ? undefined
+            : `Step ${stepIndex + 1} of ${stepLabels.length}`
+      }
+      step={step}
+      activeIndex={stepIndex}
+      labels={stepLabels}
+      appIdentity={
+        zapierSource
+          ? { name: "Zapier", logoUrl: zapierEntry?.branding.logoUrl ?? null, darkLogoUrl: zapierEntry?.branding.darkLogoUrl ?? null }
+          : entry && step !== "gallery"
+            ? { name: aiMethod?.provider === "github" ? "GitHub Copilot" : entry.name, logoUrl: entry.branding.logoUrl, darkLogoUrl: entry.branding.darkLogoUrl ?? null }
+          : undefined
+      }
+      unverifiedHost={!entry && !zapierSource && step !== "gallery" ? endpointHost(linkUrl) : null}
+      onCancel={showCancel ? cancelSetup : undefined}
+    />;
+  }
+
+  const settingsStep = step === "key" && connectionSettings && <div className="mx-auto mb-6 max-w-xl">{connectionSettings}</div>;
+
   return (
     <div className="max-w-5xl">
-      {step !== "success" && (
-        !(byoOnly && step === "gallery") && (
-          <StepHeader
-            subtitle={
-              step === "gallery"
-                ? vercelConnectMode
-                  ? "Choose a reviewed app to connect through Vercel."
-                  : "Pick the app you want your agents to use."
-                : stepLabels.length <= 1
-                  ? undefined
-                  : `Step ${stepIndex + 1} of ${stepLabels.length}`
-            }
-            step={step}
-            activeIndex={stepIndex}
-            labels={stepLabels}
-            appIdentity={
-              zapierSource
-                ? { name: "Zapier", logoUrl: zapierEntry?.branding.logoUrl ?? null, darkLogoUrl: zapierEntry?.branding.darkLogoUrl ?? null }
-                : entry && step !== "gallery"
-                  ? { name: entry.name, logoUrl: entry.branding.logoUrl, darkLogoUrl: entry.branding.darkLogoUrl ?? null }
-                : undefined
-            }
-            unverifiedHost={!entry && !zapierSource && step !== "gallery" ? endpointHost(linkUrl) : null}
-            onCancel={onCancel ?? (() => navigate("/apps"))}
-          />
-        )
-      )}
-
-      {step === "key" && connectionSettings && <div className="mx-auto mb-6 max-w-xl">{connectionSettings}</div>}
+      {!openAiPageIntro && <>{renderHeader(true)}{settingsStep}</>}
 
       {step === "gallery" && (
         <GalleryStep
-          loading={galleryQuery.isLoading}
+          loading={galleryQuery.isLoading || galleryView.kind === "reconnecting"}
           initialLink={linkUrl}
           apps={credentialSourceApps}
           vercelConnect={vercelConnectMode}
@@ -2426,6 +3228,9 @@ function StandardConnectionSetupFlow({
             setEntry(null);
             setGalleryName("");
             setLinkUrl(url);
+            linkNameEditedRef.current = Boolean(matchedEntry?.name);
+            linkAuthManuallyChangedRef.current = false;
+            setLinkProbeResult(null);
             setLinkName(matchedEntry?.name ?? defaultGenericMcpName(url) ?? "");
             setLinkNeedsKey(false);
             setLinkKey("");
@@ -2444,17 +3249,30 @@ function StandardConnectionSetupFlow({
         <div className="mx-auto max-w-xl rounded-xl border border-border bg-card p-6">
           <h2 className="text-lg font-semibold text-foreground">{entry.name} sign-in is unavailable</h2>
           <p className="mt-2 text-sm text-muted-foreground">
-            This instance is connected to Paperclip, but {entry.name} sign-in is not currently available. Try again shortly or contact your instance administrator.
+            {cloudConnectorUnreachable
+              ? `Paperclip couldn’t reach Paperclip Cloud to start ${entry.name} sign-in. Try again in a moment.`
+              : cloudConnectorMisconfigured
+              ? `${entry.name} sign-in through Paperclip Cloud isn’t set up on this instance. Ask your instance administrator to finish the Paperclip Cloud settings.`
+              : `This instance is connected to Paperclip, but ${entry.name} sign-in is not currently available. Try again shortly or contact your instance administrator.`}
           </p>
-          {customOAuthMethod ? (
-            <Button type="button" variant="link" className="mt-4 h-auto p-0 text-xs" onClick={() => setConnectionMethodKey(customOAuthMethod.key)}>
-              Use your own {entry.name} OAuth app
-            </Button>
-          ) : null}
+          <FallbackConnectionMethods
+            appName={entry.name}
+            methods={fallbackNonManagedMethods}
+            open={connectorEnrollmentAdvancedOpen}
+            onOpenChange={setConnectorEnrollmentAdvancedOpen}
+            onSelectMethod={changeConnectionMethod}
+          />
           <div className="mt-6 flex items-center justify-between gap-3">
             <Button type="button" variant="ghost" onClick={backToGallery}>Back</Button>
-            <Button type="button" disabled={galleryQuery.isFetching} onClick={() => void galleryQuery.refetch()}>
-              {galleryQuery.isFetching ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+            <Button
+              type="button"
+              disabled={galleryQuery.isFetching || connectorEnrollmentQuery.isFetching}
+              onClick={() => {
+                void galleryQuery.refetch();
+                void connectorEnrollmentQuery.refetch();
+              }}
+            >
+              {galleryQuery.isFetching || connectorEnrollmentQuery.isFetching ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
               Try again
             </Button>
           </div>
@@ -2476,13 +3294,15 @@ function StandardConnectionSetupFlow({
               </div>
             </div>
 
-            {customOAuthMethod ? (
-              <Button type="button" variant="link" className="mt-4 h-auto p-0 text-xs" onClick={() => setConnectionMethodKey(customOAuthMethod.key)}>
-                Use your own {entry.name} OAuth app
-              </Button>
-            ) : null}
+            <FallbackConnectionMethods
+              appName={entry.name}
+              methods={fallbackNonManagedMethods}
+              open={connectorEnrollmentAdvancedOpen}
+              onOpenChange={setConnectorEnrollmentAdvancedOpen}
+              onSelectMethod={changeConnectionMethod}
+            />
 
-            {connectorEnrollmentQuery.isError || connectorEnrollmentError ? (
+            {connectorEnrollmentView.kind === "error" || connectorEnrollmentError ? (
               <InlineBanner tone="danger" className="mt-4">
                 {connectorEnrollmentError ?? "Paperclip couldn’t check Cloud registration. Try again."}
               </InlineBanner>
@@ -2523,9 +3343,13 @@ function StandardConnectionSetupFlow({
         </div>
       ) : step === "key" && entry && credentialStep !== undefined ? credentialStep : step === "key" && entry ? (
         <KeyStep
-          settingsValid={additionalSettingsValid && instructionsValid}
+          companyId={selectedCompanyId}
+          settingsValid={additionalSettingsValid && !dedicatedAgentMissing}
           entry={entry}
-          error={connectMutation.isError ? (connectMutation.error instanceof Error ? connectMutation.error.message : "Please check your key and try again.") : null}
+          selfHostedGoogleApp={!cloudInstance && Boolean(getConnectableAppDefinition(entry.slug)?.methods.some(isCloudOnlyConnectionMethod))}
+          error={connectMutation.error ? describeError(connectMutation.error).body : oauthError}
+          authorizationUrl={oauthPhase === "error" ? authorizationFallbackUrl : null}
+          onOpenAuthorization={openAuthorizationTab}
           values={credentials}
           onChange={setCredentials}
           oauthClientId={curatedOAuthClientId}
@@ -2543,37 +3367,32 @@ function StandardConnectionSetupFlow({
           onVercelConnectorChange={setVercelConnector}
           vercelConnectAvailability={galleryQuery.data?.credentialSources?.vercelConnect ?? null}
           methodKey={connectionMethodKey}
-          onMethodChange={(nextMethod) => {
-            setConnectionMethodKey(nextMethod?.key ?? "");
-            // Capability/auth changes must not broaden the audience selected
-            // on Access (including choices restored after Cloud enrollment).
-            if (
-              !reconnectGrantKind
-              && nextMethod?.grantKinds
-              && !nextMethod.grantKinds.includes(grantKind)
-            ) {
-              setGrantKind(defaultGrantKindFor(nextMethod, Boolean(requestedAgentId)));
-            }
-            setCredentials({});
-            setCuratedOAuthClientId("");
-            setCuratedOAuthClientSecret("");
-            setVercelConnector("");
-            setConfigValues(defaultMethodConfig(nextMethod));
-          }}
+          onMethodChange={changeConnectionMethod}
           configValues={configValues}
           onConfigChange={setConfigValues}
+          pluginSettings={pluginSettings}
+          onPluginSettingsChange={setPluginSettings}
           googleSheetsLinks={googleSheetsLinks}
           googleSheetsError={googleSheetsError}
           onGoogleSheetsLinksChange={(next) => {
             setGoogleSheetsLinks(next);
             setGoogleSheetsError(null);
           }}
+          workspaceServices={isGoogleWorkspaceUnifiedSlug(entry.slug) && !identityConnection ? (workspaceDraft ?? GOOGLE_WORKSPACE_DEFAULT_SELECTION) : undefined}
+          onWorkspaceServicesChange={isGoogleWorkspaceUnifiedSlug(entry.slug) && !identityConnection ? (next) => {
+            setWorkspaceDraft(next);
+            workspaceSelectionRef.current = next;
+          } : undefined}
           submitting={connectMutation.isPending}
           renderDefaults={renderConnectionDefaults ?? undefined}
           // Back returns to the connector gallery for new, resumed, and
           // reconnected accounts. Cancel is the separate exit to the app list.
           onBack={backToGallery}
           onConnect={() => {
+            if (isGoogleWorkspaceUnifiedSlug(entry.slug) && !identityConnection && !workspaceSelectionRef.current) {
+              const selected = workspaceDraft ?? GOOGLE_WORKSPACE_DEFAULT_SELECTION;
+              workspaceSelectionRef.current = selected;
+            }
             if (isGoogleSheetsRobotMethod(entry, connectionMethodKey)) {
               const parsed = parseGoogleSheetIds(googleSheetsLinks);
               if (parsed.invalidCount > 0) {
@@ -2607,9 +3426,10 @@ function StandardConnectionSetupFlow({
               startOAuth(resumableOAuthConnection);
               return;
             }
+            setOAuthError(null);
+            setAuthorizationFallbackUrl(null);
             if (selectedMethod && connectionMethodSupportsAutomaticOAuth(selectedMethod)) {
               directOAuthAccessConfirmedRef.current = true;
-              setOAuthError(null);
               setOAuthPhase("starting");
             }
             connectApp();
@@ -2629,14 +3449,19 @@ function StandardConnectionSetupFlow({
       )}
 
       {step === "key" && !entry && linkUrl && !zapierSource && (
-        <LinkConnectStep
+        <GenericMcpConnectStep
           link={linkUrl}
           name={linkName}
+          onNameChange={(next) => {
+            linkNameEditedRef.current = true;
+            setLinkName(next);
+          }}
           needsKey={linkNeedsKey}
           keyValue={linkKey}
           onKeyChange={setLinkKey}
           authMode={linkAuthMode}
           onAuthModeChange={(next) => {
+            linkAuthManuallyChangedRef.current = next !== "auto";
             setLinkAuthMode(next);
             setLinkGuidance(null);
             // Leaving the simple path means the explicit choice governs; drop the
@@ -2653,18 +3478,33 @@ function StandardConnectionSetupFlow({
           onOAuthClientIdChange={setLinkOAuthClientId}
           oauthClientSecret={linkOAuthClientSecret}
           onOAuthClientSecretChange={setLinkOAuthClientSecret}
+          callbackUrl={genericMcpCallbackUrl}
           advancedOpen={linkAdvancedOpen}
           onAdvancedOpenChange={setLinkAdvancedOpen}
           guidance={linkGuidance}
+          probing={linkProbing}
+          probeResult={linkProbeResult}
           matchedEntry={linkMatchedEntry}
           onUseMatchedEntry={linkMatchedEntry ? () => useMatchedGalleryEntry(linkMatchedEntry) : undefined}
           submitting={connectMutation.isPending || genericOAuthPending}
-          defaults={connectionDefaults}
+          defaults={
+            editAuthRequested
+            && reconnectConnection
+            && reconnectConnection.status !== "archived"
+            && reconnectConnection.firstSignInPending !== true
+              ? <p className="text-sm text-muted-foreground">
+                  Your existing agent access and action permissions will stay unchanged.
+                </p>
+              : connectionDefaults
+          }
           onBack={backToGallery}
           onConnect={() => {
             setLinkGuidance(null);
-            connectMutation.mutate(undefined);
+            connectApp();
           }}
+          machineSignIn={effectiveGrantKind === "organization" && selectedCompanyId && !reconnectConnectionId
+            ? { companyId: selectedCompanyId, applicationId: prefill.applicationId, onConnected: acceptMachineSignInResult }
+            : null}
         />
       )}
 
@@ -2675,7 +3515,7 @@ function StandardConnectionSetupFlow({
           submitting={connectMutation.isPending}
           defaults={connectionDefaults}
           onBack={backToGallery}
-          onConnect={() => connectMutation.mutate(undefined)}
+          onConnect={() => connectApp()}
         />
       )}
 
@@ -2698,6 +3538,9 @@ function StandardConnectionSetupFlow({
             installCount: installAgentIds.size,
             lockedAgentId: requestedAgentId ?? null,
           })}
+          onChangeDefault={host === "page" && connectResult?.connectionId
+            ? () => navigate(`/apps/${connectResult.connectionId}/permissions`)
+            : undefined}
           onDone={onCancel ?? (() => navigate(
             host === "page" && connectResult?.connectionId
               ? `/apps/${connectResult.connectionId}/permissions`
@@ -2718,11 +3561,13 @@ export function OAuthConnectStateScreen({
   recoveryActions,
   authorizationHost,
   authorizationUrl,
+  manualCodeCompletion,
   steps = { labels: OAUTH_SIGN_IN_STEP_LABELS, activeIndex: 0 },
   guidance,
   defaults,
   onRetry,
   settingsValid = true,
+  cancelling = false,
   onOpenAuthorization,
   onBack,
   onCancel,
@@ -2744,6 +3589,8 @@ export function OAuthConnectStateScreen({
   authorizationHost?: string | null;
   /** Already validated by prepareOAuthNavigation; used for a native browser link. */
   authorizationUrl?: string | null;
+  /** Optional fallback for completing direct OAuth by pasting a code or callback URL. */
+  manualCodeCompletion?: ManualOAuthCodeCompletionProps;
   /**
    * Step model of the flow that opened this screen, so the stepper keeps the
    * shape it had on the previous screen. Defaults to the two-step curated
@@ -2755,6 +3602,7 @@ export function OAuthConnectStateScreen({
   /** The stated default and its Advanced disclosure (PAP-659 C0). */
   defaults?: ReactNode;
   settingsValid?: boolean;
+  cancelling?: boolean;
   onOpenAuthorization?: () => void;
   onRetry: () => void;
   onBack: () => void;
@@ -2762,6 +3610,7 @@ export function OAuthConnectStateScreen({
 }) {
   const serverName = entry?.name ?? identity?.name ?? "this server";
   const unverifiedHost = entry ? null : identity?.unverifiedHost ?? null;
+  const approvalAction = entry ? "choose a workspace and approve access" : "sign in and approve access";
   const status = phase === "entry"
     ? {
         title: resuming
@@ -2769,7 +3618,7 @@ export function OAuthConnectStateScreen({
           : `Connect ${serverName} to Paperclip`,
         body: resuming
           ? `Your connection is saved. Continue in ${serverName} to approve access; its identity and agent access will stay the same.`
-          : `Paperclip will open ${serverName} so you can choose a workspace and approve access.`,
+          : `Paperclip will open ${serverName} so you can ${approvalAction}.`,
       }
     : phase === "starting"
       ? {
@@ -2778,10 +3627,10 @@ export function OAuthConnectStateScreen({
         }
       : phase === "redirecting"
         ? {
-            title: `Opening ${serverName}`,
+            title: `Waiting for ${serverName}`,
             body: authorizationHost
-              ? `Continue at ${authorizationHost} to choose a workspace and approve access. Only approve access if you recognize that address.`
-              : `Continue in ${serverName} to choose a workspace and approve access.`,
+              ? `Continue at ${authorizationHost} to ${approvalAction}. Only approve access if you recognize that address.`
+              : `Continue in ${serverName} to ${approvalAction}.`,
           }
         : {
             title: `${serverName} couldn’t connect`,
@@ -2791,7 +3640,7 @@ export function OAuthConnectStateScreen({
   return (
     <div className="max-w-5xl">
       <StepHeader
-        subtitle="Secure MCP sign-in"
+        subtitle={entry ? "Secure sign-in" : "Secure MCP sign-in"}
         step="key"
         activeIndex={steps.activeIndex}
         labels={steps.labels}
@@ -2813,7 +3662,6 @@ export function OAuthConnectStateScreen({
           <div className="min-w-0">
             <h2 className="text-xl font-bold tracking-tight">{status.title}</h2>
             <p className="mt-1 text-sm text-muted-foreground">{status.body}</p>
-            {unverifiedHost ? <UnverifiedServerBadge host={unverifiedHost} className="mt-2" /> : null}
           </div>
         </div>
 
@@ -2840,22 +3688,38 @@ export function OAuthConnectStateScreen({
           </div>
         ) : null}
 
-        <div className="mt-6 flex items-center gap-2">
+        <div className="mt-6 flex flex-wrap items-center gap-2">
           {phase === "error" || phase === "entry" ? (
-            <Button type="button" onClick={onRetry} disabled={!settingsValid}>
+            <Button type="button" onClick={onRetry} disabled={!settingsValid || cancelling}>
               {phase === "entry"
                 ? resuming ? `Finish with ${serverName}` : `Continue to ${serverName}`
                 : "Try again"}
               {phase === "entry" ? <ArrowUpRight className="h-4 w-4" aria-hidden="true" /> : null}
             </Button>
+          ) : phase === "redirecting" && authorizationUrl ? (
+            <Button asChild>
+              <a href={authorizationUrl} target="_blank" rel="noopener noreferrer" onClick={onOpenAuthorization}>
+                Open sign-in in a new tab
+                <ArrowUpRight className="ml-1.5 h-4 w-4" aria-hidden="true" />
+              </a>
+            </Button>
           ) : (
             <Button type="button" disabled>
-              {phase === "redirecting" ? `Opening ${serverName}…` : "Preparing…"}
+              Preparing…
             </Button>
           )}
-          {authorizationUrl ? <Button variant="outline" asChild><a href={authorizationUrl} target="_blank" rel="noopener noreferrer" onClick={onOpenAuthorization}>Open sign-in in a new tab</a></Button> : null}
-          <Button type="button" variant="ghost" onClick={onBack}>Back</Button>
+          {authorizationUrl && (phase === "error" || phase === "entry") ? (
+            <Button variant="outline" asChild>
+              <a href={authorizationUrl} target="_blank" rel="noopener noreferrer" onClick={onOpenAuthorization}>
+                Open sign-in in a new tab
+              </a>
+            </Button>
+          ) : null}
+          <Button type="button" variant="ghost" onClick={onBack} disabled={cancelling}>Back</Button>
         </div>
+        {manualCodeCompletion && (phase === "redirecting" || (phase === "error" && Boolean(authorizationUrl))) ? (
+          <ManualOAuthCodePanel {...manualCodeCompletion} />
+        ) : null}
       </div>
     </div>
   );
@@ -3104,7 +3968,7 @@ function GalleryStep({
             {zapierSource
               ? "Paste the complete MCP URL Zapier gives you, including its token."
               : byo
-              ? "Paste your MCP server’s URL and every discovered tool will be available immediately."
+              ? "Paste your MCP server’s URL. Paperclip detects how it signs in and discovers its tools."
               : "Paste a setup link from an app that is not listed here."}
           </p>
           {!zapierSource && (
@@ -3184,324 +4048,14 @@ function normalizeAppLink(value: string): string | null {
   }
 }
 
-/**
- * The guided universal flow for an unknown remote MCP server (PAP-17087, plan 2).
- *
- * The simple path stays exactly as short as it was — URL, name, "does it need a
- * key?" — because that is all most servers need. Everything protocol-shaped lives
- * behind "Advanced authentication", and no OAuth/DCR/CIMD jargon appears on the
- * consumer path: the operator picks how the server authenticates, not which RFC
- * Paperclip will use to satisfy it.
- *
- * The endpoint host and the "Unverified server" label stay visible the whole way
- * through, so the operator can always see whose server they are about to let
- * agents call.
- */
-function LinkConnectStep({
-  link,
-  name,
-  needsKey,
-  keyValue,
-  onKeyChange,
-  authMode,
-  onAuthModeChange,
-  headers,
-  onHeadersChange,
-  oauthClientId,
-  onOAuthClientIdChange,
-  oauthClientSecret,
-  onOAuthClientSecretChange,
-  advancedOpen,
-  onAdvancedOpenChange,
-  guidance,
-  matchedEntry,
-  onUseMatchedEntry,
-  submitting,
-  defaults,
-  onBack,
-  onConnect,
-}: {
-  link: string;
-  name: string;
-  needsKey: boolean;
-  keyValue: string;
-  onKeyChange: (next: string) => void;
-  authMode: GenericMcpAuthMode;
-  onAuthModeChange: (next: GenericMcpAuthMode) => void;
-  headers: CustomHeaderRow[];
-  onHeadersChange: (next: CustomHeaderRow[]) => void;
-  oauthClientId: string;
-  onOAuthClientIdChange: (next: string) => void;
-  oauthClientSecret: string;
-  onOAuthClientSecretChange: (next: string) => void;
-  advancedOpen: boolean;
-  onAdvancedOpenChange: (next: boolean) => void;
-  guidance: GenericConnectGuidance | null;
-  /** A curated app whose endpoint matches, offered as a convenience only. */
-  matchedEntry?: AppDefinition | null;
-  onUseMatchedEntry?: () => void;
-  submitting: boolean;
-  /** The stated default and its Advanced disclosure (PAP-659 C0). */
-  defaults?: ReactNode;
-  onBack: () => void;
-  onConnect: () => void;
-}) {
-  const host = endpointHost(link);
-  const headerError = authMode === "custom_headers" ? customHeaderError(headers) : null;
-  const draft: GenericConnectDraft = {
-    link,
-    name,
-    authMode,
-    needsKey,
-    keyValue,
-    headers,
-    oauthClientId,
-    oauthClientSecret,
-  };
-  const canSubmit = canSubmitGenericConnect(draft);
-  // PAP-659 bucket H: the address alone is the whole default path. `needsKey` is
-  // now set by the server's probe after a credential challenge, never guessed at
-  // up front, so the field appears exactly when it is known to be required.
-  const showKeyField = (authMode === "auto" && needsKey) || authMode === "bearer";
-  const displayedLink = matchedEntry?.slug === "zapier" ? redactUrlSecrets(link) : link;
-
-  const updateHeader = (id: string, patch: Partial<CustomHeaderRow>) => {
-    onHeadersChange(headers.map((row) => (row.id === id ? { ...row, ...patch } : row)));
-  };
-
-  return (
-    <div className="mx-auto max-w-xl">
-      <div className="flex items-center justify-between gap-3">
-        <p className="min-w-0 truncate font-mono text-sm text-muted-foreground" title={displayedLink}>{displayedLink}</p>
-        <UnverifiedServerBadge host={host} />
-      </div>
-
-      {matchedEntry && onUseMatchedEntry ? (
-        <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/40 px-3 py-2">
-          <div className="flex min-w-0 items-center gap-2 text-sm">
-            <AppLogo name={matchedEntry.name} logoUrl={matchedEntry.branding.logoUrl} darkLogoUrl={matchedEntry.branding.darkLogoUrl} size={24} />
-            <span className="truncate">Paperclip has a guided setup for {matchedEntry.name}.</span>
-          </div>
-          <Button type="button" size="sm" variant="outline" onClick={onUseMatchedEntry}>
-            Use {matchedEntry.name}
-          </Button>
-        </div>
-      ) : null}
-
-      {guidance ? (
-        <div className="mt-6">
-          <InlineBanner tone="warning" title={guidance.title}>
-            {guidance.body}
-          </InlineBanner>
-        </div>
-      ) : null}
-
-      <div className="mt-6 space-y-6">
-        {showKeyField ? (
-          <div className="space-y-4">
-            <div>
-              <label className="text-sm font-medium text-foreground" htmlFor="generic-mcp-key">App key</label>
-              <Input
-                id="generic-mcp-key"
-                type="password"
-                autoComplete="off"
-                value={keyValue}
-                onChange={(e) => onKeyChange(e.target.value)}
-                placeholder="••••••••••••••••"
-                className="mt-2 h-11 font-mono"
-              />
-              <p className="mt-2 text-xs text-muted-foreground">
-                Grant this key read and write access to the resources your agents need. Paperclip cannot increase its permissions.
-              </p>
-            </div>
-          </div>
-        ) : null}
-
-        <Collapsible open={advancedOpen} onOpenChange={onAdvancedOpenChange}>
-          <CollapsibleTrigger className="flex w-full items-center justify-between rounded-lg border border-border bg-background px-3 py-2 text-left text-sm font-medium text-foreground hover:bg-accent/40">
-            Advanced authentication
-            <ChevronDown className={cn("h-4 w-4 text-muted-foreground transition-transform", advancedOpen && "rotate-180")} />
-          </CollapsibleTrigger>
-          <CollapsibleContent className="space-y-5 pt-4">
-            <p className="text-xs text-muted-foreground">
-              Only needed when the server's docs are specific about how to authenticate.
-            </p>
-            <div className="flex flex-wrap gap-2">
-              {GENERIC_AUTH_MODE_OPTIONS.map((option) => (
-                <SegmentedOption
-                  key={option.mode}
-                  label={option.label}
-                  selected={authMode === option.mode}
-                  onClick={() => onAuthModeChange(option.mode)}
-                />
-              ))}
-            </div>
-            <p className="text-xs text-muted-foreground">
-              {GENERIC_AUTH_MODE_OPTIONS.find((option) => option.mode === authMode)?.hint}
-            </p>
-
-            {authMode === "custom_headers" ? (
-              <div className="space-y-3">
-                {headers.map((row) => (
-                  <div key={row.id} className="flex items-start gap-2">
-                    <Input
-                      value={row.name}
-                      onChange={(e) => updateHeader(row.id, { name: e.target.value })}
-                      placeholder="Header name"
-                      aria-label="Header name"
-                      className="h-10 font-mono"
-                    />
-                    <Input
-                      type="password"
-                      autoComplete="off"
-                      value={row.value}
-                      onChange={(e) => updateHeader(row.id, { value: e.target.value })}
-                      placeholder="Value"
-                      aria-label={row.name.trim() ? `Value for ${row.name.trim()}` : "Header value"}
-                      className="h-10 font-mono"
-                    />
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      className="h-10 shrink-0"
-                      onClick={() => onHeadersChange(headers.filter((candidate) => candidate.id !== row.id))}
-                      disabled={headers.length === 1}
-                    >
-                      Remove
-                    </Button>
-                  </div>
-                ))}
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => onHeadersChange([...headers, newCustomHeaderRow()])}
-                >
-                  Add another header
-                </Button>
-                {headerError ? <p className="text-xs text-destructive">{headerError}</p> : null}
-              </div>
-            ) : null}
-
-            {authMode === "oauth" ? (
-              <div className="space-y-4">
-                <p className="text-xs text-muted-foreground">
-                  Paperclip sets sign-in up on its own whenever the server allows it. Only fill these in when the
-                  server's docs tell you to register Paperclip yourself first.
-                </p>
-                <div>
-                  <label className="text-sm font-medium text-foreground" htmlFor="generic-mcp-client-id">
-                    Client ID
-                  </label>
-                  <Input
-                    id="generic-mcp-client-id"
-                    value={oauthClientId}
-                    onChange={(e) => onOAuthClientIdChange(e.target.value)}
-                    autoComplete="off"
-                    placeholder="Optional"
-                    className="mt-2 h-11 font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="text-sm font-medium text-foreground" htmlFor="generic-mcp-client-secret">
-                    Client secret
-                  </label>
-                  <Input
-                    id="generic-mcp-client-secret"
-                    type="password"
-                    autoComplete="off"
-                    value={oauthClientSecret}
-                    onChange={(e) => onOAuthClientSecretChange(e.target.value)}
-                    placeholder="Optional"
-                    className="mt-2 h-11 font-mono"
-                  />
-                </div>
-              </div>
-            ) : null}
-          </CollapsibleContent>
-        </Collapsible>
-      </div>
-
-      {defaults}
-
-      <div className="mt-8 flex items-center justify-between">
-        <Button variant="ghost" onClick={onBack} disabled={submitting}>
-          Back
-        </Button>
-        <Button onClick={onConnect} disabled={submitting || !canSubmit || Boolean(headerError)}>
-          {submitting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-          {submitting ? "Checking…" : "Check link"}
-        </Button>
-      </div>
-    </div>
-  );
-}
-
-/**
- * What the operator is choosing is how the *server* authenticates, in its own
- * terms. Paperclip decides internally whether that means a preconfigured client,
- * a client ID metadata document, dynamic registration, or the credentials pasted
- * below — none of which belongs on this screen.
- */
-const GENERIC_AUTH_MODE_OPTIONS: Array<{ mode: GenericMcpAuthMode; label: string; hint: string }> = [
-  {
-    mode: "auto",
-    label: "Let Paperclip check",
-    hint: "Paperclip asks the server what it needs and walks you through it. Start here.",
-  },
-  {
-    mode: "none",
-    label: "No sign-in needed",
-    hint: "The server is open to anyone with the address.",
-  },
-  {
-    mode: "bearer",
-    label: "Key or token",
-    hint: "Paperclip sends your key as an Authorization header.",
-  },
-  {
-    mode: "custom_headers",
-    label: "Custom headers",
-    hint: "For servers that name their own headers. Values are stored as Paperclip secrets and can\u2019t be read back.",
-  },
-  {
-    mode: "oauth",
-    label: "Browser sign-in",
-    hint: "You\u2019ll sign in at the provider. Add a client ID and secret only if the provider requires you to register Paperclip first.",
-  },
-];
-
-function SegmentedOption({
-  label,
-  selected,
-  onClick,
-}: {
-  label: string;
-  selected: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-pressed={selected}
-      className={cn(
-        "min-w-(--sz-64px) rounded-md px-4 py-1.5 text-sm font-medium transition-colors",
-        selected
-          ? "bg-background text-foreground shadow-sm"
-          : "text-muted-foreground hover:text-foreground",
-      )}
-    >
-      {label}
-    </button>
-  );
-}
-
 function KeyStep({
+  companyId,
   settingsValid = true,
   entry,
+  selfHostedGoogleApp = false,
   error,
+  authorizationUrl,
+  onOpenAuthorization,
   values,
   onChange,
   oauthClientId,
@@ -3518,17 +4072,25 @@ function KeyStep({
   onMethodChange,
   configValues,
   onConfigChange,
+  pluginSettings = {},
+  onPluginSettingsChange,
   googleSheetsLinks,
   googleSheetsError,
   onGoogleSheetsLinksChange,
+  workspaceServices,
+  onWorkspaceServicesChange,
   submitting,
   renderDefaults,
   onBack,
   onConnect,
 }: {
+  companyId?: string | null;
   settingsValid?: boolean;
   entry: AppDefinition;
+  selfHostedGoogleApp?: boolean;
   error?: string | null;
+  authorizationUrl?: string | null;
+  onOpenAuthorization?: () => void;
   values: Record<string, string>;
   onChange: (next: Record<string, string>) => void;
   oauthClientId: string;
@@ -3549,9 +4111,14 @@ function KeyStep({
   onMethodChange: (method: ConnectionMethodDef | null) => void;
   configValues: Record<string, string | boolean>;
   onConfigChange: (next: Record<string, string | boolean>) => void;
+  /** Settings of a plugin-served connector, rendered from its `settingsSchema`. */
+  pluginSettings?: Record<string, unknown>;
+  onPluginSettingsChange?: (next: Record<string, unknown>) => void;
   googleSheetsLinks: string;
   googleSheetsError: string | null;
   onGoogleSheetsLinksChange: (next: string) => void;
+  workspaceServices?: GoogleWorkspaceServiceSelection;
+  onWorkspaceServicesChange?: (next: GoogleWorkspaceServiceSelection) => void;
   submitting: boolean;
   /**
    * Builds the one Advanced disclosure this screen has (PAP-659 C0). The key
@@ -3571,7 +4138,7 @@ function KeyStep({
   const capabilityGroups = useMemo(() => {
     if (!methods.some((candidate) => candidate.capabilityProfile)) return [];
     return Array.from(methods.reduce((groups, candidate) => {
-      const key = candidate.capabilityProfile!.key;
+      const key = candidate.capabilityProfile?.key ?? candidate.key;
       const existing = groups.get(key);
       if (existing) {
         existing.methods.push(candidate);
@@ -3638,7 +4205,11 @@ function KeyStep({
   const configFields = allConfigFields.filter((field) => !field.hidden);
   const standardConfigFields = configFields.filter((field) => field.advanced !== true);
   const advancedConfigFields = configFields.filter((field) => field.advanced === true);
-  const configFilled = allConfigFields.every((field) => {
+  const pluginSettingsErrors = method?.settingsSchema
+    ? validateJsonSchemaForm(method.settingsSchema as JsonSchemaNode, pluginSettings)
+    : {};
+  const pluginSettingsValid = Object.keys(pluginSettingsErrors).length === 0;
+  const configFilled = pluginSettingsValid && allConfigFields.every((field) => {
     if (!field.required) return true;
     const value = configValues[field.key];
     return typeof value === "boolean" || (typeof value === "string" && value.trim().length > 0);
@@ -3820,6 +4391,34 @@ function KeyStep({
 
   const managedAsana = method?.connectorProfile === "asana.mcp";
   const requirementsUrl = managedAsana ? null : method?.consoleLinks?.docs ?? entry.docsUrl;
+  const [oauthClientEditedByUser, setOauthClientEditedByUser] = useState(false);
+  const [oauthClientFromAgent, setOauthClientFromAgent] = useState(false);
+  useEffect(() => {
+    setOauthClientEditedByUser(false);
+    setOauthClientFromAgent(false);
+  }, [entry.slug]);
+
+  const handleAgentOAuthClientReceived = useCallback(
+    (client: { clientId: string; clientSecret: string | null }) => {
+      if (oauthClientEditedByUser) return;
+      setOauthClientFromAgent(true);
+      onOAuthClientIdChange(client.clientId);
+      if (client.clientSecret !== null) {
+        onOAuthClientSecretChange(client.clientSecret);
+      }
+    },
+    [oauthClientEditedByUser, onOAuthClientIdChange, onOAuthClientSecretChange],
+  );
+
+  const closedBetaGoogleWorkspace = entry.slug === GOOGLE_WORKSPACE_CLOSED_BETA_SLUG;
+  const selfHostedGoogleClient = selfHostedGoogleApp && connectionMethodAcceptsCustomerOAuthClient(method);
+  const googleAgentSetupClient = (selfHostedGoogleClient || closedBetaGoogleWorkspace)
+    && connectionMethodAcceptsCustomerOAuthClient(method);
+  const inlineWorkspaceServices = googleAgentSetupClient && isGoogleWorkspaceUnifiedSlug(entry.slug)
+    ? workspaceServices
+    : undefined;
+  const workspaceServicesReady = !inlineWorkspaceServices || Object.keys(inlineWorkspaceServices).length > 0;
+  const selfHostedGoogleClientGuide = method?.consoleLinks?.docs ?? entry.docsUrl ?? null;
 
   return (
     <div className="mx-auto max-w-xl">
@@ -3840,6 +4439,25 @@ function KeyStep({
       <div className="space-y-6">
         {managedAsana ? (
           <p className="text-sm text-muted-foreground">Sign in with Asana to choose your workspace and connect it to Paperclip.</p>
+        ) : null}
+        {selfHostedGoogleClient && !closedBetaGoogleWorkspace ? (
+          <InlineBanner tone="info">
+            {GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE}
+            {selfHostedGoogleClientGuide ? (
+              <>
+                {" "}
+                <a
+                  href={selfHostedGoogleClientGuide}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 font-medium text-foreground underline underline-offset-2"
+                >
+                  How to set up a Google OAuth client
+                  <ArrowUpRight className="h-3 w-3" />
+                </a>
+              </>
+            ) : null}
+          </InlineBanner>
         ) : null}
         {method?.capabilityProfile && (
           <p className="text-sm text-muted-foreground">
@@ -3882,7 +4500,30 @@ function KeyStep({
           </div>
         ) : null}
 
-        {error ? <div role="alert"><InlineBanner tone="danger">{error}</InlineBanner></div> : null}
+        {error ? (
+          <div role="alert" className="space-y-2">
+            <InlineBanner tone="danger">{error}</InlineBanner>
+            {authorizationUrl ? (
+              <div>
+                <Button type="button" variant="outline" size="sm" asChild>
+                  <a href={authorizationUrl} target="_blank" rel="noopener noreferrer" onClick={onOpenAuthorization}>
+                    Open sign-in in a new tab
+                  </a>
+                </Button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {method?.settingsSchema && onPluginSettingsChange ? (
+          <JsonSchemaForm
+            schema={method.settingsSchema as JsonSchemaNode}
+            values={pluginSettings}
+            onChange={onPluginSettingsChange}
+            errors={pluginSettingsErrors}
+            disabled={submitting}
+          />
+        ) : null}
 
         {standardConfigFields.map((field) => (
           <MethodConfigField
@@ -3896,16 +4537,54 @@ function KeyStep({
 
         {!usingVercel && method?.auth === "oauth" && customerOAuthClientRequired ? (
           <div id={customOAuthFieldsId} role="region" aria-label="Your OAuth app">
-            <OAuthClientFields
-              entry={entry}
-              method={method}
-              callbackUrl={oauthCallbackUrl}
-              clientId={oauthClientId}
-              onClientIdChange={onOAuthClientIdChange}
-              clientSecret={oauthClientSecret}
-              onClientSecretChange={onOAuthClientSecretChange}
-              required
-            />
+            {googleAgentSetupClient ? (
+              <GoogleOAuthAgentSetup
+                entry={entry}
+                method={method}
+                callbackUrl={oauthCallbackUrl}
+                companyId={companyId}
+                onAgentOAuthClientReceived={handleAgentOAuthClientReceived}
+                alphaNotice={closedBetaGoogleWorkspace ? GOOGLE_WORKSPACE_CLOSED_BETA_ALPHA_NOTICE : null}
+                workspaceServices={inlineWorkspaceServices}
+                onWorkspaceServicesChange={inlineWorkspaceServices ? onWorkspaceServicesChange : undefined}
+                hasCredentials={
+                  !oauthClientFromAgent
+                  && (oauthClientId.trim().length > 0 || oauthClientSecret.trim().length > 0)
+                }
+                error={error}
+                manualFields={
+                  <OAuthClientFields
+                    entry={entry}
+                    method={method}
+                    callbackUrl={oauthCallbackUrl}
+                    clientId={oauthClientId}
+                    onClientIdChange={(next) => {
+                      setOauthClientEditedByUser(true);
+                      setOauthClientFromAgent(false);
+                      onOAuthClientIdChange(next);
+                    }}
+                    clientSecret={oauthClientSecret}
+                    onClientSecretChange={(next) => {
+                      setOauthClientEditedByUser(true);
+                      setOauthClientFromAgent(false);
+                      onOAuthClientSecretChange(next);
+                    }}
+                    required
+                  />
+                }
+              />
+            ) : (
+              <OAuthClientFields
+                entry={entry}
+                method={method}
+                callbackUrl={oauthCallbackUrl}
+                clientId={oauthClientId}
+                onClientIdChange={onOAuthClientIdChange}
+                clientSecret={oauthClientSecret}
+                onClientSecretChange={onOAuthClientSecretChange}
+                required
+              />
+            )}
           </div>
         ) : null}
 
@@ -3950,7 +4629,7 @@ function KeyStep({
         <Button variant="ghost" onClick={onBack} disabled={submitting}>
           Back
         </Button>
-        <Button onClick={onConnect} disabled={submitting || !settingsValid || !hasMethodSelection || !allFilled || !oauthClientFilled || !vercelConnectorFilled || !configFilled || !configRequirementMet}>
+        <Button onClick={onConnect} disabled={submitting || !settingsValid || !hasMethodSelection || !allFilled || !oauthClientFilled || !vercelConnectorFilled || !configFilled || !configRequirementMet || !workspaceServicesReady}>
           {submitting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
           {submitting
             ? "Checking…"
@@ -4021,6 +4700,9 @@ function OAuthClientFields({
             ? `${entry.name} does not let Paperclip register itself automatically, so this connector needs an OAuth app you create. Add the callback URL below in ${entry.name}, then paste the client details back here.`
             : `Register Paperclip's callback URI in ${entry.name}, then enter the customer-owned client details.`}
         </p>
+        {required && !method.oauthClientSecretRequired && method.guidanceMd ? (
+          <p className="mt-2 text-xs text-muted-foreground">{method.guidanceMd}</p>
+        ) : null}
         {method.consoleLinks?.register ? (
           <a
             href={method.consoleLinks.register}
@@ -4109,7 +4791,8 @@ function MethodConfigField({
           value={typeof value === "string" ? value : ""}
           onChange={(event) => onChange(event.target.value)}
           placeholder={field.placeholder}
-          className="mt-2 min-h-24"
+          aria-label={field.label}
+          className={cn("mt-2 min-h-24", field.secret && "font-mono text-xs")}
         />
       ) : field.type === "select" ? (
         <select
@@ -4148,7 +4831,8 @@ export function AccessStep({ companyId, ...props }: Omit<Parameters<typeof Acces
     queryKey: queryKeys.agents.list(companyId),
     queryFn: () => agentsApi.list(companyId),
   });
-  return <AccessStepContent {...props} agents={(agentsQuery.data ?? []).filter((agent) => agent.status !== "terminated")} agentsLoading={agentsQuery.isLoading} />;
+  const agentsView = useQueryView(agentsQuery);
+  return <AccessStepContent {...props} agents={(agentsQuery.data ?? []).filter((agent) => agent.status !== "terminated")} agentsLoading={agentsQuery.isLoading || agentsView.kind === "reconnecting"} />;
 }
 
 /** Shared Gmail access presentation; callers supply agents so review stories stay offline. */
@@ -4175,6 +4859,7 @@ export function AccessStepContent({
   hideFooter = false,
   /** Embedded: drop the page-level width cap so it fits its container. */
   bare = false,
+  flat = false,
   onBack,
   onContinue,
 }: {
@@ -4206,6 +4891,7 @@ export function AccessStepContent({
   pending?: boolean;
   hideFooter?: boolean;
   bare?: boolean;
+  flat?: boolean;
   onBack: () => void;
   onContinue: () => void;
 }) {
@@ -4221,7 +4907,8 @@ export function AccessStepContent({
   // scope stays legible instead of quietly disappearing.
   const canSetCompanyInstall = capabilities?.canSetCompanyInstall ?? true;
   const canCreateOrganizationGrant = capabilities?.canCreateOrganizationGrant ?? true;
-  const needsIdentityChoice = authKind !== "none";
+  // A dedicated agent identity is an identity even without a credential.
+  const needsIdentityChoice = authKind !== "none" || grantKind === "agent";
   const allowedGrantKinds = grantKinds ?? (["user", "organization"] satisfies ConnectionGrantKind[]);
   const identityChoiceAllowed = !needsIdentityChoice
     || grantKind === "user"
@@ -4239,9 +4926,13 @@ export function AccessStepContent({
   const lockedAgentName = lockedAgentId
     ? allAgents.find((agent) => agent.id === lockedAgentId)?.name ?? "the requesting agent"
     : null;
-  const identityHeading = githubIdentity ? "Connect GitHub as" : "Which humans can use this credential?";
+  const identityHeading = githubIdentity
+    ? "Connect GitHub as"
+    : allowedGrantKinds.length === 1 && allowedGrantKinds[0] === "agent"
+      ? "Who this connection acts as"
+      : "Which humans can use this credential?";
   const agentAccessHeading = grantKind === "agent"
-    ? "Which agent owns this GitHub account?"
+    ? githubIdentity ? "Which agent owns this GitHub account?" : "Which agent uses this connection?"
     : githubIdentity && grantKind === "user"
       ? "Which agents may use your GitHub when you’re responsible?"
       : githubIdentity
@@ -4251,9 +4942,9 @@ export function AccessStepContent({
 
   return (
     <div className={bare ? "" : "mx-auto max-w-2xl"}>
-      <div className="overflow-hidden rounded-xl border border-border bg-background">
+      <div className={flat ? undefined : "overflow-hidden rounded-xl border border-border bg-background"}>
         <div className="divide-y divide-border">
-          <section className="p-6">
+          <section className={flat ? "py-4" : "p-6"}>
             <h2 className="text-sm font-semibold text-foreground">{identityHeading}</h2>
             {githubIdentity && grantKind === "agent" ? (
               <p className="mt-2 text-sm text-muted-foreground">This agent uses this GitHub account for everyone’s work, instead of the person giving instructions.</p>
@@ -4347,7 +5038,7 @@ export function AccessStepContent({
             )}
           </section>
 
-          <section className="p-6">
+          <section className={flat ? "py-4" : "p-6"}>
             <h2 className="text-sm font-semibold text-foreground">{agentAccessHeading}</h2>
             {preserveAgentAccess ? (
               <div className="mt-4 flex items-start gap-3 rounded-md border border-border bg-muted/40 p-4">
@@ -4405,7 +5096,7 @@ export function AccessStepContent({
                 ]}
               />
             )}
-            {!preserveAgentAccess && !lockedAgentId && installChoice === "specific" ? (
+            {!preserveAgentAccess && !lockedAgentId && (installChoice === "specific" || grantKind === "agent") ? (
               <div className="mt-3">
                 <AgentMultiSelect
                   agents={agents}
@@ -4470,6 +5161,8 @@ export function connectionDefaultSummarySentence(input: {
     ? "agent access stays as it is"
     : input.lockedAgentId
       ? "available to the agent that asked for it"
+      : input.grantKind === "agent"
+        ? input.installCount === 1 ? "available only to the chosen agent" : "choose the one agent that uses it"
       : input.installChoice === "all"
         ? "available to all agents"
         : input.installCount === 0
@@ -4490,6 +5183,7 @@ export function ConnectionAccessDefaults({
   sentence,
   notice,
   extra,
+  flat = false,
   forceOpen = false,
   disabled = false,
   ...accessProps
@@ -4516,19 +5210,45 @@ export function ConnectionAccessDefaults({
 }) {
   const [open, setOpen] = useState(false);
   const expanded = open || forceOpen;
+  const { installChoice, installAgentIds } = accessProps;
+  const { selected, available } = useMemo(
+    () => partitionCredentialAgents(flat && installChoice === "specific" ? agents ?? [] : [], installAgentIds),
+    [flat, agents, installAgentIds, installChoice],
+  );
+  const editable = !disabled && !accessProps.lockedAgentId && !accessProps.preserveAgentAccess && accessProps.grantKind !== "agent";
+  const ownerLabel = accessProps.grantKind === "organization" ? "Organization" : "You";
+
   return (
-    <Collapsible open={expanded} onOpenChange={setOpen} className="mt-6 rounded-lg border border-border bg-muted/30 px-4 py-3">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <p className="text-sm text-muted-foreground">{sentence}</p>
+    <Collapsible open={expanded} onOpenChange={setOpen} className={flat ? "w-full" : "mt-6 rounded-lg border border-border bg-muted/30 px-4 py-3"}>
+      <div className={cn("flex justify-between gap-x-3 gap-y-1", flat ? "items-baseline" : "flex-wrap items-baseline")}>
+        <p className={cn("min-w-0 text-muted-foreground", flat ? "text-xs" : "text-sm")}>{sentence}</p>
         <CollapsibleTrigger asChild><Button
           type="button"
           variant="link"
-          className="h-auto p-0 text-xs font-semibold underline underline-offset-2"
+          className="ml-auto h-auto shrink-0 p-0 text-xs font-semibold underline underline-offset-2"
           disabled={disabled}
         >
-          Change
+          {expanded && !forceOpen ? "Done" : "Change"}
         </Button></CollapsibleTrigger>
       </div>
+      {flat && <div className="mt-2 flex flex-wrap items-center gap-1.5" role="group" aria-label="Credential access">
+        <span className={cn(agentIdentityChipClass, "h-7")}>
+          {accessProps.grantKind === "organization" ? <UsersRound className="size-4" /> : <UserRound className="size-4" />}
+          {ownerLabel}
+        </span>
+        {installChoice === "all" && <span className={cn(agentIdentityChipClass, "h-7")}><Bot className="size-4" />Any agent</span>}
+        {selected.map(agent => <span key={agent.id} className={cn(agentIdentityChipClass, "h-7")}>
+          <AgentIdentityChipContent agent={agent} />
+          {editable && <button type="button" aria-label={`Remove ${agent.name}`} className="shrink-0 rounded-sm p-0.5 text-muted-foreground hover:text-foreground" onClick={() => {
+            const next = new Set(installAgentIds);
+            next.delete(agent.id);
+            accessProps.setInstallAgentIds(next);
+          }}><X className="size-3" /></button>}
+        </span>)}
+        {editable && installChoice === "specific" && <AgentSelect addChip agents={available} value="" disabled={!available.length}
+          triggerClassName="size-7 justify-center rounded-md border-dashed bg-transparent p-0 text-muted-foreground"
+          onChange={id => accessProps.setInstallAgentIds(new Set(installAgentIds).add(id))} />}
+      </div>}
       {(notice ?? []).map((reason) => (
         <p key={reason} className="mt-2 text-xs text-muted-foreground">{reason}</p>
       ))}
@@ -4536,8 +5256,8 @@ export function ConnectionAccessDefaults({
         <div className="mt-3 space-y-6">
           {extra}
           {agents
-            ? <AccessStepContent {...accessProps} agents={agents} bare hideFooter submitLabel="" onBack={() => {}} onContinue={() => {}} />
-            : <AccessStep {...accessProps} companyId={companyId} bare hideFooter submitLabel="" onBack={() => {}} onContinue={() => {}} />}
+            ? <AccessStepContent flat={flat} {...accessProps} agents={agents} bare hideFooter submitLabel="" onBack={() => {}} onContinue={() => {}} />
+            : <AccessStep flat={flat} {...accessProps} companyId={companyId} bare hideFooter submitLabel="" onBack={() => {}} onContinue={() => {}} />}
         </div>
       </CollapsibleContent>
     </Collapsible>
@@ -4564,7 +5284,7 @@ export function accessSummaryLines(input: {
   installCount: number;
   enabledCount: number;
 }): Array<{ label: string; value: string }> {
-  const identity = input.authKind === "none"
+  const identity = input.authKind === "none" && input.grantKind !== "agent"
     ? "No identity required"
     : input.grantKind === "user"
       ? "Your identity"
@@ -4603,6 +5323,7 @@ export function ConnectionSetupCompletionScreen({
   darkLogoUrl,
   summary,
   statedDefault,
+  onChangeDefault,
   onDone,
 }: {
   appName: string;
@@ -4615,18 +5336,32 @@ export function ConnectionSetupCompletionScreen({
    * the reach that was granted is stated twice on the happy path (PAP-659 C0).
    */
   statedDefault?: string;
+  /** Opens where the stated default can be changed; one-click connect never showed that choice beforehand. */
+  onChangeDefault?: () => void;
   onDone: () => void;
 }) {
   return (
     <div className="mx-auto max-w-md py-10 text-center">
-      <div className="mx-auto flex h-20 w-20 items-center justify-center rounded-full border-2 border-emerald-500 bg-emerald-500/10">
-        <Check className="h-9 w-9 text-emerald-600 dark:text-emerald-400" />
+      <div className={`mx-auto flex h-20 w-20 items-center justify-center rounded-full border-2 ${uiStyle("border-emerald-500 bg-emerald-500/10", "border-success/30 bg-success-surface")}`}>
+        <Check className={uiStyle("h-9 w-9 text-emerald-600 dark:text-emerald-400", "h-9 w-9 text-success")} />
       </div>
       <div className="mt-6 flex items-center justify-center gap-2">
         <AppLogo name={appName} logoUrl={logoUrl} darkLogoUrl={darkLogoUrl} size={28} />
         <h2 className="text-2xl font-bold tracking-tight">{appName} is ready.</h2>
       </div>
-      {statedDefault ? <p className="mt-3 text-sm text-muted-foreground">{statedDefault}</p> : null}
+      {statedDefault ? (
+        <p className="mt-3 text-sm text-muted-foreground">
+          {statedDefault}
+          {onChangeDefault ? (
+            <>
+              {" "}
+              <button type="button" className="font-medium text-foreground underline underline-offset-2" onClick={onChangeDefault}>
+                Change
+              </button>
+            </>
+          ) : null}
+        </p>
+      ) : null}
       <dl className="mx-auto mt-6 max-w-xs space-y-1 text-left">
         {summary.map((line) => (
           <div key={line.label} className="flex items-baseline justify-between gap-4">
@@ -4641,5 +5376,56 @@ export function ConnectionSetupCompletionScreen({
         </Button>
       </div>
     </div>
+  );
+}
+
+function FallbackConnectionMethods({
+  appName,
+  methods,
+  open,
+  onOpenChange,
+  onSelectMethod,
+}: {
+  appName: string;
+  methods: readonly AppDefinition["methods"][number][];
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onSelectMethod: (method: AppDefinition["methods"][number]) => void;
+}) {
+  if (methods.length === 0) return null;
+  return (
+    <Collapsible open={open} onOpenChange={onOpenChange} className="mt-4">
+      <CollapsibleTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="-ml-2 h-auto px-2 py-1 text-xs text-muted-foreground hover:text-foreground"
+        >
+          <ChevronRight className={`mr-1 h-3.5 w-3.5 transition-transform ${open ? "rotate-90" : ""}`} />
+          Advanced
+        </Button>
+      </CollapsibleTrigger>
+      <CollapsibleContent className="mt-2.5 grid gap-2">
+        {methods.map((candidate) => (
+          <Button
+            key={candidate.key}
+            type="button"
+            variant="outline"
+            className="h-auto w-full flex-col items-start justify-start gap-1 whitespace-normal px-3.5 py-2.5 text-left"
+            onClick={() => onSelectMethod(candidate)}
+          >
+            <span className="text-sm font-medium text-foreground">
+              {connectionMethodAcceptsCustomerOAuthClient(candidate)
+                ? `Use your own ${appName} OAuth app`
+                : candidate.label ?? `Use a ${appName} API key`}
+            </span>
+            {candidate.whenToUse ? (
+              <span className="text-xs font-normal text-muted-foreground">{candidate.whenToUse}</span>
+            ) : null}
+          </Button>
+        ))}
+      </CollapsibleContent>
+    </Collapsible>
   );
 }

@@ -1,4 +1,5 @@
 import { expect, type Page } from "@playwright/test";
+import { fillTaskPrompt } from "./user-actions.js";
 
 /** The current composer creates a task from its description and assigns its
  * title later. Capture the actual public create response; never guess its ID
@@ -10,13 +11,16 @@ export async function createTaskFromPromptThroughUi(input: {
   await page.goto(`/${encodeURIComponent(input.issuePrefix)}/issues`, { waitUntil: "domcontentloaded" });
   await page.getByRole("button", { name: "New Task", exact: true }).first().click();
   const dialog = page.getByRole("dialog").filter({ has: page.getByRole("heading", { name: "New task", exact: true }) });
-  await dialog.getByRole("textbox", { name: "editable markdown", exact: true }).fill(input.prompt);
+  await fillTaskPrompt(dialog, "editable markdown", input.prompt);
   const assignee = dialog.getByRole("button", { name: "Select assignee", exact: true });
   await assignee.click();
-  await page.getByRole("searchbox", { name: "Search assignees", exact: true }).fill(input.agentName);
+  const assigneeSearch = page.getByRole("searchbox", { name: "Search assignees", exact: true });
+  await assigneeSearch.fill(input.agentName);
   const option = page.getByRole("listbox", { name: "Assignees" }).getByRole("option").filter({ has: page.getByText(input.agentName, { exact: true }) });
   await expect(option).toHaveCount(1);
-  await option.click();
+  // Commit the single filtered choice before inspecting the parent modal.
+  await assigneeSearch.press("Enter");
+  await expect(assigneeSearch).not.toBeVisible();
   await expect(assignee).toContainText(input.agentName);
   if (input.projectName) {
     const project = dialog.getByRole("group", { name: "Task project and worktrees", exact: true }).getByRole("button").first();

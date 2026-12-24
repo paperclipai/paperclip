@@ -4,9 +4,19 @@ import { cn } from "@/lib/utils";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { ArrowDown } from "lucide-react";
 import { parseCssTimeMs } from "./motion-tokens";
-import { useTaskChatScrollNavigation } from "./scroll-navigation";
+import { taskChatHashAnchor, useTaskChatScrollNavigation } from "./scroll-navigation";
+import { useTranscriptEntryFocus } from "./TranscriptEntryFocus";
 
 const PIN_THRESHOLD_PX = 48;
+const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"]);
+const EARLIER_HISTORY_KEYS = new Set(["ArrowUp", "PageUp", "Home"]);
+const INTERACTIVE_TRANSCRIPT_TARGET = [
+  "a", "button", "input", "textarea", "select", "label", "summary", "iframe",
+  "audio[controls]", "video[controls]", "[tabindex]", "[contenteditable]:not([contenteditable='false'])",
+  "[role='button']", "[role='link']", "[role='radio']", "[role='checkbox']", "[role='switch']",
+  "[role='menuitem']", "[role='option']", "[role='tab']", "[role='textbox']", "[role='combobox']",
+  "[data-markdown-image]",
+].join(",");
 
 /** Visibility lifecycle of the scroll-to-latest pill. */
 type PillPhase = "hidden" | "in" | "out";
@@ -21,7 +31,17 @@ function motionDisabled(): boolean {
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
+export interface ScrollingHistory {
+  hasMore: boolean;
+  loading: boolean;
+  error?: boolean;
+  load: () => unknown;
+}
+
 interface TaskMessageScrollerProps {
+  scrollingHistory?: ScrollingHistory;
+  transcriptKind?: "task" | "agent";
+  entryFocusBlocked?: boolean;
   children: ReactNode;
   /** Value that changes whenever content that could grow the thread updates. */
   contentKey: unknown;
@@ -44,19 +64,44 @@ interface TaskMessageScrollerProps {
  * the glide cancels it and treats the user as unpinned. Content-driven follow
  * while pinned stays instant, so no reflow/jump happens during streaming.
  */
-export function TaskMessageScroller({ children, contentKey, className }: TaskMessageScrollerProps) {
+export function TaskMessageScroller({ children, contentKey, className, scrollingHistory, transcriptKind, entryFocusBlocked = false }: TaskMessageScrollerProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const navigation = useTaskChatScrollNavigation();
+  const detailEntry = useTranscriptEntryFocus();
+  const keyboardTranscript = transcriptKind !== undefined;
   const initialPositionApplied = useRef(false);
   const appliedNavigation = useRef({ key: navigation.key, hash: navigation.hash });
+  const pendingHashTarget = useRef(taskChatHashAnchor(navigation.hash ?? ""));
   const ref = useRef<HTMLDivElement>(null);
   const anchorRef = useRef<ThreadScrollAnchor | null>(null);
   const pinnedRef = useRef(true);
   const easingRef = useRef(false);
   const clientHeightRef = useRef<number | null>(null);
+  const clientWidthRef = useRef<number | null>(null);
   const scrollbarIdleTimerRef = useRef<number | null>(null);
   const scrollbarIdleDelayRef = useRef<number | null>(null);
   const [pillPhase, setPillPhase] = useState<PillPhase>("hidden");
+  const previousScrollTop = useRef(0);
+  const previousScrollHeight = useRef(0);
+  const touchStartY = useRef<number | null>(null);
+  const requestingHistory = useRef(false);
+  const upwardIntent = useRef(false);
+  const requestEarlierHistory = useCallback(() => {
+    upwardIntent.current = false;
+    if (!initialPositionApplied.current || !navigation.ready || !scrollingHistory?.hasMore
+      || scrollingHistory.loading || scrollingHistory.error || requestingHistory.current) return;
+    requestingHistory.current = true;
+    const el = ref.current;
+    if (el?.clientHeight) {
+      const rect = el.getBoundingClientRect();
+      pinnedRef.current = false;
+      anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom);
+      navigation.remember(el.scrollTop, anchorRef.current, false);
+    }
+    Promise.resolve().then(() => scrollingHistory.load()).catch(() => {}).finally(() => {
+      requestingHistory.current = false;
+    });
+  }, [navigation.key, navigation.hash, navigation.ready, scrollingHistory]);
 
   const showScrollbarWhileScrolling = useCallback(() => {
     const el = ref.current;
@@ -89,8 +134,9 @@ export function TaskMessageScroller({ children, contentKey, className }: TaskMes
   const isPinned = useCallback(() => {
     const el = ref.current;
     if (!el) return true;
+    if (navigation.startAtTitle && el.scrollTop === 0) return el.scrollHeight <= el.clientHeight;
     return el.scrollHeight - el.scrollTop - el.clientHeight <= PIN_THRESHOLD_PX;
-  }, []);
+  }, [navigation.startAtTitle]);
 
   const scrollToBottom = useCallback(() => {
     const el = ref.current;
@@ -102,8 +148,15 @@ export function TaskMessageScroller({ children, contentKey, className }: TaskMes
     const el = ref.current;
     if (!el) return false;
     const previousClientHeight = clientHeightRef.current;
+    const previousClientWidth = clientWidthRef.current;
     const nextClientHeight = el.clientHeight;
     clientHeightRef.current = nextClientHeight;
+    clientWidthRef.current = el.clientWidth;
+    if (previousClientWidth != null && previousClientWidth !== el.clientWidth && !pinnedRef.current) {
+      const delta = threadScrollAnchorDelta(el, anchorRef.current, el.getBoundingClientRect().top);
+      if (delta) el.scrollTop += delta;
+      return true;
+    }
     if (
       previousClientHeight == null ||
       previousClientHeight <= 0 ||
@@ -116,17 +169,22 @@ export function TaskMessageScroller({ children, contentKey, className }: TaskMes
     return true;
   }, [scrollToBottom]);
 
-  const rememberAnchor = useCallback(() => {
+  const rememberAnchor = useCallback((capture = true) => {
     const el = ref.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom);
-    if (initialPositionApplied.current) navigation.remember(el.scrollTop, anchorRef.current);
+    if (!el || el.clientHeight === 0) return;
+    if (pinnedRef.current) {
+      // Following the bottom needs only an offset, not a scan of every old row.
+      anchorRef.current = null;
+    } else if (capture) {
+      const rect = el.getBoundingClientRect();
+      anchorRef.current = readThreadScrollAnchor(el, rect.top, rect.bottom);
+    }
+    if (initialPositionApplied.current) navigation.remember(el.scrollTop, anchorRef.current, pinnedRef.current);
   }, [navigation.key, navigation.hash, navigation.ready]);
 
   const reconcileContent = useCallback(() => {
     const el = ref.current;
-    if (!el) return;
+    if (!el || el.clientHeight === 0) return;
     // Clicking latest is an explicit follow intent. If content or the composer
     // changes during its glide, finish at the new bottom instead of restoring
     // the old reading anchor and cancelling the browser's smooth scroll.
@@ -140,21 +198,37 @@ export function TaskMessageScroller({ children, contentKey, className }: TaskMes
       const delta = threadScrollAnchorDelta(el, anchorRef.current, el.getBoundingClientRect().top);
       if (delta) el.scrollTop += delta;
     }
-    rememberAnchor();
+    // Compensation preserves the existing reading anchor. Recapture only when
+    // the reader scrolls or navigation selects a different position.
+    rememberAnchor(false);
+    previousScrollTop.current = el.scrollTop;
+    previousScrollHeight.current = el.scrollHeight;
   }, [rememberAnchor, scrollToBottom, hidePill]);
 
   const handleScroll = useCallback(() => {
-    rememberAnchor();
+    if (!ref.current?.clientHeight) return;
+    const top = ref.current.scrollTop;
+    const moved = top !== previousScrollTop.current;
+    const scrollingUp = top < previousScrollTop.current;
+    previousScrollTop.current = top;
+    if (previousScrollHeight.current > 0 && pinnedRef.current && !scrollingUp && !upwardIntent.current &&
+      ref.current.scrollHeight > previousScrollHeight.current) {
+      reconcileContent();
+      hidePill();
+      return;
+    }
+    if ((scrollingUp || upwardIntent.current) && top <= 192 && !easingRef.current) requestEarlierHistory();
     showScrollbarWhileScrolling();
     // A growing composer shrinks this viewport. Some browsers dispatch the
     // resulting scroll event before ResizeObserver, so preserve the previous
     // pinned state here instead of mistaking the layout change for a user
     // scroll away from the bottom.
     if (followViewportResize()) {
-      hidePill();
+      rememberAnchor(false);
+      if (pinnedRef.current) hidePill();
       return;
     }
-    const pinned = isPinned();
+    const pinned = requestingHistory.current ? false : isPinned();
     if (easingRef.current) {
       // Smooth re-follow in flight: intermediate scroll events must not
       // unpin/re-show the pill. Only act once we arrive within the threshold.
@@ -163,9 +237,12 @@ export function TaskMessageScroller({ children, contentKey, className }: TaskMes
         pinnedRef.current = true;
         hidePill();
       }
+      rememberAnchor(moved);
       return;
     }
     pinnedRef.current = pinned;
+    if (pinned) upwardIntent.current = false;
+    rememberAnchor(moved);
     if (pinned) hidePill();
     else showPill();
   }, [
@@ -175,9 +252,13 @@ export function TaskMessageScroller({ children, contentKey, className }: TaskMes
     hidePill,
     showPill,
     showScrollbarWhileScrolling,
+    requestEarlierHistory,
+    reconcileContent,
   ]);
 
   const handleJumpToLatest = useCallback(() => {
+    pendingHashTarget.current = null;
+    upwardIntent.current = false;
     const el = ref.current;
     if (!el) return;
     if (isPinned()) {
@@ -227,15 +308,16 @@ export function TaskMessageScroller({ children, contentKey, className }: TaskMes
     const el = ref.current;
     if (!el) return;
     clientHeightRef.current = el.clientHeight;
+    clientWidthRef.current = el.clientWidth;
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
-      if (followViewportResize()) hidePill();
+      if (followViewportResize() && pinnedRef.current) hidePill();
       reconcileContent();
     });
     observer.observe(el);
     // The viewport itself does not resize when an image or historical row
     // grows. Observe the content box too, before the browser paints it.
-    if (el.firstElementChild) observer.observe(el.firstElementChild);
+    for (const child of el.children) observer.observe(child);
     return () => observer.disconnect();
   }, [followViewportResize, hidePill, reconcileContent]);
 
@@ -245,24 +327,73 @@ export function TaskMessageScroller({ children, contentKey, className }: TaskMes
     if (appliedNavigation.current.key !== navigation.key || appliedNavigation.current.hash !== navigation.hash) {
       appliedNavigation.current = { key: navigation.key, hash: navigation.hash };
       initialPositionApplied.current = false;
+      pendingHashTarget.current = taskChatHashAnchor(navigation.hash ?? "");
     }
-    if (el && navigation.ready && !initialPositionApplied.current) {
-      const top = navigation.initialPosition(el, el.getBoundingClientRect().top, el.scrollTop);
+    const target = pendingHashTarget.current ? document.getElementById(pendingHashTarget.current) : null;
+    if (el && el.clientHeight > 0 && navigation.ready &&
+      (!initialPositionApplied.current || (target && el.contains(target)))) {
+      const top = navigation.initialPosition(el, el.getBoundingClientRect().top, el.scrollTop, { restore: !initialPositionApplied.current });
       if (top !== null) {
         el.scrollTop = top;
         pinnedRef.current = isPinned();
+        if (navigation.startAtTitle && !pinnedRef.current) showPill();
         rememberAnchor();
+        pendingHashTarget.current = null;
       }
       initialPositionApplied.current = true;
     }
     reconcileContent();
-  }, [contentKey, reconcileContent, navigation.key, navigation.hash, navigation.ready]);
+  }, [contentKey, reconcileContent, navigation.key, navigation.hash, navigation.ready, navigation.startAtTitle, isPinned, showPill]);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (keyboardTranscript && el && el.clientHeight > 0 && navigation.ready && navigation.pathname) {
+      return detailEntry?.register(el, navigation.pathname, entryFocusBlocked);
+    }
+  }, [contentKey, detailEntry, entryFocusBlocked, navigation.pathname, navigation.ready, keyboardTranscript]);
 
   return (
     <div className="relative min-h-0 flex-1">
       <div
         ref={ref}
         onScroll={handleScroll}
+        onPointerDown={() => { pendingHashTarget.current = null; }}
+        tabIndex={keyboardTranscript || scrollingHistory ? 0 : undefined}
+        role={keyboardTranscript || scrollingHistory ? "region" : undefined}
+        aria-label={transcriptKind === "task" ? "Task conversation messages" : keyboardTranscript || scrollingHistory ? "Conversation messages" : undefined}
+        onClick={keyboardTranscript ? event => {
+          const { currentTarget, target } = event;
+          if (event.defaultPrevented || event.detail !== 1 || event.button !== 0 ||
+            event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+            !(target instanceof Element) || !currentTarget.contains(target)) return;
+          const control = target.closest(INTERACTIVE_TRANSCRIPT_TARGET);
+          if (control && control !== currentTarget) return;
+          const selection = currentTarget.ownerDocument.getSelection();
+          if (selection && !selection.isCollapsed) return;
+          if (currentTarget.ownerDocument.activeElement !== currentTarget) {
+            currentTarget.focus({ preventScroll: true });
+          }
+        } : undefined}
+        onKeyDown={event => {
+          if (keyboardTranscript && (event.defaultPrevented || event.target !== event.currentTarget)) return;
+          if (SCROLL_KEYS.has(event.key)) pendingHashTarget.current = null;
+          if (EARLIER_HISTORY_KEYS.has(event.key) && ref.current && ref.current.scrollTop <= 192) requestEarlierHistory();
+        }}
+        onTouchStart={event => { pendingHashTarget.current = null; touchStartY.current = event.touches.length === 1 ? event.touches[0]!.clientY : null; }}
+        onTouchMove={event => {
+          const start = touchStartY.current;
+          if (start !== null && event.touches.length === 1 && event.touches[0]!.clientY > start + 16
+            && ref.current && ref.current.scrollTop <= 192) {
+            touchStartY.current = null;
+            requestEarlierHistory();
+          }
+        }}
+        onTouchEnd={() => { touchStartY.current = null; }}
+        onWheel={event => {
+          pendingHashTarget.current = null;
+          upwardIntent.current = event.deltaY < 0;
+          if (event.deltaY < 0 && ref.current && ref.current.scrollTop <= 192) requestEarlierHistory();
+        }}
         // Keep the viewport tied to the flex-sized wrapper vertically —
         // percentage heights don't reliably resolve against flex-determined
         // block heights, which let the thread overflow the page. In the
@@ -270,15 +401,28 @@ export function TaskMessageScroller({ children, contentKey, className }: TaskMes
         // right gutter; matching padding preserves the message column while
         // placing the scrollbar against the properties-panel boundary.
         className={cn(
-          "task-chat-scroll-viewport scrollbar-while-scrolling absolute inset-y-0 left-0 overflow-y-auto",
+          "task-chat-scroll-viewport scrollbar-while-scrolling absolute inset-y-0 left-0 overflow-y-auto outline-none focus-visible:outline-none",
           streamlined
             ? "-right-4 overflow-x-hidden pr-4 md:-right-6 md:pr-6"
             : "right-0",
           className,
         )}
         data-testid="task-chat-scroller"
+        // Mobile: reading away from the latest message tucks the bottom nav
+        // and composer away; heading back toward it brings them back.
+        data-mobile-chrome-scroll="bottom"
       >
+        {scrollingHistory ? <>
+        {scrollingHistory && (scrollingHistory.hasMore || scrollingHistory.loading || scrollingHistory.error) ? (
+          <div role="status" className="flex h-8 items-center justify-center gap-2 text-xs text-muted-foreground" data-testid="chat-history-status">
+            {scrollingHistory.error ? <>
+              <span>Earlier messages couldn’t load.</span>
+              <button type="button" className="underline underline-offset-4" onClick={() => scrollingHistory.load()}>Retry</button>
+            </> : scrollingHistory.loading ? "Loading earlier messages…" : "Scroll up for earlier messages"}
+          </div>
+        ) : null}
         {children}
+        </> : children}
       </div>
       {pillPhase !== "hidden" ? (
         <button

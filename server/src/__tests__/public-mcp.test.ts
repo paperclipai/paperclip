@@ -1,3 +1,5 @@
+import { applyPendingMigrations } from "@paperclipai/db";
+import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -10,16 +12,18 @@ import { mcpAttachmentUploads, mcpFileTickets, principalPermissionGrants, heartb
 import { createHmac, createHash, randomBytes, randomUUID } from "node:crypto";
 import express, { type Request } from "express";
 import request from "supertest";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { activityLog, mcpEventAdmissions, mcpEventDeliveries, mcpEventSubscriptions, createDb, authUsers, companies, companyLogos, assets, companyMemberships, mcpOauthTokens, mcpOauthRequests, mcpOauthGrants, mcpOauthClients, mcpOauthDeviceRequests, mcpOauthMetadataAdmissions, mcpMutationReceipts, agents, issues, issueComments, instanceUserRoles } from "@paperclipai/db";
 import { instanceSettingsService } from "../services/instance-settings.js";
-import { createPublicMcpOAuth, publicMcpConfig, hashMcpSecret, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
+import { createPublicMcpOAuth, publicMcpConfig, hashMcpSecret, DEVICE_GRANT, McpOAuthError } from "../services/public-mcp/oauth.js";
 import { McpApiError, createMcpApiDispatch, createPublicMcpExecutor, publicMcpCapabilities } from "../services/public-mcp/capabilities.js";
 import { publicMcpIngressRoutes, publicMcpManagementRoutes } from "../routes/public-mcp.js";
 import { authorizationService } from "../services/authorization.js";
 import { issueRoutes } from "../routes/issues.js";
+import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
 import { activityRoutes } from "../routes/activity.js";
+import { accessRoutes } from "../routes/access.js";
 import { documentService } from "../services/documents.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
@@ -36,7 +40,8 @@ import { DotHarnessDriver } from "../../../packages/paperclip-runner/src/drivers
 import { HarnessDriverBackend } from "../../../packages/paperclip-runner/src/backends/harness-driver-backend.js";
 import { eventFetch, signingKey, type EventFetch } from "../services/public-mcp/event-webhooks.js";
 
-const support = await getEmbeddedPostgresTestSupport();
+const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_PUBLIC_MCP_TEST_DATABASE_URL");
+const support = externalUrl ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
 if (!support.supported) console.warn(`Public MCP database checks unavailable: ${support.reason}`);
 const config = { origin: "https://paperclip.example", resource: "https://paperclip.example/mcp/paperclip" };
 const redirectUri = "https://client.example/callback";
@@ -60,13 +65,14 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
   let oauth: ReturnType<typeof createPublicMcpOAuth>;
   beforeAll(async () => {
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("base64"));
-    temp = await startEmbeddedPostgresTestDatabase("paperclip-public-mcp-");
-    db = createDb(temp.connectionString);
+    if (externalUrl) await applyPendingMigrations(externalUrl);
+    else temp = await startEmbeddedPostgresTestDatabase("paperclip-public-mcp-");
+    db = createDb(externalUrl ?? temp.connectionString);
     oauth = createPublicMcpOAuth(db, config);
-    expect(await oauth.isEnabled()).toBe(false);
-    await instanceSettingsService(db).updateExperimental({ enablePublicMcp: true });
+    // Assistant connections are on with no instance setting stored.
+    expect(await oauth.isEnabled()).toBe(true);
   }, 90000);
-  afterAll(async () => { await temp?.cleanup(); vi.unstubAllEnvs(); });
+  afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temp?.cleanup(); vi.unstubAllEnvs(); });
 
   it("keeps public MCP and discovery out of SQL and SPA fallback until Cloud claim", async () => {
     let standby = true;
@@ -99,7 +105,7 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       const metadata = await request(app).get("/.well-known/oauth-protected-resource/mcp/paperclip");
       expect(metadata.status).toBe(200);
       expect(metadata.body.resource).toBe(config.resource);
-      expect(select).toHaveBeenCalled();
+      expect(select).not.toHaveBeenCalled();
       expect((await request(app).get("/mcp/setup.md")).status).toBe(200);
       expect((await request(app).post("/mcp/paperclip")).status).toBe(401);
     } finally {
@@ -233,11 +239,6 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
         await expect(client.authorize({ ...input(0), ...override })).rejects.toThrow();
         await expect(client.deviceAuthorize({ ...input(0), ...override })).rejects.toThrow();
       }
-      await instanceSettingsService(db).updateExperimental({ enablePublicMcp: false });
-      try {
-        await expect(client.authorize(input(0))).rejects.toMatchObject({ status: 503 });
-        await expect(client.deviceAuthorize(input(0))).rejects.toMatchObject({ status: 503 });
-      } finally { await instanceSettingsService(db).updateExperimental({ enablePublicMcp: true }); }
       expect(fetcher).not.toHaveBeenCalled();
       expect(await db.select().from(mcpOauthMetadataAdmissions)).toHaveLength(0);
     });
@@ -415,38 +416,25 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     }
   });
 
-  it("reads the experimental switch live and keeps connection revocation available while disabled", async () => {
+  it("ignores a stored legacy off value for assistant connections", async () => {
     const f = await fixture();
-    const revocable = await fixture();
     const settings = instanceSettingsService(db);
-    const dispatch = vi.fn();
-    const execute = createPublicMcpExecutor(db, oauth, dispatch);
+    const execute = createPublicMcpExecutor(db, oauth, vi.fn());
     const app = express(); app.use(express.json());
     app.use(publicMcpIngressRoutes(oauth, execute));
     app.use((req, _res, next) => { req.actor = f.actor; next(); });
     app.use("/api", publicMcpManagementRoutes(oauth));
-    try {
-      await settings.updateExperimental({ enablePublicMcp: false });
-      expect(await createPublicMcpOAuth(db, config).isEnabled()).toBe(false);
-      for (const path of ["/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource/mcp/paperclip"]) {
-        expect((await request(app).get(path)).status).toBe(503);
-      }
-      expect((await request(app).post("/mcp/paperclip").set("Authorization", `Bearer ${f.tokens.access_token}`).send({})).status).toBe(503);
-      await expect(oauth.register({ client_name: "disabled", redirect_uris: [redirectUri] })).rejects.toMatchObject({ status: 503 });
-      await expect(oauth.token({ grant_type: "refresh_token", client_id: f.client.client_id, resource: config.resource, refresh_token: f.tokens.refresh_token })).rejects.toMatchObject({ status: 503 });
-      await expect(execute(f.tokens.access_token, "paperclip_list_agents", { companyId: f.company.id })).rejects.toMatchObject({ status: 503 });
-      expect(dispatch).not.toHaveBeenCalled();
-      const setup = await request(app).get("/api/mcp/setup").set("X-Forwarded-Host", "attacker.example");
-      expect(setup.status).toBe(200);
-      expect(setup.headers["cache-control"]).toBe("no-store");
-      expect(setup.body).toMatchObject({ enabled: false, serverUrl: config.resource });
-      expect((await request(app).get("/api/mcp/connections")).status).toBe(200);
-      expect((await request(app).post("/mcp/oauth/revoke").send({ token: revocable.tokens.access_token, client_id: revocable.client.client_id })).status).toBe(200);
-    } finally { await settings.updateExperimental({ enablePublicMcp: true }); }
-    expect((await request(app).get("/api/mcp/setup")).body).toMatchObject({ enabled: true, serverUrl: config.resource });
-    expect((await request(app).get("/.well-known/oauth-authorization-server")).status).toBe(200);
+    await settings.updateExperimental({ enablePublicMcp: false });
+    expect((await settings.getExperimental()).enablePublicMcp).toBe(true);
+    expect(await createPublicMcpOAuth(db, config).isEnabled()).toBe(true);
+    for (const path of ["/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource/mcp/paperclip"]) {
+      expect((await request(app).get(path)).status).toBe(200);
+    }
+    const setup = await request(app).get("/api/mcp/setup").set("X-Forwarded-Host", "attacker.example");
+    expect(setup.status).toBe(200);
+    expect(setup.headers["cache-control"]).toBe("no-store");
+    expect(setup.body).toMatchObject({ enabled: true, serverUrl: config.resource });
     await expect(oauth.authenticate(f.tokens.access_token)).resolves.toMatchObject({ grant: { userId: f.actor.userId } });
-    await expect(oauth.authenticate(revocable.tokens.access_token)).rejects.toThrow();
   });
 
   it("limits assistant setup metadata to signed-in humans", async () => {
@@ -462,6 +450,8 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     ] as Request["actor"][]) {
       actor = candidate;
       expect((await request(app).get("/api/mcp/setup")).status).toBe(401);
+      expect((await request(app).get("/api/mcp/connections")).status).toBe(401);
+      expect((await request(app).delete(`/api/mcp/connections/${randomUUID()}`).set("Origin", config.origin)).status).toBe(401);
     }
     for (const source of ["session", "cloud_tenant"] as const) {
       actor = { type: "board", source, userId: randomUUID() };
@@ -583,7 +573,7 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       api.use(activityRoutes(db));
       const execute = createPublicMcpExecutor(db, oauth, createMcpApiDispatch(api));
       const args = { companyId: f.company.id, requestId: randomUUID(), title: "Write a durable report", description: "Research the supplied material", assigneeAgentId: agent!.id };
-      const result = await execute(f.tokens.access_token, "paperclip_create_task", args);
+      const result: Record<string, unknown> = await execute(f.tokens.access_token, "paperclip_create_task", args);
       expect(result).toHaveProperty("task");
       const task = result.task as { id: string; status: string };
       expect(task.status).toBe("todo");
@@ -612,10 +602,76 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       // Human assignment to a paused agent is deliberate and allowed by existing routes.
       // Creating its queued task must neither unpause the agent nor claim execution started.
       await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agent!.id));
-      const paused = await execute(f.tokens.access_token, "paperclip_create_task", { ...args, requestId: randomUUID(), title: "Wait for the paused researcher" });
+      const paused: Record<string, unknown> = await execute(f.tokens.access_token, "paperclip_create_task", { ...args, requestId: randomUUID(), title: "Wait for the paused researcher" });
       expect(paused).toHaveProperty("task.status", "todo");
       expect(paused.scheduling).toContain("does not guarantee execution has started");
       expect((await db.select().from(agents).where(eq(agents.id, agent!.id)))[0]?.status).toBe("paused");
+    } finally { wake.mockRestore(); }
+  });
+
+  it("creates tasks for a person or no one without starting an agent run, and keeps agent assignment", async () => {
+    const f = await fixture();
+    // Keep the real wakeup guard; replace only the heartbeat it would call.
+    const realQueue = assignmentWakeups.queueIssueAssignmentWakeup;
+    const heartbeatWakeup = vi.fn().mockResolvedValue(null);
+    const wake = vi.spyOn(assignmentWakeups, "queueIssueAssignmentWakeup").mockImplementation((input) => realQueue({ ...input, heartbeat: { wakeup: heartbeatWakeup } }));
+    try {
+      const [agent] = await db.insert(agents).values({ companyId: f.company.id, name: "Researcher", role: "researcher", adapterType: "process", status: "idle" }).returning();
+      const colleagueId = randomUUID();
+      await db.insert(authUsers).values({ id: colleagueId, name: "Colleague", email: colleagueId + "@example.com", createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId: f.company.id, principalType: "user", principalId: colleagueId, membershipRole: "member", status: "active" });
+      const outsider = await fixture();
+      const api = express.Router(); api.use(boardMutationGuard());
+      api.use(issueRoutes(db, createStorageService(createLocalDiskStorageProvider("/tmp/paperclip-public-mcp-unused-storage"))));
+      api.use(accessRoutes(db, { deploymentMode: "authenticated", deploymentExposure: "private", bindHost: "127.0.0.1", allowedHostnames: [] }));
+      const execute = createPublicMcpExecutor(db, oauth, createMcpApiDispatch(api));
+      const base = { companyId: f.company.id, description: "Filed from a colleague's instance" };
+
+      const people: Record<string, unknown> = await execute(f.tokens.access_token, "paperclip_list_people", { companyId: f.company.id });
+      expect(people.people).toEqual(expect.arrayContaining([{ userId: colleagueId, name: "Colleague", role: "member" }]));
+      expect(JSON.stringify(people)).not.toContain("@example.com");
+      expect(JSON.stringify(people)).not.toContain(outsider.actor.userId!);
+
+      const toPerson = { ...base, requestId: randomUUID(), title: "Review the contract", assigneeUserId: colleagueId };
+      const personResult: Record<string, unknown> = await execute(f.tokens.access_token, "paperclip_create_task", toPerson);
+      expect(personResult).toMatchObject({ task: { status: "todo", assigneeUserId: colleagueId, assigneeAgentId: null } });
+      expect(personResult.scheduling).toContain("No agent run was started");
+      expect(await execute(f.tokens.access_token, "paperclip_create_task", toPerson)).toEqual(personResult);
+
+      const unassigned = { ...base, requestId: randomUUID(), title: "Triage this request" };
+      const unassignedResult: Record<string, unknown> = await execute(f.tokens.access_token, "paperclip_create_task", unassigned);
+      expect(unassignedResult).toMatchObject({ task: { status: "todo", assigneeUserId: null, assigneeAgentId: null } });
+      expect(unassignedResult.scheduling).toContain("No agent run was started");
+      expect(await execute(f.tokens.access_token, "paperclip_create_task", unassigned)).toEqual(unassignedResult);
+
+      // Neither shape may wake an agent or create a run.
+      expect(heartbeatWakeup).not.toHaveBeenCalled();
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.company.id))).toHaveLength(0);
+
+      const toAgent = { ...base, requestId: randomUUID(), title: "Write the report", assigneeAgentId: agent!.id };
+      const agentResult: Record<string, unknown> = await execute(f.tokens.access_token, "paperclip_create_task", toAgent);
+      expect(agentResult).toMatchObject({ task: { status: "todo", assigneeAgentId: agent!.id, assigneeUserId: null } });
+      expect(agentResult.scheduling).toContain("Submitted to normal Paperclip scheduling");
+      expect(await execute(f.tokens.access_token, "paperclip_create_task", toAgent)).toEqual(agentResult);
+      expect(heartbeatWakeup).toHaveBeenCalledTimes(1);
+      expect(heartbeatWakeup.mock.calls[0]?.[0]).toBe(agent!.id);
+
+      // Both assignees at once is rejected before any receipt or task is written.
+      const both = { ...base, requestId: randomUUID(), title: "Ambiguous owner", assigneeAgentId: agent!.id, assigneeUserId: colleagueId };
+      await expect(execute(f.tokens.access_token, "paperclip_create_task", both)).rejects.toThrow("either assigneeAgentId or assigneeUserId");
+      expect(await db.select().from(mcpMutationReceipts).where(eq(mcpMutationReceipts.requestId, both.requestId))).toHaveLength(0);
+
+      // Another company's member is rejected by the REST assignment check, indistinguishable from a user id that does not exist.
+      const reject = async (assigneeUserId: string) => {
+        const { requestId: _requestId, ...result } = await execute(f.tokens.access_token, "paperclip_create_task", { ...base, requestId: randomUUID(), title: "Outside", assigneeUserId });
+        return result;
+      };
+      const nonMember = await reject(outsider.actor.userId!);
+      expect(nonMember).toMatchObject({ outcome: "rejected", status: 403 });
+      expect(await reject(randomUUID())).toEqual(nonMember);
+
+      const created = await db.select().from(issues).where(eq(issues.companyId, f.company.id));
+      expect(created.map((issue) => issue.title).sort()).toEqual(["Review the contract", "Triage this request", "Write the report"]);
     } finally { wake.mockRestore(); }
   });
 
@@ -665,7 +721,7 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     const transfers = createPublicMcpTransfers(db, oauth, dispatch, storage);
     const execute = createPublicMcpExecutor(db, oauth, dispatch, transfers);
     const [issue] = await db.insert(issues).values({ companyId: f.company.id, title: "Work", status: "backlog" }).returning();
-    const call = (name: string, a: Record<string, unknown> = {}) => execute(f.tokens.access_token, name, { companyId: f.company.id, ...a });
+    const call = (name: string, a: Record<string, unknown> = {}): Promise<Record<string, unknown>> => execute(f.tokens.access_token, name, { companyId: f.company.id, ...a });
     return { ...f, issue: issue!, call, dispatch, transfers, storage, cleanup: () => rm(storageDir, { recursive: true, force: true }) };
   }
 
@@ -853,7 +909,7 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
 
   it("completes OAuth and concurrent upload retries with a one-connection pool", async () => {
     const originalDb = db, originalOauth = oauth;
-    db = createDb(temp.connectionString, { maxConnections: 1 });
+    db = createDb(externalUrl ?? temp.connectionString, { maxConnections: 1 });
     oauth = createPublicMcpOAuth(db, config);
     let cleanup: (() => Promise<void>) | undefined;
     try {
@@ -923,8 +979,6 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       const url = new URL(prepared.url as string);
       const app = express(); app.use(f.transfers.router);
       const put = () => request(app).put(url.pathname + url.search).set("Content-Type", "application/json").send("{}");
-      await instanceSettingsService(db).updateExperimental({ enablePublicMcp: false });
-      try { expect((await put()).status).not.toBe(200); } finally { await instanceSettingsService(db).updateExperimental({ enablePublicMcp: true }); }
       await db.update(mcpFileTickets).set({ expiresAt: new Date(0) }).where(eq(mcpFileTickets.tokenHash, hashMcpSecret(url.searchParams.get("ticket")!)));
       expect((await put()).status).toBe(403);
       expect((await request(app).get("/mcp/files/download?ticket=bad")).status).toBe(403);
@@ -946,6 +1000,31 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       expect((await put(bytes)).status).toBe(200);
       expect((await f.call("paperclip_list_deliverables", { taskId: f.issue.id })).attachments).toHaveLength(1);
     } finally { await f.cleanup(); }
+  });
+
+  it.each(["unexpected_storage", "oauth_shaped_storage"])("preserves retryable upload storage failures without confusing them with session authority (%s)", async kind => {
+    const f = await expandedFixture();
+    let restoreStorage = () => {};
+    try {
+      const bytes = Buffer.from("synthetic storage failure");
+      const args = { taskId: f.issue.id, requestId: randomUUID(), filename: "data.txt", contentType: "text/plain", byteSize: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+      const prepared = await f.call("paperclip_get_upload_url", args);
+      const failure = kind === "oauth_shaped_storage" ? new McpOAuthError("access_denied", "SYNTHETIC_STORAGE_FAILURE_CANARY", 409)
+        : new Error("SYNTHETIC_STORAGE_FAILURE_CANARY");
+      const putSpy = vi.spyOn(f.storage, "putFile").mockRejectedValueOnce(failure);
+      restoreStorage = () => { putSpy.mockRestore(); };
+      const app = express(); app.use(f.transfers.router);
+      const url = new URL(prepared.url as string);
+      const response = await request(app).put(url.pathname + url.search).set("Content-Type", "text/plain").send(bytes);
+      expect(putSpy).toHaveBeenCalledTimes(1);
+      expect(response.status).toBe(503);
+      expect(response.body).toEqual({ error: "transfer_unavailable", message: "Transfer could not be confirmed. Retry the same upload identity, or request another download link." });
+      expect(JSON.stringify(response.body)).not.toContain("SYNTHETIC_STORAGE_FAILURE_CANARY");
+      const [upload] = await db.select().from(mcpAttachmentUploads).where(eq(mcpAttachmentUploads.id, prepared.uploadId as string));
+      expect(upload!.attachmentId).toBeNull();
+      expect((await f.call("paperclip_list_deliverables", { taskId: f.issue.id })).attachments).toHaveLength(0);
+      expect(await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.company.id), eq(activityLog.action, "issue.attachment_added")))).toHaveLength(0);
+    } finally { restoreStorage(); await f.cleanup(); }
   });
 
   it("rejects authority lost during storage and safely reclaims the orphaned object", async () => {
@@ -978,6 +1057,240 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
         await expect(f.storage.getObject(upload!.companyId, upload!.objectKey)).rejects.toThrow();
       } finally { await fresh.cleanup(); }
     } finally { await f.cleanup(); }
+  });
+
+  it("passes structured channel, kvLabels, resultSchemaRef, and schemaBlocks through Public MCP task and comment tools", async () => {
+    const f = await fixture("owner", true, false);
+    const storageDir = await mkdtemp(join(tmpdir(), "mcp-structured-"));
+    try {
+      const storage = createStorageService(createLocalDiskStorageProvider(storageDir));
+      const api = express.Router();
+      api.use(boardMutationGuard());
+      api.use(headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }));
+      api.use(issueRoutes(db, storage));
+      api.use(activityRoutes(db));
+      const execute = createPublicMcpExecutor(db, oauth, createMcpApiDispatch(api));
+      const call = (name: string, a: Record<string, unknown> = {}): Promise<Record<string, unknown>> =>
+        execute(f.tokens.access_token, name, { companyId: f.company.id, ...a });
+
+      const created = await call("paperclip_create_task", {
+        requestId: randomUUID(),
+        title: "Structured MCP task",
+        description: "Verify channel + kvLabels + resultSchemaRef + schemaBlocks passthrough",
+        channel: "#build/mcp",
+        kvLabels: { stage: "triage", source: "mcp" },
+        resultSchemaRef: "finding@1",
+        schemaBlocks: [
+          {
+            schema: "finding",
+            version: 1,
+            data: { severity: "low", title: "Initial MCP block" },
+          },
+        ],
+      });
+      const createdTask = created.task as Record<string, unknown>;
+      expect(createdTask).toMatchObject({
+        title: "Structured MCP task",
+        channelPath: "build/mcp",
+        kvLabels: { stage: "triage", source: "mcp" },
+        resultSchemaRef: "finding@1",
+        schemaBlocks: [
+          {
+            schema: "finding",
+            version: 1,
+            data: { severity: "low", title: "Initial MCP block" },
+          },
+        ],
+      });
+      const taskId = String(createdTask.id);
+
+      const searched = await call("paperclip_search_tasks", {
+        channel: "build/*",
+        kvLabel: "stage=triage",
+      });
+      const searchedTasks = searched.tasks as Array<Record<string, unknown>>;
+      expect(searchedTasks.map((t) => t.id)).toEqual([taskId]);
+      expect(searchedTasks[0]?.channelPath).toBe("build/mcp");
+
+      const readWithChannel = await call("paperclip_read_task", { taskId });
+      expect((readWithChannel.task as Record<string, unknown>).channelPath).toBe("build/mcp");
+
+      const commented = await call("paperclip_add_comment", {
+        taskId,
+        requestId: randomUUID(),
+        body: "Attached structured finding",
+        kvLabels: { verdict: "confirmed" },
+        schemaBlocks: [
+          {
+            schema: "finding",
+            version: 1,
+            data: { severity: "medium", title: "Checked via MCP" },
+          },
+        ],
+      });
+      expect(commented.comment).toMatchObject({
+        kvLabels: { verdict: "confirmed" },
+        schemaBlocks: [
+          {
+            schema: "finding",
+            version: 1,
+            data: { severity: "medium", title: "Checked via MCP" },
+          },
+        ],
+      });
+
+      const updated = await call("paperclip_update_task", {
+        taskId,
+        requestId: randomUUID(),
+        changes: {
+          kvLabels: { stage: "done", source: null },
+          resultSchemaRef: null,
+          channel: null,
+          schemaBlocks: [
+            {
+              schema: "finding",
+              version: 1,
+              data: { severity: "high", title: "Updated MCP block" },
+            },
+          ],
+        },
+      });
+      expect(updated.task).toMatchObject({
+        id: taskId,
+        channelId: null,
+        channelPath: null,
+        kvLabels: { stage: "done" },
+        resultSchemaRef: null,
+        schemaBlocks: [
+          {
+            schema: "finding",
+            version: 1,
+            data: { severity: "high", title: "Updated MCP block" },
+          },
+        ],
+      });
+
+      const readBack = await call("paperclip_read_task", { taskId });
+      expect(readBack.task).toMatchObject({
+        id: taskId,
+        kvLabels: { stage: "done" },
+      });
+      expect((readBack.comments as Array<Record<string, unknown>>)[0]).toMatchObject({
+        kvLabels: { verdict: "confirmed" },
+      });
+    } finally {
+      await rm(storageDir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates structured output, schemaBlocks, and summary on paperclip_finish_task while preserving legacy calls", async () => {
+    const f = await expandedFixture();
+    try {
+      // 1. output supplied on a task without resultSchemaRef -> rejected 422 before mutating status
+      const missingRef = await f.call("paperclip_finish_task", {
+        taskId: f.issue.id,
+        requestId: randomUUID(),
+        summary: "Attempt without resultSchemaRef",
+        output: { severity: "low", title: "No ref" },
+      });
+      expect(missingRef).toMatchObject({
+        outcome: "rejected",
+        status: 422,
+        code: "result_schema_ref_required",
+      });
+      expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0]?.status).toBe("backlog");
+
+      // 2. Assign resultSchemaRef: "finding@1" and test invalid output -> rejected 422 without marking done
+      await db.update(issues).set({ resultSchemaRef: "finding@1" }).where(eq(issues.id, f.issue.id));
+      const invalidOutput = await f.call("paperclip_finish_task", {
+        taskId: f.issue.id,
+        requestId: randomUUID(),
+        summary: "Invalid output",
+        output: { severity: "invalid-level", title: "" },
+      });
+      expect(invalidOutput).toMatchObject({
+        outcome: "rejected",
+        status: 422,
+        code: "result_schema_validation_failed",
+      });
+      expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0]?.status).toBe("backlog");
+
+      // 3. Valid output + summary -> marks done and populates schemaBlocks on task and comment
+      const validFinish = await f.call("paperclip_finish_task", {
+        taskId: f.issue.id,
+        requestId: randomUUID(),
+        summary: "Verified finding via MCP",
+        output: { severity: "medium", title: "MCP structured completion" },
+      });
+      expect(validFinish).toMatchObject({
+        task: {
+          id: f.issue.id,
+          status: "done",
+          resultSchemaRef: "finding@1",
+          schemaBlocks: [
+            {
+              schema: "finding",
+              version: 1,
+              data: { severity: "medium", title: "MCP structured completion" },
+            },
+          ],
+        },
+      });
+      const finishComments = await db
+        .select()
+        .from(issueComments)
+        .where(eq(issueComments.issueId, f.issue.id));
+      expect(finishComments.at(-1)).toMatchObject({
+        body: "Verified finding via MCP",
+        schemaBlocks: [
+          {
+            schema: "finding",
+            version: 1,
+            data: { severity: "medium", title: "MCP structured completion" },
+          },
+        ],
+      });
+
+      // 4. Explicit schemaBlocks (both data and dataJson) + comment on another task
+      const [explicitTask] = await db
+        .insert(issues)
+        .values({ companyId: f.company.id, title: "Explicit MCP schemaBlocks task", status: "todo" })
+        .returning();
+      const badJson = await f.call("paperclip_finish_task", {
+        taskId: explicitTask!.id,
+        requestId: randomUUID(),
+        comment: "Malformed dataJson",
+        schemaBlocks: [{ schema: "finding", version: 1, dataJson: "{bad-json" }],
+      });
+      expect(badJson).toMatchObject({
+        outcome: "rejected",
+        status: 422,
+        code: "schema_validation_failed",
+      });
+      expect((await db.select().from(issues).where(eq(issues.id, explicitTask!.id)))[0]?.status).toBe("todo");
+
+      const validExplicit = await f.call("paperclip_finish_task", {
+        taskId: explicitTask!.id,
+        requestId: randomUUID(),
+        comment: "Completed with explicit blocks",
+        schemaBlocks: [
+          { schema: "finding", version: 1, data: { severity: "low", title: "Direct data" } },
+          { schema: "test-report", version: 1, dataJson: JSON.stringify({ passed: true, total: 4, failed: 0 }) },
+        ],
+      });
+      expect(validExplicit).toMatchObject({
+        task: {
+          id: explicitTask!.id,
+          status: "done",
+          schemaBlocks: [
+            { schema: "finding", version: 1, data: { severity: "low", title: "Direct data" } },
+            { schema: "test-report", version: 1, data: { passed: true, total: 4, failed: 0 } },
+          ],
+        },
+      });
+    } finally {
+      await f.cleanup();
+    }
   });
 
   it("exposes discovery and individually named protocol tools, with CSRF-protected management", async () => {
@@ -1055,15 +1368,21 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
   });
 
   it("bounds authorization starts across replicas and reclaims expired requests without another registration", async () => {
-    const client = await oauth.register({ client_name: "Request quota", redirect_uris: [redirectUri] }, randomUUID());
+    const source = randomUUID();
+    const client = await oauth.register({ client_name: "Request quota", redirect_uris: [redirectUri] }, source);
     const input = { client_id: client.client_id, redirect_uri: redirectUri, response_type: "code", resource: config.resource, code_challenge: challenge, code_challenge_method: "S256" };
     const replica = createPublicMcpOAuth(db, config);
-    const starts = await Promise.allSettled(Array.from({ length: 12 }, (_, i) => (i % 2 ? oauth : replica).authorize(input)));
-    expect(starts.filter(r => r.status === "fulfilled")).toHaveLength(10);
-    expect(starts.filter(r => r.status === "rejected").map(r => r.reason.status)).toEqual([429, 429]);
-    await db.update(mcpOauthRequests).set({ expiresAt: new Date(0) }).where(eq(mcpOauthRequests.clientId, client.client_id));
-    await expect(replica.authorize(input)).resolves.toContain("/mcp-connect/");
-    expect(await db.select().from(mcpOauthRequests).where(eq(mcpOauthRequests.clientId, client.client_id))).toHaveLength(1);
+    try {
+      const starts = await Promise.allSettled(Array.from({ length: 12 }, (_, i) => (i % 2 ? oauth : replica).authorize(input, source)));
+      expect(starts.filter(r => r.status === "fulfilled")).toHaveLength(10);
+      expect(starts.filter(r => r.status === "rejected").map(r => r.reason.status)).toEqual([429, 429]);
+      await db.update(mcpOauthRequests).set({ expiresAt: new Date(0) }).where(eq(mcpOauthRequests.clientId, client.client_id));
+      await expect(replica.authorize(input, source)).resolves.toContain("/mcp-connect/");
+      expect(await db.select().from(mcpOauthRequests).where(eq(mcpOauthRequests.clientId, client.client_id))).toHaveLength(1);
+    } finally {
+      await db.delete(mcpOauthRequests).where(eq(mcpOauthRequests.clientId, client.client_id));
+      await db.delete(mcpOauthClients).where(eq(mcpOauthClients.id, client.client_id));
+    }
   });
 
   it("does not charge completed connections against a shared client's pending consent quota", async () => {
@@ -1076,6 +1395,119 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       await expect(oauth.token({ grant_type: "authorization_code", client_id: f.client.client_id, redirect_uri: redirectUri, resource: config.resource, code, code_verifier: verifier })).resolves.toHaveProperty("access_token");
     }
     await expect(oauth.authorize(input)).resolves.toContain("/mcp-connect/");
+  });
+
+  it("bounds pending authorization rows per registration source across throwaway DCR clients", async () => {
+    const attackerSource = "attacker-" + randomUUID();
+    const legitSource = "legit-" + randomUUID();
+    const c1 = await oauth.register({ client_name: "Throwaway 1", redirect_uris: [redirectUri] }, attackerSource);
+    const c2 = await oauth.register({ client_name: "Throwaway 2", redirect_uris: [redirectUri] }, attackerSource);
+    const legitClient = await oauth.register({ client_name: "Legit client", redirect_uris: [redirectUri] }, legitSource);
+    const makeInput = (clientId: string) => ({
+      client_id: clientId, redirect_uri: redirectUri, response_type: "code",
+      resource: config.resource, code_challenge: challenge, code_challenge_method: "S256",
+    });
+    try {
+      for (let i = 0; i < 6; i++) {
+        await expect(oauth.authorize(makeInput(c1.client_id), attackerSource)).resolves.toContain("/mcp-connect/");
+      }
+      for (let i = 0; i < 4; i++) {
+        await expect(oauth.authorize(makeInput(c2.client_id), attackerSource)).resolves.toContain("/mcp-connect/");
+      }
+      // 11th pending request from the same source across a second throwaway client must fail with 429.
+      await expect(oauth.authorize(makeInput(c2.client_id), attackerSource)).rejects.toMatchObject({ status: 429 });
+      // Even calling authorize from a different IP with the attacker's throwaway client must stay bounded.
+      await expect(oauth.authorize(makeInput(c2.client_id), "proxy-" + randomUUID())).rejects.toMatchObject({ status: 429 });
+      // A legitimate source remains unaffected.
+      await expect(oauth.authorize(makeInput(legitClient.client_id), legitSource)).resolves.toContain("/mcp-connect/");
+    } finally {
+      for (const id of [c1.client_id, c2.client_id, legitClient.client_id]) {
+        await db.delete(mcpOauthRequests).where(eq(mcpOauthRequests.clientId, id));
+        await db.delete(mcpOauthClients).where(eq(mcpOauthClients.id, id));
+      }
+    }
+  });
+
+  it("bounds pending authorization rows per caller IP across unrelated clients and for HTTPS metadata clients", async () => {
+    const regA = await oauth.register({ client_name: "Unrelated A", redirect_uris: [redirectUri] }, "reg-a-" + randomUUID());
+    const regB = await oauth.register({ client_name: "Unrelated B", redirect_uris: [redirectUri] }, "reg-b-" + randomUUID());
+    const callerIp = "caller-" + randomUUID();
+    const otherCallerIp = "other-caller-" + randomUUID();
+    const metaClient1 = "https://meta-a.example.test/client-" + randomUUID() + ".json";
+    const metaClient2 = "https://meta-b.example.test/client-" + randomUUID() + ".json";
+    const metaOAuth = createPublicMcpOAuth(db, config, {
+      metadataFetch: async (url) => new Response(JSON.stringify({
+        client_id: url.toString(),
+        client_name: "Metadata Client",
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+      }), { headers: { "content-type": "application/json", "cache-control": "max-age=60" } }),
+    });
+    const makeInput = (clientId: string) => ({
+      client_id: clientId, redirect_uri: redirectUri, response_type: "code",
+      resource: config.resource, code_challenge: challenge, code_challenge_method: "S256",
+    });
+    try {
+      // One caller IP authorizing clients registered by two different IPs is still capped at 10 total.
+      for (let i = 0; i < 6; i++) {
+        await expect(oauth.authorize(makeInput(regA.client_id), callerIp)).resolves.toContain("/mcp-connect/");
+      }
+      for (let i = 0; i < 4; i++) {
+        await expect(oauth.authorize(makeInput(regB.client_id), callerIp)).resolves.toContain("/mcp-connect/");
+      }
+      await expect(oauth.authorize(makeInput(regB.client_id), callerIp)).rejects.toMatchObject({ status: 429 });
+      await expect(oauth.authorize(makeInput(regB.client_id), otherCallerIp)).resolves.toContain("/mcp-connect/");
+
+      // HTTPS metadata clients retained by source A enforce source A's registration-group cap even for other callers.
+      const metaOwner = "meta-owner-" + randomUUID();
+      await expect(metaOAuth.authorize(makeInput(metaClient1), metaOwner)).resolves.toContain("/mcp-connect/");
+      await expect(metaOAuth.authorize(makeInput(metaClient2), metaOwner)).resolves.toContain("/mcp-connect/");
+      for (let i = 0; i < 5; i++) {
+        await expect(metaOAuth.authorize(makeInput(metaClient1), "meta-caller-1-" + randomUUID())).resolves.toContain("/mcp-connect/");
+      }
+      for (let i = 0; i < 3; i++) {
+        await expect(metaOAuth.authorize(makeInput(metaClient2), "meta-caller-2-" + randomUUID())).resolves.toContain("/mcp-connect/");
+      }
+      // Registration group for metaOwner now has 10 pending rows across metaClient1 and metaClient2.
+      await expect(metaOAuth.authorize(makeInput(metaClient2), "meta-caller-3-" + randomUUID())).rejects.toMatchObject({ status: 429 });
+      // Even an unseen third metadata URL authorized directly by metaOwner cannot bypass metaOwner's registration-group cap.
+      const metaClient3 = "https://meta-c.example.test/client-" + randomUUID() + ".json";
+      await expect(metaOAuth.authorize(makeInput(metaClient3), metaOwner)).rejects.toMatchObject({ status: 429 });
+    } finally {
+      for (const id of [regA.client_id, regB.client_id, metaClient1, metaClient2]) {
+        await db.delete(mcpOauthRequests).where(eq(mcpOauthRequests.clientId, id));
+        await db.delete(mcpOauthClients).where(eq(mcpOauthClients.id, id));
+      }
+    }
+  });
+
+  it("throttles /mcp/oauth/register and /mcp/oauth/authorize bursts per IP without blocking other IPs", async () => {
+    const app = express();
+    app.set("trust proxy", true);
+    app.use(express.json());
+    app.use(publicMcpIngressRoutes(oauth, createPublicMcpExecutor(db, oauth, async () => { throw new Error("unused"); })));
+
+    // 10 invalid register requests return 400; 11th from same IP returns 429.
+    for (let i = 0; i < 10; i++) {
+      const res = await request(app).post("/mcp/oauth/register").set("X-Forwarded-For", "198.51.100.10").send({});
+      expect(res.status).toBe(400);
+    }
+    const blockedRegister = await request(app).post("/mcp/oauth/register").set("X-Forwarded-For", "198.51.100.10").send({});
+    expect(blockedRegister.status).toBe(429);
+
+    // 20 invalid authorize requests return 400; 21st from same IP returns 429.
+    for (let i = 0; i < 20; i++) {
+      const res = await request(app).get("/mcp/oauth/authorize").set("X-Forwarded-For", "198.51.100.11");
+      expect(res.status).toBe(400);
+    }
+    const blockedAuth = await request(app).get("/mcp/oauth/authorize").set("X-Forwarded-For", "198.51.100.11");
+    expect(blockedAuth.status).toBe(429);
+
+    // Another IP is unaffected.
+    const otherRes = await request(app).get("/mcp/oauth/authorize").set("X-Forwarded-For", "198.51.100.12");
+    expect(otherRes.status).toBe(400);
   });
   async function eventFixture(cloudOrigin?: string, write = false) {
     const f = await fixture("member", write);
@@ -1293,55 +1725,6 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     await f.service.unsubscribe(f.principal, f.input);
   });
 
-  it("pauses queued event delivery and new subscriptions while the experimental switch is off", async () => {
-    const f = await eventFixture();
-    const settings = instanceSettingsService(db);
-    await f.service.subscribe(f.principal, f.input);
-    await f.activity(); f.setStatus(503); await f.service.tick();
-    const count = f.received.length;
-    try {
-      await settings.updateExperimental({ enablePublicMcp: false });
-      f.advance(10_000); f.setStatus(204);
-      await f.service.tick();
-      expect(f.received).toHaveLength(count);
-      await expect(f.service.subscribe(f.principal, f.input)).rejects.toMatchObject({ status: 503 });
-      await expect(oauth.authorizeGrant(f.principal.grant.id)).rejects.toMatchObject({ status: 503 });
-    } finally { await settings.updateExperimental({ enablePublicMcp: true }); }
-    await f.service.tick();
-    expect(f.received).toHaveLength(count + 1);
-    await f.service.unsubscribe(f.principal, f.input);
-  });
-
-  it("preserves the final delivery attempt when access is disabled after the tick begins", async () => {
-    const f = await eventFixture();
-    const settings = instanceSettingsService(db);
-    const subscription = await f.service.subscribe(f.principal, f.input);
-    await f.activity(); f.setStatus(503); await f.service.tick();
-    await db.update(mcpEventDeliveries).set({ attempts: 5 }).where(eq(mcpEventDeliveries.subscriptionId, subscription.id));
-    f.advance(10_000); f.setStatus(204);
-    const count = f.received.length;
-    const authorize = oauth.authorizeGrant.bind(oauth);
-    const gate = vi.spyOn(oauth, "authorizeGrant").mockImplementationOnce(async id => {
-      await settings.updateExperimental({ enablePublicMcp: false });
-      return authorize(id);
-    });
-    try {
-      await f.service.tick();
-      expect(f.received).toHaveLength(count);
-      const [paused] = await db.select().from(mcpEventDeliveries).where(eq(mcpEventDeliveries.subscriptionId, subscription.id));
-      expect(paused).toMatchObject({ attempts: 5, finishedAt: null, outcome: "paused" });
-    } finally {
-      gate.mockRestore();
-      await settings.updateExperimental({ enablePublicMcp: true });
-    }
-    await f.service.tick();
-    expect(f.received).toHaveLength(count + 1);
-    const [delivered] = await db.select().from(mcpEventDeliveries).where(eq(mcpEventDeliveries.subscriptionId, subscription.id));
-    expect(delivered).toMatchObject({ attempts: 6, outcome: "delivered" });
-    expect(delivered!.finishedAt).not.toBeNull();
-    await f.service.unsubscribe(f.principal, f.input);
-  });
-
   it("reclaims stopped and expired monitors before admitting another subscription", async () => {
     const f = await eventFixture();
     const makeInput = (index: number) => ({ ...f.input, delivery: { ...f.input.delivery, url: f.input.delivery.url + "/" + index } });
@@ -1491,5 +1874,31 @@ describe("MCP event outbound boundaries", () => {
   it("rejects malformed, short and long signing material", () => {
     for (const secret of ["bad", "whsec_%%%", "whsec_" + Buffer.alloc(23).toString("base64"), "whsec_" + Buffer.alloc(65).toString("base64")]) expect(() => signingKey(secret)).toThrow();
     expect(signingKey("whsec_" + Buffer.alloc(32).toString("base64"))).toHaveLength(32);
+  });
+});
+
+describe("MCP OAuth ingress rate limiting", () => {
+  it("evicts oldest rate-limit entries instead of globally failing closed at map capacity", async () => {
+    let now = Date.UTC(2104, 0, 1);
+    const { authRateLimit } = await import("../routes/public-mcp.js");
+    const middleware = authRateLimit({ maxRequests: 2, maxEntries: 3, now: () => now });
+    const app = express();
+    app.set("trust proxy", true);
+    app.use(middleware);
+    app.get("/probe", (_req, res) => res.status(200).json({ ok: true }));
+
+    // Fill map with 3 distinct IPs, keeping ip-1 hot (2 requests -> next would be 429).
+    expect((await request(app).get("/probe").set("X-Forwarded-For", "203.0.113.1")).status).toBe(200);
+    expect((await request(app).get("/probe").set("X-Forwarded-For", "203.0.113.2")).status).toBe(200);
+    expect((await request(app).get("/probe").set("X-Forwarded-For", "203.0.113.3")).status).toBe(200);
+    // Refresh ip-1 so ip-2 is the LRU entry.
+    expect((await request(app).get("/probe").set("X-Forwarded-For", "203.0.113.1")).status).toBe(200);
+    // 4th distinct IP must succeed (evicting LRU ip-2) instead of globally failing closed with 429.
+    expect((await request(app).get("/probe").set("X-Forwarded-For", "203.0.113.4")).status).toBe(200);
+    // Active rate-limited ip-1 is still enforced (not evicted).
+    expect((await request(app).get("/probe").set("X-Forwarded-For", "203.0.113.1")).status).toBe(429);
+    // Advancing past window resets cleanly.
+    now += 60_001;
+    expect((await request(app).get("/probe").set("X-Forwarded-For", "203.0.113.1")).status).toBe(200);
   });
 });

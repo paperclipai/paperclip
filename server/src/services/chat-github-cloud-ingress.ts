@@ -7,6 +7,18 @@ type Event = SealedConnectorEvents["events"][number];
 type Endpoint = typeof chatEndpoints.$inferSelect;
 type Handler = (endpoint: Endpoint, request: Request) => Promise<void>;
 const handlers = new WeakMap<Db, Handler>();
+const setupPollers = new WeakMap<Db, () => Promise<void>>();
+
+/** The active wizard reuses the server-owned, serialized event drain. */
+export function registerGitHubBotCloudSetupPoller(db: Db, poll: () => Promise<void>) {
+  setupPollers.set(db, poll);
+  return () => { if (setupPollers.get(db) === poll) setupPollers.delete(db); };
+}
+
+export async function pollGitHubBotCloudSetupEvents(db: Db): Promise<void> {
+  await setupPollers.get(db)?.();
+}
+
 export function registerGitHubBotCloudIngress(db: Db, handler: Handler) {
   handlers.set(db, handler);
   return () => {
@@ -17,6 +29,7 @@ export function registerGitHubBotCloudIngress(db: Db, handler: Handler) {
 export async function dispatchGitHubBotCloudEvent(
   db: Db,
   event: Event,
+  options?: { expectedCompanyId?: string; isCompanyAllowed?: (companyId: string) => boolean },
 ): Promise<boolean> {
   const value = event.payload.githubApp;
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -51,6 +64,15 @@ export async function dispatchGitHubBotCloudEvent(
       ),
     )
     .limit(1);
+  if (
+    endpoint
+    && (
+      (options?.expectedCompanyId && endpoint.companyId !== options.expectedCompanyId)
+      || (options?.isCompanyAllowed && !options.isCompanyAllowed(endpoint.companyId))
+    )
+  ) {
+    throw new Error("Cross-company GitHub bot event rejected");
+  }
   if (
     !endpoint ||
     ["archived", "paused"].includes(endpoint.status) ||
