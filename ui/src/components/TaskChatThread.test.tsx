@@ -20,6 +20,7 @@ import {
   loadTaskChatQueuedMessages,
   TaskChatThread,
 } from "./TaskChatThread";
+import { DispositionRecoveryProvider } from "./DispositionRecoveryNotice";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import { STARTUP_LABEL_SHOW_DELAY_MS, startupLabelHoldMs } from "./task-chat/run-startup-stage";
 import { QUEUED_START_GRACE_MS } from "./task-chat/useWaitingToStart";
@@ -1394,6 +1395,126 @@ it("preserves the typed disposition notice through the task-chat adapter", () =>
   expect(container.querySelector('[data-testid="disposition-recovery-notice"]')).not.toBeNull();
   expect(container.textContent).toContain("Two automatic attempts");
   expect(container.textContent).not.toContain("Unrelated prose");
+});
+
+it("renders and retries a board-escalated missing_disposition review-path notice even when system recovery comments are filtered", async () => {
+  const onRetry = vi.fn(async (_actionId: string) => {});
+  const action = {
+    id: "action-review-path",
+    status: "active" as const,
+    kind: "missing_disposition" as const,
+    ownerType: "board" as const,
+    returnOwnerAgentId: "reviewer-1",
+    wakePolicy: { type: "board_escalation" },
+    cause: "issue_review_path_lost",
+    attemptCount: 2,
+    maxAttempts: 2,
+    evidence: {
+      correctiveRunId: "repair-run",
+      terminalReason: "issue_review_path_lost",
+      sourceAttemptCount: 2,
+      sourceMaxAttempts: 2,
+    },
+  };
+  const agentMap = new Map([["reviewer-1", { name: "Reviewer", status: "idle" as const }]]);
+  const completedRepairRun = {
+    runId: "repair-run",
+    agentId: "reviewer-1",
+    status: "succeeded",
+    createdAt: "2026-08-25T18:00:00.000Z",
+    startedAt: "2026-08-25T18:00:01.000Z",
+    finishedAt: "2026-08-25T18:00:10.000Z",
+    execution: {
+      phase: "completed" as const,
+      label: "Completed",
+      cause: null,
+      lastConfirmedActivityAt: null,
+      retryAt: null,
+      attempt: 2,
+      maxAttempts: 2,
+      recoveryOwner: "board" as const,
+      nextAction: null,
+      permittedActions: [],
+      predecessorRunId: null,
+      successorRunId: null,
+    },
+  };
+
+  render(
+    <DispositionRecoveryProvider
+      value={{
+        issue: {
+          status: "blocked",
+          assigneeAgentId: "reviewer-1",
+          executionRunId: null,
+          checkoutRunId: null,
+          executionState: null,
+          blockedBy: [],
+          activeRecoveryAction: action,
+        },
+        agentMap,
+        onRetry,
+      }}
+    >
+      <TaskChatThread
+        recoveryAction={null}
+        issueStatus="blocked"
+        linkedRuns={[completedRepairRun]}
+        comments={[
+          {
+            id: "missing-disposition-comment",
+            companyId: "company",
+            issueId: "issue",
+            authorType: "system",
+            authorAgentId: null,
+            authorUserId: null,
+            body: "Review path lost",
+            createdAt: new Date("2026-08-25T18:00:12.000Z"),
+            updatedAt: new Date("2026-08-25T18:00:12.000Z"),
+            presentation: {
+              kind: "system_notice",
+              title: "Review path lost",
+              tone: "warning",
+              detailsDefaultOpen: false,
+              density: "compact",
+            },
+            metadata: {
+              version: 1,
+              sourceRunId: "repair-run",
+              recoveryResponsibility: "system",
+              sections: [
+                {
+                  title: "Recovery",
+                  rows: [
+                    {
+                      type: "key_value",
+                      label: "Action ID",
+                      value: "action-review-path",
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ]}
+        onAdd={async () => {}}
+      />
+    </DispositionRecoveryProvider>,
+  );
+
+  const notice = container.querySelector('[data-testid="disposition-recovery-notice"]');
+  expect(notice).not.toBeNull();
+  const retryButton = Array.from(notice!.querySelectorAll("button")).find(
+    (button) => button.textContent?.includes("Retry agent"),
+  );
+  expect(retryButton).toBeDefined();
+  await act(async () => {
+    retryButton!.click();
+    await Promise.resolve();
+  });
+  expect(onRetry).toHaveBeenCalledWith("action-review-path");
+  expect(container.textContent).toContain("Retry requested");
+  expect(container.textContent).toContain("The task was returned to To do for Reviewer.");
 });
 
 it("keeps an acknowledged optimistic bubble mounted with its canonical comment target", () => {
