@@ -14,9 +14,13 @@ const mockAdaptersList = vi.fn();
 const mockAiConnectionsList = vi.fn();
 const mockAgentsList = vi.fn();
 
+let mockIsCloud = false;
+const mockIsCloudHarnessAllowed = vi.fn(() => true);
+const mockIsCloudRunnerProviderAllowed = vi.fn(() => true);
+
 vi.mock("@/api/adapters", () => ({
   adaptersApi: {
-    list: () => mockAdaptersList(),
+    list: (...args: unknown[]) => mockAdaptersList(...args),
   },
 }));
 
@@ -33,12 +37,13 @@ vi.mock("@/api/agents", () => ({
 }));
 
 vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => false,
+  useCloudInstance: () => mockIsCloud,
 }));
 
 vi.mock("@/hooks/useCloudHarnessPolicy", () => ({
   useCloudHarnessPolicy: () => ({
-    isCloudHarnessAllowed: () => true,
+    isCloudHarnessAllowed: mockIsCloudHarnessAllowed,
+    isCloudRunnerProviderAllowed: mockIsCloudRunnerProviderAllowed,
   }),
 }));
 
@@ -129,6 +134,9 @@ describe("AiProviderConnectHostDialog", () => {
     capturedCredentialProps = {};
     capturedGatewayProps = {};
     credentialMountCount = 0;
+    mockIsCloud = false;
+    mockIsCloudHarnessAllowed.mockReturnValue(true);
+    mockIsCloudRunnerProviderAllowed.mockReturnValue(true);
     mockAgentsList.mockResolvedValue([
       {
         id: "agent-1",
@@ -138,10 +146,16 @@ describe("AiProviderConnectHostDialog", () => {
       },
     ]);
     mockAdaptersList.mockResolvedValue([
-      { type: "claude_local", disabled: false },
-      { type: "codex_local", disabled: false },
-      { type: "grok_local", disabled: false },
-      { type: "antigravity_runtime", disabled: false },
+      { type: "claude_local", loaded: true, disabled: false },
+      { type: "codex_local", loaded: true, disabled: false },
+      { type: "grok_local", loaded: true, disabled: false },
+      {
+        type: "paperclip_runner",
+        loaded: true,
+        disabled: false,
+        supportedRunners: ["paperclip"],
+        supportedAdapters: ["claude_local", "codex_local", "grok_local", "antigravity_runtime"],
+      },
     ]);
     mockAiConnectionsList.mockResolvedValue({
       canManageConnections: true,
@@ -212,6 +226,14 @@ describe("AiProviderConnectHostDialog", () => {
     expect(document.body.textContent).toContain("Connect a model");
     expect(document.body.textContent).toContain("Claude");
     expect(document.body.textContent).toContain("OpenAI");
+    expect(document.body.textContent).toContain("Antigravity");
+    // Dialog header should not render a boxed Sparkles icon next to the title.
+    const dialogTitle = document.body.querySelector("[role='dialog'] h2");
+    expect(dialogTitle?.parentElement?.querySelector("svg")).toBeNull();
+    expect(mockAdaptersList).toHaveBeenCalledWith({
+      companyId: "company-1",
+      environmentId: "env-agent-1",
+    });
     expect(document.body.querySelector("[data-testid='mock-gateway-setup']")).not.toBeNull();
     expect(capturedGatewayProps.agentId).toBe("agent-1");
     expect(capturedGatewayProps.environmentId).toBe("env-agent-1");
@@ -426,5 +448,79 @@ describe("AiProviderConnectHostDialog", () => {
     await flushQueries();
 
     expect(document.body.textContent).toContain("Claude");
+  });
+
+  it("shows Antigravity via paperclip_runner availability and hides it when runner or cloud policy disallows it", async () => {
+    await renderDialog();
+
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent<ConnectAiProviderEventDetail>(AI_PROVIDER_CONNECT_EVENT, {
+          detail: {
+            companyId: "company-1",
+            agentIds: ["agent-1"],
+          },
+        }),
+      );
+    });
+    await flushQueries();
+
+    // Selecting Antigravity transitions into AiConnectionCredentialStep with provider="google".
+    const antigravityTile = Array.from(document.body.querySelectorAll("button[role='radio']")).find((b) =>
+      b.textContent?.includes("Antigravity"),
+    ) as HTMLButtonElement | undefined;
+    expect(antigravityTile).toBeDefined();
+    await act(async () => {
+      antigravityTile!.click();
+    });
+    expect(capturedCredentialProps.provider).toBe("google");
+
+    // When Cloud policy disallows antigravity, hide the tile even if paperclip_runner is loaded.
+    mockIsCloud = true;
+    mockIsCloudRunnerProviderAllowed.mockReturnValue(false);
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent<ConnectAiProviderEventDetail>(AI_PROVIDER_CONNECT_EVENT, {
+          detail: {
+            companyId: "company-2",
+          },
+        }),
+      );
+    });
+    await flushQueries();
+    expect(
+      Array.from(document.body.querySelectorAll("button[role='radio']")).some((b) =>
+        b.textContent?.includes("Antigravity"),
+      ),
+    ).toBe(false);
+    expect(mockIsCloudRunnerProviderAllowed).toHaveBeenCalledWith("antigravity");
+
+    // When paperclip_runner omits antigravity_runtime from supportedAdapters, hide the tile.
+    mockIsCloud = false;
+    mockAdaptersList.mockResolvedValueOnce([
+      { type: "claude_local", loaded: true, disabled: false },
+      {
+        type: "paperclip_runner",
+        loaded: true,
+        disabled: false,
+        supportedRunners: ["paperclip"],
+        supportedAdapters: ["claude_local"],
+      },
+    ]);
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent<ConnectAiProviderEventDetail>(AI_PROVIDER_CONNECT_EVENT, {
+          detail: {
+            companyId: "company-3",
+          },
+        }),
+      );
+    });
+    await flushQueries();
+    expect(
+      Array.from(document.body.querySelectorAll("button[role='radio']")).some((b) =>
+        b.textContent?.includes("Antigravity"),
+      ),
+    ).toBe(false);
   });
 });

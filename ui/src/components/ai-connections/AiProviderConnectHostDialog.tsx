@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Loader2, RotateCcw, Sparkles } from "lucide-react";
+import { PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
 import type { AiConnectionBinding, AiProvider } from "@paperclipai/shared";
 import { adaptersApi } from "@/api/adapters";
 import { describeError } from "@/api/errors";
@@ -106,10 +107,6 @@ function Step2ConnectModelContent({
   const targetAgentIds = agentIds ?? [];
   const primaryAgentId = targetAgentIds[0];
 
-  const adaptersQuery = useQuery({
-    queryKey: queryKeys.adapters.all,
-    queryFn: () => adaptersApi.list(),
-  });
   const accountsQuery = useQuery(aiConnectionsQueryOptions(companyId));
   const accountsView = useQueryView(accountsQuery);
   const agentsQuery = useQuery({
@@ -117,10 +114,32 @@ function Step2ConnectModelContent({
     enabled: Boolean(primaryAgentId),
   });
 
+  const canManageConnections = Boolean(accountsQuery.data?.canManageConnections);
+  const ownership: "shared" | "personal" = canManageConnections ? "shared" : "personal";
+  const targetAgent = primaryAgentId
+    ? agentsQuery.data?.find((agent) => agent.id === primaryAgentId)
+    : undefined;
+  const targetEnvironmentId = targetAgent?.defaultEnvironmentId ?? undefined;
+  const resolvedLoginAgentId = targetAgent ? targetAgent.id : undefined;
+
+  const adaptersQuery = useQuery({
+    queryKey: queryKeys.adapters.availability(companyId, targetEnvironmentId ?? null),
+    queryFn: () =>
+      adaptersApi.list({
+        companyId,
+        environmentId: targetEnvironmentId ?? null,
+      }),
+    enabled: !primaryAgentId || !agentsQuery.isPending,
+  });
+
   const recommendedSources = useMemo(() => {
     const listed = adaptersQuery.data;
     if (!listed) {
-      return STEP2_CORE_ADAPTERS.filter((entry) => !cloud || harnessPolicy.isCloudHarnessAllowed(entry.type));
+      return STEP2_CORE_ADAPTERS.filter((entry) =>
+        entry.type === "antigravity_runtime"
+          ? !cloud || harnessPolicy.isCloudRunnerProviderAllowed("antigravity")
+          : !cloud || harnessPolicy.isCloudHarnessAllowed(entry.type),
+      );
     }
     const enabledTypes = new Set(
       listed
@@ -132,25 +151,41 @@ function Step2ConnectModelContent({
         .filter((adapter) => adapter.disabled)
         .map((adapter) => adapter.type),
     );
-    return STEP2_CORE_ADAPTERS.filter(
-      (entry) =>
+    const nativeRunner = listed.find(
+      (adapter) =>
+        adapter.type === "paperclip_runner" &&
+        adapter.loaded !== false &&
+        !adapter.disabled &&
+        adapter.supportedRunners?.length !== 0,
+    );
+    const antigravityQualified = PAPERCLIP_RUNNER_ACPX_PROFILES.some(
+      (profile) => profile.value === "antigravity" && profile.qualified,
+    );
+    const antigravityCandidate = nativeRunner?.candidateHarnesses?.find(
+      (candidate) => candidate.agent === "antigravity",
+    );
+    const antigravityAvailable =
+      (!cloud || harnessPolicy.isCloudRunnerProviderAllowed("antigravity")) &&
+      Boolean(nativeRunner) &&
+      (!nativeRunner?.supportedAdapters ||
+        nativeRunner.supportedAdapters.includes("antigravity_runtime")) &&
+      (antigravityQualified || Boolean(antigravityCandidate));
+
+    return STEP2_CORE_ADAPTERS.filter((entry) => {
+      if (entry.type === "antigravity_runtime") {
+        return antigravityAvailable;
+      }
+      return (
         enabledTypes.has(entry.type) &&
         !disabledTypes.has(entry.type) &&
-        (!cloud || harnessPolicy.isCloudHarnessAllowed(entry.type)),
-    );
+        (!cloud || harnessPolicy.isCloudHarnessAllowed(entry.type))
+      );
+    });
   }, [adaptersQuery.data, cloud, harnessPolicy]);
 
   const selectedEntry = selectedAdapter
     ? STEP2_CORE_ADAPTERS.find((entry) => entry.type === selectedAdapter) ?? null
     : null;
-
-  const canManageConnections = Boolean(accountsQuery.data?.canManageConnections);
-  const ownership: "shared" | "personal" = canManageConnections ? "shared" : "personal";
-  const targetAgent = primaryAgentId
-    ? agentsQuery.data?.find((agent) => agent.id === primaryAgentId)
-    : undefined;
-  const targetEnvironmentId = targetAgent?.defaultEnvironmentId ?? undefined;
-  const resolvedLoginAgentId = targetAgent ? targetAgent.id : undefined;
 
   if (
     (adaptersQuery.isPending && !adaptersQuery.data) ||
@@ -385,14 +420,9 @@ export function AiProviderConnectHostDialog() {
         {phase === "connect" && (
           <>
             <DialogHeader className="space-y-2 text-left">
-              <div className="flex items-center gap-2">
-                <div className="flex size-8 items-center justify-center rounded-lg border border-border bg-muted/60 text-foreground">
-                  <Sparkles className="size-4" aria-hidden="true" />
-                </div>
-                <DialogTitle className="text-lg font-semibold tracking-tight">
-                  {title}
-                </DialogTitle>
-              </div>
+              <DialogTitle className="text-lg font-semibold tracking-tight">
+                {title}
+              </DialogTitle>
               {description && (
                 <DialogDescription className="text-sm leading-relaxed text-muted-foreground">
                   {description}
