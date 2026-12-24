@@ -80,6 +80,7 @@ import { readBuildCommit } from "./build-commit.js";
 import { checkExactPeerVersions } from "./peer-version-check.js";
 import {
   getRegisteredServerErrorReporter,
+  guardExternalReporterResult,
   type ServerRunFailureEvent,
   type ServerTaskInterruptionFailureEvent,
 } from "./error-reporter.js";
@@ -146,7 +147,8 @@ export function captureException(error: unknown, reference?: SentryRunReference)
   const external = getRegisteredServerErrorReporter();
   if (external) {
     try {
-      external.captureException(error, reference);
+      const result: unknown = external.captureException(error, reference);
+      guardExternalReporterResult(result, "captureException");
     } catch (err) {
       // eslint-disable-next-line no-console
       console.error("[paperclip] External error reporter captureException failed", err);
@@ -265,11 +267,14 @@ function normalizeRunSignal(value: unknown): string | null {
  *
  */
 export function captureRunFailure(event: RunFailureEvent): boolean {
+  if (readRunFailureReportingMode() === "off") return false;
   const external = getRegisteredServerErrorReporter();
   if (external) {
     if (!external.captureRunFailure) return false;
     try {
-      return Boolean(external.captureRunFailure(event));
+      const result: unknown = external.captureRunFailure(event);
+      if (guardExternalReporterResult(result, "captureRunFailure")) return false;
+      return Boolean(result);
     } catch (err) {
       // eslint-disable-next-line no-console
       console.error("[paperclip] External error reporter captureRunFailure failed", err);
@@ -412,10 +417,17 @@ const pendingTaskInterruptionEvents = new Map<string, string>();
 
 function forgetPendingTaskInterruption(key: string) {
   const pending = pendingTaskInterruptions.get(key);
-  if (pending && pendingTaskInterruptionEvents.get(pending.eventId) === key) {
+  if (pending && pending.eventId && pendingTaskInterruptionEvents.get(pending.eventId) === key) {
     pendingTaskInterruptionEvents.delete(pending.eventId);
   }
   pendingTaskInterruptions.delete(key);
+}
+
+function recordReportedTaskInterruption(key: string) {
+  reportedTaskInterruptions.add(key);
+  if (reportedTaskInterruptions.size > MAX_REPORTED_TASK_INTERRUPTIONS) {
+    reportedTaskInterruptions.delete(reportedTaskInterruptions.values().next().value!);
+  }
 }
 
 function confirmTaskInterruptionDelivery(eventId: string | undefined, statusCode: number | undefined) {
@@ -423,30 +435,45 @@ function confirmTaskInterruptionDelivery(eventId: string | undefined, statusCode
   const key = pendingTaskInterruptionEvents.get(eventId);
   if (!key) return;
   forgetPendingTaskInterruption(key);
-  reportedTaskInterruptions.add(key);
-  if (reportedTaskInterruptions.size > MAX_REPORTED_TASK_INTERRUPTIONS) {
-    reportedTaskInterruptions.delete(reportedTaskInterruptions.values().next().value!);
-  }
+  recordReportedTaskInterruption(key);
 }
 
 export function captureTaskInterruptionFailure(event: ServerTaskInterruptionFailureEvent): void {
-  const external = getRegisteredServerErrorReporter();
-  if (external) {
-    if (!external.captureTaskInterruptionFailure) return;
-    try {
-      external.captureTaskInterruptionFailure(event);
-    } catch (err) {
-      // eslint-disable-next-line no-console
-      console.error("[paperclip] External error reporter captureTaskInterruptionFailure failed", err);
-    }
-    return;
-  }
+  if (readRunFailureReportingMode() === "off") return;
   const key = JSON.stringify([event.companyId, event.taskId, event.runId, event.intentId]);
   if (reportedTaskInterruptions.has(key)) return;
   const now = Date.now();
   if ((pendingTaskInterruptions.get(key)?.retryAt ?? 0) > now) return;
   for (const [pendingKey, pending] of pendingTaskInterruptions) {
     if (pending.retryAt <= now) forgetPendingTaskInterruption(pendingKey);
+  }
+  const external = getRegisteredServerErrorReporter();
+  if (external) {
+    if (!external.captureTaskInterruptionFailure) return;
+    let eventId: string | null = null;
+    try {
+      const result: unknown = external.captureTaskInterruptionFailure(event);
+      if (
+        !guardExternalReporterResult(result, "captureTaskInterruptionFailure") &&
+        typeof result === "string" &&
+        result.length > 0
+      ) {
+        eventId = result;
+      }
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error("[paperclip] External error reporter captureTaskInterruptionFailure failed", err);
+    }
+    if (eventId) {
+      forgetPendingTaskInterruption(key);
+      recordReportedTaskInterruption(key);
+    } else {
+      pendingTaskInterruptions.set(key, { eventId: "", retryAt: now + TASK_INTERRUPTION_DELIVERY_RETRY_MS });
+      if (pendingTaskInterruptions.size > MAX_REPORTED_TASK_INTERRUPTIONS) {
+        forgetPendingTaskInterruption(pendingTaskInterruptions.keys().next().value!);
+      }
+    }
+    return;
   }
   const eventId = captureRunFailureEvent({
     companyId: event.companyId,

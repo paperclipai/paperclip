@@ -51,6 +51,7 @@ afterEach(() => {
   else process.env[DSN_ENV] = originalDsn;
   if (originalBackendDsn === undefined) delete process.env[BACKEND_DSN_ENV];
   else process.env[BACKEND_DSN_ENV] = originalBackendDsn;
+  vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
   vi.doUnmock("@sentry/node");
@@ -91,6 +92,7 @@ describe("external server error reporter delegation", () => {
   it("skips @sentry/node bootstrap when a preload registers before sentry.ts loads and delegates all operations", async () => {
     process.env[DSN_ENV] = "https://public@o0.ingest.sentry.io/1";
     process.env[BACKEND_DSN_ENV] = "https://public@o0.ingest.sentry.io/2";
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", "unexpected");
 
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const checkExactPeerVersions = vi.fn(() => ({ ok: true }));
@@ -180,6 +182,7 @@ describe("external server error reporter delegation", () => {
   });
 
   it("catches errors from throwing external reporters without crashing Core", async () => {
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", "unexpected");
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
     let rejectReady!: (err: Error) => void;
@@ -221,6 +224,124 @@ describe("external server error reporter delegation", () => {
     await expect(sentryModule.shutdownSentry()).resolves.toBeUndefined();
 
     expect(errorLog).toHaveBeenCalledTimes(5);
+  });
+
+  it("guards async rejecting external reporter methods so no unhandled rejection escapes", async () => {
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", "unexpected");
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const external: ServerErrorReporter = {
+        captureException: vi.fn(async () => {
+          throw new Error("async capture boom");
+        }),
+        setRunLinkResolver: vi.fn(async () => {
+          throw new Error("async resolver boom");
+        }),
+        captureRunFailure: vi.fn((async () => {
+          throw new Error("async run failure boom");
+        }) as unknown as NonNullable<ServerErrorReporter["captureRunFailure"]>),
+        captureTaskInterruptionFailure: vi.fn((async () => {
+          throw new Error("async interruption boom");
+        }) as unknown as NonNullable<ServerErrorReporter["captureTaskInterruptionFailure"]>),
+      };
+      registerServerErrorReporter(external);
+
+      vi.resetModules();
+      const sentryModule = await import("../sentry.js");
+      const sentryLinksModule = await import("../sentry-links.js");
+
+      sentryModule.captureException(new Error("boom"));
+      sentryLinksModule.setSentryRunLinkResolver(async () => null);
+      expect(sentryModule.captureRunFailure(sampleRunFailureEvent())).toBe(false);
+      sentryModule.captureTaskInterruptionFailure(sampleTaskInterruptionEvent());
+
+      // Allow microtasks and macrotasks to flush so any unguarded rejection would surface.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(unhandled).toEqual([]);
+      expect(errorLog).toHaveBeenCalledTimes(4);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("blocks external captureRunFailure and captureTaskInterruptionFailure when PAPERCLIP_SENTRY_RUN_FAILURES is off", async () => {
+    const external: ServerErrorReporter = {
+      captureException: vi.fn(),
+      captureRunFailure: vi.fn(() => true),
+      captureTaskInterruptionFailure: vi.fn(() => "ext-event-id"),
+    };
+    registerServerErrorReporter(external);
+
+    vi.resetModules();
+    const sentryModule = await import("../sentry.js");
+
+    for (const mode of ["", "off"]) {
+      vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", mode);
+      expect(sentryModule.captureRunFailure(sampleRunFailureEvent())).toBe(false);
+      sentryModule.captureTaskInterruptionFailure(sampleTaskInterruptionEvent());
+    }
+    expect(external.captureRunFailure).not.toHaveBeenCalled();
+    expect(external.captureTaskInterruptionFailure).not.toHaveBeenCalled();
+
+    // Ordinary exceptions still delegate while run-failure reporting is off.
+    const err = new Error("server crash");
+    sentryModule.captureException(err);
+    expect(external.captureException).toHaveBeenCalledWith(err, undefined);
+
+    // Turning reporting on later delivers the previously skipped task interruption.
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", "unexpected");
+    expect(sentryModule.captureRunFailure(sampleRunFailureEvent())).toBe(true);
+    sentryModule.captureTaskInterruptionFailure(sampleTaskInterruptionEvent());
+    expect(external.captureRunFailure).toHaveBeenCalledTimes(1);
+    expect(external.captureTaskInterruptionFailure).toHaveBeenCalledTimes(1);
+  });
+
+  it("deduplicates confirmed external task-interruption reports and throttles retries when returning null", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("PAPERCLIP_SENTRY_RUN_FAILURES", "unexpected");
+    const captureTaskInterruptionFailure = vi.fn<NonNullable<ServerErrorReporter["captureTaskInterruptionFailure"]>>();
+    const external: ServerErrorReporter = {
+      captureException: vi.fn(),
+      captureTaskInterruptionFailure,
+    };
+    registerServerErrorReporter(external);
+
+    vi.resetModules();
+    const sentryModule = await import("../sentry.js");
+
+    const event = sampleTaskInterruptionEvent();
+    // Returning null places the key on retry cooldown (60s) rather than confirming.
+    captureTaskInterruptionFailure.mockReturnValueOnce(null);
+    sentryModule.captureTaskInterruptionFailure(event);
+    sentryModule.captureTaskInterruptionFailure(event);
+    expect(captureTaskInterruptionFailure).toHaveBeenCalledTimes(1);
+
+    // Still throttled before the 60s window expires.
+    vi.advanceTimersByTime(59_999);
+    sentryModule.captureTaskInterruptionFailure(event);
+    expect(captureTaskInterruptionFailure).toHaveBeenCalledTimes(1);
+
+    // After 60s cooldown expires, retry runs and confirms when a non-null event ID returns.
+    vi.advanceTimersByTime(1);
+    captureTaskInterruptionFailure.mockReturnValueOnce("ext-confirmed-1");
+    sentryModule.captureTaskInterruptionFailure(event);
+    expect(captureTaskInterruptionFailure).toHaveBeenCalledTimes(2);
+
+    // Once confirmed with a non-null ID, repeated calls never re-deliver even after 60s+.
+    vi.advanceTimersByTime(120_000);
+    sentryModule.captureTaskInterruptionFailure(event);
+    expect(captureTaskInterruptionFailure).toHaveBeenCalledTimes(2);
+
+    // A distinct intent/run key still delivers.
+    captureTaskInterruptionFailure.mockReturnValueOnce("ext-confirmed-2");
+    sentryModule.captureTaskInterruptionFailure({ ...event, intentId: "intent-2" });
+    expect(captureTaskInterruptionFailure).toHaveBeenCalledTimes(3);
   });
 
   it("positive control: falls back to built-in @sentry/node when no external reporter is registered", async () => {

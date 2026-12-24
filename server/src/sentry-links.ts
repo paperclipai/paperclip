@@ -1,5 +1,6 @@
 import {
   getRegisteredServerErrorReporter,
+  guardExternalReporterResult,
   type ServerErrorRunLinks,
   type ServerErrorRunLinkResolver,
   type ServerErrorRunReference,
@@ -25,7 +26,8 @@ export function setSentryRunLinkResolver(resolver: SentryRunLinkResolver | null)
   const external = getRegisteredServerErrorReporter();
   if (!external?.setRunLinkResolver) return;
   try {
-    external.setRunLinkResolver(resolver);
+    const result: unknown = external.setRunLinkResolver(resolver);
+    guardExternalReporterResult(result, "setRunLinkResolver");
   } catch (err) {
     // eslint-disable-next-line no-console
     console.error("[paperclip] External error reporter setRunLinkResolver failed", err);

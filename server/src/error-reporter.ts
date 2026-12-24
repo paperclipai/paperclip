@@ -98,3 +98,24 @@ export function getRegisteredServerErrorReporter(): ServerErrorReporter | null {
   }
   return null;
 }
+
+/**
+ * Safely observe a value returned by an external reporter callback. If the
+ * callback returned a Promise or thenable (for example an `async` method
+ * satisfying a `void` signature), attach a rejection handler so an async
+ * failure is logged instead of surfacing as an unhandled promise rejection.
+ * Returns `true` when `result` was a thenable.
+ */
+export function guardExternalReporterResult(result: unknown, operation: string): boolean {
+  if (result !== null && (typeof result === "object" || typeof result === "function")) {
+    const then = (result as PromiseLike<unknown>).then;
+    if (typeof then === "function") {
+      void Promise.resolve(result).catch((err) => {
+        // eslint-disable-next-line no-console
+        console.error(`[paperclip] External error reporter ${operation} rejected`, err);
+      });
+      return true;
+    }
+  }
+  return false;
+}
