@@ -169,9 +169,14 @@ import {
   autoUnassignLowTrustAssignees,
   findLowTrustAssigneesInSubtree,
   findPrivateDescendantsInSubtree,
+  isActorLowTrustReview,
   isAgentPositivelyLowTrust,
   promoteQuarantinedSourceTrustForIssues,
 } from "../services/low-trust-privacy.js";
+import {
+  evaluateEffectivePermissions,
+  resolveRecordServiceActor,
+} from "../services/records/common.js";
 import {
   addIssueCommentSchema,
   addIssueSwarmCommentSchema,
@@ -5951,6 +5956,65 @@ export function issueRoutes(
     const decision = await decideIssueAccess(req, issue, "issue:read");
     if (!decision.allowed) return false;
     return canActorManageIssuePrivacy(req, issue);
+  }
+
+  /**
+   * Batched readability + privacy-management filter: resolves caller's admin/owner
+   * role once and calls `filterIssuesForActor` once instead of N per-task checks.
+   */
+  async function batchFilterReadableAndManageableIssues<
+    T extends Parameters<typeof decideIssueAccess>[1] & {
+      responsibleUserId: string | null;
+      createdByUserId: string | null;
+      assigneeUserId: string | null;
+    },
+  >(req: Request, companyId: string, candidates: T[]): Promise<T[]> {
+    if (candidates.length === 0) return [];
+    if (req.actor.type !== "board" || !req.actor.userId) return [];
+    const userId = req.actor.userId;
+    const readable = await filterIssuesForActor(req, candidates);
+    if (readable.length === 0) return [];
+
+    let isAdminOrOwner =
+      req.actor.source === "local_implicit" || Boolean(req.actor.isInstanceAdmin);
+    if (!isAdminOrOwner && req.actor.source !== "cloud_tenant") {
+      const instanceAdmin = await db
+        .select({ id: instanceUserRoles.id })
+        .from(instanceUserRoles)
+        .where(
+          and(
+            eq(instanceUserRoles.userId, userId),
+            eq(instanceUserRoles.role, "instance_admin"),
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      if (instanceAdmin) isAdminOrOwner = true;
+    }
+    if (!isAdminOrOwner) {
+      const membership = await db
+        .select({ role: companyMemberships.membershipRole })
+        .from(companyMemberships)
+        .where(
+          and(
+            eq(companyMemberships.companyId, companyId),
+            eq(companyMemberships.principalType, "user"),
+            eq(companyMemberships.principalId, userId),
+            eq(companyMemberships.status, "active"),
+          ),
+        )
+        .then((rows) => rows[0] ?? null);
+      if (membership && (membership.role === "owner" || membership.role === "admin")) {
+        isAdminOrOwner = true;
+      }
+    }
+    if (isAdminOrOwner) return readable;
+    return readable.filter(
+      (item) =>
+        item.responsibleUserId === userId ||
+        item.createdByUserId === userId ||
+        item.assigneeUserId === userId,
+    );
   }
 
   async function assertCanManageIssuePrivacy(
@@ -15136,6 +15200,17 @@ export function issueRoutes(
         schemaBlocks: createBody.schemaBlocks,
         description: createBody.description,
       });
+      if (structuredCreatePatch.channelId) {
+        await assertLowTrustTaskCreationAllowed(
+          db,
+          companyId,
+          {
+            rawVisibility: res.locals.rawCreateIssueVisibility,
+            channelId: structuredCreatePatch.channelId,
+          },
+          req.actor,
+        );
+      }
       const createInput = {
         ...createBody,
         ...structuredCreatePatch,
@@ -15606,6 +15681,7 @@ export function issueRoutes(
           assigneeAgentId: createBody.assigneeAgentId ?? null,
           parentId: childPlacement.effectiveParentId ?? parent.id,
           projectId: childAssignmentScope.projectId ?? null,
+          channelId: structuredChildPatch.channelId ?? null,
           executionPolicy: createBody.executionPolicy,
         },
         req.actor,
@@ -16185,6 +16261,8 @@ export function issueRoutes(
           id: recordDatabases.id,
           path: recordDatabases.path,
           name: recordDatabases.name,
+          accessMode: recordDatabases.accessMode,
+          createdByUserId: recordDatabases.createdByUserId,
         })
         .from(recordIssueLinks)
         .innerJoin(
@@ -16210,12 +16288,49 @@ export function issueRoutes(
     const [parentProject] = parent?.projectId ? await db.select({ visibility: projects.visibility })
       .from(projects).where(and(eq(projects.id, parent.projectId), eq(projects.companyId, issue.companyId))) : [];
 
+    // Filter private descendants to only those the caller can read, manage, and publish.
+    const manageableDescendants = await batchFilterReadableAndManageableIssues(
+      req,
+      issue.companyId,
+      privateDescendants.map((desc) => ({
+        ...desc,
+        companyId: issue.companyId,
+      })),
+    );
+    const descProjectIds = [...new Set(manageableDescendants.flatMap((d) => (d.projectId ? [d.projectId] : [])))];
+    const descChannelIds = [...new Set(manageableDescendants.flatMap((d) => (d.channelId ? [d.channelId] : [])))];
+    const [descProjects, descChannels] = await Promise.all([
+      descProjectIds.length > 0
+        ? db.select({ id: projects.id, visibility: projects.visibility, personalOwnerUserId: projects.personalOwnerUserId })
+            .from(projects).where(and(eq(projects.companyId, issue.companyId), inArray(projects.id, descProjectIds)))
+        : Promise.resolve([]),
+      descChannelIds.length > 0
+        ? db.select({ id: channels.id, visibility: channels.visibility })
+            .from(channels).where(and(eq(channels.companyId, issue.companyId), inArray(channels.id, descChannelIds)))
+        : Promise.resolve([]),
+    ]);
+    const blockedProjectIds = new Set(
+      descProjects.filter((p) => p.visibility === "private" && !p.personalOwnerUserId).map((p) => p.id),
+    );
+    const blockedChannelIds = new Set(
+      descChannels.filter((ch) => ch.visibility === "private").map((ch) => ch.id),
+    );
+    const publishableDescendantIds = new Set(
+      manageableDescendants
+        .filter(
+          (d) =>
+            !(d.projectId && blockedProjectIds.has(d.projectId)) &&
+            !(d.channelId && blockedChannelIds.has(d.channelId)),
+        )
+        .map((d) => d.id),
+    );
+
     const rootLowTrust = subtreeLowTrustAssignees.find((entry) => entry.isRoot) ?? null;
     const assignedLowTrustAgent = rootLowTrust
       ? { id: rootLowTrust.agentId, name: rootLowTrust.agentName }
       : null;
     const descendantLowTrustAssignees = subtreeLowTrustAssignees
-      .filter((entry) => !entry.isRoot)
+      .filter((entry) => !entry.isRoot && publishableDescendantIds.has(entry.issueId))
       .map((entry) => ({
         issueId: entry.issueId,
         identifier: entry.identifier,
@@ -16228,53 +16343,73 @@ export function issueRoutes(
       if (candidate.id === issue.id || uniqueRefMap.has(candidate.id)) continue;
       uniqueRefMap.set(candidate.id, candidate);
     }
-    const referencedPrivateIssues: Array<{ id: string; identifier: string | null; title: string }> = [];
-    for (const candidate of uniqueRefMap.values()) {
-      if (await canActorReadAndManageIssuePrivacy(req, candidate)) {
-        referencedPrivateIssues.push({
-          id: candidate.id,
-          identifier: candidate.identifier,
-          title: candidate.title,
-        });
-      }
-    }
+    const manageableReferenced = await batchFilterReadableAndManageableIssues(
+      req,
+      issue.companyId,
+      [...uniqueRefMap.values()],
+    );
+    const referencedPrivateIssues = manageableReferenced.map((candidate) => ({
+      id: candidate.id,
+      identifier: candidate.identifier,
+      title: candidate.title,
+    }));
 
-    const uniqueDbMap = new Map<string, { id: string; path: string; name: string }>();
+    const uniqueDbMap = new Map<string, (typeof linkedRestrictedDbRows)[number]>();
     for (const row of linkedRestrictedDbRows) {
       if (!uniqueDbMap.has(row.id)) uniqueDbMap.set(row.id, row);
     }
     const linkedDbIds = [...uniqueDbMap.keys()];
-    const writerPermRows = linkedDbIds.length > 0
+    const allDbPermRows = linkedDbIds.length > 0
       ? await db
           .select({
             databaseId: recordDatabasePermissions.databaseId,
+            principalType: recordDatabasePermissions.principalType,
             principalId: recordDatabasePermissions.principalId,
+            canRead: recordDatabasePermissions.canRead,
             canCreate: recordDatabasePermissions.canCreate,
             canUpdate: recordDatabasePermissions.canUpdate,
             canDelete: recordDatabasePermissions.canDelete,
+            canManageSchema: recordDatabasePermissions.canManageSchema,
           })
           .from(recordDatabasePermissions)
           .where(
             and(
               eq(recordDatabasePermissions.companyId, issue.companyId),
               inArray(recordDatabasePermissions.databaseId, linkedDbIds),
-              eq(recordDatabasePermissions.principalType, "agent"),
             ),
           )
       : [];
-    const writerAgentIds = writerPermRows
-      .filter((row) => row.canCreate || row.canUpdate || row.canDelete)
-      .map((row) => row.principalId);
+    const permsByDbId = new Map<string, typeof allDbPermRows>();
+    for (const row of allDbPermRows) {
+      const list = permsByDbId.get(row.databaseId) ?? [];
+      list.push(row);
+      permsByDbId.set(row.databaseId, list);
+    }
+    const recordActor = linkedDbIds.length > 0
+      ? await resolveRecordServiceActor(db, req, issue.companyId, { allowLowTrustRecordBoundary: true })
+      : undefined;
+    const readableLinkedDbs = [...uniqueDbMap.values()].filter((dbRow) => {
+      const perms = permsByDbId.get(dbRow.id) ?? [];
+      return evaluateEffectivePermissions(recordActor, dbRow, perms).read === true;
+    });
+    const readableDbIds = new Set(readableLinkedDbs.map((row) => row.id));
+    const writerPermRows = allDbPermRows.filter(
+      (row) =>
+        readableDbIds.has(row.databaseId) &&
+        row.principalType === "agent" &&
+        (row.canCreate || row.canUpdate || row.canDelete),
+    );
+    const writerAgentIds = writerPermRows.map((row) => row.principalId);
     const lowTrustWriterMap = writerAgentIds.length > 0
       ? await areAgentsPositivelyLowTrust(db, issue.companyId, writerAgentIds)
       : new Map<string, boolean>();
     const dbHasLowTrustWriter = new Set<string>();
     for (const row of writerPermRows) {
-      if ((row.canCreate || row.canUpdate || row.canDelete) && lowTrustWriterMap.get(row.principalId) === true) {
+      if (lowTrustWriterMap.get(row.principalId) === true) {
         dbHasLowTrustWriter.add(row.databaseId);
       }
     }
-    const linkedRestrictedDatabases = [...uniqueDbMap.values()].map((entry) => ({
+    const linkedRestrictedDatabases = readableLinkedDbs.map((entry) => ({
       id: entry.id,
       path: entry.path,
       name: entry.name,
@@ -16287,7 +16422,7 @@ export function issueRoutes(
       leavesPersonalProject: project?.visibility === "private" && Boolean(project.personalOwnerUserId),
       assignedLowTrustAgent,
       descendantLowTrustAssignees,
-      privateSubtaskCount: privateDescendants.length,
+      privateSubtaskCount: publishableDescendantIds.size,
       referencedPrivateIssues,
       linkedRestrictedDatabases,
     } satisfies IssuePrivacyConstraints);
@@ -16373,15 +16508,22 @@ export function issueRoutes(
               sql`${issueRows.privacyRootIssueId} is not null`,
             ),
           );
-        for (const refRow of refRows) {
-          if (await canActorReadAndManageIssuePrivacy(req, refRow)) {
-            manageableReferencedIssues.push({ id: refRow.id });
-          }
+        const filteredRefs = await batchFilterReadableAndManageableIssues(req, issue.companyId, refRows);
+        for (const refRow of filteredRefs) {
+          manageableReferencedIssues.push({ id: refRow.id });
         }
       }
 
       const actor = getActorInfo(req);
       const { primary: result, additionalGrants } = await db.transaction(async (tx) => {
+        // Lock the target issue rows FOR UPDATE so concurrent low-trust writes
+        // serialize against this share grant and auto-unassign.
+        const lockIssueIds = [managedIssue.id, ...manageableReferencedIssues.map((r) => r.id)].sort();
+        await tx
+          .select({ id: issueRows.id })
+          .from(issueRows)
+          .where(and(eq(issueRows.companyId, issue.companyId), inArray(issueRows.id, lockIssueIds)))
+          .for("update");
         // Grants on an ancestor can restore current chat authority on descendants.
         await notifyChatInboundWakeNotices(tx, { companyId: issue.companyId });
         const primary = await ensureActiveIssueAccessGrant(tx, {
@@ -18137,6 +18279,13 @@ export function issueRoutes(
           publications: patchChannelPublications,
         });
         updateFields.channelId = resolvedPatchChannel.id;
+        await assertLowTrustTaskUpdateAllowed(
+          db,
+          existing.companyId,
+          existing,
+          { channelId: resolvedPatchChannel.id },
+          req.actor,
+        );
         if (req.body.scope === undefined && existing.scope !== "chat") {
           updateFields.scope = "channel";
         }
@@ -18392,6 +18541,9 @@ export function issueRoutes(
       const publishingPrivateIssue =
         (existing.visibility === "private" || existing.privacyRootIssueId !== null) &&
         updateFields.visibility === "open";
+      const lowTrustAgentWrite =
+        req.actor.type === "agent" &&
+        (await isActorLowTrustReview(db, existing.companyId, req.actor));
       const shouldUseTransactionalIssueUpdate =
         Boolean(commentAttachmentIds?.length) ||
         agentCommentUpdate ||
@@ -18402,7 +18554,8 @@ export function issueRoutes(
         shouldRelayStop ||
         persistReviewActivityTransactionally ||
         reviewPolicySensitiveMutationRequested ||
-        publishingPrivateIssue;
+        publishingPrivateIssue ||
+        lowTrustAgentWrite;
       try {
         if (shouldUseTransactionalIssueUpdate) {
           issue = await db.transaction(async (tx) => {
@@ -18421,45 +18574,132 @@ export function issueRoutes(
               !(await assertLockedReviewPolicyAllowsMutation(tx))
             )
               return null;
+            if (lowTrustAgentWrite) {
+              await assertLowTrustTaskWriteAllowed(
+                tx,
+                existing.companyId,
+                existing,
+                req.actor,
+                { lockForUpdate: true },
+              );
+            }
             const updated = await updateIssue(tx);
             if (!updated) return null;
             if (publishingPrivateIssue) {
               const idsToAutoUnassign = new Set<string>([updated.id]);
               if (cascadePrivateSubtasksRequested === true) {
                 const privateDescendants = await findPrivateDescendantsInSubtree(tx, existing.companyId, existing.id);
-                const manageableDescendantIds: string[] = [];
-                for (const desc of privateDescendants) {
-                  const fullDesc = {
-                    id: desc.id,
+                const manageableDescendants = await batchFilterReadableAndManageableIssues(
+                  req,
+                  existing.companyId,
+                  privateDescendants.map((desc) => ({
+                    ...desc,
                     companyId: existing.companyId,
-                    projectId: desc.projectId,
-                    parentId: desc.parentId,
-                    status: desc.status,
-                    assigneeAgentId: desc.assigneeAgentId,
-                    assigneeUserId: desc.assigneeUserId,
-                    responsibleUserId: desc.responsibleUserId,
-                    createdByUserId: desc.createdByUserId,
-                  };
-                  if (await canActorReadAndManageIssuePrivacy(req, fullDesc)) {
-                    manageableDescendantIds.push(desc.id);
-                  }
-                }
-                if (manageableDescendantIds.length > 0) {
+                  })),
+                );
+                if (manageableDescendants.length > 0) {
+                  const candidateIds = manageableDescendants.map((d) => d.id).sort();
                   await tx
-                    .update(issueRows)
-                    .set({
-                      visibility: "open",
-                      privacyRootIssueId: null,
-                      updatedAt: new Date(),
-                    })
-                    .where(
-                      and(
-                        eq(issueRows.companyId, existing.companyId),
-                        inArray(issueRows.id, manageableDescendantIds),
-                      ),
+                    .select({ id: issueRows.id })
+                    .from(issueRows)
+                    .where(and(eq(issueRows.companyId, existing.companyId), inArray(issueRows.id, candidateIds)))
+                    .for("update");
+                  const descProjectIds = [...new Set(manageableDescendants.flatMap((d) => (d.projectId ? [d.projectId] : [])))];
+                  const descChannelIds = [...new Set(manageableDescendants.flatMap((d) => (d.channelId ? [d.channelId] : [])))];
+                  const [descProjects, descChannels] = await Promise.all([
+                    descProjectIds.length > 0
+                      ? tx.select({ id: projects.id, visibility: projects.visibility, personalOwnerUserId: projects.personalOwnerUserId })
+                          .from(projects).where(and(eq(projects.companyId, existing.companyId), inArray(projects.id, descProjectIds)))
+                      : Promise.resolve([]),
+                    descChannelIds.length > 0
+                      ? tx.select({ id: channels.id, visibility: channels.visibility })
+                          .from(channels).where(and(eq(channels.companyId, existing.companyId), inArray(channels.id, descChannelIds)))
+                      : Promise.resolve([]),
+                  ]);
+                  const projectById = new Map(descProjects.map((p) => [p.id, p]));
+                  const privateChannelIds = new Set(descChannels.filter((c) => c.visibility === "private").map((c) => c.id));
+                  const eligibleById = new Map(
+                    manageableDescendants
+                      .filter((d) => {
+                        const proj = d.projectId ? projectById.get(d.projectId) : null;
+                        if (proj?.visibility === "private" && !proj.personalOwnerUserId) return false;
+                        if (d.channelId && privateChannelIds.has(d.channelId)) return false;
+                        return true;
+                      })
+                      .map((d) => [d.id, d]),
+                  );
+                  // Publish only descendants whose privacy parent chain reaches `existing.id`
+                  // through other publishable descendants (never publish under a blocked private parent).
+                  const publishedIds = new Set<string>([existing.id]);
+                  let progress = true;
+                  while (progress) {
+                    progress = false;
+                    for (const [descId, desc] of eligibleById.entries()) {
+                      if (publishedIds.has(descId)) continue;
+                      const parentRef = desc.privacyParentIssueId ?? desc.parentId;
+                      if (!parentRef || publishedIds.has(parentRef)) {
+                        publishedIds.add(descId);
+                        progress = true;
+                      }
+                    }
+                  }
+                  publishedIds.delete(existing.id);
+                  const publishableList = [...publishedIds].map((id) => eligibleById.get(id)!);
+                  if (publishableList.length > 0) {
+                    const now = new Date();
+                    const leavingPersonalIds = publishableList
+                      .filter((d) => {
+                        const proj = d.projectId ? projectById.get(d.projectId) : null;
+                        return proj?.visibility === "private" && Boolean(proj.personalOwnerUserId);
+                      })
+                      .map((d) => d.id);
+                    const keepingProjectIds = publishableList
+                      .filter((d) => !leavingPersonalIds.includes(d.id))
+                      .map((d) => d.id);
+                    if (keepingProjectIds.length > 0) {
+                      await tx
+                        .update(issueRows)
+                        .set({
+                          visibility: "open",
+                          privacyRootIssueId: null,
+                          statusVersion: sql`${issueRows.statusVersion} + 1`,
+                          updatedAt: now,
+                        })
+                        .where(and(eq(issueRows.companyId, existing.companyId), inArray(issueRows.id, keepingProjectIds)));
+                    }
+                    if (leavingPersonalIds.length > 0) {
+                      await tx
+                        .update(issueRows)
+                        .set({
+                          visibility: "open",
+                          privacyRootIssueId: null,
+                          projectId: null,
+                          statusVersion: sql`${issueRows.statusVersion} + 1`,
+                          updatedAt: now,
+                        })
+                        .where(and(eq(issueRows.companyId, existing.companyId), inArray(issueRows.id, leavingPersonalIds)));
+                    }
+                    await tx.insert(activityLog).values(
+                      publishableList.map((desc) => ({
+                        companyId: existing.companyId,
+                        actorType: actor.actorType,
+                        actorId: actor.actorId,
+                        agentId: actor.agentId ?? null,
+                        runId: actor.runId ?? null,
+                        agentApiKeyId: actor.agentApiKeyId ?? null,
+                        action: "issue.updated",
+                        entityType: "issue",
+                        entityId: desc.id,
+                        details: {
+                          visibility: "open",
+                          cascadedFromIssueId: existing.id,
+                          changes: { visibility: { from: "private", to: "open" } },
+                        },
+                      })),
                     );
-                  for (const descId of manageableDescendantIds) {
-                    idsToAutoUnassign.add(descId);
+                    for (const desc of publishableList) {
+                      idsToAutoUnassign.add(desc.id);
+                    }
                   }
                 }
               }
@@ -18484,6 +18724,7 @@ export function issueRoutes(
               );
               if (unassigned.some((entry) => entry.issueId === updated.id)) {
                 updated.assigneeAgentId = null;
+                if (updated.status === "in_progress") updated.status = "todo";
                 updated.statusVersion = (updated.statusVersion ?? 0) + 1;
               }
             }
@@ -19875,7 +20116,6 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
-      await assertLowTrustTaskWriteAllowed(db, issue.companyId, issue, req.actor);
 
       if (issue.projectId) {
         const project = await projectsSvc.getById(issue.projectId);
@@ -19913,6 +20153,7 @@ export function issueRoutes(
 
       const checkoutRunId = requireAgentRunId(req, res);
       if (req.actor.type === "agent" && !checkoutRunId) return;
+      await assertLowTrustTaskWriteAllowed(db, issue.companyId, issue, req.actor);
       if (req.body.expectedStatuses.includes("blocked") && !(await assertAgentMayLeaveBlocked(req, res, issue, "in_progress"))) return;
 
       // Reopen the closed isolated workspace only after the run-id gate passes. A
@@ -23008,6 +23249,15 @@ export function issueRoutes(
         const postCommitIssueActions: IssuePostCommitAction[] = [];
         try {
           txResult = await db.transaction(async (tx) => {
+            if (actor.actorType === "agent") {
+              await assertLowTrustTaskWriteAllowed(
+                tx,
+                currentIssue.companyId,
+                currentIssue,
+                req.actor,
+                { lockForUpdate: true },
+              );
+            }
             const insertedComment = await svc.addComment(
               id,
               req.body.body,
@@ -23141,7 +23391,19 @@ export function issueRoutes(
             dbOrTx,
           );
         const needsFastResponse = actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status);
-        comment = needsFastResponse || swarmRequested ? await db.transaction(async tx => {
+        const lowTrustAgentComment =
+          actor.actorType === "agent" &&
+          (await isActorLowTrustReview(db, currentIssue.companyId, req.actor));
+        comment = needsFastResponse || swarmRequested || lowTrustAgentComment ? await db.transaction(async tx => {
+          if (lowTrustAgentComment) {
+            await assertLowTrustTaskWriteAllowed(
+              tx,
+              currentIssue.companyId,
+              currentIssue,
+              req.actor,
+              { lockForUpdate: true },
+            );
+          }
           const saved = await add(tx as unknown as Db);
           // The swarm request commits with its comment or not at all.
           if (swarmRequested && actor.actorType === "user") {

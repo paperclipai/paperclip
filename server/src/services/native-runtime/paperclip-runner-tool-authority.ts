@@ -4736,6 +4736,7 @@ export class PaperclipRunnerToolAuthority {
             this.binding.companyId,
             context.issue,
             { type: "agent", agentId: this.binding.agentId, runId: this.binding.runId },
+            { lockForUpdate: true },
           );
         }
         const isFilePreparation =

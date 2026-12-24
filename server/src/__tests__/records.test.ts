@@ -5023,10 +5023,17 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       .expect(403);
     expect(lockedPatch.body.code).toBe("low_trust_mixed_trust_db_write_blocked");
 
-    // Low-trust agent still retains read access
-    await request(app)
+    // Low-trust agent still retains read access, and hydrated effectivePermissions advertises writes as false
+    const lockedReadRec = await request(app)
       .get(`/api/companies/${companyId}/records/${intakeRec1Id}`)
       .set("authorization", `Bearer ${lowTrustToken}`)
       .expect(200);
+    expect(lockedReadRec.body.effectivePermissions).toEqual({
+      read: true,
+      create: false,
+      update: false,
+      delete: false,
+      manage_schema: false,
+    });
   });
 });

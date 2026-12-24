@@ -26,7 +26,7 @@ import { isUniqueViolation } from "../../db-errors.js";
 import {
   assertDatabasePermission,
   decodeRefParam,
-  evaluateEffectivePermissions,
+  evaluateEffectivePermissionsForActor,
   isUuid,
   loadDatabasePermissionRows,
   RecordGenerationConflictError,
@@ -963,7 +963,7 @@ export async function upsertRecord(
     // response hydration; nothing in this transaction changes the grants.
     const permRows = await loadDatabasePermissionRows(tx, companyId, database.id);
     if (actor) {
-      const effective = evaluateEffectivePermissions(actor, database, permRows);
+      const effective = await evaluateEffectivePermissionsForActor(tx, actor, database, permRows);
       if (!effective.create && !effective.update) {
         await assertDatabasePermission(tx, database, actor, "update", permRows);
       }

@@ -519,11 +519,16 @@ describe("IssueProperties privacy section", () => {
     expect(issuesApi.setVisibility).toHaveBeenCalledWith("issue-uuid-1", "private");
   });
 
-  it("shows Private visibility, compact access summary, Share…, and Make public (disabled for non-setters)", async () => {
+  it("shows Private visibility, compact access summary, Share…, and Make public for owners/admins", async () => {
     vi.mocked(authApi.getSession).mockResolvedValue({
-      user: { id: "user-viewer" },
-      session: { userId: "user-viewer" },
+      user: { id: "user-owner" },
+      session: { userId: "user-owner" },
     } as Awaited<ReturnType<typeof authApi.getSession>>);
+    vi.mocked(accessApi.getCurrentBoardAccess).mockResolvedValue({
+      source: "session",
+      isInstanceAdmin: false,
+      memberships: [{ companyId: "company-1", status: "active", membershipRole: "owner" }],
+    } as unknown as Awaited<ReturnType<typeof accessApi.getCurrentBoardAccess>>);
     vi.mocked(accessApi.listUserDirectory).mockResolvedValue({
       users: [
         {
@@ -581,6 +586,76 @@ describe("IssueProperties privacy section", () => {
       (b) => b.textContent?.includes("Make public"),
     ) as HTMLButtonElement;
     expect(makePublicBtn).toBeDefined();
+    expect(makePublicBtn.disabled).toBe(false);
+  });
+
+  it("disables Share… and Make public and skips grants/constraints queries for non-setters", async () => {
+    vi.mocked(authApi.getSession).mockResolvedValue({
+      user: { id: "user-viewer" },
+      session: { userId: "user-viewer" },
+    } as Awaited<ReturnType<typeof authApi.getSession>>);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <IssueProperties
+              issue={makeIssue({ visibility: "private", responsibleUserId: "user-owner" })}
+              onUpdate={vi.fn()}
+              sidePanelContentOnly
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(issuesApi.listAccessGrants).not.toHaveBeenCalled();
+    expect(issuesApi.privacyConstraints).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-testid="issue-privacy-access-summary"]')).toBeNull();
+    expect(container.querySelector('[data-testid="issue-privacy-access-restricted"]')).not.toBeNull();
+
+    const section = container.querySelector('[data-testid="issue-privacy-section"]');
+    const shareBtn = Array.from(section?.querySelectorAll("button") ?? []).find(
+      (b) => b.textContent?.includes("Share…"),
+    ) as HTMLButtonElement;
+    expect(shareBtn.disabled).toBe(true);
+
+    const makePublicBtn = Array.from(section?.querySelectorAll("button") ?? []).find(
+      (b) => b.textContent?.includes("Make public"),
+    ) as HTMLButtonElement;
     expect(makePublicBtn.disabled).toBe(true);
+  });
+
+  it("renders an explicit unavailable state when access grants fail to load for a manager", async () => {
+    vi.mocked(authApi.getSession).mockResolvedValue({
+      user: { id: "user-owner" },
+      session: { userId: "user-owner" },
+    } as Awaited<ReturnType<typeof authApi.getSession>>);
+    vi.mocked(accessApi.getCurrentBoardAccess).mockResolvedValue({
+      source: "session",
+      isInstanceAdmin: false,
+      memberships: [{ companyId: "company-1", status: "active", membershipRole: "owner" }],
+    } as unknown as Awaited<ReturnType<typeof accessApi.getCurrentBoardAccess>>);
+    vi.mocked(issuesApi.listAccessGrants).mockRejectedValue(new Error("500"));
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <IssueProperties
+              issue={makeIssue({ visibility: "private", responsibleUserId: "user-owner" })}
+              onUpdate={vi.fn()}
+              sidePanelContentOnly
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(container.querySelector('[data-testid="issue-privacy-access-summary"]')).toBeNull();
+    const unavailable = container.querySelector('[data-testid="issue-privacy-access-unavailable"]');
+    expect(unavailable?.textContent).toContain("Access list unavailable");
   });
 });

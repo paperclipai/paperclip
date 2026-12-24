@@ -68,7 +68,9 @@ export function MakePublicAlertDialog({
 
   const affectedLowTrustNames = [
     ...(assignedLowTrustAgent ? [assignedLowTrustAgent.name] : []),
-    ...descendantLowTrustAssignees.map((entry) => entry.agentName),
+    ...(cascadePrivateSubtasks
+      ? descendantLowTrustAssignees.map((entry) => entry.agentName)
+      : []),
   ];
   const hasLowTrustImpact = affectedLowTrustNames.length > 0;
 

@@ -152,9 +152,10 @@ describe("Make public & Share sheet Phase 1 privacy warnings and opt-ins", () =>
     const dialog = document.body.querySelector('[role="alertdialog"]')!;
     expect(dialog).not.toBeNull();
 
-    const lowTrustWarning = dialog.querySelector('[data-testid="make-public-low-trust-warning"]');
-    expect(lowTrustWarning?.textContent).toContain("TriageBot and ReviewBot");
-    expect(lowTrustWarning?.textContent).toContain("automatically unassign");
+    const lowTrustWarningBeforeCascade = dialog.querySelector('[data-testid="make-public-low-trust-warning"]');
+    expect(lowTrustWarningBeforeCascade?.textContent).toContain("TriageBot");
+    expect(lowTrustWarningBeforeCascade?.textContent).not.toContain("ReviewBot");
+    expect(lowTrustWarningBeforeCascade?.textContent).toContain("automatically unassign");
 
     const linkedDbWarning = dialog.querySelector('[data-testid="make-public-linked-databases-warning"]');
     expect(linkedDbWarning?.textContent).toContain("Security Reports");
@@ -167,6 +168,9 @@ describe("Make public & Share sheet Phase 1 privacy warnings and opt-ins", () =>
 
     flushSync(() => cascadeCheckbox.click());
     await settle();
+
+    const lowTrustWarningAfterCascade = dialog.querySelector('[data-testid="make-public-low-trust-warning"]');
+    expect(lowTrustWarningAfterCascade?.textContent).toContain("TriageBot and ReviewBot");
 
     const confirm = [...dialog.querySelectorAll("button")].find(
       (button) => button.textContent === "Make public",

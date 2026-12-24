@@ -217,8 +217,8 @@ export function evaluateLowTrustRecordDatabasePermissions(
     return { read: false, create: false, update: false, delete: false, manage_schema: false };
   }
   const writesBlocked =
-    (options?.accessMode !== undefined && options.accessMode !== "restricted") ||
-    Boolean(options?.hasStandardTrustReaders);
+    options?.accessMode !== "restricted" ||
+    options?.hasStandardTrustReaders !== false;
   return {
     read: directAgentRow.canRead,
     create: writesBlocked ? false : directAgentRow.canCreate,

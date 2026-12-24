@@ -107,7 +107,7 @@ async function createApp(db: Db, actor: Express.Request["actor"]) {
   });
   app.use("/api", issueRoutes(db, {} as any));
   app.use("/api", projectRoutes(db));
-  app.use("/api", headlessChannelsSchemasRoutes(db, "authenticated"));
+  app.use("/api", headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }));
   app.use(errorHandler);
   return app;
 }

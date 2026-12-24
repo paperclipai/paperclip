@@ -30,7 +30,7 @@ import {
 import { createConcurrencyLimiter } from "../attention-summary-enrichment.js";
 import { enrichColumnRows } from "./columns.js";
 import {
-  evaluateEffectivePermissions,
+  evaluateEffectivePermissionsForActor,
   mapDocumentSummary,
   type RecordServiceActor,
 } from "./common.js";
@@ -136,12 +136,14 @@ export async function batchHydrateRecords(
   }
 
   const effectivePermsByDbId = new Map<string, Record<RecordPermissionAction, boolean>>();
-  for (const [dbId, dbRow] of dbRowById.entries()) {
-    effectivePermsByDbId.set(
-      dbId,
-      evaluateEffectivePermissions(actor, dbRow, permsByDbId.get(dbId) ?? []),
-    );
-  }
+  await Promise.all(
+    [...dbRowById.entries()].map(async ([dbId, dbRow]) => {
+      effectivePermsByDbId.set(
+        dbId,
+        await evaluateEffectivePermissionsForActor(db, actor, dbRow, permsByDbId.get(dbId) ?? []),
+      );
+    }),
+  );
 
   const readableRecordRows: CompanyRecordRow[] = [];
   const redactedRecordIds: string[] = [];

@@ -1,10 +1,12 @@
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  activityLog,
   agents,
+  channelAccessMembers,
+  channels,
   documentAnnotationComments,
   documents,
-  heartbeatRuns,
   issueAccessGrants,
   issueComments,
   issueDocuments,
@@ -14,7 +16,6 @@ import {
   projects,
 } from "@paperclipai/db";
 import { forbidden } from "../errors.js";
-import { logActivity } from "./activity-log.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 
 /** Query/transaction surface needed by low-trust privacy checks. */
@@ -55,6 +56,7 @@ export interface LowTrustIssueTarget {
   privacyRootIssueId?: string | null;
   privacyParentIssueId?: string | null;
   projectId?: string | null;
+  channelId?: string | null;
   assigneeAgentId?: string | null;
   executionPolicy?: unknown;
 }
@@ -65,6 +67,7 @@ export interface LowTrustTaskCreationInput {
   assigneeAgentId?: string | null;
   parentId?: string | null;
   projectId?: string | null;
+  channelId?: string | null;
   executionPolicy?: unknown;
 }
 
@@ -73,6 +76,7 @@ export interface LowTrustTaskUpdateInput {
   assigneeAgentId?: string | null;
   parentId?: string | null;
   projectId?: string | null;
+  channelId?: string | null;
 }
 
 export interface LowTrustSubtreeAssignee {
@@ -107,7 +111,7 @@ export async function areAgentsPositivelyLowTrust(
 ): Promise<Map<string, boolean>> {
   const uniqueIds = [...new Set(agentIds.filter((id): id is string => Boolean(id)))];
   const result = new Map<string, boolean>();
-  if (uniqueIds.length === 0) return result;
+  if (uniqueIds.length === 0 || typeof db?.select !== "function") return result;
 
   const rows = await db
     .select({
@@ -141,91 +145,25 @@ export async function isAgentPositivelyLowTrust(
 }
 
 /**
- * Resolves whether the acting principal is running under `low_trust_review`.
- * Non-agent actors return `false`. Invalid/denied trust policies fail closed with 403.
+ * Resolves whether the acting principal is a `low_trust_review` agent.
+ * Uses the agent's own trust policy (`isAgentPositivelyLowTrust`) so that
+ * writer classification is consistent with reader classification and a
+ * standard-trust agent running under an issue/run containment policy never
+ * deadlocks against itself as a standard-trust reader.
  */
 export async function isActorLowTrustReview(
   db: LowTrustPrivacyDb,
   companyId: string,
   actor: LowTrustPrivacyActor | null | undefined,
-  context?: {
+  _context?: {
     issue?: { companyId?: string | null; projectId?: string | null; executionPolicy?: unknown } | null;
     projectId?: string | null;
   },
 ): Promise<boolean> {
-  if (!actor || actor.type !== "agent" || !actor.agentId) return false;
-
-  const projectId = context?.projectId ?? context?.issue?.projectId ?? null;
-  const [agent, run, project] = await Promise.all([
-    db
-      .select({
-        id: agents.id,
-        companyId: agents.companyId,
-        permissions: agents.permissions,
-      })
-      .from(agents)
-      .where(and(eq(agents.id, actor.agentId), eq(agents.companyId, companyId)))
-      .then((rows) => rows[0] ?? null),
-    actor.runId
-      ? db
-          .select({
-            id: heartbeatRuns.id,
-            agentId: heartbeatRuns.agentId,
-            companyId: heartbeatRuns.companyId,
-            contextSnapshot: heartbeatRuns.contextSnapshot,
-          })
-          .from(heartbeatRuns)
-          .where(and(eq(heartbeatRuns.id, actor.runId), eq(heartbeatRuns.companyId, companyId)))
-          .then((rows) => rows[0] ?? null)
-      : Promise.resolve(null),
-    projectId
-      ? db
-          .select({
-            id: projects.id,
-            companyId: projects.companyId,
-            executionWorkspacePolicy: projects.executionWorkspacePolicy,
-          })
-          .from(projects)
-          .where(and(eq(projects.id, projectId), eq(projects.companyId, companyId)))
-          .then((rows) => rows[0] ?? null)
-      : Promise.resolve(null),
-  ]);
-
-  if (!agent) return false;
-
-  const runContext =
-    run?.agentId === agent.id &&
-    run.contextSnapshot &&
-    typeof run.contextSnapshot === "object" &&
-    !Array.isArray(run.contextSnapshot)
-      ? (run.contextSnapshot as Record<string, unknown>)
-      : null;
-  const runExecutionPolicy =
-    runContext?.executionPolicy &&
-    typeof runContext.executionPolicy === "object" &&
-    !Array.isArray(runContext.executionPolicy)
-      ? (runContext.executionPolicy as Record<string, unknown>)
-      : null;
-
-  const resolution = resolveCoreTrustPreset({
-    companyId,
-    agent,
-    project,
-    issue: context?.issue
-      ? {
-          companyId: context.issue.companyId ?? companyId,
-          executionPolicy: context.issue.executionPolicy,
-        }
-      : null,
-    run: runExecutionPolicy ? { companyId, executionPolicy: runExecutionPolicy } : null,
-  });
-
-  if (resolution.kind === "low_trust_review") return true;
-  if (resolution.kind === "denied") {
-    if (resolution.reason === "missing_low_trust_boundary_scope") return true;
-    throw forbidden(resolution.detail);
+  if (!actor || actor.type !== "agent" || !actor.agentId || typeof db?.select !== "function") {
+    return false;
   }
-  return false;
+  return isAgentPositivelyLowTrust(db, companyId, actor.agentId);
 }
 
 /**
@@ -254,6 +192,7 @@ export async function findStandardTrustAgentReadersForIssue(
     .select({
       id: issues.id,
       projectId: issues.projectId,
+      channelId: issues.channelId,
       assigneeAgentId: issues.assigneeAgentId,
     })
     .from(issues)
@@ -273,6 +212,7 @@ export async function findStandardTrustAgentReadersForIssue(
             where p.visibility = 'private'
                or p.privacy_root_issue_id is not null
                or exists (select 1 from projects pp where pp.id = p.project_id and pp.visibility = 'private')
+               or exists (select 1 from channels ch where ch.id = p.channel_id and ch.company_id = p.company_id and ch.visibility = 'private')
           )
           select id from ancestry
         )`,
@@ -289,7 +229,7 @@ export async function findStandardTrustAgentReadersForIssue(
     candidateAgentIds.add(issue.assigneeAgentId);
   }
   for (const row of ancestry) {
-    if (row.id === issue.id && row.assigneeAgentId) {
+    if (row.assigneeAgentId) {
       candidateAgentIds.add(row.assigneeAgentId);
     }
   }
@@ -300,8 +240,14 @@ export async function findStandardTrustAgentReadersForIssue(
       ...ancestry.flatMap((row) => (row.projectId ? [row.projectId] : [])),
     ]),
   ];
+  const privateChannelIds = [
+    ...new Set([
+      ...(issue.channelId ? [issue.channelId] : []),
+      ...ancestry.flatMap((row) => (row.channelId ? [row.channelId] : [])),
+    ]),
+  ];
 
-  const [grantRows, projectMemberRows] = await Promise.all([
+  const [grantRows, projectMemberRows, privateChannelRows, channelMemberRows] = await Promise.all([
     db
       .select({ subjectId: issueAccessGrants.subjectId })
       .from(issueAccessGrants)
@@ -332,10 +278,46 @@ export async function findStandardTrustAgentReadersForIssue(
             ),
           )
       : Promise.resolve([]),
+    privateChannelIds.length > 0
+      ? db
+          .select({ createdByAgentId: channels.createdByAgentId })
+          .from(channels)
+          .where(
+            and(
+              eq(channels.companyId, companyId),
+              inArray(channels.id, privateChannelIds),
+              eq(channels.visibility, "private"),
+            ),
+          )
+      : Promise.resolve([]),
+    privateChannelIds.length > 0
+      ? db
+          .select({ subjectId: channelAccessMembers.subjectId })
+          .from(channelAccessMembers)
+          .innerJoin(
+            channels,
+            and(
+              eq(channels.id, channelAccessMembers.channelId),
+              eq(channels.companyId, companyId),
+              eq(channels.visibility, "private"),
+            ),
+          )
+          .where(
+            and(
+              eq(channelAccessMembers.companyId, companyId),
+              inArray(channelAccessMembers.channelId, privateChannelIds),
+              eq(channelAccessMembers.subjectType, "agent"),
+            ),
+          )
+      : Promise.resolve([]),
   ]);
 
   for (const row of grantRows) candidateAgentIds.add(row.subjectId);
   for (const row of projectMemberRows) candidateAgentIds.add(row.subjectId);
+  for (const row of privateChannelRows) {
+    if (row.createdByAgentId) candidateAgentIds.add(row.createdByAgentId);
+  }
+  for (const row of channelMemberRows) candidateAgentIds.add(row.subjectId);
 
   if (candidateAgentIds.size === 0) return [];
 
@@ -375,6 +357,46 @@ export async function findStandardTrustAgentMembersForPrivateProject(
   return agentIds.filter((agentId) => !lowTrustMap.get(agentId));
 }
 
+export async function findStandardTrustAgentMembersForPrivateChannel(
+  db: LowTrustPrivacyDb,
+  companyId: string,
+  channelId: string,
+): Promise<string[]> {
+  const [channel] = await db
+    .select({
+      id: channels.id,
+      visibility: channels.visibility,
+      createdByAgentId: channels.createdByAgentId,
+    })
+    .from(channels)
+    .where(and(eq(channels.id, channelId), eq(channels.companyId, companyId)))
+    .limit(1);
+
+  if (!channel || channel.visibility !== "private") return [];
+
+  const memberRows = await db
+    .select({ subjectId: channelAccessMembers.subjectId })
+    .from(channelAccessMembers)
+    .where(
+      and(
+        eq(channelAccessMembers.companyId, companyId),
+        eq(channelAccessMembers.channelId, channel.id),
+        eq(channelAccessMembers.subjectType, "agent"),
+      ),
+    );
+
+  const agentIds = [
+    ...new Set([
+      ...(channel.createdByAgentId ? [channel.createdByAgentId] : []),
+      ...memberRows.map((row) => row.subjectId),
+    ]),
+  ];
+  if (agentIds.length === 0) return [];
+
+  const lowTrustMap = await areAgentsPositivelyLowTrust(db, companyId, agentIds);
+  return agentIds.filter((agentId) => !lowTrustMap.get(agentId));
+}
+
 /**
  * When the actor is a `low_trust_review` agent, re-checks live DB state for the
  * target task and throws 403 (`low_trust_mixed_trust_write_blocked`) if the task
@@ -385,11 +407,12 @@ export async function assertLowTrustTaskWriteAllowed(
   companyId: string,
   issue: LowTrustIssueTarget,
   actor: LowTrustPrivacyActor | null | undefined,
+  options?: { lockForUpdate?: boolean },
 ): Promise<void> {
   const isLowTrust = await isActorLowTrustReview(db, companyId, actor, { issue });
   if (!isLowTrust) return;
 
-  const [liveIssue] = await db
+  const liveQuery = db
     .select({
       id: issues.id,
       companyId: issues.companyId,
@@ -399,12 +422,13 @@ export async function assertLowTrustTaskWriteAllowed(
       privacyRootIssueId: issues.privacyRootIssueId,
       privacyParentIssueId: issues.privacyParentIssueId,
       projectId: issues.projectId,
+      channelId: issues.channelId,
       assigneeAgentId: issues.assigneeAgentId,
       executionPolicy: issues.executionPolicy,
     })
     .from(issues)
-    .where(and(eq(issues.id, issue.id), eq(issues.companyId, companyId)))
-    .limit(1);
+    .where(and(eq(issues.id, issue.id), eq(issues.companyId, companyId)));
+  const [liveIssue] = options?.lockForUpdate ? await liveQuery.for("update") : await liveQuery;
 
   if (!liveIssue) return;
 
@@ -491,6 +515,20 @@ export async function assertLowTrustTaskCreationAllowed(
     }
   }
 
+  if (input.channelId) {
+    const standardChannelMembers = await findStandardTrustAgentMembersForPrivateChannel(
+      db,
+      companyId,
+      input.channelId,
+    );
+    if (standardChannelMembers.length > 0) {
+      throw forbidden(
+        "Low-trust agents cannot create tasks in a private channel readable by standard-trust agents.",
+        { code: LOW_TRUST_MIXED_TRUST_WRITE_BLOCKED_CODE, channelId: input.channelId },
+      );
+    }
+  }
+
   return { visibility: "private" };
 }
 
@@ -566,6 +604,20 @@ export async function assertLowTrustTaskUpdateAllowed(
       );
     }
   }
+
+  if (patch.channelId && patch.channelId !== existing.channelId) {
+    const standardChannelMembers = await findStandardTrustAgentMembersForPrivateChannel(
+      db,
+      companyId,
+      patch.channelId,
+    );
+    if (standardChannelMembers.length > 0) {
+      throw forbidden(
+        "Low-trust agents cannot move tasks into a private channel readable by standard-trust agents.",
+        { code: LOW_TRUST_MIXED_TRUST_WRITE_BLOCKED_CODE, issueId: existing.id, channelId: patch.channelId },
+      );
+    }
+  }
 }
 
 /**
@@ -585,6 +637,7 @@ export async function findPrivateDescendantsInSubtree(
       privacyParentIssueId: issues.privacyParentIssueId,
       parentId: issues.parentId,
       projectId: issues.projectId,
+      channelId: issues.channelId,
       status: issues.status,
       assigneeAgentId: issues.assigneeAgentId,
       assigneeUserId: issues.assigneeUserId,
@@ -612,6 +665,44 @@ export async function findPrivateDescendantsInSubtree(
         )`,
       ),
     );
+}
+
+/**
+ * Finds all issue IDs directly in `projectIds` plus all of their private descendants
+ * (including descendants moved to another or null project).
+ */
+export async function findPrivateSubtreeIssueIdsForProjects(
+  db: LowTrustPrivacyDb,
+  companyId: string,
+  projectIds: readonly string[],
+): Promise<string[]> {
+  const uniqueProjectIds = [...new Set(projectIds.filter((id): id is string => Boolean(id)))];
+  if (uniqueProjectIds.length === 0) return [];
+  const rows = await db
+    .select({ id: issues.id })
+    .from(issues)
+    .where(
+      inArray(
+        issues.id,
+        sql`(
+          with recursive descendants as (
+            select i.id
+            from issues i
+            where i.company_id = ${companyId}
+              and i.project_id in (${sql.join(uniqueProjectIds.map((id) => sql`${id}`), sql`, `)})
+            union
+            select i.id
+            from issues i
+            join descendants p
+              on i.privacy_parent_issue_id = p.id or i.parent_id = p.id
+            where i.company_id = ${companyId}
+              and (i.visibility = 'private' or i.privacy_root_issue_id is not null)
+          )
+          select id from descendants
+        )`,
+      ),
+    );
+  return rows.map((row) => row.id);
 }
 
 /**
@@ -690,8 +781,10 @@ export async function findLowTrustAssigneesInSubtree(
 }
 
 /**
- * Auto-unassigns positively low-trust assignees on the given issues within a transaction,
- * increments `statusVersion`, and logs `issue.low_trust_auto_unassigned` activity.
+ * Auto-unassigns positively low-trust assignees on the given issues within a transaction:
+ * locks candidate rows `FOR UPDATE`, clears execution/checkout lock fields, moves any
+ * `in_progress` task to `todo`, increments `statusVersion`, and batch-inserts
+ * `issue.low_trust_auto_unassigned` activity rows in a single statement.
  */
 export async function autoUnassignLowTrustAssignees(
   tx: LowTrustPrivacyDb,
@@ -705,13 +798,15 @@ export async function autoUnassignLowTrustAssignees(
   const candidateIssues = await tx
     .select({
       id: issues.id,
+      status: issues.status,
       assigneeAgentId: issues.assigneeAgentId,
     })
     .from(issues)
-    .where(and(eq(issues.companyId, companyId), inArray(issues.id, uniqueIssueIds)));
+    .where(and(eq(issues.companyId, companyId), inArray(issues.id, uniqueIssueIds)))
+    .for("update");
 
   const assignedIssues = candidateIssues.filter(
-    (row): row is { id: string; assigneeAgentId: string } => Boolean(row.assigneeAgentId),
+    (row): row is { id: string; status: string; assigneeAgentId: string } => Boolean(row.assigneeAgentId),
   );
   if (assignedIssues.length === 0) return [];
 
@@ -724,18 +819,31 @@ export async function autoUnassignLowTrustAssignees(
   if (toUnassign.length === 0) return [];
 
   const targetIds = toUnassign.map((row) => row.id);
+  const targetAgentIds = [...new Set(toUnassign.map((row) => row.assigneeAgentId))];
   const now = new Date();
   await tx
     .update(issues)
     .set({
       assigneeAgentId: null,
+      checkoutRunId: null,
+      executionRunId: null,
+      executionAgentNameKey: null,
+      executionLockedAt: null,
+      status: sql`case when ${issues.status} = 'in_progress' then 'todo' else ${issues.status} end`,
       statusVersion: sql`${issues.statusVersion} + 1`,
       updatedAt: now,
     })
-    .where(and(eq(issues.companyId, companyId), inArray(issues.id, targetIds)));
+    .where(
+      and(
+        eq(issues.companyId, companyId),
+        inArray(issues.id, targetIds),
+        inArray(issues.assigneeAgentId, targetAgentIds),
+      ),
+    );
 
-  for (const row of toUnassign) {
-    await logActivity(tx, {
+  const reason = actor.reason ?? "mixed_trust_boundary";
+  await tx.insert(activityLog).values(
+    toUnassign.map((row) => ({
       companyId,
       actorType: actor.actorType,
       actorId: actor.actorId,
@@ -745,13 +853,13 @@ export async function autoUnassignLowTrustAssignees(
       action: "issue.low_trust_auto_unassigned",
       entityType: "issue",
       entityId: row.id,
-      issueId: row.id,
       details: {
         previousAssigneeAgentId: row.assigneeAgentId,
-        reason: actor.reason ?? "mixed_trust_boundary",
+        ...(row.status === "in_progress" ? { previousStatus: "in_progress", status: "todo" } : {}),
+        reason,
       },
-    });
-  }
+    })),
+  );
 
   return toUnassign.map((row) => ({
     issueId: row.id,
@@ -775,7 +883,10 @@ export async function promoteQuarantinedSourceTrustForIssues(
 
   const now = new Date();
   const promotedAt = now.toISOString();
-  const promotedByActorType = actor.actorType === "user" ? "user" : "user";
+  const promotedByActorType =
+    actor.actorType === "user" || actor.actorType === "agent" || actor.actorType === "system"
+      ? actor.actorType
+      : "user";
   const promotedByActorId = actor.actorId ?? null;
   const patchJson = JSON.stringify({
     disposition: "promoted",

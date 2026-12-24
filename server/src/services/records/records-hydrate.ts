@@ -41,6 +41,7 @@ import {
   assertDatabasePermission,
   decodeRefParam,
   evaluateEffectivePermissions,
+  evaluateEffectivePermissionsForActor,
   isUuid,
   loadDatabasePermissionRows,
   mapDocumentSummary,
@@ -446,9 +447,11 @@ export async function hydrateCompanyRecordDetailInTx(params: {
 
   const effectivePermissions =
     database.accessMode && permRows
-      ? evaluateEffectivePermissions(
+      ? await evaluateEffectivePermissionsForActor(
+          tx,
           actor,
           {
+            companyId,
             accessMode: database.accessMode,
             createdByUserId: database.createdByUserId ?? null,
           },

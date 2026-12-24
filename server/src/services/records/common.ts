@@ -939,6 +939,26 @@ export async function computeLowTrustWriteLockWarning(
   };
 }
 
+export async function evaluateEffectivePermissionsForActor(
+  tx: DbOrTx,
+  actor: RecordServiceActor | undefined,
+  database: Pick<RecordDatabaseRow, "companyId" | "accessMode" | "createdByUserId">,
+  permissionRows: readonly EvaluableRecordDatabasePermission[],
+): Promise<Record<RecordPermissionAction, boolean>> {
+  if (!isLowTrustRecordActor(actor)) {
+    return evaluateEffectivePermissions(actor, database, permissionRows);
+  }
+  const hasStandardTrustReaders = await hasStandardTrustAgentReaderOnDatabase(
+    tx,
+    database.companyId,
+    database,
+    permissionRows,
+  );
+  return evaluateEffectivePermissions(actor, database, permissionRows, {
+    hasStandardTrustReaders,
+  });
+}
+
 export async function assertDatabasePermission(
   tx: DbOrTx,
   database: RecordDatabaseRow,
@@ -949,7 +969,10 @@ export async function assertDatabasePermission(
   const rows =
     preloadedRows ?? (await loadDatabasePermissionRows(tx, database.companyId, database.id));
   if (isLowTrustRecordActor(actor)) {
-    const directEffective = evaluateLowTrustRecordDatabasePermissions(actor!, rows);
+    const directEffective = evaluateLowTrustRecordDatabasePermissions(actor!, rows, {
+      accessMode: "restricted",
+      hasStandardTrustReaders: false,
+    });
     const hasStandardTrustReaders = await hasStandardTrustAgentReaderOnDatabase(
       tx,
       database.companyId,
@@ -1107,12 +1130,10 @@ export async function putPermissionsForDatabase(
       accessMode: nextAccessMode,
       updatedAt: now,
     };
-    const effective = evaluateEffectivePermissions(actor, updatedDb, insertedRows);
-    const lowTrustWriteLockWarning = await computeLowTrustWriteLockWarning(
-      tx,
-      updatedDb,
-      insertedRows,
-    );
+    const [effective, lowTrustWriteLockWarning] = await Promise.all([
+      evaluateEffectivePermissionsForActor(tx, actor, updatedDb, insertedRows),
+      computeLowTrustWriteLockWarning(tx, updatedDb, insertedRows),
+    ]);
 
     return {
       databaseId: database.id,

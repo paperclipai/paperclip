@@ -58,8 +58,6 @@ export function IssuePrivacySection({
         ? accessApi.getCurrentBoardAccess()
         : Promise.resolve(undefined),
     enabled: Boolean(companyId),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
   });
 
   const canManage = canManageIssuePrivacy(issue, currentUserId ?? null, boardAccess);
@@ -67,10 +65,13 @@ export function IssuePrivacySection({
   const grantsQuery = useQuery({
     queryKey: queryKeys.issues.accessGrants(issue.id),
     queryFn: () => issuesApi.listAccessGrants(issue.id),
-    enabled: isPrivate && isPanelSurfaceVisible && typeof issuesApi.listAccessGrants === "function",
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
+    enabled:
+      canManage &&
+      isPrivate &&
+      isPanelSurfaceVisible &&
+      typeof issuesApi.listAccessGrants === "function",
   });
+  const grantsView = useQueryView(grantsQuery);
 
   const constraintsQuery = useQuery({
     queryKey: [
@@ -221,41 +222,76 @@ export function IssuePrivacySection({
 
             {isPrivate ? (
               <>
-                <div
-                  className="flex items-center gap-1.5 min-w-0 text-xs text-muted-foreground"
-                  data-testid="issue-privacy-access-summary"
-                >
-                  {summaryPrincipals.length > 0 ? (
-                    <div className="flex -space-x-1 shrink-0" aria-hidden="true">
-                      {summaryPrincipals.slice(0, 3).map((principal) => (
-                        <Avatar
-                          key={principal.key}
-                          size="sm"
-                          className="size-4 ring-1 ring-background"
-                        >
-                          {principal.avatarUrl ? (
-                            <AvatarImage src={principal.avatarUrl} alt="" />
-                          ) : null}
-                          <AvatarFallback className="text-(length:--text-nano)">
-                            {principal.initials ?? principal.displayName.slice(0, 2).toUpperCase()}
-                          </AvatarFallback>
-                        </Avatar>
-                      ))}
+                {canManage ? (
+                  grantsView.kind === "error" ? (
+                    <div
+                      className="flex items-center gap-1.5 min-w-0 text-xs text-destructive"
+                      data-testid="issue-privacy-access-unavailable"
+                    >
+                      <span className="truncate">Access list unavailable</span>
+                      <button
+                        type="button"
+                        className="shrink-0 underline underline-offset-2 hover:text-foreground"
+                        onClick={() => grantsView.retry()}
+                      >
+                        Retry
+                      </button>
                     </div>
-                  ) : null}
-                  <span className="truncate">{accessSummaryText}</span>
-                </div>
+                  ) : grantsView.kind === "loading" || grantsView.kind === "reconnecting" ? (
+                    <div
+                      className="text-xs text-muted-foreground"
+                      data-testid="issue-privacy-access-loading"
+                    >
+                      Loading access…
+                    </div>
+                  ) : (
+                    <div
+                      className="flex items-center gap-1.5 min-w-0 text-xs text-muted-foreground"
+                      data-testid="issue-privacy-access-summary"
+                    >
+                      {summaryPrincipals.length > 0 ? (
+                        <div className="flex -space-x-1 shrink-0" aria-hidden="true">
+                          {summaryPrincipals.slice(0, 3).map((principal) => (
+                            <Avatar
+                              key={principal.key}
+                              size="sm"
+                              className="size-4 ring-1 ring-background"
+                            >
+                              {principal.avatarUrl ? (
+                                <AvatarImage src={principal.avatarUrl} alt="" />
+                              ) : null}
+                              <AvatarFallback className="text-(length:--text-nano)">
+                                {principal.initials ?? principal.displayName.slice(0, 2).toUpperCase()}
+                              </AvatarFallback>
+                            </Avatar>
+                          ))}
+                        </div>
+                      ) : null}
+                      <span className="truncate">{accessSummaryText}</span>
+                    </div>
+                  )
+                ) : (
+                  <div
+                    className="text-xs text-muted-foreground"
+                    data-testid="issue-privacy-access-restricted"
+                  >
+                    Restricted to owner and invited members
+                  </div>
+                )}
 
                 <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="xs"
-                    onClick={() => setShareOpen(true)}
-                  >
-                    <Users className="h-3 w-3" aria-hidden="true" />
-                    Share…
-                  </Button>
+                  {withTooltip(
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      disabled={!canManage}
+                      onClick={() => setShareOpen(true)}
+                    >
+                      <Users className="h-3 w-3" aria-hidden="true" />
+                      Share…
+                    </Button>,
+                  )}
                   {withTooltip(
                     <Button
                       type="button"

@@ -16,7 +16,12 @@ import { Router, type Request, type Response } from "express";
 import type { Db } from "@paperclipai/db";
 import { agents, authUsers, companyMemberships, instanceUserRoles, issues, projectAccessMembers } from "@paperclipai/db";
 import { inArray } from "drizzle-orm";
-import { autoUnassignLowTrustAssignees, isAgentPositivelyLowTrust, promoteQuarantinedSourceTrustForIssues } from "../services/low-trust-privacy.js";
+import {
+  autoUnassignLowTrustAssignees,
+  findPrivateSubtreeIssueIdsForProjects,
+  isAgentPositivelyLowTrust,
+  promoteQuarantinedSourceTrustForIssues,
+} from "../services/low-trust-privacy.js";
 import {
   addProjectAccessMemberSchema,
   createProjectSchema,
@@ -705,23 +710,16 @@ export function projectRoutes(db: Db) {
         subjectId,
       });
       if (addingStandardTrustAgentToPrivateProject) {
-        const projectIssues = await tx
-          .select({ id: issues.id, assigneeAgentId: issues.assigneeAgentId })
-          .from(issues)
-          .where(
-            and(
-              eq(issues.companyId, project.companyId),
-              eq(issues.projectId, project.id),
-            ),
-          );
-        const assignedProjectIssueIds = projectIssues
-          .filter((row) => row.assigneeAgentId !== null)
-          .map((row) => row.id);
-        if (assignedProjectIssueIds.length > 0) {
+        const affectedIssueIds = await findPrivateSubtreeIssueIdsForProjects(
+          tx,
+          project.companyId,
+          [project.id],
+        );
+        if (affectedIssueIds.length > 0) {
           await autoUnassignLowTrustAssignees(
             tx,
             project.companyId,
-            assignedProjectIssueIds,
+            affectedIssueIds,
             {
               actorType: actor.actorType,
               actorId: actor.actorId,
@@ -731,12 +729,10 @@ export function projectRoutes(db: Db) {
               reason: "project_access_member_added",
             },
           );
-        }
-        if (projectIssues.length > 0) {
           await promoteQuarantinedSourceTrustForIssues(
             tx,
             project.companyId,
-            projectIssues.map((row) => row.id),
+            affectedIssueIds,
             { actorType: actor.actorType, actorId: actor.actorId },
           );
         }
