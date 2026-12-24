@@ -204,7 +204,7 @@ describeDatabase("createConnectionCredentialValidation caller secret authorizati
         memberships: [{ companyId, membershipRole: role, status: "active" }],
       },
       responsibleUserId: userId,
-      resource: { type: "connection_management", companyId },
+      resource: { type: "connection_management", companyId, operation: "connections:configure" },
       workContext: { runId: null, issueId: null, projectId: null },
       decision: {
         allowed: true,
@@ -236,7 +236,7 @@ describeDatabase("createConnectionCredentialValidation caller secret authorizati
         source: "agent_jwt",
       },
       responsibleUserId,
-      resource: { type: "connection_management", companyId },
+      resource: { type: "connection_management", companyId, operation: "connections:configure" },
       workContext: { runId: null, issueId: null, projectId: null },
       decision: {
         allowed: true,
