@@ -19224,6 +19224,115 @@ describe("native session bounded recovery", () => {
     },
   );
 
+  it.each([
+    {
+      label: "non-recoverable notification_transport_failed on local target",
+      pluginSandbox: false,
+      failure: new NativeProviderTerminalFailure(
+        "notification_transport_failed",
+        false,
+        "Notification transport failed closed: native_runner_process_exited: runnerd exited unexpectedly with code 1",
+      ),
+      expectExactResumeAllowed: false,
+    },
+    {
+      label: "recoverable runner exit on remote plugin sandbox target",
+      pluginSandbox: true,
+      failure: new Error("native_runner_process_exited: runnerd exited unexpectedly with code 1"),
+      expectExactResumeAllowed: false,
+    },
+    {
+      label: "recoverable runner exit on local non-plugin target",
+      pluginSandbox: false,
+      failure: new Error("native_runner_process_exited: runnerd exited unexpectedly with code 1"),
+      expectExactResumeAllowed: true,
+    },
+  ])("handles mid-turn runner exits cleanly (%s)", async ({ pluginSandbox, failure, expectExactResumeAllowed }) => {
+    const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    state.execute.mockReset().mockRejectedValueOnce(failure);
+    state.upsertRecoveryAction.mockReset().mockResolvedValue({});
+    const priorEvent = {
+      schema: "paperclip.prp.v1",
+      eventType: "turn.started",
+      runId: execution.binding.runId,
+      normalizedSessionId: execution.session.normalizedSessionId ?? `session-${execution.binding.runId}`,
+      sourceSeq: 1,
+      turnId: "turn-1",
+      payload: { origin: "provider" },
+    } as unknown as PrpEvent;
+    const db = leaseDb(
+      execution,
+      {},
+      {},
+      updates,
+      { sessionCheckpoint: { providerSessionId: "provider-existing", cursor: "13" } },
+      "running",
+      [priorEvent],
+    );
+    const updateIssue = vi.fn(async () => null);
+    const service = vi
+      .spyOn(issueServiceModule, "issueService")
+      .mockReturnValue({ update: updateIssue } as unknown as ReturnType<typeof issueServiceModule.issueService>);
+    try {
+      await expect(
+        executePaperclipNativeSession({
+          db,
+          execution,
+          runnerInstanceId: "runner",
+          ...(pluginSandbox
+            ? {
+                runnerExecutionTarget: {
+                  kind: "remote",
+                  transport: "sandbox",
+                  remoteCwd: ".",
+                  leaseId: "lease-1",
+                  runnerTask: async () => ({ kind: "status", taskId: "task-1", phase: "failed", executionStopped: true }),
+                  sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "task-1" },
+                } as never,
+              }
+            : {}),
+        }),
+      ).rejects.toThrow();
+
+      if (expectExactResumeAllowed) {
+        const retryUpdate = updates.find(
+          (entry) => entry.table === nativeRunFinalizations && entry.values.phase === "retryable_failure",
+        )?.values;
+        expect(retryUpdate).toMatchObject({
+          phase: "retryable_failure",
+          failureCode: "native_session_interrupted",
+          failureDetail: {
+            recoveryMode: "exact_checkpoint_resume",
+            recoverable: true,
+            originalFailureCode: "native_runner_process_exited",
+          },
+        });
+      } else {
+        const finalizationUpdate = updates.find(
+          (entry) => entry.table === nativeRunFinalizations && entry.values.phase === "terminal_failure",
+        )?.values;
+        expect(finalizationUpdate).toMatchObject({
+          phase: "terminal_failure",
+          failureCode: "native_runner_process_exited",
+          nextAttemptAt: null,
+          failureDetail: {
+            recoveryMode: "ambiguous_state",
+            recoverable: false,
+            originalFailureCode:
+              failure instanceof NativeProviderTerminalFailure
+                ? "notification_transport_failed"
+                : "native_runner_process_exited",
+            providerSessionEstablished: true,
+            checkpointExists: true,
+          },
+        });
+        expect(updates.some((entry) => entry.table === nativeRunFinalizations && entry.values.phase === "retryable_failure")).toBe(false);
+      }
+    } finally {
+      service.mockRestore();
+    }
+  });
+
   it("stops same-run retries when the execution provider proves task admission was rejected", () => {
     for (const prefix of ["", "runner_ingress_unavailable: runnerd exited unexpectedly with code 1: "]) {
       const code = nativeSessionFailureSourceCode(new Error(`${prefix}runner_task_admission_rejected: session_state_unavailable`));
