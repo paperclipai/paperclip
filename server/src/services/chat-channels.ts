@@ -4114,23 +4114,26 @@ return {
         liveInboundMessages.clear();
         const ownedDiscordGateways = [...discordGatewayOwnerships.values()];
         for (const ownership of ownedDiscordGateways) {
-          ownership.stopping = true;
           if (ownership.renewTimer) {
             clearInterval(ownership.renewTimer);
             ownership.renewTimer = null;
           }
         }
-        discordGatewayOwnerships.clear();
         await Promise.allSettled(
           ownedDiscordGateways
             .map((ownership) => ownership.renewal)
             .filter((renewal): renewal is Promise<void> => renewal !== null),
         );
-        await Promise.allSettled([...discordGatewayStopTasks]);
-        // Stop every provider runtime before releasing leader rows. This gives a
-        // standby an immediate takeover path without overlapping Gateway sockets.
+        // Stop every provider runtime before retiring local ownership state or
+        // releasing leader rows so in-flight checkpoints/admissions finish cleanly
+        // and no standby overlaps Gateway sockets.
         await runtime.shutdown();
         await Promise.allSettled([...runtimeInitializations.values()].map(initialization => initialization.promise));
+        for (const ownership of ownedDiscordGateways) {
+          ownership.stopping = true;
+        }
+        discordGatewayOwnerships.clear();
+        await Promise.allSettled([...discordGatewayStopTasks]);
         await slackRegistration.close();
         await Promise.all(
           ownedDiscordGateways.map((ownership) =>

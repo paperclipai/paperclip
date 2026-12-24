@@ -3274,6 +3274,8 @@ export class ChatSdkEndpointRuntime {
     if (this.shutdownCompleted) return;
     if (this.shutdownTask) return await this.shutdownTask;
     this.discordGatewayAbort?.abort();
+    const photonClose = this.photonReceiver?.close();
+    void photonClose?.catch(() => undefined);
     const task = (async () => {
       // Even a rejected initialization may have connected state or partially
       // initialized an adapter. Join it before disconnecting that ownership.
@@ -3281,7 +3283,7 @@ export class ChatSdkEndpointRuntime {
       await this.discordGatewayTask?.catch(() => undefined);
       this.discordGatewayAbort = null;
       const failures: unknown[] = [];
-      try { await this.photonReceiver?.close(); } catch (error) { failures.push(error); }
+      try { await (photonClose ?? this.photonReceiver?.close()); } catch (error) { failures.push(error); }
       try { await this.telegramPollingLoop?.stop(); } catch (error) { failures.push(error); }
       // Receiver admission has joined (including its failure path) before the
       // independently owned normal SDK/adapter teardown is attempted.

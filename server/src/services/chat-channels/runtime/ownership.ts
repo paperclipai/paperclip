@@ -302,7 +302,7 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
     if (ownership.renewal) return ownership.renewal;
     ownership.renewal = renewDiscordGatewayOwnership(ownership)
       .then((owned) => {
-        if (owned) return;
+        if (owned || options.isShuttingDown()) return;
         logger.warn(
           { endpointId: ownership.endpointId },
           "lost Discord Gateway ownership; stopping the local listener",

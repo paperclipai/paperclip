@@ -2623,4 +2623,34 @@ describe("iMessage Photon channel control plane", () => {
       "No task is active",
     );
   }, 30_000);
+  it("stops an in-flight Photon receiver catch-up checkpoint cleanly during service shutdown", async () => {
+    const t = await setup();
+    let releaseCatchUp!: () => void;
+    let catchUpEntered!: () => void;
+    const catchUpReady = new Promise<void>((resolve) => {
+      catchUpEntered = resolve;
+    });
+    const catchUpGate = new Promise<void>((resolve) => {
+      releaseCatchUp = resolve;
+    });
+    vi.spyOn(PhotonChatAdapter.prototype, "recoveryStream").mockImplementation(
+      () =>
+        new TypedEventStream(
+          (async function* () {
+            catchUpEntered();
+            await catchUpGate;
+            yield { type: "catchup.complete", headSequence: 0 } as const;
+          })(),
+          async () => {
+            releaseCatchUp();
+          },
+        ),
+    );
+    const restarted = await t.restart();
+    await catchUpReady;
+    const shutdownPromise = restarted.shutdown();
+    releaseCatchUp();
+    await expect(shutdownPromise).resolves.toBeUndefined();
+    expect((await t.service.get(t.endpoint.id)).status).not.toBe("attention");
+  }, 30_000);
 });
