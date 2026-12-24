@@ -3628,6 +3628,8 @@ describe("PaperclipControlPlanePort conformance", () => {
         parentId: parentIssueId,
         title: "Low-trust child task",
         status: "in_progress",
+        visibility: "private",
+        privacyRootIssueId: childIssueId,
         assigneeAgentId: lowTrustAgentId,
         workMode: "standard",
       },
@@ -3702,27 +3704,7 @@ describe("PaperclipControlPlanePort conformance", () => {
     const parentWakes = await db.select().from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.companyId, identity.companyId))
       .then((rows) => rows.filter((row) => row.payload?.issueId === parentIssueId));
-    expect(parentWakes).toHaveLength(1);
-    expect(parentWakes[0]).toMatchObject({
-      reason: "issue_children_completed",
-      payload: {
-        issueId: parentIssueId,
-        completedChildIssueId: childIssueId,
-        childIssueSummaries: [{
-          id: childIssueId,
-          title: "Low-trust child task",
-          status: "done",
-          summary: "[Quarantined low-trust output omitted from higher-trust agent context. A trusted reviewer can inspect and promote a sanitized artifact.]",
-        }],
-        _paperclipWakeContext: {
-          wakeReason: "issue_children_completed",
-          childIssueSummaries: [{
-            id: childIssueId,
-            summary: "[Quarantined low-trust output omitted from higher-trust agent context. A trusted reviewer can inspect and promote a sanitized artifact.]",
-          }],
-        },
-      },
-    });
+    expect(parentWakes).toHaveLength(0);
   });
 
   it("returns a rejected native completion review to the original agent with the reviewer reason", async () => {

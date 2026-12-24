@@ -51,7 +51,7 @@ import {
   evaluateAssigneeProjectStorageCompatibility,
   resolveEffectiveStorageProjectId,
 } from "./task-assignee-storage-compatibility.js";
-import { type AuthorizationActor, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
+import { type AuthorizationActor, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, issueReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
 import {
@@ -87,13 +87,6 @@ import {
   probeBlockedRootsFastPath,
 } from "./issue-blocker-attention-probe.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
-import {
-  isLowTrustQuarantined,
-  isPositivelyLowTrustReaderForIssue,
-  LOW_TRUST_QUARANTINED_BODY,
-  resolveActorSourceTrustForIssue,
-  resolveActorSourceTrustStateForIssue,
-} from "./source-trust.js";
 import {
   assertValidCreatedFromIssueId,
   createdFromIssueCondition,
@@ -11539,7 +11532,6 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       completedChildResult?: {
         issueId: string;
         summary: string | null;
-        sourceTrust?: typeof issueComments.$inferSelect.sourceTrust;
       } | null,
     ) => {
       const parent = await db
@@ -11550,8 +11542,6 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           assigneeAgentId: issues.assigneeAgentId,
           status: issues.status,
           companyId: issues.companyId,
-          projectId: issues.projectId,
-          executionPolicy: issues.executionPolicy,
         })
         .from(issues)
         .where(eq(issues.id, parentIssueId))
@@ -11560,6 +11550,12 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           (parent.status === "done" && parent.originKind !== "onboarding_first_task")) {
         return null;
       }
+
+      const parentAssigneeReadCondition = await issueReadSqlCondition(db, {
+        type: "agent",
+        agentId: parent.assigneeAgentId,
+        companyId: parent.companyId,
+      });
 
       const children = await db
         .select({
@@ -11572,19 +11568,23 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           assigneeAgentId: issues.assigneeAgentId,
           assigneeUserId: issues.assigneeUserId,
           updatedAt: issues.updatedAt,
-          projectId: issues.projectId,
-          executionPolicy: issues.executionPolicy,
-          sourceTrust: issues.sourceTrust,
         })
         .from(issues)
         .where(
           and(
             eq(issues.companyId, parent.companyId),
             eq(issues.parentId, parentIssueId),
+            parentAssigneeReadCondition,
           ),
         )
         .orderBy(asc(issues.issueNumber), asc(issues.createdAt));
       if (children.length === 0) return null;
+      if (
+        completedChildResult?.issueId &&
+        !children.some((child) => child.id === completedChildResult.issueId)
+      ) {
+        return null;
+      }
       if (
         !children.every(
           (child) => child.status === "done" || child.status === "cancelled",
@@ -11602,7 +11602,6 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
                 issueId: issueComments.issueId,
                 body: issueComments.body,
                 createdAt: issueComments.createdAt,
-                sourceTrust: issueComments.sourceTrust,
               })
               .from(issueComments)
               .where(
@@ -11614,82 +11613,12 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
               )
               .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
           : [];
-      const latestCommentByIssueId = new Map<
-        string,
-        { body: string; sourceTrust: typeof issueComments.$inferSelect.sourceTrust }
-      >();
+      const latestCommentByIssueId = new Map<string, string>();
       for (const comment of commentRows) {
         if (!latestCommentByIssueId.has(comment.issueId)) {
-          latestCommentByIssueId.set(comment.issueId, {
-            body: comment.body,
-            sourceTrust: comment.sourceTrust ?? null,
-          });
+          latestCommentByIssueId.set(comment.issueId, comment.body);
         }
       }
-
-      const completedChild = completedChildResult
-        ? summarizedChildren.find((child) => child.id === completedChildResult.issueId) ?? null
-        : null;
-      const needsCompletedChildTrustCheck = Boolean(
-        completedChild &&
-          completedChildResult?.summary &&
-          completedChildResult.sourceTrust === undefined &&
-          (completedChild.assigneeAgentId || completedChild.executionPolicy),
-      );
-      const hasAnyPotentialLowTrustSummary =
-        needsCompletedChildTrustCheck ||
-        summarizedChildren.some((child) => {
-          const latestComment = latestCommentByIssueId.get(child.id);
-          return (
-            isLowTrustQuarantined(child.sourceTrust) ||
-            isLowTrustQuarantined(latestComment?.sourceTrust) ||
-            (child.id === completedChildResult?.issueId &&
-              isLowTrustQuarantined(completedChildResult.sourceTrust))
-          );
-        });
-
-      const [parentIsLowTrustReader, completedChildTrustState] = hasAnyPotentialLowTrustSummary
-        ? await Promise.all([
-            isPositivelyLowTrustReaderForIssue({
-              db,
-              issue: {
-                id: parent.id,
-                companyId: parent.companyId,
-                projectId: parent.projectId,
-                executionPolicy: parent.executionPolicy,
-              },
-              actor: {
-                actorType: "agent",
-                actorId: parent.assigneeAgentId,
-                agentId: parent.assigneeAgentId,
-                runId: null,
-              },
-            }).catch(() => false),
-            needsCompletedChildTrustCheck && completedChild?.assigneeAgentId
-              ? resolveActorSourceTrustStateForIssue({
-                  db,
-                  issue: {
-                    id: completedChild.id,
-                    companyId: parent.companyId,
-                    projectId: completedChild.projectId,
-                    executionPolicy: completedChild.executionPolicy,
-                  },
-                  actor: {
-                    actorType: "agent",
-                    actorId: completedChild.assigneeAgentId,
-                    agentId: completedChild.assigneeAgentId,
-                    runId: null,
-                  },
-                }).catch(() => ({ kind: "unverified_run" as const, sourceTrust: null }))
-              : Promise.resolve(null),
-          ])
-        : [false, null];
-
-      const completedChildSummaryQuarantined = Boolean(
-        completedChildResult &&
-          (isLowTrustQuarantined(completedChildResult.sourceTrust) ||
-            (completedChildTrustState !== null && completedChildTrustState.kind !== "standard")),
-      );
 
       const childIssueSummaries: ChildIssueCompletionSummary[] = summarizedChildren.map((child) => {
         const latestComment = latestCommentByIssueId.get(child.id);
@@ -11697,32 +11626,18 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           child.id === completedChildResult?.issueId && completedChildResult.summary != null;
         const rawSummary = usesCompletedResult
           ? completedChildResult.summary
-          : latestComment?.body;
-        const childQuarantined = isLowTrustQuarantined(child.sourceTrust);
-        const summaryQuarantined =
-          childQuarantined ||
-          (usesCompletedResult
-            ? completedChildSummaryQuarantined || isLowTrustQuarantined(latestComment?.sourceTrust)
-            : isLowTrustQuarantined(latestComment?.sourceTrust));
-        const safeTitle =
-          !parentIsLowTrustReader && childQuarantined
-            ? LOW_TRUST_QUARANTINED_BODY
-            : child.title;
-        const safeSummary =
-          !parentIsLowTrustReader && summaryQuarantined && rawSummary != null
-            ? LOW_TRUST_QUARANTINED_BODY
-            : truncateInlineSummary(rawSummary);
+          : latestComment;
         return {
           id: child.id,
           identifier: child.identifier,
-          title: safeTitle,
+          title: child.title,
           status: child.status,
           displayStatus: child.displayStatus,
           priority: child.priority,
           assigneeAgentId: child.assigneeAgentId,
           assigneeUserId: child.assigneeUserId,
           updatedAt: child.updatedAt,
-          summary: safeSummary,
+          summary: truncateInlineSummary(rawSummary),
         };
       });
 
@@ -12973,11 +12888,15 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         }
 
         if (visibility === "private" && !issueData.projectId && !inheritedPrivateSubtree && !inPrivateChannel) {
-          if (!responsibleUserId) {
-            throw unprocessable("Private tasks require a responsible user");
-          }
-          // A private welcome chat belongs to its participants before any project exists.
-          if (!(issueData.originKind === "onboarding_chat" && issueData.conversationAgentId && issueData.conversationUserId)) {
+          // Private welcome chats and external chat-channel tasks without an
+          // explicit project stay unbound rather than hijacking a user's personal project.
+          if (
+            !(issueData.originKind === "onboarding_chat" && issueData.conversationAgentId && issueData.conversationUserId) &&
+            issueData.originKind !== "chat_channel"
+          ) {
+            if (!responsibleUserId) {
+              throw unprocessable("Private tasks require a responsible user");
+            }
             const personalProject = await ensurePersonalPrivateProject(tx, companyId, responsibleUserId);
             issueData.projectId = personalProject.id;
           }
@@ -16473,26 +16392,6 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       }
       const insertedNewComment = !comment;
       if (!comment) {
-        const resolvedSourceTrust =
-          options?.sourceTrust !== undefined
-            ? options.sourceTrust
-            : actor.agentId
-              ? await resolveActorSourceTrustForIssue({
-                  db: dbOrTx,
-                  issue: {
-                    id: issueId,
-                    companyId: issue.companyId,
-                    projectId: issue.projectId,
-                    executionPolicy: issue.executionPolicy,
-                  },
-                  actor: {
-                    actorType: "agent",
-                    actorId: actor.agentId,
-                    agentId: actor.agentId,
-                    runId: createdByRunId,
-                  },
-                })
-              : null;
         [comment] = await measureRunPhase("response.write", () => insertIssueComment(dbOrTx, {
           companyId: issue.companyId,
           issueId,
@@ -16507,7 +16406,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           metadata,
           ...(options?.kvLabels !== undefined ? { kvLabels: options.kvLabels } : {}),
           ...(options?.schemaBlocks !== undefined ? { schemaBlocks: options.schemaBlocks } : {}),
-          sourceTrust: resolvedSourceTrust ?? null,
+          sourceTrust: null,
           createdAt: validCreatedAt ?? currentInsertTimestamp!,
           ...(currentInsertTimestamp
             ? { updatedAt: currentInsertTimestamp }

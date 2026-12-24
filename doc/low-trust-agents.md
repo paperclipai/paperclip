@@ -14,10 +14,15 @@ the `low_trust_review` trust preset.
   authenticated human. Managed runs require a supported `sandbox` environment
   or a `plugin` environment with the `paperclip_runner` adapter, plus
   `isolated_workspace` execution.
-- **Outbound quarantine.** Tasks created by a low-trust agent, and comments,
-  documents, and work products it adds to shared work, are marked as
-  quarantined. Standard-trust agents see hidden or redacted output until it is
-  promoted.
+- **Outbound quarantine via privacy (state-based write lock).** Tasks created by
+  a low-trust agent are forced `visibility: "private"`, and low-trust agents can
+  only write to private tasks that no standard-trust agent can read (and to
+  `restricted` record databases with an explicit write grant and zero
+  standard-trust agent readers). Standard-trust agents receive `404` and zero
+  list/search metadata on private tasks until a human explicitly shares or
+  publishes them. Sharing a private task or private project with a standard-trust
+  agent, or making a task public, automatically unassigns low-trust assignees and
+  blocks further low-trust writes (`403 low_trust_mixed_trust_write_blocked`).
 
 Low-trust containment is not a firewall around external services. Low-trust
 agents still use their configured external tools, and those external actions are
@@ -36,14 +41,24 @@ governed by the external service and normal review.
 When no boundary is configured, or when policy sources conflict, Paperclip fails
 closed before the run starts.
 
-## Reviewing low-trust output
+## Reviewing and sharing low-trust output
 
-Board users can inspect quarantined tasks and raw artifacts and promote them
-through `POST /api/issues/:id/low-trust/promotions`. A quarantined task requires
-a board user to promote it. A low-trust agent cannot promote its own output.
-Standard-trust agents with write access can promote quarantined comments,
-documents, and work products on an already-visible task. Promoting a task does
-not automatically promote its unreviewed comments, documents, or work products.
+Board users inspect a low-trust agent's private tasks and use the Task
+Properties **Share…** or **Make public** controls (or `POST /api/issues/:id/access-grants`
+/ `PATCH /api/issues/:id` with `{ visibility: "open" }`) to bring standard-trust
+agents into the work. Once any standard-trust agent can read the task (or its
+private parent/project/channel), any assigned low-trust agents are automatically
+unassigned and low-trust writes are blocked. Revoking the standard-trust agent's
+grant on a still-private task re-enables low-trust writes. For follow-up rounds
+of untrusted work on an already-public task, create a **private subtask** under
+the open parent.
+
+Similarly, restricted record databases with low-trust writers remain writable by
+low-trust agents only while `accessMode` is `restricted` and no standard-trust
+agent (or non-human role) has `canRead`. Opening the database or granting read
+access to a standard-trust agent blocks low-trust writes
+(`403 low_trust_mixed_trust_db_write_blocked`), surfaced with a warning banner in
+the Database Share dialog before saving.
 
 ## Related documentation
 

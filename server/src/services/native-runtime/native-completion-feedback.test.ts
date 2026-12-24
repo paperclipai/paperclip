@@ -17,7 +17,6 @@ import { executionStageApprovedByRun, finalizeNativeRun } from "./native-run-fin
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
-import { buildLowTrustSourceTrust, buildPromotedSourceTrust } from "../source-trust.js";
 
 const done: PrpStructuredRunResult = {
   schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Document saved.",
@@ -896,42 +895,6 @@ describe("native final-response feedback", () => {
     );
     await db.delete(issueComments).where(eq(issueComments.id, priorRunComment.id));
 
-    const [quarantinedComment] = await db
-      .insert(issueComments)
-      .values({
-        companyId: value.companyId,
-        issueId: value.issueId,
-        body: '```json schema=deploy-summary@1\n{"environment":"staging","healthy":true}\n```',
-        schemaBlocks: [
-          {
-            schema: "deploy-summary",
-            version: 1,
-            data: { environment: "staging", healthy: true },
-          },
-        ],
-        sourceTrust: buildLowTrustSourceTrust({ issueId: value.issueId }),
-      })
-      .returning();
-    await expect(nativeCompletionFeedback(db, value.runId, done)).rejects.toThrow(
-      /produced by this run/,
-    );
-    await db
-      .update(issueComments)
-      .set({
-        sourceTrust: buildPromotedSourceTrust({
-          sourceIssueId: value.issueId,
-          sourceArtifactKind: "comment",
-          sourceArtifactId: quarantinedComment.id,
-          promotedByActorType: "user",
-          promotedByActorId: "operator",
-        }),
-      })
-      .where(eq(issueComments.id, quarantinedComment.id));
-    await expect(nativeCompletionFeedback(db, value.runId, done)).resolves.toContain(
-      "Completion report accepted",
-    );
-    await db.delete(issueComments).where(eq(issueComments.id, quarantinedComment.id));
-
     // 2b. Candidate block with schema validation error names the validation failure
     await expect(
       nativeCompletionFeedback(db, value.runId, {
@@ -1311,90 +1274,6 @@ describe("native final-response feedback", () => {
     });
     const [lowTrustChildRow] = await db.select().from(issues).where(eq(issues.id, lowTrustChildId));
     expect(lowTrustChildRow?.status).toBe("done");
-    expect(lowTrustChildRow?.schemaBlocks).toEqual([]);
-
-    // 3b. Trusted child with an unpromoted quarantined comment ignores the quarantined block and promotes only its own valid block
-    const mixedTrustChildId = randomUUID();
-    await finishChildRun({
-      childId: mixedTrustChildId,
-      identifier: "MAT-5",
-      title: "Mixed trust verification",
-      resultSchemaRef: "finding@1",
-      summary: "Trusted verification complete.",
-      beforeFinish: async (authority) => {
-        await authority.execute({
-          tool: "report_progress",
-          callId: "trusted-progress",
-          arguments: {
-            idempotencyKey: "trusted-progress",
-            body: "Trusted finding.",
-            schemaBlocks: [
-              {
-                schema: "finding",
-                version: 1,
-                dataJson: JSON.stringify({ severity: "low", title: "Trusted finding" }),
-              },
-            ],
-          },
-        });
-        await db.insert(issueComments).values({
-          companyId,
-          issueId: mixedTrustChildId,
-          authorAgentId: childAgentId,
-          body: "Newer quarantined comment",
-          sourceTrust: buildLowTrustSourceTrust({ issueId: mixedTrustChildId, agentId: childAgentId }),
-          schemaBlocks: [{ schema: "finding", version: 1, data: { severity: "high", title: "Unpromoted spoof" } }],
-        });
-      },
-    });
-    const [mixedTrustChildRow] = await db.select().from(issues).where(eq(issues.id, mixedTrustChildId));
-    expect(mixedTrustChildRow?.status).toBe("done");
-    expect(mixedTrustChildRow?.schemaBlocks).toEqual([
-      { schema: "finding", version: 1, data: { severity: "low", title: "Trusted finding" } },
-    ]);
-
-    // 3c. Trusted Native run finishing an already-quarantined issue discards stale quarantined issue.schemaBlocks
-    const quarantinedWithStoredBlocksId = randomUUID();
-    await finishChildRun({
-      childId: quarantinedWithStoredBlocksId,
-      identifier: "MAT-6",
-      title: "Re-verify quarantined issue with stored blocks",
-      resultSchemaRef: "finding@1",
-      summary: "Trusted verification replacing quarantined blocks.",
-      sourceTrust: buildLowTrustSourceTrust({
-        issueId: quarantinedWithStoredBlocksId,
-        agentId: childAgentId,
-      }),
-      schemaBlocks: [
-        { schema: "finding", version: 1, data: { severity: "high", title: "Legacy quarantined finding" } },
-        { schema: "test-report", version: 1, data: { passed: false, total: 2, failed: 2 } },
-      ],
-      beforeFinish: async (authority) => {
-        await authority.execute({
-          tool: "report_progress",
-          callId: "trusted-replacement-progress",
-          arguments: {
-            idempotencyKey: "trusted-replacement-progress",
-            body: "Verified replacement finding.",
-            schemaBlocks: [
-              {
-                schema: "finding",
-                version: 1,
-                dataJson: JSON.stringify({ severity: "low", title: "Trusted replacement finding" }),
-              },
-            ],
-          },
-        });
-      },
-    });
-    const [quarantinedReplacedRow] = await db
-      .select()
-      .from(issues)
-      .where(eq(issues.id, quarantinedWithStoredBlocksId));
-    expect(quarantinedReplacedRow?.status).toBe("done");
-    expect(quarantinedReplacedRow?.schemaBlocks).toEqual([
-      { schema: "finding", version: 1, data: { severity: "low", title: "Trusted replacement finding" } },
-    ]);
 
     // 4. Parent task's get_task_context (childTasks) and search_tasks immediately see materialized child schemaBlocks
     const parentAuthority = new PaperclipRunnerToolAuthority(db, {
@@ -1422,11 +1301,8 @@ describe("native final-response feedback", () => {
         { schema: "finding", version: 1, data: { severity: "medium", title: "Missing timeout" } },
       ],
     });
-    // Private low-trust child and quarantined issues stay hidden from standard-trust parent agents.
+    // Private low-trust child stays hidden from standard-trust parent agents.
     expect(parentContext.childTasks.find((c) => c.id === lowTrustChildId)).toBeUndefined();
-    expect(
-      parentContext.childTasks.find((c) => c.id === quarantinedWithStoredBlocksId),
-    ).toBeUndefined();
 
     const searched = (await parentAuthority.execute({
       tool: "search_tasks",
@@ -1442,8 +1318,5 @@ describe("native final-response feedback", () => {
       { schema: "finding", version: 1, data: { severity: "medium", title: "Missing timeout" } },
     ]);
     expect(searched.tasks.find((t) => t.id === lowTrustChildId)).toBeUndefined();
-    expect(
-      searched.tasks.find((t) => t.id === quarantinedWithStoredBlocksId),
-    ).toBeUndefined();
   });
 });
