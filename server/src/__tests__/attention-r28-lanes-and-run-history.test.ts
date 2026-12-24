@@ -681,6 +681,11 @@ describe.skipIf(!support.supported)("R28 attention presentation, recovery lane, 
       }),
     );
     expect(result.survivingFailedRows.some((r) => r.id === holdRunId)).toBe(false);
-    expect(queries.some((q) => q.query.includes("cross join lateral"))).toBe(false);
+    // Exclude the `WITH RECURSIVE` blocker-graph query, which also uses `cross join lateral`.
+    expect(
+      queries.some(
+        (q) => q.query.includes("cross join lateral") && !q.query.toLowerCase().includes("with recursive"),
+      ),
+    ).toBe(false);
   });
 });
