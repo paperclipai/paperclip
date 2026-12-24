@@ -218,7 +218,7 @@ async function connectPaperclipMcp() {
   }
 }
 
-async function callFirstPaperclipTool() {
+async function callFirstPaperclipTool(modelName) {
   if (!mcp?.url) return;
   await mcpRequest("initialize", {
     protocolVersion: "2025-03-26",
@@ -229,13 +229,14 @@ async function callFirstPaperclipTool() {
   mcpEvidence.tools = (listed.result?.tools ?? []).map((entry) => entry.name);
   const tool = listed.result?.tools?.find(
     (entry) =>
+      (!modelName || `paperclip_${entry.name}` === modelName) &&
       !["paperclip_finish", "paperclip_block"].includes(entry.name) &&
       (entry.inputSchema?.required?.length ?? 0) === 0,
   );
   if (tool)
     mcpEvidence.calls.push(
       await mcpRequest("tools/call", {
-        name: `paperclip_${tool.name}`,
+        name: modelName ? tool.name : `paperclip_${tool.name}`,
         arguments: {},
       }),
     );
@@ -635,6 +636,21 @@ const server = createServer(async (request, response) => {
           emit({ type: "session.idle", properties: { sessionID: session.id } });
           return;
         }
+        if (String(parsedPrompt.message ?? "").includes("late-review-timing")) {
+          for (let index = 0; index < 64; index++) {
+            await mcpRequest("tools/call", {
+              name: "paperclip_paperclip_call_assigned_tool",
+              arguments: { name: "fixture_read", index },
+            });
+          }
+          await mcpRequest("tools/call", {
+            name: "paperclip_paperclip_call_assigned_tool",
+            arguments: { name: "fixture_review" },
+          });
+          await callTerminalTool(promptPayload);
+          emit({ type: "session.idle", properties: { sessionID: session.id } });
+          return;
+        }
         if (String(parsedPrompt.message ?? parsedPrompt.task?.prompt ?? "").includes("argument-diagnostics")) {
           const receipts = [await mcpRequest("tools/call", {
             name: "paperclip_paperclip_call_assigned_tool", arguments: [],
@@ -656,7 +672,10 @@ const server = createServer(async (request, response) => {
           emit({ type: "session.idle", properties: { sessionID: session.id } });
           return;
         }
-        if (!String(parsedPrompt.message ?? parsedPrompt.task?.prompt ?? "").includes("current-wake-completion-feedback")) await callFirstPaperclipTool();
+        if (!String(parsedPrompt.message ?? parsedPrompt.task?.prompt ?? "").includes("current-wake-completion-feedback")) await callFirstPaperclipTool(
+          String(parsedPrompt.message ?? parsedPrompt.task?.prompt ?? "").includes("Discover assigned tools via model registry.")
+            ? "paperclip_search_assigned_tools" : undefined,
+        );
         if (String(parsedPrompt.message ?? "").includes("managed-github-operation")) {
           const result = await new Promise(resolve => {
             execFile("gh", ["api", "user"], { timeout: 5000 }, (error, stdout, stderr) => {
@@ -1037,6 +1056,8 @@ const server = createServer(async (request, response) => {
             },
           });
         } else if (finalAfterToolCommentary) {
+          // The MCP receipt can arrive before the queued provider events.
+          await callTerminalTool(promptPayload);
           emit({
             type: "message.part.updated",
             id: "event-tool-commentary",
@@ -1051,21 +1072,22 @@ const server = createServer(async (request, response) => {
               },
             },
           });
-          await callTerminalTool(promptPayload);
-          emit({
-            type: "message.part.updated",
-            id: "event-tool-part",
-            properties: {
-              sessionID: session.id,
-              part: {
-                id: "part-tool",
-                messageID: "message-assistant",
-                type: "tool",
-                tool: "paperclip_paperclip_finish",
-                state: { status: "completed", output: "accepted" },
+          for (const status of ["pending", "running", "completed"]) {
+            emit({
+              type: "message.part.updated",
+              id: `event-tool-part-${status}`,
+              properties: {
+                sessionID: session.id,
+                part: {
+                  id: "part-tool",
+                  messageID: "message-assistant",
+                  type: "tool",
+                  tool: "paperclip_paperclip_finish",
+                  state: { status, output: status === "completed" ? "accepted" : undefined },
+                },
               },
-            },
-          });
+            });
+          }
           emit({
             type: "message.updated",
             id: "event-post-tool-final-message",
@@ -1087,7 +1109,9 @@ const server = createServer(async (request, response) => {
                 id: "part-post-tool-final",
                 messageID: "message-post-tool-final",
                 type: "text",
-                text: "This is the complete substantive answer emitted after the accepted completion tool call.",
+                text: String(parsedPrompt.message).startsWith("review-reply:")
+                  ? parsedPrompt.message.slice("review-reply:final-after-tool-commentary ".length)
+                  : "This is the complete substantive answer emitted after the accepted completion tool call.",
                 time: { start: 3, end: 4 },
               },
             },
@@ -1287,10 +1311,10 @@ const server = createServer(async (request, response) => {
             properties: {
               sessionID: session.id,
               part: {
-                id: "part-1",
+                id: `part-${promptTurnSeq}`,
                 messageID: "message-assistant",
                 type: "text",
-                text: "done [guide](guide.md)",
+                text: String(parsedPrompt.message).startsWith("review-reply:") ? parsedPrompt.message.slice(13) : "done [guide](guide.md)",
                 time: { start: 1, end: 2 },
               },
             },
@@ -1301,7 +1325,7 @@ const server = createServer(async (request, response) => {
             properties: {
               sessionID: session.id,
               part: {
-                id: "part-1",
+                id: `part-${promptTurnSeq}`,
                 messageID: "message-assistant",
                 type: "text",
                 text: "done",

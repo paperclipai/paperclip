@@ -7,8 +7,8 @@ import {
   isInteractionAudienceDenial,
 } from "./interaction-resolution-error";
 
-const addressedAudience = { shortSummary: "Only CodexCoder or the board can respond", isOpen: false };
-const humanOnlyAudience = { shortSummary: "Only the board can respond", isOpen: false };
+const addressedAudience = { shortSummary: "Only CodexCoder or a user can respond", isOpen: false };
+const humanOnlyAudience = { shortSummary: "Only users can respond", isOpen: false };
 const openAudience = { shortSummary: "Anyone can respond", isOpen: true };
 
 /** Shapes an `ApiError` the way `errorHandler` serializes an `HttpError`. */
@@ -42,6 +42,8 @@ describe("isInteractionAudienceDenial", () => {
       "interaction_governed_action_denied",
       "interaction_run_attribution_required",
       "interaction_scope_denied",
+      "human_review_required",
+      "formal_approval_forbidden",
     ]) {
       expect(isInteractionAudienceDenial(denial(403, code, "denied"))).toBe(true);
     }
@@ -63,6 +65,26 @@ describe("describeInteractionResolutionFailure", () => {
     expect(describeInteractionResolutionFailure(denial(409, "approved_tool_target_changed", message)))
       .toMatchObject({ kind: "settled", message });
   });
+
+  it("surfaces 403 formal_approval_forbidden cleanly without inviting retry", () => {
+    const failure = describeInteractionResolutionFailure(
+      denial(403, "formal_approval_forbidden", "You do not have permission to approve this destructive action"),
+      humanOnlyAudience,
+    );
+    expect(failure.kind).toBe("audience_denied");
+    expect(failure.code).toBe("formal_approval_forbidden");
+    expect(failure.message).toContain("You do not have permission to approve this destructive action.");
+    expect(failure.message).not.toMatch(/try again/i);
+  });
+
+  it("treats 409 formal_approval_unavailable as settled without inviting retry", () => {
+    const failure = describeInteractionResolutionFailure(
+      denial(409, "formal_approval_unavailable", "Linked formal approval is no longer approvable"),
+    );
+    expect(failure.kind).toBe("settled");
+    expect(failure.code).toBe("formal_approval_unavailable");
+    expect(failure.message).not.toMatch(/try again/i);
+  });
   it("keeps the server denial reason and names who can respond", () => {
     const failure = describeInteractionResolutionFailure(
       denial(403, "interaction_human_only", "This issue-thread interaction is human-only"),
@@ -72,7 +94,7 @@ describe("describeInteractionResolutionFailure", () => {
     expect(failure.kind).toBe("audience_denied");
     expect(failure.code).toBe("interaction_human_only");
     expect(failure.message).toBe(
-      "This issue-thread interaction is human-only. Only the board can respond.",
+      "This issue-thread interaction is human-only. Only users can respond.",
     );
     // A policy denial is permanent: never invite a retry that will fail again.
     expect(failure.message).not.toMatch(/try again/i);
@@ -88,7 +110,7 @@ describe("describeInteractionResolutionFailure", () => {
         ),
         addressedAudience,
       ),
-    ).toContain("Only CodexCoder or the board can respond.");
+    ).toContain("Only CodexCoder or a user can respond.");
   });
 
   it("still explains a denial when no audience is known", () => {

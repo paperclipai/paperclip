@@ -1,4 +1,6 @@
-import type { CurrentBoardAccess } from "../api/access";
+import { accessApi, type CurrentBoardAccess } from "../api/access";
+import { issuesApi } from "../api/issues";
+import { queryKeys } from "./queryKeys";
 import type { Issue, Project } from "@paperclipai/shared";
 import type {
   IssueAccessGrant,
@@ -65,4 +67,28 @@ export function canManageIssuePrivacy(
 export function canManageProjectPrivacy(project: Pick<Project, "companyId" | "privacyOwnerUserId" | "personalOwnerUserId">, userId: string | null, access: CurrentBoardAccess | undefined): boolean {
   return canManageIssuePrivacy({ companyId: project.companyId, responsibleUserId: project.privacyOwnerUserId ?? null,
     createdByUserId: project.personalOwnerUserId ?? null, assigneeUserId: null }, userId, access);
+}
+
+/** Shared query options so co-mounted readers (IssueDetail, IssuePrivacySection) share one cache policy. */
+export function currentBoardAccessQueryOptions(input: { enabled: boolean }) {
+  return {
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () =>
+      typeof accessApi.getCurrentBoardAccess === "function"
+        ? accessApi.getCurrentBoardAccess()
+        : Promise.resolve(undefined),
+    enabled: input.enabled,
+  };
+}
+
+/** Shared query options so co-mounted readers (IssuePrivacySection, IssueShareSheet) share one cache policy. */
+export function issueAccessGrantsQueryOptions(input: {
+  issueId: string;
+  enabled: boolean;
+}) {
+  return {
+    queryKey: queryKeys.issues.accessGrants(input.issueId),
+    queryFn: () => issuesApi.listAccessGrants(input.issueId),
+    enabled: input.enabled && typeof issuesApi.listAccessGrants === "function",
+  };
 }

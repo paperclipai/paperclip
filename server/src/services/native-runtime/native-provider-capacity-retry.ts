@@ -99,7 +99,7 @@ export async function materializeNativeAgentBlockerContinuation(input: NativeRet
   });
 }
 
-export async function materializeNativeResumeRefusedContinuation(input: NativeRetryTarget)
+export async function materializeNativeResumeRefusedContinuation(input: NativeRetryTarget, providerRefusal?: "session_state_incompatible")
   : Promise<{ retryId: string; reason: NativeResumeRefusalReason } | null> {
   const [run] = await input.tx.select().from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId),
@@ -107,14 +107,8 @@ export async function materializeNativeResumeRefusedContinuation(input: NativeRe
   )).for("update");
   if (!run || run.runtimeMode !== "native" || nativeRunHasStopRequest(run.resultJson)
     || executionRetryAttemptCount(run, NATIVE_RESUME_REFUSED_CONTINUATION_CODE) >= NATIVE_RESUME_REFUSED_MAX_CONTINUATIONS) return null;
-  const refusalReason = sql<string>`${environmentLeases.metadata}#>>'{runnerTaskAdmissionRejection,reason}'`;
-  const [refusedResume] = await input.tx.select({ reason: refusalReason }).from(environmentLeases).where(and(
-    eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, run.id),
-    inArray(refusalReason, [...NATIVE_RESUME_REFUSAL_REASONS]),
-    sql`coalesce(${environmentLeases.metadata}#>>'{runnerTaskAdmissionRejection,resumeFrom}', ${environmentLeases.metadata}->>'runnerTaskResumeFrom', '') <> ''`,
-  )).limit(1);
-  if (!refusedResume) return null;
-  const reason = refusedResume.reason as NativeResumeRefusalReason;
+  const reason = providerRefusal ?? await readLeaseResumeRefusal(input);
+  if (!reason) return null;
   const retryId = await materializeNativeFreshSessionRetry(input, {
     reason: NATIVE_RESUME_REFUSED_CONTINUATION_CODE,
     maxRetries: NATIVE_RESUME_REFUSED_MAX_CONTINUATIONS,
@@ -130,6 +124,16 @@ export async function materializeNativeResumeRefusedContinuation(input: NativeRe
     }),
   });
   return { retryId, reason };
+}
+
+async function readLeaseResumeRefusal(input: NativeRetryTarget) {
+  const refusalReason = sql<string>`${environmentLeases.metadata}#>>'{runnerTaskAdmissionRejection,reason}'`;
+  const [refusedResume] = await input.tx.select({ reason: refusalReason }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.runId),
+    inArray(refusalReason, [...NATIVE_RESUME_REFUSAL_REASONS]),
+    sql`coalesce(${environmentLeases.metadata}#>>'{runnerTaskAdmissionRejection,resumeFrom}', ${environmentLeases.metadata}->>'runnerTaskResumeFrom', '') <> ''`,
+  )).limit(1);
+  return refusedResume?.reason as NativeResumeRefusalReason | undefined;
 }
 
 async function materializeNativeFreshSessionRetry(input: NativeRetryTarget, lane: NativeRetryLane) {

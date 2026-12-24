@@ -3,7 +3,8 @@
 import { act, StrictMode, useState, type ComponentProps, type ReactElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadMarkdownEditor } from "@/components/LazyMarkdownEditor";
 import {
   buildAgentMentionHref,
   buildSkillMentionHref,
@@ -15,11 +16,13 @@ import { ComposerAddMenu } from "./ComposerAddMenu";
 import { QuestionForm } from "./QuestionForm";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Agent, HeartbeatRun, IssueAssigneeAdapterOverrides, IssueWorkMode } from "@paperclipai/shared";
+import { issuesApi } from "@/api/issues";
 import { agentsApi } from "@/api/agents";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { DRAFT_DEBOUNCE_MS } from "../../lib/composer-draft";
+import { clearCachedComposerModels } from "../../lib/composer-model-cache";
 import { getRecentAssigneeSelectionIds, trackRecentAssignee, trackRecentAssigneeUser } from "../../lib/recent-assignees";
 import {
   loadDraftAttachments,
@@ -137,6 +140,8 @@ vi.mock("@mdxeditor/editor", async () => {
   return {
     CodeMirrorEditor: () => null,
     MDXEditor,
+    addExportVisitor$: Symbol("addExportVisitor$"),
+    addImportVisitor$: Symbol("addImportVisitor$"),
     codeBlockPlugin: () => ({}),
     codeMirrorPlugin: () => ({}),
     createRootEditorSubscription$: Symbol("createRootEditorSubscription$"),
@@ -155,6 +160,7 @@ vi.mock("@mdxeditor/editor", async () => {
     realmPlugin: (plugin: unknown) => () => plugin,
     tablePlugin: () => ({}),
     thematicBreakPlugin: () => ({}),
+    toolbarPlugin: () => ({}),
   };
 });
 
@@ -189,6 +195,10 @@ vi.mock("../../context/EditorAutocompleteContext", () => ({
 let container: HTMLDivElement;
 let root: Root | null = null;
 let originalRangeRect: typeof Range.prototype.getBoundingClientRect;
+
+beforeAll(async () => {
+  await loadMarkdownEditor();
+});
 
 beforeEach(() => {
   localStorage.clear();
@@ -294,7 +304,6 @@ async function placeCaretAtEnd() {
   flushSync(() => {
     document.dispatchEvent(new Event("selectionchange"));
   });
-  // Mention detection defers via requestAnimationFrame after input events.
   await flushAsync();
   await flushAsync();
 }
@@ -317,7 +326,11 @@ function renderComposer(props: ComponentProps<typeof TaskChatComposer>) {
 
 describe("TaskChatComposer", () => {
   describe("plain HTTP without randomUUID", () => {
-    beforeEach(() => {
+    beforeAll(async () => {
+  await loadMarkdownEditor();
+});
+
+beforeEach(() => {
       vi.stubGlobal("crypto", { getRandomValues: crypto.getRandomValues.bind(crypto) });
     });
     afterEach(() => vi.unstubAllGlobals());
@@ -357,6 +370,21 @@ describe("TaskChatComposer", () => {
       expect(onAdd).toHaveBeenNthCalledWith(2, "Keep this request", undefined, undefined, undefined, attemptId);
       expect(editable().textContent).toBe("Next draft");
       expect(loadDraftSubmission("http-retry")).toBeNull();
+    });
+
+    it("warns that Cancel only stops retries when an unconfirmed send can be replayed", async () => {
+      const onAdd = vi.fn().mockRejectedValue(new CommentSubmissionUnknownError());
+      renderComposer({ onAdd, workMode: "standard", draftKey: "http-retry-warning" });
+      typeText("Ask Grok to review the plan");
+      await act(async () => sendButton().click());
+      await flushAsync();
+
+      const notice = container.querySelector('[data-testid="pending-send-notice"]');
+      expect(notice?.textContent).toContain("may already have received this message");
+      expect(notice?.textContent).toContain("Cancel only stops retries");
+      expect(notice?.textContent).toContain("Check before sending again.");
+      expect(notice?.textContent).toContain("Your message is saved on this device.");
+      expect(notice?.textContent).toContain("Resend now");
     });
 
     it("uploads an image and submits its receipt on plain HTTP", async () => {
@@ -689,6 +717,7 @@ describe("TaskChatComposer", () => {
       await flushAsync();
       expect(sendButton().disabled).toBe(true);
       expect(container.textContent).toContain("Sending when reconnected…");
+      expect(container.textContent).toContain("Browser storage is unavailable. Keep this tab open or copy your text before leaving.");
       expect(container.textContent).not.toContain("Discard draft");
       pressKey("Enter", { metaKey: true });
       await flushAsync();
@@ -1874,7 +1903,8 @@ describe("TaskChatComposer", () => {
 
   it("blocks send while a failed attachment chip remains, then sends after it is removed", async () => {
     const onAdd = vi.fn().mockResolvedValue(undefined);
-    const onAttachImage = vi.fn().mockRejectedValue(new Error("Too large"));
+    const error = "Attachment is larger than the 10 MB limit";
+    const onAttachImage = vi.fn().mockRejectedValue(new ApiError(error, 422, { error }));
     renderComposer({
       onAdd: onAdd,
       workMode: "standard",
@@ -1884,6 +1914,13 @@ describe("TaskChatComposer", () => {
     typeText("Here is the file.");
     pasteFiles([new File(["plain"], "notes.txt", { type: "text/plain" })]);
     await flushAsync();
+
+    const alert = container.querySelector('[data-slot="attachment-description"][role="alert"]');
+    expect(alert?.textContent).toBe(error);
+    for (const action of ["Retry", "Remove"]) {
+      const button = container.querySelector(`button[aria-label="${action} notes.txt"]`);
+      expect(button?.getAttribute("aria-describedby")).toBe(alert?.id);
+    }
 
     // Text alone would enable send, but the failed chip must hold it —
     // otherwise the comment posts without the file and the error chip clears.
@@ -1975,6 +2012,66 @@ describe("TaskChatComposer", () => {
     expect(onAttachImage).toHaveBeenCalledTimes(2);
     expect(onAttachImage).toHaveBeenCalledWith(text);
     expect(onAttachImage).toHaveBeenCalledWith(image);
+  });
+
+  it.each([
+    { text: "@pap-42", conversationMode: false },
+    { text: "@older task", conversationMode: true },
+  ])("finds $text outside the recent tasks and inserts it before sending", async ({ text, conversationMode }) => {
+    const search = vi.spyOn(issuesApi, "listCompact").mockResolvedValue([
+      { id: "old", identifier: "PAP-42", title: "Older task" },
+      { id: "current", identifier: "PAP-420", title: "Older task discussion" },
+      { id: "other", identifier: "PAP-421", title: "Older task followup" },
+      { id: "unrelated", identifier: "PAP-3", title: "Only matches a comment" },
+    ] as Awaited<ReturnType<typeof issuesApi.listCompact>>);
+    try {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      renderComposer({
+        onAdd,
+        companyId: "company-1",
+        currentIssueId: "current",
+        conversationMode,
+        workMode: "standard",
+        mentions: [
+          { id: "issue:other", name: "PAP-421 Older task followup", kind: "issue", issueId: "other", issueIdentifier: "PAP-421" },
+        ],
+      });
+      typeText(text);
+      await placeCaretAtEnd();
+      if (text === "@pap-42") {
+        // Neither shortcut should accept a prefix, indent, or send while loading.
+        for (const key of ["Tab", "Enter"]) {
+          const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+          flushSync(() => editable().dispatchEvent(event));
+          expect(event.defaultPrevented).toBe(true);
+        }
+        expect(editable().textContent).toBe(text);
+        expect(onAdd).not.toHaveBeenCalled();
+      }
+      await vi.waitFor(() => expect(document.querySelector('[data-testid="mention-autocomplete-menu"]')
+        ?.querySelectorAll("button")).toHaveLength(2));
+      expect(search).toHaveBeenCalledWith(
+        "company-1",
+        expect.objectContaining({ q: text.slice(1), projection: "index" }),
+        { signal: expect.any(AbortSignal) },
+      );
+      const menu = document.querySelector('[data-testid="mention-autocomplete-menu"]')!;
+      // A menu opening under a stationary pointer must not change Enter's target.
+      await act(() => {
+        autocompleteOption("PAP-421").dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      });
+      expect(menu.textContent).not.toContain("PAP-420");
+      expect(menu.textContent).not.toContain("PAP-3");
+      pressKey("Enter");
+      await flushAsync();
+      expect(onAdd).not.toHaveBeenCalled();
+      expect(editable().textContent).toBe("[PAP-42](/issues/PAP-42) ");
+      pressKey("Enter");
+      await flushAsync();
+      expect(onAdd).toHaveBeenCalledWith("[PAP-42](/issues/PAP-42)", undefined, undefined, undefined, expect.any(String));
+    } finally {
+      search.mockRestore();
+    }
   });
 
   it("inserts an @-mention from the autocomplete menu and posts it", async () => {
@@ -2966,6 +3063,7 @@ describe("TaskChatComposer", () => {
     const resetCatalog = () => {
       render(<></>);
       client.clear();
+      clearCachedComposerModels("task-company");
       client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     };
     const waitForEffort = () => vi.waitFor(async () => {
@@ -3438,6 +3536,33 @@ describe("TaskChatComposer", () => {
       expect(onSubmit).not.toHaveBeenCalled();
     });
 
+    it("preserves an explicit mobile collapse and draft on refresh, and opens the next request", () => {
+      const takeover = {
+        id: "first", label: "Review pilot", pendingCount: 1,
+        content: <input aria-label="Draft answer" />, onDismiss: vi.fn(), onSkip: vi.fn(),
+      };
+      const props: ComponentProps<typeof TaskChatComposer> = { onAdd: vi.fn(), workMode: "standard", mobile: true, takeover };
+      renderComposer(props);
+      const toggle = () => container.querySelector<HTMLButtonElement>("button[aria-controls][aria-expanded]")!;
+      const body = () => document.getElementById(toggle().getAttribute("aria-controls")!)!;
+      const draft = body().querySelector("input")!;
+      draft.value = "Check invitations";
+      expect(toggle().textContent).toBe("See less");
+      expect(toggle().getAttribute("aria-expanded")).toBe("true");
+      flushSync(() => toggle().click());
+      renderComposer({ ...props, takeover: { ...takeover, label: "Updated pilot" } });
+      expect(toggle().textContent).toBe("See more");
+      expect(toggle().getAttribute("aria-expanded")).toBe("false");
+      expect(body().classList.contains("hidden")).toBe(true);
+      flushSync(() => toggle().click());
+      expect(body().querySelector("input")?.value).toBe("Check invitations");
+      flushSync(() => toggle().click());
+      renderComposer({ ...props, takeover: { ...takeover, id: "second" } });
+      expect(toggle().getAttribute("aria-expanded")).toBe("true");
+      expect(takeover.onDismiss).not.toHaveBeenCalled();
+      expect(takeover.onSkip).not.toHaveBeenCalled();
+    });
+
     it("keeps title, pending count, pagination, and dismiss on one header row", () => {
       renderComposer({
         onAdd: vi.fn(),
@@ -3536,9 +3661,9 @@ describe("TaskChatComposer", () => {
 
       const buttons = () =>
         Array.from(container.querySelectorAll<HTMLButtonElement>("button"));
-      const interview = buttons().find((button) =>
-        button.textContent?.includes("Interview me"),
-      );
+      const interview = Array.from(
+        container.querySelectorAll<HTMLElement>('[role="radio"], [role="checkbox"]'),
+      ).find((option) => option.textContent?.includes("Interview me"));
       expect(interview).not.toBeUndefined();
 
       // Picking the option only selects it: nothing is sent yet.
@@ -3614,9 +3739,15 @@ describe("TaskChatComposer", () => {
       });
 
       const buttons = () =>
-        Array.from(container.querySelectorAll<HTMLButtonElement>("button"));
+        Array.from(
+          container.querySelectorAll<HTMLElement>(
+            'button, [role="radio"], [role="checkbox"]',
+          ),
+        );
       const byLabel = (label: string) =>
-        buttons().find((button) => button.textContent?.trim() === label);
+        buttons().find((button) => button.textContent?.trim() === label) as
+          | HTMLButtonElement
+          | undefined;
 
       // Page 1: required, so no Skip. Next explains a missing answer only
       // after an attempt; selecting an answer still does not navigate.
@@ -3679,8 +3810,8 @@ describe("TaskChatComposer", () => {
         initialResponse={{ schema: "paperclip.question_response.v1", answers: { storage: { selectedOptionIds: ["sqlite"] } } }}
         onSubmit={onSubmit}
       />);
-      const byLabel = (label: string) => Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
-        .find((button) => button.textContent?.trim() === label)!;
+      const byLabel = (label: string) => Array.from(container.querySelectorAll<HTMLElement>('button, [role="radio"], [role="checkbox"]'))
+        .find((button) => button.textContent?.trim() === label) as HTMLButtonElement;
       // Restoring a selection does not advance. Other needs text first.
       expect(container.textContent).toContain("1 of 3");
       flushSync(() => byLabel("Other").click());
@@ -3890,7 +4021,9 @@ describe("TaskChatComposer", () => {
 
       const byLabel = (label: string) =>
         Array.from(
-          container.querySelectorAll<HTMLButtonElement>("button"),
+          container.querySelectorAll<HTMLElement>(
+            'button, [role="radio"], [role="checkbox"]',
+          ),
         ).find((button) => button.textContent?.trim() === label);
       flushSync(() => byLabel("Staging")?.click());
       await flushAsync();
@@ -3946,7 +4079,9 @@ describe("TaskChatComposer", () => {
 
       const byLabel = (label: string) =>
         Array.from(
-          container.querySelectorAll<HTMLButtonElement>("button"),
+          container.querySelectorAll<HTMLElement>(
+            'button, [role="radio"], [role="checkbox"]',
+          ),
         ).find((button) => button.textContent?.trim() === label);
       // The pagination arrow browses past the unanswered required question.
       const arrow = container.querySelector<HTMLButtonElement>(
@@ -4069,11 +4204,14 @@ describe("TaskChatComposer", () => {
       expect(takeoverBody?.className).not.toContain("overflow-y-auto");
       expect(takeoverBody?.className).not.toContain("pr-8");
 
-      const staging = buttons.find((button) =>
-        button.textContent?.includes("Staging"),
+      const options = Array.from(
+        container.querySelectorAll<HTMLElement>('[role="radio"], [role="checkbox"]'),
       );
-      const production = buttons.find(
-        (button) => button.textContent?.trim() === "Production",
+      const staging = options.find((option) =>
+        option.textContent?.includes("Staging"),
+      );
+      const production = options.find(
+        (option) => option.textContent?.trim() === "Production",
       );
       expect(staging?.getAttribute("data-recommended")).toBe("true");
       expect(staging?.className.split(" ")).toContain("bg-muted/50");
@@ -4087,7 +4225,7 @@ describe("TaskChatComposer", () => {
 
       flushSync(() => staging?.click());
       expect(staging?.getAttribute("data-selected")).toBe("true");
-      expect(staging?.className.split(" ")).toContain("bg-foreground/5");
+      expect(staging?.className.split(" ")).toContain("bg-selected");
     });
 
     it("hides Skip when the takeover already provides a request-changes path", () => {
@@ -4259,7 +4397,21 @@ describe("composer Stop", () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it("switches Stop to Send with text, whitespace back to Stop, without interrupting on keyboard submit", async () => {
+  it("keeps Stop available alongside Send while typing a draft and preserves the draft when stopping", async () => {
+    const onStop = vi.fn(async () => {});
+    const onAdd = vi.fn(async () => {});
+    render(<TaskChatComposer workMode="standard" onAdd={onAdd} onStop={onStop} />);
+    typeText("it's your job");
+    expect(sendButton().disabled).toBe(false);
+    expect(stopButton()?.title).toBe("Stop response");
+    flushSync(() => stopButton()!.click());
+    await flushAsync();
+    expect(onStop).toHaveBeenCalledOnce();
+    expect(onAdd).not.toHaveBeenCalled();
+    expect(editable().textContent).toBe("it's your job");
+  });
+
+  it("keeps Send enabled with text alongside Stop, returns to single Stop on whitespace, without interrupting on keyboard submit", async () => {
     const onStop = vi.fn(async () => {});
     const onAdd = vi.fn(async () => {});
     render(<TaskChatComposer workMode="standard" onAdd={onAdd} onStop={onStop} stopScope="subtree" />);
@@ -4268,7 +4420,7 @@ describe("composer Stop", () => {
     expect(onStop).not.toHaveBeenCalled();
     expect(onAdd).not.toHaveBeenCalled();
     typeText("Check mobile too.");
-    expect(stopButton()).toBeNull();
+    expect(stopButton()?.title).toBe("Stop response");
     expect(sendButton().disabled).toBe(false);
     flushSync(() => sendButton().click());
     await flushAsync();
@@ -4276,6 +4428,7 @@ describe("composer Stop", () => {
     expect(onStop).not.toHaveBeenCalled();
     typeText(" \n ");
     expect(stopButton()?.disabled).toBe(false);
+    expect(container.querySelector('[data-testid="task-chat-composer-send"]')).toBeNull();
   });
 
   it("blocks duplicate stops and preserves text typed while stopping", async () => {
@@ -4320,19 +4473,19 @@ describe("composer Stop", () => {
     expect(sendButton().getAttribute("aria-label")).toBe("Save queued message");
   });
 
-  it.each([false, true])("keeps attachments in send mode after upload (failed=%s)", async (failed) => {
+  it.each([false, true])("keeps attachments in send mode after upload while keeping Stop available (failed=%s)", async (failed) => {
     let resolve!: (value: never) => void;
     let reject!: (error: Error) => void;
     const onAttachImage = vi.fn(() => new Promise<never>((done, fail) => { resolve = done; reject = fail; }));
     render(<TaskChatComposer workMode="standard" onAdd={vi.fn()} onStop={vi.fn()} onAttachImage={onAttachImage} />);
     pasteFiles([new File(["notes"], "notes.txt", { type: "text/plain" })]);
     await flushAsync();
-    expect(stopButton()).toBeNull();
+    expect(stopButton()?.title).toBe("Stop response");
     expect(sendButton().disabled).toBe(true);
     if (failed) reject(new Error("Upload failed"));
     else resolve({ id: "attachment", contentPath: "/notes.txt", originalFilename: "notes.txt" } as never);
     await flushAsync();
-    expect(stopButton()).toBeNull();
+    expect(stopButton()?.title).toBe("Stop response");
     expect(sendButton().disabled).toBe(failed);
   });
 });

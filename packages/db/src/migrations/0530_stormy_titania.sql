@@ -1,0 +1,1 @@
+ALTER TABLE "agent_setup_progress" ADD COLUMN "encrypted_oauth_client" jsonb;

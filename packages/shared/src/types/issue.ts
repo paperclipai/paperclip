@@ -58,13 +58,43 @@ import type {
 export type { IssueWorkMode };
 
 export type IssueVisibility = "open" | "private";
+export interface IssuePrivacyLowTrustAssignee {
+  id: string;
+  name: string;
+}
+export interface IssuePrivacyDescendantLowTrustAssignee {
+  issueId: string;
+  identifier: string | null;
+  agentId: string;
+  agentName: string;
+}
+export interface IssuePrivacyReferencedPrivateIssue {
+  id: string;
+  identifier: string | null;
+  title: string;
+}
+export interface IssuePrivacyLinkedRestrictedDatabase {
+  id: string;
+  path: string;
+  name: string;
+  hasLowTrustWriters: boolean;
+}
 /** Management hints for this task; never includes protected project/parent identity. */
 export interface IssuePrivacyConstraints {
   publicBlockedBy: "parent" | "project" | null;
   leavesPersonalProject: boolean;
+  assignedLowTrustAgent?: IssuePrivacyLowTrustAssignee | null;
+  descendantLowTrustAssignees?: IssuePrivacyDescendantLowTrustAssignee[];
+  /** Unique low-trust agent names across the entire private subtree that sharing would auto-unassign (omits unreadable task identities). */
+  shareDescendantLowTrustAgentNames?: string[];
+  privateSubtaskCount?: number;
+  referencedPrivateIssues?: IssuePrivacyReferencedPrivateIssue[];
+  linkedRestrictedDatabases?: IssuePrivacyLinkedRestrictedDatabase[];
 }
-export type IssueAccessGrantSubjectType = "user" | "agent";
-export type IssueAccessGrantSource = "explicit" | "assignment" | "project" | "owner";
+export const ISSUE_ACCESS_SUBJECT_TYPES = ["user", "agent", "team"] as const;
+export type IssueAccessGrantSubjectType = (typeof ISSUE_ACCESS_SUBJECT_TYPES)[number];
+export const ISSUE_ACCESS_GRANT_SOURCES = ["explicit", "assignment", "project", "owner", "team"] as const;
+export type IssueAccessGrantSource = (typeof ISSUE_ACCESS_GRANT_SOURCES)[number];
 export type IssueAccessGrantAgentVisibility = "discoverable" | "private";
 
 export interface IssueAccessGrant {
@@ -134,6 +164,8 @@ export interface IssueLabel {
   id: string;
   companyId: string;
   name: string;
+  labelKey?: string | null;
+  labelValue?: string | null;
   color: string;
   createdAt: Date;
   updatedAt: Date;
@@ -840,6 +872,8 @@ export interface IssueReviewRequest {
 export interface IssueExecutionState {
   status: IssueExecutionStateStatus;
   currentStageId: string | null;
+  /** Unique token minted each time a stage enters pending (or changes active participant). */
+  currentStageAttemptId?: string | null;
   currentStageIndex: number | null;
   currentStageType: IssueExecutionStageType | null;
   currentParticipant: IssueExecutionStagePrincipal | null;
@@ -1462,7 +1496,7 @@ export interface PaperclipQuestionSetQuestion {
   initialText?: string;
   options?: PaperclipQuestionSetOption[];
   customAnswer?: {
-    enabled: true;
+    enabled: boolean;
     label?: string;
     placeholder?: string;
   };
@@ -1503,6 +1537,8 @@ export interface AskUserQuestionsAnswer {
 }
 
 export interface AskUserQuestionsResult {
+  /** Public search evidence for the owner of an onboarding chat. */
+  workLookup?: { sources: string | null; name: string; domain: string };
   version: 1;
   outcome?: "skipped" | "withdrawn" | "issue_closed" | "addressee_deleted";
   reason?: string | null;
@@ -1679,6 +1715,7 @@ export interface ConnectionIntentResult {
 }
 
 export interface RequestConfirmationPayload {
+  projectGitAuthorization?: { version: 1; projectId: string };
   qualityReview?: QualityReviewBinding;
   version: 1;
   prompt: string;
@@ -1746,6 +1783,20 @@ export interface RequestItemVerdictsPayload {
   target?: RequestConfirmationTarget | null;
 }
 
+export interface RequestDecisionViewPayload {
+  version: 1;
+  prompt: string;
+  html: string;
+  data?: Record<string, unknown> | null;
+  media?: Record<string, string> | null;
+  submitLabel?: string | null;
+  cancelLabel?: string | null;
+  requireDraft?: boolean;
+  defaultHeight?: number | null;
+  supersedeOnUserComment?: boolean;
+  target?: RequestConfirmationTarget | null;
+}
+
 export interface RequestConfirmationResult {
   version: 1;
   outcome:
@@ -1798,6 +1849,26 @@ export interface RequestItemVerdictsResult {
   complete: boolean;
   items: RequestItemVerdictsResultItem[];
   commentId?: string | null;
+  staleTarget?: RequestConfirmationTarget | null;
+}
+
+export interface RequestDecisionViewResult {
+  version: 1;
+  outcome:
+    | "submitted"
+    | "cancelled"
+    | "superseded_by_comment"
+    | "superseded_by_newer_request"
+    | "stale_target"
+    | "skipped"
+    | "withdrawn"
+    | "issue_closed"
+    | "addressee_deleted";
+  value?: unknown;
+  summary?: string | null;
+  reason?: string | null;
+  commentId?: string | null;
+  supersededByInteractionId?: string | null;
   staleTarget?: RequestConfirmationTarget | null;
 }
 
@@ -1867,6 +1938,12 @@ export interface RequestItemVerdictsInteraction extends IssueThreadInteractionBa
   result?: RequestItemVerdictsResult | null;
 }
 
+export interface RequestDecisionViewInteraction extends IssueThreadInteractionBase {
+  kind: "request_decision_view";
+  payload: RequestDecisionViewPayload;
+  result?: RequestDecisionViewResult | null;
+}
+
 export interface ConnectionIntentInteraction extends IssueThreadInteractionBase {
   kind: "connection_intent";
   payload: ConnectionIntentPayload;
@@ -1907,6 +1984,7 @@ export type IssueThreadInteraction =
   | RequestConfirmationInteraction
   | RequestCheckboxConfirmationInteraction
   | RequestItemVerdictsInteraction
+  | RequestDecisionViewInteraction
   | ConnectionIntentInteraction
   | SuggestRoutineInteraction
   | ProposeResponsibilityBarInteraction
@@ -1919,6 +1997,7 @@ export type IssueThreadInteractionPayload =
   | RequestConfirmationPayload
   | RequestCheckboxConfirmationPayload
   | RequestItemVerdictsPayload
+  | RequestDecisionViewPayload
   | ConnectionIntentPayload
   | SuggestRoutinePayload
   | ProposeResponsibilityBarPayload
@@ -1931,6 +2010,7 @@ export type IssueThreadInteractionResult =
   | RequestConfirmationResult
   | RequestCheckboxConfirmationResult
   | RequestItemVerdictsResult
+  | RequestDecisionViewResult
   | ConnectionIntentResult
   | SuggestRoutineResult
   | ProposeResponsibilityBarResult

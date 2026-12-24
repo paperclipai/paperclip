@@ -26,12 +26,15 @@ export function githubAppJwt(
   return `${unsigned}.${signer.sign(createPrivateKey(privateKey)).toString("base64url")}`;
 }
 
+type GitHubRetryWaitTrace = (work: () => Promise<void>) => Promise<void>;
+
 /** Fixed origin, no redirects, bounded responses, no credential-bearing errors. */
 export async function githubBotRequest<T>(
   fetchImpl: typeof fetch,
   token: string | null,
   path: string,
   options: { method?: string; body?: unknown; accept?: string } = {},
+  traceRetryWait?: GitHubRetryWaitTrace,
 ): Promise<T> {
   const deadline = Date.now() + GITHUB_INLINE_RETRY_WINDOW_MS;
   const safeToRetry = (options.method ?? "GET") === "GET" ||
@@ -43,7 +46,8 @@ export async function githubBotRequest<T>(
       const retry = githubPublicationRetry(error, attempt);
       const delay = Date.parse(retry.retryAt) - Date.now();
       if (!safeToRetry || !retry.retryable || attempt >= GITHUB_INLINE_MAX_ATTEMPTS || Date.now() + delay >= deadline) throw error;
-      await new Promise(resolve => setTimeout(resolve, delay));
+      const wait = () => new Promise<void>(resolve => setTimeout(resolve, delay));
+      await (traceRetryWait ? traceRetryWait(wait) : wait());
     }
   }
 }
@@ -360,7 +364,7 @@ async function githubBotRepositoryTokenFor(
   endpointId: string,
   repositoryId: string,
   fetchImpl: typeof fetch,
-  options: { refresh?: boolean } = {},
+  options: { refresh?: boolean; traceRetryWait?: GitHubRetryWaitTrace } = {},
 ): Promise<RepositoryToken> {
   let authority: Awaited<ReturnType<typeof githubBotRepositoryAuthority>>;
   try {
@@ -418,6 +422,7 @@ async function githubBotRepositoryTokenFor(
         permissions: GITHUB_REPOSITORY_TOKEN_PERMISSIONS,
       },
     },
+    options.traceRetryWait,
   );
   if (!issued.token)
     throw unprocessable("GitHub did not issue an installation token");
@@ -475,15 +480,16 @@ export async function githubBotRepositoryClient(
   endpointId: string,
   repositoryId: string,
   fetchImpl = fetch,
+  traceRetryWait?: GitHubRetryWaitTrace,
 ): Promise<GitHubBotRepositoryRequest> {
   let current = Promise.resolve(
-    await githubBotRepositoryTokenFor(db, companyId, endpointId, repositoryId, fetchImpl),
+    await githubBotRepositoryTokenFor(db, companyId, endpointId, repositoryId, fetchImpl, { traceRetryWait }),
   );
   return async <T>(path: string, options?: Parameters<typeof githubBotRequest>[3]) => {
     const used = current;
     const issued = await used;
     try {
-      return await githubBotRequest<T>(fetchImpl, issued.token, path, options);
+      return await githubBotRequest<T>(fetchImpl, issued.token, path, options, traceRetryWait);
     } catch (error) {
       if (!issued.cached || !githubUnauthorized(error)) throw error;
       if (current === used) {
@@ -495,10 +501,10 @@ export async function githubBotRepositoryClient(
           endpointId,
           repositoryId,
           fetchImpl,
-          { refresh: true },
+          { refresh: true, traceRetryWait },
         );
       }
-      return githubBotRequest<T>(fetchImpl, (await current).token, path, options);
+      return githubBotRequest<T>(fetchImpl, (await current).token, path, options, traceRetryWait);
     }
   };
 }

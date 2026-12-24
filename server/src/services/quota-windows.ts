@@ -10,8 +10,124 @@ import { fetchClaudeQuota } from "@paperclipai/adapter-claude-local/server";
 import { aiConnectionService } from "./ai-connections.js";
 import { trackIdleWork } from "./task-admission.js";
 
-const accountRequests = new Map<string, { expires: number; result: Promise<ProviderQuotaResult> }>();
+const QUOTA_SUCCESS_FRESH_TTL_MS = 180_000;
+const QUOTA_SUCCESS_STALE_TTL_MS = 300_000;
+const QUOTA_ERROR_TTL_MS = 30_000;
+const MAX_ACCOUNT_CACHE_ENTRIES = 500;
+const MAX_CONCURRENT_QUOTA_PROBES = 4;
+
+type BackgroundRefreshHandle = {
+  promise: Promise<ProviderQuotaResult>;
+  cancelIfQueued: () => boolean;
+  hasStarted: () => boolean;
+};
+
+type AccountQuotaCacheEntry = {
+  result: Promise<ProviderQuotaResult>;
+  settled: ProviderQuotaResult | null;
+  freshUntil: number;
+  staleUntil: number;
+  nextRevalidateAfter: number;
+  revalidating: BackgroundRefreshHandle | null;
+};
+
+const CREDENTIAL_REJECTED_ERROR_FAMILIES = new Set([
+  "authentication_required",
+  "credentials_unavailable",
+  "permission_denied",
+]);
+
+const accountRequests = new Map<string, AccountQuotaCacheEntry>();
 const publicError = "Subscription quota is currently unavailable. Check usage with your provider.";
+
+type QueuedQuotaProbe = {
+  priority: "foreground" | "background";
+  started: boolean;
+  cancelled: boolean;
+  run: () => void;
+};
+
+let activeQuotaProbes = 0;
+const quotaProbeQueue: QueuedQuotaProbe[] = [];
+
+function drainQuotaProbeQueue() {
+  while (activeQuotaProbes < MAX_CONCURRENT_QUOTA_PROBES && quotaProbeQueue.length > 0) {
+    const next = quotaProbeQueue.shift()!;
+    if (next.cancelled) continue;
+    next.started = true;
+    next.run();
+  }
+}
+
+function enqueueQuotaProbe(
+  run: () => Promise<ProviderQuotaResult>,
+  priority: "foreground" | "background",
+  onQueueTimeout?: () => ProviderQuotaResult,
+): BackgroundRefreshHandle {
+  let resolvePromise!: (value: ProviderQuotaResult) => void;
+  let rejectPromise!: (reason: unknown) => void;
+  const promise = new Promise<ProviderQuotaResult>((resolve, reject) => {
+    resolvePromise = resolve;
+    rejectPromise = reject;
+  });
+  let queueTimeoutId: NodeJS.Timeout | null = null;
+  const clearQueueTimer = () => {
+    if (queueTimeoutId) {
+      clearTimeout(queueTimeoutId);
+      queueTimeoutId = null;
+    }
+  };
+  const item: QueuedQuotaProbe = {
+    priority,
+    started: false,
+    cancelled: false,
+    run: () => {
+      clearQueueTimer();
+      activeQuotaProbes += 1;
+      void run().then(resolvePromise, rejectPromise).finally(() => {
+        activeQuotaProbes -= 1;
+        drainQuotaProbeQueue();
+      });
+    },
+  };
+  if (activeQuotaProbes < MAX_CONCURRENT_QUOTA_PROBES) {
+    item.started = true;
+    item.run();
+  } else if (priority === "foreground") {
+    const firstBgIndex = quotaProbeQueue.findIndex((queued) => queued.priority === "background" && !queued.cancelled);
+    quotaProbeQueue.splice(firstBgIndex === -1 ? quotaProbeQueue.length : firstBgIndex, 0, item);
+    if (onQueueTimeout) {
+      queueTimeoutId = setTimeout(() => {
+        queueTimeoutId = null;
+        if (item.started || item.cancelled) return;
+        item.cancelled = true;
+        resolvePromise(onQueueTimeout());
+      }, QUOTA_PROVIDER_TIMEOUT_MS);
+    }
+  } else {
+    quotaProbeQueue.push(item);
+  }
+  return {
+    promise,
+    cancelIfQueued: () => {
+      if (item.started || item.cancelled) return false;
+      clearQueueTimer();
+      item.cancelled = true;
+      return true;
+    },
+    hasStarted: () => item.started,
+  };
+}
+
+function setAccountCacheEntry(cacheKey: string, entry: AccountQuotaCacheEntry) {
+  if (!accountRequests.has(cacheKey) && accountRequests.size >= MAX_ACCOUNT_CACHE_ENTRIES) {
+    const oldestKey = accountRequests.keys().next().value!;
+    const oldest = accountRequests.get(oldestKey);
+    oldest?.revalidating?.cancelIfQueued();
+    accountRequests.delete(oldestKey);
+  }
+  accountRequests.set(cacheKey, entry);
+}
 
 /** Managed connections use their own credentials regardless of where agents run.
  * Never silently substitute the control-plane host's login for a remote account. */
@@ -49,8 +165,11 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
       return { ...base, ok: false, errorFamily: "credentials_unavailable", error: publicError, windows: [] };
     }
     const key = `${userId}:${accountKey}`;
-    let pending = accountRequests.get(key);
-    if (!pending || pending.expires <= Date.now()) {
+    const startAccountProbe = (
+      targetEntry: AccountQuotaCacheEntry,
+      isBackgroundRefresh = false,
+    ): Promise<ProviderQuotaResult> => {
+      let probeBase = base;
       const controller = new AbortController();
       // The HTTP deadline can expire while an OAuth exchange still needs to
       // save its consumed token. Track the actual work, not its timeout wrapper.
@@ -61,12 +180,12 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
           controller.signal.throwIfAborted();
           credentialResolved = true;
           let windows;
-          if (base.provider === "openai") {
+          if (probeBase.provider === "openai") {
             let auth;
             try { auth = JSON.parse(value); } catch { throw new Error("credentials_unavailable"); }
             const token = auth.tokens?.access_token ?? auth.accessToken;
             if (typeof token !== "string" || !token) {
-              return { ...base, ok: false, errorFamily: "credentials_unavailable", error: publicError, windows: [] };
+              return { ...probeBase, ok: false, errorFamily: "credentials_unavailable", error: publicError, windows: [] };
             }
             const read = (auth: { tokens?: { access_token?: string; account_id?: string | null }; accessToken?: string; accountId?: string | null }) =>
               fetchCodexQuota(auth.tokens?.access_token ?? auth.accessToken!, auth.tokens?.account_id ?? auth.accountId ?? null, controller.signal);
@@ -79,7 +198,7 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
               const refreshed = (await service.quotaAccounts(companyId, userId)).find(candidate =>
                 candidate.connection.id === row.connection.id && candidate.grant.id === row.grant.id);
               if (!refreshed || refreshed.summary.status !== "connected") throw new Error("credentials_unavailable");
-              base = identity(refreshed, await readRevisions(refreshed.grant.credentialSecretRefs.map(ref => ref.secretId)));
+              probeBase = identity(refreshed, await readRevisions(refreshed.grant.credentialSecretRefs.map(ref => ref.secretId)));
               // A reconnect can race the completed refresh. Bind the value and
               // cache identity to one revision, rather than label old quota with
               // a newer account's key. A concurrent change defers this poll.
@@ -88,7 +207,7 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
                 candidate.connection.id === row.connection.id && candidate.grant.id === row.grant.id);
               if (!verified || verified.summary.status !== "connected") throw new Error("credentials_unavailable");
               const verifiedIdentity = identity(verified, await readRevisions(verified.grant.credentialSecretRefs.map(ref => ref.secretId)));
-              if (verifiedIdentity.accountKey !== base.accountKey) throw new Error("provider_unavailable");
+              if (verifiedIdentity.accountKey !== probeBase.accountKey) throw new Error("provider_unavailable");
               auth = JSON.parse(refreshedValue);
               controller.signal.throwIfAborted();
               windows = await read(auth);
@@ -96,36 +215,119 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
           } else {
             windows = await fetchClaudeQuota(value, controller.signal);
           }
-          return { ...base, ok: true, windows, capturedAt: new Date().toISOString() };
+          return { ...probeBase, ok: true, windows, capturedAt: new Date().toISOString() };
         } catch (error) {
           const message = error instanceof Error ? error.message : "Quota unavailable";
           const missing = message === "credentials_unavailable";
           const invalid = message === "authentication_required" || (credentialResolved && /\b401\b|refresh_token_(?:reused|expired|invalidated)/i.test(message));
           const errorFamily = missing ? "credentials_unavailable" : invalid ? "authentication_required"
             : credentialResolved && /\b403\b/.test(message) ? "permission_denied" : "provider_unavailable";
-          logger.warn({ companyId, accountKey, provider: base.provider, authenticationFailed: invalid }, "Connected account quota unavailable");
-          return { ...base, ok: false, windows: [], error: publicError,
+          logger.warn({ companyId, accountKey, provider: probeBase.provider, authenticationFailed: invalid }, "Connected account quota unavailable");
+          return { ...probeBase, ok: false, windows: [], error: publicError,
             errorFamily };
         }
       })());
-      const bounded: Promise<ProviderQuotaResult> = withQuotaTimeout(base.provider, result, () => controller.abort()).then(quota => {
-        const observation = { ...base, ...quota, ...(quota.ok ? {} : { error: publicError }) };
+      return withQuotaTimeout(probeBase.provider, result, () => controller.abort()).then(quota => {
+        const observation = { ...probeBase, ...quota, ...(quota.ok ? {} : { error: publicError }) };
+        const completedAt = Date.now();
         if (observation.ok && observation.accountKey !== accountKey) {
-          if (accountRequests.get(key)?.result === bounded) accountRequests.delete(key);
-          if (accountRequests.size >= 500) accountRequests.delete(accountRequests.keys().next().value!);
-          accountRequests.set(`${userId}:${observation.accountKey}`, { result: Promise.resolve(observation), expires: Date.now() + 30_000 });
+          if (accountRequests.get(key) === targetEntry) accountRequests.delete(key);
+          setAccountCacheEntry(`${userId}:${observation.accountKey}`, {
+            result: Promise.resolve(observation),
+            settled: observation,
+            freshUntil: completedAt + QUOTA_SUCCESS_FRESH_TTL_MS,
+            staleUntil: completedAt + QUOTA_SUCCESS_STALE_TTL_MS,
+            nextRevalidateAfter: 0,
+            revalidating: null,
+          });
+        } else if (accountRequests.get(key) === targetEntry) {
+          const credentialRejected =
+            !observation.ok &&
+            typeof observation.errorFamily === "string" &&
+            CREDENTIAL_REJECTED_ERROR_FAMILIES.has(observation.errorFamily);
+          if (isBackgroundRefresh && !observation.ok && !credentialRejected && targetEntry.settled?.ok) {
+            // Preserve the last good snapshot and its remaining stale window on
+            // a transient background SWR failure, while backing off retries by
+            // the 30s error TTL. Credential rejections overwrite the cache below
+            // so the client clears stale windows immediately.
+            targetEntry.revalidating = null;
+            targetEntry.nextRevalidateAfter = completedAt + QUOTA_ERROR_TTL_MS;
+          } else {
+            targetEntry.settled = observation;
+            targetEntry.result = Promise.resolve(observation);
+            targetEntry.revalidating = null;
+            targetEntry.nextRevalidateAfter = 0;
+            targetEntry.freshUntil = completedAt + (observation.ok ? QUOTA_SUCCESS_FRESH_TTL_MS : QUOTA_ERROR_TTL_MS);
+            targetEntry.staleUntil = completedAt + (observation.ok ? QUOTA_SUCCESS_STALE_TTL_MS : QUOTA_ERROR_TTL_MS);
+          }
         }
         return observation;
       });
-      pending = { result: bounded, expires: Date.now() + 30_000 };
-      if (accountRequests.size >= 500) accountRequests.delete(accountRequests.keys().next().value!);
-      accountRequests.set(key, pending);
+    };
+
+    const now = Date.now();
+    const existing = accountRequests.get(key);
+    if (existing && now < existing.freshUntil) {
+      return existing.result;
     }
-    return pending.result;
+    if (existing && existing.settled?.ok && now < existing.staleUntil) {
+      if (!existing.revalidating && now >= existing.nextRevalidateAfter) {
+        const handle = enqueueQuotaProbe(() => startAccountProbe(existing, true), "background");
+        existing.revalidating = handle;
+        void handle.promise.catch(() => {});
+      }
+      return existing.result;
+    }
+    if (existing?.revalidating) {
+      if (existing.revalidating.hasStarted()) {
+        return existing.revalidating.promise;
+      }
+      // If the background refresh is still queued when staleUntil expires,
+      // cancel it so this foreground caller starts immediately with its own
+      // bounded timeout instead of waiting behind queued background work.
+      existing.revalidating.cancelIfQueued();
+      existing.revalidating = null;
+    }
+
+    // Keep in-flight foreground probes coalesced until they settle (the 30s/180s/300s
+    // cache TTL starts when the probe completes, not while waiting in the queue).
+    const entry: AccountQuotaCacheEntry = {
+      result: null!,
+      settled: null,
+      freshUntil: Number.POSITIVE_INFINITY,
+      staleUntil: Number.POSITIVE_INFINITY,
+      nextRevalidateAfter: 0,
+      revalidating: null,
+    };
+    entry.result = enqueueQuotaProbe(
+      () => startAccountProbe(entry, false),
+      "foreground",
+      () => {
+        const timeoutObservation: ProviderQuotaResult = {
+          ...base,
+          ok: false,
+          windows: [],
+          error: publicError,
+          errorFamily: "provider_unavailable",
+        };
+        const completedAt = Date.now();
+        if (accountRequests.get(key) === entry) {
+          entry.settled = timeoutObservation;
+          entry.result = Promise.resolve(timeoutObservation);
+          entry.revalidating = null;
+          entry.nextRevalidateAfter = 0;
+          entry.freshUntil = completedAt + QUOTA_ERROR_TTL_MS;
+          entry.staleUntil = completedAt + QUOTA_ERROR_TTL_MS;
+        }
+        return timeoutObservation;
+      },
+    ).promise;
+    setAccountCacheEntry(key, entry);
+    return entry.result;
   }
   const results: ProviderQuotaResult[] = new Array(accounts.length);
   let next = 0;
-  await Promise.all(Array.from({ length: Math.min(4, accounts.length) }, async () => {
+  await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENT_QUOTA_PROBES, accounts.length) }, async () => {
     while (next < accounts.length) {
       const index = next++;
       results[index] = await readAccount(accounts[index]);

@@ -20,11 +20,13 @@ import { PaperclipRunnerToolAuthority } from "../services/native-runtime/papercl
 import {
   LOW_TRUST_QUARANTINED_BODY,
   buildPromotedSourceTrust,
+  evaluateSchemaBlockCandidateTrust,
   isLowTrustQuarantined,
   isPositivelyLowTrustReaderForIssue,
   redactQuarantinedBodyForHigherTrust,
   resolveActorSourceTrustForIssue,
   sanitizeQuarantinedCommentForHigherTrust,
+  selectMaterializableResultBlock,
 } from "../services/source-trust.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -103,6 +105,67 @@ describe("source trust quarantine helpers", () => {
       promotedAt: "2026-06-03T12:00:00.000Z",
     });
     expect(isLowTrustQuarantined(promoted)).toBe(false);
+  });
+
+  it("enforces the schema block trust matrix for gate readability and issue materialization", () => {
+    const promotedTrust = buildPromotedSourceTrust({
+      sourceIssueId: "11111111-1111-4111-8111-111111111111",
+      sourceArtifactKind: "comment",
+      sourceArtifactId: "44444444-4444-4444-8444-444444444444",
+      promotedByActorType: "user",
+      promotedByActorId: "board-user",
+    });
+
+    expect(
+      evaluateSchemaBlockCandidateTrust({
+        sourceTrust: quarantinedSourceTrust,
+        authoredInCurrentRequest: false,
+        actorSourceTrust: null,
+      }),
+    ).toEqual({ readable: false, materializable: false });
+
+    expect(
+      evaluateSchemaBlockCandidateTrust({
+        sourceTrust: quarantinedSourceTrust,
+        authoredInCurrentRequest: true,
+        actorSourceTrust: null,
+      }),
+    ).toEqual({ readable: true, materializable: true });
+
+    expect(
+      evaluateSchemaBlockCandidateTrust({
+        sourceTrust: promotedTrust,
+        authoredInCurrentRequest: false,
+        actorSourceTrust: null,
+      }),
+    ).toEqual({ readable: true, materializable: true });
+
+    expect(
+      evaluateSchemaBlockCandidateTrust({
+        sourceTrust: null,
+        authoredInCurrentRequest: true,
+        actorSourceTrust: quarantinedSourceTrust,
+      }),
+    ).toEqual({ readable: true, materializable: false });
+
+    const blockA = { schema: "finding", version: 1, data: { title: "Quarantined" } };
+    const blockB = { schema: "finding", version: 1, data: { title: "Promoted" } };
+    const picked = selectMaterializableResultBlock(
+      [
+        { block: blockA, sourceTrust: quarantinedSourceTrust, authoredInCurrentRequest: false },
+        { block: blockB, sourceTrust: promotedTrust, authoredInCurrentRequest: false },
+      ],
+      { actorSourceTrust: null },
+    );
+    expect(picked.selected?.block).toEqual(blockB);
+    expect(picked.materializable?.block).toEqual(blockB);
+
+    const pickedByQuarantinedActor = selectMaterializableResultBlock(
+      [{ block: blockB, sourceTrust: quarantinedSourceTrust, authoredInCurrentRequest: true }],
+      { actorSourceTrust: quarantinedSourceTrust },
+    );
+    expect(pickedByQuarantinedActor.selected?.block).toEqual(blockB);
+    expect(pickedByQuarantinedActor.materializable).toBeNull();
   });
 });
 
@@ -460,14 +523,18 @@ describeEmbeddedPostgres("resolveActorSourceTrustForIssue", () => {
       },
     });
     const ctoAgent = await createAgent(company.id);
+    const issueId = randomUUID();
     const [issue] = await db
       .insert(issues)
       .values({
+        id: issueId,
         companyId: company.id,
         projectId: project!.id,
         title: "Native runner quarantine",
         status: "in_progress",
         priority: "low",
+        visibility: "private",
+        privacyRootIssueId: issueId,
         assigneeAgentId: lowTrustAgent.id,
       })
       .returning();

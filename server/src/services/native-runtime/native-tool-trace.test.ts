@@ -1,13 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { createNativeRunTrace } from "./native-run-trace.js";
 import { createNativeToolTrace } from "./native-tool-trace.js";
+import { nativeToolTelemetryOperation } from "./paperclip-runner-tool-authority.js";
 
 function fixture() {
   let now = 1_000;
   const spans: Record<string, unknown>[] = [];
   const trace = createNativeRunTrace({ runId: "test", startedAtMs: 1_000, onEvent: async (event) => { spans.push(event.payload as Record<string, unknown>); } });
   trace.start("agent.turn");
-  return { spans, timing: createNativeToolTrace(trace, () => now), at: (time: number) => { now = time; } };
+  return { spans, timing: createNativeToolTrace(trace, () => now, { classifyOperation: nativeToolTelemetryOperation, slowToolMs: 0 }), at: (time: number) => { now = time; } };
 }
 const event = (kind: string, id: string, time: number, inputUpdated = false) => ({ eventType: `tool.execution.${kind}`, emittedAt: new Date(time).toISOString(), payload: { executionId: id, name: "mcp__paperclip__call_api", inputUpdated } });
 

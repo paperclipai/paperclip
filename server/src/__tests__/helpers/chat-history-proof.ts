@@ -6,6 +6,8 @@ import { idleChatHistoryChecks } from "../../services/chat-channels/idle-history
  * fixture work remains independently observable through its owning gates. */
 export async function chatHistoryActionBlocks(db: Db, actionId: string): Promise<boolean> {
   const check = idleChatHistoryChecks.find(check => check.reason === "chat_actions")!;
-  const [row] = await db.execute<{ blocked: boolean }>(sql`SELECT EXISTS (${sql.raw(check.query)} AND a.id = ${actionId}::uuid) AS blocked`);
+  const [row] = await db.execute<{ blocked: boolean }>(
+    sql`SELECT EXISTS (SELECT 1 FROM (${sql.raw(check.query)}) blocked_action WHERE blocked_action.id = ${actionId}::uuid) AS blocked`,
+  );
   return row.blocked;
 }

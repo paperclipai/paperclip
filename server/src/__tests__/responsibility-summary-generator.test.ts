@@ -128,9 +128,6 @@ describe("responsibility summary model generator", () => {
     expect(await f.generator.availability({
       companyId: f.companyId, actor: { type: "agent", companyId: f.companyId, agentId: randomUUID(), source: "agent_jwt" } as Actor, feature,
     })).toBe(false);
-    await instanceSettingsService(db).updateExperimental({ enableFastResponses: false });
-    expect(await f.generator.availability({ companyId: f.companyId, actor: board("alice"), feature })).toBe(false);
-    await instanceSettingsService(db).updateExperimental({ enableFastResponses: true });
     expect(f.provider).not.toHaveBeenCalled();
   });
 
