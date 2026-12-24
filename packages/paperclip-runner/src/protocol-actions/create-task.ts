@@ -261,6 +261,16 @@ export const createTaskAction = {
             "maxItems": 200,
             "uniqueItems": true
           },
+          "wake": {
+            "type": "object",
+            "description": "The task was created but the paused assignee was not woken. Use the returned task ID instead of creating another task.",
+            "properties": {
+              "status": { "const": "skipped" },
+              "reason": { "const": "agent.not_invokable" }
+            },
+            "required": ["status", "reason"],
+            "additionalProperties": false
+          },
           "task": {
             "type": "object",
             "properties": {

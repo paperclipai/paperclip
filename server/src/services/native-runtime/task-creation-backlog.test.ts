@@ -11,6 +11,7 @@ import {
   companyMemberships,
   activityLog,
   agents,
+  agentWakeupRequests,
   companies,
   createDb,
   environments,
@@ -23,6 +24,7 @@ import {
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createPluginWorkspaceFixture } from "../../__tests__/helpers/plugin-workspaces.js";
+import { conflict } from "../../errors.js";
 import { errorHandler } from "../../middleware/error-handler.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { documentService } from "../documents.js";
@@ -30,6 +32,7 @@ import { environmentService } from "../environments.js";
 import { environmentRunOrchestrator } from "../environment-run-orchestrator.js";
 import { executionWorkspaceService } from "../execution-workspaces.js";
 import { resolveExecutionWorkspaceMode } from "../execution-workspace-policy.js";
+import { heartbeatService } from "../heartbeat.js";
 import { selectHeartbeatEnvironment } from "../heartbeat/environment-selection.js";
 import { prepareHeartbeatWorkspace } from "../heartbeat/workspace-preparation.js";
 import { createHeartbeatWorkspaceResolver } from "../heartbeat/workspaces.js";
@@ -106,6 +109,41 @@ describe("runner backlog task creation", () => {
     await f.authority.execute({ tool: "reassign_task", callId: "back-to-person", arguments: { taskId: human!.id, assigneeActorId: null, assigneeUserId: userId,
       expectedAssigneeActorId: f.agentId, expectedStatusVersion: assigned!.statusVersion, reason: "Owner takes over", idempotencyKey: "back-to-person" } });
     expect((await db.select().from(issues).where(eq(issues.id, human!.id)))[0]).toMatchObject({ assigneeAgentId: null, assigneeUserId: userId });
+  });
+
+  it("returns the committed task and skipped wake when the assignee is paused", async () => {
+    const f = await fixture(false);
+    const [assignee] = await db.insert(agents).values({
+      companyId: f.companyId, name: "Reviewer", role: "general", status: "paused", adapterType: "paperclip_runner",
+    }).returning();
+    await db.insert(principalPermissionGrants).values({
+      companyId: f.companyId, principalType: "agent", principalId: f.agentId, permissionKey: "tasks:assign",
+    });
+    f.enqueueWakeup.mockImplementation(heartbeatService(db).wakeup);
+    const call = { tool: "create_task", callId: "delegate", arguments: {
+      idempotencyKey: "delegate", title: "Review", assigneeActorId: assignee!.id,
+    } };
+    const receipt = await f.authority.execute(call) as { task: { id: string } };
+    expect(receipt).toMatchObject({ disposition: "applied", task: { status: "todo", assigneeActorId: assignee!.id },
+      scheduledWakeIds: [], wake: { status: "skipped", reason: "agent.not_invokable" } });
+    await expect(f.authority.execute({ ...call, callId: "retry" })).resolves.toEqual(receipt);
+    expect(await db.select().from(issues).where(eq(issues.parentId, f.issueId))).toMatchObject([
+      { id: receipt.task.id, assigneeAgentId: assignee!.id, status: "todo", executionRunId: null },
+    ]);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, assignee!.id)))
+      .toContainEqual(expect.objectContaining({ status: "skipped", reason: "agent.not_invokable", runId: null,
+        idempotencyKey: `created-child:${receipt.task.id}` }));
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, assignee!.id))).toHaveLength(0);
+  });
+
+  it.each([
+    conflict("Agent is not invokable in its current state", { reason: "pending_approval" }), new Error("Queue unavailable"),
+  ])("propagates other wake errors after task creation: %s", async error => {
+    const f = await fixture(false);
+    f.enqueueWakeup.mockRejectedValue(error);
+    await expect(f.authority.execute({ tool: "create_task", callId: "conflict", arguments: {
+      idempotencyKey: "conflict", title: "Review",
+    } })).rejects.toBe(error);
   });
 
   it.each([false, true])("persists the plan without waking an assigned backlog task (conversation=%s)", async conversation => {

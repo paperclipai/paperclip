@@ -113,6 +113,9 @@ describe("semantic action catalog", () => {
       task: { id: "task-1", identifier: "CHAT-1", parentId: null, projectId: "project-1", status: "todo", assigneeActorId: "agent-1" },
     };
     expect(validate(receipt), JSON.stringify(validate.errors)).toBe(true);
+    const paused = { ...receipt, scheduledWakeIds: [], wake: { status: "skipped", reason: "agent.not_invokable" } };
+    expect(validate(paused), JSON.stringify(validate.errors)).toBe(true);
+    expect(validate({ ...paused, wake: { status: "skipped" } })).toBe(false);
     const { projectId: _projectId, ...childTask } = receipt.task;
     expect(validate({ ...receipt, task: { ...childTask, parentId: "parent-1" } })).toBe(true);
     expect(validate({ ...receipt, task: { ...receipt.task, projectId: 42 } })).toBe(false);
