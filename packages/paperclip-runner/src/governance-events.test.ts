@@ -237,6 +237,66 @@ describe("Claude hook events (claude-agent-acp session_info_update _meta)", () =
     expect(response({}).payload).toMatchObject({ status: "completed", outcome: "passed", message: null });
   });
 
+  it("gives a passed hook a message when it returns updatedInput, a permission question, or another effect", () => {
+    expect(response({
+      hookName: "PreToolUse:Bash",
+      stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: { command: "ls -la" } } }),
+    }).payload).toMatchObject({ status: "completed", outcome: "passed", message: "Updated tool input." });
+
+    expect(response({
+      hookName: "PreToolUse:Bash",
+      stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { command: "ls -la" } } }),
+    }).payload).toMatchObject({ status: "completed", outcome: "passed", message: "Updated tool input." });
+
+    expect(response({
+      hookName: "PreToolUse:Bash",
+      stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask" } }),
+    }).payload).toMatchObject({ status: "completed", outcome: "passed", message: "Asked for permission." });
+
+    expect(response({
+      hookName: "PreToolUse:Bash",
+      stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "Confirm force push." } }),
+    }).payload).toMatchObject({ status: "completed", outcome: "passed", message: "Confirm force push." });
+
+    expect(response({
+      hookName: "PreToolUse:Bash",
+      stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "defer" } }),
+    }).payload).toMatchObject({ status: "completed", outcome: "passed", message: "Deferred permission decision." });
+
+    expect(response({
+      hookName: "PostToolUse:mcp__demo__run",
+      hookEvent: "PostToolUse",
+      stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedMCPToolOutput: { ok: true } } }),
+    }).payload).toMatchObject({ status: "completed", outcome: "passed", message: "Updated tool output." });
+
+    expect(response({
+      hookName: "PermissionRequest:Bash",
+      hookEvent: "PermissionRequest",
+      stdout: JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: "PermissionRequest",
+          decision: { behavior: "allow", updatedPermissions: [{ type: "addRules" }] },
+        },
+      }),
+    }).payload).toMatchObject({ status: "completed", outcome: "passed", message: "Updated permissions." });
+
+    expect(response({
+      hookName: "PermissionRequest:Bash",
+      hookEvent: "PermissionRequest",
+      stdout: JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: "PermissionRequest",
+          decision: { behavior: "deny", message: "Not allowed in CI." },
+        },
+      }),
+    }).payload).toMatchObject({ status: "blocked", outcome: "blocked", message: "Not allowed in CI." });
+
+    expect(response({
+      hookName: "PreToolUse:Bash",
+      stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } }),
+    }).payload).toMatchObject({ status: "completed", outcome: "passed", message: null });
+  });
+
   it("leaves ordinary session info updates alone", () => {
     expect(canonicalProviderEventsFromAcpxRuntimeEvent({ type: "status", tag: "session_info_update", text: "title" } as never, "f", "t")).toEqual([]);
   });
