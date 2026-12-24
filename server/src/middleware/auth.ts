@@ -26,6 +26,7 @@ import {
 } from "../services/issue-prefix.js";
 import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
 import { agentRunSupersededByFreshContinuation, agentRunWritesRevoked } from "../agent-run-cancellation.js";
+import { isHeartbeatRunRuntimeStatusActive } from "../services/heartbeat/terminal-status.js";
 import { loadAgentRunAuthentication } from "./agent-run-authentication.js";
 import { isUuidLike, normalizeAgentApiKeyScope, type DeploymentMode } from "@paperclipai/shared";
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
@@ -35,6 +36,7 @@ import { localOperatorCredential, type LocalOperatorCredential } from "./local-o
 import { resolveRequestRunIdentity } from "../services/run-identity.js";
 import { boardAuthService, createDebouncedKeyToucher } from "../services/board-auth.js";
 import { preparedStatement } from "../services/prepared-statements.js";
+import { seedActorAuthorizationContext } from "../services/authorization-read-scope.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { beginIdleTrackedWork } from "../services/task-admission.js";
 import { notifyChatCompanyAuthorityChange } from "../services/chat-run-milestone-notifications.js";
@@ -45,6 +47,13 @@ export {
 } from "../database-retry.js";
 
 import { syncCloudTenantWrites } from "./cloud-tenant-sync.js";
+import {
+  adoptCloudStandbyCompany,
+  clearCloudStandbyCompanyMayBeUnclaimed,
+  cloudStandbyCompanyMayBeUnclaimed,
+  LEGACY_PROVISIONED_DESCRIPTION_PREFIX,
+  legacyProvisionedIssuePrefix,
+} from "../services/cloud-standby-company.js";
 import { resolveOwnerInstanceAdmin } from "../services/cloud-tenant-authority.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
 import { grantsForHumanRole, normalizeHumanRole } from "../services/company-member-roles.js";
@@ -91,8 +100,12 @@ function invalidAgentTokenMessage(token: string) {
 }
 
 const agentAuthenticationFields = {
+  id: agents.id,
   companyId: agents.companyId,
+  role: agents.role,
   status: agents.status,
+  reportsTo: agents.reportsTo,
+  permissions: agents.permissions,
   lifecycleHolds: agents.lifecycleHolds,
 };
 
@@ -496,7 +509,19 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      const agentRecord = await loadAgentAuthentication(db, claims.sub);
+      const normalizedRunIdHeader = normalizeOptionalString(runIdHeader);
+      const runHeaderMismatch = Boolean(normalizedRunIdHeader && normalizedRunIdHeader !== claims.run_id);
+      const agentReadAt = Date.now();
+      const agentReadPromise = loadAgentAuthentication(db, claims.sub);
+      const runReadAt = Date.now();
+      const runReadPromise = runHeaderMismatch || !isUuidLike(claims.run_id)
+        ? Promise.resolve([])
+        : loadAgentRunAuthentication(db, {
+            runId: claims.run_id,
+            companyId: claims.company_id,
+            agentId: claims.sub,
+          });
+      const [agentRecord, [identityRun]] = await Promise.all([agentReadPromise, runReadPromise]);
 
       if (!agentRecord || agentRecord.companyId !== claims.company_id) {
         next(unauthorized("Agent record is missing or belongs to another company; obtain fresh credentials and retry"));
@@ -516,8 +541,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      const normalizedRunIdHeader = normalizeOptionalString(runIdHeader);
-      if (normalizedRunIdHeader && normalizedRunIdHeader !== claims.run_id) {
+      if (normalizedRunIdHeader && runHeaderMismatch) {
         await auditAgentJwtRunHeaderMismatch(db, {
           companyId: claims.company_id,
           agentId: claims.sub,
@@ -536,14 +560,15 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         return;
       }
 
-      const [identityRun] = await loadAgentRunAuthentication(db, {
-        runId: claims.run_id,
-        companyId: claims.company_id,
-        agentId: claims.sub,
-      });
-      if (agentRunWritesRevoked(identityRun)
-        && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
-        const conversation = identityRun?.contextSnapshot?.conversationMode === true;
+      if (!identityRun) {
+        next(unauthorized("Agent run is missing or belongs to another company; obtain fresh credentials and retry"));
+        return;
+      }
+
+      const isReadMethod = ["GET", "HEAD", "OPTIONS"].includes(req.method);
+      const runIsActiveStatus = isHeartbeatRunRuntimeStatusActive(identityRun.status);
+      if (agentRunWritesRevoked(identityRun) && (!isReadMethod || !runIsActiveStatus)) {
+        const conversation = identityRun.contextSnapshot?.conversationMode === true;
         if (agentRunSupersededByFreshContinuation(identityRun)) {
           _res.status(403).json({ error: "A newer run continues this task. End the turn.", code: "agent_run_superseded" });
           return;
@@ -552,10 +577,12 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
           code: conversation ? "conversation_turn_cancelled" : "agent_run_cancelled" });
         return;
       }
-      if (identityRun) {
-        Object.assign(identityRun, await resolveRequestRunIdentity(db,
-          { companyId: claims.company_id, agentId: claims.sub, runId: claims.run_id }, identityRun));
+      if (!runIsActiveStatus) {
+        next(unauthorized("Agent run is no longer active; obtain fresh credentials and retry"));
+        return;
       }
+      Object.assign(identityRun, await resolveRequestRunIdentity(db,
+        { companyId: claims.company_id, agentId: claims.sub, runId: claims.run_id }, identityRun));
       if (claims.authorizing_user_id) {
         // This signed projection exists only for internal native tools. Recheck
         // the admitted run and current immutable binding on every API call.
@@ -604,6 +631,35 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         onBehalfOfMemberships,
         source: "agent_jwt",
       };
+      if (
+        typeof agentRecord.id === "string"
+        && typeof agentRecord.role === "string"
+        && "permissions" in agentRecord
+      ) {
+        seedActorAuthorizationContext(req.actor, {
+          db,
+          agent: {
+            id: agentRecord.id,
+            companyId: agentRecord.companyId,
+            role: agentRecord.role,
+            status: agentRecord.status,
+            reportsTo: agentRecord.reportsTo ?? null,
+            permissions: agentRecord.permissions,
+            readAt: agentReadAt,
+          },
+          ...(!runHeaderMismatch && (!identityRun || "executionPolicy" in identityRun)
+            ? {
+                runPolicy: {
+                  runId: claims.run_id,
+                  companyId: claims.company_id,
+                  agentId: claims.sub,
+                  executionPolicy: identityRun?.executionPolicy ?? null,
+                  readAt: runReadAt,
+                },
+              }
+            : {}),
+        }, _res);
+      }
       next();
       return;
     }
@@ -800,7 +856,7 @@ async function resolveCloudTenantActorOnce(
       }));
 
     await measureCloudBootstrapPhase("owner.company_setup", async () => {
-      await measureCloudBootstrapPhase("owner.company_insert", () => insertCloudTenantCompany(db, { companyId, companyName, now }));
+      await measureCloudBootstrapPhase("owner.company_insert", () => insertCloudTenantCompany(db, { companyId, companyName, stackId, now }));
       if (paperclipCompanyName) {
         await measureCloudBootstrapPhase("owner.company_name_repair", () => repairCloudTenantCompanyName(db, {
           companyId,
@@ -1087,32 +1143,42 @@ async function repairCloudTenantCompanyName(
  * Claims the tenant company row for this stack.
  *
  * The prefix derives from the company name, exactly as it does for a
- * self-hosted company. Each attempt is a standalone INSERT, so a failed
- * attempt is its own implicit transaction and cannot poison a surrounding
- * one. `onConflictDoNothing` only absorbs the `companies.id` conflict — a
- * prefix that another company already holds still raises `23505`, so the loop
- * moves on to the next suffix.
+ * self-hosted company. Each prefix attempt gets its own transaction so
+ * concurrent requests cannot see a new company before its skills exist.
+ * A warm standby already created this company with its skills; the claim
+ * then only gives it the claim's name and prefix.
  */
 async function insertCloudTenantCompany(
   db: Db,
-  input: { companyId: string; companyName: string; now: Date },
+  input: { companyId: string; companyName: string; stackId: string; now: Date },
 ): Promise<void> {
   const base = deriveIssuePrefixBase(input.companyName);
   for (let attempt = 1; attempt <= MAX_ISSUE_PREFIX_ATTEMPTS; attempt += 1) {
     try {
-      await db
-        .insert(companies)
-        .values({
+      const issuePrefix = `${base}${issuePrefixSuffixForAttempt(attempt)}`;
+      const adopted = await db.transaction(async tx => {
+        const [created] = await tx.insert(companies).values({
           id: input.companyId,
           name: input.companyName,
           description: null,
           status: "active",
-          issuePrefix: `${base}${issuePrefixSuffixForAttempt(attempt)}`,
+          issuePrefix,
           updatedAt: input.now,
-        })
-        .onConflictDoNothing({
-          target: companies.id,
+        }).onConflictDoNothing({ target: companies.id }).returning({ id: companies.id });
+        if (created?.id) {
+          const { initializeCompanySkills } = await import("../services/company-skills.js");
+          await initializeCompanySkills(tx, created.id);
+          return false;
+        }
+        if (!cloudStandbyCompanyMayBeUnclaimed()) return false;
+        return adoptCloudStandbyCompany(tx, {
+          stackId: input.stackId,
+          companyName: input.companyName,
+          issuePrefix,
+          now: input.now,
         });
+      });
+      if (adopted) clearCloudStandbyCompanyMayBeUnclaimed();
       return;
     } catch (error) {
       if (!isIssuePrefixConflict(error)) throw error;
@@ -1120,20 +1186,6 @@ async function insertCloudTenantCompany(
   }
   throw new Error("Unable to allocate a unique issue prefix for the tenant company");
 }
-
-/**
- * The issue prefix that pre-name-derivation builds gave a tenant company.
- *
- * This derivation survives only as the detector for the one-time repair
- * below. Nothing mints a prefix this way any more.
- */
-function legacyProvisionedIssuePrefix(stackId: string): string {
-  const hash = createHash("sha256").update(stackId).digest("hex").slice(0, 4).toUpperCase();
-  return `PC${hash}`;
-}
-
-/** The placeholder description that pre-name-derivation builds wrote. */
-const LEGACY_PROVISIONED_DESCRIPTION_PREFIX = "Provisioned by Paperclip Cloud for stack ";
 
 /**
  * One-time repair for companies claimed by a pre-name-derivation build.

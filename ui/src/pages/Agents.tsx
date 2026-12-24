@@ -1,3 +1,4 @@
+import { bindOrgLayout } from "@/lib/layout-flag";
 import { uiStyle } from "@/lib/ui-refresh";
 import { PrimaryAgentIndicator } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { AgentBulkRoster } from "@/components/agents/AgentBulkRoster";
@@ -31,7 +32,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Tooltip as TooltipPrimitive } from "radix-ui";
 import { AlertTriangle, Bot, MessagesSquare } from "lucide-react";
 import { AGENT_ROLE_LABELS, type Agent, type Environment, type EnvironmentCapabilities } from "@paperclipai/shared";
-import { useAgentsPageQueries, type InstanceDefaultEnvironmentStatus } from "./agents-page-queries";
+import { useAgentsPageQueries, useAgentsPageReadiness, type InstanceDefaultEnvironmentStatus } from "./agents-page-queries";
 
 import { agentDisplayAdapterType, getAdapterLabel } from "../adapters/adapter-display-registry";
 
@@ -233,9 +234,10 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
 
   const {
     agentsQuery,
+    orgTreeQuery,
+    environmentsQuery,
     builtInAgentsEnabled,
     builtInAgents,
-    environmentsEnabled,
     environments,
     environmentCapabilities,
     instanceDefaultEnvironmentId,
@@ -258,6 +260,16 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
   const { data: agents, isLoading } = agentsQuery;
   const rosterFilters = useAgentRosterFilters(selectedCompanyId, agents);
   const agentsView = useQueryView(agentsQuery);
+  const orgTreeView = useQueryView(orgTreeQuery);
+  const environmentsView = useQueryView(environmentsQuery);
+  useAgentsPageReadiness({
+    selectedCompanyId,
+    requestedTab,
+    effectiveView,
+    agentsView,
+    orgTreeView,
+    environmentsView,
+  });
 
   // Map agentId -> first live run + live run count
   const liveRunByAgent = useMemo(() => {
@@ -318,9 +330,16 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
     return <EmptyState icon={Bot} message="Select an organization to view agents." />;
   }
 
+  const environmentsLoading = environments === undefined && environmentsQuery.isLoading;
   // Keep a loaded list on screen through a failed refetch; only a real
   // failure, or an outage before the first load, replaces the page.
-  if (isLoading || agentsView.kind === "reconnecting") {
+  // Also wait for initial environments so single-env and multi-env rows paint
+  // with their final height instead of collapsing or expanding after reveal.
+  if (
+    isLoading ||
+    agentsView.kind === "reconnecting" ||
+    (agentsView.kind !== "error" && environmentsLoading)
+  ) {
     return <PageSkeleton variant="list" />;
   }
   if (agentsView.kind === "error") {
@@ -335,8 +354,8 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
     );
   }
 
-  const environmentDataLoading = environmentsEnabled && environments === undefined;
-  const showEnvironmentColumn = environmentsEnabled && (environments === undefined || environments.length > 1);
+  const environmentDataLoading = environments === undefined;
+  const showEnvironmentColumn = (environments?.length ?? 0) > 1;
   const resolveRenderedEnvironment = (agentId: string) => (
     environmentDataLoading
       ? loadingEnvironmentDescriptor
@@ -416,7 +435,7 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
   );
 
   return (
-    <div className={cn(
+    <div ref={effectiveView === "org" ? bindOrgLayout : undefined} className={cn(
       "agents-surface flex flex-col gap-4 @container",
       effectiveView === "org" && "agents-org-surface h-full min-h-0",
     )}>
@@ -474,6 +493,14 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
         <p className="text-sm text-muted-foreground text-center py-8">
           No organizational hierarchy defined.
         </p>
+      )}
+      {effectiveView === "org" && orgTreeView.kind === "error" && (
+        <QueryErrorState
+          error={orgTreeView.error}
+          action="load the org chart"
+          onRetry={orgTreeView.retry}
+          retrying={orgTreeView.isFetching}
+        />
       )}
       {configureState && selectedCompanyId && (
         <Suspense fallback={null}>

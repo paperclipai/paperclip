@@ -1,8 +1,8 @@
 import { useMemo } from "react";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Agent } from "@paperclipai/shared";
+import { isProviderApiPlacementAgent, type Agent } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
-import { environmentsApi } from "@/api/environments";
+import { companyEnvironmentsQuery } from "@/lib/company-environments-query";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { queryViewKind } from "@/components/QueryView";
 import {
@@ -108,19 +108,20 @@ export function useAgentEnvironmentSlots(slots: ResolvedPluginSlot[], agentId: s
   const requestedIds = useMemo(() => (enabled && agentId ? [agentId] : EMPTY_AGENT_IDS), [enabled, agentId]);
   const { agentsById, isPending: agentPending } = useRosterOrDetailAgents(requestedIds, companyId, enabled);
   const config = agentId ? agentsById.get(agentId) : undefined;
-  const inherits = !!config && config.defaultEnvironmentId == null;
+  const providerApiPlacement = isProviderApiPlacementAgent(config);
+  const inherits = !!config && !providerApiPlacement && config.defaultEnvironmentId == null;
   const instance = useQuery({
     queryKey: queryKeys.instance.settings,
     queryFn: () => instanceSettingsApi.get(),
     enabled: inherits,
   });
-  const environmentId = config?.defaultEnvironmentId
-    ?? (inherits && queryViewKind(instance) !== "error" ? instance.data?.defaultEnvironmentId : null);
-  const environments = useQuery({
-    queryKey: queryKeys.environments.list(companyId ?? "pending"),
-    queryFn: () => environmentsApi.list(companyId!),
-    enabled: Boolean(environmentId),
-  });
+  const environmentId = providerApiPlacement
+    ? null
+    : (config?.defaultEnvironmentId
+      ?? (inherits && queryViewKind(instance) !== "error" ? instance.data?.defaultEnvironmentId : null));
+  const environments = useQuery(
+    companyEnvironmentsQuery(companyId, { enabled: Boolean(environmentId) }),
+  );
   const environment = environmentId && queryViewKind(environments) !== "error"
     ? environments.data?.find(environment => environment.id === environmentId) : undefined;
   const filtered = useMemo(() => slots.filter(slot => !slot.agentEnvironmentDriver

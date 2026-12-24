@@ -22,8 +22,8 @@ import { connectionManagementService } from "./connection-management.js";
 import { heartbeatService } from "./heartbeat.js";
 import { publishLiveEvent } from "./live-events.js";
 import { toolAccessService } from "./tool-access.js";
-import { trackCloudPostHogEvent } from "../telemetry.js";
-import { readJsonRecord, type CloudTrialKeyStore } from "./cloud-trial-key-store.js";
+import { emitServerTelemetryPluginEvent } from "../telemetry.js";
+import { readJsonRecord, type CloudTrialState } from "./cloud-trial-types.js";
 import {
   canActorConfigureTrialAgent,
   filterReadableHeldIssues,
@@ -52,7 +52,7 @@ export async function migrateCloudTrialAgents(
   companyId: string,
   input: MigrateCloudTrialAgentsInput,
   actorCtx: CloudTrialMigrationActor,
-  keyStore: CloudTrialKeyStore,
+  state: CloudTrialState,
 ): Promise<MigrateCloudTrialAgentsResult> {
   // 1. Verify the connection + grant belong to this company and are active.
   const [grantRow] = await db
@@ -171,7 +171,7 @@ export async function migrateCloudTrialAgents(
     input.provider,
     input.method,
     input.model,
-    keyStore.configuredMigrationTargets(),
+    state.configuredMigrationTargets(),
   );
   const binding = {
     provider: input.provider,
@@ -263,7 +263,7 @@ export async function migrateCloudTrialAgents(
   // subtasks), scoped strictly to migrated agents and issues readable by the
   // migrating actor.
   const migratedAgentIdSet = new Set(migratedAgentIds);
-  const inMemoryHeldIssues = keyStore.getHeldIssues(companyId);
+  const inMemoryHeldIssues = state.getHeldIssues(companyId);
   const dbHeldIssues =
     migratedAgentIds.length > 0
       ? await findHeldTrialIssuesFromDb(db, companyId).catch(() => [])
@@ -330,7 +330,7 @@ export async function migrateCloudTrialAgents(
           resumedRunIds.push(woke.id);
           resumedIssueIds.push(held.id);
           resumedIssueId ??= held.id;
-          keyStore.removeHeldIssue(companyId, held.id);
+          state.removeHeldIssue(companyId, held.id);
         }
       } catch (err) {
         heldWakeupFailedCount += 1;
@@ -345,11 +345,11 @@ export async function migrateCloudTrialAgents(
       // Remove holds explicitly denied by access policy (not failed lookups).
       for (const held of migratedAgentHeldIssues) {
         if (!resumableIds.has(held.id)) {
-          keyStore.removeHeldIssue(companyId, held.id);
+          state.removeHeldIssue(companyId, held.id);
         }
       }
       if (remainingTrialAgents.length === 0 && heldWakeupFailedCount === 0) {
-        keyStore.clearHeldIssues(companyId);
+        state.clearHeldIssues(companyId);
       }
     }
 
@@ -421,12 +421,12 @@ export async function migrateCloudTrialAgents(
     },
   });
 
-  const exhaustedAtMs = keyStore.getExhaustedAtMs();
+  const exhaustedAtMs = state.getExhaustedAtMs(companyId);
   const secondsSinceExhausted =
     exhaustedAtMs !== null
-      ? Math.max(0, Math.round((keyStore.now() - exhaustedAtMs) / 1000))
+      ? Math.max(0, Math.round((state.now() - exhaustedAtMs) / 1000))
       : undefined;
-  trackCloudPostHogEvent(
+  void emitServerTelemetryPluginEvent(
     "cloud_trial.migrated",
     {
       provider: input.provider,

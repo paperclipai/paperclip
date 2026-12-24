@@ -99,8 +99,13 @@ in a sandboxed frame loaded from `/_paperclip/sandboxed-frame`. The frame gets
 that document's own policy as a header, so it does not inherit the board's
 policy.
 
-Operators can change the policy with two variables:
+Operators can change the policy with three variables:
 
+- `PAPERCLIP_UI_CSP_CONNECT_ORIGINS` adds comma- or whitespace-separated
+  `http://` or `https://` origins to `connect-src`, for example
+  `https://o1.ingest.example.io,https://api.example.com`. Non-http(s) schemes,
+  wildcards, and URLs with credentials, paths, query strings, or fragments are
+  ignored with a warning.
 - `PAPERCLIP_UI_CSP_EXTRA_SOURCES` adds sources in policy syntax, for example
   `connect-src https://api.example.com; img-src https://cdn.example.com`. You
   can extend `connect-src`, `font-src`, `form-action`, `frame-src`, `img-src`,

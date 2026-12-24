@@ -26,6 +26,8 @@ import { logger } from "../middleware/logger.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { chatActionDeadline } from "./chat-action-work.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
+import { isVerifiedPreDispatchTaskWaitRun } from "./heartbeat/run-failure-cause.js";
 import {
   NATIVE_RUN_PAYLOAD_TOO_LARGE,
   describeNativeRunConfigurationLimit,
@@ -81,7 +83,7 @@ const QUEUED_INPUT_DISPATCH_GRACE_MS = 2 * 60_000;
 const AUTOMATIC_DISPOSITION_GRACE_MS = 2 * 60_000;
 const WAITING_CONTINUATION_MOVE_FORWARD_MS = 15 * 60_000;
 const NO_WORK_CONTINUATION_HANDOFF_GRACE_MS = 30_000;
-const NO_WORK_CONTINUATION_CAUSES = new Set(["native_predecessor_retirement_unproven", "native_failed_before_provider_turn"]);
+const NO_WORK_CONTINUATION_CAUSES = new Set([NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, "native_failed_before_provider_turn"]);
 
 function awaitsExactRemoteResume(issue: Pick<typeof issues.$inferSelect, "status" | "executionRunId">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "processPid" | "processGroupId">,
@@ -157,6 +159,9 @@ type ProjectionState = {
    * remote environment, or a scheduled close in this process. Without one,
    * nothing settles the gate by itself, so Retry is the way forward. */
   cleanupSettling?: boolean;
+  /** A queued run is held because the previous run's in-process session
+   * cleanup requires operator attention (`nativeSessionCleanupBlock === "operator_required"`). */
+  predecessorCleanupRequired?: boolean;
   /** The fresh-continuation fallback is continuing this run's task (recorded,
    * not yet started) or will check it again at `nextCheckAt`. */
   freshContinuation?: { state: "continuing"; pendingSince?: number } | { state: "scheduled"; nextCheckAt: number };
@@ -265,6 +270,9 @@ function deniedProjectId(issue: ProjectionIssue, run?: ProjectionRun): string | 
   if (!run || run.status !== "failed" || run.agentId !== issue.assigneeAgentId
       || (run.errorCode !== PROJECT_ACCESS_DENIED && !historical)) return undefined;
   const detail = run.resultJson?.projectAccessDenied;
+  if (detail && typeof detail === "object" && "reason" in detail && detail.reason === "private_project") {
+    return undefined;
+  }
   return detail && typeof detail === "object" && "projectId" in detail && typeof detail.projectId === "string"
     ? detail.projectId : null;
 }
@@ -346,9 +354,12 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     return { ...base, state: "failed", canRetry: !blocked,
       retryWait: { reason: CLAUDE_CODE_VERSION_FAILURE, message: blocked ?? describeClaudeCodeVersionFailure(run) } };
   }
-  // The task's existing dependency UI owns this wait. Keep actual recovery and
-  // Retry preparation failures authoritative; this does not change admission.
-  if (!action && !retryWait?.preparationStatus && (isQueuedDependencyWait(run) || isSuppressedDispositionRepairRun(run))) return base;
+  // The task's existing dependency or response-wait UI owns this wait. Keep
+  // actual recovery and saved Retry holds/preparation failures authoritative;
+  // this does not change admission.
+  if (!action && !retryWait?.preparationStatus
+    && (isQueuedDependencyWait(run) || isSuppressedDispositionRepairRun(run))) return base;
+  if (!action && !retryWait && isVerifiedPreDispatchTaskWaitRun(run)) return base;
   if (!wait && !action && isAcknowledgedLegacyUserStop(run)) return base;
   // Intentional Stop is not an unsuccessful attempt. This is presentation only;
   // physical containment and pending cleanup keep their execution-side gates.
@@ -364,6 +375,17 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       && Number.isFinite(interruptAt) && now - interruptAt < QUEUED_INTERRUPT_HANDOFF_GRACE_MS
       && !(retryWait?.sourceRunId === run.id && retryWait.preparationStatus) && system?.state !== "exhausted")
     return { ...base, intentId: interruptWait.id, state: "working" };
+  if (run.status === "queued" && input.predecessorCleanupRequired) {
+    return {
+      ...base,
+      state: "failed",
+      canRetry: false,
+      retryWait: {
+        reason: "previous_run_cleanup_required",
+        message: "The previous run's cleanup did not finish automatically. Inspect or reconcile the previous run before this turn can start.",
+      },
+    };
+  }
   const waiting = input.waitingContinuation;
   if (run.status === "queued" && waiting && !waiting.personRequested && run.agentId === issue.assigneeAgentId
       && now - waiting.queuedAt >= WAITING_CONTINUATION_MOVE_FORWARD_MS)
@@ -382,7 +404,9 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (!aiAuthRepaired && input.automaticDispositionAt !== undefined && ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)
       && now - Math.max(input.automaticDispositionAt, run.finishedAt?.getTime() ?? 0) < AUTOMATIC_DISPOSITION_GRACE_MS)
     return { ...base, state: "working", canRetry: false };
-  if (run.status === "failed" && NO_WORK_CONTINUATION_CAUSES.has(String(run.resultJson?.failureCause))
+  if (run.status === "failed"
+      && (run.errorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE
+        || NO_WORK_CONTINUATION_CAUSES.has(String(run.resultJson?.failureCause)))
       && run.resultJson?.continuationScheduling !== "refused" && run.finishedAt
       && now - run.finishedAt.getTime() < NO_WORK_CONTINUATION_HANDOFF_GRACE_MS)
     return { ...base, state: "working", canRetry: false };
@@ -1068,6 +1092,8 @@ export async function taskInterruptionPresentations(
       waitingOnBlockers: waitingOnBlockers.has(issue.id),
       waitingOnOpenSubtasks: waitingOnOpenSubtasks.has(issue.id),
       cleanupSettling: cleanupSettling.has(issue.id),
+      predecessorCleanupRequired: facts.run?.status === "queued"
+        && nativeSessionCleanupBlock({ companyId, issueId: facts.run.nativeIssueId ?? issue.id }) === "operator_required",
       aiAuthenticationRepaired: facts.run ? repairedAiAuth.repairedRunKeys.has(`${issue.id}:${facts.run.id}`) : false,
       restoreHoldCandidate: restoreHoldCandidateIssueIds.has(issue.id),
       hasUnreconciledExecutionHold: facts.run ? unreconciledHoldRunKeys.has(`${issue.id}:${facts.run.id}`) : false,

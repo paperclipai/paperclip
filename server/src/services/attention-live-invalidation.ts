@@ -28,3 +28,29 @@ export function shouldInvalidateAttentionSummaryForLiveEvent(
   }
   return !ATTENTION_NEUTRAL_LIVE_EVENT_TYPES.has(eventType as LiveEventType);
 }
+
+const BOUNDED_RETRY_EXHAUSTED_PREFIX = "Bounded retry exhausted";
+
+function isPlainHeartbeatRunEventRow(candidate: unknown): candidate is Record<string, unknown> {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return false;
+  const proto = Object.getPrototypeOf(candidate);
+  return proto === Object.prototype || proto === null;
+}
+
+export function shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert(payload: unknown): boolean {
+  if (!payload || typeof payload !== "object") return true;
+  const rows = Array.isArray(payload) ? payload : [payload];
+  if (rows.length === 0) return false;
+  for (const row of rows) {
+    if (!isPlainHeartbeatRunEventRow(row)) return true;
+    const eventType = row.eventType;
+    if (typeof eventType !== "string" || eventType.length === 0) return true;
+    if (eventType !== "lifecycle") continue;
+    const message = row.message;
+    if (message === null || message === undefined) continue;
+    if (typeof message !== "string" || message.startsWith(BOUNDED_RETRY_EXHAUSTED_PREFIX)) {
+      return true;
+    }
+  }
+  return false;
+}

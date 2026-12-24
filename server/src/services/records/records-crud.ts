@@ -26,7 +26,7 @@ import { isUniqueViolation } from "../../db-errors.js";
 import {
   assertDatabasePermission,
   decodeRefParam,
-  evaluateEffectivePermissions,
+  evaluateEffectivePermissionsForActor,
   isUuid,
   loadDatabasePermissionRows,
   RecordGenerationConflictError,
@@ -116,6 +116,21 @@ export async function findRecordWithDatabaseByIdOrThrow(
     .from(records)
     .innerJoin(recordDatabases, eq(recordDatabases.id, records.databaseId))
     .where(and(...conditions));
+
+  if (opts?.forUpdate) {
+    // Always lock record_databases (FOR SHARE) before locking records (FOR UPDATE)
+    // so concurrent database/permission updates (which lock record_databases FOR UPDATE
+    // then records) can never deadlock with record writes.
+    const [prelim] = await tx
+      .select({ databaseId: records.databaseId })
+      .from(records)
+      .where(and(...conditions))
+      .limit(1);
+    if (!prelim) {
+      throw notFound("Record not found");
+    }
+    await lockDatabaseForRecordWriteInTx(tx, companyId, prelim.databaseId, opts);
+  }
 
   const [found] = opts?.forUpdate
     ? await baseQuery.for("update", { of: records }).limit(1)
@@ -845,6 +860,7 @@ async function findExistingRecordForUpsertInTx(params: {
   database: RecordDatabaseRow;
   input: UpsertCompanyRecordInput;
   candidateNaturalKeyHash: string | null;
+  actor?: RecordServiceActor;
 }): Promise<CompanyRecordRow | null> {
   const { tx, companyId, database, input, candidateNaturalKeyHash } = params;
 
@@ -948,7 +964,7 @@ export async function upsertRecord(
     // response hydration; nothing in this transaction changes the grants.
     const permRows = await loadDatabasePermissionRows(tx, companyId, database.id);
     if (actor) {
-      const effective = evaluateEffectivePermissions(actor, database, permRows);
+      const effective = await evaluateEffectivePermissionsForActor(tx, actor, database, permRows);
       if (!effective.create && !effective.update) {
         await assertDatabasePermission(tx, database, actor, "update", permRows);
       }
@@ -1018,6 +1034,7 @@ export async function upsertRecord(
       database,
       input,
       candidateNaturalKeyHash,
+      actor,
     });
     if (existing) {
       return updateMatchedRecord(existing);
@@ -1048,6 +1065,7 @@ export async function upsertRecord(
         database,
         input: { ...input, id: undefined, recordKey: undefined, externalRef: undefined },
         candidateNaturalKeyHash: precomputedCreateNaturalKeyHash,
+        actor,
       });
       if (existingByDefaultedNaturalKey) {
         return updateMatchedRecord(existingByDefaultedNaturalKey);
@@ -1070,6 +1088,13 @@ export async function upsertRecord(
     });
 
     const createNaturalKeyHash = precomputedCreateNaturalKeyHash;
+
+    await ensureNullObjectTypeExternalRefUniqueInTx({
+      tx,
+      companyId,
+      database,
+      externalRef: input.externalRef,
+    });
 
     try {
       return await rawTx.transaction(async (rawSp) => {
@@ -1104,6 +1129,7 @@ export async function upsertRecord(
         database,
         input,
         candidateNaturalKeyHash: createNaturalKeyHash ?? candidateNaturalKeyHash,
+        actor,
       });
       if (!racedRecord) {
         translateRecordUniqueViolation(err, database.path);

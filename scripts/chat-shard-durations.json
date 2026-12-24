@@ -2,16 +2,18 @@
   "$comment": "Per-file Vitest durations (ms) for server/src/__tests__/chat-channels/*.integration.test.ts used by scripts/run-vitest-stable.mjs (--group general-chat) to balance file-level shards via LPT. Refreshed from 8-core PR run 45592683902 with the 4-way split of github-review-workflow.integration.test.ts. Missing files take the partitioner's median weight. Timing changes only partition work; they never skip a test.",
   "unit": "ms",
   "sources": [
-    "github-actions:45592683902@57638686dc"
+    "github-actions:45592683902@57638686dc",
+    "github-actions:50250299599@3bc3cb20a5f6"
   ],
   "coverage": {
-    "measured": 25,
-    "inventory": 25
+    "measured": 34,
+    "inventory": 34
   },
   "durations": {
     "server/src/__tests__/chat-channels/board-and-shared-core.integration.test.ts": 62795,
     "server/src/__tests__/chat-channels/discord-command-registration.integration.test.ts": 12500,
     "server/src/__tests__/chat-channels/discord-gateway-lease.integration.test.ts": 7200,
+    "server/src/__tests__/chat-channels/discord-gateway-shutdown-lease.integration.test.ts": 1200,
     "server/src/__tests__/chat-channels/discord-modals-and-publications.integration.test.ts": 36248,
     "server/src/__tests__/chat-channels/discord-setup-and-commands.integration.test.ts": 72200,
     "server/src/__tests__/chat-channels/github-lifecycle-and-revocation.integration.test.ts": 17500,
@@ -19,6 +21,7 @@
     "server/src/__tests__/chat-channels/github-review-finding-threads.integration.test.ts": 57428,
     "server/src/__tests__/chat-channels/github-review-publications.integration.test.ts": 28492,
     "server/src/__tests__/chat-channels/github-review-response-maintenance.integration.test.ts": 34444,
+    "server/src/__tests__/chat-channels/github-review-summary-fallback.integration.test.ts": 9672,
     "server/src/__tests__/chat-channels/github-review-workflow.integration.test.ts": 58821,
     "server/src/__tests__/chat-channels/github-setup-and-access.integration.test.ts": 62020,
     "server/src/__tests__/chat-channels/github-webhook-recovery.integration.test.ts": 52606,
@@ -28,8 +31,12 @@
     "server/src/__tests__/chat-channels/slack-interactions-and-files.integration.test.ts": 94522,
     "server/src/__tests__/chat-channels/slack-protocol.integration.test.ts": 17846,
     "server/src/__tests__/chat-channels/slack-setup-and-registration.integration.test.ts": 91332,
+    "server/src/__tests__/chat-channels/teams-agent-tools.integration.test.ts": 18810,
     "server/src/__tests__/chat-channels/teams-authority-and-transfer.integration.test.ts": 70577,
     "server/src/__tests__/chat-channels/teams-ingress-and-media.integration.test.ts": 57795,
+    "server/src/__tests__/chat-channels/teams-interactions-and-cards.integration.test.ts": 17340,
+    "server/src/__tests__/chat-channels/teams-runtime-and-board.integration.test.ts": 21000,
+    "server/src/__tests__/chat-channels/teams-setup-and-onboarding.integration.test.ts": 16480,
     "server/src/__tests__/chat-channels/telegram-chaos-and-stress.integration.test.ts": 11000,
     "server/src/__tests__/chat-channels/telegram-checkbox-redelivery.integration.test.ts": 11000,
     "server/src/__tests__/chat-channels/telegram-drafts-and-progress.integration.test.ts": 59100,

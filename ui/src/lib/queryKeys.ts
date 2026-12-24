@@ -172,13 +172,6 @@ export const queryKeys = {
         filters.to ?? "",
       ] as const,
   },
-  smokeLab: {
-    services: (companyId: string) =>
-      ["smoke-lab", companyId, "services"] as const,
-    runs: (companyId: string) => ["smoke-lab", companyId, "runs"] as const,
-    run: (companyId: string, runId: string) =>
-      ["smoke-lab", companyId, "runs", runId] as const,
-  },
   mcpSkills: {
     list: (companyId: string) => ["mcp-skills", companyId] as const,
     content: (companyId: string, skillId: string, manifestDigest: string) => ["mcp-skills", companyId, skillId, "content", manifestDigest] as const,
@@ -282,44 +275,6 @@ export const queryKeys = {
   },
   builtInAgents: {
     list: (companyId: string) => ["built-in-agents", companyId] as const,
-  },
-  summarySlots: {
-    detail: (
-      companyId: string,
-      scopeKind: string,
-      slotKey: string,
-      scopeId?: string | null,
-    ) =>
-      [
-        "summary-slots",
-        companyId,
-        scopeKind,
-        slotKey,
-        scopeId ?? null,
-      ] as const,
-    revisions: (
-      companyId: string,
-      scopeKind: string,
-      slotKey: string,
-      scopeId?: string | null,
-    ) =>
-      [
-        "summary-slots",
-        companyId,
-        scopeKind,
-        slotKey,
-        scopeId ?? null,
-        "revisions",
-      ] as const,
-  },
-  statusCards: {
-    list: (companyId: string, archived: boolean) =>
-      ["status-cards", companyId, archived ? "archived" : "active"] as const,
-    detail: (id: string) => ["status-cards", "detail", id] as const,
-    updates: (id: string) => ["status-cards", "detail", id, "updates"] as const,
-    summaryRevisions: (id: string) =>
-      ["status-cards", "detail", id, "summary-revisions"] as const,
-    dryRun: (id: string) => ["status-cards", "detail", id, "dry-run"] as const,
   },
   records: {
     all: (companyId: string) => ["records", companyId] as const,
@@ -543,6 +498,9 @@ export const queryKeys = {
     historyPrefix: (companyId: string) => ["routines", "history", companyId] as const,
     history: (companyId: string, routineId: string) => ["routines", "history", companyId, routineId] as const,
     revisions: (id: string) => ["routines", "revisions", id] as const,
+    revisionDiff: (id: string, revisionId: string, baseRevisionId?: string | null) =>
+      ["routines", "revision-diff", id, revisionId, baseRevisionId ?? "__prev__"] as const,
+    revisionDiffPrefix: (id: string) => ["routines", "revision-diff", id] as const,
     activity: (companyId: string, id: string) =>
       ["routines", "activity", companyId, id] as const,
     documentAnnotations: (
@@ -550,6 +508,25 @@ export const queryKeys = {
       key: "description",
       status: "open" | "resolved" | "all" = "all",
     ) => ["routines", "document-annotations", routineId, key, status] as const,
+  },
+  routineTemplates: {
+    all: ["routine-templates"] as const,
+    company: (companyId: string) => ["routine-templates", companyId] as const,
+    list: (
+      companyId: string,
+      filters: { q?: string; category?: string; connection?: string; role?: string } = {},
+    ) =>
+      [
+        "routine-templates",
+        companyId,
+        "list",
+        filters.q ?? "",
+        filters.category ?? "__all__",
+        filters.connection ?? "__all__",
+        filters.role ?? "__all__",
+      ] as const,
+    detail: (companyId: string, ref: string) =>
+      ["routine-templates", companyId, "detail", ref] as const,
   },
   folders: {
     list: (companyId: string, kind: string) =>
@@ -734,7 +711,6 @@ export const queryKeys = {
     experimentalSettings: ["instance", "experimental-settings"] as const,
   },
   health: ["health"] as const,
-  stagingCommit: ["staging-commit"] as const,
   cloud: {
     stacks: ["cloud", "stacks"] as const,
   },
@@ -794,12 +770,20 @@ export const queryKeys = {
   activity: (companyId: string) => ["activity", companyId] as const,
   costs: (companyId: string, from?: string, to?: string) =>
     ["costs", companyId, from, to] as const,
+  costSubscriptions: (companyId: string, from?: string, to?: string) =>
+    ["cost-subscriptions", companyId, from, to] as const,
   usageByProvider: (companyId: string, from?: string, to?: string) =>
     ["usage-by-provider", companyId, from, to] as const,
   usageByBiller: (companyId: string, from?: string, to?: string) =>
     ["usage-by-biller", companyId, from, to] as const,
   financeSummary: (companyId: string, from?: string, to?: string) =>
     ["finance-summary", companyId, from, to] as const,
+  financeBreakdown: (
+    companyId: string,
+    from?: string,
+    to?: string,
+    limit: number = 18,
+  ) => ["finance-breakdown", companyId, from, to, limit] as const,
   financeByBiller: (companyId: string, from?: string, to?: string) =>
     ["finance-by-biller", companyId, from, to] as const,
   financeByKind: (companyId: string, from?: string, to?: string) =>
@@ -865,6 +849,27 @@ export const queryKeys = {
     frontier: (companyId: string, scopeKey = "__all__") =>
       ["coordination", "frontier", companyId, scopeKey] as const,
   },
+  aiConnections: {
+    prefix: ["ai-connections"] as const,
+    all: (companyId: string | null | undefined) => ["ai-connections", companyId] as const,
+    forAgent: (companyId: string | null | undefined, agentId: string) =>
+      ["ai-connections", companyId, agentId] as const,
+  },
+  teams: {
+    all: (companyId: string) => ["teams", companyId] as const,
+    list: (companyId: string, opts?: { includeArchived?: boolean; breakGlass?: boolean }) =>
+      [
+        "teams",
+        companyId,
+        "list",
+        opts?.includeArchived ? "archived" : "active",
+        opts?.breakGlass ? "break-glass" : "normal",
+      ] as const,
+    detail: (companyId: string, teamId: string, opts?: { breakGlass?: boolean }) =>
+      ["teams", companyId, "detail", teamId, opts?.breakGlass ? "break-glass" : "normal"] as const,
+    forPrincipal: (companyId: string, subjectType: "user" | "agent", subjectId: string) =>
+      ["teams", companyId, "principal", subjectType, subjectId] as const,
+  },
 };
 
 export const ISSUE_LIST_OLDER_PAGE_SEGMENT = "older" as const;
@@ -912,4 +917,24 @@ export function parseMineOlderPageKey(
       ? (parsed.baseKey[MINE_INDEX_KEY_TEMPLATE.length - 1] as string)
       : null;
   return { userId, offset: parsed.offset };
+}
+
+const COST_REPORT_QUERY_PREFIXES = new Set([
+  "costs",
+  "cost-subscriptions",
+  "usage-by-provider",
+  "usage-by-biller",
+  "finance-summary",
+  "finance-breakdown",
+  "finance-by-biller",
+  "finance-by-kind",
+  "finance-events",
+]);
+
+export function costReportQueryCompanyId(queryKey: readonly unknown[]): string | undefined {
+  const [prefix, companyId] = queryKey;
+  if (typeof prefix === "string" && COST_REPORT_QUERY_PREFIXES.has(prefix) && typeof companyId === "string") {
+    return companyId;
+  }
+  return undefined;
 }

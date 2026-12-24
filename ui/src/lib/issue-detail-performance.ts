@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 
 export const ISSUE_DETAIL_NAVIGATE_MARK = "issue-detail:navigate";
 export const ISSUE_DETAIL_HEADER_PAINT_MARK = "issue-detail:header-paint";
@@ -7,9 +7,8 @@ export const ISSUE_DETAIL_HEADER_MEASURE = "issue-detail:navigate→header-paint
 export const ISSUE_DETAIL_CONTENT_MEASURE = "issue-detail:navigate→content-paint";
 
 let issueDetailNavigationGeneration = 0;
-// The paint time of the current navigation's content, for the page-load
-// measurement (`usePageContentReady`); null until it paints.
 let contentPaintedAt: number | null = null;
+let contentPaintedGeneration = 0;
 const contentPaintListeners = new Set<() => void>();
 
 function notifyContentPaint(): void {
@@ -21,9 +20,39 @@ function subscribeContentPaint(listener: () => void): () => void {
   return () => contentPaintListeners.delete(listener);
 }
 
-/** `performance.now()` when the current task's content painted, or null. */
+export function getIssueDetailNavigationGeneration(): number {
+  return issueDetailNavigationGeneration;
+}
+
+export function useIssueDetailNavigationGeneration(): number {
+  return useSyncExternalStore(
+    subscribeContentPaint,
+    () => issueDetailNavigationGeneration,
+    () => 0,
+  );
+}
+
 export function useIssueDetailContentPaintedAt(): number | null {
   return useSyncExternalStore(subscribeContentPaint, () => contentPaintedAt, () => null);
+}
+
+export function useIssueDetailContentPaintedGeneration(): number {
+  return useSyncExternalStore(
+    subscribeContentPaint,
+    () => contentPaintedGeneration,
+    () => 0,
+  );
+}
+
+export function useScheduleIssueDetailContentPaint(ready: boolean): void {
+  const navigationGeneration = useIssueDetailNavigationGeneration();
+  useEffect(() => {
+    if (!ready) return;
+    scheduleIssueDetailPaintMeasure(
+      ISSUE_DETAIL_CONTENT_PAINT_MARK,
+      ISSUE_DETAIL_CONTENT_MEASURE,
+    );
+  }, [ready, navigationGeneration]);
 }
 const readinessGates = ["issue", "comments", "interactions", "attachments", "work-products", "activity", "linked-runs", "runtime", "plan", "transcripts", "history"] as const;
 type ReadinessGate = typeof readinessGates[number];
@@ -42,10 +71,9 @@ function supportsPerformanceMarks(): boolean {
 
 export function beginIssueDetailNavigation(): void {
   issueDetailNavigationGeneration += 1;
-  if (contentPaintedAt !== null) {
-    contentPaintedAt = null;
-    notifyContentPaint();
-  }
+  contentPaintedAt = null;
+  contentPaintedGeneration = 0;
+  notifyContentPaint();
   if (!supportsPerformanceMarks()) return;
 
   performance.clearMarks(ISSUE_DETAIL_NAVIGATE_MARK);
@@ -92,6 +120,7 @@ export function scheduleIssueDetailPaintMeasure(
       performance.measure(measureName, ISSUE_DETAIL_NAVIGATE_MARK, markName);
       if (markName === ISSUE_DETAIL_CONTENT_PAINT_MARK) {
         contentPaintedAt = performance.now();
+        contentPaintedGeneration = navigationGeneration;
         notifyContentPaint();
       }
     });

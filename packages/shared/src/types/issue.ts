@@ -1,5 +1,6 @@
 import type { ChatProvider } from "./chat-channels.js";
 import type { SuggestRoutinePayload, SuggestRoutineResult } from "../routine-suggestions.js";
+import type { RecommendRoutineTemplatePayload, RecommendRoutineTemplateResult } from "./routine-templates.js";
 import type { ProposeResponsibilityBarPayload, ProposeResponsibilityBarResult } from "../responsibility-bars.js";
 import type { ProposeAutomationPayload, ProposeAutomationResult } from "../responsibility-automation.js";
 import type { ProposeDashboardChangesPayload, ProposeDashboardChangesResult } from "../responsibility-dashboard.js";
@@ -58,13 +59,43 @@ import type {
 export type { IssueWorkMode };
 
 export type IssueVisibility = "open" | "private";
+export interface IssuePrivacyLowTrustAssignee {
+  id: string;
+  name: string;
+}
+export interface IssuePrivacyDescendantLowTrustAssignee {
+  issueId: string;
+  identifier: string | null;
+  agentId: string;
+  agentName: string;
+}
+export interface IssuePrivacyReferencedPrivateIssue {
+  id: string;
+  identifier: string | null;
+  title: string;
+}
+export interface IssuePrivacyLinkedRestrictedDatabase {
+  id: string;
+  path: string;
+  name: string;
+  hasLowTrustWriters: boolean;
+}
 /** Management hints for this task; never includes protected project/parent identity. */
 export interface IssuePrivacyConstraints {
   publicBlockedBy: "parent" | "project" | null;
   leavesPersonalProject: boolean;
+  assignedLowTrustAgent?: IssuePrivacyLowTrustAssignee | null;
+  descendantLowTrustAssignees?: IssuePrivacyDescendantLowTrustAssignee[];
+  /** Unique low-trust agent names across the entire private subtree that sharing would auto-unassign (omits unreadable task identities). */
+  shareDescendantLowTrustAgentNames?: string[];
+  privateSubtaskCount?: number;
+  referencedPrivateIssues?: IssuePrivacyReferencedPrivateIssue[];
+  linkedRestrictedDatabases?: IssuePrivacyLinkedRestrictedDatabase[];
 }
-export type IssueAccessGrantSubjectType = "user" | "agent";
-export type IssueAccessGrantSource = "explicit" | "assignment" | "project" | "owner";
+export const ISSUE_ACCESS_SUBJECT_TYPES = ["user", "agent", "team"] as const;
+export type IssueAccessGrantSubjectType = (typeof ISSUE_ACCESS_SUBJECT_TYPES)[number];
+export const ISSUE_ACCESS_GRANT_SOURCES = ["explicit", "assignment", "project", "owner", "team"] as const;
+export type IssueAccessGrantSource = (typeof ISSUE_ACCESS_GRANT_SOURCES)[number];
 export type IssueAccessGrantAgentVisibility = "discoverable" | "private";
 
 export interface IssueAccessGrant {
@@ -1927,6 +1958,13 @@ export interface SuggestRoutineInteraction extends IssueThreadInteractionBase {
   result?: SuggestRoutineResult | null;
 }
 
+/** Offer recommending a ready-made routine template from the catalog; see `types/routine-templates.ts`. */
+export interface RecommendRoutineTemplateInteraction extends IssueThreadInteractionBase {
+  kind: "recommend_routine_template";
+  payload: RecommendRoutineTemplatePayload;
+  result?: RecommendRoutineTemplateResult | null;
+}
+
 /** A bar an agent proposes in a responsibility's bar conversation; see `responsibility-bars.ts`. */
 export interface ProposeResponsibilityBarInteraction extends IssueThreadInteractionBase {
   kind: "propose_responsibility_bar";
@@ -1957,6 +1995,7 @@ export type IssueThreadInteraction =
   | RequestDecisionViewInteraction
   | ConnectionIntentInteraction
   | SuggestRoutineInteraction
+  | RecommendRoutineTemplateInteraction
   | ProposeResponsibilityBarInteraction
   | ProposeAutomationInteraction
   | ProposeDashboardChangesInteraction;
@@ -1970,6 +2009,7 @@ export type IssueThreadInteractionPayload =
   | RequestDecisionViewPayload
   | ConnectionIntentPayload
   | SuggestRoutinePayload
+  | RecommendRoutineTemplatePayload
   | ProposeResponsibilityBarPayload
   | ProposeAutomationPayload
   | ProposeDashboardChangesPayload;
@@ -1983,6 +2023,7 @@ export type IssueThreadInteractionResult =
   | RequestDecisionViewResult
   | ConnectionIntentResult
   | SuggestRoutineResult
+  | RecommendRoutineTemplateResult
   | ProposeResponsibilityBarResult
   | ProposeAutomationResult
   | ProposeDashboardChangesResult;

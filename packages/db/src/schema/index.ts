@@ -44,6 +44,11 @@ export {
 } from "./execution_workspace_restore_points.js";
 export { executionWorkspaceRuntimeLeases } from "./execution_workspace_runtime_leases.js";
 export { environments } from "./environments.js";
+export {
+  environmentAccessMembers,
+  type EnvironmentAccessMemberRow,
+  type NewEnvironmentAccessMemberRow,
+} from "./environment_access_members.js";
 export { sandboxCreationOperations } from "./sandbox_creation_operations.js";
 export { environmentLeases } from "./environment_leases.js";
 export { environmentCustomImageTemplates } from "./environment_custom_image_templates.js";
@@ -65,7 +70,6 @@ export { issueAccessGrants } from "./issue_access_grants.js";
 export { issueWatchdogs } from "./issue_watchdogs.js";
 export { issuePlanDecompositions } from "./issue_plan_decompositions.js";
 export { issueRecoveryActions } from "./issue_recovery_actions.js";
-export { issueRecoveryDeferrals, issueRecoveryFullPasses } from "./issue_recovery_full_passes.js";
 export { issueReferenceMentions } from "./issue_reference_mentions.js";
 export { externalObjects } from "./external_objects.js";
 export { externalObjectMentions } from "./external_object_mentions.js";
@@ -80,32 +84,16 @@ export {
   chatPublications,
   chatMessageLinks,
   chatActions,
-  chatAgentRoutes,
   chatEndpointLeases,
   chatSdkState,
 } from "./chat_channels.js";
 export { issueRelations } from "./issue_relations.js";
 export { routines, routineRevisions, routineTriggers, routineWebhookTestReceipts, routineRuns } from "./routines.js";
-export { pipelines, pipelineStages, pipelineTransitions } from "./pipelines.js";
 export {
   cases,
   caseHandoffs,
   caseAccessSources,
-  caseAttachments,
-  caseDocuments,
-  caseEvents,
-  caseIssueLinks,
-  caseLabels,
 } from "./cases.js";
-export {
-  pipelineCases,
-  pipelineCaseIssueLinks,
-  pipelineCaseBlockers,
-  pipelineDocuments,
-  pipelineCaseDocuments,
-  pipelineAutomationExecutions,
-} from "./pipeline_cases.js";
-export { pipelineCaseEvents } from "./pipeline_case_events.js";
 export { issueWorkProducts } from "./issue_work_products.js";
 export { labels } from "./labels.js";
 export { issueLabels } from "./issue_labels.js";
@@ -145,8 +133,6 @@ export { issueAttachments } from "./issue_attachments.js";
 export { documents } from "./documents.js";
 export { documentRevisions } from "./document_revisions.js";
 export { issueDocuments } from "./issue_documents.js";
-export { summarySlots } from "./summary_slots.js";
-export { statusCards, statusCardUpdates } from "./status_cards.js";
 export { routineDocuments } from "./routine_documents.js";
 export { documentAnnotationThreads } from "./document_annotation_threads.js";
 export { documentAnnotationComments } from "./document_annotation_comments.js";
@@ -164,7 +150,6 @@ export { workAssessments } from "./work_assessments.js";
 export { statusDecisions } from "./status_decisions.js";
 export { statusDecisionEffects } from "./status_decision_effects.js";
 export { heartbeatRunWatchdogDecisions } from "./heartbeat_run_watchdog_decisions.js";
-export { smokeRuns, smokeRunSteps } from "./smoke_lab.js";
 export { costEvents } from "./cost_events.js";
 export { financeEvents } from "./finance_events.js";
 export { approvals } from "./approvals.js";
@@ -222,7 +207,7 @@ export {
   companySkillTestRunTemplates,
   companySkillTestRuns,
 } from "./company_skills.js";
-export type { SkillPackageStorageReceipt, SkillPackageUpload, SkillPackageRestoreRecipe, SkillPackageFileMapping } from "./company_skills.js";
+export type { SkillPackageStorageReceipt, SkillPackageUpload, SkillPackageUploadOwnerStamp, SkillPackageRestoreRecipe, SkillPackageFileMapping } from "./company_skills.js";
 export { plugins } from "./plugins.js";
 export { pluginConfig } from "./plugin_config.js";
 export { pluginCompanySettings } from "./plugin_company_settings.js";
@@ -242,7 +227,6 @@ export { pluginLifecycleResourceCursors } from "./plugin_lifecycle_resource_curs
 export { toolActionDeliveries } from "./tool_action_deliveries.js";
 export { chatTeamsFileTransfers } from "./chat_teams_file_transfers.js";
 export { chatDiscordCommandOwners } from "./chat_discord_command_owners.js";
-export { chatTelegramDraftIds } from "./chat_telegram_draft_ids.js";
 export { chatVoiceSessions, chatVoiceToolCalls, chatVoiceReplies } from "./chat_voice_sessions.js";
 export { chatGitHubConfigurations, chatGitHubRegistrations, chatGitHubReviews } from "./chat_github.js";
 
@@ -348,6 +332,11 @@ export {
   type NewRecordChangeRow,
 } from "./records.js";
 export {
+  userDecisionProfiles,
+  userAttentionScores,
+  userDecisionBehaviorEvents,
+} from "./decision_prioritization.js";
+export {
   requirements,
   databaseRequirementRules,
   recordRequirements,
@@ -377,3 +366,11 @@ export {
   type RoutineTriggerEventBufferRow,
   type NewRoutineTriggerEventBufferRow,
 } from "./coordination.js";
+export {
+  teams,
+  teamMembers,
+  type TeamRow,
+  type NewTeamRow,
+  type TeamMemberRow,
+  type NewTeamMemberRow,
+} from "./teams.js";

@@ -77,6 +77,20 @@ company tailnet and select its machines in SSH environments.
 outside clouds, such as AWS, verify a company's connections without stored
 cloud keys.
 
+## Health Endpoint
+
+`GET /api/health` returns instance liveness and database readiness (`200` when ready or starting, `503` with `error: "database_unreachable"` when the database probe fails).
+
+Full-detail responses (authenticated board or agent callers, or `local_trusted` deployments) include process identity fields on both `200` and `503` responses:
+
+- `bootId` — unique UUID generated for the running server process boot.
+- `processRole` — active process role (`"all"`, `"web"`, or `"worker"`), resolved from `PAPERCLIP_PROCESS_ROLE` and defaulting to `"all"` when unset, blank, or unrecognized.
+- `pid` — operating system process ID of the responding server process.
+
+On `200` full-detail responses with a database connection, `features.interactiveDecisionViewsEnabled` is always `true`.
+
+Redacted responses (unauthenticated callers in `authenticated` mode) and warm-standby responses omit `bootId`, `processRole`, and `pid`.
+
 ## Headless Coordination API
 
 [Headless Board, Channels, Queues & Events](headless.md) covers machine-first

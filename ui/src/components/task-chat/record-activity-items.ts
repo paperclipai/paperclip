@@ -6,7 +6,9 @@ import type {
 } from "@paperclipai/shared";
 import {
   buildColumnOptionsIndex,
+  buildRecordDatabaseHref,
   getRecordScalarValue,
+  isRecordUuidLike,
   resolveIndexedOption,
   type IndexedRecordOption,
 } from "@/components/records/record-utils";
@@ -39,6 +41,7 @@ import {
   resolveRecordStatus,
   toDatabaseRef,
 } from "./record-activity-format";
+import { extractRecordMediaPreview } from "./record-activity-media";
 
 export {
   extractRecordActivityReceipts,
@@ -71,6 +74,7 @@ export type TaskChatRecordActivityPresentation =
   | {
       variant: "table";
       database: ChatRecordDatabaseRef;
+      tableHref?: string;
       columns: ChatRecordTableColumn[];
       rows: ChatRecordTableRow[];
       totalCount: number;
@@ -103,6 +107,13 @@ export interface TaskChatRecordActivityItem {
 export interface BuildRecordActivityOptions {
   failedRecordErrors?: ReadonlyMap<string, string>;
   omittedRecordIds?: ReadonlySet<string>;
+  /**
+   * Record IDs currently in flight in an updated batch hydration while
+   * placeholder data from the previous batch keeps earlier cards stable.
+   * Excluded from `readableEntries` until hydrated so existing cards do not
+   * briefly morph into "Limited preview" states mid-fetch.
+   */
+  pendingRecordIds?: ReadonlySet<string>;
   onRetry?: () => Promise<void> | void;
 }
 
@@ -213,6 +224,7 @@ function buildRecordSummary(
     generation: record.generation,
     updatedAt: formatShortTimestamp(record.updatedAt),
     excerpt: excerptFromBody(record.body ?? record.document?.body),
+    media: extractRecordMediaPreview(record, db),
     properties,
     linkedTasks: record.linkedIssues
       .filter((issue) => Boolean(issue.identifier))
@@ -262,6 +274,7 @@ function selectTableColumns(
 
 function buildTableRow(
   record: CompanyRecordDetail,
+  db: RecordDatabaseDetail | undefined,
   mutation: RecordMutationKind,
   sourceColumns: readonly RecordColumn[],
   statusCol: RecordColumn | undefined,
@@ -309,6 +322,7 @@ function buildTableRow(
     href: recordHref(record.id),
     mutation,
     status,
+    media: extractRecordMediaPreview(record, db),
     cells,
   };
 }
@@ -546,6 +560,11 @@ function buildReadablePresentation(
   >();
   const allEntriesByDb = new Map<string, MergedRecordMutation[]>();
   const hydratedMap = new Map(hydrated.map((pair) => [pair.entry.recordId, pair]));
+  const isEntryVisibleInTable = (entry: MergedRecordMutation): boolean => {
+    const hydratedRecord = hydratedMap.get(entry.recordId)?.record;
+    if (hydratedRecord) return hydratedRecord.archivedAt == null;
+    return entry.mutation !== "archived";
+  };
 
   for (const entry of readableEntries) {
     const pair = hydratedMap.get(entry.recordId);
@@ -574,7 +593,7 @@ function buildReadablePresentation(
     const records = pairs.map((p) => p.record);
     const { columns, sourceColumns, statusCol, optionsIndex } = selectTableColumns(db, records);
     const rows = pairs.map(({ entry, record }) =>
-      buildTableRow(record, entry.mutation, sourceColumns, statusCol, optionsIndex),
+      buildTableRow(record, db, entry.mutation, sourceColumns, statusCol, optionsIndex),
     );
     const totalCount = allEntries.length;
     const createdCount = allEntries.filter((e) => e.mutation === "created").length;
@@ -593,9 +612,19 @@ function buildReadablePresentation(
       ? "--status-task-done"
       : "--status-task-in_progress";
 
+    const recordIds = allEntries
+      .filter(isEntryVisibleInTable)
+      .map((entry) => entry.recordId)
+      .filter(isRecordUuidLike);
+    const tableHref = buildRecordDatabaseHref(dbRef.path, {
+      ids: recordIds,
+      overrideFilters: recordIds.length > 0,
+    });
+
     return {
       variant: "table",
       database: dbRef,
+      tableHref,
       columns,
       rows,
       totalCount,
@@ -618,14 +647,23 @@ function buildReadablePresentation(
       const records = pairs.map((p) => p.record);
       const { columns, sourceColumns, statusCol, optionsIndex } = selectTableColumns(db, records);
       const rows = pairs.map(({ entry, record }) =>
-        buildTableRow(record, entry.mutation, sourceColumns, statusCol, optionsIndex),
+        buildTableRow(record, db, entry.mutation, sourceColumns, statusCol, optionsIndex),
       );
+      const visibleEntries = allEntries.filter(isEntryVisibleInTable);
+      const recordIds = visibleEntries
+        .map((entry) => entry.recordId)
+        .filter(isRecordUuidLike);
       return {
         id: dbId,
         database: dbRef,
+        tableHref: buildRecordDatabaseHref(dbRef.path, {
+          ids: recordIds,
+          overrideFilters: recordIds.length > 0,
+        }),
         createdCount: allEntries.filter((e) => e.mutation === "created").length,
         updatedCount: allEntries.filter((e) => e.mutation === "updated").length,
         archivedCount: allEntries.filter((e) => e.mutation === "archived").length,
+        visibleCount: visibleEntries.length,
         columns,
         rows,
         totalCount: allEntries.length,
@@ -663,6 +701,7 @@ export function buildRecordActivityItems(
 ): TaskChatRecordActivityItem[] {
   const failedRecordErrors = options?.failedRecordErrors;
   const omittedRecordIds = options?.omittedRecordIds;
+  const pendingRecordIds = options?.pendingRecordIds;
   const onRetry = options?.onRetry;
   const receipts = extractRecordActivityReceipts(events);
   const bursts = groupReceiptsIntoBursts(receipts);
@@ -711,9 +750,12 @@ export function buildRecordActivityItems(
       continue;
     }
 
+    const unhydratedCountedEntries = pendingRecordIds
+      ? pendingEntries.filter((entry) => !pendingRecordIds.has(entry.recordId))
+      : pendingEntries;
     const readableEntries: MergedRecordMutation[] =
       hydrated.length > 0
-        ? [...hydrated.map((pair) => pair.entry), ...omittedEntries, ...pendingEntries]
+        ? [...hydrated.map((pair) => pair.entry), ...omittedEntries, ...unhydratedCountedEntries]
         : omittedEntries;
 
     if (readableEntries.length > 0) {

@@ -15,6 +15,8 @@
 import type { TaskChatMcpStartupFailure } from "./TaskChatRunHealthBanner";
 import type { TaskChatRecordActivityItem } from "./record-activity-items";
 export type { TaskChatRecordActivityItem };
+import type { TaskChatRoutineEditItem } from "./routine-edit-items";
+export type { TaskChatRoutineEditItem };
 import type {
   Issue,
   TaskBrowser,
@@ -127,6 +129,8 @@ export interface TaskChatTokenUsage {
 export interface TaskChatMessageItem {
   questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
   origin?: "comment" | "fast_response";
+  hasContinuation?: boolean;
+  fastReplyText?: string;
   /** Stable UI identity through optimistic acknowledgement; id remains canonical. */
   renderKey?: string;
   id: string;
@@ -637,6 +641,8 @@ export type TaskChatTurnChildItem =
 export interface TaskChatTurnItem {
   id: string;
   kind: "turn";
+  /** Heartbeat run that produced this turn, when known. */
+  sourceRunId?: string;
   items: TaskChatTurnChildItem[];
   settled: boolean;
   /** Superseded execution status is omitted; activity remains inspectable. */
@@ -723,6 +729,7 @@ export type TaskChatItem =
   | TaskChatProjectCreatedItem
   | TaskChatSkillCreatedItem
   | TaskChatRecordActivityItem
+  | TaskChatRoutineEditItem
   | TaskChatMessageItem
   | TaskChatThinkingItem
   | TaskChatToolItem

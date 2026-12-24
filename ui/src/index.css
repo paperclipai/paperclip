@@ -242,6 +242,7 @@
   --native-select-caret-stroke: 1.5px;
   --native-select-end-padding: calc(var(--spacing) * 9);
   --composer-effort-track-height: calc(var(--spacing) * 3);
+  --composer-mention-surface: color-mix(in srgb, var(--muted-highlight) 75%, var(--composer-surface, var(--background)));
   --composer-effort-thumb-size: calc(var(--spacing) * 7);
   --composer-effort-hover-scale: 1.08;
   --composer-effort-press-scale: 1.16;
@@ -423,6 +424,15 @@
   --sz-record-drawer-viewport-margin: 48px;
   --sz-record-popover-max-w: calc(100vw - var(--spacing) * 4);
   --sz-record-popover-max-h: 80dvh;
+  /* Record media preview dialog sizing: subtract DialogContent's mobile top
+     offset (`max(1rem, env(safe-area-inset-top))`) and bottom safe area so
+     footer actions and native video controls stay inside the viewport on
+     notched devices and installed PWAs (`viewport-fit=cover`). */
+  --record-media-dialog-max-h: calc(
+    100dvh - max(1rem, env(safe-area-inset-top)) - max(1rem, env(safe-area-inset-bottom))
+  );
+  --record-media-dialog-video-h: min(840px, var(--record-media-dialog-max-h));
+  --record-media-dialog-image-max-h: max(12rem, calc(var(--record-media-dialog-max-h) - 13rem));
   --sz-tweak-panel-max: 70vh; /* Task Chat Redesign dev tweak panel scroll cap. */
 
   /* New-task dialog geometry inputs and gap tokens. The derived top/height
@@ -483,6 +493,8 @@
   --motion-approval-pulse: 1.6s;
   --motion-plan-entry-stagger: 40ms;
   --motion-plan-check: var(--motion-duration-fast);
+  --motion-question-fold: 400ms;
+  --motion-question-fold-delay: 60ms;
   --motion-question-page-enter: var(--motion-duration-instant);
   --motion-count-tween: var(--motion-duration-slow);
   --motion-streaming-cursor-blink: 1.1s;
@@ -577,8 +589,9 @@
   --artifact-row-gap: 12px;
   --artifact-play-scrim: rgba(0, 0, 0, 0.55);
   --artifact-hover-ease: 300ms cubic-bezier(0.3, 0, 0.1, 1);
-  --tc-interaction-card-max-h: 50dvh;
+  --tc-interaction-card-max-h: 72dvh;
   --tc-mobile-interaction-card-max-h: var(--tc-interaction-card-max-h);
+  --tc-tool-action-preview-max-h: 48dvh;
   --tc-takeover-pad-expanded: var(--sz-18px);
   --tc-takeover-pad-y-compact: calc(var(--spacing) * 2.5);
   --tc-takeover-pad-x-compact: calc(var(--spacing) * 3.5);
@@ -591,6 +604,7 @@
   --profile-popover-header-height: 76px;
   --profile-popover-row-height: 38px;
   --profile-popover-row-gap: 9px;
+  --profile-popover-close-delay: 250ms;
   --profile-popover-label-line-height: 18px;
   --profile-popover-meta-line-height: 15px;
   --shadow-profile-popover: 0 18px 45px oklch(0 0 0 / 18%);
@@ -705,6 +719,8 @@
   --agent-detail-switch-off: color-mix(in oklab, var(--foreground) 15%, transparent);
   --agent-detail-dot-unsaved: var(--status-task-icon-todo);
   --agent-detail-dot-saved: var(--status-task-icon-done);
+  --task-browse-segment-idle: color-mix(in oklab, var(--foreground) 12%, transparent);
+  --task-browse-segment-active: 38%;
   --motion-primary-crown-pop: 598ms; /* --motion-duration-deliberate slowed by 15% */
   --motion-primary-crown-pop-delay: var(--motion-duration-fast);
   --primary-crown-bubble-size: 7px;
@@ -717,6 +733,7 @@
 
 :root:where([data-ui-refresh]) {
   --motion-duration-fast: 180ms;
+  --motion-ease-question-fold: cubic-bezier(0.33, 0, 0.22, 1);
   --motion-ease-standard: cubic-bezier(0.2, 0.7, 0.2, 1);
   --default-transition-timing-function: var(--motion-ease-standard);
   --default-transition-duration: var(--motion-duration-fast);
@@ -786,6 +803,7 @@
 
 .dark {
   --background: oklch(0.205 0 0);
+  --composer-mention-surface: color-mix(in srgb, var(--foreground) 10%, var(--composer-surface, var(--background)));
   --foreground: oklch(0.985 0 0);
   --artifact-shadow-sheet: drop-shadow(0 3.406px 10px rgba(26, 26, 26, 0.18));
   --artifact-shadow-print: 0 3.406px 20px rgba(26, 26, 26, 0.18);
@@ -948,7 +966,7 @@
   --accent-foreground: var(--foreground);
   --destructive-foreground: var(--background);
   --input: color-mix(in srgb, var(--foreground) 53%, var(--background));
-  --ring: var(--interactive);
+  --ring: var(--foreground);
   --selected: var(--muted-highlight);
   --selection: color-mix(in srgb, var(--foreground) 20%, var(--background));
   --primary-sidebar-background: var(--sidebar);
@@ -1054,7 +1072,7 @@
     background: var(--selection);
     color: var(--foreground);
   }
-  :where([data-ui-refresh]) :where(input, textarea, [contenteditable]) { caret-color: var(--interactive); }
+  :where([data-ui-refresh]) :where(input, textarea, [contenteditable]) { caret-color: var(--ring); }
   :where([data-ui-refresh]) :where(code, pre, kbd, samp, .font-mono, time) { letter-spacing: normal; }
   :where([data-ui-refresh]) time { font-family: var(--font-paper-mono); font-variant-numeric: tabular-nums; }
   :where([data-ui-refresh]) :where(a) { text-underline-offset: 0.18em; }
@@ -1228,28 +1246,23 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   --tc-mobile-interaction-card-max-h: calc(var(--mobile-chat-viewport-height) * 0.5);
 }
 
-html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]),
-html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]) body,
-html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]),
-html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]) body {
+html[data-fixed-task-viewport],
+html[data-fixed-task-viewport] body {
   position: fixed;
   inset: 0;
   width: 100%;
 }
 
-html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]),
-html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]) body,
-html:has(.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]) [data-task-chat-shell]) #root,
-html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]),
-html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]) body,
-html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shell]) #root {
+html[data-fixed-task-viewport],
+html[data-fixed-task-viewport] body,
+html[data-fixed-task-viewport] #root {
   height: 100%;
   overflow: hidden !important;
   overscroll-behavior: none;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]):has([data-task-chat-shell]),
-.paperclip-app-shell[data-keyboard-open="true"]:has([data-classic-task-shell]) {
+.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat],
+.paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] {
   position: fixed;
   inset: 0;
   display: flex;
@@ -1259,37 +1272,37 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   overflow: hidden;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]):has([data-task-chat-shell]) :is(.app-main-row, .app-content-row),
-.paperclip-app-shell[data-keyboard-open="true"]:has([data-classic-task-shell]) :is(.app-main-row, .app-content-row) {
+.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat] :is(.app-main-row, .app-content-row),
+.paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] :is(.app-main-row, .app-content-row) {
   display: flex;
   flex: 1;
   min-height: 0;
   overflow: hidden;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]):has([data-task-chat-shell]) .app-content-column,
-.paperclip-app-shell[data-keyboard-open="true"]:has([data-classic-task-shell]) .app-content-column {
+.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat] .app-content-column,
+.paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] .app-content-column {
   flex: 1;
   min-height: 0;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]):has([data-task-chat-shell]) .app-breadcrumb,
-.paperclip-app-shell[data-keyboard-open="true"]:has([data-classic-task-shell]) .app-breadcrumb {
+.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat] .app-breadcrumb,
+.paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] .app-breadcrumb {
   flex-shrink: 0;
 }
 
-.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"]):has([data-task-chat-shell]) #main-content {
+.paperclip-app-shell:is([data-mobile="true"], [data-keyboard-open="true"])[data-layout-chat] #main-content {
   display: flex;
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
 }
 
-.paperclip-app-shell[data-mobile="true"]:has([data-task-chat-shell]) #main-content {
+.paperclip-app-shell[data-mobile="true"][data-layout-chat] #main-content {
   padding-bottom: var(--tc-composer-visible-nav-offset);
 }
 
-.paperclip-app-shell[data-keyboard-open="true"]:has([data-classic-task-shell]) #main-content {
+.paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] #main-content {
   min-height: 0;
   overflow-y: auto;
 }
@@ -1298,7 +1311,7 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   bottom: 0;
 }
 
-.paperclip-app-shell[data-mobile="true"][data-keyboard-open="true"]:has([data-task-chat-shell]) #main-content {
+.paperclip-app-shell[data-mobile="true"][data-keyboard-open="true"][data-layout-chat] #main-content {
   padding-bottom: 0;
 }
 
@@ -1306,7 +1319,7 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
    the auto-hiding bottom nav so the thread takes the full height; heading back
    toward the latest message brings both back. The shell clips the dock as it
    slides below the main column. Typing (keyboard open) never collapses it. */
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]):has([data-task-chat-shell]) #main-content {
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"])[data-layout-chat] #main-content {
   transition: padding-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
 }
 
@@ -1316,7 +1329,7 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
     visibility 0s;
 }
 
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]):has([data-task-chat-shell]) #main-content[data-mobile-nav="hidden"] {
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"])[data-layout-chat] #main-content[data-mobile-nav="hidden"] {
   padding-bottom: 0;
 }
 
@@ -1353,14 +1366,37 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 }
 
 [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] [data-testid="task-chat-scroller"] > .paperclip-mobile-thread {
-  padding-bottom: calc(var(--task-takeover-resting-dock-height, var(--task-composer-dock-height, 0px)) + var(--spacing) * 4);
+  padding-bottom: calc(var(--task-takeover-resting-dock-height, var(--task-composer-dock-height, 0px)) + var(--tc-takeover-thread-gap, calc(var(--spacing) * 4)));
+}
+
+:where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] {
+  --tc-takeover-thread-gap: calc(var(--spacing) * 10);
+  --tc-queued-list-max-h: min(calc(var(--spacing) * 22), 28dvh);
+}
+
+:where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
+  max-height: min(
+    var(--tc-interaction-card-max-h),
+    max(calc(var(--spacing) * 36), calc(var(--tc-takeover-room, 100dvh) - var(--spacing) * 22))
+  );
+}
+
+:where([data-ui-refresh]) .paperclip-app-shell[data-mobile="true"] [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
+  max-height: min(
+    var(--tc-mobile-interaction-card-max-h),
+    max(calc(var(--spacing) * 36), calc(var(--tc-takeover-room, 100dvh) - var(--spacing) * 22))
+  );
+}
+
+:where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] .paperclip-mobile-thread > [data-conversation-typography]:last-child:empty {
+  margin-top: 0;
 }
 
 [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] [data-testid="task-chat-scroller"] ~ button {
   bottom: calc(var(--task-composer-dock-height, 0px) + var(--spacing) * 3);
 }
 
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]):has([data-takeover-scroll-scrub="true"]) #main-content[data-mobile-nav="hidden"] {
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"])[data-layout-scrub] #main-content[data-mobile-nav="hidden"] {
   padding-bottom: var(--tc-composer-visible-nav-offset);
 }
 
@@ -1560,6 +1596,23 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   scrollbar-gutter: auto;
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  #main-content[data-task-transition="open"] {
+    animation: task-detail-enter var(--motion-duration-slow) var(--motion-ease-out-expo);
+  }
+  #main-content[data-task-transition="return"] {
+    animation: task-list-return var(--motion-duration-base) var(--motion-ease-standard);
+  }
+}
+@keyframes task-detail-enter {
+  from { opacity: 0; translate: 0 calc(4 * var(--spacing)); }
+  to { opacity: 1; translate: none; }
+}
+@keyframes task-list-return {
+  from { opacity: 0; translate: calc(-2 * var(--spacing)) 0; }
+  to { opacity: 1; translate: none; }
+}
+
 /* Paper task-detail properties rhythm: values share the 12px label scale and
    each section gets a full 24px breathing interval before the next heading. */
 .task-detail-properties [data-property-section="true"] {
@@ -1707,6 +1760,8 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
    the literal-valued scoped tokens (staggers, loops) are zeroed explicitly. */
 @media (prefers-reduced-motion: reduce) {
   :root {
+    --motion-question-fold: 0ms;
+    --motion-question-fold-delay: 0ms;
     --motion-duration-instant: 0ms;
     --motion-duration-fast: 0ms;
     --motion-welcome-character-interval: 0ms;
@@ -1777,6 +1832,7 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   0%, 100% { box-shadow: 0 0 0 0 color-mix(in oklab, var(--primary) 0%, transparent); }
   50% { box-shadow: 0 0 0 3px color-mix(in oklab, var(--primary) 18%, transparent); }
 }
+:where([data-ui-refresh]) .tc-question-icon { color: var(--interactive); }
 .tc-question-option { transition-duration: var(--motion-duration-instant); }
 .tc-question-page { animation: tc-fade-in var(--motion-question-page-enter) var(--motion-ease-standard) both; }
 .tc-question-markdown {
@@ -2708,6 +2764,11 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   user-select: none;
 }
 
+.paperclip-mdxeditor-content a.paperclip-mention-chip:has(> [data-mention-display]) {
+  background-color: var(--composer-mention-surface);
+  border-color: color-mix(in srgb, var(--foreground) 3%, var(--composer-mention-surface));
+}
+
 /* Strip the MDXEditor's default inline-code styling from the text inside chips
    (the link label otherwise picks up a monospace font + gray tint). */
 .paperclip-mdxeditor-content a.paperclip-mention-chip code,
@@ -2722,6 +2783,13 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 a.paperclip-mention-chip::before {
   content: "";
   flex: none;
+}
+
+/* Keep the editor's Markdown label intact under the visible chip. */
+.paperclip-mdxeditor-content [data-mention-display]:empty,
+.paperclip-mdxeditor-content a.paperclip-mention-chip:has(> [data-mention-display]:not(:empty)) > :not([data-mention-display]),
+.paperclip-mdxeditor-content a.paperclip-mention-chip:is([data-mention-kind="issue"], [data-mention-kind="user"])::before {
+  display: none;
 }
 
 .paperclip-mdxeditor-content a.paperclip-mention-chip[data-mention-kind="project"]::before,
@@ -3108,6 +3176,98 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
   --tw-prose-invert-td-borders: color-mix(in oklab, currentColor 22%, transparent);
 }
 
+.paperclip-toast-markdown {
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  max-height: 12rem;
+  overflow-y: auto;
+}
+
+.paperclip-toast-markdown :where(p, ul, ol, blockquote, pre) {
+  margin-top: 0.25rem;
+  margin-bottom: 0.25rem;
+}
+
+.paperclip-toast-markdown > :first-child {
+  margin-top: 0;
+}
+
+.paperclip-toast-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.paperclip-toast-markdown :where(h1, h2, h3, h4, h5, h6) {
+  margin-top: 0.35rem;
+  margin-bottom: 0.15rem;
+  font-size: inherit;
+  font-weight: var(--font-weight-semibold);
+  line-height: inherit;
+  color: inherit;
+}
+
+.paperclip-toast-markdown strong {
+  font-weight: var(--font-weight-semibold);
+}
+
+.paperclip-toast-markdown :where(ul, ol) {
+  padding-left: 1.15rem;
+}
+
+.paperclip-toast-markdown ul {
+  list-style-type: disc;
+}
+
+.paperclip-toast-markdown ol {
+  list-style-type: decimal;
+}
+
+.paperclip-toast-markdown li {
+  margin: 0.1rem 0;
+}
+
+.paperclip-toast-markdown li > :where(p, ul, ol) {
+  margin-top: 0.15rem;
+  margin-bottom: 0.15rem;
+}
+
+.paperclip-toast-markdown blockquote {
+  border-left: 2px solid color-mix(in oklab, currentColor 40%, transparent);
+  padding-left: 0.5rem;
+}
+
+.paperclip-toast-markdown code {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+
+.paperclip-toast-markdown :not(pre) > code {
+  background-color: color-mix(in oklab, currentColor 12%, transparent);
+  padding: 0.1em 0.3em;
+  border-radius: 3px;
+  font-weight: var(--font-weight-medium);
+}
+
+.paperclip-toast-markdown pre {
+  border: 1px solid color-mix(in oklab, currentColor 18%, transparent);
+  border-radius: var(--radius-md);
+  background-color: color-mix(in oklab, currentColor 8%, transparent);
+  padding: 0.3rem 0.45rem;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.paperclip-toast-markdown pre code {
+  background: none;
+  padding: 0;
+}
+
+.paperclip-toast-markdown a {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .paperclip-markdown > :first-child {
   margin-top: 0;
 }
@@ -3234,17 +3394,23 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
 }
 
 /* Inline issue references in markdown: no pill chrome, just a status icon
-   beside the link label — keeps the pair from splitting across lines. */
+   beside the link label. Allow long labels to wrap inside narrow mobile and
+   task containers while the leading icon stays attached to the first token. */
 .paperclip-markdown-issue-ref {
   display: inline;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* External object URL decorations follow the same pattern: the host renders
-   the icon prefix, the link text is left untouched (Postel's Law). */
+   the icon prefix, the link text is left untouched (Postel's Law) and wraps
+   naturally inside narrow containers. */
 .paperclip-markdown-external-ref {
   display: inline;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* Optional link enrichment uses the same semantic status vocabulary in each theme. */
@@ -3886,8 +4052,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --sz-calc-37: min(100%,22rem); /* Extracted from ui/src/pages/IssueDetail.tsx (w-[min(100%,22rem)]). */
   --sz-85dvh: 85dvh; /* Extracted from ui/src/pages/IssueDetail.tsx (max-h-[85dvh]). */
   --sz-calc-38: calc(100dvh - 9rem); /* Extracted from ui/src/pages/OrgChart.tsx (h-[calc(100dvh-9rem)]). */
-  --sz-720px: 720px; /* Extracted from ui/src/pages/RunTranscriptUxLab.tsx (max-h-[720px]). */
-  --sz-460px: 460px; /* Extracted from ui/src/pages/RunTranscriptUxLab.tsx (max-h-[460px]). */
   --sz-960px: 960px; /* Extracted from ui/src/pages/Search.tsx (max-w-[960px]). */
   --sz-70px: 70px; /* Extracted from ui/src/pages/Secrets.tsx (min-h-[70px]). */
   --sz-calc-41: min(520px,calc(100vw - 2rem)); /* Extracted from ui/src/pages/Secrets.tsx (w-[min(520px,calc(100vw-2rem))]). */
@@ -3900,7 +4064,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --rad-14: 14px; /* Extracted from ui/src/pages/CompanySettings.tsx (rounded-[14px]). */
   --rad-28: 28px; /* Extracted from ui/src/pages/InviteUxLab.tsx (rounded-[28px]). */
   --rad-24: 24px; /* Extracted from ui/src/pages/InviteUxLab.tsx (rounded-[24px]). */
-  --rad-32: 32px; /* Extracted from ui/src/pages/InviteUxLab.tsx (rounded-[32px]). */
   --pct-90: 90%; /* Extracted from ui/src/components/DocumentDiffModal.tsx (max-w-[90%]). */
   --pct-80: 80%; /* TaskChatThread composer width (PAP-498 follow-up). */
   --pct-50: 50%; /* Extracted from ui/src/components/ImageGalleryModal.tsx (max-w-[50%]). */
@@ -3996,8 +4159,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --gtc-34: 320px minmax(0,1fr); /* Extracted from ui/src/pages/InstanceAccess.tsx (grid-cols-[320px_minmax(0,1fr)]). */
   --gtc-35: minmax(10rem,14rem) 1fr; /* Extracted from ui/src/pages/InstanceExperimentalSettings.tsx (grid-cols-[minmax(10rem,14rem)_1fr]). */
   --gtc-36: minmax(0,1.15fr) minmax(360px,0.85fr); /* Extracted from ui/src/pages/InviteLanding.tsx (grid-cols-[minmax(0,1.15fr)_minmax(360px,0.85fr)]). */
-  --gtc-37: minmax(0,1.15fr) minmax(320px,0.85fr); /* Extracted from ui/src/pages/InviteUxLab.tsx (grid-cols-[minmax(0,1.15fr)_minmax(320px,0.85fr)]). */
-  --gtc-38: minmax(0,0.92fr) minmax(0,1.08fr); /* Extracted from ui/src/pages/InviteUxLab.tsx (grid-cols-[minmax(0,0.92fr)_minmax(0,1.08fr)]). */
   --gtc-39: minmax(0,1.2fr) 320px; /* Extracted from ui/src/pages/InviteUxLab.tsx (grid-cols-[minmax(0,1.2fr)_320px]). */
   --gtc-40: minmax(0,1fr) 320px; /* Extracted from ui/src/pages/IssueChatLongThreadPerf.tsx (grid-cols-[minmax(0,1fr)_320px]). */
   --gtc-52: minmax(0,1.4fr) minmax(220px,0.8fr); /* Extracted from ui/src/pages/PluginSettings.tsx (grid-cols-[minmax(0,1.4fr)_minmax(220px,0.8fr)]). */
@@ -4102,10 +4263,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
    * allow ui/src/components/ui/alert-dialog.tsx — same tw-animate-css dead-class situation as dialog.tsx (zoom-out-[0.97], zoom-in-[0.97])
    * allow ui/src/components/ProjectWorkspaceSummaryCard.tsx — min-[420px]: is a Tailwind arbitrary BREAKPOINT variant (responsive container-query-style prefix), not a value applied to a property; the variant position cannot reference a CSS custom property, so it cannot be tokenized without changing Tailwind's own variant syntax
    * allow ui/src/components/FileTree.tsx — max-[480px]: arbitrary breakpoint variant (x2), same reasoning as min-[420px] above
-   * allow ui/src/pages/RunTranscriptUxLab.tsx — first-party intentional one-off decoration (demo/UX-lab page): hero/card gradients + shadows reverted from singleton tokens per DECISION-SHEET.md B1 user ruling
-   * allow ui/src/pages/InviteUxLab.tsx — first-party intentional one-off decoration (demo/UX-lab page): hero/card gradients + shadows reverted from singleton tokens per DECISION-SHEET.md B1 user ruling
-   * allow ui/src/pages/IssueChatUxLab.tsx — first-party intentional one-off decoration (demo/UX-lab page): hero/card gradients + shadows reverted from singleton tokens per DECISION-SHEET.md B1 user ruling
-   * allow ui/src/pages/SystemNoticeUxLab.tsx — first-party intentional one-off decoration (demo/UX-lab page): hero/card gradients + shadows reverted from singleton tokens per DECISION-SHEET.md B1 user ruling
 
    Test-fixture hex-literal policy (Batch 4, resolving TOKEN-AUDIT.md section
    8 item 10 "Needs human decision" for these specific sites): the following
@@ -4914,7 +5071,7 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
 /* Proposal typography is shared by Storybook and the opt-in sandbox. Aliases
    migrate existing production-component recipes without restyling the ordinary
    app or stories outside the proposal theme. */
-html:has(.design-proposal-theme) {
+html[data-design-proposal] {
   --font-mono: var(--font-paper-mono);
   --default-mono-font-family: var(--font-paper-mono);
   --font-weight-medium: var(--font-weight-normal);
@@ -4924,19 +5081,19 @@ html:has(.design-proposal-theme) {
 }
 /* Legacy micro utilities get the full xs size/leading recipe. New proposal
    code uses text-xs directly; shared component defaults stay compatible. */
-html:has(.design-proposal-theme) [class~="text-(length:--text-micro)"] {
+html[data-design-proposal] [class~="text-(length:--text-micro)"] {
   font-size: var(--text-xs);
   line-height: var(--text-xs--line-height);
 }
 /* Tailwind prose and preflight also contain literal medium/bolder weights.
    Preserve explicit strong-heading rules and compact reasoning inheritance. */
-html:has(.design-proposal-theme) :where(b, strong) { font-weight: var(--font-weight-semibold); }
-html:has(.design-proposal-theme) .paperclip-markdown :where(a, code, blockquote) { font-weight: var(--font-weight-normal); }
+html[data-design-proposal] :where(b, strong) { font-weight: var(--font-weight-semibold); }
+html[data-design-proposal] .paperclip-markdown :where(a, code, blockquote) { font-weight: var(--font-weight-normal); }
 
 /* Conversation proposal: two size/leading recipes, shared by saved threads,
    synthetic previews and the composer. Page headers and other prose are outside
    these explicit regions. Removing the proposal theme restores ordinary UI. */
-html:has(.design-proposal-theme) [data-conversation-typography] {
+html[data-design-proposal] [data-conversation-typography] {
   --conversation-human-foreground: #fff;
   --conversation-body-size: var(--text-sm);
   --conversation-body-leading: calc(var(--text-sm) * var(--text-sm--line-height));
@@ -4948,10 +5105,10 @@ html:has(.design-proposal-theme) [data-conversation-typography] {
 }
 /* Collapse inherited contrast tiers without changing semantic status colors,
    SVG icons, action-button variants or keyboard-focus treatments. */
-html:has(.design-proposal-theme) [data-conversation-typography] :where([class*="text-muted-foreground"], [class*="text-foreground"]):where(:not(svg, [data-slot="button"])) {
+html[data-design-proposal] [data-conversation-typography] :where([class*="text-muted-foreground"], [class*="text-foreground"]):where(:not(svg, [data-slot="button"])) {
   color: inherit;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] :is(
+html[data-design-proposal] [data-conversation-typography] :is(
   [data-conversation-meta], [data-conversation-message], [data-testid="task-chat-agent-identity"],
   [data-testid="task-chat-turn-summary"], [data-testid="task-chat-activity-phase"],
   [data-testid="task-chat-tool-card"], [data-testid="task-chat-protocol-activity-row"],
@@ -4964,18 +5121,18 @@ html:has(.design-proposal-theme) [data-conversation-typography] :is(
   line-height: var(--conversation-meta-leading);
   color: var(--muted-foreground);
 }
-html:has(.design-proposal-theme) [data-conversation-typography] :is(
+html[data-design-proposal] [data-conversation-typography] :is(
   [data-testid="task-chat-agent-identity"], [data-testid="task-chat-human-identity"]
 ) { font-weight: var(--font-weight-normal); }
 /* Nested text utilities and tool output share their owning role's rhythm. */
-html:has(.design-proposal-theme) [data-conversation-typography] :where(
+html[data-design-proposal] [data-conversation-typography] :where(
   [class~="text-xs"], [class~="text-sm"], [class~="text-(length:--text-micro)"],
   [class~="leading-relaxed"], [class~="leading-4"], [class~="leading-none"]
 ):where(:not([data-slot="button"])) {
   font-size: inherit;
   line-height: inherit;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] :where(
+html[data-design-proposal] [data-conversation-typography] :where(
   [data-conversation-text], [data-testid="task-chat-thinking"] .paperclip-markdown,
   [data-testid="task-chat-composer-input"],
   [data-testid="task-chat-live-run-pill"] > span:first-child,
@@ -4985,30 +5142,30 @@ html:has(.design-proposal-theme) [data-conversation-typography] :where(
   line-height: var(--conversation-body-leading);
   color: var(--muted-foreground);
 }
-html:has(.design-proposal-theme) [data-conversation-typography] [data-conversation-text="final"] { color: var(--foreground); }
-html:has(.design-proposal-theme) [data-conversation-typography] [data-conversation-text="human"] { color: var(--conversation-human-foreground); }
-html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown {
+html[data-design-proposal] [data-conversation-typography] [data-conversation-text="final"] { color: var(--foreground); }
+html[data-design-proposal] [data-conversation-typography] [data-conversation-text="human"] { color: var(--conversation-human-foreground); }
+html[data-design-proposal] [data-conversation-typography] .paperclip-markdown {
   font-size: inherit;
   line-height: inherit;
   color: inherit;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown :is(h1, h2, h3, h4, h5, h6, p, ul, ol, li, blockquote, a, code, strong, b, em, th, td) {
+html[data-design-proposal] [data-conversation-typography] .paperclip-markdown :is(h1, h2, h3, h4, h5, h6, p, ul, ol, li, blockquote, a, code, strong, b, em, th, td) {
   font-size: inherit;
   line-height: inherit;
   color: inherit;
   letter-spacing: normal;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown :is(h1, h2, h3, h4, h5, h6) { font-weight: var(--font-weight-normal); }
-html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown :is(strong, b) { font-weight: var(--font-weight-semibold); }
+html[data-design-proposal] [data-conversation-typography] .paperclip-markdown :is(h1, h2, h3, h4, h5, h6) { font-weight: var(--font-weight-normal); }
+html[data-design-proposal] [data-conversation-typography] .paperclip-markdown :is(strong, b) { font-weight: var(--font-weight-semibold); }
 /* Existing shared code-block rules use !important; retain their layout while
    allowing authored message and diagnostic roles to own size and contrast. */
-html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown pre {
+html[data-design-proposal] [data-conversation-typography] .paperclip-markdown pre {
   font-size: inherit !important;
   line-height: inherit;
   color: inherit !important;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] .paperclip-markdown :is(a, a:hover, a:focus-visible) { color: inherit; }
-html:has(.design-proposal-theme) [data-conversation-typography] .shimmer-text {
+html[data-design-proposal] [data-conversation-typography] .paperclip-markdown :is(a, a:hover, a:focus-visible) { color: inherit; }
+html[data-design-proposal] [data-conversation-typography] .shimmer-text {
   --shimmer-base: var(--foreground);
   --shimmer-highlight: color-mix(in oklch, var(--foreground) 35%, transparent);
   /* Two identical waves make the endpoints coincide without a blank dwell. */
@@ -5018,7 +5175,7 @@ html:has(.design-proposal-theme) [data-conversation-typography] .shimmer-text {
 /* One text-clipped background spans both Inter and Paper Mono. Descendants
    inherit its text fill, rather than starting a separate sweep for each font.
    Removing the lifecycle hook restores ordinary muted metadata and hover. */
-html:has(.design-proposal-theme) [data-conversation-typography] [data-conversation-tool-running="true"] {
+html[data-design-proposal] [data-conversation-typography] [data-conversation-tool-running="true"] {
   color: var(--foreground);
   --shimmer-base: var(--foreground);
   --shimmer-highlight: color-mix(in oklch, var(--foreground) 35%, transparent);
@@ -5029,7 +5186,7 @@ html:has(.design-proposal-theme) [data-conversation-typography] [data-conversati
   -webkit-text-fill-color: transparent;
   animation: shimmer-text-slide var(--motion-conversation-tool-shimmer) linear infinite;
 }
-html:has(.design-proposal-theme) [data-conversation-typography] [data-conversation-tool-running="true"] > span {
+html[data-design-proposal] [data-conversation-typography] [data-conversation-tool-running="true"] > span {
   background: none;
   animation: none;
   -webkit-text-fill-color: inherit;
@@ -5037,7 +5194,7 @@ html:has(.design-proposal-theme) [data-conversation-typography] [data-conversati
 
 
 /* Agent identity uses the body size with foreground semibold emphasis. */
-html:has(.design-proposal-theme) [data-conversation-typography] :is([data-testid="task-chat-agent-identity"], [data-testid="task-chat-agent-identity"] > span:last-child) {
+html[data-design-proposal] [data-conversation-typography] :is([data-testid="task-chat-agent-identity"], [data-testid="task-chat-agent-identity"] > span:last-child) {
   font-size: var(--conversation-body-size);
   line-height: var(--conversation-body-leading);
   font-weight: var(--font-weight-semibold);
@@ -5045,7 +5202,7 @@ html:has(.design-proposal-theme) [data-conversation-typography] :is([data-testid
 }
 /* Restore the neutral interactive metadata treatment suppressed by contrast
    normalization. Preserve semantic status accents and action-button variants. */
-html:has(.design-proposal-theme) [data-conversation-typography] :is(
+html[data-design-proposal] [data-conversation-typography] :is(
   button[data-testid="task-chat-turn-summary"],
   button[data-testid="task-chat-activity-phase-toggle"],
   [data-activity-item-id] > button,
@@ -5084,7 +5241,7 @@ html:has(.design-proposal-theme) [data-conversation-typography] :is(
   .conversation-handoff-activity { transition: none; }
   [data-handoff-state="settled"] [data-testid="task-chat-bubble-attached-turn"] { animation: none; }
   .conversation-stream-word { animation: none; }
-  html:has(.design-proposal-theme) [data-conversation-typography] [data-conversation-tool-running="true"] {
+  html[data-design-proposal] [data-conversation-typography] [data-conversation-tool-running="true"] {
     animation: none;
     background-image: none;
     -webkit-text-fill-color: currentColor;
@@ -5095,7 +5252,7 @@ html:has(.design-proposal-theme) [data-conversation-typography] :is(
    colors already match Paper's dark tokens in .dark above. Scope at html so
    Radix portals inherit the same values; removing the story marker restores
    the existing production theme. Source: Paper Dark mode frame 3LXU-2. */
-html.dark:has(.design-proposal-theme) {
+html.dark[data-design-proposal] {
   --background: #1a1a1a;
   --muted-alt: #202020;
   --card: var(--background);
@@ -5112,42 +5269,42 @@ html.dark:has(.design-proposal-theme) {
 }
 /* Light proposals inherit production semantic colors. Proposal-only surface
    names alias existing production tokens rather than introducing a palette. */
-html:not(.dark):has(.design-proposal-theme) {
+html:not(.dark)[data-design-proposal] {
   --muted-alt: var(--secondary);
   --design-sidebar-surface: var(--primary-sidebar-background);
   --design-sidebar-item-foreground: color-mix(in oklab, var(--foreground) 80%, transparent);
   --design-sidebar-item-highlight: var(--sidebar-accent);
   --design-sidebar-item-active-foreground: var(--sidebar-accent-foreground);
 }
-html:where([data-ui-refresh]):not(.dark):has(.design-proposal-theme) {
+html:where([data-ui-refresh]):not(.dark)[data-design-proposal] {
   --design-sidebar-surface: var(--sidebar);
   --design-sidebar-item-foreground: var(--connect-apps-foreground);
 }
 .design-proposal-theme { color: var(--muted-foreground); }
-html.dark:has(.design-proposal-theme) .pane-resize-handle { --ring: var(--pane-resize-highlight); }
+html.dark[data-design-proposal] .pane-resize-handle { --ring: var(--pane-resize-highlight); }
 :where([data-ui-refresh]) .pane-resize-handle:not(:focus-visible) { --ring: var(--input); }
-html:has(.design-proposal-theme) :is(body, #storybook-root) { background: var(--background); }
-html:has(.design-proposal-theme) [data-slot="input"] { background: var(--background-alt); border-color: var(--border); color: var(--muted-foreground); }
-html:has(.design-proposal-theme) [data-slot="input"]:focus-visible { border-color: var(--ring); }
+html[data-design-proposal] :is(body, #storybook-root) { background: var(--background); }
+html[data-design-proposal] [data-slot="input"] { background: var(--background-alt); border-color: var(--border); color: var(--muted-foreground); }
+html[data-design-proposal] [data-slot="input"]:focus-visible { border-color: var(--ring); }
 /* Bright edge with a softer outer halo, matching the production focus treatment.
    Trigger wrappers replace Button's slot, so include those identities too.
    Resize controls keep their separate neutral interaction color. */
-html:has(.design-proposal-theme) :where([data-slot="input"], [data-slot="textarea"], [data-slot="button"], [data-slot="tooltip-trigger"], [data-slot="dropdown-menu-trigger"], [data-slot="popover-trigger"], [data-slot="select-trigger"], [data-slot="checkbox"], [data-slot="tabs-trigger"], [role="tab"], select):focus-visible:where(:not([aria-invalid="true"], [data-variant="destructive"], .pane-resize-handle, .pane-resize-handle *, .design-task-search input)) {
+html[data-design-proposal] :where([data-slot="input"], [data-slot="textarea"], [data-slot="button"], [data-slot="tooltip-trigger"], [data-slot="dropdown-menu-trigger"], [data-slot="popover-trigger"], [data-slot="select-trigger"], [data-slot="checkbox"], [data-slot="tabs-trigger"], [role="tab"], select):focus-visible:where(:not([aria-invalid="true"], [data-variant="destructive"], .pane-resize-handle, .pane-resize-handle *, .design-task-search input)) {
   --tw-ring-color: var(--focus-ring-halo);
   --tw-ring-shadow: var(--focus-ring-shadow);
   outline: var(--focus-ring-stroke-width) solid var(--ring);
   outline-offset: calc(-1 * var(--focus-ring-stroke-width));
   box-shadow: var(--focus-ring-shadow);
 }
-html:has(.design-proposal-theme) :where(.task-row-link, .task-row-status-link, .cell-marquee, .activity-row-refreshed, .task-list-sort-button, .design-page-content, .design-sidebar-recent-list, .design-sidebar a, .task-filter-search input):focus-visible {
+html[data-design-proposal] :where(.task-row-link, .task-row-status-link, .cell-marquee, .activity-row-refreshed, .task-list-sort-button, .design-page-content, .design-sidebar-recent-list, .design-sidebar a, .task-filter-search input):focus-visible {
   outline: var(--focus-ring-stroke-width) solid var(--ring);
   outline-offset: calc(-1 * var(--focus-ring-stroke-width));
   box-shadow: var(--focus-ring-shadow);
 }
-html:has(.design-proposal-theme) [data-slot="card"] { border-color: var(--border); }
-html:has(.design-proposal-theme) [data-slot="card"][data-elevation="middle"] { background: var(--muted-alt); }
-html:has(.design-proposal-theme) [data-slot="card"][data-elevation="high"] { background: var(--muted); }
-html:has(.design-proposal-theme) [data-slot="card-title"] { color: var(--foreground); }
+html[data-design-proposal] [data-slot="card"] { border-color: var(--border); }
+html[data-design-proposal] [data-slot="card"][data-elevation="middle"] { background: var(--muted-alt); }
+html[data-design-proposal] [data-slot="card"][data-elevation="high"] { background: var(--muted); }
+html[data-design-proposal] [data-slot="card-title"] { color: var(--foreground); }
 .task-list-columns-scroll { overflow-x: auto; isolation: isolate; }
 .task-list-viewport,
 .horizontal-scroll-viewport { position: relative; min-width: 0; background: var(--task-list-surface); }
@@ -5232,11 +5389,16 @@ html:has(.design-proposal-theme) [data-slot="card-title"] { color: var(--foregro
 .task-row-columns [data-column="parentTask"] .font-mono {
   font-family: var(--task-row-font-mono);
 }
-:where([data-ui-refresh]) .task-row-columns :is([data-column="taskId"], [data-column="worktree"], [data-column="lastUpdated"]),
-:where([data-ui-refresh]) .task-row-columns [data-column="parentTask"] .font-mono{
-  letter-spacing: normal;
+:where([data-ui-refresh]) .task-row-refreshed :is(.font-mono, time, [data-column="worktree"]),
+:where([data-ui-refresh]) .task-row-columns [data-column="parentTask"] .font-mono,
+:where([data-ui-refresh]) [data-testid="task-chat-thread"] time {
+  font-family: var(--font-sans);
 }
-:where([data-ui-refresh]) .task-row-columns [data-column="lastUpdated"] { font-family: var(--font-paper-mono); }
+:where([data-ui-refresh]) .task-row-refreshed :is([data-column="taskId"], [data-slot="task-row-identifier"]) {
+  font-family: var(--task-row-font-mono);
+  letter-spacing: normal;
+  &, & * { font-size: var(--text-label); }
+}
 
 .task-list-column-header [role="columnheader"] { min-width: 0; }
 .task-list-column-header [data-dragging="true"] { position: relative; z-index: 10; }
@@ -5386,6 +5548,11 @@ html:has(.design-proposal-theme) [data-slot="card-title"] { color: var(--foregro
   max-width: var(--radix-popover-content-available-width, 100vw);
   padding: var(--task-preview-padding);
 }
+.task-browse-meter-segment { background: var(--task-browse-segment-idle); }
+.task-browse-meter-segment[data-state="active"] {
+  background: color-mix(in oklab, var(--task-browse-segment-color) var(--task-browse-segment-active), transparent);
+}
+.task-browse-meter-segment[data-state="done"] { background: var(--status-task-icon-done); }
 .task-hover-card { display: flex; flex-direction: column; gap: var(--task-preview-gap); }
 .task-hover-card [data-slot="task-preview-meta"],
 .task-hover-card [data-slot="task-preview-identity"] { gap: var(--task-preview-meta-gap); }
@@ -5535,10 +5702,10 @@ html:has(.design-proposal-theme) [data-slot="card-title"] { color: var(--foregro
 .design-sidebar-navigation [class~="group/sidebar-section"] > div { min-height: 0; }
 /* Navigation and streamlined properties intentionally share this exact label
    recipe: sans, nano, normal, uppercase, 150% leading and 0.1em tracking. */
-html:has(.design-proposal-theme) :is([data-slot="sidebar-group-label"], [data-slot="property-section-label"][data-streamlined="true"]),
+html[data-design-proposal] :is([data-slot="sidebar-group-label"], [data-slot="property-section-label"][data-streamlined="true"]),
 .coordinator-sidebar [data-slot="sidebar-group-label"],
 :where([data-ui-refresh]) [data-slot="property-section-label"][data-streamlined="true"],
-html:has(.design-proposal-theme) .design-navigation-group-label {
+html[data-design-proposal] .design-navigation-group-label {
   font-family: var(--font-sans);
   font-size: var(--text-nano);
   font-weight: var(--font-weight-normal);
@@ -5600,6 +5767,61 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
 .design-sidebar-recent-content { display: flex; flex-shrink: 0; flex-direction: column; gap: var(--design-sidebar-item-gap); }
 .design-sidebar-recent-list:focus-visible { outline: var(--design-page-focus-width) solid var(--ring); outline-offset: calc(-1 * var(--design-page-focus-width)); }
 .design-sidebar-recent-list .design-sidebar-item { flex-shrink: 0; }
+.coordinator-sidebar .design-sidebar-navigation { gap: 0; padding-inline: 0; }
+.coordinator-sidebar .design-sidebar-fixed-primary {
+  padding-inline: var(--design-sidebar-inset);
+  padding-block-end: calc(var(--spacing) * 1.5);
+}
+.coordinator-sidebar .design-sidebar-scroll-frame {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex: 1;
+  min-height: var(--design-sidebar-item-height);
+  min-width: 0;
+}
+.design-sidebar-scroll-viewport {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: var(--task-list-edge-fade-width);
+}
+.design-sidebar-scroll-viewport:focus-visible {
+  outline: var(--design-page-focus-width) solid var(--ring);
+  outline-offset: calc(-1 * var(--design-page-focus-width));
+}
+.design-sidebar-scroll-content {
+  display: flex;
+  flex-direction: column;
+  gap: var(--design-page-toolbar-gap);
+  min-width: 0;
+  padding-inline: var(--design-sidebar-inset);
+}
+.coordinator-sidebar .design-sidebar-recents { flex: none; }
+.design-sidebar-scroll-frame::before,
+.design-sidebar-scroll-frame::after {
+  position: absolute;
+  inset-inline: 0;
+  z-index: var(--z-20);
+  pointer-events: none;
+}
+.design-sidebar-scroll-frame[data-overflow-top="true"]::before {
+  content: "";
+  inset-block-start: 0;
+  height: var(--task-list-edge-fade-width);
+  border-block-start: var(--task-row-rule-width) solid var(--border);
+  background: linear-gradient(to bottom, var(--design-sidebar-surface), transparent);
+}
+.design-sidebar-scroll-frame[data-overflow-bottom="true"]::after {
+  content: "";
+  inset-block-end: 0;
+  height: var(--task-list-edge-fade-width);
+  background: linear-gradient(to top, var(--design-sidebar-surface), transparent);
+}
+
 .design-sidebar-account { flex-shrink: 0; }
 .design-sidebar-account [aria-label="Open account menu"] { font-size: var(--design-sidebar-label-size); line-height: var(--design-sidebar-label-leading); color: var(--foreground); }
 .design-sidebar-account [data-slot="avatar-fallback"] { background: var(--muted-highlight); color: var(--muted-foreground); }
@@ -6036,7 +6258,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 .dark .coordinator-workspace [data-question-answer] { background: var(--muted); }
 .dark[data-ui-refresh] .coordinator-workspace [data-question-answer],
 [data-ui-refresh] .dark .coordinator-workspace [data-question-answer] { background: var(--muted-highlight); }
-:where([data-ui-refresh]) [data-question-answer]:has([contenteditable="true"]:focus-visible) {
+:where([data-ui-refresh]) [data-question-answer]:has(:is([contenteditable="true"], textarea):focus-visible) {
   outline: var(--focus-ring-stroke-width) solid var(--ring);
   outline-offset: calc(-1 * var(--focus-ring-stroke-width));
 }
@@ -6074,14 +6296,30 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
     bottom: calc(var(--task-composer-dock-height, 0px) + var(--spacing) * 3);
   }
 }
+:where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] > .task-chat-composer-dock {
+  background-color: transparent;
+  backdrop-filter: none;
+}
+:where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] > .task-chat-composer-dock > :not(
+  [data-testid="task-chat-composer-stack"],
+  [data-testid="task-chat-turn-status-island"],
+  [data-testid="runner-goal-widget"]
+) {
+  background-color: var(--background);
+}
 .coordinator-workspace .task-chat-composer-dock > :last-child { border-radius: var(--coordinator-card-radius); }
 
 :where([data-ui-refresh]) .paperclip-task-chat-composer {
   background-color: var(--composer-surface);
 }
-:where([data-ui-refresh]) .paperclip-task-chat-composer:has([contenteditable]:focus-visible) {
+:where([data-ui-refresh]) .paperclip-task-chat-composer:not([data-new-issue-body] *):has([contenteditable]:focus-visible),
+:where([data-ui-refresh]) [data-new-issue-body][data-editor-tab-focus] .paperclip-task-chat-composer {
   outline: var(--focus-ring-stroke-width) solid var(--ring);
-  outline-offset: var(--task-row-rule-width);
+  outline-offset: calc(-1 * var(--focus-ring-stroke-width));
+}
+:where([data-ui-refresh]) [data-new-issue-body][data-editor-tab-focus] .paperclip-task-chat-composer {
+  position: relative;
+  z-index: 1;
 }
 .coordinator-workspace [cmdk-root] { height: auto; flex: none; }
 .coordinator-workspace [cmdk-list] { flex: none; }
@@ -6238,6 +6476,61 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 /* Highlight the existing border when its artifact is open, keeping the same width. */
 .coordinator-decision-card[data-reviewing],
 .coordinator-decision-motion:has(.coordinator-decision-card[data-reviewing]) { border-color: var(--ring); }
+.coordinator-decision-card[data-keyboard-selected="true"],
+.coordinator-decision-motion:has(.coordinator-decision-card[data-keyboard-selected="true"]) {
+  border-color: var(--ring);
+  box-shadow: 0 0 0 var(--task-row-rule-width, 1px) var(--ring), var(--coordinator-card-shadow);
+}
+:where([data-ui-refresh]) .coordinator-decision-motion:has(.coordinator-decision-card[data-keyboard-selected="true"]) {
+  border-color: var(--ring);
+  box-shadow: 0 0 0 var(--task-row-rule-width, 1px) var(--ring), var(--shadow-decision);
+}
+/* Reveal keyboard shortcut badges on the selected card only while holding Cmd/Ctrl. */
+.coordinator-needs-you[data-shortcut-hints="cmd"] {
+  --decision-shortcut-primary: "⌘↵";
+}
+.coordinator-needs-you[data-shortcut-hints="cmd"][data-shortcut-platform="other"] {
+  --decision-shortcut-primary: "Ctrl↵";
+}
+.coordinator-needs-you[data-shortcut-hints="cmd"] .coordinator-decision-card[data-keyboard-selected="true"] [data-decision-actions] :is(button, a):is([data-variant="default"], [data-variant="cta"]):not(:disabled):not([aria-disabled="true"])::after {
+  content: var(--decision-shortcut-primary, "⌘↵");
+  display: inline-flex;
+  align-items: center;
+  margin-inline-start: calc(var(--spacing) * 1.5);
+  padding-inline: calc(var(--spacing) * 1.25);
+  height: calc(var(--spacing) * 4.5);
+  border-radius: var(--radius-sm);
+  border: var(--task-row-rule-width, 1px) solid color-mix(in oklab, currentColor 28%, transparent);
+  background: color-mix(in oklab, currentColor 14%, transparent);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  font-weight: var(--font-weight-medium);
+  line-height: 1;
+  letter-spacing: 0;
+}
+.coordinator-needs-you[data-shortcut-hints="cmd"] .coordinator-decision-card[data-keyboard-selected="true"] :is([data-attention-artifact-row], [data-attention-task-link])::after {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-inline-start: calc(var(--spacing) * 1);
+  padding-inline: calc(var(--spacing) * 1.25);
+  height: calc(var(--spacing) * 4.5);
+  border-radius: var(--radius-sm);
+  border: var(--task-row-rule-width, 1px) solid var(--border);
+  background: var(--muted);
+  color: var(--foreground);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  font-weight: var(--font-weight-medium);
+  line-height: 1;
+}
+.coordinator-needs-you[data-shortcut-hints="cmd"] .coordinator-decision-card[data-keyboard-selected="true"] [data-attention-artifact-row]::after {
+  content: "↵";
+}
+.coordinator-needs-you[data-shortcut-hints="cmd"] .coordinator-decision-card[data-keyboard-selected="true"] [data-attention-task-link]::after {
+  content: "O";
+}
 .coordinator-task-commitment[data-motion="arrive"] { animation: coordinator-task-arrive var(--coordinator-task-arrive-duration) var(--coordinator-task-ease) both; }
 .coordinator-task-light { display: none; position: absolute; inset: 1px; border-radius: inherit; overflow: hidden; pointer-events: none; }
 .coordinator-task-commitment[data-motion="gather"] > .coordinator-task-light { display: block; background: radial-gradient(ellipse at 25% 20%, color-mix(in oklab, var(--foreground) 8%, transparent), transparent 75%); animation: coordinator-task-gather var(--coordinator-task-light-duration) var(--coordinator-task-ease) both; }
@@ -6352,7 +6645,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   .agent-config-panels > * {
     grid-column: 1 / -1;
   }
-  .agent-config-panels > [data-config-section="adapter"] {
+  .agent-config-panels:has(> [data-config-section="configuration"], > [data-config-section="environment"]) > [data-config-section="adapter"] {
     grid-column: 1;
   }
   .agent-config-panels:has(> [data-config-section="environment"]) > [data-config-section="adapter"] {
@@ -6475,7 +6768,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   background-color: var(--background);
   border-color: var(--ring);
   box-shadow: var(--focus-ring-shadow);
-  color: var(--interactive);
+  color: var(--ring);
 }
 [data-ui-refresh] [data-toolbar-search] input {
   border-radius: 0;
@@ -6709,7 +7002,7 @@ span.paperclip-patch-line { display: block; }
   --agent-save-dot-unsaved: var(--color-amber-500);
 }
 .agent-markdown-name-field { background: var(--background-alt); }
-html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
+html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
 .agent-markdown-name-field [data-slot="input"] { background: transparent; }
 .agent-instruction-file-row { margin-block: var(--spacing); border-radius: var(--flyout-option-radius); background: transparent; }
 .agent-instruction-file-row:hover { background: var(--muted-highlight); color: var(--foreground); }
@@ -6994,10 +7287,10 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 @media (width < 48rem) {
   .agents-org-toolbar { padding: calc(var(--spacing) * 4); }
   .agents-org-controls-reveal:not([data-visible="true"]) { display: none; }
-  .paperclip-app-shell:has(.agents-org-surface) { display: flex; flex-direction: column; height: 100dvh; min-height: 0; overflow: hidden; }
-  .paperclip-app-shell:has(.agents-org-surface) :is(.app-main-row, .app-content-row) { display: flex; flex: 1; min-height: 0; overflow: hidden; }
-  .paperclip-app-shell:has(.agents-org-surface) .app-content-column { flex: 1; min-height: 0; }
-  .paperclip-app-shell:has(.agents-org-surface) .app-breadcrumb { flex-shrink: 0; }
+  .paperclip-app-shell[data-layout-org] { display: flex; flex-direction: column; height: 100dvh; min-height: 0; overflow: hidden; }
+  .paperclip-app-shell[data-layout-org] :is(.app-main-row, .app-content-row) { display: flex; flex: 1; min-height: 0; overflow: hidden; }
+  .paperclip-app-shell[data-layout-org] .app-content-column { flex: 1; min-height: 0; }
+  .paperclip-app-shell[data-layout-org] .app-breadcrumb { flex-shrink: 0; }
   #main-content:has(.agents-org-surface) { min-height: 0; padding-bottom: var(--tc-composer-visible-nav-offset); }
   .agents-org-toolbar [data-toolbar-search] { flex: 1; min-width: 0; }
   .agents-org-toolbar .design-toolbar-actions { width: 100%; justify-content: flex-end; gap: var(--spacing); }

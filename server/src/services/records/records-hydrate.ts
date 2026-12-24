@@ -35,11 +35,13 @@ import {
 } from "@paperclipai/shared";
 import { notFound } from "../../errors.js";
 import { authorizationService, issueReadSqlCondition } from "../authorization.js";
+import { assertLowTrustTaskWriteAllowed } from "../low-trust-privacy.js";
 import { prepareDocumentRevisionStorageInTx } from "../document-revision-delta.js";
 import {
   assertDatabasePermission,
   decodeRefParam,
   evaluateEffectivePermissions,
+  evaluateEffectivePermissionsForActor,
   isUuid,
   loadDatabasePermissionRows,
   mapDocumentSummary,
@@ -48,7 +50,9 @@ import {
   type RecordServiceActor,
 } from "./common.js";
 import { loadHydratedAttachmentsForRecordsInTx } from "./records-attachments.js";
+import { loadBatchHydratedRelations } from "./records-batch-hydrate-loaders.js";
 import { appendRecordChangeInTx } from "./records-history.js";
+import { isLowTrustRecordActor } from "./trust-policy.js";
 
 function extractExternalRef(row: CompanyRecordRow): RecordExternalRef | null {
   if (!row.externalProvider || !row.externalId) return null;
@@ -87,214 +91,14 @@ export async function loadHydratedRelationsForRecords(params: {
   actor?: RecordServiceActor;
 }): Promise<Map<string, Record<string, RecordHydratedRelationItem[]>>> {
   const { tx, companyId, recordIds, activeColumns, actor } = params;
-  const result = new Map<string, Record<string, RecordHydratedRelationItem[]>>();
-  for (const recId of recordIds) {
-    result.set(recId, {});
-  }
-
-  const relationCols = activeColumns.filter((c) => c.kind === "relation");
-  if (recordIds.length === 0 || relationCols.length === 0) {
-    return result;
-  }
-
-  const forwardCols = relationCols.filter((c) => c.isCanonicalEdgeOwner);
-  const reverseCols = relationCols.filter(
-    (c) => !c.isCanonicalEdgeOwner && Boolean(c.pairedColumnId),
-  );
-
-  interface RawEdgeTarget {
-    sourceRecordId: string;
-    columnIds: string[];
-    targetId: string;
-    targetRecordKey: string | null;
-    targetTitle: string;
-    targetDatabaseId: string;
-    targetDatabasePath: string;
-    targetDatabaseAccessMode: RecordDatabaseRow["accessMode"];
-    targetDatabaseCreatedByUserId: string | null;
-  }
-
-  const reverseByCanonicalId = new Map<string, RecordColumnRow[]>();
-  for (const col of reverseCols) {
-    const canonicalId = col.pairedColumnId!;
-    const list = reverseByCanonicalId.get(canonicalId) ?? [];
-    list.push(col);
-    reverseByCanonicalId.set(canonicalId, list);
-  }
-
-  const [forwardRows, reverseRows] = await Promise.all([
-    forwardCols.length > 0
-      ? tx
-          .select({
-            canonicalColumnId: recordRelations.canonicalColumnId,
-            fromRecordId: recordRelations.fromRecordId,
-            toRecordId: records.id,
-            toRecordKey: records.recordKey,
-            toTitle: records.title,
-            toDatabaseId: records.databaseId,
-            toDatabasePath: recordDatabases.path,
-            toDatabaseAccessMode: recordDatabases.accessMode,
-            toDatabaseCreatedByUserId: recordDatabases.createdByUserId,
-          })
-          .from(recordRelations)
-          .innerJoin(
-            records,
-            and(eq(records.id, recordRelations.toRecordId), isNull(records.archivedAt)),
-          )
-          .innerJoin(recordDatabases, eq(recordDatabases.id, records.databaseId))
-          .where(
-            and(
-              eq(recordRelations.companyId, companyId),
-              inArray(
-                recordRelations.canonicalColumnId,
-                [...new Set(forwardCols.map((c) => c.id))],
-              ),
-              inArray(recordRelations.fromRecordId, [...recordIds]),
-            ),
-          )
-          .orderBy(asc(recordRelations.fromPosition), asc(recordRelations.createdAt))
-      : Promise.resolve([]),
-    reverseCols.length > 0
-      ? tx
-          .select({
-            canonicalColumnId: recordRelations.canonicalColumnId,
-            toRecordId: recordRelations.toRecordId,
-            fromRecordId: records.id,
-            fromRecordKey: records.recordKey,
-            fromTitle: records.title,
-            fromDatabaseId: records.databaseId,
-            fromDatabasePath: recordDatabases.path,
-            fromDatabaseAccessMode: recordDatabases.accessMode,
-            fromDatabaseCreatedByUserId: recordDatabases.createdByUserId,
-          })
-          .from(recordRelations)
-          .innerJoin(
-            records,
-            and(eq(records.id, recordRelations.fromRecordId), isNull(records.archivedAt)),
-          )
-          .innerJoin(recordDatabases, eq(recordDatabases.id, records.databaseId))
-          .where(
-            and(
-              eq(recordRelations.companyId, companyId),
-              inArray(recordRelations.canonicalColumnId, [...reverseByCanonicalId.keys()]),
-              inArray(recordRelations.toRecordId, [...recordIds]),
-            ),
-          )
-          .orderBy(asc(recordRelations.toPosition), asc(recordRelations.createdAt))
-      : Promise.resolve([]),
-  ]);
-
-  const rawTargets: RawEdgeTarget[] = [];
-
-  for (const row of forwardRows) {
-    rawTargets.push({
-      sourceRecordId: row.fromRecordId,
-      columnIds: [row.canonicalColumnId],
-      targetId: row.toRecordId,
-      targetRecordKey: row.toRecordKey ?? null,
-      targetTitle: row.toTitle,
-      targetDatabaseId: row.toDatabaseId,
-      targetDatabasePath: row.toDatabasePath,
-      targetDatabaseAccessMode: row.toDatabaseAccessMode,
-      targetDatabaseCreatedByUserId: row.toDatabaseCreatedByUserId ?? null,
-    });
-  }
-
-  for (const row of reverseRows) {
-    const mappedCols = reverseByCanonicalId.get(row.canonicalColumnId) ?? [];
-    if (mappedCols.length === 0) continue;
-    rawTargets.push({
-      sourceRecordId: row.toRecordId,
-      columnIds: mappedCols.map((c) => c.id),
-      targetId: row.fromRecordId,
-      targetRecordKey: row.fromRecordKey ?? null,
-      targetTitle: row.fromTitle,
-      targetDatabaseId: row.fromDatabaseId,
-      targetDatabasePath: row.fromDatabasePath,
-      targetDatabaseAccessMode: row.fromDatabaseAccessMode,
-      targetDatabaseCreatedByUserId: row.fromDatabaseCreatedByUserId ?? null,
-    });
-  }
-
-  const unreadableDbIds = new Set<string>();
-  if (actor && rawTargets.length > 0) {
-    const targetDbs = new Map<
-      string,
-      { accessMode: RecordDatabaseRow["accessMode"]; createdByUserId: string | null }
-    >();
-    for (const edge of rawTargets) {
-      targetDbs.set(edge.targetDatabaseId, {
-        accessMode: edge.targetDatabaseAccessMode,
-        createdByUserId: edge.targetDatabaseCreatedByUserId,
-      });
-    }
-
-    if (targetDbs.size > 0) {
-      const targetDbIds = [...targetDbs.keys()];
-      const permRows = await tx
-        .select()
-        .from(recordDatabasePermissions)
-        .where(
-          and(
-            eq(recordDatabasePermissions.companyId, companyId),
-            inArray(recordDatabasePermissions.databaseId, targetDbIds),
-          ),
-        );
-      const permsByDbId = new Map<string, RecordDatabasePermissionRow[]>();
-      for (const p of permRows) {
-        const list = permsByDbId.get(p.databaseId) ?? [];
-        list.push(p);
-        permsByDbId.set(p.databaseId, list);
-      }
-      for (const [dbId, dbMeta] of targetDbs.entries()) {
-        const canRead = evaluateEffectivePermissions(
-          actor,
-          dbMeta,
-          permsByDbId.get(dbId) ?? [],
-        ).read;
-        if (!canRead) {
-          unreadableDbIds.add(dbId);
-        }
-      }
-    }
-  }
-
-  for (const edge of rawTargets) {
-    const byCol = result.get(edge.sourceRecordId);
-    if (!byCol) continue;
-    const isRedacted = unreadableDbIds.has(edge.targetDatabaseId);
-    const item: RecordHydratedRelationItem = isRedacted
-      ? {
-          id: edge.targetId,
-          recordKey: null,
-          title: "Private record",
-          databaseId: edge.targetDatabaseId,
-          redacted: true,
-        }
-      : {
-          id: edge.targetId,
-          recordKey: edge.targetRecordKey,
-          title: edge.targetTitle,
-          databaseId: edge.targetDatabaseId,
-          databasePath: edge.targetDatabasePath,
-        };
-
-    for (const colId of edge.columnIds) {
-      const list = byCol[colId] ?? [];
-      list.push(item);
-      byCol[colId] = list;
-    }
-  }
-
-  // Ensure every active relation column has an array entry on every hydrated record
-  for (const recId of recordIds) {
-    const byCol = result.get(recId)!;
-    for (const col of relationCols) {
-      byCol[col.id] ??= [];
-    }
-  }
-
-  return result;
+  const databaseId = activeColumns[0]?.databaseId ?? "";
+  return loadBatchHydratedRelations({
+    tx,
+    companyId,
+    recordRows: recordIds.map((id) => ({ id, databaseId })),
+    rawColsByDbId: new Map([[databaseId, activeColumns]]),
+    actor,
+  });
 }
 
 export async function buildVisibleLinkedIssueJoinCondition(
@@ -330,6 +134,7 @@ export function projectHydratedCompanyRecord(params: {
   docMeta?: { hasBody: boolean; body: string | null };
   includeBody: boolean;
   linkedIssueCount: number;
+  actor?: RecordServiceActor;
 }): CompanyRecord {
   const {
     row,
@@ -341,6 +146,7 @@ export function projectHydratedCompanyRecord(params: {
     docMeta,
     includeBody,
     linkedIssueCount,
+    actor,
   } = params;
   const rawValues = row.values ?? {};
   const properties = projectRecordPropertiesOutput(
@@ -350,7 +156,7 @@ export function projectHydratedCompanyRecord(params: {
     attachmentsByColumnId,
   );
 
-  return {
+  const projected: CompanyRecord = {
     id: row.id,
     companyId: row.companyId,
     databaseId: row.databaseId,
@@ -378,6 +184,8 @@ export function projectHydratedCompanyRecord(params: {
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
+
+  return projected;
 }
 
 export async function hydrateCompanyRecordsInTx(params: {
@@ -470,6 +278,7 @@ export async function hydrateCompanyRecordsInTx(params: {
       docMeta: row.documentId ? docById.get(row.documentId) : undefined,
       includeBody,
       linkedIssueCount: issueCounts.get(row.id) ?? 0,
+      actor,
     }),
   );
 }
@@ -492,6 +301,7 @@ export function assembleCompanyRecordDetail(params: {
   documentSummary: RecordDocumentSummary | null;
   linkedIssues: RecordLinkedIssueSummary[];
   effectivePermissions?: Record<import("@paperclipai/shared").RecordPermissionAction, boolean>;
+  actor?: RecordServiceActor;
 }): CompanyRecordDetail {
   const {
     row,
@@ -503,6 +313,7 @@ export function assembleCompanyRecordDetail(params: {
     documentSummary,
     linkedIssues,
     effectivePermissions,
+    actor,
   } = params;
 
   const hydratedBase = projectHydratedCompanyRecord({
@@ -517,9 +328,10 @@ export function assembleCompanyRecordDetail(params: {
     },
     includeBody: true,
     linkedIssueCount: linkedIssues.length,
+    actor,
   });
 
-  return {
+  const detail: CompanyRecordDetail = {
     ...hydratedBase,
     body: documentSummary?.body ?? null,
     document: documentSummary,
@@ -528,6 +340,8 @@ export function assembleCompanyRecordDetail(params: {
     ...(database.accessMode !== undefined ? { databaseAccessMode: database.accessMode } : {}),
     ...(effectivePermissions !== undefined ? { effectivePermissions } : {}),
   };
+
+  return detail;
 }
 
 export async function hydrateCompanyRecordDetailInTx(params: {
@@ -621,9 +435,11 @@ export async function hydrateCompanyRecordDetailInTx(params: {
 
   const effectivePermissions =
     database.accessMode && permRows
-      ? evaluateEffectivePermissions(
+      ? await evaluateEffectivePermissionsForActor(
+          tx,
           actor,
           {
+            companyId,
             accessMode: database.accessMode,
             createdByUserId: database.createdByUserId ?? null,
           },
@@ -655,6 +471,7 @@ export async function hydrateCompanyRecordDetailInTx(params: {
     documentSummary,
     linkedIssues,
     effectivePermissions,
+    actor,
   });
 }
 
@@ -934,6 +751,15 @@ export async function linkIssuesToRecordInTx(params: {
 
   for (const item of items) {
     const issue = await resolveIssueInCompanyOrThrow(tx, companyId, item.issueRef, actor);
+    if (actor) {
+      await assertLowTrustTaskWriteAllowed(
+        tx,
+        companyId,
+        { id: issue.id, companyId: issue.companyId },
+        toAuthorizationActorForRecords(actor, companyId),
+        { forceLowTrustWriter: isLowTrustRecordActor(actor) },
+      );
+    }
     const relationship = item.relationship ?? "related";
     const note = item.note ?? null;
 
@@ -1086,6 +912,15 @@ export async function unlinkIssueFromRecordInTx(params: {
   await assertDatabasePermission(tx, database, actor, "update", permissionRows);
 
   const issue = await resolveIssueInCompanyOrThrow(tx, companyId, issueRef, actor);
+  if (actor) {
+    await assertLowTrustTaskWriteAllowed(
+      tx,
+      companyId,
+      { id: issue.id, companyId: issue.companyId },
+      toAuthorizationActorForRecords(actor, companyId),
+      { forceLowTrustWriter: isLowTrustRecordActor(actor) },
+    );
+  }
   const deleted = await tx
     .delete(recordIssueLinks)
     .where(

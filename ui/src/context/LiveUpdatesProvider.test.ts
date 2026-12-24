@@ -16,7 +16,6 @@ import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
 import { issueCommentInputFactsQueryKey, recentIssueActivityQueryKey } from "../lib/issue-chat-history-queries";
 import { issueListOlderPageKey, parseMineOlderPageKey, queryKeys } from "../lib/queryKeys";
-import { replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content";
 
 describe("LiveUpdatesProvider issue invalidation", () => {
   it.each([1, 20])("refreshes history and only the changed comment in %i mounted batches", async count => {
@@ -87,11 +86,14 @@ describe("LiveUpdatesProvider issue invalidation", () => {
       ["issue.updated", "chat-1", { chatTaskPanelsUnchanged: true }, false],
       ["issue.updated", "linked-task", {}, true],
       ["issue.status_decision_recorded", "linked-task", {}, true],
+      ["issue.updated", "unrelated-task", {}, false],
       ["issue.status_decision_recorded", "chat-1", {}, true],
       ["issue.updated", "chat-1", {}, true],
       ["issue.conversation_session_started", "chat-1", {}, true],
     ] as const) {
-      keys.forEach(key => client.setQueryData(key, []));
+      client.setQueryData(keys[0]!, { pages: [{ items: [{ id: "linked-task" }], nextCursor: null }], pageParams: [null] });
+      client.setQueryData(keys[1]!, []);
+      client.setQueryData(keys[2]!, []);
       event(action, entityId, hint);
       expect(keys.map(key => client.getQueryState(key)?.isInvalidated)).toEqual(keys.map(() => refreshed));
     }
@@ -132,28 +134,6 @@ describe("LiveUpdatesProvider issue invalidation", () => {
       expect(cancel).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") });
       expect(cancel).toHaveBeenCalledWith({ queryKey: ["issues", "interactions"] });
     }
-    client.clear();
-  });
-  it.each([
-    ["tool_connection.created", true],
-    ["tool_app.oauth_connected", true],
-    ["tool_connection.machine_sign_in_created", true],
-    ["ai_connection.connected", true],
-    ["chat_endpoint.created", true],
-    ["tool_connection.health_check", false],
-  ] as const)("masks session replay work content until sources reload after %s", (action, resets) => {
-    const client = new QueryClient();
-    const connections = replayWorkContentQueryKeys.connections("company-1");
-    const endpoints = replayWorkContentQueryKeys.chatEndpoints("company-1");
-    client.setQueryData(connections, { connections: [] });
-    client.setQueryData(endpoints, []);
-    __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
-      entityType: "tool_connection", entityId: "connection-1", action,
-    }, { userId: "user-1", agentId: null });
-    // A reset drops the cached "no Google or Slack" answer, so the check
-    // reads as unknown (masked) until the lists load again.
-    expect(client.getQueryData(connections) === undefined).toBe(resets);
-    expect(client.getQueryData(endpoints) === undefined).toBe(resets);
     client.clear();
   });
   it("refreshes cached tasks whose relation summaries embed a changed blocker", () => {
@@ -725,6 +705,30 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     expect(client.getQueryData(queryKeys.liveRuns("company-1"))).toEqual([
       expect.objectContaining({ startupStage: "restoring_session", startupSessionResumed: false }),
     ]);
+  });
+
+  it("refreshes the task's execution projection when assignment progress changes", () => {
+    const client = new QueryClient();
+    const companyId = "company-1";
+    const issueId = "issue-1";
+    const activeRunKey = queryKeys.issues.activeRun(issueId);
+    const liveRunsKey = queryKeys.issues.liveRuns(issueId);
+    const otherRunKey = queryKeys.issues.activeRun("other-issue");
+    const run = { id: "run-1", status: "running", currentStatusMessage: "Existing activity" };
+    client.setQueryData(activeRunKey, run);
+    client.setQueryData(liveRunsKey, [run]);
+    client.setQueryData(otherRunKey, { id: "other-run", status: "running" });
+
+    __liveUpdatesTestUtils.handleLiveEvent(client, companyId, "/", {
+      id: 1, companyId, type: "heartbeat.run.progress", createdAt: "2026-04-06T12:00:09.000Z",
+      payload: { runId: run.id, issueId, executionProjectionChanged: true },
+    }, () => null, { cooldownHits: new Map<string, number[]>(), suppressUntil: 0, observedRunOutcomes: new Set<string>() }, { userId: null, agentId: null });
+
+    expect(client.getQueryState(activeRunKey)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(liveRunsKey)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(otherRunKey)?.isInvalidated).toBe(false);
+    expect(client.getQueryData(activeRunKey)).toEqual(run);
+    client.clear();
   });
 
   it("uses the heartbeat event timestamp for run event status patches", () => {
@@ -2153,104 +2157,6 @@ describe("applyRunLifecycleToCompanyLiveRuns", () => {
   });
 });
 
-describe("LiveUpdatesProvider summary slot invalidation", () => {
-  it("invalidates the slot and revisions queries on summary_slot.write", () => {
-    const invalidations: unknown[] = [];
-    const queryClient = {
-      getQueryCache: () => ({ findAll: () => [] }),
-      invalidateQueries: (input: unknown) => {
-        invalidations.push(input);
-      },
-      getQueryData: () => undefined,
-    };
-
-    __liveUpdatesTestUtils.invalidateActivityQueries(
-      queryClient as never,
-      "company-1",
-      {
-        entityType: "summary_slot",
-        entityId: "slot-1",
-        action: "summary_slot.write",
-        details: {
-          scopeKind: "project",
-          scopeId: "project-1",
-          slotKey: "header",
-          revisionId: "rev-2",
-        },
-      },
-      { userId: null, agentId: null },
-    );
-
-    expect(invalidations).toContainEqual({
-      queryKey: queryKeys.summarySlots.detail("company-1", "project", "header", "project-1"),
-    });
-    expect(invalidations).toContainEqual({
-      queryKey: queryKeys.summarySlots.revisions("company-1", "project", "header", "project-1"),
-    });
-  });
-
-  it("maps a null scopeId to a company-scoped slot key", () => {
-    const invalidations: unknown[] = [];
-    const queryClient = {
-      getQueryCache: () => ({ findAll: () => [] }),
-      invalidateQueries: (input: unknown) => {
-        invalidations.push(input);
-      },
-      getQueryData: () => undefined,
-    };
-
-    __liveUpdatesTestUtils.invalidateActivityQueries(
-      queryClient as never,
-      "company-1",
-      {
-        entityType: "summary_slot",
-        entityId: "slot-1",
-        action: "summary_slot.write",
-        details: { scopeKind: "company", scopeId: null, slotKey: "header" },
-      },
-      { userId: null, agentId: null },
-    );
-
-    expect(invalidations).toContainEqual({
-      queryKey: queryKeys.summarySlots.detail("company-1", "company", "header", null),
-    });
-    expect(invalidations).toContainEqual({
-      queryKey: queryKeys.summarySlots.revisions("company-1", "company", "header", null),
-    });
-  });
-
-  it("skips slot invalidation when scope details are missing", () => {
-    const invalidations: unknown[] = [];
-    const queryClient = {
-      getQueryCache: () => ({ findAll: () => [] }),
-      invalidateQueries: (input: unknown) => {
-        invalidations.push(input);
-      },
-      getQueryData: () => undefined,
-    };
-
-    __liveUpdatesTestUtils.invalidateActivityQueries(
-      queryClient as never,
-      "company-1",
-      {
-        entityType: "summary_slot",
-        entityId: "slot-1",
-        action: "summary_slot.write",
-        details: null,
-      },
-      { userId: null, agentId: null },
-    );
-
-    expect(
-      invalidations.some(
-        (entry) =>
-          Array.isArray((entry as { queryKey?: unknown[] }).queryKey) &&
-          (entry as { queryKey: unknown[] }).queryKey[0] === "summary-slots",
-      ),
-    ).toBe(false);
-  });
-});
-
 describe("dispatchLiveEventToSubscribers", () => {
   const baseEvent = {
     id: 1,
@@ -2382,11 +2288,20 @@ describe("activity toast attribution", () => {
     expect(toast?.body).toBe(body);
     expect(toast?.action).toEqual({ label: "View task", href: "/issues/PAP-1234" });
   });
-  it("shows the commenter as the title and the comment text as the body", () => {
+  it("shows the commenter as the title and preserves comment markdown in the body", () => {
     const toast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", notificationDetails: { commentId: "c", bodySnippet: "## Ready **for review**\nSee [the plan](/plan)." } }, viewer);
     expect(toast?.title).toBe("Alex Example");
-    expect(toast?.body).toBe("Ready for review See the plan.");
+    expect(toast?.body).toBe("## Ready **for review**\nSee [the plan](/plan).");
+    expect(toast?.bodyFormat).toBe("markdown");
     expect(toast?.action).toEqual({ label: "View task", href: "/issues/PAP-1234" });
+
+    const prefix = "a".repeat(100) + " ";
+    const cutoffToast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", notificationDetails: { commentId: "c2", bodySnippet: `${prefix}See [the plan][p] and **bold` } }, viewer);
+    expect(cutoffToast?.body).toBe(`${prefix}See the plan and bold`);
+    expect(cutoffToast?.bodyFormat).toBe("markdown");
+
+    const fallbackToast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added" }, viewer);
+    expect(fallbackToast?.bodyFormat).toBeUndefined();
   });
   it("uses a generic task title when the title and identifier are unavailable", () => {
     const toast = build(new QueryClient(), "company", { ...payload, issueTitle: undefined, issueIdentifier: undefined }, viewer);
@@ -2474,6 +2389,58 @@ describe("activity toast attribution", () => {
     expect(toast?.title).toBe("Fix task notifications");
     expect(toast?.body).toBe("System changed status to blocked");
     expect(toast?.actor).toBeUndefined();
+  });
+  it("shows the agent name and top-right avatar for fast-response comments", () => {
+    const appearance = { schemaVersion: 1, characterVersion: "cap-v1", paletteId: "bubblegum-sky" };
+    const toast = build(new QueryClient(), "company", {
+      ...payload,
+      action: "issue.comment_added",
+      actorType: "agent",
+      actorId: "agent-1",
+      actorName: "Coder",
+      actorAppearance: appearance,
+      notificationDetails: {
+        commentId: "comment-fr",
+        bodySnippet: "I'll check where the toast screenshots are.",
+        origin: "fast_response",
+      },
+    }, viewer);
+    expect(toast).toMatchObject({
+      title: "Coder",
+      body: "I'll check where the toast screenshots are.",
+      actor: { type: "agent", id: "agent-1", name: "Coder", appearance },
+      actorPosition: "top-right",
+    });
+
+    const regular = build(new QueryClient(), "company", {
+      ...payload,
+      action: "issue.comment_added",
+      actorType: "agent",
+      actorId: "agent-1",
+      actorName: "Coder",
+      actorAppearance: appearance,
+      notificationDetails: { commentId: "comment-regular", bodySnippet: "Done." },
+    }, viewer);
+    expect(regular?.actorPosition).toBeUndefined();
+
+    const concierge = build(new QueryClient(), "company", {
+      ...payload,
+      action: "issue.comment_added",
+      actorType: "system",
+      actorId: "paperclip-fast-response",
+      actorName: undefined,
+      notificationDetails: {
+        commentId: "comment-concierge",
+        bodySnippet: "Concierge acknowledgement.",
+        origin: "fast_response",
+      },
+    }, viewer);
+    expect(concierge).toMatchObject({
+      title: "System",
+      body: "Concierge acknowledgement.",
+    });
+    expect(concierge?.actor).toBeUndefined();
+    expect(concierge?.actorPosition).toBeUndefined();
   });
 });
 

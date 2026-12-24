@@ -3893,6 +3893,181 @@
       "when": 1797522212161,
       "tag": "0557_tearful_star_brand",
       "breakpoints": true
+    },
+    {
+      "idx": 558,
+      "version": "7",
+      "when": 1797604762861,
+      "tag": "0558_flat_night_thrasher",
+      "breakpoints": true
+    },
+    {
+      "idx": 559,
+      "version": "7",
+      "when": 1797611718094,
+      "tag": "0559_panoramic_gambit",
+      "breakpoints": true
+    },
+    {
+      "idx": 560,
+      "version": "7",
+      "when": 1797618711369,
+      "tag": "0560_wild_whistler",
+      "breakpoints": true
+    },
+    {
+      "idx": 561,
+      "version": "7",
+      "when": 1797620377023,
+      "tag": "0561_funny_guardsmen",
+      "breakpoints": true
+    },
+    {
+      "idx": 562,
+      "version": "7",
+      "when": 1797631397627,
+      "tag": "0562_orange_doctor_spectrum",
+      "breakpoints": true
+    },
+    {
+      "idx": 563,
+      "version": "7",
+      "when": 1797636792955,
+      "tag": "0563_happy_wolfsbane",
+      "breakpoints": true
+    },
+    {
+      "idx": 564,
+      "version": "7",
+      "when": 1797682339873,
+      "tag": "0564_jazzy_spacker_dave",
+      "breakpoints": true
+    },
+    {
+      "idx": 565,
+      "version": "7",
+      "when": 1797686658343,
+      "tag": "0565_first_obadiah_stane",
+      "breakpoints": true
+    },
+    {
+      "idx": 566,
+      "version": "7",
+      "when": 1797692541931,
+      "tag": "0566_low_mentallo",
+      "breakpoints": true
+    },
+    {
+      "idx": 567,
+      "version": "7",
+      "when": 1797696501192,
+      "tag": "0567_minor_nebula",
+      "breakpoints": true
+    },
+    {
+      "idx": 568,
+      "version": "7",
+      "when": 1797702041877,
+      "tag": "0568_heavy_morlun",
+      "breakpoints": true
+    },
+    {
+      "idx": 569,
+      "version": "7",
+      "when": 1797708684157,
+      "tag": "0569_thankful_roxanne_simpson",
+      "breakpoints": true
+    },
+    {
+      "idx": 570,
+      "version": "7",
+      "when": 1797787966417,
+      "tag": "0570_remarkable_cerebro",
+      "breakpoints": true
+    },
+    {
+      "idx": 571,
+      "version": "7",
+      "when": 1797809789167,
+      "tag": "0571_whole_diamondback",
+      "breakpoints": true
+    },
+    {
+      "idx": 572,
+      "version": "7",
+      "when": 1797870873850,
+      "tag": "0572_wise_frightful_four",
+      "breakpoints": true
+    },
+    {
+      "idx": 573,
+      "version": "7",
+      "when": 1797955150635,
+      "tag": "0573_narrow_jasper_sitwell",
+      "breakpoints": true
+    },
+    {
+      "idx": 574,
+      "version": "7",
+      "when": 1797980142113,
+      "tag": "0574_busy_stephen_strange",
+      "breakpoints": true
+    },
+    {
+      "idx": 575,
+      "version": "7",
+      "when": 1797981852998,
+      "tag": "0575_tan_loners",
+      "breakpoints": true
+    },
+    {
+      "idx": 576,
+      "version": "7",
+      "when": 1797984115074,
+      "tag": "0576_messy_celestials",
+      "breakpoints": true
+    },
+    {
+      "idx": 577,
+      "version": "7",
+      "when": 1798045678210,
+      "tag": "0577_material_living_tribunal",
+      "breakpoints": true
+    },
+    {
+      "idx": 578,
+      "version": "7",
+      "when": 1798070073628,
+      "tag": "0578_strong_steel_serpent",
+      "breakpoints": true
+    },
+    {
+      "idx": 579,
+      "version": "7",
+      "when": 1798093900000,
+      "tag": "0579_microsoft_teams_bot_flag_runtime_hook",
+      "breakpoints": true
+    },
+    {
+      "idx": 580,
+      "version": "7",
+      "when": 1798093901000,
+      "tag": "0580_quarantined_issues_to_private",
+      "breakpoints": true
+    },
+    {
+      "idx": 581,
+      "version": "7",
+      "when": 1798093902000,
+      "tag": "0581_round_northstar",
+      "breakpoints": true
+    },
+    {
+      "idx": 582,
+      "version": "7",
+      "when": 1798093903000,
+      "tag": "0582_quarantined_artifacts_issues_to_private",
+      "breakpoints": true
     }
   ]
 }

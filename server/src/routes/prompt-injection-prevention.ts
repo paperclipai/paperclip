@@ -18,15 +18,13 @@ export function promptInjectionPreventionRoutes(db: Db) {
     assertCompanyAccess(req, companyId); assertBoard(req);
     const canManage = await canManageAiConnections(db, req, companyId);
     if (!canManage) { res.json({ canManage, settings: null, choices: [] }); return; }
+    warmOpenRouterModelsCache();
     const [settingsResult, choicesResult] = await Promise.allSettled([
       service.settings(companyId),
       service.choices(companyId, getActorInfo(req).actorId),
     ]);
     if (choicesResult.status === "rejected") throw choicesResult.reason;
     if (settingsResult.status === "rejected") throw settingsResult.reason;
-    if (choicesResult.value.length > 0) {
-      warmOpenRouterModelsCache();
-    }
     res.json({ canManage, settings: settingsResult.value, choices: choicesResult.value });
   });
   router.put("/companies/:companyId/prompt-injection-prevention", validate(updatePromptInjectionPreventionSchema), async (req, res) => {
@@ -48,7 +46,9 @@ export function promptInjectionPreventionRoutes(db: Db) {
     modelsPromise.catch(() => {});
     await connectionPromise;
     const models = await modelsPromise;
-    res.json(models.map(m => ({ ...m, id: m.id.replace(/^openrouter\//, "") })));
+    const payload = models.map(m => ({ ...m, id: m.id.replace(/^openrouter\//, "") }));
+    res.setHeader("Cache-Control", "private, max-age=300");
+    res.json(payload);
   });
   router.post("/companies/:companyId/prompt-injection-prevention/test", validate(z.object({}).strict()), async (req, res) => {
     const companyId = req.params.companyId as string;

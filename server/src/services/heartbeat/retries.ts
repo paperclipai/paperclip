@@ -1,3 +1,4 @@
+import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
@@ -6,7 +7,6 @@ import { isInterruptedNativePreparation } from "../cancelled-native-startup.js";
 import { isPreDispatchExecutionWaitVerified } from "../pre-dispatch-execution-wait.js";
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
 import { normalizeAgentNameKey } from "../agent-name-key.js";
-import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { deriveTaskKeyWithHeartbeatFallback } from "./run-state.js";
 import { infrastructureRetryDelayMs } from "../system-recovery-state.js";
@@ -62,8 +62,11 @@ import {
   agents,
   agentWakeupRequests,
   executionWorkspaces,
+  heartbeatRunEvents,
   heartbeatRuns,
   issues,
+  nativeRunFinalizations,
+  nativeRunResults,
 } from "@paperclipai/db";
 import {
   HttpError,
@@ -95,9 +98,16 @@ import {
 
 import type { AppendHeartbeatRunEventInput } from "../heartbeat-run-events.js";
 import type { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
+import { hasNativePreDispatchFailureRecord } from "./run-failure-cause.js";
+import { hasProvenNoNativeProviderWork } from "../native-runtime/unclaimed-coordinator.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION } from "../native-runtime/native-sandbox-disk-full.js";
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "../native-runtime/native-run-payload-too-large.js";
+import {
+  nativeAttachmentStagingRefusalAction,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+} from "../native-runtime/native-staged-attachment-diagnostics.js";
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
 import type { createRunDispatch, PostCommitEffect } from "../../modules/run-dispatch/index.js";
@@ -480,6 +490,78 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+const PROVIDER_TURN_EVENT_TYPES = [
+  "turn.submitted",
+  "turn.started",
+  "turn.accepted",
+  "tool.execution.started",
+  "run.result.proposed",
+  "run.result.accepted",
+  "turn.completed",
+  "turn.failed",
+  "turn.cancelled",
+  "turn.interrupted",
+] as const;
+
+async function isPreTurnNativeRunnerRevisionMismatch(
+  db: Db,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "runtimeMode" | "sessionIdAfter" | "resultJson">,
+): Promise<boolean> {
+  if (run.runtimeMode !== "native") return false;
+  if (hasNativePreDispatchFailureRecord(run.resultJson)) return true;
+  if (run.sessionIdAfter !== null) return false;
+  const [coordinator] = await db
+    .select({
+      phase: nativeRunFinalizations.phase,
+      attempt: nativeRunFinalizations.attempt,
+      failureCode: nativeRunFinalizations.failureCode,
+      resultId: nativeRunFinalizations.resultId,
+      leaseOwner: nativeRunFinalizations.leaseOwner,
+      controllerBootId: nativeRunFinalizations.controllerBootId,
+      recoveryState: nativeRunFinalizations.recoveryState,
+    })
+    .from(nativeRunFinalizations)
+    .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id)))
+    .limit(1);
+  if (!coordinator) return false;
+  if (
+    coordinator.phase === "observed" &&
+    coordinator.attempt === 0 &&
+    coordinator.leaseOwner === null &&
+    coordinator.controllerBootId === null &&
+    coordinator.resultId === null
+  ) {
+    return hasProvenNoNativeProviderWork(db, run.id);
+  }
+  if (
+    coordinator.phase !== "terminal_failure" ||
+    coordinator.failureCode !== RUNNER_REVISION_MISMATCH_CODE ||
+    coordinator.resultId !== null ||
+    coordinator.leaseOwner !== null ||
+    coordinator.recoveryState !== null
+  ) {
+    return false;
+  }
+  const [result] = await db
+    .select({ id: nativeRunResults.id })
+    .from(nativeRunResults)
+    .where(and(eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.runId, run.id)))
+    .limit(1);
+  if (result) return false;
+  const [providerEvent] = await db
+    .select({ id: heartbeatRunEvents.id })
+    .from(heartbeatRunEvents)
+    .where(
+      and(
+        eq(heartbeatRunEvents.companyId, run.companyId),
+        eq(heartbeatRunEvents.runId, run.id),
+        inArray(heartbeatRunEvents.eventType, [...PROVIDER_TURN_EVENT_TYPES]),
+      ),
+    )
+    .limit(1);
+  return providerEvent === undefined;
+}
+
 /** Retry persistence uses the service database and explicit lifecycle callbacks. */
 export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDependencies) {
   const {
@@ -547,8 +629,25 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       return { outcome: "not_scheduled" as const, reason: REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
         errorCode: REMOTE_WORKSPACE_WRITER_PENDING_CODE, issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     }
-    if (["openai_dot", "muse"].includes(String(parseObject(agent.adapterConfig).provider))
-        || ["openai_dot", "muse"].includes(String(parseObject(parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput).provider).kind))) {
+    // Pre-turn runner revision mismatches settle before any external Dot/Muse
+    // provider turn starts, so waiting for the Runner update cannot duplicate
+    // external work. Keep refusing all other outcomes and unconfirmed stops.
+    const executionRecovery = parseObject(run.resultJson?.executionRecovery);
+    const externalExecutionProvider =
+      ["openai_dot", "muse"].includes(String(parseObject(agent.adapterConfig).provider)) ||
+      ["openai_dot", "muse"].includes(
+        String(parseObject(parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput).provider).kind),
+      );
+    const preTurnRunnerRevisionWait =
+      externalExecutionProvider &&
+      run.errorCode === RUNNER_REVISION_MISMATCH_CODE &&
+      opts?.retryReason === RUNNER_REVISION_WAIT_RETRY_REASON &&
+      executionRecovery.providerWorkStarted !== true &&
+      ((executionRecovery.kind === "bootstrap" && executionRecovery.providerWorkStarted === false) ||
+        (executionRecovery.kind == null &&
+          executionRecovery.providerWorkStarted == null &&
+          (await isPreTurnNativeRunnerRevisionMismatch(db, run))));
+    if (externalExecutionProvider && !preTurnRunnerRevisionWait) {
       return { outcome: "not_scheduled" as const, reason: "Dot external execution must be reconciled before a new assignment; Paperclip cannot confirm its external stop.", issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     }
     if (run.errorCode === NATIVE_SANDBOX_DISK_FULL) {
@@ -574,6 +673,16 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         outcome: "not_scheduled" as const,
         reason: "The run was stopped because its issue was reassigned.",
         errorCode: "issue_reassigned" as const,
+        issueId: readNonEmptyString(run.contextSnapshot?.issueId),
+      };
+    }
+    if (
+      run.errorCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED ||
+      run.errorCode === PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED
+    ) {
+      return {
+        outcome: "not_scheduled" as const,
+        reason: nativeAttachmentStagingRefusalAction(run.errorCode),
         issueId: readNonEmptyString(run.contextSnapshot?.issueId),
       };
     }
@@ -1404,7 +1513,6 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         }
 
         if (issueId) {
-          await notifyStatusCardIssueChange(tx, run.companyId);
           await tx
             .update(issues)
             .set({
@@ -1577,7 +1685,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         issues,
         and(
           eq(issues.companyId, heartbeatRuns.companyId),
-          sql`${issues.id}::text = ${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
+          eq(issues.id, textAsUuid(sql`${heartbeatRuns.contextSnapshot} ->> 'issueId'`)),
         ),
       )
       .where(
@@ -1590,7 +1698,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           or(sql`coalesce(${heartbeatRuns.lastOutputAt}, ${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) >= ${staleCutoff.toISOString()}::timestamptz`,
             runOwnerFenceHeldSql()),
           eq(issues.projectWorkspaceId, input.projectWorkspaceId),
-          ne(sql`${issues.id}::text`, input.excludeIssueId),
+          isCanonicalUuid(input.excludeIssueId) ? ne(issues.id, input.excludeIssueId) : undefined,
           ...(input.honorIsolatedWorkspaceModes
             ? [
                 or(
@@ -1645,7 +1753,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           eq(issues.executionWorkspaceId, input.executionWorkspaceId),
           or(
             eq(issues.executionRunId, heartbeatRuns.id),
-            sql`${issues.id}::text = coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId')`,
+            eq(issues.id, textAsUuid(sql`coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId')`)),
           ),
         ),
       )

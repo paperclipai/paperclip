@@ -8,7 +8,6 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { listClaudeSkills } from "@paperclipai/adapter-claude-local/server";
 import { listCodexSkills } from "@paperclipai/adapter-codex-local/server";
 import { listCursorSkills } from "@paperclipai/adapter-cursor-local/server";
-import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { buildSkillRuntimeName } from "../services/company-skills.js";
 import { annotateConnectorSkills, applyConnectorSkills } from "../services/connector-runtime.js";
 
@@ -22,12 +21,10 @@ vi.mock("../services/agent-runner-selection.js", async (importOriginal) => {
   };
 });
 
-const mockAgentService = vi.hoisted(() => ({
-  getById: vi.fn(),
-  update: vi.fn(),
-  create: vi.fn(),
-  resolveByReference: vi.fn(),
-}));
+const mockAgentService = vi.hoisted(() => {
+  const getById = vi.fn();
+  return { getById, getSkillConfigById: getById, getRuntimeScopeById: getById, getScopeById: getById, update: vi.fn(), create: vi.fn(), resolveByReference: vi.fn() };
+});
 
 const mockAccessService = vi.hoisted(() => ({
   canUser: vi.fn(),
@@ -980,22 +977,8 @@ describe("agent skill routes", () => {
   it("matches materialized SkillSnapshot output across ephemeral and persistent adapters including assigned connectors", async () => {
     const tempHome = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-readonly-skills-parity-"));
     const localSkillDir = path.join(tempHome, "local-custom-skill");
-    const versionedDir = path.resolve(
-      resolvePaperclipInstanceRoot(),
-      "skills",
-      "company-1",
-      "__versions__",
-      "skill-materialized",
-      "ver-materialized",
-    );
-    const unmaterializedDir = path.resolve(
-      resolvePaperclipInstanceRoot(),
-      "skills",
-      "company-1",
-      "__versions__",
-      "skill-unmaterialized",
-      "ver-unmaterialized",
-    );
+    const bundles = path.join(tempHome, "runtime-context-assets", "bundles");
+    const versionedDir = path.join(bundles, "a".repeat(64));
     const cursorSkillsHome = path.join(tempHome, ".cursor", "skills");
     await fs.mkdir(localSkillDir, { recursive: true });
     await fs.writeFile(path.join(localSkillDir, "SKILL.md"), "# Local skill\n", "utf8");
@@ -1028,7 +1011,7 @@ describe("agent skill routes", () => {
           runtimeName: buildSkillRuntimeName("github/acme/deploy", "deploy"),
           versionId: "ver-unmaterialized",
           currentVersionId: "ver-unmaterialized",
-          source: unmaterializedDir,
+          source: "",
           sourceStatus: "missing" as const,
           missingDetail: "The selected skill version will be materialized on the next run.",
         },
@@ -1096,8 +1079,8 @@ describe("agent skill routes", () => {
         });
         expect(fastRes.body.entries.find((entry: Record<string, unknown>) => entry.key === "paperclipai/paperclip/paperclip")?.state)
           .toBe(candidate.type === "cursor" ? "installed" : "configured");
-        expect(fastRes.body.entries.find((entry: Record<string, unknown>) => entry.key === "github/acme/deploy")?.state)
-          .toBe("missing");
+        expect(fastRes.body.entries.find((entry: Record<string, unknown>) => entry.key === "github/acme/deploy"))
+          .toMatchObject({ state: "missing", runtimeName: runtimeEntries[1]!.runtimeName, versionId: "ver-unmaterialized" });
         expect(fastRes.body.entries.find((entry: Record<string, unknown>) => entry.key === "company/company-1/local-custom")?.state)
           .toBe("available");
         expect(fastRes.body.entries.find((entry: Record<string, unknown>) => entry.key === "paperclipai/paperclip/slack"))
@@ -1856,6 +1839,28 @@ describe("agent skill routes", () => {
     expect(res.body.error).toContain("New agents must use instructionsBundle/AGENTS.md");
     expect(mockAgentService.create).not.toHaveBeenCalled();
     expect(mockAgentInstructionsService.materializeManagedBundle).not.toHaveBeenCalled();
+  });
+
+  it("includes assigned connector resources in the Cursor Cloud inline byte budget", async () => {
+    mockAgentService.getById.mockResolvedValue({
+      ...makeAgent("paperclip_runner"), adapterConfig: { provider: "cursor_cloud" },
+    });
+    mockConnectorRuntime.resolveConnectorAssignments.mockResolvedValue([{
+      key: "slack", skillKey: "paperclipai/paperclip/slack", label: "Slack", tools: [],
+      resources: [{ id: "channel", connectionId: "fixture", label: "x".repeat(1024 * 1024) }],
+    }]);
+    mockCompanySkillService.resolveRequestedSkillEntries.mockImplementation(async (_companyId, requested) => ({
+      resolved: requested, unresolved: [],
+    }));
+    mockCompanySkillService.listRuntimeSkillEntries.mockResolvedValue([]);
+    const res = await requestApp(await createApp(), (baseUrl) =>
+      request(baseUrl)
+        .post("/api/agents/11111111-1111-4111-8111-111111111111/skills/sync?companyId=company-1")
+        .send({ desiredSkills: ["company-1/skill"], mode: "replace" }),
+    );
+    expect(res.status).toBe(422);
+    expect(res.body).toMatchObject({ code: "agent_skill_limit_exceeded", provider: "cursor_cloud" });
+    expect(mockAgentService.update).not.toHaveBeenCalled();
   });
 
   it("returns 422 agent_skill_limit_exceeded when aws_agentcore exceeds 49 skills without saving", async () => {

@@ -451,6 +451,7 @@ export function setupLiveEventsWebSocketServer(
         if (!viewerId || details.userId !== viewerId) return null;
         return { ...event, payload: {
           action: event.payload.action, entityType: event.payload.entityType, entityId: event.payload.entityId,
+          ...(typeof details.clientMutationId === "string" ? { clientMutationId: details.clientMutationId } : {}),
         } };
       }
       if (context!.actor.source === "local_implicit") {
@@ -654,6 +655,17 @@ export function setupLiveEventsWebSocketServer(
       if (event.type === "external_object.updated") return { ...event, payload: { externalObjectId: payload.externalObjectId } };
       // Only the id: reading the checklist itself goes through the board-only API.
       if (event.type === "agent_setup_progress.updated") return { ...event, payload: { progressId: payload.progressId } };
+      // Safe, content-free provider budget notification; clients refetch their
+      // authorized AI connections/catalog state instead of trusting WS payloads.
+      if (event.type === "ai_provider.budget_exhausted") {
+        return {
+          ...event,
+          payload: {
+            ...(typeof payload.pluginKey === "string" ? { pluginKey: payload.pluginKey } : {}),
+            ...(typeof payload.agentId === "string" ? { agentId: payload.agentId } : {}),
+          },
+        };
+      }
       // Safe, content-free gate status notification (no private issue titles/ids);
       // the browser refetches `/api/companies/:companyId/cloud-inference/status`.
       if (event.type === "cloud_trial.status.updated") {
@@ -670,10 +682,30 @@ export function setupLiveEventsWebSocketServer(
           },
         };
       }
+      if (event.type === "team.break_glass_read") {
+        const viewerId = context!.actor.type === "board" ? context!.actor.userId : null;
+        const teamLeadUserIds = Array.isArray(payload.teamLeadUserIds)
+          ? payload.teamLeadUserIds.filter((id): id is string => typeof id === "string")
+          : [];
+        if (!viewerId || !teamLeadUserIds.includes(viewerId)) return null;
+        return {
+          ...event,
+          payload: {
+            teamId: payload.teamId ?? null,
+            teamSlug: payload.teamSlug ?? null,
+            teamName: payload.teamName ?? null,
+            resourceType: payload.resourceType ?? null,
+            resourceId: payload.resourceId ?? null,
+            actorType: payload.actorType ?? null,
+            actorId: payload.actorId ?? null,
+            occurredAt: payload.occurredAt ?? null,
+          },
+        };
+      }
       if (event.type.startsWith("plugin.")) return event;
       return null;
     }
-    const delivery = createLiveEventDelivery({ socket, authorize: async (event, reads) => {
+    const delivery = createLiveEventDelivery({ socket, companyId: context.companyId, authorize: async (event, reads) => {
       const visible = await visibleEvent(event, reads);
       if (!visible || visible.type !== "heartbeat.run.event") return visible;
       const payload = visible.payload.payload;

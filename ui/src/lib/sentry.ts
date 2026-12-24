@@ -64,8 +64,10 @@ import {
   startFetchRejectionDiagnostics,
 } from "./fetch-rejection-origin";
 import { readChunkLoadRecoveryOutcome, readChunkLoadRecoveryPriorOutcome } from "./chunk-load-recovery";
+import { isApiFetchNetworkFailure } from "./api-fetch-network-failure";
 import { isIntentionalAbortReason } from "./intentional-abort";
 import { readPluginModuleOrigin } from "./plugin-module-origins";
+import { dispatchBrowserErrorEvent } from "./browser-error-reporter";
 
 let queue: Promise<void> = Promise.resolve();
 
@@ -179,7 +181,8 @@ export function captureBrowserException(error: unknown, details?: BrowserErrorDe
   } catch {
     // Diagnostics must never replace the original exception or its recovery UI.
   }
-  enqueueCapture(error, context);
+  const handled = dispatchBrowserErrorEvent(error, context);
+  if (!handled) enqueueCapture(error, context);
 }
 
 /**
@@ -193,7 +196,8 @@ export function captureQueryException(error: unknown, queryKey: readonly unknown
   } catch {
     // Diagnostics must never replace the original exception.
   }
-  enqueueCapture(error, context);
+  const handled = dispatchBrowserErrorEvent(error, context);
+  if (!handled) enqueueCapture(error, context);
 }
 
 function enqueueCapture(
@@ -366,6 +370,7 @@ export function buildBrowserSentryInitOptions(
         isUnhandledRejection
         && (
           isIntentionalAbortReason(hint.originalException)
+          || isApiFetchNetworkFailure(hint.originalException)
           || isPostHogRequestTimeout(hint.originalException)
           || isInjectedPageScriptError(event)
         )

@@ -173,3 +173,102 @@ test('real git reuses identical files across different base commits and pushes c
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+function actionsFixture({ runOverrides = {}, jobs = [], extraRuns = [] } = {}) {
+  const run = {
+    id: 101,
+    run_attempt: 1,
+    path: '.github/workflows/pr.yml',
+    event: 'pull_request',
+    head_sha: previous,
+    head_branch: 'chore/refresh-lockfile',
+    status: 'completed',
+    conclusion: 'failure',
+    repository: { full_name: repository },
+    head_repository: { full_name: repository },
+    ...runOverrides,
+  };
+  const runs = [run, ...extraRuns];
+  return (endpoint) => {
+    if (endpoint.includes('/actions/workflows/pr.yml/runs')) return [{ workflow_runs: runs }];
+    if (endpoint.includes(`/actions/runs/${run.id}/jobs`)) return [{ jobs }];
+    throw new Error(`Unexpected Actions endpoint: ${endpoint}`);
+  };
+}
+
+test('replaces a wedged refresh PR whose latest CI run failed outside the age-policy check', () => {
+  const f = fixture({ prs: [pull()] });
+  const readActions = actionsFixture({
+    jobs: [
+      { id: 1, run_id: 101, run_attempt: 1, head_sha: previous, name: 'ci / policy', status: 'completed', conclusion: 'success', steps: [] },
+      { id: 2, run_id: 101, run_attempt: 1, head_sha: previous, name: 'ci / Runner support suite (1/2)', status: 'completed', conclusion: 'failure', steps: [{ name: 'Run the Runner support suite', conclusion: 'failure' }] },
+      { id: 3, run_id: 101, run_attempt: 1, head_sha: previous, name: 'ci / verify', status: 'completed', conclusion: 'failure', steps: [] },
+    ],
+  });
+  assert.deepEqual(f.run({ readActions }), { prUrl: url, headSha: prepared, reused: false });
+  assert.ok(f.calls.some((args) => args[1] === 'push' && args.includes(`${prepared}:${branch}`)));
+});
+
+test('replaces a cancelled or timed-out refresh PR even when refresh files are unchanged', () => {
+  for (const conclusion of ['cancelled', 'timed_out']) {
+    const f = fixture({ prs: [pull()] });
+    const readActions = actionsFixture({ runOverrides: { conclusion } });
+    assert.deepEqual(f.run({ readActions }), { prUrl: url, headSha: prepared, reused: false });
+    assert.ok(f.calls.some((args) => args[1] === 'push' && args.includes(`${prepared}:${branch}`)));
+  }
+});
+
+test('preserves an open refresh PR that failed only on the release-age gate and its aggregators', () => {
+  const f = fixture({ prs: [pull()] });
+  const readActions = actionsFixture({
+    jobs: [
+      { id: 1, run_id: 101, run_attempt: 1, head_sha: previous, name: 'ci / policy', status: 'completed', conclusion: 'failure', steps: [{ name: 'Recheck refresh package ages', conclusion: 'failure' }] },
+      { id: 2, run_id: 101, run_attempt: 1, head_sha: previous, name: 'ci / Runner support suite (1/2)', status: 'completed', conclusion: 'success', steps: [] },
+      { id: 3, run_id: 101, run_attempt: 1, head_sha: previous, name: 'ci / verify', status: 'completed', conclusion: 'failure', steps: [] },
+      { id: 4, run_id: 101, run_attempt: 1, head_sha: previous, name: 'ci / e2e', status: 'completed', conclusion: 'failure', steps: [] },
+    ],
+  });
+  assert.deepEqual(f.run({ readActions }), { prUrl: url, headSha: previous, reused: true });
+  assert.equal(f.calls.some((args) => args[1] === 'push'), false);
+});
+
+test('replaces a refresh PR when both age-policy and another suite failed', () => {
+  const f = fixture({ prs: [pull()] });
+  const readActions = actionsFixture({
+    jobs: [
+      { id: 1, run_id: 101, run_attempt: 1, head_sha: previous, name: 'ci / policy', status: 'completed', conclusion: 'failure', steps: [{ name: 'Recheck refresh package ages', conclusion: 'failure' }] },
+      { id: 2, run_id: 101, run_attempt: 1, head_sha: previous, name: 'ci / Runner support suite (1/2)', status: 'completed', conclusion: 'failure', steps: [{ name: 'Run the Runner support suite', conclusion: 'failure' }] },
+    ],
+  });
+  assert.deepEqual(f.run({ readActions }), { prUrl: url, headSha: prepared, reused: false });
+  assert.ok(f.calls.some((args) => args[1] === 'push'));
+});
+
+test('preserves a refresh PR whose latest CI run is still running, passed, or supersedes an older failure', () => {
+  for (const readActions of [
+    actionsFixture({ runOverrides: { status: 'in_progress', conclusion: null } }),
+    actionsFixture({ runOverrides: { conclusion: 'success' } }),
+    actionsFixture({
+      runOverrides: { id: 100, conclusion: 'failure' },
+      extraRuns: [{
+        id: 102, run_attempt: 1, path: '.github/workflows/pr.yml', event: 'pull_request',
+        head_sha: previous, head_branch: 'chore/refresh-lockfile', status: 'in_progress', conclusion: null,
+        repository: { full_name: repository }, head_repository: { full_name: repository },
+      }],
+    }),
+    () => [{ workflow_runs: [] }],
+  ]) {
+    const f = fixture({ prs: [pull()] });
+    assert.deepEqual(f.run({ readActions }), { prUrl: url, headSha: previous, reused: true });
+    assert.equal(f.calls.some((args) => args[1] === 'push'), false);
+  }
+});
+
+test('propagates Actions API errors (even exit status 1) without replacing the head', () => {
+  const f = fixture({ prs: [pull()] });
+  const readActions = () => {
+    throw Object.assign(new Error('gh api failed'), { status: 1 });
+  };
+  assert.throws(() => f.run({ readActions }), /gh api failed/);
+  assert.equal(f.calls.some((args) => args[1] === 'push'), false);
+});

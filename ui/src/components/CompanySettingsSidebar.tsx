@@ -13,19 +13,21 @@ import {
   Upload,
   UserRoundPen,
   Users,
+  UsersRound,
 } from "lucide-react";
 import type { PluginRecord } from "@paperclipai/shared";
-import { sidebarBadgesApi, sidebarBadgesJoinsQueryKey } from "@/api/sidebarBadges";
-import { pluginsApi } from "@/api/plugins";
-import { ApiError } from "@/api/client";
 import { NavLink } from "@/lib/router";
 import { INSTANCE_SETTINGS_PATH_PREFIX } from "@/lib/instance-settings";
 import { SIDEBAR_SCROLL_RESET_STATE } from "@/lib/navigation-scroll";
-import { queryKeys } from "@/lib/queryKeys";
 import { useCompany } from "@/context/CompanyContext";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
+import { useTeamsEnabled } from "@/hooks/useTeamsEnabled";
 import { usePluginSlots } from "@/plugins/slots";
+import {
+  companySettingsJoinsBadgeQueryOptions,
+  companySettingsPluginsQueryOptions,
+} from "./company-settings-sidebar-queries";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { ContextualSidebarFrame } from "./ContextualSidebarFrame";
 import { primarySidebarStyles } from "./primary-sidebar-styles";
@@ -45,6 +47,7 @@ function isSandboxProviderOnly(plugin: PluginRecord): boolean {
 export function CompanySettingsSidebar() {
   const { selectedCompanyId } = useCompany();
   const { hidden: hiddenSettings } = useHiddenSettings();
+  const { enabled: teamsEnabled } = useTeamsEnabled();
   const showPage = (pageKey: string) => !hiddenSettings.has(pageKey);
   const showPlugins = showPage("instance.plugins");
   // Import is floored server-side on cloud-managed instances (403 cloud_managed), so the
@@ -55,30 +58,8 @@ export function CompanySettingsSidebar() {
     companyId: selectedCompanyId,
     enabled: !!selectedCompanyId,
   });
-  const { data: badges } = useQuery({
-    queryKey: selectedCompanyId
-      ? sidebarBadgesJoinsQueryKey(selectedCompanyId)
-      : (["sidebar-badges", "__disabled__", "joins"] as const),
-    queryFn: async () => {
-      try {
-        return await sidebarBadgesApi.get(selectedCompanyId!, { scope: "joins" });
-      } catch (error) {
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
-          return null;
-        }
-        throw error;
-      }
-    },
-    enabled: !!selectedCompanyId,
-    refetchInterval: 15_000,
-  });
-  const { data: plugins } = useQuery({
-    queryKey: queryKeys.plugins.all,
-    queryFn: () => pluginsApi.list(),
-    // The listing only feeds the per-plugin subtree below; skip it when the
-    // operator hides the Plugins surface.
-    enabled: showPlugins,
-  });
+  const { data: badges } = useQuery(companySettingsJoinsBadgeQueryOptions(selectedCompanyId));
+  const { data: plugins } = useQuery(companySettingsPluginsQueryOptions(showPlugins));
   const sidebarPlugins = (plugins ?? []).filter((plugin) => !isSandboxProviderOnly(plugin));
 
   return (
@@ -93,7 +74,7 @@ export function CompanySettingsSidebar() {
         className="flex h-(--sz-60px) shrink-0 items-center px-3"
       >
         <div data-slot="settings-back-group" className={`${primarySidebarStyles.group} w-full`}>
-          <SidebarNavItem to="/dashboard" label="Back to app" icon={ArrowLeft} />
+          <SidebarNavItem to="/chats" label="Back to app" icon={ArrowLeft} />
         </div>
       </div>
       <nav
@@ -118,6 +99,13 @@ export function CompanySettingsSidebar() {
               icon={Users}
               badge={badges?.joinRequests ?? 0}
               end
+            />
+          )}
+          {teamsEnabled && (
+            <SidebarNavItem
+              to="/company/settings/teams"
+              label="Teams"
+              icon={UsersRound}
             />
           )}
           {companySettingsPluginSlots

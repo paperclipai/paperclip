@@ -206,8 +206,9 @@ function usageUpdateEvent(payload: Payload): AcpRuntimeEvent {
   const used = asOptionalFiniteNumber(payload.used);
   const size = asOptionalFiniteNumber(payload.size);
   const meta = isRecord(payload._meta) ? payload._meta : undefined;
+  const antigravityMeta = isRecord(meta?.antigravity) ? meta.antigravity : undefined;
   const cost = normalizeUsageCost(payload.cost);
-  const breakdown = normalizeUsageBreakdown(meta?.usage);
+  const breakdown = normalizeUsageBreakdown(meta?.usage) ?? normalizeUsageBreakdown(antigravityMeta?.turnUsage);
   return {
     type: "status",
     text: used != null && size != null ? `usage updated: ${used}/${size}` : "usage updated",

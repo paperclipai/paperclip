@@ -1,3 +1,4 @@
+import { GROK_CHAT_OFFER_MARKDOWN_KEY, hasGrokChatOfferMarkdown } from "../../lib/task-markdown-context.js";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
@@ -21,6 +22,17 @@ type AppendRunEvent = ReturnType<typeof createHeartbeatLifecycle>["appendRunEven
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+function appendInstructionWorkingCopyGuidance(context: Record<string, unknown>, guidance: string): void {
+  for (const key of ["paperclipTaskMarkdown", "paperclipTaskMarkdownCompact"]) {
+    context[key] = [readNonEmptyString(context[key]), guidance].filter(Boolean).join("\n\n");
+  }
+  if (!hasGrokChatOfferMarkdown(context)) return;
+  for (const key of ["paperclipTaskMarkdownAssignment", "paperclipTaskMarkdownAssignmentCompact", GROK_CHAT_OFFER_MARKDOWN_KEY]) {
+    const existing = readNonEmptyString(context[key]);
+    if (existing) context[key] = `${existing}\n\n${guidance}`;
+  }
 }
 
 /** A failed cleanup is deferred once per run; it cannot replace the run result. */
@@ -137,10 +149,19 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
         const warmFiles = nativeRuntimeResolution.kind === "native" && (supportsNativeWarmFiles({ ...nativeRuntimeResolution.profile, acpxAgent: parseObject(agent.adapterConfig).acpxAgent }) ||
           (nativeRuntimeResolution.profile.backend === "acpx_runtime" && parseObject(agent.adapterConfig).acpxAgent === "cursor")) &&
           nativeLifecyclePolicy?.mode === "warm";
+        const savedFileInput = parseObject(parseObject(readRun().runnerProfileJson).nativeExecutionInput);
+        const hasSavedFileInput = Object.keys(savedFileInput).length > 0;
+        const needFullPriorProfile = !warmFiles;
         const [priorFileRunResult, reservationResult] = await Promise.allSettled([
-          taskSession?.lastRunId
-            ? db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(
-                eq(heartbeatRuns.id, taskSession.lastRunId), eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id))).then(rows => rows[0])
+          !hasSavedFileInput && taskSession?.lastRunId
+            ? needFullPriorProfile
+              ? db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(
+                  eq(heartbeatRuns.id, taskSession.lastRunId), eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id))).then(rows => rows[0])
+              : db.select({
+                  hasNativeExecutionInput: sql<boolean>`jsonb_typeof(${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput') = 'object' and ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput' <> '{}'::jsonb`,
+                  workingCopyKind: sql<string | null>`${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput'->'runtimeContext'->'instructions'->'workingCopy'->>'kind'`,
+                }).from(heartbeatRuns).where(and(
+                  eq(heartbeatRuns.id, taskSession.lastRunId), eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id))).then(rows => rows[0])
             : Promise.resolve(null),
           warmFiles && taskSessionForRun?.lastRunId
             ? reserveWarmNativeInstructionDirectory({ companyId: agent.companyId, agentId: agent.id,
@@ -156,10 +177,22 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
         if (priorFileRunResult.status === "rejected") throw priorFileRunResult.reason;
         if (reservationResult.status === "rejected") throw reservationResult.reason;
         const priorFileRun = priorFileRunResult.value;
-        const savedFileInput = parseObject(parseObject(readRun().runnerProfileJson).nativeExecutionInput);
-        const priorFileInput = Object.keys(savedFileInput).length ? savedFileInput : parseObject(parseObject(priorFileRun?.profile).nativeExecutionInput);
-        const priorWorkingCopy = parseObject(parseObject(parseObject(priorFileInput.runtimeContext).instructions).workingCopy);
-        if (!warmFiles && nativeRuntimeResolution.kind === "native" && priorWorkingCopy.kind === "agent_files" && taskSession) {
+        const priorFileInput = hasSavedFileInput
+          ? savedFileInput
+          : priorFileRun && "profile" in priorFileRun
+            ? parseObject(parseObject(priorFileRun.profile).nativeExecutionInput)
+            : {};
+        const hasPriorFileInput = hasSavedFileInput
+          ? true
+          : priorFileRun && "hasNativeExecutionInput" in priorFileRun
+            ? priorFileRun.hasNativeExecutionInput === true
+            : Object.keys(priorFileInput).length > 0;
+        const priorWorkingCopyKind = hasSavedFileInput || (priorFileRun && "profile" in priorFileRun)
+          ? parseObject(parseObject(parseObject(priorFileInput.runtimeContext).instructions).workingCopy).kind
+          : priorFileRun && "workingCopyKind" in priorFileRun
+            ? priorFileRun.workingCopyKind
+            : undefined;
+        if (!warmFiles && nativeRuntimeResolution.kind === "native" && priorWorkingCopyKind === "agent_files" && taskSession) {
           releaseWarmInstructionPreparation = await claimWarmNativeInstructionCopy({
             observabilityCompatibilityKey: input.observabilityCompatibilityKey,
             priorExecution: parseNativeExecutionInput(priorFileInput), companyId: agent.companyId, agentId: agent.id,
@@ -178,7 +211,7 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
         const prepareInstructions = (reuseRunId?: string) => instructionCopies.prepare({
           companyId: agent.companyId, agentId: agent.id, runId: readRun().id,
           target: executionTarget, cwd: executionWorkspace.cwd,
-          legacy: Object.keys(priorFileInput).length > 0 && priorWorkingCopy.kind !== "agent_files",
+          legacy: hasPriorFileInput && priorWorkingCopyKind !== "agent_files",
           warm: warmFiles, reuseRunId,
           onNotice: async message => { await appendRunEvent(readRun(), { eventType: "lifecycle", stream: "system", level: "warn", message }); },
           onWarmHandoff: copy => {
@@ -204,9 +237,7 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
           message: "Persistent instruction editing is unavailable. Use an authenticated user with instruction edit access and a managed instruction bundle.",
           payload: { state: "unavailable", code: "INSTRUCTION_COPY_UNAVAILABLE" } });
         const guidance = "No editable agent instruction working copy is registered for this turn. Use authenticated agent file tools for persistent edits; do not edit a private copy named in an earlier turn or claim its changes will persist.";
-        for (const key of ["paperclipTaskMarkdown", "paperclipTaskMarkdownCompact"]) {
-          context[key] = [readNonEmptyString(context[key]), guidance].filter(Boolean).join("\n\n");
-        }
+        appendInstructionWorkingCopyGuidance(context, guidance);
       }
       if (instructionCopy) {
         const storageWarning = readNonEmptyString(instructionCopy.receipt?.storageWarning);
@@ -228,9 +259,7 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
           };
         }
         const guidance = instructionWorkingCopyGuidance(instructionCopy);
-        for (const key of ["paperclipTaskMarkdown", "paperclipTaskMarkdownCompact"]) {
-          context[key] = [readNonEmptyString(context[key]), guidance].filter(Boolean).join("\n\n");
-        }
+        appendInstructionWorkingCopyGuidance(context, guidance);
       }
     }
     return runtimeConfig;

@@ -1,4 +1,3 @@
-import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
 import {
   agents,
@@ -151,6 +150,7 @@ export async function getNativeReviewAssignment(
     actingRunId?: string;
     issueExecutionRunId?: string | null;
     allowResolvedByRunId?: string;
+    requireAgentInvokable?: boolean;
   },
 ): Promise<NativeReviewAssignment | null> {
   const context = readNativeReviewAssignmentContext(input.contextSnapshot);
@@ -188,7 +188,9 @@ export async function getNativeReviewAssignment(
       )).limit(1).then((rows) => rows[0] ?? null)
     : undefined;
   if (input.actingRunId && !actingRun) return null;
-  const invokability = await evaluateAgentInvokabilityFromDb(db, agent);
+  const invokability = input.requireAgentInvokable === false
+    ? { invokable: true }
+    : await evaluateAgentInvokabilityFromDb(db, agent);
   const valid = validateNativeReviewAssignmentFacts({
     companyId: input.companyId,
     issueId: input.issueId,
@@ -242,7 +244,6 @@ export async function claimNativeReviewExecutionLock(db: Db, input: {
     if (!run || !["queued", "running"].includes(run.status) || !admitted || !expected
       || admitted.nativeReviewInteractionId !== expected.nativeReviewInteractionId
       || admitted.nativeReviewDecisionId !== expected.nativeReviewDecisionId) return false;
-    await notifyStatusCardIssueChange(tx, input.companyId);
     await notifyIssueAttentionRetentionWork(tx, { companyId: input.companyId, issueId: input.issueId, runId: input.runId });
     const claimed = await tx.update(issues).set({
       executionRunId: input.runId,

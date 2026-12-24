@@ -8,7 +8,7 @@ import {
   type AiProviderRouting,
   type AiRuntimeConnectionBinding,
 } from "@paperclipai/shared";
-import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { agentsApi } from "@/api/agents";
 import { useQueryView } from "@/components/QueryView";
 import { queryKeys } from "@/lib/queryKeys";
@@ -112,13 +112,12 @@ export function useConnectionModelsState(
   harness: string,
   agentId?: string,
 ) {
-  const accounts = useQuery({
-    queryKey: agentId ? ["ai-connections", companyId, agentId] : ["ai-connections", companyId],
-    queryFn: () => aiConnectionsApi.list(companyId!, agentId),
-    enabled: Boolean(companyId && binding),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
+  const accounts = useQuery(
+    aiConnectionsQueryOptions(companyId, {
+      agentId,
+      enabled: Boolean(binding),
+    }),
+  );
   const connection = accounts.data?.connections.find((c) =>
     binding?.mode === "responsible_user"
       ? c.provider === binding.provider && c.isDefault && c.ownerUserId === accounts.data?.currentUserId && c.ownership === "personal"
@@ -126,17 +125,20 @@ export function useConnectionModelsState(
   );
   const routing = connection?.routing;
   const openRouter = routing?.kind === "openrouter" || (!routing && binding?.provider === "openrouter");
-  const discover = openRouter && !routing?.models.length;
+  const boundless = routing?.kind === "boundless";
+  const catalogProvider = openRouter ? "openrouter" : boundless ? "boundless" : undefined;
+  const discover = Boolean(catalogProvider && !routing?.models.length);
   const pendingManualRefreshCountRef = useRef(0);
-  // Reuse the existing public catalog and its query cache. It returns OpenCode IDs;
-  // strip only that transport prefix for other harnesses (openrouter/auto is
-  // itself a valid upstream model ID).
+  // Reuse the existing public catalog and its query cache. OpenRouter returns
+  // OpenCode IDs; strip only that transport prefix for other harnesses
+  // (openrouter/auto is itself a valid upstream model ID). Boundless returns
+  // raw upstream IDs and aiRoutingModel adds paperclip/ for OpenCode.
   const catalog = useQuery({
-    queryKey: queryKeys.agents.adapterModels(companyId ?? "none", "opencode_local", null, "openrouter"),
+    queryKey: queryKeys.agents.adapterModels(companyId ?? "none", "opencode_local", null, catalogProvider ?? "openrouter"),
     queryFn: () => {
       const refresh = pendingManualRefreshCountRef.current > 0;
       return agentsApi.adapterModels(companyId!, "opencode_local", {
-        provider: "openrouter",
+        provider: catalogProvider!,
         ...(refresh ? { refresh: true } : {}),
       });
     },
@@ -148,7 +150,12 @@ export function useConnectionModelsState(
     ? { kind: "openrouter", protocol: "chat", auth: "bearer", models: [] }
     : undefined);
   const modelOptions = discover
-    ? (catalog.data ?? []).map((m) => ({ ...m, id: ["opencode_local", "pi_local"].includes(harness) ? m.id : m.id.replace(/^openrouter\//, "") }))
+    ? (catalog.data ?? []).map((m) => ({
+        ...m,
+        id: openRouter
+          ? (["opencode_local", "pi_local"].includes(harness) ? m.id : m.id.replace(/^openrouter\//, ""))
+          : m.id,
+      }))
     : routing?.models ?? [];
   const connectionModels = effectiveRouting
     ? {

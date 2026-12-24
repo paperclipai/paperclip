@@ -11,7 +11,7 @@ import { Link } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { dashboardApi } from "../api/dashboard";
 import { activityApi } from "../api/activity";
-import { accessApi } from "../api/access";
+import { companyUserDirectoryQueryOptions } from "../lib/companyUserDirectoryQuery";
 import { heartbeatsApi } from "../api/heartbeats";
 import { issuesApi } from "../api/issues";
 import { agentsApi } from "../api/agents";
@@ -38,17 +38,73 @@ import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import { InlineBanner } from "../components/InlineBanner";
-import type { Agent, CompactIssue, Issue, IssueSummary } from "@paperclipai/shared";
+import type { Agent, CompactIssue, DashboardSummary, Issue, IssueSummary } from "@paperclipai/shared";
 import { PluginSlotOutlet } from "@/plugins/slots";
-import { SmokeLabDashboardCard } from "../components/SmokeLabDashboardCard";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 
 const DASHBOARD_ACTIVITY_LIMIT = 10;
 const DASHBOARD_RECENT_TASK_LIMIT = 10;
 const DASHBOARD_VISIBLE_AGENT_CARDS = 4;
+const DASHBOARD_FOLLOWER_LIVE_RUNS_WAIT_MS = 250;
+const DASHBOARD_HOT_PATH_STALE_MS = 30_000;
 const EMPTY_ISSUE_IDS: string[] = [];
+
+type SummaryBatchQueryOptions = {
+  queryKey: ReturnType<typeof queryKeys.issues.summaryBatch>;
+  queryFn: (context: { signal: AbortSignal }) => Promise<IssueSummary[]>;
+  staleTime: number;
+};
+
+async function loadDashboardRecentSummaries(params: {
+  companyId: string;
+  recentIds: readonly string[];
+  visibleAgentIssueIds: readonly string[];
+  visibleErrored: boolean;
+  visibleQueryOptions: SummaryBatchQueryOptions;
+  queryClient: ReturnType<typeof useQueryClient>;
+  signal: AbortSignal;
+}): Promise<IssueSummary[]> {
+  const {
+    companyId,
+    recentIds,
+    visibleAgentIssueIds,
+    visibleErrored,
+    visibleQueryOptions,
+    queryClient,
+    signal,
+  } = params;
+  if (visibleErrored || visibleAgentIssueIds.length === 0) {
+    return issuesApi.summaries(companyId, recentIds, { signal });
+  }
+  const visibleSet = new Set(visibleAgentIssueIds);
+  const coveredIds = recentIds.filter((id) => visibleSet.has(id));
+  const uncoveredIds = recentIds.filter((id) => !visibleSet.has(id));
+  if (coveredIds.length === 0) {
+    return issuesApi.summaries(companyId, recentIds, { signal });
+  }
+  const [visibleResult, uncoveredResult] = await Promise.allSettled([
+    queryClient.fetchQuery(visibleQueryOptions),
+    uncoveredIds.length > 0
+      ? issuesApi.summaries(companyId, uncoveredIds, { signal })
+      : Promise.resolve<IssueSummary[]>([]),
+  ]);
+  if (visibleResult.status === "fulfilled") {
+    if (uncoveredResult.status === "rejected") throw uncoveredResult.reason;
+    const visibleById = new Map(visibleResult.value.map((summary) => [summary.id, summary]));
+    const coveredSummaries = coveredIds
+      .map((id) => visibleById.get(id))
+      .filter((summary): summary is IssueSummary => summary !== undefined);
+    return [...coveredSummaries, ...uncoveredResult.value];
+  }
+  if (uncoveredResult.status === "fulfilled") {
+    const retryCovered = await issuesApi.summaries(companyId, coveredIds, { signal });
+    return [...retryCovered, ...uncoveredResult.value];
+  }
+  return issuesApi.summaries(companyId, recentIds, { signal });
+}
 
 export function recentTaskIndexRows(issues: readonly CompactIssue[]): CompactIssue[] {
   const recent: Array<{ issue: CompactIssue; at: number }> = [];
@@ -91,8 +147,24 @@ export type PausedAgentBanner =
  * whose agents are ALL paused gets a generic explanation, because from the
  * outside it is indistinguishable from a broken company.
  */
-export function derivePausedAgentBanner(agents: Agent[] | undefined): PausedAgentBanner {
-  if (!agents || agents.length === 0) return null;
+export function derivePausedAgentBanner(
+  agents: Agent[] | undefined,
+  summaryAgents?: DashboardSummary["agents"],
+): PausedAgentBanner {
+  if (!agents) {
+    if (
+      summaryAgents &&
+      summaryAgents.setupPaused !== undefined &&
+      summaryAgents.paused - summaryAgents.setupPaused > 0 &&
+      summaryAgents.active === 0 &&
+      summaryAgents.running === 0 &&
+      summaryAgents.error === 0
+    ) {
+      return { kind: "all-paused" };
+    }
+    return null;
+  }
+  if (agents.length === 0) return null;
   const liveAgents = agents.filter(
     (agent) => agent.status !== "terminated" && agent.pauseReason !== "setup",
   );
@@ -170,6 +242,8 @@ export function Dashboard() {
     queryKey: dashboardQueryKey,
     queryFn: () => dashboardApi.summary(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: DASHBOARD_HOT_PATH_STALE_MS,
+    refetchOnWindowFocus: false,
   });
   const { data, isLoading, dataUpdatedAt: dashboardUpdatedAt } = dashboardQuery;
   const dashboardView = useQueryView(dashboardQuery);
@@ -220,11 +294,17 @@ export function Dashboard() {
     }
     return visibleIssueIds.size > 0 ? [...visibleIssueIds].sort() : EMPTY_ISSUE_IDS;
   }, [dashboardLiveRuns]);
+  const visibleAgentSummariesQueryOptions = useMemo<SummaryBatchQueryOptions>(
+    () => ({
+      queryKey: queryKeys.issues.summaryBatch(selectedCompanyId!, accountUserId, visibleAgentIssueIds),
+      queryFn: ({ signal }) => issuesApi.summaries(selectedCompanyId!, visibleAgentIssueIds, { signal }),
+      staleTime: 30_000,
+    }),
+    [selectedCompanyId, accountUserId, visibleAgentIssueIds],
+  );
   const visibleAgentSummariesQuery = useQuery({
-    queryKey: queryKeys.issues.summaryBatch(selectedCompanyId!, accountUserId, visibleAgentIssueIds),
-    queryFn: ({ signal }) => issuesApi.summaries(selectedCompanyId!, visibleAgentIssueIds, { signal }),
+    ...visibleAgentSummariesQueryOptions,
     enabled: Boolean(selectedCompanyId) && accountSettled && visibleAgentIssueIds.length > 0,
-    staleTime: 30_000,
   });
   const visibleAgentSummariesView = useQueryView(visibleAgentSummariesQuery);
 
@@ -252,11 +332,15 @@ export function Dashboard() {
     queryKey: activityQueryKey,
     enabled: !!selectedCompanyId,
   });
-  const { data: activity, dataUpdatedAt: activityUpdatedAt } = useQuery({
+  const activityQuery = useQuery({
     queryKey: activityQueryKey,
     queryFn: () => activityApi.list(selectedCompanyId!, { limit: DASHBOARD_ACTIVITY_LIMIT }),
     enabled: !!selectedCompanyId,
+    staleTime: DASHBOARD_HOT_PATH_STALE_MS,
+    refetchOnWindowFocus: false,
   });
+  const { data: activity, dataUpdatedAt: activityUpdatedAt } = activityQuery;
+  const activityView = useQueryView(activityQuery);
   usePublishSharedQueryData(sharedActivity, activity, activityUpdatedAt);
 
   const { data: issues } = useQuery({
@@ -264,12 +348,61 @@ export function Dashboard() {
     queryFn: ({ signal }) => issuesApi.listCompact(selectedCompanyId!, { projection: "index" }, { signal }),
     enabled: !!selectedCompanyId,
   });
+  const [followerLiveRunsWaitElapsed, setFollowerLiveRunsWaitElapsed] = useState(false);
+  useEffect(() => {
+    setFollowerLiveRunsWaitElapsed(false);
+    if (!selectedCompanyId || sharedDashboardLiveRuns.enabled || dashboardLiveRuns !== undefined || dashboardLiveRunsQuery.isError) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setFollowerLiveRunsWaitElapsed(true);
+    }, DASHBOARD_FOLLOWER_LIVE_RUNS_WAIT_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [selectedCompanyId, sharedDashboardLiveRuns.enabled, dashboardLiveRuns, dashboardLiveRunsQuery.isError]);
+
   const recentIndexRows = useMemo(() => recentTaskIndexRows(issues ?? []), [issues]);
   const recentIds = useMemo(() => recentIndexRows.map((issue) => issue.id).sort(), [recentIndexRows]);
-  const { data: recentSummaries } = useQuery({
-    queryKey: queryKeys.issues.summaryBatch(selectedCompanyId!, accountUserId, recentIds),
-    queryFn: ({ signal }) => issuesApi.summaries(selectedCompanyId!, recentIds, { signal }),
-    enabled: !!selectedCompanyId && accountSettled && recentIds.length > 0,
+  const recentMatchesVisible = useMemo(
+    () =>
+      visibleAgentIssueIds.length === recentIds.length &&
+      visibleAgentIssueIds.every((id, index) => id === recentIds[index]),
+    [visibleAgentIssueIds, recentIds],
+  );
+  const visibleSummariesFailed = visibleAgentSummariesView.kind === "error";
+  const useVisibleOnlyForRecent = recentMatchesVisible && !visibleSummariesFailed;
+  const dashboardLiveRunsSettled =
+    dashboardLiveRuns !== undefined ||
+    dashboardLiveRunsQuery.isError ||
+    (!sharedDashboardLiveRuns.enabled && followerLiveRunsWaitElapsed);
+  const recentSummariesQueryKey = useMemo(
+    () =>
+      recentMatchesVisible && visibleSummariesFailed
+        ? ([...queryKeys.issues.summaryBatch(selectedCompanyId!, accountUserId, recentIds), "fallback"] as const)
+        : queryKeys.issues.summaryBatch(selectedCompanyId!, accountUserId, recentIds),
+    [selectedCompanyId, accountUserId, recentIds, recentMatchesVisible, visibleSummariesFailed],
+  );
+  const recentSummariesQuery = useQuery({
+    queryKey: recentSummariesQueryKey,
+    queryFn: ({ signal }) =>
+      loadDashboardRecentSummaries({
+        companyId: selectedCompanyId!,
+        recentIds,
+        visibleAgentIssueIds,
+        visibleErrored: visibleSummariesFailed,
+        visibleQueryOptions: visibleAgentSummariesQueryOptions,
+        queryClient,
+        signal,
+      }),
+    enabled:
+      !!selectedCompanyId &&
+      accountSettled &&
+      dashboardLiveRunsSettled &&
+      recentIds.length > 0 &&
+      !useVisibleOnlyForRecent,
+    staleTime: 30_000,
+    placeholderData: (previousData) => previousData,
   });
 
   const { data: projects } = useQuery({
@@ -277,20 +410,35 @@ export function Dashboard() {
     enabled: !!selectedCompanyId,
   });
 
-  const { data: companyMembers } = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId!),
-    queryFn: () => accessApi.listUserDirectory(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
-  });
+  const { data: companyMembers } = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId));
 
   const userProfileMap = useMemo(
     () => buildCompanyUserProfileMap(companyMembers?.users),
     [companyMembers?.users],
   );
 
+  const mergedRecentSummaries = useMemo(() => {
+    if (useVisibleOnlyForRecent) return visibleAgentSummariesQuery.data;
+    const recent = recentSummariesQuery.data;
+    const visible = visibleAgentSummariesQuery.data;
+    if (!recent?.length) return visible;
+    if (!visible?.length) return recent;
+    const merged = new Map<string, IssueSummary>();
+    const visibleIsFresher = visibleAgentSummariesQuery.dataUpdatedAt >= recentSummariesQuery.dataUpdatedAt;
+    for (const summary of visibleIsFresher ? recent : visible) merged.set(summary.id, summary);
+    for (const summary of visibleIsFresher ? visible : recent) merged.set(summary.id, summary);
+    return [...merged.values()];
+  }, [
+    useVisibleOnlyForRecent,
+    recentSummariesQuery.data,
+    recentSummariesQuery.dataUpdatedAt,
+    visibleAgentSummariesQuery.data,
+    visibleAgentSummariesQuery.dataUpdatedAt,
+  ]);
+
   const recentIssues = useMemo(
-    () => withTaskSummaries(recentIndexRows, recentSummaries),
-    [recentIndexRows, recentSummaries],
+    () => withTaskSummaries(recentIndexRows, mergedRecentSummaries),
+    [recentIndexRows, mergedRecentSummaries],
   );
   const recentActivity = useMemo(() => (activity ?? []).slice(0, 10), [activity]);
 
@@ -370,8 +518,8 @@ export function Dashboard() {
   }, [issues]);
 
   const agentName = (id: string | null) => {
-    if (!id || !agents) return null;
-    return agents.find((a) => a.id === id)?.name ?? null;
+    if (!id) return null;
+    return agentMap.get(id)?.name ?? null;
   };
 
   if (!selectedCompanyId) {
@@ -414,7 +562,7 @@ export function Dashboard() {
     agents !== undefined &&
     !agentsRefreshing &&
     agents.every((agent) => agent.status === "terminated" || agent.pauseReason === "setup");
-  const pausedBanner = derivePausedAgentBanner(agents);
+  const pausedBanner = derivePausedAgentBanner(agents, data?.agents);
   const pausedImportedCount =
     pausedBanner?.kind === "imported" ? pausedBanner.pausedImportedAgentIds.length : 0;
 
@@ -551,8 +699,6 @@ export function Dashboard() {
             />
           </div>
 
-          <SmokeLabDashboardCard companyId={selectedCompanyId!} />
-
           <div className={cn("grid grid-cols-1 gap-4 sm:grid-cols-2", SHOW_TASK_PRIORITY_UI ? "lg:grid-cols-4" : "lg:grid-cols-3")}>
             <ChartCard title="Run Activity" subtitle="Last 14 days">
               <RunActivityChart activity={data.runActivity} />
@@ -581,11 +727,35 @@ export function Dashboard() {
 
           <div className={uiStyle("grid md:grid-cols-2 gap-4", "dashboard-recent-lists grid gap-4")}>
             {/* Recent Activity */}
-            {recentActivity.length > 0 && (
-              <div className="min-w-0">
-                <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide mb-3">
-                  Recent Activity
-                </h3>
+            <div className="min-w-0">
+              <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide mb-3">
+                Recent Activity
+              </h3>
+              {activity === undefined && activityView.kind === "error" ? (
+                <QueryErrorState
+                  error={activityView.error}
+                  action="load recent activity"
+                  onRetry={activityView.retry}
+                  retrying={activityView.isFetching}
+                />
+              ) : activity === undefined && (activityQuery.isLoading || activityView.kind === "reconnecting") ? (
+                <Card
+                  data-testid="dashboard-recent-activity-skeleton"
+                  className="@container block py-0 divide-y divide-border overflow-hidden"
+                >
+                  {Array.from({ length: 5 }).map((_, index) => (
+                    <div key={index} className="flex items-center gap-3 px-4 py-3">
+                      <Skeleton className="h-5 w-5 shrink-0 rounded-full" />
+                      <Skeleton className="h-4 flex-1" />
+                      <Skeleton className="h-3 w-12 shrink-0" />
+                    </div>
+                  ))}
+                </Card>
+              ) : recentActivity.length === 0 ? (
+                <Card className="block p-4">
+                  <p className="text-sm text-muted-foreground">No recent activity yet.</p>
+                </Card>
+              ) : (
                 <Card className="@container block py-0 divide-y divide-border overflow-hidden">
                   {designSandbox && !uiRefresh ? <ActivityList events={recentActivity} agentMap={agentMap} userProfileMap={userProfileMap} entityNameMap={entityNameMap} entityTitleMap={entityTitleMap} rowClassName={event => animatedActivityIds.has(event.id) ? "activity-row-enter" : undefined} /> : recentActivity.map((event) => (
                     <ActivityRow
@@ -600,8 +770,8 @@ export function Dashboard() {
                     />
                   ))}
                 </Card>
-              </div>
-            )}
+              )}
+            </div>
 
             {/* Recent Tasks */}
             <div className="min-w-0">
@@ -656,9 +826,10 @@ export function Dashboard() {
                           <span className="flex min-h-6 min-w-0 items-center gap-2 @xl:contents">
                             <span className="flex min-w-0 flex-1 items-center @xl:col-start-3 @xl:row-start-1 @xl:self-center">
                               {issue.assigneeAgentId && (() => {
-                                const name = agentName(issue.assigneeAgentId);
+                                const assignedAgent = agentMap.get(issue.assigneeAgentId);
+                                const name = assignedAgent?.name ?? null;
                                 return name
-                                  ? <AgentIdentity agent={agents?.find(agent => agent.id === issue.assigneeAgentId) ?? { id: issue.assigneeAgentId ?? undefined, name }} size="sm" className="max-w-32" />
+                                  ? <AgentIdentity agent={assignedAgent ?? { id: issue.assigneeAgentId ?? undefined, name }} size="sm" className="max-w-32" />
                                   : null;
                               })()}
                             </span>

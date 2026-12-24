@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, gte, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { textAsUuid } from "../../database-id-filter.js";
 import {
   activityLog,
   agentTaskSessions,
@@ -17,7 +18,7 @@ import {
   nativeRunFinalizations,
   type Db,
 } from "@paperclipai/db";
-import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
@@ -44,7 +45,8 @@ import { ASSIGNED_WORK_CONTINUED_ACTION, PAUSED_FOR_AUTOMATIC_WORK, taskAutomati
 import { automaticRunCreationHeldUntil, readAutomaticWorkStatus, reserveAutomaticRunCreation } from "./automatic-run-brake.js";
 import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-admission.js";
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
-import { continueSweepTaskFromSavedWork } from "./sweep-saved-work-continuation.js";
+import { FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON } from "../fresh-continuation-fallback.js";
+import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
 import { isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS, strandedHoldContinuesAutomatically,
   type StrandedHoldRun } from "./stranded-hold-continuation.js";
@@ -103,8 +105,20 @@ function chatFailedBeforeProviderWork(latest: RunRow | null, issue: Pick<IssueRo
   return isSetupFailureBeforeProviderWork({ errorCode: latest.errorCode, resultJson: latest.resultJson });
 }
 
-type RunRow = Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "agentId" | "runtimeMode" | "errorCode" | "error" | "finishedAt"
-  | "scheduledRetryAt" | "controllerBootId" | "controllerLeaseExpiresAt" | "controllerProcess" | "resultJson"> & { issueId: string };
+/** TS twin of `latestRunRefusedAtDispatch` for the loaded facts. */
+function chatRefusedAtDispatch(latest: RunRow | null, issue: Pick<IssueRow, "assigneeAgentId">, at: Date): boolean {
+  if (!latest || latest.status !== "cancelled" || latest.startedAt != null || latest.agentId !== issue.assigneeAgentId
+    || latest.errorCode !== "execution_reconciliation_required" || !latest.finishedAt) return false;
+  return at.getTime() - new Date(latest.finishedAt).getTime() < STRANDED_CONTINUATION_MAX_AGE_MS;
+}
+
+type RunRow = Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "agentId" | "runtimeMode" | "errorCode" | "error"
+  | "finishedAt" | "scheduledRetryAt" | "controllerBootId" | "controllerLeaseExpiresAt" | "controllerProcess" | "resultJson"> & {
+  issueId: string;
+  startedAt?: Date | null;
+};
+
+export type PrefetchedAssignedWork = { issue: IssueRow; facts: AssignedWorkFacts };
 
 export type AssignedWorkDeps = {
   pacing?: AutomaticFollowUpPacing;
@@ -178,7 +192,50 @@ function leftToWorkspaceWriterHold(status: string, facts: AssignedWorkFacts, ver
     && (verdict.reason === "retry_offered" || verdict.reason === "no_pending_path");
 }
 
-function agentConfigDigest(agent: typeof agents.$inferSelect): string {
+/** Succeeded runs by the current assignee on open tasks are owned by their
+ * bounded continuation paths (`reconcileStrandedAssignedIssues` for native
+ * `in_progress`, `reconcileLegacyContinuation` for legacy `in_progress`/`todo`)
+ * so the invariant sweep never races their backoff, bypasses their attempt
+ * limits, or re-wakes agents every 15 minutes indefinitely. */
+function leftToSucceededContinuationOwner(
+  status: string,
+  facts: AssignedWorkFacts,
+  verdict: AssignedWorkVerdict,
+): boolean {
+  if (verdict.kind !== "violation" || verdict.reason !== "no_pending_path") return false;
+  const latest = facts.latestRun;
+  if (!latest || latest.status !== "succeeded") return false;
+  if (latest.agentId && facts.issue.assigneeAgentId && latest.agentId !== facts.issue.assigneeAgentId) return false;
+  if (latest.runtimeMode === "native") return status === "in_progress";
+  return status === "in_progress" || status === "todo";
+}
+
+type SweepAgentRow = Pick<typeof agents.$inferSelect,
+  "id" | "companyId" | "name" | "reportsTo" | "status" | "updatedAt" | "adapterType" | "adapterConfig"
+  | "runtimeConfig" | "defaultEnvironmentId" | "lifecycleState" | "lifecycleHolds"
+  | "lifecycleRequiredPluginIds" | "harnessVerifiedDigest" | "pauseReason" | "budgetMonthlyCents" | "permissions">;
+
+const sweepAgentColumns = {
+  id: agents.id,
+  companyId: agents.companyId,
+  name: agents.name,
+  reportsTo: agents.reportsTo,
+  status: agents.status,
+  updatedAt: agents.updatedAt,
+  adapterType: agents.adapterType,
+  adapterConfig: agents.adapterConfig,
+  runtimeConfig: agents.runtimeConfig,
+  defaultEnvironmentId: agents.defaultEnvironmentId,
+  lifecycleState: agents.lifecycleState,
+  lifecycleHolds: agents.lifecycleHolds,
+  lifecycleRequiredPluginIds: agents.lifecycleRequiredPluginIds,
+  harnessVerifiedDigest: agents.harnessVerifiedDigest,
+  pauseReason: agents.pauseReason,
+  budgetMonthlyCents: agents.budgetMonthlyCents,
+  permissions: agents.permissions,
+};
+
+function agentConfigDigest(agent: SweepAgentRow): string {
   return createHash("sha256").update(JSON.stringify({
     adapterType: agent.adapterType,
     adapterConfig: agent.adapterConfig,
@@ -241,9 +298,24 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     };
     const agentIds = [...new Set(issueRows.flatMap(issue => issue.assigneeAgentId ? [issue.assigneeAgentId] : []))];
     const blockedRows = issueRows.filter(issue => issue.status === "blocked");
-    const [activeRuns, latestRuns, wakes, chatWakes, nativePending, goals, interactions, approvalRows,
-      blockerRows, resolvedBlockerRows, childRows, actionMap, agentRows, companyRows, onboardingRows, blockActivity, interruptions,
-      savedWorkRows] = await Promise.all([
+    const hasAwaitingFirstInputCandidate = issueRows.some(
+      issue => issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND || issue.originKind === "chat_channel",
+    );
+    const pendingContinuationCondition = and(
+      sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
+      // Recent, or waiting its turn behind the agent's queued recovery runs.
+      sql`(coalesce(${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}', ${issueRecoveryActions.resolvedAt}::text,
+        ${issueRecoveryActions.updatedAt}::text)::timestamptz
+        > ${at.toISOString()}::timestamptz - ${`${PENDING_CONTINUATION_BOUND_MS} milliseconds`}::interval
+        or exists (${queuedRecoveryRunsOf(sql`${issueRecoveryActions.companyId}`, sql`${issueRecoveryActions.returnOwnerAgentId}`)}))`,
+    )!;
+    const heldWakeCondition = and(
+      or(...HELD_RECOVERY_WAKE_KEYS.map(key => sql`${issueRecoveryActions.evidence} #>> array[${key}::text, 'wake'] = 'pending'`)),
+      sql`exists (${queuedRecoveryRunsOf(sql`${issues.companyId}`, sql`${issues.assigneeAgentId}`)})`,
+    )!;
+    const [activeRuns, latestRuns, wakes, issueFlags, nativePending, goals, interactions, approvalRows,
+      blockerSummaryRows, childRows, actionMap, agentRows, companyRows, blockActivity, interruptions,
+      savedWorkRows, resolvedRecoveryWakes] = await Promise.all([
       database.select({ ...runColumns, createdAt: heartbeatRuns.createdAt, stalledQueued: queuedRunStalledSql(aliasedRun("heartbeat_runs"), at),
         replacesStalledRunId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'replacesStalledRunId'`,
         explicitUserContinuation: sql<boolean>`jsonb_typeof(${heartbeatRuns.contextSnapshot}->'explicitUserContinuation') = 'object'` })
@@ -254,14 +326,17 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         from unnest(${idParam}) as requested(id)
         cross join lateral (
           select r.id, r.status, r.agent_id as "agentId", r.runtime_mode as "runtimeMode", r.error_code as "errorCode",
-            r.error, r.finished_at as "finishedAt", r.scheduled_retry_at as "scheduledRetryAt",
+            r.error, r.started_at as "startedAt", r.finished_at as "finishedAt", r.scheduled_retry_at as "scheduledRetryAt",
             r.controller_boot_id as "controllerBootId", r.controller_lease_expires_at as "controllerLeaseExpiresAt",
             r.controller_process as "controllerProcess",
             jsonb_build_object('cancelledByActorType', r.result_json->'cancelledByActorType',
-              'executionRecovery', r.result_json->'executionRecovery') as "resultJson"
+              'executionRecovery', r.result_json->'executionRecovery',
+              'providerFailure', r.result_json->'providerFailure',
+              'workspaceProviderFailure', r.result_json->'workspaceProviderFailure',
+              'connectionFailure', r.result_json->'connectionFailure') as "resultJson"
           from heartbeat_runs r
           where r.company_id = ${companyId} and (r.context_snapshot->>'issueId') = requested.id
-          order by r.created_at desc limit 1
+          order by r.created_at desc, r.id desc limit 1
         ) latest`),
       database.select({ issueId: sql<string>`${agentWakeupRequests.payload}->>'issueId'`, count: sql<number>`count(*)::int` })
         .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
@@ -277,8 +352,22 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             and ${queuedRunStalledSql(aliasedRun("wake_run"), at)})`,
           sql`${agentWakeupRequests.payload}->>'issueId' = any(${idParam})`))
         .groupBy(sql`${agentWakeupRequests.payload}->>'issueId'`),
-      database.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, ids),
-        unadmittedChatWakeupCondition(issues.id, issues.companyId))),
+      database.select({
+        id: issues.id,
+        hasChatWake: sql<boolean>`(${unadmittedChatWakeupCondition(issues.id, issues.companyId)})`,
+        awaitingFirstInput: hasAwaitingFirstInputCandidate
+          ? sql<boolean>`(${awaitingFirstUserInputSql(issues.companyId, issues.id, issues.originKind)})`
+          : sql<boolean>`false`,
+      }).from(issues).where(and(
+        eq(issues.companyId, companyId),
+        inArray(issues.id, ids),
+        hasAwaitingFirstInputCandidate
+          ? or(
+              unadmittedChatWakeupCondition(issues.id, issues.companyId),
+              awaitingFirstUserInputSql(issues.companyId, issues.id, issues.originKind),
+            )
+          : unadmittedChatWakeupCondition(issues.id, issues.companyId),
+      )),
       database.select({ issueId: nativeRunFinalizations.issueId, runId: nativeRunFinalizations.runId,
         recoveryState: nativeRunFinalizations.recoveryState, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
         updatedAt: nativeRunFinalizations.updatedAt }).from(nativeRunFinalizations).where(and(
@@ -286,10 +375,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         isNull(nativeRunFinalizations.resultId),
         // Same native paths as the stranded sweep's active-path check: a
         // restart recovery the coordinator owns, or a retryable failure it
-        // will finalize — unless a person's Retry already replaced the run.
+        // will finalize — unless a continuation already replaced the run.
         or(inArray(nativeRunFinalizations.recoveryState, NATIVE_PENDING_RECOVERY_STATES),
           eq(nativeRunFinalizations.phase, "retryable_failure")),
-        sql`coalesce(${nativeRunFinalizations.failureDetail}->>'replacementDenied', '') <> 'explicit_user_continuation'`)),
+        sql`coalesce(${nativeRunFinalizations.failureDetail}->>'replacementDenied', '') = ''`)),
       database.select({ taskKey: agentTaskSessions.taskKey, agentId: agentTaskSessions.agentId, goalStatus: agentTaskSessions.goalStatus,
         goalDesiredState: agentTaskSessions.goalDesiredState })
         .from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId), inArray(agentTaskSessions.taskKey, ids),
@@ -302,25 +391,21 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
         .where(and(eq(issueApprovals.companyId, companyId), inArray(issueApprovals.issueId, ids), eq(approvals.status, "pending")))
         .groupBy(issueApprovals.issueId),
-      database.select({ issueId: issueRelations.relatedIssueId, count: sql<number>`count(*)::int` }).from(issueRelations)
+      database.select({
+        issueId: issueRelations.relatedIssueId,
+        openCount: sql<number>`count(*) filter (where ${issues.status} not in ('done', 'cancelled'))::int`,
+        resolvedAt: sql<string | null>`max(coalesce(${issues.completedAt}, ${issues.cancelledAt})) filter (where ${issues.status} in ('done', 'cancelled'))`,
+      }).from(issueRelations)
         .innerJoin(issues, and(eq(issues.id, issueRelations.issueId), eq(issues.companyId, issueRelations.companyId)))
         .where(and(eq(issueRelations.companyId, companyId), inArray(issueRelations.relatedIssueId, ids),
-          eq(issueRelations.type, "blocks"), sql`${issues.status} not in ('done', 'cancelled')`))
-        .groupBy(issueRelations.relatedIssueId),
-      database.select({ issueId: issueRelations.relatedIssueId,
-        at: sql<string | null>`max(coalesce(${issues.completedAt}, ${issues.cancelledAt}))` }).from(issueRelations)
-        .innerJoin(issues, and(eq(issues.id, issueRelations.issueId), eq(issues.companyId, issueRelations.companyId)))
-        .where(and(eq(issueRelations.companyId, companyId), inArray(issueRelations.relatedIssueId, ids),
-          eq(issueRelations.type, "blocks"), sql`${issues.status} in ('done', 'cancelled')`))
+          eq(issueRelations.type, "blocks")))
         .groupBy(issueRelations.relatedIssueId),
       database.select({ parentId: issues.parentId, count: sql<number>`count(*)::int` }).from(issues)
         .where(and(eq(issues.companyId, companyId), inArray(issues.parentId, ids), sql`${issues.status} not in ('done', 'cancelled')`,
           isNull(issues.hiddenAt))).groupBy(issues.parentId),
       issueRecoveryActionService(database).listActiveForIssues(companyId, ids),
-      agentIds.length ? database.select().from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))) : [],
+      agentIds.length ? database.select(sweepAgentColumns).from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))) : [],
       database.select({ status: companies.status, pauseReason: companies.pauseReason }).from(companies).where(eq(companies.id, companyId)),
-      database.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, ids),
-        awaitingFirstUserInputSql(issues.companyId, issues.id, issues.originKind))),
       blockedRows.length ? database.execute<{ issueId: string; actorType: string; actorId: string; agentId: string | null; details: unknown }>(sql`
         select requested.id as "issueId", latest.actor_type as "actorType", latest.actor_id as "actorId",
           latest.agent_id as "agentId", latest.details
@@ -350,6 +435,22 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           workspaceRecoverySourceEligible(),
           sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')`))
         .orderBy(desc(issueRecoveryActions.createdAt)),
+      // Combined resolved-action pending continuations and held recovery wakes
+      // (see HELD_RECOVERY_WAKE_KEYS) in one scan instead of two sequential queries.
+      database.select({
+        issueId: issueRecoveryActions.sourceIssueId,
+        returnOwnerAgentId: issueRecoveryActions.returnOwnerAgentId,
+        assigneeAgentId: issues.assigneeAgentId,
+        isPendingContinuation: sql<boolean>`(${pendingContinuationCondition})`,
+        isHeldWake: sql<boolean>`(${heldWakeCondition})`,
+      }).from(issueRecoveryActions)
+        .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId), eq(issues.id, issueRecoveryActions.sourceIssueId)))
+        .where(and(
+          eq(issueRecoveryActions.companyId, companyId),
+          inArray(issueRecoveryActions.sourceIssueId, ids),
+          eq(issueRecoveryActions.status, "resolved"),
+          or(pendingContinuationCondition, heldWakeCondition),
+        )),
     ]);
 
     const strandedRunIds = [...actionMap.values()].filter(action => action.kind === STRANDED_KIND && action.ownerType === "board")
@@ -360,7 +461,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson,
       executionRecovery: sql<StrandedHoldRun["executionRecovery"]>`${heartbeatRuns.resultJson}->'executionRecovery'`,
       providerFailure: sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'`,
-      configurationIncomplete: sql<unknown>`${heartbeatRuns.resultJson}->'configurationIncomplete'` })
+      configurationIncomplete: sql<unknown>`${heartbeatRuns.resultJson}->'configurationIncomplete'`,
+      workspaceProviderFailure: sql<unknown>`${heartbeatRuns.resultJson}->'workspaceProviderFailure'`,
+      connectionFailure: sql<unknown>`${heartbeatRuns.resultJson}->'connectionFailure'` })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, strandedRunIds))) : [])
       .map(({ id, ...run }) => [id, run]));
     const writerPending = (run: { errorCode: string | null; error: string | null } | null | undefined) =>
@@ -382,10 +485,16 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           await readRemoteWorkspaceWriterHold(database, { companyId, authority }), at.getTime())) writerRefusedIssueIds.add(row.issueId);
       }
     }
-    const agentsById = new Map<string, typeof agents.$inferSelect & { invokable: boolean }>();
-    const companyAgents = agentRows.length ? await database.select({ id: agents.id, companyId: agents.companyId, name: agents.name,
-      reportsTo: agents.reportsTo, status: agents.status }).from(agents).where(eq(agents.companyId, companyId)) : [];
-    for (const agent of agentRows as Array<typeof agents.$inferSelect>) {
+    const agentsById = new Map<string, SweepAgentRow & { invokable: boolean }>();
+    const fetchedAgents = agentRows as SweepAgentRow[];
+    const fetchedAgentIds = new Set(fetchedAgents.map(agent => agent.id));
+    const needsCompanyOrgChain = fetchedAgents.some(agent => agent.reportsTo !== null && !fetchedAgentIds.has(agent.reportsTo));
+    const companyAgents = needsCompanyOrgChain
+      ? await database.select({ id: agents.id, companyId: agents.companyId, name: agents.name,
+          reportsTo: agents.reportsTo, status: agents.status }).from(agents).where(eq(agents.companyId, companyId))
+      : fetchedAgents.map(agent => ({ id: agent.id, companyId: agent.companyId, name: agent.name,
+          reportsTo: agent.reportsTo, status: agent.status }));
+    for (const agent of fetchedAgents) {
       // An agent still being set up, or held by a lifecycle hold, takes no work
       // yet; its setup or release is the next move, not a continuation.
       const ready = !isAgentAwaitingSetup(agent) && (agent.lifecycleHolds ?? []).length === 0;
@@ -395,33 +504,19 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const companyBudget = company?.pauseReason === "budget" || company?.pauseReason === "budget_exceeded";
     const counts = (rows: Array<{ issueId: string | null; count: number }>) =>
       new Map(rows.filter(row => row.issueId).map(row => [row.issueId!, Number(row.count)]));
-    const pendingContinuations = await database.select({ issueId: issueRecoveryActions.sourceIssueId,
-      agentId: issueRecoveryActions.returnOwnerAgentId }).from(issueRecoveryActions).where(and(
-      eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, ids),
-      eq(issueRecoveryActions.status, "resolved"),
-      sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
-      // Recent, or waiting its turn behind the agent's queued recovery runs.
-      sql`(coalesce(${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}', ${issueRecoveryActions.resolvedAt}::text,
-        ${issueRecoveryActions.updatedAt}::text)::timestamptz
-        > ${at.toISOString()}::timestamptz - ${`${PENDING_CONTINUATION_BOUND_MS} milliseconds`}::interval
-        or exists (${queuedRecoveryRunsOf(sql`${issueRecoveryActions.companyId}`, sql`${issueRecoveryActions.returnOwnerAgentId}`)}))`));
-    // A restored task's wake that is waiting its turn behind its assignee's
-    // queued recovery runs (see HELD_RECOVERY_WAKE_KEYS) is its pending path too.
-    const heldWakes = await database.select({ issueId: issueRecoveryActions.sourceIssueId, agentId: issues.assigneeAgentId })
-      .from(issueRecoveryActions)
-      .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId), eq(issues.id, issueRecoveryActions.sourceIssueId)))
-      .where(and(
-        eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, ids),
-        eq(issueRecoveryActions.status, "resolved"),
-        or(...HELD_RECOVERY_WAKE_KEYS.map(key => sql`${issueRecoveryActions.evidence} #>> array[${key}::text, 'wake'] = 'pending'`)),
-        sql`exists (${queuedRecoveryRunsOf(sql`${issues.companyId}`, sql`${issues.assigneeAgentId}`)})`));
+    const issueById = new Map(issueRows.map(row => [row.id, row]));
     const wakeCounts = counts(wakes);
-    for (const continuation of [...pendingContinuations, ...heldWakes]) {
-      const issue = issueRows.find(row => row.id === continuation.issueId);
-      if (!issue || !continuation.agentId || issue.assigneeAgentId !== continuation.agentId) continue;
-      wakeCounts.set(continuation.issueId, (wakeCounts.get(continuation.issueId) ?? 0) + 1);
+    for (const row of resolvedRecoveryWakes) {
+      const issue = issueById.get(row.issueId);
+      if (!issue) continue;
+      if (row.isPendingContinuation && row.returnOwnerAgentId && issue.assigneeAgentId === row.returnOwnerAgentId) {
+        wakeCounts.set(row.issueId, (wakeCounts.get(row.issueId) ?? 0) + 1);
+      }
+      if (row.isHeldWake && row.assigneeAgentId && issue.assigneeAgentId === row.assigneeAgentId) {
+        wakeCounts.set(row.issueId, (wakeCounts.get(row.issueId) ?? 0) + 1);
+      }
     }
-    const chatWakeIds = new Set(chatWakes.map(row => row.id));
+    const chatWakeIds = new Set(issueFlags.filter(row => row.hasChatWake).map(row => row.id));
     // A native restart-recovery claim that nobody renewed for NATIVE_STALL_MS
     // is not a pending path, and its still-running run is not live.
     const stalledRunIds = new Set(nativePending.filter(row => row.recoveryState
@@ -439,10 +534,12 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     }
     const interactionCounts = counts(interactions);
     const approvalCounts = counts(approvalRows);
-    const blockerCounts = counts(blockerRows);
-    const resolvedBlockerAt = new Map(resolvedBlockerRows.filter(row => row.at).map(row => [row.issueId, new Date(row.at!)]));
+    const blockerCounts = new Map(blockerSummaryRows.filter(row => row.issueId && Number(row.openCount) > 0)
+      .map(row => [row.issueId!, Number(row.openCount)]));
+    const resolvedBlockerAt = new Map(blockerSummaryRows.filter(row => row.issueId && row.resolvedAt)
+      .map(row => [row.issueId!, new Date(row.resolvedAt!)]));
     const childCounts = counts(childRows.map(row => ({ issueId: row.parentId, count: row.count })));
-    const onboardingIds = new Set(onboardingRows.map(row => row.id));
+    const onboardingIds = new Set(issueFlags.filter(row => row.awaitingFirstInput).map(row => row.id));
     const latestByIssue = new Map(rowsOf<RunRow>(latestRuns).map(row => [row.issueId, row]));
     const blockActivityByIssue = new Map(rowsOf<{ issueId: string; actorType: string; actorId: string; agentId: string | null; details: unknown }>(blockActivity)
       .map(row => [row.issueId, row]));
@@ -463,6 +560,16 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const pauseCheckIds = issueRows.filter(issue => !ownedRunsByIssue.get(issue.id)!.some(run => run.owner !== "gone")
       && !(wakeCounts.get(issue.id) ?? 0)).map(issue => issue.id);
     const pauseHeldIds = await treeControl.listActivePauseHeldIssueIds(companyId, pauseCheckIds);
+    const refusedChatCandidates = issueRows.filter(issue =>
+      !issue.conversationAgentId
+      && issue.originKind === "chat_channel"
+      && (issue.status === "in_progress" || issue.status === "blocked")
+      && chatRefusedAtDispatch(latestByIssue.get(issue.id) ?? null, issue, at));
+    const continuableRefusedChatIds = await listContinuableRefusedChatIssueIds(
+      database,
+      companyId,
+      refusedChatCandidates.map(issue => ({ issueId: issue.id, assigneeAgentId: issue.assigneeAgentId })),
+    );
 
     for (const issue of issueRows) {
       const agent = issue.assigneeAgentId ? agentsById.get(issue.assigneeAgentId) ?? null : null;
@@ -484,12 +591,14 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           unblockOwner: (issue.unblockDescriptor?.owner ?? null) as AssignedWorkFacts["issue"]["unblockOwner"],
           monitorNextCheckAt: issue.monitorNextCheckAt,
           isConversation: Boolean(issue.conversationAgentId)
-            || (issue.originKind === "chat_channel" && !(issue.status === "blocked" && chatFailedBeforeProviderWork(latest, issue, at))),
+            || (issue.originKind === "chat_channel"
+              && !(issue.status === "blocked" && chatFailedBeforeProviderWork(latest, issue, at))
+              && !continuableRefusedChatIds.has(issue.id)),
           awaitingFirstMessage: onboardingIds.has(issue.id),
         },
         activeRuns: ownedRuns,
         latestRun: latest ? {
-          id: latest.id, status: latest.status, runtimeMode: latest.runtimeMode, errorCode: latest.errorCode, finishedAt: latestFinishedAt,
+          id: latest.id, agentId: latest.agentId, status: latest.status, runtimeMode: latest.runtimeMode, errorCode: latest.errorCode, finishedAt: latestFinishedAt,
           settlingUntil: latest.runtimeMode === "legacy" && latest.controllerBootId && leaseUntil
             && !NON_TERMINAL_RUN_STATUSES.includes(latest.status) ? leaseUntil : null,
           operatorStopped: latest.agentId === issue.assigneeAgentId && (
@@ -535,7 +644,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   };
 
   async function loadIssues(companyId: string, issueId?: string, limit = ASSIGNED_WORK_REPORT_LIMIT,
-    readCondition?: SQL<boolean>): Promise<IssueRow[]> {
+    readCondition?: SQL): Promise<IssueRow[]> {
     return db.select(issueColumns).from(issues).where(and(
       eq(issues.companyId, companyId),
       readCondition,
@@ -556,14 +665,15 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         and lr.finished_at > ${new Date(at.getTime() - STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS).toISOString()}::timestamptz
         and ${setupFailureBeforeProviderWorkSql("lr")}
       from heartbeat_runs lr where lr.company_id = ${issues.companyId} and (lr.context_snapshot->>'issueId') = ${issues.id}::text
-      order by lr.created_at desc limit 1), false)`;
+      order by lr.created_at desc, lr.id desc limit 1), false)`;
   }
 
   function latestRunRefusedAtDispatch(at: Date) {
-    return sql`coalesce((select lr.status = 'cancelled' and lr.started_at is null and lr.error_code = 'execution_reconciliation_required'
+    return sql`coalesce((select lr.status = 'cancelled' and lr.started_at is null and lr.agent_id = ${issues.assigneeAgentId}
+        and lr.error_code = 'execution_reconciliation_required'
         and lr.finished_at > ${new Date(at.getTime() - STRANDED_CONTINUATION_MAX_AGE_MS).toISOString()}::timestamptz
       from heartbeat_runs lr where lr.company_id = ${issues.companyId} and (lr.context_snapshot->>'issueId') = ${issues.id}::text
-      order by lr.created_at desc limit 1), false)`;
+      order by lr.created_at desc, lr.id desc limit 1), false)`;
   }
 
   /**
@@ -602,13 +712,15 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       isNull(issues.hiddenAt),
       isNull(issues.conversationAgentId),
       sql`(coalesce(${issues.originKind}, '') <> 'chat_channel'
-        or (${issues.status} = 'blocked' and ${latestRunFailedBeforeProviderWork(at)}))`,
+        or (${issues.status} = 'blocked' and ${latestRunFailedBeforeProviderWork(at)})
+        or (${issues.status} in ('in_progress', 'blocked') and ${latestRunRefusedAtDispatch(at)}))`,
       sql`(${issues.status} <> 'blocked' or coalesce(${issues.blockedTransitionAt}, ${issues.updatedAt}) > ${new Date(at.getTime() - STALE_BLOCK_MS).toISOString()}::timestamptz)`,
       sql`(${issues.monitorNextCheckAt} is null or ${issues.monitorNextCheckAt} <= ${at.toISOString()}::timestamptz)`,
       // A legacy run whose controller lease lapsed may have lost its owner;
       // the predicate judges it with the owner proof. Other active runs are live.
       sql`(${issues.status} = 'blocked' or not ${liveUnstalledRun})`,
       sql`((${issues.status} = 'blocked' and ${liveRun}) or not exists (select 1 from agent_wakeup_requests w where w.company_id = ${issues.companyId}
+        and w.status in ('queued', 'deferred_issue_execution', 'claimed')
         and (w.payload->>'issueId') = ${issues.id}::text
         and (w.status = 'queued'
           or (w.status = 'deferred_issue_execution' and w.created_at > ${new Date(at.getTime() - DEFERRED_WAKE_PENDING_BOUND_MS).toISOString()}::timestamptz)
@@ -631,10 +743,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       // hold on a blocked task is re-continued by the hold's owner.
       sql`not exists (select 1 from issue_recovery_actions ra where ra.company_id = ${issues.companyId}
         and ra.source_issue_id = ${issues.id} and ra.status in ('active', 'escalated')
-        and (ra.cause in ('configuration_incomplete', 'ownership_owner_unprovable') or ${issues.status} = 'blocked')
+        and (ra.cause in ('configuration_incomplete', 'dot_remote_workspace_access_unavailable', 'ownership_owner_unprovable') or ${issues.status} = 'blocked')
         -- except a saved-work recovery the queue still owes: the predicate
         -- counts it pending for its bound and starts it once it is overdue
-        and not (${issues.status} = 'blocked' and ra.cause not in ('configuration_incomplete', 'ownership_owner_unprovable')
+        and not (${issues.status} = 'blocked' and ra.cause not in ('configuration_incomplete', 'dot_remote_workspace_access_unavailable', 'ownership_owner_unprovable')
           and coalesce(ra.evidence#>>'{systemRecovery,state}', '') in ('scheduled', 'running', 'awaiting_evidence'))
         -- except a recent board escalation, which the predicate judges by its failed run's cause
         and not (ra.kind = ${STRANDED_KIND} and ra.owner_type = 'board' and exists (select 1 from heartbeat_runs sr
@@ -642,7 +754,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             and (sr.finished_at > ${new Date(at.getTime() - STRANDED_CONTINUATION_MAX_AGE_MS).toISOString()}::timestamptz
               or (sr.finished_at > ${new Date(at.getTime() - STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS).toISOString()}::timestamptz
                 and ${setupFailureBeforeProviderWorkSql("sr")}))))
-        and not (${issues.status} = 'blocked' and ra.cause not in ('configuration_incomplete', 'ownership_owner_unprovable')
+        and not (${issues.status} = 'blocked' and ra.cause not in ('configuration_incomplete', 'dot_remote_workspace_access_unavailable', 'ownership_owner_unprovable')
           and ${latestRunRefusedAtDispatch(at)}))`,
       // An assignee that cannot take work (paused, being set up, held) is
       // its own wait; the predicate names it when anything else asks.
@@ -655,12 +767,39 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     )).orderBy(issues.id).limit(limit);
   }
 
+  /** Preload issues and facts for a batch of suspects in one `loadFacts` pass,
+   * so `registerAssignedWork` evaluates a 25-issue batch with 1 fan-out instead
+   * of 25. Repairs still re-lock and re-read facts inside `claimContinuation`. */
+  async function prefetchBatch(companyId: string, issueIds: readonly string[]): Promise<Map<string, PrefetchedAssignedWork>> {
+    const uniqueIds = [...new Set(issueIds)];
+    const prefetched = new Map<string, PrefetchedAssignedWork>();
+    if (uniqueIds.length === 0) return prefetched;
+    const batchIssues = await loadIssues(companyId, undefined, uniqueIds.length, inArray(issues.id, uniqueIds));
+    if (batchIssues.length === 0) return prefetched;
+    const factsMap = await loadFacts(companyId, batchIssues);
+    for (const issue of batchIssues) {
+      const facts = factsMap.get(issue.id);
+      if (facts) prefetched.set(issue.id, { issue, facts });
+    }
+    return prefetched;
+  }
+
   /** Evaluate one task, and repair it when it violates the invariant. */
   async function checkIssue(scope: { companyId: string; issueId: string;
+    preloaded?: PrefetchedAssignedWork | null;
     onDeferredDeadline?: (at: number, detail?: { unchanged: boolean }) => void }): Promise<AssignedWorkCheck | null> {
-    const [issue] = await loadIssues(scope.companyId, scope.issueId, 1);
-    if (!issue) return null;
-    const facts = (await loadFacts(scope.companyId, [issue])).get(issue.id)!;
+    let issue: IssueRow | undefined;
+    let facts: AssignedWorkFacts;
+    if (scope.preloaded !== undefined) {
+      if (!scope.preloaded) return null;
+      issue = scope.preloaded.issue;
+      facts = scope.preloaded.facts;
+    } else {
+      const [loaded] = await loadIssues(scope.companyId, scope.issueId, 1);
+      if (!loaded) return null;
+      issue = loaded;
+      facts = (await loadFacts(scope.companyId, [loaded])).get(loaded.id)!;
+    }
     const at = now();
     const verdict = evaluateAssignedWork(facts, at);
     const check = await act(issue, facts, verdict, at);
@@ -709,11 +848,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // A stalled native run is ended by native recovery, not here: the sweep
     // builds no second ender. It stays a counted violation in the report.
     if (leftToWorkspaceWriterHold(issue.status, facts, verdict)) return { verdict, outcome: "left_to_hold_owner", retryAt: null };
-    // A succeeded native run on an in_progress task is owned by the stranded
-    // sweep's idle-window and bounded-attempt continuation path, so the
-    // invariant sweep does not race its backoff or bypass its attempt limit.
-    if (issue.status === "in_progress" && facts.latestRun?.status === "succeeded"
-      && facts.latestRun.runtimeMode === "native" && verdict.reason === "no_pending_path") {
+    if (leftToSucceededContinuationOwner(issue.status, facts, verdict)) {
       return { verdict, outcome: "left_to_hold_owner", retryAt: null };
     }
     if (verdict.reason === "native_run_stalled") return { verdict, outcome: "left_to_native_recovery", retryAt: null };
@@ -770,6 +905,98 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       if (claimed.restoredTo && fresh.kind === "exact_recovery_pending") await revertRestoredBlock(issue, claimed);
       await settleContinuationActivity(claimed, claimed.reason, "not_started", { waitingUntil: fresh.retryAt.toISOString() });
       return { verdict: claimed.verdict, outcome: fresh.kind === "backoff" ? "deferred_cap" : "waiting_on_recovery", retryAt: fresh.retryAt };
+    }
+    if (fresh?.kind === "person_owned" && fresh.reason === FRESH_CONTINUATION_LIMIT_REACHED_REASON) {
+      pace?.release();
+      if (claimed.restoredTo) {
+        await revertRestoredBlock(issue, claimed);
+      }
+      const settled = await db.transaction(async tx => {
+        const [current] = await tx.select(issueColumns).from(issues)
+          .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
+        if (
+          !current
+          || current.assigneeAgentId !== issue.assigneeAgentId
+          || current.assigneeUserId
+          || current.hiddenAt
+          || (claimed.restoredTo
+            ? current.status !== "blocked"
+            : current.status !== issue.status || current.statusVersion !== issue.statusVersion)
+        ) {
+          return false;
+        }
+        const [newerOrLiveRun] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, issue.companyId),
+          or(
+            eq(heartbeatRuns.nativeIssueId, issue.id),
+            eq(heartbeatRuns.issueId, issue.id),
+            sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`,
+          ),
+          facts.latestRun ? sql`${heartbeatRuns.id} <> ${facts.latestRun.id}` : undefined,
+          or(
+            inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+            facts.latestRun?.finishedAt
+              ? sql`${heartbeatRuns.createdAt} > ${facts.latestRun.finishedAt.toISOString()}::timestamptz`
+              : undefined,
+          ),
+        )).limit(1);
+        if (newerOrLiveRun) return false;
+        if (!claimed.restoredTo) {
+          await tx.update(issues).set({
+            status: "blocked",
+            executionRunId: null,
+            checkoutRunId: null,
+            blockedTransitionAt: at,
+            updatedAt: at,
+          }).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
+        }
+        const fingerprint = `fresh-continuation-limit:${issue.id}:${facts.latestRun?.id ?? "none"}`;
+        const [existingLimitHold] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+          eq(issueRecoveryActions.companyId, issue.companyId),
+          eq(issueRecoveryActions.sourceIssueId, issue.id),
+          eq(issueRecoveryActions.cause, FRESH_CONTINUATION_LIMIT_REACHED_REASON),
+          inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        )).limit(1);
+        if (!existingLimitHold) {
+          await tx.insert(issueRecoveryActions).values({
+            companyId: issue.companyId,
+            sourceIssueId: issue.id,
+            kind: "stranded_assigned_issue",
+            status: "active",
+            ownerType: "board",
+            returnOwnerAgentId: issue.assigneeAgentId,
+            cause: FRESH_CONTINUATION_LIMIT_REACHED_REASON,
+            fingerprint,
+            nextAction: "Automatic recovery stopped after repeated failures without progress. Review the failure and retry when ready.",
+            attemptCount: 1,
+            evidence: {
+              runId: facts.latestRun?.id ?? null,
+              [FRESH_CONTINUATION_CHECK_KEY]: {
+                kind: "person_owned",
+                reason: FRESH_CONTINUATION_LIMIT_REACHED_REASON,
+                checks: 1,
+                checkedAt: at.getTime(),
+                nextCheckAt: null,
+              },
+            },
+          });
+        }
+        return true;
+      });
+      if (!settled) {
+        await settleContinuationActivity(claimed, claimed.reason, "not_started", { waitingFor: "task_changed" });
+        return { verdict: claimed.verdict, outcome: "changed", retryAt: null };
+      }
+      await settleContinuationActivity(claimed, claimed.reason, "not_started", { waitingFor: fresh.reason });
+      return { verdict: claimed.verdict, outcome: "left_to_hold_owner", retryAt: null };
+    }
+    if (fresh?.kind === "person_owned" && issue.originKind === "chat_channel" && fresh.reason !== "operator_decision_recorded") {
+      pace?.release();
+      if (claimed.restoredTo) await revertRestoredBlock(issue, claimed);
+      await settleContinuationActivity(claimed, claimed.reason, "not_started", { waitingFor: fresh.reason, ...refusal });
+      const nextRefusalRetryAt = at.getTime() + Math.min(UNCHANGED_REFUSAL_MAX_WAIT_MS, CONTINUATION_BASE_BACKOFF_MS * 2 ** refusals.count);
+      return { verdict: claimed.verdict, outcome: "enqueue_refused",
+        retryAt: new Date(Math.max(claimed.nextCheckAt.getTime(), nextRefusalRetryAt)) };
     }
     const slot = facts.latestRun
       ? await reserveAutomaticRunCreation(db, issue.companyId, { issueId: issue.id, sourceRunId: facts.latestRun.id }) : null;
@@ -941,7 +1168,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       let stalledFence: Claimed["stalledFence"] = null;
       if (verdict.kind !== "violation" || verdict.stale || verdict.reason === "run_owner_gone" || verdict.reason === "native_run_stalled"
         || (current.status === "blocked" && fresh.activeRecoveryAction && !fresh.activeRecoveryAction.continuedBySweep)
-        || leftToWorkspaceWriterHold(current.status, fresh, verdict)) return { kind: "changed" as const };
+        || leftToWorkspaceWriterHold(current.status, fresh, verdict)
+        || leftToSucceededContinuationOwner(current.status, fresh, verdict)) return { kind: "changed" as const };
       if (verdict.reason === "queued_run_stalled") {
         const stall = fresh.activeRuns.find(run => run.id === verdict.runId)?.queuedStall;
         const fence = fences.find(row => row.id === verdict.runId);
@@ -1149,7 +1377,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       .groupBy(agents.id, agents.name).orderBy(desc(sql`count(distinct ${heartbeatRuns.id})`)).limit(20);
     const queuedRows = stalledRows.length ? await db.select({ agentId: heartbeatRuns.agentId, queuedRuns: sql<number>`count(*)::int` })
       .from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
-        sql`${issues.id}::text = ${heartbeatRuns.contextSnapshot}->>'issueId'`))
+        eq(issues.id, textAsUuid(sql`${heartbeatRuns.contextSnapshot}->>'issueId'`))))
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued"),
         inArray(heartbeatRuns.agentId, stalledRows.map(row => row.agentId)), options.readCondition))
       .groupBy(heartbeatRuns.agentId) : [];
@@ -1159,7 +1387,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     return { ...summary, agentsWithStalledSlots: slotRows, automaticWork: await readAutomaticWorkStatus(db, companyId) };
   }
 
-  return { checkIssue, listSuspects, report, loadFacts, flushPassLog: passLog.flush };
+  return { checkIssue, prefetchBatch, listSuspects, report, loadFacts, flushPassLog: passLog.flush };
 }
 
 /** The status a block replaced, from the activity entry that blocked the task:

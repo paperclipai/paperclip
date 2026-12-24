@@ -66,7 +66,7 @@ export function harnessVerificationDigest(input: {
 export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
   const verified = result.checks.some(check => check.level === "info" &&
     (/hello_probe_(passed|succeeded)$/.test(check.code) || check.code === "ai_connection_api_key_reverified" || check.code === "copilot_metadata_verified"
-      || (result.adapterType === "paperclip_runner" && check.code === "cursor_cloud_account_ready")));
+      || (result.adapterType === "paperclip_runner" && (check.code === "cursor_cloud_account_ready" || check.code === "azure_foundry_profile_selected"))));
   const authenticationFailed = result.checks.some(check =>
     check.code === ADAPTER_AUTH_MISSING_CHECK_CODE || check.code === "COPILOT_AUTH_REQUIRED" || /_hello_probe_auth_required$/.test(check.code));
   const incomplete = !verified && (result.status === "warn" || result.checks.some(check => check.code.includes("hello_probe")));
@@ -77,9 +77,13 @@ export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
       : result.checks.some(check => check.code === RUNNER_PROBE_INTERRUPTED_CODE) ? RUNNER_PROBE_INTERRUPTED_CODE
       : result.checks.some(check => check.level === "error" && check.retryable === true) ? "test_environment_unavailable"
       : authenticationFailed ? "harness_auth_failed"
+      : has("_hello_probe_permission") ? "harness_permission_denied"
+      : has("_hello_probe_quota_exhausted") ? "harness_quota_exhausted"
       : has("_hello_probe_model_unavailable") || has("_model_invalid") ? "harness_model_unavailable"
       : has("_command_unresolvable") ? "harness_command_unavailable"
       : has("_cwd_invalid") ? "harness_cwd_invalid"
+      : has("_hello_probe_rate_limit") ? "harness_rate_limited"
+      : has("_hello_probe_overloaded") ? "harness_provider_overloaded"
       : has("_hello_probe_timed_out") || has("_hello_probe_timeout") ? "harness_probe_timed_out"
       : has("_hello_probe_unexpected_output") ? "harness_probe_unexpected_output"
       : "harness_test_failed";
@@ -105,7 +109,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       return binding?.status === "ready" && binding.paired && binding.receiverDetected && binding.backgroundReplyVerified && binding.id === agent.adapterConfig.museBindingId ? "complete" : "waiting";
     }
     const providerApi = resolveProviderApiPlacement({ agent });
-    if (providerApi) assertProviderApiPlacementPolicy(await instanceSettingsService(db).getGeneral());
+    if (providerApi) assertProviderApiPlacementPolicy(await instanceSettingsService(db).getGeneral(), providerApi.provider);
     const [company] = await db.select().from(companies).where(eq(companies.id, agent.companyId));
     const responsibleUserId = agent.lifecycleOperation?.responsibleUserId ?? company.defaultResponsibleUserId;
     const context = { consumerType: "agent" as const, consumerId: agent.id, actorType: "system" as const,

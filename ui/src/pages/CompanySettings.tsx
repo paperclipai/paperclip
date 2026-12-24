@@ -1,5 +1,5 @@
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { ChangeEvent, type ReactNode, useEffect, useId, useState } from "react";
 import { AgentObservabilitySettingsSection } from "../components/observability/AgentObservabilitySettings";
 import { useNavigate } from "react-router-dom";
@@ -14,6 +14,7 @@ import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useOptionalToastActions } from "../context/ToastContext";
 import { useCloudInstance } from "../hooks/useCloudInstance";
 import { useCompanyLifecycleAccess } from "../hooks/useCompanyLifecycleAccess";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { resolveCompanyArchiveDeparture } from "../lib/company-selection";
 import { cloudPortfolioManageUrl } from "../lib/cloudLinks";
 import { navigateTopLevel } from "@/lib/browserNavigation";
@@ -23,7 +24,9 @@ import { assetsApi } from "../api/assets";
 import { describeError } from "@/api/errors";
 import { queryKeys } from "../lib/queryKeys";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { NativeSelect } from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
 import { SlidersHorizontal } from "lucide-react";
 import {
   InteractionGovernancePanel,
@@ -46,7 +49,8 @@ export function CompanySettings() {
     companies,
     selectedCompany,
     selectedCompanyId,
-    setSelectedCompanyId
+    setSelectedCompanyId,
+    loading: companiesLoading = false,
   } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
@@ -169,6 +173,12 @@ export function CompanySettings() {
   }
 
   const membersView = useQueryView(membersQuery);
+  const pageReady =
+    !companiesLoading &&
+    (!selectedCompanyId ||
+      !selectedCompany ||
+      (!membersQuery.isLoading && isQueryViewSettled(membersView.kind)));
+  usePageContentReady(pageReady);
   const memberOptions = (membersQuery.data?.members ?? [])
     .filter((member) => member.user?.id)
     .map((member) => (
@@ -504,7 +514,7 @@ export function CompanySettings() {
         error={aiBillingPolicyMutation.error ? describeError(aiBillingPolicyMutation.error).body : null}
       />
 
-      {stopStatusQuery.data && (
+      {stopStatusQuery.data ? (
         <CompanyEmergencyStopCard
           companyName={selectedCompany.name}
           status={stopStatusQuery.data}
@@ -522,7 +532,45 @@ export function CompanySettings() {
                 : null
           }
         />
-      )}
+      ) : stopStatusQuery.isLoading ? (
+        <div className="space-y-4" data-testid="company-emergency-stop-skeleton" aria-hidden="true">
+          <Card className="overflow-hidden border-border">
+            <CardHeader className="px-5 pt-5 pb-3">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-2">
+                  <div className="flex items-center gap-2">
+                    <Skeleton className="h-3.5 w-32" />
+                    <Skeleton className="h-5 w-16 rounded-full" />
+                  </div>
+                  <Skeleton className="h-6 w-44" />
+                  <Skeleton className="h-4 w-96 max-w-full" />
+                </div>
+                <Skeleton className="h-8 w-36 rounded-md" />
+              </div>
+            </CardHeader>
+            <CardContent className="space-y-4 px-5 pb-5">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <Skeleton className="h-4 w-40" />
+                  <Skeleton className="h-7 w-28 rounded-md" />
+                </div>
+                <div className="divide-y divide-border/60 rounded-xl border border-border/70">
+                  {Array.from({ length: 5 }).map((_, index) => (
+                    <div
+                      key={index}
+                      data-testid="company-emergency-stop-skeleton-row"
+                      className="flex items-center justify-between gap-3 px-3.5 py-2.5"
+                    >
+                      <Skeleton className="h-4 w-56 max-w-full" />
+                      <Skeleton className="h-4 w-28 shrink-0" />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+      ) : null}
 
       <InstanceGeneralSettings embedded />
 
