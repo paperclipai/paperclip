@@ -79,7 +79,7 @@ describe("SidebarProjectTasks", () => {
     queryClient.clear();
   });
 
-  it("shows unread project tasks at regular weight and tracks live status without refetching on expand", async () => {
+  async function renderProject() {
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -94,7 +94,27 @@ describe("SidebarProjectTasks", () => {
       );
     });
 
-    const toggle = container.querySelector<HTMLButtonElement>("button")!;
+    return container.querySelector<HTMLButtonElement>("button")!;
+  }
+
+  it("links to the project's Tasks tab only while expanded, even for an empty project", async () => {
+    vi.mocked(issuesApi.list).mockResolvedValue([]);
+    const toggle = await renderProject();
+    const projectLink = () => container.querySelector('a[href="/TSK/projects/alpha/issues"]');
+    expect(projectLink()).toBeNull();
+
+    await act(async () => toggle.click());
+    await flush();
+    const content = document.getElementById(toggle.getAttribute("aria-controls")!);
+    expect(content?.textContent).toBe("Open project");
+    expect(projectLink()?.textContent).toBe("Open project");
+
+    await act(async () => toggle.click());
+    expect(projectLink()).toBeNull();
+  });
+
+  it("shows unread project tasks at regular weight and tracks live status without refetching on expand", async () => {
+    const toggle = await renderProject();
     await act(async () => {
       toggle.click();
     });
@@ -113,7 +133,11 @@ describe("SidebarProjectTasks", () => {
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     expect(container.textContent).toContain("Sidebar project task");
-    expect(container.querySelector("a .truncate")?.classList.contains("font-normal")).toBe(true);
+    const projectLink = container.querySelector('a[href="/TSK/projects/alpha/issues"]');
+    expect(projectLink?.textContent).toBe("Open project");
+    expect(projectLink?.querySelector("svg.lucide-square-arrow-out-up-right")).toBeTruthy();
+    expect(Array.from(container.querySelectorAll("a")).at(-1)).toBe(projectLink);
+    expect(container.querySelector('a[href="/TSK/issues/TSK-1"] .truncate')?.classList.contains("font-normal")).toBe(true);
     expect(container.querySelector('[aria-label="Unread"] .bg-interactive')).toBeTruthy();
     await act(async () => {
       queryClient.setQueryData([...queryKeys.issues.detail("TSK-1"), "core"], {

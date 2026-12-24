@@ -6,6 +6,7 @@ import { hasRemoteTerminationReceipt, remoteExecutionHasStopped } from "./remote
 export type PluginTaskResumeRefusal =
   | "next_lease_missing"
   | "predecessor_candidate_missing"
+  | PredecessorCandidateMissingRefusal
   | "predecessor_candidate_ambiguous"
   | "predecessor_task_missing"
   | "identity_mismatch"
@@ -20,6 +21,14 @@ export type PluginTaskResumeRefusal =
   | "checkpoint_status_unconfirmed"
   | "resume_task_mismatch";
 
+export type PredecessorCandidateMissingRefusal =
+  | "predecessor_candidate_missing_prior_run_is_next"
+  | "predecessor_candidate_missing_no_prior_lease"
+  | "predecessor_candidate_missing_identity_mismatch"
+  | "predecessor_candidate_missing_portable_successor"
+  | "predecessor_candidate_missing_session_not_retained"
+  | "predecessor_candidate_missing_resumed_by_successor";
+
 /** Keeps the original message as a prefix so existing matchers still apply. */
 export function pluginTaskResumeRefused(reason: PluginTaskResumeRefusal) {
   return new Error(`Plugin Runner retained session is not authorized (reason: ${reason})`);
@@ -27,6 +36,12 @@ export function pluginTaskResumeRefused(reason: PluginTaskResumeRefusal) {
 
 const PLUGIN_RESUME_REFUSAL_PERMANENT: Record<PluginTaskResumeRefusal, boolean> = {
   predecessor_candidate_missing: true,
+  predecessor_candidate_missing_prior_run_is_next: true,
+  predecessor_candidate_missing_no_prior_lease: true,
+  predecessor_candidate_missing_identity_mismatch: true,
+  predecessor_candidate_missing_portable_successor: true,
+  predecessor_candidate_missing_session_not_retained: true,
+  predecessor_candidate_missing_resumed_by_successor: true,
   predecessor_candidate_ambiguous: true,
   predecessor_task_missing: true,
   identity_mismatch: true,
@@ -86,15 +101,45 @@ type PriorIdentity = { runnerInstanceId: string; environmentLeaseId: string; run
 
 const TERMINAL_RUN_STATUSES = ["succeeded", "interrupted", "failed", "cancelled", "timed_out"];
 
+type PredecessorSelection = { candidates: ResumeRow[] } | { missing: PredecessorCandidateMissingRefusal };
+
+function selectPredecessorCandidates(rows: ResumeRow[], input: {
+  leaseId: string; priorIdentity: PriorIdentity; inspectCheckpoint?: boolean;
+}): PredecessorSelection {
+  const prior = input.priorIdentity;
+  const priorRunLeases = rows.filter(row => row.lease.id !== input.leaseId && row.run.id === prior.runId);
+  if (priorRunLeases.length === 0) {
+    const next = rows.find(row => row.lease.id === input.leaseId);
+    return { missing: next?.run.id === prior.runId
+      ? "predecessor_candidate_missing_prior_run_is_next" : "predecessor_candidate_missing_no_prior_lease" };
+  }
+  const identityMatches = priorRunLeases.filter(row => {
+    const identity = row.lease.metadata?.runnerTaskIdentity as Record<string, unknown> | undefined;
+    return identity?.runnerId === prior.runnerInstanceId && identity.leaseId === prior.environmentLeaseId &&
+      identity.sessionId === prior.normalizedSessionId && identity.runId === prior.runId;
+  });
+  if (identityMatches.length === 0) return { missing: "predecessor_candidate_missing_identity_mismatch" };
+  const withoutPortableSuccessor = identityMatches.filter(row => row.lease.metadata?.portableTaskSuccessor === undefined);
+  if (withoutPortableSuccessor.length === 0) return { missing: "predecessor_candidate_missing_portable_successor" };
+  const retained = withoutPortableSuccessor.filter(row =>
+    input.inspectCheckpoint || row.lease.metadata?.runnerTaskSessionRetained === true);
+  if (retained.length === 0) return { missing: "predecessor_candidate_missing_session_not_retained" };
+  const candidates = retained.filter(row => !rows.some(successor => successor.lease.id !== input.leaseId &&
+    successor.lease.metadata?.runnerTaskResumeFrom === row.lease.providerLeaseId));
+  if (candidates.length === 0) return { missing: "predecessor_candidate_missing_resumed_by_successor" };
+  return { candidates };
+}
+
 /** Cheap, synchronous checks in evaluation order; the stop proof is read only after these pass. */
 function resumeRefusal(
   priorIdentity: PriorIdentity,
   next: ResumeRow | undefined,
-  candidates: ResumeRow[],
+  selection: PredecessorSelection,
   allowSameProviderTask = false,
 ): PluginTaskResumeRefusal | null {
   if (!next) return "next_lease_missing";
-  if (candidates.length === 0) return "predecessor_candidate_missing";
+  if ("missing" in selection) return selection.missing;
+  const { candidates } = selection;
   if (candidates.length > 1) return "predecessor_candidate_ambiguous";
   const old = candidates[0]!;
   const identity = old.lease.metadata?.runnerTaskIdentity as Record<string, unknown> | undefined;
@@ -136,20 +181,11 @@ export async function resolvePluginTaskResume(db: Db, input: {
     .where(and(eq(environmentLeases.companyId, input.companyId),
       or(eq(environmentLeases.id, input.leaseId), eq(heartbeatRuns.id, input.priorIdentity.runId))));
   const next = rows.find(row => row.lease.id === input.leaseId);
-  // A retained PRP lease is logical; later provider tasks have different physical lease IDs.
-  const candidates = rows.filter(row => {
-    const identity = row.lease.metadata?.runnerTaskIdentity as Record<string, unknown> | undefined;
-    return row.lease.id !== input.leaseId && row.run.id === input.priorIdentity.runId &&
-      row.lease.metadata?.portableTaskSuccessor === undefined &&
-      (input.inspectCheckpoint || row.lease.metadata?.runnerTaskSessionRetained === true) &&
-      identity?.runnerId === input.priorIdentity.runnerInstanceId && identity.leaseId === input.priorIdentity.environmentLeaseId &&
-      identity.sessionId === input.priorIdentity.normalizedSessionId && identity.runId === input.priorIdentity.runId &&
-      !rows.some(successor => successor.lease.id !== input.leaseId &&
-        successor.lease.metadata?.runnerTaskResumeFrom === row.lease.providerLeaseId);
-  });
-  const refusal = resumeRefusal(input.priorIdentity, next, candidates, input.allowSameProviderTask === true);
+  const selection = selectPredecessorCandidates(rows, input);
+  const refusal = resumeRefusal(input.priorIdentity, next, selection, input.allowSameProviderTask === true);
   if (refusal) throw pluginTaskResumeRefused(refusal);
-  const old = candidates[0]!;
+  if ("missing" in selection) throw pluginTaskResumeRefused(selection.missing);
+  const old = selection.candidates[0]!;
   if (input.allowSameProviderTask && next!.lease.providerLeaseId === old.lease.providerLeaseId) {
     return "";
   }

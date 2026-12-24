@@ -276,6 +276,13 @@ export type {
   McpBrokerVerifySubscriptionAuthorityParams,
   McpBrokerVerifySubscriptionAuthorityResult,
   McpBrokerErrorData,
+  TrialInferenceGetStatusParams,
+  TrialInferenceStatusResult,
+  TrialInferenceResolveCredentialsParams,
+  TrialInferenceCredentialsResult,
+  TrialInferenceMarkExhaustedParams,
+  TrialInferenceOnAgentsMigratedParams,
+  TrialInferenceAckResult,
 } from "./protocol.js";
 
 // Plugin context and all client interfaces

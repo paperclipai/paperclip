@@ -4026,6 +4026,20 @@
       "when": 1797984115074,
       "tag": "0576_messy_celestials",
       "breakpoints": true
+    },
+    {
+      "idx": 577,
+      "version": "7",
+      "when": 1798045678210,
+      "tag": "0577_material_living_tribunal",
+      "breakpoints": true
+    },
+    {
+      "idx": 578,
+      "version": "7",
+      "when": 1798070073628,
+      "tag": "0578_strong_steel_serpent",
+      "breakpoints": true
     }
   ]
 }

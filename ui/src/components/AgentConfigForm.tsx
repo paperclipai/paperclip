@@ -1,5 +1,6 @@
 import { uiStyle } from "@/lib/ui-refresh";
-import { preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty } from "@paperclipai/shared";
+import { preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty, aiProviderForAdapterType } from "@paperclipai/shared";
+import { captureClientOnlyConnectionError } from "@/lib/analytics/connection-error-analytics";
 import {
   normalizeSubmittedBrowserCode,
   validateSubmittedBrowserCode,
@@ -462,12 +463,6 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const adapterPickerDisabledTypes = useMemo(() => {
     const raw = new Set(disabledTypes);
     const next = new Set(raw);
-    // Fail closed while settings load. Existing native agents still render
-    // their current value in edit mode, but the picker does not offer a fresh
-    // native selection until the explicit experimental opt-in is known true.
-    if (experimentalSettings?.enableNativeRunner !== true) {
-      next.add("paperclip_runner");
-    }
     if (experimentalSettings?.enableOpenAiDot !== true || raw.has("paperclip_runner")) {
       next.add("openai_dot");
     }
@@ -476,8 +471,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       next.add("copilot_runtime");
     }
     return next;
-  }, [disabledTypes, experimentalSettings?.enableNativeRunner, experimentalSettings?.enableOpenAiDot]);
-  const environmentsEnabled = experimentalSettings?.enableEnvironments === true;
+  }, [disabledTypes, experimentalSettings?.enableOpenAiDot]);
   // Managed-sandbox-only policy: every agent runs in the platform-managed
   // environment, so the form hides each host filesystem path and each
   // execution-engine choice. Declared here because the field gates below and
@@ -503,17 +497,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     queryFn: () => instanceSettingsApi.get(),
   });
   const instanceSettings = instanceSettingsQuery.data;
-  const isDotCreateSelected = isCreate && (
-    props.values.adapterType === "openai_dot" ||
-    (props.values.adapterType === "paperclip_runner" && props.values.adapterSchemaValues?.provider === "openai_dot")
-  );
 
-  const environmentsQuery = useQuery(companyEnvironmentsQuery(selectedCompanyId, {
-    // Load environments when the picker is enabled OR when execution is forced
-    // onto Kubernetes (so we can resolve and default to the managed K8s env even
-    // when the experimental environments picker is otherwise hidden).
-    enabled: environmentsEnabled || !isCreate || generalSettings?.executionMode === "kubernetes" || isDotCreateSelected,
-  }));
+  const environmentsQuery = useQuery(companyEnvironmentsQuery(selectedCompanyId));
   const environments = environmentsQuery.data ?? [];
 
   // Setting-driven: resolve whether the instance forces Kubernetes execution and
@@ -1202,11 +1187,10 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // `runnableEnvironments` excludes the always-available Local environment, so a
   // single entry already means the user has more than one environment configured
   // (Local + that environment) and the override selector is meaningful.
-  const showEnvironmentOverrideControl = environmentsEnabled && (
+  const showEnvironmentOverrideControl =
     forcedKubernetes ||
     currentDefaultEnvironmentId.length > 0 ||
-    runnableEnvironments.length >= 1
-  );
+    runnableEnvironments.length >= 1;
   const inheritedEnvironmentLabel = instanceDefaultEnvironment
     ? environmentDisplayLabel(instanceDefaultEnvironment)
     : managedSandboxOnly
@@ -1426,7 +1410,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     perTurnOnly: runnerDiscovery.data?.find(item => item.type === "paperclip_runner")?.warmAdapters?.includes(productHarnessName) === false,
     availableHarnesses: cloud ? harnessPolicy.availableHarnesses : undefined,
     openAiDotEnabled: experimentalSettings?.enableOpenAiDot === true,
-    museEnabled: experimentalSettings?.enableMuse === true && experimentalSettings?.enableNativeRunner === true,
+    museEnabled: experimentalSettings?.enableMuse === true,
     dotWorkspaceAccessUnsupported,
   };
 
@@ -2341,9 +2325,9 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                 disabledTypes={adapterPickerDisabledTypes}
                 managedHarnesses={dropdownManagedHarnesses}
                 openAiDotEnabled={experimentalSettings?.enableOpenAiDot === true}
-                nativeRunnerEnabled={experimentalSettings?.enableNativeRunner === true}
+                nativeRunnerEnabled
                 nativeAcpxHarnessesEnabled
-                museEnabled={experimentalSettings?.enableMuse === true && experimentalSettings?.enableNativeRunner === true}
+                museEnabled={experimentalSettings?.enableMuse === true}
                 onChange={(choice) => {
                   if (choice === currentHarnessChoice) return;
                   const nextManagedKey = parseManagedAiHarnessChoiceId(choice);
@@ -3321,6 +3305,16 @@ function DisplayedCodeLoginPanel({
     },
     onError: (error) => {
       if (!cancellation.isActive()) return;
+      captureClientOnlyConnectionError(error, {
+        companyId,
+        connectorKind: "ai_model",
+        connectorKey: aiProviderForAdapterType(adapterType),
+        adapterType,
+        authMethod: "device_login",
+        stage: "start",
+        flow: aiConnection ? "connections" : "new_agent",
+        fallbackCode: "device_login_start_failed",
+      });
       setStartError(describeError(error).body);
     },
   });
@@ -3597,7 +3591,19 @@ function DisplayedCodeLoginPanel({
       setStartError(null);
       setLatchedPrompt(null);
     },
-    onError: error => setStartError(describeError(error).body),
+    onError: (error) => {
+      captureClientOnlyConnectionError(error, {
+        companyId,
+        connectorKind: "ai_model",
+        connectorKey: aiProviderForAdapterType(adapterType),
+        adapterType,
+        authMethod: "device_login",
+        stage: "start",
+        flow: aiConnection ? "connections" : "new_agent",
+        fallbackCode: "device_login_retry_failed",
+      });
+      setStartError(describeError(error).body);
+    },
     onSettled: () => {
       retryingRef.current = false;
       setRetrying(false);
@@ -3992,6 +3998,16 @@ function SubmittedBrowserCodeLoginPanel({
     },
     onError: (error) => {
       if (!cancellation.isActive()) return;
+      captureClientOnlyConnectionError(error, {
+        companyId,
+        connectorKind: "ai_model",
+        connectorKey: "anthropic",
+        adapterType: "claude_local",
+        authMethod: "setup_token",
+        stage: "start",
+        flow: aiConnection ? "connections" : "new_agent",
+        fallbackCode: "setup_token_start_failed",
+      });
       setStartError(describeError(error).body);
     },
   });
@@ -4186,6 +4202,16 @@ function SubmittedBrowserCodeLoginPanel({
       agentsApi.submitClaudeSetupTokenBrowserCode(companyId, sessionId!, code),
     onError: (error) => {
       if (!cancellation.isActive()) return;
+      captureClientOnlyConnectionError(error, {
+        companyId,
+        connectorKind: "ai_model",
+        connectorKey: "anthropic",
+        adapterType: "claude_local",
+        authMethod: "setup_token",
+        stage: "callback",
+        flow: aiConnection ? "connections" : "new_agent",
+        fallbackCode: "setup_token_code_failed",
+      });
       setStartError(describeError(error).body);
     },
   });
@@ -4199,7 +4225,17 @@ function SubmittedBrowserCodeLoginPanel({
       setStoredSessionId(result.storedSessionId);
       onStored?.(result.storedSessionId);
     },
-    onError: () => {
+    onError: (error) => {
+      captureClientOnlyConnectionError(error, {
+        companyId,
+        connectorKind: "ai_model",
+        connectorKey: "anthropic",
+        adapterType: "claude_local",
+        authMethod: "setup_token",
+        stage: "finalize",
+        flow: aiConnection ? "connections" : "new_agent",
+        fallbackCode: "setup_token_complete_failed",
+      });
       setCompletionFailed(true);
     },
   });
@@ -4461,7 +4497,19 @@ function SubmittedBrowserCodeLoginPanel({
       setCodeValidationError(null);
       setSubmittedAttemptFailed(false);
     },
-    onError: error => setStartError(describeError(error).body),
+    onError: (error) => {
+      captureClientOnlyConnectionError(error, {
+        companyId,
+        connectorKind: "ai_model",
+        connectorKey: "anthropic",
+        adapterType: "claude_local",
+        authMethod: "setup_token",
+        stage: "start",
+        flow: aiConnection ? "connections" : "new_agent",
+        fallbackCode: "setup_token_retry_failed",
+      });
+      setStartError(describeError(error).body);
+    },
     onSettled: () => {
       retryingRef.current = false;
       setRetrying(false);
@@ -4802,7 +4850,7 @@ export function AdapterTypeDropdown({
   managedHarnesses = [],
   openAiDotEnabled = false,
   museEnabled = false,
-  nativeRunnerEnabled = false,
+  nativeRunnerEnabled = true,
   nativeAcpxHarnessesEnabled = false,
 }: {
   value: string;

@@ -11,6 +11,7 @@ import type { PreparedRunnerProviderLaunch, RunnerProviderLaunchRequirements } f
 import { preparedRunnerLaunchWorkingDirectory, validatePreparedRunnerLaunch, runnerLaunchRequirementsDigest, runnerLaunchSettingsMatch, runnerProviderLaunchRequirements, createRunnerProviderLaunch, createRunnerdCodexAppServerArgs, codexRuntimeContextReadOnlyRoots, trustedRuntimeReadOnlyRoots } from "./runner-provider-launch.js";
 export { createRunnerdCodexAppServerArgs, resolveRunnerdAcpxPermissionMode, trustedRuntimeReadOnlyRoots, withCodexCollaborationRuntimeInstructions } from "./runner-provider-launch.js";
 import { applyProviderObservabilityEnvironment, redactObservabilityDiagnostic } from "../drivers/agent-observability.js";
+import { redactProviderDiagnostic } from "../drivers/diagnostic-redaction.js";
 import type { RunnerExecutionDriver } from "../control-plane/runner-execution-driver.js";
 import { resolvePinnedOpenCodeCommand } from "../drivers/opencode/opencode-server-driver.js";
 import { OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS } from "../drivers/opencode/provider-proxy.js";
@@ -36,6 +37,7 @@ import { reapExitedRunnerLineage } from "./runner-lineage-reap.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   appendFileSync,
+  constants as fsConstants,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -48,6 +50,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { open as openAsync } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1457,6 +1460,7 @@ async function awaitRunnerSuspensionBarrier(input: {
     `command_close_suspend_${randomUUID().replaceAll("-", "")}`;
   if (!existing) input.queueSuspend(commandId);
   let suspendAttempts = 1;
+  let lastPendingStateReadAt: number | null = null;
 
   for (;;) {
     input.pump();
@@ -1495,9 +1499,22 @@ async function awaitRunnerSuspensionBarrier(input: {
     // The Runner exits right after it reports a completed suspend, so its exit
     // is certain before this barrier reads the durable state.
     if (command?.status === "completed") commitExit();
+    if (
+      command?.status !== "completed" &&
+      lastPendingStateReadAt !== null &&
+      Date.now() - lastPendingStateReadAt < RUNNER_SUSPENSION_PENDING_READ_INTERVAL_MS
+    ) {
+      await new Promise<void>((resolveWait) =>
+        setTimeout(resolveWait, input.pollIntervalMs ?? 10),
+      );
+      continue;
+    }
     let lifecycle: unknown;
     try {
       const state = await readRunnerState();
+      if (command?.status !== "completed") {
+        lastPendingStateReadAt = Date.now();
+      }
       if (state === undefined) {
         input.pump();
         if (input.commands().find((candidate) => candidate.commandId === commandId)?.status === "completed") commitExit();
@@ -1506,14 +1523,20 @@ async function awaitRunnerSuspensionBarrier(input: {
       }
       lifecycle = state.lifecycle;
     } catch {
+      if (command?.status !== "completed") {
+        lastPendingStateReadAt = Date.now();
+      }
       // A remote filesystem can lag the command-result delivery by a small
       // amount. Keep the single close deadline as the fail-closed bound.
     }
     input.pump();
-    if (input.commands().find((candidate) => candidate.commandId === commandId)?.status === "completed") commitExit();
+    const latestCommand = input
+      .commands()
+      .find((candidate) => candidate.commandId === commandId);
+    if (latestCommand?.status === "completed") commitExit();
     if (Date.now() >= deadline()) return false;
     if (
-      command?.status === "completed" &&
+      latestCommand?.status === "completed" &&
       lifecycle === "suspended" &&
       Date.now() < deadline()
     ) {
@@ -1543,16 +1566,32 @@ function runnerSuspensionProofRefutation(state: Record<string, unknown>, expecte
   return state.lifecycle === "suspended" ? null : "lifecycle";
 }
 
-function runnerCloseGraceMs(options: Pick<CapabilityRunnerdCodexTransportOptions, "provider" | "acpxAgent" | "closeGraceMs">): number {
+type RemoteRunnerCloseOptions = Pick<
+  CapabilityRunnerdCodexTransportOptions,
+  "externallySandboxed" | "runnerFilesystemRoot"
+>;
+
+function hasRemoteRunnerCloseOptions(options: RemoteRunnerCloseOptions): boolean {
+  return options.runnerFilesystemRoot !== undefined || options.externallySandboxed === true;
+}
+
+function runnerCloseGraceMs(
+  options: Pick<CapabilityRunnerdCodexTransportOptions, "provider" | "acpxAgent" | "closeGraceMs"> &
+    RemoteRunnerCloseOptions,
+): number {
   // Native Pi retirement allows thirty seconds for snapshot cleanup and five
-  // for its lifetime fence. Keep a drain round trip and suspension reserve too.
+  // for its lifetime fence. Remote and adopted runners cross plugin/sandbox
+  // RPCs for drain, suspend, and state proof, matching the 30 s recovery grace.
   // Explicit caller deadlines remain authoritative; all settlement proofs stay
   // mandatory even when the provider already completed its task.
-  return options.closeGraceMs ?? (options.provider === "acpx" && options.acpxAgent === "pi" ? 45_000 : 10_000);
+  if (options.closeGraceMs !== undefined) return options.closeGraceMs;
+  if (options.provider === "acpx" && options.acpxAgent === "pi") return 45_000;
+  return hasRemoteRunnerCloseOptions(options) ? 30_000 : 10_000;
 }
 
 const RUNNER_SUSPENSION_PROOF_READ_MS = 30_000;
 const RUNNER_SUSPENSION_PROOF_SETTLE_MS = 3_000;
+const RUNNER_SUSPENSION_PENDING_READ_INTERVAL_MS = 5_000;
 const RUNNER_CLOSE_EXIT_PROBE_SLICE_MS = 5_000;
 const RUNNER_CONNECTED_EXIT_PROBE_SLICE_MS = 1_000;
 
@@ -5443,7 +5482,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const source = structuredClone(episode.source);
     const runner = this.#core.expectedRunner();
     const operation = (async () => {
-      const deadline = Date.now() + runnerCloseGraceMs(this.options);
+      const deadline = Date.now() + this.#effectiveCloseGraceMs();
       this.#controllerDetachedForRestart = true;
       this.#closed = true;
       this.#resolveClosedSignal();
@@ -6219,7 +6258,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#failedCloseCheckpoint = failed;
       throw error;
     }
-    await failed.finish(Date.now() + runnerCloseGraceMs(this.options));
+    await failed.finish(Date.now() + this.#effectiveCloseGraceMs());
   }
 
   async settleCancelledTurn(input: { turnId: string; reason: string }) {
@@ -6311,7 +6350,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
   async #detachControllerOnce(): Promise<void> {
     if (this.#closed) return;
-    const deadline = Date.now() + runnerCloseGraceMs(this.options);
+    const deadline = Date.now() + this.#effectiveCloseGraceMs();
     this.#controllerDetachedForRestart = true;
     this.#closed = true;
     this.#resolveClosedSignal();
@@ -6389,15 +6428,75 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (this.#closed) throw new Error("runnerd transport closed during provider startup");
   }
 
+  #resolveCloseBudget(
+    closeStartedAt = Date.now(),
+    priorBudget?: { graceMs: number; drainCapMs: number },
+  ): {
+    graceMs: number;
+    preparationDeadline: number;
+    closeDeadline: number;
+    liveSuspensionTarget: boolean;
+    preStartupConnectedFailure: boolean;
+    drainCapMs: number;
+  } {
+    const adoptedRunner = this.options.adoptExistingRunner;
+    const protocolIntegrityFailed = this.#failure instanceof NativeSessionProtocolIntegrityError;
+    const hasConnectedRunner =
+      typeof this.#core?.activeRunnerConnectionCount === "function" &&
+      this.#core.activeRunnerConnectionCount() > 0;
+    const liveSuspensionTarget =
+      this.#core !== null &&
+      !protocolIntegrityFailed &&
+      (hasConnectedRunner || (adoptedRunner !== undefined && this.#adoptedRunnerAuthenticated));
+    const preStartupConnectedFailure =
+      this.#failure !== null &&
+      !this.#startupComplete &&
+      !protocolIntegrityFailed &&
+      hasConnectedRunner;
+    const configuredGraceMs = runnerCloseGraceMs(this.options);
+    // Failed or aborted pre-startup sessions with no live connected/adopted
+    // runner never need remote suspension proof; keep cleanup within 10 s.
+    // Once close grants a larger budget, keep it monotonic across startup wait.
+    const computedGraceMs =
+      this.options.closeGraceMs !== undefined ||
+      this.#startupComplete ||
+      (this.options.provider === "acpx" && this.options.acpxAgent === "pi") ||
+      liveSuspensionTarget
+        ? configuredGraceMs
+        : Math.min(configuredGraceMs, 10_000);
+    const graceMs = Math.max(priorBudget?.graceMs ?? 0, computedGraceMs);
+    const { preparationDeadline, closeDeadline } = runnerCloseDeadlines(closeStartedAt, graceMs);
+    const computedDrainCapMs =
+      hasRemoteRunnerCloseOptions(this.options) && (this.#startupComplete || liveSuspensionTarget)
+        ? 15_000
+        : 5_000;
+    const drainCapMs = Math.max(priorBudget?.drainCapMs ?? 0, computedDrainCapMs);
+    return {
+      graceMs,
+      preparationDeadline,
+      closeDeadline,
+      liveSuspensionTarget,
+      preStartupConnectedFailure,
+      drainCapMs,
+    };
+  }
+
+  #effectiveCloseGraceMs(): number {
+    return this.#resolveCloseBudget().graceMs;
+  }
+
   async #closeOnce(): Promise<void> {
-    const deadline = Date.now() + runnerCloseGraceMs(this.options);
+    const closeStartedAt = Date.now();
+    let fallbackDeadline = this.#resolveCloseBudget(closeStartedAt).closeDeadline;
     try {
-      await this.#closeAndSettle();
+      await this.#closeAndSettle(closeStartedAt, (recomputedDeadline) => {
+        fallbackDeadline = recomputedDeadline;
+      });
       this.#closeFinished = true;
     } catch (error) {
       this.#closeFinished = true;
       this.#queue.close();
-      try { await this.#retireControllerForRecovery(deadline); }
+      try { await this.#retireControllerForRecovery(fallbackDeadline); }
       catch (retirementError) {
         this.#diagnostic(`controller retirement after failed close is unconfirmed: ${String(retirementError)}`);
       }
@@ -6412,12 +6511,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return observed.answered && observed.value === true;
   }
 
-  async #closeAndSettle(): Promise<void> {
+  async #closeAndSettle(
+    closeStartedAt = Date.now(),
+    onCloseDeadline?: (deadline: number) => void,
+  ): Promise<void> {
     this.#closed = true;
     this.#resolveClosedSignal();
-    const closeStartedAt = Date.now();
     const timings = this.#closeTimings;
-    const { preparationDeadline, closeDeadline } = runnerCloseDeadlines(closeStartedAt, runnerCloseGraceMs(this.options));
+    const initialBudget = this.#resolveCloseBudget(closeStartedAt);
+    onCloseDeadline?.(initialBudget.closeDeadline);
     let preparationConfirmed = true;
     const attachmentPending = this.#attachmentOperation !== null;
     if (this.#startupOperation !== null || attachmentPending) {
@@ -6426,7 +6528,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         await Promise.race([
           Promise.allSettled([this.#startupOperation, this.#attachmentOperation]),
           new Promise<never>((_resolve, reject) => {
-            timer = setTimeout(() => reject(new Error("Native preparation drain timed out")), Math.max(0, preparationDeadline - Date.now()));
+            timer = setTimeout(() => reject(new Error("Native preparation drain timed out")), Math.max(0, initialBudget.preparationDeadline - Date.now()));
           }),
         ]);
       } catch {
@@ -6434,6 +6536,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#startupDrainTimedOut = true;
       } finally { clearTimeout(timer); }
     }
+    const {
+      preparationDeadline,
+      closeDeadline,
+      preStartupConnectedFailure,
+      drainCapMs,
+    } = this.#resolveCloseBudget(closeStartedAt, initialBudget);
+    const semanticWaitDeadline = hasRemoteRunnerCloseOptions(this.options)
+      ? Math.max(closeStartedAt, preparationDeadline - drainCapMs)
+      : preparationDeadline;
+    onCloseDeadline?.(closeDeadline);
     this.#turnStartAdmission?.resolve(false);
     const adoptedRunner = this.options.adoptExistingRunner;
     // A release-parked runner that was claimed, authenticated, and completed
@@ -6491,12 +6603,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // Suspend it cleanly when its connection is still open so the next recovery
     // attempt sees a settled suspended state instead of a SIGKILLed "ready"
     // Runner that fails process verification.
-    const preStartupConnectedFailure =
-      this.#failure !== null &&
-      !this.#startupComplete &&
-      !(this.#failure instanceof NativeSessionProtocolIntegrityError) &&
-      this.#core !== null &&
-      this.#core.activeRunnerConnectionCount() > 0;
     if (
       this.#core !== null &&
       (this.#handle !== null || adoptedRunner !== undefined) &&
@@ -6524,12 +6630,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           cleanupProviderStopConfirmed = await stopProvider();
         }
         // Let an already-admitted tool result reach its original provider
-        // before turn.stop can retire that tool-call identity. This shares the
-        // close preparation deadline; a stuck callback never stalls cleanup.
+        // before turn.stop can retire that tool-call identity, while reserving
+        // the remote drain budget and suspension reserve when closing remotely.
         while (
           !preStartupConnectedFailure &&
           !this.#core.semanticToolResultsSettled() && !cleanupProviderStopConfirmed &&
-          Date.now() < preparationDeadline
+          Date.now() < semanticWaitDeadline
         ) {
           this.#pumpEventsSafely();
           await new Promise((resolveWait) => setTimeout(resolveWait, 5));
@@ -6547,7 +6653,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         const drainStartedAt = Date.now();
         if (!preStartupConnectedFailure || this.#core.semanticToolResultsSettled()) {
           providerDrained = await this.#drainSettledProviderEventsBeforeSuspend(
-            Math.min(5_000, Math.max(0, preparationDeadline - Date.now())),
+            Math.min(drainCapMs, Math.max(0, preparationDeadline - Date.now())),
             cleanupProviderStopConfirmed,
           );
         }
@@ -6875,7 +6981,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       } else if (retirementFailed && !releaseFailed && !processStopFailed) {
         this.#pendingCloseCheckpointRetry = {
           checkpoint: async () => {
-            await this.#stopAndDrainAuthority(Date.now() + runnerCloseGraceMs(this.options));
+            await this.#stopAndDrainAuthority(Date.now() + this.#effectiveCloseGraceMs());
             await proveSuspensionLate();
             await checkpoint?.(runnerSettled ? "settled" : "unsettled");
           },
@@ -10265,6 +10371,115 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     );
   }
 
+  async #readPrivateTailText(filePath: string, maxTailBytes: number): Promise<string> {
+    let handle: Awaited<ReturnType<typeof openAsync>> | undefined;
+    try {
+      handle = await openAsync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      const stats = await handle.stat();
+      if (!stats.isFile() || stats.size <= 0) return "";
+      const toRead = Math.min(stats.size, maxTailBytes);
+      const buffer = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await handle.read(buffer, 0, toRead, Math.max(0, stats.size - toRead));
+      return buffer.subarray(0, bytesRead).toString("utf8");
+    } catch {
+      return "";
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
+
+  async #readBoundedPrivateRunnerState(filePath: string, maxBytes: number): Promise<Record<string, unknown> | null> {
+    let handle: Awaited<ReturnType<typeof openAsync>> | undefined;
+    try {
+      handle = await openAsync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      const stats = await handle.stat();
+      if (!stats.isFile() || stats.size <= 0 || stats.size > maxBytes) return null;
+      const buffer = Buffer.allocUnsafe(stats.size);
+      const { bytesRead } = await handle.read(buffer, 0, stats.size, 0);
+      return record(JSON.parse(buffer.subarray(0, bytesRead).toString("utf8")));
+    } catch {
+      return null;
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
+
+  async #readExitedRunnerDiagnosticFallback(
+    exitCode: number | null,
+    signal: NodeJS.Signals | null,
+  ): Promise<string> {
+    const unexpectedExit = signal !== null || (exitCode !== null && exitCode !== 0);
+    const redact = (text: string): string =>
+      redactProviderDiagnostic(
+        redactObservabilityDiagnostic(
+          text,
+          this.options.environment,
+          this.options.observability?.otelConfig,
+        ),
+      );
+    const parts: string[] = [];
+    const diagnosticsDir = resolve(this.#root, "diagnostics");
+    for (const fileName of ["runnerd.stderr.log", "runnerd.process-stderr.log"]) {
+      const filePath = resolve(diagnosticsDir, fileName);
+      // Read only a bounded tail via O_NOFOLLOW + fstat and redact before truncating
+      // so secrets spanning a slice boundary cannot remain partially unredacted.
+      const tailText = await this.#readPrivateTailText(filePath, 16_384);
+      const redactedTail = redact(tailText).trim();
+      if (redactedTail) {
+        parts.push(redactedTail.slice(-700));
+        break;
+      }
+    }
+    const localStatePath = resolve(
+      this.options.runnerStateDirectory ?? resolve(this.#root, "runner"),
+      "runner-state.json",
+    );
+    let runnerState = await this.#readBoundedPrivateRunnerState(localStatePath, 1_048_576);
+    if (!runnerState && this.options.readRunnerState && unexpectedExit) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const candidate = await Promise.race([
+          this.options.readRunnerState(),
+          new Promise<null>((resolveTimeout) => {
+            timer = setTimeout(() => resolveTimeout(null), 1_000);
+            timer.unref?.();
+          }),
+        ]);
+        if (candidate && typeof candidate === "object") {
+          runnerState = record(candidate);
+        }
+      } catch {
+        // Best-effort remote state read on unexpected exit.
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
+    if (runnerState) {
+      const failure =
+        typeof runnerState.recoverableFailure === "string"
+          ? runnerState.recoverableFailure
+          : typeof runnerState.recoverable_failure === "string"
+            ? runnerState.recoverable_failure
+            : null;
+      const diagnostics = Array.isArray(runnerState.diagnostics)
+        ? runnerState.diagnostics
+            .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+            .slice(-3)
+        : [];
+      const lifecycle = typeof runnerState.lifecycle === "string" ? runnerState.lifecycle : null;
+      const stateParts: string[] = [];
+      if (failure) stateParts.push(`recoverableFailure=${failure}`);
+      if (unexpectedExit && lifecycle) stateParts.push(`lifecycle=${lifecycle}`);
+      if (diagnostics.length > 0) stateParts.push(`diagnostics=${diagnostics.join(" | ")}`);
+      if (stateParts.length > 0) {
+        parts.push(redact(stateParts.join(" ")).slice(-300));
+      }
+    }
+    const raw = parts.join("; ").trim();
+    if (!raw) return "";
+    return redact(raw).slice(-1_000);
+  }
+
   #watchRunner(handle: RunnerProcessHandle): void {
     const carriedSuspendExit = handle.completion.then(
       (result) => this.#settledOnlyCarriedSuspend(handle, result.code),
@@ -10277,7 +10492,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#evidence.runnerExited = exitConfirmed;
         this.#evidence.runnerExitCode = result.code;
         this.#evidence.runnerSignal = result.signal as NodeJS.Signals | null;
-        const detail = result.stderr.trim() || result.stdout.trim();
+        const detail =
+          result.stderr.trim() ||
+          result.stdout.trim() ||
+          (result.code !== 0 || result.signal !== null
+            ? await this.#readExitedRunnerDiagnosticFallback(result.code, result.signal as NodeJS.Signals | null)
+            : "");
         if (detail) this.#diagnostic(detail.slice(-4_096));
         this.#publish();
         // runnerd exited on its own while the session was still open, without

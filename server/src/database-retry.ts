@@ -47,8 +47,21 @@ export function isPoolerLoginFailure(error: unknown): boolean {
   return false;
 }
 
+const PROXY_AUTHENTICATION_TIMEOUT_MESSAGE = "Authentication timed out";
+
+export function isProxyAuthenticationTimeout(error: unknown): boolean {
+  for (let current: unknown = error; current instanceof Error; current = current.cause) {
+    if ((current as { code?: unknown }).code === "XX000" && current.message === PROXY_AUTHENTICATION_TIMEOUT_MESSAGE) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isTransientDbConnectionError(error: unknown): boolean {
-  return hasDbConnectionErrorCode(error, (code) => transientDbConnectionCodes.has(code)) || isPoolerLoginFailure(error);
+  return hasDbConnectionErrorCode(error, (code) => transientDbConnectionCodes.has(code))
+    || isPoolerLoginFailure(error)
+    || isProxyAuthenticationTimeout(error);
 }
 
 /**

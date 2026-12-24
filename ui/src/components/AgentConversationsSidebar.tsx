@@ -277,6 +277,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
         onReorderPins={handleReorderPins}
         onCreateAgent={handleCreateAgent}
         onConfigureAgent={handleConfigureAgent}
+        onViewAgentTasks={handleConfigureAgent}
         renderAgentAction={renderAgentAction}
         // Loaded chats stay listed through an outage (the banner covers it); an
         // outage before the first load is a skeleton, and only a real failure is an error.

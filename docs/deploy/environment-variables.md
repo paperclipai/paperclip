@@ -141,11 +141,11 @@ is identical to earlier releases. Hiding a toggle does not change its value;
 pair hiding with the desired default where it matters (for general settings,
 see [Operator setting defaults](#operator-setting-defaults)).
 
-For example, this allows only the Environments control and keeps the Plugins
+For example, this allows only the Chat connectors control and keeps the Plugins
 settings page hidden:
 
 ```sh
-PAPERCLIP_HIDDEN_SETTINGS='instance.plugins,instance.experimental.*,!instance.experimental.enableEnvironments'
+PAPERCLIP_HIDDEN_SETTINGS='instance.plugins,instance.experimental.*,!instance.experimental.enableChatConnectors'
 ```
 
 `GET /api/health` returns the expanded concrete keys in `hiddenSettings`.

@@ -35,6 +35,15 @@ import type {
   McpBrokerVerifySubscriptionAuthorityParams,
   McpBrokerVerifySubscriptionAuthorityResult,
 } from "./mcp-broker.js";
+import type {
+  TrialInferenceGetStatusParams,
+  TrialInferenceStatusResult,
+  TrialInferenceResolveCredentialsParams,
+  TrialInferenceCredentialsResult,
+  TrialInferenceMarkExhaustedParams,
+  TrialInferenceOnAgentsMigratedParams,
+  TrialInferenceAckResult,
+} from "./trial-inference.js";
 /**
  * `definePlugin` — the top-level helper for authoring a Paperclip plugin.
  *
@@ -771,6 +780,39 @@ export interface PluginDefinition {
   onVerifyMcpSubscriptionAuthority?(
     params: McpBrokerVerifySubscriptionAuthorityParams,
   ): Promise<McpBrokerVerifySubscriptionAuthorityResult>;
+
+  /**
+   * Read managed starter-trial inference status for a company through an
+   * operator-trusted `ai.trial.provide` plugin.
+   */
+  onGetTrialInferenceStatus?(
+    params: TrialInferenceGetStatusParams,
+  ): Promise<TrialInferenceStatusResult | null>;
+
+  /**
+   * Resolve short-lived upstream credentials for starter-trial inference
+   * through an operator-trusted `ai.trial.provide` plugin.
+   * Security: never log `apiKey`.
+   */
+  onResolveTrialInferenceCredentials?(
+    params: TrialInferenceResolveCredentialsParams,
+  ): Promise<TrialInferenceCredentialsResult | null>;
+
+  /**
+   * Handle exhaustion reporting for a company's starter-trial inference through
+   * an operator-trusted `ai.trial.provide` plugin.
+   */
+  onMarkTrialInferenceExhausted?(
+    params: TrialInferenceMarkExhaustedParams,
+  ): Promise<TrialInferenceAckResult>;
+
+  /**
+   * Handle notification that trial agents have been migrated onto user-owned
+   * AI connections through an operator-trusted `ai.trial.provide` plugin.
+   */
+  onNotifyTrialAgentsMigrated?(
+    params: TrialInferenceOnAgentsMigratedParams,
+  ): Promise<TrialInferenceAckResult>;
 }
 
 // ---------------------------------------------------------------------------

@@ -37,19 +37,6 @@ export type {
   InteractionResolverKindGovernance,
 } from "./company.js";
 export type {
-  GenerateSummarySlotRequest,
-  GenerateSummarySlotResponse,
-  GetSummarySlotResponse,
-  ListSummarySlotRevisionsResponse,
-  SummarySlot,
-  SummarySlotDocument,
-  SummarySlotIssueRef,
-  SummarySlotRevision,
-  SummarySlotScopeSelector,
-  WriteSummarySlotRequest,
-  WriteSummarySlotResponse,
-} from "./summary-slot.js";
-export type {
   AttentionAudience,
   AttentionAudienceKind,
   AttentionAudienceReason,
@@ -170,12 +157,6 @@ export type {
   ManagedSettingMetadata,
   BackupRetentionPolicy,
 } from "./instance.js";
-export type {
-  SmokeRunStatus,
-  SmokeRunStepPath,
-  SmokeRunStepStatus,
-  SmokeRunTrigger,
-} from "./smoke-lab.js";
 export {
   DAILY_RETENTION_PRESETS,
   WEEKLY_RETENTION_PRESETS,

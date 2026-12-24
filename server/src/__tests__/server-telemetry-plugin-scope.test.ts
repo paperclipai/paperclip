@@ -43,20 +43,7 @@ import {
   trackCloudTrialExposure,
 } from "../telemetry.js";
 import { createPluginWorkerManager, type PluginWorkerHandle } from "../services/plugin-worker-manager.js";
-import type { PostHogNodeClient } from "../services/posthog-direct/index.js";
-import {
-  capturePostHogEventContext,
-  postHogRequestContextMiddlewareForEnv,
-} from "../services/posthog-direct/request-context.js";
-
-const CLOUD_ENV = {
-  PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token",
-  PAPERCLIP_CLOUD_STACK_ID: "stack-scope-1",
-  PAPERCLIP_STACK_SLUG: "acme",
-  PAPERCLIP_PRIMARY_HOST: "acme.paperclip.app",
-  PAPERCLIP_POSTHOG_PROJECT_TOKEN: "phc_test",
-  PAPERCLIP_POSTHOG_ENVIRONMENT: "staging",
-};
+import { captureTelemetryEventContext } from "../telemetry-request-context.js";
 
 const COMPANY_A = "11111111-1111-4111-8111-111111111111";
 const COMPANY_B = "22222222-2222-4222-8222-222222222222";
@@ -80,32 +67,6 @@ function makeWorker(pluginId: string): PluginWorkerHandle {
     },
     supportedMethods: ["emitTelemetryEvent"],
   } as unknown as PluginWorkerHandle;
-}
-
-function fakePostHog(options?: {
-  timeline?: string[];
-  onFlush?: () => Promise<void>;
-}) {
-  const captured: Array<Parameters<PostHogNodeClient["capture"]>[0]> = [];
-  const client: PostHogNodeClient & { shutdownCalls: number } = {
-    shutdownCalls: 0,
-    capture: (message) => {
-      options?.timeline?.push(`capture:${message.event}`);
-      captured.push(message);
-    },
-    groupIdentify: () => {},
-    flush: async () => {
-      options?.timeline?.push("flush:start");
-      await options?.onFlush?.();
-      options?.timeline?.push("flush:end");
-    },
-    shutdown: async () => {
-      options?.timeline?.push("shutdown");
-      client.shutdownCalls += 1;
-    },
-  };
-  const factory = vi.fn(async () => client);
-  return { client, captured, factory };
 }
 
 /**
@@ -230,8 +191,7 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
   });
 
   it("explicit companyId: null clears request-inferred company so company-less events never reach third-party company plugins", async () => {
-    const posthog = fakePostHog();
-    initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory });
+    initTelemetry({ enabled: true });
 
     const callMock = vi.fn().mockResolvedValue(null);
     const thirdPartyRow = {
@@ -254,10 +214,12 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
       ),
     );
 
+    let companylessDelivered: boolean | null = null;
+    let implicitDelivered: boolean | null = null;
     const app = express();
-    app.use(postHogRequestContextMiddlewareForEnv(CLOUD_ENV)!);
+    app.use(resolveTelemetryRequestContextMiddleware());
     app.use((req, _res, next) => {
-      // Single-company board user: capturePostHogEventContext infers COMPANY_A.
+      // Single-company board user: captureTelemetryEventContext infers COMPANY_A.
       req.actor = {
         type: "board",
         userId: "user-1",
@@ -267,7 +229,7 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
       next();
     });
     app.post("/onboarding/telemetry", async (_req, res) => {
-      await trackCloudPostHogEvent(
+      companylessDelivered = await trackCloudPostHogEvent(
         "onboarding_opened",
         { step: "name_org" },
         { userId: "user-1", companyId: null },
@@ -275,7 +237,7 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
       res.status(204).end();
     });
     app.post("/company-implicit", async (_req, res) => {
-      await trackCloudPostHogEvent("cloud_trial.key_issued", { provider: "openrouter" });
+      implicitDelivered = await trackCloudPostHogEvent("cloud_trial.key_issued", { provider: "openrouter" });
       res.status(204).end();
     });
 
@@ -285,6 +247,7 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
       .expect(204);
 
     // Third-party plugin configured for COMPANY_A must NOT receive the explicit companyId: null event.
+    expect(companylessDelivered).toBe(false);
     expect(callMock).not.toHaveBeenCalled();
 
     // Omitted companyId (undefined) STILL inherits COMPANY_A and reaches the third-party plugin.
@@ -293,6 +256,7 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
       .set("X-POSTHOG-SESSION-ID", "sess-implicit")
       .expect(204);
 
+    expect(implicitDelivered).toBe(true);
     expect(callMock).toHaveBeenCalledTimes(1);
     expect(callMock).toHaveBeenCalledWith(
       THIRD_PARTY_PLUGIN_ID,
@@ -311,16 +275,6 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
     );
 
     await shutdownTelemetry();
-
-    // Direct PostHog fallback for the refused company-less event must also stay company-less.
-    const opened = posthog.captured.find((m) => m.event === "onboarding_opened");
-    expect(opened).toBeDefined();
-    expect(opened?.distinctId).toBe("user-1");
-    expect(opened?.properties).toMatchObject({
-      step: "name_org",
-      $session_id: "sess-companyless",
-    });
-    expect(opened?.properties).not.toHaveProperty("company_id");
   });
 
   it("binds company invocation scope on real worker emitTelemetryEvent round-trips without proactiveCompanyScopes, and denies company-less/cross-company host calls", async () => {
@@ -432,17 +386,16 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
     }
   });
 
-  it("retains request userId, companyId, and browser sessionId for plugin-only delivery when PAPERCLIP_POSTHOG_DIRECT=0", async () => {
-    const directOffEnv = { ...CLOUD_ENV, PAPERCLIP_POSTHOG_DIRECT: "0" };
-    initTelemetry({ enabled: true }, { env: directOffEnv });
+  it("retains request userId, companyId, and browser sessionId for plugin telemetry delivery and skips when inactive or opted out", async () => {
+    initTelemetry({ enabled: true });
 
     // Mount the real app.ts middleware selector BEFORE registering the plugin sink
     // (mirroring server/src/index.ts startup ordering).
-    const middleware = resolveTelemetryRequestContextMiddleware(directOffEnv);
+    const middleware = resolveTelemetryRequestContextMiddleware();
     expect(middleware).not.toBeNull();
 
     const app = express();
-    app.use(middleware!);
+    app.use(middleware);
     app.use((req, _res, next) => {
       req.actor = {
         type: "board",
@@ -454,7 +407,7 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
     });
     let observedWhenInactive: unknown = "unset";
     app.post("/companies/status", async (_req, res) => {
-      observedWhenInactive = capturePostHogEventContext();
+      observedWhenInactive = captureTelemetryEventContext();
       // Emitted without contextOverride (same as cloud-trial-key-store `cloud_trial.key_issued`).
       await trackCloudPostHogEvent("cloud_trial.key_issued", { provider: "openrouter" });
       res.status(204).end();
@@ -507,7 +460,7 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
     // When telemetry is opted out, the middleware stops capturing request context.
     vi.stubEnv("PAPERCLIP_TELEMETRY_DISABLED", "1");
     resetTelemetryForTests();
-    initTelemetry({ enabled: false }, { env: directOffEnv });
+    initTelemetry({ enabled: false });
     setServerTelemetryPluginSink(
       createPluginWorkerTelemetrySink(
         {
@@ -525,30 +478,17 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
     expect(received).toHaveLength(1);
   });
 
-  it("shutdownTelemetry awaits in-flight fire-and-forget plugin handoffs that later refuse and completes directTransport fallback before shutdown", async () => {
-    const timeline: string[] = [];
-    let releaseFlush!: () => void;
-    const flushBlocked = new Promise<void>((resolve) => {
-      releaseFlush = resolve;
-    });
-    let flushCount = 0;
-    const posthog = fakePostHog({
-      timeline,
-      onFlush: async () => {
-        flushCount += 1;
-        // Let the startup announceWorkspace flush pass; delay the fallback flush
-        // to prove shutdownTelemetry waits for fallback capture+flush too.
-        if (flushCount >= 2) {
-          await flushBlocked;
-        }
-      },
-    });
-    initTelemetry({ enabled: true }, { env: CLOUD_ENV, postHogFactory: posthog.factory });
+  it("shutdownTelemetry awaits in-flight fire-and-forget plugin dispatches before completing shutdown", async () => {
+    initTelemetry({ enabled: true });
 
-    const deferredRefusals: Array<() => void> = [];
-    setServerTelemetryPluginSink(() => {
-      return new Promise<"refused">((resolve) => {
-        deferredRefusals.push(() => resolve("refused"));
+    const completed: string[] = [];
+    const deferredDispatches: Array<() => void> = [];
+    setServerTelemetryPluginSink((event) => {
+      return new Promise<"accepted">((resolve) => {
+        deferredDispatches.push(() => {
+          completed.push(event.event);
+          resolve("accepted");
+        });
       });
     });
 
@@ -566,41 +506,23 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
       onboardingVariantOverride: "free_inference_1",
     });
 
-    expect(deferredRefusals).toHaveLength(2);
+    expect(deferredDispatches).toHaveLength(2);
 
     let shutdownCompleted = false;
     const shutdownPromise = shutdownTelemetry().then(() => {
       shutdownCompleted = true;
     });
 
-    // Shutdown must remain pending while plugin handoffs are in flight.
+    // Shutdown must remain pending while plugin dispatches are in flight.
     await new Promise((resolve) => setTimeout(resolve, 15));
     expect(shutdownCompleted).toBe(false);
-    expect(posthog.client.shutdownCalls).toBe(0);
+    expect(completed).toEqual([]);
 
-    // Delayed refusal triggers directTransport fallback.
-    for (const refuse of deferredRefusals) refuse();
-    await new Promise((resolve) => setTimeout(resolve, 15));
-    // Still waiting on the fallback flush before directTransport.shutdown() runs.
-    expect(shutdownCompleted).toBe(false);
-    expect(posthog.client.shutdownCalls).toBe(0);
-
-    // Release fallback flush -> shutdown finishes after both fallback captures.
-    releaseFlush();
+    // Release plugin dispatches -> shutdown finishes after both complete.
+    for (const finish of deferredDispatches) finish();
     await shutdownPromise;
 
     expect(shutdownCompleted).toBe(true);
-    expect(posthog.client.shutdownCalls).toBe(1);
-    expect(posthog.captured.find((m) => m.event === "chat.started")).toBeDefined();
-    expect(posthog.captured.find((m) => m.event === "$feature_flag_called")).toBeDefined();
-
-    const shutdownIndex = timeline.indexOf("shutdown");
-    const chatCaptureIndex = timeline.indexOf("capture:chat.started");
-    const exposureCaptureIndex = timeline.indexOf("capture:$feature_flag_called");
-    expect(shutdownIndex).toBeGreaterThan(-1);
-    expect(chatCaptureIndex).toBeGreaterThan(-1);
-    expect(exposureCaptureIndex).toBeGreaterThan(-1);
-    expect(chatCaptureIndex).toBeLessThan(shutdownIndex);
-    expect(exposureCaptureIndex).toBeLessThan(shutdownIndex);
+    expect(completed).toEqual(["chat.started", "$feature_flag_called"]);
   });
 });

@@ -41,11 +41,11 @@ describe("connector availability", () => {
     }
   });
 
-  it("gates Dreamdata by default while Dreamdata OAuth client allowlist approval is pending", () => {
+  it("keeps Dreamdata ungated and always enabled", () => {
     const dreamdata = getConnectableAppDefinition("dreamdata")!;
-    expect(dreamdata.experimentalFeatureKey).toBe("enableDreamdataConnector");
-    expect(isConnectorFeatureEnabled(dreamdata, instanceExperimentalSettingsSchema.parse({}))).toBe(false);
-    expect(isConnectorFeatureEnabled(dreamdata, { enableDreamdataConnector: true })).toBe(true);
+    expect(dreamdata.experimentalFeatureKey).toBeUndefined();
+    expect(isConnectorFeatureEnabled(dreamdata, instanceExperimentalSettingsSchema.parse({}))).toBe(true);
+    expect(isConnectorFeatureEnabled(dreamdata, { enableDreamdataConnector: false })).toBe(true);
   });
 });
 
