@@ -296,6 +296,7 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
           credentialPolicy: "shared",
           status: "active",
           enabled: true,
+          healthStatus: "healthy",
           config: {
             sourceTemplateKey: "sales_gmail_mcp",
             agentAccessConfigured: true,
@@ -823,6 +824,7 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
           credentialPolicy: "shared",
           status: "active",
           enabled: true,
+          healthStatus: "healthy",
           config: { provider: "slack" },
           transportConfig: {},
           createdByUserId: salesHuman,
@@ -844,10 +846,10 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
         .returning();
 
       const salesApp = createTestApp(db, boardActor(company.id, salesHuman, "admin"), (app) => {
-        app.use("/api", chatChannelRoutes(db, {}));
+        app.use("/api", chatChannelRoutes(db, { heartbeat: { wakeup: async () => null }, publicBaseUrl: "http://localhost:3100" }));
       });
       const engApp = createTestApp(db, boardActor(company.id, engHuman, "admin"), (app) => {
-        app.use("/api", chatChannelRoutes(db, {}));
+        app.use("/api", chatChannelRoutes(db, { heartbeat: { wakeup: async () => null }, publicBaseUrl: "http://localhost:3100" }));
       });
 
       // List: Sales sees it, Eng does not
@@ -904,14 +906,14 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
         db,
         agentActor(company.id, salesAgent.id, salesChatRun!.id, salesHuman),
         (app) => {
-          app.use("/api", chatChannelRoutes(db, {}));
+          app.use("/api", chatChannelRoutes(db, { heartbeat: { wakeup: async () => null }, publicBaseUrl: "http://localhost:3100" }));
         },
       );
       const confusedChatApp = createTestApp(
         db,
         agentActor(company.id, salesAgent.id, confusedChatRun!.id, engHuman),
         (app) => {
-          app.use("/api", chatChannelRoutes(db, {}));
+          app.use("/api", chatChannelRoutes(db, { heartbeat: { wakeup: async () => null }, publicBaseUrl: "http://localhost:3100" }));
         },
       );
       const authorizedAgentList = await request(authorizedAgentChatApp)

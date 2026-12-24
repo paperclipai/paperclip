@@ -1,5 +1,5 @@
 import { and, eq, inArray } from "drizzle-orm";
-import { companyMemberships, teamMembers, type Db } from "@paperclipai/db";
+import { companyMemberships, plugins, teamMembers, type Db } from "@paperclipai/db";
 import type { TeamMemberRole, TeamMemberSubjectType } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { logger } from "../middleware/logger.js";
@@ -64,18 +64,53 @@ export function getRegisteredTeamPolicyHook(db: Db): TeamPolicyHook | null {
   return registeredTeamPolicyHooks.get(db) ?? null;
 }
 
-function createPluginTeamPolicyHook(db: Db): TeamPolicyHook | null {
-  const workerManager = getRegisteredPluginWorkerManager(db);
-  if (!workerManager) return null;
-  const runningWorkers = workerManager.listRunningWorkers?.() ?? [];
-  const policyWorkers = runningWorkers.filter((worker) =>
-    worker.manifest?.capabilities?.includes("teams.policy.provide"),
-  );
-  if (policyWorkers.length === 0) return null;
+const CONFIGURED_POLICY_PLUGIN_STATUSES = [
+  "installed",
+  "ready",
+  "error",
+  "upgrade_pending",
+] as const;
 
+function createPluginTeamPolicyHook(db: Db): TeamPolicyHook {
   return async (input: TeamPolicyHookInput): Promise<TeamPolicyDecision> => {
-    for (const worker of policyWorkers) {
-      const response = (await workerManager.call(worker.pluginId, "teams.policy.evaluate", {
+    const workerManager = getRegisteredPluginWorkerManager(db);
+    const runningWorkers = workerManager?.listRunningWorkers?.() ?? [];
+    const runningPolicyIds = new Set(
+      runningWorkers
+        .filter((worker) => worker.manifest?.capabilities?.includes("teams.policy.provide"))
+        .map((worker) => worker.pluginId),
+    );
+
+    const configuredPolicyIds = new Set<string>(runningPolicyIds);
+    if (typeof (db as { select?: unknown })?.select === "function") {
+      const pluginRows = await db
+        .select({
+          id: plugins.id,
+          manifestJson: plugins.manifestJson,
+        })
+        .from(plugins)
+        .where(inArray(plugins.status, [...CONFIGURED_POLICY_PLUGIN_STATUSES]));
+      for (const row of pluginRows) {
+        if (row.manifestJson?.capabilities?.includes("teams.policy.provide")) {
+          configuredPolicyIds.add(row.id);
+        }
+      }
+    }
+
+    if (configuredPolicyIds.size === 0) {
+      return { allowed: true, source: "no_policy_plugin" };
+    }
+
+    const providerIds = [...configuredPolicyIds];
+    for (const pluginId of providerIds) {
+      if (!workerManager || !runningPolicyIds.has(pluginId)) {
+        return {
+          allowed: false,
+          reason: "team_policy_provider_unavailable",
+          source: `plugin:${pluginId}`,
+        };
+      }
+      const response = (await workerManager.call(pluginId, "teams.policy.evaluate", {
         action: input.action,
         companyId: input.companyId,
         teamId: input.teamId ?? null,
@@ -97,13 +132,13 @@ function createPluginTeamPolicyHook(db: Db): TeamPolicyHook | null {
         return {
           allowed: false,
           reason: typeof response?.reason === "string" ? response.reason : "plugin_policy_denied",
-          source: typeof response?.source === "string" ? response.source : `plugin:${worker.pluginId}`,
+          source: typeof response?.source === "string" ? response.source : `plugin:${pluginId}`,
         };
       }
     }
     return {
       allowed: true,
-      source: `plugin:${policyWorkers.map((w) => w.pluginId).join(",")}`,
+      source: `plugin:${providerIds.join(",")}`,
     };
   };
 }

@@ -499,6 +499,7 @@ export function aiConnectionService(db: Db) {
       ]);
       if (!canUseCredential(row.grant, input.userId, audience, userTeamIds)) throw forbidden("Connection is not shared with this user");
     } else if (input.userId || input.agentId) throw forbidden("Background sponsorship cannot replace caller permissions");
+    else if (row.grant.kind === "team") throw forbidden("Team AI connections require a team-authorized user or agent");
     if (input.agentId) {
       const agentTeamIds = await getActorTeamIds(db, input.companyId, "agent", input.agentId);
       if (row.grant.kind === "team" && (!row.grant.subjectTeamId || !agentTeamIds.includes(row.grant.subjectTeamId))) {
@@ -594,18 +595,25 @@ export function aiConnectionService(db: Db) {
           : Promise.resolve([] as string[]),
       ]);
       if (!canUseCredential(row.grant, input.userId, audience, userTeamIds)) throw forbidden("Connection is not shared with this user");
-    } else if (input.userId) throw forbidden("Background sponsorship cannot replace caller permissions");
+    } else if (input.userId) {
+      throw forbidden("Background sponsorship cannot replace caller permissions");
+    } else if (row.grant.kind === "team" && !input.agentId) {
+      throw forbidden("Team AI connections require a team-authorized user or agent");
+    }
     if (input.agentId) {
-      if (row.grant.kind === "team") {
-        const agentTeamIds = await getActorTeamIds(db, input.companyId, "agent", input.agentId);
-        if (!row.grant.subjectTeamId || !agentTeamIds.includes(row.grant.subjectTeamId)) {
-          throw forbidden("Connection is not permitted for this agent");
-        }
+      const agentTeamIds = await getActorTeamIds(db, input.companyId, "agent", input.agentId);
+      if (row.grant.kind === "team" && (!row.grant.subjectTeamId || !agentTeamIds.includes(row.grant.subjectTeamId))) {
+        throw forbidden("Connection is not permitted for this agent");
       }
       const [install] = await db.select({ id: toolConnectionInstalls.id }).from(toolConnectionInstalls).where(and(
         eq(toolConnectionInstalls.companyId, input.companyId), eq(toolConnectionInstalls.connectionId, input.connectionId),
-        or(and(eq(toolConnectionInstalls.targetType, "company"), eq(toolConnectionInstalls.targetId, input.companyId)),
-          and(eq(toolConnectionInstalls.targetType, "agent"), eq(toolConnectionInstalls.targetId, input.agentId))),
+        or(
+          and(eq(toolConnectionInstalls.targetType, "company"), eq(toolConnectionInstalls.targetId, input.companyId)),
+          and(eq(toolConnectionInstalls.targetType, "agent"), eq(toolConnectionInstalls.targetId, input.agentId)),
+          agentTeamIds.length > 0
+            ? and(eq(toolConnectionInstalls.targetType, "team"), inArray(toolConnectionInstalls.targetId, agentTeamIds))
+            : undefined,
+        ),
       )).limit(1);
       if (!install) throw forbidden("Connection is not permitted for this agent");
     }
@@ -643,18 +651,25 @@ export function aiConnectionService(db: Db) {
           : Promise.resolve([] as string[]),
       ]);
       if (!canUseCredential(row.grant, input.userId, audience, userTeamIds)) throw forbidden("Connection is not shared with this user");
-    } else if (input.userId) throw forbidden("Background sponsorship cannot replace caller permissions");
+    } else if (input.userId) {
+      throw forbidden("Background sponsorship cannot replace caller permissions");
+    } else if (row.grant.kind === "team" && !input.agentId) {
+      throw forbidden("Team AI connections require a team-authorized user or agent");
+    }
     if (input.agentId) {
-      if (row.grant.kind === "team") {
-        const agentTeamIds = await getActorTeamIds(db, input.companyId, "agent", input.agentId);
-        if (!row.grant.subjectTeamId || !agentTeamIds.includes(row.grant.subjectTeamId)) {
-          throw forbidden("Connection is not permitted for this agent");
-        }
+      const agentTeamIds = await getActorTeamIds(db, input.companyId, "agent", input.agentId);
+      if (row.grant.kind === "team" && (!row.grant.subjectTeamId || !agentTeamIds.includes(row.grant.subjectTeamId))) {
+        throw forbidden("Connection is not permitted for this agent");
       }
       const [install] = await db.select({ id: toolConnectionInstalls.id }).from(toolConnectionInstalls).where(and(
         eq(toolConnectionInstalls.companyId, input.companyId), eq(toolConnectionInstalls.connectionId, input.connectionId),
-        or(and(eq(toolConnectionInstalls.targetType, "company"), eq(toolConnectionInstalls.targetId, input.companyId)),
-          and(eq(toolConnectionInstalls.targetType, "agent"), eq(toolConnectionInstalls.targetId, input.agentId))),
+        or(
+          and(eq(toolConnectionInstalls.targetType, "company"), eq(toolConnectionInstalls.targetId, input.companyId)),
+          and(eq(toolConnectionInstalls.targetType, "agent"), eq(toolConnectionInstalls.targetId, input.agentId)),
+          agentTeamIds.length > 0
+            ? and(eq(toolConnectionInstalls.targetType, "team"), inArray(toolConnectionInstalls.targetId, agentTeamIds))
+            : undefined,
+        ),
       )).limit(1);
       if (!install) throw forbidden("Connection is not permitted for this agent");
     }

@@ -1676,7 +1676,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const effectiveProjectId = sql<string | null>`coalesce(${heartbeatRuns.contextSnapshot} ->> 'projectId', ${issues.projectId}::text)`;
     const scopePredicates = [
       ...(agentIds.length > 0 ? [inArray(heartbeatRuns.agentId, agentIds)] : []),
-      ...(projectIds.length > 0 ? [sql`${effectiveProjectId} = any(${projectIds}::text[])`] : []),
+      ...(projectIds.length > 0
+        ? [sql`${effectiveProjectId} in (${sql.join(projectIds.map((id) => sql`${id}`), sql`, `)})`]
+        : []),
     ];
     const rows = await database
       .selectDistinctOn([heartbeatRuns.id], { id: heartbeatRuns.id })
@@ -1710,7 +1712,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const effectiveProjectId = sql<string | null>`coalesce(${agentWakeupRequests.payload} ->> 'projectId', ${issues.projectId}::text)`;
     const scopePredicates = [
       ...(agentIds.length > 0 ? [inArray(agentWakeupRequests.agentId, agentIds)] : []),
-      ...(projectIds.length > 0 ? [sql`${effectiveProjectId} = any(${projectIds}::text[])`] : []),
+      ...(projectIds.length > 0
+        ? [sql`${effectiveProjectId} in (${sql.join(projectIds.map((id) => sql`${id}`), sql`, `)})`]
+        : []),
     ];
     const rows = await database
       .selectDistinctOn([agentWakeupRequests.id], { id: agentWakeupRequests.id })
@@ -2586,7 +2590,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       if (agentIds.length === 0 && projectIds.length === 0) return;
       const predicates = [
         ...(agentIds.length > 0 ? [inArray(browserUseSessions.agentId, agentIds)] : []),
-        ...(projectIds.length > 0 ? [sql`${project} = any(${projectIds}::text[])`] : []),
+        ...(projectIds.length > 0
+          ? [sql`${project} in (${sql.join(projectIds.map((id) => sql`${id}`), sql`, `)})`]
+          : []),
       ];
       teamScopeFilter = or(...predicates);
     }
