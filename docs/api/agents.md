@@ -63,7 +63,10 @@ A plugin environment includes `pluginDriver`, with `pluginKey` and `driverKey`,
 so clients can match the agent's `defaultEnvironmentId` to the driver even when
 configuration is redacted. This field does not contain driver configuration,
 environment variables, or credentials. An agent with no default inherits the
-instance default.
+instance default, except for provider-API placement agents
+(`adapterType: "paperclip_runner"` with `adapterConfig.provider` set to
+`"azure_foundry"` or `"cursor_cloud"`), which execute against remote provider
+APIs rather than an agent Computer and do not inherit an environment.
 
 ## Get Current Agent
 
@@ -121,6 +124,8 @@ PATCH /api/agents/{agentId}
 
 Requests that modify profile fields (`name`, `role`, `title`, `capabilities`) always enforce profile-change consent, even when combined with other fields in the same request.
 
+Provider-API placement agents (`adapterType: "paperclip_runner"` with `adapterConfig.provider` set to `"azure_foundry"` or `"cursor_cloud"`) always persist `defaultEnvironmentId: null` on create and `PATCH /api/agents/{agentId}`, clearing any requested or previously stored `defaultEnvironmentId`.
+
 ## Update Agent Permissions
 
 ```
@@ -159,7 +164,7 @@ instance default when it has none):
   `agent_runner_unavailable`. The response details name the `harness`, such as
   `codex_local` or `copilot_runtime`.
 - A driver that declares no list accepts every harness.
-- Cursor Cloud agents, and instances in Kubernetes execution mode, are not
+- Cursor Cloud agents, Microsoft Foundry (`azure_foundry`) agents, and instances in Kubernetes execution mode, are not
   checked: their runs do not use the agent's environment.
 
 `GET /api/adapters?companyId={companyId}&environmentId={environmentId}`
