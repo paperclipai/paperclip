@@ -1356,6 +1356,26 @@ async function assertCanManageCompanyMember(
   if (reason) throw forbidden(reason);
 }
 
+async function assertCanAssignHumanRole(
+  req: Request,
+  access: ReturnType<typeof accessService>,
+  companyId: string,
+  requestedRole: string | null | undefined,
+) {
+  if (!requestedRole) return;
+  if (req.actor.type !== "board") {
+    throw forbidden("User access is required to assign company roles");
+  }
+  const actorRole = await resolveActorHumanRole(req, access, companyId);
+  if (!actorRole) {
+    throw forbidden("Only active company members can assign company roles");
+  }
+  const targetRole = normalizeHumanRole(requestedRole, "operator");
+  if (humanRoleRank[targetRole] > humanRoleRank[actorRole]) {
+    throw forbidden("You cannot assign a company role higher than your own");
+  }
+}
+
 async function addCompanyMemberRemovalAccess(
   req: Request,
   db: Db,
@@ -2650,6 +2670,9 @@ export function accessRoutes(
   async function assertInstanceAdmin(req: Request) {
     if (req.actor.type !== "board") throw unauthorized();
     if (isLocalImplicit(req)) return;
+    if (req.actor.ignoreInstanceAdmin || req.actor.isInstanceAdmin === false) {
+      throw forbidden("Instance admin required");
+    }
     const allowed = await access.isInstanceAdmin(req.actor.userId);
     if (!allowed) throw forbidden("Instance admin required");
   }
@@ -4679,6 +4702,7 @@ export function accessRoutes(
       const memberToUpdate = await access.getMemberById(companyId, memberId);
       if (!memberToUpdate) throw notFound("Member not found");
       await assertCanManageCompanyMember(req, access, companyId, memberToUpdate);
+      await assertCanAssignHumanRole(req, access, companyId, req.body.membershipRole);
 
       const updated = await access.updateMember(companyId, memberId, req.body);
       if (!updated) throw notFound("Member not found");
@@ -4714,6 +4738,7 @@ export function accessRoutes(
       const memberToUpdate = await access.getMemberById(companyId, memberId);
       if (!memberToUpdate) throw notFound("Member not found");
       await assertCanManageCompanyMember(req, access, companyId, memberToUpdate);
+      await assertCanAssignHumanRole(req, access, companyId, req.body.membershipRole);
 
       const updated = await access.updateMemberAndPermissions(
         companyId,

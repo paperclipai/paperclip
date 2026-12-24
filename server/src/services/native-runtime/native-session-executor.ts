@@ -17928,7 +17928,7 @@ async function executePaperclipNativeSessionAttempt(
                 && (error.failure.httpStatus === 429 || error.failure.httpStatus >= 500),
             } : undefined;
       const pluginTaskError = readPluginTaskError(error);
-      const recoveryEvidence = await nativeProviderRecoveryEvidence({
+      const rawRecoveryEvidence = await nativeProviderRecoveryEvidence({
         db: input.db,
         runId: input.execution.binding.runId,
         executionTargetKind: input.runnerExecutionTarget?.kind ?? "local",
@@ -17936,6 +17936,27 @@ async function executePaperclipNativeSessionAttempt(
         pluginTaskError,
         bootstrap,
       });
+      // An unexpected runner exit after a provider session is established cannot
+      // be resumed via same-run exact_checkpoint_resume when either:
+      // 1. The failure itself is non-recoverable (`scheduled-resume-continuation`
+      //    refuses `recoverable: false`), OR
+      // 2. The target is a remote plugin sandbox (`scheduled-resume-continuation`
+      //    refuses `remote_target`, and same-run resume releases the dead task
+      //    and provisions a fresh lease without a retained suspended checkpoint,
+      //    causing `checkpoint_status_unconfirmed`).
+      // Fail closed as ambiguous_state at Attempt 1 instead of scheduling a
+      // doomed Attempt 2.
+      const isPluginSandboxTarget =
+        input.runnerExecutionTarget?.kind === "remote" &&
+        input.runnerExecutionTarget.transport === "sandbox" &&
+        Boolean(input.runnerExecutionTarget.runnerTask);
+      const unresumableRunnerExitCheckpoint =
+        rawRecoveryEvidence.recoveryMode === "exact_checkpoint_resume" &&
+        initialSourceFailureCode === "native_runner_process_exited" &&
+        ((error instanceof NativeProviderTerminalFailure && !error.recoverable) || isPluginSandboxTarget);
+      const recoveryEvidence = unresumableRunnerExitCheckpoint
+        ? { ...rawRecoveryEvidence, recoveryMode: "ambiguous_state" as const }
+        : rawRecoveryEvidence;
       const adoptedRunnerUnanswered = input.runnerExecutionTarget?.kind === "remote"
         && input.restartRecovery?.kind === "reattach_remote_runner"
         && input.restartRecovery.remote.kind !== "plugin_task" && nativeRecoveryCommandUnanswered(error);

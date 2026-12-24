@@ -4037,8 +4037,15 @@
     {
       "idx": 578,
       "version": "7",
-      "when": 1798067347204,
-      "tag": "0578_round_northstar",
+      "when": 1798070073628,
+      "tag": "0578_strong_steel_serpent",
+      "breakpoints": true
+    },
+    {
+      "idx": 579,
+      "version": "7",
+      "when": 1798074197946,
+      "tag": "0579_round_northstar",
       "breakpoints": true
     }
   ]
