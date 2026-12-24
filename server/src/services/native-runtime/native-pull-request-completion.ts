@@ -12,6 +12,9 @@ import { LOW_TRUST_PR_BRANCH_PREFIX } from "./propose-pull-request-safety.js";
 
 export class NativePullRequestCompletionError extends Error {}
 
+const MAX_VERIFIABLE_PULL_REQUESTS = 100;
+const VERIFY_PULL_REQUEST_CONCURRENCY = 10;
+
 type Binding = { companyId: string; issueId: string; runId: string; lockSources?: boolean };
 
 function record(value: unknown): Record<string, unknown> {
@@ -103,9 +106,9 @@ export async function nativePullRequestCompletionReferences(db: Db, binding: Bin
     createdByRunId: issueWorkProducts.createdByRunId,
   }).from(issueWorkProducts)
     .where(and(eq(issueWorkProducts.companyId, binding.companyId), eq(issueWorkProducts.issueId, binding.issueId),
-      eq(issueWorkProducts.type, "pull_request"), ne(issueWorkProducts.status, "archived"))).limit(21);
+      eq(issueWorkProducts.type, "pull_request"), ne(issueWorkProducts.status, "archived"))).limit(MAX_VERIFIABLE_PULL_REQUESTS + 1);
   const products = await (binding.lockSources ? query.for("share", { noWait: true }) : query);
-  if (products.length > 20) throw new NativePullRequestCompletionError("Too many pull request deliverables to verify. Keep the task active and verify a bounded delivery scope.");
+  if (products.length > MAX_VERIFIABLE_PULL_REQUESTS) throw new NativePullRequestCompletionError("Too many pull request deliverables to verify. Keep the task active and verify a bounded delivery scope.");
 
   const verifiedReceipts = extractVerifiedLowTrustProposalReceipts(source.resultJson);
   const originatingRunIds = Array.from(
@@ -218,7 +221,7 @@ export async function nativePullRequestCompletionReferences(db: Db, binding: Bin
       return isLowTrustProposal ? [] : values;
     }),
   ]).filter(reference => !lowTrustProposedPrKeys.has(nativePullRequestCompletionKey(reference)));
-  if (references.length > 20) throw new NativePullRequestCompletionError("Too many pull request deliverables to verify. Keep the task active and verify a bounded delivery scope.");
+  if (references.length > MAX_VERIFIABLE_PULL_REQUESTS) throw new NativePullRequestCompletionError("Too many pull request deliverables to verify. Keep the task active and verify a bounded delivery scope.");
   return references;
 }
 
@@ -255,10 +258,15 @@ export async function verifyNativePullRequestCompletion(db: Db, binding: Binding
   const resolve = createPullRequestMergeStateResolver(db, {
     credentialProvider: () => credential ??= resolveCompletionCredential(db, binding),
   });
-  const signal = AbortSignal.timeout(10_000);
-  const states = await Promise.all(references.map(async reference => {
-    try { return await resolve(binding.companyId, reference, signal); } catch { return "unknown"; }
-  }));
+  const states: string[] = [];
+  for (let offset = 0; offset < references.length; offset += VERIFY_PULL_REQUEST_CONCURRENCY) {
+    const batch = references.slice(offset, offset + VERIFY_PULL_REQUEST_CONCURRENCY);
+    const signal = AbortSignal.timeout(10_000);
+    const batchStates = await Promise.all(batch.map(async reference => {
+      try { return await resolve(binding.companyId, reference, signal); } catch { return "unknown"; }
+    }));
+    states.push(...batchStates);
+  }
   const pending = references.filter((_, index) => states[index] !== "merged");
   if (pending.length) throw new NativePullRequestCompletionError(
     `Task pull request deliverables have not been verified as merged: ${pending.map(nativePullRequestCompletionKey).join(", ")}. ` +
