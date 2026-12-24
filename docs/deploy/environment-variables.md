@@ -281,18 +281,32 @@ These are set automatically by the server when invoking agents:
 
 ### Host environment inheritance
 
-Local CLI adapters pass the Paperclip server's environment to the agent
-process, then apply the agent's configured `env` values on top. A variable set
-for the Paperclip server, such as `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, is
-therefore visible to local agents unless the agent's `env` overrides it.
-Paperclip does not apply a per-agent allowlist or filter to the inherited host
-environment.
+Local adapter runs inherit server environment variables differently by engine:
+
+- **CLI engine:** the agent process starts with the Paperclip server
+  environment, then applies the agent's configured `env` values on top. A
+  variable set for the Paperclip server, such as `ANTHROPIC_API_KEY` or
+  `OPENAI_API_KEY`, is visible to local agents unless the agent's `env`
+  overrides it. The CLI engine is the non-default engine for `claude_local`,
+  `codex_local`, `gemini_local`, and `kimi_local`; the Cursor, OpenCode, Grok,
+  and Pi adapters run this way.
+- **ACP engine (default for `claude_local`, `codex_local`, `gemini_local`, and
+  `kimi_local`):** local runs inherit only a fixed set of host variables. This
+  set contains common process settings (such as `PATH`, `HOME`, locale,
+  certificate, temporary-directory, and proxy variables) and the provider keys
+  for the selected agent (for example, `OPENAI_API_KEY` for Codex and
+  `ANTHROPIC_API_KEY` for Claude). Paperclip then merges the agent's explicit
+  `env` values. An arbitrary server variable is not inherited by an ACP run; set
+  custom variables in the agent's `env`.
+
+Paperclip does not provide a per-agent allowlist setting for inherited host
+variables. To limit what a local agent inherits, run the Paperclip server with a
+minimal environment, set the variable only in the agent's `env`, or move the
+agent to a sandbox or SSH target.
 
 Sandbox and SSH execution targets do not inherit the server's process
 environment. A run on one of those targets gets the environment configured for
-that agent and the runtime variables above. To limit what a local agent
-inherits, run the Paperclip server with a minimal environment or move the agent
-to a sandbox or SSH target.
+that agent and the runtime variables above.
 
 ## LLM Provider Keys (for adapters)
 
