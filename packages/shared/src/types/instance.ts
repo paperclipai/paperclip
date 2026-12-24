@@ -106,7 +106,6 @@ export interface InstanceExperimentalSettings {
   enableExperimentalFileViewer: boolean;
   /** @deprecated Compatibility key only. External objects are always enabled. */
   enableExternalObjects: boolean;
-  enableSmokeLab: boolean;
   enableBuiltInAgents: boolean;
   enableBetaSkills: boolean;
   /** @deprecated Compatibility key only. Summaries have been removed. */

@@ -9,9 +9,19 @@ import {
 } from "@paperclipai/shared";
 import { HttpError } from "../errors.js";
 import type { CloudInstanceEnv } from "./cloud-instance.js";
-import { readJsonRecord, stripOpenRouterPrefix } from "./cloud-stack-auth.js";
 
-export { readJsonRecord, stripOpenRouterPrefix };
+export function readJsonRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+export function stripOpenRouterPrefix(model: string): string {
+  const trimmed = model.trim();
+  return trimmed.startsWith("openrouter/")
+    ? trimmed.slice("openrouter/".length).trim()
+    : trimmed;
+}
 
 export class CloudTrialExhaustedError extends HttpError {
   constructor(

@@ -9718,7 +9718,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   mentions={mentionOptions}
                   conversationMode={!!issue.conversationAgentId}
                   secondaryQueriesReady={isConversationMode ? secondaryQueriesReady : true}
-                  onboardingAnalyticsUserId={conversation && session && (session.browserAnalytics || productAnalyticsActive) && issue.originKind === "onboarding_chat"
+                  onboardingAnalyticsUserId={conversation && session && productAnalyticsActive && issue.originKind === "onboarding_chat"
                     && issue.conversationUserId === session.session.userId ? session.session.userId : undefined}
                   composerPause={activePauseHold ? {
                     scope: activePauseHold.isRoot && childIssues.length === 0 ? "leaf" : "subtree",

@@ -5,8 +5,8 @@
  */
 import { vi } from "vitest";
 import type { Db } from "@paperclipai/db";
-import { MANAGED_CONFIG_ENV_KEY, parseManagedConfigEnv } from "./managed-config.js";
-import type { ApplyManagedEnvironmentsOptions } from "./managed-environments.js";
+import { MANAGED_CONFIG_ENV_KEY, parseManagedConfigEnv } from "../managed-config.js";
+import type { ApplyManagedEnvironmentsOptions } from "../managed-environments.js";
 
 export const noDb = null as unknown as Db;
 

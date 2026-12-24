@@ -168,6 +168,7 @@ describe("instance settings service", () => {
       enableNewestFirstIssueThread: true,
       enablePipelines: true,
       enableCases: true,
+      enableSmokeLab: true,
     })).toEqual({
       enableEnvironments: true,
       enableNativeRunner: true,
@@ -201,7 +202,6 @@ describe("instance settings service", () => {
       enableClassicTaskInterface: false,
       enableLegacyComposerSubmit: false,
       enableExternalObjects: true,
-      enableSmokeLab: false,
       enableCloudTrialInference: false,
       enableIssuePlanDecompositions: true,
       enableExperimentalFileViewer: true,
@@ -301,14 +301,6 @@ describe("instance settings service", () => {
       normalizeExperimentalSettings({ enableSimplifiedEnglishInteractions: true })
         .enableSimplifiedEnglishInteractions,
     ).toBe(true);
-  });
-
-  it("defaults enableSmokeLab to false for empty and legacy stored settings", () => {
-    expect(normalizeExperimentalSettings(undefined).enableSmokeLab).toBe(false);
-    expect(normalizeExperimentalSettings({}).enableSmokeLab).toBe(false);
-    expect(
-      normalizeExperimentalSettings({ enableExternalObjects: true }).enableSmokeLab,
-    ).toBe(false);
   });
 
   it("defaults enableServerInfoDebugView to false for empty and legacy stored settings", () => {
