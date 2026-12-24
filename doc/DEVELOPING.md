@@ -747,7 +747,7 @@ pnpm paperclipai issue list
 pnpm paperclipai dashboard get
 ```
 
-See full command reference in `doc/CLI.md`.
+See full command reference in [doc/CLI.md](CLI.md).
 
 ## More documentation
 
