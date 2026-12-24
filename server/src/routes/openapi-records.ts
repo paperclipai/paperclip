@@ -5,6 +5,7 @@ import {
   createRecordColumnSchema,
   createRecordDatabaseSchema,
   createRecordViewSchema,
+  exportRecordDatabaseSchema,
   linkRecordIssueSchema,
   listRecordDocumentRevisionsQuerySchema,
   listRecordHistoryQuerySchema,
@@ -164,6 +165,14 @@ export function registerRecordOpenApiRoutes(
       description: `${RECORD_DB_DISAMBIGUATION} Updates database name, slash-path, instructions, natural key columns (recomputing active record naturalKeyHash values), accessMode, or archive state. ${DB_REF_GUIDANCE}`,
       statuses: [200],
       body: updateRecordDatabaseSchema,
+    },
+    {
+      method: "post",
+      path: "/api/companies/{companyId}/record-databases/{dbRef}/export",
+      summary: "Export a record database as Markdown & CSV ZIP, CSV, or JSON",
+      description: `${RECORD_DB_DISAMBIGUATION} Downloads a record database as a Notion-style Markdown & CSV ZIP archive (with optional attachments), a UTF-8 CSV file, or structured JSON, respecting database read permissions and optional current-view filters, sorts, and visible columns. ${DB_REF_GUIDANCE}`,
+      statuses: [200],
+      body: exportRecordDatabaseSchema,
     },
     {
       method: "post",

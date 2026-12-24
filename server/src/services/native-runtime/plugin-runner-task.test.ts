@@ -8,6 +8,7 @@ import {
   createPluginRunnerTaskOwner,
   verifyPluginRunnerTaskReattachment,
 } from "./plugin-runner-task.js";
+import { retireResumedPluginRunnerTask } from "./plugin-runner-task-retirement.js";
 import { readSettledPluginRunnerTaskExitState } from "./predecessor-retirement.js";
 import { NativeExecutionContext } from "./native-execution-context.js";
 import { RemoteRunnerRecoveryError, readRemoteRunnerRecoveryError } from "./remote-runner-recovery-diagnostics.js";
@@ -610,6 +611,91 @@ describe("plugin native Runner ownership", () => {
       await registration.release().catch(() => undefined);
     }
   });
+
+  it.each([
+    { sessionStateAvailable: false, expectReadState: false, identityMismatch: false },
+    { sessionStateAvailable: true, expectReadState: true, identityMismatch: false },
+    { sessionStateAvailable: true, expectReadState: false, identityMismatch: true },
+  ] as const)(
+    "captures bounded status and redacted durable state diagnostics in completion stderr on unexpected post-auth stop (sessionStateAvailable=$sessionStateAvailable, identityMismatch=$identityMismatch)",
+    async ({ sessionStateAvailable, expectReadState, identityMismatch }) => {
+      const actualOutbound = await vi.importActual<typeof import("../../realtime/runner-prp-outbound.js")>("../../realtime/runner-prp-outbound.js");
+      const { task } = provider();
+      const perform = task.getMockImplementation()!;
+      let crashed = false;
+      task.mockImplementation(async operation => {
+        if (operation.kind === "status" && crashed) {
+          return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable };
+        }
+        if (operation.kind === "read_state" && crashed) {
+          return {
+            kind: "state",
+            taskId: "task",
+            state: {
+              schema: "paperclip.runner.durable.state.v1",
+              ...launchSpec().nativeRunner!.identity,
+              ...(identityMismatch ? { runId: "foreign-run-id" } : {}),
+              lifecycle: "failed",
+              recoverableFailure: identityMismatch ? "foreign_failure" : "transport_reconnect_grace_exceeded",
+              diagnostics: [identityMismatch ? "foreign-diagnostic" : "runnerd panicked: Authorization: Bearer secret-token-value"],
+              outbox: [],
+            },
+          };
+        }
+        return perform(operation);
+      });
+      const createdSockets: FakeSocket[] = [];
+      sockets.create = () => {
+        const socket = new FakeSocket();
+        createdSockets.push(socket);
+        queueMicrotask(() => {
+          if (socket.readyState !== WebSocket.CONNECTING) return;
+          socket.readyState = WebSocket.OPEN;
+          socket.emit("open");
+        });
+        return socket;
+      };
+      let allowAuth = true;
+      const authority = {
+        connectionLeaseFailure: null,
+        attachWireConnection: vi.fn(() => {
+          const authenticated = allowAuth;
+          return { isAuthenticated: () => authenticated };
+        }),
+      };
+      ingress.connect.mockReset().mockImplementation((options: any) => actualOutbound.connectRunnerPrpIngress(options));
+      const owner = createPluginRunnerTaskOwner({ taskId: "task", projectAuthCheckVersion: 1, task, projectIds: [], harness: "antigravity", pollMs: 1 });
+      await prepare(owner, launchRequirements("antigravity"));
+      const registration = await owner.registration(authority as never, "run");
+      void registration.failure.catch(() => undefined);
+      try {
+        const handle = owner.launcher(launchSpec());
+        registration.activate();
+        await registration.ready();
+        crashed = true;
+        allowAuth = false;
+        createdSockets[0]!.terminate();
+        const result = await handle.completion;
+        expect(result.code).toBe(1);
+        expect(result.stderr).toContain("phase=failed");
+        expect(result.stderr).toContain("exitCode=1");
+        expect(result.stderr).toContain(`sessionStateAvailable=${sessionStateAvailable}`);
+        if (identityMismatch) {
+          expect(result.stderr).toContain("durableState=identity_mismatch");
+          expect(result.stderr).not.toContain("foreign_failure");
+          expect(result.stderr).not.toContain("foreign-diagnostic");
+        } else if (expectReadState) {
+          expect(result.stderr).toContain("lifecycle=failed");
+          expect(result.stderr).toContain("transport_reconnect_grace_exceeded");
+          expect(result.stderr).toContain("runnerd panicked:");
+          expect(result.stderr).not.toContain("secret-token-value");
+        }
+      } finally {
+        sockets.create = null;
+        await registration.release().catch(() => undefined);
+      }
+    },
+  );
   it("sends Stop only once when an aborted execution context is later checkpointed", async () => {
     const context = new NativeExecutionContext({ binding: { companyId: "company", agentId: "agent", runId: "run" } } as never, 1_000);
     const { task } = provider();
@@ -2623,5 +2709,176 @@ describe("sendStopOnce retry behavior", () => {
       timerDelays.onDelay = null;
       timerDelays.capture = null;
     }
+  });
+
+  it("routes stop, status, and complete through a same-task retirement transport while preserving predecessor credentials and state reads", async () => {
+    const { task: predecessorTask } = provider();
+    const predecessorPerform = predecessorTask.getMockImplementation()!;
+    predecessorTask.mockImplementation(async operation => {
+      if (operation.kind === "stop") throw retryableStopError();
+      if (operation.kind === "credentials") {
+        return { kind: "credentials", taskId: "task", credential: { type: "auth-file", provider: "codex", content: "{\"rotated\":true}" } };
+      }
+      return predecessorPerform(operation);
+    });
+    let successorStopped = false;
+    const successorTask = vi.fn(async (rawOperation: unknown, options?: { expectedTaskId?: string }) => {
+      const operation = rawOperation as { kind: string };
+      expect(options).toEqual({ expectedTaskId: "task" });
+      if (operation.kind === "stop") {
+        successorStopped = true;
+        return { kind: "accepted", taskId: "task" };
+      }
+      if (operation.kind === "status") {
+        return { kind: "status", taskId: "task", phase: successorStopped ? "completed" : "running", exitCode: 0, executionStopped: successorStopped, sessionStateAvailable: true };
+      }
+      if (operation.kind === "complete") {
+        return { kind: "accepted", taskId: "task" };
+      }
+      throw new Error(`Unexpected successor retirement operation: ${operation.kind}`);
+    });
+    const onCredentials = vi.fn(async () => undefined);
+    const onSessionRetained = vi.fn(async () => undefined);
+    ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectAuthCheckVersion: 1,
+      task: predecessorTask,
+      projectIds: [],
+      harness: "codex",
+      warmTaskVersion: 1,
+      accountIdentity: "account",
+      onCredentials,
+      onSessionRetained,
+      pollMs: 1,
+    });
+    await prepare(owner);
+    const registration = await owner.registration({} as never, "run");
+    const spec = launchSpec();
+    spec.nativeRunner!.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 300_000 };
+    const handle = owner.launcher(spec);
+    registration.activate();
+    await registration.ready();
+    await registration.release();
+
+    await owner.withSameTaskRetirementTransport({ taskId: "task", task: successorTask }, async () => {
+      await registration.checkpoint("settled");
+    });
+    await handle.completion;
+
+    expect(owner.isRetired()).toBe(true);
+    expect(successorTask.mock.calls.map(([op]) => (op as { kind: string }).kind)).toEqual(["stop", "status", "complete"]);
+    expect(predecessorTask.mock.calls.filter(([op]) => op.kind === "stop")).toHaveLength(0);
+    expect(predecessorTask.mock.calls.filter(([op]) => op.kind === "complete")).toHaveLength(0);
+    expect(predecessorTask.mock.calls.filter(([op]) => op.kind === "credentials")).toHaveLength(1);
+    expect(predecessorTask.mock.calls.filter(([op]) => op.kind === "read_state")).toHaveLength(1);
+    expect(onCredentials).toHaveBeenCalledWith({ type: "auth-file", provider: "codex", content: "{\"rotated\":true}" });
+    expect(onSessionRetained).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses to substitute a retirement transport whose taskId does not match the owner's taskId", async () => {
+    const { task: predecessorTask } = provider();
+    const successorTask = vi.fn(async () => ({ kind: "accepted", taskId: "other-task" }));
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task-1",
+      projectAuthCheckVersion: 1,
+      task: predecessorTask,
+      projectIds: [],
+      harness: "codex",
+      warmTaskVersion: 1,
+      pollMs: 1,
+    });
+
+    await expect(
+      owner.withSameTaskRetirementTransport({ taskId: "task-2", task: successorTask }, async () => "unreachable"),
+    ).rejects.toThrow("Plugin Runner physical task mismatch");
+    expect(successorTask).not.toHaveBeenCalled();
+  });
+});
+
+describe("retireResumedPluginRunnerTask", () => {
+  it("stops, polls status until executionStopped is true, and completes", async () => {
+    const ops: string[] = [];
+    let statusCalls = 0;
+    const task = vi.fn(async (op: unknown, opts?: { expectedTaskId?: string }) => {
+      expect(opts).toEqual({ expectedTaskId: "task-1" });
+      const kind = (op as { kind: string }).kind;
+      ops.push(kind);
+      if (kind === "status") {
+        statusCalls += 1;
+        return {
+          kind: "status",
+          taskId: "task-1",
+          phase: statusCalls < 2 ? "running" : "failed",
+          ...(statusCalls >= 2 ? { exitCode: 1 } : {}),
+          executionStopped: statusCalls >= 2,
+          sessionStateAvailable: true,
+        };
+      }
+      return { kind: "accepted", taskId: "task-1" };
+    });
+
+    await expect(
+      retireResumedPluginRunnerTask(task, {
+        expectedTaskId: "task-1",
+        requireRetainedSession: true,
+        pollMs: 1,
+        stopTimeoutMs: 500,
+      }),
+    ).resolves.toBe(true);
+    expect(ops).toEqual(["stop", "status", "status", "complete"]);
+  });
+
+  it("throws when executionStopped stays false past the deadline without completing", async () => {
+    const ops: string[] = [];
+    const task = vi.fn(async (op: unknown) => {
+      const kind = (op as { kind: string }).kind;
+      ops.push(kind);
+      if (kind === "status") {
+        return { kind: "status", taskId: "task-1", phase: "running", executionStopped: false, sessionStateAvailable: true };
+      }
+      return { kind: "accepted", taskId: "task-1" };
+    });
+
+    await expect(
+      retireResumedPluginRunnerTask(task, { expectedTaskId: "task-1", pollMs: 1, stopTimeoutMs: 5 }),
+    ).rejects.toThrow("Plugin Runner termination is unconfirmed; reconcile the saved task");
+    expect(ops).not.toContain("complete");
+  });
+
+  it("throws when requireRetainedSession is true and sessionStateAvailable is false without completing", async () => {
+    const ops: string[] = [];
+    const task = vi.fn(async (op: unknown) => {
+      const kind = (op as { kind: string }).kind;
+      ops.push(kind);
+      if (kind === "status") {
+        return { kind: "status", taskId: "task-1", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: false };
+      }
+      return { kind: "accepted", taskId: "task-1" };
+    });
+
+    await expect(
+      retireResumedPluginRunnerTask(task, { expectedTaskId: "task-1", requireRetainedSession: true, pollMs: 1 }),
+    ).rejects.toThrow("Plugin Runner retained session state is unavailable after stop");
+    expect(ops).toEqual(["stop", "status"]);
+  });
+
+  it("returns false and skips complete when aborted during polling", async () => {
+    const ac = new AbortController();
+    const ops: string[] = [];
+    const task = vi.fn(async (op: unknown) => {
+      const kind = (op as { kind: string }).kind;
+      ops.push(kind);
+      if (kind === "status") {
+        ac.abort();
+        return { kind: "status", taskId: "task-1", phase: "running", executionStopped: false, sessionStateAvailable: true };
+      }
+      return { kind: "accepted", taskId: "task-1" };
+    });
+
+    await expect(
+      retireResumedPluginRunnerTask(task, { expectedTaskId: "task-1", signal: ac.signal, pollMs: 1, stopTimeoutMs: 500 }),
+    ).resolves.toBe(false);
+    expect(ops).toEqual(["stop", "status"]);
   });
 });

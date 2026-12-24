@@ -12,6 +12,7 @@ import {
   RecordOptionBadge,
 } from "@/components/records/RecordPrimitives";
 import { cn } from "@/lib/utils";
+import { ChatRecordRowThumbnail } from "./ChatRecordMediaPreview";
 import type {
   ChatRecordDatabaseRef,
   ChatRecordTableColumn,
@@ -144,20 +145,28 @@ export function CompactRecordTable({
             );
           return (
             <li key={row.id} className="space-y-1.5 px-3 py-2.5 text-xs">
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-                  <Link
-                    to={row.href}
-                    onClick={(event) =>
-                      takeTaskRecordPanelClick(event, openRecordInPanel, row.id, row.title)
-                    }
-                    className="break-words text-sm font-medium leading-snug text-foreground underline decoration-border underline-offset-4 transition-colors hover:decoration-foreground"
-                  >
-                    {row.title}
-                  </Link>
-                  {showMutationBadge ? (
-                    <ChatRecordMutationBadge mutation={row.mutation} />
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  {row.media ? (
+                    <ChatRecordRowThumbnail
+                      media={row.media}
+                      recordTitle={row.title}
+                    />
                   ) : null}
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                    <Link
+                      to={row.href}
+                      onClick={(event) =>
+                        takeTaskRecordPanelClick(event, openRecordInPanel, row.id, row.title)
+                      }
+                      className="break-words text-sm font-medium leading-snug text-foreground underline decoration-border underline-offset-4 transition-colors hover:decoration-foreground"
+                    >
+                      {row.title}
+                    </Link>
+                    {showMutationBadge ? (
+                      <ChatRecordMutationBadge mutation={row.mutation} />
+                    ) : null}
+                  </div>
                 </div>
                 {row.status ? (
                   <RecordOptionBadge option={row.status} />
@@ -235,19 +244,27 @@ export function CompactRecordTable({
             {rows.map((row) => (
               <tr key={row.id} className="transition-colors hover:bg-muted/30">
                 <td className="max-w-72 py-2.5 pl-4 pr-3">
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <Link
-                      to={row.href}
-                      onClick={(event) =>
-                        takeTaskRecordPanelClick(event, openRecordInPanel, row.id, row.title)
-                      }
-                      className="truncate font-medium text-foreground underline decoration-border underline-offset-4 transition-colors hover:decoration-foreground"
-                    >
-                      {row.title}
-                    </Link>
-                    {showMutationBadge ? (
-                      <ChatRecordMutationBadge mutation={row.mutation} />
+                  <div className="flex min-w-0 items-center gap-2">
+                    {row.media ? (
+                      <ChatRecordRowThumbnail
+                        media={row.media}
+                        recordTitle={row.title}
+                      />
                     ) : null}
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                      <Link
+                        to={row.href}
+                        onClick={(event) =>
+                          takeTaskRecordPanelClick(event, openRecordInPanel, row.id, row.title)
+                        }
+                        className="truncate font-medium text-foreground underline decoration-border underline-offset-4 transition-colors hover:decoration-foreground"
+                      >
+                        {row.title}
+                      </Link>
+                      {showMutationBadge ? (
+                        <ChatRecordMutationBadge mutation={row.mutation} />
+                      ) : null}
+                    </div>
                   </div>
                 </td>
                 <td className="px-2.5 py-2.5">

@@ -37,6 +37,7 @@ export interface PrewarmPluginEnvironmentInput {
   userId: string;
   source: string;
   projectId: string | null;
+  issueId?: string | null;
   timeoutMs: number;
   signal: AbortSignal;
   standbyLeaseRegistry?: PrewarmStandbyLeaseRegistry;
@@ -52,21 +53,27 @@ export async function prewarmPluginEnvironment(input: PrewarmPluginEnvironmentIn
   const { db, workerManager, environmentsSvc, selectedEnvironmentForConfig, agent, timeoutMs } = input;
   const envId = selectedEnvironmentForConfig.id;
   const envConfig = selectedEnvironmentForConfig.config as unknown as PluginEnvironmentConfig;
-  const candidateLeases = await environmentsSvc.listLeases(envId, {
-    companyId: agent.companyId,
-    leasePolicy: "reuse_by_environment",
-    agentId: agent.id,
-    excludeKeptAfterReplacement: true,
-  });
+  const targetIssueId = input.issueId?.trim().toLowerCase() || null;
+  const candidateLeases = targetIssueId
+    ? await environmentsSvc.listLeases(envId, {
+        companyId: agent.companyId,
+        leasePolicy: "reuse_by_environment",
+        agentId: agent.id,
+        excludeKeptAfterReplacement: true,
+      })
+    : [];
   const reusableLease =
-    candidateLeases.find(
-      (lease) =>
-        lease.status === "retained" &&
-        lease.leasePolicy === "reuse_by_environment" &&
-        lease.metadata?.agentId === agent.id &&
-        Boolean(lease.providerLeaseId) &&
-        !abandonedWorkspaceFilesParked(lease),
-    ) ?? null;
+    (targetIssueId
+      ? candidateLeases.find(
+          (lease) =>
+            lease.issueId?.toLowerCase() === targetIssueId &&
+            lease.status === "retained" &&
+            lease.leasePolicy === "reuse_by_environment" &&
+            lease.metadata?.agentId === agent.id &&
+            Boolean(lease.providerLeaseId) &&
+            !abandonedWorkspaceFilesParked(lease),
+        )
+      : null) ?? null;
 
   if (input.signal.aborted) return;
   const standbyRegistry = input.standbyLeaseRegistry ?? defaultPrewarmStandbyLeaseRegistry;

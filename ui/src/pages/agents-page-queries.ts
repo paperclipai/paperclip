@@ -37,31 +37,22 @@ export function useAgentsPageQueries(
   });
 
   const experimental = experimentalSettingsQuery.data ?? cachedInstanceSettings?.experimental;
-  const experimentalStatus: InstanceDefaultEnvironmentStatus =
-    !selectedCompanyId || experimental !== undefined
-      ? "resolved"
-      : experimentalSettingsQuery.status === "error"
-        ? "error"
-        : "loading";
   const builtInAgentsEnabled = experimental?.enableBuiltInAgents === true;
-  const environmentsEnabled = experimental?.enableEnvironments === true;
 
   const instanceSettingsQuery = useQuery({
     queryKey: queryKeys.instance.settings,
     queryFn: () => instanceSettingsApi.get(),
-    enabled: !!selectedCompanyId && environmentsEnabled,
+    enabled: !!selectedCompanyId,
     staleTime: AGENTS_PAGE_METADATA_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });
   const resolvedInstanceSettings = instanceSettingsQuery.data ?? cachedInstanceSettings;
   const instanceDefaultEnvironmentStatus: InstanceDefaultEnvironmentStatus =
-    experimentalStatus !== "resolved"
-      ? experimentalStatus
-      : !environmentsEnabled || resolvedInstanceSettings !== undefined
-        ? "resolved"
-        : instanceSettingsQuery.status === "error"
-          ? "error"
-          : "loading";
+    !selectedCompanyId || resolvedInstanceSettings !== undefined
+      ? "resolved"
+      : instanceSettingsQuery.status === "error"
+        ? "error"
+        : "loading";
 
   const { data: builtInAgents } = useQuery({
     queryKey: queryKeys.builtInAgents.list(selectedCompanyId!),
@@ -85,14 +76,12 @@ export function useAgentsPageQueries(
   });
   const orgTree = orgTreeQuery.data;
 
-  const { data: environments } = useQuery(
-    companyEnvironmentsQuery(selectedCompanyId, { enabled: environmentsEnabled }),
-  );
+  const { data: environments } = useQuery(companyEnvironmentsQuery(selectedCompanyId));
 
   const { data: environmentCapabilities } = useQuery({
     queryKey: queryKeys.environments.capabilities(selectedCompanyId!),
     queryFn: () => environmentsApi.capabilities(selectedCompanyId!),
-    enabled: !!selectedCompanyId && environmentsEnabled,
+    enabled: !!selectedCompanyId,
     staleTime: AGENTS_PAGE_METADATA_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });
@@ -100,7 +89,7 @@ export function useAgentsPageQueries(
   const { data: runs } = useCompanyLiveRunsQuery(selectedCompanyId);
 
   return {
-    agentsQuery, orgTreeQuery, builtInAgentsEnabled, builtInAgents, environmentsEnabled, environments,
+    agentsQuery, orgTreeQuery, builtInAgentsEnabled, builtInAgents, environments,
     environmentCapabilities, orgTree, runs, instanceDefaultEnvironmentStatus,
     instanceDefaultEnvironmentId: resolvedInstanceSettings?.defaultEnvironmentId ?? null,
   };

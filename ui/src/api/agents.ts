@@ -114,6 +114,7 @@ export interface AgentPrewarmRequest {
   mode?: AgentPrewarmMode;
   previousAgentId?: string;
   projectId?: string | null;
+  issueId?: string | null;
   mentionedSkillKeys?: string[];
 }
 

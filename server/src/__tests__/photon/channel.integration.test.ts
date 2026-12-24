@@ -7,12 +7,6 @@ import { photonCoverageFingerprint } from "../../services/chat-channels/imessage
 import { readIdleIncomingWakeProof } from "../../services/idle-incoming-wake.js";
 import type { VerifiedIdleCapabilities } from "../../services/idle-incoming-wake-capability.js";
 import { verifyCloudControlAssertion, CLOUD_CONTROL_AUDIENCE, CLOUD_CONTROL_JWS_TYPE, CLOUD_RUNTIME_IDENTITY_ISSUER } from "../../services/cloud-runtime-identity.js";
-import express from "express";
-import request from "supertest";
-import { createServer, type Server } from "node:http";
-import { toolAccessRoutes } from "../../routes/tool-access.js";
-import { errorHandler } from "../../middleware/error-handler.js";
-import { loadPaperclipCloudConnectorIdentity } from "../../services/paperclip-cloud-connector-enrollment.js";
 import { externalConversationSettlementWork } from "../../services/external-conversation-settlement-work.js";
 import { nativeStatusReassessmentWork } from "../../services/native-runtime/native-status-reassessment-work.js";
 import { nativeReviewResponseWork } from "../../services/native-runtime/native-review-response-work.js";
@@ -90,7 +84,8 @@ import { PhotonChatAdapter } from "../../services/photon/adapter.js";
 import { PhotonReceiver } from "../../services/photon/receiver.js";
 import { PhotonCloudClient, PhotonError } from "../../services/photon/cloud.js";
 import { photonFixture, photonEvent as livePhotonEvent, photonChat, stream } from "./fixture.js";
-import * as cloudConnectors from "../../services/paperclip-cloud-connector.js";
+import * as webhookBrokerPlugin from "../../services/webhook-broker-plugin.js";
+import type { WebhookBrokerConnector } from "../../services/webhook-broker-plugin.js";
 import * as photonExternalRuntime from "../../services/chat-channels/imessage-photon/external-runtime.js";
 import * as photonOwnedClients from "../../services/photon/owned-client.js";
 import { PHOTON_EXTERNAL_STATE, photonStateFor } from "../../services/chat-channels/imessage-photon/external-store.js";
@@ -330,10 +325,14 @@ describe("iMessage Photon channel control plane", () => {
       await service.processPendingDeliveries();
     };
     const link = async (address = "+15555550101", person = userId) => {
-      const principal = (await service.listPrincipals(endpoint.id)).find(
-        (entry) => entry.externalLabel === address,
-      )!;
-      expect(principal).toBeDefined();
+      const principal = await vi.waitFor(async () => {
+        const found = (await service.listPrincipals(endpoint.id)).find(
+          (entry) => entry.externalLabel === address,
+        );
+        if (!found) await service.processPendingDeliveries();
+        expect(found).toBeDefined();
+        return found!;
+      }, { timeout: 10_000, interval: 250 });
       const intent = await service.createLinkIntent(
         endpoint.id,
         principal.principalId,
@@ -718,332 +717,6 @@ describe("iMessage Photon channel control plane", () => {
     expect(secretSafe).not.toContain("private-line-token");
     expect(secretSafe).not.toContain('"projectSecret"');
   }, 30_000);
-  async function onlinePhotonEnrollment(activityFails = false, reEnrollment = false, lateConfigLoss = false) {
-    const home = await mkdtemp(path.join(tmpdir(), "photon-online-enrollment-"));
-    const keys = ["PAPERCLIP_HOME", "PAPERCLIP_CONFIG", "PAPERCLIP_INSTANCE_ID", "PAPERCLIP_PUBLIC_URL",
-      "PAPERCLIP_AUTH_PUBLIC_BASE_URL", "BETTER_AUTH_URL", "BETTER_AUTH_BASE_URL",
-      "PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID", "PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY",
-      "PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY", "PAPERCLIP_CLOUD_CONNECTOR_BASE_URL", "PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT",
-      "PAPERCLIP_ID_CONNECTOR_INSTANCE_ID", "PAPERCLIP_ID_CONNECTOR_SIGN_PRIVATE_KEY", "PAPERCLIP_ID_CONNECTOR_SEAL_PRIVATE_KEY",
-      "PAPERCLIP_ID_CONNECTOR_BASE_URL", "PAPERCLIP_ID_CONNECTOR_ENVIRONMENT"];
-    const previous = new Map(keys.map(key => [key, process.env[key]]));
-    for (const key of keys) delete process.env[key];
-    process.env.PAPERCLIP_HOME = home;
-    process.env.PAPERCLIP_CONFIG = path.join(home, "config.json");
-    process.env.PAPERCLIP_INSTANCE_ID = "online-enrollment";
-    process.env.PAPERCLIP_PUBLIC_URL = "https://paperclip.example";
-    process.env.PAPERCLIP_CLOUD_CONNECTOR_BASE_URL = "https://cloud.example";
-    process.env.PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT = "test";
-    let t: Awaited<ReturnType<typeof setup>> | undefined;
-    let coordinator: ReturnType<typeof createDeliveryWorkCoordinator> | undefined;
-    let eventWorker: ReturnType<typeof registerGitHubConnectionEventWork> | undefined;
-    let server: Server | undefined;
-    const trigger = `photon_enrollment_activity_${randomUUID().replaceAll("-", "")}`;
-    let installedTrigger = false;
-    let primary: { error: unknown } | undefined;
-    try {
-      expect(loadPaperclipCloudConnectorIdentity()).toBeNull();
-      expect(cloudConnectors.paperclipCloudConnectorConfigFromEnv()).toBeNull();
-      const brokerOperations: Record<string, unknown>[] = [];
-      const negotiations: { subject: string; companyId: string }[] = [];
-      const transport: typeof fetch = async (input, init) => {
-        const url = new URL(input instanceof Request ? input.url : String(input));
-        expect(url.origin).toBe("https://cloud.example");
-        if (url.pathname === "/v1/connector/enrollments") {
-          const body = JSON.parse(String(init?.body));
-          expect(body.origin).toBe("https://paperclip.example");
-          expect(body.returnUri).toBe("https://paperclip.example/api/tools/oauth/cloud-connector/enrollment-callback");
-          return Response.json({ enrollmentId: "online-case", verificationUrl: "https://cloud.example/connections/enroll?id=online-case",
-            expiresAt: new Date(Date.now() + 60_000).toISOString() }, { status: 201 });
-        }
-        const identity = loadPaperclipCloudConnectorIdentity();
-        if (!identity) throw new Error("Normal enrollment identity absent at controlled Cloud boundary");
-        const body = JSON.parse(String(init?.body));
-        const [header, payload, signature] = String(body.request).split(".");
-        const publicKey = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: identity.signPublicKey }, format: "jwk" });
-        expect(verify(null, Buffer.from(`${header}.${payload}`), publicKey, Buffer.from(signature, "base64url"))).toBe(true);
-        const claims = JSON.parse(Buffer.from(payload, "base64url").toString());
-        expect(claims).toMatchObject({ iss: identity.instanceId, env: "test", aud: url.toString() });
-        if (url.pathname === "/v1/connector/enrollment-claims") {
-          expect(claims.op).toBe("enroll");
-          expect(body).toMatchObject({ enrollmentId: "online-case", approvalCode: "controlled-approval" });
-          return Response.json({ id: identity.instanceId, environment: "test", origins: ["https://paperclip.example"] });
-        }
-        if (url.pathname === "/v1/connector/events/lease") {
-          expect(claims.ewv).toBe(1);
-          expect(typeof claims.sub).toBe("string"); expect(typeof claims.cid).toBe("string");
-          negotiations.push({ subject: claims.sub, companyId: claims.cid });
-          return Response.json({ events: [], eventWakeVersion: 1 });
-        }
-        if (url.pathname === "/v1/connector/instance-status")
-          return Response.json({ active: true, status: "active", profiles: [], photonReceiver: { version: 1 } });
-        throw new Error("Unexpected controlled normal Cloud request");
-      };
-      vi.spyOn(globalThis, "fetch").mockImplementation(transport);
-      let retirementRequested = false;
-      const createConnector = cloudConnectors.createPaperclipCloudConnector;
-      vi.spyOn(cloudConnectors, "createPaperclipCloudConnector").mockImplementation(input => {
-        const connector = createConnector({ ...input, request: transport });
-        vi.spyOn(connector, "photonReceiverOperation").mockImplementation(async ({ operation }) => {
-          if (!t) throw new Error("Unexpected normal broker operation");
-          const saved = readPhotonExternalState(await photonStateFor(db, { companyId: t.companyId, endpointId: t.endpoint.id }).read(PHOTON_EXTERNAL_STATE));
-          if (!saved) throw new Error("Normal handoff intent absent before broker invocation");
-          expect(saved.identity.subject).toBe(t.userId);
-          expect(input.config.instanceId).toBe(loadPaperclipCloudConnectorIdentity()?.instanceId);
-          brokerOperations.push(structuredClone(operation));
-          if (operation.kind === "enroll") return { binding: saved.binding };
-          expect(operation.binding).toEqual(saved.binding);
-          if (operation.kind === "retire") { retirementRequested = true; return { binding: saved.binding }; }
-          if (operation.kind === "status") return { binding: saved.binding, handoffId: saved.handoffId,
-            phase: retirementRequested ? "retired" : "active" };
-          throw new Error("Unexpected controlled exact-owner retirement operation");
-        });
-        return connector;
-      });
-      t = await setup(); await t.start(); await t.qualify();
-      const localRuntime = t.service.runtime.get(t.endpoint.id);
-      expect(localRuntime).not.toBeNull();
-      const [originalLease] = await db.select().from(chatEndpointLeases).where(and(
-        eq(chatEndpointLeases.endpointId, t.endpoint.id), eq(chatEndpointLeases.leaseKey, "photon_receiver_runtime")));
-      if (!originalLease) throw new Error("Normal existing local Runtime lease is absent");
-      const [before] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, t.endpoint.id));
-      const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, t.endpoint.connectionId));
-      expect(before.status).toBe("active");
-      expect(Reflect.get(before.setup, "photonExternalSubject"), "normal configuration retains its authorized subject without Cloud").toBe(t.userId);
-      const state = photonStateFor(db, { companyId: t.companyId, endpointId: t.endpoint.id });
-      expect(readPhotonExternalState(await state.read(PHOTON_EXTERNAL_STATE))).toBeNull();
-      const errors: unknown[] = [];
-      coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
-      coordinators.push(coordinator);
-      const eventService = githubConnectionEventService(db);
-      eventWorker = registerGitHubConnectionEventWork(db, coordinator, eventService, () => true);
-      connectionEventWorkers.push(eventWorker);
-      const receiverWorker = t.service.registerReceiverWork(coordinator, () => true);
-      await Promise.all([eventWorker.ready, receiverWorker.ready]);
-      await vi.waitFor(() => expect(coordinator?.nextWakeAt()).toBeNull(), { timeout: 5000 });
-      expect(t.service.runtime.get(t.endpoint.id)).toBe(localRuntime);
-      expect(errors).toEqual([]); expect(negotiations).toEqual([]); expect(brokerOperations).toEqual([]);
-      const app = express(); app.use(express.json());
-      const userId = t.userId, companyId = t.companyId;
-      app.use((req, _res, next) => {
-        req.actor = { type: "board", source: "session", userId, companyIds: [companyId],
-          memberships: [{ companyId, membershipRole: "operator", status: "active" }], isInstanceAdmin: true };
-        next();
-      });
-      app.use("/api", toolAccessRoutes(db, { deploymentMode: "local_trusted", deploymentExposure: "private",
-        authPublicBaseUrl: "https://paperclip.example", paperclipCloudConnector: null }));
-      app.use(errorHandler);
-      const listener = createServer(app); server = listener;
-      await new Promise<void>((resolve, reject) => { listener.once("error", reject); listener.listen(0, "127.0.0.1", resolve); });
-      await request(listener).post("/api/tools/oauth/cloud-connector/enrollment").set("Connection", "close")
-        .send({ companyId }).expect(201);
-      const pending = loadPaperclipCloudConnectorIdentity();
-      if (!pending?.pending) throw new Error("Normal public enrollment did not save its pending owner");
-      expect(pending.status).toBe("pending");
-      expect(pending.pending).toMatchObject({ companyId, initiatedBy: `user:${userId}` });
-      await request(listener).get("/api/tools/oauth/cloud-connector/enrollment-callback").set("Connection", "close")
-        .query({ enrollment_id: "online-case", approval_code: "controlled-approval", state: "wrong-state" }).expect(400);
-      expect(cloudConnectors.paperclipCloudConnectorConfigFromEnv()).toBeNull();
-      expect(brokerOperations).toEqual([]);
-      if (activityFails) {
-        // Actual SQL write rollback after successful file enrollment. The fault
-        // is scoped to this company/action; no other lifecycle write is changed.
-        await db.execute(sql.raw(`CREATE FUNCTION ${trigger}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-          IF NEW.company_id = '${companyId}'::uuid AND NEW.action = 'paperclip_cloud_connector.enrollment_completed'
-          THEN RAISE EXCEPTION 'controlled enrollment activity rollback'; END IF; RETURN NEW; END $$`));
-        await db.execute(sql.raw(`CREATE TRIGGER ${trigger} BEFORE INSERT ON activity_log FOR EACH ROW EXECUTE FUNCTION ${trigger}()`));
-        installedTrigger = true;
-      }
-      await request(listener).get("/api/tools/oauth/cloud-connector/enrollment-callback").set("Connection", "close")
-        .query({ enrollment_id: "online-case", approval_code: "controlled-approval", state: pending.pending.returnState })
-        .expect(activityFails ? 500 : 303);
-      expect(loadPaperclipCloudConnectorIdentity()).toMatchObject({ status: "active", instanceId: pending.instanceId });
-      expect(cloudConnectors.paperclipCloudConnectorConfigFromEnv()).toMatchObject({ instanceId: pending.instanceId, environment: "test" });
-      // Only the public callback may wake the already-settled owner. No manual
-      // changed(), forced discovery, connector replacement or service restart.
-      await vi.waitFor(async () => {
-        const recovered = readPhotonExternalState(await state.read(PHOTON_EXTERNAL_STATE));
-        expect(recovered?.phase, "online enrollment must hand off the existing settled local receiver without restart").toBe("external");
-      }, { timeout: 10_000 });
-      const recovered = readPhotonExternalState(await state.read(PHOTON_EXTERNAL_STATE));
-      expect(recovered).toMatchObject({ identity: { companyId, endpointId: t.endpoint.id, connectionId: t.endpoint.connectionId,
-        runtimeGeneration: Reflect.get(before.setup, "runtimeGeneration"), subject: userId }, localClosureConfirmed: true,
-        binding: { instanceId: pending.instanceId, environment: "test" } });
-      expect(t.service.runtime.get(t.endpoint.id)).toBeNull();
-      expect(t.f.client.close).toHaveBeenCalled();
-      expect(brokerOperations).toHaveLength(1);
-      expect(negotiations.some(row => row.subject === userId && row.companyId === companyId)).toBe(true);
-      const [after] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, t.endpoint.id));
-      const [afterConnection] = await db.select().from(toolConnections).where(eq(toolConnections.id, t.endpoint.connectionId));
-      expect(after.connectionId).toBe(before.connectionId);
-      expect(Reflect.get(after.setup, "runtimeGeneration")).toBe(Reflect.get(before.setup, "runtimeGeneration"));
-      expect(Reflect.get(after.setup, "photonExternalSubject")).toBe(userId);
-      expect(afterConnection.credentialSecretRefs).toEqual(connection.credentialSecretRefs);
-      await vi.waitFor(() => expect(coordinator?.nextWakeAt()).toBeNull(), { timeout: 5000 });
-      expect(errors).toEqual([]);
-      expect(await db.select().from(chatEndpointLeases).where(and(eq(chatEndpointLeases.endpointId, t.endpoint.id),
-        eq(chatEndpointLeases.leaseKey, "photon_receiver_runtime")))).toEqual([]);
-      if (!recovered) throw new Error("Normal online handoff state is absent");
-      const ownerId = randomUUID(), generation = photonHash([ownerId, recovered.handoffId]);
-      const incomingWake = { version: 1, ownerId, generation, routes: ["photon-broker-events-v1"],
-        photonBroker: { version: 1, instanceId: pending.instanceId, generation, count: 1,
-          bindingsFingerprint: photonCoverageFingerprint([{ binding: recovered.binding, handoffId: recovered.handoffId,
-            subject: recovered.identity.subject, deliveredThrough: recovered.acceptedSequence }]) } };
-      // Controlled Cloud signing authority, verified by the normal production
-      // verifier; not a cast of parsed/unverified coverage or Cloud SDK readiness.
-      const pair = generateKeyPairSync("ed25519"), kid = randomUUID(), issued = Math.floor(Date.now() / 1000);
-      const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-      const header = encode({ alg: "EdDSA", typ: CLOUD_CONTROL_JWS_TYPE, kid });
-      const payload = encode({ v: 1, iss: CLOUD_RUNTIME_IDENTITY_ISSUER, aud: CLOUD_CONTROL_AUDIENCE,
-        sub: pending.instanceId, action: "task-drain:read", requestId: randomUUID(), iat: issued, exp: issued + 60,
-        idleCapabilities: { incomingWake } });
-      const compactJws = `${header}.${payload}.${sign(null, Buffer.from(`${header}.${payload}`), pair.privateKey).toString("base64url")}`;
-      const verified = verifyCloudControlAssertion({ compactJws, expectedAction: "task-drain:read", env: {
-        PAPERCLIP_CLOUD_STACK_ID: pending.instanceId,
-        PAPERCLIP_CLOUD_RUNTIME_IDENTITY_JWKS: JSON.stringify({ keys: [{ ...pair.publicKey.export({ format: "jwk" }), kid, use: "sig", alg: "EdDSA" }] }),
-      } }).idleCapabilities;
-      if (!verified) throw new Error("Normal signed Cloud coverage verification produced no capability");
-      const allocations = vi.spyOn(photonOwnedClients, "createOwnedPhotonClient");
-      const closeCalls = vi.mocked(t.f.client.close).mock.calls.length;
-      const retainedBeforeProof = await state.read(PHOTON_EXTERNAL_STATE);
-      await expect(db.transaction(tx => readIdleIncomingWakeProof(tx, { capabilities: verified as VerifiedIdleCapabilities,
-        ownerId, receiverOwner: db })), "normal online handoff must certify incoming wake after its exact local close")
-        .resolves.toMatchObject({ endpointIds: [t.endpoint.id], connectionIds: [connection.id] });
-      expect(recovered.localResource?.id).toBe(recovered.localResourceId);
-      expect(recovered.localResource?.closed).toBe(true);
-      expect(recovered.localResource?.leaseDigest).toBe(photonHash(originalLease.token));
-      expect(recovered.localResource?.controller).toEqual(await currentControllerProcess());
-      expect(await state.read(PHOTON_EXTERNAL_STATE)).toEqual(retainedBeforeProof);
-      expect(allocations).not.toHaveBeenCalled();
-      expect(t.f.client.close).toHaveBeenCalledTimes(closeCalls);
-      if (lateConfigLoss) {
-        const receiverStarts = vi.spyOn(PhotonReceiver.prototype, "start");
-        const rawClients: GrpcAdvancedIMessage[] = [];
-        const rawAdapters: PhotonChatAdapter[] = [];
-        const currentInitialize = PhotonChatAdapter.prototype.initialize;
-        const initialize = vi.isMockFunction(currentInitialize) ? currentInitialize.getMockImplementation() : currentInitialize;
-        if (!initialize) throw new Error("Normal controlled Photon initialize implementation is absent");
-        let entered = 0, armed = true, configurationHidden = false;
-        const originalCheckpoint = await state.read("checkpoint");
-        // Actual SDK initialization is after the normal lease/reservation and
-        // constructor/context attachment, before its final placement callback.
-        const initializing = vi.spyOn(PhotonChatAdapter.prototype, "initialize").mockImplementation(async function (this: PhotonChatAdapter, chat) {
-          if (armed) {
-            expect(allocations).toHaveBeenCalledTimes(1);
-            const allocated = allocations.mock.results.at(-1);
-            if (allocated?.type !== "return") throw new Error("Normal constructed Photon client result is absent");
-            const raw = allocated.value;
-            expect(this.client).toBe(raw);
-            expect(raw).not.toBe(t!.f.client);
-            rawClients.push(raw);
-            rawAdapters.push(this);
-            vi.spyOn(raw, "close"); // Observe the SAME normal close implementation.
-          }
-          const initialized = await initialize.call(this, chat);
-          if (!armed) return initialized;
-          expect(rawClients).toHaveLength(1);
-          expect(vi.mocked(rawClients[0].close)).toHaveBeenCalledTimes(1);
-          armed = false; entered++;
-          await request(listener).post("/api/tools/oauth/cloud-connector/enrollment").set("Connection", "close")
-            .send({ companyId }).expect(201);
-          const again = loadPaperclipCloudConnectorIdentity();
-          expect(again).toMatchObject({ status: "pending", instanceId: recovered.binding.instanceId });
-          expect(cloudConnectors.paperclipCloudConnectorConfigFromEnv()).toBeNull();
-          configurationHidden = true;
-          return initialized;
-        });
-        try {
-          const result = await t.service.reconcileProviderRuntimes();
-          expect(entered).toBe(1);
-          expect(configurationHidden, "normal public re-enrollment must hide configuration before final intake selection").toBe(true);
-          expect(receiverStarts, "late connector loss must not start local Photon intake after external custody was selected").not.toHaveBeenCalled();
-          expect(result).toMatchObject({ local: 0, failed: 1 });
-          expect(t.service.runtime.get(t.endpoint.id)).toBeNull();
-          expect(await state.read("checkpoint")).toEqual(originalCheckpoint);
-          expect(readPhotonExternalState(await state.read(PHOTON_EXTERNAL_STATE))).toMatchObject({
-            phase: "external", handoffId: recovered.handoffId, binding: recovered.binding, acceptedSequence: recovered.acceptedSequence });
-          // No new receiver owns f.client. Normal adapter disconnect instead
-          // joins the exact raw client already closed by controlled initialize.
-          expect(t.f.client.close).toHaveBeenCalledTimes(closeCalls);
-          expect(rawClients).toHaveLength(1);
-          const rawClose = vi.mocked(rawClients[0].close);
-          expect(rawClose).toHaveBeenCalledTimes(2);
-          expect(rawClose.mock.results.every(result => result.type === "return")).toBe(true);
-          await Promise.all(rawClose.mock.results.map(result => result.value));
-          expect(rawAdapters).toHaveLength(1);
-          await rawAdapters[0].joinDisconnectAttempt();
-        } finally {
-          if (vi.isMockFunction(currentInitialize)) initializing.mockImplementation(initialize);
-          else initializing.mockRestore();
-          const pendingAgain = loadPaperclipCloudConnectorIdentity();
-          if (pendingAgain?.pending) {
-            await request(listener).get("/api/tools/oauth/cloud-connector/enrollment-callback").set("Connection", "close")
-              .query({ enrollment_id: "online-case", approval_code: "controlled-approval", state: pendingAgain.pending.returnState }).expect(303);
-          }
-        }
-        expect(cloudConnectors.paperclipCloudConnectorConfigFromEnv()).toMatchObject({ instanceId: recovered.binding.instanceId });
-        expect(await t.service.reconcileProviderRuntimes()).toMatchObject({ failed: 0 });
-        expect(brokerOperations.filter(operation => operation.kind === "enroll")).toHaveLength(1);
-      }
-      if (reEnrollment) {
-        // The real public operation changes the SAME active on-disk identity to
-        // pending; the normal config getter must now hide the connector.
-        await request(listener).post("/api/tools/oauth/cloud-connector/enrollment").set("Connection", "close")
-          .send({ companyId }).expect(201);
-        const again = loadPaperclipCloudConnectorIdentity();
-        if (!again?.pending) throw new Error("Normal re-enrollment did not retain its pending owner");
-        expect(again).toMatchObject({ status: "pending", instanceId: recovered.binding.instanceId });
-        expect(cloudConnectors.paperclipCloudConnectorConfigFromEnv()).toBeNull();
-        const original = await state.read(PHOTON_EXTERNAL_STATE), operationCount = brokerOperations.length;
-        try {
-          const result = await t.service.reconcileProviderRuntimes();
-          expect(allocations, "pending connector identity must not construct duplicate local intake beside retained Cloud custody").not.toHaveBeenCalled();
-          expect(result).toMatchObject({ local: 0, failed: 1 });
-          expect(t.service.runtime.get(t.endpoint.id)).toBeNull();
-          expect(await state.read(PHOTON_EXTERNAL_STATE)).toEqual(original);
-          expect(brokerOperations).toHaveLength(operationCount);
-        } finally {
-          // Restore authority by the SAME public callback even when the causal
-          // assertion fails. No identity-file write or forged close is used.
-          await request(listener).get("/api/tools/oauth/cloud-connector/enrollment-callback").set("Connection", "close")
-            .query({ enrollment_id: "online-case", approval_code: "controlled-approval", state: again.pending.returnState }).expect(303);
-        }
-        expect(cloudConnectors.paperclipCloudConnectorConfigFromEnv()).toMatchObject({ instanceId: recovered.binding.instanceId });
-        expect(readPhotonExternalState(await state.read(PHOTON_EXTERNAL_STATE))).toMatchObject({
-          phase: "external", handoffId: recovered.handoffId, binding: recovered.binding, acceptedSequence: recovered.acceptedSequence });
-        // Normal current authority can be retried without replacing the old
-        // handoff or enrolling another Cloud receiver.
-        expect(await t.service.reconcileProviderRuntimes()).toMatchObject({ failed: 0 });
-        expect(brokerOperations.filter(operation => operation.kind === "enroll")).toHaveLength(1);
-      }
-    } catch (error) { primary = { error }; }
-    finally {
-      const cleanup: unknown[] = [];
-      try { if (server) await new Promise<void>((resolve, reject) => server!.close(error => error ? reject(error) : resolve())); } catch (error) { cleanup.push(error); }
-      try { await eventWorker?.stop(); } catch (error) { cleanup.push(error); }
-      try { await coordinator?.stop(); } catch (error) { cleanup.push(error); }
-      // Retire only this test's exact owned Cloud/local history through the
-      // normal authorized remove path, before restoring its identity context.
-      try { if (t) await t.service.configure(t.endpoint.id, { action: "remove" }, t.userId); } catch (error) { cleanup.push(error); }
-      try { await t?.service.shutdown(); } catch (error) { cleanup.push(error); }
-      if (installedTrigger) {
-        try { await db.execute(sql.raw(`DROP TRIGGER IF EXISTS ${trigger} ON activity_log`)); } catch (error) { cleanup.push(error); }
-        try { await db.execute(sql.raw(`DROP FUNCTION IF EXISTS ${trigger}()`)); } catch (error) { cleanup.push(error); }
-      }
-      for (const [key, value] of previous) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
-      try { await rm(home, { recursive: true, force: true }); } catch (error) { cleanup.push(error); }
-      if (cleanup.length) throw new AggregateError([...(primary ? [primary.error] : []), ...cleanup], "Online Photon fixture cleanup remains owned");
-    }
-    if (primary) throw primary.error;
-  }
-  it("hands a settled local Photon receiver to Cloud after normal online enrollment without restart",
-    () => onlinePhotonEnrollment(), 30_000);
-  it("keeps the normal online Photon handoff hint after its activity write rolls back",
-    () => onlinePhotonEnrollment(true), 30_000);
-  it("keeps retained Photon Cloud custody fenced during normal connector re-enrollment and restores its original handoff",
-    () => onlinePhotonEnrollment(false, true), 30_000);
-  it("fences late connector loss at the normal Photon SDK intake-placement callback and restores its original handoff",
-    () => onlinePhotonEnrollment(false, false, true), 30_000);
   async function resumeOriginalHandoff({
     phase,
     observeIdleRenewal = false,
@@ -1062,34 +735,36 @@ describe("iMessage Photon channel control plane", () => {
     queuedReconnect?: "pending" | "lost-retire-reply" | "lost-enroll-reply" | null;
   }) {
     const renew = vi.fn(async () => true);
-    const signing = generateKeyPairSync("ed25519"), sealing = generateKeyPairSync("x25519");
-    const connectorConfig = { baseUrl: "https://cloud.example", instanceId: "instance", environment: "test" as const,
-      signPrivateKey: signing.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-      sealPrivateKey: sealing.privateKey.export({ type: "pkcs8", format: "pem" }).toString() };
     const eventEnrollments: { subject: string; companyId: string }[] = [];
-    const connector = cloudConnectors.createPaperclipCloudConnector({ config: connectorConfig,
-      request: async (input, init) => {
-        const url = new URL(input instanceof Request ? input.url : String(input));
-        expect(url.origin).toBe(connectorConfig.baseUrl);
-        if (url.pathname === "/v1/connector/events/lease") {
-          if (typeof init?.body !== "string") throw new Error("Missing normal signed event enrollment");
-          const body = JSON.parse(init.body);
-          const [header, payload, signature] = body.request.split(".");
-          expect(verify(null, Buffer.from(`${header}.${payload}`), signing.publicKey,
-            Buffer.from(signature, "base64url"))).toBe(true);
-          const claims = JSON.parse(Buffer.from(payload, "base64url").toString());
-          expect(claims).toMatchObject({ iss: connectorConfig.instanceId, env: connectorConfig.environment, aud: url.toString(), ewv: 1 });
-          expect(claims.sub).toEqual(expect.any(String));
-          expect(claims.cid).toEqual(expect.any(String));
-          eventEnrollments.push({ subject: claims.sub, companyId: claims.cid });
-          // Normal connector.leaseEvents parses this controlled protocol reply;
-          // no fixture writes the connector's negotiated state or join promise.
-          return Response.json({ events: [], eventWakeVersion: 1 });
-        }
-        return Response.json({ active: true, status: "active", profiles: [], photonReceiver: { version: 1 } });
-      } });
-    vi.spyOn(cloudConnectors, "paperclipCloudConnectorConfigFromEnv").mockReturnValue(connectorConfig);
-    vi.spyOn(cloudConnectors, "createPaperclipCloudConnector").mockReturnValue(connector);
+    let wakeVersion: 1 | null = null;
+    const connector: WebhookBrokerConnector = {
+      pluginId: "test-photon-webhook-broker-plugin",
+      pluginKey: "test.photon-webhook-broker",
+      processToken: null,
+      managed: true,
+      instanceIdentity: () => ({ instanceId: "instance", environment: "test" }),
+      ensureIdentity: async () => ({ instanceId: "instance", environment: "test" }),
+      eventWakeVersion: () => wakeVersion,
+      setWebhookBinding: async () => { throw new Error("Unexpected setWebhookBinding"); },
+      slackEventsAvailable: async () => false,
+      githubAppsAvailable: async () => false,
+      photonReceiverAvailable: async () => true,
+      slackEventEnrollment: async () => { throw new Error("Unexpected slackEventEnrollment"); },
+      slackFormOperation: async () => { throw new Error("Unexpected slackFormOperation"); },
+      githubApp: async () => { throw new Error("Unexpected githubApp"); },
+      claimGitHubApp: async () => { throw new Error("Unexpected claimGitHubApp"); },
+      photonReceiverOperation: async () => { throw new Error("Unexpected photonReceiverOperation"); },
+      leaseEvents: async (input) => {
+        eventEnrollments.push({ subject: input.subject, companyId: input.companyId });
+        wakeVersion = 1;
+        return null;
+      },
+      acknowledgeEvents: async () => 0,
+      acknowledgeEventsWithReceipts: async () => ({ acknowledged: 0, formReceipts: [] }),
+    };
+    vi.spyOn(webhookBrokerPlugin, "hasRegisteredWebhookBrokerManager").mockReturnValue(true);
+    vi.spyOn(webhookBrokerPlugin, "resolveCompanyWebhookBrokerConnector").mockResolvedValue(connector);
+    vi.spyOn(webhookBrokerPlugin, "resolveInstanceWebhookBrokerConnector").mockResolvedValue(connector);
     const createOwner = photonExternalRuntime.createPhotonExternalRuntimeOwner;
     let observedOwner: ReturnType<typeof createOwner> | undefined;
     vi.spyOn(photonExternalRuntime, "createPhotonExternalRuntimeOwner").mockImplementation((...args) => {
@@ -2220,9 +1895,12 @@ describe("iMessage Photon channel control plane", () => {
       const followUp = photonEvent(3, t.f.chat, "Continue our conversation");
       await t.deliver(followUp);
       await t.deliver(followUp);
+      await vi.waitFor(async () => {
+        if (t.wakeup.mock.calls.length < 2) await service.processPendingDeliveries();
+        expect(t.wakeup).toHaveBeenCalledTimes(2);
+      }, { timeout: 10_000, interval: 250 });
       expect(await service.listConversations(t.endpoint.id)).toMatchObject([{ id: original.id, issueId: original.issueId, state: "active" }]);
       expect((await db.select().from(issues).where(eq(issues.id, original.issueId)))[0].status).toBe("todo");
-      expect(t.wakeup).toHaveBeenCalledTimes(2);
       expect(visibleComments).toHaveLength(1);
       expect(await visibleComments[0]).toMatchObject([{ issueId: original.issueId, body: "Continue our conversation", metadata: { sourceChannel: "imessage-photon" } }]);
       expect(await db.select().from(activityLog).where(and(eq(activityLog.entityId, original.issueId), eq(activityLog.action, "issue.comment_added")))).toHaveLength(2);
@@ -2622,5 +2300,70 @@ describe("iMessage Photon channel control plane", () => {
     expect(t.f.client.messages.sendText.mock.calls.at(-1)?.[1]).toContain(
       "No task is active",
     );
+  }, 30_000);
+  it("stops an in-flight Photon receiver catch-up checkpoint cleanly during service shutdown", async () => {
+    const t = await setup();
+    let releaseCheckpoint!: () => void;
+    let checkpointEntered!: () => void;
+    let runtimeShutdownEntered!: () => void;
+    let checkpointCalls = 0;
+    let restartedRuntime: ChatSdkRuntime | undefined;
+    const checkpointReady = new Promise<void>((resolve) => {
+      checkpointEntered = resolve;
+    });
+    const checkpointGate = new Promise<void>((resolve) => {
+      releaseCheckpoint = resolve;
+    });
+    const runtimeShutdownReady = new Promise<void>((resolve) => {
+      runtimeShutdownEntered = resolve;
+    });
+    let checkpointRejected = false;
+    const originalReplace = ChatSdkRuntime.prototype.replaceEndpoint;
+    vi.spyOn(ChatSdkRuntime.prototype, "replaceEndpoint").mockImplementation(function (this: ChatSdkRuntime, opts) {
+      restartedRuntime = this;
+      const originalCheckpoint = opts.callbacks.onPhotonCheckpoint!;
+      return originalReplace.call(this, {
+        ...opts,
+        callbacks: {
+          ...opts.callbacks,
+          onPhotonCheckpoint: async (sequence) => {
+            checkpointCalls += 1;
+            checkpointEntered();
+            await checkpointGate;
+            try {
+              return await originalCheckpoint(sequence);
+            } catch (error) {
+              checkpointRejected = true;
+              throw error;
+            }
+          },
+        },
+      });
+    });
+    const originalShutdown = ChatSdkRuntime.prototype.shutdown;
+    vi.spyOn(ChatSdkRuntime.prototype, "shutdown").mockImplementation(function (this: ChatSdkRuntime) {
+      if (this === restartedRuntime) runtimeShutdownEntered();
+      return originalShutdown.call(this);
+    });
+    try {
+      const restarted = await t.restart();
+      await checkpointReady;
+      const shutdownPromise = restarted.shutdown();
+      await runtimeShutdownReady;
+      releaseCheckpoint();
+      await expect(shutdownPromise).resolves.toBeUndefined();
+      expect(checkpointCalls).toBe(1);
+      expect(checkpointRejected).toBe(true);
+      expect((await t.service.get(t.endpoint.id)).status).not.toBe("attention");
+      const key = `photon:${createHash("sha256").update("checkpoint").digest("hex")}`;
+      expect(
+        await db
+          .select({ value: chatSdkState.value })
+          .from(chatSdkState)
+          .where(and(eq(chatSdkState.endpointId, t.endpoint.id), eq(chatSdkState.stateKey, key))),
+      ).toEqual([]);
+    } finally {
+      releaseCheckpoint();
+    }
   }, 30_000);
 });

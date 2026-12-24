@@ -162,7 +162,11 @@ import type {
 } from "@paperclipai/shared";
 import {
   getResolvedTaskChatProtocolCard,
+  getResolvedTaskChatRecordActivityCard,
+  getResolvedTaskChatRoutineEditCard,
   loadTaskChatProtocolCard,
+  loadTaskChatRecordActivityCard,
+  loadTaskChatRoutineEditCard,
   TaskChatThreadView,
   taskChatContentKey,
 } from "@/components/task-chat/TaskChatThreadView";
@@ -215,9 +219,8 @@ import {
   TaskChatBlockerLinks,
   TaskChatLiveWorkLinks,
 } from "@/components/task-chat/TaskChatBlockerLinks";
-import { buildDocumentAnnotationHash } from "@/lib/document-annotation-hash";
+import { buildDocumentThreadEntries } from "@/components/task-chat/document-revision-items";
 import {
-  documentDisplayTitle,
   selectAgentArtifactAttachments,
   workProductHref,
 } from "@/lib/issue-artifacts";
@@ -1721,29 +1724,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         item: { id, kind: "interaction", interaction },
       });
     }
-    for (const document of documents) {
-      if (document.key === "plan") continue;
-      const id = `resource:document:${document.id}`;
-      entries.push({
-        ms: toMs(document.updatedAt),
-        order: 3,
-        id,
-        item: {
-          id,
-          kind: "protocol",
-          surface: "resource",
-          resourceKind: "document",
-          title: documentDisplayTitle(document),
-          subtitle: `Document · rev ${document.latestRevisionNumber}`,
-          href: buildDocumentAnnotationHash({
-            documentKey: document.key,
-            threadId: null,
-            commentId: null,
-          }),
-          timestamp: new Date(document.updatedAt).toISOString(),
-          document,
-        },
-      });
+    for (const entry of buildDocumentThreadEntries(documents, props.creationActivity)) {
+      entries.push(entry);
     }
     for (const workProduct of workProducts) {
       const id = `resource:deliverable:${workProduct.id}`;
@@ -1858,6 +1840,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     commentItems,
     interactions,
     documents,
+    props.creationActivity,
     workProducts,
     attachments,
     timelineEvents,
@@ -2993,13 +2976,31 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const runAgentId = tailOwner?.agentId ?? linkedRunMetaById.get(tailRunId ?? "")?.agentId;
   const tailAgentId = runAgentId ?? submissionAgentId ?? issueAssigneeAgentId;
   const tailAgent = tailAgentId ? agentMap?.get(tailAgentId) : undefined;
-  const grokAwaitingPickup = tailStatus === "running" && liveRun?.execution?.phase === "waiting_for_provider";
-  const waitAction = (grokAwaitingPickup || (conversationMode && tailStatus === "queued"))
-    && tailAgent?.adapterType === "paperclip_runner" && tailAgent.adapterConfig?.provider === "grok_bot"
+  const externalProvider = tailAgent?.adapterType === "paperclip_runner"
+    && (tailAgent.adapterConfig?.provider === "grok_bot" || tailAgent.adapterConfig?.provider === "muse")
+    ? tailAgent.adapterConfig.provider : null;
+  const delayedExternalPickup = tailStatus === "running" && liveRun?.execution?.phase === "waiting_for_provider" && !!externalProvider;
+  const queuedExternalChat = conversationMode && tailStatus === "queued" && !!externalProvider;
+  const providerLabel = externalProvider === "muse" ? "Muse" : "Grok Bot";
+  const waitAction = tailAgent && (delayedExternalPickup || queuedExternalChat)
     && !aiConnectionRouterBindingSchema.safeParse(tailAgent.runtimeConfig?.aiConnection).success
-    ? <Link to={agentDetailHref(agentRouteRef(tailAgent), "runtime")} className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
-        {grokAwaitingPickup ? "View Grok Bot connection" : "Check Grok Bot connection"}
-      </Link>
+    ? <>
+        {externalProvider === "muse" && queuedExternalChat && (
+          <span className="text-xs text-muted-foreground">Paperclip queued your message. No need to resend it.</span>
+        )}
+        {externalProvider === "muse" && delayedExternalPickup && (
+          <span className="text-xs text-muted-foreground">
+            Muse has not accepted this assignment yet. Check{" "}
+            <a href="https://muse.ai" target="_blank" rel="noopener noreferrer" className="underline underline-offset-2 hover:text-foreground">
+              Muse’s main chat
+            </a>{" "}
+            for a request or safety notice.
+          </span>
+        )}
+        <Link to={agentDetailHref(agentRouteRef(tailAgent), "runtime")} className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
+          {delayedExternalPickup || externalProvider === "muse" ? `View ${providerLabel} connection` : `Check ${providerLabel} connection`}
+        </Link>
+      </>
     : null;
   const visibleTailAgentName = tailAgentName ?? tailAgent?.name ?? null;
   const visibleTailAgentIcon = tailAgent?.icon ?? null;
@@ -3452,6 +3453,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const [protocolCardLoaded, setProtocolCardLoaded] = useState(() =>
     Boolean(getResolvedTaskChatProtocolCard()),
   );
+  const [recordActivityCardLoaded, setRecordActivityCardLoaded] = useState(() =>
+    Boolean(getResolvedTaskChatRecordActivityCard()),
+  );
+  const [routineEditCardLoaded, setRoutineEditCardLoaded] = useState(() =>
+    Boolean(getResolvedTaskChatRoutineEditCard()),
+  );
   const InteractionCardComponent = resolvedTaskChatInteractionCard ?? LazyTaskChatInteractionCard;
   const ProtocolCardComponent = getResolvedTaskChatProtocolCard() ?? LazyTaskChatProtocolCard;
   const renderInteraction = useCallback(
@@ -3720,6 +3727,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const hasVisibleProtocolCards =
     selectedPendingInput?.kind === "runtime" ||
     displayedItems.some((item) => item.kind === "protocol");
+  const hasVisibleRecordActivityCards = displayedItems.some(
+    (item) => item.kind === "record_activity",
+  );
+  const hasVisibleRoutineEditCards = displayedItems.some(
+    (item) => item.kind === "routine_edit",
+  );
   useEffect(() => {
     if (!hasVisibleInteractionCards || interactionCardLoaded) return;
     let cancelled = false;
@@ -3748,9 +3761,39 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       cancelled = true;
     };
   }, [hasVisibleProtocolCards, protocolCardLoaded]);
+  useEffect(() => {
+    if (!hasVisibleRecordActivityCards || recordActivityCardLoaded) return;
+    let cancelled = false;
+    void loadTaskChatRecordActivityCard()
+      .then(() => {
+        if (!cancelled) setRecordActivityCardLoaded(true);
+      })
+      .catch(() => {
+        if (!cancelled) setRecordActivityCardLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasVisibleRecordActivityCards, recordActivityCardLoaded]);
+  useEffect(() => {
+    if (!hasVisibleRoutineEditCards || routineEditCardLoaded) return;
+    let cancelled = false;
+    void loadTaskChatRoutineEditCard()
+      .then(() => {
+        if (!cancelled) setRoutineEditCardLoaded(true);
+      })
+      .catch(() => {
+        if (!cancelled) setRoutineEditCardLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasVisibleRoutineEditCards, routineEditCardLoaded]);
   const deferredCardChunkPending =
     (hasVisibleInteractionCards && !interactionCardLoaded) ||
-    (hasVisibleProtocolCards && !protocolCardLoaded);
+    (hasVisibleProtocolCards && !protocolCardLoaded) ||
+    (hasVisibleRecordActivityCards && !recordActivityCardLoaded) ||
+    (hasVisibleRoutineEditCards && !routineEditCardLoaded);
 
   const coreHistoryPending =
     initialHistoryPending || planLoading || transcriptHistoryPending || deferredCardChunkPending;

@@ -11,7 +11,7 @@ import {
   mcpRemoteHeaderRejectionMessage,
 } from "@paperclipai/shared";
 import { badRequest, unprocessable } from "../../errors.js";
-import { isPaperclipCloudConnectorStrategy } from "../paperclip-cloud-connector.js";
+import { isPaperclipCloudConnectorStrategy } from "../oauth-broker-types.js";
 import { honchoManagedArguments } from "../honcho-connection.js";
 import { assertGoogleChatToolArgumentsSupported, googleChatToolInputSchema } from "../google-chat-tool-policy.js";
 import { gmailArchiveToolInputSchema } from "../gmail-archive-tool-policy.js";
