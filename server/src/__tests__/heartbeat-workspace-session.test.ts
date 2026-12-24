@@ -248,7 +248,7 @@ function buildIssueAncestryDb(
   const byId = new Map(rows.map((row) => [row.id, row]));
   return {
     execute: async () => {
-      let cursor = rows[0];
+      let cursor: (typeof rows)[number] | undefined = rows[0];
       while (cursor && cursor.id !== rootIssueId) cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
       return [{ is_descendant: Boolean(cursor) }];
     },

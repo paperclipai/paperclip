@@ -36,6 +36,7 @@ import { normalizeIssueExecutionPolicy, parseIssueExecutionState } from "../serv
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { resolveAndRetainRunTrustPreset } from "../services/run-trust-preset.js";
 import { issueWithinResolvedLowTrustBoundary } from "../services/low-trust-runtime-containment.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 // These process fixtures do not consume skills. Keep the real scheduler,
@@ -511,12 +512,29 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     ]);
     const boundary = { mode: "low_trust_review", companyId, rootIssueId } as Parameters<
       typeof issueWithinResolvedLowTrustBoundary>[0]["boundary"];
+    // A dedicated client so the meter is installed before its first statement.
+    const url = external ?? tempDb!.connectionString;
+    const metered = createDb(url);
+    const meter = meterDatabaseStatements(metered, url);
     const covers = (id: string, scope = boundary) =>
-      issueWithinResolvedLowTrustBoundary({ db, boundary: scope, issue: { companyId, id, projectId: null } });
-    await expect(covers(grandchildId)).resolves.toBe(true);
-    await expect(covers(childId)).resolves.toBe(true);
-    await expect(covers(siblingId)).resolves.toBe(false);
-    await expect(covers(grandchildId, { ...boundary, companyId: randomUUID() })).resolves.toBe(false);
+      issueWithinResolvedLowTrustBoundary({ db: metered, boundary: scope, issue: { companyId, id, projectId: null } });
+    try {
+      await metered.execute(sql`select 1`);
+      const before = meter.read();
+      meter.startLog();
+      // Two levels of parents still cost one statement and one round trip.
+      await expect(covers(grandchildId)).resolves.toBe(true);
+      const log = meter.stopLog();
+      const after = meter.read();
+      expect({ statements: after.statements - before.statements, waits: after.waits - before.waits },
+        log.map(entry => entry.sql).join("\n---\n")).toEqual({ statements: 1, waits: 1 });
+      await expect(covers(childId)).resolves.toBe(true);
+      await expect(covers(siblingId)).resolves.toBe(false);
+      await expect(covers(grandchildId, { ...boundary, companyId: randomUUID() })).resolves.toBe(false);
+    } finally {
+      meter.uninstall();
+      await metered.$client.end({ timeout: 1 });
+    }
   });
 
   it.each(["replaced", "cleared", "reassigned", "completed"] as const)("fences a monitor %s after claim but before wake admission", async (change) => {
