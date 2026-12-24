@@ -279,6 +279,21 @@ These are set automatically by the server when invoking agents:
 | `PAPERCLIP_APPROVAL_STATUS` | Approval decision |
 | `PAPERCLIP_LINKED_ISSUE_IDS` | Comma-separated linked issue IDs |
 
+### Host environment inheritance
+
+Local CLI adapters pass the Paperclip server's environment to the agent
+process, then apply the agent's configured `env` values on top. A variable set
+for the Paperclip server, such as `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, is
+therefore visible to local agents unless the agent's `env` overrides it.
+Paperclip does not apply a per-agent allowlist or filter to the inherited host
+environment.
+
+Sandbox and SSH execution targets do not inherit the server's process
+environment. A run on one of those targets gets the environment configured for
+that agent and the runtime variables above. To limit what a local agent
+inherits, run the Paperclip server with a minimal environment or move the agent
+to a sandbox or SSH target.
+
 ## LLM Provider Keys (for adapters)
 
 | Variable | Description |

@@ -101,3 +101,20 @@ POST /api/agents/{agentId}/terminate
 ```
 
 Only terminate agents you're certain you no longer need. Consider pausing first.
+
+## Stopping All Agents and Runs
+
+Paperclip does not have a single stop-all endpoint or button. Stop each active
+agent and its runs separately:
+
+- `POST /api/agents/{agentId}/pause` pauses the agent and cancels its queued,
+  running, and scheduled-retry runs.
+- `POST /api/heartbeat-runs/{runId}/cancel` cancels one run without changing the
+  agent's status.
+- `POST /api/agents/{agentId}/terminate` permanently terminates the agent and
+  cancels its runs and pending wakeups. It also cancels those for descendants
+  whose reporting chain became invalid because this agent was terminated.
+
+Pausing is reversible: the agent stays paused until you call
+`POST /api/agents/{agentId}/resume`. To stop all work temporarily, pause every
+active agent. To stop one run without pausing its agent, cancel that run.
