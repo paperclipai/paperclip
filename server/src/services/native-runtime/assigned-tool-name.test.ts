@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { directAppToolName } from "@paperclipai/shared";
+import { directAppToolName, nativeAppToolDigest } from "@paperclipai/shared";
 import type { Db } from "@paperclipai/db";
 import type { ToolGatewayDescriptor, ToolGatewayService } from "../tool-gateway.js";
 import * as directCandidates from "../tool-access/profiles/direct-candidates.js";
@@ -418,6 +418,80 @@ describe("assignedToolName 50-char Antigravity cap", () => {
       expect(live.isReadOnlyTool?.({ tool: legacyRead, arguments: {} })).toBe(false);
     } finally {
       live.close?.();
+    }
+  });
+
+  it("preserves readable gallery slugs adjacent to action names for UUID-suffixed connections", () => {
+    const operationDigest = "abcdef0123456789".repeat(4);
+    const railwayFirst = "mcp.app-gallery-railway-11111111-2222-4333-8444-555555555555-a1b2c3d4:get-logs";
+    const railwaySecond = "mcp.app-gallery-railway-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee-98765432:get-logs";
+    const railwayAppTransport = "app.app-gallery-railway-11111111-2222-4333-8444-555555555555-a1b2c3d4:get-logs";
+    const mem0 = "mcp.app-gallery-mem0-11111111-2222-4333-8444-555555555555-a1b2c3d4:add-memory";
+    const browserUseTruncatedUuid =
+      "app.app-gallery-browser-use-cloud-11111111-2222-4333-8444-5555555555-a1b2c3d4:run-task";
+    const emptyGallerySlug = "mcp.app-gallery--a1b2c3d4:get-logs";
+    const uuidOnlyGallerySlug = "mcp.app-gallery-11111111-2222-4333-8444-555555555555-a1b2c3d4:get-logs";
+
+    const railwayFirstAssigned = assignedToolName(railwayFirst);
+    const railwaySecondAssigned = assignedToolName(railwaySecond);
+    const railwayAppAssigned = assignedToolName(railwayAppTransport);
+    const mem0Assigned = assignedToolName(mem0);
+    const browserUseAssigned = assignedToolName(browserUseTruncatedUuid);
+
+    const railwayFirstDirect = directAppToolName(railwayFirstAssigned, operationDigest);
+    const railwaySecondDirect = directAppToolName(railwaySecondAssigned, operationDigest);
+    const railwayAppDirect = directAppToolName(railwayAppAssigned, operationDigest);
+    const mem0Direct = directAppToolName(mem0Assigned, operationDigest);
+    const browserUseDirect = directAppToolName(browserUseAssigned, operationDigest);
+
+    expect(railwayFirstAssigned).toMatch(/^app_railway_get_logs_[0-9a-f]{12}$/);
+    expect(railwaySecondAssigned).toMatch(/^app_railway_get_logs_[0-9a-f]{12}$/);
+    expect(railwayAppAssigned).toMatch(/^app_railway_get_logs_[0-9a-f]{12}$/);
+    expect(mem0Assigned).toMatch(/^app_mem0_add_memory_[0-9a-f]{12}$/);
+    expect(browserUseAssigned).toMatch(/^app_browser_use_cloud_run_task_[0-9a-f]{12}$/);
+
+    expect(railwayFirstDirect).toContain("_railway_get_logs_");
+    expect(railwaySecondDirect).toContain("_railway_get_logs_");
+    expect(railwayAppDirect).toContain("_railway_get_logs_");
+    expect(mem0Direct).toContain("_mem0_add_memory_");
+
+    expect(railwayFirstAssigned).not.toBe(railwaySecondAssigned);
+    expect(railwayFirstDirect).not.toBe(railwaySecondDirect);
+    expect(railwayFirstAssigned).not.toBe(railwayAppAssigned);
+    expect(railwayFirstDirect).not.toBe(railwayAppDirect);
+
+    expect(nativeAppToolDigest(railwayFirstAssigned)).toMatch(/^[0-9a-f]{12}$/);
+    expect(nativeAppToolDigest(railwayFirstDirect)).toBe(nativeAppToolDigest(railwayFirstAssigned));
+    expect(nativeAppToolDigest(railwaySecondDirect)).toBe(nativeAppToolDigest(railwaySecondAssigned));
+    expect(nativeAppToolDigest(railwayFirstDirect)).not.toBe(nativeAppToolDigest(railwaySecondDirect));
+
+    expect(legacyAssignedToolName(railwayFirst)).toMatch(/^app_mcp_app_gallery_rail_get_logs_[0-9a-f]{12}$/);
+    expect(legacyDirectAppToolName(railwayFirst, operationDigest)).toMatch(
+      /^app_mcp_app_gallery_rail_get_logs_[0-9a-f]{12}_v[0-9a-f]{12}$/,
+    );
+
+    for (const gatewayName of [
+      railwayFirst,
+      railwaySecond,
+      railwayAppTransport,
+      mem0,
+      browserUseTruncatedUuid,
+      emptyGallerySlug,
+      uuidOnlyGallerySlug,
+    ]) {
+      const assigned = assignedToolName(gatewayName);
+      const direct = directAppToolName(assigned, operationDigest);
+      expect(assigned.length, gatewayName).toBeLessThanOrEqual(ASSIGNED_TOOL_NAME_MAX_LENGTH);
+      expect(`${ANTIGRAVITY_MCP_PREFIX}${assigned}`.length, gatewayName).toBeLessThanOrEqual(
+        GEMINI_TOOL_NAME_MAX_LENGTH,
+      );
+      expect(direct.length, gatewayName).toBeLessThanOrEqual(ASSIGNED_TOOL_NAME_MAX_LENGTH);
+      expect(`${ANTIGRAVITY_MCP_PREFIX}${direct}`.length, gatewayName).toBeLessThanOrEqual(
+        GEMINI_TOOL_NAME_MAX_LENGTH,
+      );
+      expect(assigned, gatewayName).toMatch(/^app_[A-Za-z0-9_]+_[0-9a-f]{12}$/);
+      expect(direct, gatewayName).toMatch(/^app_[A-Za-z0-9_]+_[0-9a-f]{12}_v[0-9a-f]{12}$/);
+      expect(nativeAppToolDigest(direct), gatewayName).toBe(nativeAppToolDigest(assigned));
     }
   });
 });

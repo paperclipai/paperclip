@@ -11,6 +11,9 @@ const ASSIGNED_TOOL_NAME_READABLE_MAX_LENGTH =
 const ASSIGNED_TOOL_NAME_PAIR_MAX_LENGTH = ASSIGNED_TOOL_NAME_READABLE_MAX_LENGTH - 1;
 const ASSIGNED_TOOL_NAME_MIN_PROVIDER_LENGTH = 12;
 const ASSIGNED_TOOL_NAME_CACHE_MAX_KEY_LENGTH = 512;
+const GALLERY_PROVIDER_PREFIX = /^(?:mcp|app)_app_gallery_/i;
+const GALLERY_PROVIDER_SUFFIX =
+  /(?:_[0-9a-f]{8}(?:_[0-9a-f]{4}(?:_[0-9a-f]{4}(?:_[0-9a-f]{4}(?:_[0-9a-f]{1,12})?|_[0-9a-f]{1,3})?|_[0-9a-f]{1,3})?|_[0-9a-f]{1,3})(?:_[0-9a-f]{8})?|_[0-9a-f]{8})$/i;
 const assignedToolNameCache = new Map<string, string>();
 
 export function assignedToolNameCacheSize(): number {
@@ -19,6 +22,13 @@ export function assignedToolNameCacheSize(): number {
 
 function sanitizeAssignedToolSegment(value: string): string {
   return value.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
+}
+
+function compactAssignedToolProvider(provider: string): string {
+  if (!GALLERY_PROVIDER_PREFIX.test(provider)) return provider;
+  const withoutPrefix = provider.replace(GALLERY_PROVIDER_PREFIX, "");
+  const compacted = withoutPrefix.replace(GALLERY_PROVIDER_SUFFIX, "").replace(/^_+|_+$/g, "");
+  return compacted || withoutPrefix.replace(/^_+|_+$/g, "") || provider;
 }
 
 function assignedToolDigest(name: string): string {
@@ -75,17 +85,15 @@ export function assignedToolName(name: string): string {
   const separator = name.lastIndexOf(":");
   let readable: string;
   if (separator >= 0) {
-    const provider = sanitizeAssignedToolSegment(name.slice(0, separator)) || "tool";
+    const provider = compactAssignedToolProvider(
+      sanitizeAssignedToolSegment(name.slice(0, separator)) || "tool",
+    );
     const action = sanitizeAssignedToolSegment(name.slice(separator + 1)) || "action";
     const providerLimit = Math.max(
       ASSIGNED_TOOL_NAME_MIN_PROVIDER_LENGTH,
       ASSIGNED_TOOL_NAME_PAIR_MAX_LENGTH - action.length,
     );
-    const compactProvider =
-      provider.length > providerLimit && provider.startsWith("mcp_app_gallery_")
-        ? provider.slice("mcp_app_gallery_".length) || provider
-        : provider;
-    const providerPart = compactProvider.slice(0, providerLimit).replace(/_+$/, "") || "tool";
+    const providerPart = provider.slice(0, providerLimit).replace(/_+$/, "") || "tool";
     const actionLimit = ASSIGNED_TOOL_NAME_PAIR_MAX_LENGTH - providerPart.length;
     const actionPart = action.slice(-actionLimit).replace(/^_+/, "") || "action";
     readable = `${providerPart}_${actionPart}`;
