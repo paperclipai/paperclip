@@ -43,15 +43,20 @@ import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { agentsApi } from "@/api/agents";
 import { accessApi } from "@/api/access";
 import { issuesApi } from "@/api/issues";
-import { teamsApi } from "@/api/teams";
 import { TeamBadge } from "@/components/teams/TeamBadge";
 import { useToastActions } from "@/context/ToastContext";
 import { useTeamsEnabled } from "@/hooks/useTeamsEnabled";
 import { queryKeys } from "@/lib/queryKeys";
+import {
+  canShareWithTeam,
+  isCompanyAdminAccess,
+  teamsListQueryOptions,
+} from "@/lib/teams-query";
 import { timeAgo } from "@/lib/timeAgo";
 import { cn } from "@/lib/utils";
 import {
   agentVisibilityFromPermissions,
+  currentBoardAccessQueryOptions,
   grantIsRevocable,
   isSharedAgentVisibility,
   issueAccessGrantsQueryOptions,
@@ -236,10 +241,19 @@ export function IssueShareSheet({
     enabled: open && view === "add" && canManage,
   });
   const teamsQuery = useQuery({
-    queryKey: queryKeys.teams.list(companyId),
-    queryFn: () => teamsApi.list(companyId),
+    ...teamsListQueryOptions(companyId),
     enabled: open && view === "add" && canManage && teamsEnabled,
   });
+  const boardAccessQuery = useQuery(
+    currentBoardAccessQueryOptions({ enabled: open && view === "add" && canManage && teamsEnabled }),
+  );
+  const directoryView = useQueryView(directoryQuery);
+  const agentsView = useQueryView(agentsQuery);
+  const teamsView = useQueryView(teamsQuery);
+  const isCompanyAdmin = useMemo(
+    () => isCompanyAdminAccess(boardAccessQuery.data, companyId),
+    [boardAccessQuery.data, companyId],
+  );
 
   const activeGrants = useMemo(
     () => (grantsQuery.data ?? []).filter((grant) => grant.revokedAt === null),
@@ -307,7 +321,10 @@ export function IssueShareSheet({
       }));
     const teamOptions = teamsEnabled
       ? (teamsQuery.data?.teams ?? [])
-          .filter((team) => !grantedSubjectKeys.has(`team:${team.id}`))
+          .filter(
+            (team) =>
+              canShareWithTeam(team, isCompanyAdmin) && !grantedSubjectKeys.has(`team:${team.id}`),
+          )
           .map((team) => ({
             key: `team:${team.id}`,
             value: `team:${team.id}`,
@@ -321,7 +338,7 @@ export function IssueShareSheet({
     if (users.length > 0) groups.push({ id: "people", label: "People", options: users });
     if (agents.length > 0) groups.push({ id: "agents", label: "Agents", options: agents });
     return groups;
-  }, [directoryQuery.data, agentsQuery.data, teamsEnabled, teamsQuery.data?.teams, grantedSubjectKeys]);
+  }, [directoryQuery.data, agentsQuery.data, isCompanyAdmin, teamsEnabled, teamsQuery.data?.teams, grantedSubjectKeys]);
 
   const selectedAgent = useMemo(() => {
     if (!addSelection.startsWith("agent:")) return null;
@@ -524,6 +541,29 @@ export function IssueShareSheet({
           </div>
         ) : (
           <div className="space-y-3">
+            {directoryView.kind === "error" ||
+            agentsView.kind === "error" ||
+            (teamsEnabled && teamsView.kind === "error") ? (
+              <div className="flex items-center justify-between gap-2 text-xs text-destructive">
+                <span>
+                  {teamsEnabled && teamsView.kind === "error" && directoryView.kind !== "error" && agentsView.kind !== "error"
+                    ? "Couldn't load teams."
+                    : "Couldn't load the company directory."}
+                </span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => {
+                    if (directoryView.kind === "error") directoryView.retry();
+                    if (agentsView.kind === "error") agentsView.retry();
+                    if (teamsEnabled && teamsView.kind === "error") teamsView.retry();
+                  }}
+                >
+                  Retry
+                </Button>
+              </div>
+            ) : null}
             <SearchableSelect
               value={addSelection}
               groups={addGroups}

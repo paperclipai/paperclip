@@ -12,7 +12,6 @@ import { accessApi } from "@/api/access";
 import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";
 import { recordsApi } from "@/api/records";
-import { teamsApi } from "@/api/teams";
 import {
   renderAccessIdentity,
   type AccessSelectOption,
@@ -48,10 +47,16 @@ import { NativeSelect } from "@/components/ui/select";
 import { useToastActions } from "@/context/ToastContext";
 import {
   agentVisibilityFromPermissions,
+  currentBoardAccessQueryOptions,
   isSharedAgentVisibility,
 } from "@/lib/issuePrivacy";
 import { getTrustPreset } from "@/lib/trust-policy-ui";
 import { queryKeys } from "@/lib/queryKeys";
+import {
+  canShareWithTeam,
+  isCompanyAdminAccess,
+  teamsListQueryOptions,
+} from "@/lib/teams-query";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 
@@ -251,10 +256,16 @@ export function DatabaseShareDialog({
     enabled: Boolean(open && companyId),
   });
   const teamsQuery = useQuery({
-    queryKey: queryKeys.teams.list(companyId || "__none__"),
-    queryFn: () => teamsApi.list(companyId),
+    ...teamsListQueryOptions(companyId || "__none__"),
     enabled: Boolean(open && companyId && teamsEnabled),
   });
+  const boardAccessQuery = useQuery(
+    currentBoardAccessQueryOptions({ enabled: Boolean(open && companyId && teamsEnabled) }),
+  );
+  const isCompanyAdmin = useMemo(
+    () => isCompanyAdminAccess(boardAccessQuery.data, companyId),
+    [boardAccessQuery.data, companyId],
+  );
 
   const permissionsView = useQueryView(permissionsQuery);
   const directoryView = useQueryView(directoryQuery);
@@ -355,7 +366,10 @@ export function DatabaseShareDialog({
 
     const teamOptions = teamsEnabled
       ? (teamsQuery.data?.teams ?? [])
-          .filter((team) => !activePrincipalKeys.has(`team:${team.id}`))
+          .filter(
+            (team) =>
+              canShareWithTeam(team, isCompanyAdmin) && !activePrincipalKeys.has(`team:${team.id}`),
+          )
           .map((team) => ({
             key: `team:${team.id}`,
             value: `team:${team.id}`,
@@ -380,7 +394,7 @@ export function DatabaseShareDialog({
         ? [{ id: "agents", label: "Agents", options: agentOptions }]
         : []),
     ];
-  }, [activePrincipalKeys, agentsQuery.data, directoryQuery.data?.users, teamsEnabled, teamsQuery.data?.teams]);
+  }, [activePrincipalKeys, agentsQuery.data, directoryQuery.data?.users, isCompanyAdmin, teamsEnabled, teamsQuery.data?.teams]);
 
   const selectedAgent = selection.startsWith("agent:")
     ? agentsById.get(selection.slice("agent:".length)) ?? null
@@ -630,10 +644,27 @@ export function DatabaseShareDialog({
             {isPrivate ? (
               <div className="space-y-3">
                 {directoryView.kind === "error" ||
-                agentsView.kind === "error" ? (
-                  <p className="text-xs text-destructive">
-                    Couldn&apos;t load the company directory.
-                  </p>
+                agentsView.kind === "error" ||
+                (teamsEnabled && teamsView.kind === "error") ? (
+                  <div className="flex items-center justify-between gap-2 text-xs text-destructive">
+                    <span>
+                      {teamsEnabled && teamsView.kind === "error" && directoryView.kind !== "error" && agentsView.kind !== "error"
+                        ? "Couldn't load teams."
+                        : "Couldn't load the company directory."}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => {
+                        if (directoryView.kind === "error") directoryView.retry();
+                        if (agentsView.kind === "error") agentsView.retry();
+                        if (teamsEnabled && teamsView.kind === "error") teamsView.retry();
+                      }}
+                    >
+                      Retry
+                    </Button>
+                  </div>
                 ) : null}
 
                 {canManage ? (

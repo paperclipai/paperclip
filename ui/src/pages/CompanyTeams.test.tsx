@@ -8,6 +8,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { CompanyTeams } from "./CompanyTeams";
 import { TeamsGate } from "@/components/TeamsGate";
 import { DatabaseShareDialog } from "@/components/records/DatabaseShareDialog";
+import { canShareWithTeam } from "@/lib/teams-query";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 if (typeof globalThis.ResizeObserver === "undefined") {
@@ -123,6 +124,21 @@ describe("Live Teams UI integration", () => {
           agentCount: 2,
           lowTrustAgentCount: 0,
           currentActorRole: "lead",
+          archivedAt: null,
+          createdAt: "2026-12-24T00:00:00.000Z",
+          updatedAt: "2026-12-24T00:00:00.000Z",
+        },
+        {
+          id: "team-ops",
+          companyId: "company-1",
+          name: "Ops",
+          slug: "ops",
+          defaultVisibility: "company_open",
+          isLowTrustPod: false,
+          humanCount: 2,
+          agentCount: 0,
+          lowTrustAgentCount: 0,
+          currentActorRole: "member",
           archivedAt: null,
           createdAt: "2026-12-24T00:00:00.000Z",
           updatedAt: "2026-12-24T00:00:00.000Z",
@@ -253,7 +269,7 @@ describe("Live Teams UI integration", () => {
     expect(container.textContent).toContain("Teams Page");
   });
 
-  it("CompanyTeams lists teams with counts and resolves real user and agent names in team detail", async () => {
+  it("CompanyTeams uses real links, hides unbacked Resources tab, forwards AbortSignal, and resolves names", async () => {
     root = createRoot(container);
     await act(async () => {
       root!.render(
@@ -270,23 +286,72 @@ describe("Live Teams UI integration", () => {
     await flushUi();
     expect(container.textContent).toContain("Sales");
     expect(container.textContent).toContain("1 person · 2 agents");
-
-    const teamButton = Array.from(container.querySelectorAll("button")).find((btn) =>
-      btn.textContent?.includes("Sales"),
+    expect(mockTeamsList).toHaveBeenCalledWith(
+      "company-1",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
-    expect(teamButton).toBeDefined();
+
+    const teamLink = Array.from(container.querySelectorAll("a")).find((link) =>
+      link.textContent?.includes("Sales"),
+    );
+    expect(teamLink).toBeDefined();
+    expect(teamLink!.getAttribute("href")).toBe("/PAP/company/settings/teams/team-sales");
+
     await act(async () => {
-      teamButton!.click();
+      teamLink!.click();
     });
     await flushUi();
+
+    expect(mockTeamsGet).toHaveBeenCalledWith(
+      "company-1",
+      "team-sales",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    const backLink = Array.from(container.querySelectorAll("a")).find(
+      (link) => link.getAttribute("href") === "/PAP/company/settings/teams",
+    );
+    expect(backLink).toBeDefined();
 
     expect(container.textContent).toContain("Dotta");
     expect(container.textContent).toContain("Sales Bot");
     expect(container.textContent).not.toContain("user-1");
     expect(container.textContent).not.toContain("agent-1");
+    expect(container.textContent).not.toContain("Resources");
   });
 
-  it("DatabaseShareDialog renders Team sharing controls and Team rows when enableTeams is enabled", async () => {
+  it("CompanyTeams surfaces directory and agent load failures with Retry while keeping team data visible", async () => {
+    mockListUserDirectory.mockRejectedValueOnce(new Error("directory down"));
+    mockAgentsList.mockRejectedValueOnce(new Error("agents down"));
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/PAP/company/settings/teams/team-sales"]}>
+            <Routes>
+              <Route path="/PAP/company/settings/teams" element={<CompanyTeams />} />
+              <Route path="/PAP/company/settings/teams/:teamId" element={<CompanyTeams />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushUi();
+
+    expect(container.textContent).toContain("Sales");
+    expect(container.textContent).toContain("Couldn't load the people and agent directories");
+    const retryButton = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Retry",
+    );
+    expect(retryButton).toBeDefined();
+  });
+
+  it("DatabaseShareDialog renders Team sharing controls, enforces lead/admin share filter, and surfaces errors", async () => {
+    expect(canShareWithTeam({ currentActorRole: "lead" }, false)).toBe(true);
+    expect(canShareWithTeam({ currentActorRole: "member" }, false)).toBe(false);
+    expect(canShareWithTeam({ currentActorRole: null }, false)).toBe(false);
+    expect(canShareWithTeam({ currentActorRole: null }, true)).toBe(true);
+
     root = createRoot(container);
     await act(async () => {
       root!.render(
@@ -319,5 +384,95 @@ describe("Live Teams UI integration", () => {
     expect(document.body.textContent).toContain("Add a person, agent, or team");
     expect(document.body.textContent).toContain("Sales");
     expect(document.body.textContent).toContain("Team");
+  });
+
+  it("bounds directory resolution and member rendering work deterministically at realistic company scale", async () => {
+    const USER_COUNT = 250;
+    const AGENT_COUNT = 250;
+    const MEMBER_COUNT = 60;
+    let userLookupReads = 0;
+    let agentLookupReads = 0;
+
+    const users = Array.from({ length: USER_COUNT }, (_, idx) => {
+      const id = `user-${idx}`;
+      const name = `Person ${idx}`;
+      return {
+        user: {
+          id,
+          get name() {
+            userLookupReads += 1;
+            return name;
+          },
+          email: `person-${idx}@example.com`,
+          image: null,
+        },
+      };
+    });
+    const agents = Array.from({ length: AGENT_COUNT }, (_, idx) => {
+      const id = `agent-${idx}`;
+      const name = `Agent ${idx}`;
+      return {
+        id,
+        get name() {
+          agentLookupReads += 1;
+          return name;
+        },
+        status: "idle",
+        permissions: {},
+      };
+    });
+    const members = Array.from({ length: MEMBER_COUNT }, (_, idx) => ({
+      id: `tm-${idx}`,
+      teamId: "team-scale",
+      principalType: idx % 2 === 0 ? ("user" as const) : ("agent" as const),
+      principalId: idx % 2 === 0 ? `user-${idx}` : `agent-${idx}`,
+      displayName: idx % 2 === 0 ? `user-${idx}` : `agent-${idx}`,
+      role: idx === 0 ? ("lead" as const) : ("member" as const),
+      trustLevel: "standard" as const,
+      singleTeamOnly: false,
+      joinedAt: "2026-12-24T00:00:00.000Z",
+    }));
+
+    mockListUserDirectory.mockResolvedValueOnce({ users });
+    mockAgentsList.mockResolvedValueOnce(agents);
+    mockTeamsGet.mockResolvedValueOnce({
+      id: "team-scale",
+      companyId: "company-1",
+      name: "Large Engineering",
+      slug: "large-engineering",
+      defaultVisibility: "team_private",
+      isLowTrustPod: false,
+      humanCount: MEMBER_COUNT / 2,
+      agentCount: MEMBER_COUNT / 2,
+      lowTrustAgentCount: 0,
+      currentActorRole: "lead",
+      archivedAt: null,
+      createdAt: "2026-12-24T00:00:00.000Z",
+      updatedAt: "2026-12-24T00:00:00.000Z",
+      members,
+      sharedResources: [],
+    });
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/PAP/company/settings/teams/team-scale"]}>
+            <Routes>
+              <Route path="/PAP/company/settings/teams" element={<CompanyTeams />} />
+              <Route path="/PAP/company/settings/teams/:teamId" element={<CompanyTeams />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushUi();
+
+    expect(container.textContent).toContain("Person 0");
+    expect(container.textContent).toContain("Agent 1");
+    expect(container.textContent).toContain("Show more (35 remaining)");
+    // O(N) map-backed resolution: bounded linear reads per directory entry, never O(members * directory).
+    expect(userLookupReads).toBeLessThanOrEqual(USER_COUNT * 4);
+    expect(agentLookupReads).toBeLessThanOrEqual(AGENT_COUNT * 4);
   });
 });

@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ShieldAlert } from "lucide-react";
 import { accessApi } from "@/api/access";
-import { agentsApi } from "@/api/agents";
 import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
 import { teamsApi } from "@/api/teams";
@@ -37,10 +36,27 @@ import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { useToastActions } from "@/context/ToastContext";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { currentBoardAccessQueryOptions } from "@/lib/issuePrivacy";
 import { queryKeys } from "@/lib/queryKeys";
-import { useNavigate, useParams } from "@/lib/router";
+import { Link, useNavigate, useParams } from "@/lib/router";
+import {
+  isCompanyAdminAccess,
+  teamDetailQueryOptions,
+  teamsListQueryOptions,
+} from "@/lib/teams-query";
 import { getTrustPreset } from "@/lib/trust-policy-ui";
+
+function BackToTeamsLink() {
+  return (
+    <Button asChild variant="ghost" size="sm" className="-ml-2 text-muted-foreground">
+      <Link to="/company/settings/teams">
+        <ArrowLeft className="size-3.5" aria-hidden="true" />
+        Teams
+      </Link>
+    </Button>
+  );
+}
 
 export function CompanyTeams() {
   const { selectedCompany, selectedCompanyId } = useCompany();
@@ -63,25 +79,14 @@ export function CompanyTeams() {
     currentBoardAccessQueryOptions({ enabled: Boolean(companyId) }),
   );
   const teamsQuery = useQuery({
-    queryKey: queryKeys.teams.list(companyId),
-    queryFn: () => teamsApi.list(companyId),
+    ...teamsListQueryOptions(companyId),
     enabled: Boolean(companyId),
   });
   const selectedTeamQuery = useQuery({
-    queryKey: queryKeys.teams.detail(companyId, teamId ?? "", {
+    ...teamDetailQueryOptions(companyId, teamId ?? "", {
       breakGlass: isBreakGlassActive,
     }),
-    queryFn: () =>
-      teamsApi.get(companyId, teamId!, {
-        breakGlass: isBreakGlassActive,
-      }),
     enabled: Boolean(companyId && teamId),
-    retry: (failureCount, err) => {
-      if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
-        return false;
-      }
-      return failureCount < 2;
-    },
   });
   const directoryQuery = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(companyId || "__none__"),
@@ -89,31 +94,23 @@ export function CompanyTeams() {
     enabled: Boolean(companyId && teamId),
   });
   const agentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(companyId || "__none__"),
-    queryFn: () => agentsApi.list(companyId),
+    ...companyAgentsQuery(companyId || "__none__"),
     enabled: Boolean(companyId && teamId),
   });
 
   const teamsView = useQueryView(teamsQuery);
   const selectedTeamView = useQueryView(selectedTeamQuery);
+  const directoryView = useQueryView(directoryQuery);
+  const agentsView = useQueryView(agentsQuery);
   usePageContentReady(
     !companyId ||
       (teamId ? isQueryViewSettled(selectedTeamView.kind) : isQueryViewSettled(teamsView.kind)),
   );
 
-  const isCompanyAdmin = useMemo(() => {
-    const access = boardAccessQuery.data;
-    if (!access) return false;
-    if (access.source === "local_implicit" || access.isInstanceAdmin) return true;
-    return (
-      access.memberships?.some(
-        (m) =>
-          m.companyId === companyId &&
-          m.status === "active" &&
-          (m.membershipRole === "owner" || m.membershipRole === "admin"),
-      ) ?? false
-    );
-  }, [boardAccessQuery.data, companyId]);
+  const isCompanyAdmin = useMemo(
+    () => isCompanyAdminAccess(boardAccessQuery.data, companyId),
+    [boardAccessQuery.data, companyId],
+  );
 
   const canCreateTeam = useMemo(() => {
     const access = boardAccessQuery.data;
@@ -158,7 +155,9 @@ export function CompanyTeams() {
         const user = usersById.get(member.principalId);
         return {
           ...member,
-          displayName: user?.name ?? (member.displayName !== member.principalId ? member.displayName : "Unknown person"),
+          displayName:
+            user?.name ??
+            (member.displayName !== member.principalId ? member.displayName : "Unknown person"),
           email: user?.email ?? member.email ?? null,
           avatarUrl: user?.image ?? member.avatarUrl ?? null,
         };
@@ -168,7 +167,9 @@ export function CompanyTeams() {
       const trustLevel = trustPreset === "low_trust_review" ? "low_trust_review" : "standard";
       return {
         ...member,
-        displayName: agent?.name ?? (member.displayName !== member.principalId ? member.displayName : "Unknown agent"),
+        displayName:
+          agent?.name ??
+          (member.displayName !== member.principalId ? member.displayName : "Unknown agent"),
         appearance: agent?.appearance ?? member.appearance ?? null,
         trustLevel,
         singleTeamOnly: trustLevel === "low_trust_review",
@@ -324,15 +325,7 @@ export function CompanyTeams() {
     if (selectedTeamView.kind === "loading") {
       return (
         <div className="mx-auto max-w-3xl space-y-4 py-4">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={() => navigate("/company/settings/teams")}
-          >
-            <ArrowLeft className="size-3.5" aria-hidden="true" />
-            Teams
-          </Button>
+          <BackToTeamsLink />
           <p className="text-sm text-muted-foreground">Loading team…</p>
         </div>
       );
@@ -341,15 +334,7 @@ export function CompanyTeams() {
     if (isForbidden && isCompanyAdmin && !isBreakGlassActive) {
       return (
         <div className="mx-auto max-w-3xl space-y-4 py-4">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={() => navigate("/company/settings/teams")}
-          >
-            <ArrowLeft className="size-3.5" aria-hidden="true" />
-            Teams
-          </Button>
+          <BackToTeamsLink />
           <div className="flex items-start justify-between gap-4 rounded-lg border border-border bg-card p-5">
             <div className="space-y-1">
               <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
@@ -392,15 +377,7 @@ export function CompanyTeams() {
     if (selectedTeamView.kind === "error" || !enrichedTeamDetail) {
       return (
         <div className="mx-auto max-w-3xl space-y-4 py-4">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={() => navigate("/company/settings/teams")}
-          >
-            <ArrowLeft className="size-3.5" aria-hidden="true" />
-            Teams
-          </Button>
+          <BackToTeamsLink />
           <QueryErrorState
             size="page"
             error={selectedTeamQuery.error}
@@ -411,6 +388,16 @@ export function CompanyTeams() {
         </div>
       );
     }
+
+    const directoryFailed = directoryView.kind === "error";
+    const agentsFailed = agentsView.kind === "error";
+    const hasDirectoryError = directoryFailed || agentsFailed;
+    const directoryErrorMessage =
+      directoryFailed && agentsFailed
+        ? "Couldn't load the people and agent directories. Some names or addable members may be missing."
+        : directoryFailed
+          ? "Couldn't load the people directory. Some names or addable people may be missing."
+          : "Couldn't load the agent directory. Some names or addable agents may be missing.";
 
     const canManageTeam = isCompanyAdmin || enrichedTeamDetail.currentActorRole === "lead";
     const breakGlassContext: TeamBreakGlassContext | null = isBreakGlassActive
@@ -428,17 +415,29 @@ export function CompanyTeams() {
     return (
       <div className="mx-auto max-w-3xl space-y-4">
         <div>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="-ml-2 text-muted-foreground"
-            onClick={() => navigate("/company/settings/teams")}
-          >
-            <ArrowLeft className="size-3.5" aria-hidden="true" />
-            Teams
-          </Button>
+          <BackToTeamsLink />
         </div>
+
+        {hasDirectoryError ? (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-3 rounded-md border border-destructive/40 bg-destructive/5 px-3.5 py-2.5 text-xs text-destructive"
+          >
+            <span>{directoryErrorMessage}</span>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={directoryView.isFetching || agentsView.isFetching}
+              onClick={() => {
+                if (directoryFailed) directoryView.retry();
+                if (agentsFailed) agentsView.retry();
+              }}
+            >
+              Retry
+            </Button>
+          </div>
+        ) : null}
 
         <TeamDetailPanel
           key={enrichedTeamDetail.id}
@@ -447,6 +446,7 @@ export function CompanyTeams() {
           canManageMembers={canManageTeam}
           canEditSettings={canManageTeam}
           canArchiveTeam={isCompanyAdmin}
+          showResourcesTab={false}
           breakGlassContext={breakGlassContext}
           onAddMember={(input) => addMemberMutation.mutateAsync(input)}
           onChangeMemberRole={async (memberId, role) => {
@@ -528,7 +528,7 @@ export function CompanyTeams() {
         teams={teams}
         canCreateTeam={canCreateTeam}
         planEnforcement={teamsQuery.data?.planEnforcement}
-        onSelectTeam={(team) => navigate(`/company/settings/teams/${team.id}`)}
+        getTeamHref={(team) => `/company/settings/teams/${team.id}`}
         onCreateTeam={() => setCreateOpen(true)}
       />
 

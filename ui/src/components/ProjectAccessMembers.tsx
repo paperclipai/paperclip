@@ -1,7 +1,11 @@
 import { AgentAvatar } from "./AgentAvatar";
 import { Identity } from "./Identity";
 import { renderAccessIdentity, type AccessSelectOption } from "./AccessSelectIdentity";
-import { agentVisibilityFromPermissions, isSharedAgentVisibility } from "@/lib/issuePrivacy";
+import {
+  agentVisibilityFromPermissions,
+  currentBoardAccessQueryOptions,
+  isSharedAgentVisibility,
+} from "@/lib/issuePrivacy";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Lock, Trash2, UserPlus } from "lucide-react";
@@ -9,13 +13,17 @@ import type { Project } from "@paperclipai/shared";
 import { accessApi } from "@/api/access";
 import { agentsApi } from "@/api/agents";
 import { projectsApi } from "@/api/projects";
-import { teamsApi } from "@/api/teams";
 import { describeError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";
 import { TeamBadge } from "@/components/teams/TeamBadge";
 import { useToastActions } from "@/context/ToastContext";
 import { useTeamsEnabled } from "@/hooks/useTeamsEnabled";
 import { queryKeys } from "@/lib/queryKeys";
+import {
+  canShareWithTeam,
+  isCompanyAdminAccess,
+  teamsListQueryOptions,
+} from "@/lib/teams-query";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { SearchableSelect, type SearchableSelectGroup } from "@/components/SearchableSelect";
@@ -43,10 +51,16 @@ export function ProjectAccessMembers({ project, canManage }: { project: Project;
     enabled: open,
   });
   const teamsQuery = useQuery({
-    queryKey: queryKeys.teams.list(project.companyId),
-    queryFn: () => teamsApi.list(project.companyId),
+    ...teamsListQueryOptions(project.companyId),
     enabled: open && teamsEnabled,
   });
+  const boardAccessQuery = useQuery(
+    currentBoardAccessQueryOptions({ enabled: open && teamsEnabled }),
+  );
+  const isCompanyAdmin = useMemo(
+    () => isCompanyAdminAccess(boardAccessQuery.data, project.companyId),
+    [boardAccessQuery.data, project.companyId],
+  );
   // Read all through the shared view: cached data stays usable during a
   // transient refetch failure, and a no-data failure drops into readable copy.
 
@@ -74,7 +88,9 @@ export function ProjectAccessMembers({ project, canManage }: { project: Project;
       .map((agent) => ({ key: `agent:${agent.id}`, value: `agent:${agent.id}`, label: agent.name, identity: <><AgentAvatar agent={agent} size={24} /><span className="truncate">{agent.name}</span></> }));
     const teamOptions = teamsEnabled
       ? (teamsQuery.data?.teams ?? [])
-          .filter((team) => !activeKeys.has(`team:${team.id}`))
+          .filter(
+            (team) => canShareWithTeam(team, isCompanyAdmin) && !activeKeys.has(`team:${team.id}`),
+          )
           .map((team) => ({
             key: `team:${team.id}`,
             value: `team:${team.id}`,
@@ -87,7 +103,7 @@ export function ProjectAccessMembers({ project, canManage }: { project: Project;
       ...(people.length ? [{ id: "people", label: "People", options: people }] : []),
       ...(agentOptions.length ? [{ id: "agents", label: "Agents", options: agentOptions }] : []),
     ];
-  }, [activeKeys, agentsQuery.data, directoryQuery.data, teamsEnabled, teamsQuery.data?.teams]);
+  }, [activeKeys, agentsQuery.data, directoryQuery.data, isCompanyAdmin, teamsEnabled, teamsQuery.data?.teams]);
   const selectedAgent = selection.startsWith("agent:")
     ? agentsQuery.data?.find(agent => agent.id === selection.slice("agent:".length)) : null;
   const sharingWithSharedAgent = selectedAgent
@@ -131,8 +147,28 @@ export function ProjectAccessMembers({ project, canManage }: { project: Project;
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
-            {directoryView.kind === "error" || agentsView.kind === "error" ? (
-              <p className="text-sm text-destructive">Couldn&apos;t load the company access directory.</p>
+            {directoryView.kind === "error" ||
+            agentsView.kind === "error" ||
+            (teamsEnabled && teamsView.kind === "error") ? (
+              <div className="flex items-center justify-between gap-2 text-sm text-destructive">
+                <span>
+                  {teamsEnabled && teamsView.kind === "error" && directoryView.kind !== "error" && agentsView.kind !== "error"
+                    ? "Couldn't load teams."
+                    : "Couldn't load the company access directory."}
+                </span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => {
+                    if (directoryView.kind === "error") directoryView.retry();
+                    if (agentsView.kind === "error") agentsView.retry();
+                    if (teamsEnabled && teamsView.kind === "error") teamsView.retry();
+                  }}
+                >
+                  Retry
+                </Button>
+              </div>
             ) : null}
             <div className="flex items-end gap-2">
               <SearchableSelect

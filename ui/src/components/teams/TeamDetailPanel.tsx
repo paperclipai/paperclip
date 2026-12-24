@@ -55,6 +55,7 @@ export interface TeamDetailPanelProps {
   canManageMembers?: boolean;
   canEditSettings?: boolean;
   canArchiveTeam?: boolean;
+  showResourcesTab?: boolean;
   planEnforcement?: TeamPlanEnforcement;
   breakGlassContext?: TeamBreakGlassContext | null;
   defaultTab?: "members" | "resources" | "settings";
@@ -101,6 +102,7 @@ export function TeamDetailPanel({
   canManageMembers = true,
   canEditSettings = true,
   canArchiveTeam,
+  showResourcesTab = true,
   planEnforcement = { status: "active" },
   breakGlassContext = null,
   defaultTab = "members",
@@ -372,12 +374,14 @@ export function TeamDetailPanel({
             Members
             <span className="ml-1.5 text-xs text-muted-foreground">{members.length}</span>
           </TabsTrigger>
-          <TabsTrigger value="resources" className="flex-none px-3">
-            Resources
-            <span className="ml-1.5 text-xs text-muted-foreground">
-              {team.sharedResources.length}
-            </span>
-          </TabsTrigger>
+          {showResourcesTab ? (
+            <TabsTrigger value="resources" className="flex-none px-3">
+              Resources
+              <span className="ml-1.5 text-xs text-muted-foreground">
+                {team.sharedResources.length}
+              </span>
+            </TabsTrigger>
+          ) : null}
           <TabsTrigger value="settings" className="flex-none px-3">
             Settings
           </TabsTrigger>
@@ -533,6 +537,7 @@ export function TeamDetailPanel({
         </TabsContent>
 
         {/* RESOURCES TAB */}
+        {showResourcesTab ? (
         <TabsContent value="resources" className="space-y-4">
           {team.monthlyBudgetCents != null && team.monthlyBudgetCents > 0 && (
             <div className="space-y-2 rounded-md border border-border bg-muted/30 px-3.5 py-3">
@@ -602,6 +607,7 @@ export function TeamDetailPanel({
             </div>
           )}
         </TabsContent>
+        ) : null}
 
         {/* SETTINGS TAB */}
         <TabsContent value="settings" className="space-y-6">
