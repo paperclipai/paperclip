@@ -1,4 +1,4 @@
-import { createContext, useContext, useId, type CSSProperties, type ReactNode } from "react";
+import { createContext, useContext, useId, useMemo, type CSSProperties, type ReactNode } from "react";
 import { DndContext, PointerSensor, closestCenter, pointerWithin, useSensor, useSensors } from "@dnd-kit/core";
 import { SortableContext, horizontalListSortingStrategy, useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
@@ -39,10 +39,11 @@ export function TaskListViewport({ children, visibleColumns = defaultTaskListCol
   controls?: ReactNode;
 }) {
   const { scrollRef, contentRef, edges } = useHorizontalScrollEdges();
-  const orderedColumns = columnOrder.filter(id => visibleColumns.includes(id));
+  const orderedColumns = useMemo(() => columnOrder.filter(id => visibleColumns.includes(id)), [columnOrder, visibleColumns]);
+  const columnContext = useMemo(() => ({ columns: orderedColumns, order: columnOrder }), [orderedColumns, columnOrder]);
 
   return (
-    <ColumnContext.Provider value={{ columns: orderedColumns, order: columnOrder }}>
+    <ColumnContext.Provider value={columnContext}>
       <div role="table" aria-label="Task list" data-slot="task-list-viewport" data-overflow-left={edges.left} data-overflow-right={edges.right} className="task-list-viewport" style={columnLayout(orderedColumns, Boolean(controls))}>
         <div ref={scrollRef} role="region" aria-label="Task list columns" tabIndex={0} className="task-list-columns-scroll">
           <div ref={contentRef} className="task-list-columns-content">{children}</div>
