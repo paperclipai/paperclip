@@ -174,6 +174,26 @@ export function boundedOpenCodeTerminalError(value: unknown): unknown {
   };
 }
 
+export function openCodeProxyCompactionNotification(input: {
+  eventType: string;
+  threadId: string;
+  turnId?: string;
+  payload: Record<string, unknown>;
+}): { method: string; params: Record<string, unknown> } | null {
+  if (input.eventType !== "context.compacted") return null;
+  if (!input.turnId || input.payload.schema !== "paperclip.context.compacted.v1") return null;
+  return {
+    method: "thread/compacted",
+    params: {
+      threadId: input.threadId,
+      turnId: input.turnId,
+      ...(typeof input.payload.compactionId === "string" && input.payload.compactionId
+        ? { compactionId: input.payload.compactionId }
+        : {}),
+    },
+  };
+}
+
 export function openCodeProxyTerminalNotification(input: {
   eventType:
     "turn.completed" | "turn.failed" | "turn.interrupted" | "turn.cancelled";
