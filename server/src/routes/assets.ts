@@ -39,11 +39,9 @@ import {
   MAX_THUMBNAIL_SOURCE_BYTES,
 } from "../attachment-types.js";
 import { HttpError } from "../errors.js";
+import type { RecordUploadSpoolLease } from "../services/record-upload-spool-limiter.js";
 import {
-  recordUploadSpoolLimiter,
-  type RecordUploadSpoolLease,
-} from "../services/record-upload-spool-limiter.js";
-import {
+  attachmentUploadSpoolLimiter,
   createDiskSpoolMulterStorage,
   type SpooledUploadedFile,
 } from "../services/upload-spool.js";
@@ -150,7 +148,7 @@ export function assetRoutes(db: Db, storage: StorageService) {
 
     let spoolLease: RecordUploadSpoolLease;
     try {
-      spoolLease = recordUploadSpoolLimiter.acquire(
+      spoolLease = attachmentUploadSpoolLimiter.acquire(
         companyId,
         req.header("x-paperclip-spool-lease"),
       );
@@ -320,7 +318,7 @@ export function assetRoutes(db: Db, storage: StorageService) {
 
     let spoolLease: RecordUploadSpoolLease;
     try {
-      spoolLease = recordUploadSpoolLimiter.acquire(
+      spoolLease = attachmentUploadSpoolLimiter.acquire(
         companyId,
         req.header("x-paperclip-spool-lease"),
       );

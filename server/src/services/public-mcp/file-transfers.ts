@@ -3,6 +3,7 @@ import { createReadStream } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type express from "express";
 import { Router } from "express";
 import { and, asc, eq, gt, isNull, lt, sql } from "drizzle-orm";
 import { type Db, mcpAttachmentUploads, mcpFileTickets, mcpOauthGrants, issues } from "@paperclipai/db";
@@ -17,11 +18,9 @@ import { issueService } from "../issues.js";
 import { prepareExternalDeliverablePublication, readExternalDeliverablePublication } from "../native-runtime/external-deliverable-publication.js";
 import { logActivity } from "../activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
+import type { RecordUploadSpoolLease } from "../record-upload-spool-limiter.js";
 import {
-  recordUploadSpoolLimiter,
-  type RecordUploadSpoolLease,
-} from "../record-upload-spool-limiter.js";
-import {
+  attachmentUploadSpoolLimiter,
   SpoolLimitExceededError,
   spoolReadableToTempFile,
 } from "../upload-spool.js";
@@ -172,14 +171,17 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
       const parsedLength = Number(declaredLength);
       if (Number.isFinite(parsedLength) && parsedLength > MAX_ATTACHMENT_BYTES) {
         req.resume();
-        res.status(413).json({ error: "Payload too large" });
+        res.status(413).json({
+          error: "file_too_large",
+          message: "Transfer could not be confirmed. Retry the same upload identity, or request another download link.",
+        });
         return;
       }
     }
 
     let spoolLease: RecordUploadSpoolLease;
     try {
-      spoolLease = recordUploadSpoolLimiter.acquire(
+      spoolLease = attachmentUploadSpoolLimiter.acquire(
         initial.principal.grant.companyId,
         req.header("x-paperclip-spool-lease"),
       );
@@ -201,10 +203,15 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
         spooled = await spoolReadableToTempFile(req, spoolDest, spoolLease, MAX_ATTACHMENT_BYTES);
       } catch (err) {
         if (err instanceof SpoolLimitExceededError) {
-          res.status(413).json({ error: "Payload too large" });
+          res.setHeader("Connection", "close");
+          res.status(413).json({
+            error: "file_too_large",
+            message: "Transfer could not be confirmed. Retry the same upload identity, or request another download link.",
+          });
           return;
         }
         if (err instanceof HttpError && err.status === 429) {
+          res.setHeader("Connection", "close");
           res.setHeader("Retry-After", "5");
           res.status(429).json({ error: err.message, code: "upload_spool_busy" });
           return;

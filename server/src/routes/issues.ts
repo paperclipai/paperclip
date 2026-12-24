@@ -438,10 +438,10 @@ import {
 } from "../attachment-types.js";
 import {
   createSpoolStorage,
-  recordUploadSpoolLimiter,
   type RecordUploadSpoolLease,
   type SpooledUploadedFile,
 } from "../services/record-upload-spool-limiter.js";
+import { attachmentUploadSpoolLimiter } from "../services/upload-spool.js";
 import { sanitizeSvgBuffer } from "./assets.js";
 import { retainBacklogHumanAssignment } from "../services/human-directed-work.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
@@ -23576,7 +23576,7 @@ export function issueRoutes(
 
       let spoolLease: RecordUploadSpoolLease;
       try {
-        spoolLease = recordUploadSpoolLimiter.acquire(
+        spoolLease = attachmentUploadSpoolLimiter.acquire(
           companyId,
           req.header("x-paperclip-spool-lease"),
         );

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { Readable } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
 import { describe, expect, it } from "vitest";
 import { createRecordUploadSpoolLimiter } from "../services/record-upload-spool-limiter.js";
 import { SpoolLimitExceededError, spoolReadableToTempFile } from "../services/upload-spool.js";
@@ -46,14 +46,12 @@ describe("spoolReadableToTempFile", () => {
     const tempDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-spool-test-"));
     try {
       const dest = path.join(tempDir, "upload.bin");
-      await expect(
-        spoolReadableToTempFile(
-          Readable.from([Buffer.alloc(10, 0x61), Buffer.alloc(10, 0x62)]),
-          dest,
-          lease,
-          15,
-        ),
-      ).rejects.toBeInstanceOf(SpoolLimitExceededError);
+      const source = new PassThrough();
+      const pending = spoolReadableToTempFile(source, dest, lease, 15);
+      source.write(Buffer.alloc(10, 0x61));
+      source.write(Buffer.alloc(10, 0x62));
+      await expect(pending).rejects.toBeInstanceOf(SpoolLimitExceededError);
+      expect(source.destroyed).toBe(false);
       await expect(stat(dest)).rejects.toThrow();
     } finally {
       lease.release();

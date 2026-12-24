@@ -19,7 +19,7 @@ import {
 } from "./chat-github-attachments.js";
 import { createChatSdkEndpointRuntime } from "./chat-sdk-runtime.js";
 import { guardedRemoteHttpFetch } from "./remote-http-fetch.js";
-import { MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES } from "../attachment-types.js";
 
 vi.mock("./remote-http-fetch.js", () => ({ guardedRemoteHttpFetch: vi.fn() }));
 const request = vi.mocked(guardedRemoteHttpFetch);
@@ -982,7 +982,7 @@ describe("public GitHub attachment download", () => {
       new Response("small", {
         headers: {
           "content-type": "text/plain",
-          "content-length": String(MAX_ATTACHMENT_BYTES + 1),
+          "content-length": String(MAX_BUFFERED_ATTACHMENT_BYTES + 1),
         },
       }),
     );
@@ -991,22 +991,8 @@ describe("public GitHub attachment download", () => {
     ).rejects.toMatchObject({ code: "github_attachment_too_large" });
   });
   it("caps streamed bytes even without Content-Length", async () => {
-    const chunk = new Uint8Array(1024 * 1024);
-    let sent = 0;
-    const oversizedStream = new ReadableStream<Uint8Array>({
-      pull(controller) {
-        if (sent > MAX_ATTACHMENT_BYTES) {
-          controller.close();
-          return;
-        }
-        const remaining = MAX_ATTACHMENT_BYTES + 1 - sent;
-        const slice = remaining >= chunk.byteLength ? chunk : chunk.subarray(0, remaining);
-        sent += slice.byteLength;
-        controller.enqueue(slice);
-      },
-    });
     request.mockResolvedValue(
-      new Response(oversizedStream, {
+      new Response(Buffer.alloc(MAX_BUFFERED_ATTACHMENT_BYTES + 1), {
         headers: { "content-type": "text/plain" },
       }),
     );

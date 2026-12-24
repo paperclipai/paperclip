@@ -5,7 +5,32 @@ import path from "node:path";
 import { Transform, type Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type multer from "multer";
-import type { RecordUploadSpoolLease } from "./record-upload-spool-limiter.js";
+import { MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
+import {
+  createRecordUploadSpoolLimiter,
+  type RecordUploadSpoolLease,
+  type RecordUploadSpoolLimits,
+} from "./record-upload-spool-limiter.js";
+
+function positiveIntEnv(name: string, fallback: number): number {
+  const raw = Number(process.env[name]);
+  return Number.isSafeInteger(raw) && raw > 0 ? raw : fallback;
+}
+
+export function getAttachmentUploadSpoolLimits(): RecordUploadSpoolLimits {
+  return {
+    maxConcurrent: positiveIntEnv("PAPERCLIP_ATTACHMENT_UPLOAD_MAX_CONCURRENT", 64),
+    maxPerCompany: positiveIntEnv("PAPERCLIP_ATTACHMENT_UPLOAD_COMPANY_MAX_CONCURRENT", 32),
+    maxTotalBytes: positiveIntEnv(
+      "PAPERCLIP_ATTACHMENT_UPLOAD_SPOOL_MAX_BYTES",
+      Math.max(2 * 1024 * 1024 * 1024, MAX_ATTACHMENT_BYTES * 2),
+    ),
+  };
+}
+
+export const attachmentUploadSpoolLimiter = createRecordUploadSpoolLimiter(
+  getAttachmentUploadSpoolLimits,
+);
 
 export type SpooledUploadedFile = Express.Multer.File & { sha256?: string };
 
@@ -92,29 +117,79 @@ export async function spoolReadableToTempFile(
 ): Promise<{ path: string; byteSize: number; sha256: string }> {
   const hash = createHash("sha256");
   let byteSize = 0;
+  const out = createWriteStream(destPath, { flags: "wx", mode: 0o600 });
 
-  const meter = new Transform({
-    transform(chunk, _encoding, next) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      byteSize += buf.length;
-      if (byteSize > maxBytes) {
-        next(new SpoolLimitExceededError(maxBytes));
-        return;
-      }
-      try {
-        spoolLease.recordBytes(buf.length);
-      } catch (error) {
-        next(error instanceof Error ? error : new Error(String(error)));
-        return;
-      }
-      hash.update(buf);
-      next(null, buf);
-    },
-  });
+  const closeOut = async () => {
+    out.destroy();
+    await new Promise<void>((resolve) => {
+      if (out.closed) resolve();
+      else out.once("close", resolve);
+    });
+  };
 
   try {
-    await pipeline(stream, meter, createWriteStream(destPath, { flags: "wx", mode: 0o600 }));
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        stream.off("data", onData);
+        stream.off("end", onEnd);
+        stream.off("error", onStreamError);
+        stream.off("aborted", onAborted);
+        out.off("error", onOutError);
+        out.off("finish", onFinish);
+      };
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        // Pause without destroying `stream` so HTTP callers can still flush
+        // a clean 413/429 response instead of resetting the TCP socket.
+        stream.pause();
+        reject(err);
+      };
+      const onStreamError = (err: Error) => fail(err);
+      const onAborted = () => fail(new Error("Request aborted"));
+      const onOutError = (err: Error) => fail(err);
+      const onFinish = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      };
+      const onEnd = () => {
+        out.end();
+      };
+      const onData = (chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        byteSize += buf.length;
+        if (byteSize > maxBytes) {
+          fail(new SpoolLimitExceededError(maxBytes));
+          return;
+        }
+        try {
+          spoolLease.recordBytes(buf.length);
+        } catch (error) {
+          fail(error instanceof Error ? error : new Error(String(error)));
+          return;
+        }
+        hash.update(buf);
+        if (!out.write(buf)) {
+          stream.pause();
+          out.once("drain", () => {
+            if (!settled) stream.resume();
+          });
+        }
+      };
+
+      out.on("error", onOutError);
+      out.on("finish", onFinish);
+      stream.on("error", onStreamError);
+      stream.on("aborted", onAborted);
+      stream.on("data", onData);
+      stream.on("end", onEnd);
+    });
   } catch (error) {
+    await closeOut();
     await rm(destPath, { force: true }).catch(() => undefined);
     throw error;
   }

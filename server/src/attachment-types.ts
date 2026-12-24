@@ -238,6 +238,15 @@ export const MAX_RECORD_ATTACHMENT_BYTES =
   Number(process.env.PAPERCLIP_RECORD_ATTACHMENT_MAX_BYTES) || 1024 * 1024 * 1024;
 
 /**
+ * Upper bound for attachment ingestion, forwarding, and legacy paths that still
+ * buffer whole files in Node.js memory (e.g., email send/import, external chat
+ * connectors, SSH deliverable reads, and company import). Capped at 10 MB so
+ * raising the streaming upload ceiling to 1 GB cannot exhaust server RAM, while
+ * still honoring a lower operator-configured `PAPERCLIP_ATTACHMENT_MAX_BYTES`.
+ */
+export const MAX_BUFFERED_ATTACHMENT_BYTES = Math.min(MAX_ATTACHMENT_BYTES, 10 * 1024 * 1024);
+
+/**
  * Upper bound for in-memory SVG sanitization (DOMPurify + JSDOM) so raising
  * the deployment attachment limit to 1 GB cannot cause an OOM on huge SVGs.
  */

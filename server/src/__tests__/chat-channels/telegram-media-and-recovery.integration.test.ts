@@ -19,7 +19,7 @@ vi.mock("@chat-adapter/telegram", async (importOriginal) => {
   return candidate ? import(/* @vite-ignore */ candidate) : importOriginal();
 });
 import { issueService } from "../../services/issues.js";
-import { MAX_ATTACHMENT_BYTES, formatAttachmentSize } from "../../attachment-types.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES, formatAttachmentSize } from "../../attachment-types.js";
 import { TELEGRAM_VIDEO_NOTE_MP4 } from "../fixtures/telegram-video-note.js";
 import { TELEGRAM_VOICE_OGG } from "../fixtures/telegram-voice.js";
 import { type TestDb, describeEmbeddedPostgres, FakeChatSdkRuntime, fakeTelegramFetch, makeThread, makeMessage } from "./providers.js";
@@ -963,7 +963,7 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
     );
     const oversizedDownloadedFetch = vi.fn(async () => {
       const buf = Buffer.alloc(1);
-      Object.defineProperty(buf, "length", { value: MAX_ATTACHMENT_BYTES + 1 });
+      Object.defineProperty(buf, "length", { value: MAX_BUFFERED_ATTACHMENT_BYTES + 1 });
       return buf;
     });
     const emptyFetch = vi.fn(async () => Buffer.alloc(0));
@@ -986,7 +986,7 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
         type: "file",
         name: "declared-too-large.txt",
         mimeType: "text/plain",
-        size: MAX_ATTACHMENT_BYTES + 1,
+        size: MAX_BUFFERED_ATTACHMENT_BYTES + 1,
         fetchData: oversizedDeclaredFetch,
       },
       {
@@ -1135,7 +1135,7 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
       const [conversation] = await service.listConversations(endpoint.id);
       if (!conversation)
         throw new Error("Expected Telegram attachment failure conversation");
-      const visibleFailure = `Paperclip could not safely import the attached Telegram file. Please resend it as a supported file under ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} or include text describing the request.`;
+      const visibleFailure = `Paperclip could not safely import the attached Telegram file. Please resend it as a supported file under ${formatAttachmentSize(MAX_BUFFERED_ATTACHMENT_BYTES)} or include text describing the request.`;
       await expect(
         db
           .select({ body: issueComments.body })
@@ -2350,7 +2350,7 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
             file_id: "optional-media",
             file_unique_id: "optional-media-unique",
             file_size:
-              mode === "oversize" ? MAX_ATTACHMENT_BYTES + 1 : bytes.length,
+              mode === "oversize" ? MAX_BUFFERED_ATTACHMENT_BYTES + 1 : bytes.length,
             duration:
               mode === "malformed_video" || mode === "malformed_live_photo"
                 ? -1
@@ -2422,7 +2422,7 @@ describeEmbeddedPostgres("chat channels: telegram media and recovery", () => {
             );
             const [comment] = await readIssueCommentsByCompanyId(fixture.companyId);
             expect(comment!.body).toContain(
-              `under ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)}`,
+              `under ${formatAttachmentSize(MAX_BUFFERED_ATTACHMENT_BYTES)}`,
             );
             expect(wakeup).not.toHaveBeenCalled();
             return;

@@ -172,7 +172,7 @@ import {
   type RemoteWorkspaceFileReader,
   type StagedNativeRunnerFileUpload,
 } from "./native-runner-file-handoff.js";
-import { MAX_ATTACHMENT_BYTES, MAX_RECORD_ATTACHMENT_BYTES } from "../../attachment-types.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES, MAX_RECORD_ATTACHMENT_BYTES } from "../../attachment-types.js";
 import { recordUploadSpoolLimiter } from "../record-upload-spool-limiter.js";
 import type { StreamedWorkspaceFile } from "./remote-deliverable-file.js";
 import {
@@ -731,7 +731,7 @@ export class PaperclipRunnerToolAuthority {
                     byteSize: {
                       ...(descriptor.inputSchema.properties?.byteSize ?? {}),
                       minimum: 1,
-                      maximum: MAX_ATTACHMENT_BYTES,
+                      maximum: MAX_BUFFERED_ATTACHMENT_BYTES,
                     },
                     contentRef: {
                       ...(descriptor.inputSchema.properties?.contentRef ?? {}),
