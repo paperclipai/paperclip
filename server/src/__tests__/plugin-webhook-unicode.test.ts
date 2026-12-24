@@ -212,12 +212,16 @@ describe.skipIf(!embeddedPostgresSupport.supported)("plugin webhook route: Postg
 
     // Varying unknown pluginId / endpointKey paths still hit the pre-DB per-IP cap.
     const ipLimitedApp = app({ maxRequests: 10, windowMs: 60_000 }, { maxRequests: 2, windowMs: 60_000 });
-    const spray1 = await request(ipLimitedApp).post("/api/plugins/unknown-a/webhooks/hook-1").send({});
-    const spray2 = await request(ipLimitedApp).post("/api/plugins/unknown-b/webhooks/hook-2").send({});
-    expect(spray1.status).toBe(404);
-    expect(spray2.status).toBe(404);
     const selectSpy = vi.spyOn(db, "select");
     try {
+      const spray1 = await request(ipLimitedApp).post("/api/plugins/unknown-a/webhooks/hook-1").send({});
+      expect(spray1.status).toBe(404);
+      expect(selectSpy).toHaveBeenCalled();
+
+      const spray2 = await request(ipLimitedApp).post("/api/plugins/unknown-b/webhooks/hook-2").send({});
+      expect(spray2.status).toBe(404);
+
+      selectSpy.mockClear();
       const spray3 = await request(ipLimitedApp).post("/api/plugins/unknown-c/webhooks/hook-3").send({});
       expect(spray3.status).toBe(429);
       expect(selectSpy).not.toHaveBeenCalled();
