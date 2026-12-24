@@ -87,8 +87,15 @@ export function telegramSetupState(input: {
   repairing: boolean;
   avatarDone: boolean;
   identityReady: boolean;
+  allowIdentitySkip?: boolean;
 }) {
-  const { endpoint, repairing, avatarDone, identityReady } = input;
+  const {
+    endpoint,
+    repairing,
+    avatarDone,
+    identityReady,
+    allowIdentitySkip = false,
+  } = input;
   const complete = !repairing && endpoint?.setup?.step === "complete";
   const connected =
     !repairing &&
@@ -99,7 +106,7 @@ export function telegramSetupState(input: {
     ? 0
     : !connected
       ? 1
-      : complete || identityReady
+      : complete || identityReady || allowIdentitySkip
         ? 4
         : 3;
 

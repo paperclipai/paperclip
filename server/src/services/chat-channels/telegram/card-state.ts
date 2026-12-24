@@ -691,6 +691,7 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
     initialState: TelegramCardState;
     initialVersion: number;
     onRenderFailure?: () => Promise<unknown>;
+    isInteractionStillPending?: () => Promise<boolean>;
   }): Promise<void> {
     const attemptId = randomBytes(6).toString("hex");
     const lockKey = `${input.companyId}:${input.endpointId}:${input.publicationId}`;
@@ -745,6 +746,12 @@ export function createTelegramCardState(persistence: ChatSdkStatePersistence) {
         }
         const card = telegramPublicationCard(input.payload, targetState);
         if (!card) return;
+        if (input.isInteractionStillPending) {
+          const stillPending = await input
+            .isInteractionStillPending()
+            .catch(() => true);
+          if (!stillPending) return;
+        }
         try {
           await input.runtimeThread.adapter.editMessage(
             input.runtimeThread.id,

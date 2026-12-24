@@ -92,6 +92,7 @@ import { createGitHubInstallationLifecycle } from "./chat-channels/github/instal
 import { githubChatReviewService } from "./chat-github-reviews.js";
 import { createGitHubAppSetup } from "./chat-channels/github/app-setup.js";
 import { createSlackTaskAuthorityRegistration } from "./chat-channels/slack/task-authority.js";
+import { createMicrosoftTeamsTaskAuthorityRegistration } from "./chat-channels/microsoft-teams/task-authority.js";
 import { createGitHubPublicationPolicy } from "./chat-channels/github/publication-policy.js";
 import { createTelegramAttachmentFailure } from "./chat-channels/telegram/attachment-failure.js";
 import { createSlackCommands } from "./chat-channels/slack/commands.js";
@@ -508,8 +509,8 @@ function redactError(error: unknown): string {
   // both literal and URL-encoded forms before an error reaches logs, health
   // state, or an HTTP response.
   const withoutTelegramBotTokens = text
-    .replace(/(\/bot)\d{5,}(?::|%3A)[A-Za-z0-9_-]{20,}/gi, "$1***REDACTED***")
-    .replace(/\b\d{5,}:[A-Za-z0-9_-]{20,}\b/g, "***REDACTED***");
+    .replace(/(\/bot)\d{5,15}(?::|%3A)[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/gi, "$1***REDACTED***")
+    .replace(/(?<![A-Za-z0-9_-])\d{5,15}:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g, "***REDACTED***");
   return redactSensitiveText(withoutTelegramBotTokens).slice(0, MAX_ERROR_TEXT);
 }
 
@@ -996,6 +997,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const { list, get, create, update } = createChatEndpoints(db, {
     endpointRecord, CAPABILITIES, PROVIDER_LABELS, withCredentialMutationLease,
     getPublicBaseUrl, getWebhookPublicBaseUrl,
+    hasExplicitWebhookPublicBaseUrl: () => Boolean(configuredWebhookPublicBaseUrl),
     get slackRegistration() { return slackRegistration; },
   });
   const { generateSetupSecret } = createGitHubSetupSecret(db, {
@@ -1296,7 +1298,12 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               onTelegramAssertOwned:
                 record.endpoint.provider === "telegram" &&
                 record.endpoint.setup.telegramTransport === "long_polling"
-                  ? () => ensureDiscordGatewayRuntimeIsCurrent(record.endpoint.id, context)
+                  ? () =>
+                      ensureDiscordGatewayRuntimeIsCurrent(
+                        record.endpoint.id,
+                        context,
+                        { renewLease: true },
+                      )
                   : undefined,
               onTelegramPolledUpdate:
                 record.endpoint.provider === "telegram" &&
@@ -1305,7 +1312,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                       endpoint: record.endpoint,
                       webhookSecret: credentials.webhookSecret,
                       assertOwned: () =>
-                        ensureDiscordGatewayRuntimeIsCurrent(record.endpoint.id, context),
+                        ensureDiscordGatewayRuntimeIsCurrent(
+                          record.endpoint.id,
+                          context,
+                          { renewLease: true },
+                        ),
                       getCurrentRuntime: () => {
                         const currentRuntime = runtime.get(record.endpoint.id);
                         return currentRuntime && currentRuntime === context.endpointRuntime
@@ -1536,6 +1547,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     endpointRecord, runtimeContextForRecord, runtimeFor, runtimeContexts, localRuntimeEpoch, runtime,
     deriveTeamsFileTransferAuthority, publicationFiles, scheduleMessageProcessing, processPendingPublications,
     withCredentialMutationLease, teamsFileRetryAfter, isShuttingDown: () => shuttingDown,
+    fetchImpl,
     get teamsFileUploadRequest() { return options.teamsFileUploadRequest; },
   });
   const { enqueueInboundWakeupPublications, loadInboundWakeNoticeScopes, reconcileInboundWakeNotices, authorizeInboundWakePublication } = createInboundWakeNotices(db, { authorizeInboundWakeup, enqueueFailedChatRetryPublications, authorizeRetainedChatSourcePublication, isExternalActionAuthorizationChange, isShuttingDown: () => shuttingDown });
@@ -3966,7 +3978,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       const identity = await slackForms.identity(endpointRow?.companyId);
       if (identity) await stageSlackFormOwnerConfiguration(tx, endpointId, false, actorUserId ?? "", identity);
     },
-    endpointRecord, get, withCredentialMutationLease, getWebhookPublicBaseUrl, invalidateRuntime,
+    endpointRecord, get, withCredentialMutationLease, getWebhookPublicBaseUrl,
+    hasExplicitWebhookPublicBaseUrl: () => Boolean(configuredWebhookPublicBaseUrl),
+    invalidateRuntime,
     nativeBotIdentityMatches, assertNativeBotIdentityAvailable, isNativeBotIdentityUniqueViolation, nativeBotIdentityConflict,
     legacyGitHubLabelsMatchVerifiedCredentials, normalizedCredentials, verifyCredentials,
     persistCredentials, clearCredentials, resolveCredentials, prepareProviderInventory,
@@ -4101,6 +4115,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   });
   const { publicationEligibility } = publicationQueue;
   const { unregisterSlackTaskAuthority } = createSlackTaskAuthorityRegistration(db, { authorizeInboundWakeup, resolveCredentials });
+  const { unregisterMicrosoftTeamsTaskAuthority } = createMicrosoftTeamsTaskAuthorityRegistration(db, { authorizeInboundWakeup, resolveCredentials });
 
   const { replayPublication, resolvePublication, resolveProviderEffect } = createChatPublicationResolution(db, { endpointRecord, withCredentialMutationLease, teamsTransferProtocol, commitTaskControlCompletion, processPendingPublications, processProviderEffect });
   const { prepareTeamsBoardSend } = createTeamsBoardSendPreparation(db, { endpointRecord, runtimeFor });
@@ -4215,6 +4230,7 @@ return {
       unregisterDeferredWakeOwner();
       unregisterFailedRetryAuthority();
       unregisterSlackTaskAuthority();
+      unregisterMicrosoftTeamsTaskAuthority();
       voice.unregisterAgentTools();
       unregisterGitHubCloudIngress();
       unregisterSlackCloudIngress();
