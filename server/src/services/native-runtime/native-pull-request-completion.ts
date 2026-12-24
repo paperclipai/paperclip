@@ -254,7 +254,6 @@ export async function verifyNativePullRequestCompletion(db: Db, binding: Binding
   let credential: Promise<GitHubApiCredential | null> | undefined;
   const resolve = createPullRequestMergeStateResolver(db, {
     credentialProvider: () => credential ??= resolveCompletionCredential(db, binding),
-    cacheMode: "terminal_only",
   });
   const signal = AbortSignal.timeout(10_000);
   const states = await Promise.all(references.map(async reference => {

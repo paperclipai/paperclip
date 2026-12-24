@@ -699,6 +699,10 @@ export function createGitHubExternalObjectProvider(
     const cached = mergeQueueCache.get(key);
     if (cached && cached.expiresAt > now) return cached.status;
     if (cached) mergeQueueCache.delete(key);
+    const graphqlRateLimitKey = `${rateLimitKey}\u0000graphql`;
+    if (readRateLimitBackoffSeconds(graphqlRateLimitKey) !== null) {
+      return { inMergeQueue: false, state: null };
+    }
     const outcome = await fetchPullRequestMergeQueueStatus(identity, {
       fetch: fetchImpl,
       headers,
@@ -706,7 +710,7 @@ export function createGitHubExternalObjectProvider(
       timeoutMs: mergeQueueTimeoutMs,
     });
     if (outcome.rateLimitedRetryAfterSeconds !== undefined) {
-      recordRateLimitBackoff(rateLimitKey, outcome.rateLimitedRetryAfterSeconds);
+      recordRateLimitBackoff(graphqlRateLimitKey, outcome.rateLimitedRetryAfterSeconds);
     }
     if (outcome.ok && mergeQueueCacheTtlMs > 0) {
       while (mergeQueueCache.size >= MERGE_QUEUE_CACHE_MAX_ENTRIES) {
@@ -873,11 +877,15 @@ export function createGitHubExternalObjectProvider(
 
         const etag = response.headers.get("etag");
         if (response.status === 304 && conditionalEtag) {
+          const isTerminal = objectType === "pull_request"
+            ? object.statusKey === "merged"
+            : object.statusKey === "closed" || Boolean(object.statusKey?.startsWith("closed_"));
           return {
             ok: true,
             notModified: true,
             etag: etag ?? conditionalEtag,
             ttlSeconds: GITHUB_OBJECT_TTL_SECONDS,
+            isTerminal,
           };
         }
         if (response.status === 404) {

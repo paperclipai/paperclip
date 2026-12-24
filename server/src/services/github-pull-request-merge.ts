@@ -2,6 +2,7 @@ import { and, eq, isNull, ne, or } from "drizzle-orm";
 import { externalObjects, type Db } from "@paperclipai/db";
 import { createGitHubExternalObjectProvider, type GitHubExternalObjectProviderOptions } from "./github-external-object-provider.js";
 import { computeResolvedTtlSeconds, type ExternalObjectResolverSnapshot } from "./external-objects.js";
+import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 
 const CLOSED_PR_CACHE_TTL_MS = 2 * 60 * 60_000;
 
@@ -176,16 +177,68 @@ async function writeBackPullRequestSnapshot(
 ): Promise<void> {
   const isTerminal = snapshot.isTerminal ?? false;
   const nextStatusKey = snapshot.statusKey ?? null;
-  const changed = !cached || cached.statusKey !== nextStatusKey || cached.isTerminal !== isTerminal;
+  const changed =
+    !cached ||
+    cached.statusKey !== nextStatusKey ||
+    cached.isTerminal !== isTerminal ||
+    (snapshot.remoteVersion != null && snapshot.remoteVersion !== cached.remoteVersion);
   const ttlSeconds = cached
     ? computeResolvedTtlSeconds(cached, snapshot.ttlSeconds ?? 300, changed, now)
     : Math.max(1, snapshot.ttlSeconds ?? 300);
   const nextRefreshAt = isTerminal ? null : new Date(now.getTime() + ttlSeconds * 1000);
   try {
-    if (cached) {
-      await db
-        .update(externalObjects)
-        .set({
+    await db.transaction(async (tx) => {
+      if (cached) {
+        await notifyExternalObjectRefresh(tx, companyId, cached.id);
+        await tx
+          .update(externalObjects)
+          .set({
+            sanitizedCanonicalUrl: canonicalUrl,
+            displayKey: snapshot.displayKey ?? null,
+            iconKey: snapshot.iconKey ?? "github",
+            displayTitle: snapshot.displayTitle ?? null,
+            statusKey: nextStatusKey,
+            statusLabel: snapshot.statusLabel ?? null,
+            statusIconKey: snapshot.statusIconKey ?? null,
+            statusCategory: snapshot.statusCategory,
+            statusTone: snapshot.statusTone,
+            liveness: "fresh",
+            isTerminal,
+            data: snapshot.data ?? {},
+            remoteVersion: snapshot.remoteVersion ?? null,
+            etag: snapshot.etag ?? null,
+            lastResolvedAt: now,
+            lastChangedAt: changed ? now : cached.lastChangedAt,
+            lastErrorAt: null,
+            lastErrorCode: null,
+            lastErrorMessage: null,
+            nextRefreshAt,
+            updatedAt: now,
+          })
+          .where(and(
+            eq(externalObjects.id, cached.id),
+            eq(externalObjects.companyId, companyId),
+            eq(externalObjects.updatedAt, cached.updatedAt),
+            isNull(externalObjects.refreshToken),
+            nextStatusKey === "merged"
+              ? undefined
+              : or(isNull(externalObjects.statusKey), ne(externalObjects.statusKey, "merged")),
+          ));
+        return;
+      }
+
+      await notifyExternalObjectRefresh(tx, companyId, {
+        providerKey: "github",
+        objectType: "pull_request",
+        externalId,
+      });
+      await tx
+        .insert(externalObjects)
+        .values({
+          companyId,
+          providerKey: "github",
+          objectType: "pull_request",
+          externalId,
           sanitizedCanonicalUrl: canonicalUrl,
           displayKey: snapshot.displayKey ?? null,
           iconKey: snapshot.iconKey ?? "github",
@@ -201,64 +254,24 @@ async function writeBackPullRequestSnapshot(
           remoteVersion: snapshot.remoteVersion ?? null,
           etag: snapshot.etag ?? null,
           lastResolvedAt: now,
-          lastChangedAt: changed ? now : cached.lastChangedAt,
+          lastChangedAt: now,
           lastErrorAt: null,
           lastErrorCode: null,
           lastErrorMessage: null,
           nextRefreshAt,
+          refreshStartedAt: null,
+          refreshToken: null,
           updatedAt: now,
         })
-        .where(and(
-          eq(externalObjects.id, cached.id),
-          eq(externalObjects.companyId, companyId),
-          eq(externalObjects.updatedAt, cached.updatedAt),
-          isNull(externalObjects.refreshToken),
-          nextStatusKey === "merged"
-            ? undefined
-            : or(isNull(externalObjects.statusKey), ne(externalObjects.statusKey, "merged")),
-        ));
-      return;
-    }
-
-    await db
-      .insert(externalObjects)
-      .values({
-        companyId,
-        providerKey: "github",
-        objectType: "pull_request",
-        externalId,
-        sanitizedCanonicalUrl: canonicalUrl,
-        displayKey: snapshot.displayKey ?? null,
-        iconKey: snapshot.iconKey ?? "github",
-        displayTitle: snapshot.displayTitle ?? null,
-        statusKey: nextStatusKey,
-        statusLabel: snapshot.statusLabel ?? null,
-        statusIconKey: snapshot.statusIconKey ?? null,
-        statusCategory: snapshot.statusCategory,
-        statusTone: snapshot.statusTone,
-        liveness: "fresh",
-        isTerminal,
-        data: snapshot.data ?? {},
-        remoteVersion: snapshot.remoteVersion ?? null,
-        etag: snapshot.etag ?? null,
-        lastResolvedAt: now,
-        lastChangedAt: now,
-        lastErrorAt: null,
-        lastErrorCode: null,
-        lastErrorMessage: null,
-        nextRefreshAt,
-        refreshStartedAt: null,
-        refreshToken: null,
-        updatedAt: now,
-      })
-      .onConflictDoNothing({
-        target: [
-          externalObjects.companyId,
-          externalObjects.providerKey,
-          externalObjects.objectType,
-          externalObjects.externalId,
-        ],
-      });
+        .onConflictDoNothing({
+          target: [
+            externalObjects.companyId,
+            externalObjects.providerKey,
+            externalObjects.objectType,
+            externalObjects.externalId,
+          ],
+        });
+    });
   } catch {
     // Cache write-back is best-effort and must not fail the caller's read.
   }
@@ -270,31 +283,35 @@ async function touchNotModifiedPullRequestObject(
   companyId: string,
   etag: string | null | undefined,
   resultTtlSeconds: number | undefined,
+  resultIsTerminal: boolean | undefined,
   now: Date,
 ): Promise<void> {
-  const restoredTerminal = cached.isTerminal || cached.statusKey === "merged";
+  const restoredTerminal = resultIsTerminal ?? cached.isTerminal;
   const ttlSeconds = computeResolvedTtlSeconds(cached, resultTtlSeconds ?? 300, false, now);
   const nextRefreshAt = restoredTerminal ? null : new Date(now.getTime() + ttlSeconds * 1000);
   try {
-    await db
-      .update(externalObjects)
-      .set({
-        ...(etag !== undefined ? { etag } : {}),
-        liveness: "fresh",
-        isTerminal: restoredTerminal,
-        lastResolvedAt: now,
-        lastErrorAt: null,
-        lastErrorCode: null,
-        lastErrorMessage: null,
-        nextRefreshAt,
-        updatedAt: now,
-      })
-      .where(and(
-        eq(externalObjects.id, cached.id),
-        eq(externalObjects.companyId, companyId),
-        eq(externalObjects.updatedAt, cached.updatedAt),
-        isNull(externalObjects.refreshToken),
-      ));
+    await db.transaction(async (tx) => {
+      await notifyExternalObjectRefresh(tx, companyId, cached.id);
+      await tx
+        .update(externalObjects)
+        .set({
+          ...(etag !== undefined ? { etag } : {}),
+          liveness: "fresh",
+          isTerminal: restoredTerminal,
+          lastResolvedAt: now,
+          lastErrorAt: null,
+          lastErrorCode: null,
+          lastErrorMessage: null,
+          nextRefreshAt,
+          updatedAt: now,
+        })
+        .where(and(
+          eq(externalObjects.id, cached.id),
+          eq(externalObjects.companyId, companyId),
+          eq(externalObjects.updatedAt, cached.updatedAt),
+          isNull(externalObjects.refreshToken),
+        ));
+    });
   } catch {
     // Best-effort cache touch.
   }
@@ -393,7 +410,7 @@ export function createPullRequestMergeDetailsResolver(db: Db, options?: PullRequ
     if ("notModified" in result && result.notModified) {
       if (cached) {
         if (canWriteBack) {
-          await touchNotModifiedPullRequestObject(db, cached, companyId, result.etag, result.ttlSeconds, now);
+          await touchNotModifiedPullRequestObject(db, cached, companyId, result.etag, result.ttlSeconds, result.isTerminal, now);
         }
         return detailsFromStatusAndData(cached.statusKey, readRecord(cached.data));
       }

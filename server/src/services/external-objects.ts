@@ -78,7 +78,7 @@ export interface ExternalObjectResolverSnapshot {
 
 export type ExternalObjectResolveResult =
   | { ok: true; notModified?: false; snapshot: ExternalObjectResolverSnapshot }
-  | { ok: true; notModified: true; etag?: string | null; ttlSeconds?: number }
+  | { ok: true; notModified: true; etag?: string | null; ttlSeconds?: number; isTerminal?: boolean }
   | {
       ok: false;
       liveness: Extract<ExternalObjectLivenessState, "auth_required" | "rate_limited" | "unreachable">;
@@ -1208,10 +1208,7 @@ export function externalObjectService(
         false,
         now,
       );
-      const restoredTerminal =
-        object.isTerminal ||
-        (object.providerKey === "github" && object.objectType === "pull_request" && object.statusKey === "merged") ||
-        (object.providerKey === "github" && object.objectType === "issue" && object.statusCategory === "closed");
+      const restoredTerminal = result.isTerminal ?? object.isTerminal;
       const [updated] = await persistRefresh(object, refreshToken, {
         etag: result.etag ?? object.etag,
         liveness: "fresh" as ExternalObjectLivenessState,
@@ -1248,10 +1245,11 @@ export function externalObjectService(
       isTerminal: snapshot.isTerminal ?? object.isTerminal,
     };
     const changed = objectChanged(object, candidateNext);
+    const contentChanged = changed || (snapshot.remoteVersion != null && snapshot.remoteVersion !== object.remoteVersion);
     const ttlSeconds = computeResolvedTtlSeconds(
       object,
       snapshot.ttlSeconds ?? DEFAULT_REFRESH_TTL_SECONDS,
-      changed,
+      contentChanged,
       now,
     );
     const patch = {
@@ -1279,7 +1277,7 @@ export function externalObjectService(
     };
     const [updated] = await persistRefresh(object, refreshToken, {
           ...patch,
-          lastChangedAt: changed ? now : object.lastChangedAt,
+          lastChangedAt: contentChanged ? now : object.lastChangedAt,
         }, input.scheduled, pluginResolution?.pluginId);
     if (!updated) return refreshSupersededResult(object, now);
     const next = updated ?? object;

@@ -225,6 +225,7 @@ describe("GitHub external object provider rate-limit and inaccessible-repo backo
       notModified: true,
       etag: 'W/"etag-v1"',
       ttlSeconds: 300,
+      isTerminal: false,
     });
     expect(fetch).toHaveBeenCalledTimes(1);
   });
@@ -328,5 +329,43 @@ describe("GitHub external object provider rate-limit and inaccessible-repo backo
       true,
       now,
     )).toBe(300);
+  });
+
+  it("isolates GraphQL merge-queue 429 backoff from REST PR resolution", async () => {
+    let graphqlCalls = 0;
+    let restCalls = 0;
+    const fetch = vi.fn(async (url: string) => {
+      if (url === "https://api.github.com/graphql") {
+        graphqlCalls += 1;
+        return new Response(JSON.stringify({ message: "GraphQL rate limit" }), {
+          status: 429,
+          headers: { "retry-after": "180" },
+        });
+      }
+      restCalls += 1;
+      return Response.json({
+        title: `PR ${restCalls}`,
+        state: "open",
+        draft: false,
+        merged: false,
+        user: { login: "alice" },
+      });
+    });
+
+    const provider = createGitHubExternalObjectProvider(null as never, {
+      fetch,
+      credentialProvider: async () => ({ token: "gho_company", source: "company_secret", secretName: null }),
+      rateLimitBackoff: new Map(),
+      mergeQueueCache: new Map(),
+    });
+    const resolver = provider.resolvers.find((candidate) => candidate.objectType === "pull_request")!;
+
+    const first = await resolver.resolve({ companyId: "company-1", object: makePrObject("acme", "app", 301) });
+    const second = await resolver.resolve({ companyId: "company-1", object: makePrObject("acme", "app", 302) });
+
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    expect(restCalls).toBe(2);
+    expect(graphqlCalls).toBe(1);
   });
 });

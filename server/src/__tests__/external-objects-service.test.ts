@@ -1739,22 +1739,22 @@ describeEmbeddedPostgres("externalObjectService", () => {
     });
 
     const targetPrivate = {
-      providerKey: "github",
+      provider: "github" as const,
+      kind: "github_pull_request" as const,
+      label: "acme/private-repo#10",
       canonicalUrl: "https://github.com/acme/private-repo/pull/10",
-      displayUrl: "https://github.com/acme/private-repo/pull/10",
-      urlHash: "hash-private-10",
     };
     const targetPublic = {
-      providerKey: "github",
+      provider: "github" as const,
+      kind: "github_pull_request" as const,
+      label: "acme/public-repo#11",
       canonicalUrl: "https://github.com/acme/public-repo/pull/11",
-      displayUrl: "https://github.com/acme/public-repo/pull/11",
-      urlHash: "hash-public-11",
     };
     const targetClosedExpired = {
-      providerKey: "github",
+      provider: "github" as const,
+      kind: "github_pull_request" as const,
+      label: "acme/public-repo#12",
       canonicalUrl: "https://github.com/acme/public-repo/pull/12",
-      displayUrl: "https://github.com/acme/public-repo/pull/12",
-      urlHash: "hash-closed-12",
     };
 
     await db.insert(externalObjects).values([
@@ -1822,7 +1822,7 @@ describeEmbeddedPostgres("externalObjectService", () => {
 
       const scope = { companyId, userId: null };
 
-      // 1. With null credential: private PR must NOT be served from cache; verified public PR IS served from cache.
+      // 1. With null credential: neither private nor cached public PRs bypass live visibility checks.
       const unauthProvider = createGitHubLinkPreviewProvider(db, { fetch: fetcher });
       const privateUnauth = await unauthProvider.resolve(targetPrivate, scope, new AbortController().signal);
       expect(privateUnauth.preview).toBeNull();
@@ -1830,37 +1830,48 @@ describeEmbeddedPostgres("externalObjectService", () => {
 
       fetcher.mockClear();
       const publicUnauth = await unauthProvider.resolve(targetPublic, scope, new AbortController().signal);
-      expect(publicUnauth.preview).toMatchObject({ title: "Public Merged PR", state: "merged" });
-      expect(publicUnauth.maxAgeMs).toBe(24 * 60 * 60_000);
-      expect(fetcher).not.toHaveBeenCalled();
+      expect(publicUnauth.preview).toBeNull();
+      expect(fetcher).toHaveBeenCalled();
 
-      // 2. Expired closed PR (>2h old) must revalidate instead of serving stale closed cache forever.
-      const closedResult = await unauthProvider.resolve(targetClosedExpired, scope, new AbortController().signal);
-      expect(closedResult.preview).toMatchObject({ title: "Reopened And Merged PR", state: "merged" });
-      expect(fetcher).toHaveBeenCalledTimes(1);
-
-      // 3. With company_secret: private PR IS served from cache with 0 GitHub fetches.
+      // 2. With company_secret: merged PR is served from cache (0 GitHub fetches) and expired closed PR (>2h old) revalidates.
       const companyWithSecretId = randomUUID();
       await db.insert(companies).values({
         id: companyWithSecretId,
         name: "Link Preview Secret Co",
         issuePrefix: "LPS",
       });
-      await db.insert(externalObjects).values({
-        companyId: companyWithSecretId,
-        providerKey: "github",
-        objectType: "pull_request",
-        externalId: "acme/private-repo#pull/10",
-        sanitizedCanonicalUrl: targetPrivate.canonicalUrl,
-        statusKey: "merged",
-        statusCategory: "succeeded",
-        statusTone: "success",
-        liveness: "fresh",
-        isTerminal: true,
-        lastResolvedAt: new Date(),
-        nextRefreshAt: null,
-        data: { title: "Secret PR", state: "closed", merged: true, repoPrivate: true, authorLogin: "sec" },
-      });
+      await db.insert(externalObjects).values([
+        {
+          companyId: companyWithSecretId,
+          providerKey: "github",
+          objectType: "pull_request",
+          externalId: "acme/private-repo#pull/10",
+          sanitizedCanonicalUrl: targetPrivate.canonicalUrl,
+          statusKey: "merged",
+          statusCategory: "succeeded",
+          statusTone: "success",
+          liveness: "fresh",
+          isTerminal: true,
+          lastResolvedAt: new Date(),
+          nextRefreshAt: null,
+          data: { title: "Secret PR", state: "closed", merged: true, repoPrivate: true, authorLogin: "sec" },
+        },
+        {
+          companyId: companyWithSecretId,
+          providerKey: "github",
+          objectType: "pull_request",
+          externalId: "acme/public-repo#pull/12",
+          sanitizedCanonicalUrl: targetClosedExpired.canonicalUrl,
+          statusKey: "closed",
+          statusCategory: "closed",
+          statusTone: "muted",
+          liveness: "fresh",
+          isTerminal: true,
+          lastResolvedAt: new Date(Date.now() - 3 * 60 * 60_000),
+          nextRefreshAt: null,
+          data: { title: "Stale Closed PR", state: "closed", merged: false, repoPrivate: false, authorLogin: "pub" },
+        },
+      ]);
       await secretService(db).create(companyWithSecretId, {
         name: "GITHUB_TOKEN",
         value: "ghp_company_secret_value",
@@ -1874,7 +1885,16 @@ describeEmbeddedPostgres("externalObjectService", () => {
         new AbortController().signal,
       );
       expect(privateWithCompanySecret.preview).toMatchObject({ title: "Secret PR", state: "merged" });
+      expect(privateWithCompanySecret.maxAgeMs).toBe(24 * 60 * 60_000);
       expect(fetcher).not.toHaveBeenCalled();
+
+      const closedResult = await companyProvider.resolve(
+        targetClosedExpired,
+        { companyId: companyWithSecretId, userId: null },
+        new AbortController().signal,
+      );
+      expect(closedResult.preview).toMatchObject({ title: "Reopened And Merged PR", state: "merged" });
+      expect(fetcher).toHaveBeenCalledTimes(1);
     } finally {
       if (prevGithubToken !== undefined) process.env.GITHUB_TOKEN = prevGithubToken;
       if (prevGhToken !== undefined) process.env.GH_TOKEN = prevGhToken;

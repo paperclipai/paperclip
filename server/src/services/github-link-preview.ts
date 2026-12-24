@@ -220,9 +220,7 @@ export function createGitHubLinkPreviewProvider(db: Db, options?: GitHubExternal
           return { preview: null, maxAgeMs: FALLBACK_PULL_REQUEST_MAX_AGE_MS };
         }
         activeContext = { ...scope, hasResolvedCredential: true, resolvedCredential: viewerCredential };
-        const allowCompanyCache = viewerCredential?.source === "company_secret";
-        const allowPublicOnlyCache = viewerCredential === null || viewerCredential.source === "server_env";
-        if (allowCompanyCache || allowPublicOnlyCache) {
+        if (viewerCredential?.source === "company_secret") {
           try {
             const [cached] = await db
               .select()
@@ -238,8 +236,7 @@ export function createGitHubLinkPreviewProvider(db: Db, options?: GitHubExternal
             const cachedData = cached?.data && typeof cached.data === "object" && !Array.isArray(cached.data)
               ? cached.data as Record<string, unknown>
               : null;
-            const isVerifiedPublic = cachedData?.repoPrivate === false;
-            if (cached && (allowCompanyCache || isVerifiedPublic)) {
+            if (cached) {
               const isMerged = cached.statusKey === "merged" || cachedData?.merged === true;
               const isFreshClosed = Boolean(
                 cached.statusKey === "closed" &&
