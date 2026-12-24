@@ -1,7 +1,7 @@
 import { chmod, copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { OpenCodeServerDriver } from "./opencode-server-driver.js";
 import type { PrpEvent } from "../../protocol/replay-contract.js";
 
@@ -20,6 +20,10 @@ async function runControlledOpenCodeTurn(
     promptNumber: number;
     emit: (value: unknown) => void;
   }) => void,
+  options?: {
+    beforeStartTurn?: () => void;
+    whileRunning?: () => Promise<void>;
+  },
 ): Promise<{ events: PrpEvent[]; promptCount: number }> {
   const root = await mkdtemp(join(tmpdir(), "opencode-compaction-summary-"));
   const command = join(root, "fake-opencode.mjs");
@@ -95,13 +99,18 @@ async function runControlledOpenCodeTurn(
 
   try {
     await opened;
+    options?.beforeStartTurn?.();
     await session.startTurn({
       turnId: "turn-1",
       message: { id: "msg-user-1", text: "Did you get access?" },
     });
+    if (options?.whileRunning) {
+      await options.whileRunning();
+    }
     await collector;
     return { events: observed, promptCount };
   } finally {
+    vi.useRealTimers();
     try {
       stream?.close();
     } catch {
@@ -510,4 +519,119 @@ it("does not treat a compaction summary as a final reply when OpenCode becomes i
   );
   expect(finalMessages).toHaveLength(1);
   expect(finalMessages[0]?.payload.text).toBe("Recovered final answer.");
+});
+
+it("keeps empty-response recovery alive across a slow compaction triggered by the correction prompt", async () => {
+  let slowCompactionTimer: ReturnType<typeof setTimeout> | undefined;
+  let compactionStarted!: () => void;
+  const compactionStartedPromise = new Promise<void>((resolveStarted) => {
+    compactionStarted = resolveStarted;
+  });
+  try {
+    const { events, promptCount } = await runControlledOpenCodeTurn(
+      ({ sessionID, promptNumber, emit }) => {
+        if (promptNumber === 1) {
+          emit({
+            type: "message.updated",
+            properties: {
+              info: { id: "msg-empty-1", sessionID, role: "assistant", finish: "stop", time: { created: 1, completed: 2 } },
+            },
+          });
+          emit({ type: "session.idle", properties: { sessionID } });
+          return;
+        }
+        // Correction prompt triggers a compaction lasting > 20s before the final reply starts.
+        emit({
+          type: "message.updated",
+          properties: {
+            info: {
+              id: "msg-recovery-compact",
+              parentID: "msg-user-recovery-compact",
+              sessionID,
+              role: "assistant",
+              summary: true,
+              mode: "compaction",
+              agent: "compaction",
+            },
+          },
+        });
+        emit({
+          type: "message.part.updated",
+          properties: {
+            part: {
+              id: "part-recovery-compact",
+              messageID: "msg-recovery-compact",
+              sessionID,
+              type: "text",
+              text: COMPACTION_SUMMARY,
+              time: { start: 3 },
+            },
+          },
+        });
+        compactionStarted();
+        slowCompactionTimer = setTimeout(() => {
+          emit({
+            type: "message.updated",
+            properties: {
+              info: {
+                id: "msg-recovery-compact",
+                parentID: "msg-user-recovery-compact",
+                sessionID,
+                role: "assistant",
+                summary: true,
+                mode: "compaction",
+                agent: "compaction",
+                finish: "stop",
+                time: { created: 3, completed: 25 },
+              },
+            },
+          });
+          emit({ type: "session.compacted", properties: { sessionID } });
+          emit({
+            type: "message.updated",
+            properties: {
+              info: { id: "msg-recovery-answer", sessionID, role: "assistant", finish: "stop", time: { created: 26, completed: 27 } },
+            },
+          });
+          emit({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                id: "part-recovery-answer",
+                messageID: "msg-recovery-answer",
+                sessionID,
+                type: "text",
+                text: "Answer after slow compaction during recovery.",
+                time: { start: 26, end: 27 },
+              },
+            },
+          });
+          emit({ type: "session.idle", properties: { sessionID } });
+        }, 25_000);
+      },
+      {
+        beforeStartTurn: () => {
+          vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        },
+        whileRunning: async () => {
+          await compactionStartedPromise;
+          // Advance past the 20s empty-response ack timer while compaction is running.
+          await vi.advanceTimersByTimeAsync(25_500);
+        },
+      },
+    );
+
+    expect(promptCount).toBe(2);
+    expect(events.some((event) => event.eventType === "turn.failed")).toBe(false);
+    expect(events.some((event) => event.eventType === "turn.completed")).toBe(true);
+    const finalMessages = events.filter(
+      (event) => event.eventType === "item.completed" && event.payload.kind === "agentMessage",
+    );
+    expect(finalMessages).toHaveLength(1);
+    expect(finalMessages[0]?.payload.text).toBe("Answer after slow compaction during recovery.");
+    expect(events.filter((event) => event.eventType === "context.compacted")).toHaveLength(1);
+  } finally {
+    if (slowCompactionTimer) clearTimeout(slowCompactionTimer);
+    vi.useRealTimers();
+  }
 });

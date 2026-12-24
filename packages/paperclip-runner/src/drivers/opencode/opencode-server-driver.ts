@@ -2404,8 +2404,16 @@ class OpenCodeHarnessSession implements HarnessSession {
       if (!owningTurnId) return;
       if (["compaction", "context-compaction"].includes(text(part.type))) {
         this.#pendingCompactionId = messageId || text(part.id) || this.#pendingCompactionId;
+        if (this.#emptyResponseRecovery?.turnId === owningTurnId && this.#emptyResponseAckTimer) {
+          this.#clearEmptyResponseAckTimer();
+        }
       }
-      if (this.#compactionMessageIds.has(messageId)) return;
+      if (this.#compactionMessageIds.has(messageId)) {
+        if (this.#emptyResponseRecovery?.turnId === owningTurnId && this.#emptyResponseAckTimer) {
+          this.#clearEmptyResponseAckTimer();
+        }
+        return;
+      }
       if (owningTurnId === turnId && text(part.id) && ["text", "reasoning"].includes(text(part.type))) {
         this.#streamingParts.set(text(part.id), part);
       }
@@ -2501,7 +2509,18 @@ class OpenCodeHarnessSession implements HarnessSession {
           this.#pendingCompactionId ||
           `${owningTurnId}:compaction:${++this.#compactionSequence}`;
         this.#pendingCompactionId = compactionId;
-        if (Number.isFinite(record(info.time).completed) || Boolean(text(info.finish))) {
+        const compactionFinished =
+          Number.isFinite(record(info.time).completed) || Boolean(text(info.finish));
+        if (recovery?.turnId === owningTurnId && !recovery.responseStarted) {
+          this.#clearEmptyResponseAckTimer();
+          if (compactionFinished) {
+            this.#armEmptyResponseAckTimer(
+              owningTurnId,
+              "OpenCode did not start its requested final response.",
+            );
+          }
+        }
+        if (compactionFinished) {
           this.#emitContextCompacted(compactionId, owningTurnId);
         }
       }
@@ -2513,6 +2532,13 @@ class OpenCodeHarnessSession implements HarnessSession {
         this.#pendingCompactionId ??
         `${turnId}:compaction:${++this.#compactionSequence}`;
       this.#pendingCompactionId = null;
+      if (this.#emptyResponseRecovery?.turnId === turnId && !this.#emptyResponseRecovery.responseStarted) {
+        this.#clearEmptyResponseAckTimer();
+        this.#armEmptyResponseAckTimer(
+          turnId,
+          "OpenCode did not start its requested final response.",
+        );
+      }
       this.#emitContextCompacted(compactionId, turnId);
       return;
     }

@@ -188,7 +188,7 @@ export function openCodeProxyCompactionNotification(input: {
       threadId: input.threadId,
       turnId: input.turnId,
       ...(typeof input.payload.compactionId === "string" && input.payload.compactionId
-        ? { compactionId: input.payload.compactionId }
+        ? { itemId: input.payload.compactionId, compactionId: input.payload.compactionId }
         : {}),
     },
   };
