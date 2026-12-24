@@ -23,7 +23,13 @@ function redactKeys(value: unknown): unknown {
       } while (taken.has(safeKey));
       taken.add(safeKey);
     }
-    out[safeKey] = redactKeys(child);
+    // The summary path redacts `"key": "value"` pairs in serialized text, which
+    // catches keys such as "service.apiKey" that the anchored key matcher misses.
+    const pairText = JSON.stringify({ [key]: child });
+    out[safeKey] =
+      child !== null && typeof child !== "object" && redactSensitiveText(pairText) !== pairText
+        ? REDACTED_EVENT_VALUE
+        : redactKeys(child);
   }
   return out;
 }

@@ -26,4 +26,21 @@ describe("tool result artifact redaction", () => {
     expect(content).not.toContain("example-secret");
     expect(JSON.parse(content).padding).toHaveLength(5000);
   });
+
+  it("redacts values under dotted secret keys like the audit summary does", async () => {
+    const { saveToolInvocationResultArtifact } = await import("../services/tool-invocation-result-artifacts.js");
+    let content = "";
+    const db = {
+      insert: () => ({
+        values: (v: { content: string }) => {
+          content = v.content;
+          return { onConflictDoUpdate: () => ({ returning: async () => [{ id: "a" }] }) };
+        },
+      }),
+    } as never;
+    const value = { "service.apiKey": "plain-pass-123", padding: "x".repeat(5000) };
+    await saveToolInvocationResultArtifact(db, { companyId: "c", invocationId: "i", value });
+    expect(content).not.toContain("plain-pass-123");
+    expect(JSON.parse(content).padding).toHaveLength(5000);
+  });
 });
