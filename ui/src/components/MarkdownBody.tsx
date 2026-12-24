@@ -7,7 +7,7 @@ import {
   type ParsedFencedSchemaBlock,
 } from "./SchemaBlockCard";
 import { MarkdownWordStreaming, rehypeStreamingWords } from "./MarkdownWordStreaming";
-import { createContext, isValidElement, memo, useContext, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { cloneElement, createContext, isValidElement, memo, useContext, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, MessageCircle, WrapText } from "lucide-react";
 import { useCoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
@@ -155,42 +155,73 @@ interface MarkdownBodyProps {
   replayContent?: "customer" | "work";
 }
 
-function isShortAtomicLabel(children: ReactNode): boolean {
-  return typeof children === "string" && children.length > 0 && children.length <= 24 && !/\s/.test(children);
+const INLINE_FORMAT_TAGS = new Set(["strong", "b", "em", "i", "del", "s", "span"]);
+const graphemeSegmenter =
+  typeof Intl !== "undefined" && "Segmenter" in Intl
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+
+function splitFirstGrapheme(text: string): [string, string] {
+  if (graphemeSegmenter) {
+    const first = graphemeSegmenter.segment(text)[Symbol.iterator]().next().value?.segment;
+    if (first) return [first, text.slice(first.length)];
+  }
+  const first = Array.from(text)[0] ?? text[0] ?? "";
+  return [first, text.slice(first.length)];
 }
 
-function renderLeadingIconLabel(leadingIcon: ReactNode, children: ReactNode): ReactNode {
+function isShortAtomicLabel(children: ReactNode): boolean {
+  return typeof children === "string" && children.length > 0 && children.length <= 20 && !/\s/.test(children);
+}
+
+function renderLeadingIconLabel(
+  leadingIcon: ReactNode,
+  children: ReactNode,
+  wrapShortAtomic = false,
+): ReactNode {
   if (!leadingIcon) return children;
   if (isShortAtomicLabel(children)) {
-    return <>{leadingIcon}{children}</>;
+    return wrapShortAtomic
+      ? <span style={{ whiteSpace: "nowrap" }}>{leadingIcon}{children}</span>
+      : <>{leadingIcon}{children}</>;
   }
   if (typeof children === "string" && children.length > 0) {
-    const firstWordMatch = /^(\S{1,24})([\s\S]+)$/.exec(children);
-    if (firstWordMatch) {
+    const [first, rest] = splitFirstGrapheme(children);
+    return (
+      <>
+        <span style={{ whiteSpace: "nowrap" }}>{leadingIcon}{first}</span>
+        {rest}
+      </>
+    );
+  }
+  if (
+    isValidElement<{ children?: ReactNode }>(children) &&
+    typeof children.type === "string" &&
+    INLINE_FORMAT_TAGS.has(children.type) &&
+    children.props.children != null
+  ) {
+    return cloneElement(
+      children,
+      undefined,
+      renderLeadingIconLabel(leadingIcon, children.props.children, true),
+    );
+  }
+  if (Array.isArray(children) && children.length > 0) {
+    const first = children[0];
+    if (
+      (typeof first === "string" && first.length > 0) ||
+      (isValidElement<{ children?: ReactNode }>(first) &&
+        typeof first.type === "string" &&
+        INLINE_FORMAT_TAGS.has(first.type) &&
+        first.props.children != null)
+    ) {
       return (
         <>
-          <span style={{ whiteSpace: "nowrap" }}>{leadingIcon}{firstWordMatch[1]}</span>
-          {firstWordMatch[2]}
+          {renderLeadingIconLabel(leadingIcon, first, true)}
+          {children.slice(1)}
         </>
       );
     }
-    return (
-      <>
-        <span style={{ whiteSpace: "nowrap" }}>{leadingIcon}{children[0]}</span>
-        {children.slice(1)}
-      </>
-    );
-  }
-  if (Array.isArray(children) && children.length > 0 && typeof children[0] === "string" && children[0].length > 0) {
-    const first = children[0];
-    return (
-      <>
-        {isShortAtomicLabel(first)
-          ? <span style={{ whiteSpace: "nowrap" }}>{leadingIcon}{first}</span>
-          : renderLeadingIconLabel(leadingIcon, first)}
-        {children.slice(1)}
-      </>
-    );
   }
   return <>{leadingIcon}{children}</>;
 }

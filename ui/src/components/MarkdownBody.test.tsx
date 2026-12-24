@@ -943,10 +943,25 @@ describe("MarkdownBody", () => {
     expect(longIssueHtml).toContain(
       'href="/PAP/issues/PAP-1271" data-mention-kind="issue" class="paperclip-markdown-issue-ref font-normal underline" style="overflow-wrap:anywhere;word-break:break-word"',
     );
-    expect(longIssueHtml).toMatch(/<span style="white-space:nowrap">.*Mobile<\/span> bottom sheet dismissal animation/);
+    expect(longIssueHtml).toMatch(/<span style="white-space:nowrap">.*M<\/span>obile bottom sheet dismissal animation/);
     expect(longIssueHtml).toContain(
       'href="/PAP/issues/PAP-1272" data-mention-kind="issue" data-mention-pending="true" class="paperclip-markdown-issue-ref font-normal underline" style="overflow-wrap:anywhere;word-break:break-word"',
     );
+
+    const longUnbrokenAndEmojiHtml = renderMarkdown(
+      "[😀MobileBottomSheetDismissalAnimationLongTokenWithoutSpaces](/PAP/issues/PAP-1271)",
+      [{ identifier: "PAP-1271", status: "in_progress", title: "Long unbroken" }],
+    );
+    expect(longUnbrokenAndEmojiHtml).toMatch(
+      /<span style="white-space:nowrap">.*😀<\/span>MobileBottomSheetDismissalAnimationLongTokenWithoutSpaces/,
+    );
+
+    const formattedIssueHtml = renderMarkdown(
+      "[**PAP-1271**](/PAP/issues/PAP-1271) and [**Long formatted issue title**](/PAP/issues/PAP-1271)",
+      [{ identifier: "PAP-1271", status: "done", title: "Formatted" }],
+    );
+    expect(formattedIssueHtml).toMatch(/<strong><span style="white-space:nowrap">.*PAP-1271<\/span><\/strong>/);
+    expect(formattedIssueHtml).toMatch(/<strong><span style="white-space:nowrap">.*L<\/span>ong formatted issue title<\/strong>/);
 
     const externalHref = "https://linear.app/paperclip/issue/ENG-42";
     const externalHtml = renderMarkdown(
@@ -969,7 +984,7 @@ describe("MarkdownBody", () => {
 
     expect(externalHtml).toContain('class="paperclip-markdown-external-ref"');
     expect(externalHtml).toContain('style="overflow-wrap:anywhere;word-break:break-word"');
-    expect(externalHtml).toMatch(/<span style="white-space:nowrap">.*Staging<\/span> Fleet Feature Flags/);
+    expect(externalHtml).toMatch(/<span style="white-space:nowrap">.*S<\/span>taging Fleet Feature Flags/);
   });
 
 });
