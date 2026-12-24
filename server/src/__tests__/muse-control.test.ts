@@ -19,6 +19,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { MUSE_PUBLIC_ROUTES, MUSE_CLIENT_VERSION, type MuseCredentials } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
+import { canStartNewExternalBotWork } from "../services/heartbeat/external-bot-admission.js";
 import { museOAuth } from "../services/muse-oauth.js";
 import { createPublicMcpOAuth, hashMcpSecret } from "../services/public-mcp/oauth.js";
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
@@ -1154,6 +1155,45 @@ describe("personal Muse control plane",()=>{
     expect(logs[0]).toMatchObject({actorType:"agent",actorId:f.agent.id,agentId:f.agent.id,responsibleUserId:f.operatorId,details:{bindingId:f.binding.id,generation:1,authorizingUserId:f.operatorId,requestId}});
     expect(JSON.stringify(logs)).not.toContain(nonce);
   });
+  it("keeps queued work parked through pairing until authenticated verification commits", async () => {
+    const f = await fixture(false);
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agent.id));
+    await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: agent.id, status: "queued" });
+    const settled = vi.fn();
+    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.queuedRunDispatch, event => {
+      if (event === "settled") settled();
+    });
+    try {
+      expect(await canStartNewExternalBotWork(db, agent)).toBe(false);
+      await museReceiver(db).signal(f.binding.id);
+      expect(await canStartNewExternalBotWork(db, agent)).toBe(false);
+      expect(settled).not.toHaveBeenCalled();
+      const [challenge] = await db.select().from(mailbox).where(eq(mailbox.bindingId, f.binding.id));
+      await f.broker.act(f.subject, { version: 1, command: "challenge.confirm",
+        nonce: String(challenge.references.nonce), requestId: randomUUID() });
+      expect(settled).toHaveBeenCalledTimes(1);
+      expect(await canStartNewExternalBotWork(db, agent)).toBe(true);
+    } finally { unsubscribe(); }
+  });
+
+  it("does not release the stale queue on a disabled receiver check or its delayed flush", async () => {
+    const f = await oauthFixture(true);
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agent.id));
+    const stale = new Date(Date.now() - 120_000);
+    await db.update(bindings).set({ receiverContactAt: stale }).where(eq(bindings.id, f.binding.id));
+    await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: agent.id, status: "queued" });
+    await instanceSettingsService(db).updateExperimental({ enableMuse: false });
+    try {
+      await museReceiver(db).signal(f.binding.id, oauthResource);
+      await museReceiver(db).flush();
+      expect(await canStartNewExternalBotWork(db, agent)).toBe(false);
+    } finally {
+      await instanceSettingsService(db).updateExperimental({ enableMuse: true, enableNativeRunner: true });
+    }
+    await museReceiver(db).signal(f.binding.id, oauthResource);
+    expect(await canStartNewExternalBotWork(db, agent)).toBe(true);
+  });
+
   it("persists the first public contact with active credentials immediately and coalesces later contacts",async()=>{
     const f=await fixture(false),inspect=vi.spyOn(museIdentityModule,"inspectMuseConnectionCredential");
     try {
@@ -1413,6 +1453,24 @@ describe("personal Muse control plane",()=>{
       } finally { await f.detach(); }
     }, 60_000);
   }
+
+  it("serves an idle Muse check without borrowing another connection while holding the binding lock", async () => {
+    const f = await oauthFixture(true);
+    const url = externalDatabaseUrl ?? temporary!.connectionString;
+    const client = createDb(url, { maxConnections: 1 });
+    const meter = meterDatabaseStatements(client, url);
+    try {
+      meter.startLog();
+      expect(await museReceiver(client).signal(f.binding.id, oauthResource)).toEqual({ version: 1, signal: null });
+      const statements = meter.stopLog();
+      expect(statements.filter(s => !s.inTransaction && /^select/i.test(s.sql)).length).toBe(0);
+      expect(meter.read().statements).toBeLessThanOrEqual(7);
+    } finally {
+      meter.uninstall();
+      await museReceiver(client).stop();
+      await client.$client.end({ timeout: 2 });
+    }
+  });
 
   it("checks both active memberships and current Muse agent authority in one database read", async () => {
     const f = await oauthFixture(true);
@@ -3376,7 +3434,8 @@ describe("personal Muse control plane",()=>{
       expect((await request(app).post("/api/muse/v1/queries").set("Authorization",authorization).send({version:1,query:"mailbox",after:0})).status).toBe(expected);
       const [saved]=await db.select().from(externalAgentHolds).where(eq(externalAgentHolds.id,hold.id));expect(saved.workerReportedAt).toBeNull();expect(saved.stopBoundary).toEqual(hold.stopBoundary);expect(f.sent).toHaveLength(1);
       const signal=await request(app).get("/api/muse/v1/signal").set("X-Paperclip-Muse-Binding",f.binding.id);
-      if(["grant_revoked","connection_revoked","refresh_expired","membership_lost","resource_changed"].includes(fault))expect(signal.status).toBe(410);
+      if(fault==="membership_lost")expect(signal.status).toBe(403);
+      else if(["grant_revoked","connection_revoked","refresh_expired","resource_changed"].includes(fault))expect(signal.status).toBe(410);
       else expect(signal.body).toEqual({version:1,signal:null});
     }finally{await instanceSettingsService(db).updateExperimental({enableMuse:true,enableNativeRunner:true});await f.detach();}
   });
@@ -3461,15 +3520,48 @@ describe("personal Muse control plane",()=>{
     await db.update(bindings).set({challengeExpiresAt:new Date(Date.now()-1)}).where(eq(bindings.id,f.binding.id));await verify();expect((await poll()).body.signal?.reference).toMatch(/^sha256:/);
   });
 
-  it("keeps paused and feature-disabled public receivers idle, resumes them, and fences lost current authority",async()=>{
+  it("keeps paused and feature-disabled public receivers idle, then resumes them",async()=>{
     const f=await active();try {
       const app=transport(),poll=()=>request(app).get("/api/muse/v1/signal").set("X-Paperclip-Muse-Binding",f.binding.id);
       await db.update(agents).set({status:"paused"}).where(eq(agents.id,f.agent.id));expect((await poll()).body).toEqual({version:1,signal:null});
       await db.update(agents).set({status:"active"}).where(eq(agents.id,f.agent.id));expect((await poll()).body.signal.reference).toMatch(/^sha256:/);
       await instanceSettingsService(db).updateExperimental({enableMuse:false});expect((await poll()).body).toEqual({version:1,signal:null});
       await instanceSettingsService(db).updateExperimental({enableMuse:true});expect((await poll()).body.signal.reference).toMatch(/^sha256:/);
-      await db.update(companyMemberships).set({status:"inactive"}).where(and(eq(companyMemberships.companyId,f.company.id),eq(companyMemberships.principalId,f.operatorId)));expect((await poll()).status).toBe(410);
     }finally{await instanceSettingsService(db).updateExperimental({enableMuse:true});await f.detach();}
+  });
+  it("lets the same public receiver retry after temporary membership loss", async () => {
+    const f = await active(await oauthFixture(true));
+    const app = transport();
+    const poll = () => request(app).get("/api/muse/v1/signal").set("X-Paperclip-Muse-Binding", f.binding.id);
+    const operator = and(eq(companyMemberships.companyId, f.company.id), eq(companyMemberships.principalId, f.operatorId));
+    const receiverContact = eq(museReceiverContactBuckets.bindingId, f.binding.id);
+    const offeredItem = and(eq(mailbox.assignmentId, f.assignment.id), eq(mailbox.kind, "assignment"));
+    try {
+      await db.update(companyMemberships).set({ membershipRole: "viewer" }).where(operator);
+      const denied = await poll();
+      expect(denied.status).toBe(403);
+      expect(denied.body).toEqual({ error: "Muse receiver is unavailable." });
+      await museReceiver(db).flush();
+      expect(await db.select().from(museReceiverContactBuckets).where(receiverContact)).toEqual([]);
+      const [parkedOffer] = await db.select().from(mailbox).where(offeredItem);
+      expect(parkedOffer).toMatchObject({ signalAttempt: 0, signalNotifiedAt: null });
+      expect(f.sent).toEqual([]);
+
+      await db.update(companyMemberships).set({ membershipRole: "owner" }).where(operator);
+      const restored = await poll();
+      const reference = "sha256:" + createHash("sha256")
+        .update(`${f.binding.id}:${f.binding.generation}:${parkedOffer.sourceEventId}:1`).digest("hex");
+      expect(restored.status).toBe(200);
+      expect(restored.body).toEqual({ version: 1, signal: { reference } });
+      await museReceiver(db).flush();
+      expect(await db.select().from(museReceiverContactBuckets).where(receiverContact))
+        .toMatchObject([{ bindingGeneration: f.binding.generation, contacts: 1 }]);
+      const [signalledOffer] = await db.select().from(mailbox).where(offeredItem);
+      expect(signalledOffer).toMatchObject({ signalAttempt: 1, signalNotifiedAt: expect.any(Date) });
+      expect(f.sent).toEqual([]);
+    } finally {
+      await f.detach();
+    }
   });
   it("returns410 for expired refresh authority and thirty days of authenticated inactivity",async()=>{
     const expired=await fixture(false),inactive=await fixture(false),app=transport();
