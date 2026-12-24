@@ -1591,7 +1591,9 @@ describeEmbeddedPostgres("externalObjectService", () => {
     await svc.syncIssue(mentionIssue!.id);
     const issuePayloads = await svc.listForIssue(mentionIssue!.id);
     expect(issuePayloads).toHaveLength(1);
-    expect(Object.keys((issuePayloads[0]!.object.data ?? {}) as Record<string, unknown>).some((k) => k.startsWith("_"))).toBe(false);
+    const payloadObject = issuePayloads[0]?.object;
+    expect(payloadObject).not.toBeNull();
+    expect(Object.keys((payloadObject?.data ?? {}) as Record<string, unknown>).some((k) => k.startsWith("_"))).toBe(false);
 
     // 2. Warm read serves from external_objects with 0 GitHub fetches.
     const warm = await resolveDetails(companyId, ref);
