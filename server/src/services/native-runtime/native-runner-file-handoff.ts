@@ -31,6 +31,7 @@ import {
   isAllowedContentType,
   isVideoAttachmentContentType,
   MAX_ATTACHMENT_BYTES,
+  MAX_BUFFERED_ATTACHMENT_BYTES,
   MAX_VIDEO_ATTACHMENT_BYTES,
   normalizeUploadAttachmentContentType,
 } from "../../attachment-types.js";
@@ -369,7 +370,7 @@ export async function readVerifiedWorkspaceFile(
   if (
     !Number.isSafeInteger(input.byteSize) ||
     input.byteSize <= 0 ||
-    input.byteSize > MAX_ATTACHMENT_BYTES
+    input.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES
   ) {
     throw new Error("paperclip_runner_file_handoff_size_denied");
   }
@@ -685,7 +686,7 @@ export async function readBoundedStorageObject(input: {
 }): Promise<Buffer> {
   if (
     input.expectedByteSize < (input.allowEmpty ? 0 : 1) ||
-    input.expectedByteSize > MAX_ATTACHMENT_BYTES
+    input.expectedByteSize > MAX_BUFFERED_ATTACHMENT_BYTES
   ) {
     throw new Error("paperclip_runner_attachment_staging_size_denied");
   }
@@ -698,7 +699,7 @@ export async function readBoundedStorageObject(input: {
   for await (const chunk of object.stream) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     byteSize += buffer.length;
-    if (byteSize > MAX_ATTACHMENT_BYTES || byteSize > input.expectedByteSize) {
+    if (byteSize > MAX_BUFFERED_ATTACHMENT_BYTES || byteSize > input.expectedByteSize) {
       object.stream.destroy();
       throw new Error("paperclip_runner_attachment_staging_size_mismatch");
     }
@@ -887,7 +888,7 @@ export async function stageNativeRunnerAttachmentBytes(input: {
   workspaceRoot: string;
   body: Buffer;
 }): Promise<{ workspaceRelativePath: string; cleanup(): Promise<void> }> {
-  if (input.body.length > MAX_ATTACHMENT_BYTES) {
+  if (input.body.length > MAX_BUFFERED_ATTACHMENT_BYTES) {
     throw new Error("paperclip_runner_attachment_staging_size_denied");
   }
   const workspaceRoot = await realpath(input.workspaceRoot);
@@ -1217,18 +1218,21 @@ export async function stageNativeRunnerWakeAttachments(input: {
           continue;
         }
         if (!workspaceRoot && !input.stageRemoteAttachment) throw new Error("attachment download unavailable");
-        const written = workspaceRoot && isVideoAttachmentContentType(row.contentType) && row.byteSize > MAX_ATTACHMENT_BYTES
+        const streamCap = isVideoAttachmentContentType(row.contentType)
+          ? MAX_VIDEO_ATTACHMENT_BYTES
+          : MAX_ATTACHMENT_BYTES;
+        const written = workspaceRoot && row.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES
           ? await streamStagedAttachment({
               storage,
               companyId: input.binding.companyId,
               objectKey: row.objectKey,
               expectedByteSize: row.byteSize,
               expectedSha256: row.sha256,
-              maxBytes: MAX_VIDEO_ATTACHMENT_BYTES,
+              maxBytes: streamCap,
               workspaceRoot,
               destination: stagingDestinations[selectionIndex]!,
             })
-          : !workspaceRoot && isVideoAttachmentContentType(row.contentType) && row.byteSize > MAX_ATTACHMENT_BYTES && input.stageRemoteAttachment?.stageStream
+          : !workspaceRoot && row.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES && input.stageRemoteAttachment?.stageStream
             ? await (async () => {
                 const object = await storage.getObject(input.binding.companyId, row.objectKey);
                 try {

@@ -623,7 +623,7 @@ Content-Type: multipart/form-data
 
 Multipart form fields:
 
-- `file` (required): Binary file upload streamed through a bounded disk spool to object storage. Non-video uploads and `image/svg+xml` sanitization are bounded by `PAPERCLIP_ATTACHMENT_MAX_BYTES` (`10 MB` default). Video uploads (`video/*`) are bounded by `PAPERCLIP_VIDEO_ATTACHMENT_MAX_BYTES` (`100 MB` default, falling back to `PAPERCLIP_ATTACHMENT_MAX_BYTES` if raised above `100 MB`). Missing `file` returns `400`; empty uploads (`0` bytes) return `422` (`{ "error": "Attachment is empty" }`); oversized uploads return `422`; when the shared upload spool is at capacity, the route returns `429` with `Retry-After: 5` and `{ "error": "...", "code": "upload_spool_busy" }`.
+- `file` (required): Binary file upload streamed through a bounded disk spool to object storage. Uploads are bounded by `PAPERCLIP_ATTACHMENT_MAX_BYTES` (`1 GB` default); `image/svg+xml` sanitization is capped at `10 MB`; video uploads (`video/*`) also honor `PAPERCLIP_VIDEO_ATTACHMENT_MAX_BYTES` (defaulting to at least `PAPERCLIP_ATTACHMENT_MAX_BYTES`, `1 GB`). Missing `file` returns `400`; empty uploads (`0` bytes) return `422` (`{ "error": "Attachment is empty" }`); oversized uploads return `422`; when the shared upload spool is at capacity, the route returns `429` with `Retry-After: 5` and `{ "error": "...", "code": "upload_spool_busy" }`.
 - `issueCommentId` (optional): UUID of an existing comment on `{issueId}` to link the attachment to (`404` when the comment is missing or deleted; `422` when it belongs to another issue or company).
 
 Content-type validation and SVG sanitization:
