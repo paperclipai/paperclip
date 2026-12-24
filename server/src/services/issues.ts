@@ -17556,6 +17556,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         name: string;
         description: string | null;
         visibility: string;
+        owner_team_id: string | null;
         privacy_owner_user_id: string | null;
         personal_owner_user_id: string | null;
         status: string;
@@ -17736,6 +17737,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           name: proj.name,
           description: proj.description ?? null,
           visibility: proj.visibility,
+          ownerTeamId: proj.owner_team_id ?? null,
           privacyOwnerUserId: proj.privacy_owner_user_id ?? null,
           personalOwnerUserId: proj.personal_owner_user_id ?? null,
           status: proj.status,

@@ -2087,9 +2087,12 @@ export {
   environmentStatusSchema,
   environmentLeaseStatusSchema,
   environmentLeaseCleanupStatusSchema,
+  environmentAccessSubjectTypeSchema,
+  addEnvironmentAccessMemberSchema,
   createEnvironmentSchema,
   updateEnvironmentSchema,
   probeEnvironmentConfigSchema,
+  type AddEnvironmentAccessMember,
   type CreateEnvironment,
   type UpdateEnvironment,
   type ProbeEnvironmentConfig,
@@ -3274,3 +3277,18 @@ export * from "./types/coordination.js";
 export * from "./validators/coordination.js";
 export * from "./coordination-cel.js";
 export * from "./microsoft-foundry.js";
+export * from "./types/teams.js";
+export * from "./validators/teams.js";
+export {
+  ENVIRONMENT_ACCESS_SUBJECT_TYPES,
+  type EnvironmentAccessMember,
+  type EnvironmentAccessSubjectType,
+} from "./types/environment.js";
+export { PROJECT_ACCESS_SUBJECT_TYPES } from "./types/project.js";
+export { ISSUE_ACCESS_SUBJECT_TYPES, ISSUE_ACCESS_GRANT_SOURCES } from "./types/issue.js";
+export {
+  TOOL_CONNECTION_INSTALL_TARGET_TYPES,
+  CONNECTION_GRANT_KINDS,
+  CONNECTION_GRANT_MEMBER_SUBJECT_TYPES,
+} from "./types/tool-access.js";
+export { connectionGrantMemberSubjectTypeSchema } from "./validators/tool-access.js";

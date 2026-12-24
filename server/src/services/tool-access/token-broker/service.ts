@@ -4,7 +4,7 @@ import { restConnectorFor } from "../../connectors/rest-registry.js";
 import { isBrowserUseConnection } from "../../browser-use-client.js";
 import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, connectionGrantMembers, connectionGrantDelegations, connectionGrants, companyMemberships, toolApplications, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
+import { agents, connectionGrantMembers, connectionGrantDelegations, connectionGrants, companyMemberships, teamMembers, teams, toolApplications, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import type { ConnectionTokenIssuanceOutcome, ConnectionTokenRequest, ConnectionTokenResponse } from "@paperclipai/shared";
 import { forbidden, HttpError, notFound, unprocessable } from "../../../errors.js";
 import { connectionSourceSlug } from "@paperclipai/shared";
@@ -12,6 +12,7 @@ import { agentLowTrustPermissionsSql } from "../connection-access-boundary.js";
 import { pluginAppCatalogFor } from "../../plugin-app-catalog.js";
 import { secretService } from "../../secrets.js";
 import { toolAccessPolicyService } from "../../tool-access-policy.js";
+import { getActorTeamIds, safeTeamUuidSql } from "../../authorization-read-scope.js";
 import { readCachedToolApplicationById } from "../../tool-access-read-cache.js";
 import type { ToolAccessAudit } from "../audit.js";
 import { createTokenBrokerAdmission, lockAuthorizedBrokerResponsibleMembership } from "./admission.js";
@@ -155,6 +156,25 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
             eq(toolConnectionInstalls.connectionId, connection.id),
             sql`(
               (${toolConnectionInstalls.targetType} = 'agent' and ${toolConnectionInstalls.targetId} = ${input.agentId})
+              or (
+                ${toolConnectionInstalls.targetType} = 'team'
+                and exists (
+                  select 1 from ${teamMembers} tm
+                  inner join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+                  where tm.company_id = ${connection.companyId}
+                    and tm.team_id = ${safeTeamUuidSql(sql`${toolConnectionInstalls.targetId}`)}
+                    and tm.subject_type = 'agent'
+                    and tm.subject_id = ${input.agentId}
+                    and t.archived_at is null
+                    ${runContext.responsibleUserId ? sql`and exists (
+                      select 1 from ${teamMembers} tm_user
+                      where tm_user.company_id = ${connection.companyId}
+                        and tm_user.team_id = tm.team_id
+                        and tm_user.subject_type = 'user'
+                        and tm_user.subject_id = ${runContext.responsibleUserId}
+                    )` : sql``}
+                )
+              )
               or (
                 ${toolConnectionInstalls.targetType} = 'company'
                 and ${toolConnectionInstalls.targetId} = ${connection.companyId}
@@ -362,6 +382,63 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
         );
       }
       if (!grant) {
+        const activeTeamGrants = await db
+          .select()
+          .from(connectionGrants)
+          .where(
+            and(
+              eq(connectionGrants.companyId, connection.companyId),
+              eq(connectionGrants.connectionId, connection.id),
+              eq(connectionGrants.kind, "team"),
+              eq(connectionGrants.status, "active"),
+            ),
+          );
+        if (activeTeamGrants.length > 0) {
+          const [agentTeamIds, userTeamIds] = await Promise.all([
+            getActorTeamIds(db, connection.companyId, "agent", input.agentId),
+            actingUserId
+              ? getActorTeamIds(db, connection.companyId, "user", actingUserId)
+              : Promise.resolve([] as string[]),
+          ]);
+          const agentTeamSet = new Set(agentTeamIds);
+          const userTeamSet = new Set(userTeamIds);
+          const matchingTeamGrant = activeTeamGrants.find((candidate) =>
+            candidate.subjectTeamId
+            && agentTeamSet.has(candidate.subjectTeamId)
+            && (!actingUserId || userTeamSet.has(candidate.subjectTeamId)),
+          );
+          if (matchingTeamGrant) {
+            grant = matchingTeamGrant;
+          } else {
+            const [orgGrant] = await db
+              .select({ id: connectionGrants.id })
+              .from(connectionGrants)
+              .where(
+                and(
+                  eq(connectionGrants.companyId, connection.companyId),
+                  eq(connectionGrants.connectionId, connection.id),
+                  eq(connectionGrants.kind, "organization"),
+                  eq(connectionGrants.isDefault, true),
+                  eq(connectionGrants.status, "active"),
+                ),
+              )
+              .limit(1);
+            if (!orgGrant) {
+              await fail(
+                404,
+                "Team connection grant not found",
+                "denied",
+                "team_grant_not_found",
+                {
+                  connection: { uid: connection.uid },
+                  subject,
+                },
+              );
+            }
+          }
+        }
+      }
+      if (!grant) {
         grant = await ensureDefaultOrganizationGrant(connection);
       }
 
@@ -418,21 +495,41 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
               .then((rows) => rows[0] ?? null)
           : null;
         const audience = await db
-          .select({ subjectId: connectionGrantMembers.subjectId })
+          .select({
+            subjectType: connectionGrantMembers.subjectType,
+            subjectId: connectionGrantMembers.subjectId,
+          })
           .from(connectionGrantMembers)
           .where(
             and(
               eq(connectionGrantMembers.companyId, connection.companyId),
               eq(connectionGrantMembers.grantId, grant.id),
-              eq(connectionGrantMembers.subjectType, "user"),
             ),
           );
-        if (
-          (actingUserId !== null && !activeAudienceMember) ||
-          (audience.length > 0 &&
-            (!actingUserId ||
-              !audience.some((member) => member.subjectId === actingUserId)))
-        ) {
+        let audienceAllowed = !(actingUserId !== null && !activeAudienceMember);
+        if (audienceAllowed && audience.length > 0) {
+          const userIds = new Set(audience.filter((m) => m.subjectType === "user").map((m) => m.subjectId));
+          const agentIds = new Set(audience.filter((m) => m.subjectType === "agent").map((m) => m.subjectId));
+          const teamIds = new Set(audience.filter((m) => m.subjectType === "team").map((m) => m.subjectId));
+          const [agentTeamIds, userTeamIds] = teamIds.size > 0
+            ? await Promise.all([
+                getActorTeamIds(db, connection.companyId, "agent", input.agentId),
+                actingUserId
+                  ? getActorTeamIds(db, connection.companyId, "user", actingUserId)
+                  : Promise.resolve([] as string[]),
+              ])
+            : [[], []];
+          const userInAudience = actingUserId !== null && (
+            userIds.has(actingUserId) || userTeamIds.some((id) => teamIds.has(id))
+          );
+          if (agentIds.size > 0 || teamIds.size > 0) {
+            const agentInAudience = agentIds.has(input.agentId) || agentTeamIds.some((id) => teamIds.has(id));
+            audienceAllowed = agentInAudience && (actingUserId === null || userInAudience);
+          } else {
+            audienceAllowed = userInAudience;
+          }
+        }
+        if (!audienceAllowed) {
           await fail(
             403,
             "The acting user is not in this grant's audience",

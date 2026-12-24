@@ -391,7 +391,7 @@ export const responsibilityPermissions = pgTable(
   (table) => ({
     principalTypeCheck: check(
       "responsibility_permissions_principal_type_check",
-      sql`${table.principalType} in ('user', 'agent', 'member_role')`,
+      sql`${table.principalType} in ('user', 'agent', 'member_role', 'team')`,
     ),
     responsibilityPrincipalUq: uniqueIndex("responsibility_permissions_principal_uq").on(
       table.responsibilityId,
