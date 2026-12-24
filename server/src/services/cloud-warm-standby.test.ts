@@ -5,6 +5,7 @@ import {
   beginCloudBootstrapBackgroundHold,
   createCloudWarmStandby,
   isCloudBootstrapBackgroundHeld,
+  isHeldCloudStandbyCompany,
   seedCloudStandbyCompanyInBackground,
 } from "./cloud-warm-standby.js";
 import { cloudStandbyCompanySeed } from "./cloud-standby-company.js";
@@ -137,5 +138,18 @@ describe("Cloud warm-standby company seed", () => {
     await expect(seedCloudStandbyCompanyInBackground(db, () => true, onError, env, () => Promise.reject(failure)))
       .resolves.toBeUndefined();
     expect(onError).toHaveBeenCalledWith(failure);
+  });
+});
+
+describe("Cloud warm-standby held company", () => {
+  it("holds only this stack's company, and only while the instance stands by", () => {
+    let standby = true;
+    const held = isHeldCloudStandbyCompany(() => standby, env);
+    const own = cloudStandbyCompanySeed(env.PAPERCLIP_CLOUD_STACK_ID).id;
+    expect(held(own)).toBe(true);
+    expect(held(cloudStandbyCompanySeed("stack-other").id)).toBe(false);
+    standby = false;
+    expect(held(own)).toBe(false);
+    expect(isHeldCloudStandbyCompany(() => true, {})(own)).toBe(false);
   });
 });

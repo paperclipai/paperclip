@@ -1,6 +1,7 @@
 import type { Db } from "@paperclipai/db";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import {
+  cloudStandbyCompanySeed,
   hasOnlyCloudStandbyCompany,
   noteCloudStandbyCompanyMayBeUnclaimed,
   seedCloudStandbyCompany,
@@ -96,4 +97,18 @@ export function seedCloudStandbyCompanyInBackground(
   const stackId = env.PAPERCLIP_CLOUD_STACK_ID?.trim();
   if (!stackId || !isWarmStandby()) return Promise.resolve();
   return seed(db, stackId).then(() => undefined, onError);
+}
+
+/**
+ * True for this stack's own company while the instance still stands by.
+ * Startup reconciliation skips it: an unclaimed standby must not reach
+ * storage, and its standby seed already refreshes its bundled skills.
+ */
+export function isHeldCloudStandbyCompany(
+  isWarmStandby: CloudWarmStandby,
+  env: NodeJS.ProcessEnv = process.env,
+): (companyId: string) => boolean {
+  const stackId = env.PAPERCLIP_CLOUD_STACK_ID?.trim();
+  const standbyCompanyId = stackId ? cloudStandbyCompanySeed(stackId).id : null;
+  return (companyId) => standbyCompanyId !== null && companyId === standbyCompanyId && isWarmStandby();
 }

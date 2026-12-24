@@ -1,11 +1,12 @@
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createHash } from "node:crypto";
 import { afterAll, afterEach, beforeEach, beforeAll, describe, expect, it } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   activityLog,
   authUsers,
   companies,
+  companySkillRepositorySnapshots,
   companySkills,
   folders,
   companyMemberships,
@@ -28,6 +29,7 @@ import {
   seedCloudStandbyCompany,
 } from "../services/cloud-standby-company.js";
 import { deriveIssuePrefixBase } from "../services/issue-prefix.js";
+import { reconcileBuiltInAgentsOnStartup } from "../services/built-in-agents.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_CLOUD_PROVISIONING_TEST_DATABASE_URL");
 const embeddedPostgresSupport = external ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
@@ -188,6 +190,64 @@ describeEmbeddedPostgres("cloud tenant company provisioning", () => {
       await db.update(companies).set({ name: "Already Named" }).where(eq(companies.id, cloudStandbyCompanySeed(stackId).id));
       await expect(recoverCloudStandbyCompanyEligibility(db, env)).resolves.toBe(false);
       expect(cloudStandbyCompanyMayBeUnclaimed()).toBe(false);
+    });
+
+    async function markBundledSkillStale(companyId: string) {
+      const [skill] = await db
+        .select({ id: companySkills.id })
+        .from(companySkills)
+        .where(and(eq(companySkills.companyId, companyId), sql`${companySkills.metadata}->>'sourceKind' = 'paperclip_bundled'`))
+        .limit(1);
+      await db.update(companySkills)
+        .set({ metadata: sql`${companySkills.metadata} || '{"snapshotHash":"stale"}'::jsonb` })
+        .where(eq(companySkills.id, skill!.id));
+      return skill!.id;
+    }
+
+    async function readSnapshotHash(skillId: string) {
+      const [row] = await db.select({ metadata: companySkills.metadata }).from(companySkills).where(eq(companySkills.id, skillId));
+      return (row!.metadata as Record<string, unknown> | null)?.snapshotHash;
+    }
+
+    async function countPackageSnapshots(companyId: string) {
+      return db.select({ id: companySkillRepositorySnapshots.id })
+        .from(companySkillRepositorySnapshots)
+        .where(eq(companySkillRepositorySnapshots.companyId, companyId))
+        .then((rows) => rows.length);
+    }
+
+    it("refreshes changed bundled skills on a later standby boot without the package store", async () => {
+      const stackId = "stack-standby-refresh";
+      const seed = cloudStandbyCompanySeed(stackId);
+      await seedCloudStandbyCompany(db, stackId);
+      const snapshotsBefore = await countPackageSnapshots(seed.id);
+      const staleSkillId = await markBundledSkillStale(seed.id);
+
+      // A later boot on a release whose bundled skills changed.
+      await expect(seedCloudStandbyCompany(db, stackId)).resolves.toBe(false);
+      expect(await readSnapshotHash(staleSkillId)).not.toBe("stale");
+      // New versions are inline; uploads wait for the workers after the claim.
+      await expect(countPackageSnapshots(seed.id)).resolves.toBe(snapshotsBefore);
+      await expect(hasOnlyCloudStandbyCompany(db, stackId)).resolves.toBe(true);
+    });
+
+    it("lets startup reconciliation skip the standby company, which would otherwise use the package store", async () => {
+      const stackId = "stack-standby-reconcile";
+      const seed = cloudStandbyCompanySeed(stackId);
+      await seedCloudStandbyCompany(db, stackId);
+      const snapshotsBefore = await countPackageSnapshots(seed.id);
+      const staleSkillId = await markBundledSkillStale(seed.id);
+      // Reconciliation builds services that, in Cloud mode, need the runtime
+      // configuration this file does not initialize; it does not use Cloud mode.
+      delete process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
+
+      await reconcileBuiltInAgentsOnStartup(db, { skipCompany: (companyId) => companyId === seed.id });
+      expect(await readSnapshotHash(staleSkillId)).toBe("stale");
+
+      // Control: the ordinary refresh path writes through the package store.
+      await reconcileBuiltInAgentsOnStartup(db);
+      expect(await readSnapshotHash(staleSkillId)).not.toBe("stale");
+      expect(await countPackageSnapshots(seed.id)).toBeGreaterThan(snapshotsBefore);
     });
 
     it("seeds once, and leaves a company the claim created first alone", async () => {

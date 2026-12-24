@@ -114,7 +114,14 @@ export async function hasOnlyCloudStandbyCompany(db: Db, stackId: string): Promi
 /**
  * Creates the standby company and publishes its skills in one transaction,
  * as a claim would. The claim then only adopts the company, so this work is
- * not on the signup's request. Idempotent: an existing company is left alone.
+ * not on the signup's request.
+ *
+ * On a later standby boot, the untouched company's bundled skills are
+ * refreshed on the same creation path. It writes new versions inline and
+ * leaves package uploads to the workers that start after the claim, so a
+ * release with changed bundled skills never makes a standby reach storage.
+ * Returns true only when it created the company. A company that a claim
+ * already named is left alone.
  */
 export async function seedCloudStandbyCompany(db: Db, stackId: string): Promise<boolean> {
   const seed = cloudStandbyCompanySeed(stackId);
@@ -127,10 +134,18 @@ export async function seedCloudStandbyCompany(db: Db, stackId: string): Promise<
       status: "active",
       issuePrefix: seed.issuePrefix,
     }).onConflictDoNothing({ target: companies.id }).returning({ id: companies.id });
-    if (!created?.id) return false;
+    if (!created?.id) {
+      // The lock makes a concurrent claim's adoption wait for the refresh.
+      const [row] = await tx
+        .select({ id: companies.id, name: companies.name, issuePrefix: companies.issuePrefix, description: companies.description })
+        .from(companies)
+        .where(eq(companies.id, seed.id))
+        .for("update");
+      if (!row || !isCloudStandbyCompanySeed(row, stackId)) return false;
+    }
     const { initializeCompanySkills } = await import("./company-skills.js");
-    await initializeCompanySkills(tx, created.id);
-    return true;
+    await initializeCompanySkills(tx, seed.id);
+    return Boolean(created?.id);
   });
 }
 

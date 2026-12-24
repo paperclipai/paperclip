@@ -88,7 +88,7 @@ import { markIdleStartupComplete, registerIdleLocalWorkProbe } from "./services/
 import { idleBackupWakeMarker } from "./services/idle-database-backup.js";
 import { createDatabaseBackupOwner } from "./services/database-backup-owner.js";
 import { cloudWarmStandbyServerOptions } from "./middleware/cloud-warm-standby.js";
-import { createCloudWarmStandby, isCloudBootstrapBackgroundHeld, seedCloudStandbyCompanyInBackground } from "./services/cloud-warm-standby.js";
+import { createCloudWarmStandby, isCloudBootstrapBackgroundHeld, isHeldCloudStandbyCompany, seedCloudStandbyCompanyInBackground } from "./services/cloud-warm-standby.js";
 import { recoverCloudStandbyCompanyEligibility } from "./services/cloud-standby-company.js";
 import { initializeCloudBootstrapDiagnostics } from "./services/cloud-bootstrap-diagnostics.js";
 import { chatCompletionDeliveryService } from "./services/chat-completion-delivery.js";
@@ -1297,7 +1297,7 @@ async function startServerWithDatabaseTeardown(
       logger.error({ err }, "startup reconciliation of codex_local managed homes failed");
     }));
 
-  void trackIdleWork(reconcileBuiltInAgentsOnStartup(db as any)
+  void trackIdleWork(reconcileBuiltInAgentsOnStartup(db as any, { skipCompany: isHeldCloudStandbyCompany(isHttpWarmStandby) })
     .then((result) => {
       if (
         result.reconciled > 0
