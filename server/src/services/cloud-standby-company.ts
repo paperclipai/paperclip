@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { companies, companyMemberships, type Db } from "@paperclipai/db";
-import { cloudTenantPrimaryCompanyId } from "./cloud-instance.js";
+import { cloudTenantPrimaryCompanyId, isCloudManagedInstance } from "./cloud-instance.js";
 
 type DbOrTransaction = Pick<Db, "select" | "insert" | "update">;
 
@@ -19,6 +19,35 @@ export function noteCloudStandbyCompanyMayBeUnclaimed(): void {
 
 export function cloudStandbyCompanyMayBeUnclaimed(): boolean {
   return standbyCompanyMayBeUnclaimed;
+}
+
+/** Called once an adoption commits; later tenant syncs skip the attempt. */
+export function clearCloudStandbyCompanyMayBeUnclaimed(): void {
+  standbyCompanyMayBeUnclaimed = false;
+}
+
+/**
+ * Restores adoption eligibility from saved state at startup. A claim saves its
+ * runtime identity before the owner's first request names the company, so a
+ * restart in between starts outside standby with the standby company still
+ * untouched. One primary-key read, only on Cloud instances.
+ */
+export async function recoverCloudStandbyCompanyEligibility(
+  db: Db,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<boolean> {
+  const stackId = env.PAPERCLIP_CLOUD_STACK_ID?.trim();
+  if (standbyCompanyMayBeUnclaimed) return true;
+  if (!stackId || !isCloudManagedInstance(env)) return false;
+  const seed = cloudStandbyCompanySeed(stackId);
+  const [row] = await db
+    .select({ id: companies.id, name: companies.name, issuePrefix: companies.issuePrefix, description: companies.description })
+    .from(companies)
+    .where(eq(companies.id, seed.id))
+    .limit(1);
+  if (!row || !isCloudStandbyCompanySeed(row, stackId)) return false;
+  noteCloudStandbyCompanyMayBeUnclaimed();
+  return true;
 }
 
 /**

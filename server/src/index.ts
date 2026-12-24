@@ -89,6 +89,7 @@ import { idleBackupWakeMarker } from "./services/idle-database-backup.js";
 import { createDatabaseBackupOwner } from "./services/database-backup-owner.js";
 import { cloudWarmStandbyServerOptions } from "./middleware/cloud-warm-standby.js";
 import { createCloudWarmStandby, isCloudBootstrapBackgroundHeld, seedCloudStandbyCompanyInBackground } from "./services/cloud-warm-standby.js";
+import { recoverCloudStandbyCompanyEligibility } from "./services/cloud-standby-company.js";
 import { initializeCloudBootstrapDiagnostics } from "./services/cloud-bootstrap-diagnostics.js";
 import { chatCompletionDeliveryService } from "./services/chat-completion-delivery.js";
 /// <reference path="./types/express.d.ts" />
@@ -842,6 +843,10 @@ async function startServerWithDatabaseTeardown(
   startupTimeline.mark("volume_free_data_gate");
 
   const isHttpWarmStandby = await createCloudWarmStandby(db as any);
+  // A restart between the claim and the owner's first request must still name
+  // the standby company. The legacy repairs remain the fallback.
+  await recoverCloudStandbyCompanyEligibility(db as any).catch((error) =>
+    logger.warn({ err: error }, "Could not check for an unclaimed warm-standby company; the legacy repairs will name it"));
   // A claim must not wait for company skill publication; do it while idle.
   void trackIdleWork(seedCloudStandbyCompanyInBackground(db as any, isHttpWarmStandby, (error) =>
     logger.warn({ err: error }, "Could not create the warm-standby company before its claim; the claim will create it")));

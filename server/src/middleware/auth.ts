@@ -48,6 +48,7 @@ export {
 import { syncCloudTenantWrites } from "./cloud-tenant-sync.js";
 import {
   adoptCloudStandbyCompany,
+  clearCloudStandbyCompanyMayBeUnclaimed,
   cloudStandbyCompanyMayBeUnclaimed,
   LEGACY_PROVISIONED_DESCRIPTION_PREFIX,
   legacyProvisionedIssuePrefix,
@@ -1144,7 +1145,7 @@ async function insertCloudTenantCompany(
   for (let attempt = 1; attempt <= MAX_ISSUE_PREFIX_ATTEMPTS; attempt += 1) {
     try {
       const issuePrefix = `${base}${issuePrefixSuffixForAttempt(attempt)}`;
-      await db.transaction(async tx => {
+      const adopted = await db.transaction(async tx => {
         const [created] = await tx.insert(companies).values({
           id: input.companyId,
           name: input.companyName,
@@ -1156,16 +1157,17 @@ async function insertCloudTenantCompany(
         if (created?.id) {
           const { initializeCompanySkills } = await import("../services/company-skills.js");
           await initializeCompanySkills(tx, created.id);
-          return;
+          return false;
         }
-        if (!cloudStandbyCompanyMayBeUnclaimed()) return;
-        await adoptCloudStandbyCompany(tx, {
+        if (!cloudStandbyCompanyMayBeUnclaimed()) return false;
+        return adoptCloudStandbyCompany(tx, {
           stackId: input.stackId,
           companyName: input.companyName,
           issuePrefix,
           now: input.now,
         });
       });
+      if (adopted) clearCloudStandbyCompanyMayBeUnclaimed();
       return;
     } catch (error) {
       if (!isIssuePrefixConflict(error)) throw error;

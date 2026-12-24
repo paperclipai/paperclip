@@ -18,12 +18,16 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { cloudActorHeaderSourceFromHeaders, resolveCloudTenantActor } from "../middleware/auth.js";
+import { cloudActorHeaderSourceFromHeaders, humanizeCloudStackSlug, resolveCloudTenantActor } from "../middleware/auth.js";
 import {
+  clearCloudStandbyCompanyMayBeUnclaimed,
+  cloudStandbyCompanyMayBeUnclaimed,
   cloudStandbyCompanySeed,
   hasOnlyCloudStandbyCompany,
+  recoverCloudStandbyCompanyEligibility,
   seedCloudStandbyCompany,
 } from "../services/cloud-standby-company.js";
+import { deriveIssuePrefixBase } from "../services/issue-prefix.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_CLOUD_PROVISIONING_TEST_DATABASE_URL");
 const embeddedPostgresSupport = external ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
@@ -151,6 +155,39 @@ describeEmbeddedPostgres("cloud tenant company provisioning", () => {
       // The claim writes no repair activity for a company the user never saw.
       await expect(db.select().from(activityLog).where(eq(activityLog.companyId, seed.id))).resolves.toEqual([]);
       await expect(hasOnlyCloudStandbyCompany(db, stackId)).resolves.toBe(false);
+      // Later tenant syncs in this process skip the adoption write.
+      expect(cloudStandbyCompanyMayBeUnclaimed()).toBe(false);
+    });
+
+    it("names the company after a restart between the claim and the owner's first request", async () => {
+      const stackId = "stack-standby-restart";
+      const seed = cloudStandbyCompanySeed(stackId);
+      const env = { PAPERCLIP_CLOUD_STACK_ID: stackId, PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: SERVER_TOKEN };
+      await seedCloudStandbyCompany(db, stackId);
+      // A new process restores the saved identity and never enters standby.
+      clearCloudStandbyCompanyMayBeUnclaimed();
+      await expect(recoverCloudStandbyCompanyEligibility(db, env)).resolves.toBe(true);
+
+      // No company-name header: the humanized stack name, not the UUID.
+      await resolveCloudTenantActor(db, tenantHeaders({ stackId, userId: "user-standby-restart" }));
+      const name = humanizeCloudStackSlug(stackId);
+      await expect(readCompany(seed.id)).resolves.toEqual({
+        name,
+        issuePrefix: deriveIssuePrefixBase(name),
+        description: null,
+      });
+    });
+
+    it("recovers no eligibility for a claimed company or an ordinary instance", async () => {
+      const stackId = "stack-standby-recover";
+      const env = { PAPERCLIP_CLOUD_STACK_ID: stackId, PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: SERVER_TOKEN };
+      await seedCloudStandbyCompany(db, stackId);
+      clearCloudStandbyCompanyMayBeUnclaimed();
+      await expect(recoverCloudStandbyCompanyEligibility(db, { PAPERCLIP_CLOUD_STACK_ID: stackId })).resolves.toBe(false);
+
+      await db.update(companies).set({ name: "Already Named" }).where(eq(companies.id, cloudStandbyCompanySeed(stackId).id));
+      await expect(recoverCloudStandbyCompanyEligibility(db, env)).resolves.toBe(false);
+      expect(cloudStandbyCompanyMayBeUnclaimed()).toBe(false);
     });
 
     it("seeds once, and leaves a company the claim created first alone", async () => {
