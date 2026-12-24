@@ -8,7 +8,6 @@ const CLOUD_STAGING_EXPERIMENTAL_KEYS: ReadonlySet<string> = new Set([
   "enableBuiltInAgents",
   "enableArtifactsV1",
   "enableChatConnectors",
-  "enableMicrosoftTeamsBot",
   "enableClassicTaskInterface",
   "enableCodeMode",
   "enableCombinedInboxTasks",

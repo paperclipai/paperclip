@@ -189,7 +189,7 @@ describe("GET /health", () => {
   });
 
   it("reveals staging experiments while retaining other Cloud settings restrictions", async () => {
-    const env = {
+    const env: Record<string, string | undefined> = {
       PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token",
       PAPERCLIP_PRIMARY_HOST: "team.paperclip.app",
       PAPERCLIP_HIDDEN_SETTINGS: "instance.plugins,instance.experimental,instance.experimental.*",
@@ -205,9 +205,15 @@ describe("GET /health", () => {
     expect(staging.body.hiddenSettings).toContain("instance.plugins");
     expect(staging.body.hiddenSettings).toContain("instance.experimental.enableManagedSandboxOnly");
     expect(staging.body.hiddenSettings).toContain("instance.experimental.enableOwnerInstanceAdmin");
+    expect(staging.body.hiddenSettings).toContain("instance.experimental.enableMicrosoftTeamsBot");
     expect(staging.body.hiddenSettings).not.toContain("instance.experimental");
     expect(staging.body.hiddenSettings).not.toContain("instance.experimental.enableChatConnectors");
-    expect(staging.body.hiddenSettings).not.toContain("instance.experimental.enableMicrosoftTeamsBot");
+
+    env.PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS = "enableMicrosoftTeamsBot";
+    const configuredStaging = await request(app).get("/health");
+    expect(configuredStaging.body.hiddenSettings).not.toContain("instance.experimental");
+    expect(configuredStaging.body.hiddenSettings).not.toContain("instance.experimental.enableMicrosoftTeamsBot");
+    delete env.PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS;
 
     env.PAPERCLIP_PRIMARY_HOST = "team.paperclip.app";
     expect((await request(app).get("/health")).body.hiddenSettings).toEqual(production.body.hiddenSettings);

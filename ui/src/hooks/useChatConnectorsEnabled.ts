@@ -16,7 +16,6 @@ export function useChatConnectorsEnabled(): {
   enabled: boolean;
   microsoftTeamsBotEnabled: boolean;
   loaded: boolean;
-  isProviderVisible: (provider: string | null | undefined) => boolean;
 } {
   const contextClient = useContext(QueryClientContext);
   const query = useQuery(
@@ -34,16 +33,12 @@ export function useChatConnectorsEnabled(): {
       enabled: false,
       microsoftTeamsBotEnabled: false,
       loaded: true,
-      isProviderVisible: (provider) => chatProviderVisible(provider, false, false),
     };
   }
-  const enabled = view.kind !== "error" && data?.enableChatConnectors === true;
-  const microsoftTeamsBotEnabled = view.kind !== "error" && data?.enableMicrosoftTeamsBot === true;
   return {
-    enabled,
-    microsoftTeamsBotEnabled,
+    enabled: view.kind !== "error" && data?.enableChatConnectors === true,
+    microsoftTeamsBotEnabled: view.kind !== "error" && data?.enableMicrosoftTeamsBot === true,
     loaded: isFetched,
-    isProviderVisible: (provider) => chatProviderVisible(provider, enabled, microsoftTeamsBotEnabled),
   };
 }
 
