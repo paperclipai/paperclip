@@ -14,12 +14,15 @@ import { type Db, aiProviderDefaults, companySecrets, connectionGrants, environm
 import {
   AI_CONNECTION_CAPABILITIES,
   aiConnectionMetadataSchema,
+  aiRoutingBaseUrl,
   aiRoutingHarness,
   parseMicrosoftFoundryProjectEndpoint,
   supportsYouComInference,
   type AiConnectionBinding,
 } from "@paperclipai/shared";
 import { managedProviderRouting } from "./ai-provider-routing.js";
+import { resolveOpenCodeModelLimits } from "./opencode-model-limits.js";
+import { resolveOpenRouterModelLimits } from "./openrouter-models.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { subscriptionService } from "./subscriptions.js";
 import { refreshSubscriptionConnection } from "./subscription-refresh.js";
@@ -40,6 +43,7 @@ import type { ManagedAiRuntimeCleanupOptions } from "./plugin-ai-lease-handover.
 import {
   defaultEntraTokenCache,
   EntraTokenError,
+  isLoopbackFoundryEndpointAllowedForTest,
   FOUNDRY_INFERENCE_TOKEN_SCOPE,
   hashSecretForTokenCache,
   resolvePublicPaperclipBaseUrl,
@@ -70,7 +74,7 @@ function projectAuthConflict(files: string[]) {
 // Blank values intentionally override inherited credentials in CLI child environments.
 export const AI_AUTH_ENV_KEYS = [
   "COPILOT_GITHUB_TOKEN",
-  "PAPERCLIP_AI_PROVIDER_KEY", "PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_CODEX_PROVIDERS",
+  "PAPERCLIP_AI_PROVIDER_KEY", "PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW", "PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT", "PAPERCLIP_CODEX_PROVIDERS",
   "PAPERCLIP_OPENROUTER_PROXY_URL", "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
   "GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_GENAI_USE_VERTEXAI",
   "GEMINI_HOME", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_ACCESS_TOKEN", "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET",
@@ -286,6 +290,7 @@ export async function prepareManagedAiRuntime(
     executionTarget?: AdapterExecutionTarget | null;
     isRemoteTarget?: boolean;
     runId?: string | null;
+    skipModelLimitFetch?: boolean;
     config: Record<string, unknown>;
   },
 ) {
@@ -580,9 +585,7 @@ export async function prepareManagedAiRuntime(
       const parsedFoundry = parseMicrosoftFoundryProjectEndpoint(
         effectiveRouting.foundry.projectEndpoint,
         {
-          allowLoopbackHttpForTest:
-            process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "1" ||
-            process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "true",
+          allowLoopbackHttpForTest: isLoopbackFoundryEndpointAllowedForTest(),
         },
       );
       if (!parsedFoundry) {
@@ -690,12 +693,22 @@ export async function prepareManagedAiRuntime(
         throw error;
       }
     }
+    const routingLimits =
+      effectiveRouting && harness === "opencode_local" && !input.skipModelLimitFetch
+        ? await resolveOpenCodeModelLimits({
+            route: effectiveRouting,
+            baseUrl: aiRoutingBaseUrl(effectiveRouting, harness),
+            credential: runtimeRoutingCredential,
+            model: effectiveModel,
+          })
+        : undefined;
     const projected = effectiveRouting
       ? managedProviderRouting(
           effectiveRouting,
           harness,
           runtimeRoutingCredential,
           effectiveModel,
+          routingLimits,
         )
       : undefined;
     if (projected) {
@@ -710,6 +723,18 @@ export async function prepareManagedAiRuntime(
       }
       if (projected.hermesConfig) await writeFile(path.join(providerHome, "config.yaml"), projected.hermesConfig, { mode: 0o600 });
       if (projected.codexConfig) await writeFile(path.join(providerHome, "config.toml"), 'cli_auth_credentials_store = "file"\n' + projected.codexConfig, { mode: 0o600 });
+    } else if (
+      harness === "opencode_local"
+      && !input.skipModelLimitFetch
+      && (selection.attribution.provider === "openrouter" || effectiveModel.startsWith("openrouter/"))
+    ) {
+      const openRouterLimits = await resolveOpenRouterModelLimits(effectiveModel);
+      if (openRouterLimits) {
+        env.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW = String(openRouterLimits.contextWindow);
+        if (openRouterLimits.outputLimit !== undefined) {
+          env.PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT = String(openRouterLimits.outputLimit);
+        }
+      }
     }
     const attribution = { ...selection.attribution } as typeof selection.attribution & { subscriptionId?: string };
     if (attribution.method === "subscription") {
@@ -972,7 +997,7 @@ export async function withManagedAiProbe<T>(
   input: Parameters<typeof prepareManagedAiRuntime>[1],
   probe: (runtime: Awaited<ReturnType<typeof prepareManagedAiRuntime>>) => Promise<T>,
 ): Promise<T> {
-  const runtime = await prepareManagedAiRuntime(db, input);
+  const runtime = await prepareManagedAiRuntime(db, { ...input, skipModelLimitFetch: true });
   let retained = false;
   try {
     return await probe(runtime);

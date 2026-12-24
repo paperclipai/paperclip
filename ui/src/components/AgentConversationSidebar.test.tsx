@@ -37,7 +37,7 @@ const makeAgent = (overrides: Partial<Agent> & { id: string; name: string }): Ag
 
 function LocationProbe() {
   const location = useLocation();
-  return <output data-testid="location">{location.pathname}</output>;
+  return <output data-testid="location">{`${location.pathname}${location.search}`}</output>;
 }
 
 describe("AgentConversationSidebar row kebab menu", () => {
@@ -141,10 +141,11 @@ describe("AgentConversationSidebar row kebab menu", () => {
     expect(live).not.toHaveBeenCalled();
   });
 
-  it("places the kebab menu to the left of the pin and shows only 'Configure <Agent name>'", () => {
+  it("places the kebab menu to the left of the pin and shows 'Configure <Agent name>' and 'View <Agent name>'s Tasks'", () => {
     const onSelect = vi.fn();
     const onConfigureAgent = vi.fn();
-    renderSidebar({ onSelect, onConfigureAgent });
+    const onViewAgentTasks = vi.fn();
+    renderSidebar({ onSelect, onConfigureAgent, onViewAgentTasks });
 
     const nav = container.querySelector('nav[aria-label="Agent conversations"]');
     expect(nav?.querySelectorAll("a")).toHaveLength(2);
@@ -160,9 +161,11 @@ describe("AgentConversationSidebar row kebab menu", () => {
     expect(actionLabels).toEqual(["More actions for Antigravity", "Pin Antigravity"]);
 
     const items = [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')];
-    expect(items).toHaveLength(1);
+    expect(items).toHaveLength(2);
     expect(items[0]?.textContent).toBe("Configure Antigravity");
     expect(items[0]?.getAttribute("href")).toBe("/PAP/agents/antigravity/runtime");
+    expect(items[1]?.textContent).toBe("View Antigravity's Tasks");
+    expect(items[1]?.getAttribute("href")).toBe("/PAP/issues?participantAgentId=agent-1&view=all");
 
     act(() => {
       items[0]!.click();
@@ -170,6 +173,17 @@ describe("AgentConversationSidebar row kebab menu", () => {
     expect(onConfigureAgent).toHaveBeenCalledTimes(1);
     expect(onConfigureAgent.mock.calls[0]?.[0]?.id).toBe("agent-1");
     expect(container.querySelector('[data-testid="location"]')?.textContent).toBe("/PAP/agents/antigravity/runtime");
+
+    openMenu("Antigravity");
+    const reopenedItems = [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')];
+    act(() => {
+      reopenedItems[1]!.click();
+    });
+    expect(onViewAgentTasks).toHaveBeenCalledTimes(1);
+    expect(onViewAgentTasks.mock.calls[0]?.[0]?.id).toBe("agent-1");
+    expect(container.querySelector('[data-testid="location"]')?.textContent).toBe(
+      "/PAP/issues?participantAgentId=agent-1&view=all",
+    );
   });
 
   it("orders kebab, pin, and drag handle in one action cluster on pinned rows", () => {

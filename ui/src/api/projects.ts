@@ -46,7 +46,7 @@ export const projectsApi = {
     api.get<ProjectAccessMember[]>(projectPath(id, companyId, "/access-members")),
   addAccessMember: (
     id: string,
-    data: { subjectType: "user" | "agent"; subjectId: string },
+    data: { subjectType: "user" | "agent" | "team"; subjectId: string },
     companyId?: string,
   ) => api.post<ProjectAccessMember>(projectPath(id, companyId, "/access-members"), data),
   removeAccessMember: (id: string, memberId: string, companyId?: string) =>

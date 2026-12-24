@@ -178,11 +178,18 @@ export interface DatabaseClientOptions {
   applicationName?: string;
   /**
    * Connection-level `statement_timeout` in milliseconds, sent as a startup
-   * parameter (no extra round trip). For dedicated single-purpose pools only.
+   * parameter (no extra round trip). `0` disables the timeout.
    */
   statementTimeoutMs?: number;
+  /**
+   * Connection-level `idle_in_transaction_session_timeout` in milliseconds,
+   * sent as a startup parameter so abandoned transactions cannot hold locks or
+   * pin pool connections indefinitely. `0` disables the timeout.
+   */
+  idleInTransactionSessionTimeoutMs?: number;
   dedicatedConnectionMax?: number;
   dedicatedConnectionWaitMs?: number;
+  directConnectionUrl?: string;
 }
 
 /**
@@ -213,6 +220,12 @@ export const DEFAULT_DATABASE_APPLICATION_NAME = "paperclip";
  * answer a retransmitted SYN.
  */
 export const DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS = 2_000;
+/**
+ * Default PostgreSQL `idle_in_transaction_session_timeout` in milliseconds so
+ * stalled or abandoned transactions release locks and pool slots automatically.
+ * Set `DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS=0` to disable.
+ */
+export const DEFAULT_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS = 60_000;
 
 function envBoolean(env: NodeJS.ProcessEnv, name: string): boolean | undefined {
   const value = env[name]?.trim().toLowerCase();
@@ -271,6 +284,15 @@ export function databaseClientOptionsFromEnv(env: NodeJS.ProcessEnv = process.en
   if (maxLifetimeSeconds !== undefined) options.maxLifetimeSeconds = maxLifetimeSeconds;
   const applicationName = envNonEmptyString(env, "DATABASE_APPLICATION_NAME");
   if (applicationName !== undefined) options.applicationName = applicationName;
+  const statementTimeoutMs = envNonNegativeInteger(env, "DATABASE_STATEMENT_TIMEOUT_MS");
+  if (statementTimeoutMs !== undefined) options.statementTimeoutMs = statementTimeoutMs;
+  const idleInTransactionSessionTimeoutMs = envNonNegativeInteger(
+    env,
+    "DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS",
+  );
+  if (idleInTransactionSessionTimeoutMs !== undefined) {
+    options.idleInTransactionSessionTimeoutMs = idleInTransactionSessionTimeoutMs;
+  }
   const dedicatedConnectionMax = envPositiveInteger(env, "DATABASE_DEDICATED_CONNECTION_MAX");
   if (dedicatedConnectionMax !== undefined) options.dedicatedConnectionMax = dedicatedConnectionMax;
   const dedicatedConnectionWaitMs = envPositiveInteger(env, "DATABASE_DEDICATED_CONNECTION_WAIT_MS");
@@ -284,10 +306,11 @@ export function databaseClientOptionsFromEnv(env: NodeJS.ProcessEnv = process.en
  * concurrent runs do not starve each other or `/api/health` behind postgres.js's
  * 10-connection driver default, idle connections are reaped after
  * `DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS`, each address of the database host
- * gets `DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS`, and the pool identifies
- * itself as `DEFAULT_DATABASE_APPLICATION_NAME`. Everything else stays at the
- * driver default. An explicit value (including `idleTimeoutSeconds: 0`) always
- * wins over the default.
+ * gets `DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS`, idle transactions are
+ * bounded by `DEFAULT_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS`, and the
+ * pool identifies itself as `DEFAULT_DATABASE_APPLICATION_NAME`. Everything else
+ * stays at the driver default. An explicit value (including `0`) always wins
+ * over the default.
  */
 export function resolveDatabaseClientOptions(
   options: DatabaseClientOptions,
@@ -303,6 +326,8 @@ export function resolveDatabaseClientOptions(
     idleTimeoutSeconds: options.idleTimeoutSeconds ?? DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
     connectAttemptTimeoutMs: options.connectAttemptTimeoutMs ?? DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
     applicationName: options.applicationName ?? DEFAULT_DATABASE_APPLICATION_NAME,
+    idleInTransactionSessionTimeoutMs:
+      options.idleInTransactionSessionTimeoutMs ?? DEFAULT_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS,
   };
 }
 
@@ -320,6 +345,9 @@ export function postgresJsOptions(options: DatabaseClientOptions): Record<string
   const connection: Record<string, string> = {};
   if (options.applicationName !== undefined) connection.application_name = options.applicationName;
   if (options.statementTimeoutMs !== undefined) connection.statement_timeout = String(options.statementTimeoutMs);
+  if (options.idleInTransactionSessionTimeoutMs !== undefined) {
+    connection.idle_in_transaction_session_timeout = String(options.idleInTransactionSessionTimeoutMs);
+  }
   if (Object.keys(connection).length) driverOptions.connection = connection;
   return driverOptions;
 }
@@ -336,6 +364,7 @@ export const DEFAULT_DEDICATED_CONNECTION_WAIT_MS = 30_000;
 type DedicatedConnectionWaiter = { grant(): void; timer: ReturnType<typeof setTimeout> };
 type DedicatedConnectionSet = {
   create(): Db;
+  isDirect: boolean;
   idle: Db[];
   ended: WeakSet<Db>;
   closed: boolean;
@@ -353,9 +382,28 @@ const heldDedicatedConnections = new AsyncLocalStorage<readonly DedicatedConnect
 type OpenTransaction = { active: boolean; afterCommit: Array<() => void> };
 const openTransactions = new AsyncLocalStorage<OpenTransaction>();
 
-function dedicatedConnectionSet(create: DedicatedConnectionSet["create"], resolved: DatabaseClientOptions): DedicatedConnectionSet {
+function parseNonPooledPostgresUrl(candidateUrl: string | undefined): string | null {
+  const trimmed = candidateUrl?.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") return null;
+  const host = parsed.searchParams.get("host") || parsed.hostname;
+  if (!host || /pooler|pgbouncer/i.test(host)) return null;
+  return parsed.href;
+}
+
+function dedicatedConnectionSet(
+  create: DedicatedConnectionSet["create"],
+  resolved: DatabaseClientOptions,
+  isDirect: boolean,
+): DedicatedConnectionSet {
   const limit = resolved.dedicatedConnectionMax ?? DEFAULT_DEDICATED_CONNECTION_MAX;
-  return { create, idle: [], ended: new WeakSet(), closed: false, limit, inUse: 0, waiters: [],
+  return { create, isDirect, idle: [], ended: new WeakSet(), closed: false, limit, inUse: 0, waiters: [],
     waitMs: resolved.dedicatedConnectionWaitMs ?? DEFAULT_DEDICATED_CONNECTION_WAIT_MS,
     stats: { limit, inUse: 0, peakInUse: 0, waiting: 0, queued: 0, overLimit: 0, nestedOverLimit: 0 } };
 }
@@ -501,6 +549,10 @@ export function preparedStatementStats(db: Db): PreparedQueryStats | null {
 export function dedicatedDbConnectionStats(db: Db): DedicatedDbConnectionStats | null {
   const set = dedicatedConnectionSets.get(db);
   return set ? { ...set.stats } : null;
+}
+
+export function hasDirectDedicatedConnection(db: Db): boolean {
+  return dedicatedConnectionSets.get(db)?.isDirect === true;
 }
 
 function trackClientEnd(client: Db, onEnd: (timeoutSeconds: number | undefined) => Promise<void> | void): void {
@@ -734,9 +786,17 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
   } else if (ownerSet) {
     dedicatedConnectionSets.set(db, ownerSet);
   } else {
-    const set: DedicatedConnectionSet = dedicatedConnectionSet(() => createDbClient(url, {
-      ...resolved, maxConnections: 1, applicationName: "paperclip-workspace-finalization-lock",
-    }, db, set), resolved);
+    const validDirectUrl = parseNonPooledPostgresUrl(resolved.directConnectionUrl);
+    const dedicatedUrl = validDirectUrl ?? url;
+    const set: DedicatedConnectionSet = dedicatedConnectionSet(() => createDbClient(dedicatedUrl, {
+      ...resolved,
+      maxConnections: 1,
+      applicationName: "paperclip-workspace-finalization-lock",
+      // Dedicated lock transactions legitimately stay idle in transaction across
+      // long external steps (such as restore-point uploads), so disable the
+      // pooled idle-in-transaction cutoff on these connections.
+      idleInTransactionSessionTimeoutMs: 0,
+    }, db, set), resolved, validDirectUrl !== null);
     dedicatedConnectionSets.set(db, set);
     trackClientEnd(db, timeoutSeconds => Promise.all([
       closeDedicatedDbConnections(db, timeoutSeconds ?? 1),
@@ -1092,6 +1152,8 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0574_busy_stephen_strange.sql",
   "0575_tan_loners.sql",
   "0576_messy_celestials.sql",
+  "0577_material_living_tribunal.sql",
+  "0581_round_northstar.sql",
 ]);
 
 async function applyPendingMigrationsManually(

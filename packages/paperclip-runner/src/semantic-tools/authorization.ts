@@ -116,15 +116,6 @@ export function decidePaperclipSemanticAuthorization(
   ) {
     const interactionKind = stringProperty(input, "interactionKind");
     if (
-      interactionKind === "decision_view" &&
-      context.policy?.enableInteractiveDecisionViews !== true
-    ) {
-      return deny(
-        "interaction_kind_denied",
-        "Interactive decision views are disabled.",
-      );
-    }
-    if (
       context.policy?.allowedInteractionKinds !== undefined &&
       interactionKind !== undefined &&
       !context.policy.allowedInteractionKinds.includes(interactionKind)

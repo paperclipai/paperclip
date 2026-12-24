@@ -2,7 +2,7 @@ import type { RequestHandler, Router } from "express";
 import type { Db } from "@paperclipai/db";
 import { dotPrincipalControlBodyParser, dotPrincipalControlRoutes, isDotPrincipalControlPost } from "./cloud-principal-http.js";
 
-export { museExternalAgents } from "./muse.js";
+export { museExternalAgents, withMuseQuestionGuidance } from "./muse.js";
 export {
   withExternalAdmissionGuard,
   withExternalExecutionAdmission,

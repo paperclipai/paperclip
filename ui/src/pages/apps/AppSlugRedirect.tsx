@@ -1,12 +1,12 @@
 import type { ReactNode } from "react";
-import { getConnectableAppDefinition } from "@paperclipai/shared";
+import { getCatalogConnectableAppDefinition } from "@paperclipai/shared";
 import { Navigate, useParams } from "@/lib/router";
 import { appGalleryPluginKey, appPluginHref } from "./app-plugin-routes";
 
 export function resolveKnownAppSlugHref(candidate: string | undefined): string | null {
   const normalized = candidate?.trim().toLowerCase();
   if (!normalized) return null;
-  const definition = getConnectableAppDefinition(normalized);
+  const definition = getCatalogConnectableAppDefinition(normalized);
   if (!definition) return null;
   return appPluginHref(appGalleryPluginKey(definition.slug));
 }

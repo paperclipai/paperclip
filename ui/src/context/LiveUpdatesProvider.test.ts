@@ -16,7 +16,7 @@ import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
 import { issueCommentInputFactsQueryKey, recentIssueActivityQueryKey } from "../lib/issue-chat-history-queries";
 import { issueListOlderPageKey, parseMineOlderPageKey, queryKeys } from "../lib/queryKeys";
-import { replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content";
+import { replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content-keys";
 
 describe("LiveUpdatesProvider issue invalidation", () => {
   it.each([1, 20])("refreshes history and only the changed comment in %i mounted batches", async count => {
@@ -2177,104 +2177,6 @@ describe("applyRunLifecycleToCompanyLiveRuns", () => {
     );
     expect(patched).toBe(false);
     expect(read()).toEqual([{ id: "run-1", status: "running" }]); // unchanged
-  });
-});
-
-describe("LiveUpdatesProvider summary slot invalidation", () => {
-  it("invalidates the slot and revisions queries on summary_slot.write", () => {
-    const invalidations: unknown[] = [];
-    const queryClient = {
-      getQueryCache: () => ({ findAll: () => [] }),
-      invalidateQueries: (input: unknown) => {
-        invalidations.push(input);
-      },
-      getQueryData: () => undefined,
-    };
-
-    __liveUpdatesTestUtils.invalidateActivityQueries(
-      queryClient as never,
-      "company-1",
-      {
-        entityType: "summary_slot",
-        entityId: "slot-1",
-        action: "summary_slot.write",
-        details: {
-          scopeKind: "project",
-          scopeId: "project-1",
-          slotKey: "header",
-          revisionId: "rev-2",
-        },
-      },
-      { userId: null, agentId: null },
-    );
-
-    expect(invalidations).toContainEqual({
-      queryKey: queryKeys.summarySlots.detail("company-1", "project", "header", "project-1"),
-    });
-    expect(invalidations).toContainEqual({
-      queryKey: queryKeys.summarySlots.revisions("company-1", "project", "header", "project-1"),
-    });
-  });
-
-  it("maps a null scopeId to a company-scoped slot key", () => {
-    const invalidations: unknown[] = [];
-    const queryClient = {
-      getQueryCache: () => ({ findAll: () => [] }),
-      invalidateQueries: (input: unknown) => {
-        invalidations.push(input);
-      },
-      getQueryData: () => undefined,
-    };
-
-    __liveUpdatesTestUtils.invalidateActivityQueries(
-      queryClient as never,
-      "company-1",
-      {
-        entityType: "summary_slot",
-        entityId: "slot-1",
-        action: "summary_slot.write",
-        details: { scopeKind: "company", scopeId: null, slotKey: "header" },
-      },
-      { userId: null, agentId: null },
-    );
-
-    expect(invalidations).toContainEqual({
-      queryKey: queryKeys.summarySlots.detail("company-1", "company", "header", null),
-    });
-    expect(invalidations).toContainEqual({
-      queryKey: queryKeys.summarySlots.revisions("company-1", "company", "header", null),
-    });
-  });
-
-  it("skips slot invalidation when scope details are missing", () => {
-    const invalidations: unknown[] = [];
-    const queryClient = {
-      getQueryCache: () => ({ findAll: () => [] }),
-      invalidateQueries: (input: unknown) => {
-        invalidations.push(input);
-      },
-      getQueryData: () => undefined,
-    };
-
-    __liveUpdatesTestUtils.invalidateActivityQueries(
-      queryClient as never,
-      "company-1",
-      {
-        entityType: "summary_slot",
-        entityId: "slot-1",
-        action: "summary_slot.write",
-        details: null,
-      },
-      { userId: null, agentId: null },
-    );
-
-    expect(
-      invalidations.some(
-        (entry) =>
-          Array.isArray((entry as { queryKey?: unknown[] }).queryKey) &&
-          (entry as { queryKey: unknown[] }).queryKey[0] === "summary-slots",
-      ),
-    ).toBe(false);
   });
 });
 

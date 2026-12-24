@@ -1,6 +1,5 @@
 import type { Query, QueryClient, QueryKey } from "@tanstack/react-query";
 import { queryKeys } from "./queryKeys";
-import { isFreshOnlyStatusCardQueryKey } from "./status-cards-queries";
 import { isFreshOnlyToolQueryKey } from "./tools-queries";
 
 /**
@@ -39,7 +38,7 @@ export function startsWithQueryKey(key: QueryKey, prefix: QueryKey) {
 }
 
 function isFreshOnlyVisibilityQueryKey(key: QueryKey): boolean {
-  return isFreshOnlyStatusCardQueryKey(key) || isFreshOnlyToolQueryKey(key);
+  return isFreshOnlyToolQueryKey(key);
 }
 
 /** Whether a socket reconcile should refresh this query. */

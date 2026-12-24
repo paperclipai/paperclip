@@ -87,9 +87,12 @@ export {
   environmentStatusSchema,
   environmentLeaseStatusSchema,
   environmentLeaseCleanupStatusSchema,
+  environmentAccessSubjectTypeSchema,
+  addEnvironmentAccessMemberSchema,
   createEnvironmentSchema,
   updateEnvironmentSchema,
   probeEnvironmentConfigSchema,
+  type AddEnvironmentAccessMember,
   type CreateEnvironment,
   type UpdateEnvironment,
   type ProbeEnvironmentConfig,
@@ -144,20 +147,6 @@ export {
   type UpdateDocumentResourceMembership,
   type UpdateResourceMembership,
 } from "./resource-memberships.js";
-export {
-  generateSummarySlotSchema,
-  summarySlotKeySchema,
-  summarySlotQuerySchema,
-  summarySlotScopeKindSchema,
-  summarySlotScopeSelectorSchema,
-  summarySlotStatusSchema,
-  writeSummarySlotSchema,
-  type GenerateSummarySlotInput,
-  type SummarySlotScopeSelectorInput,
-  type WriteSummarySlotInput,
-} from "./summary-slot.js";
-
-export * from "./status-card.js";
 
 export {
   externalObjectStatusCategorySchema,

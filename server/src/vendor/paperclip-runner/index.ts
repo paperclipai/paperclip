@@ -37,6 +37,7 @@ export type {
   LinuxProcessStartOptions,
   NativeAcpxAgent,
   NativeAcpxPermissionMode,
+  NativeAzureFoundryTurnInput,
   NativeCodexApprovalPolicy,
   NativeExecutionInput,
   NativeExecutionInputV4,

@@ -150,7 +150,7 @@ export function grokAssignmentInboxInstructions(after?: number) {
 }
 
 const GROK_INTAKE_TOOLS = new Set([
-  ...GROK_DIRECT_CHAT_TOOLS, "search_tasks", "create_task", "create_coordinated_tasks",
+  ...GROK_DIRECT_CHAT_TOOLS, "search_tasks", "get_task", "create_task", "create_coordinated_tasks",
   "list_agents", "get_agent", "search_api", "call_api",
 ]);
 
@@ -161,11 +161,15 @@ function previewConversationOffer(offer: GrokAssignment) {
   const preview = splitGrokTools(tools, GROK_INTAKE_TOOLS);
   if (!preview) return;
   if (!preview.deferredToolIds.length) return offer;
+  const canLookUpTask = ["search_tasks", "get_task"].every(id => preview.tools.some(tool => tool.operationId === id));
+  const lookupInstructions = canLookUpTask
+    ? "Use a known task UUID, or start with one search_tasks call by identifier or title. Reuse the matching result's id as taskId in get_task if you need more detail.\n\n"
+    : "";
   return {
     ...offer, ...preview,
     toolUsageInstructions: "Use these schemas directly after acceptance. For any operation in deferredToolIds, " +
       "call paperclip_grok_read once with the same assignmentId after acceptance to load the full catalog.\n\n" +
-      toolUsageInstructions,
+      lookupInstructions + toolUsageInstructions,
   };
 }
 

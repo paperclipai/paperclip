@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { and, eq, gt, isNull, like, or } from "drizzle-orm";
 import { tailscaleConnections, type Db } from "@paperclipai/db";
 import { badRequest, notFound, unprocessable } from "../../../errors.js";
-import { PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import { PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../oauth-broker-types.js";
 import { LEGACY_OAUTH_BROKER_ID, parsePinnedOAuthBrokerId, resolveOAuthBrokerConnector } from "../../oauth-broker-plugin.js";
 import type { PluginWorkerManager } from "../../plugin-worker-manager.js";
 import { secretService } from "../../secrets.js";

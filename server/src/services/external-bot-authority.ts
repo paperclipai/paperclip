@@ -29,7 +29,7 @@ export async function externalBotEnabled(db: Db, provider: "openai_dot" | "grok_
   const experimental = queryOwner
     ? await settings.getExperimentalReadOnly(queryOwner)
     : await settings.getExperimental();
-  return provider === "openai_dot" ? experimental.enableOpenAiDot : experimental.enableGrokBot && experimental.enableNativeRunner;
+  return provider === "openai_dot" ? experimental.enableOpenAiDot : experimental.enableGrokBot;
 }
 
 const operatorPermission = "agents:create";

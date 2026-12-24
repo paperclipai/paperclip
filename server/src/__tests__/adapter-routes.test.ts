@@ -278,9 +278,7 @@ describe("adapter routes", () => {
     expect(disabledResponse.body.find((adapter: any) => adapter.type === "paperclip_runner"))
       .toMatchObject({ disabled: false });
 
-    const enabledResponse = await request(createApp({}, {
-      getNativeRunnerEnabled: async () => true,
-    })).get("/api/adapters");
+    const enabledResponse = await request(createApp()).get("/api/adapters");
     expect(enabledResponse.status).toBe(200);
     expect(enabledResponse.body.find((adapter: any) => adapter.type === "paperclip_runner"))
       .toMatchObject({
@@ -362,7 +360,7 @@ describe("adapter routes", () => {
   });
 
   it("keeps the shared implementation available for Dot independently, while honoring adapter-admin disabling", async () => {
-    const options = { getNativeRunnerEnabled: async () => false, getOpenAiDotEnabled: async () => true };
+    const options = { getOpenAiDotEnabled: async () => true };
     const enabled = await request(createApp({}, options)).get("/api/adapters");
     expect(enabled.body.find((adapter: any) => adapter.type === "paperclip_runner")).toMatchObject({ disabled: false });
     mockAdapterPluginStore.getDisabledAdapterTypes.mockReturnValue(["paperclip_runner"]);

@@ -162,8 +162,8 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
   }
 
   const breadcrumbTrail = (
-    <div className={cn("min-w-0 flex-1", !taskHeader && "overflow-hidden")}>
-      <Breadcrumb className={cn("min-w-0", !taskHeader && "overflow-hidden")}>
+    <div className="min-w-0 flex-1 overflow-hidden">
+      <Breadcrumb className="min-w-0 overflow-hidden">
         <BreadcrumbList className="flex-nowrap">
           {visibleBreadcrumbs.map((crumb, i) => {
             const isLast = i === visibleBreadcrumbs.length - 1;
@@ -177,22 +177,17 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
                 <BreadcrumbItem key={i} aria-current="page" className="min-w-0 flex-1">
                   <div
                     ref={taskHeader}
-                    className="relative z-10 flex min-w-0 flex-1 items-center gap-2.5"
+                    className="flex min-w-0 flex-1 items-center gap-2.5"
                   >
-                    <ChevronRight aria-hidden data-slot="task-separator" className="size-3.5 shrink-0 opacity-0" />
-                    <span className="flex shrink-0">
-                      <span data-slot="task-compact-status" className="invisible flex text-foreground">{crumb.leading}</span>
-                    </span>
-                    <span className="relative min-w-0 flex-1">
+                    <span data-slot="task-compact-heading" className="invisible flex min-w-0 flex-1 items-center gap-2">
+                      <ChevronRight aria-hidden className="size-3.5 shrink-0" />
+                      <span className="flex shrink-0 text-foreground">{crumb.leading}</span>
                       <span
                         role="heading"
                         aria-level={2}
                         data-slot="task-compact-title"
                         title={crumb.label}
-                        className={cn(
-                          "invisible block w-fit max-w-full origin-left truncate text-base font-semibold tracking-title text-foreground",
-                          workClass,
-                        )}
+                        className={cn("truncate text-base font-semibold tracking-title text-foreground", workClass)}
                       >
                         {crumb.label}
                       </span>

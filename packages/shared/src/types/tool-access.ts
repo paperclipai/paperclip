@@ -77,13 +77,16 @@ export type ToolConnectionOwnership =
 export type ToolConnectionCredentialSource =
   "paperclip_vault" | "vercel_connect";
 export type ToolConnectionStatus = "draft" | "active" | "disabled" | "archived";
-export type ToolConnectionInstallTargetType = "company" | "agent";
-export type ConnectionGrantKind = "organization" | "user" | "agent";
+export const TOOL_CONNECTION_INSTALL_TARGET_TYPES = ["company", "agent", "team"] as const;
+export type ToolConnectionInstallTargetType = (typeof TOOL_CONNECTION_INSTALL_TARGET_TYPES)[number];
+export const CONNECTION_GRANT_KINDS = ["organization", "user", "agent", "team"] as const;
+export type ConnectionGrantKind = (typeof CONNECTION_GRANT_KINDS)[number];
 export type ConnectionGrantStatus =
   "active" | "revoked" | "expired" | "needs_reauthorization";
 export type ToolConnectionCredentialPolicy =
   "shared" | "per_user" | "per_user_with_fallback" | "per_agent";
-export type ConnectionGrantMemberSubjectType = "user";
+export const CONNECTION_GRANT_MEMBER_SUBJECT_TYPES = ["user", "agent", "team"] as const;
+export type ConnectionGrantMemberSubjectType = (typeof CONNECTION_GRANT_MEMBER_SUBJECT_TYPES)[number];
 export type ToolCredentialPlacement = "header" | "env" | "url";
 
 export interface McpConnectionCredentialRef {
@@ -260,6 +263,7 @@ export interface ConnectionGrant {
   kind: ConnectionGrantKind;
   subjectUserId: string | null;
   subjectAgentId?: string | null;
+  subjectTeamId?: string | null;
   providerTenant: {
     name?: string;
     externalId?: string;

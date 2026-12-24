@@ -188,7 +188,7 @@ describe("private task production review", () => {
     app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => { res.status(err.status ?? 500).json({ error: err.message }); });
     await request(app).get(`/api/projects/${project.id}`).expect(404);
     const response = await request(app).get(`/api/issues/${task.id}/privacy-constraints`).expect(200);
-    expect(response.body).toEqual({ publicBlockedBy: null, leavesPersonalProject: true });
+    expect(response.body).toMatchObject({ publicBlockedBy: null, leavesPersonalProject: true });
     const { issueService } = await import("../services/issues.js");
     expect(await issueService(db).update(task.id, { visibility: "open" })).toMatchObject({ visibility: "open", projectId: null });
   });
@@ -204,7 +204,7 @@ describe("private task production review", () => {
     app.use("/api", issueRoutes(db, {} as any));
     await request(app).get(`/api/issues/${parentId}`).expect(404);
     const response = await request(app).get(`/api/issues/${childId}/privacy-constraints`).expect(200);
-    expect(response.body).toEqual({ publicBlockedBy: "parent", leavesPersonalProject: false });
+    expect(response.body).toMatchObject({ publicBlockedBy: "parent", leavesPersonalProject: false });
   });
 
   it("does not expose task management hints to a shared reader or unrelated company", async () => {

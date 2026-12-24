@@ -55,8 +55,8 @@ import {
 } from "../services/index.js";
 import { RecordRequirementBlockedError } from "../services/coordination/index.js";
 import { sanitizeSvgBuffer } from "./assets.js";
+import { registerRecordExportRoutes } from "./records-export.js";
 import { registerRecordHistoryRoutes } from "./records-history.js";
-import { registerRecordTrustRoutes } from "./records-trust.js";
 import {
   assertAuthenticated,
   assertCompanyAccess,
@@ -297,7 +297,8 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     const companyId = req.params.companyId as string;
     const dbRef = req.params.dbRef as string;
     assertCompanyAccess(req, companyId);
-    const query = getRecordDatabaseQuerySchema.parse(req.query);
+    const { breakGlass: _breakGlass, ...restQuery } = req.query;
+    const query = getRecordDatabaseQuerySchema.parse(restQuery);
     const actor = await resolveRecordActor(req, companyId);
     res.json(await service.getDatabase(companyId, dbRef, query, actor));
   });
@@ -315,6 +316,13 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       archived: Boolean(updated.archivedAt),
     });
     res.json(updated);
+  });
+
+  registerRecordExportRoutes({
+    router,
+    service,
+    storage,
+    resolveRecordActor,
   });
 
   // -------------------------------------------------------------------------
@@ -597,7 +605,6 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     }
   });
 
-  registerRecordTrustRoutes({ router, db, service, logMutation, respondDomainError });
 
   router.put("/companies/:companyId/records/:recordId/document", async (req, res) => {
     const companyId = req.params.companyId as string;

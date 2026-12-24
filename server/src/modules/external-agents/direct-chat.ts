@@ -1,7 +1,7 @@
-import { issueAttachments, issueComments, type Db, type heartbeatRuns, type issues } from "@paperclipai/db";
-import { and, eq, isNull, notExists, or } from "drizzle-orm";
+import { issueComments, type Db, type heartbeatRuns, type issues } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
 import { z } from "zod";
-import { directHumanCommentCondition } from "../../services/issue-participation.js";
+import { directChatCommentCondition } from "../../services/dot-assignment-follow-up.js";
 import { deriveCommentId, extractWakeCommentIds } from "../run-dispatch/index.js";
 
 export const DIRECT_CHAT_INSTRUCTIONS =
@@ -23,20 +23,9 @@ export async function isDirectOperatorChatMessage(
     || extractWakeCommentIds(context).length > 1) return false;
   const commentId = z.uuid().safeParse(deriveCommentId(context));
   if (!commentId.success) return false;
-  const generation = issue.conversationSessionGeneration;
   const [message] = await db.select({ id: issueComments.id }).from(issueComments).where(and(
-    eq(issueComments.id, commentId.data), eq(issueComments.issueId, issue.id),
-    eq(issueComments.companyId, binding.companyId), eq(issueComments.authorUserId, binding.operatorId),
-    eq(issueComments.origin, "comment"), isNull(issueComments.deletedAt),
-    isNull(issueComments.derivedCreatedByRunId), isNull(issueComments.onBehalfOfUserId),
-    generation === 0
-      ? or(eq(issueComments.conversationSessionGeneration, generation), isNull(issueComments.conversationSessionGeneration))
-      : eq(issueComments.conversationSessionGeneration, generation),
-    directHumanCommentCondition({ scopedIssueIds: [issue.id] }),
-    notExists(db.select({ id: issueAttachments.id }).from(issueAttachments).where(and(
-      eq(issueAttachments.companyId, binding.companyId), eq(issueAttachments.issueId, issue.id),
-      eq(issueAttachments.issueCommentId, commentId.data),
-    ))),
+    eq(issueComments.id, commentId.data),
+    directChatCommentCondition(binding, issue.id, issue.conversationSessionGeneration),
   ));
   return Boolean(message);
 }

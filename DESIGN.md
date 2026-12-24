@@ -81,6 +81,8 @@ Build from the 4px spacing unit. Task rows keep an 8px gap and 16px horizontal p
 
 In the refreshed sidebar, use the production uppercase group style for Recents and the task Properties section headings. Unselected navigation labels and navigation icons share the Connect apps foreground. Keep the selected label at full contrast and preserve status and avatar colors. Center a 24px agent portrait in the 16px navigation slot to match the visible size of a task icon. In dark mode, use a white switch thumb on gray and green tracks.
 
+Keep New task, Chat, Tasks and Inbox above one scroll region for pinned shortcuts, More and Recents in the Coordinator sidebar. Keep the account and Connect apps controls below it. When content scrolls behind Inbox, show a full-width divider using `--border` with six pixels of clearance from the navigation highlight. Fade the scrolling rows into the sidebar surface using the existing edge-fade width. At the top, hide the divider and top fade.
+
 Fit the company mark inside a rounded square. In mixed task header pairs, overlap the agent avatar on the right, above the user avatar. Use `--muted-foreground` for the animated page-loading paperclip in both themes.
 
 With UI Refresh on, Skills and Plugins share `CatalogTile`. Align the icon, title and corner action above a two-line description. Keep skill source and agent usage in a quiet footer.
@@ -1109,10 +1111,11 @@ and spacing use the shared tokens; toggling off restores the ordinary header.
 In the refreshed desktop Tasks view, the collection heading keeps its position
 and typography when it becomes the link back to the list. A fresh selection
 opens at the editable title. Message links and restored reading positions take
-precedence. As the thread scrolls, the title scales into the bar, the status
-picker moves to its left, and the ID and any Live badge appear on the right.
-The compact title uses the available width. Titles that cannot fit on one
-line switch in place. Opening a task uses the slow pane reveal and returning
+precedence. The status picker precedes the editable title. Both scroll behind
+the fixed bar at full size. As the last line passes the divider, a separate
+status picker and compact title rise and fade in together beside Tasks.
+The ID and any Live badge switch to the right when their row reaches the bar.
+The compact title truncates to fit. Opening a task uses the slow pane reveal and returning
 to the list uses the base duration. Reduced motion skips both transitions
 and switches the title in place.
 
