@@ -439,7 +439,7 @@ The plugin runtime tracks plugin-owned database namespaces and migrations in `pl
 
 Paperclip supports automatic and manual logical database backups. These dumps include
 non-system database schemas such as `public`, the Drizzle migration journal, and
-plugin-owned database schemas. See `doc/database-backups.md` for the current
+plugin-owned database schemas. See [doc/database-backups.md](database-backups.md) for the current
 `paperclipai db:backup` / `pnpm db:backup` commands and backup retention
 configuration.
 
