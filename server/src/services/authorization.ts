@@ -4386,7 +4386,7 @@ export async function canPublishIssueToChatAudience(
       // may still reply back to the exact originating chat conversation.
       if (
         privacyIssue.originKind === "chat_channel" &&
-        privacyIssue.originId === `${publication.endpointId}:${conversation.externalThreadId}:${conversation.sessionGeneration}` &&
+        (privacyIssue.originId === publication.endpointId || Boolean(privacyIssue.originId?.startsWith(`${publication.endpointId}:`))) &&
         privacyIssue.visibility === "private" &&
         privacyIssue.privacyParentIssueId === null &&
         resolveCoreTrustPreset({ companyId: privacyIssue.companyId, issue: privacyIssue }).kind === "low_trust_review"

@@ -290,7 +290,7 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
     const isSelfContainedChatTask =
       !endpoint.ownerTeamId &&
       issue.originKind === "chat_channel" &&
-      issue.originId === `${endpoint.id}:${conversation.externalThreadId}:${conversation.sessionGeneration}` &&
+      (issue.originId === endpoint.id || Boolean(issue.originId?.startsWith(`${endpoint.id}:`))) &&
       issue.visibility === "private" &&
       issue.privacyParentIssueId === null &&
       resolveCoreTrustPreset({ companyId: issue.companyId, issue }).kind === "low_trust_review";

@@ -119,6 +119,7 @@ import { findPendingTaskWorkspaceRecoveryHoldError } from "../execution-workspac
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
 import { publishLiveEvent } from "../live-events.js";
 import { HttpError } from "../../errors.js";
+import { assertLowTrustTaskWriteAllowed } from "../low-trust-privacy.js";
 import { logger } from "../../middleware/logger.js";
 import { normalizeResponsibleUserDenialCode } from "../responsible-user-denial-run-outcomes.js";
 import { parseObject } from "../../adapters/utils.js";
@@ -1161,7 +1162,18 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               issueId!,
               resolved.text!,
               { agentId: agent.id, runId: livenessRun.id },
-              { authorizationReason: presentationAuthorizationReason, completionReply: true },
+              {
+                authorizationReason: presentationAuthorizationReason,
+                completionReply: true,
+                beforeLockedWrite: async (tx) => {
+                  await assertLowTrustTaskWriteAllowed(
+                    tx,
+                    livenessRun.companyId,
+                    { id: issueId!, companyId: livenessRun.companyId },
+                    { type: "agent", agentId: agent.id, runId: livenessRun.id },
+                  );
+                },
+              },
             ));
           } catch (err) {
             if (

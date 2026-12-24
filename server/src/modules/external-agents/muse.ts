@@ -25,7 +25,7 @@ import { authorizationService, canActorReadIssuePrivacy, issueReadSqlCondition, 
 import { logActivity, publishActivity, type ActivityPublication } from "../../services/activity-log.js";
 import { issueService } from "../../services/issues.js";
 import { resolveCoreTrustPreset } from "../../services/trust-preset-resolver.js";
-import { assertLowTrustTaskCreationAllowed } from "../../services/low-trust-privacy.js";
+import { assertLowTrustTaskCreationAllowed, assertLowTrustTaskWriteAllowed } from "../../services/low-trust-privacy.js";
 import { normalizeIssueExecutionPolicy } from "../../services/issue-execution-policy.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
 import { withExternalAdmissionGuard, assertNoExternalOverlap, type ExternalAdmissionTransaction } from "./admission.js";
@@ -847,6 +847,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         if(c.command==="task.comment") {
           const issue=await assertIssue(s,c.issueId,undefined,tx);
           await assertWrite(issue,"issue:comment");
+          await assertLowTrustTaskWriteAllowed(tx as unknown as Db,s.companyId,issue,agentActor(s));
           const comment=await issueService(db).addComment(c.issueId,c.body,{agentId:s.agentId,onBehalfOfUserId:s.authorizingUserId},undefined,tx);
           outcome={status:"commented",issueId:c.issueId,commentId:comment.id};
         } else {
