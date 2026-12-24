@@ -44,6 +44,9 @@ export async function assertAgentRunWriteAllowed(tx: Db, companyId: string, acto
   if (agentRunWritesRevoked(run) && !stoppedForThisMutation) {
     throw forbidden("This run was cancelled", { code: "agent_run_cancelled" });
   }
+  // Enforce liveness for HTTP run-JWT callers inside the write transaction
+  // (all issue, interaction, confirmation-comment, and chat HTTP routes pass
+  // actor.source) while preserving internal post-run settlement paths.
   if (actor.source === "agent_jwt" && run && !isHeartbeatRunRuntimeStatusActive(run.status) && !stoppedForThisMutation) {
     throw forbidden("This run is no longer active", { code: "agent_run_inactive" });
   }

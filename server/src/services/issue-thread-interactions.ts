@@ -240,7 +240,8 @@ async function assertInteractionRunWriteAllowed(tx: Db, issue: { id: string; com
     operation: "edit", issueId: issue.id, lock: true });
   await assertAgentInteraction(tx, { companyId: issue.companyId, actorAgentId: actor.agentId,
     operation: "comment", issueId: issue.id, texts, lock: true });
-  if (!actor.agentId || !actor.runId) return;
+  const runId = actor.runId ?? (actor.authorizationActor?.type === "agent" ? actor.authorizationActor.runId : null);
+  if (!actor.agentId || !runId) return;
   // Keep the same issue -> run lock order as task mutation and checkout.
   await tx.select({ id: issues.id }).from(issues)
     .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).for("update");
@@ -249,7 +250,7 @@ async function assertInteractionRunWriteAllowed(tx: Db, issue: { id: string; com
     (actor.authorizationActor?.type === "agent" ? actor.authorizationActor.source : null);
   await assertAgentRunWriteAllowed(tx, issue.companyId, {
     agentId: actor.agentId,
-    runId: actor.runId,
+    runId,
     source,
   });
 }
