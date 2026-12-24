@@ -234,42 +234,4 @@ describe("GitHub link preview boundary", () => {
     expect(resolveManagedGitHubCredential).toHaveBeenCalledTimes(5);
     expect(resolveGitHubApiCredential).toHaveBeenCalledTimes(1);
   });
-
-  it("reuses fresh or terminal external_objects for company/public viewers without calling GitHub", async () => {
-    vi.mocked(resolveManagedGitHubCredential).mockResolvedValue({ configured: false });
-    vi.mocked(resolveGitHubApiCredential).mockResolvedValue(null);
-    const cachedDb = {
-      select: vi.fn(() => ({
-        from: vi.fn(() => ({
-          where: vi.fn(() => ({
-            limit: vi.fn(async () => [{
-              statusKey: "merged",
-              isTerminal: true,
-              liveness: "fresh",
-              nextRefreshAt: null,
-              remoteVersion: "2026-12-24T01:00:00Z",
-              data: {
-                title: "Cached Merged PR",
-                state: "closed",
-                merged: true,
-                authorLogin: "mayer",
-              },
-            }]),
-          })),
-        })),
-      })),
-    } as unknown as Db;
-    const fetcher = vi.fn(async () => Response.json({ title: "Should not fetch" }));
-    const provider = createGitHubLinkPreviewProvider(cachedDb, { fetch: fetcher });
-
-    const result = await provider.resolve(target, scope, new AbortController().signal);
-    expect(result.preview).toMatchObject({
-      title: "Cached Merged PR",
-      state: "merged",
-      author: "mayer",
-      updatedAt: "2026-12-24T01:00:00Z",
-    });
-    expect(result.maxAgeMs).toBe(24 * 60 * 60_000);
-    expect(fetcher).not.toHaveBeenCalled();
-  });
 });

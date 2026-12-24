@@ -433,6 +433,7 @@ function pullRequestSnapshot(
   body: Record<string, unknown>,
   etag: string | null,
   mergeQueue: PullRequestMergeQueueStatus = { inMergeQueue: false, state: null },
+  verifiedPublic = false,
 ): ExternalObjectResolverSnapshot {
   const title = asString(body.title);
   const state = asString(body.state) ?? "unknown";
@@ -443,6 +444,8 @@ function pullRequestSnapshot(
   const headRef = asNestedString(body, "head", "ref");
   const headSha = asNestedString(body, "head", "sha");
   const baseRef = asNestedString(body, "base", "ref");
+  const baseRepo = asRecord(asRecord(body.base)?.repo);
+  const repoPrivate = asBoolean(baseRepo?.private) ?? (verifiedPublic ? false : null);
   const reviewDecision = asString(body.review_decision);
   const additions = asNonNegativeInteger(body.additions);
   const deletions = asNonNegativeInteger(body.deletions);
@@ -509,6 +512,7 @@ function pullRequestSnapshot(
       draft,
       title,
       mergeable: asBoolean(body.mergeable),
+      ...(repoPrivate !== null ? { repoPrivate } : {}),
       ...(inMergeQueue ? { inMergeQueue: true, ...(mergeQueue.state ? { mergeQueueState: mergeQueue.state } : {}) } : {}),
       ...(authorLogin ? { authorLogin } : {}),
       ...(headRef ? { headRef } : {}),
@@ -938,7 +942,7 @@ export function createGitHubExternalObjectProvider(
             : { inMergeQueue: false, state: null };
           return {
             ok: true,
-            snapshot: pullRequestSnapshot(identity, body, etag, mergeQueue),
+            snapshot: pullRequestSnapshot(identity, body, etag, mergeQueue, !companyScoped),
           };
         }
 

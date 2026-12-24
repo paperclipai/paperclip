@@ -612,24 +612,38 @@ export function externalObjectService(
     return and(
       refreshableObjectWhere(), isNotNull(externalObjects.nextRefreshAt),
       supported.length ? or(...supported) : sql`false`,
-      exists(
-        database
-          .select({ id: externalObjectMentions.id })
-          .from(externalObjectMentions)
-          .innerJoin(
-            issues,
-            and(
-              eq(issues.id, externalObjectMentions.sourceIssueId),
-              eq(issues.companyId, externalObjectMentions.companyId),
-            ),
-          )
-          .where(and(
-            eq(externalObjectMentions.companyId, externalObjects.companyId),
-            eq(externalObjectMentions.objectId, externalObjects.id),
-            not(inArray(issues.status, ["done", "cancelled"])),
-            isNull(issues.hiddenAt),
-          )),
-      ),
+      or(
+        exists(
+          database
+            .select({ id: externalObjectMentions.id })
+            .from(externalObjectMentions)
+            .innerJoin(
+              issues,
+              and(
+                eq(issues.id, externalObjectMentions.sourceIssueId),
+                eq(issues.companyId, externalObjectMentions.companyId),
+              ),
+            )
+            .where(and(
+              eq(externalObjectMentions.companyId, externalObjects.companyId),
+              eq(externalObjectMentions.objectId, externalObjects.id),
+              not(inArray(issues.status, ["done", "cancelled"])),
+              isNull(issues.hiddenAt),
+            )),
+        ),
+        and(
+          isNull(externalObjects.lastResolvedAt),
+          exists(
+            database
+              .select({ id: externalObjectMentions.id })
+              .from(externalObjectMentions)
+              .where(and(
+                eq(externalObjectMentions.companyId, externalObjects.companyId),
+                eq(externalObjectMentions.objectId, externalObjects.id),
+              )),
+          ),
+        ),
+      )!,
     )!;
   }
 
@@ -1187,21 +1201,26 @@ export function externalObjectService(
       return { object: toObjectPayload(updated ?? object, now), refreshed: true, reason: result.liveness };
     }
 
-    if ("notModified" in result && result.notModified) {
+    if (!("snapshot" in result)) {
       const ttlSeconds = computeResolvedTtlSeconds(
         object,
         result.ttlSeconds ?? DEFAULT_REFRESH_TTL_SECONDS,
         false,
         now,
       );
+      const restoredTerminal =
+        object.isTerminal ||
+        (object.providerKey === "github" && object.objectType === "pull_request" && object.statusKey === "merged") ||
+        (object.providerKey === "github" && object.objectType === "issue" && object.statusCategory === "closed");
       const [updated] = await persistRefresh(object, refreshToken, {
         etag: result.etag ?? object.etag,
         liveness: "fresh" as ExternalObjectLivenessState,
+        isTerminal: restoredTerminal,
         lastResolvedAt: now,
         lastErrorAt: null,
         lastErrorCode: null,
         lastErrorMessage: null,
-        nextRefreshAt: object.isTerminal ? null : addSeconds(now, ttlSeconds),
+        nextRefreshAt: restoredTerminal ? null : addSeconds(now, ttlSeconds),
         refreshStartedAt: null,
         refreshToken: null,
         updatedAt: now,

@@ -220,7 +220,9 @@ export function createGitHubLinkPreviewProvider(db: Db, options?: GitHubExternal
           return { preview: null, maxAgeMs: FALLBACK_PULL_REQUEST_MAX_AGE_MS };
         }
         activeContext = { ...scope, hasResolvedCredential: true, resolvedCredential: viewerCredential };
-        if (viewerCredential === null || viewerCredential.source === "company_secret") {
+        const allowCompanyCache = viewerCredential?.source === "company_secret";
+        const allowPublicOnlyCache = viewerCredential === null || viewerCredential.source === "server_env";
+        if (allowCompanyCache || allowPublicOnlyCache) {
           try {
             const [cached] = await db
               .select()
@@ -233,23 +235,32 @@ export function createGitHubLinkPreviewProvider(db: Db, options?: GitHubExternal
               ))
               .limit(1);
             const now = new Date();
-            const isTerminalPr = Boolean(cached?.isTerminal && (cached.statusKey === "merged" || cached.statusKey === "closed"));
-            const isFresh = Boolean(cached?.liveness === "fresh" && cached.nextRefreshAt && cached.nextRefreshAt > now);
             const cachedData = cached?.data && typeof cached.data === "object" && !Array.isArray(cached.data)
               ? cached.data as Record<string, unknown>
               : null;
-            if ((isTerminalPr || isFresh) && cachedData && typeof cachedData.title === "string" && cachedData.title.trim()) {
-              const state = previewStateFromData(cachedData);
-              return {
-                preview: {
-                  target,
-                  title: cachedData.title,
-                  state,
-                  author: typeof cachedData.authorLogin === "string" ? cachedData.authorLogin : null,
-                  updatedAt: cached?.remoteVersion ?? null,
-                },
-                maxAgeMs: maxAgeForPullRequestState(state),
-              };
+            const isVerifiedPublic = cachedData?.repoPrivate === false;
+            if (cached && (allowCompanyCache || isVerifiedPublic)) {
+              const isMerged = cached.statusKey === "merged" || cachedData?.merged === true;
+              const isFreshClosed = Boolean(
+                cached.statusKey === "closed" &&
+                cached.liveness === "fresh" &&
+                cached.lastResolvedAt &&
+                now.getTime() - cached.lastResolvedAt.getTime() < CLOSED_PULL_REQUEST_MAX_AGE_MS,
+              );
+              const isFresh = Boolean(cached.liveness === "fresh" && cached.nextRefreshAt && cached.nextRefreshAt > now);
+              if ((isMerged || isFreshClosed || isFresh) && cachedData && typeof cachedData.title === "string" && cachedData.title.trim()) {
+                const state = previewStateFromData(cachedData);
+                return {
+                  preview: {
+                    target,
+                    title: cachedData.title,
+                    state,
+                    author: typeof cachedData.authorLogin === "string" ? cachedData.authorLogin : null,
+                    updatedAt: cached.remoteVersion ?? null,
+                  },
+                  maxAgeMs: maxAgeForPullRequestState(state),
+                };
+              }
             }
           } catch {
             // Fall through to live GitHub resolution.
