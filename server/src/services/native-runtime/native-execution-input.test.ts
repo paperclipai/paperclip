@@ -1093,4 +1093,67 @@ describe("Microsoft Foundry structured turn-input projection", () => {
     expect(envelope.foundryTurnInput!.resumed).toContain("Planning directive: Update the plan only.");
     expect(envelope.foundryTurnInput!.resumed).toContain("Task changes:");
   });
+
+  it("preserves the full recovery contract, repair-and-hand-back restriction, and original assignee on workspace-repair and source-scoped recovery wakes", () => {
+    const workspaceRepairExec = buildNativeExecutionInput({
+      ...foundryBase(),
+      issue: {
+        id: "issue-rec-1",
+        identifier: "ISS-507",
+        title: "Implement billing webhook",
+        description: "Build the Stripe webhook endpoint.",
+        workMode: "standard",
+      },
+      taskPrompt: "# ISS-507: Implement billing webhook\n\nBuild the Stripe webhook endpoint.",
+      wakePayload: {
+        reason: "source_scoped_recovery_action",
+        issue: { id: "issue-rec-1", identifier: "ISS-507", title: "Implement billing webhook", workMode: "standard", status: "in_progress" },
+        recovery: {
+          cause: "workspace_validation_failed",
+          failureSummary: "Worktree branch missing upstream ref",
+          originalAssignee: { id: "agent-orig-1", name: "Release Builder" },
+          attemptCount: 1,
+          maxAttempts: 3,
+          nextAction: "Repair worktree and hand back",
+          routingFallbackReason: "escalated_to_recovery_owner",
+        },
+      },
+    });
+
+    const envelope = buildNativeModelEnvelope(workspaceRepairExec);
+    if (envelope.schema !== "paperclip.native-model-envelope.v3") throw new Error("unexpected schema");
+    for (const side of [envelope.foundryTurnInput!.fresh, envelope.foundryTurnInput!.resumed]) {
+      expect(side).toContain(
+        "Recovery contract: your job is to RECOVER this task, not to do the work. Do not produce the deliverable yourself.",
+      );
+      expect(side).toContain(
+        "hand the issue back to Release Builder for the actual work. Do not do the deliverable work.",
+      );
+      expect(side).toContain("- original assignee: Release Builder");
+      expect(side).toContain("- recovery attempt: 1/3");
+      expect(side).toContain("- routing fallback: escalated_to_recovery_owner");
+    }
+
+    const reasonOnlyRecoveryExec = buildNativeExecutionInput({
+      ...foundryBase(),
+      issue: {
+        id: "issue-rec-2",
+        identifier: "ISS-508",
+        title: "Ship migration",
+        description: "Apply migration.",
+        workMode: "standard",
+      },
+      taskPrompt: "# ISS-508: Ship migration",
+      wakePayload: {
+        reason: "source_scoped_recovery_action",
+        issue: { id: "issue-rec-2", identifier: "ISS-508", title: "Ship migration", workMode: "standard", status: "in_progress" },
+      },
+    });
+    const reasonOnlyEnvelope = buildNativeModelEnvelope(reasonOnlyRecoveryExec);
+    if (reasonOnlyEnvelope.schema !== "paperclip.native-model-envelope.v3") throw new Error("unexpected schema");
+    expect(reasonOnlyEnvelope.foundryTurnInput!.fresh).toContain(
+      "Recovery contract: your job is to RECOVER this task, not to do the work.",
+    );
+    expect(reasonOnlyEnvelope.foundryTurnInput!.fresh).toContain("You DO NOT do the work.");
+  });
 });

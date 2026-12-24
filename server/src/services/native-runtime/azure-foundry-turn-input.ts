@@ -225,6 +225,60 @@ function buildBehavioralGuardrails(
     );
   }
 
+  const recovery = normalized?.recovery ?? null;
+  const recoveryScoped = Boolean(
+    recovery || normalized?.reason === "source_scoped_recovery_action",
+  );
+  if (recoveryScoped) {
+    const originalAssigneeLabel =
+      recovery?.originalAssignee?.name ??
+      recovery?.originalAssignee?.id ??
+      "the original assignee";
+    const recoveryInstruction = (() => {
+      switch (recovery?.cause) {
+        case "process_lost":
+          return `Your previous run on this issue was lost (${recovery.failureSummary ?? "no failure summary available"}). Try again — resume from durable progress; don't redo completed steps. Do not narrate the recovery in your next comment — at most one short sentence; lead with the work.`;
+        case "successful_run_missing_state":
+        case "successful_run_missing_issue_disposition":
+          return "Your run completed but left no final disposition. Post a comment summarizing the state and set the correct disposition (`done` / `in_review` / `blocked` / `in_progress` with a live path). Do not start new work.";
+        case "provider_quota":
+          return "Verify or create the wait-recovery monitor for the provider quota reset, then stop. Do not take over the task.";
+        case "codex_output_inactivity_monitor":
+          return "Your run was killed by the output-inactivity monitor, likely during a long quiet build/test phase. Go again from durable progress.";
+        case "workspace_validation_failed":
+          return `Recover/fix the workspace (worktree, branch, workspace link), then hand the issue back to ${originalAssigneeLabel} for the actual work. Do not do the deliverable work.`;
+        default:
+          return `Fix the underlying problem (auth, config, adapter, budget…) so the task can run again, then hand it back to ${originalAssigneeLabel}. You DO NOT do the work. Doing the deliverable yourself requires an explicit escalation note explaining why no assignee path works.`;
+      }
+    })();
+    guardrails.push(
+      [
+        "Recovery contract: your job is to RECOVER this task, not to do the work. Do not produce the deliverable yourself.",
+        `Cause-specific instruction: ${recoveryInstruction}`,
+        ...(recovery?.cause === "successful_run_missing_state" ||
+        recovery?.cause === "successful_run_missing_issue_disposition"
+          ? []
+          : [
+              "Record the outcome in the resolve call's `resolutionNote`. Any comment you post on the source issue must be ≤3 lines (cause → what you did → hand-back). No headings, no run-by-run narrative.",
+            ]),
+        `Fallback preference order: (1) send back to ${originalAssigneeLabel} with a retry instruction; (2) fix the runtime/adapter/workspace problem, then send it back; (3) reassign to another agent with the right specialty; (4) convert to an explicit manual-review state for a user.`,
+        `- recovery cause: ${recovery?.cause ?? "unknown"}`,
+        `- failure summary: ${recovery?.failureSummary ?? "unknown"}`,
+        `- original assignee: ${originalAssigneeLabel}`,
+        `- recovery attempt: ${recovery?.attemptCount ?? "unknown"}${recovery?.maxAttempts ? `/${recovery.maxAttempts}` : ""}`,
+        `- next action: ${recovery?.nextAction ?? "unknown"}`,
+        ...(recovery?.routingFallbackReason
+          ? [`- routing fallback: ${recovery.routingFallbackReason}`]
+          : []),
+      ].join("\n"),
+    );
+  }
+  if (normalized?.reason === "issue_recovery_action_restored") {
+    guardrails.push(
+      "Recovery note: Do not narrate the recovery in your next comment — at most one short sentence; lead with the work.",
+    );
+  }
+
   return guardrails;
 }
 
@@ -431,20 +485,6 @@ function buildStructuredWakeSections(input: {
       boundAuxiliarySection(
         `Task watchdog context:\n${JSON.stringify(normalized.taskWatchdog)}`,
       ),
-    );
-  }
-
-  if (normalized?.recovery) {
-    wakeContextSections.push(
-      [
-        `Recovery cause: ${normalized.recovery.cause}`,
-        ...(normalized.recovery.failureSummary
-          ? [`Failure summary: ${normalized.recovery.failureSummary}`]
-          : []),
-        ...(normalized.recovery.nextAction
-          ? [`Next action: ${normalized.recovery.nextAction}`]
-          : []),
-      ].join("\n"),
     );
   }
 
