@@ -514,13 +514,14 @@ describeEmbeddedPostgres("issue create deduplication routes", () => {
       });
       await lockAcquired;
 
-      const responses = Promise.all([
+      const settled = Promise.allSettled([
         request(app)
           .post(`/api/issues/${parent.id}/children`)
           .send({ title: "Raced slice", idempotencyKey }),
         request(app)
           .post(`/api/issues/${otherParent.id}/children`)
           .send({ title: "Raced slice", idempotencyKey }),
+        holder,
       ]);
       try {
         // One request waits on the key lock, the other on a lock that the
@@ -533,10 +534,17 @@ describeEmbeddedPostgres("issue create deduplication routes", () => {
           expect(waiting).toBe(2);
         }, { timeout: 10_000, interval: 25 });
       } finally {
+        // Settle the requests and the lock holder even when the wait fails, so
+        // nothing outlives the test and the wait's error stays the reported one.
         releaseLock();
-        await holder;
+        await settled;
       }
-      const results = await responses;
+      const [first, second, held] = await settled;
+      const results = [first, second].map((outcome) => {
+        if (outcome.status === "rejected") throw outcome.reason;
+        return outcome.value;
+      });
+      expect(held.status).toBe("fulfilled");
 
       expect(results.map((response) => response.status).sort()).toEqual([201, 409]);
       const created = results.find((response) => response.status === 201)!;
