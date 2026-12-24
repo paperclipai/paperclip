@@ -1228,7 +1228,7 @@ in server shard 1. Diagnose and repair it before accepting the stack.
 
 Plugin round-two review repair restores a 30-second minimum between requested
 full refreshes without adding idle polling. A burst regression failed at 16
-reads before repair and passes at at most one afterward. Failed plugin stop
+reads before repair and passes at most one afterward. Failed plugin stop
 no longer skips application/worker teardown; retained settlement is retried once
 after cleanup while the pool is open, with persistent errors still reported.
 The final 48 shutdown/plugin cases and earlier 75-case consumer selection pass
