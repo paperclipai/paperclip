@@ -38779,7 +38779,7 @@ describe("pre-claim terminal settlement and warm reusable lease identity sync", 
     await mkdir(credDir, { recursive: true });
     await writeFile(join(credDir, "auth.json"), "{}", { mode: 0o600 });
     await writeFile(controllerArtifact, "fixture bootstrap artifact");
-    const sessionId = randomUUID(), sessionId2 = randomUUID(), companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+    const sessionId = randomUUID(), companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
     const first: NativeExecutionInputV1 = {
       ...execution,
       binding: { ...execution.binding, companyId, agentId, issueId, runId: randomUUID() },
@@ -38788,7 +38788,6 @@ describe("pre-claim terminal settlement and warm reusable lease identity sync", 
     const second: NativeExecutionInputV1 = {
       ...first,
       binding: { ...first.binding, runId: randomUUID() },
-      session: { ...first.session, normalizedSessionId: sessionId2 },
     };
     const runnerTask = vi.fn(async (op: { kind: string; requirements?: RunnerProviderLaunchRequirements; configurationId?: string; provider?: string }) => {
       if (op.kind === "describe") {
