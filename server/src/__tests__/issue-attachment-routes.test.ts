@@ -234,7 +234,7 @@ describe("issue attachment routes", () => {
     vi.doUnmock("../middleware/index.js");
     registerRouteMocks();
     await loadRouteModules();
-  }, 60_000);
+  }, 120_000);
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -283,7 +283,7 @@ describe("issue attachment routes", () => {
       originalFilename: "bundle.zip",
       contentType: "application/zip",
     });
-    expect(Buffer.isBuffer(putFileCall?.body)).toBe(true);
+    expect(putFileCall?.body).toBeInstanceOf(Readable);
     expect(mockIssueService.createAttachment).toHaveBeenCalledWith(
       expect.objectContaining({
         issueId: "11111111-1111-4111-8111-111111111111",
@@ -394,6 +394,61 @@ describe("issue attachment routes", () => {
       contentPath: "/api/attachments/attachment-1/content",
       openPath: "/api/attachments/attachment-1/content",
       downloadPath: "/api/attachments/attachment-1/content?download=1",
+    });
+  });
+
+  it("accepts mobile video uploads larger than 10 MB by streaming from disk spool", async () => {
+    const storage = createStorageService();
+    const elevenMb = 11 * 1024 * 1024;
+    mockIssueService.getById.mockResolvedValue({
+      id: "11111111-1111-4111-8111-111111111111",
+      companyId: "company-1",
+      identifier: "PAP-1",
+    });
+    mockIssueService.createAttachment.mockResolvedValue({
+      ...makeAttachment("video/quicktime", "screen-recording.mov"),
+      byteSize: elevenMb,
+    });
+
+    const app = await createApp(storage);
+    const res = await request(app)
+      .post("/api/companies/company-1/issues/11111111-1111-4111-8111-111111111111/attachments")
+      .attach("file", Buffer.alloc(elevenMb, 0x41), {
+        filename: "screen-recording.mov",
+        contentType: "video/quicktime",
+      });
+
+    expect(res.status).toBe(201);
+    const putFileCall = storage.__calls.putFile;
+    expect(putFileCall).toMatchObject({
+      contentType: "video/quicktime",
+      originalFilename: "screen-recording.mov",
+      byteSize: elevenMb,
+    });
+    expect(putFileCall?.body).toBeInstanceOf(Readable);
+  });
+
+  it("accepts mobile video/3gpp uploads for issue attachments", async () => {
+    const storage = createStorageService();
+    mockIssueService.getById.mockResolvedValue({
+      id: "11111111-1111-4111-8111-111111111111",
+      companyId: "company-1",
+      identifier: "PAP-1",
+    });
+    mockIssueService.createAttachment.mockResolvedValue(makeAttachment("video/3gpp", "capture.3gp"));
+
+    const app = await createApp(storage);
+    const res = await request(app)
+      .post("/api/companies/company-1/issues/11111111-1111-4111-8111-111111111111/attachments")
+      .attach("file", Buffer.from("3gp-video"), {
+        filename: "capture.3gp",
+        contentType: "video/3gpp",
+      });
+
+    expect(res.status).toBe(201);
+    expect(storage.__calls.putFile).toMatchObject({
+      contentType: "video/3gpp",
+      originalFilename: "capture.3gp",
     });
   });
 

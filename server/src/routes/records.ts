@@ -1,10 +1,7 @@
-import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
+import { createReadStream } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { Transform } from "node:stream";
-import { pipeline } from "node:stream/promises";
 import { Router, type Request, type Response } from "express";
 import { and, eq } from "drizzle-orm";
 import multer from "multer";
@@ -40,6 +37,7 @@ import {
 } from "../attachment-types.js";
 import { badRequest, HttpError, notFound, unprocessable } from "../errors.js";
 import {
+  createSpoolStorage,
   recordUploadSpoolLimiter,
   type RecordUploadSpoolLease,
 } from "../services/record-upload-spool-limiter.js";
@@ -104,62 +102,6 @@ function respondDomainError(res: Response, err: unknown): boolean {
     return true;
   }
   return false;
-}
-
-type SpooledUploadedFile = Express.Multer.File & { sha256?: string };
-
-function createSpoolStorage(
-  uploadDir: string,
-  spoolLease: RecordUploadSpoolLease,
-): multer.StorageEngine {
-  return {
-    _handleFile(_req, file, callback) {
-      const destPath = path.join(uploadDir, "upload.bin");
-      const hash = createHash("sha256");
-      let byteSize = 0;
-
-      const meter = new Transform({
-        transform(chunk, _encoding, next) {
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          byteSize += buf.length;
-          try {
-            spoolLease.recordBytes(buf.length);
-          } catch (error) {
-            next(error instanceof Error ? error : new Error(String(error)));
-            return;
-          }
-          hash.update(buf);
-          next(null, buf);
-        },
-      });
-
-      pipeline(file.stream, meter, createWriteStream(destPath, { flags: "wx", mode: 0o600 }))
-        .then(() => {
-          callback(null, {
-            destination: uploadDir,
-            filename: "upload.bin",
-            path: destPath,
-            size: byteSize,
-            sha256: hash.digest("hex"),
-          } as Partial<SpooledUploadedFile>);
-        })
-        .catch((error) => {
-          rm(destPath, { force: true })
-            .catch(() => undefined)
-            .finally(() => callback(error instanceof Error ? error : new Error(String(error))));
-        });
-    },
-    _removeFile(_req, file, callback) {
-      const target = file.path;
-      if (!target) {
-        callback(null);
-        return;
-      }
-      rm(target, { force: true })
-        .then(() => callback(null))
-        .catch((error) => callback(error instanceof Error ? error : new Error(String(error))));
-    },
-  };
 }
 
 export function recordRoutes(db: Db, storage?: StorageService) {

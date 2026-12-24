@@ -1,6 +1,76 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { createWriteStream } from "node:fs";
+import { rm } from "node:fs/promises";
+import path from "node:path";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import multer from "multer";
 import { MAX_RECORD_ATTACHMENT_BYTES } from "../attachment-types.js";
 import { HttpError } from "../errors.js";
+
+export type SpooledUploadedFile = Express.Multer.File & { sha256?: string };
+
+export function createSpoolStorage(
+  uploadDir: string,
+  spoolLease: RecordUploadSpoolLease,
+  options?: {
+    maxBytesForFile?: (file: Express.Multer.File) => number;
+  },
+): multer.StorageEngine {
+  return {
+    _handleFile(_req, file, callback) {
+      const destPath = path.join(uploadDir, "upload.bin");
+      const hash = createHash("sha256");
+      const maxBytes = options?.maxBytesForFile?.(file);
+      let byteSize = 0;
+
+      const meter = new Transform({
+        transform(chunk, _encoding, next) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          byteSize += buf.length;
+          if (maxBytes !== undefined && byteSize > maxBytes) {
+            next(new multer.MulterError("LIMIT_FILE_SIZE", file.fieldname));
+            return;
+          }
+          try {
+            spoolLease.recordBytes(buf.length);
+          } catch (error) {
+            next(error instanceof Error ? error : new Error(String(error)));
+            return;
+          }
+          hash.update(buf);
+          next(null, buf);
+        },
+      });
+
+      pipeline(file.stream, meter, createWriteStream(destPath, { flags: "wx", mode: 0o600 }))
+        .then(() => {
+          callback(null, {
+            destination: uploadDir,
+            filename: "upload.bin",
+            path: destPath,
+            size: byteSize,
+            sha256: hash.digest("hex"),
+          } as Partial<SpooledUploadedFile>);
+        })
+        .catch((error) => {
+          rm(destPath, { force: true })
+            .catch(() => undefined)
+            .finally(() => callback(error instanceof Error ? error : new Error(String(error))));
+        });
+    },
+    _removeFile(_req, file, callback) {
+      const target = file.path;
+      if (!target) {
+        callback(null);
+        return;
+      }
+      rm(target, { force: true })
+        .then(() => callback(null))
+        .catch((error) => callback(error instanceof Error ? error : new Error(String(error))));
+    },
+  };
+}
 
 const DEFAULT_RETRY_AFTER_SECONDS = 5;
 
