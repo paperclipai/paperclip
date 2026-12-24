@@ -2309,11 +2309,6 @@ export async function finalizeNativeRun(input: {
         || ${JSON.stringify(finalizationMetadata)}::jsonb
         || ${clearExecutionFailure ? sql`case when ${heartbeatRuns.status} = 'cancelled' then '{}'::jsonb
           else ${recoveredExecutionFailureMetadata()} end` : sql`'{}'::jsonb`}`;
-      // A fresh-session retry row carries the previous run's stop reason in
-      // error/errorCode, and neither the promotion nor the claim clears them,
-      // so the row value can predate this failure. The current provider
-      // failure is what happened to this run — prefer it and fall back to the
-      // row only when there is no classified failure message (#26931).
       const nextError = providerFailure ? sql`coalesce(${providerFailure.errorMessage}, ${heartbeatRuns.error})`
         : clearExecutionFailure ? sql`null` : sql`${heartbeatRuns.error}`;
       const nextErrorCode = providerFailure ? sql`coalesce(${providerFailure.errorCode}, ${heartbeatRuns.errorCode})`

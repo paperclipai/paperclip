@@ -22,11 +22,6 @@ describe.skipIf(!support.supported)("native finalizer error fields vs an inherit
   });
   afterAll(async () => { await temporary?.cleanup(); });
 
-  // A fresh-session retry row is inserted with the previous run's stop reason
-  // already on it (native-provider-capacity-retry), and neither the promotion
-  // to queued nor the claim to running clears those fields. When the retry run
-  // itself fails with a classified provider failure, the finalizer must record
-  // the current failure, not the inherited one.
   async function seedRetryRun() {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
     const contractId = randomUUID(), resultId = randomUUID();
@@ -59,7 +54,6 @@ describe.skipIf(!support.supported)("native finalizer error fields vs an inherit
       nativeSessionId: sessionId, runnerInstanceId, runtimeMode: "native", status: "failed", finishedAt: new Date(),
       completionContractId: contractId, completionContractSha256: contractSha,
       runnerProfileJson: { mode: "native", nativeExecutionInput: execution },
-      // What materializeNativeFreshSessionRetry inserts and later steps leave in place.
       error: "previous run stopped: native_environment_blocker", errorCode: "native_environment_blocker",
       contextSnapshot: { issueId } });
     const resultJson = { result: { schema: "paperclip.run_result.v1", reportedWorkDisposition: "blocked",
