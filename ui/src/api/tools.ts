@@ -428,7 +428,7 @@ export const toolsApi = {
     ),
   putConnectionInstalls: (
     connectionId: string,
-    installs: Array<{ targetType: "company" | "agent"; targetId: string }>,
+    installs: Array<{ targetType: "company" | "agent" | "team"; targetId: string }>,
   ) =>
     api.put<ToolConnectionInstallSnapshot>(
       `/tool-connections/${connectionId}/installs`,

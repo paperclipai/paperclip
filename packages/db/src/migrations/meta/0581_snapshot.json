@@ -1,5 +1,5 @@
 {
-  "id": "15de8ab2-bf9c-439f-91e3-2469b916ed33",
+  "id": "2f9870b3-e4e3-4a44-9002-fd3f6ca8a3d9",
   "prevId": "bf589b0e-5490-4d5e-98f4-23e850345c65",
   "version": "7",
   "dialect": "postgresql",
@@ -5091,6 +5091,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "owner_team_id": {
+          "name": "owner_team_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "budget_monthly_cents": {
           "name": "budget_monthly_cents",
           "type": "integer",
@@ -5259,6 +5265,27 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "agents_company_owner_team_idx": {
+          "name": "agents_company_owner_team_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "owner_team_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -5294,6 +5321,19 @@
           "tableTo": "environments",
           "columnsFrom": [
             "default_environment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "agents_owner_team_id_teams_id_fk": {
+          "name": "agents_owner_team_id_teams_id_fk",
+          "tableFrom": "agents",
+          "tableTo": "teams",
+          "columnsFrom": [
+            "owner_team_id"
           ],
           "columnsTo": [
             "id"
@@ -10806,6 +10846,19 @@
           "primaryKey": false,
           "notNull": false
         },
+        "owner_team_id": {
+          "name": "owner_team_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "visibility": {
+          "name": "visibility",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'open'"
+        },
         "work_issue_id": {
           "name": "work_issue_id",
           "type": "uuid",
@@ -11063,6 +11116,27 @@
           "method": "btree",
           "with": {}
         },
+        "cases_company_owner_team_idx": {
+          "name": "cases_company_owner_team_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "owner_team_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "cases_parent_idx": {
           "name": "cases_parent_idx",
           "columns": [
@@ -11154,6 +11228,19 @@
           "onDelete": "set null",
           "onUpdate": "no action"
         },
+        "cases_owner_team_id_teams_id_fk": {
+          "name": "cases_owner_team_id_teams_id_fk",
+          "tableFrom": "cases",
+          "tableTo": "teams",
+          "columnsFrom": [
+            "owner_team_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
         "cases_work_issue_id_issues_id_fk": {
           "name": "cases_work_issue_id_issues_id_fk",
           "tableFrom": "cases",
@@ -11211,6 +11298,10 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {
+        "cases_visibility_check": {
+          "name": "cases_visibility_check",
+          "value": "\"cases\".\"visibility\" in ('open', 'private')"
+        },
         "cases_status_check": {
           "name": "cases_status_check",
           "value": "\"cases\".\"status\" in ('draft', 'in_progress', 'in_review', 'approved', 'done', 'cancelled')"
@@ -11357,7 +11448,7 @@
       "checkConstraints": {
         "channel_access_members_subject_type_check": {
           "name": "channel_access_members_subject_type_check",
-          "value": "\"channel_access_members\".\"subject_type\" in ('user', 'agent')"
+          "value": "\"channel_access_members\".\"subject_type\" in ('user', 'agent', 'team')"
         }
       },
       "isRLSEnabled": false
@@ -11397,6 +11488,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'open'"
+        },
+        "owner_team_id": {
+          "name": "owner_team_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
         },
         "default_project_id": {
           "name": "default_project_id",
@@ -11499,6 +11596,27 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "channels_company_owner_team_idx": {
+          "name": "channels_company_owner_team_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "owner_team_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -11513,6 +11631,19 @@
             "id"
           ],
           "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "channels_owner_team_id_teams_id_fk": {
+          "name": "channels_owner_team_id_teams_id_fk",
+          "tableFrom": "channels",
+          "tableTo": "teams",
+          "columnsFrom": [
+            "owner_team_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
           "onUpdate": "no action"
         },
         "channels_default_project_id_projects_id_fk": {
@@ -13566,6 +13697,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "owner_team_id": {
+          "name": "owner_team_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "status": {
           "name": "status",
           "type": "text",
@@ -13742,6 +13879,27 @@
           ],
           "isUnique": false,
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_endpoints_company_owner_team_idx": {
+          "name": "chat_endpoints_company_owner_team_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "owner_team_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
           "method": "btree",
           "with": {}
         },
@@ -13975,6 +14133,19 @@
             "id"
           ],
           "onDelete": "restrict",
+          "onUpdate": "no action"
+        },
+        "chat_endpoints_owner_team_id_teams_id_fk": {
+          "name": "chat_endpoints_owner_team_id_teams_id_fk",
+          "tableFrom": "chat_endpoints",
+          "tableTo": "teams",
+          "columnsFrom": [
+            "owner_team_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
           "onUpdate": "no action"
         },
         "chat_endpoints_company_agent_fk": {
@@ -20536,6 +20707,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "owner_team_id": {
+          "name": "owner_team_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "user_secret_definition_id": {
           "name": "user_secret_definition_id",
           "type": "uuid",
@@ -20713,6 +20890,27 @@
           ],
           "isUnique": false,
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "company_secrets_company_owner_team_idx": {
+          "name": "company_secrets_company_owner_team_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "owner_team_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
           "method": "btree",
           "with": {}
         },
@@ -20947,6 +21145,19 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
+        "company_secrets_owner_team_id_teams_id_fk": {
+          "name": "company_secrets_owner_team_id_teams_id_fk",
+          "tableFrom": "company_secrets",
+          "tableTo": "teams",
+          "columnsFrom": [
+            "owner_team_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
         "company_secrets_user_secret_definition_id_user_secret_definitions_id_fk": {
           "name": "company_secrets_user_secret_definition_id_user_secret_definitions_id_fk",
           "tableFrom": "company_secrets",
@@ -21023,7 +21234,7 @@
       "checkConstraints": {
         "company_secrets_scope_shape_check": {
           "name": "company_secrets_scope_shape_check",
-          "value": "(\n        \"company_secrets\".\"scope\" = 'company'\n        and \"company_secrets\".\"owner_user_id\" is null\n        and \"company_secrets\".\"user_secret_definition_id\" is null\n        and \"company_secrets\".\"owner_agent_id\" is null and \"company_secrets\".\"owner_project_id\" is null and \"company_secrets\".\"owner_plugin_id\" is null\n      ) or (\n        \"company_secrets\".\"scope\" = 'user'\n        and \"company_secrets\".\"owner_user_id\" is not null\n        and \"company_secrets\".\"user_secret_definition_id\" is not null\n        and \"company_secrets\".\"owner_agent_id\" is null and \"company_secrets\".\"owner_project_id\" is null and \"company_secrets\".\"owner_plugin_id\" is null\n      ) or (\n        \"company_secrets\".\"scope\" = 'instance'\n        and \"company_secrets\".\"owner_user_id\" is null and \"company_secrets\".\"user_secret_definition_id\" is null\n        and (\"company_secrets\".\"owner_agent_id\" is not null) <> (\"company_secrets\".\"owner_project_id\" is not null)\n        and \"company_secrets\".\"owner_plugin_id\" is not null\n      )"
+          "value": "(\n        \"company_secrets\".\"scope\" = 'company'\n        and \"company_secrets\".\"owner_user_id\" is null\n        and \"company_secrets\".\"user_secret_definition_id\" is null\n        and \"company_secrets\".\"owner_agent_id\" is null and \"company_secrets\".\"owner_project_id\" is null and \"company_secrets\".\"owner_plugin_id\" is null and \"company_secrets\".\"owner_team_id\" is null\n      ) or (\n        \"company_secrets\".\"scope\" = 'user'\n        and \"company_secrets\".\"owner_user_id\" is not null\n        and \"company_secrets\".\"user_secret_definition_id\" is not null\n        and \"company_secrets\".\"owner_agent_id\" is null and \"company_secrets\".\"owner_project_id\" is null and \"company_secrets\".\"owner_plugin_id\" is null and \"company_secrets\".\"owner_team_id\" is null\n      ) or (\n        \"company_secrets\".\"scope\" = 'instance'\n        and \"company_secrets\".\"owner_user_id\" is null and \"company_secrets\".\"user_secret_definition_id\" is null\n        and (\"company_secrets\".\"owner_agent_id\" is not null) <> (\"company_secrets\".\"owner_project_id\" is not null)\n        and \"company_secrets\".\"owner_plugin_id\" is not null and \"company_secrets\".\"owner_team_id\" is null\n      ) or (\n        \"company_secrets\".\"scope\" = 'team'\n        and \"company_secrets\".\"owner_user_id\" is null\n        and \"company_secrets\".\"user_secret_definition_id\" is null\n        and \"company_secrets\".\"owner_agent_id\" is null and \"company_secrets\".\"owner_project_id\" is null and \"company_secrets\".\"owner_plugin_id\" is null\n      )"
         }
       },
       "isRLSEnabled": false
@@ -21869,6 +22080,134 @@
             "id"
           ],
           "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.team_skill_sources": {
+      "name": "team_skill_sources",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "team_id": {
+          "name": "team_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "skill_source_id": {
+          "name": "skill_source_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "team_skill_sources_team_source_uq": {
+          "name": "team_skill_sources_team_source_uq",
+          "columns": [
+            {
+              "expression": "team_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "skill_source_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "team_skill_sources_company_source_idx": {
+          "name": "team_skill_sources_company_source_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "skill_source_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "team_skill_sources_company_id_companies_id_fk": {
+          "name": "team_skill_sources_company_id_companies_id_fk",
+          "tableFrom": "team_skill_sources",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "team_skill_sources_team_id_teams_id_fk": {
+          "name": "team_skill_sources_team_id_teams_id_fk",
+          "tableFrom": "team_skill_sources",
+          "tableTo": "teams",
+          "columnsFrom": [
+            "team_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "team_skill_sources_skill_source_id_company_skill_sources_id_fk": {
+          "name": "team_skill_sources_skill_source_id_company_skill_sources_id_fk",
+          "tableFrom": "team_skill_sources",
+          "tableTo": "company_skill_sources",
+          "columnsFrom": [
+            "skill_source_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
           "onUpdate": "no action"
         }
       },
@@ -26792,7 +27131,7 @@
       "checkConstraints": {
         "responsibility_permissions_principal_type_check": {
           "name": "responsibility_permissions_principal_type_check",
-          "value": "\"responsibility_permissions\".\"principal_type\" in ('user', 'agent', 'member_role')"
+          "value": "\"responsibility_permissions\".\"principal_type\" in ('user', 'agent', 'member_role', 'team')"
         }
       },
       "isRLSEnabled": false
@@ -29098,6 +29437,19 @@
           "primaryKey": false,
           "notNull": false
         },
+        "owner_team_id": {
+          "name": "owner_team_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "visibility": {
+          "name": "visibility",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'open'"
+        },
         "created_by_type": {
           "name": "created_by_type",
           "type": "text",
@@ -29205,6 +29557,27 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "decision_queues_company_owner_team_idx": {
+          "name": "decision_queues_company_owner_team_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "owner_team_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -29219,6 +29592,19 @@
             "id"
           ],
           "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "decision_queues_owner_team_id_teams_id_fk": {
+          "name": "decision_queues_owner_team_id_teams_id_fk",
+          "tableFrom": "decision_queues",
+          "tableTo": "teams",
+          "columnsFrom": [
+            "owner_team_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
           "onUpdate": "no action"
         },
         "decision_queues_created_by_agent_id_agents_id_fk": {
@@ -29274,6 +29660,10 @@
       },
       "policies": {},
       "checkConstraints": {
+        "decision_queues_visibility_check": {
+          "name": "decision_queues_visibility_check",
+          "value": "\"decision_queues\".\"visibility\" in ('open', 'private')"
+        },
         "decision_queues_creator_check": {
           "name": "decision_queues_creator_check",
           "value": "(\n        (\"decision_queues\".\"created_by_type\" = 'agent' AND \"decision_queues\".\"created_by_agent_id\" IS NOT NULL AND \"decision_queues\".\"created_by_user_id\" IS NULL)\n        OR (\"decision_queues\".\"created_by_type\" = 'user' AND \"decision_queues\".\"created_by_agent_id\" IS NULL AND \"decision_queues\".\"created_by_user_id\" IS NOT NULL)\n        OR (\"decision_queues\".\"created_by_type\" = 'system' AND \"decision_queues\".\"created_by_agent_id\" IS NULL AND \"decision_queues\".\"created_by_user_id\" IS NULL)\n      )"
@@ -32549,6 +32939,19 @@
           "notNull": true,
           "default": "'markdown'"
         },
+        "visibility": {
+          "name": "visibility",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'open'"
+        },
+        "owner_team_id": {
+          "name": "owner_team_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "latest_body": {
           "name": "latest_body",
           "type": "text",
@@ -32632,6 +33035,27 @@
         }
       },
       "indexes": {
+        "documents_company_owner_team_idx": {
+          "name": "documents_company_owner_team_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "owner_team_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "documents_company_updated_idx": {
           "name": "documents_company_updated_idx",
           "columns": [
@@ -32721,6 +33145,19 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
+        "documents_owner_team_id_teams_id_fk": {
+          "name": "documents_owner_team_id_teams_id_fk",
+          "tableFrom": "documents",
+          "tableTo": "teams",
+          "columnsFrom": [
+            "owner_team_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
         "documents_created_by_agent_id_agents_id_fk": {
           "name": "documents_created_by_agent_id_agents_id_fk",
           "tableFrom": "documents",
@@ -32764,7 +33201,12 @@
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "documents_visibility_check": {
+          "name": "documents_visibility_check",
+          "value": "\"documents\".\"visibility\" in ('open', 'private')"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.dot_agent_bindings": {
@@ -33921,6 +34363,162 @@
         "email_sends_outcome_check": {
           "name": "email_sends_outcome_check",
           "value": "\"email_sends\".\"outcome\" in ('queued', 'sent', 'delivered', 'failed', 'uncertain')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.environment_access_members": {
+      "name": "environment_access_members",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "environment_id": {
+          "name": "environment_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "subject_type": {
+          "name": "subject_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "subject_id": {
+          "name": "subject_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_by_user_id": {
+          "name": "created_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "environment_access_members_env_subject_uq": {
+          "name": "environment_access_members_env_subject_uq",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "environment_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "environment_access_members_subject_lookup_idx": {
+          "name": "environment_access_members_subject_lookup_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "environment_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "environment_access_members_company_id_companies_id_fk": {
+          "name": "environment_access_members_company_id_companies_id_fk",
+          "tableFrom": "environment_access_members",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "environment_access_members_environment_id_environments_id_fk": {
+          "name": "environment_access_members_environment_id_environments_id_fk",
+          "tableFrom": "environment_access_members",
+          "tableTo": "environments",
+          "columnsFrom": [
+            "environment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "environment_access_members_subject_type_check": {
+          "name": "environment_access_members_subject_type_check",
+          "value": "\"environment_access_members\".\"subject_type\" in ('user', 'agent', 'team')"
         }
       },
       "isRLSEnabled": false
@@ -39280,6 +39878,19 @@
           "primaryKey": false,
           "notNull": false
         },
+        "visibility": {
+          "name": "visibility",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'open'"
+        },
+        "owner_team_id": {
+          "name": "owner_team_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "position": {
           "name": "position",
           "type": "integer",
@@ -39303,6 +39914,27 @@
         }
       },
       "indexes": {
+        "folders_company_owner_team_idx": {
+          "name": "folders_company_owner_team_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "owner_team_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "folders_company_kind_position_idx": {
           "name": "folders_company_kind_position_idx",
           "columns": [
@@ -39492,12 +40124,30 @@
           ],
           "onDelete": "restrict",
           "onUpdate": "no action"
+        },
+        "folders_owner_team_id_teams_id_fk": {
+          "name": "folders_owner_team_id_teams_id_fk",
+          "tableFrom": "folders",
+          "tableTo": "teams",
+          "columnsFrom": [
+            "owner_team_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "folders_visibility_check": {
+          "name": "folders_visibility_check",
+          "value": "\"folders\".\"visibility\" in ('open', 'private')"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.goals": {
@@ -44017,7 +44667,7 @@
       "checkConstraints": {
         "connection_grant_members_subject_type_check": {
           "name": "connection_grant_members_subject_type_check",
-          "value": "\"connection_grant_members\".\"subject_type\" in ('user')"
+          "value": "\"connection_grant_members\".\"subject_type\" in ('user', 'agent', 'team')"
         }
       },
       "isRLSEnabled": false
@@ -44059,6 +44709,12 @@
         },
         "subject_agent_id": {
           "name": "subject_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "subject_team_id": {
+          "name": "subject_team_id",
           "type": "uuid",
           "primaryKey": false,
           "notNull": false
@@ -44211,6 +44867,27 @@
           "method": "btree",
           "with": {}
         },
+        "connection_grants_subject_team_idx": {
+          "name": "connection_grants_subject_team_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_team_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "connection_grants_user_uq": {
           "name": "connection_grants_user_uq",
           "columns": [
@@ -44297,6 +44974,19 @@
           "onDelete": "cascade",
           "onUpdate": "no action"
         },
+        "connection_grants_subject_team_id_teams_id_fk": {
+          "name": "connection_grants_subject_team_id_teams_id_fk",
+          "tableFrom": "connection_grants",
+          "tableTo": "teams",
+          "columnsFrom": [
+            "subject_team_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
         "connection_grants_created_by_agent_id_agents_id_fk": {
           "name": "connection_grants_created_by_agent_id_agents_id_fk",
           "tableFrom": "connection_grants",
@@ -44354,7 +45044,7 @@
       "checkConstraints": {
         "connection_grants_kind_check": {
           "name": "connection_grants_kind_check",
-          "value": "\"connection_grants\".\"kind\" in ('organization', 'user', 'agent')"
+          "value": "\"connection_grants\".\"kind\" in ('organization', 'user', 'agent', 'team')"
         },
         "connection_grants_status_check": {
           "name": "connection_grants_status_check",
@@ -44366,7 +45056,7 @@
         },
         "connection_grants_subject_check": {
           "name": "connection_grants_subject_check",
-          "value": "(\"connection_grants\".\"kind\" = 'user' and \"connection_grants\".\"subject_user_id\" is not null and \"connection_grants\".\"subject_agent_id\" is null) or (\"connection_grants\".\"kind\" = 'agent' and \"connection_grants\".\"subject_agent_id\" is not null and \"connection_grants\".\"subject_user_id\" is null) or (\"connection_grants\".\"kind\" = 'organization' and \"connection_grants\".\"subject_user_id\" is null and \"connection_grants\".\"subject_agent_id\" is null)"
+          "value": "(\"connection_grants\".\"kind\" = 'user' and \"connection_grants\".\"subject_user_id\" is not null and \"connection_grants\".\"subject_agent_id\" is null and \"connection_grants\".\"subject_team_id\" is null) or (\"connection_grants\".\"kind\" = 'agent' and \"connection_grants\".\"subject_agent_id\" is not null and \"connection_grants\".\"subject_user_id\" is null and \"connection_grants\".\"subject_team_id\" is null) or (\"connection_grants\".\"kind\" = 'team' and \"connection_grants\".\"subject_team_id\" is not null and \"connection_grants\".\"subject_user_id\" is null and \"connection_grants\".\"subject_agent_id\" is null) or (\"connection_grants\".\"kind\" = 'organization' and \"connection_grants\".\"subject_user_id\" is null and \"connection_grants\".\"subject_agent_id\" is null and \"connection_grants\".\"subject_team_id\" is null)"
         },
         "connection_grants_default_check": {
           "name": "connection_grants_default_check",
@@ -45181,11 +45871,11 @@
       "checkConstraints": {
         "issue_access_grants_subject_type_check": {
           "name": "issue_access_grants_subject_type_check",
-          "value": "\"issue_access_grants\".\"subject_type\" in ('user', 'agent')"
+          "value": "\"issue_access_grants\".\"subject_type\" in ('user', 'agent', 'team')"
         },
         "issue_access_grants_source_check": {
           "name": "issue_access_grants_source_check",
-          "value": "\"issue_access_grants\".\"source\" in ('explicit', 'assignment', 'project')"
+          "value": "\"issue_access_grants\".\"source\" in ('explicit', 'assignment', 'project', 'team')"
         }
       },
       "isRLSEnabled": false
@@ -56761,6 +57451,19 @@
           "primaryKey": false,
           "notNull": false
         },
+        "owner_team_id": {
+          "name": "owner_team_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "visibility": {
+          "name": "visibility",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'open'"
+        },
         "key": {
           "name": "key",
           "type": "text",
@@ -56876,6 +57579,27 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "pipelines_company_owner_team_idx": {
+          "name": "pipelines_company_owner_team_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "owner_team_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -56905,6 +57629,19 @@
           "onDelete": "set null",
           "onUpdate": "no action"
         },
+        "pipelines_owner_team_id_teams_id_fk": {
+          "name": "pipelines_owner_team_id_teams_id_fk",
+          "tableFrom": "pipelines",
+          "tableTo": "teams",
+          "columnsFrom": [
+            "owner_team_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
         "pipelines_created_by_agent_id_agents_id_fk": {
           "name": "pipelines_created_by_agent_id_agents_id_fk",
           "tableFrom": "pipelines",
@@ -56922,7 +57659,12 @@
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "pipelines_visibility_check": {
+          "name": "pipelines_visibility_check",
+          "value": "\"pipelines\".\"visibility\" in ('open', 'private')"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.plugin_availability_notifications": {
@@ -59267,7 +60009,7 @@
       "checkConstraints": {
         "project_access_members_subject_type_check": {
           "name": "project_access_members_subject_type_check",
-          "value": "\"project_access_members\".\"subject_type\" in ('user', 'agent')"
+          "value": "\"project_access_members\".\"subject_type\" in ('user', 'agent', 'team')"
         }
       },
       "isRLSEnabled": false
@@ -59908,6 +60650,12 @@
           "notNull": true,
           "default": "'open'"
         },
+        "owner_team_id": {
+          "name": "owner_team_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "privacy_owner_user_id": {
           "name": "privacy_owner_user_id",
           "type": "text",
@@ -60057,6 +60805,27 @@
           "method": "btree",
           "with": {}
         },
+        "projects_company_owner_team_idx": {
+          "name": "projects_company_owner_team_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "owner_team_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "projects_company_personal_owner_uq": {
           "name": "projects_company_personal_owner_uq",
           "columns": [
@@ -60105,6 +60874,19 @@
             "id"
           ],
           "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "projects_owner_team_id_teams_id_fk": {
+          "name": "projects_owner_team_id_teams_id_fk",
+          "tableFrom": "projects",
+          "tableTo": "teams",
+          "columnsFrom": [
+            "owner_team_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
           "onUpdate": "no action"
         },
         "projects_lead_agent_id_agents_id_fk": {
@@ -61250,7 +62032,7 @@
       "checkConstraints": {
         "record_database_permissions_principal_type_check": {
           "name": "record_database_permissions_principal_type_check",
-          "value": "\"record_database_permissions\".\"principal_type\" in ('user', 'agent', 'role')"
+          "value": "\"record_database_permissions\".\"principal_type\" in ('user', 'agent', 'role', 'team')"
         }
       },
       "isRLSEnabled": false
@@ -61328,6 +62110,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'company_open'"
+        },
+        "owner_team_id": {
+          "name": "owner_team_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
         },
         "schema_version": {
           "name": "schema_version",
@@ -61412,6 +62200,27 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "record_databases_company_owner_team_idx": {
+          "name": "record_databases_company_owner_team_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "owner_team_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -61426,6 +62235,19 @@
             "id"
           ],
           "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "record_databases_owner_team_id_teams_id_fk": {
+          "name": "record_databases_owner_team_id_teams_id_fk",
+          "tableFrom": "record_databases",
+          "tableTo": "teams",
+          "columnsFrom": [
+            "owner_team_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
           "onUpdate": "no action"
         },
         "record_databases_created_by_agent_id_agents_id_fk": {
@@ -62856,6 +63678,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "owner_team_id": {
+          "name": "owner_team_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "area_id": {
           "name": "area_id",
           "type": "uuid",
@@ -63062,6 +63890,27 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "responsibilities_company_owner_team_idx": {
+          "name": "responsibilities_company_owner_team_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "owner_team_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -63076,6 +63925,19 @@
             "id"
           ],
           "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "responsibilities_owner_team_id_teams_id_fk": {
+          "name": "responsibilities_owner_team_id_teams_id_fk",
+          "tableFrom": "responsibilities",
+          "tableTo": "teams",
+          "columnsFrom": [
+            "owner_team_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
           "onUpdate": "no action"
         },
         "responsibilities_area_id_responsibility_areas_id_fk": {
@@ -65540,6 +66402,19 @@
           "primaryKey": false,
           "notNull": false
         },
+        "owner_team_id": {
+          "name": "owner_team_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "visibility": {
+          "name": "visibility",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'open'"
+        },
         "folder_id": {
           "name": "folder_id",
           "type": "uuid",
@@ -65846,6 +66721,27 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "routines_company_owner_team_idx": {
+          "name": "routines_company_owner_team_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "owner_team_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -65873,6 +66769,19 @@
             "id"
           ],
           "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "routines_owner_team_id_teams_id_fk": {
+          "name": "routines_owner_team_id_teams_id_fk",
+          "tableFrom": "routines",
+          "tableTo": "teams",
+          "columnsFrom": [
+            "owner_team_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
           "onUpdate": "no action"
         },
         "routines_folder_id_folders_id_fk": {
@@ -65957,7 +66866,12 @@
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
-      "checkConstraints": {},
+      "checkConstraints": {
+        "routines_visibility_check": {
+          "name": "routines_visibility_check",
+          "value": "\"routines\".\"visibility\" in ('open', 'private')"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.run_identity_contexts": {
@@ -68460,6 +69374,313 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.team_members": {
+      "name": "team_members",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "team_id": {
+          "name": "team_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "subject_type": {
+          "name": "subject_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "subject_id": {
+          "name": "subject_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "role": {
+          "name": "role",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'member'"
+        },
+        "created_by_user_id": {
+          "name": "created_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "team_members_team_subject_uq": {
+          "name": "team_members_team_subject_uq",
+          "columns": [
+            {
+              "expression": "team_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "team_members_subject_lookup_idx": {
+          "name": "team_members_subject_lookup_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "team_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "team_members_company_id_companies_id_fk": {
+          "name": "team_members_company_id_companies_id_fk",
+          "tableFrom": "team_members",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "team_members_team_id_teams_id_fk": {
+          "name": "team_members_team_id_teams_id_fk",
+          "tableFrom": "team_members",
+          "tableTo": "teams",
+          "columnsFrom": [
+            "team_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "team_members_subject_type_check": {
+          "name": "team_members_subject_type_check",
+          "value": "\"team_members\".\"subject_type\" in ('user', 'agent')"
+        },
+        "team_members_role_check": {
+          "name": "team_members_role_check",
+          "value": "\"team_members\".\"role\" in ('lead', 'member')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.teams": {
+      "name": "teams",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "slug": {
+          "name": "slug",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "name": {
+          "name": "name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "description": {
+          "name": "description",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "icon": {
+          "name": "icon",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "color": {
+          "name": "color",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "default_resource_visibility": {
+          "name": "default_resource_visibility",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'team_private'"
+        },
+        "created_by_user_id": {
+          "name": "created_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "archived_at": {
+          "name": "archived_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "teams_company_slug_active_uq": {
+          "name": "teams_company_slug_active_uq",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "slug",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"teams\".\"archived_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "teams_company_idx": {
+          "name": "teams_company_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "teams_company_id_companies_id_fk": {
+          "name": "teams_company_id_companies_id_fk",
+          "tableFrom": "teams",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "teams_default_resource_visibility_check": {
+          "name": "teams_default_resource_visibility_check",
+          "value": "\"teams\".\"default_resource_visibility\" in ('company_open', 'team_private')"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.tool_access_audit_events": {
@@ -71136,7 +72357,7 @@
       "checkConstraints": {
         "tool_connection_installs_target_type_check": {
           "name": "tool_connection_installs_target_type_check",
-          "value": "\"tool_connection_installs\".\"target_type\" in ('company', 'agent')"
+          "value": "\"tool_connection_installs\".\"target_type\" in ('company', 'agent', 'team')"
         }
       },
       "isRLSEnabled": false
@@ -72022,109 +73243,6 @@
             "id"
           ],
           "onDelete": "set null",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.tool_invocation_result_artifacts": {
-      "name": "tool_invocation_result_artifacts",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "invocation_id": {
-          "name": "invocation_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "content": {
-          "name": "content",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "tool_invocation_result_artifacts_invocation_uq": {
-          "name": "tool_invocation_result_artifacts_invocation_uq",
-          "columns": [
-            {
-              "expression": "invocation_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "tool_invocation_result_artifacts_company_idx": {
-          "name": "tool_invocation_result_artifacts_company_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "tool_invocation_result_artifacts_company_id_companies_id_fk": {
-          "name": "tool_invocation_result_artifacts_company_id_companies_id_fk",
-          "tableFrom": "tool_invocation_result_artifacts",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "tool_invocation_result_artifacts_invocation_id_tool_invocations_id_fk": {
-          "name": "tool_invocation_result_artifacts_invocation_id_tool_invocations_id_fk",
-          "tableFrom": "tool_invocation_result_artifacts",
-          "tableTo": "tool_invocations",
-          "columnsFrom": [
-            "invocation_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
           "onUpdate": "no action"
         }
       },

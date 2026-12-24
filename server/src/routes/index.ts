@@ -7,6 +7,7 @@ export { builtInAgentRoutes } from "./built-in-agents.js";
 export { folderRoutes } from "./folders.js";
 export { recordRoutes } from "./records.js";
 export { teamsCatalogRoutes } from "./teams-catalog.js";
+export { teamRoutes } from "./teams.js";
 export { agentRoutes } from "./agents.js";
 export { projectRoutes } from "./projects.js";
 export { issueRoutes } from "./issues.js";

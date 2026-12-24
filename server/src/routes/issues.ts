@@ -156,6 +156,7 @@ import {
   projectWorkspaces,
   projectAccessMembers,
   projects,
+  teams,
   recordDatabasePermissions,
   recordDatabases,
   recordIssueLinks,
@@ -617,8 +618,9 @@ const externalObjectSummariesSchema = z.object({
 }).strict();
 const revokeIssueAccessGrantSchema = z.object({}).strict().default({});
 const createIssueAccessGrantSchema = z.object({
-  subjectType: z.enum(["user", "agent"]),
+  subjectType: z.enum(["user", "agent", "team"]),
   subjectId: z.string().trim().min(1),
+  source: z.enum(["explicit", "team"]).optional(),
   includeReferencedIssueIds: z.array(z.string().guid()).max(50).optional(),
 }).strict();
 
@@ -6137,9 +6139,9 @@ export function issueRoutes(
     dbOrTx: any,
     input: {
       issueId: string;
-      subjectType: "user" | "agent";
+      subjectType: "user" | "agent" | "team";
       subjectId: string;
-      source: "explicit" | "assignment";
+      source: "explicit" | "assignment" | "project" | "team";
       grantedByUserId: string | null;
       grantedByAgentId: string | null;
     },
@@ -6177,7 +6179,8 @@ export function issueRoutes(
   ) {
     const agentIds = [...new Set(grants.filter((grant) => grant.subjectType === "agent").map((grant) => grant.subjectId))];
     const userIds = [...new Set(grants.filter((grant) => grant.subjectType === "user").map((grant) => grant.subjectId))];
-    const [agentRows, userRows] = await Promise.all([
+    const teamIds = [...new Set(grants.filter((grant) => grant.subjectType === "team").map((grant) => grant.subjectId))];
+    const [agentRows, userRows, teamRows] = await Promise.all([
       agentIds.length === 0
         ? Promise.resolve([])
         : db.select({
@@ -6190,14 +6193,21 @@ export function issueRoutes(
         : db.select({ id: authUsers.id, name: authUsers.name, image: authUsers.image })
             .from(authUsers)
             .where(inArray(authUsers.id, userIds)),
+      teamIds.length === 0
+        ? Promise.resolve([])
+        : db.select({ id: teams.id, name: teams.name })
+            .from(teams)
+            .where(and(eq(teams.companyId, companyId), inArray(teams.id, teamIds))),
     ]);
     const agentsById = new Map(agentRows.map((agent) => [agent.id, agent]));
     const usersById = new Map(userRows.map((user) => [user.id, user]));
+    const teamsById = new Map(teamRows.map((team) => [team.id, team]));
 
     return grants.map((grant) => {
       const agent = grant.subjectType === "agent" ? agentsById.get(grant.subjectId) : null;
       const user = grant.subjectType === "user" ? usersById.get(grant.subjectId) : null;
-      const subjectDisplayName = agent?.name ?? user?.name ?? null;
+      const team = grant.subjectType === "team" ? teamsById.get(grant.subjectId) : null;
+      const subjectDisplayName = agent?.name ?? user?.name ?? team?.name ?? null;
       return {
         ...grant,
         subjectDisplayName,
@@ -6210,7 +6220,7 @@ export function issueRoutes(
 
   async function assertIssueGrantSubjectExists(
     companyId: string,
-    subjectType: "user" | "agent",
+    subjectType: "user" | "agent" | "team",
     subjectId: string,
   ) {
     if (subjectType === "agent") {
@@ -6221,6 +6231,16 @@ export function issueRoutes(
         .limit(1)
         .then((rows) => rows[0] ?? null);
       if (!agent) throw unprocessable("Grant subject must be an agent in the issue company");
+      return;
+    }
+    if (subjectType === "team") {
+      const team = await db
+        .select({ id: teams.id })
+        .from(teams)
+        .where(and(eq(teams.companyId, companyId), eq(teams.id, subjectId), isNull(teams.archivedAt)))
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      if (!team) throw unprocessable("Grant subject must be an active team in the issue company");
       return;
     }
     const member = await db
@@ -16509,13 +16529,39 @@ export function issueRoutes(
     const effective: Array<typeof issueAccessGrants.$inferSelect & { inherited: boolean }> =
       grants.map(grant => ({ ...grant, inherited: grant.issueId !== issue.id }));
     const privateProjectIds = ancestry.flatMap(task => task.projectId ? [task.projectId] : []);
-    const members = privateProjectIds.length ? await db.select({ member: projectAccessMembers }).from(projectAccessMembers)
-      .innerJoin(projects, and(eq(projects.id, projectAccessMembers.projectId), eq(projects.companyId, issue.companyId), eq(projects.visibility, "private")))
-      .where(inArray(projectAccessMembers.projectId, privateProjectIds)) : [];
+    const [members, teamOwnedPrivateProjects] = privateProjectIds.length
+      ? await Promise.all([
+          db.select({ member: projectAccessMembers }).from(projectAccessMembers)
+            .innerJoin(projects, and(eq(projects.id, projectAccessMembers.projectId), eq(projects.companyId, issue.companyId), eq(projects.visibility, "private")))
+            .where(inArray(projectAccessMembers.projectId, privateProjectIds)),
+          db.select({ id: projects.id, ownerTeamId: projects.ownerTeamId, createdAt: projects.createdAt })
+            .from(projects)
+            .where(and(
+              eq(projects.companyId, issue.companyId),
+              eq(projects.visibility, "private"),
+              inArray(projects.id, privateProjectIds),
+            )),
+        ])
+      : [[], []];
     for (const { member } of members) effective.push({
       id: `project:${member.id}`, issueId: issue.id, subjectType: member.subjectType, subjectId: member.subjectId,
-      source: "project", grantedByUserId: null, grantedByAgentId: null, createdAt: member.createdAt, revokedAt: null, inherited: true,
+      source: member.subjectType === "team" ? "team" : "project", grantedByUserId: null, grantedByAgentId: null, createdAt: member.createdAt, revokedAt: null, inherited: true,
     });
+    for (const proj of teamOwnedPrivateProjects) {
+      if (!proj.ownerTeamId) continue;
+      effective.push({
+        id: `project-team:${proj.id}:${proj.ownerTeamId}`,
+        issueId: issue.id,
+        subjectType: "team",
+        subjectId: proj.ownerTeamId,
+        source: "team",
+        grantedByUserId: null,
+        grantedByAgentId: null,
+        createdAt: proj.createdAt,
+        revokedAt: null,
+        inherited: true,
+      });
+    }
     for (const task of ancestry) {
       for (const subjectId of new Set([task.responsibleUserId, task.createdByUserId].filter((id): id is string => Boolean(id)))) {
         effective.push({ id: `owner:${task.id}:${subjectId}`, issueId: task.id, subjectType: "user", subjectId,
@@ -16537,12 +16583,22 @@ export function issueRoutes(
         res.status(409).json({ error: "Open issues do not require access grants" });
         return;
       }
-      const subjectType = req.body.subjectType as "user" | "agent";
+      const subjectType = req.body.subjectType as "user" | "agent" | "team";
       const subjectId = req.body.subjectId as string;
+      const grantSource = (req.body.source as "explicit" | "team" | undefined)
+        ?? (subjectType === "team" ? "team" : "explicit");
       const includeReferencedIssueIds = Array.isArray(req.body.includeReferencedIssueIds)
         ? [...new Set((req.body.includeReferencedIssueIds as string[]).filter((refId) => refId !== managedIssue.id))]
         : [];
       await assertIssueGrantSubjectExists(issue.companyId, subjectType, subjectId);
+      if (subjectType === "team") {
+        await serviceIndex.teamService(db).assertTeamGrantAllowed({
+          companyId: issue.companyId,
+          teamId: subjectId,
+          actor: req.actor,
+          target: { resourceType: "issue", resourceId: managedIssue.id },
+        });
+      }
       const grantingToStandardAgent =
         subjectType === "agent" && !(await isAgentPositivelyLowTrust(db, issue.companyId, subjectId));
 
@@ -16574,7 +16630,6 @@ export function issueRoutes(
           manageableReferencedIssues.push({ id: refRow.id });
         }
       }
-
       const actor = getActorInfo(req);
       const { primary: result, additionalGrants } = await db.transaction(async (tx) => {
         const allRootIssueIds = [managedIssue.id, ...manageableReferencedIssues.map((r) => r.id)];
@@ -16618,7 +16673,7 @@ export function issueRoutes(
                   issueId: targetId,
                   subjectType,
                   subjectId,
-                  source: "explicit" as const,
+                  source: grantSource,
                   grantedByUserId: actor.actorType === "user" ? actor.actorId : null,
                   grantedByAgentId: actor.agentId,
                 })),
