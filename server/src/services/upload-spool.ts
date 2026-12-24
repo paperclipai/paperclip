@@ -115,6 +115,13 @@ export async function spoolReadableToTempFile(
   spoolLease: RecordUploadSpoolLease,
   maxBytes: number,
 ): Promise<{ path: string; byteSize: number; sha256: string }> {
+  if (stream.errored) {
+    throw stream.errored;
+  }
+  if (stream.readableAborted || (stream.destroyed && !stream.readableEnded)) {
+    throw new Error("Request aborted");
+  }
+
   const hash = createHash("sha256");
   let byteSize = 0;
   const out = createWriteStream(destPath, { flags: "wx", mode: 0o600 });
@@ -136,11 +143,13 @@ export async function spoolReadableToTempFile(
   try {
     await new Promise<void>((resolve, reject) => {
       let settled = false;
+      let ended = false;
       const cleanup = (keepOutErrorGuard: boolean) => {
         stream.off("data", onData);
         stream.off("end", onEnd);
         stream.off("error", onStreamError);
         stream.off("aborted", onAborted);
+        stream.off("close", onClose);
         if (keepOutErrorGuard) {
           out.on("error", swallowCloseError);
         }
@@ -158,6 +167,9 @@ export async function spoolReadableToTempFile(
       };
       const onStreamError = (err: Error) => fail(err);
       const onAborted = () => fail(new Error("Request aborted"));
+      const onClose = () => {
+        if (!ended) fail(new Error("Request aborted"));
+      };
       const onOutError = (err: Error) => fail(err);
       const onFinish = () => {
         if (settled) return;
@@ -166,6 +178,7 @@ export async function spoolReadableToTempFile(
         resolve();
       };
       const onEnd = () => {
+        ended = true;
         out.end();
       };
       const onData = (chunk: Buffer | string) => {
@@ -192,8 +205,13 @@ export async function spoolReadableToTempFile(
 
       out.on("error", onOutError);
       out.on("finish", onFinish);
+      if (stream.readableEnded) {
+        onEnd();
+        return;
+      }
       stream.on("error", onStreamError);
       stream.on("aborted", onAborted);
+      stream.on("close", onClose);
       stream.on("data", onData);
       stream.on("end", onEnd);
     });

@@ -58,4 +58,26 @@ describe("spoolReadableToTempFile", () => {
       await rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("rejects immediately when the request stream was already destroyed before spooling", async () => {
+    const limiter = createRecordUploadSpoolLimiter(() => ({
+      maxConcurrent: 2,
+      maxPerCompany: 2,
+      maxTotalBytes: 1024,
+    }));
+    const lease = limiter.acquire("company-1");
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-spool-test-"));
+    try {
+      const dest = path.join(tempDir, "upload.bin");
+      const source = new PassThrough();
+      source.destroy();
+      await expect(spoolReadableToTempFile(source, dest, lease, 1024)).rejects.toThrow(
+        "Request aborted",
+      );
+      await expect(stat(dest)).rejects.toThrow();
+    } finally {
+      lease.release();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
 });

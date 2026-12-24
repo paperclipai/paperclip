@@ -30,6 +30,7 @@ import {
 import {
   isAllowedContentType,
   isVideoAttachmentContentType,
+  MAX_ATTACHMENT_BYTES,
   MAX_BUFFERED_ATTACHMENT_BYTES,
   MAX_VIDEO_ATTACHMENT_BYTES,
   normalizeUploadAttachmentContentType,
@@ -1217,18 +1218,21 @@ export async function stageNativeRunnerWakeAttachments(input: {
           continue;
         }
         if (!workspaceRoot && !input.stageRemoteAttachment) throw new Error("attachment download unavailable");
-        const written = workspaceRoot && isVideoAttachmentContentType(row.contentType) && row.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES
+        const streamCap = isVideoAttachmentContentType(row.contentType)
+          ? MAX_VIDEO_ATTACHMENT_BYTES
+          : MAX_ATTACHMENT_BYTES;
+        const written = workspaceRoot && row.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES
           ? await streamStagedAttachment({
               storage,
               companyId: input.binding.companyId,
               objectKey: row.objectKey,
               expectedByteSize: row.byteSize,
               expectedSha256: row.sha256,
-              maxBytes: MAX_VIDEO_ATTACHMENT_BYTES,
+              maxBytes: streamCap,
               workspaceRoot,
               destination: stagingDestinations[selectionIndex]!,
             })
-          : !workspaceRoot && isVideoAttachmentContentType(row.contentType) && row.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES && input.stageRemoteAttachment?.stageStream
+          : !workspaceRoot && row.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES && input.stageRemoteAttachment?.stageStream
             ? await (async () => {
                 const object = await storage.getObject(input.binding.companyId, row.objectKey);
                 try {
