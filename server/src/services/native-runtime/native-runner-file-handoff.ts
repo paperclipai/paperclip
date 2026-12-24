@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import type { Stats } from "node:fs";
-import { addAbortSignal } from "node:stream";
+import { addAbortSignal, type Readable } from "node:stream";
 import {
   lstat,
   mkdir,
@@ -113,10 +113,20 @@ export interface NativeRunnerAttachmentStage {
   cleanup(): Promise<void>;
 }
 
-export type NativeRunnerAttachmentStager = (input: { body: Buffer; contentType?: string }) => Promise<{
+export type NativeRunnerAttachmentStager = ((input: { body: Buffer; contentType?: string }) => Promise<{
   workspaceRelativePath: string;
   cleanup(): Promise<void>;
-}>;
+}>) & {
+  stageStream?: (input: {
+    stream: Readable;
+    byteSize: number;
+    sha256: string;
+    contentType?: string;
+  }) => Promise<{
+    workspaceRelativePath: string;
+    cleanup(): Promise<void>;
+  }>;
+};
 
 export type NativeRunnerAttachmentSource = {
   attachmentId: string;
@@ -1218,18 +1228,33 @@ export async function stageNativeRunnerWakeAttachments(input: {
               workspaceRoot,
               destination: stagingDestinations[selectionIndex]!,
             })
-          : await (async () => {
-              const body = await readBoundedStorageObject({
-                storage,
-                companyId: input.binding.companyId,
-                objectKey: row.objectKey,
-                expectedByteSize: row.byteSize,
-                expectedSha256: row.sha256,
-              });
-              return workspaceRoot
-                ? writeStagedAttachment({ workspaceRoot, destination: stagingDestinations[selectionIndex]!, body })
-                : input.stageRemoteAttachment!({ body, contentType: row.contentType }).then(stage => ({ relativePath: stage.workspaceRelativePath, cleanup: stage.cleanup }));
-            })();
+          : !workspaceRoot && isVideoAttachmentContentType(row.contentType) && row.byteSize > MAX_ATTACHMENT_BYTES && input.stageRemoteAttachment?.stageStream
+            ? await (async () => {
+                const object = await storage.getObject(input.binding.companyId, row.objectKey);
+                try {
+                  const stage = await input.stageRemoteAttachment!.stageStream!({
+                    stream: object.stream,
+                    byteSize: row.byteSize,
+                    sha256: row.sha256,
+                    contentType: row.contentType,
+                  });
+                  return { relativePath: stage.workspaceRelativePath, cleanup: stage.cleanup };
+                } finally {
+                  object.stream.destroy();
+                }
+              })()
+            : await (async () => {
+                const body = await readBoundedStorageObject({
+                  storage,
+                  companyId: input.binding.companyId,
+                  objectKey: row.objectKey,
+                  expectedByteSize: row.byteSize,
+                  expectedSha256: row.sha256,
+                });
+                return workspaceRoot
+                  ? writeStagedAttachment({ workspaceRoot, destination: stagingDestinations[selectionIndex]!, body })
+                  : input.stageRemoteAttachment!({ body, contentType: row.contentType }).then(stage => ({ relativePath: stage.workspaceRelativePath, cleanup: stage.cleanup }));
+              })();
         cleanups.push(written.cleanup);
         staged.push({
           id: row.id,
