@@ -578,6 +578,18 @@ describe("cloud-trial-inference", () => {
       assigneeAgentId: agentId,
     };
 
+    // Positive control: prove failingDb.select is reached through the controller
+    // on a managed instance before asserting zero DB calls on the self-hosted fast path.
+    const managedController = createCloudTrialInferenceController({
+      env: { ...managedPluginEnv },
+      workerManager,
+    });
+    await expect(
+      managedController.holdIssueForWorkGate(failingDb, companyId, issue),
+    ).rejects.toThrow("plugins table unavailable after task save");
+    expect(throwingSelect).toHaveBeenCalledTimes(1);
+    throwingSelect.mockClear();
+
     // Ordinary self-hosted instance with a registered workerManager: must hit the
     // no-trial fast path with zero DB reads (cannot fail post-save if plugins table errors).
     const selfHostedController = createCloudTrialInferenceController({
@@ -606,10 +618,6 @@ describe("cloud-trial-inference", () => {
         },
       }),
     } as unknown as Db;
-    const managedController = createCloudTrialInferenceController({
-      env: { ...managedPluginEnv },
-      workerManager,
-    });
     await expect(
       managedController.holdIssueForWorkGate(pluginsThrowingDb, companyId, issue),
     ).resolves.toEqual({ held: false, heldIssueIds: [], heldIssues: [] });
