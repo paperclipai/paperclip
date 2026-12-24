@@ -445,7 +445,65 @@ describe("cloud-trial-inference", () => {
 
   it("fails closed with zero outbound HTTP when no ai.trial.provide plugin is active even with legacy Cloud env vars", async () => {
     const globalFetchSpy = vi.spyOn(globalThis, "fetch");
-    const fetchImplSpy = vi.fn<typeof fetch>();
+    const fetchImplSpy = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify({ id: "chatcmpl-control", choices: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    // Positive control: prove both globalFetchSpy and fetchImplSpy record requests
+    // through the real proxy + controller fetch wiring before asserting zero calls.
+    const controlDb = createFakeTrialDb({
+      includePlugin: true,
+      agentRows: [
+        {
+          id: "agent-control",
+          companyId: "comp-control",
+          runtimeConfig: { cloudTrialInference: true },
+        },
+      ],
+    });
+    const controlWorkerManager = createPluginWorkerManager({
+      resolveCredentials: () => ({
+        baseUrl: "https://control.example.test/api/v1",
+        apiKey: "sk-or-v1-control",
+        model: "openrouter/openai/gpt-6-luna",
+        expiresAt: null,
+      }),
+    });
+    const controlController = createCloudTrialInferenceController({
+      env: { ...managedPluginEnv, PAPERCLIP_API_URL: "http://127.0.0.1:3100" },
+      fetchImpl: fetchImplSpy,
+      workerManager: controlWorkerManager,
+    });
+    const controlApp = express();
+    controlApp.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(controlController, controlDb));
+    const controlProxy = await listenExpress(controlApp);
+    closers.push(controlProxy.close);
+    const controlRuntime = await controlController.prepareCloudTrialRuntime(controlDb, {
+      companyId: "comp-control",
+      agentId: "agent-control",
+      runId: "run-control",
+      model: "openrouter/openai/gpt-6-luna",
+    });
+    const controlProxyRes = await globalThis.fetch(
+      `${controlProxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`,
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${controlRuntime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN!}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [] }),
+      },
+    );
+    expect(controlProxyRes.status).toBe(200);
+    expect(fetchImplSpy).toHaveBeenCalledTimes(1);
+    expect(globalFetchSpy).toHaveBeenCalledTimes(1);
+    fetchImplSpy.mockClear();
+    globalFetchSpy.mockClear();
+
     const db = createFakeTrialDb({ includePlugin: false });
 
     const controller = createCloudTrialInferenceController({
@@ -503,6 +561,58 @@ describe("cloud-trial-inference", () => {
 
     expect(fetchImplSpy).not.toHaveBeenCalled();
     expect(globalFetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("keeps plugin discovery out of holdIssueForWorkGate and assertTrialLlmNotBlocked on self-hosted and managed stacks", async () => {
+    const throwingSelect = vi.fn(() => {
+      throw new Error("plugins table unavailable after task save");
+    });
+    const failingDb = { select: throwingSelect } as unknown as Db;
+    const workerManager = createPluginWorkerManager({});
+    const companyId = "00000000-0000-0000-0000-000000000010";
+    const agentId = "00000000-0000-0000-0000-000000000020";
+    const issue = {
+      id: "00000000-0000-0000-0000-000000000099",
+      identifier: "PAP-99",
+      title: "Ordinary self-hosted task",
+      assigneeAgentId: agentId,
+    };
+
+    // Ordinary self-hosted instance with a registered workerManager: must hit the
+    // no-trial fast path with zero DB reads (cannot fail post-save if plugins table errors).
+    const selfHostedController = createCloudTrialInferenceController({
+      env: {},
+      workerManager,
+    });
+    await expect(
+      selfHostedController.holdIssueForWorkGate(failingDb, companyId, issue),
+    ).resolves.toEqual({ held: false, heldIssueIds: [], heldIssues: [] });
+    await expect(
+      selfHostedController.assertTrialLlmNotBlocked(failingDb, companyId, agentId),
+    ).resolves.toBeUndefined();
+    expect(throwingSelect).not.toHaveBeenCalled();
+
+    // Managed instance where only the plugins table errors after task save:
+    // holdIssueForWorkGate skips plugin discovery completely and still resolves cleanly.
+    const pluginsThrowingDb = {
+      select: () => ({
+        from: (table: unknown) => {
+          if (table === plugins) {
+            throw new Error("plugins table unavailable after task save");
+          }
+          return {
+            where: () => Object.assign(Promise.resolve([]), { limit: async () => [], orderBy: async () => [] }),
+          };
+        },
+      }),
+    } as unknown as Db;
+    const managedController = createCloudTrialInferenceController({
+      env: { ...managedPluginEnv },
+      workerManager,
+    });
+    await expect(
+      managedController.holdIssueForWorkGate(pluginsThrowingDb, companyId, issue),
+    ).resolves.toEqual({ held: false, heldIssueIds: [], heldIssues: [] });
   });
 
   it("holds subtasks on trial-only inference, flips work_requires_model gate, broadcasts live event, and refuses LLM runs until connected", async () => {

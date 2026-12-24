@@ -517,8 +517,11 @@ export async function assertCompanyTrialLlmNotBlocked(
   const trialMayBeActive =
     options.hasActivePlugin === true ||
     inMemoryGateReason !== null ||
-    getResolvedCloudTrialInferenceEnabled() === true ||
-    isFreeInferenceOnboardingVariant(getResolvedOnboardingVariant());
+    isCloudManagedInstance(state.env) ||
+    (state.env === process.env &&
+      (getResolvedCloudTrialInferenceEnabled() === true ||
+        isFreeInferenceOnboardingVariant(getResolvedOnboardingVariant()))) ||
+    isFreeInferenceOnboardingVariant(resolveOnboardingVariant(state.env));
   if (!trialMayBeActive) {
     return;
   }

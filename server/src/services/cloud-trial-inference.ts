@@ -539,29 +539,15 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
         title: string;
         assigneeAgentId: string | null;
       },
-    ) => {
-      const hasActivePlugin = await pluginHooks.hasActivePlugin(
-        db,
-        companyId,
-        "getTrialInferenceStatus",
-      );
-      return holdIssueForCloudTrialWorkGate(db, companyId, issue, state, {
+    ) =>
+      holdIssueForCloudTrialWorkGate(db, companyId, issue, state, {
         isExhausted: proxy.isCompanyExhausted(companyId),
-        hasActivePlugin,
-      });
-    },
-    assertTrialLlmNotBlocked: async (db: Db, companyId: string, agentId: string) => {
-      const hasActivePlugin = await pluginHooks.hasActivePlugin(
-        db,
-        companyId,
-        "getTrialInferenceStatus",
-      );
-      return assertCompanyTrialLlmNotBlocked(db, companyId, agentId, state, {
+      }),
+    assertTrialLlmNotBlocked: async (db: Db, companyId: string, agentId: string) =>
+      assertCompanyTrialLlmNotBlocked(db, companyId, agentId, state, {
         isExhausted: proxy.isCompanyExhausted(companyId),
         requiresModelForWork: proxy.isCompanyRequiresModelForWork(companyId),
-        hasActivePlugin,
-      });
-    },
+      }),
     getCompanyStatus: async (
       db: Db,
       companyId: string,
