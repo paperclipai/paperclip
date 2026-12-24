@@ -34,8 +34,9 @@ import {
   HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST,
 } from "@paperclipai/adapter-utils/sandbox-callback-bridge";
 import { MICROSOFT_TEAMS_TOOLS } from "@paperclipai/shared";
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { beforeAll, expect, it, onTestFinished, vi } from "vitest";
+import { boundRunIssueIdSql } from "../../services/run-task-binding.js";
 import { errorHandler } from "../../middleware/index.js";
 import { microsoftTeamsToolRoutes } from "../../routes/microsoft-teams-tools.js";
 import {
@@ -5165,5 +5166,203 @@ describeEmbeddedPostgres("chat channels: microsoft teams agent tools (Wave 5 T10
     await db
       .delete(heartbeatRuns)
       .where(eq(heartbeatRuns.id, blankIssueTaskIdRun!.id));
+
+    // 2l. A 1-per-window rate_limit policy spent when posting FileConsentCard must NOT cancel the recipient's Allow click!
+    const [uploadRatePolicy] = await db
+      .insert(toolPolicies)
+      .values({
+        companyId: fixture.companyId,
+        name: "One Teams upload per hour",
+        policyType: "rate_limit",
+        priority: 1,
+        enabled: true,
+        selectors: { connectionId: endpoint.connectionId },
+        config: { limit: 1, windowSeconds: 3600, keyBy: ["agent", "tool"] },
+      })
+      .returning();
+    try {
+      const rateAdmittedUpload = (await executeConnectorTool(
+        db,
+        uploadBinding,
+        "teams_upload_file",
+        {
+          conversation: secondUserDmConvId,
+          attachmentId: roadmapAttachment!.id,
+          idempotencyKey: randomUUID(),
+        },
+      )) as { result: { data: { actionId: string; messageId: string } } };
+      const rateAdmittedCard = (
+        teamsMock.sentActivities.at(-1)!.body.attachments as Array<{
+          content: { acceptContext: Record<string, unknown> };
+        }>
+      )[0]!;
+
+      // A second teams_upload_file call in the same window is properly rate_limited (429).
+      await expect(
+        executeConnectorTool(db, uploadBinding, "teams_upload_file", {
+          conversation: secondUserDmConvId,
+          attachmentId: roadmapAttachment!.id,
+          idempotencyKey: randomUUID(),
+        }),
+      ).rejects.toMatchObject({
+        status: 429,
+        reasonCode: "rate_limited",
+      });
+
+      // Clicking Allow on the already-admitted upload reuses its consumedRateAdmissions and delivers!
+      const uploadsBeforeRateAccept = oneDriveUploads.length;
+      const rateAdmittedAccept = await consentHandlers.get(
+        "file.consent.accept",
+      )!({
+        activity: {
+          type: "invoke",
+          name: "fileConsent/invoke",
+          channelId: "msteams",
+          id: "accept-under-spent-1-per-window-rate-limit",
+          replyToId: rateAdmittedUpload.result.data.messageId,
+          from: { id: `29:${secondUserAad}`, aadObjectId: secondUserAad },
+          recipient: { id: `28:${botAppId}` },
+          conversation: {
+            id: secondUserDmConvId,
+            conversationType: "personal",
+            tenantId,
+          },
+          channelData: { tenant: { id: tenantId } },
+          value: {
+            type: "fileUpload",
+            action: "accept",
+            context: rateAdmittedCard.content.acceptContext,
+            uploadInfo: {
+              name: "roadmap.txt",
+              uploadUrl:
+                "https://contoso-my.sharepoint.com/personal/bob/upload-session-rate-admitted",
+              contentUrl:
+                "https://contoso-my.sharepoint.com/personal/bob/Documents/Microsoft%20Teams%20Chat%20Files/roadmap.txt",
+              uniqueId: "01DRIVEITEM00001",
+              fileType: "txt",
+            },
+          },
+        },
+      });
+      expect(rateAdmittedAccept.status).toBe(200);
+      expect(oneDriveUploads).toHaveLength(uploadsBeforeRateAccept + 1);
+      const [rateDeliveredAction] = await db
+        .select()
+        .from(chatActions)
+        .where(eq(chatActions.id, rateAdmittedUpload.result.data.actionId));
+      expect(rateDeliveredAction?.status).toBe("processed");
+      expect(rateDeliveredAction?.result).toMatchObject({
+        consentPhase: "delivered",
+      });
+    } finally {
+      await db
+        .delete(toolPolicies)
+        .where(eq(toolPolicies.id, uploadRatePolicy!.id));
+    }
+
+    // 2m. Multi-team discoverTeamChannelsFromResources uses preloaded service URLs with zero per-team DB reads inside the loop.
+    let discoverySelectCalls = 0;
+    const countingDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "select") {
+          return (...args: unknown[]) => {
+            discoverySelectCalls += 1;
+            return (
+              target.select as unknown as (...a: unknown[]) => unknown
+            )(...args);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const perfTeamsFetch = (async (input: RequestInfo | URL) => {
+      const urlStr = String(input);
+      if (urlStr.includes("/oauth2/v2.0/token")) {
+        return new Response(
+          JSON.stringify({ access_token: "perf-bot-token" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      const channelsMatch = /\/v3\/teams\/([^/]+)\/conversations/.exec(urlStr);
+      if (channelsMatch) {
+        const tId = decodeURIComponent(channelsMatch[1]!);
+        return new Response(
+          JSON.stringify({
+            conversations: [
+              { id: `${tId}-sibling@thread.tacv2`, name: `Sibling ${tId}` },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      const teamMatch = /\/v3\/teams\/([^/]+)$/.exec(urlStr);
+      if (teamMatch) {
+        return new Response(
+          JSON.stringify({ aadGroupId: "00000000-0000-4000-8000-000000000899" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+    const perfClient = createMicrosoftTeamsClient(
+      countingDb,
+      {
+        companyId: fixture.companyId,
+        endpointId: endpoint.id,
+        tenantId,
+        clientId: botAppId,
+        clientSecret: "test-secret",
+      },
+      perfTeamsFetch,
+    );
+    const fiveTeamResources = Array.from({ length: 5 }, (_, idx) => ({
+      type: "channel" as const,
+      providerResourceId: `19:seed_chan_${idx}@thread.tacv2`,
+      parentProviderResourceId: `19:team_perf_${idx}@thread.tacv2`,
+      metadata: {},
+    }));
+    const discoveredAcrossFiveTeams =
+      await perfClient.discoverTeamChannelsFromResources(fiveTeamResources, {
+        persist: false,
+      });
+    expect(discoveredAcrossFiveTeams.size).toBe(5);
+    expect(discoverySelectCalls).toBe(1);
+
+    // 2n. EXPLAIN under force_generic_plan confirms the competing newer-run check uses heartbeat_runs_company_bound_issue_updated_idx.
+    const boundExpr = boundRunIssueIdSql();
+    const newerRunSql = db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, fixture.companyId),
+          sql`${boundExpr} is not null`,
+          sql`${boundExpr} = ${uploadIssue!.id}`,
+          sql`${heartbeatRuns.createdAt} >= ${new Date(0).toISOString()}::timestamptz`,
+          sql`${heartbeatRuns.id} <> ${uploadRunId}::uuid`,
+          sql`${heartbeatRuns.responsibleUserId} is not null`,
+          sql`${heartbeatRuns.responsibleUserId} <> ${"second-user"}`,
+        ),
+      )
+      .orderBy(desc(heartbeatRuns.updatedAt))
+      .limit(1)
+      .toSQL();
+    const stmtName = `teams_upload_newer_run_${randomUUID().replaceAll("-", "")}`;
+    const literalArgs = newerRunSql.params
+      .map((p) =>
+        typeof p === "number" || typeof p === "boolean"
+          ? String(p)
+          : `'${String(p).replaceAll("'", "''")}'`,
+      )
+      .join(", ");
+    const planLines = await db.$client.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL enable_seqscan = off");
+      await tx.unsafe("SET LOCAL plan_cache_mode = force_generic_plan");
+      await tx.unsafe(`PREPARE ${stmtName} AS ${newerRunSql.sql}`);
+      const rows = await tx.unsafe(`EXPLAIN EXECUTE ${stmtName}(${literalArgs})`);
+      await tx.unsafe(`DEALLOCATE ${stmtName}`);
+      return rows.map((r: Record<string, unknown>) => String(r["QUERY PLAN"])).join("\n");
+    });
+    expect(planLines).toContain("heartbeat_runs_company_bound_issue_updated_idx");
   });
 });

@@ -347,6 +347,7 @@ export function createMicrosoftTeamsClient(
     botTeamId: string,
     seedConversationId?: string,
     knownAadGroupId?: string | null,
+    serviceUrl?: string | null,
   ): Promise<string | null> {
     if (knownAadGroupId && knownAadGroupId.length > 0) return knownAadGroupId;
     if (
@@ -359,6 +360,7 @@ export function createMicrosoftTeamsClient(
     const details = await getTeam({
       teamId: botTeamId,
       conversationId: seedConversationId ?? botTeamId,
+      serviceUrl,
     }).catch(() => null);
     return details && typeof details.aadGroupId === "string" && details.aadGroupId
       ? details.aadGroupId
@@ -405,7 +407,7 @@ export function createMicrosoftTeamsClient(
               resource.parentProviderResourceId.startsWith("19:")
             ? resource.parentProviderResourceId
             : null;
-      if (!botTeamId || teamSeeds.has(botTeamId)) continue;
+      if (!botTeamId) continue;
       const aadGroupId =
         typeof meta.aadGroupId === "string" && meta.aadGroupId.length > 0
           ? meta.aadGroupId
@@ -413,10 +415,20 @@ export function createMicrosoftTeamsClient(
               meta.teamAadGroupId.length > 0
             ? meta.teamAadGroupId
             : null;
-      const serviceUrl =
-        typeof meta.serviceUrl === "string" && meta.serviceUrl.length > 0
-          ? meta.serviceUrl
-          : null;
+      let serviceUrl: string | null = null;
+      if (typeof meta.serviceUrl === "string" && meta.serviceUrl.length > 0) {
+        try {
+          serviceUrl = validateTrustedTeamsServiceUrl(meta.serviceUrl);
+        } catch {
+          serviceUrl = null;
+        }
+      }
+      const existingSeed = teamSeeds.get(botTeamId);
+      if (existingSeed) {
+        if (!existingSeed.aadGroupId && aadGroupId) existingSeed.aadGroupId = aadGroupId;
+        if (!existingSeed.serviceUrl && serviceUrl) existingSeed.serviceUrl = serviceUrl;
+        continue;
+      }
       teamSeeds.set(botTeamId, {
         seedConversationId: baseId || botTeamId,
         aadGroupId,
@@ -441,15 +453,19 @@ export function createMicrosoftTeamsClient(
 
     const discovered = new Map<string, DiscoveredTeamsSiblingChannel>();
     for (const [botTeamId, seed] of teamSeeds) {
+      const preloadedServiceUrl =
+        seed.serviceUrl ?? DEFAULT_TEAMS_CONNECTOR_SERVICE_URL;
       const channels = await listTeamChannels({
         teamId: botTeamId,
         conversationId: seed.seedConversationId,
+        serviceUrl: preloadedServiceUrl,
       }).catch(() => []);
       if (channels.length === 0) continue;
       const aadGroupId = await resolveTeamAadGroupId(
         botTeamId,
         seed.seedConversationId,
         seed.aadGroupId,
+        preloadedServiceUrl,
       );
       for (const ch of channels) {
         if (typeof ch.id !== "string") continue;
@@ -575,16 +591,17 @@ export function createMicrosoftTeamsClient(
     body?: TeamsObject;
     conversationId?: string | null;
     providerUserId?: string | null;
+    serviceUrl?: string | null;
     definitePreWrite?: boolean;
   }): Promise<TeamsObject> {
     if (!input.path.startsWith("/v3/")) {
       throw forbidden("Unsupported Bot Framework Connector path");
     }
     const token = await mintAccessToken("bot");
-    const serviceUrl = await resolveServiceUrl(
-      input.conversationId,
-      input.providerUserId,
-    );
+    const serviceUrl =
+      typeof input.serviceUrl === "string" && input.serviceUrl.length > 0
+        ? validateTrustedTeamsServiceUrl(input.serviceUrl)
+        : await resolveServiceUrl(input.conversationId, input.providerUserId);
     const url = new URL(`${serviceUrl}${input.path}`);
     if (input.query) {
       for (const [key, val] of Object.entries(input.query)) {
@@ -731,22 +748,23 @@ export function createMicrosoftTeamsClient(
     return readBoundedJsonResponse(response, "Microsoft Graph");
   }
 
-  async function getTeam(input: { teamId: string; conversationId?: string }): Promise<TeamsObject> {
-    return botRequest({ method: "GET", path: `/v3/teams/${encodeURIComponent(input.teamId)}`, conversationId: input.conversationId ?? input.teamId, definitePreWrite: true });
+  async function getTeam(input: { teamId: string; conversationId?: string; serviceUrl?: string | null }): Promise<TeamsObject> {
+    return botRequest({ method: "GET", path: `/v3/teams/${encodeURIComponent(input.teamId)}`, conversationId: input.conversationId ?? input.teamId, serviceUrl: input.serviceUrl, definitePreWrite: true });
   }
 
-  async function listTeamChannels(input: { teamId: string; conversationId?: string }): Promise<TeamsObject[]> {
-    const res = await botRequest({ method: "GET", path: `/v3/teams/${encodeURIComponent(input.teamId)}/conversations`, conversationId: input.conversationId ?? input.teamId, definitePreWrite: true });
+  async function listTeamChannels(input: { teamId: string; conversationId?: string; serviceUrl?: string | null }): Promise<TeamsObject[]> {
+    const res = await botRequest({ method: "GET", path: `/v3/teams/${encodeURIComponent(input.teamId)}/conversations`, conversationId: input.conversationId ?? input.teamId, serviceUrl: input.serviceUrl, definitePreWrite: true });
     return teamsObjects(res.conversations);
   }
 
-  async function getPagedMembers(input: { conversationId: string; pageSize?: number; continuationToken?: string }): Promise<{ members: TeamsObject[]; continuationToken: string }> {
+  async function getPagedMembers(input: { conversationId: string; pageSize?: number; continuationToken?: string; serviceUrl?: string | null }): Promise<{ members: TeamsObject[]; continuationToken: string }> {
     const baseId = normalizeBaseTeamsConversationId(input.conversationId);
     const res = await botRequest({
       method: "GET",
       path: `/v3/conversations/${encodeURIComponent(baseId)}/pagedmembers`,
       query: { pageSize: input.pageSize ?? 200, continuationToken: input.continuationToken },
       conversationId: baseId,
+      serviceUrl: input.serviceUrl,
       definitePreWrite: true,
     });
     return { members: teamsObjects(res.members), continuationToken: typeof res.continuationToken === "string" ? res.continuationToken : "" };
@@ -927,6 +945,7 @@ export function createMicrosoftTeamsClient(
     recordChannelContext,
     batchPersistDiscoveredChannels,
     discoverTeamChannelsFromResources,
+    resolveTeamAadGroupId,
     resolveChannelContext,
     getTeam,
     listTeamChannels,

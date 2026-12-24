@@ -157,6 +157,7 @@ async function hasUploadToolPermissionInTx(
         .select({
           approvalState: toolInvocations.approvalState,
           argumentsHash: toolInvocations.argumentsHash,
+          policyExplanation: toolInvocations.policyExplanation,
           toolName: toolInvocations.toolName,
           gatewayId: toolInvocations.gatewayId,
           gatewayPublicId: toolInvocations.gatewayPublicId,
@@ -210,7 +211,9 @@ async function hasUploadToolPermissionInTx(
       sideEffecting: true,
     },
     consumeRateLimit: false,
-  });
+  }, invocation?.policyExplanation
+    ? { sharedRateDecision: { policyExplanation: invocation.policyExplanation } }
+    : undefined);
   if (decision.decision === "allow") return true;
   return decision.decision === "require_approval" && invocation?.approvalState === "approved";
 }
@@ -455,34 +458,24 @@ export async function verifyCurrentToolUploadAuthorityInTx(
       if (latestCtx && latestCtx.responsibleUserId !== snapshot.responsibleUserId) return null;
     }
 
-    const newerCommon = sql`${heartbeatRuns.createdAt} >= ${originRun.createdAt.toISOString()}::timestamptz
-      and ${heartbeatRuns.id} <> ${originRun.id}::uuid
-      and ${heartbeatRuns.responsibleUserId} is not null
-      and ${heartbeatRuns.responsibleUserId} <> ${snapshot.responsibleUserId}`;
+    // Uses heartbeat_runs_company_bound_issue_updated_idx (company_id, boundRunIssueIdSql(), updated_at DESC)
+    // so only runs bound to snapshot.issueId are visited (never unrelated company-scope runs).
     const boundIssueExpr = boundRunIssueIdSql();
-    const newerRunCheck = await tx.execute<{ id: string }>(sql`
-      select id from (
-        (select ${heartbeatRuns.id} as id from ${heartbeatRuns}
-         where ${heartbeatRuns.companyId} = ${scope.companyId}::uuid and ${heartbeatRuns.nativeIssueId} is not null
-           and ${heartbeatRuns.nativeIssueId} = ${snapshot.issueId}::uuid and ${newerCommon}
-         order by ${heartbeatRuns.createdAt} desc limit 1)
-        union all
-        (select ${heartbeatRuns.id} as id from ${heartbeatRuns}
-         where ${heartbeatRuns.companyId} = ${scope.companyId}::uuid and ${heartbeatRuns.nativeIssueId} is null
-           and ${heartbeatRuns.issueId} = ${snapshot.issueId}::uuid and ${newerCommon}
-         order by ${heartbeatRuns.createdAt} desc limit 1)
-        union all
-        (select ${heartbeatRuns.id} as id from ${heartbeatRuns}
-         where ${heartbeatRuns.companyId} = ${scope.companyId}::uuid
-           and ${boundIssueExpr} is not null and ${boundIssueExpr} = ${snapshot.issueId}
-           and ${heartbeatRuns.nativeIssueId} is null and ${heartbeatRuns.issueId} is null and ${newerCommon}
-         order by ${heartbeatRuns.updatedAt} desc limit 1)
-      ) as newer_other_user_runs limit 1
-    `);
-    const newerRows = Array.isArray(newerRunCheck)
-      ? newerRunCheck
-      : (newerRunCheck as { rows?: Array<{ id: string }> }).rows ?? [];
-    if (newerRows.length > 0) return null;
+    const [newerOtherUserRun] = await tx
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.companyId, scope.companyId),
+        sql`${boundIssueExpr} is not null`,
+        sql`${boundIssueExpr} = ${snapshot.issueId}`,
+        sql`${heartbeatRuns.createdAt} >= ${originRun.createdAt.toISOString()}::timestamptz`,
+        sql`${heartbeatRuns.id} <> ${originRun.id}::uuid`,
+        sql`${heartbeatRuns.responsibleUserId} is not null`,
+        sql`${heartbeatRuns.responsibleUserId} <> ${snapshot.responsibleUserId}`,
+      ))
+      .orderBy(desc(heartbeatRuns.updatedAt))
+      .limit(1);
+    if (newerOtherUserRun) return null;
   }
 
   const [attachmentRow] = await tx

@@ -1,15 +1,23 @@
 import {
   chatActions,
   chatConversations,
-  chatDeliveries,
   chatEndpointResources,
   type Db,
 } from "@paperclipai/db";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { HttpError, forbidden, unprocessable } from "../../errors.js";
 import { teamsConversationId } from "../chat-control-chronology.js";
 import type { MicrosoftTeamsTaskAuthority } from "./microsoft-teams-authority.js";
 import {
+  preloadTeamsConversationLookup,
+  type PreloadedTeamsConversationLookup,
+} from "./microsoft-teams-channel-state.js";
+export {
+  preloadTeamsConversationLookup,
+  type PreloadedTeamsConversationLookup,
+};
+import {
+  DEFAULT_TEAMS_CONNECTOR_SERVICE_URL,
   normalizeBaseTeamsConversationId,
   teamsObject,
   type DiscoveredTeamsSiblingChannel,
@@ -112,108 +120,6 @@ function isBotRosterMember(
   );
 }
 
-export interface PreloadedTeamsConversationLookup {
-  resourcesByProviderId: ReadonlyMap<
-    string,
-    typeof chatEndpointResources.$inferSelect
-  >;
-  conversationsByExternalId: ReadonlyMap<
-    string,
-    {
-      id: string;
-      isDirectMessage: boolean;
-      externalLabel: string | null;
-      sessionGeneration: number;
-    }
-  >;
-  discoveredChannelsById?: ReadonlyMap<string, DiscoveredTeamsSiblingChannel>;
-}
-
-export async function preloadTeamsConversationLookup(
-  db: Db,
-  companyId: string,
-  endpointId: string,
-  baseIds: readonly string[],
-  existingResources?: readonly (typeof chatEndpointResources.$inferSelect)[],
-): Promise<PreloadedTeamsConversationLookup> {
-  const uniqueIds = [...new Set(baseIds.filter((id) => id.length > 0))];
-  if (uniqueIds.length === 0) {
-    return {
-      resourcesByProviderId: new Map(),
-      conversationsByExternalId: new Map(),
-    };
-  }
-
-  const [resourceRows, convRows] = await Promise.all([
-    existingResources
-      ? Promise.resolve(existingResources)
-      : db
-          .select()
-          .from(chatEndpointResources)
-          .where(
-            and(
-              eq(chatEndpointResources.companyId, companyId),
-              eq(chatEndpointResources.endpointId, endpointId),
-              sql<boolean>`${chatEndpointResources.providerResourceId} = any(${sql.param(uniqueIds)}::text[])`,
-            ),
-          ),
-    db
-      .select({
-        id: chatConversations.id,
-        externalConversationId: chatConversations.externalConversationId,
-        isDirectMessage: chatConversations.isDirectMessage,
-        externalLabel: chatConversations.externalLabel,
-        sessionGeneration: chatConversations.sessionGeneration,
-      })
-      .from(chatConversations)
-      .where(
-        and(
-          eq(chatConversations.companyId, companyId),
-          eq(chatConversations.endpointId, endpointId),
-          sql<boolean>`${chatConversations.externalConversationId} = any(${sql.param(uniqueIds)}::text[])`,
-        ),
-      )
-      .orderBy(desc(chatConversations.sessionGeneration))
-      .limit(Math.max(uniqueIds.length * 4, 1)),
-  ]);
-
-  const resourcesByProviderId = new Map<
-    string,
-    typeof chatEndpointResources.$inferSelect
-  >();
-  for (const row of Array.isArray(resourceRows) ? resourceRows : []) {
-    const normalized = normalizeBaseTeamsConversationId(row.providerResourceId);
-    if (normalized && !resourcesByProviderId.has(normalized)) {
-      resourcesByProviderId.set(normalized, row);
-    }
-  }
-
-  const conversationsByExternalId = new Map<
-    string,
-    {
-      id: string;
-      isDirectMessage: boolean;
-      externalLabel: string | null;
-      sessionGeneration: number;
-    }
-  >();
-  for (const row of Array.isArray(convRows) ? convRows : []) {
-    const normalized = normalizeBaseTeamsConversationId(
-      row.externalConversationId,
-    );
-    if (normalized && !conversationsByExternalId.has(normalized)) {
-      conversationsByExternalId.set(normalized, {
-        id: row.id,
-        isDirectMessage: row.isDirectMessage,
-        externalLabel: row.externalLabel,
-        sessionGeneration: row.sessionGeneration,
-      });
-    }
-  }
-
-  return { resourcesByProviderId, conversationsByExternalId };
-}
-
 export async function authorizeMicrosoftTeamsConversation(
   db: Db,
   authority: Pick<
@@ -250,6 +156,10 @@ export async function authorizeMicrosoftTeamsConversation(
   const knownConversation =
     lookup.conversationsByExternalId.get(baseId) ?? null;
   const discoveredChannel = lookup.discoveredChannelsById?.get(baseId) ?? null;
+  const preloadedServiceUrl =
+    lookup.serviceUrlsByConversationId?.get(baseId) ??
+    discoveredChannel?.serviceUrl ??
+    DEFAULT_TEAMS_CONNECTOR_SERVICE_URL;
 
   let surface: TeamsSurfaceType;
   if (knownConversation?.isDirectMessage || resource?.type === "direct_message") {
@@ -277,6 +187,7 @@ export async function authorizeMicrosoftTeamsConversation(
     const page = await client.getPagedMembers({
       conversationId: baseId,
       pageSize: 200,
+      serviceUrl: preloadedServiceUrl,
       ...(continuationToken ? { continuationToken } : {}),
     });
     for (const member of page.members) {
@@ -359,11 +270,23 @@ export async function authorizeMicrosoftTeamsConversation(
   let description: string | null = resource?.detail ?? null;
 
   if (surface === "channel") {
+    const resourceMeta = teamsObject(resource?.metadata);
+    const botTeamIdFromResource =
+      typeof resourceMeta.teamId === "string" && resourceMeta.teamId.length > 0
+        ? resourceMeta.teamId
+        : resource?.parentProviderResourceId ?? null;
     channelContext =
+      lookup.channelContextsByConversationId?.get(baseId) ??
       (discoveredChannel?.aadGroupId
         ? { teamId: discoveredChannel.aadGroupId, channelId: baseId }
-        : null) ?? (await client.resolveChannelContext(baseId));
-    const resourceMeta = teamsObject(resource?.metadata);
+        : null) ??
+      (preloaded
+        ? botTeamIdFromResource
+          ? await client
+              .resolveTeamAadGroupId(botTeamIdFromResource, baseId, null, preloadedServiceUrl)
+              .then((teamId) => (teamId ? { teamId, channelId: baseId } : null))
+          : null
+        : await client.resolveChannelContext(baseId));
     const savedMembership =
       typeof resourceMeta.membershipType === "string"
         ? resourceMeta.membershipType.toLowerCase()
@@ -424,7 +347,7 @@ export async function authorizeMicrosoftTeamsConversation(
           membershipType = "standard";
         } else if (!membershipType && botTeamId) {
           const standardChannels = await client
-            .listTeamChannels({ teamId: botTeamId, conversationId: baseId })
+            .listTeamChannels({ teamId: botTeamId, conversationId: baseId, serviceUrl: preloadedServiceUrl })
             .catch(() => []);
           const matchedStandard = standardChannels.find(
             (ch) => ch.id === baseId,
