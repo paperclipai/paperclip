@@ -3889,6 +3889,17 @@ describe("OpenCodeServerDriver", () => {
       channel: "final",
       providerPhase: "final_answer",
     });
+    await session.startTurn({ message: { role: "user", text: "finish" } });
+    const followUp = await collectTurnEvents(session.events());
+    const followUpReplies = followUp.filter(
+      (event) =>
+        event.eventType === "item.completed" &&
+        event.payload.kind === "agentMessage" &&
+        event.payload.channel === "final",
+    );
+    expect(followUpReplies.map((event) => event.payload.text)).toEqual([
+      "done [guide](guide.md)",
+    ]);
     await session.close({ reason: "test" });
   });
 

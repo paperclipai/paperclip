@@ -1311,7 +1311,7 @@ const server = createServer(async (request, response) => {
             properties: {
               sessionID: session.id,
               part: {
-                id: "part-1",
+                id: `part-${promptTurnSeq}`,
                 messageID: "message-assistant",
                 type: "text",
                 text: String(parsedPrompt.message).startsWith("review-reply:") ? parsedPrompt.message.slice(13) : "done [guide](guide.md)",
@@ -1325,7 +1325,7 @@ const server = createServer(async (request, response) => {
             properties: {
               sessionID: session.id,
               part: {
-                id: "part-1",
+                id: `part-${promptTurnSeq}`,
                 messageID: "message-assistant",
                 type: "text",
                 text: "done",
