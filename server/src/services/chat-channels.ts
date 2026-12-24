@@ -4138,6 +4138,10 @@ return {
         ];
         for (const ownership of allOwnedGateways) {
           ownership.stopping = true;
+          if (ownership.renewTimer) {
+            clearInterval(ownership.renewTimer);
+            ownership.renewTimer = null;
+          }
         }
         discordGatewayOwnerships.clear();
         await Promise.allSettled([...discordGatewayStopTasks]);

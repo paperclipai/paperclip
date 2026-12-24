@@ -160,15 +160,16 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
       }
       // The listener is stopped before the lease is released. A standby can
       // therefore acquire immediately without overlapping Gateway sessions.
-      // Service shutdown owns releasing the lease rows after runtime.shutdown()
-      // finishes so no standby acquires while this replica is still retiring.
+      // Service shutdown owns releasing lease rows and clearing the map after
+      // runtime.shutdown() finishes so neither an in-flight stop nor an
+      // init-failure stop during shutdown orphans a lease row.
       if (!options.isShuttingDown()) {
         await releaseDiscordGatewayLeaseRow(ownership);
+        if (discordGatewayOwnerships.get(ownership.endpointId) === ownership) {
+          discordGatewayOwnerships.delete(ownership.endpointId);
+        }
+        if (stopOptions.notifyStopped !== false) options.onStopped?.(ownership.endpointId);
       }
-      if (discordGatewayOwnerships.get(ownership.endpointId) === ownership) {
-        discordGatewayOwnerships.delete(ownership.endpointId);
-      }
-      if (!options.isShuttingDown() && stopOptions.notifyStopped !== false) options.onStopped?.(ownership.endpointId);
     })();
     const attempt = ownership.stopPromise;
     discordGatewayStopTasks.add(attempt);

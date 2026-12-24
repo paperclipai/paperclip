@@ -1002,4 +1002,97 @@ describeEmbeddedPostgres("chat channels: discord gateway lease", () => {
       await standby.service.shutdown();
     }
   });
+
+  it("releases a Discord Gateway lease acquired and failed by an in-flight initialization during shutdown", async () => {
+    const fixture = await seedCompany();
+    const applicationId = uniqueDiscordApplicationId();
+    const guildId = "1457808928258658549";
+    const baseFetch = fakeDiscordFetch(
+      applicationId,
+      guildId,
+    ) as typeof globalThis.fetch;
+
+    let releaseFetch!: () => void;
+    const fetchGate = new Promise<void>((resolve) => {
+      releaseFetch = resolve;
+    });
+    let enteredFetch!: () => void;
+    const fetchEntered = new Promise<void>((resolve) => {
+      enteredFetch = resolve;
+    });
+    let holdFirstFetch = true;
+    const gatedFetch: typeof globalThis.fetch = async (input, init) => {
+      if (holdFirstFetch) {
+        holdFirstFetch = false;
+        enteredFetch();
+        await fetchGate;
+      }
+      return await baseFetch(input, init);
+    };
+
+    const ownerRuntime = new FakeChatSdkRuntime();
+    const owner = createService(ownerRuntime, gatedFetch);
+    const endpoint = await owner.service.create(
+      fixture.companyId,
+      { provider: "discord", assignedAgentId: fixture.assignedAgentId },
+      "owner-user",
+    );
+
+    let enteredRuntimeShutdown!: () => void;
+    const runtimeShutdownEntered = new Promise<void>((resolve) => {
+      enteredRuntimeShutdown = resolve;
+    });
+    let releaseRuntimeShutdown!: () => void;
+    const runtimeShutdownGate = new Promise<void>((resolve) => {
+      releaseRuntimeShutdown = resolve;
+    });
+    const baseRuntimeShutdown = ownerRuntime.shutdown.bind(ownerRuntime);
+    vi.spyOn(ownerRuntime, "shutdown").mockImplementation(async () => {
+      enteredRuntimeShutdown();
+      await runtimeShutdownGate;
+      return await baseRuntimeShutdown();
+    });
+    vi.spyOn(ownerRuntime, "replaceEndpoint").mockRejectedValue(
+      new Error("controlled replaceEndpoint failure during shutdown"),
+    );
+
+    const configuring = owner.service
+      .configure(
+        endpoint.id,
+        {
+          action: "configure",
+          credentials: {
+            applicationId,
+            botToken: "discord-secret",
+            guildId,
+          },
+        },
+        "owner-user",
+      )
+      .catch((error) => error);
+
+    const shuttingDown = owner.service.shutdown();
+    try {
+      await fetchEntered;
+      await runtimeShutdownEntered;
+      // Release configure() after shutdown captured its initial snapshot and
+      // entered runtime.shutdown() so initialization acquires and then fails.
+      releaseFetch();
+      await configuring;
+
+      releaseRuntimeShutdown();
+      await shuttingDown;
+      await expect(
+        db
+          .select({ token: chatEndpointLeases.token })
+          .from(chatEndpointLeases)
+          .where(eq(chatEndpointLeases.endpointId, endpoint.id)),
+      ).resolves.toEqual([]);
+    } finally {
+      releaseFetch();
+      releaseRuntimeShutdown();
+      await configuring;
+      await shuttingDown.catch(() => undefined);
+    }
+  });
 });
