@@ -11,6 +11,7 @@ import {
   createDb,
   heartbeatRuns,
   issueApprovals,
+  issueComments,
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
@@ -1888,5 +1889,141 @@ describeEmbeddedPostgres("issue review attention", () => {
       },
     );
     expect(malformedResult.activeWakes.map((row) => row.id)).toEqual([validToolWakeId]);
+  });
+
+  it("treats dismissed and post-comment native_completion_review interactions as non-covering in both standalone and preloaded paths", async () => {
+    const { companyId, agentId } = await seed();
+    const dismissedReviewId = await insertReview({ companyId, agentId, identifier: "RVA-DIS-1" });
+    const postCommentReviewId = await insertReview({ companyId, agentId, identifier: "RVA-POST-1" });
+    const activeReviewId = await insertReview({ companyId, agentId, identifier: "RVA-ACT-1" });
+    const governedPostCommentReviewId = await insertReview({ companyId, agentId, identifier: "RVA-GOV-1" });
+
+    const createdAt = new Date("2026-08-10T10:00:00.000Z");
+    const commentAt = new Date("2026-08-10T10:05:00.000Z");
+    const reviewPayload = {
+      version: 1 as const,
+      prompt: "Review completed work.",
+      target: { type: "custom" as const, key: "native_completion_review" },
+    };
+
+    await db.insert(issueThreadInteractions).values([
+      {
+        companyId,
+        issueId: dismissedReviewId,
+        kind: "request_confirmation",
+        status: "pending",
+        continuationPolicy: "wake_assignee",
+        effectiveResolverPolicySource: "requested",
+        dismissedAt: commentAt,
+        dismissedByUserId: "board-user",
+        createdAt,
+        payload: reviewPayload,
+      },
+      {
+        companyId,
+        issueId: postCommentReviewId,
+        kind: "request_confirmation",
+        status: "pending",
+        continuationPolicy: "wake_assignee",
+        effectiveResolverPolicySource: "requested",
+        createdAt,
+        payload: reviewPayload,
+      },
+      {
+        companyId,
+        issueId: activeReviewId,
+        kind: "request_confirmation",
+        status: "pending",
+        continuationPolicy: "wake_assignee",
+        effectiveResolverPolicySource: "requested",
+        createdAt,
+        payload: reviewPayload,
+      },
+      {
+        companyId,
+        issueId: governedPostCommentReviewId,
+        kind: "request_confirmation",
+        status: "pending",
+        continuationPolicy: "wake_assignee",
+        effectiveResolverPolicySource: "requested",
+        createdAt,
+        payload: {
+          ...reviewPayload,
+          toolAction: {
+            version: 1,
+            actionRequestId: randomUUID(),
+            invocationId: randomUUID(),
+            toolName: "send_email",
+            toolDisplayName: "Send email",
+            connectionId: null,
+            applicationId: null,
+            appDisplayName: "Gmail",
+            risk: "write",
+            previewMarkdown: "Send email",
+            argumentsSummaryJson: "{}",
+            argumentsHash: "hash",
+            expiresAt: null,
+          },
+        },
+      },
+    ]);
+
+    await db.insert(issueComments).values([
+      {
+        companyId,
+        issueId: postCommentReviewId,
+        authorUserId: "board-user",
+        body: "Looks good, go ahead and merge",
+        createdAt: commentAt,
+      },
+      {
+        companyId,
+        issueId: governedPostCommentReviewId,
+        authorUserId: "board-user",
+        body: "Following up in thread",
+        createdAt: commentAt,
+      },
+    ]);
+
+    const reviewIds = [dismissedReviewId, postCommentReviewId, activeReviewId, governedPostCommentReviewId];
+    const standalone = await svc.listReviewAttention(
+      companyId,
+      reviewIds.map((id) => ({ id, companyId, status: "in_review" as const })),
+    );
+    expect(standalone.get(dismissedReviewId)?.state).toBe("stalled");
+    expect(standalone.get(postCommentReviewId)?.state).toBe("stalled");
+    expect(standalone.get(activeReviewId)?.state).toBe("covered");
+    expect(standalone.get(governedPostCommentReviewId)?.state).toBe("covered");
+
+    const lanes = await loadAttentionSourceLanes({
+      readDb: db,
+      companyId,
+      readCondition: sql`true`,
+      dismissals: new Map(),
+      timing: createAttentionReadTiming(),
+      summaryOnly: true,
+      countsOnly: false,
+      includeQueues: false,
+      includeApprovals: true,
+      includeAllSources: true,
+      includeJoins: false,
+      openDecisionLimit: 50,
+    });
+    const preloaded = await svc.listReviewAttention(companyId, lanes.pre.reviewRows, db, {
+      preloaded: {
+        reviewIssues: lanes.pre.reviewRows.map((row) => ({
+          ...row,
+          conversationAgentId: null,
+          conversationUserId: null,
+          conversationState: null,
+          externalConversationState: null,
+        })),
+        agents: lanes.pre.preloadedAgents,
+        activeRecoveryActions: lanes.pre.activeRecoveryActionFacts,
+        pendingOrRevisionApprovals: lanes.pre.pendingOrRevisionApprovalFacts,
+        pendingInteractions: lanes.pre.pendingInteractionFacts,
+      },
+    });
+    expect(preloaded).toEqual(standalone);
   });
 });
