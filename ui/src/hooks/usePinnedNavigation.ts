@@ -36,18 +36,44 @@ export function readLegacyPinnedNavigation(companyId: string, userId: string): s
   } catch { return null; }
 }
 
-async function loadPinnedNavigation(companyId: string, userId: string): Promise<CachedPinnedNavigation> {
+/** Pin writes for one person in one company, in the order they started. */
+const writeQueues = new Map<string, Promise<unknown>>();
+
+/** Runs `write` after every earlier pin write in `scope` has finished. */
+function inOrder<T>(scope: string, write: () => Promise<T>): Promise<T> {
+  const next = (writeQueues.get(scope) ?? Promise.resolve()).catch(() => undefined).then(write);
+  writeQueues.set(scope, next);
+  next.catch(() => undefined).finally(() => {
+    if (writeQueues.get(scope) === next) writeQueues.delete(scope);
+  });
+  return next;
+}
+
+async function loadPinnedNavigation(
+  companyId: string,
+  userId: string,
+  scope: string,
+  signal: AbortSignal,
+): Promise<CachedPinnedNavigation> {
   const saved = await sidebarPreferencesApi.getPinnedNavigation(companyId);
   if (saved.pins !== null) return saved;
   // A browser that kept pins locally saves them once, so every client sees them.
   const legacy = readLegacyPinnedNavigation(companyId, userId);
   if (legacy === null) return saved;
-  try {
-    return await sidebarPreferencesApi.updatePinnedNavigation(companyId, { pins: legacy });
-  } catch {
-    // Keep showing this browser's pins, and tell the person the save failed.
-    return { pins: legacy, updatedAt: null, unsaved: true };
-  }
+  // Queue this write with the person's pin changes, so it cannot land after a newer one.
+  return inOrder(scope, async () => {
+    // A pin change cancels this read; its list wins.
+    if (signal.aborted) return saved;
+    // A pin change here or on another client may have saved pins since the read above.
+    const latest = await sidebarPreferencesApi.getPinnedNavigation(companyId);
+    if (latest.pins !== null || signal.aborted) return latest;
+    try {
+      return await sidebarPreferencesApi.updatePinnedNavigation(companyId, { pins: legacy });
+    } catch {
+      // Keep showing this browser's pins, and tell the person the save failed.
+      return { pins: legacy, updatedAt: null, unsaved: true };
+    }
+  });
 }
 
 function pinsOf(preference: SidebarPinnedNavigationPreference | undefined): readonly string[] {
@@ -70,7 +96,7 @@ export function usePinnedNavigation(companyId: string | null | undefined, userId
   const scopeId = queryKey.join(":");
   const query = useQuery({
     queryKey,
-    queryFn: () => loadPinnedNavigation(companyId!, userId!),
+    queryFn: ({ signal }) => loadPinnedNavigation(companyId!, userId!, scopeId, signal),
     enabled,
     staleTime: 30_000,
   });
@@ -80,7 +106,7 @@ export function usePinnedNavigation(companyId: string | null | undefined, userId
     mutationKey: queryKey,
     // Saves run one at a time, in order, so the last change wins.
     scope: { id: scopeId },
-    mutationFn: (pins: string[]) => sidebarPreferencesApi.updatePinnedNavigation(companyId!, { pins }),
+    mutationFn: (pins: string[]) => inOrder(scopeId, () => sidebarPreferencesApi.updatePinnedNavigation(companyId!, { pins })),
     onMutate: () => setFailure(null),
     onError: () => setFailure({ scope: scopeId, message: SAVE_FAILED }),
     // After the last queued save, read the server's list. This repairs a failed

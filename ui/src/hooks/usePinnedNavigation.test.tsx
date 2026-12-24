@@ -174,6 +174,58 @@ describe("usePinnedNavigation", () => {
     await view.unmount();
   });
 
+  it("does not let a retried save of this browser's pins replace a newer pin change", async () => {
+    let server: { pins: string[] | null; updatedAt: Date | null } = { pins: null, updatedAt: null };
+    api.getPinnedNavigation.mockImplementation(() => Promise.resolve(server));
+    localStorage.setItem(legacyPinnedNavigationStorageKey(USER), JSON.stringify(["/skills"]));
+    const pendingWrites: Array<() => void> = [];
+    api.updatePinnedNavigation.mockRejectedValueOnce(new Error("offline"));
+    const view = mount(client);
+    await view.render(); await flush();
+    expect(view.ref.current!.error).toMatch(/other devices don’t show them/);
+    // Each write reaches the server only when the test lets it finish.
+    api.updatePinnedNavigation.mockImplementation((_company: string, data: { pins: string[] }) =>
+      new Promise(resolve => pendingWrites.push(() => {
+        server = { pins: data.pins, updatedAt: new Date(2_000) };
+        resolve(server);
+      })));
+    await act(async () => { view.ref.current!.retry!(); });
+    await flush();
+    expect(pendingWrites).toHaveLength(1);
+    await act(async () => { view.ref.current!.toggle("/routines"); });
+    await flush();
+    // The newest write that has started finishes first.
+    while (pendingWrites.length > 0) {
+      await act(async () => { pendingWrites.pop()!(); });
+      await flush();
+    }
+    expect(server.pins).toEqual(["/skills", "/routines"]);
+    expect(view.ref.current!.pins).toEqual(["/skills", "/routines"]);
+    await view.unmount();
+  });
+
+  it("does not save this browser's pins over a pin change that saved while the read ran", async () => {
+    let server: { pins: string[] | null; updatedAt: Date | null } = { pins: ["/apps"], updatedAt: null };
+    api.getPinnedNavigation.mockImplementation(() => Promise.resolve(server));
+    localStorage.setItem(legacyPinnedNavigationStorageKey(USER), JSON.stringify(["/skills"]));
+    const view = mount(client);
+    await view.render(); await flush();
+    let finishSave: () => void = () => {};
+    api.updatePinnedNavigation.mockImplementation((_company: string, data: { pins: string[] }) =>
+      new Promise(resolve => { finishSave = () => { server = { pins: data.pins, updatedAt: new Date(2_000) }; resolve(server); }; }));
+    await act(async () => { view.ref.current!.toggle("/routines"); });
+    // Another read starts while the save runs and sees the server before the save.
+    api.getPinnedNavigation.mockResolvedValueOnce({ pins: null, updatedAt: null });
+    await act(async () => { void client.refetchQueries({ queryKey: queryKeys.sidebarPreferences.pinnedNavigation(COMPANY, USER) }); });
+    await flush();
+    await act(async () => { finishSave(); });
+    await flush();
+    expect(api.updatePinnedNavigation).toHaveBeenCalledTimes(1);
+    expect(server.pins).toEqual(["/apps", "/routines"]);
+    expect(view.ref.current!.pins).toEqual(["/apps", "/routines"]);
+    await view.unmount();
+  });
+
   it("does not let a person pin before the saved list loads", async () => {
     api.getPinnedNavigation.mockReturnValue(new Promise(() => {}));
     const view = mount(client);
