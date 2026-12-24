@@ -3984,7 +3984,16 @@ export class PaperclipRunnerToolAuthority {
     // Use the shared title receipt so native and HTTP retries have the same
     // identity and cannot overwrite a later user edit when switching surfaces.
     const receipt = await this.db.transaction(async (tx) => {
-      await this.#lockAuthorizedMutationContext(tx as unknown as Db);
+      const context = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
+      if (!receiptOnly) {
+        await assertLowTrustTaskWriteAllowed(
+          tx as unknown as Db,
+          this.binding.companyId,
+          context.issue,
+          { type: "agent", agentId: this.binding.agentId, runId: this.binding.runId },
+          { lockForUpdate: true },
+        );
+      }
       const actor = {
         actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId, runId: this.binding.runId,
       } as const;
@@ -4015,6 +4024,12 @@ export class PaperclipRunnerToolAuthority {
         eq(issues.id, targetId), eq(issues.companyId, this.binding.companyId),
       )).for("update", { noWait: true });
       if (!target) throw notFound("Task not found");
+      await assertLowTrustTaskWriteAllowed(
+        tx,
+        this.binding.companyId,
+        target,
+        { type: "agent", agentId: this.binding.agentId, runId: this.binding.runId },
+      );
       const actor = this.#privacyActor(context.run);
       const access = authorizationService(tx);
       for (const action of ["issue:read", "issue:mutate"] as const) {

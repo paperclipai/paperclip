@@ -54,6 +54,7 @@ import { loadBatchHydratedRelations } from "./records-batch-hydrate-loaders.js";
 import { appendRecordChangeInTx } from "./records-history.js";
 import { LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
 import {
+  isLowTrustRecordActor,
   redactQuarantinedCompanyRecord,
   redactQuarantinedCompanyRecordDetail,
   resolveRecordWriteSourceTrust,
@@ -772,6 +773,7 @@ export async function linkIssuesToRecordInTx(params: {
         companyId,
         { id: issue.id, companyId: issue.companyId },
         toAuthorizationActorForRecords(actor, companyId),
+        { forceLowTrustWriter: isLowTrustRecordActor(actor) },
       );
     }
     const relationship = item.relationship ?? "related";
@@ -934,6 +936,7 @@ export async function unlinkIssueFromRecordInTx(params: {
       companyId,
       { id: issue.id, companyId: issue.companyId },
       toAuthorizationActorForRecords(actor, companyId),
+      { forceLowTrustWriter: isLowTrustRecordActor(actor) },
     );
   }
   const deleted = await tx

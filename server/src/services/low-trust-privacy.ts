@@ -483,10 +483,12 @@ export async function assertLowTrustTaskWriteAllowed(
   companyId: string,
   issue: LowTrustIssueTarget,
   actor: LowTrustPrivacyActor | null | undefined,
-  options?: { lockForUpdate?: boolean },
+  options?: { lockForUpdate?: boolean; forceLowTrustWriter?: boolean },
 ): Promise<void> {
-  const isLowTrust = await isActorLowTrustReview(db, companyId, actor, { issue });
-  if (!isLowTrust) return;
+  if (!options?.forceLowTrustWriter && (!actor || actor.type !== "agent" || !actor.agentId)) {
+    return;
+  }
+  if (typeof db?.select !== "function") return;
 
   const liveQuery = db
     .select({
@@ -507,6 +509,11 @@ export async function assertLowTrustTaskWriteAllowed(
   const [liveIssue] = options?.lockForUpdate ? await liveQuery.for("update") : await liveQuery;
 
   if (!liveIssue) return;
+
+  if (!options?.forceLowTrustWriter) {
+    const isLowTrust = await isActorLowTrustReview(db, companyId, actor, { issue: liveIssue });
+    if (!isLowTrust) return;
+  }
 
   // If the acting agent is a standard-trust agent running under a contained
   // issue/project/run `low_trust_review` policy, exclude the acting agent itself
