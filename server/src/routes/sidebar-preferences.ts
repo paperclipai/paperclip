@@ -1,6 +1,11 @@
 import { Router, type Request, type Response } from "express";
 import type { Db } from "@paperclipai/db";
-import { upsertSidebarOrderPreferenceSchema } from "@paperclipai/shared";
+import {
+  isSidebarPinKeyForCompany,
+  upsertSidebarOrderPreferenceSchema,
+  upsertSidebarPinnedNavigationSchema,
+} from "@paperclipai/shared";
+import { unprocessable } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { logActivity, sidebarPreferenceService } from "../services/index.js";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
@@ -62,6 +67,49 @@ export function sidebarPreferenceRoutes(db: Db) {
         details: {
           userId,
           orderedIds: result.orderedIds,
+        },
+      });
+      res.json(result);
+    },
+  );
+
+  router.get("/companies/:companyId/sidebar-preferences/me/pins", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const userId = requireBoardUserId(req, res);
+    if (!userId) return;
+    res.json(await svc.getPinnedNavigation(companyId, userId));
+  });
+
+  router.put(
+    "/companies/:companyId/sidebar-preferences/me/pins",
+    validate(upsertSidebarPinnedNavigationSchema),
+    async (req, res) => {
+      const companyId = req.params.companyId as string;
+      assertCompanyAccess(req, companyId);
+      const userId = requireBoardUserId(req, res);
+      if (!userId) return;
+      const pins = req.body.pins as string[];
+      const foreign = pins.filter((key) => !isSidebarPinKeyForCompany(key, companyId));
+      if (foreign.length > 0) {
+        throw unprocessable("Pins must be routes or records of this company", { invalidPins: foreign.slice(0, 10) });
+      }
+
+      const result = await svc.upsertPinnedNavigation(companyId, userId, pins);
+      const actor = getActorInfo(req);
+      await logActivity(db, {
+        companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "sidebar_preferences.pinned_navigation_updated",
+        entityType: "company",
+        entityId: companyId,
+        details: {
+          userId,
+          pinCount: result.pins?.length ?? 0,
         },
       });
       res.json(result);

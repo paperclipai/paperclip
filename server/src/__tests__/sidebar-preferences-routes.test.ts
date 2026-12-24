@@ -7,6 +7,8 @@ const mockSidebarPreferenceService = vi.hoisted(() => ({
   upsertCompanyOrder: vi.fn(),
   getProjectOrder: vi.fn(),
   upsertProjectOrder: vi.fn(),
+  getPinnedNavigation: vi.fn(),
+  upsertPinnedNavigation: vi.fn(),
 }));
 const mockLogActivity = vi.hoisted(() => vi.fn());
 
@@ -61,6 +63,10 @@ describe("sidebar preference routes", () => {
       orderedIds: ORDERED_IDS,
       updatedAt: null,
     });
+    mockSidebarPreferenceService.getPinnedNavigation.mockResolvedValue({ pins: null, updatedAt: null });
+    mockSidebarPreferenceService.upsertPinnedNavigation.mockImplementation(
+      async (_companyId: string, _userId: string, pins: string[]) => ({ pins, updatedAt: null }),
+    );
   });
 
   it("returns company rail order for board users", async () => {
@@ -170,5 +176,81 @@ describe("sidebar preference routes", () => {
 
     expect(res.status).toBe(403);
     expect(mockSidebarPreferenceService.getCompanyOrder).not.toHaveBeenCalled();
+  });
+
+  const BOARD_USER = {
+    type: "board",
+    userId: "user-1",
+    source: "session",
+    isInstanceAdmin: false,
+    companyIds: ["company-1"],
+  };
+  const PINS = ["/apps", "agent-chat:company-1:agent-1", "task:company-1:task-1"];
+
+  it("returns the caller's saved sidebar pins for a company", async () => {
+    const app = await createApp(BOARD_USER);
+
+    const res = await request(app).get("/api/companies/company-1/sidebar-preferences/me/pins");
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ pins: null, updatedAt: null });
+    expect(mockSidebarPreferenceService.getPinnedNavigation).toHaveBeenCalledWith("company-1", "user-1");
+  });
+
+  it("saves sidebar pins for the caller and logs the change for live sync", async () => {
+    const app = await createApp(BOARD_USER);
+
+    const res = await request(app)
+      .put("/api/companies/company-1/sidebar-preferences/me/pins")
+      .send({ pins: PINS });
+
+    expect(res.status).toBe(200);
+    expect(res.body.pins).toEqual(PINS);
+    expect(mockSidebarPreferenceService.upsertPinnedNavigation).toHaveBeenCalledWith("company-1", "user-1", PINS);
+    expect(mockLogActivity).toHaveBeenCalledWith(
+      {} as never,
+      expect.objectContaining({
+        companyId: "company-1",
+        action: "sidebar_preferences.pinned_navigation_updated",
+        details: { userId: "user-1", pinCount: 3 },
+      }),
+    );
+  });
+
+  it("rejects pins that name another company's records", async () => {
+    const app = await createApp(BOARD_USER);
+
+    const res = await request(app)
+      .put("/api/companies/company-1/sidebar-preferences/me/pins")
+      .send({ pins: ["/apps", "task:company-2:task-1"] });
+
+    expect(res.status).toBe(422);
+    expect(mockSidebarPreferenceService.upsertPinnedNavigation).not.toHaveBeenCalled();
+    expect(mockLogActivity).not.toHaveBeenCalled();
+  });
+
+  it("rejects pin reads and writes without company access", async () => {
+    const app = await createApp({ ...BOARD_USER, companyIds: ["company-2"] });
+
+    const read = await request(app).get("/api/companies/company-1/sidebar-preferences/me/pins");
+    const write = await request(app)
+      .put("/api/companies/company-1/sidebar-preferences/me/pins")
+      .send({ pins: ["/apps"] });
+
+    expect(read.status).toBe(403);
+    expect(write.status).toBe(403);
+    expect(mockSidebarPreferenceService.getPinnedNavigation).not.toHaveBeenCalled();
+    expect(mockSidebarPreferenceService.upsertPinnedNavigation).not.toHaveBeenCalled();
+  });
+
+  it("rejects malformed pin lists", async () => {
+    const app = await createApp(BOARD_USER);
+
+    const res = await request(app)
+      .put("/api/companies/company-1/sidebar-preferences/me/pins")
+      .send({ pins: [""] });
+
+    expect(res.status).toBe(400);
+    expect(mockSidebarPreferenceService.upsertPinnedNavigation).not.toHaveBeenCalled();
   });
 });

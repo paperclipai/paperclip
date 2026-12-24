@@ -197,6 +197,7 @@ import {
   adjustCostSchema,
   // Sidebar
   upsertSidebarOrderPreferenceSchema,
+  upsertSidebarPinnedNavigationSchema,
   recordRecentTaskSchema,
   importRecentTasksSchema,
   // Announcements
@@ -7749,6 +7750,27 @@ registry.registerPath({
     body: jsonBody(upsertSidebarOrderPreferenceSchema),
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/sidebar-preferences/me/pins",
+  tags: ["sidebar"],
+  summary: "Get your ordered sidebar pins for a company (pins is null until first saved)",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/sidebar-preferences/me/pins",
+  tags: ["sidebar"],
+  summary: "Replace your ordered sidebar pins for a company",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    body: jsonBody(upsertSidebarPinnedNavigationSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 422: r.unprocessable },
 });
 
 registry.registerPath({

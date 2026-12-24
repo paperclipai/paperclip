@@ -2,7 +2,7 @@
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { notifyManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue, IssueSummary, Project } from "@paperclipai/shared";
@@ -12,10 +12,13 @@ import type { RecentTaskEntry } from "@/lib/recent-tasks";
 import { CoordinatorSidebar } from "./CoordinatorSidebar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+// Pins live in the query cache; render cache writes inside each synchronous act().
+notifyManager.setScheduler((callback) => callback());
 
 const COMPANY_ID = "company-1";
 const USER_ID = "user-1";
-const PIN_STORAGE_KEY = `paperclip.coordinator.pinned-nav.v1:${encodeURIComponent(USER_ID)}`;
+let seededPins: string[] | null = null;
+function seedPins(pins: string[]) { seededPins = pins; }
 
 const mockAgents: Agent[] = [
   {
@@ -182,6 +185,15 @@ vi.mock("@/context/CompanyContext", () => ({
   }),
 }));
 
+const mockUpdatePinnedNavigation = vi.fn((_companyId: string, data: { pins: string[] }) =>
+  Promise.resolve({ pins: data.pins, updatedAt: null }));
+vi.mock("@/api/sidebarPreferences", () => ({
+  sidebarPreferencesApi: {
+    getPinnedNavigation: () => Promise.resolve({ pins: seededPins, updatedAt: null }),
+    updatePinnedNavigation: (companyId: string, data: { pins: string[] }) => mockUpdatePinnedNavigation(companyId, data),
+  },
+}));
+
 vi.mock("@/context/DialogContext", () => ({
   useDialogActions: () => ({ openNewIssue: vi.fn() }),
 }));
@@ -258,6 +270,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     container = document.createElement("div");
     document.body.appendChild(container);
     localStorage.clear();
+    seededPins = null;
     mockHasMoreRecents = false;
   });
 
@@ -281,6 +294,8 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     });
     queryClient.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), mockProjects);
     queryClient.setQueryData(queryKeys.instance.experimentalSettings, experimentalSettings);
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: USER_ID } });
+    queryClient.setQueryData(queryKeys.sidebarPreferences.pinnedNavigation(COMPANY_ID, USER_ID), { pins: seededPins, updatedAt: null });
     root = createRoot(container);
     act(() => {
       root!.render(
@@ -303,7 +318,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
 
   it("scrolls pinned shortcuts and Recents together, keeps primary destinations outside the viewport, and paginates at its end", () => {
     mockHasMoreRecents = true;
-    localStorage.setItem(PIN_STORAGE_KEY, JSON.stringify([`agent-chat:${COMPANY_ID}:agent-codie`]));
+    seedPins([`agent-chat:${COMPANY_ID}:agent-codie`]);
     renderSidebar("/PAP/decisions");
 
     const scroll = container.querySelector<HTMLDivElement>('[role="region"][aria-label="Sidebar shortcuts and recents"]')!;
@@ -340,14 +355,12 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
   });
 
   it("omits pinned agents, tasks, and projects from Recents and updates when pinning or unpinning", () => {
-    localStorage.setItem(
-      PIN_STORAGE_KEY,
-      JSON.stringify([
+    seedPins([
         `agent-chat:${COMPANY_ID}:agent-codie`,
         `agent-chat:${COMPANY_ID}:agent-mayer`,
         `task:${COMPANY_ID}:${TASK_PINNED_ID}`,
         `project:${COMPANY_ID}:proj-alpha`,
-      ]),
+      ],
     );
 
     renderSidebar("/PAP/projects/alpha");
@@ -382,15 +395,13 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
   });
 
   it("hides the Recents section when every recent item is pinned", () => {
-    localStorage.setItem(
-      PIN_STORAGE_KEY,
-      JSON.stringify([
+    seedPins([
         `agent-chat:${COMPANY_ID}:agent-codie`,
         `agent-chat:${COMPANY_ID}:agent-mayer`,
         `agent-chat:${COMPANY_ID}:agent-speko`,
         `task:${COMPANY_ID}:${TASK_PINNED_ID}`,
         `task:${COMPANY_ID}:${TASK_UNPINNED_ID}`,
-      ]),
+      ],
     );
 
     renderSidebar("/PAP/issues");
@@ -399,7 +410,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
   });
 
   it("hides Databases from More and Pinned navigation when enableRecords is disabled", () => {
-    localStorage.setItem(PIN_STORAGE_KEY, JSON.stringify(["/records"]));
+    seedPins(["/records"]);
 
     renderSidebar("/PAP/issues", { enableRecords: false });
 
@@ -439,9 +450,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
   });
 
   it("omits pinned destinations from More, collapses empty separator groups, and restores items when unpinned", () => {
-    localStorage.setItem(
-      PIN_STORAGE_KEY,
-      JSON.stringify(["/routines", "/artifacts", "/agents/all", "/skills", "/apps"]),
+    seedPins(["/routines", "/artifacts", "/agents/all", "/skills", "/apps"],
     );
 
     renderSidebar("/PAP/issues", { enableRecords: true });
@@ -480,9 +489,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
   });
 
   it("closes and hides More when pinning the last destination from an open menu, moves focus to the pinned link, and restores More closed on unpin", () => {
-    localStorage.setItem(
-      PIN_STORAGE_KEY,
-      JSON.stringify([
+    seedPins([
         "/search",
         "/dashboard",
         "/projects",
@@ -493,7 +500,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
         "/skills",
         "/apps",
         "/activity",
-      ]),
+      ],
     );
 
     renderSidebar("/PAP/issues", { enableRecords: true });

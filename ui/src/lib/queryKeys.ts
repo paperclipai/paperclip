@@ -673,6 +673,8 @@ export const queryKeys = {
       ["sidebar-preferences", "company-order", userId] as const,
     projectOrder: (companyId: string, userId: string) =>
       ["sidebar-preferences", "project-order", companyId, userId] as const,
+    pinnedNavigation: (companyId: string, userId: string) =>
+      ["sidebar-preferences", "pinned-navigation", companyId, userId] as const,
   },
   recentTasks: {
     all: (companyId: string) => ["recent-tasks", companyId] as const,
