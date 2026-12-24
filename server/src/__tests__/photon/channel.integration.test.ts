@@ -2625,32 +2625,67 @@ describe("iMessage Photon channel control plane", () => {
   }, 30_000);
   it("stops an in-flight Photon receiver catch-up checkpoint cleanly during service shutdown", async () => {
     const t = await setup();
-    let releaseCatchUp!: () => void;
-    let catchUpEntered!: () => void;
-    const catchUpReady = new Promise<void>((resolve) => {
-      catchUpEntered = resolve;
+    let releaseCheckpoint!: () => void;
+    let checkpointEntered!: () => void;
+    let runtimeShutdownEntered!: () => void;
+    let checkpointCalls = 0;
+    let restartedRuntime: ChatSdkRuntime | undefined;
+    const checkpointReady = new Promise<void>((resolve) => {
+      checkpointEntered = resolve;
     });
-    const catchUpGate = new Promise<void>((resolve) => {
-      releaseCatchUp = resolve;
+    const checkpointGate = new Promise<void>((resolve) => {
+      releaseCheckpoint = resolve;
     });
-    vi.spyOn(PhotonChatAdapter.prototype, "recoveryStream").mockImplementation(
-      () =>
-        new TypedEventStream(
-          (async function* () {
-            catchUpEntered();
-            await catchUpGate;
-            yield { type: "catchup.complete", headSequence: 0 } as const;
-          })(),
-          async () => {
-            releaseCatchUp();
+    const runtimeShutdownReady = new Promise<void>((resolve) => {
+      runtimeShutdownEntered = resolve;
+    });
+    let checkpointRejected = false;
+    const originalReplace = ChatSdkRuntime.prototype.replaceEndpoint;
+    vi.spyOn(ChatSdkRuntime.prototype, "replaceEndpoint").mockImplementation(function (this: ChatSdkRuntime, opts) {
+      restartedRuntime = this;
+      const originalCheckpoint = opts.callbacks.onPhotonCheckpoint!;
+      return originalReplace.call(this, {
+        ...opts,
+        callbacks: {
+          ...opts.callbacks,
+          onPhotonCheckpoint: async (sequence) => {
+            checkpointCalls += 1;
+            checkpointEntered();
+            await checkpointGate;
+            try {
+              return await originalCheckpoint(sequence);
+            } catch (error) {
+              checkpointRejected = true;
+              throw error;
+            }
           },
-        ),
-    );
-    const restarted = await t.restart();
-    await catchUpReady;
-    const shutdownPromise = restarted.shutdown();
-    releaseCatchUp();
-    await expect(shutdownPromise).resolves.toBeUndefined();
-    expect((await t.service.get(t.endpoint.id)).status).not.toBe("attention");
+        },
+      });
+    });
+    const originalShutdown = ChatSdkRuntime.prototype.shutdown;
+    vi.spyOn(ChatSdkRuntime.prototype, "shutdown").mockImplementation(function (this: ChatSdkRuntime) {
+      if (this === restartedRuntime) runtimeShutdownEntered();
+      return originalShutdown.call(this);
+    });
+    try {
+      const restarted = await t.restart();
+      await checkpointReady;
+      const shutdownPromise = restarted.shutdown();
+      await runtimeShutdownReady;
+      releaseCheckpoint();
+      await expect(shutdownPromise).resolves.toBeUndefined();
+      expect(checkpointCalls).toBe(1);
+      expect(checkpointRejected).toBe(true);
+      expect((await t.service.get(t.endpoint.id)).status).not.toBe("attention");
+      const key = `photon:${createHash("sha256").update("checkpoint").digest("hex")}`;
+      expect(
+        await db
+          .select({ value: chatSdkState.value })
+          .from(chatSdkState)
+          .where(and(eq(chatSdkState.endpointId, t.endpoint.id), eq(chatSdkState.stateKey, key))),
+      ).toEqual([]);
+    } finally {
+      releaseCheckpoint();
+    }
   }, 30_000);
 });
