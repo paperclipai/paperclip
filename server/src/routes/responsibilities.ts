@@ -176,7 +176,10 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     if (!(reporting && agentMayReportFor(req, row.ownerUserId) && row.status === "active")) {
       const recordsEnabled = (await settings.getExperimental()).enableRecords === true;
       const isTeamOrRestricted = Boolean(row.ownerTeamId) || row.accessMode === "restricted";
-      if (isBreakGlassRequested(req.query as Record<string, unknown>)) {
+      if (
+        (req.method === "GET" || req.method === "HEAD") &&
+        isBreakGlassRequested(req.query as Record<string, unknown>)
+      ) {
         await authorizeAndAuditTeamBreakGlass(db, {
           companyId: row.companyId,
           teamId: row.ownerTeamId ?? null,

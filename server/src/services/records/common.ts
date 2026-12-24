@@ -1127,6 +1127,8 @@ export async function assertDatabasePermission(
 
     const directEffective = evaluateLowTrustRecordDatabasePermissions(actor!, rows, {
       accessMode: "restricted",
+      createdByUserId: effectiveDatabase.createdByUserId,
+      ownerTeamId: effectiveDatabase.ownerTeamId,
       hasStandardTrustReaders: false,
     });
     const hasStandardTrustReaders = await hasStandardTrustAgentReaderOnDatabase(
@@ -1137,6 +1139,8 @@ export async function assertDatabasePermission(
     );
     const effective = evaluateLowTrustRecordDatabasePermissions(actor!, rows, {
       accessMode: effectiveDatabase.accessMode,
+      createdByUserId: effectiveDatabase.createdByUserId,
+      ownerTeamId: effectiveDatabase.ownerTeamId,
       hasStandardTrustReaders,
     });
     if (!effective[action]) {
