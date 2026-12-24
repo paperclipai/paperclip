@@ -1869,27 +1869,35 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           mentionRows.map((row) => row.authorUserId)
             .filter((id): id is string => typeof id === "string" && id.length > 0),
         )];
-        const mentionAuthorLabels = mentionAuthorIds.length > 0
-          ? await resolveUserDisplayLabels(readDb, mentionAuthorIds)
-          : new Map<string, string>();
         const mentionIssueIds = [...new Set(mentionRows.map((row) => row.issueId))];
+        // Both reads need only the mention rows: start them in one wave. A label lookup failure
+        // still fails the read; a redactor failure skips the mention source, as before.
+        const mentionLabels = mentionAuthorIds.length > 0
+          ? resolveUserDisplayLabels(readDb, mentionAuthorIds)
+          : Promise.resolve(new Map<string, string>());
+        const mentionRedactor = (async () => mentionIssueIds.length > 0
+          ? createRunSecretRedactionRegistry(db).prepareRedactorForIssues(companyId, mentionIssueIds)
+          : (issueId: string, value: string) => value)();
+        const [mentionLabelsResult, mentionRedactorResult] = await Promise.allSettled([mentionLabels, mentionRedactor]);
+        if (mentionLabelsResult.status === "rejected") throw mentionLabelsResult.reason;
         let mentionInputs: ReturnType<typeof buildMentionAttentionItems> = [];
-        try {
-          const redactMentionComment = mentionIssueIds.length > 0
-            ? await createRunSecretRedactionRegistry(db).prepareRedactorForIssues(companyId, mentionIssueIds)
-            : (issueId: string, value: string) => value;
-          mentionInputs = buildMentionAttentionItems({
-            companyId,
-            prefix,
-            userId: mentionUserId,
-            comments: mentionRows.map((row) => ({
-              ...row,
-              body: redactMentionComment(row.issueId, row.body),
-              authorUserLabel: row.authorUserId ? mentionAuthorLabels.get(row.authorUserId) ?? null : null,
-            })),
-          });
-        } catch {
-          mentionInputs = [];
+        if (mentionRedactorResult.status === "fulfilled") {
+          const mentionAuthorLabels = mentionLabelsResult.value;
+          const redactMentionComment = mentionRedactorResult.value;
+          try {
+            mentionInputs = buildMentionAttentionItems({
+              companyId,
+              prefix,
+              userId: mentionUserId,
+              comments: mentionRows.map((row) => ({
+                ...row,
+                body: redactMentionComment(row.issueId, row.body),
+                authorUserLabel: row.authorUserId ? mentionAuthorLabels.get(row.authorUserId) ?? null : null,
+              })),
+            });
+          } catch {
+            mentionInputs = [];
+          }
         }
         for (const input of mentionInputs) {
           const item = createItem(input);
