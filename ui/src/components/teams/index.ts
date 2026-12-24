@@ -12,6 +12,11 @@ export {
   type TeamProfileTask,
   type TeamProfileViewProps,
 } from "./TeamProfileView";
+export {
+  AgentOverviewTeamsRow,
+  AgentPermissionsTeamsSection,
+  UserProfileTeamsRow,
+} from "./PrincipalTeamMemberships";
 export { TeamsSettingsPage, type TeamsSettingsPageProps } from "./TeamsSettingsPage";
 export { TeamDetailPanel, type TeamDetailPanelProps } from "./TeamDetailPanel";
 export { CreateEditTeamDialog, type CreateEditTeamDialogProps } from "./CreateEditTeamDialog";

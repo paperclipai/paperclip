@@ -14,9 +14,19 @@ export type TeamProfileProposalTeamId =
 export type TeamProfileProposalAgentId =
   | "agent-deal-desk"
   | "agent-pipeline-analyst"
-  | "agent-inbound-email";
+  | "agent-inbound-email"
+  | "agent-ticket-classifier"
+  | "agent-webhook-intake"
+  | "agent-onboarding-coord";
 
-export type TeamProfileProposalHumanId = "user-elena" | "user-priya" | "user-claire";
+export type TeamProfileProposalHumanId =
+  | "user-elena"
+  | "user-diego"
+  | "user-hannah"
+  | "user-marcus"
+  | "user-priya"
+  | "user-claire"
+  | "user-david";
 
 export const TEAM_DESCRIPTIONS: Record<TeamProfileProposalTeamId, string> = {
   "team-sales":
@@ -201,6 +211,86 @@ export const AGENTS_BY_ID: Record<TeamProfileProposalAgentId, AgentProfileFixtur
         role: "member",
         defaultVisibility: "team_private",
         isLowTrustPod: true,
+      },
+    ],
+  },
+  "agent-ticket-classifier": {
+    id: "agent-ticket-classifier",
+    name: "Support Ticket Classifier",
+    harness: "Claude Code",
+    title: "Inbound Queue Triage",
+    createdBy: "Priya Nair",
+    createdAt: "Oct 4, 2026",
+    reportsTo: { id: "agent-support-lead", name: "Support Lead" },
+    skills: ["ticket-routing", "priority-scoring"],
+    activityWeek: "94",
+    runsWeek: "51",
+    failedRuns: "0 failed in the last 2 days",
+    costsMtd: "$168",
+    budgetUsed: "28%",
+    budgetHint: "of $600 this month",
+    isLowTrust: true,
+    teams: [
+      {
+        id: "team-external-triage",
+        name: "External Triage Pod",
+        slug: "external-triage-pod",
+        role: "member",
+        defaultVisibility: "team_private",
+        isLowTrustPod: true,
+      },
+    ],
+  },
+  "agent-webhook-intake": {
+    id: "agent-webhook-intake",
+    name: "Webhook Intake Bot",
+    harness: "Codex",
+    title: "External Event Intake",
+    createdBy: "Priya Nair",
+    createdAt: "Oct 12, 2026",
+    reportsTo: { id: "agent-support-lead", name: "Support Lead" },
+    skills: ["webhook-verify", "ticket-routing"],
+    activityWeek: "76",
+    runsWeek: "39",
+    failedRuns: "0 failed in the last 2 days",
+    costsMtd: "$112",
+    budgetUsed: "19%",
+    budgetHint: "of $600 this month",
+    isLowTrust: true,
+    teams: [
+      {
+        id: "team-external-triage",
+        name: "External Triage Pod",
+        slug: "external-triage-pod",
+        role: "member",
+        defaultVisibility: "team_private",
+        isLowTrustPod: true,
+      },
+    ],
+  },
+  "agent-onboarding-coord": {
+    id: "agent-onboarding-coord",
+    name: "Onboarding Coordinator",
+    harness: "Claude Code",
+    title: "People Operations Assistant",
+    createdBy: "Claire Bennett",
+    createdAt: "Aug 28, 2026",
+    reportsTo: { id: "agent-people-director", name: "People Ops Lead" },
+    skills: ["onboarding-checklists", "calendar-coordination"],
+    activityWeek: "31",
+    runsWeek: "12",
+    failedRuns: "0 failed in the last 2 days",
+    costsMtd: "$290",
+    budgetUsed: "36%",
+    budgetHint: "of $800 this month",
+    isLowTrust: false,
+    teams: [
+      {
+        id: "team-people-ops",
+        name: "People Ops",
+        slug: "people-ops",
+        role: "member",
+        defaultVisibility: "team_private",
       },
     ],
   },
@@ -391,6 +481,170 @@ export const HUMANS_BY_ID: Record<TeamProfileProposalHumanId, HumanProfileFixtur
     ],
     recentActivity: [
       { id: "ha-6", action: "updated document", target: "task · PAP-284", created: "2h ago" },
+    ],
+  },
+  "user-diego": {
+    id: "user-diego",
+    name: "Diego Morales",
+    slug: "diego-morales",
+    email: "diego@acme.test",
+    initials: "DM",
+    membershipRole: "member",
+    joinedLabel: "joined Sep 14, 2026",
+    isSelf: false,
+    teams: [
+      {
+        id: "team-sales",
+        name: "Sales",
+        slug: "sales",
+        role: "member",
+        defaultVisibility: "team_private",
+      },
+    ],
+    stats: {
+      allTimeTokens: "1.9M",
+      allTimeSpend: "$510 spent",
+      completed: "38",
+      completionRate: "86% rate",
+      openAssigned: "4",
+      created: "45 created",
+      actions7d: "22",
+      comments7d: "11 comments",
+    },
+    recentTasks: [
+      {
+        id: "ht-7",
+        identifier: "PAP-410",
+        title: "Prepare enterprise security questionnaire responses",
+        status: "in_progress",
+        updated: "3h ago",
+      },
+    ],
+    recentActivity: [
+      { id: "ha-7", action: "commented on task", target: "task · PAP-410", created: "3h ago" },
+    ],
+  },
+  "user-hannah": {
+    id: "user-hannah",
+    name: "Hannah Cho",
+    slug: "hannah-cho",
+    email: "hannah@acme.test",
+    initials: "HC",
+    membershipRole: "member",
+    joinedLabel: "joined Sep 18, 2026",
+    isSelf: false,
+    teams: [
+      {
+        id: "team-sales",
+        name: "Sales",
+        slug: "sales",
+        role: "member",
+        defaultVisibility: "team_private",
+      },
+    ],
+    stats: {
+      allTimeTokens: "1.6M",
+      allTimeSpend: "$420 spent",
+      completed: "44",
+      completionRate: "90% rate",
+      openAssigned: "3",
+      created: "50 created",
+      actions7d: "19",
+      comments7d: "10 comments",
+    },
+    recentTasks: [
+      {
+        id: "ht-8",
+        identifier: "PAP-403",
+        title: "Audit Q4 expansion pipeline handoffs",
+        status: "done",
+        updated: "1d ago",
+      },
+    ],
+    recentActivity: [
+      { id: "ha-8", action: "completed task", target: "task · PAP-403", created: "1d ago" },
+    ],
+  },
+  "user-marcus": {
+    id: "user-marcus",
+    name: "Marcus Vance",
+    slug: "marcus-vance",
+    email: "marcus@acme.test",
+    initials: "MV",
+    membershipRole: "member",
+    joinedLabel: "joined Oct 5, 2026",
+    isSelf: false,
+    teams: [
+      {
+        id: "team-sales",
+        name: "Sales",
+        slug: "sales",
+        role: "member",
+        defaultVisibility: "team_private",
+      },
+    ],
+    stats: {
+      allTimeTokens: "1.2M",
+      allTimeSpend: "$310 spent",
+      completed: "29",
+      completionRate: "85% rate",
+      openAssigned: "2",
+      created: "34 created",
+      actions7d: "14",
+      comments7d: "7 comments",
+    },
+    recentTasks: [
+      {
+        id: "ht-9",
+        identifier: "PAP-391",
+        title: "Prepare Monday pipeline digest slides",
+        status: "todo",
+        updated: "1d ago",
+      },
+    ],
+    recentActivity: [
+      { id: "ha-9", action: "updated task", target: "task · PAP-391", created: "1d ago" },
+    ],
+  },
+  "user-david": {
+    id: "user-david",
+    name: "David Kim",
+    slug: "david-kim",
+    email: "david@acme.test",
+    initials: "DK",
+    membershipRole: "member",
+    joinedLabel: "joined Aug 25, 2026",
+    isSelf: false,
+    teams: [
+      {
+        id: "team-people-ops",
+        name: "People Ops",
+        slug: "people-ops",
+        role: "member",
+        defaultVisibility: "team_private",
+      },
+    ],
+    stats: {
+      allTimeTokens: "980K",
+      allTimeSpend: "$245 spent",
+      completed: "33",
+      completionRate: "92% rate",
+      openAssigned: "1",
+      created: "36 created",
+      actions7d: "11",
+      comments7d: "5 comments",
+    },
+    recentTasks: [
+      {
+        id: "ht-10",
+        identifier: "PAP-279",
+        title: "Coordinate equipment shipments for Q1 hires",
+        status: "done",
+        updated: "2d ago",
+      },
+    ],
+    recentActivity: [
+      { id: "ha-10", action: "completed task", target: "task · PAP-279", created: "2d ago" },
     ],
   },
 };

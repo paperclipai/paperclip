@@ -114,6 +114,7 @@ const CompanySettingsPluginPage = lazy(() => import("./pages/CompanySettingsPlug
 const CompanyAccess = lazy(() => import("./pages/CompanyAccess").then((module) => ({ default: module.CompanyAccess })));
 const CompanyAccessLegacyRoute = lazy(() => import("./pages/CompanyAccess").then((module) => ({ default: module.CompanyAccessLegacyRoute })));
 const CompanyTeams = lazy(() => import("./pages/CompanyTeams").then((module) => ({ default: module.CompanyTeams })));
+const TeamProfile = lazy(() => import("./pages/TeamProfile").then((module) => ({ default: module.TeamProfile })));
 const AdvancedToolsRoute = lazy(() => import("./pages/tools/AdvancedToolsRoute").then((module) => ({ default: module.AdvancedToolsRoute })));
 const ProfileWizardRoute = lazy(() => import("./pages/tools/profiles/ProfileWizardRoute").then((module) => ({ default: module.ProfileWizardRoute })));
 const ProfileDetailRoute = lazy(() => import("./pages/tools/profiles/ProfileDetailRoute").then((module) => ({ default: module.ProfileDetailRoute })));
@@ -186,6 +187,7 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
         <Route path="company/settings/access" element={<CompanyAccessLegacyRoute />} />
       </Route>
       <Route element={<TeamsGate />}>
+        <Route path="teams/:teamId" element={<TeamProfile />} />
         <Route path="company/settings/teams" element={<CompanyTeams />} />
         <Route path="company/settings/teams/:teamId" element={<CompanyTeams />} />
       </Route>

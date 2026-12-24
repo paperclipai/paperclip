@@ -22,6 +22,7 @@ import { IssueStatusBadge } from "@/components/StatusBadge";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { Link } from "@/lib/router";
+import { userProfilePath } from "@/lib/userProfileLinks";
 import { cn, formatCents } from "@/lib/utils";
 import { TeamBadge } from "./TeamBadge";
 import { TeamBreakGlassBanner } from "./TeamBreakGlassDialog";
@@ -122,8 +123,7 @@ function defaultMemberHref(member: TeamMember): string {
   if (member.principalType === "agent") {
     return `/agents/${encodeURIComponent(member.principalId)}/overview`;
   }
-  const slug = member.displayName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-  return `/u/${encodeURIComponent(slug || member.principalId)}`;
+  return userProfilePath({ id: member.principalId });
 }
 
 export function TeamProfileView({

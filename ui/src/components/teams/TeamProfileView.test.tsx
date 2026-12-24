@@ -2,17 +2,40 @@
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  AgentOverviewTeamsRow,
+  AgentPermissionsTeamsSection,
   TeamMembershipList,
   TeamProfileView,
+  UserProfileTeamsRow,
   type TeamMembershipItem,
   type TeamProfileTask,
 } from "./index";
 import type { TeamDetail } from "./types";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const mockUseTeamsEnabled = vi.fn(() => ({
+  enabled: false,
+  loaded: true,
+  error: null,
+  retry: () => {},
+}));
+
+const mockTeamsList = vi.fn();
+
+vi.mock("@/hooks/useTeamsEnabled", () => ({
+  useTeamsEnabled: () => mockUseTeamsEnabled(),
+}));
+
+vi.mock("@/api/teams", () => ({
+  teamsApi: {
+    list: (...args: unknown[]) => mockTeamsList(...args),
+  },
+}));
 
 vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({
@@ -160,6 +183,14 @@ describe("TeamProfileView", () => {
     expect(el.textContent).not.toContain("Team settings");
     expect(el.textContent).not.toContain("Manage members");
   });
+
+  it("uses principalId-based userProfilePath for human roster links", () => {
+    const el = mount(<TeamProfileView team={baseTeam} tasks={[]} />);
+    const humanLink = Array.from(el.querySelectorAll("a")).find((a) =>
+      a.textContent?.includes("Elena Rostova"),
+    );
+    expect(humanLink?.getAttribute("href")).toContain("/u/user-elena");
+  });
 });
 
 describe("TeamMembershipList", () => {
@@ -202,5 +233,91 @@ describe("TeamMembershipList", () => {
       <TeamMembershipList teams={[items[0]!]} singleTeamOnly />,
     );
     expect(el.textContent).toContain("Low-trust agents can only belong to one team.");
+  });
+});
+
+describe("PrincipalTeamMemberships feature flag gating", () => {
+  it("renders nothing and makes no API calls when enableTeams flag is off", () => {
+    mockUseTeamsEnabled.mockReturnValue({
+      enabled: false,
+      loaded: true,
+      error: null,
+      retry: () => {},
+    });
+    mockTeamsList.mockClear();
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const el = mount(
+      <QueryClientProvider client={queryClient}>
+        <AgentOverviewTeamsRow companyId="company-1" agentId="agent-1" />
+        <AgentPermissionsTeamsSection
+          companyId="company-1"
+          agentId="agent-1"
+          agentName="Deal Desk Copilot"
+        />
+        <UserProfileTeamsRow companyId="company-1" userId="user-1" />
+      </QueryClientProvider>,
+    );
+
+    expect(el.textContent).toBe("");
+    expect(mockTeamsList).not.toHaveBeenCalled();
+  });
+
+  it("renders team memberships linking to /teams/:teamId when enableTeams flag is on", async () => {
+    mockUseTeamsEnabled.mockReturnValue({
+      enabled: true,
+      loaded: true,
+      error: null,
+      retry: () => {},
+    });
+    mockTeamsList.mockResolvedValue({
+      teams: [
+        {
+          id: "team-sales",
+          companyId: "company-1",
+          name: "Sales",
+          slug: "sales",
+          defaultVisibility: "team_private",
+          isLowTrustPod: false,
+          humanCount: 4,
+          agentCount: 2,
+          lowTrustAgentCount: 0,
+          subjectRole: "lead",
+          archivedAt: null,
+          createdAt: "2026-09-12T10:00:00.000Z",
+          updatedAt: "2026-12-20T16:40:00.000Z",
+        },
+      ],
+      access: { canCreateTeam: true, canManageTeams: true },
+      planEnforcement: { status: "active" },
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const el = mount(
+      <QueryClientProvider client={queryClient}>
+        <AgentOverviewTeamsRow companyId="company-1" agentId="agent-1" />
+        <AgentPermissionsTeamsSection
+          companyId="company-1"
+          agentId="agent-1"
+          agentName="Deal Desk Copilot"
+        />
+        <UserProfileTeamsRow companyId="company-1" userId="user-1" />
+      </QueryClientProvider>,
+    );
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    expect(el.textContent).toContain("Sales");
+    expect(el.textContent).toContain("Teams & access scope");
+    const teamLinks = Array.from(el.querySelectorAll("a")).filter((a) =>
+      a.getAttribute("href")?.includes("/teams/team-sales"),
+    );
+    expect(teamLinks.length).toBeGreaterThanOrEqual(3);
   });
 });

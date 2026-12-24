@@ -124,27 +124,21 @@ function ProposalContent({
   const openMember = (member: TeamMember) => {
     setStatusNotice(null);
     if (member.principalType === "agent") {
-      const nextAgent: TeamProfileProposalAgentId =
-        member.principalId === "agent-pipeline-analyst"
-          ? "agent-pipeline-analyst"
-          : member.principalId === "agent-inbound-email" ||
-              member.principalId === "agent-ticket-classifier" ||
-              member.principalId === "agent-webhook-intake"
-            ? "agent-inbound-email"
-            : "agent-deal-desk";
-      setAgentId(nextAgent);
-      setAgentTab("overview");
-      setSurface("agent-config");
+      if (member.principalId in AGENTS_BY_ID) {
+        setAgentId(member.principalId as TeamProfileProposalAgentId);
+        setAgentTab("overview");
+        setSurface("agent-config");
+        return;
+      }
+      setStatusNotice(`Profile preview is unavailable for ${member.displayName}.`);
       return;
     }
-    const nextHuman: TeamProfileProposalHumanId =
-      member.principalId === "user-priya"
-        ? "user-priya"
-        : member.principalId === "user-claire"
-          ? "user-claire"
-          : "user-elena";
-    setHumanId(nextHuman);
-    setSurface("human-profile");
+    if (member.principalId in HUMANS_BY_ID) {
+      setHumanId(member.principalId as TeamProfileProposalHumanId);
+      setSurface("human-profile");
+      return;
+    }
+    setStatusNotice(`Profile preview is unavailable for ${member.displayName}.`);
   };
 
   const pageTitle = useMemo(() => {
