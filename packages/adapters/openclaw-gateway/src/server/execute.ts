@@ -1520,10 +1520,6 @@ export async function execute(ctx: AdapterExecutionContext, network?: OpenClawGa
         );
       }
 
-      // ATL-2949: a gateway restart or suspend can interrupt `agent.wait` after
-      // the run was accepted. The gateway marks that rejection retryable and
-      // waiting on an existing runId never duplicates work, so reconnect and
-      // re-wait instead of failing the run.
       const gatewayCode = (err as GatewayResponseError).gatewayCode;
       const gatewayRetryable = (err as GatewayResponseError).gatewayRetryable === true;
       const gatewayRetryAfterMs = asNumber((err as GatewayResponseError).gatewayRetryAfterMs, 0);
