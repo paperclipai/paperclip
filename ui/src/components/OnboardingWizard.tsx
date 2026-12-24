@@ -125,7 +125,7 @@ import {
 } from "./onboarding/Stepper";
 import { AgentPreview } from "./onboarding/AgentPreview";
 import { ModelSourceTiles, type CredentialMode } from "./onboarding/ModelSourceTiles";
-import { MobileDesktopNudge, useMobileOnboardingViewport } from "./onboarding/MobileDesktopNudge";
+import { useMobileOnboardingViewport } from "./onboarding/useMobileOnboardingViewport";
 import { OnboardingStepBannerSlot } from "./onboarding/OnboardingStepBannerSlot";
 import { cloudDesktopOnboardingUrl } from "../lib/cloud-onboarding-handoff";
 import { FooterNav } from "./onboarding/FooterNav";
@@ -2924,19 +2924,6 @@ function OnboardingWizardInner({
                       if (createdCompanyId) setDesktopNudgeDismissedFor(createdCompanyId);
                       modelSourceContainer.current?.querySelector<HTMLElement>('[role="radio"]')?.focus();
                     }}
-                    fallback={
-                      mobileDesktopHandoffAvailable && createdCompanyId && desktopOnboardingDestination ? (
-                        <MobileDesktopNudge
-                          key={createdCompanyId}
-                          destination={desktopOnboardingDestination}
-                          companyId={createdCompanyId}
-                          onDismiss={() => {
-                            setDesktopNudgeDismissedFor(createdCompanyId);
-                            modelSourceContainer.current?.querySelector<HTMLElement>('[role="radio"]')?.focus();
-                          }}
-                        />
-                      ) : null
-                    }
                   />
                   <div ref={modelSourceContainer}>
                     <ModelSourceTiles
