@@ -20,6 +20,8 @@ import {
   companyMemberships,
   createDb,
   documents,
+  externalObjectMentions,
+  externalObjects,
   heartbeatRuns,
   heartbeatRunEvents,
   issueApprovals,
@@ -1825,6 +1827,44 @@ describe("PaperclipRunnerToolAuthority", () => {
         arguments: { body: "Changed", idempotencyKey: "progress-1" },
       }),
     ).rejects.toThrow("paperclip_runner_tool_idempotency_conflict");
+  });
+
+  it("syncs external_objects mentions on report_progress comments so already-resolved PR status attaches immediately", async () => {
+    const prUrl = "https://github.com/paperclipai/paperclip/pull/27099";
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId,
+      agentId,
+      issueId,
+      runId,
+    });
+    const res = await authority.execute({
+      tool: "report_progress",
+      callId: "progress-pr-mention",
+      arguments: {
+        body: `Merged ${prUrl}`,
+        idempotencyKey: `progress-pr-${randomUUID()}`,
+      },
+    }) as { commentId: string };
+    const mentions = await db
+      .select({
+        sourceRecordId: externalObjectMentions.sourceRecordId,
+        sourceKind: externalObjectMentions.sourceKind,
+        externalId: externalObjects.externalId,
+      })
+      .from(externalObjectMentions)
+      .innerJoin(externalObjects, eq(externalObjectMentions.objectId, externalObjects.id))
+      .where(and(
+        eq(externalObjectMentions.companyId, companyId),
+        eq(externalObjectMentions.sourceIssueId, issueId),
+        eq(externalObjectMentions.sourceRecordId, res.commentId),
+      ));
+    expect(mentions).toEqual([
+      expect.objectContaining({
+        sourceKind: "comment",
+        sourceRecordId: res.commentId,
+        externalId: "paperclipai/paperclip#pull/27099",
+      }),
+    ]);
   });
 
   it("creates checkbox interactions through the real interaction service", async () => {

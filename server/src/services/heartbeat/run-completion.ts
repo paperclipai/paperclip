@@ -51,6 +51,7 @@ import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-ta
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
 import { settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
 import { persistValidFencedSchemaBlocksOnComment } from "../native-runtime/native-task-metadata.js";
+import { externalObjectService } from "../external-objects.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { PROJECT_ACCESS_DENIED, ProjectAccessDeniedError } from "../project-access-denial.js";
@@ -1168,6 +1169,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             comment.id,
             resolved.text!,
           );
+          await externalObjectService(db).syncCommentSafely(comment.id);
           presentationDecision = {
             ...presentationDecision,
             commentId: comment.id,
