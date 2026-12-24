@@ -115,15 +115,6 @@ export const microsoftTeamsAppConfigurationSchema = z
   })
   .strict();
 
-export {
-  MICROSOFT_TEAMS_APP_RSC_PERMISSIONS,
-  buildMicrosoftTeamsAppManifest,
-  bumpMicrosoftTeamsAppVersion,
-  compareMicrosoftTeamsAppVersions,
-  defaultMicrosoftTeamsAppConfiguration,
-  parseMicrosoftTeamsPublicHttpsEndpoint,
-} from "../microsoft-teams-app-manifest.js";
-
 export const createChatEndpointSchema = z
   .object({
     provider: chatProviderSchema.exclude(["agentmail"]),

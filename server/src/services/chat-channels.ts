@@ -1070,6 +1070,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   });
   const microsoftTeamsAppPackage = createMicrosoftTeamsAppPackageService(db, {
     getWebhookPublicBaseUrl,
+    withCredentialMutationLease,
     storage: options.storage,
     renderAvatar: options.renderTeamsAvatar,
   });

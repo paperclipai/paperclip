@@ -617,11 +617,6 @@ export interface UpdateChatEndpointInput {
   slackSetupMethod?: "managed" | "automatic" | "manual" | "existing";
   slackApp?: SlackAppConfiguration;
   teamsApp?: MicrosoftTeamsAppConfiguration;
-  /** Internal last-generated Teams package version and content hash used to auto-bump semver on updates. */
-  teamsAppPackage?: {
-    version: string;
-    contentHash: string;
-  };
   communicationInstructions?: string;
   allowDirectMessages?: boolean;
   requireAtMention?: boolean;

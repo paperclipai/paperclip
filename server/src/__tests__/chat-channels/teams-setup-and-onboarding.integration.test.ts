@@ -4,6 +4,7 @@ import sharp from "sharp";
 import request from "supertest";
 import { beforeAll, expect, it, vi } from "vitest";
 import {
+  activityLog,
   agents,
   assets,
   authUsers,
@@ -114,11 +115,19 @@ describeEmbeddedPostgres(
         .insert(instanceSettings)
         .values({
           singletonKey: "default",
-          experimental: { enableChatConnectors: true },
+          experimental: {
+            enableChatConnectors: true,
+            enableMicrosoftTeamsBot: true,
+          },
         })
         .onConflictDoUpdate({
           target: instanceSettings.singletonKey,
-          set: { experimental: { enableChatConnectors: true } },
+          set: {
+            experimental: {
+              enableChatConnectors: true,
+              enableMicrosoftTeamsBot: true,
+            },
+          },
         });
     });
 
@@ -456,6 +465,41 @@ describeEmbeddedPostgres(
           .toString("utf8"),
       );
       expect(bumpedManifest.version).toBe("1.0.2");
+
+      const packageActivities = await db
+        .select({
+          action: activityLog.action,
+          details: activityLog.details,
+        })
+        .from(activityLog)
+        .where(
+          and(
+            eq(activityLog.companyId, companyA.companyId),
+            eq(activityLog.action, "chat_endpoint.teams_app_package_generated"),
+          ),
+        );
+      expect(packageActivities).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            details: expect.objectContaining({
+              endpointId: endpoint.id,
+              version: "1.0.0",
+            }),
+          }),
+          expect.objectContaining({
+            details: expect.objectContaining({
+              endpointId: endpoint.id,
+              version: "1.0.1",
+            }),
+          }),
+          expect.objectContaining({
+            details: expect.objectContaining({
+              endpointId: endpoint.id,
+              version: "1.0.2",
+            }),
+          }),
+        ]),
+      );
 
       // 1-channel grayscale and 2-channel gray+alpha source images render valid 4-channel RGBA icons.
       const grayscalePng = await sharp(Buffer.alloc(32 * 32, 180), {

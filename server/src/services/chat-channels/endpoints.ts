@@ -2,6 +2,7 @@ import { lockPhotonCompanyMutation } from "./imessage-photon/company-retirement.
 import { notifyChatCompanyAuthorityChange } from "../chat-run-milestone-notifications.js";
 import { chatConnectionTransport } from "./provider-catalog.js";
 import type { ConnectionManagementContext } from "../connection-management.js";
+import { resolveUpdatedMicrosoftTeamsSetup } from "./microsoft-teams/app-package.js";
 import { slackSetupState } from "./slack/setup.js";
 import {
   assertChatExecutionDefaultsAccess,
@@ -16,8 +17,6 @@ import { slackChatRegistrationService, slackRegistrationProjection } from "../ch
 import { chatSlackRegistrations } from "@paperclipai/db";
 
 import {
-  bumpMicrosoftTeamsAppVersion,
-  compareMicrosoftTeamsAppVersions,
   defaultMicrosoftTeamsAppConfiguration,
   defaultSlackAppConfiguration,
 } from "@paperclipai/shared";
@@ -473,50 +472,8 @@ function providerSetupState(
             command: input.slackApp.command,
           };
         }
-        if (input.teamsApp) {
-          if (existing.endpoint.provider !== "microsoft-teams") {
-            throw unprocessable("Microsoft Teams app details only apply to Microsoft Teams connections");
-          }
-          const prevTeamsApp =
-            existing.endpoint.setup.teamsApp ??
-            defaultMicrosoftTeamsAppConfiguration(existing.assignedAgentName ?? "");
-          const prevVersion =
-            existing.endpoint.setup.teamsAppPackage?.version ??
-            prevTeamsApp.version ??
-            "1.0.0";
-          const metadataChanged =
-            input.teamsApp.shortName !== prevTeamsApp.shortName ||
-            input.teamsApp.fullName !== prevTeamsApp.fullName ||
-            input.teamsApp.shortDescription !== prevTeamsApp.shortDescription ||
-            input.teamsApp.fullDescription !== prevTeamsApp.fullDescription;
-          const explicitHigherVersion =
-            input.teamsApp.version &&
-            compareMicrosoftTeamsAppVersions(input.teamsApp.version, prevVersion) > 0
-              ? input.teamsApp.version
-              : null;
-          const shouldAdvanceVersion =
-            metadataChanged &&
-            !explicitHigherVersion &&
-            Boolean(
-              existing.endpoint.setup.teamsAppPackage ||
-                existing.endpoint.status === "active",
-            );
-          const nextVersion =
-            explicitHigherVersion ??
-            (shouldAdvanceVersion
-              ? bumpMicrosoftTeamsAppVersion(
-                  compareMicrosoftTeamsAppVersions(prevTeamsApp.version, prevVersion) > 0
-                    ? prevTeamsApp.version
-                    : prevVersion,
-                )
-              : (input.teamsApp.version ?? prevTeamsApp.version ?? prevVersion));
-          values.setup = {
-            ...(values.setup ?? existing.endpoint.setup),
-            teamsApp: {
-              ...input.teamsApp,
-              version: nextVersion,
-            },
-          };
+        if (input.teamsApp && existing.endpoint.provider !== "microsoft-teams") {
+          throw unprocessable("Microsoft Teams app details only apply to Microsoft Teams connections");
         }
         if (input.allowDirectMessages !== undefined)
           values.allowDirectMessages = input.allowDirectMessages;
@@ -534,6 +491,25 @@ function providerSetupState(
         await managementContext?.reauthorize();
       await db.transaction(async (tx) => {
           await credentialLease.assertOwned(tx);
+          if (input.teamsApp) {
+            const [lockedEndpoint] = await tx
+              .select({
+                setup: chatEndpoints.setup,
+                status: chatEndpoints.status,
+              })
+              .from(chatEndpoints)
+              .where(eq(chatEndpoints.id, endpointId))
+              .for("update");
+            if (!lockedEndpoint || lockedEndpoint.status === "archived") {
+              throw notFound("Chat endpoint not found");
+            }
+            values.setup = resolveUpdatedMicrosoftTeamsSetup({
+              currentSetup: lockedEndpoint.setup,
+              currentStatus: lockedEndpoint.status,
+              assignedAgentName: existing.assignedAgentName,
+              nextTeamsApp: input.teamsApp,
+            });
+          }
           if ((input.allowDirectMessages === true && !existing.endpoint.allowDirectMessages)
             || (input.allowGroupChats === true && !existing.endpoint.allowGroupChats)
             || (input.allowUnlinkedPeople === true && !existing.endpoint.allowUnlinkedPeople)) {

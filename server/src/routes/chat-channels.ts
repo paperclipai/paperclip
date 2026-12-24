@@ -545,7 +545,11 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     ),
     async (req, res) => {
       if (!(await assertEndpointManagementAccess(req, res))) return;
-      const pkg = await service.buildMicrosoftTeamsAppPackage(endpointId(req));
+      const pkg = await service.buildMicrosoftTeamsAppPackage(
+        endpointId(req),
+        actorUserId(req),
+        connectionRequestContext(req),
+      );
       res.set("Cache-Control", "no-store");
       res.set("Content-Type", "application/zip");
       res.set(
