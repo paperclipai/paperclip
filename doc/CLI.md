@@ -294,7 +294,7 @@ paperclipai uninstall
 
 `upgrade` aliases `update`. `uninstall` removes managed code and the shim but
 preserves instance data under `~/.paperclip/instances/`. See
-`doc/INSTALLING.md` for installation methods, security notes, PATH setup, and
+[doc/INSTALLING.md](INSTALLING.md) for installation methods, security notes, PATH setup, and
 the complete update and rollback behavior.
 
 ## Onboarding And Service Management
