@@ -45,6 +45,7 @@ import {
   createCloudTrialInferenceController,
   setDefaultCloudTrialInferenceController,
 } from "../services/cloud-trial-inference.js";
+import { seedTrialInferencePluginFixture } from "./helpers/trial-inference-plugin-fixture.js";
 import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "../services/bundled-plugins.js";
 import { distributionBundleDigest } from "../services/distribution-plugin-catalog.js";
 import { MANAGED_CONFIG_ENV_KEY } from "../services/managed-config.js";
@@ -856,13 +857,11 @@ describe("fast response accepted turns", () => {
         headers: { "content-type": "application/json" },
       });
     });
-    const controller = createCloudTrialInferenceController({
-      env: {
-        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
-        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: starterKey,
-      },
+    const trialFixture = await seedTrialInferencePluginFixture(db, {
+      apiKey: starterKey,
       fetchImpl: fetchMock,
     });
+    const controller = trialFixture.controller;
     setDefaultCloudTrialInferenceController(controller);
     try {
       const companyId = randomUUID();
@@ -998,14 +997,7 @@ describe("fast response accepted turns", () => {
       ).toHaveLength(1);
 
       // Explicit company_fast_responses opt-out (`enabled: false`) takes precedence over starter default
-      const optOutController = createCloudTrialInferenceController({
-        env: {
-          PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
-          PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: starterKey,
-        },
-        fetchImpl: fetchMock,
-      });
-      setDefaultCloudTrialInferenceController(optOutController);
+      controller._resetForTests();
       await db.insert(companyFastResponses).values({
         companyId,
         enabled: false,
@@ -1022,14 +1014,7 @@ describe("fast response accepted turns", () => {
       await db.delete(companyFastResponses).where(eq(companyFastResponses.companyId, companyId));
 
       // Clean handoff once user connects their own model provider
-      const resetController = createCloudTrialInferenceController({
-        env: {
-          PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
-          PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: starterKey,
-        },
-        fetchImpl: fetchMock,
-      });
-      setDefaultCloudTrialInferenceController(resetController);
+      controller._resetForTests();
       await aiConnectionService(db).save(
         companyId,
         "alice",
@@ -1054,6 +1039,7 @@ describe("fast response accepted turns", () => {
       });
     } finally {
       setDefaultCloudTrialInferenceController(createCloudTrialInferenceController());
+      await trialFixture.cleanup();
       await instanceSettingsService(db).updateExperimental({
         enableCloudTrialInference: false,
       });
@@ -1065,26 +1051,17 @@ describe("fast response accepted turns", () => {
       enableFastResponses: false,
       enableCloudTrialInference: true,
     });
-    const fetchMock = vi.fn<typeof fetch>(async (url) => {
-      const target = String(url);
-      if (target.endsWith("/key")) {
-        return new Response(JSON.stringify({ data: { usage: 0.99, limit: 1.0 } }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      }
-      return new Response(JSON.stringify({ error: { message: "Key limit exceeded" } }), {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify({ error: { message: "Key limit exceeded" } }), {
         status: 402,
         headers: { "content-type": "application/json" },
-      });
-    });
-    const controller = createCloudTrialInferenceController({
-      env: {
-        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
-        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-exhausted-test",
-      },
+      }),
+    );
+    const trialFixture = await seedTrialInferencePluginFixture(db, {
+      apiKey: "sk-or-v1-exhausted-test",
       fetchImpl: fetchMock,
     });
+    const controller = trialFixture.controller;
     setDefaultCloudTrialInferenceController(controller);
     try {
       const companyId = randomUUID();
@@ -1130,6 +1107,7 @@ describe("fast response accepted turns", () => {
       expect(status.llmBlocked).toBe(true);
     } finally {
       setDefaultCloudTrialInferenceController(createCloudTrialInferenceController());
+      await trialFixture.cleanup();
       await instanceSettingsService(db).updateExperimental({
         enableCloudTrialInference: false,
       });
@@ -1147,30 +1125,24 @@ describe("fast response accepted turns", () => {
     const fetchMock = vi.fn<typeof fetch>(async (url) => {
       const target = String(url);
       observedUrls.push(target);
-      if (target.endsWith("/key")) {
-        return new Response(JSON.stringify({ data: { usage: 0.01, limit: 1.0 } }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      }
       return new Response(JSON.stringify({ ok: true }), {
         status: 200,
         headers: { "content-type": "application/json" },
       });
     });
-    const controller = createCloudTrialInferenceController({
-      env: {
+    const trialFixture = await seedTrialInferencePluginFixture(db, {
+      apiKey: "sk-or-v1-custom-upstream",
+      baseUrl: customUpstream,
+      fastResponseModel: `openrouter/${customModel}`,
+      fetchImpl: fetchMock,
+      extraEnv: {
         PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token",
         PAPERCLIP_CLOUD_STACK_ID: "stack-test-fast",
         PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
         PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: Buffer.alloc(32, 7).toString("base64url"),
-        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
-        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-custom-upstream",
-        PAPERCLIP_CLOUD_TRIAL_FAST_RESPONSE_MODEL: `openrouter/${customModel}`,
-        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_BASE_URL: customUpstream,
       },
-      fetchImpl: fetchMock,
     });
+    const controller = trialFixture.controller;
     setDefaultCloudTrialInferenceController(controller);
     try {
       const companyId = randomUUID();
@@ -1250,6 +1222,7 @@ describe("fast response accepted turns", () => {
       expect(observedUrls).toContain(`${customUpstream}/chat/completions`);
     } finally {
       setDefaultCloudTrialInferenceController(createCloudTrialInferenceController());
+      await trialFixture.cleanup();
       await instanceSettingsService(db).updateExperimental({
         enableCloudTrialInference: false,
       });
@@ -1705,18 +1678,10 @@ describe("fast response accepted turns", () => {
     const prevToken = process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
     process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = hostedEnv.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
     // Also attach a trial-inference controller to verify hosted mode NEVER touches trial state
-    const trialController = createCloudTrialInferenceController({
-      env: {
-        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
-        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-trial-key-untouched",
-      },
-      fetchImpl: vi.fn<typeof fetch>(async () =>
-        new Response(JSON.stringify({ data: { usage: 0.05, limit: 1.0 } }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        }),
-      ),
+    const trialFixture = await seedTrialInferencePluginFixture(db, {
+      apiKey: "sk-or-v1-trial-key-untouched",
     });
+    const trialController = trialFixture.controller;
     setDefaultCloudTrialInferenceController(trialController);
     try {
       // Task + comment creation succeeds even if enqueueFastResponse encounters an internal DB error
@@ -1838,6 +1803,7 @@ describe("fast response accepted turns", () => {
       ).toHaveLength(1);
     } finally {
       setDefaultCloudTrialInferenceController(createCloudTrialInferenceController());
+      await trialFixture.cleanup();
       if (prevToken === undefined) delete process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
       else process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = prevToken;
       await db.delete(pluginConfig).where(eq(pluginConfig.pluginId, pluginId));
@@ -3067,19 +3033,13 @@ describe("fast response accepted turns", () => {
         headers: { "content-type": "application/json" },
       });
     });
-    const controller = createCloudTrialInferenceController({
-      env: {
-        PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token-trial-fb",
-        PAPERCLIP_CLOUD_STACK_ID: "stack-trial-fb",
-        PAPERCLIP_CLOUD_API_ORIGIN: "https://cloud.example.test",
-        PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: Buffer.alloc(32, 7).toString("base64url"),
-        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
-        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-trial-fallback",
-        PAPERCLIP_CLOUD_TRIAL_FAST_RESPONSE_MODEL: `openrouter/${trialModel}`,
-        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_BASE_URL: trialUpstream,
-      },
+    const trialFixture = await seedTrialInferencePluginFixture(db, {
+      apiKey: "sk-or-v1-trial-fallback",
+      baseUrl: trialUpstream,
+      fastResponseModel: `openrouter/${trialModel}`,
       fetchImpl: fetchMock,
     });
+    const controller = trialFixture.controller;
     setDefaultCloudTrialInferenceController(controller);
 
     const pluginId = randomUUID();
@@ -3232,6 +3192,7 @@ describe("fast response accepted turns", () => {
       }
     } finally {
       setDefaultCloudTrialInferenceController(createCloudTrialInferenceController());
+      await trialFixture.cleanup();
       await db.delete(plugins).where(eq(plugins.id, pluginId));
       await instanceSettingsService(db).updateExperimental({
         enableCloudTrialInference: false,
