@@ -3353,19 +3353,44 @@ impl AcpxCommandExecutor {
                 // terminal receipt must remain publishable without another
                 // protocol request, and must revoke future warm admission.
                 if terminal.is_some() && !provider_process_lost {
-                    let snapshot = match terminal_goal.take() {
+                    let goal_result = match terminal_goal.take() {
                         Some(goal) => {
-                            self.accept_goal_projection("session.goal.get", &Value::Null, goal)?
+                            self.accept_goal_projection("session.goal.get", &Value::Null, goal)
                         }
-                        None => self.goal_control("session.goal.get", &json!({}))?,
+                        None => self.goal_control("session.goal.get", &json!({})),
                     };
-                    let state = self.state.as_mut().expect("ACPX session has durable state");
-                    for (event_type, priority, payload) in snapshot.events {
-                        state.push(NormalizedProviderEvent {
-                            event_type,
-                            priority,
-                            payload,
-                        })?;
+                    match goal_result {
+                        Ok(snapshot) => {
+                            let state =
+                                self.state.as_mut().expect("ACPX session has durable state");
+                            for (event_type, priority, payload) in snapshot.events {
+                                state.push(NormalizedProviderEvent {
+                                    event_type,
+                                    priority,
+                                    payload,
+                                })?;
+                            }
+                        }
+                        Err(error) => {
+                            self.ensure_persistence_healthy()?;
+                            let state =
+                                self.state.as_mut().expect("ACPX session has durable state");
+                            state.push(NormalizedProviderEvent {
+                                event_type: "provider.notice.recorded".to_owned(),
+                                priority: EventPriority::P0,
+                                payload: json!({
+                                    "schema": "paperclip.provider.notice.v1",
+                                    "noticeId": "acpx-goal-reconcile-failed",
+                                    "severity": "warning",
+                                    "category": "goal_reconciliation",
+                                    "scope": "session",
+                                    "recoverable": true,
+                                    "userActionable": false,
+                                    "summary": "ACPX goal state could not be reconciled after the turn; Paperclip retained the last durable snapshot.",
+                                    "detail": crate::durable::redact_text(&error.to_string()),
+                                }),
+                            })?;
+                        }
                     }
                 }
                 let provider_lost = matches!(

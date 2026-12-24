@@ -313,3 +313,60 @@ fn a_tool_rejection_reaches_the_provider_after_the_outputs_before_it_are_saved()
         .take(at_rejection.pending_events.len())
         .eq(at_rejection.pending_events.iter()));
 }
+
+#[test]
+fn terminal_goal_read_failure_retains_terminal_turn_and_emits_warning_notice() {
+    let mut frames: Vec<_> = (1..=4).map(text).collect();
+    frames.push(frame(
+        5,
+        "runtime.turn_terminal",
+        json!({"status": "completed"}),
+    ));
+    let goal_rejected = json!({
+        "protocolVersion": GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
+        "id": 1,
+        "ok": false,
+        "error": {"code": "goal_unavailable", "message": "goal snapshot unavailable", "retryable": false},
+    });
+    let mut rejected_turn = streamed_turn(&frames, &[goal_rejected]);
+    let (events, _) = poll_once(&mut rejected_turn.executor);
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "turn.completed"));
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "run.terminal"));
+    let notice = events
+        .iter()
+        .find(|event| event.event_type == "provider.notice.recorded")
+        .expect("expected warning notice when goal reconciliation fails");
+    assert_eq!(notice.payload["noticeId"], "acpx-goal-reconcile-failed");
+    assert_eq!(notice.payload["recoverable"], true);
+    let saved = saved_state(&rejected_turn.executor);
+    assert_eq!(saved.lifecycle, "session_open");
+    assert!(saved.active_turn_id.is_none());
+
+    // Even if the sidecar transport breaks/poisons while reading the terminal goal,
+    // the completed turn and warning notice are still preserved instead of crashing runnerd.
+    let goal_invalid_frame = json!({
+        "protocolVersion": GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
+        "id": 1,
+        "ok": false,
+        "error": {"code": "sidecar_closed", "message": "sidecar exited after terminal"},
+    });
+    let mut broken_turn = streamed_turn(&frames, &[goal_invalid_frame]);
+    let (events, _) = poll_once(&mut broken_turn.executor);
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "turn.completed"));
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "run.terminal"));
+    assert!(!events.iter().any(|event| event.event_type == "turn.failed"));
+    assert!(events
+        .iter()
+        .any(|event| event.event_type == "provider.notice.recorded"));
+    let saved = saved_state(&broken_turn.executor);
+    assert_eq!(saved.lifecycle, "closed");
+    assert!(saved.active_turn_id.is_none());
+}
