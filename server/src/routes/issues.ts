@@ -18649,15 +18649,6 @@ export function issueRoutes(
               !(await assertLockedReviewPolicyAllowsMutation(tx))
             )
               return null;
-            if (lowTrustAgentWrite) {
-              await assertLowTrustTaskWriteAllowed(
-                tx,
-                existing.companyId,
-                existing,
-                req.actor,
-                { lockForUpdate: true },
-              );
-            }
             const updated = await updateIssue(tx);
             if (!updated) return null;
             if (publishingPrivateIssue) {

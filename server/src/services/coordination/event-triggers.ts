@@ -772,39 +772,13 @@ export function coordinationDeadlinesService(
         .orderBy(asc(routineEventTriggers.nextFlushAt))
         .limit(50);
 
-      for (const { trigger, assigneeAgentId, projectId } of dueTriggers) {
+      for (const { trigger } of dueTriggers) {
         if (!canContinue()) break;
 
-        // Re-verify assignee DB read permission at flush time so permission
-        // revocation between buffering and flush never dispatches a routine.
-        const allowedAtFlush = await filterRecordEventTriggersForTrustInTx({
-          tx: db,
-          companyId: trigger.companyId,
-          databaseId: trigger.watchDatabaseId,
-          triggers: [{ assigneeAgentId, projectId }],
-        });
-        if (allowedAtFlush.length === 0) {
-          await db.transaction(async (rawTx) => {
-            const tx = rawTx as unknown as DbOrTx;
-            await tx
-              .select({ id: routineEventTriggers.id })
-              .from(routineEventTriggers)
-              .where(eq(routineEventTriggers.id, trigger.id))
-              .for("update")
-              .limit(1);
-            await tx
-              .delete(routineTriggerEventBuffer)
-              .where(eq(routineTriggerEventBuffer.triggerId, trigger.id));
-            await tx
-              .update(routineEventTriggers)
-              .set({ nextFlushAt: null, updatedAt: now })
-              .where(eq(routineEventTriggers.id, trigger.id));
-          });
-          continue;
-        }
-
         // 2a. Non-destructively read the batch under a FOR UPDATE lock on the trigger row.
-        // Buffer rows remain durable in Postgres until dispatchRoutineBatch succeeds!
+        // Re-verify assignee DB read permission inside the locked transaction so permission
+        // revocation never dispatches, and newly-regained access + newly-buffered events
+        // are never silently discarded.
         const claimed = await db.transaction(async (rawTx) => {
           const tx = rawTx as unknown as DbOrTx;
           const [locked] = await tx
@@ -814,6 +788,35 @@ export function coordinationDeadlinesService(
             .for("update")
             .limit(1);
           if (!locked) return null;
+
+          const [freshRoutine] = await tx
+            .select({
+              assigneeAgentId: routines.assigneeAgentId,
+              projectId: routines.projectId,
+            })
+            .from(routines)
+            .where(
+              and(eq(routines.companyId, trigger.companyId), eq(routines.id, trigger.routineId)),
+            )
+            .limit(1);
+          const allowedAtFlush = freshRoutine
+            ? await filterRecordEventTriggersForTrustInTx({
+                tx,
+                companyId: trigger.companyId,
+                databaseId: trigger.watchDatabaseId,
+                triggers: [freshRoutine],
+              })
+            : [];
+          if (allowedAtFlush.length === 0) {
+            await tx
+              .delete(routineTriggerEventBuffer)
+              .where(eq(routineTriggerEventBuffer.triggerId, trigger.id));
+            await tx
+              .update(routineEventTriggers)
+              .set({ nextFlushAt: null, updatedAt: now })
+              .where(eq(routineEventTriggers.id, trigger.id));
+            return null;
+          }
 
           const buffered = await tx
             .select()
