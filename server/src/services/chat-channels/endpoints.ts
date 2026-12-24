@@ -15,7 +15,10 @@ import { chatCredentialMutationLease } from "../chat-credential-mutation-lease.j
 import { slackChatRegistrationService, slackRegistrationProjection } from "../chat-slack-registration.js";
 import { chatSlackRegistrations } from "@paperclipai/db";
 
-import { defaultSlackAppConfiguration } from "@paperclipai/shared";
+import {
+  defaultMicrosoftTeamsAppConfiguration,
+  defaultSlackAppConfiguration,
+} from "@paperclipai/shared";
 import {
   randomBytes,
   randomUUID,
@@ -161,6 +164,12 @@ function providerSetupState(
     case "microsoft-teams":
       return {
         step,
+        testStartedAt: endpoint.setup.testStartedAt ?? null,
+        testSkipped: endpoint.setup.testSkipped,
+        webhookVerifiedAt: endpoint.setup.webhookVerifiedAt ?? null,
+        teamsApp:
+          endpoint.setup.teamsApp ??
+          defaultMicrosoftTeamsAppConfiguration(assignedAgentName ?? ""),
         authorizationUrl: "https://dev.teams.microsoft.com/apps",
         providerUrl: "https://teams.microsoft.com/",
         messagingEndpoint: webhookUrl,
@@ -266,6 +275,7 @@ function providerSetupState(
     await managementContext?.reauthorize();
     if ((input.provider as string) === "agentmail") throw badRequest("Use the email inbox setup API for AgentMail");
     if ((input.slackApp || input.slackSetupMethod) && input.provider !== "slack") throw unprocessable("Slack app details only apply to Slack connections");
+    if (input.teamsApp && input.provider !== "microsoft-teams") throw unprocessable("Microsoft Teams app details only apply to Microsoft Teams connections");
     const defaultSlackMethod = input.provider === "slack"
       ? await options.slackRegistration.managerGrants.defaultMethod(companyId)
       : undefined;
@@ -385,6 +395,9 @@ function providerSetupState(
             ? { slackApp: input.slackApp ?? defaultSlackAppConfiguration(agent.name),
                 command: (input.slackApp ?? defaultSlackAppConfiguration(agent.name)).command, slackSetupMethod: input.slackSetupMethod ?? defaultSlackMethod! }
             : {}),
+          ...(input.provider === "microsoft-teams"
+            ? { teamsApp: input.teamsApp ?? defaultMicrosoftTeamsAppConfiguration(agent.name) }
+            : {}),
         },
       });
     });
@@ -425,8 +438,8 @@ function providerSetupState(
           updatedAt: new Date(),
         };
         if (input.communicationInstructions !== undefined) {
-          if (!["slack", "telegram"].includes(existing.endpoint.provider)) {
-            throw unprocessable("Communication instructions are currently supported for Slack and Telegram connections");
+          if (!["slack", "telegram", "microsoft-teams"].includes(existing.endpoint.provider)) {
+            throw unprocessable("Communication instructions are currently supported for Slack, Telegram, and Microsoft Teams connections");
           }
           values.communicationInstructions = input.communicationInstructions;
         }
@@ -456,6 +469,15 @@ function providerSetupState(
             ...(values.setup ?? existing.endpoint.setup),
             slackApp: input.slackApp,
             command: input.slackApp.command,
+          };
+        }
+        if (input.teamsApp) {
+          if (existing.endpoint.provider !== "microsoft-teams") {
+            throw unprocessable("Microsoft Teams app details only apply to Microsoft Teams connections");
+          }
+          values.setup = {
+            ...(values.setup ?? existing.endpoint.setup),
+            teamsApp: input.teamsApp,
           };
         }
         if (input.allowDirectMessages !== undefined)

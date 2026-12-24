@@ -537,6 +537,26 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     res.json(await service.test(endpointId(req), undefined, connectionRequestContext(req)));
   });
 
+  router.get(
+    "/chat-endpoints/:endpointId/microsoft-teams/app-package",
+    managementGuard(
+      "connections:read",
+      "GET /chat-endpoints/:endpointId/microsoft-teams/app-package",
+    ),
+    async (req, res) => {
+      if (!(await assertEndpointManagementAccess(req, res))) return;
+      const pkg = await service.buildMicrosoftTeamsAppPackage(endpointId(req));
+      res.set("Cache-Control", "no-store");
+      res.set("Content-Type", "application/zip");
+      res.set(
+        "Content-Disposition",
+        `attachment; filename="${pkg.filename.replace(/"/g, "")}"`,
+      );
+      res.set("X-Content-Type-Options", "nosniff");
+      res.status(200).send(pkg.zip);
+    },
+  );
+
   router.post("/chat-endpoints/:endpointId/finish", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/finish"), async (req, res) => {
     if (!(await assertEndpointManagementAccess(req, res))) return;
     const userId = actorUserId(req);

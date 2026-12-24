@@ -62,6 +62,8 @@ import { createInboundEnvelope } from "./chat-channels/inbound/envelope.js";
 import { sameTeamsThreadIdentity, durableExternalThreadIdentity, canonicalProviderResourceId, nonDirectDestinationAllowed, isIgnorableAuthor, linearControlCommand, actionThreadMatchesConversation } from "./chat-channels/inbound/surfaces.js";
 import { createChatInboundAuthority } from "./chat-channels/inbound/authorization.js";
 import { createTeamsRoutes } from "./chat-channels/microsoft-teams/routes.js";
+import { createMicrosoftTeamsCommands } from "./chat-channels/microsoft-teams/commands.js";
+import { createMicrosoftTeamsAppPackageService } from "./chat-channels/microsoft-teams/app-package.js";
 import type { LiveInboundMessage } from "./chat-channels/runtime-types.js";
 import { DELIVERY_PROCESSING_STALE_MS, normalizedDeliveryThreadId, normalizedLifecycleEffect, deliveryReady, pendingInboundWakeupCondition, openGlobalDeliveryIds, lifecycleRuntimeFence, normalizedLifecycleWithRuntimeFence } from "./chat-channels/inbound/delivery-ledger.js";
 import { chatConversationColumnsWithoutGuidance } from "./chat-channels/conversation-columns.js";
@@ -473,6 +475,7 @@ export interface ChatChannelServiceOptions {
     claimId: string;
   }) => Promise<void>;
   renderSlackAvatar?: (request: AgentAvatarRequest) => Promise<Buffer>;
+  renderTeamsAvatar?: (request: AgentAvatarRequest) => Promise<Buffer>;
   slackManaged?: import("./connectors/slack/setup/registration.js").SlackSetupOptions["managed"];
   storage?: StorageService;
 }
@@ -1052,6 +1055,22 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     ensurePrincipal,
     runtimeCallbackEndpoint,
     getPublicBaseUrl,
+  });
+  const {
+    stampMicrosoftTeamsWebhookVerified,
+    tryHandleMicrosoftTeamsConnectCommand,
+  } = createMicrosoftTeamsCommands(db, {
+    stageProviderEffect,
+    scheduleProviderEffect,
+    ensurePrincipal,
+    runtimeCallbackEndpoint,
+    recordCurrentMicrosoftTeamsRoute,
+    getPublicBaseUrl,
+  });
+  const microsoftTeamsAppPackage = createMicrosoftTeamsAppPackageService(db, {
+    getWebhookPublicBaseUrl,
+    storage: options.storage,
+    renderAvatar: options.renderTeamsAvatar,
   });
   const { registerWebhookRecoveryWork, stageGitHubWebhookIngress, githubIngressAcceptedResponse, processGitHubWebhookIngress, processFailedGitHubWebhookDeliveries, processPendingGitHubWebhookIngress } = createGitHubWebhookIngress(db, { endpointRecord, runtimeContextForRecord, resolveCredentialRefs, runtimeGeneration, credentialFingerprint, getWebhookPublicBaseUrl, redactError, handleWebhook, runtimeCallbackEndpoint, fetchImpl, persistence, withCredentialMutationLease, isShuttingDown: () => shuttingDown, get githubWebhookReplayBarrier() { return options.githubWebhookReplayBarrier; }, supportedWebhookEvents: SUPPORTED_GITHUB_WEBHOOK_EVENTS });
   const { stageSlackSessionStop, processSlackSessionStop, processPendingSlackSessionStops, handleSlackSessionStopPayload } = createSlackSessionStop(db, { scheduleMessageProcessing, get deferWebhookProcessing() { return options.deferWebhookProcessing; }, runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization, nonDirectDestinationAllowed, stageAuthorizedTaskControlPublication, getPublicBaseUrl, get heartbeat() { return options.heartbeat; }, redactError });
@@ -3078,6 +3097,28 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         return;
       }
     }
+    if (event.provider === "microsoft-teams" && runtimeContext) {
+      const record = await runtimeCallbackRecord(event.endpointId, runtimeContext, ["verifying", "active"]);
+      if (
+        record &&
+        (!runtimeContext.endpointRuntime ||
+          runtimeContext.endpointRuntime.acceptsProviderScope(event.message.raw))
+      ) {
+        if (!record.endpoint.setup.webhookVerifiedAt) {
+          await stampMicrosoftTeamsWebhookVerified(record.endpoint.id);
+        }
+        if (
+          await tryHandleMicrosoftTeamsConnectCommand({
+            endpoint: record.endpoint,
+            assignedAgentName: record.assignedAgentName,
+            event,
+            runtimeContext,
+          })
+        ) {
+          return;
+        }
+      }
+    }
     return receiveSdkMessages(event, runtimeContext, messageOptions);
   }
   async function handleMessageUpdated(...args: Parameters<ReturnType<typeof createChatMessageLifecycle>["handleMessageUpdated"]>) {
@@ -3487,6 +3528,15 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           ),
         )
         .catch(() => undefined);
+    }
+    if (
+      provider === "microsoft-teams" &&
+      response.ok &&
+      lifecyclePayload !== null &&
+      endpointRuntime.acceptsProviderScope(lifecyclePayload) &&
+      !endpoint.setup.webhookVerifiedAt
+    ) {
+      await stampMicrosoftTeamsWebhookVerified(endpoint.id);
     }
     if (response.ok && provider !== "telegram") {
       const lifecycle = githubInspection
@@ -4030,6 +4080,7 @@ return {
         identity: slackForms.identity, management });
     },
     finishSlackSetup: (endpointId: string, userId: string, managementContext?: ConnectionManagementContext) => test(endpointId, { optionalSlackTestForUser: userId }, managementContext),
+    buildMicrosoftTeamsAppPackage: microsoftTeamsAppPackage.buildMicrosoftTeamsAppPackage,
     setupTestStatus,
     handleWebhook,
     listResources,
@@ -4146,6 +4197,7 @@ return {
         discordGatewayOwnerships.clear();
         await Promise.allSettled([...discordGatewayStopTasks]);
         await slackRegistration.close();
+        await microsoftTeamsAppPackage.close();
         await Promise.all(
           allOwnedGateways.map((ownership) =>
             releaseDiscordGatewayLeaseRow(ownership),

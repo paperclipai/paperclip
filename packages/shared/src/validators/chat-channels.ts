@@ -17,6 +17,9 @@ import {
   CHAT_PROVIDERS,
   CHAT_PUBLICATION_STATES,
   CHAT_RESOURCE_AVAILABILITIES,
+  type MicrosoftTeamsAppConfiguration,
+  type MicrosoftTeamsAppManifest,
+  type MicrosoftTeamsRscPermissionName,
 } from "../types/chat-channels.js";
 
 export const chatProviderSchema = z.enum(CHAT_PROVIDERS);
@@ -79,6 +82,181 @@ export const slackAppConfigurationSchema = z.object({
   command: z.string().trim().min(2).max(32).regex(/^\/[a-z0-9_-]+$/, "Start the command with / and use lowercase letters, numbers, hyphens, or underscores."),
 }).strict();
 
+export const microsoftTeamsAppConfigurationSchema = z
+  .object({
+    shortName: z
+      .string()
+      .trim()
+      .min(1, "Enter a short Teams app name.")
+      .max(30, "Short Teams app names must be 30 characters or fewer."),
+    fullName: z
+      .string()
+      .trim()
+      .min(1, "Enter a full Teams app name.")
+      .max(100, "Full Teams app names must be 100 characters or fewer."),
+    shortDescription: z
+      .string()
+      .trim()
+      .min(1, "Enter a short description.")
+      .max(80, "Short descriptions must be 80 characters or fewer."),
+    fullDescription: multilineTextSchema.pipe(
+      z
+        .string()
+        .trim()
+        .min(1, "Enter a full description.")
+        .max(4000, "Full descriptions must be 4,000 characters or fewer."),
+    ),
+  })
+  .strict();
+
+export const MICROSOFT_TEAMS_APP_RSC_PERMISSIONS: ReadonlyArray<{
+  name: MicrosoftTeamsRscPermissionName;
+  type: "Application";
+}> = [
+  { name: "ChannelMessage.Read.Group", type: "Application" },
+  { name: "ChatMessage.Read.Chat", type: "Application" },
+  { name: "ChannelSettings.Read.Group", type: "Application" },
+] as const;
+
+export function defaultMicrosoftTeamsAppConfiguration(
+  agentName: string,
+): MicrosoftTeamsAppConfiguration {
+  const cleanName = agentName.trim().replace(/\s+/g, " ") || "Paperclip";
+  const shortName = cleanName.slice(0, 30);
+  const fullName = (
+    cleanName.length <= 88 ? `${cleanName} (Paperclip)` : cleanName
+  ).slice(0, 100);
+  const shortDescription =
+    `Talk to ${shortName} and manage work in Paperclip.`.slice(0, 80);
+  const fullDescription = `${shortName} connects Microsoft Teams conversations to Paperclip. Installing this app in a team or group chat grants Teams resource-specific permissions so the bot can receive messages in that installed team or group chat without requiring an @mention on every reply; Paperclip retains and acts only on messages allowed by your Paperclip connection settings.`;
+  return {
+    shortName,
+    fullName,
+    shortDescription,
+    fullDescription,
+  };
+}
+
+function publicHttpsOriginAndHost(
+  urlValue: string | null | undefined,
+): { origin: string; host: string } | null {
+  if (!urlValue) return null;
+  try {
+    const parsed = new URL(urlValue);
+    if (parsed.protocol !== "https:") return null;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !host ||
+      host === "localhost" ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local") ||
+      host.includes(":") ||
+      /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)
+    ) {
+      return null;
+    }
+    return { origin: parsed.origin, host };
+  } catch {
+    return null;
+  }
+}
+
+export function buildMicrosoftTeamsAppManifest(input: {
+  clientId: string;
+  app?: Partial<MicrosoftTeamsAppConfiguration> | null;
+  agentName?: string | null;
+  messagingEndpoint?: string | null;
+  version?: string;
+  allowPlaceholderClientId?: boolean;
+}): MicrosoftTeamsAppManifest {
+  const trimmedClientId = input.clientId.trim();
+  const parsedClientId = microsoftTeamsCredentialIdSchema.safeParse(trimmedClientId);
+  if (!parsedClientId.success && !input.allowPlaceholderClientId) {
+    throw new Error("Microsoft Teams app manifest requires a canonical Entra Application (client) ID UUID");
+  }
+  const clientId = parsedClientId.success
+    ? parsedClientId.data
+    : trimmedClientId || "<application-client-id>";
+  const defaults = defaultMicrosoftTeamsAppConfiguration(input.agentName ?? "");
+  const resolvedApp = microsoftTeamsAppConfigurationSchema.parse({
+    shortName: input.app?.shortName?.trim() || defaults.shortName,
+    fullName: input.app?.fullName?.trim() || defaults.fullName,
+    shortDescription: input.app?.shortDescription?.trim() || defaults.shortDescription,
+    fullDescription: input.app?.fullDescription?.trim() || defaults.fullDescription,
+  });
+  const publicHttps = publicHttpsOriginAndHost(input.messagingEndpoint);
+  return {
+    $schema:
+      "https://developer.microsoft.com/en-us/json-schemas/teams/v1.17/MicrosoftTeams.schema.json",
+    manifestVersion: "1.17",
+    version: input.version?.trim() || "1.0.0",
+    id: clientId,
+    developer: {
+      name: "Paperclip",
+      websiteUrl: publicHttps?.origin ?? "https://paperclip.ing",
+      privacyUrl: "https://paperclip.ing/privacy",
+      termsOfUseUrl: "https://paperclip.ing/terms",
+    },
+    name: {
+      short: resolvedApp.shortName,
+      full: resolvedApp.fullName,
+    },
+    description: {
+      short: resolvedApp.shortDescription,
+      full: resolvedApp.fullDescription,
+    },
+    icons: {
+      color: "color.png",
+      outline: "outline.png",
+    },
+    accentColor: "#2563EB",
+    bots: [
+      {
+        botId: clientId,
+        scopes: ["personal", "team", "groupChat"],
+        supportsFiles: true,
+        isNotificationOnly: false,
+        commandLists: [
+          {
+            scopes: ["personal", "team", "groupChat"],
+            commands: [
+              {
+                title: "/connect",
+                description: "Connect your Microsoft Teams account to Paperclip",
+              },
+              {
+                title: "/status",
+                description: "Show the active Paperclip task status",
+              },
+              {
+                title: "/new",
+                description: "Start a new Paperclip task in this chat",
+              },
+              {
+                title: "/close",
+                description: "Close the active chat conversation",
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    permissions: ["identity", "messageTeamMembers"],
+    validDomains: publicHttps ? [publicHttps.host] : [],
+    webApplicationInfo: {
+      id: clientId,
+      resource: "https://paperclip.ing",
+    },
+    authorization: {
+      permissions: {
+        resourceSpecific: MICROSOFT_TEAMS_APP_RSC_PERMISSIONS.map((entry) => ({
+          ...entry,
+        })),
+      },
+    },
+  };
+}
+
 export const createChatEndpointSchema = z
   .object({
     provider: chatProviderSchema.exclude(["agentmail"]),
@@ -87,10 +265,15 @@ export const createChatEndpointSchema = z
     name: z.string().trim().min(1).max(160).optional(),
     slackApp: slackAppConfigurationSchema.optional(),
     slackSetupMethod: z.enum(["managed", "automatic", "manual", "existing"]).optional(),
+    teamsApp: microsoftTeamsAppConfigurationSchema.optional(),
   })
   .strict()
   .refine(value => (!value.slackApp && !value.slackSetupMethod) || value.provider === "slack", {
     message: "Slack app details only apply to Slack connections", path: ["slackApp"],
+  })
+  .refine(value => !value.teamsApp || value.provider === "microsoft-teams", {
+    message: "Microsoft Teams app details only apply to Microsoft Teams connections",
+    path: ["teamsApp"],
   });
 
 export const updateChatEndpointSchema = z
@@ -99,6 +282,7 @@ export const updateChatEndpointSchema = z
     communicationInstructions: multilineTextSchema.pipe(z.string().trim().max(4000)).optional(),
     slackApp: slackAppConfigurationSchema.optional(),
     slackSetupMethod: z.enum(["managed", "automatic", "manual", "existing"]).optional(),
+    teamsApp: microsoftTeamsAppConfigurationSchema.optional(),
     allowDirectMessages: z.boolean().optional(),
     requireAtMention: z.boolean().optional(),
     allowGroupChats: z.boolean().optional(),
