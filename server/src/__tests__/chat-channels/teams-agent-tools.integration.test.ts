@@ -16,6 +16,7 @@ import {
   chatIdentityLinks,
   chatPublications,
   companyMemberships,
+  createDb,
   heartbeatRuns,
   issueAttachments,
   issueComments,
@@ -78,6 +79,7 @@ import { executeClaimedToolUploadStages } from "../../services/connectors/micros
 import { resolveMicrosoftTeamsToolWriteAction } from "../../services/connectors/microsoft-teams-tool-file-recovery.js";
 import { getStorageService } from "../../storage/index.js";
 import { chatHistoryActionBlocks } from "../helpers/chat-history-proof.js";
+import { meterDatabaseStatements } from "../helpers/database-statement-meter.js";
 import { createChatChannelHarness } from "./harness.js";
 import {
   boardActor,
@@ -5167,7 +5169,8 @@ describeEmbeddedPostgres("chat channels: microsoft teams agent tools (Wave 5 T10
       .delete(heartbeatRuns)
       .where(eq(heartbeatRuns.id, blankIssueTaskIdRun!.id));
 
-    // 2l. A 1-per-window rate_limit policy spent when posting FileConsentCard must NOT cancel the recipient's Allow click!
+    // 2l. A 1-per-window rate_limit policy spent when posting FileConsentCard must NOT cancel the recipient's Allow click
+    //     NOR reject a same-key gateway retry when a temporary 503 leaves upload_pending!
     const [uploadRatePolicy] = await db
       .insert(toolPolicies)
       .values({
@@ -5181,15 +5184,17 @@ describeEmbeddedPostgres("chat channels: microsoft teams agent tools (Wave 5 T10
       })
       .returning();
     try {
+      const rateAdmittedKey = randomUUID();
+      const rateAdmittedArgs = {
+        conversation: secondUserDmConvId,
+        attachmentId: roadmapAttachment!.id,
+        idempotencyKey: rateAdmittedKey,
+      };
       const rateAdmittedUpload = (await executeConnectorTool(
         db,
         uploadBinding,
         "teams_upload_file",
-        {
-          conversation: secondUserDmConvId,
-          attachmentId: roadmapAttachment!.id,
-          idempotencyKey: randomUUID(),
-        },
+        rateAdmittedArgs,
       )) as { result: { data: { actionId: string; messageId: string } } };
       const rateAdmittedCard = (
         teamsMock.sentActivities.at(-1)!.body.attachments as Array<{
@@ -5197,7 +5202,7 @@ describeEmbeddedPostgres("chat channels: microsoft teams agent tools (Wave 5 T10
         }>
       )[0]!;
 
-      // A second teams_upload_file call in the same window is properly rate_limited (429).
+      // A second teams_upload_file call with a NEW key in the same window is properly rate_limited (429).
       await expect(
         executeConnectorTool(db, uploadBinding, "teams_upload_file", {
           conversation: secondUserDmConvId,
@@ -5209,9 +5214,11 @@ describeEmbeddedPostgres("chat channels: microsoft teams agent tools (Wave 5 T10
         reasonCode: "rate_limited",
       });
 
-      // Clicking Allow on the already-admitted upload reuses its consumedRateAdmissions and delivers!
+      // Clicking Allow succeeds on OneDrive PUT; a pre-send FileInfo blip leaves file_info_pending,
+      // and the same-key gateway retry reuses the saved rate admission to finish delivering without 429!
       const uploadsBeforeRateAccept = oneDriveUploads.length;
-      const rateAdmittedAccept = await consentHandlers.get(
+      failNextFileInfoSend = true;
+      const transientRateAccept = await consentHandlers.get(
         "file.consent.accept",
       )!({
         activity: {
@@ -5244,7 +5251,32 @@ describeEmbeddedPostgres("chat channels: microsoft teams agent tools (Wave 5 T10
           },
         },
       });
-      expect(rateAdmittedAccept.status).toBe(200);
+      expect(transientRateAccept.status).toBe(503);
+      expect(oneDriveUploads).toHaveLength(uploadsBeforeRateAccept + 1);
+      const [rateActionAfterAccept] = await db
+        .select()
+        .from(chatActions)
+        .where(eq(chatActions.id, rateAdmittedUpload.result.data.actionId));
+      await db
+        .update(chatActions)
+        .set({
+          status: "awaiting_consent",
+          result: {
+            ...(rateActionAfterAccept!.result as Record<string, unknown>),
+            consentPhase: "file_info_pending",
+          },
+        })
+        .where(eq(chatActions.id, rateAdmittedUpload.result.data.actionId));
+
+      // Same-key retry reuses the invocation's saved rate admission instead of failing 429!
+      const resumedRateUpload = (await executeConnectorTool(
+        db,
+        uploadBinding,
+        "teams_upload_file",
+        rateAdmittedArgs,
+      )) as { status: string; result: { data: { state: string } } };
+      expect(resumedRateUpload.status).toBe("completed");
+      expect(resumedRateUpload.result.data.state).toBe("delivered");
       expect(oneDriveUploads).toHaveLength(uploadsBeforeRateAccept + 1);
       const [rateDeliveredAction] = await db
         .select()
@@ -5260,73 +5292,77 @@ describeEmbeddedPostgres("chat channels: microsoft teams agent tools (Wave 5 T10
         .where(eq(toolPolicies.id, uploadRatePolicy!.id));
     }
 
-    // 2m. Multi-team discoverTeamChannelsFromResources uses preloaded service URLs with zero per-team DB reads inside the loop.
-    let discoverySelectCalls = 0;
-    const countingDb = new Proxy(db, {
-      get(target, prop, receiver) {
-        if (prop === "select") {
-          return (...args: unknown[]) => {
-            discoverySelectCalls += 1;
-            return (
-              target.select as unknown as (...a: unknown[]) => unknown
-            )(...args);
-          };
+    // 2m. Multi-team discoverTeamChannelsFromResources uses preloaded service URLs with zero per-team DB reads inside the loop,
+    //     verified via meterDatabaseStatements installed before the metered client's first statement.
+    const meteredDb = createDb(h.connectionString);
+    const meter = meterDatabaseStatements(meteredDb, h.connectionString);
+    try {
+      const perfTeamsFetch = (async (input: RequestInfo | URL) => {
+        const urlStr = String(input);
+        if (urlStr.includes("/oauth2/v2.0/token")) {
+          return new Response(
+            JSON.stringify({ access_token: "perf-bot-token" }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
         }
-        return Reflect.get(target, prop, receiver);
-      },
-    });
-    const perfTeamsFetch = (async (input: RequestInfo | URL) => {
-      const urlStr = String(input);
-      if (urlStr.includes("/oauth2/v2.0/token")) {
-        return new Response(
-          JSON.stringify({ access_token: "perf-bot-token" }),
-          { status: 200, headers: { "content-type": "application/json" } },
+        const channelsMatch = /\/v3\/teams\/([^/]+)\/conversations/.exec(
+          urlStr,
         );
-      }
-      const channelsMatch = /\/v3\/teams\/([^/]+)\/conversations/.exec(urlStr);
-      if (channelsMatch) {
-        const tId = decodeURIComponent(channelsMatch[1]!);
-        return new Response(
-          JSON.stringify({
-            conversations: [
-              { id: `${tId}-sibling@thread.tacv2`, name: `Sibling ${tId}` },
-            ],
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      const teamMatch = /\/v3\/teams\/([^/]+)$/.exec(urlStr);
-      if (teamMatch) {
-        return new Response(
-          JSON.stringify({ aadGroupId: "00000000-0000-4000-8000-000000000899" }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      return new Response("{}", { status: 200 });
-    }) as typeof fetch;
-    const perfClient = createMicrosoftTeamsClient(
-      countingDb,
-      {
-        companyId: fixture.companyId,
-        endpointId: endpoint.id,
-        tenantId,
-        clientId: botAppId,
-        clientSecret: "test-secret",
-      },
-      perfTeamsFetch,
-    );
-    const fiveTeamResources = Array.from({ length: 5 }, (_, idx) => ({
-      type: "channel" as const,
-      providerResourceId: `19:seed_chan_${idx}@thread.tacv2`,
-      parentProviderResourceId: `19:team_perf_${idx}@thread.tacv2`,
-      metadata: {},
-    }));
-    const discoveredAcrossFiveTeams =
-      await perfClient.discoverTeamChannelsFromResources(fiveTeamResources, {
-        persist: false,
-      });
-    expect(discoveredAcrossFiveTeams.size).toBe(5);
-    expect(discoverySelectCalls).toBe(1);
+        if (channelsMatch) {
+          const tId = decodeURIComponent(channelsMatch[1]!);
+          return new Response(
+            JSON.stringify({
+              conversations: [
+                { id: `${tId}-sibling@thread.tacv2`, name: `Sibling ${tId}` },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        const teamMatch = /\/v3\/teams\/([^/]+)$/.exec(urlStr);
+        if (teamMatch) {
+          return new Response(
+            JSON.stringify({
+              aadGroupId: "00000000-0000-4000-8000-000000000899",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("{}", { status: 200 });
+      }) as typeof fetch;
+      const perfClient = createMicrosoftTeamsClient(
+        meteredDb,
+        {
+          companyId: fixture.companyId,
+          endpointId: endpoint.id,
+          tenantId,
+          clientId: botAppId,
+          clientSecret: "test-secret",
+        },
+        perfTeamsFetch,
+      );
+      const fiveTeamResources = Array.from({ length: 5 }, (_, idx) => ({
+        type: "channel" as const,
+        providerResourceId: `19:seed_chan_${idx}@thread.tacv2`,
+        parentProviderResourceId: `19:team_perf_${idx}@thread.tacv2`,
+        metadata: {},
+      }));
+      const beforeDiscovery = meter.read();
+      meter.startLog();
+      const discoveredAcrossFiveTeams =
+        await perfClient.discoverTeamChannelsFromResources(fiveTeamResources, {
+          persist: false,
+        });
+      const discoveryStatements = meter.stopLog();
+      const afterDiscovery = meter.read();
+      expect(discoveredAcrossFiveTeams.size).toBe(5);
+      expect(discoveryStatements).toHaveLength(1);
+      expect(afterDiscovery.statements - beforeDiscovery.statements).toBe(1);
+      expect(afterDiscovery.waits - beforeDiscovery.waits).toBe(1);
+    } finally {
+      meter.uninstall();
+      await meteredDb.$client.end({ timeout: 0 });
+    }
 
     // 2n. EXPLAIN under force_generic_plan confirms the competing newer-run check uses heartbeat_runs_company_bound_issue_updated_idx.
     const boundExpr = boundRunIssueIdSql();

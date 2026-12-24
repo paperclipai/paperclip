@@ -106,6 +106,59 @@ export async function hasPendingMicrosoftTeamsUploadStage(
   return phase === "upload_pending" || phase === "file_info_pending";
 }
 
+export async function findPendingMicrosoftTeamsUploadInvocation(
+  db: Db,
+  binding: MicrosoftTeamsTaskBinding,
+  idempotencyKey: string | null | undefined,
+): Promise<typeof toolInvocations.$inferSelect | null> {
+  if (!idempotencyKey) return null;
+  const [action] = await db
+    .select({
+      payload: chatActions.payload,
+      result: chatActions.result,
+    })
+    .from(chatActions)
+    .where(
+      and(
+        eq(chatActions.companyId, binding.companyId),
+        ...(binding.endpointId
+          ? [eq(chatActions.endpointId, binding.endpointId)]
+          : []),
+        eq(chatActions.kind, "teams_tool_write"),
+        eq(chatActions.status, "awaiting_consent"),
+        eq(
+          chatActions.providerActionId,
+          `teams-tool:${binding.issueId}:${idempotencyKey}`,
+        ),
+      ),
+    )
+    .limit(1);
+  if (!action || action.payload.name !== "teams_upload_file") return null;
+  const phase = teamsObject(action.result).consentPhase;
+  if (phase !== "upload_pending" && phase !== "file_info_pending") return null;
+  const invocationId =
+    typeof action.payload.invocationId === "string"
+      ? action.payload.invocationId
+      : null;
+  if (!invocationId) return null;
+  const [invocation] = await db
+    .select()
+    .from(toolInvocations)
+    .where(
+      and(
+        eq(toolInvocations.id, invocationId),
+        eq(toolInvocations.companyId, binding.companyId),
+        eq(toolInvocations.runId, binding.runId),
+        eq(toolInvocations.agentId, binding.agentId),
+        eq(toolInvocations.issueId, binding.issueId),
+        eq(toolInvocations.status, "succeeded"),
+        inArray(toolInvocations.approvalState, ["not_required", "approved"]),
+      ),
+    )
+    .limit(1);
+  return invocation ?? null;
+}
+
 /**
  * Allows a governed gateway retry of `teams_upload_file` with the same
  * idempotency key to resume an `upload_pending` or `file_info_pending` stage

@@ -78,6 +78,7 @@ import { claimSlackRateLimitRetry } from "./connectors/slack-retry.js";
 import {
   claimMicrosoftTeamsPendingUploadRetry,
   claimMicrosoftTeamsRateLimitRetry,
+  findPendingMicrosoftTeamsUploadInvocation,
   hasPendingMicrosoftTeamsUploadStage,
 } from "./connectors/microsoft-teams-retry.js";
 import { resolveSlackTaskAuthority } from "./connectors/slack-authority.js";
@@ -1846,8 +1847,28 @@ export function createToolGatewayService(
       return { ...decision, policyExplanation: { ...decision.policyExplanation, delegatedGatewayIssuer: issuerId } };
     }
     const issuerInput = { ...input, actor: { ...input.actor, agentId: issuerId } };
-    const issuer = await policy.decide(issuerInput, { ...decisionOptions, cache: issuerCache });
-    const target = await policy.decide(input, { ...decisionOptions, sharedRateDecision: issuer });
+    const priorIssuerAdmissions = decisionOptions.sharedRateDecision?.policyExplanation?.delegatedCallerConsumedRateAdmissions;
+    const issuer = await policy.decide(issuerInput, {
+      ...decisionOptions,
+      cache: issuerCache,
+      ...(Array.isArray(priorIssuerAdmissions)
+        ? { sharedRateDecision: { policyExplanation: { consumedRateAdmissions: priorIssuerAdmissions } } }
+        : {}),
+    });
+    const combinedTargetAdmissions = [
+      ...(Array.isArray(decisionOptions.sharedRateDecision?.policyExplanation?.consumedRateAdmissions)
+        ? decisionOptions.sharedRateDecision.policyExplanation.consumedRateAdmissions
+        : []),
+      ...(Array.isArray(issuer.policyExplanation?.consumedRateAdmissions)
+        ? issuer.policyExplanation.consumedRateAdmissions
+        : []),
+    ];
+    const target = await policy.decide(input, {
+      ...decisionOptions,
+      sharedRateDecision: combinedTargetAdmissions.length > 0
+        ? { policyExplanation: { consumedRateAdmissions: combinedTargetAdmissions } }
+        : issuer,
+    });
     const chosen = !issuer.allowed && issuer.decision !== "require_approval" ? issuer
       : !target.allowed ? target : issuer.decision === "require_approval" ? issuer : target;
     if (input.consumeRateLimit) await policy.writeAudit(issuerInput, issuer);
@@ -16622,10 +16643,39 @@ export function createToolGatewayService(
           .where(eq(toolInvocations.id, invocationId));
       } else {
         const savedRead = completedRead?.policyDecision === "allow" ? completedRead : null;
+        const teamsGatewayBinding = session.agentId && session.runId && session.issueId
+          ? { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId }
+          : null;
+        const teamsUploadKey = typeof asRecord(effectiveParameters)?.idempotencyKey === "string"
+          ? String(asRecord(effectiveParameters)?.idempotencyKey)
+          : input.idempotencyKey ?? null;
+        const priorPendingTeamsUpload = !savedRead && tool.providerType === "paperclip_microsoft_teams_chat" && tool.upstreamToolName === "teams_upload_file" && teamsGatewayBinding && teamsUploadKey
+          ? await findPendingMicrosoftTeamsUploadInvocation(db, teamsGatewayBinding, teamsUploadKey)
+          : null;
+        const savedTeamsPendingUpload =
+          priorPendingTeamsUpload &&
+          (priorPendingTeamsUpload.policyDecision === "allow" ||
+            (priorPendingTeamsUpload.policyDecision === "require_approval" && priorPendingTeamsUpload.approvalState === "approved")) &&
+          priorPendingTeamsUpload.actorType === decisionInput.actor.actorType &&
+          priorPendingTeamsUpload.actorId === decisionInput.actor.actorId &&
+          priorPendingTeamsUpload.gatewayId === (decisionInput.runContext?.gatewayId ?? null) &&
+          (sessionOpenerFromInvocation(priorPendingTeamsUpload) ?? null) === (decisionInput.runContext?.sessionOpenedByUserId ?? null) &&
+          priorPendingTeamsUpload.connectionId === tool.connectionId &&
+          priorPendingTeamsUpload.catalogEntryId === tool.catalogEntryId &&
+          priorPendingTeamsUpload.policyExplanation?.runOperationDigest === runDigest &&
+          priorPendingTeamsUpload.toolName === tool.name &&
+          priorPendingTeamsUpload.argumentsHash === toolRequestIdentityHash(effectiveParameters, options.toolActionSigningSecret) &&
+          (input.idempotencyKey
+            ? priorPendingTeamsUpload.idempotencyKey === input.idempotencyKey ||
+              (Boolean(decisionInput.runContext?.sessionOpenedByUserId) &&
+                Boolean(priorPendingTeamsUpload.idempotencyKey?.startsWith(`${input.idempotencyKey}:opened_by:`)))
+            : !priorPendingTeamsUpload.idempotencyKey || priorPendingTeamsUpload.idempotencyKey.startsWith("side_effect:"))
+            ? priorPendingTeamsUpload
+            : null;
         if (savedRead) decisionInput.consumeRateLimit = false;
         const decided = decidedContextFor(decisionInput);
         let accessDecision = await policyService.decide(decisionInput, {
-          sharedRateDecision: savedRead ?? undefined,
+          sharedRateDecision: savedRead ?? savedTeamsPendingUpload ?? undefined,
           captureContext: decided.captureContext,
         });
         if (readHash) {
@@ -16667,8 +16717,32 @@ export function createToolGatewayService(
         );
         await policyService.writeAudit(decisionInput, accessDecision, undefined, decided.context);
         invocationId = recorded.invocation.id;
+        if (
+          savedTeamsPendingUpload?.id === recorded.invocation.id &&
+          (Array.isArray(accessDecision.policyExplanation?.consumedRateAdmissions) ||
+            Array.isArray(accessDecision.policyExplanation?.delegatedCallerConsumedRateAdmissions))
+        ) {
+          const nextPolicyExplanation = {
+            ...(recorded.invocation.policyExplanation ?? {}),
+            ...(Array.isArray(accessDecision.policyExplanation?.consumedRateAdmissions)
+              ? { consumedRateAdmissions: accessDecision.policyExplanation.consumedRateAdmissions }
+              : {}),
+            ...(Array.isArray(accessDecision.policyExplanation?.delegatedCallerConsumedRateAdmissions)
+              ? { delegatedCallerConsumedRateAdmissions: accessDecision.policyExplanation.delegatedCallerConsumedRateAdmissions }
+              : {}),
+          };
+          await db
+            .update(toolInvocations)
+            .set({ policyExplanation: nextPolicyExplanation, updatedAt: new Date() })
+            .where(eq(toolInvocations.id, recorded.invocation.id));
+          recorded.invocation.policyExplanation = nextPolicyExplanation;
+        }
+        const approvedPendingTeamsUploadReplay =
+          savedTeamsPendingUpload?.id === recorded.invocation.id &&
+          accessDecision.decision === "require_approval" &&
+          recorded.invocation.approvalState === "approved";
         if (recorded.replayed && input.runTarget) {
-          if (!accessDecision.allowed) {
+          if (!accessDecision.allowed && !approvedPendingTeamsUploadReplay) {
             throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
           }
           if (!matchesRequest(recorded.invocation)) {
@@ -16679,9 +16753,6 @@ export function createToolGatewayService(
         const retryingSlackRateLimit = retryCandidate && accessDecision.allowed && tool.providerType === "paperclip_slack_chat" && session.agentId && session.runId && session.issueId
           ? await claimSlackRateLimitRetry(db, { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId }, invocationId)
           : false;
-        const teamsGatewayBinding = session.agentId && session.runId && session.issueId
-          ? { companyId: session.companyId, agentId: session.agentId, runId: session.runId, issueId: session.issueId, endpointId: String(asRecord(tool.providerMetadata)?.endpointId ?? ""), identityContextId: session.identityContextId }
-          : null;
         const retryingMicrosoftTeamsRateLimit = retryCandidate && accessDecision.allowed && tool.providerType === "paperclip_microsoft_teams_chat" && teamsGatewayBinding
           ? await claimMicrosoftTeamsRateLimitRetry(db, teamsGatewayBinding, invocationId)
           : false;
