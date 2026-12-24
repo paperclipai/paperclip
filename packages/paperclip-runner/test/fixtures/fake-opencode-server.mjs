@@ -1309,7 +1309,7 @@ const server = createServer(async (request, response) => {
                 id: "part-1",
                 messageID: "message-assistant",
                 type: "text",
-                text: "done [guide](guide.md)",
+                text: String(parsedPrompt.message).startsWith("review-reply:") ? parsedPrompt.message.slice(13) : "done [guide](guide.md)",
                 time: { start: 1, end: 2 },
               },
             },

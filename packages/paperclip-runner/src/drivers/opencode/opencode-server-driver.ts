@@ -128,7 +128,7 @@ import {
   mergeOpenCodeWorkspaceChange,
   openCodeWorkspaceFilesFromPart,
 } from "./workspace-changes.js";
-import { controlTokenStart, toolCallMarkupNames, toolCallMarkupStart, visibleBeforeModelScaffolding } from "./tool-call-markup.js";
+import { isToolCallDeliberation, controlTokenStart, toolCallMarkupNames, toolCallMarkupStart, visibleBeforeModelScaffolding } from "./tool-call-markup.js";
 import {
   materializeNativeRuntimeSkills,
   releaseMaterializedNativeRuntimeSkills,
@@ -689,6 +689,7 @@ class OpenCodeHarnessSession implements HarnessSession {
   #acceptedReceipt: { turnId: string; feedback: string } | null = null;
   #resultCallId: string | null;
   #resultTurnId: string | null;
+  #discardedToolDebateId: string | null = null;
   #semanticResultTextBoundary: number | null = null;
   #semanticResultProviderMessageId: string | null = null;
   #lastNonTerminalToolSourceSeq = 0;
@@ -895,6 +896,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#acceptedReceipt = null;
     this.#resultCallId = null;
     this.#resultTurnId = null;
+    this.#discardedToolDebateId = null;
     this.#semanticResultTextBoundary = null;
     this.#semanticResultProviderMessageId = null;
     this.#lastNonTerminalToolSourceSeq = 0;
@@ -1212,7 +1214,9 @@ class OpenCodeHarnessSession implements HarnessSession {
       ? { code: "opencode_empty_response_correction", message: "Requesting one final response after an empty OpenCode completion." }
       : { code: "opencode_empty_response_text_correction", message: "Requesting a plain-text final answer after the correction also came back empty." }, { turnId });
     this.#armEmptyResponseAckTimer(turnId, "OpenCode did not start its requested final response.");
-    const opening = this.#turnHitOutputLimit(turnId)
+    const opening = this.#discardedToolDebateId
+      ? "Keep tool-call deliberation private. State the confirmed result or explain the blocker in plain language."
+      : this.#turnHitOutputLimit(turnId)
       ? "Your previous response reached the output limit and was discarded as incomplete."
       : this.#lastToolCallMarkupSourceSeq > this.#turnStartSourceSeq
         ? "Your previous response wrote a tool call as plain text, so the tool did not run. Call tools only through the tool-calling interface, never as text."
@@ -2829,6 +2833,13 @@ class OpenCodeHarnessSession implements HarnessSession {
       // part from the same assistant message complete. Correlating by native
       // message identity selects that response while excluding both earlier
       // commentary messages and later acknowledgement-only messages.
+      // The MCP receipt can outrun earlier SSE frames. Use the first
+      // completed terminal part in stream order to include that earlier
+      // prose in the pre-call range. Duplicate calls must not move it.
+      if (this.#resultTurnId === turnId && this.#semanticResultProviderMessageId === null
+          && record(part.state).status === "completed") {
+        this.#semanticResultTextBoundary = this.#completedTextParts.length;
+      }
       this.#semanticResultProviderMessageId = messageId;
     }
     const receipt = record(record(part.state).metadata)[OPEN_CODE_STOP_RECEIPT];
@@ -3040,6 +3051,14 @@ class OpenCodeHarnessSession implements HarnessSession {
         return;
       }
       const textFirstAnswer = markupStart >= 0 ? this.#textFirstAnswerBeforeTextualCompletion(turnId, content, markupStart, controlStart) : "";
+      if ((markupStart < 0 || textFirstAnswer) && isToolCallDeliberation(visible)) {
+        this.#discardedToolDebateId = partId;
+        this.#emit("harness.diagnostic", {
+          code: "opencode_tool_deliberation_discarded",
+          message: "OpenCode returned tool instructions to itself instead of a final answer.",
+        }, { turnId });
+        return;
+      }
       if (textFirstAnswer) {
         // The turn's final correction asked for an answer and the completion
         // call. Only the completion call was written as text, and it runs no
@@ -3152,7 +3171,21 @@ class OpenCodeHarnessSession implements HarnessSession {
       beforeResult.at(-1)?.part ??
       afterResult[0]?.part ??
       null;
-    if (!selected) return;
+    if (!selected) {
+      // Never infer success from prose or a rejected call. Only the accepted
+      // report for this turn can supply a replacement for discarded text.
+      const summary = this.#resultTurnId === turnId ? this.#result?.summary : null;
+      if (this.#discardedToolDebateId && summary && !isToolCallDeliberation(summary)) {
+        this.#emit("item.completed", {
+          kind: "agentMessage",
+          channel: "final",
+          providerPhase: "final_answer",
+          text: summary,
+          item: { type: "agentMessage", phase: "final_answer", text: summary },
+        }, { turnId, itemId: this.#discardedToolDebateId });
+      }
+      return;
+    }
     // The completion tool asks for the final response after the call, so a
     // later message is the reply. The prose written between the last work tool
     // and that call stays in the reply only when the later message is a short
