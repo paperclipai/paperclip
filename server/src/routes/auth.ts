@@ -70,7 +70,9 @@ export function authRoutes(db: Db) {
       loadCurrentUserProfile(db, req.actor.userId),
       bootstrap,
       getDefaultCloudTrialInferenceController()
-        .resolveOnboardingConfig(db)
+        .resolveOnboardingConfig(db, {
+          ...(req.actor.companyIds?.[0] ? { companyId: req.actor.companyIds[0] } : {}),
+        })
         .catch(() => null),
     ]);
     const cloudTrialInferenceEnabled =

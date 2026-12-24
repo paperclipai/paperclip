@@ -10,12 +10,12 @@ import type { CloudInstanceEnv } from "./cloud-instance.js";
  * Process-scoped resolved state for Cloud onboarding and starter-inference
  * settings.
  *
- * `instance-settings.ts`, `cloud-trial-key-store.ts`, `cloud-trial-status.ts`,
- * and `routes/auth.ts` update this whenever the effective onboarding variant or
- * experimental settings are resolved (including control-plane
- * `/v1/tenant/onboarding-config` responses and database overrides), while
- * server telemetry reads it so exposure events and runtime behavior stay
- * aligned on the active variant/cohort.
+ * `instance-settings.ts`, `cloud-trial-inference.ts`, and `routes/auth.ts`
+ * update this whenever the effective onboarding variant or experimental
+ * settings are resolved (including authorized `ai.trial.provide` plugin status
+ * responses and database overrides), while server telemetry reads it so
+ * exposure events and runtime behavior stay aligned on the active
+ * variant/cohort.
  *
  * Kept in its own leaf module (separate from `telemetry.ts`) so existing tests
  * that mock `../telemetry.js` never break on an unmocked export.

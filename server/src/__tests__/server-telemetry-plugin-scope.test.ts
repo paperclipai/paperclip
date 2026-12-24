@@ -408,7 +408,7 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
     let observedWhenInactive: unknown = "unset";
     app.post("/companies/status", async (_req, res) => {
       observedWhenInactive = captureTelemetryEventContext();
-      // Emitted without contextOverride (same as cloud-trial-key-store `cloud_trial.key_issued`).
+      // Emitted without contextOverride (same as unattributed trial events).
       await trackCloudPostHogEvent("cloud_trial.key_issued", { provider: "openrouter" });
       res.status(204).end();
     });
