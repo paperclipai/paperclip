@@ -92,6 +92,7 @@ import { createGitHubInstallationLifecycle } from "./chat-channels/github/instal
 import { githubChatReviewService } from "./chat-github-reviews.js";
 import { createGitHubAppSetup } from "./chat-channels/github/app-setup.js";
 import { createSlackTaskAuthorityRegistration } from "./chat-channels/slack/task-authority.js";
+import { createMicrosoftTeamsTaskAuthorityRegistration } from "./chat-channels/microsoft-teams/task-authority.js";
 import { createGitHubPublicationPolicy } from "./chat-channels/github/publication-policy.js";
 import { createTelegramAttachmentFailure } from "./chat-channels/telegram/attachment-failure.js";
 import { createSlackCommands } from "./chat-channels/slack/commands.js";
@@ -1546,6 +1547,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     endpointRecord, runtimeContextForRecord, runtimeFor, runtimeContexts, localRuntimeEpoch, runtime,
     deriveTeamsFileTransferAuthority, publicationFiles, scheduleMessageProcessing, processPendingPublications,
     withCredentialMutationLease, teamsFileRetryAfter, isShuttingDown: () => shuttingDown,
+    fetchImpl,
     get teamsFileUploadRequest() { return options.teamsFileUploadRequest; },
   });
   const { enqueueInboundWakeupPublications, loadInboundWakeNoticeScopes, reconcileInboundWakeNotices, authorizeInboundWakePublication } = createInboundWakeNotices(db, { authorizeInboundWakeup, enqueueFailedChatRetryPublications, authorizeRetainedChatSourcePublication, isExternalActionAuthorizationChange, isShuttingDown: () => shuttingDown });
@@ -4113,6 +4115,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   });
   const { publicationEligibility } = publicationQueue;
   const { unregisterSlackTaskAuthority } = createSlackTaskAuthorityRegistration(db, { authorizeInboundWakeup, resolveCredentials });
+  const { unregisterMicrosoftTeamsTaskAuthority } = createMicrosoftTeamsTaskAuthorityRegistration(db, { authorizeInboundWakeup, resolveCredentials });
 
   const { replayPublication, resolvePublication, resolveProviderEffect } = createChatPublicationResolution(db, { endpointRecord, withCredentialMutationLease, teamsTransferProtocol, commitTaskControlCompletion, processPendingPublications, processProviderEffect });
   const { prepareTeamsBoardSend } = createTeamsBoardSendPreparation(db, { endpointRecord, runtimeFor });
@@ -4227,6 +4230,7 @@ return {
       unregisterDeferredWakeOwner();
       unregisterFailedRetryAuthority();
       unregisterSlackTaskAuthority();
+      unregisterMicrosoftTeamsTaskAuthority();
       voice.unregisterAgentTools();
       unregisterGitHubCloudIngress();
       unregisterSlackCloudIngress();
