@@ -16,11 +16,7 @@ import { notifyExternalObjectRefresh } from "./external-object-refresh-notificat
 const MERGED_PR_CACHE_TTL_MS = 24 * 60 * 60_000;
 const CLOSED_PR_CACHE_TTL_MS = 2 * 60 * 60_000;
 
-export type PullRequestMergeCacheMode = "default" | "bypass";
-
-export interface PullRequestMergeResolverOptions extends GitHubExternalObjectProviderOptions {
-  cacheMode?: PullRequestMergeCacheMode;
-}
+export type PullRequestMergeResolverOptions = GitHubExternalObjectProviderOptions;
 
 export type GitHubPullRequestReference = {
   host: "github.com";
@@ -357,9 +353,8 @@ export function createPullRequestMergeDetailsResolver(db: Db, options?: PullRequ
   const resolver = createGitHubExternalObjectProvider(db, options).resolvers
     .find((candidate) => candidate.objectType === "pull_request") ?? null;
   const hasCustomCredentials = Boolean(options?.credentialProvider || options?.tokenProvider);
-  const cacheMode: PullRequestMergeCacheMode = options?.cacheMode ?? (hasCustomCredentials ? "bypass" : "default");
   const secretNames = options?.secretNames ?? DEFAULT_GITHUB_TOKEN_SECRET_NAMES;
-  const inFlight = !hasCustomCredentials && cacheMode === "default"
+  const inFlight = !hasCustomCredentials
     ? (options?.fetch ? new Map<string, Promise<PullRequestMergeDetails>>() : getSharedPullRequestDetailsInFlight(db))
     : null;
 
@@ -369,8 +364,8 @@ export function createPullRequestMergeDetailsResolver(db: Db, options?: PullRequ
     signal?: AbortSignal,
   ): Promise<PullRequestMergeDetails> {
     if (!resolver) return { state: "unknown", headRef: null, headSha: null };
-    const canUseDbCache = cacheMode !== "bypass" && canQueryExternalObjects(db);
-    const canWriteBack = canUseDbCache && !hasCustomCredentials && cacheMode === "default";
+    const canUseDbCache = !hasCustomCredentials && canQueryExternalObjects(db);
+    const canWriteBack = canUseDbCache;
     const externalId = pullRequestExternalId(reference);
     const canonicalUrl = `https://github.com/${reference.owner}/${reference.repo}/pull/${reference.number}`;
     const now = new Date();
@@ -378,7 +373,11 @@ export function createPullRequestMergeDetailsResolver(db: Db, options?: PullRequ
     const cached = canUseDbCache ? await readCachedPullRequestObject(db, companyId, externalId) : null;
     const cachedData = cached ? readRecord(cached.data) : null;
     let cacheMatchesCurrentCredential = false;
-    if (cached) {
+    if (
+      cached &&
+      cachedData?._credentialSource === "company_secret" &&
+      typeof cachedData?._credentialFingerprint === "string"
+    ) {
       let currentCredential: GitHubApiCredential | null = null;
       try {
         currentCredential = await resolveGitHubApiCredential(db, companyId, { secretNames });
@@ -421,7 +420,7 @@ export function createPullRequestMergeDetailsResolver(db: Db, options?: PullRequ
       if (
         cached &&
         cacheMatchesCurrentCredential &&
-        cacheMode === "default" &&
+        !hasCustomCredentials &&
         (result.liveness === "rate_limited" || result.liveness === "unreachable")
       ) {
         if (cached.statusKey && cached.statusKey !== "not_found") {

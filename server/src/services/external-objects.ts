@@ -416,6 +416,20 @@ function manifestProvidesObject(
   );
 }
 
+const INTERNAL_EXTERNAL_OBJECT_DATA_KEYS = new Set([
+  "_credentialSource",
+  "_credentialFingerprint",
+]);
+
+function stripInternalDataFields<T>(data: T): T {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return data;
+  const entries = Object.entries(data as Record<string, unknown>);
+  if (!entries.some(([key]) => INTERNAL_EXTERNAL_OBJECT_DATA_KEYS.has(key))) return data;
+  return Object.fromEntries(
+    entries.filter(([key]) => !INTERNAL_EXTERNAL_OBJECT_DATA_KEYS.has(key)),
+  ) as T;
+}
+
 function objectSnapshot(object: ExternalObjectRecord): PluginExternalObjectRecordSnapshot {
   return {
     id: object.id,
@@ -435,7 +449,7 @@ function objectSnapshot(object: ExternalObjectRecord): PluginExternalObjectRecor
     statusTone: object.statusTone,
     liveness: object.liveness,
     isTerminal: object.isTerminal,
-    data: object.data as Record<string, unknown>,
+    data: stripInternalDataFields(object.data as Record<string, unknown>),
     remoteVersion: object.remoteVersion,
     etag: object.etag,
   };
@@ -880,13 +894,6 @@ export function externalObjectService(
 
   async function syncDocumentSafely(documentId: string) {
     await safeSync("document", () => syncDocument(documentId));
-  }
-
-  function stripInternalDataFields(data: unknown) {
-    if (!data || typeof data !== "object" || Array.isArray(data)) return data;
-    const entries = Object.entries(data as Record<string, unknown>);
-    if (!entries.some(([key]) => key.startsWith("_"))) return data;
-    return Object.fromEntries(entries.filter(([key]) => !key.startsWith("_")));
   }
 
   function toObjectPayload(object: ExternalObjectRecord, now = new Date()) {
