@@ -622,4 +622,72 @@ describe("Dashboard and ActiveAgentsPanel waterfall elimination", () => {
       focusManager.setFocused(undefined);
     }
   });
+
+  it("reserves the Recent Activity column while activity is loading so Recent Tasks does not shift horizontally", async () => {
+    let resolveActivity!: (value: unknown[]) => void;
+    api.dashboardSummary.mockResolvedValue({
+      agents: { active: 1, running: 0, paused: 0, error: 0 },
+      tasks: { open: 1, inProgress: 0, blocked: 0, done: 0 },
+      costs: { monthSpendCents: 0, monthBudgetCents: 0, monthUtilizationPercent: 0 },
+      pendingApprovals: 0,
+      budgets: { activeIncidents: 0, pausedAgents: 0, pausedProjects: 0, pendingApprovals: 0 },
+      runActivity: [],
+    });
+    api.liveRuns.mockResolvedValue([]);
+    api.listAgents.mockResolvedValue([{ id: "agent-1", name: "Alpha", status: "idle", pauseReason: null }]);
+    api.listCompactIssues.mockResolvedValue([
+      { id: ISSUE_1, identifier: "ACME-1", title: "First task", status: "todo", updatedAt: "2026-11-01T00:00:00.000Z" },
+    ]);
+    api.issueSummaries.mockResolvedValue([]);
+    api.listProjects.mockResolvedValue([]);
+    api.listUserDirectory.mockResolvedValue([]);
+    api.listActivity.mockReturnValue(new Promise((resolve) => { resolveActivity = resolve; }));
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Dashboard />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Recent Tasks");
+    });
+    // While activity is still pending, Recent Activity column must reserve column 1 with a skeleton.
+    expect(container.querySelector('[data-testid="dashboard-recent-activity-skeleton"]')).not.toBeNull();
+    expect(container.textContent).toContain("Recent Activity");
+
+    // Once activity resolves empty, the empty column collapses cleanly.
+    await act(async () => {
+      resolveActivity([]);
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="dashboard-recent-activity-skeleton"]')).toBeNull();
+    });
+  });
+
+  it("renders skeleton cards in ActiveAgentsPanel while liveRuns is loading instead of flashing the empty state", async () => {
+    let resolveRuns!: (value: LiveRunForIssue[]) => void;
+    api.liveRuns.mockReturnValue(new Promise<LiveRunForIssue[]>((resolve) => { resolveRuns = resolve; }));
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ActiveAgentsPanel companyId={COMPANY_ID} />
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(container.querySelector('[data-testid="active-agents-loading-skeleton"]')).not.toBeNull();
+    expect(container.textContent).not.toContain("No recent agent runs.");
+
+    await act(async () => {
+      resolveRuns([]);
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="active-agents-loading-skeleton"]')).toBeNull();
+      expect(container.textContent).toContain("No recent agent runs.");
+    });
+  });
 });

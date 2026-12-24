@@ -24,7 +24,9 @@ import { assetsApi } from "../api/assets";
 import { describeError } from "@/api/errors";
 import { queryKeys } from "../lib/queryKeys";
 import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { NativeSelect } from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
 import { SlidersHorizontal } from "lucide-react";
 import {
   InteractionGovernancePanel,
@@ -512,7 +514,7 @@ export function CompanySettings() {
         error={aiBillingPolicyMutation.error ? describeError(aiBillingPolicyMutation.error).body : null}
       />
 
-      {stopStatusQuery.data && (
+      {stopStatusQuery.data ? (
         <CompanyEmergencyStopCard
           companyName={selectedCompany.name}
           status={stopStatusQuery.data}
@@ -530,7 +532,17 @@ export function CompanySettings() {
                 : null
           }
         />
-      )}
+      ) : stopStatusQuery.isLoading ? (
+        <Card
+          data-testid="company-emergency-stop-skeleton"
+          className="max-w-2xl space-y-3 p-4"
+          aria-hidden="true"
+        >
+          <Skeleton className="h-4 w-36" />
+          <Skeleton className="h-4 w-full" />
+          <Skeleton className="h-9 w-40" />
+        </Card>
+      ) : null}
 
       <InstanceGeneralSettings embedded />
 

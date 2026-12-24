@@ -339,7 +339,7 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
   }
 
   const environmentDataLoading = environments === undefined;
-  const showEnvironmentColumn = environments === undefined || environments.length > 1;
+  const showEnvironmentColumn = (environments?.length ?? 0) > 1;
   const resolveRenderedEnvironment = (agentId: string) => (
     environmentDataLoading
       ? loadingEnvironmentDescriptor

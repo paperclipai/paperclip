@@ -10,6 +10,7 @@ import { collectCachedIssuesById } from "../lib/cached-issues";
 import { queryKeys } from "../lib/queryKeys";
 import { cn, relativeTime } from "../lib/utils";
 import { Clock3 } from "lucide-react";
+import { Skeleton } from "@/components/ui/skeleton";
 import { StatusGlyph } from "./StatusGlyph";
 import { RunChatSurface } from "./RunChatSurface";
 import { useLiveRunTranscripts } from "./transcript/useLiveRunTranscripts";
@@ -101,7 +102,11 @@ export function ActiveAgentsPanel({
     enabled: active,
     leaderOnly: true,
   });
-  const { data: liveRuns, dataUpdatedAt: liveRunsUpdatedAt } = useQuery({
+  const {
+    data: liveRuns,
+    dataUpdatedAt: liveRunsUpdatedAt,
+    isLoading: isLiveRunsLoading,
+  } = useQuery({
     queryKey: liveRunsQueryKey,
     queryFn: () =>
       heartbeatsApi.liveRunsForCompany(companyId, {
@@ -193,7 +198,43 @@ export function ActiveAgentsPanel({
       <h3 className="mb-3 text-sm font-semibold uppercase tracking-wide text-muted-foreground">
         {title}
       </h3>
-      {runs.length === 0 ? (
+      {liveRuns === undefined && isLiveRunsLoading ? (
+        <>
+          <div
+            data-testid="active-agents-loading-skeleton"
+            className={cn("grid grid-cols-1 items-start gap-2 sm:grid-cols-2 sm:gap-4 xl:grid-cols-4", gridClassName)}
+          >
+            {Array.from({ length: Math.min(cardLimit, MIN_DASHBOARD_RUNS) }).map((_, index) => (
+              <div
+                key={index}
+                className={cn(
+                  "dashboard-agent-card flex min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-background/70",
+                  showTranscripts && "h-(--sz-320px)",
+                  cardClassName,
+                )}
+              >
+                <div className="flex shrink-0 flex-col gap-3 p-3">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Skeleton className="h-5 w-5 shrink-0 rounded-full" />
+                    <Skeleton className="h-4 w-24" />
+                  </div>
+                  <div className="rounded-lg border border-border/60 bg-background/60 px-2.5 py-2">
+                    <Skeleton className="h-5 w-full" />
+                  </div>
+                  <div className="flex justify-end">
+                    <Skeleton className="h-4 w-24" />
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+          {showMoreLink && (
+            <div className="mt-3 flex justify-end" aria-hidden="true">
+              <Skeleton className="h-4 w-20" />
+            </div>
+          )}
+        </>
+      ) : runs.length === 0 ? (
         <div className="rounded-xl border border-border p-4">
           <p className="text-sm text-muted-foreground">{emptyMessage}</p>
         </div>

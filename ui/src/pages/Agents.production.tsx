@@ -306,7 +306,7 @@ export function Agents() {
   const filtered = filterAgents(agents ?? [], tab, builtInAgentIds).filter(rosterFilters.matches);
   const filteredOrg = filterOrgTree(orgTree ?? [], tab, builtInAgentIds, rosterFilters.activeCount ? new Set(filtered.map(agent => agent.id)) : undefined);
   const environmentDataLoading = environments === undefined;
-  const showEnvironmentColumn = environments === undefined || environments.length > 1;
+  const showEnvironmentColumn = (environments?.length ?? 0) > 1;
   const resolveRenderedEnvironment = (agentId: string) => (
     environmentDataLoading
       ? loadingEnvironmentDescriptor

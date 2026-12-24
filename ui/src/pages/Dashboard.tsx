@@ -38,8 +38,9 @@ import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import { InlineBanner } from "../components/InlineBanner";
-import type { Agent, CompactIssue, Issue, IssueSummary } from "@paperclipai/shared";
+import type { Agent, CompactIssue, DashboardSummary, Issue, IssueSummary } from "@paperclipai/shared";
 import { PluginSlotOutlet } from "@/plugins/slots";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
@@ -146,8 +147,23 @@ export type PausedAgentBanner =
  * whose agents are ALL paused gets a generic explanation, because from the
  * outside it is indistinguishable from a broken company.
  */
-export function derivePausedAgentBanner(agents: Agent[] | undefined): PausedAgentBanner {
-  if (!agents || agents.length === 0) return null;
+export function derivePausedAgentBanner(
+  agents: Agent[] | undefined,
+  summaryAgents?: DashboardSummary["agents"],
+): PausedAgentBanner {
+  if (!agents) {
+    if (
+      summaryAgents &&
+      summaryAgents.paused > 0 &&
+      summaryAgents.active === 0 &&
+      summaryAgents.running === 0 &&
+      summaryAgents.error === 0
+    ) {
+      return { kind: "all-paused" };
+    }
+    return null;
+  }
+  if (agents.length === 0) return null;
   const liveAgents = agents.filter(
     (agent) => agent.status !== "terminated" && agent.pauseReason !== "setup",
   );
@@ -543,7 +559,7 @@ export function Dashboard() {
     agents !== undefined &&
     !agentsRefreshing &&
     agents.every((agent) => agent.status === "terminated" || agent.pauseReason === "setup");
-  const pausedBanner = derivePausedAgentBanner(agents);
+  const pausedBanner = derivePausedAgentBanner(agents, data?.agents);
   const pausedImportedCount =
     pausedBanner?.kind === "imported" ? pausedBanner.pausedImportedAgentIds.length : 0;
 
@@ -708,25 +724,40 @@ export function Dashboard() {
 
           <div className={uiStyle("grid md:grid-cols-2 gap-4", "dashboard-recent-lists grid gap-4")}>
             {/* Recent Activity */}
-            {recentActivity.length > 0 && (
+            {(activity === undefined || recentActivity.length > 0) && (
               <div className="min-w-0">
                 <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide mb-3">
                   Recent Activity
                 </h3>
-                <Card className="@container block py-0 divide-y divide-border overflow-hidden">
-                  {designSandbox && !uiRefresh ? <ActivityList events={recentActivity} agentMap={agentMap} userProfileMap={userProfileMap} entityNameMap={entityNameMap} entityTitleMap={entityTitleMap} rowClassName={event => animatedActivityIds.has(event.id) ? "activity-row-enter" : undefined} /> : recentActivity.map((event) => (
-                    <ActivityRow
-                      key={event.id}
-                      appearance={uiRefresh ? "dashboard" : "default"}
-                      event={event}
-                      agentMap={agentMap}
-                      userProfileMap={userProfileMap}
-                      entityNameMap={entityNameMap}
-                      entityTitleMap={entityTitleMap}
-                      className={animatedActivityIds.has(event.id) ? "activity-row-enter" : undefined}
-                    />
-                  ))}
-                </Card>
+                {activity === undefined ? (
+                  <Card
+                    data-testid="dashboard-recent-activity-skeleton"
+                    className="@container block py-0 divide-y divide-border overflow-hidden"
+                  >
+                    {Array.from({ length: 5 }).map((_, index) => (
+                      <div key={index} className="flex items-center gap-3 px-4 py-3">
+                        <Skeleton className="h-5 w-5 shrink-0 rounded-full" />
+                        <Skeleton className="h-4 flex-1" />
+                        <Skeleton className="h-3 w-12 shrink-0" />
+                      </div>
+                    ))}
+                  </Card>
+                ) : (
+                  <Card className="@container block py-0 divide-y divide-border overflow-hidden">
+                    {designSandbox && !uiRefresh ? <ActivityList events={recentActivity} agentMap={agentMap} userProfileMap={userProfileMap} entityNameMap={entityNameMap} entityTitleMap={entityTitleMap} rowClassName={event => animatedActivityIds.has(event.id) ? "activity-row-enter" : undefined} /> : recentActivity.map((event) => (
+                      <ActivityRow
+                        key={event.id}
+                        appearance={uiRefresh ? "dashboard" : "default"}
+                        event={event}
+                        agentMap={agentMap}
+                        userProfileMap={userProfileMap}
+                        entityNameMap={entityNameMap}
+                        entityTitleMap={entityTitleMap}
+                        className={animatedActivityIds.has(event.id) ? "activity-row-enter" : undefined}
+                      />
+                    ))}
+                  </Card>
+                )}
               </div>
             )}
 

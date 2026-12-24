@@ -614,4 +614,20 @@ describe.each([
     expect(mockEnvironmentsList).toHaveBeenCalledTimes(1);
     expect(container.querySelector('[title="Local - Paperclip host"]')).toBeNull();
   });
+
+  it("does not render Loading environment rows while environments list is still pending (prevents single-env collapse shift)", async () => {
+    mockEnvironmentsList.mockReturnValue(new Promise(() => {}));
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          {renderPage()}
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(container.textContent).not.toContain("Loading environment");
+  });
 });
