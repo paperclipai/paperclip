@@ -38,7 +38,8 @@ import {
   type PluginManagedProjectDeclaration,
   type PluginManagedProjectResolution,
 } from "@paperclipai/shared";
-import { conflict, unprocessable } from "../errors.js";
+import { isDeepStrictEqual } from "node:util";
+import { conflict, forbidden, unprocessable } from "../errors.js";
 import { listCurrentRuntimeServicesForProjectWorkspaces } from "./workspace-runtime-read-model.js";
 import { parseProjectExecutionWorkspacePolicy } from "./execution-workspace-policy.js";
 import { mergeProjectWorkspaceRuntimeConfig, readProjectWorkspaceRuntimeConfig } from "./project-workspace-runtime-config.js";
@@ -1044,6 +1045,7 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
     update: async (
       id: string,
       data: Partial<typeof projects.$inferInsert> & { goalIds?: string[] },
+      opts?: { preserveAuthorizationPolicy?: boolean },
     ): Promise<ProjectWithGoals | null> => db.transaction(async tx => {
       const db = tx as unknown as Db;
       const { goalIds: inputGoalIds, ...projectData } = data;
@@ -1055,6 +1057,31 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         .then((rows) => rows[0] ?? null);
       if (!existingProject) return null;
       projectData.executionWorkspacePolicy = withoutLegacyProjectEnvironment(projectData.executionWorkspacePolicy);
+      if (opts?.preserveAuthorizationPolicy && projectData.executionWorkspacePolicy !== undefined) {
+        const existingPolicyRecord =
+          existingProject.executionWorkspacePolicy && typeof existingProject.executionWorkspacePolicy === "object" && !Array.isArray(existingProject.executionWorkspacePolicy)
+            ? (existingProject.executionWorkspacePolicy as unknown as Record<string, unknown>)
+            : null;
+        const nextPolicyRecord =
+          projectData.executionWorkspacePolicy && typeof projectData.executionWorkspacePolicy === "object" && !Array.isArray(projectData.executionWorkspacePolicy)
+            ? (projectData.executionWorkspacePolicy as unknown as Record<string, unknown>)
+            : null;
+        const currentAuth = existingPolicyRecord?.authorizationPolicy;
+        const nextAuth = nextPolicyRecord?.authorizationPolicy;
+        const mutatesAuthPolicy = nextAuth !== undefined
+          ? !isDeepStrictEqual(nextAuth, currentAuth)
+          : currentAuth !== undefined && currentAuth !== null;
+        if (mutatesAuthPolicy) {
+          throw forbidden("Agents cannot configure project workspace authorization policies");
+        }
+        if (currentAuth !== undefined && currentAuth !== null) {
+          projectData.executionWorkspacePolicy = {
+            enabled: true,
+            ...(projectData.executionWorkspacePolicy ?? {}),
+            authorizationPolicy: currentAuth,
+          } as typeof projectData.executionWorkspacePolicy;
+        }
+      }
       const currentStorage = parseProjectExecutionWorkspacePolicy(existingProject.executionWorkspacePolicy)?.storageProviderPluginId;
       if (projectData.executionWorkspacePolicy !== undefined) {
         const requestedStorage = parseProjectExecutionWorkspacePolicy(projectData.executionWorkspacePolicy)?.storageProviderPluginId;
