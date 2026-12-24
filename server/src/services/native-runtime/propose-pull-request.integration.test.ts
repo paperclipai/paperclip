@@ -176,6 +176,13 @@ describe("controller-mediated propose_pull_request integration", () => {
         assigneeAgentId: binding.agentId,
         checkoutRunId: binding.runId,
         executionRunId: binding.runId,
+        ...(!opts?.standardTrust
+          ? {
+              visibility: "private" as const,
+              privacyRootIssueId: binding.issueId,
+              createdByUserId: "A",
+            }
+          : {}),
       })
       .where(eq(issues.id, binding.issueId));
 

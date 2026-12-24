@@ -7,7 +7,6 @@ import { readObject } from "../../lib/objects.js";
 import { loadRunBoundIssue } from "../issue-creation-source.js";
 import { normalizeIssueExecutionPolicy } from "../issue-execution-policy.js";
 import type { RecordServiceActor } from "../records/common.js";
-import { buildLowTrustSourceTrust } from "../source-trust.js";
 import {
   isAgentLowTrustPreset,
   loadTeamDerivedLowTrustBoundary,
@@ -36,8 +35,8 @@ export interface CoordinatedTaskTrustContext {
 
 export interface CoordinatedTaskCreateTrustFields {
   id: string;
+  visibility: "private";
   executionPolicy?: Record<string, unknown>;
-  sourceTrust: ReturnType<typeof buildLowTrustSourceTrust>;
 }
 
 const UNVERIFIED_RUN_ERROR = "Unable to verify agent run for coordinated task creation";
@@ -171,7 +170,7 @@ export async function loadCoordinatedTaskTrustContextInTx(
 }
 
 /**
- * Resolves the trust policy and quarantine metadata to stamp on a newly created
+ * Resolves the trust policy and private visibility to stamp on a newly created
  * coordinated task, combining the creator's run-bound issue/project context
  * with the target task's effective project policy.
  */
@@ -234,13 +233,9 @@ export function resolveCoordinatedTaskCreateTrustFields(
 
   return {
     id: issueId,
+    visibility: "private",
     executionPolicy: normalizedPolicy
       ? ({ ...normalizedPolicy } as Record<string, unknown>)
       : undefined,
-    sourceTrust: buildLowTrustSourceTrust({
-      issueId,
-      runId: context.runId,
-      agentId: context.agentId,
-    }),
   };
 }

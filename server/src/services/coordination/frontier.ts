@@ -44,6 +44,7 @@ import {
   filterReadableDatabaseIdsInTx,
   lockRecordRequirementsForDedupInTx,
 } from "./responsibility-access.js";
+import { assertLowTrustTaskCreationAllowed } from "../low-trust-privacy.js";
 import { loadCoordinatedTaskTrustContextInTx, resolveCoordinatedTaskCreateTrustFields } from "./task-trust.js";
 import { refreshRecordRequirementCacheInTx } from "./evaluation.js";
 
@@ -780,6 +781,19 @@ export async function createCoordinatedTasks(
       }
 
       const trustCreateFields = resolveCoordinatedTaskCreateTrustFields(taskTrustContext, effectiveProjectId);
+      if (trustCreateFields && actor?.actorType === "agent" && actor.agentId) {
+        await assertLowTrustTaskCreationAllowed(
+          tx as unknown as Db,
+          companyId,
+          {
+            visibility: "private",
+            assigneeAgentId: item.assigneeAgentId ?? null,
+            parentId: item.parentId ?? null,
+            projectId: effectiveProjectId,
+          },
+          { type: "agent", agentId: actor.agentId, runId: actor.runId ?? null },
+        );
+      }
       const createdIssue = await issuesSvc.create(
         companyId,
         {

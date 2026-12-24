@@ -5,6 +5,7 @@ import { isLowTrustPullRequestProposalToolAllowed, isUuidLike } from "@paperclip
 import { badRequest, forbidden, unprocessable } from "../../errors.js";
 import { logActivity } from "../activity-log.js";
 import { resolveGitHubPullRequestProposalCredentials } from "../github-operation-credentials.js";
+import { assertLowTrustTaskWriteAllowed } from "../low-trust-privacy.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { workProductService } from "../work-products.js";
 import {
@@ -188,6 +189,14 @@ export async function finalizePublishedLowTrustPullRequest(
       }
       return { workProductId: existingProduct.id, createdNew: false };
     }
+
+    await assertLowTrustTaskWriteAllowed(
+      tx as unknown as Db,
+      input.companyId,
+      { id: input.issueId },
+      { type: "agent", agentId: input.agentId, runId: input.runId },
+      { lockForUpdate: true },
+    );
 
     const created = await workProductService(tx as unknown as Db).createForIssue(
       input.issueId,

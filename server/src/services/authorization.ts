@@ -4397,7 +4397,7 @@ export async function approvalReadSqlCondition(
                     select 1 from ${teamMembers} tm
                     join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
                     where tm.company_id = rdb.company_id
-                      and tm.team_id::text = rdp.principal_id
+                      and tm.team_id = ${safeTeamUuidSql(sql`rdp.principal_id`)}
                       and tm.subject_type = 'agent'
                       and tm.subject_id = ${principal.id}
                       and t.archived_at is null
@@ -4459,7 +4459,7 @@ export async function approvalReadSqlCondition(
                     select 1 from ${teamMembers} tm
                     join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
                     where tm.company_id = rdb.company_id
-                      and tm.team_id::text = rdp.principal_id
+                      and tm.team_id = ${safeTeamUuidSql(sql`rdp.principal_id`)}
                       and tm.subject_type = 'user'
                       and tm.subject_id = ${principal.id}
                       and t.archived_at is null
