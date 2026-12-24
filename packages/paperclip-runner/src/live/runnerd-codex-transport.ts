@@ -8,9 +8,10 @@ import { resolveGrokDisableWebSearch, admittedGrokWebSearchPolicy } from "../dri
 import { PRP_COMPLETION_TOOL_NAME, PRP_COMPLETION_RESULT_BRIDGE_INPUT_SCHEMA } from "../contracts/completion-result.js";
 import { RunnerLaunchPreparationStore } from "./runner-launch-preparation-store.js";
 import type { PreparedRunnerProviderLaunch, RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
-import { preparedRunnerLaunchWorkingDirectory, validatePreparedRunnerLaunch, runnerLaunchRequirementsDigest, runnerLaunchSettingsMatch, runnerProviderLaunchRequirements, createRunnerProviderLaunch, createRunnerdCodexAppServerArgs, codexRuntimeContextReadOnlyRoots, trustedRuntimeReadOnlyRoots } from "./runner-provider-launch.js";
+import { preparedRunnerLaunchWorkingDirectory, validatePreparedRunnerLaunch, runnerLaunchRequirementsDigest, runnerLaunchSettingsMatch, runnerProviderLaunchRequirements, preparedLaunchPolicy, recoveredRunnerLaunchParams, createRunnerProviderLaunch, createRunnerdCodexAppServerArgs, codexRuntimeContextReadOnlyRoots, trustedRuntimeReadOnlyRoots } from "./runner-provider-launch.js";
 export { createRunnerdCodexAppServerArgs, resolveRunnerdAcpxPermissionMode, trustedRuntimeReadOnlyRoots, withCodexCollaborationRuntimeInstructions } from "./runner-provider-launch.js";
 import { applyProviderObservabilityEnvironment, redactObservabilityDiagnostic } from "../drivers/agent-observability.js";
+import { redactProviderDiagnostic } from "../drivers/diagnostic-redaction.js";
 import type { RunnerExecutionDriver } from "../control-plane/runner-execution-driver.js";
 import { resolvePinnedOpenCodeCommand } from "../drivers/opencode/opencode-server-driver.js";
 import { OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS } from "../drivers/opencode/provider-proxy.js";
@@ -36,6 +37,7 @@ import { reapExitedRunnerLineage } from "./runner-lineage-reap.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   appendFileSync,
+  constants as fsConstants,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -48,6 +50,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { open as openAsync } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -94,6 +97,7 @@ import {
   type RunnerProcessConnection,
   type DurablePrpControlPlaneOptions,
   runAttachToolCatalogFits,
+  runAttachToolCatalogByteLimit,
   runAttachToolCatalogBytes,
   initialCatalogRejections,
   type InitialCatalogIdentity,
@@ -105,6 +109,7 @@ import { ACPX_CREDENTIAL_BINDING_ENV, createAcpxCredentialBinding, createSanitiz
 import { ACPX_AUTH_JSON_FILE_ENV, assertAcpxCredentialFileAdmissible } from "../drivers/acpx/credential-file.js";
 import {
   createSanitizedAwsAgentCoreEnvironment,
+  createSanitizedAzureFoundryEnvironment,
   createSanitizedClaudeManagedEnvironment,
 } from "../drivers/claude-managed/environment.js";
 import { retargetNativeSystemInstructions as retargetComposedInstructions, composeNativeSystemInstructions, type NativeRunRuntimeGrant, type NativeRuntimeContextSnapshot } from "../contracts/runtime-context.js";
@@ -668,10 +673,13 @@ function retargetRunAttachPayload(
       provider.runtimeContext = structuredClone(runtimeContext);
     }
     payload.provider = provider;
-  } else if (provider.kind === "cursor_cloud" && currentInstructions !== undefined) {
+  } else if ((provider.kind === "cursor_cloud" || provider.kind === "azure_foundry") && currentInstructions !== undefined) {
     provider.instructions = currentInstructions.context && runtimeContext !== undefined
       ? retargetComposedInstructions(currentInstructions.text, currentInstructions.context, runtimeContext)
       : currentInstructions.text;
+    if (provider.kind === "azure_foundry" && runtimeContext !== undefined) {
+      provider.runtimeContext = structuredClone(runtimeContext);
+    }
     payload.provider = provider;
   } else if (provider.kind === "opencode" && opencodeLaunch !== undefined) {
     provider.command = opencodeLaunch.command;
@@ -1452,6 +1460,7 @@ async function awaitRunnerSuspensionBarrier(input: {
     `command_close_suspend_${randomUUID().replaceAll("-", "")}`;
   if (!existing) input.queueSuspend(commandId);
   let suspendAttempts = 1;
+  let lastPendingStateReadAt: number | null = null;
 
   for (;;) {
     input.pump();
@@ -1490,9 +1499,22 @@ async function awaitRunnerSuspensionBarrier(input: {
     // The Runner exits right after it reports a completed suspend, so its exit
     // is certain before this barrier reads the durable state.
     if (command?.status === "completed") commitExit();
+    if (
+      command?.status !== "completed" &&
+      lastPendingStateReadAt !== null &&
+      Date.now() - lastPendingStateReadAt < RUNNER_SUSPENSION_PENDING_READ_INTERVAL_MS
+    ) {
+      await new Promise<void>((resolveWait) =>
+        setTimeout(resolveWait, input.pollIntervalMs ?? 10),
+      );
+      continue;
+    }
     let lifecycle: unknown;
     try {
       const state = await readRunnerState();
+      if (command?.status !== "completed") {
+        lastPendingStateReadAt = Date.now();
+      }
       if (state === undefined) {
         input.pump();
         if (input.commands().find((candidate) => candidate.commandId === commandId)?.status === "completed") commitExit();
@@ -1501,14 +1523,20 @@ async function awaitRunnerSuspensionBarrier(input: {
       }
       lifecycle = state.lifecycle;
     } catch {
+      if (command?.status !== "completed") {
+        lastPendingStateReadAt = Date.now();
+      }
       // A remote filesystem can lag the command-result delivery by a small
       // amount. Keep the single close deadline as the fail-closed bound.
     }
     input.pump();
-    if (input.commands().find((candidate) => candidate.commandId === commandId)?.status === "completed") commitExit();
+    const latestCommand = input
+      .commands()
+      .find((candidate) => candidate.commandId === commandId);
+    if (latestCommand?.status === "completed") commitExit();
     if (Date.now() >= deadline()) return false;
     if (
-      command?.status === "completed" &&
+      latestCommand?.status === "completed" &&
       lifecycle === "suspended" &&
       Date.now() < deadline()
     ) {
@@ -1538,16 +1566,32 @@ function runnerSuspensionProofRefutation(state: Record<string, unknown>, expecte
   return state.lifecycle === "suspended" ? null : "lifecycle";
 }
 
-function runnerCloseGraceMs(options: Pick<CapabilityRunnerdCodexTransportOptions, "provider" | "acpxAgent" | "closeGraceMs">): number {
+type RemoteRunnerCloseOptions = Pick<
+  CapabilityRunnerdCodexTransportOptions,
+  "externallySandboxed" | "runnerFilesystemRoot"
+>;
+
+function hasRemoteRunnerCloseOptions(options: RemoteRunnerCloseOptions): boolean {
+  return options.runnerFilesystemRoot !== undefined || options.externallySandboxed === true;
+}
+
+function runnerCloseGraceMs(
+  options: Pick<CapabilityRunnerdCodexTransportOptions, "provider" | "acpxAgent" | "closeGraceMs"> &
+    RemoteRunnerCloseOptions,
+): number {
   // Native Pi retirement allows thirty seconds for snapshot cleanup and five
-  // for its lifetime fence. Keep a drain round trip and suspension reserve too.
+  // for its lifetime fence. Remote and adopted runners cross plugin/sandbox
+  // RPCs for drain, suspend, and state proof, matching the 30 s recovery grace.
   // Explicit caller deadlines remain authoritative; all settlement proofs stay
   // mandatory even when the provider already completed its task.
-  return options.closeGraceMs ?? (options.provider === "acpx" && options.acpxAgent === "pi" ? 45_000 : 10_000);
+  if (options.closeGraceMs !== undefined) return options.closeGraceMs;
+  if (options.provider === "acpx" && options.acpxAgent === "pi") return 45_000;
+  return hasRemoteRunnerCloseOptions(options) ? 30_000 : 10_000;
 }
 
 const RUNNER_SUSPENSION_PROOF_READ_MS = 30_000;
 const RUNNER_SUSPENSION_PROOF_SETTLE_MS = 3_000;
+const RUNNER_SUSPENSION_PENDING_READ_INTERVAL_MS = 5_000;
 const RUNNER_CLOSE_EXIT_PROBE_SLICE_MS = 5_000;
 const RUNNER_CONNECTED_EXIT_PROBE_SLICE_MS = 1_000;
 
@@ -1999,7 +2043,7 @@ export interface CapabilityRunnerdProcessEvidence {
 export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionDriver {
   observability?: import("../drivers/agent-observability.js").ProviderObservabilityLaunch;
   homeMode?: "isolated" | "preconfigured";
-  provider?: "cursor_cloud" | "codex" | "opencode" | "claude_managed" | "aws_agentcore" | "acpx";
+  provider?: "cursor_cloud" | "codex" | "opencode" | "claude_managed" | "aws_agentcore" | "azure_foundry" | "acpx";
   observeCredentials?: boolean;
   onCredentialsUpdated?: (event: PrpEvent) => Promise<void>;
   onAccountingEvent?: (event: PrpEvent) => Promise<void>;
@@ -2068,6 +2112,18 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
     maxOutputTokens: number;
     timeoutSeconds: number;
     model: string;
+  };
+  azureFoundryProfile?: {
+    profileId: string;
+    connectionId: string;
+    projectEndpoint: string;
+    agentName: string;
+    agentVersion?: string;
+    protocol: "responses" | "a2a";
+    foundryPortalUrl?: string;
+    enablePaperclipMcp: boolean;
+    companyContextInstructions?: string;
+    maxEstimatedSessionCostUsd: number;
   };
   runnerBinary?: string;
   /** Identity reported by an execution environment that owns its Runner artifact. */
@@ -4163,10 +4219,12 @@ function resolveRunnerOpenCodeExecutable(options: RunnerdCodexTransportOptions):
 export const RUNNER_AUTHORIZED_TOOL_LIMIT = 256;
 export const RUNNER_AUTHORIZED_TOOL_BYTES = 768 * 1024;
 
-export function authorizedToolSet(
+const FIT_PLACEHOLDER_CATALOG_DIGEST = `sha256:${"0".repeat(64)}`;
+
+function authorizedToolSetOperations(
   tools: readonly Readonly<Record<string, unknown>>[],
-): Record<string, unknown> {
-  const operations = tools
+) {
+  return tools
     .map((tool) => ({
       operationId: String(tool.name ?? ""),
       version: 1,
@@ -4181,6 +4239,12 @@ export function authorizedToolSet(
           ? 1
           : 0,
     );
+}
+
+export function authorizedToolSet(
+  tools: readonly Readonly<Record<string, unknown>>[],
+): Record<string, unknown> {
+  const operations = authorizedToolSetOperations(tools);
   return {
     schema: "paperclip.runner.authorized-tools.v1",
     schemaVersion: 1,
@@ -4210,8 +4274,18 @@ export function runnerCodexDynamicToolsFit(
   // large optional catalogs before run.prepare; never raise the protocol caps.
   if (supplied.length > RUNNER_AUTHORIZED_TOOL_LIMIT) return false;
   try {
-    const catalog = authorizedToolSet(supplied);
-    return Buffer.byteLength(JSON.stringify(catalog), "utf8") <= RUNNER_AUTHORIZED_TOOL_BYTES && runAttachToolCatalogFits(catalog, reservedRunAttachBytes);
+    const catalog = {
+      schema: "paperclip.runner.authorized-tools.v1",
+      schemaVersion: 1,
+      catalogDigest: FIT_PLACEHOLDER_CATALOG_DIGEST,
+      operations: authorizedToolSetOperations(supplied),
+    };
+    // Every SHA-256 catalogDigest has the exact same 71-byte ASCII length as
+    // FIT_PLACEHOLDER_CATALOG_DIGEST, and canonicalJson(catalog) produces the
+    // exact same UTF-8 byte length as JSON.stringify(catalog) while enforcing
+    // node/depth/value bounds. Measure once without computing SHA-256.
+    const bytes = runAttachToolCatalogBytes(catalog);
+    return bytes <= RUNNER_AUTHORIZED_TOOL_BYTES && bytes <= runAttachToolCatalogByteLimit(reservedRunAttachBytes);
   } catch {
     return false;
   }
@@ -4334,6 +4408,15 @@ function createCapabilityRunnerdProviderEnvironmentBase(input: {
   if (input.provider === "aws_agentcore") {
     return {
       ...createSanitizedAwsAgentCoreEnvironment(
+        input.options.environment,
+        input.codexHome,
+      ),
+      ...commonIdentity,
+    };
+  }
+  if (input.provider === "azure_foundry") {
+    return {
+      ...createSanitizedAzureFoundryEnvironment(
         input.options.environment,
         input.codexHome,
       ),
@@ -4845,6 +4928,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
                     options.environment,
                     resolve(this.#root, "codex-home"),
                   )
+                : options.provider === "azure_foundry"
+                  ? createSanitizedAzureFoundryEnvironment(
+                      options.environment,
+                      resolve(this.#root, "codex-home"),
+                    )
                 : createSanitizedCodexEnvironment(options.environment),
       ).sort(),
       diagnostics: ["lab transport selected authenticated durable PRP"],
@@ -5394,7 +5482,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const source = structuredClone(episode.source);
     const runner = this.#core.expectedRunner();
     const operation = (async () => {
-      const deadline = Date.now() + runnerCloseGraceMs(this.options);
+      const deadline = Date.now() + this.#effectiveCloseGraceMs();
       this.#controllerDetachedForRestart = true;
       this.#closed = true;
       this.#resolveClosedSignal();
@@ -5707,7 +5795,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           throw preparedLaunchResult.reason;
         }
         if (preparedLaunchResult?.status === "fulfilled") {
-          this.#commitPreparedOwnedProvider(runAttachTemplate, desired, attachLaunchRequirements, preparedLaunchResult.value);
+          await this.#commitPreparedOwnedProvider(runAttachTemplate, desired, attachLaunchRequirements, preparedLaunchResult.value);
         }
       }
       const connection: RunnerProcessConnection =
@@ -6015,7 +6103,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const filename =
       provider === "acpx"
         ? "acpx-provider-state.json"
-        : provider === "claude_managed" || provider === "aws_agentcore"
+        : provider === "claude_managed" || provider === "aws_agentcore" || provider === "azure_foundry"
           ? "managed-provider-state.json"
           : "codex-provider-state.json";
     const stateDirectory =
@@ -6170,7 +6258,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#failedCloseCheckpoint = failed;
       throw error;
     }
-    await failed.finish(Date.now() + runnerCloseGraceMs(this.options));
+    await failed.finish(Date.now() + this.#effectiveCloseGraceMs());
   }
 
   async settleCancelledTurn(input: { turnId: string; reason: string }) {
@@ -6262,7 +6350,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
   async #detachControllerOnce(): Promise<void> {
     if (this.#closed) return;
-    const deadline = Date.now() + runnerCloseGraceMs(this.options);
+    const deadline = Date.now() + this.#effectiveCloseGraceMs();
     this.#controllerDetachedForRestart = true;
     this.#closed = true;
     this.#resolveClosedSignal();
@@ -6340,15 +6428,75 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (this.#closed) throw new Error("runnerd transport closed during provider startup");
   }
 
+  #resolveCloseBudget(
+    closeStartedAt = Date.now(),
+    priorBudget?: { graceMs: number; drainCapMs: number },
+  ): {
+    graceMs: number;
+    preparationDeadline: number;
+    closeDeadline: number;
+    liveSuspensionTarget: boolean;
+    preStartupConnectedFailure: boolean;
+    drainCapMs: number;
+  } {
+    const adoptedRunner = this.options.adoptExistingRunner;
+    const protocolIntegrityFailed = this.#failure instanceof NativeSessionProtocolIntegrityError;
+    const hasConnectedRunner =
+      typeof this.#core?.activeRunnerConnectionCount === "function" &&
+      this.#core.activeRunnerConnectionCount() > 0;
+    const liveSuspensionTarget =
+      this.#core !== null &&
+      !protocolIntegrityFailed &&
+      (hasConnectedRunner || (adoptedRunner !== undefined && this.#adoptedRunnerAuthenticated));
+    const preStartupConnectedFailure =
+      this.#failure !== null &&
+      !this.#startupComplete &&
+      !protocolIntegrityFailed &&
+      hasConnectedRunner;
+    const configuredGraceMs = runnerCloseGraceMs(this.options);
+    // Failed or aborted pre-startup sessions with no live connected/adopted
+    // runner never need remote suspension proof; keep cleanup within 10 s.
+    // Once close grants a larger budget, keep it monotonic across startup wait.
+    const computedGraceMs =
+      this.options.closeGraceMs !== undefined ||
+      this.#startupComplete ||
+      (this.options.provider === "acpx" && this.options.acpxAgent === "pi") ||
+      liveSuspensionTarget
+        ? configuredGraceMs
+        : Math.min(configuredGraceMs, 10_000);
+    const graceMs = Math.max(priorBudget?.graceMs ?? 0, computedGraceMs);
+    const { preparationDeadline, closeDeadline } = runnerCloseDeadlines(closeStartedAt, graceMs);
+    const computedDrainCapMs =
+      hasRemoteRunnerCloseOptions(this.options) && (this.#startupComplete || liveSuspensionTarget)
+        ? 15_000
+        : 5_000;
+    const drainCapMs = Math.max(priorBudget?.drainCapMs ?? 0, computedDrainCapMs);
+    return {
+      graceMs,
+      preparationDeadline,
+      closeDeadline,
+      liveSuspensionTarget,
+      preStartupConnectedFailure,
+      drainCapMs,
+    };
+  }
+
+  #effectiveCloseGraceMs(): number {
+    return this.#resolveCloseBudget().graceMs;
+  }
+
   async #closeOnce(): Promise<void> {
-    const deadline = Date.now() + runnerCloseGraceMs(this.options);
+    const closeStartedAt = Date.now();
+    let fallbackDeadline = this.#resolveCloseBudget(closeStartedAt).closeDeadline;
     try {
-      await this.#closeAndSettle();
+      await this.#closeAndSettle(closeStartedAt, (recomputedDeadline) => {
+        fallbackDeadline = recomputedDeadline;
+      });
       this.#closeFinished = true;
     } catch (error) {
       this.#closeFinished = true;
       this.#queue.close();
-      try { await this.#retireControllerForRecovery(deadline); }
+      try { await this.#retireControllerForRecovery(fallbackDeadline); }
       catch (retirementError) {
         this.#diagnostic(`controller retirement after failed close is unconfirmed: ${String(retirementError)}`);
       }
@@ -6363,12 +6511,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return observed.answered && observed.value === true;
   }
 
-  async #closeAndSettle(): Promise<void> {
+  async #closeAndSettle(
+    closeStartedAt = Date.now(),
+    onCloseDeadline?: (deadline: number) => void,
+  ): Promise<void> {
     this.#closed = true;
     this.#resolveClosedSignal();
-    const closeStartedAt = Date.now();
     const timings = this.#closeTimings;
-    const { preparationDeadline, closeDeadline } = runnerCloseDeadlines(closeStartedAt, runnerCloseGraceMs(this.options));
+    const initialBudget = this.#resolveCloseBudget(closeStartedAt);
+    onCloseDeadline?.(initialBudget.closeDeadline);
     let preparationConfirmed = true;
     const attachmentPending = this.#attachmentOperation !== null;
     if (this.#startupOperation !== null || attachmentPending) {
@@ -6377,7 +6528,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         await Promise.race([
           Promise.allSettled([this.#startupOperation, this.#attachmentOperation]),
           new Promise<never>((_resolve, reject) => {
-            timer = setTimeout(() => reject(new Error("Native preparation drain timed out")), Math.max(0, preparationDeadline - Date.now()));
+            timer = setTimeout(() => reject(new Error("Native preparation drain timed out")), Math.max(0, initialBudget.preparationDeadline - Date.now()));
           }),
         ]);
       } catch {
@@ -6385,6 +6536,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#startupDrainTimedOut = true;
       } finally { clearTimeout(timer); }
     }
+    const {
+      preparationDeadline,
+      closeDeadline,
+      preStartupConnectedFailure,
+      drainCapMs,
+    } = this.#resolveCloseBudget(closeStartedAt, initialBudget);
+    const semanticWaitDeadline = hasRemoteRunnerCloseOptions(this.options)
+      ? Math.max(closeStartedAt, preparationDeadline - drainCapMs)
+      : preparationDeadline;
+    onCloseDeadline?.(closeDeadline);
     this.#turnStartAdmission?.resolve(false);
     const adoptedRunner = this.options.adoptExistingRunner;
     // A release-parked runner that was claimed, authenticated, and completed
@@ -6442,12 +6603,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // Suspend it cleanly when its connection is still open so the next recovery
     // attempt sees a settled suspended state instead of a SIGKILLed "ready"
     // Runner that fails process verification.
-    const preStartupConnectedFailure =
-      this.#failure !== null &&
-      !this.#startupComplete &&
-      !(this.#failure instanceof NativeSessionProtocolIntegrityError) &&
-      this.#core !== null &&
-      this.#core.activeRunnerConnectionCount() > 0;
     if (
       this.#core !== null &&
       (this.#handle !== null || adoptedRunner !== undefined) &&
@@ -6475,12 +6630,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           cleanupProviderStopConfirmed = await stopProvider();
         }
         // Let an already-admitted tool result reach its original provider
-        // before turn.stop can retire that tool-call identity. This shares the
-        // close preparation deadline; a stuck callback never stalls cleanup.
+        // before turn.stop can retire that tool-call identity, while reserving
+        // the remote drain budget and suspension reserve when closing remotely.
         while (
           !preStartupConnectedFailure &&
           !this.#core.semanticToolResultsSettled() && !cleanupProviderStopConfirmed &&
-          Date.now() < preparationDeadline
+          Date.now() < semanticWaitDeadline
         ) {
           this.#pumpEventsSafely();
           await new Promise((resolveWait) => setTimeout(resolveWait, 5));
@@ -6498,7 +6653,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         const drainStartedAt = Date.now();
         if (!preStartupConnectedFailure || this.#core.semanticToolResultsSettled()) {
           providerDrained = await this.#drainSettledProviderEventsBeforeSuspend(
-            Math.min(5_000, Math.max(0, preparationDeadline - Date.now())),
+            Math.min(drainCapMs, Math.max(0, preparationDeadline - Date.now())),
             cleanupProviderStopConfirmed,
           );
         }
@@ -6826,7 +6981,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       } else if (retirementFailed && !releaseFailed && !processStopFailed) {
         this.#pendingCloseCheckpointRetry = {
           checkpoint: async () => {
-            await this.#stopAndDrainAuthority(Date.now() + runnerCloseGraceMs(this.options));
+            await this.#stopAndDrainAuthority(Date.now() + this.#effectiveCloseGraceMs());
             await proveSuspensionLate();
             await checkpoint?.(runnerSettled ? "settled" : "unsettled");
           },
@@ -6861,14 +7016,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     runtimeContext: NativeRuntimeContextSnapshot | null, instructions: string,
     recordedRequirements?: RunnerProviderLaunchRequirements,
   ): RunnerProviderLaunchRequirements {
-    const prior = record(template.provider);
-    const requirements = recordedRequirements ?? runnerProviderLaunchRequirements(this.options, identity, {
-      model: prior.model, approvalPolicy: prior.approvalPolicy,
-      permissions: prior.readOnly === true || record(prior.providerPolicy).readOnly === true || prior.collaborationMode === "plan"
-        ? "paperclip-runner-workspace-read-only" : "paperclip-runner-workspace-only",
-      conversationMode: prior.conversationMode,
-      config: { include_collaboration_mode_instructions: prior.includeCollaborationModeInstructions !== false },
-    }, runtimeContext, instructions);
+    const requirements = recordedRequirements ?? runnerProviderLaunchRequirements(this.options, identity,
+      recoveredRunnerLaunchParams(record(template.provider), this.#core?.preparedLaunchPolicy(identity)),
+      runtimeContext, instructions);
     if (requirements.schema !== "paperclip.runner.launch-requirements.v1"
       || commandDigest(requirements.identity) !== commandDigest(identity)) {
       throw new Error("runner_launch_recovery_requirements_unavailable");
@@ -6887,18 +7037,18 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return prepared;
   }
 
-  #commitPreparedOwnedProvider(
+  async #commitPreparedOwnedProvider(
     template: Record<string, unknown>, identity: DurableRecoveryIdentity,
     requirements: RunnerProviderLaunchRequirements,
     prepared: PreparedRunnerProviderLaunch,
-  ): PreparedRunnerProviderLaunch {
+  ): Promise<PreparedRunnerProviderLaunch> {
     this.#recordPreparedWorkingDirectory(prepared);
     template.provider = prepared.provider;
     const sourceLaunch = this.options.recoveryLaunch
       && recoveryIdentityMatches(identity, this.options.recoveryLaunch.requirements.identity);
     if (!sourceLaunch) {
-      new RunnerLaunchPreparationStore(this.#root).save(requirements, prepared, this.#core!.store.state.identity);
-      this.#core!.persistPreparedLaunchConfiguration(identity, prepared.configurationId);
+      await new RunnerLaunchPreparationStore(this.#root).saveAsync(requirements, prepared, this.#core!.store.state.identity);
+      this.#core!.persistPreparedLaunchConfiguration(identity, prepared.configurationId, preparedLaunchPolicy(requirements));
     }
     return prepared;
   }
@@ -6997,7 +7147,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       : this.options.runnerFilesystemRoot
         ? resolve(this.options.runnerFilesystemRoot, "codex-home")
         : localCodexHome;
-    if (provider === "aws_agentcore") {
+    if (provider === "aws_agentcore" || provider === "azure_foundry") {
       mkdirSync(codexHome, { recursive: true, mode: 0o700 });
     }
     if (provider === "codex" && this.options.homeMode !== "preconfigured") {
@@ -7299,11 +7449,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       core.replaceUnclaimedBootstrapAttachTemplate(
         runAttachTemplate,
         preparedLaunch
-          ? { identity, configurationId: preparedLaunch.prepared.configurationId }
+          ? { identity, configurationId: preparedLaunch.prepared.configurationId,
+            launchPolicy: preparedLaunchPolicy(preparedLaunch.requirements) }
           : undefined,
       );
       if (preparedLaunch) {
-        new RunnerLaunchPreparationStore(this.#root).save(
+        await new RunnerLaunchPreparationStore(this.#root).saveAsync(
           preparedLaunch.requirements,
           preparedLaunch.prepared,
           core.store.state.identity,
@@ -7313,7 +7464,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#openingCommandId = core.store.state.commands[1]?.commandId ?? null;
     } else {
       if (preparedLaunch) {
-        new RunnerLaunchPreparationStore(this.#root).save(
+        await new RunnerLaunchPreparationStore(this.#root).saveAsync(
           preparedLaunch.requirements,
           preparedLaunch.prepared,
           core.store.state.identity,
@@ -7321,6 +7472,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         core.persistPreparedLaunchConfiguration(
           identity,
           preparedLaunch.prepared.configurationId,
+          preparedLaunchPolicy(preparedLaunch.requirements),
         );
       }
       core.persistRunAttachTemplate(runAttachTemplate);
@@ -7534,7 +7686,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.options.runnerStateDirectory === undefined &&
       this.options.runnerFilesystemRoot === undefined && !this.options.prepareLaunch;
     const supportsColdRotation = supportsWarmRecovery ||
-      (this.options.provider === "cursor_cloud" && localStateOwner);
+      ((this.options.provider === "cursor_cloud" || this.options.provider === "azure_foundry") && localStateOwner);
     const localRunnerStatePath = resolve(
       this.#root,
       "runner",
@@ -8042,7 +8194,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             throw registrationResult.reason;
           }
           try {
-            this.#commitPreparedOwnedProvider(prefetched.template, resumeDesiredIdentity, prefetched.requirements, prepareResult.value);
+            await this.#commitPreparedOwnedProvider(prefetched.template, resumeDesiredIdentity, prefetched.requirements, prepareResult.value);
           } catch (error) {
             await Promise.resolve().then(() => registrationResult.value.release()).catch(() => undefined);
             throw error;
@@ -8053,7 +8205,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#controlPlaneRelease = overlappedResumeRegistration.release;
         } else {
           const prepared = await prefetched.promise;
-          this.#commitPreparedOwnedProvider(prefetched.template, resumeDesiredIdentity, prefetched.requirements, prepared);
+          await this.#commitPreparedOwnedProvider(prefetched.template, resumeDesiredIdentity, prefetched.requirements, prepared);
           environmentPrepared = prepared;
         }
         this.#runAttachTemplate = structuredClone(prefetched.template);
@@ -8097,15 +8249,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         if (!configurationId || !recordedProvider || typeof recordedProvider !== "object" || Array.isArray(recordedProvider)) {
           throw new Error("runner_launch_recovery_requirements_unavailable");
         }
-        const prior = record(recordedProvider);
-        const reconstructedRequirements = runnerProviderLaunchRequirements(this.options, desiredIdentity, {
-          model: prior.model,
-          approvalPolicy: prior.approvalPolicy,
-          permissions: prior.readOnly === true || record(prior.providerPolicy).readOnly === true || prior.collaborationMode === "plan"
-            ? "paperclip-runner-workspace-read-only" : "paperclip-runner-workspace-only",
-          conversationMode: prior.conversationMode,
-          config: { include_collaboration_mode_instructions: prior.includeCollaborationModeInstructions !== false },
-        }, preparedContext, preparedInstructions);
+        // The environment's configuration ID covers the whole requirements digest, so the policy a descriptor omits
+        // comes from the binding rather than from the descriptor.
+        const reconstructedRequirements = runnerProviderLaunchRequirements(this.options, desiredIdentity,
+          recoveredRunnerLaunchParams(record(recordedProvider), core.preparedLaunchPolicy(desiredIdentity)),
+          preparedContext, preparedInstructions);
         const reconstructedPrepared: PreparedRunnerProviderLaunch = {
           configurationId,
           requirementsDigest: runnerLaunchRequirementsDigest(reconstructedRequirements),
@@ -8366,7 +8514,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         { mode: 0o600 },
       );
     }
-    if (provider === "aws_agentcore" && preparesProviderLaunch)
+    if ((provider === "aws_agentcore" || provider === "azure_foundry") && preparesProviderLaunch)
       mkdirSync(codexHome, { recursive: true, mode: 0o700 });
     if (preparesProviderLaunch && provider === "codex" && this.options.homeMode !== "preconfigured") {
       const auth = {
@@ -10216,6 +10364,115 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     );
   }
 
+  async #readPrivateTailText(filePath: string, maxTailBytes: number): Promise<string> {
+    let handle: Awaited<ReturnType<typeof openAsync>> | undefined;
+    try {
+      handle = await openAsync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      const stats = await handle.stat();
+      if (!stats.isFile() || stats.size <= 0) return "";
+      const toRead = Math.min(stats.size, maxTailBytes);
+      const buffer = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await handle.read(buffer, 0, toRead, Math.max(0, stats.size - toRead));
+      return buffer.subarray(0, bytesRead).toString("utf8");
+    } catch {
+      return "";
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
+
+  async #readBoundedPrivateRunnerState(filePath: string, maxBytes: number): Promise<Record<string, unknown> | null> {
+    let handle: Awaited<ReturnType<typeof openAsync>> | undefined;
+    try {
+      handle = await openAsync(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      const stats = await handle.stat();
+      if (!stats.isFile() || stats.size <= 0 || stats.size > maxBytes) return null;
+      const buffer = Buffer.allocUnsafe(stats.size);
+      const { bytesRead } = await handle.read(buffer, 0, stats.size, 0);
+      return record(JSON.parse(buffer.subarray(0, bytesRead).toString("utf8")));
+    } catch {
+      return null;
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
+
+  async #readExitedRunnerDiagnosticFallback(
+    exitCode: number | null,
+    signal: NodeJS.Signals | null,
+  ): Promise<string> {
+    const unexpectedExit = signal !== null || (exitCode !== null && exitCode !== 0);
+    const redact = (text: string): string =>
+      redactProviderDiagnostic(
+        redactObservabilityDiagnostic(
+          text,
+          this.options.environment,
+          this.options.observability?.otelConfig,
+        ),
+      );
+    const parts: string[] = [];
+    const diagnosticsDir = resolve(this.#root, "diagnostics");
+    for (const fileName of ["runnerd.stderr.log", "runnerd.process-stderr.log"]) {
+      const filePath = resolve(diagnosticsDir, fileName);
+      // Read only a bounded tail via O_NOFOLLOW + fstat and redact before truncating
+      // so secrets spanning a slice boundary cannot remain partially unredacted.
+      const tailText = await this.#readPrivateTailText(filePath, 16_384);
+      const redactedTail = redact(tailText).trim();
+      if (redactedTail) {
+        parts.push(redactedTail.slice(-700));
+        break;
+      }
+    }
+    const localStatePath = resolve(
+      this.options.runnerStateDirectory ?? resolve(this.#root, "runner"),
+      "runner-state.json",
+    );
+    let runnerState = await this.#readBoundedPrivateRunnerState(localStatePath, 1_048_576);
+    if (!runnerState && this.options.readRunnerState && unexpectedExit) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const candidate = await Promise.race([
+          this.options.readRunnerState(),
+          new Promise<null>((resolveTimeout) => {
+            timer = setTimeout(() => resolveTimeout(null), 1_000);
+            timer.unref?.();
+          }),
+        ]);
+        if (candidate && typeof candidate === "object") {
+          runnerState = record(candidate);
+        }
+      } catch {
+        // Best-effort remote state read on unexpected exit.
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
+    if (runnerState) {
+      const failure =
+        typeof runnerState.recoverableFailure === "string"
+          ? runnerState.recoverableFailure
+          : typeof runnerState.recoverable_failure === "string"
+            ? runnerState.recoverable_failure
+            : null;
+      const diagnostics = Array.isArray(runnerState.diagnostics)
+        ? runnerState.diagnostics
+            .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+            .slice(-3)
+        : [];
+      const lifecycle = typeof runnerState.lifecycle === "string" ? runnerState.lifecycle : null;
+      const stateParts: string[] = [];
+      if (failure) stateParts.push(`recoverableFailure=${failure}`);
+      if (unexpectedExit && lifecycle) stateParts.push(`lifecycle=${lifecycle}`);
+      if (diagnostics.length > 0) stateParts.push(`diagnostics=${diagnostics.join(" | ")}`);
+      if (stateParts.length > 0) {
+        parts.push(redact(stateParts.join(" ")).slice(-300));
+      }
+    }
+    const raw = parts.join("; ").trim();
+    if (!raw) return "";
+    return redact(raw).slice(-1_000);
+  }
+
   #watchRunner(handle: RunnerProcessHandle): void {
     const carriedSuspendExit = handle.completion.then(
       (result) => this.#settledOnlyCarriedSuspend(handle, result.code),
@@ -10228,7 +10485,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#evidence.runnerExited = exitConfirmed;
         this.#evidence.runnerExitCode = result.code;
         this.#evidence.runnerSignal = result.signal as NodeJS.Signals | null;
-        const detail = result.stderr.trim() || result.stdout.trim();
+        const detail =
+          result.stderr.trim() ||
+          result.stdout.trim() ||
+          (result.code !== 0 || result.signal !== null
+            ? await this.#readExitedRunnerDiagnosticFallback(result.code, result.signal as NodeJS.Signals | null)
+            : "");
         if (detail) this.#diagnostic(detail.slice(-4_096));
         this.#publish();
         // runnerd exited on its own while the session was still open, without
@@ -10925,6 +11187,7 @@ function openedThreadModelProvider(
   if (provider === "cursor_cloud") return "cursor";
   if (provider === "claude_managed") return "anthropic";
   if (provider === "aws_agentcore") return "aws";
+  if (provider === "azure_foundry") return "microsoft_foundry";
   if (provider === "acpx") {
     if (acpxAgent === "pi") return "openrouter";
     if (acpxAgent === "grok") return "xai";

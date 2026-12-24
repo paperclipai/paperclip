@@ -47,6 +47,7 @@ function nativeUsageMeasurement(usage: Record<string, unknown>) {
 
 export function nativeUsageBiller(provider: NativeExecutionInput["provider"]): string {
   if (provider.kind === "cursor_cloud") return "cursor";
+  if (provider.kind === "azure_foundry") return "microsoft_foundry";
   if (provider.kind === "acpx") {
     if (provider.agent === "cursor") return "cursor";
     if (provider.agent === "copilot") return "github";
@@ -218,7 +219,7 @@ export function usesNativeUsageDelivery(input: {
   runnerd: boolean; remote: boolean; provider?: NativeExecutionInput["provider"] | null;
 }) {
   return input.runnerd && input.remote && input.provider !== undefined && input.provider !== null
-    && ["codex", "opencode", "acpx", "claude_managed", "aws_agentcore"].includes(input.provider.kind);
+    && ["codex", "opencode", "acpx", "claude_managed", "aws_agentcore", "azure_foundry"].includes(input.provider.kind);
 }
 
 export function isNativeUsageAccountingEvent(event: Pick<PrpEvent, "eventType">) {

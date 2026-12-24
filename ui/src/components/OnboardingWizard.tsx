@@ -20,6 +20,7 @@ import {
   type CloudTrialInferenceStatusCompat,
 } from "@/lib/cloud-trial-gate";
 import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { aiProviderForAdapter } from "./ai-connections/AiConnectionField";
 import {
   buildManagedAiHarnessAdapterConfig,
@@ -33,7 +34,7 @@ import {
   useManagedAiHarnessChoices,
   useOnboardingAutoAssignManagedHarness,
 } from "./new-agent/ManagedAiHarnessTiles";
-import { OnboardingGatewaySetup } from "./onboarding/OnboardingGatewaySetup";
+import { OnboardingCloudProviderSetup, OnboardingGatewaySetup } from "./onboarding/OnboardingGatewaySetup";
 import { OnboardingManagedHarnessStep } from "./onboarding/OnboardingManagedHarnessStep";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { randomAgentAppearance, resolveAgentAppearance, agentAppearanceSchema } from "@paperclipai/shared";
@@ -124,7 +125,8 @@ import {
 } from "./onboarding/Stepper";
 import { AgentPreview } from "./onboarding/AgentPreview";
 import { ModelSourceTiles, type CredentialMode } from "./onboarding/ModelSourceTiles";
-import { MobileDesktopNudge, useMobileOnboardingViewport } from "./onboarding/MobileDesktopNudge";
+import { useMobileOnboardingViewport } from "./onboarding/useMobileOnboardingViewport";
+import { OnboardingStepBannerSlot } from "./onboarding/OnboardingStepBannerSlot";
 import { cloudDesktopOnboardingUrl } from "../lib/cloud-onboarding-handoff";
 import { FooterNav } from "./onboarding/FooterNav";
 import { OnboardingHeading } from "./onboarding/OnboardingPrimitives";
@@ -1296,21 +1298,29 @@ function OnboardingWizardInner({
     open: effectiveOnboardingOpen && step >= 3,
     availableBaseHarnesses: availableManagedBaseHarnesses,
   });
+  const otherCompaniesExist = useMemo(
+    () => companies.some((company) => company.id !== createdCompanyId),
+    [companies, createdCompanyId],
+  );
   const {
     harness: autoAssignManagedHarness,
     hasUserAiConnection: hasExistingUserAiConnection,
+    hasExistingAgents: hasExistingCompanyAgents,
     isLoading: isManagedAutoAssignLoading,
   } = useOnboardingAutoAssignManagedHarness({
     companyId: createdCompanyId,
     open: effectiveOnboardingOpen && Boolean(createdCompanyId),
     availableBaseHarnesses: availableManagedBaseHarnesses,
+    excludeAgentId: setupAgentId,
+    otherCompaniesExist,
   });
   const [step4SkippedForManagedHarness, setStep4SkippedForManagedHarness] = useState(false);
   const [step3DiscoveringManagedHarness, setStep3DiscoveringManagedHarness] = useState(false);
   const isManagedHarnessAutoOnboarding =
     !isFreeInferenceOnboarding &&
     Boolean(autoAssignManagedHarness) &&
-    !hasExistingUserAiConnection;
+    !hasExistingUserAiConnection &&
+    !hasExistingCompanyAgents;
   const skipConnectStepToReview = isManagedHarnessAutoOnboarding || step4SkippedForManagedHarness;
   const activeManagedHarness = useMemo(
     () =>
@@ -2901,17 +2911,20 @@ function OnboardingWizardInner({
                       </div>
                     </div>
                   )}
-                  {mobileDesktopHandoffAvailable && createdCompanyId && desktopOnboardingDestination && (
-                    <MobileDesktopNudge
-                      key={createdCompanyId}
-                      destination={desktopOnboardingDestination}
-                      companyId={createdCompanyId}
-                      onDismiss={() => {
-                        setDesktopNudgeDismissedFor(createdCompanyId);
-                        modelSourceContainer.current?.querySelector<HTMLElement>('[role="radio"]')?.focus();
-                      }}
-                    />
-                  )}
+                  <OnboardingStepBannerSlot
+                    step={step}
+                    companyId={createdCompanyId}
+                    companyPrefix={createdCompanyPrefix}
+                    isMobile={mobileOnboardingViewport}
+                    hasSelectedSource={sourcePicked}
+                    hasSetupAgent={Boolean(setupAgentId)}
+                    hasCreatedAgent={Boolean(createdAgentId)}
+                    dismissed={Boolean(createdCompanyId && desktopNudgeDismissedFor === createdCompanyId)}
+                    onDismiss={() => {
+                      if (createdCompanyId) setDesktopNudgeDismissedFor(createdCompanyId);
+                      modelSourceContainer.current?.querySelector<HTMLElement>('[role="radio"]')?.focus();
+                    }}
+                  />
                   <div ref={modelSourceContainer}>
                     <ModelSourceTiles
                       label="Model source"
@@ -2989,6 +3002,34 @@ function OnboardingWizardInner({
                         Claude, Codex, Grok, and Antigravity are unavailable on this instance. Ask an administrator to enable one,
                         or exit setup and choose New Agent on the Agents page to use another provider.
                       </p>
+                    )}
+
+                    {!sourceSelected && createdCompanyId && (
+                      <OnboardingCloudProviderSetup
+                        companyId={createdCompanyId}
+                        agentId={setupAgentId ?? undefined}
+                        environmentId={resolvedLoginEnvironmentId ?? undefined}
+                        disabled={loading || adapterEnvLoading}
+                        onComplete={(binding) => {
+                          const targetAdapter: ProviderAuthAdapterType =
+                            binding.provider === "anthropic" ? "claude_local" : "codex_local";
+                          setSelectedManagedHarnessKey(null);
+                          setAdapterType(targetAdapter);
+                          setRunner("auto");
+                          setCredentialMode("api");
+                          setSourcePicked(true);
+                          setConnectPhase("ready");
+                          setGatewayConnection({
+                            companyId: createdCompanyId,
+                            adapterType: targetAdapter,
+                            binding,
+                          });
+                          setModel("");
+                          setError(null);
+                          setAdapterEnvResult(null);
+                          setAdapterEnvError(null);
+                        }}
+                      />
                     )}
                   </div>
 
@@ -3162,7 +3203,7 @@ function OnboardingWizardInner({
                                 allowDefault={false}
                                 required
                                 groupByProvider={false}
-                                creatable={connectionModels.models.length === 0}
+                                creatable
                                 presentation="native"
                               />
                             )}
@@ -3450,15 +3491,29 @@ function OnboardingWizardInner({
                           setStep3DiscoveringManagedHarness(true);
                           let resolvedHarness: ManagedAiHarnessOption | null = null;
                           let resolvedHasUserConnection = false;
+                          let resolvedHasExistingAgents = otherCompaniesExist;
                           try {
-                            const discovered = await queryClient.fetchQuery(
-                              aiConnectionsQueryOptions(targetCompanyId),
-                            );
+                            const [discovered, companyAgents] = await Promise.all([
+                              queryClient.fetchQuery(aiConnectionsQueryOptions(targetCompanyId)),
+                              resolvedHasExistingAgents
+                                ? Promise.resolve([])
+                                : queryClient.fetchQuery(companyAgentsQuery(targetCompanyId)),
+                            ]);
+                            resolvedHasExistingAgents =
+                              resolvedHasExistingAgents ||
+                              companyAgents.some(
+                                (agent) =>
+                                  agent.id !== setupAgentId &&
+                                  agent.status !== "terminated" &&
+                                  agent.pauseReason !== "setup",
+                              );
                             const allowed = new Set(availableManagedBaseHarnesses);
-                            resolvedHarness = findOnboardingAutoAssignManagedHarness(
-                              discovered.pluginProviders,
-                              allowed,
-                            );
+                            resolvedHarness = resolvedHasExistingAgents
+                              ? null
+                              : findOnboardingAutoAssignManagedHarness(
+                                  discovered.pluginProviders,
+                                  allowed,
+                                );
                             resolvedHasUserConnection = (discovered.connections ?? []).some(
                               (connection) =>
                                 connection.status === "connected" &&
@@ -3470,7 +3525,7 @@ function OnboardingWizardInner({
                             setStep3DiscoveringManagedHarness(false);
                           }
                           if (createdCompanyIdRef.current !== targetCompanyId) return;
-                          if (resolvedHarness && !resolvedHasUserConnection) {
+                          if (resolvedHarness && !resolvedHasUserConnection && !resolvedHasExistingAgents) {
                             await handleConnectManagedHarness(resolvedHarness, { skippedConnectStep: true });
                           } else {
                             setStep(4);

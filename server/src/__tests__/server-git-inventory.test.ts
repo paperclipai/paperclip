@@ -45,9 +45,8 @@ const STARTS_GIT_ITSELF: Record<string, number> = {
   "server/src/services/repository-object-cache.ts": 4,
   "server/src/services/sandbox-cache-reclaim.ts": 1,
   "server/src/services/skill-source-git-snapshot.ts": 1,
-  "server/src/services/workspace-compaction.ts": 1,
 };
-const MOVED_COMPLETELY = ["git-workspace-restoration.ts", "heartbeat/workspaces.ts", "managed-repository-checkout.ts", "nested-clone-migration.ts", "nested-repository-worktrees.ts"].map((file) => `server/src/services/${file}`);
+const MOVED_COMPLETELY = ["git-workspace-restoration.ts", "heartbeat/workspaces.ts", "managed-repository-checkout.ts", "nested-clone-migration.ts", "nested-repository-worktrees.ts", "workspace-compaction.ts"].map((file) => `server/src/services/${file}`);
 
 const listFolders = (folder: string) => readdirSync(path.join(repository, folder), { withFileTypes: true }).filter((entry) => entry.isDirectory()).map(({ name }) => `${folder}/${name}/src`);
 const roots = ["server/src", "packages/adapter-utils/src", "packages/paperclip-runner/src", ...listFolders("packages/adapters"), ...listFolders("packages/plugins"), ...listFolders("packages/plugins/sandbox-providers")];

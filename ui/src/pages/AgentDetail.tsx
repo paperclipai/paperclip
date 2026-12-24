@@ -1880,7 +1880,7 @@ export function ConfigurationTab({
         ? queryKeys.agents.adapterModels(companyId, agent.adapterType, null, catalogProvider)
         : ["agents", "none", "adapter-models", agent.adapterType],
     queryFn: () => agentsApi.adapterModels(companyId!, agent.adapterType, { provider: catalogProvider }),
-    enabled: Boolean(companyId) && content === "runtime" && !["openai_dot", "grok_bot", "muse"].includes(catalogProvider ?? ""),
+    enabled: Boolean(companyId) && content === "runtime" && !["openai_dot", "grok_bot", "muse", "azure_foundry"].includes(catalogProvider ?? ""),
   });
 
   const lowTrustSelected = getTrustPreset(agent.permissions) === "low_trust_review";
@@ -2252,12 +2252,12 @@ export function PromptsTab({
     currentEntryFile === bundle.entryFile &&
     currentRootPath === persistedRootPath,
   );
-  const visibleFilePaths = useMemo(
-    () => bundleMatchesDraft
-      ? [...new Set([currentEntryFile, ...fileOptions, ...pendingFiles, ...(draft ? [draft.path] : [])])]
-      : [...new Set([currentEntryFile, ...pendingFiles, ...(draft ? [draft.path] : [])])],
-    [bundleMatchesDraft, currentEntryFile, draft, fileOptions, pendingFiles],
-  );
+  const draftPath = draft?.path ?? null;
+  const visibleFilePathsKey = (bundleMatchesDraft
+    ? [...new Set([currentEntryFile, ...fileOptions, ...pendingFiles, ...(draftPath !== null ? [draftPath] : [])])]
+    : [...new Set([currentEntryFile, ...pendingFiles, ...(draftPath !== null ? [draftPath] : [])])]
+  ).join("\0");
+  const visibleFilePaths = useMemo(() => visibleFilePathsKey.split("\0"), [visibleFilePathsKey]);
   const fileTree = useMemo(
     () => buildFileTree(Object.fromEntries(visibleFilePaths.map((filePath) => [filePath, ""]))),
     [visibleFilePaths],

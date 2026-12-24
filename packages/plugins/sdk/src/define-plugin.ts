@@ -25,6 +25,25 @@ import type {
   OAuthBrokerRevokeTokenParams,
   OAuthBrokerRevokeTokenResult,
 } from "./oauth-broker.js";
+import type {
+  McpBrokerIdentityParams,
+  McpBrokerIdentityResult,
+  McpBrokerSyncClientMirrorParams,
+  McpBrokerSyncClientMirrorResult,
+  McpBrokerSyncRevocationIndexParams,
+  McpBrokerSyncRevocationIndexResult,
+  McpBrokerVerifySubscriptionAuthorityParams,
+  McpBrokerVerifySubscriptionAuthorityResult,
+} from "./mcp-broker.js";
+import type {
+  TrialInferenceGetStatusParams,
+  TrialInferenceStatusResult,
+  TrialInferenceResolveCredentialsParams,
+  TrialInferenceCredentialsResult,
+  TrialInferenceMarkExhaustedParams,
+  TrialInferenceOnAgentsMigratedParams,
+  TrialInferenceAckResult,
+} from "./trial-inference.js";
 /**
  * `definePlugin` — the top-level helper for authoring a Paperclip plugin.
  *
@@ -729,6 +748,77 @@ export interface PluginDefinition {
   onRunChannelBrokerOperation?(
     params: PluginChannelBrokerOperationParams,
   ): Promise<unknown>;
+
+  /**
+   * Return current MCP broker instance identity and non-secret credential
+   * generation. Requires `mcp.broker.provide` and operator trust.
+   */
+  onGetMcpBrokerIdentity?(
+    params: McpBrokerIdentityParams,
+  ): Promise<McpBrokerIdentityResult>;
+
+  /**
+   * Publish an MCP client mirror page through an operator-trusted
+   * `mcp.broker.provide` plugin. Security: never log `serialized` (may contain `deviceKey`).
+   */
+  onSyncMcpClientMirror?(
+    params: McpBrokerSyncClientMirrorParams,
+  ): Promise<McpBrokerSyncClientMirrorResult>;
+
+  /**
+   * Publish an MCP revocation index page through an operator-trusted
+   * `mcp.broker.provide` plugin. Security: never log `serialized` (may contain HMAC `key`).
+   */
+  onSyncMcpRevocationIndex?(
+    params: McpBrokerSyncRevocationIndexParams,
+  ): Promise<McpBrokerSyncRevocationIndexResult>;
+
+  /**
+   * Verify a hosted MCP subscription authority proof through an operator-trusted
+   * `mcp.broker.provide` plugin. Security: never log `serialized` (contains bearer proof).
+   */
+  onVerifyMcpSubscriptionAuthority?(
+    params: McpBrokerVerifySubscriptionAuthorityParams,
+  ): Promise<McpBrokerVerifySubscriptionAuthorityResult>;
+
+  /**
+   * Read managed starter-trial inference status for a company through an
+   * operator-trusted `ai.trial.provide` plugin.
+   */
+  onGetTrialInferenceStatus?(
+    params: TrialInferenceGetStatusParams,
+  ): Promise<TrialInferenceStatusResult | null>;
+
+  /**
+   * Resolve short-lived upstream credentials for starter-trial inference
+   * through an operator-trusted `ai.trial.provide` plugin.
+   * Security: never log `apiKey`.
+   */
+  onResolveTrialInferenceCredentials?(
+    params: TrialInferenceResolveCredentialsParams,
+  ): Promise<TrialInferenceCredentialsResult | null>;
+
+  /**
+   * Handle exhaustion reporting for a company's starter-trial inference through
+   * an operator-trusted `ai.trial.provide` plugin.
+   */
+  onMarkTrialInferenceExhausted?(
+    params: TrialInferenceMarkExhaustedParams,
+  ): Promise<TrialInferenceAckResult>;
+
+  /**
+   * Handle notification that trial agents have been migrated onto user-owned
+   * AI connections through an operator-trusted `ai.trial.provide` plugin.
+   */
+  onNotifyTrialAgentsMigrated?(
+    params: TrialInferenceOnAgentsMigratedParams,
+  ): Promise<TrialInferenceAckResult>;
+  /**
+   * Evaluate a team management or access-grant policy hook via a `teams.policy.provide` plugin.
+   */
+  onEvaluateTeamPolicy?(
+    params: Record<string, unknown>,
+  ): Promise<{ allowed?: boolean; reason?: string; code?: string } | null>;
 }
 
 // ---------------------------------------------------------------------------

@@ -34,18 +34,15 @@ export interface OnboardingTelemetryRouteOptions {
  *
  * Events are validated against a strict allowlist schema (enums, booleans,
  * bounded integers, and safe slugs only — never free-form text or secrets)
- * and forwarded straight to PostHog via `posthog-node` on Paperclip Cloud.
- * Routing onboarding funnel events through the server avoids adblockers and
- * browser `posthog-js` lazy-load races.
+ * and dispatched through `server/src/telemetry.ts` to active telemetry plugin
+ * subscribers (`telemetry.events.subscribe`).
  *
- * The response sets `X-Paperclip-Telemetry-Delivered: 1` when a server-side
- * telemetry sender (an active telemetry plugin or direct PostHog delivery)
- * accepts the event, and `0` when server-side delivery is inactive or refused
- * (self-hosted installs, `PAPERCLIP_POSTHOG_DIRECT=0` without a handling
- * plugin, sleeping/unavailable plugin workers, or missing
- * `PAPERCLIP_POSTHOG_ENVIRONMENT`). Browser callers can fall back to
- * `posthog-js` only when the header is `0`, guaranteeing single-sender
- * delivery with no silent loss in hybrid configs.
+ * The response sets `X-Paperclip-Telemetry-Delivered: 1` when an active
+ * server-side telemetry plugin subscriber accepts the event, and `0` when
+ * server-side delivery is inactive or refused (self-hosted installs without a
+ * telemetry plugin, sleeping/unavailable plugin workers, or telemetry opted
+ * out). Browser callers can fall back to client-side analytics only when the
+ * header is `0`, guaranteeing single-sender delivery with no silent loss.
  */
 export function onboardingTelemetryRoutes(options: OnboardingTelemetryRouteOptions = {}) {
   const router = Router();

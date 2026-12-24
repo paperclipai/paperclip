@@ -1033,11 +1033,14 @@ describe("native final-response feedback", () => {
       title: string;
       resultSchemaRef: string;
       summary: string;
+      agentId?: string;
+      visibility?: "open" | "private";
       sourceTrust?: SourceTrustMetadata | null;
       schemaBlocks?: SchemaBlock[];
       executionPolicy?: Record<string, unknown>;
       beforeFinish?: (authority: PaperclipRunnerToolAuthority) => Promise<void>;
     }) => {
+      const targetAgentId = input.agentId ?? childAgentId;
       const childRunId = randomUUID();
       const contractId = randomUUID();
       const sessionId = randomUUID();
@@ -1051,8 +1054,11 @@ describe("native final-response feedback", () => {
         title: input.title,
         status: "in_progress",
         workMode: "standard",
-        assigneeAgentId: childAgentId,
+        assigneeAgentId: targetAgentId,
         resultSchemaRef: input.resultSchemaRef,
+        ...(input.visibility === "private"
+          ? { visibility: "private", privacyRootIssueId: input.childId }
+          : {}),
         ...(input.sourceTrust !== undefined ? { sourceTrust: input.sourceTrust } : {}),
         ...(input.schemaBlocks !== undefined ? { schemaBlocks: input.schemaBlocks } : {}),
         ...(input.executionPolicy ? { executionPolicy: input.executionPolicy } : {}),
@@ -1060,7 +1066,7 @@ describe("native final-response feedback", () => {
       await db.insert(heartbeatRuns).values({
         id: childRunId,
         companyId,
-        agentId: childAgentId,
+        agentId: targetAgentId,
         nativeIssueId: input.childId,
         status: "running",
         runtimeMode: "native",
@@ -1098,7 +1104,7 @@ describe("native final-response feedback", () => {
 
       const authority = new PaperclipRunnerToolAuthority(db, {
         companyId,
-        agentId: childAgentId,
+        agentId: targetAgentId,
         issueId: input.childId,
         runId: childRunId,
       });
@@ -1127,7 +1133,7 @@ describe("native final-response feedback", () => {
         verification: [{ commandOrCheck: "Structured deliverable verified", status: "passed", artifactRef: ref }],
       } as PrpStructuredRunResult;
 
-      const identity = { companyId, agentId: childAgentId, issueId: input.childId, runId: childRunId };
+      const identity = { companyId, agentId: targetAgentId, issueId: input.childId, runId: childRunId };
       const port = new PaperclipControlPlanePort(db, {
         ...identity,
         sessionId,
@@ -1195,8 +1201,19 @@ describe("native final-response feedback", () => {
 
     // 3. Low-trust quarantined child output MUST NEVER be promoted onto issues.schemaBlocks
     const lowTrustChildId = randomUUID();
+    const lowTrustChildAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: lowTrustChildAgentId,
+      companyId,
+      name: "Low-Trust Scanner",
+      adapterType: "paperclip_runner",
+      status: "active",
+      permissions: { trustPreset: LOW_TRUST_REVIEW_PRESET },
+    });
     await finishChildRun({
       childId: lowTrustChildId,
+      agentId: lowTrustChildAgentId,
+      visibility: "private",
       identifier: "MAT-4",
       title: "Untrusted sandbox triage",
       resultSchemaRef: "finding@1",
@@ -1212,7 +1229,7 @@ describe("native final-response feedback", () => {
             companyId,
             rootIssueId: lowTrustChildId,
             issueIds: [lowTrustChildId],
-            allowedAgentIds: [childAgentId],
+            allowedAgentIds: [lowTrustChildAgentId],
           },
         },
       },
@@ -1347,16 +1364,11 @@ describe("native final-response feedback", () => {
         { schema: "finding", version: 1, data: { severity: "medium", title: "Missing timeout" } },
       ],
     });
-    expect(parentContext.childTasks.find((c) => c.id === lowTrustChildId)).toMatchObject({
-      status: "done",
-      schemaBlocks: [],
-    });
-    expect(parentContext.childTasks.find((c) => c.id === quarantinedWithStoredBlocksId)).toMatchObject({
-      status: "done",
-      schemaBlocks: [
-        { schema: "finding", version: 1, data: { severity: "low", title: "Trusted replacement finding" } },
-      ],
-    });
+    // Private low-trust child and quarantined issues stay hidden from standard-trust parent agents.
+    expect(parentContext.childTasks.find((c) => c.id === lowTrustChildId)).toBeUndefined();
+    expect(
+      parentContext.childTasks.find((c) => c.id === quarantinedWithStoredBlocksId),
+    ).toBeUndefined();
 
     const searched = (await parentAuthority.execute({
       tool: "search_tasks",
@@ -1371,9 +1383,9 @@ describe("native final-response feedback", () => {
     expect(searched.tasks.find((t) => t.id === childViaSummaryFenceId)?.schemaBlocks).toEqual([
       { schema: "finding", version: 1, data: { severity: "medium", title: "Missing timeout" } },
     ]);
-    expect(searched.tasks.find((t) => t.id === lowTrustChildId)?.schemaBlocks).toEqual([]);
-    expect(searched.tasks.find((t) => t.id === quarantinedWithStoredBlocksId)?.schemaBlocks).toEqual([
-      { schema: "finding", version: 1, data: { severity: "low", title: "Trusted replacement finding" } },
-    ]);
+    expect(searched.tasks.find((t) => t.id === lowTrustChildId)).toBeUndefined();
+    expect(
+      searched.tasks.find((t) => t.id === quarantinedWithStoredBlocksId),
+    ).toBeUndefined();
   });
 });

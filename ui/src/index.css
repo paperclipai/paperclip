@@ -424,6 +424,15 @@
   --sz-record-drawer-viewport-margin: 48px;
   --sz-record-popover-max-w: calc(100vw - var(--spacing) * 4);
   --sz-record-popover-max-h: 80dvh;
+  /* Record media preview dialog sizing: subtract DialogContent's mobile top
+     offset (`max(1rem, env(safe-area-inset-top))`) and bottom safe area so
+     footer actions and native video controls stay inside the viewport on
+     notched devices and installed PWAs (`viewport-fit=cover`). */
+  --record-media-dialog-max-h: calc(
+    100dvh - max(1rem, env(safe-area-inset-top)) - max(1rem, env(safe-area-inset-bottom))
+  );
+  --record-media-dialog-video-h: min(840px, var(--record-media-dialog-max-h));
+  --record-media-dialog-image-max-h: max(12rem, calc(var(--record-media-dialog-max-h) - 13rem));
   --sz-tweak-panel-max: 70vh; /* Task Chat Redesign dev tweak panel scroll cap. */
 
   /* New-task dialog geometry inputs and gap tokens. The derived top/height
@@ -580,8 +589,9 @@
   --artifact-row-gap: 12px;
   --artifact-play-scrim: rgba(0, 0, 0, 0.55);
   --artifact-hover-ease: 300ms cubic-bezier(0.3, 0, 0.1, 1);
-  --tc-interaction-card-max-h: 50dvh;
+  --tc-interaction-card-max-h: 72dvh;
   --tc-mobile-interaction-card-max-h: var(--tc-interaction-card-max-h);
+  --tc-tool-action-preview-max-h: 48dvh;
   --tc-takeover-pad-expanded: var(--sz-18px);
   --tc-takeover-pad-y-compact: calc(var(--spacing) * 2.5);
   --tc-takeover-pad-x-compact: calc(var(--spacing) * 3.5);
@@ -1366,6 +1376,13 @@ html[data-fixed-task-viewport] #root {
 
 :where([data-ui-refresh]) [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
   max-height: min(
+    var(--tc-interaction-card-max-h),
+    max(calc(var(--spacing) * 36), calc(var(--tc-takeover-room, 100dvh) - var(--spacing) * 22))
+  );
+}
+
+:where([data-ui-refresh]) .paperclip-app-shell[data-mobile="true"] [data-takeover-scroll-scrub="true"] [data-testid="task-chat-composer-takeover"] {
+  max-height: min(
     var(--tc-mobile-interaction-card-max-h),
     max(calc(var(--spacing) * 36), calc(var(--tc-takeover-room, 100dvh) - var(--spacing) * 22))
   );
@@ -1577,6 +1594,23 @@ html[data-fixed-task-viewport] #root {
    the properties-pane border instead of stopping one scrollbar-width early. */
 #main-content:has([data-task-chat-shell]) {
   scrollbar-gutter: auto;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  #main-content[data-task-transition="open"] {
+    animation: task-detail-enter var(--motion-duration-slow) var(--motion-ease-out-expo);
+  }
+  #main-content[data-task-transition="return"] {
+    animation: task-list-return var(--motion-duration-base) var(--motion-ease-standard);
+  }
+}
+@keyframes task-detail-enter {
+  from { opacity: 0; translate: 0 calc(4 * var(--spacing)); }
+  to { opacity: 1; translate: none; }
+}
+@keyframes task-list-return {
+  from { opacity: 0; translate: calc(-2 * var(--spacing)) 0; }
+  to { opacity: 1; translate: none; }
 }
 
 /* Paper task-detail properties rhythm: values share the 12px label scale and
@@ -3142,6 +3176,98 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
   --tw-prose-invert-td-borders: color-mix(in oklab, currentColor 22%, transparent);
 }
 
+.paperclip-toast-markdown {
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  max-height: 12rem;
+  overflow-y: auto;
+}
+
+.paperclip-toast-markdown :where(p, ul, ol, blockquote, pre) {
+  margin-top: 0.25rem;
+  margin-bottom: 0.25rem;
+}
+
+.paperclip-toast-markdown > :first-child {
+  margin-top: 0;
+}
+
+.paperclip-toast-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.paperclip-toast-markdown :where(h1, h2, h3, h4, h5, h6) {
+  margin-top: 0.35rem;
+  margin-bottom: 0.15rem;
+  font-size: inherit;
+  font-weight: var(--font-weight-semibold);
+  line-height: inherit;
+  color: inherit;
+}
+
+.paperclip-toast-markdown strong {
+  font-weight: var(--font-weight-semibold);
+}
+
+.paperclip-toast-markdown :where(ul, ol) {
+  padding-left: 1.15rem;
+}
+
+.paperclip-toast-markdown ul {
+  list-style-type: disc;
+}
+
+.paperclip-toast-markdown ol {
+  list-style-type: decimal;
+}
+
+.paperclip-toast-markdown li {
+  margin: 0.1rem 0;
+}
+
+.paperclip-toast-markdown li > :where(p, ul, ol) {
+  margin-top: 0.15rem;
+  margin-bottom: 0.15rem;
+}
+
+.paperclip-toast-markdown blockquote {
+  border-left: 2px solid color-mix(in oklab, currentColor 40%, transparent);
+  padding-left: 0.5rem;
+}
+
+.paperclip-toast-markdown code {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+
+.paperclip-toast-markdown :not(pre) > code {
+  background-color: color-mix(in oklab, currentColor 12%, transparent);
+  padding: 0.1em 0.3em;
+  border-radius: 3px;
+  font-weight: var(--font-weight-medium);
+}
+
+.paperclip-toast-markdown pre {
+  border: 1px solid color-mix(in oklab, currentColor 18%, transparent);
+  border-radius: var(--radius-md);
+  background-color: color-mix(in oklab, currentColor 8%, transparent);
+  padding: 0.3rem 0.45rem;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.paperclip-toast-markdown pre code {
+  background: none;
+  padding: 0;
+}
+
+.paperclip-toast-markdown a {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .paperclip-markdown > :first-child {
   margin-top: 0;
 }
@@ -3920,8 +4046,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --sz-calc-37: min(100%,22rem); /* Extracted from ui/src/pages/IssueDetail.tsx (w-[min(100%,22rem)]). */
   --sz-85dvh: 85dvh; /* Extracted from ui/src/pages/IssueDetail.tsx (max-h-[85dvh]). */
   --sz-calc-38: calc(100dvh - 9rem); /* Extracted from ui/src/pages/OrgChart.tsx (h-[calc(100dvh-9rem)]). */
-  --sz-720px: 720px; /* Extracted from ui/src/pages/RunTranscriptUxLab.tsx (max-h-[720px]). */
-  --sz-460px: 460px; /* Extracted from ui/src/pages/RunTranscriptUxLab.tsx (max-h-[460px]). */
   --sz-960px: 960px; /* Extracted from ui/src/pages/Search.tsx (max-w-[960px]). */
   --sz-70px: 70px; /* Extracted from ui/src/pages/Secrets.tsx (min-h-[70px]). */
   --sz-calc-41: min(520px,calc(100vw - 2rem)); /* Extracted from ui/src/pages/Secrets.tsx (w-[min(520px,calc(100vw-2rem))]). */
@@ -3934,7 +4058,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --rad-14: 14px; /* Extracted from ui/src/pages/CompanySettings.tsx (rounded-[14px]). */
   --rad-28: 28px; /* Extracted from ui/src/pages/InviteUxLab.tsx (rounded-[28px]). */
   --rad-24: 24px; /* Extracted from ui/src/pages/InviteUxLab.tsx (rounded-[24px]). */
-  --rad-32: 32px; /* Extracted from ui/src/pages/InviteUxLab.tsx (rounded-[32px]). */
   --pct-90: 90%; /* Extracted from ui/src/components/DocumentDiffModal.tsx (max-w-[90%]). */
   --pct-80: 80%; /* TaskChatThread composer width (PAP-498 follow-up). */
   --pct-50: 50%; /* Extracted from ui/src/components/ImageGalleryModal.tsx (max-w-[50%]). */
@@ -4030,8 +4153,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --gtc-34: 320px minmax(0,1fr); /* Extracted from ui/src/pages/InstanceAccess.tsx (grid-cols-[320px_minmax(0,1fr)]). */
   --gtc-35: minmax(10rem,14rem) 1fr; /* Extracted from ui/src/pages/InstanceExperimentalSettings.tsx (grid-cols-[minmax(10rem,14rem)_1fr]). */
   --gtc-36: minmax(0,1.15fr) minmax(360px,0.85fr); /* Extracted from ui/src/pages/InviteLanding.tsx (grid-cols-[minmax(0,1.15fr)_minmax(360px,0.85fr)]). */
-  --gtc-37: minmax(0,1.15fr) minmax(320px,0.85fr); /* Extracted from ui/src/pages/InviteUxLab.tsx (grid-cols-[minmax(0,1.15fr)_minmax(320px,0.85fr)]). */
-  --gtc-38: minmax(0,0.92fr) minmax(0,1.08fr); /* Extracted from ui/src/pages/InviteUxLab.tsx (grid-cols-[minmax(0,0.92fr)_minmax(0,1.08fr)]). */
   --gtc-39: minmax(0,1.2fr) 320px; /* Extracted from ui/src/pages/InviteUxLab.tsx (grid-cols-[minmax(0,1.2fr)_320px]). */
   --gtc-40: minmax(0,1fr) 320px; /* Extracted from ui/src/pages/IssueChatLongThreadPerf.tsx (grid-cols-[minmax(0,1fr)_320px]). */
   --gtc-52: minmax(0,1.4fr) minmax(220px,0.8fr); /* Extracted from ui/src/pages/PluginSettings.tsx (grid-cols-[minmax(0,1.4fr)_minmax(220px,0.8fr)]). */
@@ -4136,10 +4257,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
    * allow ui/src/components/ui/alert-dialog.tsx — same tw-animate-css dead-class situation as dialog.tsx (zoom-out-[0.97], zoom-in-[0.97])
    * allow ui/src/components/ProjectWorkspaceSummaryCard.tsx — min-[420px]: is a Tailwind arbitrary BREAKPOINT variant (responsive container-query-style prefix), not a value applied to a property; the variant position cannot reference a CSS custom property, so it cannot be tokenized without changing Tailwind's own variant syntax
    * allow ui/src/components/FileTree.tsx — max-[480px]: arbitrary breakpoint variant (x2), same reasoning as min-[420px] above
-   * allow ui/src/pages/RunTranscriptUxLab.tsx — first-party intentional one-off decoration (demo/UX-lab page): hero/card gradients + shadows reverted from singleton tokens per DECISION-SHEET.md B1 user ruling
-   * allow ui/src/pages/InviteUxLab.tsx — first-party intentional one-off decoration (demo/UX-lab page): hero/card gradients + shadows reverted from singleton tokens per DECISION-SHEET.md B1 user ruling
-   * allow ui/src/pages/IssueChatUxLab.tsx — first-party intentional one-off decoration (demo/UX-lab page): hero/card gradients + shadows reverted from singleton tokens per DECISION-SHEET.md B1 user ruling
-   * allow ui/src/pages/SystemNoticeUxLab.tsx — first-party intentional one-off decoration (demo/UX-lab page): hero/card gradients + shadows reverted from singleton tokens per DECISION-SHEET.md B1 user ruling
 
    Test-fixture hex-literal policy (Batch 4, resolving TOKEN-AUDIT.md section
    8 item 10 "Needs human decision" for these specific sites): the following
@@ -5644,6 +5761,61 @@ html[data-design-proposal] .design-navigation-group-label {
 .design-sidebar-recent-content { display: flex; flex-shrink: 0; flex-direction: column; gap: var(--design-sidebar-item-gap); }
 .design-sidebar-recent-list:focus-visible { outline: var(--design-page-focus-width) solid var(--ring); outline-offset: calc(-1 * var(--design-page-focus-width)); }
 .design-sidebar-recent-list .design-sidebar-item { flex-shrink: 0; }
+.coordinator-sidebar .design-sidebar-navigation { gap: 0; padding-inline: 0; }
+.coordinator-sidebar .design-sidebar-fixed-primary {
+  padding-inline: var(--design-sidebar-inset);
+  padding-block-end: calc(var(--spacing) * 1.5);
+}
+.coordinator-sidebar .design-sidebar-scroll-frame {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex: 1;
+  min-height: var(--design-sidebar-item-height);
+  min-width: 0;
+}
+.design-sidebar-scroll-viewport {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: var(--task-list-edge-fade-width);
+}
+.design-sidebar-scroll-viewport:focus-visible {
+  outline: var(--design-page-focus-width) solid var(--ring);
+  outline-offset: calc(-1 * var(--design-page-focus-width));
+}
+.design-sidebar-scroll-content {
+  display: flex;
+  flex-direction: column;
+  gap: var(--design-page-toolbar-gap);
+  min-width: 0;
+  padding-inline: var(--design-sidebar-inset);
+}
+.coordinator-sidebar .design-sidebar-recents { flex: none; }
+.design-sidebar-scroll-frame::before,
+.design-sidebar-scroll-frame::after {
+  position: absolute;
+  inset-inline: 0;
+  z-index: var(--z-20);
+  pointer-events: none;
+}
+.design-sidebar-scroll-frame[data-overflow-top="true"]::before {
+  content: "";
+  inset-block-start: 0;
+  height: var(--task-list-edge-fade-width);
+  border-block-start: var(--task-row-rule-width) solid var(--border);
+  background: linear-gradient(to bottom, var(--design-sidebar-surface), transparent);
+}
+.design-sidebar-scroll-frame[data-overflow-bottom="true"]::after {
+  content: "";
+  inset-block-end: 0;
+  height: var(--task-list-edge-fade-width);
+  background: linear-gradient(to top, var(--design-sidebar-surface), transparent);
+}
+
 .design-sidebar-account { flex-shrink: 0; }
 .design-sidebar-account [aria-label="Open account menu"] { font-size: var(--design-sidebar-label-size); line-height: var(--design-sidebar-label-leading); color: var(--foreground); }
 .design-sidebar-account [data-slot="avatar-fallback"] { background: var(--muted-highlight); color: var(--muted-foreground); }
@@ -6467,7 +6639,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   .agent-config-panels > * {
     grid-column: 1 / -1;
   }
-  .agent-config-panels > [data-config-section="adapter"] {
+  .agent-config-panels:has(> [data-config-section="configuration"], > [data-config-section="environment"]) > [data-config-section="adapter"] {
     grid-column: 1;
   }
   .agent-config-panels:has(> [data-config-section="environment"]) > [data-config-section="adapter"] {

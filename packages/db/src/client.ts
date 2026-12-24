@@ -183,6 +183,7 @@ export interface DatabaseClientOptions {
   statementTimeoutMs?: number;
   dedicatedConnectionMax?: number;
   dedicatedConnectionWaitMs?: number;
+  directConnectionUrl?: string;
 }
 
 /**
@@ -336,6 +337,7 @@ export const DEFAULT_DEDICATED_CONNECTION_WAIT_MS = 30_000;
 type DedicatedConnectionWaiter = { grant(): void; timer: ReturnType<typeof setTimeout> };
 type DedicatedConnectionSet = {
   create(): Db;
+  isDirect: boolean;
   idle: Db[];
   ended: WeakSet<Db>;
   closed: boolean;
@@ -353,9 +355,28 @@ const heldDedicatedConnections = new AsyncLocalStorage<readonly DedicatedConnect
 type OpenTransaction = { active: boolean; afterCommit: Array<() => void> };
 const openTransactions = new AsyncLocalStorage<OpenTransaction>();
 
-function dedicatedConnectionSet(create: DedicatedConnectionSet["create"], resolved: DatabaseClientOptions): DedicatedConnectionSet {
+function parseNonPooledPostgresUrl(candidateUrl: string | undefined): string | null {
+  const trimmed = candidateUrl?.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") return null;
+  const host = parsed.searchParams.get("host") || parsed.hostname;
+  if (!host || /pooler|pgbouncer/i.test(host)) return null;
+  return parsed.href;
+}
+
+function dedicatedConnectionSet(
+  create: DedicatedConnectionSet["create"],
+  resolved: DatabaseClientOptions,
+  isDirect: boolean,
+): DedicatedConnectionSet {
   const limit = resolved.dedicatedConnectionMax ?? DEFAULT_DEDICATED_CONNECTION_MAX;
-  return { create, idle: [], ended: new WeakSet(), closed: false, limit, inUse: 0, waiters: [],
+  return { create, isDirect, idle: [], ended: new WeakSet(), closed: false, limit, inUse: 0, waiters: [],
     waitMs: resolved.dedicatedConnectionWaitMs ?? DEFAULT_DEDICATED_CONNECTION_WAIT_MS,
     stats: { limit, inUse: 0, peakInUse: 0, waiting: 0, queued: 0, overLimit: 0, nestedOverLimit: 0 } };
 }
@@ -478,7 +499,7 @@ function markOpenTransactions(db: Db) {
 
 export const DRIVER_DEFAULT_POOL_MAX_CONNECTIONS = 10;
 export const PRIVATE_POOL_MAX_CONNECTIONS = {
-  liveness: 2, legacyControllerLease: 1, controllerInstanceLease: 1, checkpoint: 3, fileStorage: 2, health: 2,
+  liveness: 2, legacyControllerLease: 1, controllerInstanceLease: 1, checkpoint: 3, fileStorage: 2, health: 2, runEvents: 4, accounting: 3,
 } as const;
 export const DATABASE_LISTENER_CONNECTIONS = 2;
 
@@ -501,6 +522,10 @@ export function preparedStatementStats(db: Db): PreparedQueryStats | null {
 export function dedicatedDbConnectionStats(db: Db): DedicatedDbConnectionStats | null {
   const set = dedicatedConnectionSets.get(db);
   return set ? { ...set.stats } : null;
+}
+
+export function hasDirectDedicatedConnection(db: Db): boolean {
+  return dedicatedConnectionSets.get(db)?.isDirect === true;
 }
 
 function trackClientEnd(client: Db, onEnd: (timeoutSeconds: number | undefined) => Promise<void> | void): void {
@@ -580,42 +605,53 @@ export async function withDedicatedDbConnection<T>(db: Db, action: (dedicated: D
 // a short liveness write can wait behind an unrelated slow statement with no
 // client-side bound. Liveness writes (controller-lease renewal) get a small
 // private pool, created on first use and shared for the owner's lifetime.
-const livenessDbFactories = new WeakMap<object, () => Db>();
-const livenessDbs = new WeakMap<object, Db>();
+type LazyPrivatePool = {
+  register(owner: Db, create: () => Db): void;
+  get(db: Db): Db;
+  close(db: Db, timeoutSeconds: number): Promise<void>;
+};
 
-/** The private liveness pool for a `createDb` client; other clients (test
- * doubles, transactions) are returned unchanged. */
-export function livenessDb(db: Db): Db {
-  const existing = livenessDbs.get(db);
-  if (existing) return existing;
-  const factory = livenessDbFactories.get(db);
-  if (!factory) return db;
-  const created = factory();
-  livenessDbs.set(db, created);
-  return created;
+function createLazyPrivatePool(options?: { closedError?: string; selfMap?: boolean }): LazyPrivatePool {
+  const factories = new WeakMap<object, () => Db>();
+  const pools = new WeakMap<object, Db>();
+  const closed = options?.closedError ? new WeakSet<object>() : undefined;
+  return {
+    register(owner, create) {
+      factories.set(owner, create);
+    },
+    get(db) {
+      const existing = pools.get(db);
+      if (existing) return existing;
+      const factory = factories.get(db);
+      if (!factory) return db;
+      if (closed?.has(db)) throw new Error(options!.closedError);
+      const created = factory();
+      pools.set(db, created);
+      if (options?.selfMap) pools.set(created, created);
+      return created;
+    },
+    async close(db, timeoutSeconds) {
+      closed?.add(db);
+      await pools.get(db)?.$client.end({ timeout: timeoutSeconds });
+    },
+  };
 }
 
-const controllerLeaseDbFactories = new WeakMap<object, () => Db>();
-const controllerLeaseDbs = new WeakMap<object, Db>();
+const livenessPool = createLazyPrivatePool();
+
+export function livenessDb(db: Db): Db {
+  return livenessPool.get(db);
+}
+
+const controllerLeasePool = createLazyPrivatePool();
 
 export function controllerLeaseDb(db: Db): Db {
-  const existing = controllerLeaseDbs.get(db);
-  if (existing) return existing;
-  const factory = controllerLeaseDbFactories.get(db);
-  if (!factory) return db;
-  const created = factory();
-  controllerLeaseDbs.set(db, created);
-  return created;
+  return controllerLeasePool.get(db);
 }
 
 const controllerInstanceLeaseDbFactories = new WeakMap<object, (statementTimeoutMs: number | null) => Db>();
 const controllerInstanceLeaseDbs = new WeakMap<object, Db>();
 
-/** One private connection for the server's controller-instance lease, so its
- * renewal never waits behind request or worker traffic on the main pool.
- * `statementTimeoutMs` (first call wins) is a connection-level
- * `statement_timeout`: the server cancels a slow renewal, so it never holds the
- * single connection that the next renewal needs, at no extra round trip. */
 export function controllerInstanceLeaseDb(db: Db, options: { statementTimeoutMs?: number | null } = {}): Db {
   const existing = controllerInstanceLeaseDbs.get(db);
   if (existing) return existing;
@@ -626,8 +662,6 @@ export function controllerInstanceLeaseDb(db: Db, options: { statementTimeoutMs?
   return created;
 }
 
-/** Replaces the lease connection with one that sends no `statement_timeout`
- * startup parameter, for a connection pooler that refuses it. */
 export function controllerInstanceLeaseDbWithoutStatementTimeout(db: Db): Db {
   const factory = controllerInstanceLeaseDbFactories.get(db);
   if (!factory) return db;
@@ -638,81 +672,60 @@ export function controllerInstanceLeaseDbWithoutStatementTimeout(db: Db): Db {
   return created;
 }
 
-/** Ends the liveness pool if one was created. The ended pool stays cached, so
- * a late renewal fails like a query on the ended primary pool. */
 export async function closeLivenessDb(db: Db, timeoutSeconds: number): Promise<void> {
-  await Promise.all([livenessDbs.get(db)?.$client.end({ timeout: timeoutSeconds }),
-    controllerLeaseDbs.get(db)?.$client.end({ timeout: timeoutSeconds }),
+  await Promise.all([livenessPool.close(db, timeoutSeconds),
+    controllerLeasePool.close(db, timeoutSeconds),
     controllerInstanceLeaseDbs.get(db)?.$client.end({ timeout: timeoutSeconds })]);
 }
 
-// Control checkpoints must not occupy the request or lease-renewal pools
-// during an aligned burst. Share at most three lazy connections per owner.
-const checkpointDbFactories = new WeakMap<object, () => Db>();
-const checkpointDbs = new WeakMap<object, Db>();
-const closedCheckpointOwners = new WeakSet<object>();
+const checkpointPool = createLazyPrivatePool({ closedError: "checkpoint_pool_closed" });
 
-/** The bounded controller checkpoint pool; transactions and test doubles keep
- * their existing database when they have no owning client factory. */
 export function checkpointDb(db: Db): Db {
-  const existing = checkpointDbs.get(db);
-  if (existing) return existing;
-  const factory = checkpointDbFactories.get(db);
-  if (!factory) return db;
-  if (closedCheckpointOwners.has(db)) throw new Error("checkpoint_pool_closed");
-  const created = factory();
-  checkpointDbs.set(db, created);
-  return created;
+  return checkpointPool.get(db);
 }
 
-/** Fence lazy creation immediately, and keep any ended pool cached. */
 export async function closeCheckpointDb(db: Db, timeoutSeconds: number): Promise<void> {
-  closedCheckpointOwners.add(db);
-  await checkpointDbs.get(db)?.$client.end({ timeout: timeoutSeconds });
+  await checkpointPool.close(db, timeoutSeconds);
 }
 
-// Managed file publication holds an agent lock while transferring bytes. A
-// stalled object store must not consume request or controller-renewal capacity.
-const fileStorageDbFactories = new WeakMap<object, () => Db>();
-const fileStorageDbs = new WeakMap<object, Db>();
-const closedFileStorageOwners = new WeakSet<object>();
+const fileStoragePool = createLazyPrivatePool({ closedError: "file_storage_pool_closed", selfMap: true });
+
 export function fileStorageDb(db: Db): Db {
-  const existing = fileStorageDbs.get(db);
-  if (existing) return existing;
-  const factory = fileStorageDbFactories.get(db);
-  if (!factory) return db; // Preserve the caller's transaction/savepoint.
-  if (closedFileStorageOwners.has(db)) throw new Error("file_storage_pool_closed");
-  const created = factory();
-  fileStorageDbs.set(db, created);
-  fileStorageDbs.set(created, created);
-  return created;
+  return fileStoragePool.get(db);
 }
+
 export async function closeFileStorageDb(db: Db, timeoutSeconds: number): Promise<void> {
-  closedFileStorageOwners.add(db);
-  await fileStorageDbs.get(db)?.$client.end({ timeout: timeoutSeconds });
+  await fileStoragePool.close(db, timeoutSeconds);
 }
 
-// Health probes (`GET /api/health`) get their own tiny private pool so they
-// neither queue behind primary-pool run bursts nor contend with native
-// execution lease renewals on `livenessDb`.
-const healthDbFactories = new WeakMap<object, () => Db>();
-const healthDbs = new WeakMap<object, Db>();
+const healthPool = createLazyPrivatePool();
 
-/** The private health-probe pool for a `createDb` client; other clients (test
- * doubles, transactions) are returned unchanged. */
 export function healthDb(db: Db): Db {
-  const existing = healthDbs.get(db);
-  if (existing) return existing;
-  const factory = healthDbFactories.get(db);
-  if (!factory) return db;
-  const created = factory();
-  healthDbs.set(db, created);
-  return created;
+  return healthPool.get(db);
 }
 
-/** Ends the health pool if one was created, keeping the ended pool cached. */
 export async function closeHealthDb(db: Db, timeoutSeconds: number): Promise<void> {
-  await healthDbs.get(db)?.$client.end({ timeout: timeoutSeconds });
+  await healthPool.close(db, timeoutSeconds);
+}
+
+const runEventsPool = createLazyPrivatePool({ closedError: "run_events_pool_closed", selfMap: true });
+
+export function runEventsDb(db: Db): Db {
+  return runEventsPool.get(db);
+}
+
+export async function closeRunEventsDb(db: Db, timeoutSeconds: number): Promise<void> {
+  await runEventsPool.close(db, timeoutSeconds);
+}
+
+const accountingPool = createLazyPrivatePool({ closedError: "accounting_pool_closed", selfMap: true });
+
+export function accountingDb(db: Db): Db {
+  return accountingPool.get(db);
+}
+
+export async function closeAccountingDb(db: Db, timeoutSeconds: number): Promise<void> {
+  await accountingPool.close(db, timeoutSeconds);
 }
 
 export function createDb(url: string, options?: DatabaseClientOptions) {
@@ -746,38 +759,36 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
   } else if (ownerSet) {
     dedicatedConnectionSets.set(db, ownerSet);
   } else {
-    const set: DedicatedConnectionSet = dedicatedConnectionSet(() => createDbClient(url, {
+    const validDirectUrl = parseNonPooledPostgresUrl(resolved.directConnectionUrl);
+    const dedicatedUrl = validDirectUrl ?? url;
+    const set: DedicatedConnectionSet = dedicatedConnectionSet(() => createDbClient(dedicatedUrl, {
       ...resolved, maxConnections: 1, applicationName: "paperclip-workspace-finalization-lock",
-    }, db, set), resolved);
+    }, db, set), resolved, validDirectUrl !== null);
     dedicatedConnectionSets.set(db, set);
     trackClientEnd(db, timeoutSeconds => Promise.all([
       closeDedicatedDbConnections(db, timeoutSeconds ?? 1),
       closeLivenessDb(db, timeoutSeconds ?? 1),
       closeHealthDb(db, timeoutSeconds ?? 1),
+      closeRunEventsDb(db, timeoutSeconds ?? 1),
+      closeAccountingDb(db, timeoutSeconds ?? 1),
     ]).then(() => undefined));
   }
   ownedDatabaseListenerFactories.set(db, () => createDbClient(url, {
     ...resolved, maxConnections: 1,
   }, db));
-  livenessDbFactories.set(db, () => createDbClient(url, {
-    ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.liveness, applicationName: "paperclip-controller-lease",
-  }, db));
-  controllerLeaseDbFactories.set(db, () => createDbClient(url, {
-    ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.legacyControllerLease, applicationName: "paperclip-legacy-controller-lease",
-  }, db));
+  const registerPool = (pool: LazyPrivatePool, maxConnections: number, applicationName: string) =>
+    pool.register(db, () => createDbClient(url, { ...resolved, maxConnections, applicationName }, db));
+  registerPool(livenessPool, PRIVATE_POOL_MAX_CONNECTIONS.liveness, "paperclip-controller-lease");
+  registerPool(controllerLeasePool, PRIVATE_POOL_MAX_CONNECTIONS.legacyControllerLease, "paperclip-legacy-controller-lease");
   controllerInstanceLeaseDbFactories.set(db, statementTimeoutMs => createDbClient(url, {
     ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.controllerInstanceLease, applicationName: "paperclip-controller-instance-lease",
     ...(statementTimeoutMs !== null ? { statementTimeoutMs } : {}),
   }, db));
-  checkpointDbFactories.set(db, () => createDbClient(url, {
-    ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.checkpoint, applicationName: "paperclip-runner-checkpoint",
-  }, db));
-  fileStorageDbFactories.set(db, () => createDbClient(url, {
-    ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.fileStorage, applicationName: "paperclip-file-storage",
-  }, db));
-  healthDbFactories.set(db, () => createDbClient(url, {
-    ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.health, applicationName: "paperclip-health",
-  }, db));
+  registerPool(checkpointPool, PRIVATE_POOL_MAX_CONNECTIONS.checkpoint, "paperclip-runner-checkpoint");
+  registerPool(fileStoragePool, PRIVATE_POOL_MAX_CONNECTIONS.fileStorage, "paperclip-file-storage");
+  registerPool(healthPool, PRIVATE_POOL_MAX_CONNECTIONS.health, "paperclip-health");
+  registerPool(runEventsPool, PRIVATE_POOL_MAX_CONNECTIONS.runEvents, "paperclip-run-events");
+  registerPool(accountingPool, PRIVATE_POOL_MAX_CONNECTIONS.accounting, "paperclip-accounting");
   return db;
 }
 
@@ -1104,6 +1115,12 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0567_minor_nebula.sql",
   "0568_heavy_morlun.sql",
   "0569_thankful_roxanne_simpson.sql",
+  "0573_narrow_jasper_sitwell.sql",
+  "0574_busy_stephen_strange.sql",
+  "0575_tan_loners.sql",
+  "0576_messy_celestials.sql",
+  "0577_material_living_tribunal.sql",
+  "0581_round_northstar.sql",
 ]);
 
 async function applyPendingMigrationsManually(

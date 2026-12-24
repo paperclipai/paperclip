@@ -16,7 +16,7 @@ import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
 import { issueCommentInputFactsQueryKey, recentIssueActivityQueryKey } from "../lib/issue-chat-history-queries";
 import { issueListOlderPageKey, parseMineOlderPageKey, queryKeys } from "../lib/queryKeys";
-import { replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content";
+import { replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content-keys";
 
 describe("LiveUpdatesProvider issue invalidation", () => {
   it.each([1, 20])("refreshes history and only the changed comment in %i mounted batches", async count => {
@@ -2180,104 +2180,6 @@ describe("applyRunLifecycleToCompanyLiveRuns", () => {
   });
 });
 
-describe("LiveUpdatesProvider summary slot invalidation", () => {
-  it("invalidates the slot and revisions queries on summary_slot.write", () => {
-    const invalidations: unknown[] = [];
-    const queryClient = {
-      getQueryCache: () => ({ findAll: () => [] }),
-      invalidateQueries: (input: unknown) => {
-        invalidations.push(input);
-      },
-      getQueryData: () => undefined,
-    };
-
-    __liveUpdatesTestUtils.invalidateActivityQueries(
-      queryClient as never,
-      "company-1",
-      {
-        entityType: "summary_slot",
-        entityId: "slot-1",
-        action: "summary_slot.write",
-        details: {
-          scopeKind: "project",
-          scopeId: "project-1",
-          slotKey: "header",
-          revisionId: "rev-2",
-        },
-      },
-      { userId: null, agentId: null },
-    );
-
-    expect(invalidations).toContainEqual({
-      queryKey: queryKeys.summarySlots.detail("company-1", "project", "header", "project-1"),
-    });
-    expect(invalidations).toContainEqual({
-      queryKey: queryKeys.summarySlots.revisions("company-1", "project", "header", "project-1"),
-    });
-  });
-
-  it("maps a null scopeId to a company-scoped slot key", () => {
-    const invalidations: unknown[] = [];
-    const queryClient = {
-      getQueryCache: () => ({ findAll: () => [] }),
-      invalidateQueries: (input: unknown) => {
-        invalidations.push(input);
-      },
-      getQueryData: () => undefined,
-    };
-
-    __liveUpdatesTestUtils.invalidateActivityQueries(
-      queryClient as never,
-      "company-1",
-      {
-        entityType: "summary_slot",
-        entityId: "slot-1",
-        action: "summary_slot.write",
-        details: { scopeKind: "company", scopeId: null, slotKey: "header" },
-      },
-      { userId: null, agentId: null },
-    );
-
-    expect(invalidations).toContainEqual({
-      queryKey: queryKeys.summarySlots.detail("company-1", "company", "header", null),
-    });
-    expect(invalidations).toContainEqual({
-      queryKey: queryKeys.summarySlots.revisions("company-1", "company", "header", null),
-    });
-  });
-
-  it("skips slot invalidation when scope details are missing", () => {
-    const invalidations: unknown[] = [];
-    const queryClient = {
-      getQueryCache: () => ({ findAll: () => [] }),
-      invalidateQueries: (input: unknown) => {
-        invalidations.push(input);
-      },
-      getQueryData: () => undefined,
-    };
-
-    __liveUpdatesTestUtils.invalidateActivityQueries(
-      queryClient as never,
-      "company-1",
-      {
-        entityType: "summary_slot",
-        entityId: "slot-1",
-        action: "summary_slot.write",
-        details: null,
-      },
-      { userId: null, agentId: null },
-    );
-
-    expect(
-      invalidations.some(
-        (entry) =>
-          Array.isArray((entry as { queryKey?: unknown[] }).queryKey) &&
-          (entry as { queryKey: unknown[] }).queryKey[0] === "summary-slots",
-      ),
-    ).toBe(false);
-  });
-});
-
 describe("dispatchLiveEventToSubscribers", () => {
   const baseEvent = {
     id: 1,
@@ -2409,11 +2311,20 @@ describe("activity toast attribution", () => {
     expect(toast?.body).toBe(body);
     expect(toast?.action).toEqual({ label: "View task", href: "/issues/PAP-1234" });
   });
-  it("shows the commenter as the title and the comment text as the body", () => {
+  it("shows the commenter as the title and preserves comment markdown in the body", () => {
     const toast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", notificationDetails: { commentId: "c", bodySnippet: "## Ready **for review**\nSee [the plan](/plan)." } }, viewer);
     expect(toast?.title).toBe("Alex Example");
-    expect(toast?.body).toBe("Ready for review See the plan.");
+    expect(toast?.body).toBe("## Ready **for review**\nSee [the plan](/plan).");
+    expect(toast?.bodyFormat).toBe("markdown");
     expect(toast?.action).toEqual({ label: "View task", href: "/issues/PAP-1234" });
+
+    const prefix = "a".repeat(100) + " ";
+    const cutoffToast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added", notificationDetails: { commentId: "c2", bodySnippet: `${prefix}See [the plan][p] and **bold` } }, viewer);
+    expect(cutoffToast?.body).toBe(`${prefix}See the plan and bold`);
+    expect(cutoffToast?.bodyFormat).toBe("markdown");
+
+    const fallbackToast = build(new QueryClient(), "company", { ...payload, action: "issue.comment_added" }, viewer);
+    expect(fallbackToast?.bodyFormat).toBeUndefined();
   });
   it("uses a generic task title when the title and identifier are unavailable", () => {
     const toast = build(new QueryClient(), "company", { ...payload, issueTitle: undefined, issueIdentifier: undefined }, viewer);

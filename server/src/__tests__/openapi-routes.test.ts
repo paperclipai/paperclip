@@ -27,6 +27,8 @@ const apiPrefixes: Record<string, string> = {
   "agent-profile-avatar.ts": "/api",
   "announcements.ts": "/api",
   "ai-connections.ts": "/api",
+  "microsoft-foundry.ts": "/api",
+  "foundry-mcp.ts": "/api",
   "decision-models.ts": "/api",
   "agent-observability.ts": "/api",
   "fast-responses.ts": "/api",
@@ -79,6 +81,7 @@ const apiPrefixes: Record<string, string> = {
   "inbox-dismissals.ts": "/api",
   "instance-database-backups.ts": "/api",
   "instance-server-metrics.ts": "/api",
+  "runtime-perf-diagnostics.ts": "/api",
   "instance-settings.ts": "/api",
   "issues.ts": "/api",
   "issue-document-batch.ts": "/api",
@@ -103,9 +106,8 @@ const apiPrefixes: Record<string, string> = {
   "sidebar-badges.ts": "/api",
   "sidebar-preferences.ts": "/api",
   "recent-tasks.ts": "/api",
-  "summary-slots.ts": "/api",
-  "status-cards.ts": "/api",
   "records.ts": "/api",
+  "records-export.ts": "/api",
   "records-history.ts": "/api",
   "records-trust.ts": "/api",
   "coordination.ts": "/api",
@@ -119,6 +121,7 @@ const apiPrefixes: Record<string, string> = {
   "responsibility-status-reports.ts": "/api",
   "responsibility-metrics.ts": "/api",
   "responsibility-runs.ts": "/api",
+  "teams.ts": "/api",
   "teams-catalog.ts": "/api",
   "tool-access.ts": "/api",
   "voice-sessions.ts": "/api",
@@ -233,7 +236,7 @@ function resolveMountedPath(file: string, prefix: string, routePath: string) {
   if (file === "connection-event-wake.ts") return routePath;
   if (file === "photon-link-previews.ts") return routePath;
   if (file === "workload-identity.ts" && routePath.startsWith("/oidc/")) return routePath;
-  if (file === "agent-setup-progress.ts" && routePath.startsWith("/api/")) return routePath;
+  if ((file === "agent-setup-progress.ts" || file === "foundry-mcp.ts") && routePath.startsWith("/api/")) return routePath;
   if (file === "public-mcp.ts" && (routePath.startsWith("/mcp/oauth/") || routePath.startsWith("/.well-known/"))) return routePath;
   if (
     (file === "chat-channels.ts" || file === "email.ts") &&
@@ -769,7 +772,7 @@ describe("openapi routes", () => {
     for (const operation of [experimental.get, experimental.patch]) {
       expect(operation.description).toContain("[Experimental settings](/<prefix>/company/settings/instance/experimental)");
       expect(operation.description).toContain("Agent credentials cannot read or change these settings");
-      expect(operation.description).toContain("Decisions via enableDecisions");
+      expect(operation.description).toContain("Status Cards via enableStatusCards");
     }
   });
 
@@ -780,24 +783,6 @@ describe("openapi routes", () => {
       expect(operation.description).toContain("controlled by the hosting operator");
       expect(operation.description).not.toContain("/instance/experimental");
     }
-  });
-
-  it("tells agents that archiving keeps a status card and where a person restores it", async () => {
-    const res = await request(createApp()).get("/api/openapi.json");
-    const patch = res.body.paths["/api/status-cards/{id}"].patch;
-    expect(patch.description).toContain("it is not deleted");
-    expect(patch.description).toContain("give them the returned href as a Markdown link");
-    expect(patch.description).toContain("Restoring (archived: false) starts a fresh full summary");
-  });
-
-  it("tells agents that creating or refreshing a status card only queues the summarizer, so they reply now with its link", async () => {
-    const res = await request(createApp()).get("/api/openapi.json");
-    const create = res.body.paths["/api/companies/{companyId}/status-cards"].post;
-    expect(create.description).toContain("The response is returned before any summary exists");
-    expect(create.description).toContain("reply now with the returned href as a Markdown link");
-    const refresh = res.body.paths["/api/status-cards/{id}/refresh"].post;
-    expect(refresh.description).toContain("Queues a refresh; it does not return a new summary");
-    expect(refresh.description).toContain("Do not sleep or poll for it: reply now that the refresh is queued, with the returned card.href");
   });
 
   it("documents exact failed-run selection and durable accepted retry responses", async () => {
@@ -1815,6 +1800,38 @@ it("documents canonical saved-resource links in catalog team install responses",
   expect(schema.required).toContain("resourceLinks");
   expect(schema.properties.resourceLinks.items.properties.kind.enum).toEqual(["agent", "project", "routine"]);
   expect(schema.properties.resourceLinks.items.required).toEqual(["kind", "id", "name", "href"]);
+});
+
+it("documents runtimeConfig.aiConnection modes and hiring verification on POST /api/companies/{companyId}/agent-hires", () => {
+  const operation = buildOpenApiSpec().paths["/api/companies/{companyId}/agent-hires"].post;
+  expect(operation.description).toContain("runtimeConfig.aiConnection");
+  expect(operation.description).toContain("shared");
+  expect(operation.description).toContain("responsible_user");
+  expect(operation.description).toContain("router");
+  expect(operation.description).toContain("GET /api/companies/{companyId}/ai-connections");
+  expect(operation.description).toContain("test-environment");
+  expect(operation.description).toContain("lifecycleState");
+  expect(operation.description).toContain("ready");
+
+  const bodySchema = operation.requestBody.content["application/json"].schema;
+  const aiConnectionSchema = bodySchema.properties.runtimeConfig.properties.aiConnection;
+  expect(aiConnectionSchema.description).toContain("shared");
+  expect(aiConnectionSchema.description).toContain("responsible_user");
+  expect(aiConnectionSchema.description).toContain("router");
+
+  const collectModeVariants = (node: any): any[] => {
+    if (!node || typeof node !== "object") return [];
+    if (Array.isArray(node.oneOf)) return node.oneOf.flatMap(collectModeVariants);
+    if (node.properties?.mode?.enum?.length === 1) return [node];
+    return [];
+  };
+  const byMode = new Map(
+    collectModeVariants(aiConnectionSchema).map((variant) => [variant.properties.mode.enum[0], variant]),
+  );
+  expect(byMode.get("shared")?.description).toMatch(/single saved company/i);
+  expect(byMode.get("responsible_user")?.description).toMatch(/personal default/i);
+  expect(byMode.get("router")?.description).toMatch(/pool/i);
+  expect(byMode.get("router")?.description).toMatch(/never.*single saved connection|not.*single saved connection/i);
 });
 
 describe("GET /api/openapi.json deployment-mode authentication", () => {

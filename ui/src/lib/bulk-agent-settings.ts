@@ -1,4 +1,6 @@
 import { agentRuntimeSettingsHarness, aiRuntimeConnectionBindingSchema, type Agent, type AiConnectionBinding, type AiConnectionList, type AiRuntimeConnectionBinding } from "@paperclipai/shared";
+import type { AdapterModel } from "@/api/agents";
+import { modelDisplayLabel } from "./model-display-name";
 import { unrestrictedCloudHarnessPolicy, type CloudHarnessPolicy } from "./cloud-harness-policy";
 
 export const bulkAgentHarness = (agent: Agent) => agentRuntimeSettingsHarness(agent.adapterType, agent.adapterConfig);
@@ -27,6 +29,26 @@ export function bulkConnectionName(binding: AiRuntimeConnectionBinding | undefin
   if (binding.mode === "router") return "Connection pool";
   if (binding.mode === "responsible_user") return "Responsible user's default";
   return accounts?.connections.find(c => c.id === binding.connectionId && c.grantId === binding.grantId)?.name ?? "Assigned connection";
+}
+
+export function bulkModelCatalog(rows: { models: AdapterModel[]; restricted: boolean }[]) {
+  const byId = new Map(rows.flatMap(row => row.models).map(model => [model.id, model]));
+  const allowed = [...new Set(rows.filter(row => row.restricted).map(row => row.models))].map(models => new Set(models.map(model => model.id)));
+  const models: AdapterModel[] = [];
+  const labels = new Map<string, string>();
+  for (const [id, model] of byId) {
+    if (!allowed.every(ids => ids.has(id))) continue;
+    const label = model.label === id ? modelDisplayLabel(id) : model.label;
+    models.push(label === model.label ? model : { ...model, label });
+    labels.set(id, label);
+  }
+  return { models, labels };
+}
+
+export function groupBulkProblems(problems: { name: string; message: string }[], total: number) {
+  const groups = new Map<string, string[]>();
+  for (const problem of problems) groups.set(problem.message, [...(groups.get(problem.message) ?? []), problem.name]);
+  return [...groups].map(([message, names]) => ({ names: names.length === total ? [] : names, message }));
 }
 
 /** Bound probes and mutations; failures belong to individual agents. */

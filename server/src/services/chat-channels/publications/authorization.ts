@@ -8,6 +8,7 @@ import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
 import { type CredentialMutationLeaseGuard } from "../../chat-credential-mutation-lease.js";
 
 import { authorizeSlackBoardPublication } from "../../slack-board-authority.js";
+import { authorizeTeamsBoardPublication } from "../microsoft-teams/board-authority.js";
 
 import { slackPublicationAllowed } from "../../connectors/slack-access.js";
 
@@ -147,7 +148,7 @@ export function createChatPublicationAuthorization(db: Db, options: PublicationA
                   eq(chatEndpointResources.id, conversation.resourceId),
                 ),
               )
-              .for("update")
+              .for("share")
               .then((rows) => rows[0] ?? null)
           : null;
       const attachmentFailureNoticeSuperseded =
@@ -223,6 +224,19 @@ export function createChatPublicationAuthorization(db: Db, options: PublicationA
       if (endpoint.provider === "slack") {
         const credentials = await resolveCredentials(endpoint, tx);
         if (!await authorizeSlackBoardPublication(tx, endpoint, conversation, input.publication, credentials.botToken ?? "", fetchImpl)) return null;
+      }
+      if (endpoint.provider === "microsoft-teams") {
+        if (
+          !(await authorizeTeamsBoardPublication(
+            tx,
+            endpoint,
+            conversation,
+            input.publication,
+            { endpointAlreadyLocked: true, skipDestinationReachCheck: true },
+          ))
+        ) {
+          return null;
+        }
       }
       if (
         input.publication.idempotencyKey.startsWith("wake:") &&

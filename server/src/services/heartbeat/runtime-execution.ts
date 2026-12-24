@@ -24,6 +24,7 @@ import { drainRunPreparationPhases, measureRunPhase, recordPreDispatchPhase } fr
 import { parseNativeSessionGoalControl } from "./scheduling.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import { boundRunIssueId } from "../run-task-binding.js";
+import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import {
   PAPERCLIP_WAKE_PAYLOAD_KEY,
   configuredPaperclipApiBaseUrl,
@@ -323,6 +324,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
   };
   const { identityRedactor, appendIdentityRedactedLog, onLog, onAdapterEvent, onAdapterEventBatch, onAdapterMeta } = input.output;
   const { executionWorkspacesSvc, instanceSettings, envOrchestrator, upsertTaskSession, getRun, cancelRunInternal, enqueueWakeup, persistRunProcessMetadata, recordCurrentHeartbeatRunRuntimeProgress, dispatchPendingNativeStatusWakeups } = input.services;
+  // Native finalization notifies the durable status-wake worker on commit.
+  // Manual runs still need inline delivery when that scheduler is disabled.
+  const dispatchNativeStatusWakeFallback = process.env.HEARTBEAT_SCHEDULER_ENABLED === "false"
+    ? dispatchPendingNativeStatusWakeups
+    : undefined;
   const localAgentJwtScope =
     issueRef?.workMode === "skill_test"
       ? { kind: "skill_test" as const, issueId: issueRef.id }
@@ -665,6 +671,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               agent,
               runId: run.id,
               expectedAssignmentDigest: expectedNativeMcpDigest,
+              lowTrust: resolveCoreTrustPreset({
+                companyId: agent.companyId,
+                agent,
+                run: { companyId: agent.companyId, executionPolicy: context.executionPolicy },
+              }).kind !== "standard",
               runIdentity: {
                 issueId: boundRunIssueId({ nativeIssueId: run.nativeIssueId, issueId: run.issueId, contextSnapshot: context }) ?? issueId ?? null,
                 responsibleUserId: run.responsibleUserId ?? null,
@@ -923,7 +934,6 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               enqueueWakeup,
               syncIssueExternalObjects: externalObjectService(db, {
                 pluginWorkerManager: options.pluginWorkerManager,
-                enabled: async () => (await instanceSettings.getExperimental()).enableExternalObjects === true,
               }).syncIssueSafely,
               onSpawn: async (meta) => {
                 markDispatchStarted();
@@ -987,6 +997,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         db,
         agent,
         runId: run.id,
+        lowTrust: resolveCoreTrustPreset({
+          companyId: agent.companyId,
+          agent,
+          run: { companyId: agent.companyId, executionPolicy: context.executionPolicy },
+        }).kind !== "standard",
         runIdentity: {
           issueId: boundRunIssueId({ nativeIssueId: run.nativeIssueId, issueId: run.issueId, contextSnapshot: context }) ?? issueId ?? null,
           responsibleUserId: run.responsibleUserId ?? null,
@@ -1207,9 +1222,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               workspaceFinalizeStatus,
               preserveProviderAttempt: Boolean(nativeWorkspaceSync || remoteWorkspaceAuthority),
             }));
-            await dispatchPendingNativeStatusWakeups({
-              companyId: run.companyId,
-            });
+            await dispatchNativeStatusWakeFallback?.({ companyId: run.companyId });
             if (finalized.phase === "committed") {
               await nativeWorkspaceSync?.cleanup();
             }
@@ -1399,7 +1412,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           await measureRunPhase("execution.native_finalize", () => finalizeNativeRun({
             db, runId: run.id, workspaceFinalizeStatus: "succeeded",
           }));
-          await dispatchPendingNativeStatusWakeups({ companyId: run.companyId });
+          await dispatchNativeStatusWakeFallback?.({ companyId: run.companyId });
         } catch (finalizeErr) {
           logger.warn(
             { err: finalizeErr, runId: run.id },
@@ -1476,9 +1489,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             runId: run.id,
             workspaceFinalizeStatus: "failed",
           }));
-          await dispatchPendingNativeStatusWakeups({
-            companyId: run.companyId,
-          });
+          await dispatchNativeStatusWakeFallback?.({ companyId: run.companyId });
         } catch (finalizeErr) {
           logger.warn(
             { err: finalizeErr, runId: run.id },

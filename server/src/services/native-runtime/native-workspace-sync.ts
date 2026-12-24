@@ -964,7 +964,7 @@ export async function prepareNativeWorkspaceSync(input: {
   }
 
   if ((existingReference?.controllerOnly || (!existingReference && input.controllerOnly))
-    && (run.driverKind === "openai_dot_mcp" || run.driverKind === "grok_bot_mcp")
+    && (run.driverKind === "openai_dot_mcp" || run.driverKind === "grok_bot_mcp" || run.driverKind === "muse_external")
     && nativeRunHasNoWorkspaceAccess(run)) {
     if (input.workspaceId !== run.id || run.companyId !== input.companyId
       || input.lease.companyId !== run.companyId || input.lease.heartbeatRunId !== run.id

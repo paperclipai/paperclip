@@ -6,6 +6,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDb, authUsers, companies, companyMemberships, agents, dotAgentBindings, dotMailboxItems, mcpEventSubscriptions, mcpOauthClientMirrorState, mcpOauthDeviceRequests, mcpOauthGrants, mcpOauthRequests, mcpOauthTokens } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { createPublicMcpOAuth, publicMcpConfig, hashMcpSecret, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import {
@@ -42,11 +43,12 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
       adapterType: "paperclip_runner", adapterConfig: { provider, ...(provider === "grok_bot" ? { allowUnmeteredProvider: true } : {}) },
       lifecycleState, status: lifecycleState === "ready" ? "active" : "paused" }).returning();
     const oauth = createPublicMcpOAuth(db, { ...config, ...(authorizationOrigin ? { authorizationOrigin } : {}) });
-    const client = await oauth.register({ client_name: "Dot", redirect_uris: [callback], grant_types: ["authorization_code", "refresh_token", DEVICE_GRANT] }, randomUUID());
+    const source = randomUUID();
+    const client = await oauth.register({ client_name: "Dot", redirect_uris: [callback], grant_types: ["authorization_code", "refresh_token", DEVICE_GRANT] }, source);
     const verifier = randomBytes(32).toString("base64url");
     const input = { client_id: client.client_id, redirect_uri: callback, response_type: "code", resource: config.resource,
       scope: "paperclip:agent offline_access", code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" };
-    const begin = async (extra = {}) => (await oauth.authorize({ ...input, ...extra })).split("/").at(-1)!;
+    const begin = async (extra = {}) => (await oauth.authorize({ ...input, ...extra }, source)).split("/").at(-1)!;
     const pairing = await dotRunnerBroker(db).createPairing({ companyId: company!.id, agentId: agent!.id, operatorId: userId, provider });
     const id = await begin();
     return { userId, company: company!, agent: agent!, oauth, client, verifier, input, pairing, id, begin };
@@ -83,6 +85,75 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     expect((await f.oauth.authenticate(renewable.access_token)).actor).toMatchObject({
       type: "agent", companyId: f.company.id, agentId: f.agent.id,
     });
+  });
+
+  it.each(["openai_dot", "grok_bot"] as const)("authenticates a warm %s token within three database statements", async (provider) => {
+    const f = await fixture(undefined, "ready", provider);
+    const tokens = await connect(f);
+    await f.oauth.authenticate(tokens.access_token);
+    const meter = meterDatabaseStatements(db, temp.connectionString);
+    try {
+      const before = meter.read();
+      meter.startLog();
+      await expect(f.oauth.authenticate(tokens.access_token)).resolves.toMatchObject({
+        actor: { type: "agent", source: "mcp_oauth", companyId: f.company.id, agentId: f.agent.id },
+      });
+      const statements = meter.stopLog();
+      const after = meter.read();
+      expect(after.statements - before.statements).toBeLessThanOrEqual(3);
+      expect(after.waits - before.waits).toBeLessThanOrEqual(3);
+      expect(statements.filter(statement => !statement.sql.includes('"instance_settings"'))).toHaveLength(2);
+    } finally {
+      meter.uninstall();
+    }
+  });
+
+  it("rechecks the bound company and agent on each request", async () => {
+    const f = await fixture();
+    const tokens = await connect(f);
+    const auth = () => f.oauth.authenticate(tokens.access_token);
+    const { grant } = await auth();
+    const [otherCompany] = await db.insert(companies).values({ name: "Other company", issuePrefix: "DOT-AUTH-OTHER" }).returning();
+    await db.insert(companyMemberships).values({
+      companyId: otherCompany.id, principalType: "user", principalId: f.userId, membershipRole: "owner", status: "active",
+    });
+    const [otherAgent] = await db.insert(agents).values({
+      companyId: otherCompany.id, name: "Other company Dot", adapterType: "paperclip_runner", adapterConfig: { provider: "openai_dot" },
+    }).returning();
+    const membership = and(eq(companyMemberships.companyId, f.company.id), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, f.userId));
+    const denied = { code: "invalid_token", status: 401 };
+
+    await db.update(companyMemberships).set({ status: "inactive" }).where(membership);
+    await expect(auth()).rejects.toMatchObject(denied);
+    await db.update(companyMemberships).set({ status: "active", membershipRole: "viewer" }).where(membership);
+    await expect(auth()).rejects.toMatchObject(denied);
+    await db.update(companyMemberships).set({ membershipRole: null }).where(membership);
+    await expect(auth()).resolves.toMatchObject({ actor: { type: "agent", agentId: f.agent.id } });
+
+    await db.update(mcpOauthGrants).set({ agentId: otherAgent.id }).where(eq(mcpOauthGrants.id, grant.id));
+    await expect(auth()).rejects.toMatchObject(denied);
+    await db.update(mcpOauthGrants).set({ agentId: f.agent.id }).where(eq(mcpOauthGrants.id, grant.id));
+
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agent.id));
+    await expect(auth()).resolves.toMatchObject({ actor: { type: "agent", agentId: f.agent.id } });
+    for (const status of ["pending_approval", "terminated"]) {
+      await db.update(agents).set({ status }).where(eq(agents.id, f.agent.id));
+      await expect(auth()).rejects.toMatchObject(denied);
+    }
+    await db.update(agents).set({ status: "active" }).where(eq(agents.id, f.agent.id));
+
+    await db.update(companies).set({ status: "archived" }).where(eq(companies.id, f.company.id));
+    await expect(auth()).rejects.toMatchObject(denied);
+    await db.update(companies).set({ status: "active" }).where(eq(companies.id, f.company.id));
+    await expect(auth()).resolves.toMatchObject({ actor: { type: "agent", agentId: f.agent.id } });
+
+    await db.update(mcpOauthGrants).set({ agentId: null }).where(eq(mcpOauthGrants.id, grant.id));
+    await expect(auth()).resolves.toMatchObject({ actor: { type: "none", source: "mcp_oauth", companyId: f.company.id } });
+    await db.update(mcpOauthGrants).set({ scopes: ["offline_access"] }).where(eq(mcpOauthGrants.id, grant.id));
+    await expect(auth()).rejects.toMatchObject(denied);
+    await db.update(mcpOauthGrants).set({ scopes: grant.scopes, revokedAt: new Date() }).where(eq(mcpOauthGrants.id, grant.id));
+    await expect(auth()).rejects.toMatchObject(denied);
   });
 
   it("continues to issue explicitly time-limited credentials for Dot", async () => {
@@ -171,8 +242,18 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     const inbox = await broker.mailbox(principal);
     expect(inbox.items.map(item => item.kind)).toEqual(["readiness_challenge"]);
     expect(inbox.nextCursor).toBe(0);
-    await expect(broker.confirmChallenge(principal, String(inbox.items[0]!.references.challenge))).resolves.toEqual({ status: "ready" });
-    expect(await broker.capabilities(principal)).toMatchObject({ ready: false });
+    await expect(broker.confirmChallenge(principal, String(inbox.items[0]!.references.challenge))).resolves.toEqual({
+      status: "ready",
+      avatarSetupInstructions: expect.stringContaining("paperclip_dot_set_avatar"),
+    });
+    await broker.challenge(f.company.id, f.agent.id);
+    const repeat = (await broker.mailbox(principal)).items.findLast(item => item.kind === "readiness_challenge");
+    expect(repeat).toBeDefined();
+    await expect(broker.confirmChallenge(principal, String(repeat!.references.challenge))).resolves.toEqual({ status: "ready" });
+    expect(await broker.capabilities(principal)).toMatchObject({
+      ready: false,
+      toolUsageInstructions: expect.stringMatching(/follow_up.*get_task_history/),
+    });
     await expect(broker.tasks(principal)).rejects.toThrow("authority");
     await expect(broker.snapshot(f.company.id, f.agent.id, f.pairing.bindingId)).rejects.toThrow("authority");
     await db.update(agents).set({ lifecycleState: "paused" }).where(eq(agents.id, f.agent.id));

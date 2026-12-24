@@ -61,6 +61,7 @@ export interface BuildNativeExecutionInput {
    * a failed resume with the bootstrap envelope after this point.
    */
   onDeliveredContinuationMessages?: (prompt: string, delivered: Record<string, string>, bootstrapDelivered: Record<string, string>) => void;
+  onTaskContextStart?: (prompt: string, offset: number) => void;
   companyId: string;
   runId: string;
   issue: {
@@ -108,7 +109,7 @@ export interface BuildNativeExecutionInput {
     branchName: string | null;
   };
   normalizedSessionId: string | null;
-  provider?: "cursor_cloud" | "codex" | "opencode" | "claude_managed" | "aws_agentcore" | "acpx" | "openai_dot" | "grok_bot" | "muse";
+  provider?: "cursor_cloud" | "codex" | "opencode" | "claude_managed" | "aws_agentcore" | "azure_foundry" | "acpx" | "openai_dot" | "grok_bot" | "muse";
   museBinding?: MuseBindingSnapshot;
   dotBinding?: DotBindingSnapshot;
   acpxAgent?: NativeAcpxAgent;
@@ -141,6 +142,10 @@ export interface BuildNativeExecutionInput {
     NativeExecutionInputV5["provider"],
     { kind: "aws_agentcore" }
   >["agentCoreProfile"];
+  azureFoundryProfile?: Extract<
+    NativeExecutionInputV5["provider"],
+    { kind: "azure_foundry" }
+  >["azureFoundryProfile"];
   maxEstimatedSessionCostUsd?: number;
   invocationLimits?: Extract<
     NativeExecutionInputV5["provider"],
@@ -260,19 +265,22 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   const externalChatSkillDescription = configuredGitHubSkills.length > 0
     ? `Configured GitHub instruction skills:\n${configuredGitHubSkills.map((skill) => `/${skill.runtimeName}`).join("\n")}`
     : null;
-  const renderTaskPrompt = ({ taskContextNote, wakePrompt }: ReturnType<typeof selectPaperclipPromptSections>) => [
-    wakePrompt,
-    // Durable task questions must survive the current provider turn.
-    // Keep routing visible before deferred tool discovery; usage belongs in the tool schema.
-    "Use Paperclip's request_human_input for durable task questions. Before reporting a human-owned blocker, save the exact question or choices with continuationPolicy:wake_assignee (omit resolverPolicy for questions; use resolverPolicy:human_only only for confirmations or reviews). Cite interaction:<id> from its saved receipt in evidence. Reuse an existing active request; a blocker description alone does not ask the user.",
-    externalChatTurn && wake?.externalChatProvider === "github"
-      ? NATIVE_GITHUB_ATTACHMENT_RECOVERY_GUIDANCE
-      : "",
-    taskContextNote,
-  ]
-    .filter((section) => section.length > 0)
-    .join("\n\n");
-  const taskPrompt = renderTaskPrompt(selectPaperclipPromptSections(promptContext, promptOptions));
+  const renderTaskPrompt = (
+    { taskContextNote, wakePrompt }: ReturnType<typeof selectPaperclipPromptSections>,
+    onTaskContextStart?: BuildNativeExecutionInput["onTaskContextStart"],
+  ) => {
+    const prefix = [
+      wakePrompt,
+      // Durable task questions must survive the current provider turn.
+      // Keep routing visible before deferred tool discovery; usage belongs in the tool schema.
+      "Use Paperclip's request_human_input for durable task questions. Before reporting a human-owned blocker, save the exact question or choices with continuationPolicy:wake_assignee (omit resolverPolicy for questions; use resolverPolicy:human_only only for confirmations or reviews). Cite interaction:<id> from its saved receipt in evidence. Reuse an existing active request; a blocker description alone does not ask the user.",
+      externalChatTurn && wake?.externalChatProvider === "github" ? NATIVE_GITHUB_ATTACHMENT_RECOVERY_GUIDANCE : "",
+    ].filter(Boolean).join("\n\n");
+    const prompt = [prefix, taskContextNote].filter(Boolean).join("\n\n");
+    if (taskContextNote) onTaskContextStart?.(prompt, prefix ? prefix.length + 2 : 0);
+    return prompt;
+  };
+  const taskPrompt = renderTaskPrompt(selectPaperclipPromptSections(promptContext, promptOptions), input.onTaskContextStart);
   let resumedTaskPrompt: string | undefined;
   let resumedContinuation: ExecutionContinuationEnvelope | null = null;
   const githubReaderResume = input.resumedSession && input.previousTurn && !input.conversationMode &&
@@ -354,6 +362,8 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
           ? "claude_managed_agents_api"
           : input.provider === "aws_agentcore"
             ? "aws_agentcore_harness_api"
+          : input.provider === "azure_foundry"
+            ? "azure_foundry_agent_api"
         : input.provider === "acpx"
             ? "acpx_runtime"
             : "codex_app_server",
@@ -374,6 +384,13 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
             agentCoreProfile: input.agentCoreProfile,
             maxEstimatedSessionCostUsd: input.maxEstimatedSessionCostUsd,
             invocationLimits: input.invocationLimits,
+          }
+      : input.provider === "azure_foundry"
+        ? {
+            kind: "azure_foundry",
+            model: input.model ?? null,
+            azureFoundryProfile: input.azureFoundryProfile,
+            maxEstimatedSessionCostUsd: input.maxEstimatedSessionCostUsd,
           }
       : input.provider === "acpx"
       ? {

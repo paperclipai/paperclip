@@ -775,3 +775,57 @@ describe("webhooks.broker.provide capability", () => {
     ).toBe(false);
   });
 });
+
+describe("mcp.broker.provide capability", () => {
+  it("includes mcp.broker.provide in PLUGIN_CAPABILITIES and accepts manifests declaring it", () => {
+    expect(PLUGIN_CAPABILITIES).toContain("mcp.broker.provide");
+    expect(
+      pluginManifestV1Schema.safeParse({
+        id: "example.mcp-broker",
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: "MCP Broker",
+        description: "Generic MCP broker plugin",
+        author: "Tests",
+        categories: ["connector"],
+        capabilities: ["mcp.broker.provide"],
+        entrypoints: { worker: "dist/worker.js" },
+      }).success,
+    ).toBe(true);
+  });
+});
+
+describe("ai.trial.provide capability and trial UI slots", () => {
+  it("includes ai.trial.provide in PLUGIN_CAPABILITIES and accepts manifests declaring it with trial UI slots", () => {
+    expect(PLUGIN_CAPABILITIES).toContain("ai.trial.provide");
+    expect(
+      pluginManifestV1Schema.safeParse({
+        id: "example.trial-provider",
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: "Managed Trial Provider",
+        description: "Generic managed trial inference plugin",
+        author: "Tests",
+        categories: ["connector", "ui"],
+        capabilities: ["ai.trial.provide", "ui.action.register"],
+        entrypoints: { worker: "dist/worker.js", ui: "dist/ui" },
+        ui: {
+          slots: [
+            {
+              type: "trialBlockedBanner",
+              id: "trial-blocked-banner",
+              displayName: "Trial Blocked Banner",
+              exportName: "TrialBlockedBanner",
+            },
+            {
+              type: "trialGateOverlay",
+              id: "trial-gate-overlay",
+              displayName: "Trial Gate Overlay",
+              exportName: "TrialGateOverlay",
+            },
+          ],
+        },
+      }).success,
+    ).toBe(true);
+  });
+});

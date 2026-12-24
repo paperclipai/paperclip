@@ -1,7 +1,7 @@
 import type { Db, chatEndpoints } from "@paperclipai/db";
 import { chatEndpoints as endpoints } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
-import type { SealedConnectorEvents } from "./paperclip-cloud-connector.js";
+import type { SealedConnectorEvents } from "./oauth-broker-types.js";
 
 type Event = SealedConnectorEvents["events"][number];
 type Endpoint = typeof chatEndpoints.$inferSelect;

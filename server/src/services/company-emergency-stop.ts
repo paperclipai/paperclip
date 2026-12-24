@@ -23,7 +23,6 @@ import { notifyExternalObjectRefresh } from "./external-object-refresh-notificat
 import { notifyGitHubCompanyChange } from "./github-connection-notifications.js";
 import { notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 
@@ -226,7 +225,6 @@ export async function emergencyStopCompany(
     await notifyExternalObjectRefresh(tx, companyId);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.routineSchedules);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-    await notifyStatusCardIssueChange(tx, companyId);
     await notifyCompanyRetentionWork(tx, companyId);
     await notifyChatInboundWakeNotices(tx, { companyId });
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle, companyId);
@@ -471,7 +469,6 @@ export async function emergencyResumeCompany(
     await notifyExternalObjectRefresh(tx, companyId);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.routineSchedules);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-    await notifyStatusCardIssueChange(tx, companyId);
     await notifyCompanyRetentionWork(tx, companyId);
     await notifyChatInboundWakeNotices(tx, { companyId });
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle, companyId);

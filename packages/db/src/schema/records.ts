@@ -33,6 +33,7 @@ import { documentRevisions } from "./document_revisions.js";
 import { documents } from "./documents.js";
 import { heartbeatRuns } from "./heartbeat_runs.js";
 import { issues } from "./issues.js";
+import { teams } from "./teams.js";
 
 export const recordDatabases = pgTable(
   "record_databases",
@@ -56,6 +57,9 @@ export const recordDatabases = pgTable(
       .$type<RecordDatabaseAccessMode>()
       .notNull()
       .default("company_open"),
+    ownerTeamId: uuid("owner_team_id").references(() => teams.id, {
+      onDelete: "set null",
+    }),
     schemaVersion: integer("schema_version").notNull().default(1),
     createdByUserId: text("created_by_user_id"),
     createdByAgentId: uuid("created_by_agent_id").references(() => agents.id, {
@@ -81,6 +85,9 @@ export const recordDatabases = pgTable(
       table.companyId,
       table.updatedAt,
     ),
+    companyOwnerTeamIdx: index("record_databases_company_owner_team_idx")
+      .on(table.companyId, table.ownerTeamId)
+      .concurrently(),
   }),
 );
 
@@ -375,7 +382,7 @@ export const recordDatabasePermissions = pgTable(
   (table) => ({
     principalTypeCheck: check(
       "record_database_permissions_principal_type_check",
-      sql`${table.principalType} in ('user', 'agent', 'role')`,
+      sql`${table.principalType} in ('user', 'agent', 'role', 'team')`,
     ),
     databasePrincipalUq: uniqueIndex("record_database_permissions_database_principal_uq").on(
       table.databaseId,

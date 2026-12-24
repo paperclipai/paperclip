@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { readProviderFailure } from "../contracts/provider-failure.generated.js";
 import { acpxProviderFailure, acpxTerminalResult } from "./acpx/provider-failure.js";
 import { codexProviderFailure } from "./codex/provider-failure.js";
-import { openCodeProviderFailure } from "./opencode/provider-failure.js";
+import { isOpenCodeContextOverflowError, openCodeProviderFailure } from "./opencode/provider-failure.js";
 import { createProviderFailure, providerFailureFromError } from "./provider-failure.js";
 
 describe("provider failure boundary", () => {
@@ -175,6 +175,90 @@ describe("provider failure boundary", () => {
       .toMatchObject({ category: "model_unavailable", retryability: "requires_action", httpStatus: 400 });
     expect(openCodeProviderFailure({ name: "APIError", data: { ...data, isRetryable: true } }, "openrouter")?.category)
       .not.toBe("model_unavailable");
+  });
+
+  it("classifies OpenCode ContextOverflowError and context_length_exceeded responses", () => {
+    const overflowMessage = "That request is too large for this model. Reduce the input or requested output and try again.";
+    const failure = openCodeProviderFailure({
+      name: "ContextOverflowError",
+      data: {
+        message: overflowMessage,
+        responseBody: JSON.stringify({
+          error: {
+            message: overflowMessage,
+            type: "invalid_request_error",
+            param: null,
+            code: "context_length_exceeded",
+          },
+        }),
+      },
+    }, "paperclip");
+    expect(failure).toEqual({
+      schema: "paperclip.provider-failure.v1",
+      provider: "paperclip",
+      phase: "turn",
+      category: "invalid_request",
+      message: overflowMessage,
+      providerCode: "context_length_exceeded",
+      retryability: "requires_action",
+    });
+
+    expect(isOpenCodeContextOverflowError({
+      name: "APIError",
+      data: { code: "context_length_exceeded", message: "Request rejected." },
+    })).toBe(true);
+    expect(openCodeProviderFailure({
+      name: "APIError",
+      data: { code: "context_length_exceeded", message: "Request rejected." },
+    }, "paperclip")).toMatchObject({
+      category: "invalid_request",
+      providerCode: "context_length_exceeded",
+      retryability: "requires_action",
+    });
+
+    expect(isOpenCodeContextOverflowError({
+      name: "APIError",
+      data: {
+        message: "Upstream error.",
+        responseBody: JSON.stringify({ error: { code: "context_length_exceeded", message: "Too many tokens." } }),
+      },
+    })).toBe(true);
+    expect(openCodeProviderFailure({
+      name: "APIError",
+      data: {
+        message: "Upstream error.",
+        responseBody: JSON.stringify({ error: { code: "context_length_exceeded", message: "Too many tokens." } }),
+      },
+    }, "paperclip")).toMatchObject({
+      category: "invalid_request",
+      providerCode: "context_length_exceeded",
+      retryability: "requires_action",
+    });
+
+    expect(isOpenCodeContextOverflowError({
+      name: "APIError",
+      data: { message: "Prompt is too long for this model." },
+    })).toBe(true);
+    expect(openCodeProviderFailure({
+      name: "APIError",
+      data: { message: "Prompt is too long for this model." },
+    }, "paperclip")).toMatchObject({
+      category: "invalid_request",
+      retryability: "requires_action",
+    });
+
+    expect(isOpenCodeContextOverflowError({
+      name: "APIError",
+      data: { statusCode: 400, code: "invalid_request_error", message: "Invalid JSON schema." },
+    })).toBe(false);
+    expect(openCodeProviderFailure({
+      name: "APIError",
+      data: { statusCode: 400, code: "invalid_request_error", message: "Invalid JSON schema." },
+    }, "paperclip")).toMatchObject({
+      category: "unknown",
+      providerCode: "invalid_request_error",
+      httpStatus: 400,
+    });
   });
 
   it("extracts OpenCode API error fields without copying response bodies or headers", () => {
