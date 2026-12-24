@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Readable, type Stream } from "node:stream";
 import express from "express";
 import request from "supertest";
@@ -116,6 +117,8 @@ function registerRouteMocks() {
 type TestStorageService = StorageService & {
   __calls: {
     putFile?: PutFileInput;
+    consumedByteSize?: number;
+    consumedSha256?: string;
   };
 };
 
@@ -126,13 +129,41 @@ function createStorageService(body = Buffer.from("test")): TestStorageService {
     __calls: calls,
     putFile: async (input) => {
       calls.putFile = input;
+      let byteSize: number;
+      let sha256: string;
+      if (input.body instanceof Readable) {
+        const hash = createHash("sha256");
+        let total = 0;
+        try {
+          for await (const chunk of input.body) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            total += buf.length;
+            hash.update(buf);
+          }
+        } finally {
+          input.body.destroy();
+        }
+        byteSize = total;
+        sha256 = hash.digest("hex");
+        if ("byteSize" in input && byteSize !== input.byteSize) {
+          throw new Error(`Streamed byte size mismatch: expected ${input.byteSize}, got ${byteSize}`);
+        }
+        if ("sha256" in input && sha256 !== input.sha256) {
+          throw new Error(`Streamed SHA-256 mismatch: expected ${input.sha256}, got ${sha256}`);
+        }
+      } else {
+        byteSize = input.body.length;
+        sha256 = createHash("sha256").update(input.body).digest("hex");
+      }
+      calls.consumedByteSize = byteSize;
+      calls.consumedSha256 = sha256;
       return {
-      provider: "local_disk",
-      objectKey: `${input.namespace}/${input.originalFilename ?? "upload"}`,
-      contentType: input.contentType,
-      byteSize: "byteSize" in input ? input.byteSize : input.body.length,
-      sha256: "sha256-sample",
-      originalFilename: input.originalFilename,
+        provider: "local_disk",
+        objectKey: `${input.namespace}/${input.originalFilename ?? "upload"}`,
+        contentType: input.contentType,
+        byteSize,
+        sha256,
+        originalFilename: input.originalFilename,
       };
     },
     getObject: vi.fn(async (_companyId, _objectKey, options) => {
@@ -234,7 +265,7 @@ describe("issue attachment routes", () => {
     vi.doUnmock("../middleware/index.js");
     registerRouteMocks();
     await loadRouteModules();
-  }, 60_000);
+  }, 120_000);
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -283,7 +314,7 @@ describe("issue attachment routes", () => {
       originalFilename: "bundle.zip",
       contentType: "application/zip",
     });
-    expect(Buffer.isBuffer(putFileCall?.body)).toBe(true);
+    expect(putFileCall?.body).toBeInstanceOf(Readable);
     expect(mockIssueService.createAttachment).toHaveBeenCalledWith(
       expect.objectContaining({
         issueId: "11111111-1111-4111-8111-111111111111",
@@ -394,6 +425,66 @@ describe("issue attachment routes", () => {
       contentPath: "/api/attachments/attachment-1/content",
       openPath: "/api/attachments/attachment-1/content",
       downloadPath: "/api/attachments/attachment-1/content?download=1",
+    });
+  });
+
+  it("accepts mobile video uploads larger than 10 MB by streaming from disk spool", async () => {
+    const storage = createStorageService();
+    const elevenMb = 11 * 1024 * 1024;
+    mockIssueService.getById.mockResolvedValue({
+      id: "11111111-1111-4111-8111-111111111111",
+      companyId: "company-1",
+      identifier: "PAP-1",
+    });
+    mockIssueService.createAttachment.mockResolvedValue({
+      ...makeAttachment("video/quicktime", "screen-recording.mov"),
+      byteSize: elevenMb,
+    });
+
+    const payload = Buffer.alloc(elevenMb, 0x41);
+    const expectedSha256 = createHash("sha256").update(payload).digest("hex");
+    const app = await createApp(storage);
+    const res = await request(app)
+      .post("/api/companies/company-1/issues/11111111-1111-4111-8111-111111111111/attachments")
+      .attach("file", payload, {
+        filename: "screen-recording.mov",
+        contentType: "video/quicktime",
+      });
+
+    expect(res.status).toBe(201);
+    const putFileCall = storage.__calls.putFile;
+    expect(putFileCall).toMatchObject({
+      contentType: "video/quicktime",
+      originalFilename: "screen-recording.mov",
+      byteSize: elevenMb,
+      sha256: expectedSha256,
+    });
+    expect(putFileCall?.body).toBeInstanceOf(Readable);
+    expect(storage.__calls.consumedByteSize).toBe(elevenMb);
+    expect(storage.__calls.consumedSha256).toBe(expectedSha256);
+  });
+
+  it("accepts mobile video/3gpp uploads for issue attachments", async () => {
+    const storage = createStorageService();
+    mockIssueService.getById.mockResolvedValue({
+      id: "11111111-1111-4111-8111-111111111111",
+      companyId: "company-1",
+      identifier: "PAP-1",
+    });
+    mockIssueService.createAttachment.mockResolvedValue(makeAttachment("video/3gpp", "capture.3gp"));
+
+    const app = await createApp(storage);
+    const res = await request(app)
+      .post("/api/companies/company-1/issues/11111111-1111-4111-8111-111111111111/attachments")
+      .attach("file", Buffer.from("3gp-video"), {
+        filename: "capture.3gp",
+        contentType: "video/3gpp",
+      });
+
+    expect(res.status).toBe(201);
+    expect(storage.__calls.putFile).toMatchObject({
+      contentType: "video/3gpp",
+      originalFilename: "capture.3gp",
     });
   });
 

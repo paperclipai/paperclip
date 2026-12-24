@@ -50,6 +50,7 @@ export const DEFAULT_ALLOWED_TYPES: readonly string[] = [
   "video/webm",
   "video/quicktime",
   "video/x-m4v",
+  "video/3gpp",
 ];
 
 export const DEFAULT_ATTACHMENT_CONTENT_TYPE = "application/octet-stream";
@@ -70,6 +71,7 @@ export const INLINE_ATTACHMENT_TYPES: readonly string[] = [
   "video/webm",
   "video/quicktime",
   "video/x-m4v",
+  "video/3gpp",
 ];
 
 /**
@@ -163,6 +165,7 @@ export function inferAttachmentContentTypeFromFilename(
   if (lower.endsWith(".m4v")) return "video/x-m4v";
   if (lower.endsWith(".webm")) return "video/webm";
   if (lower.endsWith(".mov") || lower.endsWith(".qt")) return "video/quicktime";
+  if (lower.endsWith(".3gp")) return "video/3gpp";
   return null;
 }
 
@@ -201,6 +204,10 @@ export function isAllowedContentType(contentType: string): boolean {
   return matchesContentType(contentType, allowedPatterns);
 }
 
+export function isVideoAttachmentContentType(contentType: string): boolean {
+  return normalizeContentType(contentType).startsWith("video/");
+}
+
 /**
  * The one attachment size ceiling for this deployment. Every upload path —
  * assets, task attachments, cases, and company import — bounds itself by this
@@ -208,6 +215,16 @@ export function isAllowedContentType(contentType: string): boolean {
  */
 export const MAX_ATTACHMENT_BYTES =
   Number(process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES) || 10 * 1024 * 1024;
+
+/**
+ * Video attachments on tasks (mobile screen recordings, walkthroughs, demos)
+ * stream to disk and object storage rather than buffering in memory, so their
+ * default ceiling is 100 MB (honoring `PAPERCLIP_VIDEO_ATTACHMENT_MAX_BYTES`,
+ * or `PAPERCLIP_ATTACHMENT_MAX_BYTES` if it was raised above 100 MB).
+ */
+export const MAX_VIDEO_ATTACHMENT_BYTES =
+  Number(process.env.PAPERCLIP_VIDEO_ATTACHMENT_MAX_BYTES) ||
+  Math.max(MAX_ATTACHMENT_BYTES, 100 * 1024 * 1024);
 
 /**
  * Record attachments (images, demo videos, PDFs, archives on Record `files`

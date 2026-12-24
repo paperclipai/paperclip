@@ -119,6 +119,10 @@ import {
   markExecutionReconciliation,
 } from "../services/execution-recovery-resolution.js";
 import { createHash, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { Router, type Request, type RequestHandler, type Response } from "express";
 import multer from "multer";
@@ -420,11 +424,19 @@ import {
   GENERIC_ATTACHMENT_CONTENT_TYPES,
   isAllowedContentType,
   isInlineAttachmentContentType,
+  isVideoAttachmentContentType,
   MAX_ATTACHMENT_BYTES,
+  MAX_VIDEO_ATTACHMENT_BYTES,
   normalizeContentType,
   normalizeUploadAttachmentContentType,
   SVG_CONTENT_TYPE,
 } from "../attachment-types.js";
+import {
+  createSpoolStorage,
+  recordUploadSpoolLimiter,
+  type RecordUploadSpoolLease,
+  type SpooledUploadedFile,
+} from "../services/record-upload-spool-limiter.js";
 import { sanitizeSvgBuffer } from "./assets.js";
 import { retainBacklogHumanAssignment } from "../services/human-directed-work.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
@@ -5386,13 +5398,16 @@ export function issueRoutes(
   async function runSingleFileUpload(
     req: Request,
     res: Response,
-    fileSizeLimit: number,
+    uploadDir: string,
+    spoolLease: RecordUploadSpoolLease,
+    maxBytesForFile: (file: Express.Multer.File) => number,
+    maxFileSizeLimit: number,
   ) {
     const upload = multer({
-      storage: multer.memoryStorage(),
+      storage: createSpoolStorage(uploadDir, spoolLease, { maxBytesForFile }),
       // Curl and browser FormData send unlabelled filenames as UTF-8.
       defParamCharset: "utf8",
-      limits: { fileSize: fileSizeLimit, files: 1 },
+      limits: { fileSize: maxFileSizeLimit, files: 1 },
     });
     await new Promise<void>((resolve, reject) => {
       upload.single("file")(req, res, (err: unknown) => {
@@ -23554,132 +23569,178 @@ export function issueRoutes(
       )
         return;
 
+      let spoolLease: RecordUploadSpoolLease;
       try {
-        await runSingleFileUpload(req, res, MAX_ATTACHMENT_BYTES);
+        spoolLease = recordUploadSpoolLimiter.acquire(companyId);
       } catch (err) {
-        if (err instanceof multer.MulterError) {
-          if (err.code === "LIMIT_FILE_SIZE") {
+        if (err instanceof HttpError && err.status === 429) {
+          res.setHeader("Retry-After", "5");
+          res.status(429).json({
+            error: err.message,
+            code: "upload_spool_busy",
+          });
+          return;
+        }
+        throw err;
+      }
+
+      let tempDir: string | null = null;
+      try {
+        tempDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-issue-upload-"));
+        let activeFileSizeLimit = MAX_ATTACHMENT_BYTES;
+        const maxFileSizeLimit = Math.max(MAX_ATTACHMENT_BYTES, MAX_VIDEO_ATTACHMENT_BYTES);
+        try {
+          await runSingleFileUpload(
+            req,
+            res,
+            tempDir,
+            spoolLease,
+            (incomingFile) => {
+              const candidateContentType = normalizeUploadAttachmentContentType({
+                contentType: incomingFile.mimetype,
+                originalFilename: incomingFile.originalname,
+                inferCommonExtensions: true,
+                isAllowedContentType: (candidate) =>
+                  candidate === SVG_CONTENT_TYPE || isAllowedContentType(candidate),
+              });
+              activeFileSizeLimit = isVideoAttachmentContentType(candidateContentType)
+                ? MAX_VIDEO_ATTACHMENT_BYTES
+                : MAX_ATTACHMENT_BYTES;
+              return activeFileSizeLimit;
+            },
+            maxFileSizeLimit,
+          );
+        } catch (err) {
+          if (err instanceof HttpError && err.status === 429) {
+            res.setHeader("Retry-After", "5");
+            res.status(429).json({
+              error: err.message,
+              code: "upload_spool_busy",
+            });
+            return;
+          }
+          if (err instanceof multer.MulterError) {
+            if (err.code === "LIMIT_FILE_SIZE") {
+              res.status(422).json({
+                error: `Attachment is larger than the ${formatAttachmentSize(activeFileSizeLimit)} limit`,
+              });
+              return;
+            }
+            res.status(400).json({ error: err.message });
+            return;
+          }
+          throw err;
+        }
+
+        const file = (
+          req as Request & {
+            file?: SpooledUploadedFile;
+          }
+        ).file;
+        if (!file) {
+          res.status(400).json({ error: "Missing file field 'file'" });
+          return;
+        }
+        const contentType = normalizeUploadAttachmentContentType({
+          contentType: file.mimetype,
+          originalFilename: file.originalname,
+          inferCommonExtensions: true,
+          isAllowedContentType: (candidate) =>
+            candidate === SVG_CONTENT_TYPE || isAllowedContentType(candidate),
+        });
+        if (contentType !== SVG_CONTENT_TYPE && !isAllowedContentType(contentType)) {
+          res.status(422).json({
+            error: `Unsupported file type: ${contentType || "unknown"}`,
+          });
+          return;
+        }
+        if (file.size <= 0) {
+          res.status(422).json({ error: "Attachment is empty" });
+          return;
+        }
+        let sanitizedSvgBody: Buffer | null = null;
+        if (contentType === SVG_CONTENT_TYPE) {
+          if (file.size > MAX_ATTACHMENT_BYTES) {
             res.status(422).json({
               error: `Attachment is larger than the ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} limit`,
             });
             return;
           }
-          res.status(400).json({ error: err.message });
-          return;
-        }
-        throw err;
-      }
-
-      const file = (
-        req as Request & {
-          file?: { mimetype: string; buffer: Buffer; originalname: string };
-        }
-      ).file;
-      if (!file) {
-        res.status(400).json({ error: "Missing file field 'file'" });
-        return;
-      }
-      const contentType = normalizeUploadAttachmentContentType({
-        contentType: file.mimetype,
-        originalFilename: file.originalname,
-        inferCommonExtensions: true,
-        isAllowedContentType: (candidate) =>
-          candidate === SVG_CONTENT_TYPE || isAllowedContentType(candidate),
-      });
-      if (contentType !== SVG_CONTENT_TYPE && !isAllowedContentType(contentType)) {
-        res.status(422).json({
-          error: `Unsupported file type: ${contentType || "unknown"}`,
-        });
-        return;
-      }
-      if (file.buffer.length <= 0) {
-        res.status(422).json({ error: "Attachment is empty" });
-        return;
-      }
-      let fileBody = file.buffer;
-      if (contentType === SVG_CONTENT_TYPE) {
-        const sanitized = sanitizeSvgBuffer(file.buffer);
-        if (!sanitized || sanitized.length <= 0) {
-          res.status(422).json({ error: "SVG could not be sanitized" });
-          return;
-        }
-        fileBody = sanitized;
-      }
-
-      const parsedMeta = createIssueAttachmentMetadataSchema.safeParse(
-        req.body ?? {},
-      );
-      if (!parsedMeta.success) {
-        res.status(400).json({
-          error: "Invalid attachment metadata",
-          details: parsedMeta.error.issues,
-        });
-        return;
-      }
-
-      const actor = getActorInfo(req);
-      const stored = await storage.putFile({
-        companyId,
-        namespace: `issues/${issueId}`,
-        originalFilename: file.originalname || null,
-        contentType,
-        body: fileBody,
-      });
-
-      let attachment: Awaited<ReturnType<typeof svc.createAttachment>>;
-      try {
-        attachment = await svc.createAttachment({
-          issueId,
-          issueCommentId: parsedMeta.data.issueCommentId ?? null,
-          issueLevel: parsedMeta.data.issueLevel === true,
-          provider: stored.provider,
-          objectKey: stored.objectKey,
-          contentType: stored.contentType,
-          byteSize: stored.byteSize,
-          sha256: stored.sha256,
-          originalFilename: stored.originalFilename,
-          createdByAgentId: actor.agentId,
-          createdByUserId: actor.actorType === "user" ? actor.actorId : null,
-          createdByRunId: actor.runId,
-        });
-      } catch (err) {
-        // A known 4xx means the registration transaction definitely rejected
-        // the request, so the just-written object is orphaned and safe to
-        // remove. An unexpected/database error is ambiguous: COMMIT may have
-        // succeeded even if the response was lost, and deleting the object in
-        // that case would corrupt a durable attachment row.
-        if (err instanceof HttpError && err.status >= 400 && err.status < 500) {
-          try {
-            await storage.deleteObject(companyId, stored.objectKey);
-          } catch (cleanupErr) {
-            logger.warn(
-              { cleanupErr, companyId, issueId },
-              "failed to remove stored object after attachment registration was rejected",
-            );
+          const rawSvg = await readFile(file.path);
+          const sanitized = sanitizeSvgBuffer(rawSvg);
+          if (!sanitized || sanitized.length <= 0) {
+            res.status(422).json({ error: "SVG could not be sanitized" });
+            return;
           }
+          sanitizedSvgBody = sanitized;
         }
-        throw err;
-      }
 
-      await logActivity(db, {
-        companyId,
-        actorType: actor.actorType,
-        actorId: actor.actorId,
-        agentId: actor.agentId,
-        runId: actor.runId,
-        agentApiKeyId: actor.agentApiKeyId,
-        action: "issue.attachment_added",
-        entityType: "issue",
-        entityId: issueId,
-        details: {
-          attachmentId: attachment.id,
-          originalFilename: attachment.originalFilename,
-          contentType: attachment.contentType,
-          byteSize: attachment.byteSize,
-        },
-      });
+        const parsedMeta = createIssueAttachmentMetadataSchema.safeParse(
+          req.body ?? {},
+        );
+        if (!parsedMeta.success) {
+          res.status(400).json({
+            error: "Invalid attachment metadata",
+            details: parsedMeta.error.issues,
+          });
+          return;
+        }
 
-      if (attachment.artifactWorkProductId) {
+        const actor = getActorInfo(req);
+        const stored = sanitizedSvgBody
+          ? await storage.putFile({
+              companyId,
+              namespace: `issues/${issueId}`,
+              originalFilename: file.originalname || null,
+              contentType,
+              body: sanitizedSvgBody,
+            })
+          : await storage.putFile({
+              companyId,
+              namespace: `issues/${issueId}`,
+              originalFilename: file.originalname || null,
+              contentType,
+              body: createReadStream(file.path),
+              byteSize: file.size,
+              sha256: file.sha256!,
+              sourceFile: file.path,
+            });
+
+        let attachment: Awaited<ReturnType<typeof svc.createAttachment>>;
+        try {
+          attachment = await svc.createAttachment({
+            issueId,
+            issueCommentId: parsedMeta.data.issueCommentId ?? null,
+            issueLevel: parsedMeta.data.issueLevel === true,
+            provider: stored.provider,
+            objectKey: stored.objectKey,
+            contentType: stored.contentType,
+            byteSize: stored.byteSize,
+            sha256: stored.sha256,
+            originalFilename: stored.originalFilename,
+            createdByAgentId: actor.agentId,
+            createdByUserId: actor.actorType === "user" ? actor.actorId : null,
+            createdByRunId: actor.runId,
+          });
+        } catch (err) {
+          // A known 4xx means the registration transaction definitely rejected
+          // the request, so the just-written object is orphaned and safe to
+          // remove. An unexpected/database error is ambiguous: COMMIT may have
+          // succeeded even if the response was lost, and deleting the object in
+          // that case would corrupt a durable attachment row.
+          if (err instanceof HttpError && err.status >= 400 && err.status < 500) {
+            try {
+              await storage.deleteObject(companyId, stored.objectKey);
+            } catch (cleanupErr) {
+              logger.warn(
+                { cleanupErr, companyId, issueId },
+                "failed to remove stored object after attachment registration was rejected",
+              );
+            }
+          }
+          throw err;
+        }
+
         await logActivity(db, {
           companyId,
           actorType: actor.actorType,
@@ -23687,23 +23748,48 @@ export function issueRoutes(
           agentId: actor.agentId,
           runId: actor.runId,
           agentApiKeyId: actor.agentApiKeyId,
-          action: "issue.work_product_created",
+          action: "issue.attachment_added",
           entityType: "issue",
           entityId: issueId,
           details: {
-            workProductId: attachment.artifactWorkProductId,
-            type: "artifact",
-            provider: "paperclip",
-            source: "run_attachment_upload",
+            attachmentId: attachment.id,
+            originalFilename: attachment.originalFilename,
+            contentType: attachment.contentType,
+            byteSize: attachment.byteSize,
           },
         });
-      }
 
-      const {
-        artifactWorkProductId: _artifactWorkProductId,
-        ...attachmentResponse
-      } = attachment;
-      res.status(201).json(withContentPath(attachmentResponse));
+        if (attachment.artifactWorkProductId) {
+          await logActivity(db, {
+            companyId,
+            actorType: actor.actorType,
+            actorId: actor.actorId,
+            agentId: actor.agentId,
+            runId: actor.runId,
+            agentApiKeyId: actor.agentApiKeyId,
+            action: "issue.work_product_created",
+            entityType: "issue",
+            entityId: issueId,
+            details: {
+              workProductId: attachment.artifactWorkProductId,
+              type: "artifact",
+              provider: "paperclip",
+              source: "run_attachment_upload",
+            },
+          });
+        }
+
+        const {
+          artifactWorkProductId: _artifactWorkProductId,
+          ...attachmentResponse
+        } = attachment;
+        res.status(201).json(withContentPath(attachmentResponse));
+      } finally {
+        if (tempDir) {
+          await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+        }
+        spoolLease.release();
+      }
     },
   );
 
