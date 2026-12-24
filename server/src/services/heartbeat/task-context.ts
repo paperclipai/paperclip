@@ -51,7 +51,7 @@ export interface HeartbeatTaskContextInput {
   policy: {
     recovering?: boolean;
     trustPreset: Pick<TrustPresetResolution, "kind">;
-    experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableConferenceRoomChat?: boolean; enableStatusCards?: boolean; enableResponsibilities?: boolean; enableCodeMode?: boolean; enableInteractiveDecisionViews?: boolean };
+    experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableConferenceRoomChat?: boolean; enableResponsibilities?: boolean; enableCodeMode?: boolean; enableInteractiveDecisionViews?: boolean };
   };
   services: {
     issuesSvc: Pick<ReturnType<typeof issueService>, "getAncestors">;
@@ -539,7 +539,6 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     coordinatorWorkspace: Boolean(coordinatorWorkspace),
     personTimeZone,
     conferenceRoomEnabled: experimentalInstanceSettings.enableConferenceRoomChat === true,
-    statusCardsEnabled: experimentalInstanceSettings.enableStatusCards === true,
     responsibilitiesEnabled: experimentalInstanceSettings.enableResponsibilities === true,
     codeModeEnabled: experimentalInstanceSettings.enableCodeMode === true,
     codeModeToolAvailable,
@@ -611,7 +610,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const liveVoiceTaskPrefix = liveVoiceGuidance ? `${liveVoiceGuidance}\n\n` : "";
   context.paperclipResponsibilitiesEnabled = experimentalInstanceSettings.enableResponsibilities === true;
   context.paperclipCodeModeEnabled = experimentalInstanceSettings.enableCodeMode === true;
-  context.paperclipInteractiveDecisionViewsEnabled = experimentalInstanceSettings.enableInteractiveDecisionViews === true;
+  context.paperclipInteractiveDecisionViewsEnabled = true;
   const assignmentPrefix = liveVoiceTaskPrefix;
   // Experimental standing checks (enableResponsibilities): a timer wake with
   // no task carries the agent's active standing checks, rebuilt each wake.

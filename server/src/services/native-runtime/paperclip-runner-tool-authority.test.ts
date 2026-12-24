@@ -47,7 +47,7 @@ import type { ToolGatewayService } from "../tool-gateway.js";
 import { CURRENT_WAKE_COMMENTS_BINDING_SCHEMA, READ_CURRENT_WAKE_COMMENTS_TOOL_NAME } from "./current-wake-comments.js";
 import { NativeChatAttachmentReadScope, READ_CHAT_ATTACHMENT_TOOL_NAME } from "./chat-attachment-read.js";
 import { buildLowTrustSourceTrust, buildPromotedSourceTrust, LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
-import { CAPABILITY_SEMANTIC_TOOL_CATALOG, runnerCodexDynamicToolsFit } from "../../vendor/paperclip-runner/index.js";
+import { CAPABILITY_SEMANTIC_TOOL_CATALOG, runnerCodexDynamicToolsFit, withInteractiveDecisionViewRequestHumanInput } from "../../vendor/paperclip-runner/index.js";
 import { resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
 import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 import { runPaperclipScriptSchema, scriptInputDigest } from "./run-paperclip-script.js";
@@ -342,37 +342,12 @@ describe("PaperclipRunnerToolAuthority", () => {
     expect(on.definitions().map(tool => tool.name)).toEqual(expect.arrayContaining(tools));
   });
 
-  it("gates request_human_input decision_view behind interactiveDecisionViewsEnabled", async () => {
-    const off = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
-    const offDef = off.definitions().find((tool) => tool.name === "request_human_input")!;
-    const offEnum = ((offDef.inputSchema as { properties?: { interactionKind?: { enum?: string[] } } }).properties?.interactionKind?.enum) ?? [];
-    expect(offEnum).not.toContain("decision_view");
-    expect(String(offDef.description)).not.toContain("decision_view");
-
-    await expect(
-      off.execute({
-        tool: "request_human_input",
-        callId: randomUUID(),
-        arguments: {
-          idempotencyKey: "dv-off-1",
-          interactionKind: "decision_view",
-          title: "Review replies",
-          prompt: "Review drafted customer replies",
-          continuationPolicy: "wake_assignee",
-          payload: { html: "<div>Hello</div>" },
-        },
-      }),
-    ).rejects.toMatchObject({
-      status: 404,
-      message: "Interactive decision views are not enabled on this instance",
-    });
-
+  it("always exposes and executes request_human_input decision_view", async () => {
     const on = new PaperclipRunnerToolAuthority(db, {
       companyId,
       agentId,
       issueId,
       runId,
-      interactiveDecisionViewsEnabled: true,
     });
     const onDef = on.definitions().find((tool) => tool.name === "request_human_input")!;
     const onEnum = ((onDef.inputSchema as { properties?: { interactionKind?: { enum?: string[] } } }).properties?.interactionKind?.enum) ?? [];
@@ -1491,7 +1466,9 @@ describe("PaperclipRunnerToolAuthority", () => {
       );
       expect(advertised.description).not.toContain("mock");
       expect(advertised.description).not.toContain("questionSpec");
-      expect(advertised.inputSchema).toEqual(original.inputSchema);
+      expect(advertised.inputSchema).toEqual(
+        withInteractiveDecisionViewRequestHumanInput(original, true).inputSchema,
+      );
       expect(advertised.inputSchema.properties).toHaveProperty("payload");
       expect(advertised.inputSchema.properties).not.toHaveProperty(
         "questionSpec",

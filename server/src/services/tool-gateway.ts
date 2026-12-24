@@ -1,3 +1,4 @@
+import { hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { textAsUuid } from "../database-id-filter.js";
 import { runInstallFilter, searchRunPage, type RunSearchInput } from "./run-tool-search.js";
@@ -7716,6 +7717,27 @@ export function createToolGatewayService(
           catch { throw new ToolGatewayHttpError(502, "Cognee Cloud returned invalid JSON.", "cognee_api_error"); }
         },
       });
+    }
+    const trustedRuntimeHost =
+      options.trustedLocalStdioRuntimeHost ??
+      process.env.PAPERCLIP_TRUSTED_MCP_RUNTIME_HOST ??
+      process.env.PAPERCLIP_TOOL_RUNTIME_TRUSTED_HOST ??
+      null;
+    if (
+      (options.deploymentMode === "authenticated" &&
+        options.deploymentExposure === "public" &&
+        !trustedRuntimeHost) ||
+      (await hostProcessesRestricted())
+    ) {
+      throw new ToolGatewayHttpError(
+        403,
+        "Local stdio MCP connections are not allowed in this deployment",
+        "local_stdio_host_disallowed",
+        {
+          connectionId: input.connection.id,
+          templateId: input.template.templateId,
+        },
+      );
     }
     if (!input.template.command) {
       throw new ToolGatewayHttpError(

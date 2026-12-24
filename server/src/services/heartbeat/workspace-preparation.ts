@@ -970,7 +970,7 @@ async function prepareHeartbeatWorkspaceLocked(
       if (workspaceAcquisition) await releaseVerificationLease(workspaceAcquisition.lease.id);
       throw new RetryWorkspaceRefused();
     }
-    await recordVerifiedRetryWorkspace(db, run, issueId!, retryCandidate);
+    await recordVerifiedRetryWorkspace(db, run, issueId!, retryCandidate, context);
     if (workspaceAcquisition && selectedEnvironmentForConfig) {
       const providerLeaseId = workspaceAcquisition.lease.providerLeaseId;
       const placement = await envOrchestrator.confirmWorkspaceTaskPlacement(workspaceAcquisition, {

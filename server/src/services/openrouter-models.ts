@@ -10,7 +10,17 @@ const CATALOG_STALE_WHILE_REVALIDATE_MS = 24 * 60 * 60_000;
 const BACKGROUND_RETRY_BACKOFF_MS = 30_000;
 const CATALOG_UNAVAILABLE = "Could not load OpenRouter models. Retry or enter a model ID manually.";
 
-let cached: { freshUntil: number; staleUntil: number; models: AdapterModel[] } | undefined;
+export interface OpenRouterModelLimits {
+  contextWindow: number;
+  outputLimit?: number;
+}
+
+let cached: {
+  freshUntil: number;
+  staleUntil: number;
+  models: AdapterModel[];
+  limitsById: Map<string, OpenRouterModelLimits>;
+} | undefined;
 let pending: Promise<AdapterModel[]> | undefined;
 let backgroundRetryAfter = 0;
 
@@ -45,7 +55,14 @@ function startCatalogFetch(): Promise<AdapterModel[]> {
   if (pending) return pending;
   const request = (async () => {
     const signal = AbortSignal.timeout(CATALOG_TIMEOUT_MS);
-    let body: { data?: Array<{ id?: unknown; name?: unknown }> };
+    let body: {
+      data?: Array<{
+        id?: unknown;
+        name?: unknown;
+        context_length?: unknown;
+        top_provider?: { context_length?: unknown; max_completion_tokens?: unknown };
+      }>;
+    };
     try {
       const response = await fetch(CATALOG_URL, { signal });
       if (!response.ok) {
@@ -59,14 +76,31 @@ function startCatalogFetch(): Promise<AdapterModel[]> {
       throw requestFailure(error, signal);
     }
     if (!Array.isArray(body.data)) throw new Error("OpenRouter returned an invalid model catalog.");
-    const models = body.data.flatMap(model => typeof model.id === "string" && model.id.includes("/")
-      ? [{ id: `openrouter/${model.id}`, label: typeof model.name === "string" ? model.name : model.id }]
-      : []);
+    const limitsById = new Map<string, OpenRouterModelLimits>();
+    const models = body.data.flatMap(model => {
+      if (typeof model.id !== "string" || !model.id.includes("/")) return [];
+      const rawContext = typeof model.context_length === "number"
+        ? model.context_length
+        : typeof model.top_provider?.context_length === "number"
+          ? model.top_provider.context_length
+          : undefined;
+      if (rawContext !== undefined && Number.isInteger(rawContext) && rawContext >= 1024 && rawContext <= 100_000_000) {
+        const rawOutput = typeof model.top_provider?.max_completion_tokens === "number"
+          ? model.top_provider.max_completion_tokens
+          : undefined;
+        const outputLimit = rawOutput !== undefined && Number.isInteger(rawOutput) && rawOutput >= 256 && rawOutput <= rawContext
+          ? rawOutput
+          : undefined;
+        limitsById.set(model.id, outputLimit !== undefined ? { contextWindow: rawContext, outputLimit } : { contextWindow: rawContext });
+      }
+      return [{ id: `openrouter/${model.id}`, label: typeof model.name === "string" ? model.name : model.id }];
+    });
     const now = Date.now();
     cached = {
       freshUntil: now + CATALOG_FRESH_TTL_MS,
       staleUntil: now + CATALOG_FRESH_TTL_MS + CATALOG_STALE_WHILE_REVALIDATE_MS,
       models,
+      limitsById,
     };
     backgroundRetryAfter = 0;
     return models;
@@ -108,4 +142,45 @@ export function warmOpenRouterModelsCache(): void {
   const now = Date.now();
   if (cached && cached.freshUntil > now) return;
   startBackgroundRefresh(now);
+}
+
+function normalizeOpenRouterModelId(modelId: string): string {
+  if (modelId.startsWith("openrouter/")) return modelId.slice("openrouter/".length);
+  if (modelId.startsWith("paperclip/")) return modelId.slice("paperclip/".length);
+  return modelId;
+}
+
+export function getCachedOpenRouterModelLimits(modelId: string): OpenRouterModelLimits | undefined {
+  const normalized = normalizeOpenRouterModelId(modelId);
+  if (!normalized) return undefined;
+  if (!cached) {
+    warmOpenRouterModelsCache();
+    return undefined;
+  }
+  const now = Date.now();
+  if (cached.freshUntil <= now) startBackgroundRefresh(now);
+  return cached.limitsById.get(normalized);
+}
+
+export async function resolveOpenRouterModelLimits(
+  modelId: string,
+  options?: { timeoutMs?: number },
+): Promise<OpenRouterModelLimits | undefined> {
+  const normalized = normalizeOpenRouterModelId(modelId);
+  if (!normalized) return undefined;
+  const cachedLimits = getCachedOpenRouterModelLimits(normalized);
+  if (cachedLimits !== undefined) return cachedLimits;
+  const timeoutMs = options?.timeoutMs ?? 3_000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      listOpenRouterModels().catch(() => []),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  return cached?.limitsById.get(normalized);
 }

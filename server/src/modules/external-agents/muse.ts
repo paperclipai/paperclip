@@ -5,7 +5,9 @@ import { pendingMuseTerminalAssignmentCondition, releaseCommittedMuseResult } fr
 import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage } from "./direct-chat.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, asc, desc, eq, getTableColumns, gt, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { isCanonicalUuid } from "../../database-id-filter.js";
+import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import { agents, companies, projects, activityLog, heartbeatRuns, issues, issueComments, issueDocuments, documents, nativeRunFinalizations, agentWakeupRequests,
   museAgentBindings as bindings, museCredentials as credentials, museRunnerAssignments as assignments, museRunnerOperations as operations,
@@ -98,6 +100,43 @@ const museStopBindingRevisionStatement = preparedStatement((db) =>
     ))
     .prepare("muse_stop_binding_revision"),
 );
+
+const MUSE_QUESTION_GUIDANCE =
+  "For a question that resumes this assignment, send the dedicated request_user_input command. " +
+  "Keep the turn open until input_available. Run answer, verify the request and turn, apply the answer and save the continuation, then run consume-input. " +
+  "Check the consumed receipt and finish under the same live lease. Reserve request_human_input for a handoff such as a blocker.";
+
+export function withMuseQuestionGuidance<T extends { readonly description: string }>(descriptor: T): T {
+  return {
+    ...descriptor,
+    description: "Use this tool for a durable confirmation or review, or to save the human request for a blocker you will report now with paperclip_block. " +
+      MUSE_QUESTION_GUIDANCE + " " + descriptor.description,
+  };
+}
+
+async function hasCommittedCompletionProposal(db: Pick<Db, "select">, prior: typeof mailbox.$inferSelect, agentId: string) {
+  const { requestId } = prior.references;
+  if (!prior.assignmentId || prior.references.assignmentId !== prior.assignmentId ||
+      typeof requestId !== "string" || !isCanonicalUuid(requestId)) return false;
+  const finish = alias(operations, "committed_finish");
+  const [proposal] = await db.select({ id: operations.id }).from(operations)
+    .innerJoin(assignments, and(eq(assignments.id, operations.assignmentId), eq(assignments.companyId, operations.companyId)))
+    .innerJoin(finish, and(eq(finish.assignmentId, assignments.id), eq(finish.companyId, assignments.companyId),
+      eq(finish.status, "settled"), sql`${finish.command}->>'action' = 'finish' and ${finish.outcome}->>'status' = 'completed'
+        and ${finish.command} #> '{input,result}' = ${operations.outcome} #> '{result,completionReport}'`))
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, assignments.runId), eq(heartbeatRuns.companyId, assignments.companyId),
+      eq(heartbeatRuns.agentId, assignments.agentId), eq(heartbeatRuns.status, "succeeded"), isNotNull(heartbeatRuns.finishedAt)))
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+      eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.phase, "committed")))
+    .where(and(eq(operations.companyId, prior.companyId), eq(operations.assignmentId, prior.assignmentId),
+      eq(operations.sourceEventId, prior.sourceEventId), eq(operations.requestId, requestId), eq(operations.status, "settled"),
+      eq(assignments.agentId, agentId), eq(assignments.bindingId, prior.bindingId), eq(assignments.bindingGeneration, prior.bindingGeneration),
+      eq(assignments.status, "settled"), isNotNull(assignments.acceptedResultAt),
+      sql`${operations.command}->>'action' = 'tool' and ${operations.command}->'input'->>'name' = 'paperclip_finish'`,
+      sql`${operations.outcome}->>'status' = 'completed' and ${operations.outcome}->'isError' = 'false'::jsonb
+        and ${operations.outcome} #>> '{result,completionReport,schema}' = 'paperclip.run_result.v1'`)).limit(1);
+  return Boolean(proposal);
+}
 
 type Heartbeat = Pick<ReturnType<typeof heartbeatService>,"wakeup"|"cancelRun">;
 type Execution = {binding:{companyId:string;agentId:string;runId:string;issueId?:string};provider:{binding:MuseBindingSnapshot}};
@@ -223,6 +262,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       // The installed client reads this field. Keep the durable Runner
       // projection intact and add current reply context only on read.
       instructions: [
+        ...(direct ? [] : [MUSE_QUESTION_GUIDANCE]),
         ...(typeof projection.instructions === "string" ? [projection.instructions] : []),
         ...(direct ? [DIRECT_CHAT_INSTRUCTIONS,
           "For a short answer put the exact reply in the paperclip_finish summary. Finish with the accepted completionReport. Do not send a separate comment or progress message for that answer."] : []),
@@ -311,7 +351,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
   const broker={
     enabled:identity.enabled,
     async createPairing(input:{companyId:string;agentId:string;operatorId:string;replaceBindingId?:string;expectedRevision?:number}):Promise<MusePairing> {
-      if(!await identity.enabled())throw forbidden("Enable Muse and Paperclip Runner before connecting.");
+      if(!await identity.enabled())throw forbidden("Enable Muse before connecting.");
       const ticket=randomBytes(32).toString("base64url"),bindingId=randomUUID();
       // Validate the public assets before changing any existing invitation.
       const [scopeAgent]=await db.select({id:agents.id,name:agents.name}).from(agents).where(and(eq(agents.id,input.agentId),eq(agents.companyId,input.companyId)));
@@ -637,10 +677,14 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         const item = page.items.findLast(row => row.kind === "assignment");
         if (!item) return page;
         recordMuseHandoff("mailbox", item.references.runId, item.createdAt, item.signalAttempt);
-        if (!q.includeOffer || page.items.length !== 1) return page;
+        if (!q.includeOffer || page.items.length > 2 || page.nextCursor !== item.id) return page;
+        const prior = page.items.length === 2 ? page.items[0] : undefined;
+        if (prior && (prior.kind !== "operation_result" || prior.companyId !== s.companyId ||
+            prior.bindingId !== s.bindingId || prior.bindingGeneration !== s.generation || prior.assignmentId === item.assignmentId)) return page;
+        if (prior && !await hasCommittedCompletionProposal(db, prior, s.agentId)) return page;
         const offer = await pickupOffer(s, item);
         if (!offer) return page;
-        const result = { ...page, offer };
+        const result = { ...page, items: [item], offer };
         // Leave room for the installed client's bounded JSON reader. A large
         // projection can still be read separately without stranding the cursor.
         if (Buffer.byteLength(JSON.stringify(result)) > 2_000_000) return page;

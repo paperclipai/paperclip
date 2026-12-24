@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { cardChecklistSourceData } from "./status-card-work-failure.js";
 import { notesReadResponse } from "./external-provider.js";
 import type { CardWorkEvidence } from "./status-card-work-failure.js";
-import type { StatusCard, StatusCardUpdate } from "../../../packages/shared/src/validators/status-card.js";
+import type { StatusCard, StatusCardUpdate } from "./status-card-types.js";
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 export function cardWorkFixture() {
   const t = (seconds: number) => new Date(Date.parse("2026-10-28T12:00:00Z") + seconds * 1000).toISOString();

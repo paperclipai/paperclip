@@ -25,7 +25,12 @@ import { accessService, documentAnnotationService, instanceSettingsService, logA
 import { instanceSettingsService as experimentSettings } from "../services/instance-settings.js";
 import { dashboardOwner } from "./responsibility-owner.js";
 import { responsibilitiesDisabledError } from "../services/responsibilities-disabled.js";
-import { agentPersonInCompany } from "./agent-person-authz.js";
+import {
+  agentPersonInCompany,
+  assertAgentCanMutateRoutines,
+  isRoutineReadableByRequest,
+  resolveAgentRequestTrust,
+} from "./agent-person-authz.js";
 import { assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { badRequest, forbidden, unauthorized, unprocessable, unsupportedMediaType } from "../errors.js";
 import { getTelemetryClient } from "../telemetry.js";
@@ -136,10 +141,11 @@ export function routineRoutes(
     return access.canUser(companyId, req.actor.userId, "tasks:assign");
   }
 
-  function assertCanManageCompanyRoutine(req: Request, companyId: string, assigneeAgentId?: string | null) {
+  async function assertCanManageCompanyRoutine(req: Request, companyId: string, assigneeAgentId?: string | null) {
     assertCompanyAccess(req, companyId);
     if (req.actor.type === "board") return;
     if (req.actor.type !== "agent" || !req.actor.agentId) throw unauthorized();
+    await assertAgentCanMutateRoutines(db, req, companyId);
     if (assigneeAgentId !== req.actor.agentId) {
       throw forbidden("Agents can only manage routines assigned to themselves");
     }
@@ -173,6 +179,7 @@ export function routineRoutes(
     assertCompanyAccess(req, routine.companyId);
     if (req.actor.type === "board") return routine;
     if (req.actor.type !== "agent" || !req.actor.agentId) throw unauthorized();
+    await assertAgentCanMutateRoutines(db, req, routine.companyId);
     // An agent manages its own routines, and those of the person its run works for.
     if (routine.assigneeAgentId !== req.actor.agentId && !(await agentActsForRoutinePerson(req, routine))) {
       throw forbidden("Agents can only manage routines assigned to themselves, or routines the person they work for is responsible for");
@@ -211,7 +218,41 @@ export function routineRoutes(
       throw responsibilitiesDisabledError();
     }
     const ownerUserId = filters.responsibilityId || unfiled === "true" ? await dashboardOwner(db, req, companyId) : undefined;
-    const listFilters = { ...filters, ownerUserId, ...(q ? { query: q } : {}), ...(unfiled === "true" ? { unfiled: true } : {}) };
+    const listFilters: {
+      projectId?: string;
+      allowedProjectIds?: string[];
+      status?: RoutineStatus;
+      assigneeAgentId?: string;
+      responsibleUserId?: string;
+      responsibilityId?: string;
+      ownerUserId?: string;
+      query?: string;
+      unfiled?: boolean;
+    } = { ...filters, ownerUserId, ...(q ? { query: q } : {}), ...(unfiled === "true" ? { unfiled: true } : {}) };
+    if (req.actor.type === "agent") {
+      const trust = await resolveAgentRequestTrust(db, req, companyId);
+      if (trust.kind !== "standard") {
+        if (trust.kind !== "low_trust_review" || !req.actor.agentId) {
+          res.json([]);
+          return;
+        }
+        const allowedProjectIds = trust.boundary.projectIds ?? [];
+        if (allowedProjectIds.length === 0) {
+          res.json([]);
+          return;
+        }
+        if (listFilters.assigneeAgentId && listFilters.assigneeAgentId !== req.actor.agentId) {
+          res.json([]);
+          return;
+        }
+        if (listFilters.projectId && !allowedProjectIds.includes(listFilters.projectId)) {
+          res.json([]);
+          return;
+        }
+        listFilters.assigneeAgentId = req.actor.agentId;
+        listFilters.allowedProjectIds = allowedProjectIds;
+      }
+    }
     if (view === "autocomplete") {
       const result = await svc.listAutocomplete(companyId, listFilters);
       res.json(result);
@@ -224,7 +265,7 @@ export function routineRoutes(
   router.post("/companies/:companyId/routines", validate(createRoutineSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     await assertBoardCanAssignTasks(req, companyId);
-    assertCanManageCompanyRoutine(req, companyId, req.body.assigneeAgentId);
+    await assertCanManageCompanyRoutine(req, companyId, req.body.assigneeAgentId);
     const created = await svc.create(companyId, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
@@ -269,6 +310,10 @@ export function routineRoutes(
     if (typeof svc.hydrateDetail === "function") {
       const routine = await getAccessibleResource(req, res, svc.get(id), "Routine not found");
       if (!routine) return;
+      if (!(await isRoutineReadableByRequest(db, req, routine))) {
+        res.status(404).json({ error: "Routine not found" });
+        return;
+      }
       const [detail, allowedToChangeResponsibleUser] = await Promise.all([
         svc.hydrateDetail(routine),
         canChangeResponsibleUser(req, routine.companyId),
@@ -278,6 +323,10 @@ export function routineRoutes(
     }
     const detail = await getAccessibleResource(req, res, svc.getDetail(id), "Routine not found");
     if (!detail) return;
+    if (!(await isRoutineReadableByRequest(db, req, detail))) {
+      res.status(404).json({ error: "Routine not found" });
+      return;
+    }
     res.json({ ...detail, canChangeResponsibleUser: await canChangeResponsibleUser(req, detail.companyId) });
   });
 
@@ -686,6 +735,10 @@ export function routineRoutes(
   router.get("/routines/:id/runs", async (req, res) => {
     const routine = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Routine not found");
     if (!routine) return;
+    if (!(await isRoutineReadableByRequest(db, req, routine))) {
+      res.status(404).json({ error: "Routine not found" });
+      return;
+    }
     const limit = Number(req.query.limit ?? 50);
     const result = await svc.listRunsForRoutine(routine, Number.isFinite(limit) ? limit : 50);
     res.json(result);

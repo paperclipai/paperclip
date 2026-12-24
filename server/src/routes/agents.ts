@@ -97,6 +97,12 @@ import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRuns, issues as issuesTable, projects as projectsTable } from "@paperclipai/db";
 import { and, desc, eq, sql } from "drizzle-orm";
+import {
+  findPoolSingleAgentStarterPluginKey,
+  findSingleAgentStarterPluginKey,
+  hasConflictingSingleAgentStarterBinding,
+  SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE,
+} from "../services/ai-provider-exhaustion-signal.js";
 import { sha256Digest } from "../services/feedback-redaction.js";
 import {
   agentSkillSyncSchema,
@@ -2044,15 +2050,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
       const experimental = await instanceSettings.getExperimental();
       const selected = asRecord(config);
       const antigravityPending = antigravityReleasePending();
-      let antigravityCandidate: ReturnType<typeof resolveAntigravityCandidateAdmission>;
       if (companyId && selected?.provider === "acpx" && selected.acpxAgent === "antigravity"
         && antigravityPending && typeof selected.model === "string" && selected.model.trim()) {
-        try { antigravityCandidate = resolveAntigravityCandidateAdmission({ companyId, model: selected.model }); }
+        try { resolveAntigravityCandidateAdmission({ companyId, model: selected.model }); }
         catch { throw unprocessable("This Google Antigravity candidate requires the exact enabled model and a current operator authorization.", { code: "paperclip_runner_antigravity_candidate_invalid" }); }
       }
-      let kimiCandidate: ReturnType<typeof resolveKimiCandidateAdmission>;
       if (companyId && selected?.provider === "acpx" && selected.acpxAgent === "kimi" && typeof selected.model === "string") {
-        try { kimiCandidate = resolveKimiCandidateAdmission({ companyId, model: selected.model }); }
+        try { resolveKimiCandidateAdmission({ companyId, model: selected.model }); }
         catch { throw unprocessable("This Kimi candidate requires the exact enabled model and a current operator authorization.", { code: "paperclip_runner_kimi_candidate_invalid" }); }
       }
       if (asRecord(config)?.provider === "openai_dot") {
@@ -2066,17 +2070,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
           { code: "paperclip_runner_azure_foundry_disabled" },
         );
       } else if (asRecord(config)?.provider === "muse") {
-        if (experimental.enableMuse !== true || experimental.enableNativeRunner !== true) throw unprocessable("Muse is experimental and disabled on this instance.", { code: "paperclip_runner_muse_disabled" });
-      } else if (asRecord(config)?.provider === "grok_bot" && (experimental.enableGrokBot !== true || experimental.enableNativeRunner !== true)) {
-        throw unprocessable("Enable Grok Bot and Paperclip Runner before connecting this agent.", { code: "paperclip_runner_grok_disabled" });
-      } else if (!([undefined, "codex", "opencode"].includes(asRecord(config)?.provider as string | undefined)) &&
-        !(asRecord(config)?.provider === "acpx" && (asRecord(config)?.acpxAgent === "copilot" || (asRecord(config)?.acpxAgent === "antigravity" && !antigravityPending))) &&
-        !["claude_local", "pi_local", "grok_local"].includes(agentHarnessType("paperclip_runner", asRecord(config) ?? {})) &&
-        experimental.enableNativeRunner !== true && !antigravityCandidate && !kimiCandidate) {
-        throw unprocessable(
-          "Paperclip Runner is experimental and disabled on this instance.",
-          { code: "paperclip_runner_rollout_disabled" },
-        );
+        if (experimental.enableMuse !== true) throw unprocessable("Muse is experimental and disabled on this instance.", { code: "paperclip_runner_muse_disabled" });
+      } else if (asRecord(config)?.provider === "grok_bot" && experimental.enableGrokBot !== true) {
+        throw unprocessable("Enable Grok Bot before connecting this agent.", { code: "paperclip_runner_grok_disabled" });
       }
     }
     const disabled = new Set(await adapterSettingsService(db).getDisabledTypes());
@@ -2472,7 +2468,20 @@ function inlineAgentFileMimeType(filename: string): string | null {
       const manager = req.actor.agentId ? await svc.getById(req.actor.agentId) : null;
       if (!manager || manager.companyId !== companyId) throw forbidden("Hiring agent is unavailable");
       const binding = defaultAiConnectionForHire(adapterType, adapterConfig, manager.runtimeConfig?.aiConnection);
-      if (binding) normalized.aiConnection = binding;
+      if (binding) {
+        let isStarter = false;
+        if (binding.mode !== "responsible_user") {
+          const [row] = await db
+            .select({ config: toolConnections.config })
+            .from(toolConnections)
+            .where(eq(toolConnections.id, binding.connectionId))
+            .limit(1);
+          isStarter = Boolean(await findSingleAgentStarterPluginKey(db, row));
+        }
+        if (!isStarter) {
+          normalized.aiConnection = binding;
+        }
+      }
     }
     // Copilot has no ambient-auth setup path. Omitting a binding still selects
     // the responsible user's saved account and must pass the same metadata
@@ -3552,6 +3561,18 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if (!(await settings.instanceSettingsService(db).getExperimental()).enableAiConnectionRouters) throw unprocessable("Ask your instance operator to enable AI connection routing.");
       const pool = (await aiConnectionRouterService(db).selectable(companyId, responsibleUserForAiRequest(req) ?? "")).find((p) => p.id === binding.connectionId && p.enabled);
       if (!pool) throw unprocessable("Enable the selected connection pool");
+      if (
+        await findPoolSingleAgentStarterPluginKey(
+          db,
+          companyId,
+          pool.members.map((member) => member.binding.connectionId),
+        )
+      ) {
+        throw unprocessable(
+          "Starter inference connections cannot be used in a connection pool.",
+          { code: SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE },
+        );
+      }
       const userId = responsibleUserForAiRequest(req);
       const memberConnectionIds = new Set<string>();
       let compatible = false;
@@ -3586,6 +3607,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
       throw error;
     });
     if (!selection) return undefined;
+    if (await hasConflictingSingleAgentStarterBinding(db, companyId, selection.connection, agentId)) {
+      throw unprocessable(
+        "Starter inference is limited to one agent. Connect a model provider to create another agent.",
+        { code: SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE },
+      );
+    }
     if (adapterType === "paperclip_runner" && config.provider === "acpx" && config.acpxAgent === "antigravity") {
       // Refuse a connection its environment cannot run here, not as a failed run.
       const effectiveEnvironmentId = await resolveAdapterTestEnvironmentId(companyId, environmentId, adapterType);
@@ -5720,10 +5747,15 @@ function inlineAgentFileMimeType(filename: string): string | null {
         res.status(403).json({ error: "Forbidden" });
         return;
       }
+      if (actorAgent.id === existing.id) {
+        res.status(403).json({ error: "Agents cannot modify their own permissions" });
+        return;
+      }
       if (actorAgent.role !== "ceo") {
         res.status(403).json({ error: "Only CEO can manage permissions" });
         return;
       }
+      await assertCanUpdateAgent(req, existing);
       // Hiring authority is granted only by an actor that holds it. A CEO the
       // board denied hiring must not restore it for itself or pass it to
       // another agent to hire through.
@@ -6603,9 +6635,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const profileOnlyChange = touchesProfileFields && Object.keys(patchData).every((key) =>
       (AGENT_PROFILE_CHANGE_CONSENT_FIELDS as readonly string[]).includes(key),
     );
-    if (profileOnlyChange) {
+    if (touchesProfileFields) {
       await assertCanApplyAgentProfileChange(req, existing);
-    } else {
+    }
+    if (!profileOnlyChange) {
       await assertCanConfigureAgentSetup(req, existing);
     }
 

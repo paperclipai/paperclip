@@ -365,7 +365,11 @@ export function githubConnectionEventService(
     if (!github) return;
     // A newly bound instance can receive installation events from before OAuth
     // verified its repository list. Those events must not erase newer access.
-    if (Date.parse(github.lastAccessRefreshAt ?? "") > Date.parse(event.createdAt)) {
+    // Accepting new App permissions does not change which repositories a bound
+    // installation can reach, so it must not discard the verified list either.
+    const permissionsOnly = event.event === "installation" && event.action === "new_permissions_accepted"
+      && github.installationIds.includes(binding.installationId) && !github.bindingSync;
+    if (permissionsOnly || Date.parse(github.lastAccessRefreshAt ?? "") > Date.parse(event.createdAt)) {
       await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
         database.update(connectionGrants).set({
           providerTenant: {

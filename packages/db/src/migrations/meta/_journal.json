@@ -4037,8 +4037,15 @@
     {
       "idx": 578,
       "version": "7",
-      "when": 1798051470538,
-      "tag": "0578_sloppy_beast",
+      "when": 1798070073628,
+      "tag": "0578_strong_steel_serpent",
+      "breakpoints": true
+    },
+    {
+      "idx": 579,
+      "version": "7",
+      "when": 1798076693765,
+      "tag": "0579_early_carmella_unuscione",
       "breakpoints": true
     }
   ]

@@ -40,11 +40,9 @@ export interface InstanceGeneralSettings {
 }
 
 export interface InstanceExperimentalSettings {
+  /** @deprecated Compatibility key only. Environments are always enabled. */
   enableEnvironments: boolean;
-  /**
-   * Exposes the experimental Paperclip Runner adapter for new selections.
-   * Existing native runs ignore later flag changes so they remain recoverable.
-   */
+  /** @deprecated Compatibility key only. Paperclip Runner is always enabled. */
   enableNativeRunner: boolean;
   enableAiConnectionRouters: boolean;
   /**
@@ -63,11 +61,7 @@ export interface InstanceExperimentalSettings {
    */
   enableIsolatedWorkspacesByDefault: boolean;
   enableStreamlinedLeftNavigation: boolean;
-  /**
-   * Use the streamlined shell, navigation, and contextual-sidebar experience.
-   * Missing legacy values default on; the retired left-navigation preference
-   * remains separate so an old opt-out cannot disable the broader UI.
-   */
+  /** @deprecated Compatibility key only. Streamlined UI is always enabled. */
   enableStreamlinedUi: boolean;
   /** @deprecated Compatibility key only. Apps is always enabled. */
   enableApps: boolean;
@@ -108,18 +102,22 @@ export interface InstanceExperimentalSettings {
   enableLegacyComposerSubmit: boolean;
   enableIssuePlanDecompositions: boolean;
   enableExperimentalFileViewer: boolean;
+  /** @deprecated Compatibility key only. External objects are always enabled. */
   enableExternalObjects: boolean;
   enableSmokeLab: boolean;
   enableBuiltInAgents: boolean;
   enableBetaSkills: boolean;
+  /** @deprecated Compatibility key only. Summaries have been removed. */
   enableSummaries: boolean;
+  /** @deprecated Compatibility key only. Status Cards have been removed. */
   enableStatusCards: boolean;
   /** Areas of responsibility: per-user areas with the projects, tasks and routines under them. */
   enableResponsibilities: boolean;
   /** Structured company Record Databases, views, bidirectional relations, and row-backed documents. */
   enableRecords: boolean;
+  /** @deprecated Compatibility key only. The Decisions sidebar link is retired; /decisions remains reachable directly. */
   enableDecisions: boolean;
-  /** Show company connection settings and allow contextual fast-response acknowledgements. */
+  /** @deprecated Compatibility key only. Fast responses are always enabled. */
   enableFastResponses: boolean;
   /** Personalized /decisions prioritization using a daily learned textual profile and the Decision Model. */
   enableDecisionPrioritization: boolean;
@@ -171,8 +169,8 @@ export interface InstanceExperimentalSettings {
    */
   enableAntigravitySwarm: boolean;
   /**
-   * @deprecated Compatibility-only. Provider WebSocket ingress now follows
-   * enableNativeRunner and this value has no runtime effect.
+   * @deprecated Compatibility-only. Provider WebSocket ingress is always
+   * enabled with Paperclip Runner and this value has no runtime effect.
    */
   enableRunnerPreviewIngress: boolean;
   /**
@@ -182,11 +180,7 @@ export interface InstanceExperimentalSettings {
    * runs actually execute inside the preview. Ignored outside a worktree.
    */
   enableWorktreeRunExecution: boolean;
-  /**
-   * Allow agents to attach sandboxed interactive HTML/JS review and decision
-   * surfaces (`request_decision_view`) to task decisions. Agents only receive
-   * the decision view tool when enabled.
-   */
+  /** @deprecated Compatibility key only. Interactive decision views are always enabled. */
   enableInteractiveDecisionViews: boolean;
   /**
    * Expose the sandboxed `run_paperclip_script` tool (Code Mode) to Paperclip

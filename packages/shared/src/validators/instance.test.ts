@@ -52,11 +52,14 @@ describe("instance experimental settings validators", () => {
       .toEqual({ enableChatConnectors: false });
     expect(patchInstanceExperimentalSettingsSchema.safeParse({ enableChatConnectors: "true" }).success).toBe(false);
   });
-  it("defaults the streamlined UI on and accepts an explicit patch", () => {
+  it("defaults the retired streamlined UI compatibility key on and accepts explicit patches", () => {
     expect(instanceExperimentalSettingsSchema.parse({}).enableStreamlinedUi).toBe(true);
     expect(
       patchInstanceExperimentalSettingsSchema.parse({ enableStreamlinedUi: false }),
     ).toEqual({ enableStreamlinedUi: false });
+    expect(
+      patchInstanceExperimentalSettingsSchema.parse({ enableStreamlinedUi: true }),
+    ).toEqual({ enableStreamlinedUi: true });
   });
 
   it("defaults the server info debug view off", () => {

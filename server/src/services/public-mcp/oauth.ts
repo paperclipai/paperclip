@@ -117,7 +117,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     // Personal assistant connections are always on; only agent connections keep experimental gates.
     if (!agentConnection) return true;
     const experimental = await (queryDb === db ? settings : instanceSettingsService(queryDb)).getExperimental();
-    return museAgentConnection ? experimental.enableMuse && experimental.enableNativeRunner : experimental.enableOpenAiDot || (experimental.enableGrokBot && experimental.enableNativeRunner);
+    return museAgentConnection ? experimental.enableMuse : experimental.enableOpenAiDot || experimental.enableGrokBot;
   };
   async function assertEnabled(queryDb: Db = db) {
     if (!await isEnabled(queryDb)) throw new PublicMcpDisabledError();
@@ -596,20 +596,29 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
           redirect.searchParams.set("code", code); return redirect.toString();
         }));
       }
+      const sourceHash = hashMcpSecret(config.resource + ":" + source);
       await db.transaction(async (tx) => {
         await tx.execute(sql`SELECT pg_advisory_xact_lock(736721042)`);
         const now = new Date();
         await tx.delete(mcpOauthRequests).where(lt(mcpOauthRequests.expiresAt, now));
-        const [counts] = await tx.select({ total: sql<number>`count(*)::int`,
+        const [storedClient] = await tx.select({ registrationSourceHash: mcpOauthClients.registrationSourceHash })
+          .from(mcpOauthClients).where(eq(mcpOauthClients.id, client.id));
+        const registrantSourceHash = storedClient?.registrationSourceHash ?? (client.id.startsWith("https://") ? sourceHash : null);
+        const [counts] = await tx.select({
+          total: sql<number>`count(*)::int`,
           client: sql<number>`(count(*) FILTER (WHERE ${mcpOauthRequests.clientId} = ${client.id}))::int`,
-        }).from(mcpOauthRequests).where(isNull(mcpOauthRequests.decidedAt));
-        if (!counts || counts.total >= 1000 || counts.client >= 10) {
+          caller: sql<number>`(count(*) FILTER (WHERE ${mcpOauthRequests.sourceHash} = ${sourceHash}))::int`,
+          ...(registrantSourceHash ? { registrant: sql<number>`(count(*) FILTER (WHERE ${mcpOauthClients.registrationSourceHash} = ${registrantSourceHash}))::int` } : {}),
+        }).from(mcpOauthRequests)
+          .leftJoin(mcpOauthClients, eq(mcpOauthClients.id, mcpOauthRequests.clientId))
+          .where(isNull(mcpOauthRequests.decidedAt));
+        if (!counts || counts.total >= 1000 || counts.client >= 10 || counts.caller >= 10 || (registrantSourceHash !== null && (counts.registrant ?? 0) >= 10)) {
           throw new McpOAuthError("temporarily_unavailable", "Too many pending connection requests. Retry later.", 429);
         }
         await retainMetadataClient(tx as unknown as Db, client, source);
         await tx.insert(mcpOauthRequests).values({
           id, clientId: client.id, redirectUri: p.redirect_uri, resource: p.resource, scopes,
-          requestedCompanyId: p.company_id ?? null,
+          requestedCompanyId: p.company_id ?? null, sourceHash,
           state: p.state ?? null, challenge: p.code_challenge, expiresAt: new Date(now.getTime() + 10 * minute),
         });
       });

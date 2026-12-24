@@ -17,10 +17,12 @@ import {
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { cloudInferenceInternalProxyRoutes } from "../routes/cloud-inference.js";
 import {
+  getResolvedCloudTrialInferenceEnabled,
   resetResolvedCloudTrialInferenceEnabledForTests,
+  resolveOnboardingVariant,
   setResolvedCloudTrialInferenceEnabled,
-} from "../services/cloud-posthog-cohort.js";
-import { createPostHogDirectTransport } from "../services/posthog-direct/transport.js";
+  setResolvedOnboardingVariant,
+} from "../services/cloud-onboarding-state.js";
 
 function generateTestEd25519Pair() {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
@@ -349,36 +351,16 @@ describe("cloud-trial-inference", () => {
     expect(parseCloudTrialMigrationTargetsEnv("not-json")).toEqual({});
   });
 
-  it("keeps PostHog server and browser experiment cohort synced with resolved staging overrides", async () => {
-    const captured: Array<{ event: string; properties?: Record<string, unknown> }> = [];
-    const transport = createPostHogDirectTransport(
-      {
-        token: "phc_test",
-        host: "https://us.i.posthog.com",
-        environment: "staging",
-        stackId: "stack-staging-1",
-        directEnabled: true,
-        browserEnabled: true,
-        replayEnabled: false,
-        replayWorkContentEnabled: false,
-        cloudTrialInferenceEnabled: false,
-      },
-      {
-        factory: async () => ({
-          capture: (msg) => captured.push({ event: msg.event, properties: msg.properties }),
-          groupIdentify: () => {},
-          flush: async () => {},
-          shutdown: async () => {},
-        }),
-      },
-    );
+  it("keeps resolved onboarding variant and trial inference state synced with overrides", () => {
+    expect(getResolvedCloudTrialInferenceEnabled()).toBeNull();
+    expect(resolveOnboardingVariant()).toBe("baseline");
 
-    expect(transport.cloudTrialInferenceEnabled).toBe(false);
     setResolvedCloudTrialInferenceEnabled(true);
-    expect(transport.cloudTrialInferenceEnabled).toBe(true);
-    await transport.captureCloudEvent({ event: "cloud_trial.started", properties: { source: "test" } });
-    expect(captured[0]?.properties?.cloud_trial_inference_enabled).toBe(true);
-    expect(captured[0]?.properties?.["$feature/cloud-trial-inference"]).toBe("treatment");
+    expect(getResolvedCloudTrialInferenceEnabled()).toBe(true);
+    expect(resolveOnboardingVariant()).toBe("free_inference_1");
+
+    setResolvedOnboardingVariant("baseline");
+    expect(resolveOnboardingVariant()).toBe("baseline");
   });
 
   it("resolves multi-variant onboarding config from Cloud control plane with Ed25519 signing and safe fallbacks", async () => {

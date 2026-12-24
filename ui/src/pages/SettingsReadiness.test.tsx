@@ -413,16 +413,6 @@ describe("Settings pages content readiness", () => {
     expect(container.querySelector<HTMLButtonElement>('[aria-label="Allow Grok Bot agents"]')?.disabled).toBe(true);
   });
 
-  it("points to the hosting operator when Paperclip Runner is managed and disabled", async () => {
-    state.getExperimental.mockResolvedValue({
-      ...instanceExperimentalSettingsSchema.parse({ enableNativeRunner: false }),
-      managedKeys: { enableNativeRunner: { managed: true } },
-    });
-    await renderElement(<InstanceGeneralSettings />);
-    await vi.waitFor(() => expect(container.textContent).toContain("Contact your hosting operator to enable Paperclip Runner."));
-    expect(container.querySelector<HTMLButtonElement>('[aria-label="Allow Grok Bot agents"]')?.disabled).toBe(false);
-  });
-
   it("InstanceExperimentalSettings signals ready on settle and preserves production 5-minute cache default beyond 30s", async () => {
     let now = 1_700_000_000_000;
     vi.spyOn(Date, "now").mockImplementation(() => now);

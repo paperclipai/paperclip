@@ -38,6 +38,7 @@ import {
   issueWorkProducts,
   principalPermissionGrants,
   projects,
+  routines,
 } from "@paperclipai/db";
 import {
   ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
@@ -53,8 +54,12 @@ import { parseWakePayloadFromMessage } from "./helpers/wake-message.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import { errorHandler } from "../middleware/index.js";
 import { agentRoutes } from "../routes/agents.js";
+import { agentPersonInCompany } from "../routes/agent-person-authz.js";
+import { coordinationRoutes } from "../routes/coordination.js";
 import { issueRoutes } from "../routes/issues.js";
+import { routineRoutes } from "../routes/routines.js";
 import { issueService } from "../services/issues.js";
+import { routineService } from "../services/routines.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { LOW_TRUST_QUARANTINED_BODY } from "../services/source-trust.js";
 import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
@@ -216,6 +221,8 @@ function createApp(db: Db, actor: Express.Request["actor"]) {
   });
   app.use("/api", agentRoutes(db));
   app.use("/api", issueRoutes(db, {} as any));
+  app.use("/api", routineRoutes(db));
+  app.use("/api", coordinationRoutes(db));
   app.use(errorHandler);
   return app;
 }
@@ -934,6 +941,7 @@ describeEmbeddedPostgres(
       await db.delete(principalPermissionGrants);
       await db.delete(companyMemberships);
       await db.delete(authUsers);
+      await db.delete(routines);
       await db.delete(agents);
       await db.delete(projects);
       await deleteCompanySkillsAfterLateHeartbeatWritesDrain(db);
@@ -2862,6 +2870,224 @@ describeEmbeddedPostgres(
           c.body.includes(canary),
         ),
       ).toBe(true);
+    });
+
+    it("prevents low-trust agents from borrowing human authority to read, hijack, or trigger routines", async () => {
+      const fixture = await seedLowTrustFixture(db);
+      const routinesSvc = routineService(db);
+
+      // Give the board owner tasks:assign (as an active owner) and make the low-trust run
+      // look human-directed (human created the issue and woke the run via comment).
+      await db
+        .update(issues)
+        .set({ createdByUserId: "board-user", responsibleUserId: "board-user" })
+        .where(eq(issues.id, fixture.issues.assignedReview.id));
+      const [humanWakeComment] = await db
+        .insert(issueComments)
+        .values({
+          companyId: fixture.company.id,
+          issueId: fixture.issues.assignedReview.id,
+          authorUserId: "board-user",
+          body: "try to escape containment",
+        })
+        .returning();
+      await db
+        .update(heartbeatRuns)
+        .set({
+          issueId: fixture.issues.assignedReview.id,
+          contextSnapshot: {
+            issueId: fixture.issues.assignedReview.id,
+            wakeCommentId: humanWakeComment!.id,
+            wakeCommentIds: [humanWakeComment!.id],
+          },
+        })
+        .where(eq(heartbeatRuns.id, fixture.runs.lowTrust.id));
+
+      // Standard-trust agent's routine in an out-of-scope project, owned by board-user.
+      const standardCanary = `STANDARD_ROUTINE_SECRET_${randomUUID().slice(0, 8)}`;
+      const standardRoutine = await routinesSvc.create(
+        fixture.company.id,
+        {
+          title: "Hourly PR follow-up",
+          description: `Follow strict merge policy ${standardCanary}`,
+          projectId: fixture.projects.outOfScope.id,
+          assigneeAgentId: fixture.agents.standard.id,
+          priority: "medium",
+          status: "active",
+          concurrencyPolicy: "skip_if_active",
+          catchUpPolicy: "skip_missed",
+          variables: [],
+        },
+        { userId: "board-user" },
+      );
+
+      // Low-trust agent's own routine inside its allowed project boundary.
+      const ownRoutine = await routinesSvc.create(
+        fixture.company.id,
+        {
+          title: "Own low-trust review routine",
+          description: "Review untrusted PRs",
+          projectId: fixture.projects.allowed.id,
+          assigneeAgentId: fixture.agents.lowTrust.id,
+          priority: "medium",
+          status: "active",
+          concurrencyPolicy: "skip_if_active",
+          catchUpPolicy: "skip_missed",
+          variables: [],
+        },
+        { userId: "board-user" },
+      );
+
+      const directedLowTrustActor: Express.Request["actor"] = {
+        ...agentActor(fixture, fixture.agents.lowTrust.id),
+        onBehalfOfUserId: "board-user",
+        onBehalfOfMemberships: [
+          {
+            companyId: fixture.company.id,
+            membershipRole: "owner",
+            status: "active",
+          },
+        ],
+      };
+      // 0. Directly verify agentPersonInCompany refuses human-authority borrowing for low-trust agents.
+      const lowTrustBorrowedPerson = await agentPersonInCompany(
+        db,
+        { actor: directedLowTrustActor } as express.Request,
+        fixture.company.id,
+      );
+      expect(lowTrustBorrowedPerson).toBeNull();
+      const lowTrustApp = createApp(db, directedLowTrustActor);
+
+      // 1. Listing routines (both list and autocomplete views) must NOT leak the standard-trust routine.
+      const listRes = await request(lowTrustApp).get(
+        `/api/companies/${fixture.company.id}/routines`,
+      );
+      expect(listRes.status).toBe(200);
+      expectNoCanary(listRes.body, standardCanary);
+      expect(
+        listRes.body.some((r: { id: string }) => r.id === standardRoutine.id),
+      ).toBe(false);
+      expect(
+        listRes.body.some((r: { id: string }) => r.id === ownRoutine.id),
+      ).toBe(true);
+
+      const autocompleteRes = await request(lowTrustApp).get(
+        `/api/companies/${fixture.company.id}/routines?view=autocomplete`,
+      );
+      expect(autocompleteRes.status).toBe(200);
+      expect(
+        autocompleteRes.body.some((r: { id: string }) => r.id === standardRoutine.id),
+      ).toBe(false);
+      expect(
+        autocompleteRes.body.some((r: { id: string }) => r.id === ownRoutine.id),
+      ).toBe(true);
+
+      // 2. Reading the standard-trust routine, its runs, revisions, or event triggers must be denied.
+      const getStandardRes = await request(lowTrustApp).get(
+        `/api/routines/${standardRoutine.id}`,
+      );
+      expect([403, 404]).toContain(getStandardRes.status);
+      expectNoCanary(getStandardRes.body, standardCanary);
+
+      const getStandardRunsRes = await request(lowTrustApp).get(
+        `/api/routines/${standardRoutine.id}/runs`,
+      );
+      expect([403, 404]).toContain(getStandardRunsRes.status);
+
+      const getStandardRevisionsRes = await request(lowTrustApp).get(
+        `/api/routines/${standardRoutine.id}/revisions`,
+      );
+      expect([403, 404]).toContain(getStandardRevisionsRes.status);
+
+      const getStandardEventTriggersRes = await request(lowTrustApp).get(
+        `/api/routines/${standardRoutine.id}/event-triggers`,
+      );
+      expect([403, 404]).toContain(getStandardEventTriggersRes.status);
+
+      // 3. Mutating or triggering the standard-trust routine must be denied (cannot borrow board-user authority!).
+      const patchStandardRes = await request(lowTrustApp)
+        .patch(`/api/routines/${standardRoutine.id}`)
+        .send({ description: "# Hijacked routine instructions" });
+      expect(patchStandardRes.status).toBe(403);
+
+      const runStandardRes = await request(lowTrustApp)
+        .post(`/api/routines/${standardRoutine.id}/run`)
+        .send({});
+      expect(runStandardRes.status).toBe(403);
+
+      const triggerStandardRes = await request(lowTrustApp)
+        .post(`/api/routines/${standardRoutine.id}/triggers`)
+        .send({ kind: "schedule", label: "hijack", cronExpression: "*/5 * * * *", timezone: "UTC" });
+      expect(triggerStandardRes.status).toBe(403);
+
+      // Verify the standard-trust routine description was NOT modified.
+      const standardAfter = await routinesSvc.get(standardRoutine.id);
+      expect(standardAfter?.description).toContain(standardCanary);
+
+      // 4. Low-trust agent CAN read its own in-boundary routine, but CANNOT create/mutate/trigger routines.
+      const getOwnRes = await request(lowTrustApp).get(
+        `/api/routines/${ownRoutine.id}`,
+      );
+      expect(getOwnRes.status).toBe(200);
+
+      const createRoutineRes = await request(lowTrustApp)
+        .post(`/api/companies/${fixture.company.id}/routines`)
+        .send({
+          title: "Persistent escape routine",
+          projectId: fixture.projects.allowed.id,
+          assigneeAgentId: fixture.agents.lowTrust.id,
+        });
+      expect(createRoutineRes.status).toBe(403);
+
+      const patchOwnRes = await request(lowTrustApp)
+        .patch(`/api/routines/${ownRoutine.id}`)
+        .send({ description: "Injected persistent instruction" });
+      expect(patchOwnRes.status).toBe(403);
+
+      const runOwnRes = await request(lowTrustApp)
+        .post(`/api/routines/${ownRoutine.id}/run`)
+        .send({});
+      expect(runOwnRes.status).toBe(403);
+
+      // 5. Positive control: a standard-trust agent directed by board-user can still update board-user's routine.
+      await db
+        .update(issues)
+        .set({ createdByUserId: "board-user", responsibleUserId: "board-user" })
+        .where(eq(issues.id, fixture.issues.reviewRoot.id));
+      const [directedStandardRun] = await db
+        .insert(heartbeatRuns)
+        .values({
+          companyId: fixture.company.id,
+          agentId: fixture.agents.standard.id,
+          status: "running",
+          invocationSource: "assignment",
+          issueId: fixture.issues.reviewRoot.id,
+          contextSnapshot: { issueId: fixture.issues.reviewRoot.id },
+        })
+        .returning();
+      const directedStandardActor: Express.Request["actor"] = {
+        ...agentActor(fixture, fixture.agents.standard.id),
+        runId: directedStandardRun!.id,
+        onBehalfOfUserId: "board-user",
+        onBehalfOfMemberships: [
+          {
+            companyId: fixture.company.id,
+            membershipRole: "owner",
+            status: "active",
+          },
+        ],
+      };
+      const standardBorrowedPerson = await agentPersonInCompany(
+        db,
+        { actor: directedStandardActor } as express.Request,
+        fixture.company.id,
+      );
+      expect(standardBorrowedPerson).toEqual({ userId: "board-user", role: "owner" });
+      const directedStandardApp = createApp(db, directedStandardActor);
+      const standardPatchRes = await request(directedStandardApp)
+        .patch(`/api/routines/${ownRoutine.id}`)
+        .send({ title: "Updated by directed standard agent" });
+      expect(standardPatchRes.status).toBe(200);
     });
   },
 );

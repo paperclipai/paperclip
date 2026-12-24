@@ -37,8 +37,8 @@ function emitAfterCommit(
   personSources: TelemetryPersonSources,
   event: string,
   emit: (client: TelemetryClient) => void,
-  // Cloud-only: the PostHog direct sender adds it as `task_id`. It is not a
-  // contract dimension, so the self-hosted collector payload never carries it.
+  // Server-side plugin telemetry context (`task_id`). Not a collector contract
+  // dimension, so the open-source collector payload never carries it.
   taskId?: string,
 ): void {
   const person = resolveTelemetryPerson(personSources);
@@ -73,8 +73,8 @@ type ChatTurnStore = Pick<Db, "select">;
  * count. Agent, run, and system writes, other people's writes, and cancelled
  * or skipped question cards never count.
  *
- * It goes through the Cloud direct PostHog path only, so it does nothing on
- * self-hosted installs and with `PAPERCLIP_POSTHOG_DIRECT=0`. The properties
+ * It goes through server-side telemetry plugin subscribers only, so it does
+ * nothing on installs without an active telemetry plugin. The properties
  * hold no free text: only the chat surface and the agent id that
  * `agent.task_run` also carries.
  */

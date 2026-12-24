@@ -152,7 +152,7 @@ jobs:
         env:
           SOURCE_SHA: ${{ inputs.source_ref }}
         run: node trusted/scripts/preview-artifacts.mjs pack source packages "$SOURCE_SHA"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: preview-packages
           overwrite: true
@@ -188,7 +188,7 @@ jobs:
           node-version: 24
       - name: Install npm with trusted publishing support
         run: npm install --global npm@11.18.0 --ignore-scripts
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: preview-packages
           path: preview-packages
@@ -250,7 +250,7 @@ jobs:
             CLI_TOOLS_CACHE_EPOCH=${{ env.TOOLS_EPOCH }}
           labels: |
             org.opencontainers.image.revision=${{ inputs.source_ref }}
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: preview-image
           overwrite: true
@@ -277,7 +277,7 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: 24
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: preview-image
           path: preview-image
@@ -314,7 +314,7 @@ jobs:
           REQUEST_ID: ${{ inputs.request_id }}
           PREVIEW_MIGRATOR: ${{ inputs.preview_migrator }}
         run: node scripts/preview-artifacts.mjs result "$SOURCE_SHA" "$REQUEST_ID"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stack-deploy-result
           overwrite: true
@@ -458,14 +458,14 @@ jobs:
 
       - name: Download exact-source release daemon receipts
         if: needs.release_runner_source.outputs.required == 'true'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: ${{ needs.release_runner_binaries.outputs.runner_artifact_prefix }}-*
           path: ${{ runner.temp }}/release-runner-inputs
           merge-multiple: true
       - name: Download target-owned Linux provider-pack identities
         if: needs.release_runner_source.outputs.required == 'true' && needs.release_runner_binaries.outputs.provider_pack_artifact_prefix != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ${{ needs.release_runner_binaries.outputs.provider_pack_artifact_prefix }}-*
           path: ${{ runner.temp }}/release-provider-pack-inputs
@@ -498,7 +498,7 @@ jobs:
       # resolution used for this build before release tooling restores the
       # tracked lockfile or rewrites workspace versions.
       - name: Save canary smoke lockfile
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: canary-smoke-lockfile-${{ github.sha }}
           path: pnpm-lock.yaml
@@ -691,14 +691,14 @@ jobs:
 
       - name: Download exact-source release daemon receipts
         if: needs.release_runner_source.outputs.required == 'true'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: ${{ needs.release_runner_binaries.outputs.runner_artifact_prefix }}-*
           path: ${{ runner.temp }}/release-runner-inputs
           merge-multiple: true
       - name: Download target-owned Linux provider-pack identities
         if: needs.release_runner_source.outputs.required == 'true' && needs.release_runner_binaries.outputs.provider_pack_artifact_prefix != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ${{ needs.release_runner_binaries.outputs.provider_pack_artifact_prefix }}-*
           path: ${{ runner.temp }}/release-provider-pack-inputs
@@ -738,9 +738,10 @@ jobs:
       - name: Publish nightly
         env:
           GITHUB_ACTIONS: "true"
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
           args=(nightly --skip-verify)
-          if [ "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}" = "true" ]; then
+          if [ "$DRY_RUN" = "true" ]; then
             args+=(--dry-run)
           fi
           ./scripts/release.sh "${args[@]}"
@@ -790,13 +791,15 @@ jobs:
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.select_nightly.outputs.sha }}
+          SOURCE_CANARY: ${{ needs.select_nightly.outputs.canary_version }}
         run: |
           tag="$(git tag --points-at HEAD | grep '^nightly/v' | head -1)"
           {
             echo "## Nightly published"
             echo ""
-            echo "- Source SHA: \`${{ needs.select_nightly.outputs.sha }}\`"
-            echo "- Source canary: \`${{ needs.select_nightly.outputs.canary_version }}\`"
+            echo "- Source SHA: \`${SOURCE_SHA}\`"
+            echo "- Source canary: \`${SOURCE_CANARY}\`"
             echo "- Published nightly: \`${tag#nightly/v}\`"
             echo "- Docker build dispatched at \`${tag}\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -980,14 +983,14 @@ jobs:
 
       - name: Download exact-source release daemon receipts
         if: needs.release_runner_source.outputs.required == 'true'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: ${{ needs.release_runner_binaries.outputs.runner_artifact_prefix }}-*
           path: ${{ runner.temp }}/release-runner-inputs
           merge-multiple: true
       - name: Download target-owned Linux provider-pack identities
         if: needs.release_runner_source.outputs.required == 'true' && needs.release_runner_binaries.outputs.provider_pack_artifact_prefix != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ${{ needs.release_runner_binaries.outputs.provider_pack_artifact_prefix }}-*
           path: ${{ runner.temp }}/release-provider-pack-inputs
@@ -1027,12 +1030,14 @@ jobs:
       - name: Publish beta
         env:
           GITHUB_ACTIONS: "true"
+          BETA_MODE: ${{ needs.select_beta.outputs.mode }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           args=(beta --skip-verify)
-          if [ "${{ needs.select_beta.outputs.mode }}" = "candidate" ]; then
+          if [ "$BETA_MODE" = "candidate" ]; then
             args+=(--from-candidate)
           fi
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
+          if [ "$DRY_RUN" = "true" ]; then
             args+=(--dry-run)
           fi
           ./scripts/release.sh "${args[@]}"
@@ -1083,14 +1088,16 @@ jobs:
         if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.select_beta.outputs.sha }}
+          SOURCE_NIGHTLY: ${{ needs.select_beta.outputs.nightly_version }}
         run: |
           tag="$(git tag --points-at HEAD | grep '^beta/v' | head -1)"
           echo "beta_version=${tag#beta/v}" >> "$GITHUB_OUTPUT"
           {
             echo "## Beta published"
             echo ""
-            echo "- Source SHA: \`${{ needs.select_beta.outputs.sha }}\`"
-            echo "- Source nightly: \`${{ needs.select_beta.outputs.nightly_version }}\`"
+            echo "- Source SHA: \`${SOURCE_SHA}\`"
+            echo "- Source nightly: \`${SOURCE_NIGHTLY}\`"
             echo "- Published beta: \`${tag#beta/v}\`"
             echo "- Docker build dispatched at \`${tag}\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -1371,14 +1378,14 @@ jobs:
 
       - name: Download exact-source release daemon receipts
         if: needs.release_runner_source.outputs.required == 'true'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: ${{ needs.release_runner_binaries.outputs.runner_artifact_prefix }}-*
           path: ${{ runner.temp }}/release-runner-inputs
           merge-multiple: true
       - name: Download target-owned Linux provider-pack identities
         if: needs.release_runner_source.outputs.required == 'true' && needs.release_runner_binaries.outputs.provider_pack_artifact_prefix != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ${{ needs.release_runner_binaries.outputs.provider_pack_artifact_prefix }}-*
           path: ${{ runner.temp }}/release-provider-pack-inputs
@@ -1410,10 +1417,11 @@ jobs:
       - name: Dry-run stable release
         env:
           GITHUB_ACTIONS: "true"
+          STABLE_DATE: ${{ inputs.stable_date }}
         run: |
           args=(stable --skip-verify --dry-run)
-          if [ -n "${{ inputs.stable_date }}" ]; then
-            args+=(--date "${{ inputs.stable_date }}")
+          if [ -n "$STABLE_DATE" ]; then
+            args+=(--date "$STABLE_DATE")
           fi
           ./scripts/release.sh "${args[@]}"
 
@@ -1439,14 +1447,14 @@ jobs:
 
       - name: Download exact-source release daemon receipts
         if: needs.release_runner_source.outputs.required == 'true'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: ${{ needs.release_runner_binaries.outputs.runner_artifact_prefix }}-*
           path: ${{ runner.temp }}/release-runner-inputs
           merge-multiple: true
       - name: Download target-owned Linux provider-pack identities
         if: needs.release_runner_source.outputs.required == 'true' && needs.release_runner_binaries.outputs.provider_pack_artifact_prefix != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ${{ needs.release_runner_binaries.outputs.provider_pack_artifact_prefix }}-*
           path: ${{ runner.temp }}/release-provider-pack-inputs
@@ -1499,10 +1507,11 @@ jobs:
       - name: Publish stable
         env:
           GITHUB_ACTIONS: "true"
+          STABLE_DATE: ${{ inputs.stable_date }}
         run: |
           args=(stable --skip-verify)
-          if [ -n "${{ inputs.stable_date }}" ]; then
-            args+=(--date "${{ inputs.stable_date }}")
+          if [ -n "$STABLE_DATE" ]; then
+            args+=(--date "$STABLE_DATE")
           fi
           if [ -n "${STABLE_NOTES_FILE:-}" ]; then
             args+=(--notes-file "$STABLE_NOTES_FILE")
