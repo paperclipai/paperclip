@@ -43,6 +43,7 @@ import type { ManagedAiRuntimeCleanupOptions } from "./plugin-ai-lease-handover.
 import {
   defaultEntraTokenCache,
   EntraTokenError,
+  isLoopbackFoundryEndpointAllowedForTest,
   FOUNDRY_INFERENCE_TOKEN_SCOPE,
   hashSecretForTokenCache,
   resolvePublicPaperclipBaseUrl,
@@ -584,9 +585,7 @@ export async function prepareManagedAiRuntime(
       const parsedFoundry = parseMicrosoftFoundryProjectEndpoint(
         effectiveRouting.foundry.projectEndpoint,
         {
-          allowLoopbackHttpForTest:
-            process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "1" ||
-            process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "true",
+          allowLoopbackHttpForTest: isLoopbackFoundryEndpointAllowedForTest(),
         },
       );
       if (!parsedFoundry) {
