@@ -131,3 +131,55 @@ it("keeps azure_foundry model envelopes with foundryTurnInput within the PRP com
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+it.each([200_000, 450_000])("starts azure_foundry tasks with a %i-byte description and wake comment without command_payload_too_large", async descBytes => {
+  const hugeDescription = "Specification line with \"quotes\" and <tags>.\n".repeat(Math.ceil(descBytes / 45)).slice(0, descBytes);
+  const latestInstruction = "Latest instruction: validate canary health checks before proceeding.";
+  const input = buildNativeExecutionInput({
+    companyId: "company", runId: "run", agentId: "agent",
+    issue: { id: "issue", identifier: "TASK-3", title: "Large specification rollout", description: hugeDescription, workMode: "standard" },
+    taskPrompt: `# TASK-3: Large specification rollout\n\n${hugeDescription}`,
+    wakePayload: {
+      reason: "issue_commented",
+      issue: { id: "issue", identifier: "TASK-3", title: "Large specification rollout", description: hugeDescription, workMode: "standard", status: "in_progress" },
+      commentIds: ["c-latest"],
+      latestCommentId: "c-latest",
+      comments: [{ id: "c-latest", authorType: "user", authorId: "board", body: latestInstruction }],
+    },
+    workspace: { id: "workspace", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+    normalizedSessionId: "session",
+    provider: "azure_foundry",
+    model: null,
+    azureFoundryProfile: {
+      profileId: "foundry-prof-1",
+      connectionId: "conn-1",
+      projectEndpoint: "https://example.services.ai.azure.com/api/projects/demo",
+      agentName: "foundry-analyst",
+      protocol: "responses",
+      enablePaperclipMcp: false,
+    },
+    maxEstimatedSessionCostUsd: 5,
+    completionContract: { id: "contract", sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+      contract: { revision: "1", objective: "Large specification rollout", criteria: [{ id: "result", requirement: "Complete rollout" }] } },
+    runtimeContext: nativeRuntimeContextFixture(),
+  });
+  const envelope = buildNativeModelEnvelope(input);
+  const text = JSON.stringify(envelope);
+  const directory = mkdtempSync(join(tmpdir(), "paperclip-foundry-large-desc-"));
+  const core = new DurablePrpControlPlane({
+    stateDirectory: directory,
+    identity: { runnerInstanceId: "runner", environmentLeaseId: "lease", runId: "run",
+      normalizedSessionId: "session", turnId: "turn", itemId: "item" },
+    expectedRunnerVersion: "0.3.0", expectedRunnerDigest: `sha256:${"b".repeat(64)}`,
+  });
+  try {
+    expect(() => core.queueCommand("turn.start", { text })).not.toThrow();
+    if (envelope.schema !== "paperclip.native-model-envelope.v3") throw new Error("unexpected schema");
+    expect(envelope.task).not.toHaveProperty("description");
+    expect(envelope.foundryTurnInput?.fresh).toContain(latestInstruction);
+    expect(envelope.foundryTurnInput?.resumed).toContain(latestInstruction);
+  } finally {
+    await core.stop();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

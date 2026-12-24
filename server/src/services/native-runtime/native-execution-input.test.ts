@@ -995,4 +995,42 @@ describe("Microsoft Foundry structured turn-input projection", () => {
     expect(envelope.foundryTurnInput!.resumed).toContain(childSummaryWithHeadingAndFence);
     expect(envelope.foundryTurnInput!.resumed).toContain("- ISS-504 Smoke check (done)\n  42/42 checks green.");
   });
+
+  it("reserves budget for the latest user comment and answer before shortening a 90 KB task description", () => {
+    const longDescription = `Background section.\n${"Architecture detail line with rollout notes.\n".repeat(2_200)}`;
+    const latestCorrection = "Latest user correction: ship to canary first and hold production.";
+
+    const execution = buildNativeExecutionInput({
+      ...foundryBase(),
+      issue: {
+        id: "issue-long-1",
+        identifier: "ISS-505",
+        title: "Execute multi-region rollout",
+        description: longDescription,
+        workMode: "standard",
+      },
+      taskPrompt: `# ISS-505: Execute multi-region rollout\n\n${longDescription}`,
+      wakePayload: {
+        reason: "issue_commented",
+        issue: { id: "issue-long-1", identifier: "ISS-505", title: "Execute multi-region rollout", workMode: "standard", status: "in_progress" },
+        commentIds: ["c-latest"],
+        latestCommentId: "c-latest",
+        comments: [{ id: "c-latest", authorType: "user", authorId: "u-1", body: latestCorrection }],
+        questionResponse: {
+          interactionId: "int-canary-1",
+          summaryMarkdown: "Approved canary region: eastus2",
+        },
+      },
+    });
+
+    const envelope = buildNativeModelEnvelope(execution);
+    if (envelope.schema !== "paperclip.native-model-envelope.v3") throw new Error("unexpected schema");
+    expect(envelope.task).not.toHaveProperty("description");
+    expect(envelope.foundryTurnInput!.fresh).toContain("Execute multi-region rollout");
+    expect(envelope.foundryTurnInput!.fresh).toContain("[task brief truncated;");
+    expect(envelope.foundryTurnInput!.fresh).toContain(latestCorrection);
+    expect(envelope.foundryTurnInput!.fresh).toContain("Approved canary region: eastus2");
+    expect(envelope.foundryTurnInput!.resumed).toContain(latestCorrection);
+    expect(envelope.foundryTurnInput!.resumed).toContain("Approved canary region: eastus2");
+  });
 });

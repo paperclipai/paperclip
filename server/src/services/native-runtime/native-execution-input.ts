@@ -3,6 +3,8 @@ import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel
 import { createHash } from "node:crypto";
 import { buildNativeContinuationPrompt } from "./native-continuation.js";
 import {
+  AZURE_FOUNDRY_TURN_INPUT_MIN_SIDE_BYTES,
+  AZURE_FOUNDRY_TURN_INPUT_SIDE_MAX_BYTES,
   AZURE_FOUNDRY_TURN_INPUT_TOTAL_RESERVE_BYTES,
   buildAzureFoundryTurnInput,
 } from "./azure-foundry-turn-input.js";
@@ -446,17 +448,39 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
       contractRevision: input.completionContract.contract.revision,
       criteria: completionSources,
     } } : {}),
-    ...(input.provider === "azure_foundry" ? {
-      foundryTurnInput: buildAzureFoundryTurnInput({
-        issue: input.issue,
-        externalChatTurn,
-        externalChatSkillDescription,
-        conversationMode: input.conversationMode,
-        wakePayload,
-        renderedContinuation,
+    ...(input.provider === "azure_foundry" ? (() => {
+      const guidance = [input.initialCommunicationGuidance, input.freshSessionHandoff].filter(Boolean).join("\n\n");
+      const envelopePrompt = guidance ? `${guidance}\n\n${taskPrompt}` : taskPrompt;
+      const baseEnvelopeBytes = runnerCommandBytes({
+        identifier: input.issue.identifier ?? input.issue.id,
+        title: externalChatTurn ? "External chat follow-up" : input.issue.title,
+        prompt: envelopePrompt,
+        planningContext: input.planningContext ?? null,
+        completionContract: input.completionContract.contract,
         interactionResponses,
-      }),
-    } : {}),
+      });
+      const remainingEnvelopeBudget = Math.max(
+        AZURE_FOUNDRY_TURN_INPUT_MIN_SIDE_BYTES * 2,
+        RUNNER_TURN_PROMPT_MAX_BYTES - baseEnvelopeBytes,
+      );
+      const maxSideBytes = Math.min(
+        AZURE_FOUNDRY_TURN_INPUT_SIDE_MAX_BYTES,
+        Math.floor(remainingEnvelopeBudget / 2),
+      );
+      return {
+        foundryTurnInput: buildAzureFoundryTurnInput({
+          issue: input.issue,
+          previousIssue: input.previousTurn?.task ?? null,
+          externalChatTurn,
+          externalChatSkillDescription,
+          conversationMode: input.conversationMode,
+          wakePayload,
+          renderedContinuation,
+          interactionResponses,
+          maxSideBytes,
+        }),
+      };
+    })() : {}),
     interactionResponses,
     credentialBindings: [],
     runtimeContext: input.runtimeContext,

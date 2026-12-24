@@ -1111,6 +1111,51 @@ function parseCompletionSources(value: unknown): NativeCompletionSources {
   };
 }
 
+export const NATIVE_CONTINUATION_COMMAND_SAFE_ENVELOPE_BYTES = 460_000;
+const FOUNDRY_DIRECT_DESCRIPTION_MAX_BYTES = 32_768;
+
+function prpEncodedBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(JSON.stringify(value)), "utf8");
+}
+
+function trimFoundryTurnSideKeepingTail(value: string, maxBytes: number): string {
+  if (prpEncodedBytes(value) <= maxBytes) return value;
+  const notice = "[turn input truncated; fetch task details with Paperclip tools if needed]\n";
+  if (prpEncodedBytes(notice) >= maxBytes) return value.slice(-Math.min(value.length, 256));
+  let low = 0;
+  let high = value.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    const candidate = `${notice}${value.slice(mid).trimStart()}`;
+    if (prpEncodedBytes(candidate) <= maxBytes) {
+      high = mid;
+    } else {
+      low = mid + 1;
+    }
+  }
+  const suffix = value.slice(low).trimStart();
+  return suffix.length > 0 ? `${notice}${suffix}` : value.slice(-Math.min(value.length, 256));
+}
+
+function trimFoundryPromptPrefix(value: string, maxBytes: number): string {
+  if (prpEncodedBytes(value) <= maxBytes) return value;
+  const notice = "\n[task prompt truncated to fit PRP command limit]";
+  if (prpEncodedBytes(notice) >= maxBytes) return value.slice(0, 256);
+  let low = 0;
+  let high = value.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    const candidate = `${value.slice(0, mid).trimEnd()}${notice}`;
+    if (prpEncodedBytes(candidate) <= maxBytes) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  const prefix = value.slice(0, low).trimEnd();
+  return prefix.length > 0 ? `${prefix}${notice}` : value.slice(0, 256);
+}
+
 export interface NativeContinuationEnvelope {
   schema: "paperclip.native-continuation.v1";
   events: string;
@@ -1154,13 +1199,22 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       && sourceBinding.promptSha256 === createHash("sha256").update(input.task.prompt).digest("hex")
       ? new Map(sourceBinding.criteria.map((criterion) => [criterion.id, criterion.source]))
       : new Map<string, NativeCompletionSource>();
-    return {
+    const hasStructuredFoundryTurnInput =
+      input.provider.kind === "azure_foundry" &&
+      "foundryTurnInput" in input &&
+      input.foundryTurnInput !== undefined;
+    const includeDirectFoundryDescription =
+      input.provider.kind === "azure_foundry" &&
+      !hasStructuredFoundryTurnInput &&
+      (input.task.description === null ||
+        Buffer.byteLength(input.task.description, "utf8") <= FOUNDRY_DIRECT_DESCRIPTION_MAX_BYTES);
+    const envelope: NativeModelEnvelopeV3 = {
       schema: NATIVE_MODEL_ENVELOPE_SCHEMA,
       requestedSkills: explicitTaskSkillNames(input.task.description, input.runtimeContext.skills.map((skill) => skill.runtimeName)),
       task: {
         identifier: input.task.identifier,
         title: input.task.title,
-        ...(input.provider.kind === "azure_foundry"
+        ...(includeDirectFoundryDescription
           ? { description: input.task.description }
           : {}),
         prompt: !options?.resumedSession && input.initialCommunicationGuidance
@@ -1170,7 +1224,7 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       },
       ...(input.provider.kind === "acpx" && "swarmRequest" in input.provider && input.provider.swarmRequest !== undefined
         ? { swarmRequest: input.provider.swarmRequest } : {}),
-      ...(input.provider.kind === "azure_foundry" && "foundryTurnInput" in input && input.foundryTurnInput !== undefined
+      ...(hasStructuredFoundryTurnInput
         ? { foundryTurnInput: structuredClone(input.foundryTurnInput) } : {}),
       executionMode: input.executionMode,
       planningContext: structuredClone(input.planningContext),
@@ -1186,6 +1240,34 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       },
       interactionResponses: structuredClone(input.interactionResponses),
     };
+    if (
+      hasStructuredFoundryTurnInput &&
+      envelope.foundryTurnInput &&
+      prpEncodedBytes(envelope) > NATIVE_CONTINUATION_COMMAND_SAFE_ENVELOPE_BYTES
+    ) {
+      // Bound the complete encoded envelope so even 200-512 KB descriptions
+      // never fail `turn.start` with `command_payload_too_large`.
+      envelope.foundryTurnInput = {
+        fresh: trimFoundryTurnSideKeepingTail(envelope.foundryTurnInput.fresh, 24_000),
+        resumed: trimFoundryTurnSideKeepingTail(envelope.foundryTurnInput.resumed, 24_000),
+      };
+      if (prpEncodedBytes(envelope) > NATIVE_CONTINUATION_COMMAND_SAFE_ENVELOPE_BYTES) {
+        const hasSourceRefs = envelope.completionContract.criteria.some((c) => "source" in c);
+        if (hasSourceRefs) {
+          envelope.completionContract = structuredClone(input.completionContract.contract);
+        }
+        const withoutPromptBytes = prpEncodedBytes({
+          ...envelope,
+          task: { ...envelope.task, prompt: "" },
+        });
+        const promptBudget = Math.max(
+          16_384,
+          NATIVE_CONTINUATION_COMMAND_SAFE_ENVELOPE_BYTES - withoutPromptBytes,
+        );
+        envelope.task.prompt = trimFoundryPromptPrefix(envelope.task.prompt, promptBudget);
+      }
+    }
+    return envelope;
   }
   return {
     schema: NATIVE_MODEL_ENVELOPE_SCHEMA_V2,
