@@ -5,6 +5,7 @@ import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/com
 import {
   isVideoAttachmentContentType,
   MAX_ATTACHMENT_BYTES,
+  MAX_BUFFERED_ATTACHMENT_BYTES,
   MAX_VIDEO_ATTACHMENT_BYTES,
 } from "../../attachment-types.js";
 import type { NativeRunnerAttachmentStager } from "./native-runner-file-handoff.js";
@@ -154,7 +155,7 @@ export function createRemoteAttachmentStager(
   const write: NativeRunnerAttachmentStager = async ({ body, contentType }) => {
     if (closed) throw new Error("paperclip_runner_attachment_staging_scope_closed");
     assertWorkspaceRoot();
-    if (body.length > MAX_ATTACHMENT_BYTES) throw new Error("paperclip_runner_attachment_staging_path_denied");
+    if (body.length > MAX_BUFFERED_ATTACHMENT_BYTES) throw new Error("paperclip_runner_attachment_staging_path_denied");
     const slot = `remote-${randomUUID()}`;
     const filename = `content${REMOTE_ATTACHMENT_EXTENSIONS[contentType ?? ""] ?? ""}`;
     const sha256 = createHash("sha256").update(body).digest("hex");

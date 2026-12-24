@@ -30,6 +30,8 @@ const AUTOMATIC_PAPERCLIP_WORKFLOW_ACTIONS = new Set([
   "delete_responsibility", "file_under_responsibility", "remove_from_responsibility",
   // Routines the agent runs, or the person it works for is responsible for; each change is a routine revision.
   "update_routine",
+  // Non-blocking inline installable routine template offer card; requires human click to install.
+  "recommend_routine_template",
 ]);
 
 export const CLAUDE_SELF_SCHEDULING_TOOLS: readonly string[] = Object.freeze(["CronCreate", "CronDelete", "CronList", "ScheduleWakeup"]);

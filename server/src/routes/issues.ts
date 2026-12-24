@@ -426,6 +426,7 @@ import {
   isInlineAttachmentContentType,
   isVideoAttachmentContentType,
   MAX_ATTACHMENT_BYTES,
+  MAX_SVG_SANITIZATION_BYTES,
   MAX_VIDEO_ATTACHMENT_BYTES,
   normalizeContentType,
   normalizeUploadAttachmentContentType,
@@ -433,10 +434,10 @@ import {
 } from "../attachment-types.js";
 import {
   createSpoolStorage,
-  recordUploadSpoolLimiter,
   type RecordUploadSpoolLease,
   type SpooledUploadedFile,
 } from "../services/record-upload-spool-limiter.js";
+import { attachmentUploadSpoolLimiter } from "../services/upload-spool.js";
 import { sanitizeSvgBuffer } from "./assets.js";
 import { retainBacklogHumanAssignment } from "../services/human-directed-work.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
@@ -23571,7 +23572,10 @@ export function issueRoutes(
 
       let spoolLease: RecordUploadSpoolLease;
       try {
-        spoolLease = recordUploadSpoolLimiter.acquire(companyId);
+        spoolLease = attachmentUploadSpoolLimiter.acquire(
+          companyId,
+          req.header("x-paperclip-spool-lease"),
+        );
       } catch (err) {
         if (err instanceof HttpError && err.status === 429) {
           res.setHeader("Retry-After", "5");
@@ -23660,9 +23664,9 @@ export function issueRoutes(
         }
         let sanitizedSvgBody: Buffer | null = null;
         if (contentType === SVG_CONTENT_TYPE) {
-          if (file.size > MAX_ATTACHMENT_BYTES) {
+          if (file.size > MAX_SVG_SANITIZATION_BYTES) {
             res.status(422).json({
-              error: `Attachment is larger than the ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} limit`,
+              error: `SVG file is larger than the ${formatAttachmentSize(MAX_SVG_SANITIZATION_BYTES)} sanitization limit`,
             });
             return;
           }
@@ -23674,7 +23678,6 @@ export function issueRoutes(
           }
           sanitizedSvgBody = sanitized;
         }
-
         const parsedMeta = createIssueAttachmentMetadataSchema.safeParse(
           req.body ?? {},
         );
