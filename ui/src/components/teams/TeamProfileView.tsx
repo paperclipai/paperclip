@@ -18,6 +18,7 @@ import {
 import type { AgentAppearance } from "@paperclipai/shared";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { deriveInitials } from "@/components/Identity";
+import { QueryErrorState } from "@/components/QueryView";
 import { IssueStatusBadge } from "@/components/StatusBadge";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
@@ -65,6 +66,10 @@ export interface TeamProfileViewProps {
   onSelectTask?: (task: TeamProfileTask) => void;
   onSelectResource?: (resource: TeamSharedResource) => void;
   onExitBreakGlass?: () => void;
+  peopleError?: unknown;
+  onRetryPeople?: () => void;
+  agentsError?: unknown;
+  onRetryAgents?: () => void;
   memberHref?: (member: TeamMember) => string;
   className?: string;
 }
@@ -153,6 +158,10 @@ export function TeamProfileView({
   onSelectTask,
   onSelectResource,
   onExitBreakGlass,
+  peopleError = null,
+  onRetryPeople,
+  agentsError = null,
+  onRetryAgents,
   memberHref = defaultMemberHref,
   className,
 }: TeamProfileViewProps) {
@@ -537,6 +546,17 @@ export function TeamProfileView({
               </span>
             </div>
 
+            {peopleError ? (
+              <div className="pt-3">
+                <QueryErrorState
+                  error={peopleError}
+                  size="inline"
+                  action="load people details"
+                  onRetry={onRetryPeople}
+                />
+              </div>
+            ) : null}
+
             {people.length === 0 ? (
               <p className="py-4 text-sm text-muted-foreground">No people in this team yet.</p>
             ) : (
@@ -616,6 +636,17 @@ export function TeamProfileView({
                 {agents.length}
               </span>
             </div>
+
+            {agentsError ? (
+              <div className="pt-3">
+                <QueryErrorState
+                  error={agentsError}
+                  size="inline"
+                  action="load agent details"
+                  onRetry={onRetryAgents}
+                />
+              </div>
+            ) : null}
 
             {agents.length === 0 ? (
               <p className="py-4 text-sm text-muted-foreground">No agents assigned to this team.</p>

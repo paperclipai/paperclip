@@ -191,6 +191,36 @@ describe("TeamProfileView", () => {
     );
     expect(humanLink?.getAttribute("href")).toContain("/u/user-elena");
   });
+
+  it("shows inline roster errors with retry actions while keeping the team profile visible", () => {
+    const onRetryPeople = vi.fn();
+    const onRetryAgents = vi.fn();
+    const el = mount(
+      <TeamProfileView
+        team={baseTeam}
+        tasks={baseTasks}
+        peopleError={new Error("Directory failed")}
+        onRetryPeople={onRetryPeople}
+        agentsError={new Error("Agents failed")}
+        onRetryAgents={onRetryAgents}
+      />,
+    );
+
+    expect(el.textContent).toContain("Sales");
+    expect(el.textContent).toContain("Elena Rostova");
+    expect(el.textContent).toContain("Deal Desk Copilot");
+
+    const retryButtons = Array.from(el.querySelectorAll("button")).filter((b) =>
+      b.textContent?.includes("Retry"),
+    );
+    expect(retryButtons).toHaveLength(2);
+    act(() => {
+      retryButtons[0]!.click();
+      retryButtons[1]!.click();
+    });
+    expect(onRetryPeople).toHaveBeenCalledTimes(1);
+    expect(onRetryAgents).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("TeamMembershipList", () => {

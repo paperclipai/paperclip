@@ -55,6 +55,8 @@ export function TeamProfile() {
   });
 
   const teamView = useQueryView(teamQuery);
+  const directoryView = useQueryView(directoryQuery);
+  const agentsView = useQueryView(agentsQuery);
   usePageContentReady(!companyId || isQueryViewSettled(teamView.kind));
 
   const isCompanyAdmin = useMemo(
@@ -223,6 +225,10 @@ export function TeamProfile() {
       canManageSettings={canManageSettings}
       breakGlassContext={breakGlassContext}
       settingsHref={`/company/settings/teams/${encodeURIComponent(enrichedTeam.id)}`}
+      peopleError={directoryView.kind === "error" ? directoryView.error : null}
+      onRetryPeople={directoryView.retry}
+      agentsError={agentsView.kind === "error" ? agentsView.error : null}
+      onRetryAgents={agentsView.retry}
       onNewTask={() => openNewIssue({})}
       onExitBreakGlass={() => {
         setBreakGlassTeamId(null);
