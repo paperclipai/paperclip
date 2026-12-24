@@ -11657,7 +11657,12 @@ export function issueRoutes(
     const visibleGoal = standardTrust ? goal : null;
     const visibleAncestors = standardTrust
       ? ancestors
-      : ancestors.map((ancestor) => ({ ...ancestor, goalId: null, goal: null }));
+      : ancestors.map((ancestor) => ({
+          ...ancestor,
+          goalId: null,
+          goal: null,
+          project: ancestor.project ? { ...ancestor.project, goalId: null } : null,
+        }));
     res.json({
       ...stripIssueClaimTokenHash(issue),
       ...inboxArchiveFields,

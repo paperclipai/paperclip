@@ -3321,12 +3321,11 @@ describeEmbeddedPostgres(
       expect(linkProjectGoalRes.status).toBe(200);
 
       const listGoalsRes = await request(lowTrustApp).get(`/api/companies/${fixture.company.id}/goals`);
-      expect(listGoalsRes.status).toBe(200);
-      expect(listGoalsRes.body).toEqual([]);
+      expect(listGoalsRes.status).toBe(403);
       expectNoCanary(listGoalsRes.body, goalCanary);
 
       const getGoalRes = await request(lowTrustApp).get(`/api/goals/${goalId}`);
-      expect(getGoalRes.status).toBe(404);
+      expect(getGoalRes.status).toBe(403);
       expectNoCanary(getGoalRes.body, goalCanary);
 
       const createGoalRes = await request(lowTrustApp)
@@ -3377,6 +3376,14 @@ describeEmbeddedPostgres(
       expect(issueCoreWithGoalRes.status).toBe(200);
       expect(issueCoreWithGoalRes.body.goalId).toBeNull();
       expectNoCanary(issueCoreWithGoalRes.body, goalCanary);
+
+      const inboxLiteWithGoalRes = await request(lowTrustApp).get("/api/agents/me/inbox-lite");
+      expect(inboxLiteWithGoalRes.status).toBe(200);
+      const inboxLiteMatch = (inboxLiteWithGoalRes.body as Array<{ id: string; goalId: string | null }>).find(
+        (item) => item.id === fixture.issues.assignedReview.id,
+      );
+      expect(inboxLiteMatch?.goalId ?? null).toBeNull();
+      expectNoCanary(inboxLiteWithGoalRes.body, goalCanary);
 
       const issueListWithGoalRes = await request(lowTrustApp).get(
         `/api/companies/${fixture.company.id}/issues`,
@@ -3457,8 +3464,7 @@ describeEmbeddedPostgres(
       const listTeamsRes = await request(lowTrustApp).get(
         `/api/companies/${fixture.company.id}/teams/catalog/installed`,
       );
-      expect(listTeamsRes.status).toBe(200);
-      expect(listTeamsRes.body).toEqual([]);
+      expect(listTeamsRes.status).toBe(403);
 
       const previewTeamRes = await request(lowTrustApp)
         .post(`/api/companies/${fixture.company.id}/teams/catalog/engineering/preview`)

@@ -8,7 +8,11 @@ import { loadRunBoundIssue } from "../issue-creation-source.js";
 import { normalizeIssueExecutionPolicy } from "../issue-execution-policy.js";
 import type { RecordServiceActor } from "../records/common.js";
 import { buildLowTrustSourceTrust } from "../source-trust.js";
-import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
+import {
+  isAgentLowTrustPreset,
+  loadTeamDerivedLowTrustBoundary,
+  resolveCoreTrustPreset,
+} from "../trust-preset-resolver.js";
 
 type ProjectPolicyRow = {
   id: string;
@@ -16,12 +20,15 @@ type ProjectPolicyRow = {
   executionWorkspacePolicy: unknown;
 };
 
+type TeamDerivedLowTrustBoundary = Awaited<ReturnType<typeof loadTeamDerivedLowTrustBoundary>>;
+
 export interface CoordinatedTaskTrustContext {
   companyId: string;
   agentId: string;
   runId: string | null;
   actorTrustPreset: RecordServiceActor["trustPreset"];
   agent: { companyId: string; permissions: unknown } | null;
+  teamBoundary?: TeamDerivedLowTrustBoundary;
   run: { companyId: string; executionPolicy: unknown } | null;
   runBoundIssue: { companyId: string; projectId: string | null; executionPolicy: unknown } | null;
   projectPolicyById: Map<string, ProjectPolicyRow>;
@@ -108,7 +115,12 @@ export async function loadCoordinatedTaskTrustContextInTx(
     throw forbidden(UNVERIFIED_RUN_ERROR);
   }
 
-  const runBoundIssue = runRow ? await loadRunBoundIssue(tx, runRow) : null;
+  const [runBoundIssue, teamBoundary] = await Promise.all([
+    runRow ? loadRunBoundIssue(tx, runRow) : Promise.resolve(null),
+    agentRow && isAgentLowTrustPreset(companyId, agentRow.permissions)
+      ? loadTeamDerivedLowTrustBoundary(tx, { companyId, agentId: actor.agentId })
+      : Promise.resolve(null),
+  ]);
 
   const projectIds = new Set<string>();
   if (runBoundIssue?.projectId) {
@@ -143,6 +155,7 @@ export async function loadCoordinatedTaskTrustContextInTx(
     runId: rawRunId,
     actorTrustPreset: actor.trustPreset,
     agent: agentRow,
+    teamBoundary,
     run: runRow
       ? { companyId: runRow.companyId, executionPolicy: runExecutionPolicy }
       : null,
@@ -188,6 +201,7 @@ export function resolveCoordinatedTaskCreateTrustFields(
   const effectiveTrust = resolveCoreTrustPreset({
     companyId: context.companyId,
     agent: context.agent,
+    teamBoundary: context.teamBoundary ?? null,
     project: targetProject ?? runBoundProject,
     workspaceSourceProject:
       targetProject && runBoundProject && effectiveProjectId !== context.runBoundIssue?.projectId
