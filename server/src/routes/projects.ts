@@ -47,6 +47,7 @@ import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { assertManagedSandboxAllowsHostWorkspaceCommand, assertManagedSandboxAllowsHostWorkspaceFolder } from "../services/managed-sandbox-host-floor.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
+import { assertStandardTrustAgent, isStandardTrustRequest } from "./agent-person-authz.js";
 import { ensureProjectAccessMember } from "../services/projects.js";
 import {
   buildWorkspaceRuntimeDesiredStatePatch,
@@ -201,6 +202,15 @@ export function projectRoutes(db: Db) {
     }
     res.status(404).json({ error: "Project not found" });
     return false;
+  }
+
+  function assertAgentCanMutateProjects(req: Request, companyId: string) {
+    return assertStandardTrustAgent(
+      db,
+      req,
+      companyId,
+      "Low-trust agents cannot create, modify, or delete projects",
+    );
   }
 
   async function assertProjectWorkspaceWriteAllowed(req: Request, res: Response, project: { id: string; companyId: string }) {
@@ -471,16 +481,32 @@ export function projectRoutes(db: Db) {
       res.json(await filterProjectsForActor(req, listedProjects));
       return;
     }
-    const result = await svc.list(companyId, { includeArchived });
-    res.json(await filterProjectsForActor(req, result));
+    const [result, standardTrust] = await Promise.all([
+      svc.list(companyId, { includeArchived }),
+      isStandardTrustRequest(db, req, companyId),
+    ]);
+    const visible = await filterProjectsForActor(req, result);
+    res.json(
+      standardTrust
+        ? visible
+        : visible.map((project) => ({ ...project, goalId: null, goalIds: [], goals: [] })),
+    );
   });
 
   router.get("/projects/:id", async (req, res) => {
     const id = req.params.id as string;
     const project = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
     if (!project) return;
-    if (!(await assertProjectReadAllowed(req, res, project))) return;
-    res.json(project);
+    const [readAllowed, standardTrust] = await Promise.all([
+      assertProjectReadAllowed(req, res, project),
+      isStandardTrustRequest(db, req, project.companyId),
+    ]);
+    if (!readAllowed) return;
+    res.json(
+      standardTrust
+        ? project
+        : { ...project, goalId: null, goalIds: [], goals: [] },
+    );
   });
 
   router.get("/projects/:id/external-object-summary", async (req, res) => {
@@ -504,6 +530,7 @@ export function projectRoutes(db: Db) {
   router.post("/companies/:companyId/projects", validate(createProjectSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    await assertAgentCanMutateProjects(req, companyId);
     type CreateProjectPayload = Parameters<typeof svc.create>[1] & {
       workspace?: Parameters<typeof svc.createWorkspace>[1];
       repositoryIds?: string[];
@@ -571,7 +598,7 @@ export function projectRoutes(db: Db) {
             if (current.run.runtimeMode !== "native" || execution.schema !== "paperclip.native-execution-input.v8"
               || execution.binding.companyId !== actorCompanyId || execution.binding.agentId !== agentId
               || execution.binding.runId !== runId || execution.binding.issueId !== current.issue.id
-              || await broker.authorizingUserIdForBinding(execution.provider.binding) !== authorizingUserId) {
+              || await broker.authorizingUserIdForBinding(execution.provider.binding, { database: tx as unknown as Db }) !== authorizingUserId) {
               throw new Error("Muse internal tool authority mismatch");
             }
             await broker.assertRunAuthority(execution, tx as unknown as Db);
@@ -654,6 +681,7 @@ export function projectRoutes(db: Db) {
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
+    await assertAgentCanMutateProjects(req, existing.companyId);
     const body = { ...req.body };
     if (
       body.visibility !== undefined ||
@@ -1299,6 +1327,7 @@ export function projectRoutes(db: Db) {
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
+    await assertAgentCanMutateProjects(req, existing.companyId);
     const project = await svc.remove(id);
     if (!project) {
       res.status(404).json({ error: "Project not found" });
