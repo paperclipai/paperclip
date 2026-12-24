@@ -234,9 +234,10 @@ checks are green, and review (such as Greptile 5/5) has no unresolved actionable
 comments—continue through live recovery:
 
 1. **Merge and wait for redeploy** (`paperclip.staging` tasks only, unless
-   otherwise authorized): merge the green PR and wait until the target instance's
-   `/api/health` confirms the merged revision (and any required runner/artifact
-   versions) is actually being served.
+   otherwise authorized): merge the green PR, wait until the target instance's
+   `/api/health` confirms the merged server revision is being served, and confirm
+   any required runner or provider-pack artifact versions from the build/rollout
+   or run records.
 2. **Hit Retry on the task**: re-read the original task, reconcile existing work
    before starting another executor, and trigger **Retry** through the normal
    product path. Do not cancel, replace, or shrink the user's original task merely
