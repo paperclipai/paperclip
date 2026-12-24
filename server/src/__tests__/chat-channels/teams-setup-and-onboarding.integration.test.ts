@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import sharp from "sharp";
 import request from "supertest";
@@ -8,7 +8,9 @@ import {
   assets,
   authUsers,
   chatActions,
+  chatConversations,
   chatDeliveries,
+  chatEndpointResources,
   chatEndpoints,
   chatIdentityLinks,
   companyMemberships,
@@ -19,6 +21,10 @@ import {
 } from "@paperclipai/db";
 import { resolveAgentAppearance } from "@paperclipai/shared";
 import { idleChatHistoryChecks } from "../../services/chat-channels/idle-history-proof.js";
+import {
+  renderMicrosoftTeamsColorIcon,
+  renderMicrosoftTeamsOutlineIcon,
+} from "../../services/chat-channels/microsoft-teams/app-package.js";
 import { createChatChannelHarness } from "./harness.js";
 import {
   describeEmbeddedPostgres,
@@ -398,6 +404,92 @@ describeEmbeddedPostgres(
       // Did not need preset Cliptoon pool because custom uploaded avatar was used.
       expect(renderTeamsAvatar).toHaveBeenCalledTimes(1);
       const customEntries = readFlatZipEntries(customZipResponse.body as Buffer);
+      const customManifest = JSON.parse(
+        customEntries.get("manifest.json")!.toString("utf8"),
+      );
+      expect(customManifest.version).toBe("1.0.1");
+
+      // Re-downloading without changes keeps the same manifest version.
+      const unchangedZipResponse = await request(managerApp)
+        .get(`/api/chat-endpoints/${endpoint.id}/microsoft-teams/app-package`)
+        .buffer(true)
+        .parse((res, callback) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+          res.on("end", () => callback(null, Buffer.concat(chunks)));
+        })
+        .expect(200);
+      const unchangedManifest = JSON.parse(
+        readFlatZipEntries(unchangedZipResponse.body as Buffer)
+          .get("manifest.json")!
+          .toString("utf8"),
+      );
+      expect(unchangedManifest.version).toBe("1.0.1");
+
+      // Updating Teams app details advances the manifest version for custom app updates.
+      const updatedTeamsApp = await service.update(
+        endpoint.id,
+        {
+          teamsApp: {
+            shortName: "Maya Bot",
+            fullName: "Maya Bot (Paperclip)",
+            shortDescription: "Updated short description for Teams.",
+            fullDescription: "Updated full description for Teams installers.",
+          },
+        },
+        managerId,
+      );
+      expect(updatedTeamsApp.setup.teamsApp?.version).toBe("1.0.2");
+
+      const bumpedZipResponse = await request(managerApp)
+        .get(`/api/chat-endpoints/${endpoint.id}/microsoft-teams/app-package`)
+        .buffer(true)
+        .parse((res, callback) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+          res.on("end", () => callback(null, Buffer.concat(chunks)));
+        })
+        .expect(200);
+      const bumpedManifest = JSON.parse(
+        readFlatZipEntries(bumpedZipResponse.body as Buffer)
+          .get("manifest.json")!
+          .toString("utf8"),
+      );
+      expect(bumpedManifest.version).toBe("1.0.2");
+
+      // 1-channel grayscale and 2-channel gray+alpha source images render valid 4-channel RGBA icons.
+      const grayscalePng = await sharp(Buffer.alloc(32 * 32, 180), {
+        raw: { width: 32, height: 32, channels: 1 },
+      })
+        .png()
+        .toBuffer();
+      const grayAlphaBuf = Buffer.alloc(32 * 32 * 2);
+      for (let i = 0; i < 32 * 32; i += 1) {
+        grayAlphaBuf[i * 2] = 140;
+        grayAlphaBuf[i * 2 + 1] = i % 2 === 0 ? 255 : 0;
+      }
+      const grayAlphaPng = await sharp(grayAlphaBuf, {
+        raw: { width: 32, height: 32, channels: 2 },
+      })
+        .png()
+        .toBuffer();
+      for (const candidateSource of [grayscalePng, grayAlphaPng]) {
+        const colorIcon = await renderMicrosoftTeamsColorIcon(candidateSource);
+        const outlineIcon = await renderMicrosoftTeamsOutlineIcon(candidateSource);
+        expect(await sharp(colorIcon).metadata()).toMatchObject({
+          format: "png",
+          width: 192,
+          height: 192,
+          channels: 4,
+        });
+        expect(await sharp(outlineIcon).metadata()).toMatchObject({
+          format: "png",
+          width: 32,
+          height: 32,
+          channels: 4,
+        });
+      }
+
       const customColorRaw = await sharp(customEntries.get("color.png")!)
         .raw()
         .toBuffer();
@@ -489,9 +581,18 @@ describeEmbeddedPostgres(
       expect(callbacks?.onMessage).toBeTypeOf("function");
 
       // 1. Shared channel `@Bot /connect` never leaks a private token URL and never starts a task.
+      const baseChannelB64 = Buffer.from("19:channel@thread.tacv2").toString(
+        "base64url",
+      );
+      const serviceUrlB64 = Buffer.from(
+        "https://smba.trafficmanager.net/amer/",
+      ).toString("base64url");
+      const rootChannelThreadB64 = Buffer.from(
+        "19:channel@thread.tacv2;messageid=1700000000001",
+      ).toString("base64url");
       const channelThread = makeThread({
-        id: "teams:MTk6Y2hhbm5lbEB0aHJlYWQudGFjdjI:channel",
-        channelId: "teams:MTk6Y2hhbm5lbEB0aHJlYWQudGFjdjI",
+        id: `teams:${rootChannelThreadB64}:${serviceUrlB64}`,
+        channelId: `teams:${baseChannelB64}`,
         isDM: false,
         name: "General",
       });
@@ -519,7 +620,7 @@ describeEmbeddedPostgres(
               aadObjectId: channelAadId,
             },
             conversation: {
-              id: "19:channel@thread.tacv2",
+              id: "19:channel@thread.tacv2;messageid=1700000000001",
               conversationType: "channel",
               tenantId,
             },
@@ -716,7 +817,68 @@ describeEmbeddedPostgres(
         "Keep Teams updates concise and link every created Paperclip task.",
       );
 
-      // Verify idleChatHistoryChecks pass 100% with zero unproven/active rows!
+      // On an active endpoint, `/connect` in a disabled channel or disabled group chat does not post or create pending links.
+      const [setupChannel] = await db
+        .select()
+        .from(chatEndpointResources)
+        .where(eq(chatEndpointResources.endpointId, endpoint.id));
+      expect(setupChannel).toBeTruthy();
+      await db
+        .update(chatEndpointResources)
+        .set({ enabled: false })
+        .where(eq(chatEndpointResources.id, setupChannel!.id));
+
+      const disabledRootThreadB64 = Buffer.from(
+        "19:channel@thread.tacv2;messageid=1700000000002",
+      ).toString("base64url");
+      const disabledChannelThread = makeThread({
+        id: `teams:${disabledRootThreadB64}:${serviceUrlB64}`,
+        channelId: `teams:${baseChannelB64}`,
+        isDM: false,
+        name: "General",
+      });
+      await deliverMessage({
+        callbacks: callbacks!,
+        endpointId: endpoint.id,
+        provider: "microsoft-teams",
+        thread: disabledChannelThread.thread,
+        trigger: "mention",
+        message: makeMessage({
+          id: "teams-disabled-channel-connect-1",
+          text: "@Maya /connect",
+          userId: "29:disabled-channel-user",
+          userName: "Disabled Channel User",
+          mentioned: true,
+          raw: {
+            id: "teams-disabled-channel-connect-1",
+            type: "message",
+            serviceUrl: "https://smba.trafficmanager.net/amer/",
+            text: "<at>Maya</at> /connect",
+            from: {
+              id: "29:disabled-channel-user",
+              name: "Disabled Channel User",
+              aadObjectId: "77777777-8888-4999-8aaa-bbbbbbbbbbb2",
+            },
+            conversation: {
+              id: "19:channel@thread.tacv2;messageid=1700000000002",
+              conversationType: "channel",
+              tenantId,
+            },
+            channelData: { tenant: { id: tenantId } },
+            entities: [
+              {
+                type: "mention",
+                mentioned: { id: `28:${clientId}`, name: "Maya" },
+                text: "<at>Maya</at>",
+              },
+            ],
+          },
+        }),
+      });
+      await service.processPendingProviderEffects();
+      expect(disabledChannelThread.post).not.toHaveBeenCalled();
+
+      // Verify idleChatHistoryChecks pass 100% after /connect discovery and setup completion!
       const connectActions = await db
         .select({ id: chatActions.id, kind: chatActions.kind })
         .from(chatActions)
@@ -734,6 +896,62 @@ describeEmbeddedPostgres(
           [],
         );
       }
+
+      // Enable DMs and deliver a real Teams task message (plus confirm bare `connect` is NOT hijacked as `/connect`).
+      await service.update(
+        endpoint.id,
+        { allowDirectMessages: true },
+        memberUserId,
+      );
+      await deliverMessage({
+        callbacks: callbacks!,
+        endpointId: endpoint.id,
+        provider: "microsoft-teams",
+        thread: dmThread.thread,
+        trigger: "direct_message",
+        message: makeMessage({
+          id: "teams-dm-task-1",
+          text: "connect",
+          userId: "29:teams-dm-operator",
+          userName: "Alex Rivera",
+          raw: {
+            id: "teams-dm-task-1",
+            type: "message",
+            serviceUrl: "https://smba.trafficmanager.net/amer/",
+            text: "connect",
+            from: {
+              id: "29:teams-dm-operator",
+              name: "Alex Rivera",
+              aadObjectId: operatorAadId,
+            },
+            conversation: {
+              id: "a:1personal-dm-conv",
+              conversationType: "personal",
+              tenantId,
+            },
+            channelData: { tenant: { id: tenantId } },
+          },
+        }),
+      });
+      await service.processPendingDeliveries();
+      const [createdConversation] = await db
+        .select()
+        .from(chatConversations)
+        .where(eq(chatConversations.endpointId, endpoint.id));
+      expect(createdConversation?.communicationGuidance).toContain(
+        "## Communication in Microsoft Teams",
+      );
+      expect(createdConversation?.communicationGuidance).toContain(
+        "Keep Teams updates concise and link every created Paperclip task.",
+      );
+
+      const postTaskDeliveries = await db
+        .select({ id: chatDeliveries.id, state: chatDeliveries.state })
+        .from(chatDeliveries)
+        .where(eq(chatDeliveries.endpointId, endpoint.id));
+      expect(postTaskDeliveries).toEqual([
+        expect.objectContaining({ state: "processed" }),
+      ]);
     });
 
     it("stamps webhookVerifiedAt on authenticated Teams Bot Framework HTTP webhooks and ignores cross-tenant payloads", async () => {
@@ -828,9 +1046,6 @@ describeEmbeddedPostgres(
       expect(
         (await service.get(endpoint.id)).setup.webhookVerifiedAt,
       ).toEqual(expect.any(String));
-
-      // Prevent unused import lint on createHash if needed in future assertions.
-      expect(createHash("sha256").update(endpoint.id).digest("hex")).toHaveLength(64);
     });
   },
 );

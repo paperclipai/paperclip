@@ -1,9 +1,12 @@
+import { createHash } from "node:crypto";
 import type { Readable } from "node:stream";
 import { and, eq } from "drizzle-orm";
 import sharp from "sharp";
 import { agents, assets, chatEndpoints, toolConnections, type Db } from "@paperclipai/db";
 import {
   buildMicrosoftTeamsAppManifest,
+  bumpMicrosoftTeamsAppVersion,
+  compareMicrosoftTeamsAppVersions,
   defaultMicrosoftTeamsAppConfiguration,
   microsoftTeamsCredentialIdSchema,
   resolveAgentAppearance,
@@ -137,6 +140,7 @@ export async function renderMicrosoftTeamsColorIcon(
 ): Promise<Buffer> {
   const rgba = await sharp(sourceBytes)
     .rotate()
+    .toColourspace("srgb")
     .ensureAlpha()
     .resize(TEAMS_COLOR_ICON_PX, TEAMS_COLOR_ICON_PX, {
       fit: "contain",
@@ -185,6 +189,7 @@ export async function renderMicrosoftTeamsOutlineIcon(
 ): Promise<Buffer> {
   const alpha = await sharp(sourceBytes)
     .rotate()
+    .toColourspace("srgb")
     .ensureAlpha()
     .resize(TEAMS_OUTLINE_ICON_PX, TEAMS_OUTLINE_ICON_PX, {
       fit: "contain",
@@ -371,16 +376,6 @@ export function createMicrosoftTeamsAppPackageService(
     const messagingEndpoint = publicBaseUrl
       ? `${publicBaseUrl}/api/chat-webhooks/${row.endpoint.publicId}/microsoft-teams`
       : null;
-    const teamsApp =
-      row.endpoint.setup.teamsApp ??
-      defaultMicrosoftTeamsAppConfiguration(row.agentName);
-    const manifest = buildMicrosoftTeamsAppManifest({
-      clientId: parsedClientId.data,
-      app: teamsApp,
-      agentName: row.agentName,
-      messagingEndpoint,
-    });
-
     const sourceAvatar = await resolveAgentSourceAvatar({
       companyId: row.endpoint.companyId,
       agentId: row.agentId,
@@ -390,6 +385,86 @@ export function createMicrosoftTeamsAppPackageService(
       renderMicrosoftTeamsColorIcon(sourceAvatar),
       renderMicrosoftTeamsOutlineIcon(sourceAvatar),
     ]);
+
+    const manifest = await db.transaction(async (tx) => {
+      const [lockedEndpoint] = await tx
+        .select()
+        .from(chatEndpoints)
+        .where(eq(chatEndpoints.id, endpointId))
+        .for("update");
+      if (!lockedEndpoint || lockedEndpoint.status === "archived") {
+        throw notFound("Chat endpoint not found");
+      }
+
+      const currentTeamsApp =
+        lockedEndpoint.setup.teamsApp ??
+        defaultMicrosoftTeamsAppConfiguration(row.agentName);
+      const baseManifest = buildMicrosoftTeamsAppManifest({
+        clientId: parsedClientId.data,
+        app: currentTeamsApp,
+        agentName: row.agentName,
+        messagingEndpoint,
+        version: "1.0.0",
+      });
+      const contentHash = createHash("sha256")
+        .update(JSON.stringify({ ...baseManifest, version: undefined }))
+        .update(colorPng)
+        .update(outlinePng)
+        .digest("hex");
+
+      const prevPackage = lockedEndpoint.setup.teamsAppPackage;
+      const configuredVersion = currentTeamsApp.version?.trim() || "1.0.0";
+      let resolvedVersion = configuredVersion;
+      if (prevPackage) {
+        if (prevPackage.contentHash === contentHash) {
+          resolvedVersion =
+            compareMicrosoftTeamsAppVersions(configuredVersion, prevPackage.version) > 0
+              ? configuredVersion
+              : prevPackage.version;
+        } else if (
+          compareMicrosoftTeamsAppVersions(configuredVersion, prevPackage.version) > 0
+        ) {
+          resolvedVersion = configuredVersion;
+        } else {
+          resolvedVersion = bumpMicrosoftTeamsAppVersion(prevPackage.version);
+        }
+      }
+
+      const nextManifest = buildMicrosoftTeamsAppManifest({
+        clientId: parsedClientId.data,
+        app: { ...currentTeamsApp, version: resolvedVersion },
+        agentName: row.agentName,
+        messagingEndpoint,
+        version: resolvedVersion,
+      });
+
+      if (
+        !prevPackage ||
+        prevPackage.contentHash !== contentHash ||
+        prevPackage.version !== resolvedVersion ||
+        currentTeamsApp.version !== resolvedVersion
+      ) {
+        await tx
+          .update(chatEndpoints)
+          .set({
+            setup: {
+              ...lockedEndpoint.setup,
+              teamsApp: {
+                ...currentTeamsApp,
+                version: resolvedVersion,
+              },
+              teamsAppPackage: {
+                version: resolvedVersion,
+                contentHash,
+              },
+            },
+            updatedAt: new Date(),
+          })
+          .where(eq(chatEndpoints.id, endpointId));
+      }
+
+      return nextManifest;
+    });
 
     const manifestBytes = Buffer.from(
       `${JSON.stringify(manifest, null, 2)}\n`,

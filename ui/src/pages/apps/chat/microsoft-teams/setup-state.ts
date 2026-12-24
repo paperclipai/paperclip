@@ -1,3 +1,4 @@
+import { parseMicrosoftTeamsPublicHttpsEndpoint } from "@paperclipai/shared";
 import type { ChatEndpoint } from "@/api/chatEndpoints";
 
 export const MICROSOFT_TEAMS_SETUP_LABELS = [
@@ -23,13 +24,6 @@ const CANONICAL_UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NIL_UUID = "00000000-0000-0000-0000-000000000000";
 const MULTI_TENANT_ALIASES = new Set(["common", "organizations", "consumers"]);
-const LOCAL_LOOPBACK_HOSTS = new Set([
-  "localhost",
-  "127.0.0.1",
-  "::1",
-  "[::1]",
-  "0.0.0.0",
-]);
 
 export function validateMicrosoftTeamsUuid(
   raw: string,
@@ -165,22 +159,9 @@ export function validateMicrosoftTeamsCredentials(input: {
 export function microsoftTeamsMessagingEndpointSupport(
   messagingEndpoint: string | null | undefined,
 ): "supported" | "missing_https" {
-  if (!messagingEndpoint) return "missing_https";
-  try {
-    const parsed = new URL(messagingEndpoint);
-    const host = parsed.hostname.toLowerCase();
-    if (
-      parsed.protocol !== "https:" ||
-      !host ||
-      LOCAL_LOOPBACK_HOSTS.has(host) ||
-      host.endsWith(".localhost")
-    ) {
-      return "missing_https";
-    }
-    return "supported";
-  } catch {
-    return "missing_https";
-  }
+  return parseMicrosoftTeamsPublicHttpsEndpoint(messagingEndpoint)
+    ? "supported"
+    : "missing_https";
 }
 
 export function microsoftTeamsSetupState(input: {

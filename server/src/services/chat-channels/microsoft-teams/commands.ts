@@ -3,6 +3,7 @@ import { and, eq, sql } from "drizzle-orm";
 import type { Author, Message, Thread } from "chat";
 import {
   chatActions,
+  chatEndpointResources,
   chatEndpoints,
   chatExternalPrincipals,
   chatIdentityLinks,
@@ -10,16 +11,21 @@ import {
 } from "@paperclipai/db";
 import { conflict } from "../../../errors.js";
 import { logActivity } from "../../activity-log.js";
-import type { ChatSdkMessageCallbackEvent } from "../../chat-sdk-runtime.js";
+import type {
+  ChatSdkEndpointRuntime,
+  ChatSdkMessageCallbackEvent,
+} from "../../chat-sdk-runtime.js";
 import { isIgnorableAuthor } from "../inbound/surfaces.js";
 import type { createProviderEffects, ProviderEffectTarget } from "../provider-effects.js";
 import type {
+  DbOrTransaction,
   DbTransaction,
   EndpointRow,
   InboundRuntimeContext,
   LifecycleRuntimeFence,
   RuntimeContext,
 } from "../runtime-types.js";
+import { createTeamsDestinationAdmission } from "./destination-admission.js";
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -135,12 +141,6 @@ export function isMicrosoftTeamsConnectCommand(input: {
     if (/^\/connect$/i.test(candidate.text)) {
       return true;
     }
-    if (
-      /^connect$/i.test(candidate.text) &&
-      (input.thread.isDM || candidate.hadMention)
-    ) {
-      return true;
-    }
   }
   return false;
 }
@@ -157,6 +157,12 @@ type MicrosoftTeamsCommandsOptions = {
     userId: string | null;
     linkedDenied: boolean;
   }>;
+  ensureResource: (
+    endpoint: EndpointRow,
+    thread: Thread,
+    enableForSetup: boolean,
+    database?: DbOrTransaction,
+  ) => Promise<typeof chatEndpointResources.$inferSelect>;
   runtimeCallbackEndpoint: (
     tx: DbTransaction,
     endpointId: string,
@@ -181,17 +187,24 @@ export function createMicrosoftTeamsCommands(
     stageProviderEffect,
     scheduleProviderEffect,
     ensurePrincipal,
+    ensureResource,
     runtimeCallbackEndpoint,
     recordCurrentMicrosoftTeamsRoute,
     getPublicBaseUrl,
   } = options;
+  const { admitTeamsDestination } = createTeamsDestinationAdmission({
+    ensureResource,
+  });
 
-  async function stampMicrosoftTeamsWebhookVerified(endpointId: string) {
+  async function stampMicrosoftTeamsWebhookVerified(
+    endpointId: string,
+    database: DbOrTransaction = db,
+  ) {
     const verifiedAt = new Date();
     const verifiedPatch = JSON.stringify({
       webhookVerifiedAt: verifiedAt.toISOString(),
     });
-    await db
+    const query = database
       .update(chatEndpoints)
       .set({
         setup: sql`${chatEndpoints.setup} || ${verifiedPatch}::jsonb`,
@@ -202,8 +215,53 @@ export function createMicrosoftTeamsCommands(
           eq(chatEndpoints.id, endpointId),
           sql`${chatEndpoints.setup}->>'webhookVerifiedAt' is null`,
         ),
-      )
-      .catch(() => undefined);
+      );
+    if (database === db) {
+      await query.catch(() => undefined);
+      return;
+    }
+    await query;
+  }
+
+  async function recordAuthenticatedMicrosoftTeamsWebhook(input: {
+    endpoint: Pick<EndpointRow, "id" | "setup">;
+    payload: unknown;
+    endpointRuntime: Pick<ChatSdkEndpointRuntime, "acceptsProviderScope">;
+  }) {
+    if (
+      input.payload !== null &&
+      input.endpointRuntime.acceptsProviderScope(input.payload) &&
+      !input.endpoint.setup.webhookVerifiedAt
+    ) {
+      await stampMicrosoftTeamsWebhookVerified(input.endpoint.id);
+    }
+  }
+
+  async function handleAuthenticatedMicrosoftTeamsSdkMessage(input: {
+    record: {
+      endpoint: EndpointRow;
+      assignedAgentName?: string | null;
+    } | null;
+    event: ChatSdkMessageCallbackEvent;
+    runtimeContext: RuntimeContext;
+  }): Promise<boolean> {
+    const { record, event, runtimeContext } = input;
+    if (
+      !record ||
+      (runtimeContext.endpointRuntime &&
+        !runtimeContext.endpointRuntime.acceptsProviderScope(event.message.raw))
+    ) {
+      return false;
+    }
+    if (!record.endpoint.setup.webhookVerifiedAt) {
+      await stampMicrosoftTeamsWebhookVerified(record.endpoint.id);
+    }
+    return tryHandleMicrosoftTeamsConnectCommand({
+      endpoint: record.endpoint,
+      assignedAgentName: record.assignedAgentName,
+      event,
+      runtimeContext,
+    });
   }
 
   async function tryHandleMicrosoftTeamsConnectCommand(input: {
@@ -223,6 +281,45 @@ export function createMicrosoftTeamsCommands(
       })
     ) {
       return false;
+    }
+
+    const addressed =
+      event.trigger === "mention" || event.message.isMention === true;
+    const destinationAllowed = await db.transaction(async (tx) => {
+      const currentEndpoint = await runtimeCallbackEndpoint(
+        tx,
+        event.endpointId,
+        runtimeContext,
+        ["verifying", "active"],
+      );
+      if (!currentEndpoint) {
+        throw conflict(
+          "This Microsoft Teams connection changed; send /connect again",
+        );
+      }
+      if (!currentEndpoint.setup.webhookVerifiedAt) {
+        await stampMicrosoftTeamsWebhookVerified(currentEndpoint.id, tx);
+      }
+      if (event.thread.isDM) {
+        return (
+          currentEndpoint.status === "verifying" ||
+          currentEndpoint.allowDirectMessages
+        );
+      }
+      const { destinationAccepting } = await admitTeamsDestination(
+        {
+          endpoint,
+          currentEndpoint,
+          thread: event.thread,
+          message: event.message,
+          addressed,
+        },
+        tx,
+      );
+      return destinationAccepting;
+    });
+    if (!destinationAllowed) {
+      return true;
     }
 
     await recordCurrentMicrosoftTeamsRoute(
@@ -268,22 +365,7 @@ export function createMicrosoftTeamsCommands(
       }
 
       if (!currentEndpoint.setup.webhookVerifiedAt) {
-        const verifiedAt = new Date();
-        const verifiedPatch = JSON.stringify({
-          webhookVerifiedAt: verifiedAt.toISOString(),
-        });
-        await tx
-          .update(chatEndpoints)
-          .set({
-            setup: sql`${chatEndpoints.setup} || ${verifiedPatch}::jsonb`,
-            updatedAt: verifiedAt,
-          })
-          .where(
-            and(
-              eq(chatEndpoints.id, currentEndpoint.id),
-              sql`${chatEndpoints.setup}->>'webhookVerifiedAt' is null`,
-            ),
-          );
+        await stampMicrosoftTeamsWebhookVerified(currentEndpoint.id, tx);
       }
 
       await tx.execute(
@@ -437,6 +519,8 @@ export function createMicrosoftTeamsCommands(
 
   return {
     stampMicrosoftTeamsWebhookVerified,
+    recordAuthenticatedMicrosoftTeamsWebhook,
+    handleAuthenticatedMicrosoftTeamsSdkMessage,
     tryHandleMicrosoftTeamsConnectCommand,
   };
 }

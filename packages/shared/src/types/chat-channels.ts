@@ -201,6 +201,7 @@ export interface MicrosoftTeamsAppConfiguration {
   fullName: string;
   shortDescription: string;
   fullDescription: string;
+  version?: string;
 }
 
 export type MicrosoftTeamsAppScope = "personal" | "team" | "groupChat";
@@ -305,6 +306,11 @@ export interface ChatEndpointSetupState {
   command?: string | null;
   slackApp?: SlackAppConfiguration;
   teamsApp?: MicrosoftTeamsAppConfiguration;
+  /** Internal last-generated Teams package version and content hash used to auto-bump semver on updates. */
+  teamsAppPackage?: {
+    version: string;
+    contentHash: string;
+  };
   webhookUrl?: string | null;
   messagingEndpoint?: string | null;
   /** Safe presence signal only; the secret value is returned once by its generation endpoint. */
@@ -611,6 +617,11 @@ export interface UpdateChatEndpointInput {
   slackSetupMethod?: "managed" | "automatic" | "manual" | "existing";
   slackApp?: SlackAppConfiguration;
   teamsApp?: MicrosoftTeamsAppConfiguration;
+  /** Internal last-generated Teams package version and content hash used to auto-bump semver on updates. */
+  teamsAppPackage?: {
+    version: string;
+    contentHash: string;
+  };
   communicationInstructions?: string;
   allowDirectMessages?: boolean;
   requireAtMention?: boolean;

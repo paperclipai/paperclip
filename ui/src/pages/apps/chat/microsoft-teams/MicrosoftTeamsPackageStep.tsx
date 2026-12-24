@@ -33,6 +33,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/context/ToastContext";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { chatEndpointSetupResumeQuery } from "@/lib/chat-endpoint-setup-query";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 
@@ -136,7 +137,16 @@ export function MicrosoftTeamsPackageCard({
         const updated = await saveDetailsMutation.mutateAsync(validation.data);
         onEndpointSaved?.(updated);
       }
-      return chatEndpointsApi.downloadMicrosoftTeamsAppPackage(endpoint.id);
+      const pkg = await chatEndpointsApi.downloadMicrosoftTeamsAppPackage(
+        endpoint.id,
+      );
+      const refreshed = await chatEndpointsApi
+        .get(endpoint.id)
+        .catch(() => null);
+      if (refreshed) {
+        onEndpointSaved?.(refreshed);
+      }
+      return pkg;
     },
     onSuccess: ({ blob, filename }) => {
       triggerBrowserZipDownload(blob, filename);
@@ -445,12 +455,12 @@ export function MicrosoftTeamsPackageStep({
   onContinue: () => void;
   onSaveExit: () => void;
 }) {
-  const webhookPoll = useQuery({
-    queryKey: ["chat-endpoint-teams-webhook-verification", endpoint.id],
-    queryFn: () => chatEndpointsApi.get(endpoint.id),
-    enabled: !endpoint.setup?.webhookVerifiedAt,
-    refetchInterval: 1_500,
-  });
+  const webhookPoll = useQuery(
+    chatEndpointSetupResumeQuery(endpoint.id, {
+      enabled: !endpoint.setup?.webhookVerifiedAt,
+      pollUntilWebhookVerified: !endpoint.setup?.webhookVerifiedAt,
+    }),
+  );
 
   useEffect(() => {
     if (webhookPoll.data?.setup?.webhookVerifiedAt && !endpoint.setup?.webhookVerifiedAt) {
@@ -508,9 +518,9 @@ export function MicrosoftTeamsPackageStep({
         </li>
         <li>
           Add <strong>{agentName}</strong> to your personal chat, or to an intended
-          team or group chat. One team install covers its standard channels.
-          Private and shared channels require a separate app installation and are not supported
-          by this release—not private channels.
+          team or group chat. One team install covers its standard channels,
+          not private channels. Private and shared channels require a separate
+          app installation and are not supported in this release.
         </li>
       </ol>
 
@@ -526,9 +536,9 @@ export function MicrosoftTeamsPackageStep({
         </p>
         <p>
           Those Teams <code className="font-mono">resourceSpecific</code> permissions let the bot
-          receive every message in an installed team or group chat while Paperclip enforces your
-          Allowed Channels and group-chat toggles. <code className="font-mono">supportsFiles: true</code>{" "}
-          enables native file receipt and consent-based sending in personal chats.
+          read installed team channel metadata and receive every message in an installed team or
+          group chat while Paperclip enforces your Allowed Channels and group-chat toggles.{" "}
+          <code className="font-mono">supportsFiles: true</code> enables native file receipt and consent-based sending in personal chats.
         </p>
       </div>
 

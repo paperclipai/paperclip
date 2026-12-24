@@ -1253,13 +1253,7 @@ export async function expectProviderTryInstructions(
             "Mention @maya-paperclip in a comment.",
             "Add another comment to continue the same task.",
           ]
-        : provider.provider === "microsoft-teams"
-          ? [
-              "Open an installed channel and start a new post.",
-              "Mention @maya-paperclip in the post.",
-              "Reply once beneath the post.",
-            ]
-          : provider.provider === "discord"
+        : provider.provider === "discord"
             ? [
                 "Open a text channel where the bot is installed.",
                 "Mention @maya-paperclip in a new root message.",

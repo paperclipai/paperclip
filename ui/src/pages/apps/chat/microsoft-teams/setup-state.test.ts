@@ -103,6 +103,16 @@ describe("Microsoft Teams setup state & validation", () => {
     ).toBe("missing_https");
     expect(
       microsoftTeamsMessagingEndpointSupport(
+        "https://192.168.1.50/api/chat-webhooks/pub/microsoft-teams",
+      ),
+    ).toBe("missing_https");
+    expect(
+      microsoftTeamsMessagingEndpointSupport(
+        "https://devbox.local/api/chat-webhooks/pub/microsoft-teams",
+      ),
+    ).toBe("missing_https");
+    expect(
+      microsoftTeamsMessagingEndpointSupport(
         "https://paperclip.example.com/api/chat-webhooks/pub/microsoft-teams",
       ),
     ).toBe("supported");

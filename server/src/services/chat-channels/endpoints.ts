@@ -16,6 +16,8 @@ import { slackChatRegistrationService, slackRegistrationProjection } from "../ch
 import { chatSlackRegistrations } from "@paperclipai/db";
 
 import {
+  bumpMicrosoftTeamsAppVersion,
+  compareMicrosoftTeamsAppVersions,
   defaultMicrosoftTeamsAppConfiguration,
   defaultSlackAppConfiguration,
 } from "@paperclipai/shared";
@@ -475,9 +477,45 @@ function providerSetupState(
           if (existing.endpoint.provider !== "microsoft-teams") {
             throw unprocessable("Microsoft Teams app details only apply to Microsoft Teams connections");
           }
+          const prevTeamsApp =
+            existing.endpoint.setup.teamsApp ??
+            defaultMicrosoftTeamsAppConfiguration(existing.assignedAgentName ?? "");
+          const prevVersion =
+            existing.endpoint.setup.teamsAppPackage?.version ??
+            prevTeamsApp.version ??
+            "1.0.0";
+          const metadataChanged =
+            input.teamsApp.shortName !== prevTeamsApp.shortName ||
+            input.teamsApp.fullName !== prevTeamsApp.fullName ||
+            input.teamsApp.shortDescription !== prevTeamsApp.shortDescription ||
+            input.teamsApp.fullDescription !== prevTeamsApp.fullDescription;
+          const explicitHigherVersion =
+            input.teamsApp.version &&
+            compareMicrosoftTeamsAppVersions(input.teamsApp.version, prevVersion) > 0
+              ? input.teamsApp.version
+              : null;
+          const shouldAdvanceVersion =
+            metadataChanged &&
+            !explicitHigherVersion &&
+            Boolean(
+              existing.endpoint.setup.teamsAppPackage ||
+                existing.endpoint.status === "active",
+            );
+          const nextVersion =
+            explicitHigherVersion ??
+            (shouldAdvanceVersion
+              ? bumpMicrosoftTeamsAppVersion(
+                  compareMicrosoftTeamsAppVersions(prevTeamsApp.version, prevVersion) > 0
+                    ? prevTeamsApp.version
+                    : prevVersion,
+                )
+              : (input.teamsApp.version ?? prevTeamsApp.version ?? prevVersion));
           values.setup = {
             ...(values.setup ?? existing.endpoint.setup),
-            teamsApp: input.teamsApp,
+            teamsApp: {
+              ...input.teamsApp,
+              version: nextVersion,
+            },
           };
         }
         if (input.allowDirectMessages !== undefined)

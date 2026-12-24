@@ -8,6 +8,10 @@ import { Button } from "@/components/ui/button";
 import { SetupWizardFooter } from "@/components/SetupWizard";
 import { useQueryView } from "@/components/QueryView";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import {
+  chatEndpointSetupPrincipalsQuery,
+  chatEndpointSetupResumeQuery,
+} from "@/lib/chat-endpoint-setup-query";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
@@ -45,19 +49,26 @@ export function MicrosoftTeamsIdentityStep({
     queryFn: healthApi.get,
   });
   const healthView = useQueryView(health);
-  const identities = useQuery({
-    queryKey: queryKeys.chatEndpoints.principals(endpointId),
-    queryFn: () => chatEndpointsApi.listPrincipals(endpointId),
-    refetchInterval: 1_500,
-  });
+  const local = health.data?.deploymentMode === "local_trusted";
+  const userId = local ? "local-board" : session.data?.user.id;
+  const userLabel = local
+    ? "Local Board"
+    : session.data?.user.name || session.data?.user.email;
+
+  const identities = useQuery(
+    chatEndpointSetupPrincipalsQuery(endpointId, {
+      currentUserId: userId,
+      pollWhileUnlinked: true,
+    }),
+  );
   const identitiesView = useQueryView(identities);
 
-  const endpointPoll = useQuery({
-    queryKey: ["chat-endpoint-teams-webhook-verification", endpointId],
-    queryFn: () => chatEndpointsApi.get(endpointId),
-    enabled: !endpoint.setup?.webhookVerifiedAt,
-    refetchInterval: 1_500,
-  });
+  const endpointPoll = useQuery(
+    chatEndpointSetupResumeQuery(endpointId, {
+      enabled: !endpoint.setup?.webhookVerifiedAt,
+      pollUntilWebhookVerified: !endpoint.setup?.webhookVerifiedAt,
+    }),
+  );
 
   useEffect(() => {
     if (
@@ -67,12 +78,6 @@ export function MicrosoftTeamsIdentityStep({
       onEndpointSaved?.(endpointPoll.data);
     }
   }, [endpoint.setup?.webhookVerifiedAt, endpointPoll.data, onEndpointSaved]);
-
-  const local = health.data?.deploymentMode === "local_trusted";
-  const userId = local ? "local-board" : session.data?.user.id;
-  const userLabel = local
-    ? "Local Board"
-    : session.data?.user.name || session.data?.user.email;
 
   const allIdentities = identities.data ?? [];
   const linkedToMe = allIdentities.some(

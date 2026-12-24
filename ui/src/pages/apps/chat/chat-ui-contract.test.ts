@@ -7,7 +7,7 @@ function source(relativePath: string) {
 
 describe("chat connector UI contract", () => {
   it("describes the close command as a conversation control rather than a task status change", () => {
-    const manifestSource = source("../../../../../packages/shared/src/validators/chat-channels.ts");
+    const manifestSource = source("../../../../../packages/shared/src/microsoft-teams-app-manifest.ts");
     expect(manifestSource).toContain("Close the active chat conversation");
     expect(manifestSource).not.toContain("Close the active Paperclip task");
   });
@@ -122,6 +122,7 @@ describe("chat connector UI contract", () => {
     const setup = [
       source("./ChatEndpointSetup.tsx"),
       source("./microsoft-teams/MicrosoftTeamsSetup.tsx"),
+      source("./microsoft-teams/MicrosoftTeamsCredentialsStep.tsx"),
     ].join("\n");
     for (const reconnectCopy of [
       "does not reinstall the app or change its workspace or channel membership",
@@ -150,9 +151,12 @@ describe("chat connector UI contract", () => {
     const setup = [
       source("./ChatEndpointSetup.tsx"),
       source("./microsoft-teams/MicrosoftTeamsSetup.tsx"),
+      source("./microsoft-teams/MicrosoftTeamsCredentialsStep.tsx"),
       source("./microsoft-teams/MicrosoftTeamsPackageStep.tsx"),
       source("./microsoft-teams/MicrosoftTeamsIdentityStep.tsx"),
+      source("./microsoft-teams/MicrosoftTeamsTryStep.tsx"),
       source("./microsoft-teams/setup-state.ts"),
+      source("../../../../../packages/shared/src/microsoft-teams-app-manifest.ts"),
       source("../../../../../packages/shared/src/validators/chat-channels.ts"),
     ].join("\n");
     for (const credential of [

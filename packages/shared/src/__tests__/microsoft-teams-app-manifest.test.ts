@@ -2,15 +2,18 @@ import { describe, expect, it } from "vitest";
 import {
   MICROSOFT_TEAMS_APP_RSC_PERMISSIONS,
   buildMicrosoftTeamsAppManifest,
+  bumpMicrosoftTeamsAppVersion,
+  compareMicrosoftTeamsAppVersions,
   createChatEndpointSchema,
   defaultMicrosoftTeamsAppConfiguration,
   microsoftTeamsAppConfigurationSchema,
+  parseMicrosoftTeamsPublicHttpsEndpoint,
 } from "../index.js";
 
 describe("Microsoft Teams app manifest builder and schemas", () => {
   const clientId = "11111111-2222-4333-8444-555555555555";
 
-  it("derives bounded default app metadata disclosing RSC message scope", () => {
+  it("derives bounded default app metadata disclosing RSC channel metadata and message scope", () => {
     const config = defaultMicrosoftTeamsAppConfiguration(
       "Extraordinarily Long Release Coordinator Agent Name",
     );
@@ -19,7 +22,31 @@ describe("Microsoft Teams app manifest builder and schemas", () => {
     expect(config.shortDescription.length).toBeLessThanOrEqual(80);
     expect(config.fullDescription.length).toBeLessThanOrEqual(4000);
     expect(config.fullDescription).toContain("resource-specific permissions");
+    expect(config.fullDescription).toContain("channel metadata");
+    expect(config.version).toBe("1.0.0");
+    expect(bumpMicrosoftTeamsAppVersion(config.version)).toBe("1.0.1");
+    expect(compareMicrosoftTeamsAppVersions("1.0.2", "1.0.1")).toBeGreaterThan(0);
     expect(microsoftTeamsAppConfigurationSchema.parse(config)).toEqual(config);
+  });
+
+  it("validates public HTTPS endpoints uniformly across server and UI", () => {
+    expect(
+      parseMicrosoftTeamsPublicHttpsEndpoint(
+        "https://paperclip.customer.example/api/chat-webhooks/abc/microsoft-teams",
+      ),
+    ).toEqual({
+      origin: "https://paperclip.customer.example",
+      host: "paperclip.customer.example",
+    });
+    expect(
+      parseMicrosoftTeamsPublicHttpsEndpoint("https://localhost:3100/api"),
+    ).toBeNull();
+    expect(
+      parseMicrosoftTeamsPublicHttpsEndpoint("https://192.168.1.50/api"),
+    ).toBeNull();
+    expect(
+      parseMicrosoftTeamsPublicHttpsEndpoint("https://devbox.local/api"),
+    ).toBeNull();
   });
 
   it("builds a complete Teams v1.17 manifest with RSC permissions and commands", () => {

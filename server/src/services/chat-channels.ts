@@ -1057,12 +1057,13 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     getPublicBaseUrl,
   });
   const {
-    stampMicrosoftTeamsWebhookVerified,
-    tryHandleMicrosoftTeamsConnectCommand,
+    recordAuthenticatedMicrosoftTeamsWebhook,
+    handleAuthenticatedMicrosoftTeamsSdkMessage,
   } = createMicrosoftTeamsCommands(db, {
     stageProviderEffect,
     scheduleProviderEffect,
     ensurePrincipal,
+    ensureResource,
     runtimeCallbackEndpoint,
     recordCurrentMicrosoftTeamsRoute,
     getPublicBaseUrl,
@@ -3100,23 +3101,13 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     if (event.provider === "microsoft-teams" && runtimeContext) {
       const record = await runtimeCallbackRecord(event.endpointId, runtimeContext, ["verifying", "active"]);
       if (
-        record &&
-        (!runtimeContext.endpointRuntime ||
-          runtimeContext.endpointRuntime.acceptsProviderScope(event.message.raw))
+        await handleAuthenticatedMicrosoftTeamsSdkMessage({
+          record,
+          event,
+          runtimeContext,
+        })
       ) {
-        if (!record.endpoint.setup.webhookVerifiedAt) {
-          await stampMicrosoftTeamsWebhookVerified(record.endpoint.id);
-        }
-        if (
-          await tryHandleMicrosoftTeamsConnectCommand({
-            endpoint: record.endpoint,
-            assignedAgentName: record.assignedAgentName,
-            event,
-            runtimeContext,
-          })
-        ) {
-          return;
-        }
+        return;
       }
     }
     return receiveSdkMessages(event, runtimeContext, messageOptions);
@@ -3529,14 +3520,12 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         )
         .catch(() => undefined);
     }
-    if (
-      provider === "microsoft-teams" &&
-      response.ok &&
-      lifecyclePayload !== null &&
-      endpointRuntime.acceptsProviderScope(lifecyclePayload) &&
-      !endpoint.setup.webhookVerifiedAt
-    ) {
-      await stampMicrosoftTeamsWebhookVerified(endpoint.id);
+    if (provider === "microsoft-teams" && response.ok) {
+      await recordAuthenticatedMicrosoftTeamsWebhook({
+        endpoint,
+        payload: lifecyclePayload,
+        endpointRuntime,
+      });
     }
     if (response.ok && provider !== "telegram") {
       const lifecycle = githubInspection
