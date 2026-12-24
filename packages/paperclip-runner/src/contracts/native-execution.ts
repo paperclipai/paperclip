@@ -112,6 +112,13 @@ export interface NativeAzureFoundryProfileSnapshot {
   companyContextInstructions?: string;
 }
 
+export interface NativeAzureFoundryTurnInput {
+  /** Clean user-turn input when starting a fresh Foundry session (or after a pre-Turn-1 restart with zero completed remote turns). */
+  fresh: string;
+  /** Clean user-turn input when resuming an existing Foundry session that already holds earlier turn history. */
+  resumed: string;
+}
+
 export type NativeAcpxAgent = keyof typeof QUALIFIED_ACPX_PROFILE_DATA;
 
 function isNativeAcpxAgent(value: unknown): value is NativeAcpxAgent {
@@ -282,6 +289,8 @@ export interface NativeExecutionInputV5 extends Omit<NativeExecutionInputV4, "sc
   schema: typeof NATIVE_EXECUTION_INPUT_SCHEMA;
   provider: NativeProviderConfigV5;
   completionSources?: NativeCompletionSources;
+  /** Structured clean turn input for Microsoft Foundry remote agents, built from typed server wake/task state. */
+  foundryTurnInput?: NativeAzureFoundryTurnInput;
 }
 
 export interface NativeExecutionInputV6 extends Omit<NativeExecutionInputV5, "schema" | "provider" | "workspace" | "session"> {
@@ -348,6 +357,11 @@ export interface NativeModelEnvelopeV3 extends Omit<NativeModelEnvelopeV2, "sche
    * holds rendered wake and task context). The swarm route sends only this.
    */
   swarmRequest?: string;
+  /**
+   * Clean turn input for Microsoft Foundry remote agents, built directly from
+   * structured server wake/task state rather than reverse-parsed from `task.prompt`.
+   */
+  foundryTurnInput?: NativeAzureFoundryTurnInput;
   schema: typeof NATIVE_MODEL_ENVELOPE_SCHEMA;
   task: Pick<NativeExecutionInputV2["task"], "identifier" | "title" | "prompt" | "workMode"> & {
     description?: string | null;
@@ -487,7 +501,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     ...(isV2 ? ["executionMode", "planningContext"] : []),
     ...(isV3 ? ["runtimeContext"] : []),
     ...(isV4 ? ["continuationPrompt", "resumedTaskPrompt", "initialCommunicationGuidance"] : []),
-    ...(isV5 ? ["completionSources"] : []),
+    ...(isV5 ? ["completionSources", "foundryTurnInput"] : []),
     ...(isV7 ? ["homeMode"] : []),
   ], "input");
   if (!isV2 && input.schema !== NATIVE_EXECUTION_INPUT_SCHEMA_V1) {
@@ -1041,17 +1055,32 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     ...withPermissions, schema: NATIVE_EXECUTION_INPUT_SCHEMA_V10, homeMode: input.homeMode as NativeHomeMode,
     provider: parsedProvider as NativeProviderConfigV10,
     ...(input.completionSources !== undefined ? { completionSources: parseCompletionSources(input.completionSources) } : {}),
+    ...(input.foundryTurnInput !== undefined ? { foundryTurnInput: parseFoundryTurnInput(input.foundryTurnInput, parsedProvider.kind) } : {}),
   };
   if (isV9) return {
     ...withPermissions, schema: NATIVE_EXECUTION_INPUT_SCHEMA_V9, homeMode: input.homeMode as NativeHomeMode,
     provider: parsedProvider as NativeProviderConfigV9,
     ...(input.completionSources !== undefined ? { completionSources: parseCompletionSources(input.completionSources) } : {}),
+    ...(input.foundryTurnInput !== undefined ? { foundryTurnInput: parseFoundryTurnInput(input.foundryTurnInput, parsedProvider.kind) } : {}),
   };
   return {
     ...withPermissions,
     ...(isV7 ? { schema: NATIVE_EXECUTION_INPUT_SCHEMA_V7, homeMode: input.homeMode as NativeHomeMode } : { schema: NATIVE_EXECUTION_INPUT_SCHEMA }),
     provider: parsedProvider as NativeProviderConfigV5,
     ...(input.completionSources !== undefined ? { completionSources: parseCompletionSources(input.completionSources) } : {}),
+    ...(input.foundryTurnInput !== undefined ? { foundryTurnInput: parseFoundryTurnInput(input.foundryTurnInput, parsedProvider.kind) } : {}),
+  };
+}
+
+function parseFoundryTurnInput(value: unknown, providerKind: string): NativeAzureFoundryTurnInput {
+  if (providerKind !== "azure_foundry") {
+    throw new NativeExecutionInputError("input.foundryTurnInput is valid only for azure_foundry");
+  }
+  const raw = record(value, "input.foundryTurnInput");
+  exactKeys(raw, ["fresh", "resumed"], "input.foundryTurnInput");
+  return {
+    fresh: text(raw.fresh, "input.foundryTurnInput.fresh"),
+    resumed: text(raw.resumed, "input.foundryTurnInput.resumed"),
   };
 }
 
@@ -1141,6 +1170,8 @@ export function buildNativeModelEnvelope(input: NativeExecutionInput, options?: 
       },
       ...(input.provider.kind === "acpx" && "swarmRequest" in input.provider && input.provider.swarmRequest !== undefined
         ? { swarmRequest: input.provider.swarmRequest } : {}),
+      ...(input.provider.kind === "azure_foundry" && "foundryTurnInput" in input && input.foundryTurnInput !== undefined
+        ? { foundryTurnInput: structuredClone(input.foundryTurnInput) } : {}),
       executionMode: input.executionMode,
       planningContext: structuredClone(input.planningContext),
       workspace: input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V6 || input.schema === NATIVE_EXECUTION_INPUT_SCHEMA_V8 || input.provider.kind === "cursor_cloud" || input.provider.kind === "claude_managed" || input.provider.kind === "aws_agentcore" || input.provider.kind === "azure_foundry" ? null : { cwd: input.workspace.cwd },

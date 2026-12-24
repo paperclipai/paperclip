@@ -3505,6 +3505,7 @@ export async function executeNativeSession(
             // Source references cannot resolve after replacing the task prompt.
             modelEnvelope.completionContract = structuredClone(input.completionContract.contract);
             if ("requestedSkills" in modelEnvelope) modelEnvelope.requestedSkills = [];
+            if ("foundryTurnInput" in modelEnvelope) delete modelEnvelope.foundryTurnInput;
             modelEnvelope.task.prompt = [
               "Paperclip semantic-result recovery for a prior completed provider turn.",
               "The prior turn already performed the work and its user-facing final answer is recorded.",
@@ -3524,6 +3525,12 @@ export async function executeNativeSession(
             const supplemental = [attachments, queuedInput].filter(Boolean).join("\n\n");
             if (supplemental && "task" in modelEnvelope) {
               modelEnvelope.task.prompt = `${modelEnvelope.task.prompt}\n\n${supplemental}`;
+              if ("foundryTurnInput" in modelEnvelope && modelEnvelope.foundryTurnInput) {
+                modelEnvelope.foundryTurnInput = {
+                  fresh: `${modelEnvelope.foundryTurnInput.fresh}\n\n${supplemental}`,
+                  resumed: `${modelEnvelope.foundryTurnInput.resumed}\n\n${supplemental}`,
+                };
+              }
             } else if (supplemental && "events" in modelEnvelope) {
               modelEnvelope.events = `${modelEnvelope.events}\n\n${supplemental}`;
             }

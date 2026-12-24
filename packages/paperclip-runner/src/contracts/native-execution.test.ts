@@ -1022,4 +1022,44 @@ describe("Grok effort input v10", () => {
     expect(() => parseNativeExecutionInput({ ...current, provider: { ...current.provider, grokEffort: "ultra" } })).toThrow("Grok effort");
     expect(() => parseNativeExecutionInput({ ...current, provider: { ...current.provider, agent: "codex", profile: QUALIFIED_ACPX_PROFILES.codex, grokEffort: "high" } })).toThrow("Grok effort");
   });
+
+  it("projects structured foundryTurnInput onto NativeModelEnvelopeV3 only for azure_foundry", () => {
+    const { homeMode: _homeMode, ...historical } = current;
+    const foundryInput = parseNativeExecutionInput({
+      ...historical,
+      schema: NATIVE_EXECUTION_INPUT_SCHEMA,
+      session: { ...current.session, driverKind: "azure_foundry_agent_api" },
+      provider: {
+        kind: "azure_foundry",
+        model: null,
+        azureFoundryProfile: {
+          profileId: "foundry-1",
+          connectionId: "conn-1",
+          projectEndpoint: "https://example.services.ai.azure.com/api/projects/demo",
+          agentName: "analyst",
+          protocol: "responses",
+          enablePaperclipMcp: false,
+        },
+        maxEstimatedSessionCostUsd: 5,
+      },
+      foundryTurnInput: {
+        fresh: "Safe task\n\nPlease use this outline:\n# Findings\nInclude rollout risks.",
+        resumed: "Please use this outline:\n# Findings\nInclude rollout risks.",
+      },
+    });
+    const envelope = buildNativeModelEnvelope(foundryInput);
+    expect(envelope).toMatchObject({
+      schema: "paperclip.native-model-envelope.v3",
+      foundryTurnInput: {
+        fresh: "Safe task\n\nPlease use this outline:\n# Findings\nInclude rollout risks.",
+        resumed: "Please use this outline:\n# Findings\nInclude rollout risks.",
+      },
+    });
+    expect(() =>
+      parseNativeExecutionInput({
+        ...current,
+        foundryTurnInput: { fresh: "a", resumed: "b" },
+      }),
+    ).toThrow("valid only for azure_foundry");
+  });
 });
