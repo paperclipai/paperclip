@@ -44,6 +44,7 @@ import { initializeRunIdentity } from "../../services/run-identity.js";
 import { issueService } from "../../services/issues.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
 import { enqueueSafeNativeChatProgress } from "../../services/chat-run-publications.js";
+import { projectSafeChatPublication } from "../../services/chat-publication-projection.js";
 import { issueThreadInteractionService } from "../../services/issue-thread-interactions.js";
 import { slackBoardReplyBindings } from "../../services/slack-board-messages.js";
 import { authorizeTeamsBoardPublication } from "../../services/chat-channels/microsoft-teams/board-authority.js";
@@ -649,6 +650,62 @@ describeEmbeddedPostgres("chat channels: teams runtime parity and board sync", (
     expect(teamsTransport.posts).toHaveLength(1);
     expect(teamsTransport.edits).toHaveLength(1);
     expect(teamsTransport.edits[0]?.threadId).toBe(thread.thread.id);
+
+    // Even if an earlier native-progress row shares that providerMessageId in
+    // chat_publications, once the first interaction owns chat_message_links a
+    // second interaction from the same run must post separately rather than
+    // overwriting the first pending card!
+    const firstMessageId = (
+      await readChatPublicationsByEndpointId(endpoint.id)
+    ).find((row) => row.providerMessageId)?.providerMessageId;
+    expect(firstMessageId).toBeTruthy();
+    await db.insert(chatPublications).values({
+      companyId: fixture.companyId,
+      endpointId: endpoint.id,
+      conversationId: conversation.id,
+      issueId: conversation.issueId,
+      idempotencyKey: `run:${run!.id}:working:${endpoint.id}:native:historical`,
+      payload: projectSafeChatPublication({
+        classification: "external",
+        source: "safe_milestone",
+        progressState: "working",
+        text: "Maya is checking staging…",
+      }),
+      state: "published",
+      providerMessageId: firstMessageId!,
+      publishedAt: new Date(),
+    });
+    const firstInteractionPub = (
+      await readChatPublicationsByEndpointId(endpoint.id)
+    ).find((row) => row.idempotencyKey.startsWith("interaction:"));
+    expect(firstInteractionPub?.providerMessageId).toBe(firstMessageId);
+
+    await issueThreadInteractionService(db).create(
+      { id: conversation.issueId, companyId: fixture.companyId },
+      {
+        kind: "request_confirmation",
+        sourceRunId: run!.id,
+        title: "Notify release channel?",
+        payload: {
+          version: 1,
+          prompt: "Confirm release channel notification",
+        },
+      },
+      {
+        agentId: fixture.assignedAgentId,
+        runId: run!.id,
+      },
+    );
+    await service.processPendingPublications();
+    // Second interaction posted as a separate message with its own distinct providerMessageId!
+    expect(teamsTransport.posts).toHaveLength(2);
+    const interactionPubs = (
+      await readChatPublicationsByEndpointId(endpoint.id)
+    ).filter((row) => row.idempotencyKey.startsWith("interaction:"));
+    expect(interactionPubs).toHaveLength(2);
+    expect(
+      new Set(interactionPubs.map((row) => row.providerMessageId)).size,
+    ).toBe(2);
   });
 
   it("T2 + W2-1: mirrors Board comments and explicit sends to Teams with user attribution, routes agent replies back, recovers scheduler outages, and passes idle-history-proof", async () => {

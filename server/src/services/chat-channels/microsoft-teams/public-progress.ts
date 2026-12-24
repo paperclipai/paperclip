@@ -25,9 +25,27 @@ export async function nativeProgressOrTeamsFastResponseToReplace(
   sourceRunId: string,
   provider: string | null | undefined,
 ): Promise<string | null> {
+  // Only replace a native-progress row that still owns the current outbound
+  // chat_message_links entry. Once a first question/confirmation card or answer
+  // replaces that message, later questions from the same run must post
+  // separately instead of overwriting the earlier pending card.
   const nativeProgressProviderMessageId = await db
     .select({ providerMessageId: chatPublications.providerMessageId })
     .from(chatPublications)
+    .innerJoin(
+      chatMessageLinks,
+      and(
+        eq(chatMessageLinks.publicationId, chatPublications.id),
+        eq(chatMessageLinks.companyId, publication.companyId),
+        eq(chatMessageLinks.endpointId, publication.endpointId),
+        eq(chatMessageLinks.conversationId, publication.conversationId),
+        eq(chatMessageLinks.direction, "outbound"),
+        eq(
+          chatMessageLinks.providerMessageId,
+          chatPublications.providerMessageId,
+        ),
+      ),
+    )
     .where(
       and(
         eq(chatPublications.companyId, publication.companyId),
