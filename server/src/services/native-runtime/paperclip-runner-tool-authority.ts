@@ -85,6 +85,7 @@ import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunner
 import { assertAssignableAgent } from "../agent-assignability.js";
 import { approvalReadSqlCondition, canActorReadApproval, authorizationService, authorizationServiceWithRetainedRows, issueReadPrivacySelection, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
+import { issueWithinResolvedLowTrustBoundary } from "../low-trust-runtime-containment.js";
 import { normalizeIssueExecutionPolicy, redactIssueMonitorExternalRef } from "../issue-execution-policy.js";
 import { buildLowTrustSourceTrust, isLowTrustQuarantined, isPositivelyLowTrustReaderForIssue, LOW_TRUST_QUARANTINED_BODY, redactQuarantinedBodyForHigherTrust, resolveActorSourceTrustForIssue, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { handoffPlanContext } from "./handoff-plan-context.js";
@@ -4046,8 +4047,11 @@ export class PaperclipRunnerToolAuthority {
       const taskTrust = resolveCoreTrustPreset(taskSources);
       const runTrust = resolveCoreTrustPreset({ ...taskSources,
         run: { companyId: this.binding.companyId, executionPolicy: context.run.contextSnapshot?.executionPolicy } });
+      // The woken run carries no human request, so only a task the boundary
+      // itself covers may wake. A human-directed exception would fail setup.
       const wakeKeepsTrust = taskTrust.kind === "low_trust_review" && runTrust.kind === "low_trust_review"
-        && canonicalJson(taskTrust.boundary) === canonicalJson(runTrust.boundary);
+        && canonicalJson(taskTrust.boundary) === canonicalJson(runTrust.boundary)
+        && await issueWithinResolvedLowTrustBoundary({ db: tx, boundary: taskTrust.boundary, issue: target });
       await assertCanManageIssueMonitor(access, { actor }, target.companyId, target.assigneeAgentId, true,
         wakeKeepsTrust ? { monitor: input.monitor, existing: normalizeIssueExecutionPolicy(target.executionPolicy)?.monitor ?? null } : undefined);
       if (target.assigneeAgentId !== this.binding.agentId || target.assigneeUserId ||

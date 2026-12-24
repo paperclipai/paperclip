@@ -32,7 +32,8 @@ async function issueIdIsDescendantOf(db: Db, issueId: string, rootIssueId: strin
   return false;
 }
 
-async function workspaceIssueWithinLowTrustBoundary(input: {
+/** Whether the boundary itself covers the task, without any human-directed exception. */
+export async function issueWithinResolvedLowTrustBoundary(input: {
   db?: Db;
   boundary: Extract<TrustPresetResolution, { kind: "low_trust_review" }>["boundary"];
   issue: { companyId: string; id?: string | null; projectId?: string | null };
@@ -105,7 +106,7 @@ export async function assertLowTrustWorkspaceIsolation(input: {
     !input.issue ||
     !(input.resolution.humanDirectedIssueId && input.issue.companyId === input.resolution.boundary.companyId &&
       input.issue.id === input.resolution.humanDirectedIssueId) &&
-    !(await workspaceIssueWithinLowTrustBoundary({
+    !(await issueWithinResolvedLowTrustBoundary({
       db: input.db,
       boundary: input.resolution.boundary,
       issue: input.issue,

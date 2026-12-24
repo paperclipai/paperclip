@@ -450,6 +450,45 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     expect(retained.trustPreset).toMatchObject({ kind: "low_trust_review", boundary: { rootIssueId: issueId } });
   });
 
+  it("refuses a low-trust self-wake on a human-directed task outside the boundary", async () => {
+    // A board user directed a projectless task to a reviewer whose boundary
+    // covers only one project. The directed run may work the exact task, but a
+    // system monitor wake carries no human request, so its run would fail setup.
+    const { companyId, issueId, agentId } = await seedFixture();
+    const runId = randomUUID();
+    const boundaryProjectId = randomUUID();
+    const permissions = { trustPreset: "low_trust_review", authorizationPolicy: { trustPreset: "low_trust_review",
+      trustBoundary: { mode: "low_trust_review", companyId, projectIds: [boundaryProjectId] } } };
+    await db.update(agents).set({ permissions }).where(eq(agents.id, agentId));
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId,
+      runtimeMode: "native", status: "running", contextSnapshot: { issueId } });
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", reason: "issue_commented",
+      status: "claimed", runId, requestedByActorType: "user", requestedByActorId: "board-user",
+      payload: { issueId, _paperclipWakeContext: { source: "issue.comment" } } });
+    await db.update(issues).set({ executionRunId: runId, executionPolicy: null, executionState: null,
+      visibility: "private", privacyRootIssueId: issueId,
+      monitorNextCheckAt: null, monitorNotes: null, monitorScheduledBy: null }).where(eq(issues.id, issueId));
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, issueId, agentId, runId });
+    const monitor = { nextCheckAt: new Date(Date.now() + 60_000).toISOString(), notes: "Check CI again." };
+    try {
+      await expect(authority.execute({ tool: "set_task_monitor", callId: randomUUID(),
+        arguments: { idempotencyKey: "directed-outside-boundary", monitor } })).rejects.toThrow(/runtime:manage/);
+      const [unchanged] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(unchanged.monitorNextCheckAt).toBeNull();
+      expect(unchanged.executionPolicy).toBeNull();
+
+      // The same reviewer keeps its self-wake once the task is inside its boundary.
+      await db.update(agents).set({ permissions: { ...permissions, authorizationPolicy: { ...permissions.authorizationPolicy,
+        trustBoundary: { ...permissions.authorizationPolicy.trustBoundary, issueIds: [issueId] } } } })
+        .where(eq(agents.id, agentId));
+      await expect(authority.execute({ tool: "set_task_monitor", callId: randomUUID(),
+        arguments: { idempotencyKey: "inside-boundary", monitor } })).resolves.toMatchObject({ monitor: { status: "scheduled" } });
+    } finally {
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    }
+  });
+
   it.each(["replaced", "cleared", "reassigned", "completed"] as const)("fences a monitor %s after claim but before wake admission", async (change) => {
     const { companyId, issueId, agentId } = await seedFixture();
     const replacementAt = new Date("2026-04-11T13:30:00.000Z");

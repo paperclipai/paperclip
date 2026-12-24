@@ -115,7 +115,10 @@ instructions. Legacy board assignment requests remain valid through their existi
 assignment source, reason, and human requester, without trusting old plugin human
 attribution. A board backlog assignment is retained as a completed assignment
 request with no run, so it authorizes the later system launch without starting
-work prematurely. No separate permission table or client-supplied human identity is needed. Responsible-user
+work prematurely. A board member's own Retry of the task is recorded as a Retry
+request with that member as requester, so it authorizes the retried run.
+Automatic restart and provider-limit retries, and Retries an agent requests
+through a Retry grant, do not count. No separate permission table or client-supplied human identity is needed. Responsible-user
 attribution, external connector sender attribution, and agent claims do not qualify.
 
 At dispatch and API authorization, Paperclip checks the live run and current
@@ -162,6 +165,9 @@ runtime boundary:
 - that self-wake is allowed only when the agent, project and task policies
   alone resolve the same low-trust boundary as the run, so the woken run keeps
   the same limits; a boundary carried only by the run snapshot is denied
+- the task must be inside that boundary itself: a task reachable only as
+  human-directed work cannot schedule a self-wake, because the woken run carries
+  no human request and would fail its setup check
 - the assignee cannot clear or replace a monitor it does not own: a
   board-scheduled, recovery, escalation or provider-quota monitor still needs
   `runtime:manage`
