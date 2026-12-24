@@ -186,6 +186,7 @@
     "server/src/__tests__/chat-channels/board-and-shared-core.integration.test.ts": 45011,
     "server/src/__tests__/chat-channels/discord-command-registration.integration.test.ts": 12500,
     "server/src/__tests__/chat-channels/discord-gateway-lease.integration.test.ts": 7200,
+    "server/src/__tests__/chat-channels/discord-gateway-shutdown-lease.integration.test.ts": 1200,
     "server/src/__tests__/chat-channels/discord-modals-and-publications.integration.test.ts": 6507,
     "server/src/__tests__/chat-channels/discord-setup-and-commands.integration.test.ts": 72200,
     "server/src/__tests__/chat-channels/github-lifecycle-and-revocation.integration.test.ts": 17500,
