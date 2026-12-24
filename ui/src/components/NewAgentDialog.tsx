@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useAzureFoundryEnabled } from "@/hooks/useAzureFoundryEnabled";
 import { useCompany } from "../context/CompanyContext";
 import { ExternalAgentInviteDialog } from "./new-agent/ExternalAgentInviteDialog";
 import { HireFromFoundryDialog } from "./foundry/HireFromFoundryDialog";
@@ -28,9 +29,10 @@ function NewAgentDialogContent({
   onClose: () => void;
 }) {
   const navigate = useNavigate();
+  const { enabled: azureFoundryEnabled } = useAzureFoundryEnabled();
   const [invite, setInvite] = useState(false);
   const [hireFoundry, setHireFoundry] = useState(false);
-  if (hireFoundry && companyId) {
+  if (hireFoundry && azureFoundryEnabled && companyId) {
     return (
       <HireFromFoundryDialog
         open
@@ -58,7 +60,7 @@ function NewAgentDialogContent({
       open
       onClose={onClose}
       onInvite={companyId ? () => setInvite(true) : undefined}
-      onHireFoundry={companyId ? () => setHireFoundry(true) : undefined}
+      onHireFoundry={companyId && azureFoundryEnabled ? () => setHireFoundry(true) : undefined}
       onComplete={(agent) => {
         onClose();
         navigate(`${agentUrl(agent)}/runtime`);

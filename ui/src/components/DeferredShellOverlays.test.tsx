@@ -56,6 +56,16 @@ vi.mock("@/hooks/useCloudTrialStatus", () => ({
   useCloudTrialStatus: () => mocks.cloudTrialStatus,
 }));
 
+vi.mock("@/plugins/slots", () => ({
+  usePluginSlots: () => ({
+    slots: [],
+    isLoading: false,
+    hasDiscoveryFailure: false,
+    errorMessage: null,
+  }),
+  PluginSlotMount: () => null,
+}));
+
 vi.mock("./CommandPalette", () => ({
   CommandPalette: ({ initialOpen, onMounted }: { initialOpen?: boolean; onMounted?: () => void }) => {
     mocks.commandPaletteMount(initialOpen);

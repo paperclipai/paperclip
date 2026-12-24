@@ -1630,6 +1630,10 @@ function grokRunnerAgent(id: string): Agent {
   };
 }
 
+function museRunnerAgent(id: string): Agent {
+  return { ...grokRunnerAgent(id), name: "Muse", urlKey: "my-muse", adapterConfig: { provider: "muse" } };
+}
+
 function nativePlanRun(id: string): NonNullable<ComponentProps<typeof TaskChatThread>["activeRun"]> {
   return {
     id: id,
@@ -2121,6 +2125,46 @@ describe("TaskChatThread runtime transcript selection", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("offers Muse connection links for queued personal chats and delayed pickup", async () => {
+    const run = nativeRunningRun();
+    const muse = museRunnerAgent(run.agentId);
+    const props = { comments: [], onAdd: async () => {}, issueStatus: "in_progress", conversationMode: true,
+      agentMap: new Map([[muse.id, muse]]) };
+    const connectionLink = () => container.querySelector<HTMLAnchorElement>('a[href="/agents/my-muse/runtime"]');
+    const reviewLink = () => container.querySelector<HTMLAnchorElement>('a[href="https://muse.ai"]');
+    vi.useFakeTimers();
+    try {
+      renderThread({ ...props, activeRun: { ...run, status: "queued", startedAt: null,
+        createdAt: new Date(Date.now() - QUEUED_START_GRACE_MS - 1).toISOString() } });
+      expect(container.textContent).toContain("Paperclip queued your message. No need to resend it.");
+      expect(connectionLink()?.textContent).toBe("View Muse connection");
+      expect(reviewLink()).toBeNull();
+
+      const execution: ExecutionProjection = { phase: "waiting_for_provider", label: "Waiting for Muse", cause: null,
+        canStop: true, lastConfirmedActivityAt: new Date(Date.now() - QUEUED_START_GRACE_MS + 1_000).toISOString(),
+        retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null, nextAction: null,
+        permittedActions: [], predecessorRunId: null, successorRunId: null };
+      renderThread({ ...props, conversationMode: false, activeRun: { ...run, execution } });
+      expect(connectionLink()).toBeNull();
+      expect(reviewLink()).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_100); });
+      expect(container.textContent).not.toContain("Paperclip queued your message");
+      expect(connectionLink()?.textContent).toBe("View Muse connection");
+      expect(reviewLink()?.rel).toContain("noreferrer");
+      expect(container.textContent).toContain("Muse has not accepted this assignment yet. Check Muse’s main chat for a request or safety notice.");
+      renderThread({ ...props, activeRun: { ...run, execution } });
+      expect(reviewLink()?.textContent).toBe("Muse’s main chat");
+      renderThread({ ...props, activeRun: { ...run, execution: { ...execution, phase: "working", label: "Working" } } });
+      expect(reviewLink()).toBeNull();
+      expect(connectionLink()).toBeNull();
+      renderThread({ ...props, activeRun: { ...run, execution }, agentMap: new Map([[muse.id, {
+        ...muse, runtimeConfig: { aiConnection: { mode: "router", connectionId: "00000000-0000-4000-8000-000000000001" } },
+      }]]) });
+      expect(connectionLink()).toBeNull();
+      expect(reviewLink()).toBeNull();
+    } finally { vi.useRealTimers(); }
   });
 
   it.each(["echo", "different answer", "yielded wait"] as const)("keeps a saved Grok comment visible with %s", (mode) => {
@@ -5256,6 +5300,112 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
     rerender();
     expect(body()).toContain("Third action body");
     expect(body()).not.toContain("Second action body");
+  });
+
+  it("disambiguates pending batch queue pills and timeline rows when multiple tool-action approvals share the same tool name or metadata", async () => {
+    const { pendingToolActionWriteInteraction } = await import("@/fixtures/issueThreadInteractionFixtures");
+    const makeToolReply = (
+      id: string,
+      appDisplayName: string,
+      toolDisplayName: string,
+      previewMarkdown: string,
+      createdAt: string,
+    ): IssueThreadInteraction => ({
+      ...pendingToolActionWriteInteraction,
+      id,
+      title: "Approve tool action",
+      createdAt: new Date(createdAt),
+      updatedAt: new Date(createdAt),
+      payload: {
+        ...pendingToolActionWriteInteraction.payload,
+        toolAction: {
+          ...pendingToolActionWriteInteraction.payload.toolAction!,
+          actionRequestId: `req-${id}`,
+          invocationId: `inv-${id}`,
+          appDisplayName,
+          toolDisplayName,
+          risk: "destructive",
+          previewMarkdown,
+        },
+      },
+    });
+    const joshua = makeToolReply(
+      "plain-1",
+      "Plain Customer Support",
+      "replyToCustomerSupportThread",
+      "replyToCustomerSupportThread. This can permanently change or remove data.\n\n**Markdown Content:**\n\nHi Joshua,\n\nSorry you ran into this bug — we merged #26155.",
+      "2026-08-23T10:05:00Z",
+    );
+    const kareem = makeToolReply(
+      "plain-2",
+      "Plain Customer Support",
+      "replyToCustomerSupportThread",
+      "replyToCustomerSupportThread. This can permanently change or remove data. · **Subject:** Re: Hermes Gateway\n\n**Markdown Content:**\n\nHi Kareem,\n\nThanks for reporting this.",
+      "2026-08-23T10:04:00Z",
+    );
+    const slackSupportOne = makeToolReply(
+      "slack-1",
+      "Slack",
+      "postMessage",
+      "postMessage. This can permanently change or remove data. · **Channel:** #customer-support\n\n**Text:**\n\nDeploy v2.4.1 completed cleanly.",
+      "2026-08-23T10:03:00Z",
+    );
+    const slackSupportTwo = makeToolReply(
+      "slack-2",
+      "Slack",
+      "postMessage",
+      "postMessage. This can permanently change or remove data. · **Channel:** #customer-support\n\n**Text:**\n\nRollback playbook verified on staging.",
+      "2026-08-23T10:02:00Z",
+    );
+    const slackIncidents = makeToolReply(
+      "slack-3",
+      "Slack",
+      "postMessage",
+      "postMessage. This can permanently change or remove data. · **Channel:** #incidents\n\n**Text:**\n\nAll green after canary check.",
+      "2026-08-23T10:01:00Z",
+    );
+
+    render(
+      <TaskChatThread
+        {...props}
+        comments={[]}
+        interactions={[joshua, kareem, slackSupportOne, slackSupportTwo, slackIncidents]}
+        onAcceptInteraction={vi.fn()}
+        onRejectInteraction={vi.fn()}
+      />,
+    );
+
+    const queue = takeover()?.querySelector('[data-testid="task-chat-composer-pending-queue"]');
+    expect(queue).not.toBeNull();
+    const queueButtonEls = Array.from(queue!.querySelectorAll("button"));
+    const queueButtons = queueButtonEls.map((btn) => btn.textContent ?? "");
+    const queueDetails = Array.from(queue!.querySelectorAll('[data-testid="pending-queue-item-detail"]')).map(
+      (el) => el.textContent ?? "",
+    );
+    expect(queueButtons).toHaveLength(5);
+    expect(queueDetails).toHaveLength(5);
+    expect(new Set(queueDetails).size).toBe(5);
+
+    // Excerpt leads before the shared long app/tool label so truncation cannot hide it
+    expect(queueButtons[0]!.indexOf("Hi Joshua")).toBeGreaterThan(-1);
+    expect(queueButtons[0]!.indexOf("Hi Joshua")).toBeLessThan(
+      queueButtons[0]!.indexOf("Plain Customer Support"),
+    );
+    expect(queueButtons[1]).toContain("Re: Hermes Gateway");
+
+    // Two Slack posts to the same #customer-support channel fall back to distinguishing body text
+    expect(queueButtons[2]).toContain("Deploy v2.4.1 completed cleanly.");
+    expect(queueButtons[3]).toContain("Rollback playbook verified on staging.");
+    expect(queueButtons[4]).toContain("Channel: #incidents");
+
+    // Timeline rows also render body excerpts even when the first paragraph contains metadata
+    const timelineRows = Array.from(container.querySelectorAll('[data-testid="task-chat-tool-review"]')).map(
+      (el) => el.textContent ?? "",
+    );
+    expect(timelineRows.some((text) => text.includes("Hi Joshua"))).toBe(true);
+    expect(timelineRows.some((text) => text.includes("Hi Kareem"))).toBe(true);
+    expect(timelineRows.some((text) => text.includes("Deploy v2.4.1 completed cleanly."))).toBe(true);
+    expect(timelineRows.some((text) => text.includes("Rollback playbook verified on staging."))).toBe(true);
   });
 
   it.each(["request_confirmation", "request_checkbox_confirmation", "request_item_verdicts", "suggest_tasks"] as const)("keeps dismissed %s in the feed through reload", async kind => {

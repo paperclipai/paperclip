@@ -109,6 +109,7 @@ export interface SkillSourceSettingsRequest {
   revision: number;
   automaticUpdates?: boolean;
   importNewSkills?: boolean;
+  accessScope?: 'company' | 'projects';
   connectionId?: string | null;
   /** Follow this branch/ref, or HEAD for the default branch. Version pins remain intact. */
   trackingRef?: string;

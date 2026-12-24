@@ -2,7 +2,6 @@ import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from
 import { persistRoutineRevision } from "./routine-revision-writes.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyApprovalWork } from "./approval-work-notifications.js";
 import { notifyDecisionTargetIssueRemoval } from "./decision-targets.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -2047,7 +2046,6 @@ export function routineService(
         if (createdIssue) {
           await notifyApprovalWork(txDb, createdIssue.companyId);
           await notifyDecisionTargetIssueRemoval(txDb, createdIssue.id);
-          await notifyStatusCardIssueChange(txDb, createdIssue.companyId);
           await txDb.delete(issues).where(eq(issues.id, createdIssue.id));
         }
         const failureReason = error instanceof Error ? error.message : String(error);
@@ -2110,6 +2108,7 @@ export function routineService(
 
   type RoutineListFilters = {
     projectId?: string | null;
+    allowedProjectIds?: string[];
     query?: string;
     status?: string;
     assigneeAgentId?: string;
@@ -2123,6 +2122,7 @@ export function routineService(
   function buildRoutineListConditions(companyId: string, filters?: RoutineListFilters) {
     const conditions: SQL[] = [eq(routines.companyId, companyId)];
     if (filters?.projectId) conditions.push(eq(routines.projectId, filters.projectId));
+    if (filters?.allowedProjectIds) conditions.push(inArray(routines.projectId, filters.allowedProjectIds));
     if (filters?.query) {
       const terms = [...new Set(filters.query.trim().split(/\s+/).filter(Boolean))];
       for (const term of terms) {

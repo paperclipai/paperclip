@@ -2,10 +2,11 @@ import type { DbTransaction } from "../types.js";
 import { captureRunIdentityWithRetry, runIdentityBrokerFields } from "../../run-identity.js";
 import { and, eq, gte, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { connectionTokenIssuances, companyMemberships, heartbeatRuns, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { connectionTokenIssuances, companyMemberships, heartbeatRuns, toolConnections, toolProfileBindings, toolProfiles } from "@paperclipai/db";
 import type { ConnectionTokenIssuancePath } from "@paperclipai/shared";
 import { forbidden, HttpError } from "../../../errors.js";
 import { narrowestScopeBindings, profileIdsInBindingOrder } from "../../tool-profile-binding-precedence.js";
+import { readCachedToolProfileEntriesByProfileIds } from "../../tool-access-read-cache.js";
 
 import { CONNECTION_TOKEN_MINT_TOOL_NAME, tokenBrokerConfig } from "./configuration.js";
 function asRecord(value: unknown): Record<string, unknown> {
@@ -226,15 +227,11 @@ export function createTokenBrokerAdmission(db: Db, now: () => Date) {
       .filter((profile) => profile.status === "active")
       .map((profile) => profile.id);
     if (activeProfileIds.length === 0) return false;
-    const entries = await db
-      .select()
-      .from(toolProfileEntries)
-      .where(
-        and(
-          eq(toolProfileEntries.companyId, input.companyId),
-          inArray(toolProfileEntries.profileId, activeProfileIds),
-        ),
-      );
+    const entries = await readCachedToolProfileEntriesByProfileIds(
+      db,
+      input.companyId,
+      activeProfileIds,
+    );
     return activeProfileIds.some((profileId) => {
       const profileEntries = entries.filter(
         (entry) => entry.profileId === profileId,

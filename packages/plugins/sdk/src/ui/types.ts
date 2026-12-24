@@ -288,6 +288,9 @@ export interface PluginOrganizationSwitcherProps {
     /** Host-owned logout preserves its session/cache invalidation behavior. */
     onSignOut(): void;
     signingOut: boolean;
+    /** Render the resolved name inside a width-constrained trigger button.
+     * The host handles overflow, hover, keyboard focus, and menu resets. */
+    renderTriggerLabel?(name: string): ReactNode;
     renderIcon(name: string, logoUrl: string | null, inMenu: boolean): ReactNode;
   };
 }
@@ -427,6 +430,59 @@ export interface PluginOnboardingStepBannerProps {
 }
 
 /**
+ * Trial-blocked banner payload passed inside the `trialBlockedBanner` UI slot.
+ */
+export interface PluginTrialBlockedBannerProps {
+  companyId: string;
+  reason: "exhausted" | "work_requires_model" | string;
+  canMigrate: boolean;
+  onConnectModel: () => void;
+  className?: string;
+}
+
+/**
+ * Props passed to a plugin component registered for the `trialBlockedBanner` UI slot.
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginTrialBlockedBannerSlotProps {
+  /** The current host context. */
+  context: PluginHostContext;
+  /** Generic trial-blocked banner state and callback provided by the host. */
+  trialBlockedBanner: PluginTrialBlockedBannerProps;
+}
+
+/**
+ * Trial gate overlay payload passed inside the `trialGateOverlay` UI slot.
+ */
+export interface PluginTrialGateOverlayProps {
+  companyId: string | null;
+  open: boolean;
+  reason: "exhausted" | "work_requires_model" | string | null;
+  canMigrate: boolean;
+  onClose: () => void;
+  /**
+   * Optional callback invoked before a migration request starts so the host
+   * holds the overlay open across racing status updates until the user closes
+   * the confirmation screen.
+   */
+  onMigrationStart?: () => void;
+  onMigrated: () => void;
+}
+
+/**
+ * Props passed to a plugin component registered for the `trialGateOverlay` UI slot.
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginTrialGateOverlaySlotProps {
+  /** The current host context. */
+  context: PluginHostContext;
+  /** Generic trial gate overlay state and callbacks provided by the host. */
+  trialGateOverlay: PluginTrialGateOverlayProps;
+}
+
+/**
  * Mapping of typed UI extension slot names to their React component prop shapes.
  */
 export interface PluginSlotComponentPropsMap {
@@ -444,6 +500,8 @@ export interface PluginSlotComponentPropsMap {
   sidebarAccountMenuHeaderMeta: PluginSidebarAccountMenuHeaderMetaProps;
   chatSetupMethod: PluginChatSetupMethodProps;
   onboardingStepBanner: PluginOnboardingStepBannerProps;
+  trialBlockedBanner: PluginTrialBlockedBannerSlotProps;
+  trialGateOverlay: PluginTrialGateOverlaySlotProps;
   commentAnnotation: PluginCommentAnnotationProps;
   commentContextMenuItem: PluginCommentContextMenuItemProps;
   settingsPage: PluginSettingsPageProps;

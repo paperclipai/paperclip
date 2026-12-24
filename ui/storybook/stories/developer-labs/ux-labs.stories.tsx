@@ -1,8 +1,8 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { IssueChatUxLab } from "@/pages/IssueChatUxLab";
+import { IssueChatUxLab } from "../../support/IssueChatUxLab";
 import { InviteUxLab } from "../../support/InviteUxLab";
-import { RunTranscriptUxLab } from "@/pages/RunTranscriptUxLab";
-import { SystemNoticeUxLab } from "@/pages/SystemNoticeUxLab";
+import { RunTranscriptUxLab } from "../../support/RunTranscriptUxLab";
+import { SystemNoticeUxLab } from "../../support/SystemNoticeUxLab";
 
 function StoryFrame({ children }: { children: React.ReactNode }) {
   return (

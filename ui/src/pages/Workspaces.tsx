@@ -6,7 +6,6 @@ import { Button } from "@/components/ui/button";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { ProjectWorkspacesContent } from "../components/ProjectWorkspacesContent";
-import { SummarySlotCard } from "../components/SummarySlotCard";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -140,13 +139,6 @@ export function Workspaces() {
       <div>
         <h2 className="text-xl font-bold">Workspaces</h2>
       </div>
-
-      <SummarySlotCard
-        companyId={selectedCompanyId}
-        scopeKind="workspaces_overview"
-        title="Workspace summary"
-        description="Summarizer tracks workspace activity, live services, and follow-up needs across projects."
-      />
 
       {groups.length === 0 ? (
         <p className="text-sm text-muted-foreground">No workspace activity yet.</p>

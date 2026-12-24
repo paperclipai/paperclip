@@ -155,7 +155,10 @@ export function onboardingSeedService(db: Db) {
       if (agentId) {
         await agentSvc.update(agentId, { name: agentName, title: agentRole });
       } else {
-        const effectiveOnboarding = await getDefaultCloudTrialInferenceController().resolveOnboardingConfig(dbx);
+        const effectiveOnboarding = await getDefaultCloudTrialInferenceController().resolveOnboardingConfig(
+          dbx,
+          { companyId },
+        );
         const actorUserId = audit?.actorType === "user" ? audit.actorId : null;
         trackCloudTrialExposure({
           surface: "onboarding_seed",
@@ -174,7 +177,9 @@ export function onboardingSeedService(db: Db) {
         const useCloudTrial =
           effectiveOnboarding.trialInferenceEnabled && existingAiConnections.length === 0;
         const adapterType = useCloudTrial ? "paperclip_runner" : seededAgentAdapterType();
-        const trialModel = resolveCloudTrialModel(process.env.PAPERCLIP_CLOUD_TRIAL_MODEL);
+        const trialModel = resolveCloudTrialModel(
+          effectiveOnboarding.trialModel ?? process.env.PAPERCLIP_CLOUD_TRIAL_MODEL,
+        );
         const adapterConfig = useCloudTrial
           ? {
               ...seededAgentAdapterConfig("paperclip_runner"),

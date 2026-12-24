@@ -1,4 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
+import { captureClientOnlyConnectionError } from "@/lib/analytics/connection-error-analytics";
 import { connectionIntentsApi } from "@/api/connection-intents";
 import { useAwsRoleSetupStep } from "./useAwsRoleSetupStep";
 import { readOAuthWindowFailureDetails, readOAuthWindowOutcome } from "@/lib/oauthWindowOutcome";
@@ -23,10 +24,9 @@ import { GoogleOAuthAgentSetup } from "./GoogleOAuthAgentSetup";
 import { GoogleWorkspaceServicesDialog } from "./GoogleWorkspaceServices";
 import type { GenericMcpProbeResult, GoogleWorkspaceServiceSelection } from "@paperclipai/shared";
 export { StepHeader } from "./ConnectionSetupHeader";
-import { connectionInstructionsConfig } from "@paperclipai/shared";
+import { connectionInstructionsConfig, normalizeCatalogAppSlug } from "@paperclipai/shared";
 import { RemoteMcpProductionSetup } from "./remote-mcp/RemoteMcpProductionSetup";
 import { findAggregatorApp } from "@paperclipai/shared/aggregator-app-catalog";
-import { useMemoryConnectorsEnabled } from "@/hooks/useMemoryConnectorsEnabled";
 import { useConnectorAvailability } from "@/hooks/useConnectorAvailability";
 import { AiConnectionCredentialStep } from "@/components/ai-connections/AiConnectionCredentialStep";
 import { ConnectionChoiceList } from "./ConnectionChoiceList";
@@ -66,7 +66,6 @@ import type {
 import {
   aiConnectionMetadataSchema,
   isRemoteMcpConnectorId,
-  isMemoryConnectorId,
   isRemoteMcpConnectorMethod,
   connectionMethodAcceptsCustomerOAuthClient,
   connectionMethodRequiresConfiguration,
@@ -204,14 +203,14 @@ export function requestedConnectionEntry(input: {
   const application = input.applications.find(
     (candidate) => candidate.id === input.reconnectConnection?.applicationId,
   );
-  if (appApplicationSourceSlug(application) !== input.requestedAppKey) return null;
+  if (!application || !retainedApplicationMatches(application, input.reconnectConnection, input.requestedAppKey)) return null;
   return getConnectableAppDefinition(input.requestedAppKey);
 }
 
 // AI accounts saved before their provider had its own catalog entry stay on
 // the earlier application, so their AI metadata also identifies the source.
 function retainedApplicationMatches(application: ToolApplication, connection: ToolConnection, requestedAppKey: string) {
-  return appApplicationSourceSlug(application) === requestedAppKey
+  return normalizeCatalogAppSlug(appApplicationSourceSlug(application)) === requestedAppKey
     || aiConnectionSourceSlug(connection) === requestedAppKey;
 }
 
@@ -232,7 +231,7 @@ export function retainedResumeMatches(input: {
     && resumeConnection.applicationId === resumeApplication.id
     && resumeConnection.companyId === resumeApplication.companyId
     && retainedApplicationMatches(resumeApplication, resumeConnection, requestedAppKey)
-    && appConnectionSourceSlug(resumeConnection) === requestedAppKey,
+    && normalizeCatalogAppSlug(appConnectionSourceSlug(resumeConnection)) === requestedAppKey,
   );
 }
 
@@ -582,10 +581,10 @@ export function ConnectionSetupFlow(props: ConnectionSetupFlowProps = {}) {
   const [searchParams] = useSearchParams();
   const params = useParams<{ appKey?: string }>();
   const { selectedCompanyId } = useCompany();
-  const memory = useMemoryConnectorsEnabled();
   const availability = useConnectorAvailability();
   const interactionId = props.interactionId || searchParams.get("intent") || undefined;
-  const source = (props.serviceSlug || searchParams.get("source") || params.appKey || searchParams.get("appKey"))?.trim() || undefined;
+  const rawSource = (props.serviceSlug || searchParams.get("source") || params.appKey || searchParams.get("appKey"))?.trim() || undefined;
+  const source = normalizeCatalogAppSlug(rawSource) || undefined;
   const draftId = useMemo(() => {
     if (interactionId && isRemoteMcpConnectorId(source)) {
       try { return sessionStorage.getItem(`paperclip:mcp-intent-draft:${selectedCompanyId}:${interactionId}`); } catch { /* Storage may be disabled. */ }
@@ -594,7 +593,7 @@ export function ConnectionSetupFlow(props: ConnectionSetupFlowProps = {}) {
   }, [interactionId, selectedCompanyId, source]);
   const existingId = props.configuredConnection?.id || searchParams.get("resume") || searchParams.get("reconnect") || draftId;
   const requestedDefinition = getConnectableAppDefinition(source ?? "");
-  const lookup = Boolean(existingId && (!source || isRemoteMcpConnectorId(source) || isMemoryConnectorId(source) || requestedDefinition?.experimentalFeatureKey));
+  const lookup = Boolean(existingId && (!source || isRemoteMcpConnectorId(source) || requestedDefinition?.experimentalFeatureKey));
   const existing = useQuery({ queryKey: ["tools", "connection", existingId], queryFn: () => toolsApi.getConnection(existingId!), enabled: lookup });
   const applications = useQuery({ ...toolApplicationsQuery(selectedCompanyId ?? "__none__"), enabled: Boolean(existingId && selectedCompanyId) });
   const connections = useQuery({ ...toolConnectionsQuery(selectedCompanyId ?? "__none__"), enabled: Boolean(existingId && selectedCompanyId) });
@@ -602,7 +601,7 @@ export function ConnectionSetupFlow(props: ConnectionSetupFlowProps = {}) {
   const application = applications.data?.applications.find(item => item.id === (retained?.applicationId ?? props.configuredConnection?.applicationId));
   const persistedDefinition = application?.applicationKey != null
     ? getAppDefinitionForApplicationKey(application.applicationKey)
-    : getConnectableAppDefinition(String(retained?.config?.sourceTemplateKey ?? ""));
+    : getAppDefinitionForApplicationKey(String(retained?.config?.sourceTemplateKey ?? ""));
   const gatedDefinitions = [persistedDefinition, requestedDefinition].filter(app => app?.experimentalFeatureKey);
   const existingView = useQueryView(existing);
   const provider = source || existing.data?.config?.sourceTemplateKey;
@@ -614,10 +613,6 @@ export function ConnectionSetupFlow(props: ConnectionSetupFlowProps = {}) {
     if (availability.failed) return <p role="alert" className="p-6 text-destructive text-sm">Could not load connector availability. Refresh to try again.</p>;
     const disabled = gatedDefinitions.find(app => !availability.enabled(app));
     if (disabled) return <p role="status" className="p-6 text-sm text-muted-foreground">{disabled.name} is not available on this instance.</p>;
-  }
-  if (isMemoryConnectorId(provider) && !(existing.data && existing.data.status !== "draft" && existing.data.config?.sourceTemplateKey === provider)) {
-    if (!memory.loaded) return <p className="p-6 text-sm text-muted-foreground">Loading connection settings…</p>;
-    if (!memory.enabled) return <p role="status" className="p-6 text-sm text-muted-foreground">Enable memory connectors in Settings → Experimental to set up this connection.</p>;
   }
   if (!props.byoOnly && (props.credentialSource ?? "paperclip_vault") === "paperclip_vault"
     && isRemoteMcpConnectorId(provider) && (!method || isRemoteMcpConnectorMethod(provider, method))) {
@@ -663,8 +658,7 @@ function StandardConnectionSetupFlow({
   }, [host, routeNavigate]);
   const routeParams = useParams<{ appKey?: string }>();
   const { selectedCompanyId } = useCompany();
-  const { enabled: chatConnectorsEnabled } = useChatConnectorsEnabled();
-  const { enabled: memoryConnectorsEnabled } = useMemoryConnectorsEnabled();
+  const { enabled: chatConnectorsEnabled, microsoftTeamsBotEnabled } = useChatConnectorsEnabled();
   const connectorAvailability = useConnectorAvailability();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToast();
@@ -1245,13 +1239,12 @@ function StandardConnectionSetupFlow({
   // Use the same visible catalog for cards and every branded URL shortcut.
   // Generic custom URLs remain usable without selecting a hidden provider.
   const visibleGalleryApps = useMemo(
-    () => (galleryQuery.data?.apps ?? []).filter((app) => (memoryConnectorsEnabled || !isMemoryConnectorId(app.slug))
-      && connectorAvailability.enabled(app)).filter((app) =>
-      chatProviderVisible(app.slug, chatConnectorsEnabled) ||
+    () => (galleryQuery.data?.apps ?? []).filter((app) => connectorAvailability.enabled(app)).filter((app) =>
+      chatProviderVisible(app.slug, chatConnectorsEnabled, microsoftTeamsBotEnabled) ||
       !app.methods.some((method) => method.purpose === "channel") ||
       appSupportsToolCatalogSetup(app),
     ),
-    [galleryQuery.data, chatConnectorsEnabled, memoryConnectorsEnabled, connectorAvailability.enabled],
+    [galleryQuery.data, chatConnectorsEnabled, microsoftTeamsBotEnabled, connectorAvailability.enabled],
   );
   const cloudInstance = useCloudInstance();
   const bundledRequestedDefinition = requestedAppKey
@@ -1525,6 +1518,15 @@ function StandardConnectionSetupFlow({
       oauthPopupRef.current?.close();
       oauthPopupRef.current = null;
       workspaceSelectionRef.current = null;
+      captureClientOnlyConnectionError(error, {
+        companyId: selectedCompanyId,
+        connectorKind: "tool",
+        connectorKey: entry?.slug ?? "custom",
+        authMethod: "oauth",
+        stage: "start",
+        flow: "connections",
+        fallbackCode: "oauth_start_failed",
+      });
       if (!entry && linkUrl) {
         const { code, providerError, upstreamStatus, connectionId } = readOAuthApiErrorDetails(error);
         const draftConnectionId = connectionId ?? (connection.status === "draft" ? connection.id : null);
@@ -1580,6 +1582,15 @@ function StandardConnectionSetupFlow({
     },
     onError: (error, variables) => {
       if (activeManualOAuthAttemptRef.current !== variables.attemptId) return;
+      captureClientOnlyConnectionError(error, {
+        companyId: selectedCompanyId,
+        connectorKind: "tool",
+        connectorKey: entry?.slug ?? "custom",
+        authMethod: "oauth",
+        stage: "callback",
+        flow: "connections",
+        fallbackCode: "oauth_code_failed",
+      });
       setManualOAuthError(describeError(error).body);
     },
   });
@@ -1822,6 +1833,15 @@ function StandardConnectionSetupFlow({
     onError: (error) => {
       oauthPopupRef.current?.close();
       oauthPopupRef.current = null;
+      captureClientOnlyConnectionError(error, {
+        companyId: selectedCompanyId,
+        connectorKind: "tool",
+        connectorKey: entry?.slug ?? "custom",
+        authMethod: automaticOAuthEntry ? "oauth" : "unknown",
+        stage: "save",
+        flow: "connections",
+        fallbackCode: "tool_connect_failed",
+      });
       if (awsRoleSetup.acceptError(error)) return;
       if (isGoogleWorkspaceUnifiedSlug(entry?.slug)) workspaceSelectionRef.current = null;
       if (automaticOAuthEntry) {

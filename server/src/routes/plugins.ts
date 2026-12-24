@@ -26,6 +26,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { pluginApiUpgrade, proxyPluginApiWebSocket } from "../realtime/plugin-api-ws.js";
 import { trustedBoardMutationOrigin } from "../middleware/board-mutation-guard.js";
+import { isCredentialHeaderName, REDACTED_HEADER_VALUE } from "../middleware/http-log-redaction.js";
 import { authorizationService } from "../services/authorization.js";
 import { clearDeclaredAgentSlotActivationsCache } from "../services/plugin-task-panels.js";
 import { fileURLToPath } from "node:url";
@@ -2874,12 +2875,13 @@ export function pluginRoutes(
 
     // Step 5: Extract request data
     const requestId = randomUUID();
-    const rawHeaders: Record<string, string> = {};
+    const storedHeaders: Record<string, string> = {};
     for (const [key, value] of Object.entries(req.headers)) {
+      const redact = isCredentialHeaderName(key) || /signature/i.test(key);
       if (typeof value === "string") {
-        rawHeaders[key] = value;
+        storedHeaders[key] = redact ? REDACTED_HEADER_VALUE : value;
       } else if (Array.isArray(value)) {
-        rawHeaders[key] = value.join(", ");
+        storedHeaders[key] = redact ? REDACTED_HEADER_VALUE : value.join(", ");
       }
     }
 
@@ -2890,6 +2892,15 @@ export function pluginRoutes(
     const rawBody = stashedRaw ? stashedRaw.toString("utf-8") : "";
     const parsedBody = req.body as unknown;
     const payload = (req.body as Record<string, unknown> | undefined) ?? {};
+    const MAX_STORED_WEBHOOK_PAYLOAD_BYTES = 64 * 1024;
+    const sanitizedPayload = pluginWebhookJsonbValue(payload);
+    const rawByteLength = stashedRaw ? stashedRaw.byteLength : Buffer.byteLength(rawBody, "utf-8");
+    const serializedSanitizedBytes = Buffer.byteLength(JSON.stringify(sanitizedPayload), "utf-8");
+    const storedPayload =
+      rawByteLength > MAX_STORED_WEBHOOK_PAYLOAD_BYTES ||
+      serializedSanitizedBytes > MAX_STORED_WEBHOOK_PAYLOAD_BYTES
+        ? { _truncated: true, originalBytes: Math.max(rawByteLength, serializedSanitizedBytes) }
+        : sanitizedPayload;
 
     // Step 6: Record the delivery in the database
     const startedAt = new Date();
@@ -2899,8 +2910,8 @@ export function pluginRoutes(
         pluginId: plugin.id,
         webhookKey: endpointKey,
         status: "pending",
-        payload: pluginWebhookJsonbValue(payload),
-        headers: pluginWebhookJsonbValue(rawHeaders),
+        payload: storedPayload,
+        headers: pluginWebhookJsonbValue(storedHeaders),
         startedAt,
       })
       .returning({ id: pluginWebhookDeliveries.id });

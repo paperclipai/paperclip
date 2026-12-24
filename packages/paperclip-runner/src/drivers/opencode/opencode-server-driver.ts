@@ -23,7 +23,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { parseOpenCodeReasoningMode, type OpenCodeReasoningMode } from "./reasoning-mode.js";
 import { type UpstreamServed } from "./upstream-served.js";
-import { openCodeProviderFailure } from "./provider-failure.js";
+import { isOpenCodeContextOverflowError, openCodeProviderFailure } from "./provider-failure.js";
 import {
   createOpenCodeTurnLivenessController,
   parseOpenCodeSessionStatus,
@@ -38,7 +38,7 @@ import {
   type OpenCodeMemoryKillProbePaths,
 } from "./memory-kill-evidence.js";
 import { createOpenCodeCompanyObservability } from "./company-observability.js";
-import { OPEN_CODE_STOP_RECEIPT, OpenCodeStoppedToolError, OpenCodeStoppedToolResult, type OpenCodeToolStop } from "./stopped-tool-result.js";
+import { OPEN_CODE_STOP_RECEIPT, OpenCodeFailedToolResult, OpenCodeStoppedToolError, OpenCodeStoppedToolResult, type OpenCodeToolStop } from "./stopped-tool-result.js";
 import {
   type OpenCodeProviderTrafficEvidence,
   type OpenCodeProviderTrafficMeter,
@@ -1736,7 +1736,8 @@ class OpenCodeHarnessSession implements HarnessSession {
         ...(call.signal ? { signal: call.signal } : {}),
       });
       const stopped = response instanceof OpenCodeStoppedToolResult ? response : null;
-      const result = stopped ? stopped.content : response;
+      const failed = response instanceof OpenCodeFailedToolResult;
+      const result = failed ? response.content : stopped ? stopped.content : response;
       this.#emit(
         "item.completed",
         {
@@ -1747,12 +1748,13 @@ class OpenCodeHarnessSession implements HarnessSession {
             tool_use_id: call.callId,
             name: tool,
             result,
+            ...(failed ? { is_error: true } : {}),
           },
         },
         { turnId, itemId: call.callId },
         stopped ? { toolStop: { source: "dispatch", receipt: stopped.receipt } } : { toolStartedAt },
       );
-      return response;
+      return failed ? response.content : response;
     } catch (error) {
       this.#emit(
         "item.completed",
@@ -2519,6 +2521,7 @@ class OpenCodeHarnessSession implements HarnessSession {
         this.#activeTurnId = null;
         return;
       }
+      const contextWindowExhausted = isOpenCodeContextOverflowError(providerError);
       // OpenCode's provider errors (`APIError`) carry the message under `data`.
       const providerMessage = redact(
         text(providerError.message, text(providerErrorData.message, "OpenCode session failed.")),
@@ -2530,8 +2533,8 @@ class OpenCodeHarnessSession implements HarnessSession {
           schema: "paperclip.provider.notice.v1",
           noticeId: `${turnId}:session-error`,
           severity: "error",
-          category: "session_error",
-          scope: "turn",
+          category: contextWindowExhausted ? "context_window_exhausted" : "session_error",
+          scope: contextWindowExhausted ? "session" : "turn",
           recoverable: false,
           userActionable: true,
           summary: providerMessage,
@@ -2545,6 +2548,7 @@ class OpenCodeHarnessSession implements HarnessSession {
       this.#emit(
         "turn.failed",
         { status: "failed", error: { ...bounded(providerError),
+          ...(contextWindowExhausted ? { code: "context_window_exhausted" } : {}),
           providerFailure: openCodeProviderFailure(providerError, this.#model.split("/")[0]!,
             Object.fromEntries(this.#runtime.sensitiveValues.map((value, index) => [`TOKEN_${index}`, value]))) ?? undefined } },
         { turnId },
@@ -3441,6 +3445,26 @@ async function startRuntime(input: {
     }
     if (instructionRoot) externalDirectories[`${instructionRoot}/**`] = "allow";
 
+    const parsedContextWindow = Number(input.options.environment?.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW);
+    const validContextWindow =
+      Number.isInteger(parsedContextWindow) && parsedContextWindow >= 1024 && parsedContextWindow <= 100_000_000
+        ? parsedContextWindow
+        : undefined;
+    const parsedOutputLimit = Number(input.options.environment?.PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT);
+    const validOutputLimit =
+      validContextWindow !== undefined
+      && Number.isInteger(parsedOutputLimit)
+      && parsedOutputLimit >= 256
+      && parsedOutputLimit <= validContextWindow
+        ? parsedOutputLimit
+        : 0;
+    const modelLimit =
+      validContextWindow !== undefined
+        ? { context: validContextWindow, output: validOutputLimit }
+        : modelProvider === "paperclip"
+          ? { context: 128_000, output: 0 }
+          : undefined;
+
     const config = {
       $schema: "https://opencode.ai/config.json",
       model: input.options.model,
@@ -3470,6 +3494,7 @@ async function startRuntime(input: {
           models: {
             [providerModelId]: {
               name: providerModelId,
+              ...(modelLimit ? { limit: modelLimit } : {}),
               ...(modelProvider === "openrouter"
                 ? { variants: {
                     "paperclip-default": {},
@@ -3519,7 +3544,6 @@ async function startRuntime(input: {
         OPENCODE_DISABLE_EMBEDDED_WEB_UI: "true",
         OPENCODE_DISABLE_LSP_DOWNLOAD: "true",
         OPENCODE_DISABLE_AUTOUPDATE: "true",
-        OPENCODE_DISABLE_PRUNE: "true",
         OPENCODE_DISABLE_SHARE: "true",
         OPENCODE_DISABLE_TERMINAL_TITLE: "true",
         OPENCODE_DISABLE_CLAUDE_CODE_PROMPT: "true",

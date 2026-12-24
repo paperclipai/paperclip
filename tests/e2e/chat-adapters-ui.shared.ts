@@ -78,8 +78,9 @@ export const PROVIDERS: ProviderCase[] = [
   },
   {
     provider: "microsoft-teams",
-    slug: "microsoft-teams",
+    slug: "microsoft-teams-bot",
     name: "Microsoft Teams",
+    catalogName: "Microsoft Teams Bot",
     accountLabel: "Acme Tenant",
     botLabel: "Maya",
     botUsername: "maya-paperclip",
@@ -349,11 +350,19 @@ export async function installChatControlPlaneMock(
   seed: Seed,
   {
     enableChatConnectors,
+    enableMicrosoftTeamsBot = provider.provider === "microsoft-teams" ? enableChatConnectors : false,
     resourceCount = 2,
     photonShared = false,
     automaticSlack = false,
     managedSlack = false,
-  }: { enableChatConnectors: boolean; resourceCount?: number; photonShared?: boolean; automaticSlack?: boolean; managedSlack?: boolean },
+  }: {
+    enableChatConnectors: boolean;
+    enableMicrosoftTeamsBot?: boolean;
+    resourceCount?: number;
+    photonShared?: boolean;
+    automaticSlack?: boolean;
+    managedSlack?: boolean;
+  },
 ): Promise<ChatMock> {
   const endpoint = endpointFixture(provider, seed);
   if (automaticSlack || managedSlack) endpoint.setup.slackSetupMethod = managedSlack ? "managed" : "automatic";
@@ -558,6 +567,7 @@ export async function installChatControlPlaneMock(
     ) {
       await fulfill(route, {
         enableChatConnectors,
+        enableMicrosoftTeamsBot,
         enableIsolatedWorkspaces: false,
       });
       return;

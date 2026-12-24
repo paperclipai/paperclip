@@ -20,12 +20,30 @@ if (fakeClock) {
 }
 
 if (process.env.PAPERCLIP_MAINTENANCE_GITHUB_ORIGIN) {
-  const fetch = globalThis.fetch;
+  const githubOrigin = process.env.PAPERCLIP_MAINTENANCE_GITHUB_ORIGIN;
+  const platformFetch = globalThis.fetch;
   globalThis.fetch = (input, init) => {
     const url = new URL(input instanceof Request ? input.url : input.toString());
-    return fetch(url.origin === "https://api.github.com"
-      ? new URL(url.pathname + url.search, process.env.PAPERCLIP_MAINTENANCE_GITHUB_ORIGIN) : input, init);
+    return platformFetch(url.origin === "https://api.github.com"
+      ? new URL(url.pathname + url.search, githubOrigin) : input, init);
   };
+  const actualRemoteHttpFetch = await import("../../../services/remote-http-fetch.js");
+  const wrappedGuardedRemoteHttpFetch: typeof actualRemoteHttpFetch.guardedRemoteHttpFetch = (url, init, options) => {
+    const endpoint = url instanceof URL ? url : new URL(url);
+    if (endpoint.origin === "https://api.github.com") {
+      return platformFetch(new URL(endpoint.pathname + endpoint.search, githubOrigin), {
+        ...init,
+        redirect: "manual",
+      });
+    }
+    return actualRemoteHttpFetch.guardedRemoteHttpFetch(url, init, options);
+  };
+  mock.module(new URL("../../../services/remote-http-fetch.ts", import.meta.url).href, {
+    namedExports: { ...actualRemoteHttpFetch, guardedRemoteHttpFetch: wrappedGuardedRemoteHttpFetch },
+  });
+  if ((await import("../../../services/remote-http-fetch.js")).guardedRemoteHttpFetch !== wrappedGuardedRemoteHttpFetch) {
+    throw new Error("Maintenance GitHub module boundary did not intercept remote-http-fetch");
+  }
 }
 
 const databaseStartup = trackDatabaseConnectionStartup(databasePort(process.env.DATABASE_URL!));

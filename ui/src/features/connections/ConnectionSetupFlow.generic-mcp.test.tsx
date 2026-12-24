@@ -45,9 +45,6 @@ vi.mock("@/hooks/useChatConnectorsEnabled", () => ({
   useChatConnectorsEnabled: () => ({ enabled: false }),
   chatProviderVisible: () => true,
 }));
-vi.mock("@/hooks/useMemoryConnectorsEnabled", () => ({
-  useMemoryConnectorsEnabled: () => ({ loaded: true, enabled: false }),
-}));
 vi.mock("@/hooks/useConnectorAvailability", () => ({
   useConnectorAvailability: () => ({ loaded: true, failed: false, enabled: () => true }),
 }));

@@ -6,10 +6,15 @@ import {
 } from "@paperclipai/shared";
 import {
   AiProviderBudgetExhaustedError,
+  assertSingleAgentStarterBindingInTransaction,
   findExhaustedBoundAiProviderPluginKey,
+  findPoolSingleAgentStarterPluginKey,
+  findSingleAgentStarterPluginKey,
+  hasConflictingSingleAgentStarterBinding,
   isAiProviderBudgetExhaustedError,
   isAiProviderBudgetExhaustedMessage,
   shouldCheckAiProviderBudgetExhaustion,
+  SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE,
 } from "../services/ai-provider-exhaustion-signal.js";
 import {
   aiProviderPluginService,
@@ -351,5 +356,138 @@ describe("ai-provider plugin generic budget exhaustion & onboarding contracts", 
     expect(exhaustedPluginKey).toBe("example.plugin-pooled-ai");
     expect(call).toHaveBeenCalledTimes(1);
     expect(call).toHaveBeenCalledWith("plugin-row-pooled", "getAiProviderCatalog", {});
+  });
+
+  it("enforces single-agent starter limit for hideFromProviderPicker + onboardingAutoAssign plugins", async () => {
+    const starterConnection = {
+      id: "conn-starter-1",
+      config: {
+        ai: {
+          provider: "openai",
+          method: "api_key",
+          routing: {
+            kind: "plugin",
+            pluginKey: "example.starter-ai",
+            protocol: "chat",
+            models: [],
+          },
+        },
+      },
+    };
+    const starterPluginRow = {
+      manifestJson: {
+        capabilities: ["ai.providers.provide"],
+        aiProvider: {
+          name: "Starter AI",
+          description: "Starter inference",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+          managedHarness: {
+            baseHarness: "opencode_local",
+            label: "Starter AI",
+            hideFromPlugins: true,
+            hideModelSelector: true,
+            autoEnable: true,
+            hideFromProviderPicker: true,
+            onboardingAutoAssign: true,
+          },
+        },
+      },
+    };
+
+    // Detects starter plugin key.
+    const dbDetect = { select: vi.fn(() => createQueryChain([starterPluginRow])) } as never;
+    expect(await findSingleAgentStarterPluginKey(dbDetect, starterConnection)).toBe("example.starter-ai");
+
+    // Re-saving the same first agent in the same company is allowed.
+    const sameAgentQueue: unknown[][] = [
+      [starterPluginRow],
+      [{ id: "conn-starter-1" }],
+      [{ id: "agent-1", runtimeConfig: { aiConnection: { connectionId: "conn-starter-1" } } }],
+    ];
+    const dbSame = { select: vi.fn(() => createQueryChain(sameAgentQueue.shift() ?? [])) } as never;
+    expect(await hasConflictingSingleAgentStarterBinding(dbSame, "company-1", starterConnection, "agent-1")).toBe(false);
+
+    // Binding a second agent in the same company conflicts with the existing active starter agent.
+    const secondAgentQueue: unknown[][] = [
+      [starterPluginRow],
+      [{ id: "conn-starter-1" }],
+      [{ id: "agent-1", runtimeConfig: { aiConnection: { connectionId: "conn-starter-1" } } }],
+    ];
+    const dbSecond = { select: vi.fn(() => createQueryChain(secondAgentQueue.shift() ?? [])) } as never;
+    expect(await hasConflictingSingleAgentStarterBinding(dbSecond, "company-1", starterConnection, "agent-2")).toBe(true);
+
+    // Transactional assertion acquires a company+plugin advisory lock and rejects a second agent.
+    const txQueue: unknown[][] = [
+      [starterConnection],
+      [starterPluginRow],
+      [{ id: "conn-starter-1" }],
+      [{ id: "agent-1", runtimeConfig: { aiConnection: { connectionId: "conn-starter-1" } } }],
+    ];
+    const execute = vi.fn().mockResolvedValue(undefined);
+    const tx = {
+      select: vi.fn(() => createQueryChain(txQueue.shift() ?? [])),
+      execute,
+    } as never;
+    await expect(
+      assertSingleAgentStarterBindingInTransaction(tx, {
+        companyId: "company-1",
+        targetAgentId: "agent-2",
+        runtimeConfig: { aiConnection: { connectionId: "conn-starter-1" } },
+      }),
+    ).rejects.toMatchObject({
+      status: 422,
+      details: { code: SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE },
+    });
+    expect(execute).toHaveBeenCalledTimes(1);
+
+    // Connection pools containing a starter connection are detected with batched plugin queries and rejected.
+    const batchedStarterPluginRow = {
+      pluginKey: "example.starter-ai",
+      manifestJson: starterPluginRow.manifestJson,
+    };
+    const secondMemberConnection = {
+      id: "conn-starter-2",
+      config: starterConnection.config,
+    };
+    const poolDetectQueue: unknown[][] = [[starterConnection, secondMemberConnection], [batchedStarterPluginRow]];
+    const poolSelect = vi.fn(() => createQueryChain(poolDetectQueue.shift() ?? []));
+    const dbPoolDetect = { select: poolSelect } as never;
+    expect(
+      await findPoolSingleAgentStarterPluginKey(dbPoolDetect, "company-1", [
+        "conn-starter-1",
+        "conn-starter-2",
+      ]),
+    ).toBe("example.starter-ai");
+    expect(poolSelect).toHaveBeenCalledTimes(2);
+
+    const poolTxQueue: unknown[][] = [
+      [{ id: "pool-1", config: { aiRouter: { pluginKey: "example.router" } } }],
+      [
+        {
+          config: {
+            members: [
+              { id: "m1", binding: { connectionId: "conn-starter-1", grantId: "grant-1", provider: "openai", method: "api_key", mode: "shared" } },
+            ],
+          },
+        },
+      ],
+      [starterConnection],
+      [batchedStarterPluginRow],
+    ];
+    const poolTx = {
+      select: vi.fn(() => createQueryChain(poolTxQueue.shift() ?? [])),
+      execute: vi.fn().mockResolvedValue(undefined),
+    } as never;
+    await expect(
+      assertSingleAgentStarterBindingInTransaction(poolTx, {
+        companyId: "company-1",
+        targetAgentId: "agent-2",
+        runtimeConfig: { aiConnection: { mode: "router", connectionId: "pool-1" } },
+      }),
+    ).rejects.toMatchObject({
+      status: 422,
+      details: { code: SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE },
+    });
   });
 });

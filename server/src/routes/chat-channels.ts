@@ -6,6 +6,7 @@ import { eq } from "drizzle-orm";
 import { requiredConnectionUserAction, filterConnectionManagementRows, connectionManagementGuard, connectionRequestContext, connectionRequestUserId } from "./connection-management-authz.js";
 import { slackTestMessageSchema, slackRegistrationSchema, slackSetupActionSchema, slackManagedProvisionSchema } from "@paperclipai/shared";
 import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } from "../lib/oauth-browser-return.js";
+import { classifyServerConnectionError, emitConnectionError } from "../services/connector-telemetry.js";
 import {
   Router,
   type Request as ExpressRequest,
@@ -17,7 +18,9 @@ import { updateGitHubChatConfigurationSchema } from "@paperclipai/shared";
 import type { Db } from "@paperclipai/db";
 import {
   CHAT_PROVIDERS,
+  chatProviderExperimentalFeatureKey,
   configureChatEndpointSchema,
+  isChatProviderEnabled,
   inspectPhotonProjectSchema,
   confirmChatIdentityLinkSchema,
   createChatEndpointSchema,
@@ -135,19 +138,22 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
 
   function assertIdentityProviderEnabled(
     provider: string,
-    experimental: { enableChatConnectors: boolean },
+    experimental: { enableChatConnectors: boolean; enableMicrosoftTeamsBot?: boolean },
   ) {
-    const enabled = provider === "agentmail" || provider === "github" || provider === "speko" || experimental.enableChatConnectors;
-    if (!enabled) throw forbidden("This connector is not enabled on this instance");
+    if (!isChatProviderEnabled(provider, experimental)) {
+      throw forbidden("This connector is not enabled on this instance");
+    }
   }
 
   function assertChatProviderEnabledForCreate(
     provider: string,
-    experimental: { enableChatConnectors: boolean },
+    experimental: { enableChatConnectors: boolean; enableMicrosoftTeamsBot?: boolean },
   ) {
-    if (provider === "agentmail" || provider === "github" || provider === "speko") return;
-    if (experimental.enableChatConnectors) return;
-    throw forbidden("Chat connectors is turned off on this instance, so this chat endpoint cannot be created. An instance admin turns it on in Experimental settings at /<prefix>/company/settings/instance/experimental. Agents cannot change instance settings.");
+    if (isChatProviderEnabled(provider, experimental)) return;
+    const settingLabel = chatProviderExperimentalFeatureKey(provider) === "enableMicrosoftTeamsBot"
+      ? "Microsoft Teams Bot"
+      : "Chat connectors";
+    throw forbidden(`${settingLabel} is turned off on this instance, so this chat endpoint cannot be created. An instance admin turns it on in Experimental settings at /<prefix>/company/settings/instance/experimental. Agents cannot change instance settings.`);
   }
 
   async function assertConnectionManager(
@@ -266,10 +272,26 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     if (req.get("accept")?.includes("text/html") && isCrossSiteOAuthCallbackNavigation(req)) {
       res.type("html").send(oauthCallbackInterstitialHtml()); return;
     }
-    const id = await service.slackRegistration.managerGrants.complete(state,
-      typeof req.query.claim_id === "string" ? req.query.claim_id : null,
-      typeof req.query.error === "string" ? req.query.error : null, actor,
-      typeof req.query.code === "string" ? req.query.code : null);
+    const callbackError = typeof req.query.error === "string" ? req.query.error : null;
+    let id: string;
+    try {
+      id = await service.slackRegistration.managerGrants.complete(state,
+        typeof req.query.claim_id === "string" ? req.query.claim_id : null,
+        callbackError, actor,
+        typeof req.query.code === "string" ? req.query.code : null);
+    } catch (error) {
+      emitConnectionError({
+        companyId: pending.current.endpoint.companyId,
+        userId: actor.userId,
+        connectorKind: "chat",
+        connectorKey: "slack",
+        authMethod: "oauth",
+        stage: "callback",
+        flow: "oauth_callback",
+        ...classifyServerConnectionError(error, "slack_oauth_callback_failed"),
+      });
+      throw error;
+    }
     res.redirect(303, await service.slackRegistration.returnPath(id));
   });
   router.post("/chat-endpoints/:endpointId/slack/test-message", managementGuard("connections:test", "POST /chat-endpoints/:endpointId/slack/test-message"), validate(slackTestMessageSchema), async (req, res) => {
@@ -314,9 +336,25 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
       res.type("html").send(oauthCallbackInterstitialHtml());
       return;
     }
-    const endpoint = await service.slackRegistration.complete(state,
-      typeof req.query.code === "string" ? req.query.code : null,
-      typeof req.query.error === "string" ? req.query.error : null, actor);
+    const callbackError = typeof req.query.error === "string" ? req.query.error : null;
+    let endpoint: Awaited<ReturnType<typeof service.slackRegistration.complete>>;
+    try {
+      endpoint = await service.slackRegistration.complete(state,
+        typeof req.query.code === "string" ? req.query.code : null,
+        callbackError, actor);
+    } catch (error) {
+      emitConnectionError({
+        companyId: pending.row.companyId,
+        userId: actor.userId,
+        connectorKind: "chat",
+        connectorKey: "slack",
+        authMethod: "oauth",
+        stage: "callback",
+        flow: "oauth_callback",
+        ...classifyServerConnectionError(error, "slack_oauth_callback_failed"),
+      });
+      throw error;
+    }
     res.redirect(303, await service.slackRegistration.returnPath(endpoint));
   });
 

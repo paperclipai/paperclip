@@ -8,6 +8,7 @@ import {
 import { forbidden, unprocessable } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { logActivity } from "../services/activity-log.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import {
   listCompanyMicrosoftFoundryConnections,
   MicrosoftFoundryClient,
@@ -77,6 +78,15 @@ export function microsoftFoundryRoutes(
 ) {
   const router = Router();
   const managementGuard = connectionManagementGuard(db, "ai");
+  async function assertAzureFoundryEnabled(): Promise<void> {
+    const experimental = await instanceSettingsService(db).getExperimental();
+    if (experimental.enableAzureFoundry !== true) {
+      throw unprocessable(
+        "Azure Foundry is experimental and disabled on this instance.",
+        { code: "microsoft_foundry_disabled" },
+      );
+    }
+  }
   const clientOptions: MicrosoftFoundryClientOptions = {
     ...(options.fetch ? { fetch: options.fetch } : {}),
     ...(options.tokenCache ? { tokenCache: options.tokenCache } : {}),
@@ -109,6 +119,7 @@ export function microsoftFoundryRoutes(
           "Viewers cannot list or manage Microsoft Foundry connections",
         );
       }
+      await assertAzureFoundryEnabled();
       res.setHeader("Cache-Control", "no-store");
       const rawConnections = (
         await listCompanyMicrosoftFoundryConnections(db, {
@@ -151,6 +162,7 @@ export function microsoftFoundryRoutes(
       if (isViewerForCompany(req, companyId)) {
         throw forbidden("Viewers cannot test Microsoft Foundry connections");
       }
+      await assertAzureFoundryEnabled();
 
       const body = microsoftFoundryPreflightRequestSchema.parse(req.body);
       res.setHeader("Cache-Control", "no-store");
@@ -232,6 +244,7 @@ export function microsoftFoundryRoutes(
           "Viewers cannot discover models on Microsoft Foundry connections",
         );
       }
+      await assertAzureFoundryEnabled();
       const connectionId = z.string().uuid().parse(req.params.connectionId);
 
       const resolved = await resolveCompanyMicrosoftFoundryConnection(db, {
@@ -278,6 +291,7 @@ export function microsoftFoundryRoutes(
           "Viewers cannot discover agents on Microsoft Foundry connections",
         );
       }
+      await assertAzureFoundryEnabled();
       const connectionId = z.string().uuid().parse(req.params.connectionId);
 
       const resolved = await resolveCompanyMicrosoftFoundryConnection(db, {
