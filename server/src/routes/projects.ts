@@ -533,7 +533,7 @@ export function projectRoutes(db: Db) {
       projectData.env = await secretsSvc.normalizeEnvBindingsForPersistence(
         companyId,
         projectData.env,
-        { strictMode: strictSecretsMode, fieldPath: "env" },
+        { strictMode: strictSecretsMode, fieldPath: "env", actor: req.actor },
       );
     }
     const configurationWarnings = projectData.env !== undefined
@@ -687,6 +687,7 @@ export function projectRoutes(db: Db) {
       body.env = await secretsSvc.normalizeEnvBindingsForPersistence(existing.companyId, body.env, {
         strictMode: strictSecretsMode,
         fieldPath: "env",
+        actor: req.actor,
       });
     }
     const configurationWarnings = body.env !== undefined

@@ -77,7 +77,7 @@ function createChatApp(db: Db, actor: Express.Request["actor"]) {
     next();
   });
   app.use(authorizationReadScope);
-  app.use("/api", chatChannelRoutes(db));
+  app.use("/api", chatChannelRoutes(db, {}));
   app.use(errorHandler);
   return app;
 }

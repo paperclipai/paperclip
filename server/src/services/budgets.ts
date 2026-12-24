@@ -619,6 +619,42 @@ export function loadActiveHardStopBudgetPoliciesForReservation(
           limit 1
         )`,
       ),
+      and(
+        eq(budgetPolicies.scopeType, "team"),
+        sql`exists (
+          select 1 from ${teams} t
+          where t.id = ${budgetPolicies.scopeId}
+            and t.company_id = ${input.companyId}
+            and t.archived_at is null
+            and (
+              exists (
+                select 1 from ${teamMembers} tm
+                where tm.company_id = ${input.companyId}
+                  and tm.team_id = t.id
+                  and tm.subject_type = 'agent'
+                  and tm.subject_id = ${input.agentId}
+              )
+              or exists (
+                select 1 from ${agents} a
+                where a.company_id = ${input.companyId}
+                  and a.id = ${input.agentId}
+                  and a.owner_team_id = t.id
+              )
+              or exists (
+                select 1 from ${budgetReservations} br
+                inner join ${projects} p
+                  on p.id = br.project_id
+                  and p.company_id = ${input.companyId}
+                where br.id = ${input.reservationId}
+                  and br.company_id = ${input.companyId}
+                  and br.run_id = ${input.runId}
+                  and br.agent_id = ${input.agentId}
+                  and br.state = 'held'
+                  and p.owner_team_id = t.id
+              )
+            )
+        )`,
+      ),
     ),
   ));
 }

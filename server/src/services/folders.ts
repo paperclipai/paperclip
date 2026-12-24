@@ -14,6 +14,7 @@ import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { getActorTeamIds } from "./authorization-read-scope.js";
 import { authorizeAndAuditTeamBreakGlass } from "./team-break-glass.js";
+import { teamService } from "./teams.js";
 
 const MAX_FOLDER_DEPTH = 4;
 const MAX_ANCESTOR_WALK_DEPTH = 64;
@@ -389,6 +390,14 @@ export function folderService(db: Db, mutationLockHeld = false) {
       if (!ownerTeam) {
         throw unprocessable("Owner team must be an active team in this company");
       }
+      if (actor) {
+        await teamService(db).assertTeamGrantAllowed({
+          companyId,
+          teamId: ownerTeamId,
+          actor,
+          target: { resourceType: "folder" },
+        });
+      }
       if (visibility === undefined) {
         visibility = ownerTeam.defaultResourceVisibility === "team_private" ? "private" : "open";
       }
@@ -462,6 +471,24 @@ export function folderService(db: Db, mutationLockHeld = false) {
     const nextOwnerTeamId = patch.ownerTeamId === undefined ? existing.ownerTeamId : patch.ownerTeamId;
     if (nextVisibility === "private" && !nextOwnerTeamId) {
       throw unprocessable("Private folders require an ownerTeamId");
+    }
+    if (
+      actor &&
+      (nextVisibility !== existing.visibility || nextOwnerTeamId !== existing.ownerTeamId)
+    ) {
+      const affectedTeamIds = [
+        ...new Set(
+          [existing.ownerTeamId, nextOwnerTeamId].filter((id): id is string => Boolean(id)),
+        ),
+      ];
+      if (affectedTeamIds.length > 0) {
+        await teamService(db).assertTeamGrantsAllowed({
+          companyId,
+          teamIds: affectedTeamIds,
+          actor,
+          target: { resourceType: "folder", folderId },
+        });
+      }
     }
     try {
       await db

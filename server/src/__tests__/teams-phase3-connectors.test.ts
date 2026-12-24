@@ -844,10 +844,10 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
         .returning();
 
       const salesApp = createTestApp(db, boardActor(company.id, salesHuman, "admin"), (app) => {
-        app.use("/api", chatChannelRoutes(db));
+        app.use("/api", chatChannelRoutes(db, {}));
       });
       const engApp = createTestApp(db, boardActor(company.id, engHuman, "admin"), (app) => {
-        app.use("/api", chatChannelRoutes(db));
+        app.use("/api", chatChannelRoutes(db, {}));
       });
 
       // List: Sales sees it, Eng does not
@@ -904,14 +904,14 @@ describeEmbeddedPostgres("Teams Phase 3 — Connectors, Secrets, Skills, Routine
         db,
         agentActor(company.id, salesAgent.id, salesChatRun!.id, salesHuman),
         (app) => {
-          app.use("/api", chatChannelRoutes(db));
+          app.use("/api", chatChannelRoutes(db, {}));
         },
       );
       const confusedChatApp = createTestApp(
         db,
         agentActor(company.id, salesAgent.id, confusedChatRun!.id, engHuman),
         (app) => {
-          app.use("/api", chatChannelRoutes(db));
+          app.use("/api", chatChannelRoutes(db, {}));
         },
       );
       const authorizedAgentList = await request(authorizedAgentChatApp)

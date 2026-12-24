@@ -201,7 +201,6 @@ export function companySkillPolicyService(db: Db) {
       if (principal.type === "agent") {
         const responsibleUserIds = resolveActorResponsibleUserIds({
           type: "agent",
-          agentId: principal.id,
           onBehalfOfUserId: principal.onBehalfOfUserId ?? null,
           authorizingUserId: principal.authorizingUserId ?? null,
         });

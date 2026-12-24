@@ -585,12 +585,23 @@ export function aiConnectionService(db: Db) {
     // Only internal fast responses may sponsor background use; ordinary AI selection never bypasses an audience.
     if (!input.sponsoredBackground) {
       if (!(await membership(input.companyId, input.userId))) throw forbidden("Active responsible user required");
-      const audience = await db.select().from(connectionGrantMembers).where(and(
-        eq(connectionGrantMembers.companyId, input.companyId), eq(connectionGrantMembers.grantId, input.grantId),
-      ));
-      if (!canUseCredential(row.grant, input.userId, audience)) throw forbidden("Connection is not shared with this user");
+      const [audience, userTeamIds] = await Promise.all([
+        db.select().from(connectionGrantMembers).where(and(
+          eq(connectionGrantMembers.companyId, input.companyId), eq(connectionGrantMembers.grantId, input.grantId),
+        )),
+        row.grant.kind === "team" && input.userId
+          ? getActorTeamIds(db, input.companyId, "user", input.userId)
+          : Promise.resolve([] as string[]),
+      ]);
+      if (!canUseCredential(row.grant, input.userId, audience, userTeamIds)) throw forbidden("Connection is not shared with this user");
     } else if (input.userId) throw forbidden("Background sponsorship cannot replace caller permissions");
     if (input.agentId) {
+      if (row.grant.kind === "team") {
+        const agentTeamIds = await getActorTeamIds(db, input.companyId, "agent", input.agentId);
+        if (!row.grant.subjectTeamId || !agentTeamIds.includes(row.grant.subjectTeamId)) {
+          throw forbidden("Connection is not permitted for this agent");
+        }
+      }
       const [install] = await db.select({ id: toolConnectionInstalls.id }).from(toolConnectionInstalls).where(and(
         eq(toolConnectionInstalls.companyId, input.companyId), eq(toolConnectionInstalls.connectionId, input.connectionId),
         or(and(eq(toolConnectionInstalls.targetType, "company"), eq(toolConnectionInstalls.targetId, input.companyId)),
@@ -623,12 +634,23 @@ export function aiConnectionService(db: Db) {
     // Only internal prompt injection checks may sponsor background use; ordinary AI selection never bypasses an audience.
     if (!input.sponsoredBackground) {
       if (!(await membership(input.companyId, input.userId))) throw forbidden("Active responsible user required");
-      const audience = await db.select().from(connectionGrantMembers).where(and(
-        eq(connectionGrantMembers.companyId, input.companyId), eq(connectionGrantMembers.grantId, input.grantId),
-      ));
-      if (!canUseCredential(row.grant, input.userId, audience)) throw forbidden("Connection is not shared with this user");
+      const [audience, userTeamIds] = await Promise.all([
+        db.select().from(connectionGrantMembers).where(and(
+          eq(connectionGrantMembers.companyId, input.companyId), eq(connectionGrantMembers.grantId, input.grantId),
+        )),
+        row.grant.kind === "team" && input.userId
+          ? getActorTeamIds(db, input.companyId, "user", input.userId)
+          : Promise.resolve([] as string[]),
+      ]);
+      if (!canUseCredential(row.grant, input.userId, audience, userTeamIds)) throw forbidden("Connection is not shared with this user");
     } else if (input.userId) throw forbidden("Background sponsorship cannot replace caller permissions");
     if (input.agentId) {
+      if (row.grant.kind === "team") {
+        const agentTeamIds = await getActorTeamIds(db, input.companyId, "agent", input.agentId);
+        if (!row.grant.subjectTeamId || !agentTeamIds.includes(row.grant.subjectTeamId)) {
+          throw forbidden("Connection is not permitted for this agent");
+        }
+      }
       const [install] = await db.select({ id: toolConnectionInstalls.id }).from(toolConnectionInstalls).where(and(
         eq(toolConnectionInstalls.companyId, input.companyId), eq(toolConnectionInstalls.connectionId, input.connectionId),
         or(and(eq(toolConnectionInstalls.targetType, "company"), eq(toolConnectionInstalls.targetId, input.companyId)),
