@@ -1274,6 +1274,15 @@ async function applyPendingMigrationsManually(
   }
 }
 
+// Hashes of earlier published versions of migrations that were corrected in
+// place. A database that recorded one already ran that migration.
+const PUBLISHED_MIGRATION_HASHES = new Map<string, readonly string[]>([
+  ["0355_agent_tool_definition_hooks.sql", ["7ac76adac0220da522c78e51da20490aeb0f90512b4370a05af9f8dd0f75eda6"]],
+  // The first 0582 cleared a standard-trust chat assignee but kept its
+  // conversation identity, so it failed issues_conversation_identity_check.
+  ["0582_quarantined_artifacts_issues_to_private.sql", ["67ba7b7f55c2075bf6892e37633c6abc7004e31df6c1b5956a4998dd36d5b42c"]],
+]);
+
 async function mapHashesToMigrationFiles(migrationFiles: string[]): Promise<Map<string, string>> {
   const mapped = new Map<string, string>();
 
@@ -1282,8 +1291,8 @@ async function mapHashesToMigrationFiles(migrationFiles: string[]): Promise<Map<
       const content = await readMigrationFileContent(migrationFile);
       const hash = createHash("sha256").update(content).digest("hex");
       mapped.set(hash, migrationFile);
-      if (migrationFile === "0355_agent_tool_definition_hooks.sql") {
-        mapped.set("7ac76adac0220da522c78e51da20490aeb0f90512b4370a05af9f8dd0f75eda6", migrationFile);
+      for (const legacyHash of PUBLISHED_MIGRATION_HASHES.get(migrationFile) ?? []) {
+        mapped.set(legacyHash, migrationFile);
       }
     }),
   );
