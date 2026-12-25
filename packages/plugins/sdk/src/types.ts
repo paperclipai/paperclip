@@ -2494,3 +2494,14 @@ export type {
   TrialInferenceOnAgentsMigratedParams,
   TrialInferenceAckResult,
 } from "./trial-inference.js";
+
+export type {
+  InspectionAuthorityAuditContext,
+  InspectionAuthorizeReadParams,
+  InspectionAuthorizeReadResult,
+  InspectionLivenessTarget,
+  InspectionAuthorizeLivenessParams,
+  InspectionAuthorizeLivenessResult,
+  InspectionFormatResponseParams,
+  InspectionFormatResponseResult,
+} from "./inspection-authority.js";

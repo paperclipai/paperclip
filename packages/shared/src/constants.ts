@@ -1684,6 +1684,14 @@ export const PLUGIN_CAPABILITIES = [
    * to operator-trusted plugins.
    */
   "mcp.broker.provide",
+  /**
+   * Provide external authorization, replay fencing, and optional response
+   * formatting for read-only operator inspection requests and run-liveness
+   * checks. Core always owns query parsing, read-only database execution,
+   * secret/credential redaction, company-scope enforcement, and response size
+   * bounds, and restricts selection strictly to operator-trusted plugins.
+   */
+  "inspection.authority.provide",
   // UI
   "instance.settings.register",
   "ui.sidebar.register",
