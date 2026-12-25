@@ -243,6 +243,44 @@ describe("sidebar preference routes", () => {
     expect(mockSidebarPreferenceService.upsertPinnedNavigation).not.toHaveBeenCalled();
   });
 
+  it("lets an active viewer save their own pins", async () => {
+    const app = await createApp({
+      ...BOARD_USER,
+      memberships: [{ companyId: "company-1", status: "active", membershipRole: "viewer" }],
+    });
+
+    const res = await request(app)
+      .put("/api/companies/company-1/sidebar-preferences/me/pins")
+      .send({ pins: PINS });
+
+    expect(res.status).toBe(200);
+    expect(mockSidebarPreferenceService.upsertPinnedNavigation).toHaveBeenCalledWith("company-1", "user-1", PINS);
+    expect(mockLogActivity).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects pin writes from inactive members and viewer board keys", async () => {
+    const inactive = await createApp({
+      ...BOARD_USER,
+      memberships: [{ companyId: "company-1", status: "suspended", membershipRole: "viewer" }],
+    });
+    const viewerKey = await createApp({
+      ...BOARD_USER,
+      source: "board_key",
+      memberships: [{ companyId: "company-1", status: "active", membershipRole: "viewer" }],
+    });
+
+    const inactiveRes = await request(inactive)
+      .put("/api/companies/company-1/sidebar-preferences/me/pins")
+      .send({ pins: ["/apps"] });
+    const viewerKeyRes = await request(viewerKey)
+      .put("/api/companies/company-1/sidebar-preferences/me/pins")
+      .send({ pins: ["/apps"] });
+
+    expect(inactiveRes.status).toBe(403);
+    expect(viewerKeyRes.status).toBe(403);
+    expect(mockSidebarPreferenceService.upsertPinnedNavigation).not.toHaveBeenCalled();
+  });
+
   it("rejects malformed pin lists", async () => {
     const app = await createApp(BOARD_USER);
 

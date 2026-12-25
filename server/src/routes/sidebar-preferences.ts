@@ -8,7 +8,7 @@ import {
 import { unprocessable } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { logActivity, sidebarPreferenceService } from "../services/index.js";
-import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
+import { assertBoard, assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
 
 function requireBoardUserId(req: Request, res: Response): string | null {
   assertBoard(req);
@@ -17,6 +17,21 @@ function requireBoardUserId(req: Request, res: Response): string | null {
     return null;
   }
   return req.actor.userId;
+}
+
+/**
+ * Pins are the caller's own interface setting, so an active viewer may save
+ * them even though viewer access is otherwise read-only. Every other caller
+ * (including board API keys) goes through the normal company write check.
+ */
+function assertOwnPreferenceWriteAccess(req: Request, companyId: string) {
+  if (req.actor.type === "board" && req.actor.source !== "board_key" && hasCompanyAccess(req, companyId)) {
+    const membership = Array.isArray(req.actor.memberships)
+      ? req.actor.memberships.find((item) => item.companyId === companyId)
+      : undefined;
+    if (membership?.status === "active" && membership.membershipRole === "viewer") return;
+  }
+  assertCompanyAccess(req, companyId);
 }
 
 export function sidebarPreferenceRoutes(db: Db) {
@@ -86,7 +101,7 @@ export function sidebarPreferenceRoutes(db: Db) {
     validate(upsertSidebarPinnedNavigationSchema),
     async (req, res) => {
       const companyId = req.params.companyId as string;
-      assertCompanyAccess(req, companyId);
+      assertOwnPreferenceWriteAccess(req, companyId);
       const userId = requireBoardUserId(req, res);
       if (!userId) return;
       const pins = req.body.pins as string[];

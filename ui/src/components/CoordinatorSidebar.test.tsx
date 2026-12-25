@@ -2,7 +2,7 @@
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { notifyManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { defaultScheduler, notifyManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue, IssueSummary, Project } from "@paperclipai/shared";
@@ -12,8 +12,6 @@ import type { RecentTaskEntry } from "@/lib/recent-tasks";
 import { CoordinatorSidebar } from "./CoordinatorSidebar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-// Pins live in the query cache; render cache writes inside each synchronous act().
-notifyManager.setScheduler((callback) => callback());
 
 const COMPANY_ID = "company-1";
 const USER_ID = "user-1";
@@ -267,6 +265,8 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
   let root: Root | null = null;
 
   beforeEach(() => {
+    // Pins live in the query cache; render cache writes inside each synchronous act().
+    notifyManager.setScheduler((callback) => callback());
     container = document.createElement("div");
     document.body.appendChild(container);
     localStorage.clear();
@@ -283,6 +283,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     document.body.innerHTML = "";
     localStorage.clear();
     vi.clearAllMocks();
+    notifyManager.setScheduler(defaultScheduler);
   });
 
   function renderSidebar(
