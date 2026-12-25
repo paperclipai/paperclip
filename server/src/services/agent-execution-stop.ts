@@ -21,14 +21,25 @@ type PriorBootLegacyRun = {
 };
 
 /**
- * Older cancelled non-conversation legacy runs (such as `hermes_gateway`
- * runs stopped during issue reassignment before the adapter acknowledged
- * `executionCancellation`) can remain in `executionStage = "dispatching"`
- * after a server restart. Mirror `cancelled-native-startup.ts`: accept them
- * as stopped only when the row is terminal with `finishedAt`, has no local
- * PID/group, belongs to a different server boot whose controller lease has
- * expired, and carries explicit control-plane stop confirmation.
+ * Runs cancelled before the Hermes adapter reported `executionCancellation`
+ * can stay in `executionStage = "dispatching"` after a server restart. They
+ * hold no proof that the remote run ended: `cancellation` and
+ * `reassignmentStopConfirmed` record only that Paperclip asked for a stop. No
+ * proof can arrive later either, and without this exception their agent could
+ * never finish pausing.
+ *
+ * Accept such a run only a full day after it was cancelled. This is a safety
+ * margin, not proof: it assumes that no remote run outlives its Stop by a day.
+ *
+ * A run with an `executionCancellation` entry or a `status` in its result comes
+ * from an adapter that answered, so this exception never covers it. The caller
+ * still accepts a confirmed stop, or the `settled` stage that Paperclip sets once
+ * the adapter has returned, even if Hermes did not confirm the stop.
+ * The `status` check matters for adapter versions that reported an unconfirmed
+ * stop only as `status: "cancellation_unconfirmed"`, without an entry.
  */
+const UNREPORTED_LEGACY_STOP_WAIT_MS = 24 * 60 * 60 * 1_000;
+
 export function hasExpiredPriorBootLegacyStopProof(
   run: PriorBootLegacyRun,
   currentBootId: string,
@@ -48,6 +59,8 @@ export function hasExpiredPriorBootLegacyStopProof(
   }
   const result = run.resultJson;
   if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+  if (result.executionCancellation || typeof result.status === "string") return false;
+  if (now.getTime() - run.finishedAt.getTime() < UNREPORTED_LEGACY_STOP_WAIT_MS) return false;
   if (result.reassignmentStopConfirmed === true) return true;
   const cancellation = result.cancellation;
   return (

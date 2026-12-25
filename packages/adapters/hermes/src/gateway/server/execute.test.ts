@@ -1441,6 +1441,113 @@ describe("execute cancellation settlement", () => {
 
     expect(fetchMock.mock.calls.some(([url, init]) => String(url).endsWith("/stop") && init?.method === "POST")).toBe(true);
     expect(result.errorCode).toBe("hermes_gateway_cancelled");
-    expect((result.resultJson as Record<string, any>)?.executionCancellation).toBeUndefined();
+    expect(result.resultJson?.executionCancellation).toMatchObject({ state: "requested" });
   }, 15_000);
+});
+
+describe("stopping a Hermes run", () => {
+  const config = { apiBaseUrl: "http://127.0.0.1:8642", apiKey: "secret-key" };
+  const finalStatus = {
+    status: "cancelled",
+    model: "example/model-a",
+    usage: { input_tokens: 1_000, output_tokens: 50, cost_usd: 0.25 },
+  };
+  const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+  /** Never answers, and rejects only when the caller gives up, like a stalled server. */
+  const stalled = (init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+    init?.signal?.addEventListener("abort", () => reject(new Error("request aborted")), { once: true });
+  });
+  function gateway(handlers: {
+    create?: (init?: RequestInit) => Promise<Response>;
+    stop?: (init?: RequestInit) => Promise<Response>;
+    status?: () => unknown;
+  }) {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/v1/runs")) return handlers.create ? handlers.create(init) : json({ run_id: "run-1", status: "started" });
+      if (url.endsWith("/events")) return stalled(init);
+      if (url.endsWith("/stop")) return handlers.stop ? handlers.stop(init) : json({ status: "stopping" });
+      return json(handlers.status?.() ?? { status: "running" });
+    }));
+  }
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+  it("keeps the usage, cost and model of a cancelled run", async () => {
+    const stop = new AbortController();
+    let stopped = false;
+    gateway({
+      stop: async () => { stopped = true; return json({ status: "stopping" }); },
+      status: () => stopped ? finalStatus : { status: "running" },
+    });
+    const ctx = { ...makeCtx(config), signal: stop.signal };
+    setTimeout(() => stop.abort(), 20);
+    const result = await execute(ctx);
+    expect(result.errorCode).toBe("hermes_gateway_cancelled");
+    expect(result.usage).toEqual({ inputTokens: 1_000, outputTokens: 50 });
+    expect(result.costUsd).toBe(0.25);
+    expect(result.model).toBe("example/model-a");
+    expect(result.resultJson?.executionCancellation).toMatchObject({ state: "acknowledged" });
+  });
+
+  it("keeps the spending of a timed-out run and confirms a Stop that arrives during cleanup", async () => {
+    const stop = new AbortController();
+    gateway({
+      stop: async () => { stop.abort(); return json({ status: "stopping" }); },
+      status: () => stop.signal.aborted ? finalStatus : { status: "running" },
+    });
+    const result = await execute({ ...makeCtx({ ...config, timeoutSec: 0.05 }), signal: stop.signal });
+    expect(result.timedOut).toBe(true);
+    expect(result.costUsd).toBe(0.25);
+    expect(result.resultJson?.executionCancellation).toMatchObject({ state: "acknowledged" });
+  });
+
+  it.each(["create", "stop"] as const)("does not wait forever on a stalled %s request", async (step) => {
+    vi.useFakeTimers();
+    // Vitest does not fake the timer behind AbortSignal.timeout.
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      const timer = new AbortController();
+      setTimeout(() => timer.abort(), ms);
+      return timer.signal;
+    });
+    const stop = new AbortController();
+    gateway({ [step]: (init?: RequestInit) => stalled(init) });
+    let result: Awaited<ReturnType<typeof execute>> | undefined;
+    void execute({ ...makeCtx(config), signal: stop.signal }).then((value) => { result = value; });
+    await vi.advanceTimersByTimeAsync(10);
+    stop.abort();
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(result?.errorCode).toBe("hermes_gateway_cancelled");
+    expect(result?.resultJson?.status).toBe("cancellation_unconfirmed");
+    expect(result?.resultJson?.executionCancellation).toMatchObject({ state: "requested" });
+  });
+
+  it("records a Stop that arrives during timeout cleanup and is not confirmed", async () => {
+    vi.useFakeTimers();
+    const stop = new AbortController();
+    gateway({ stop: async () => { stop.abort(); throw new Error("connection lost"); } });
+    let result: Awaited<ReturnType<typeof execute>> | undefined;
+    void execute({ ...makeCtx({ ...config, timeoutSec: 0.05 }), signal: stop.signal }).then((value) => { result = value; });
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(result?.timedOut).toBe(true);
+    expect(result?.resultJson?.executionCancellation).toMatchObject({ state: "requested" });
+  });
+
+  it("records a Stop when the create request fails without an answer", async () => {
+    const stop = new AbortController();
+    gateway({ create: async () => { stop.abort(); throw new Error("connection lost"); } });
+    const result = await execute({ ...makeCtx(config), signal: stop.signal });
+    expect(result.resultJson?.executionCancellation).toMatchObject({ state: "requested" });
+  });
+
+  it("still uses a run ID that arrives after Stop", async () => {
+    const stop = new AbortController();
+    let stopCalls = 0;
+    gateway({
+      create: async () => { stop.abort(); return json({ run_id: "run-1", status: "started" }); },
+      stop: async () => { stopCalls += 1; return json(finalStatus); },
+    });
+    const result = await execute({ ...makeCtx(config), signal: stop.signal });
+    expect(stopCalls).toBe(1);
+    expect(result.resultJson?.executionCancellation).toMatchObject({ state: "acknowledged" });
+  });
 });

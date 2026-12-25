@@ -38,6 +38,13 @@ describe("hasExpiredPriorBootLegacyStopProof", () => {
     ["missing finishedAt", { finishedAt: null }, "current-boot"],
     ["live pid recorded", { processPid: 1234 }, "current-boot"],
     ["live pgid recorded", { processGroupId: 1234 }, "current-boot"],
+    ["cancelled less than a day ago", { finishedAt: new Date("2026-12-20T14:00:01Z") }, "current-boot"],
+    ["a stop the adapter could not confirm", {
+      resultJson: { reassignmentStopConfirmed: true, executionCancellation: { state: "requested" } },
+    }, "current-boot"],
+    ["an adapter result without a cancellation entry", {
+      resultJson: { reassignmentStopConfirmed: true, status: "cancellation_unconfirmed" },
+    }, "current-boot"],
     ["missing stop confirmation", { resultJson: {} }, "current-boot"],
     ["unexpected cancellation", { resultJson: { cancellation: { source: "control_plane", expected: false } } }, "current-boot"],
     ["native runtime", { runtimeMode: "native" }, "current-boot"],
