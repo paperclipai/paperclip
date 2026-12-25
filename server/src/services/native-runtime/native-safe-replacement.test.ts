@@ -304,26 +304,39 @@ const support = externalDatabaseUrl
             runnerProfileJson: { nativeExecutionInput: {
               provider: { kind: "opencode" }, workspace: { cwd: workspace } } } })
             .where(eq(heartbeatRuns.id, source.runId));
-          if (mode === "provider_action_observed") await appendHeartbeatRunEvent(db, {
-            companyId: source.companyId, runId: source.runId, agentId: source.agentId,
-            eventType: "tool.execution.started", stream: "system",
-            payload: { name: "Bash", executionId: "unconfirmed-shell", transport: "process" },
-          });
+          if (mode === "provider_action_observed") {
+            await appendHeartbeatRunEvent(db, {
+              companyId: source.companyId, runId: source.runId, agentId: source.agentId,
+              eventType: "tool.execution.started", stream: "system",
+              payload: { name: "Bash", executionId: "unconfirmed-shell", transport: "process" },
+            });
+            await appendHeartbeatRunEvent(db, {
+              companyId: source.companyId, runId: source.runId, agentId: source.agentId,
+              eventType: "tool.execution.started", stream: "system",
+              payload: { name: "Bash", executionId: "recorded-shell", transport: "process" },
+            });
+            await appendHeartbeatRunEvent(db, {
+              companyId: source.companyId, runId: source.runId, agentId: source.agentId,
+              eventType: "tool.execution.completed", stream: "system",
+              payload: { executionId: "recorded-shell", status: "completed", exitCode: 0, error: null },
+            });
+          }
           const verifyStoppedSession = vi.fn(async () => null);
           invalidateNativeReplacementDiscovery(db);
           await reconcileSafeNativeReplacements(db, new Date(), { verifyStoppedSession });
           const [decision] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, source.runId));
           expect(decision!.failureDetail?.replacementDenied).toBe("provider_effect_inventory_unavailable");
           expect(decision!.failureDetail?.providerEffectInventoryUnavailable).toBe(true);
+          await settleUnrecoverableExecutions(db);
+          const [continued] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, source.issueId));
+          const evidenceRecord = continued?.evidence as Record<string, unknown> | undefined;
+          const note = String((evidenceRecord?.executionReconciliation as Record<string, unknown> | undefined)?.outcomeEvidence);
+          expect(note).toContain("inventory for that run is unavailable");
           if (mode === "provider_action_observed") {
-            expect(decision!.failureDetail?.unconfirmedActions).toEqual(["unconfirmed-shell"]);
-            await settleUnrecoverableExecutions(db);
-            const [continued] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, source.issueId));
-            expect(continued!.evidence).toMatchObject({ freshContinuation: { unverifiedActions: ["unconfirmed-shell"] } });
-          } else {
-            const [continued] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, source.issueId));
-            expect(String(continued?.evidence?.executionReconciliation?.outcomeEvidence))
-              .not.toContain("No action of that run is recorded with an unknown outcome");
+            expect(decision!.failureDetail?.unconfirmedActions).toEqual(["Bash"]);
+            expect(continued!.evidence).toMatchObject({ freshContinuation: { unverifiedActions: ["Bash"] } });
+            expect(note).toContain("unverified outcomes: Bash");
+            expect(note).toContain("other actions with unknown outcomes may not be listed");
           }
         } finally {
           await rm(workspace, { recursive: true, force: true });
