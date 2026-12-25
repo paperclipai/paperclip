@@ -280,6 +280,7 @@ import { chatInboundWakeNoticeWork } from "./services/chat-inbound-wake-notice-w
 import { chatFailedRetryNoticeWork } from "./services/chat-failed-retry-notice-work.js";
 import { chatRunMilestoneWork } from "./services/chat-run-milestone-work.js";
 import { heartbeatService } from "./services/heartbeat.js";
+import { createStaleRunWatchdog } from "./services/heartbeat/stale-run-watchdog.js";
 import { registerInterruptedTurnChatRetry } from "./services/heartbeat/restart-interrupted-turn.js";
 import { pluginLifecycleManager } from "./services/plugin-lifecycle.js";
 import { loadPluginAppCatalog, retirePluginAppConnections } from "./services/plugin-app-catalog.js";
@@ -1554,10 +1555,39 @@ export async function createApp(
   registerBrowserUseCleanup(deliveryWork, browserUse, () => !isIdleTaskDrainActive());
   deliveryWork.register(DELIVERY_QUEUES.claimLeaseExpiry, createClaimLeaseExpiryWorker(db).deliveryTask);
   deliveryWork.register(DELIVERY_QUEUES.scheduledBoardPosts, createScheduledBoardPostsWorker(db).deliveryTask);
+  const hb = heartbeatService(db, { pluginWorkerManager: workerManager });
   deliveryWork.register(
     DELIVERY_QUEUES.managedChannelPools,
-    createManagedChannelPoolWorker(db, heartbeatService(db, { pluginWorkerManager: workerManager })).deliveryTask,
+    createManagedChannelPoolWorker(db, hb).deliveryTask,
   );
+  const staleRunWatchdog = createStaleRunWatchdog({
+    db,
+    cancelRun: (runId, reason, options) => hb.cancelRun(runId, reason, options),
+    scheduleRetry: async (runId) => {
+      const result = await hb.scheduleBoundedRetry(runId);
+      return { outcome: result.outcome };
+    },
+    postDiscord: process.env.PAPERCLIP_STALE_RUN_WATCHDOG_WEBHOOK_URL
+      ? async (embed) => {
+          const url = process.env.PAPERCLIP_STALE_RUN_WATCHDOG_WEBHOOK_URL as string;
+          await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ embeds: [{ ...embed, timestamp: new Date().toISOString() }] }),
+          });
+        }
+      : undefined,
+  });
+  const staleRunWatchdogTimer = setInterval(() => {
+    if (isWarmStandby() || isIdleTaskDrainActive()) return;
+    void staleRunWatchdog.sweep().catch((err) => logger.warn({ err }, "stale run watchdog sweep failed"));
+  }, 12 * 60 * 60 * 1000);
+  staleRunWatchdogTimer.unref?.();
+  // Run once shortly after boot.
+  setTimeout(() => {
+    if (isWarmStandby() || isIdleTaskDrainActive()) return;
+    void staleRunWatchdog.sweep().catch((err) => logger.warn({ err }, "stale run watchdog sweep failed"));
+  }, 5 * 60 * 1000).unref?.();
 
 
   void companyTransferRunService
