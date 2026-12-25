@@ -520,15 +520,14 @@ The task-history read returns to the routine page's History field; the separate
 output attribution, duplicate-run and pause-window checks remain independent.
 
 A credential-free control renders the production form, entity pickers and
-routine page in Chromium. It resolves React from the UI workspace, as required
+routine page and lazy Markdown editor in Chromium. It verifies that fenced instructions survive the save unchanged. It resolves React from the UI workspace, as required
 by an isolated pnpm install. It checks exact owner/project selection, refusal of a
 missing agent or project, and one Resume/Pause mutation for the owned trigger. Its unrelated
 editor/display boundaries are stubbed: AgentAvatar, Identity initials, style
-joining, router Link, MarkdownBody, RunButton, TaskSummaryList, MarkdownEditor,
+joining, router Link, MarkdownBody, RunButton, TaskSummaryList,
 RoutineVariablesEditor, EnvironmentVariablesEditor, and ScheduleEditor (including
 its schedule-description formatter). The stub map is next to the browser fixture.
-The real Markdown serialization, task-history content and schedule-expression
-editor are outside this control's scope. It is not full-stack or QA qualification:
+This control excludes task history and the schedule expression editor. Run the full journey for QA qualification.
 
 ```sh
 node --import ./cli/node_modules/tsx/dist/loader.mjs tests/runner-e2e/product-journeys/routine-schedule-ui.browser.mjs

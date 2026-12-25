@@ -185,11 +185,25 @@ describe("connection management delegated test policy and approval continuation"
       expect(await f.request("POST", approvalPath, { companyId: f.companyId }, f.jwt)).toMatchObject({ status: 403 });
       if (revocation === "authorized-policy-edit") {
         const policiesPath = `/companies/${f.companyId}/tools/policies`;
-        const policy = await f.request("POST", policiesPath, { name: "Requested self-targeted access", policyType: "allow", priority: 0,
-          selectors: { agentId: f.agentId, connectionId: created.body.id } }, f.jwt);
+        // An agent with tools:manage_profiles still cannot create an allow policy
+        // that precedes and bypasses an overlapping restrictive policy.
+        const bypassPolicy = await f.request("POST", policiesPath, {
+          name: "Bypass self-targeted access",
+          policyType: "allow",
+          priority: 0,
+          selectors: { agentId: f.agentId, connectionId: created.body.id },
+        }, f.jwt);
+        expect(bypassPolicy, JSON.stringify(bypassPolicy)).toMatchObject({ status: 403 });
+        // Creating a non-relaxing policy (lower priority than the require_approval rule) is still allowed.
+        const policy = await f.request("POST", policiesPath, {
+          name: "Requested self-targeted access",
+          policyType: "allow",
+          priority: 50,
+          selectors: { agentId: f.agentId, connectionId: created.body.id },
+        }, f.jwt);
         expect(policy, JSON.stringify(policy)).toMatchObject({ status: 201 });
-        expect(await f.request("POST", path, body, f.jwt)).toMatchObject({ status: 200, body: { decision: "allowed" } });
-        expect(calls).toBe(1);
+        expect(await f.request("POST", path, body, f.jwt)).toMatchObject({ status: 200, body: { decision: "ask_first" } });
+        expect(calls).toBe(0);
         expect(await f.request("POST", approvalPath, { companyId: f.companyId }, f.jwt)).toMatchObject({ status: 403 });
         await server.db.delete(principalPermissionGrants).where(and(eq(principalPermissionGrants.principalId, f.agentId), eq(principalPermissionGrants.permissionKey, "tools:manage_profiles")));
         expect(await f.request("PATCH", `${policiesPath}/${policy.body.id}`, { enabled: false }, f.jwt)).toMatchObject({ status: 403 });

@@ -1321,6 +1321,30 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
     ).rejects.toThrow("over the");
   });
 
+  it("getAttachmentContent clamps omitted or oversized maxBytes to the 10 MB buffered host ceiling", async () => {
+    const { companyId } = await seedCompanyAndAgent();
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId, companyId, title: "Has huge asset", status: "todo", priority: "medium",
+    });
+    const assetId = randomUUID();
+    await db.insert(assets).values({
+      id: assetId, companyId, provider: "local_disk", objectKey: "k-large", contentType: "application/pdf",
+      byteSize: 20 * 1024 * 1024, sha256: "def",
+    });
+    const attachmentId = randomUUID();
+    await db.insert(issueAttachments).values({
+      id: attachmentId, companyId, issueId, assetId,
+    });
+    const services = buildHostServices(db, "plugin-record-id", "paperclip.gateway", createEventBusStub());
+    await expect(
+      services.issues.getAttachmentContent({ attachmentId, companyId }),
+    ).rejects.toThrow(`over the ${10 * 1024 * 1024}-byte cap`);
+    await expect(
+      services.issues.getAttachmentContent({ attachmentId, companyId, maxBytes: 25 * 1024 * 1024 }),
+    ).rejects.toThrow(`over the ${10 * 1024 * 1024}-byte cap`);
+  });
+
   // PAP-16091 / PAP-16050: a plugin is a non-member principal. Every issue-read
   // path the host exposes (which a Slack notifier/digest plugin would fan out
   // to shared channels) must apply the canonical visibility predicate so private

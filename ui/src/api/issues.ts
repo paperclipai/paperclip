@@ -6,11 +6,14 @@ import type { IssueSummary } from "@paperclipai/shared";
 import type { ExecutionReconciliation } from "@paperclipai/shared";
 import type { IssueContextUsage } from "@paperclipai/shared";
 import type {
+  AcceptRoutineTemplateOfferInput,
   AcceptedPlanDecompositionSummary,
   AskUserQuestionsAnswer,
   Approval,
   CompactIssue,
+  DeclineRoutineTemplateOfferInput,
   InboxMineSnapshot,
+  InstallRoutineTemplateResult,
   CreateIssueTreeHold,
   DocumentRevision,
   ExactDocumentRevision,
@@ -40,6 +43,7 @@ import type {
   IssueTreeHold,
   IssueWatchdog,
   IssueWorkProduct,
+  RecommendRoutineTemplateInteraction,
   RunnerGoalActionAccepted,
   RunnerGoalActionRequest,
   RunnerGoalProjection,
@@ -728,6 +732,39 @@ export const issuesApi = {
       `/issues/${id}/interactions/${interactionId}/decision`,
       decision,
     ),
+  acceptRoutineTemplateOffer: (
+    issueId: string,
+    interactionId: string,
+    body: AcceptRoutineTemplateOfferInput,
+  ) =>
+    api.post<
+      {
+        interaction: RecommendRoutineTemplateInteraction;
+        installed?: InstallRoutineTemplateResult;
+        routine?: InstallRoutineTemplateResult["routine"];
+        triggerId?: string | null;
+        cadenceLabel?: string;
+        timezone?: string;
+        startPaused?: boolean;
+      }
+    >(
+      `/issues/${issueId}/routine-template-offers/${interactionId}/accept`,
+      body,
+    ),
+  declineRoutineTemplateOffer: (
+    issueId: string,
+    interactionId: string,
+    body?: DeclineRoutineTemplateOfferInput,
+  ) =>
+    api.post<RecommendRoutineTemplateInteraction>(
+      `/issues/${issueId}/routine-template-offers/${interactionId}/decline`,
+      body ?? {},
+    ),
+  undoDeclineRoutineTemplateOffer: (issueId: string, interactionId: string) =>
+    api.post<RecommendRoutineTemplateInteraction>(
+      `/issues/${issueId}/routine-template-offers/${interactionId}/undo-decline`,
+      {},
+    ),
   getComment: (id: string, commentId: string, options?: RequestOptions) =>
     api.get<IssueComment>(`/issues/${id}/comments/${encodeURIComponent(commentId)}`, options),
   listFeedbackVotes: (id: string) =>
@@ -856,12 +893,25 @@ export const issuesApi = {
       : api.get<IssueAccessGrant[]>(`/issues/${id}/access-grants`),
   createAccessGrant: (
     id: string,
-    data: { subjectType: IssueAccessGrantSubjectType; subjectId: string },
+    data: {
+      subjectType: IssueAccessGrantSubjectType;
+      subjectId: string;
+      includeReferencedIssueIds?: string[];
+    },
   ) => api.post<IssueAccessGrant>(`/issues/${id}/access-grants`, data),
   revokeAccessGrant: (id: string, grantId: string) =>
     api.post<IssueAccessGrant>(`/issues/${id}/access-grants/${grantId}/revoke`, {}),
-  setVisibility: (id: string, visibility: IssueVisibility) =>
-    api.patch<IssueUpdateResponse>(`/issues/${id}`, { visibility }),
+  setVisibility: (
+    id: string,
+    visibility: IssueVisibility,
+    options?: { cascadePrivateSubtasks?: boolean },
+  ) =>
+    api.patch<IssueUpdateResponse>(`/issues/${id}`, {
+      visibility,
+      ...(options?.cascadePrivateSubtasks !== undefined
+        ? { cascadePrivateSubtasks: options.cascadePrivateSubtasks }
+        : {}),
+    }),
   updateKvLabels: (
     id: string,
     payload: {

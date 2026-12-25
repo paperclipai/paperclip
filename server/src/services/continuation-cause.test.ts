@@ -3,9 +3,12 @@ import {
   canContinueRecoveryRunAutomatically,
   continuationCauseIsSystemOwned,
   continuesAutomatically,
+  isRestartClassFailureCode,
   isSetupFailureBeforeProviderWork,
   isSystemOwnedFailureCode,
   isWaitRetryFailureCode,
+  NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH,
+  NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED,
 } from "./continuation-cause.js";
 import { STRANDED_KIND, strandedHoldContinuesAutomatically, strandedRunCauseIsTemporary } from "./recovery/stranded-hold-continuation.js";
 import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_WAIT_RETRY_REASON } from "./runner-revision-mismatch.js";
@@ -17,6 +20,7 @@ import {
   WORKSPACE_STORAGE_PENDING_CODE,
 } from "./workspace-provider-failure.js";
 import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavailable.js";
+import { PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE } from "./execution-workspace-policy.js";
 
 describe("continuation-cause dedicated wait-retry classification", () => {
   it.each([
@@ -26,6 +30,7 @@ describe("continuation-cause dedicated wait-retry classification", () => {
     { code: WORKSPACE_STORAGE_PENDING_CODE, retryReason: "transient_failure", wakeReason: "transient_failure_retry", attempt: 2 },
     { code: WORKSPACE_STORAGE_INCOMPLETE_CODE, retryReason: "transient_failure", wakeReason: "transient_failure_retry", attempt: 2 },
     { code: WORKSPACE_RUNTIME_UNAVAILABLE_CODE, retryReason: "transient_failure", wakeReason: "transient_failure_retry", attempt: 2 },
+    { code: PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE, retryReason: "transient_failure", wakeReason: "transient_failure_retry", attempt: 2 },
   ])("excludes exhausted $code runs from generic automatic continuation", ({ code, retryReason, wakeReason, attempt }) => {
     const exhaustedRetryRun = {
       status: "failed",
@@ -249,6 +254,35 @@ describe("continuation-cause dedicated wait-retry classification", () => {
     expect(continuesAutomatically(predecessorRetirementFallbackRun)).toBe(true);
     expect(continuesAutomatically({ ...predecessorRetirementFallbackRun, resultJson: null })).toBe(false);
 
+    const pluginTerminationUnconfirmedRun = {
+      status: "failed",
+      errorCode: NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED,
+      error: NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED,
+      retryOfRunId: null,
+      scheduledRetryReason: null,
+      contextSnapshot: { wakeReason: "issue_assigned" },
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "acpx" } } },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    };
+    expect(isRestartClassFailureCode(NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED)).toBe(false);
+    expect(isSetupFailureBeforeProviderWork(pluginTerminationUnconfirmedRun)).toBe(true);
+    expect(continuesAutomatically(pluginTerminationUnconfirmedRun)).toBe(true);
+    expect(continuesAutomatically({ ...pluginTerminationUnconfirmedRun, resultJson: null })).toBe(false);
+
+    const pluginLeaseMismatchRun = {
+      status: "failed",
+      errorCode: NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH,
+      error: NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH,
+      retryOfRunId: null,
+      scheduledRetryReason: null,
+      contextSnapshot: { wakeReason: "issue_assigned" },
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "acpx" } } },
+      resultJson: null,
+    };
+    expect(isRestartClassFailureCode(NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH)).toBe(true);
+    expect(isSetupFailureBeforeProviderWork(pluginLeaseMismatchRun)).toBe(false);
+    expect(continuesAutomatically(pluginLeaseMismatchRun)).toBe(true);
+
     const portableOwnershipRun = {
       status: "failed",
       errorCode: "native_portable_task_ownership_unverified",
@@ -261,5 +295,20 @@ describe("continuation-cause dedicated wait-retry classification", () => {
     };
     expect(isSystemOwnedFailureCode(portableOwnershipRun.errorCode)).toBe(false);
     expect(continuesAutomatically(portableOwnershipRun)).toBe(false);
+
+    for (const stagingCode of [
+      "paperclip_runner_attachment_staging_not_authorized",
+      "paperclip_runner_attachment_staging_count_denied",
+    ] as const) {
+      const stagingRefusalRun = {
+        ...portableOwnershipRun,
+        errorCode: stagingCode,
+        error: stagingCode,
+        retryOfRunId: null,
+        contextSnapshot: { wakeReason: "issue_assigned" },
+      };
+      expect(isSystemOwnedFailureCode(stagingCode)).toBe(false);
+      expect(continuesAutomatically(stagingRefusalRun)).toBe(false);
+    }
   });
 });

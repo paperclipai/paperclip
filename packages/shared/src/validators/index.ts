@@ -70,19 +70,6 @@ export {
 } from "./budget.js";
 
 export {
-  createSmokeRunSchema,
-  updateSmokeRunSchema,
-  recordSmokeRunStepSchema,
-  smokeRunStatusSchema,
-  smokeRunStepPathSchema,
-  smokeRunStepStatusSchema,
-  smokeRunTriggerSchema,
-  type CreateSmokeRun,
-  type UpdateSmokeRun,
-  type RecordSmokeRunStep,
-} from "./smoke-lab.js";
-
-export {
   createCompanySchema,
   interactionResolverGovernanceSchema,
   updateCompanySchema,
@@ -100,9 +87,12 @@ export {
   environmentStatusSchema,
   environmentLeaseStatusSchema,
   environmentLeaseCleanupStatusSchema,
+  environmentAccessSubjectTypeSchema,
+  addEnvironmentAccessMemberSchema,
   createEnvironmentSchema,
   updateEnvironmentSchema,
   probeEnvironmentConfigSchema,
+  type AddEnvironmentAccessMember,
   type CreateEnvironment,
   type UpdateEnvironment,
   type ProbeEnvironmentConfig,
@@ -143,6 +133,12 @@ export {
   sidebarOrderPreferenceSchema,
   upsertSidebarOrderPreferenceSchema,
   type UpsertSidebarOrderPreference,
+  sidebarPinnedNavigationPreferenceSchema,
+  upsertSidebarPinnedNavigationSchema,
+  type UpsertSidebarPinnedNavigation,
+  isSidebarPinKeyForCompany,
+  SIDEBAR_PIN_KEY_MAX_LENGTH,
+  SIDEBAR_PINS_MAX,
 } from "./sidebar-preferences.js";
 export {
   importRecentTasksSchema,
@@ -157,20 +153,6 @@ export {
   type UpdateDocumentResourceMembership,
   type UpdateResourceMembership,
 } from "./resource-memberships.js";
-export {
-  generateSummarySlotSchema,
-  summarySlotKeySchema,
-  summarySlotQuerySchema,
-  summarySlotScopeKindSchema,
-  summarySlotScopeSelectorSchema,
-  summarySlotStatusSchema,
-  writeSummarySlotSchema,
-  type GenerateSummarySlotInput,
-  type SummarySlotScopeSelectorInput,
-  type WriteSummarySlotInput,
-} from "./summary-slot.js";
-
-export * from "./status-card.js";
 
 export {
   externalObjectStatusCategorySchema,
@@ -843,8 +825,6 @@ export {
   createBoardApiKeySchema,
   currentUserProfileSchema,
   authSessionSchema,
-  browserTracingConfigSchema,
-  browserAnalyticsConfigSchema,
   updateCurrentUserProfileSchema,
   updateCompanyMemberSchema,
   updateCompanyMemberWithPermissionsSchema,
@@ -866,8 +846,6 @@ export {
   type CreateBoardApiKey,
   type CurrentUserProfile,
   type AuthSession,
-  type BrowserTracingConfig,
-  type BrowserAnalyticsConfig,
   type UpdateCurrentUserProfile,
   type UpdateCompanyMember,
   type UpdateCompanyMemberWithPermissions,
@@ -1097,3 +1075,4 @@ export * from "./agent-commentary.js";
 export * from "./task-workspace.js";
 export * from "./workspace-repository.js";
 export * from "./records.js";
+export * from "./routine-templates.js";

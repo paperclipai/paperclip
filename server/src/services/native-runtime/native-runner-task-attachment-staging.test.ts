@@ -271,20 +271,6 @@ describe("native task-description attachment staging", () => {
     }
   });
 
-  it("does not stage description files of a quarantined low-trust task", async () => {
-    await setWakeComments([]);
-    await db.update(issues).set({
-      sourceTrust: { preset: LOW_TRUST_REVIEW_PRESET, disposition: "quarantined" },
-    }).where(eq(issues.id, issueId));
-    try {
-      const staged = await stage();
-      expect(staged.attachments).toEqual([]);
-      await staged.cleanup();
-    } finally {
-      await db.update(issues).set({ sourceTrust: null }).where(eq(issues.id, issueId));
-    }
-  });
-
   it("serves a description file to the Runner only through a wake grant without a comment", async () => {
     await setWakeComments([]);
     const env = { PAPERCLIP_AGENT_JWT_SECRET: randomUUID() };

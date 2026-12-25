@@ -503,6 +503,7 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
     const [shutdown] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "interrupted", errorCode: "server_shutdown_interrupted" }).returning();
     const [diskFull] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "failed", errorCode: "sandbox_disk_full" }).returning();
     const [payloadTooLarge] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "failed", errorCode: "native_run_payload_too_large" }).returning();
+    const [logUnproven] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "failed", errorCode: "native_log_source_coverage_unproven" }).returning();
     const [done] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded", errorCode: null }).returning();
 
     await emitAgentTaskRun(db, quota);
@@ -510,6 +511,7 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
     await emitAgentTaskRunById(db, { companyId, runId: shutdown.id });
     await emitAgentTaskRunById(db, { companyId, runId: diskFull.id });
     await emitAgentTaskRunById(db, { companyId, runId: payloadTooLarge.id });
+    await emitAgentTaskRunById(db, { companyId, runId: logUnproven.id });
     await emitAgentTaskRun(db, done);
 
     const sent = mockTrackAgentTaskRun.mock.calls.map((call) => call[1]);
@@ -518,7 +520,8 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
     expect(sent[2].failureCause).toBe("task_changed");
     expect(sent[3].failureCause).toBe("platform_error");
     expect(sent[4].failureCause).toBe("platform_error");
-    expect(sent[5]).not.toHaveProperty("failureCause");
+    expect(sent[5].failureCause).toBe("platform_error");
+    expect(sent[6]).not.toHaveProperty("failureCause");
     expect(JSON.stringify(sent)).not.toContain("secret detail");
   });
 
@@ -590,6 +593,10 @@ describe("agentRunFailureCause", () => {
     [{ errorCode: "environment_provider_unavailable", providerFailureCategory: null }, "provider_error"],
     [{ errorCode: "environment_provider_unavailable", providerFailureCategory: "timeout" }, "provider_error"],
     [{ errorCode: "environment_provider_unavailable", providerFailureCategory: "overloaded" }, "provider_error"],
+    [{ errorCode: "remote_workspace_restore_failed", providerFailureCategory: null }, "platform_error"],
+    [{ errorCode: "remote_workspace_restore_failed", providerFailureCategory: "overloaded" }, "provider_limit"],
+    [{ errorCode: "remote_workspace_restore_failed", providerFailureCategory: "timeout" }, "provider_error"],
+    [{ errorCode: "remote_workspace_restore_failed", providerFailureCategory: "rate_limit" }, "provider_limit"],
     [{ errorCode: "native_provider_usage_limit", providerFailureCategory: "authentication" }, "provider_limit"],
     [{ errorCode: "budget_hard_stop", providerFailureCategory: null }, "waiting_for_person"],
     [{ errorCode: "agent_not_invokable", providerFailureCategory: null }, "platform_error"],
@@ -599,7 +606,10 @@ describe("agentRunFailureCause", () => {
     [{ errorCode: "plugin_workspace_lifecycle_changed", providerFailureCategory: null }, "task_changed"],
     [{ errorCode: "remote_workspace_authority_changed", providerFailureCategory: null }, "task_changed"],
     [{ errorCode: "runner_remote_codex_artifact_unavailable", providerFailureCategory: null }, "missing_access"],
+    [{ errorCode: "dot_remote_workspace_access_unavailable", providerFailureCategory: null }, "missing_access"],
     [{ errorCode: "runner_remote_artifact_verification_failed", providerFailureCategory: null }, "platform_error"],
+    [{ errorCode: "native_provider_state_incompatible", providerFailureCategory: null }, "platform_error"],
+    [{ errorCode: "native_portable_task_ownership_unverified", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "operator_interrupted", providerFailureCategory: null }, "task_changed"],
     [{ errorCode: "server_shutdown_interrupted", providerFailureCategory: null }, "task_changed"],
     [{ errorCode: "process_lost", providerFailureCategory: null }, "platform_error"],
@@ -608,6 +618,7 @@ describe("agentRunFailureCause", () => {
     [{ errorCode: "native_run_payload_too_large", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "native_provider_terminal_failed", providerFailureCategory: null }, "waiting_for_person"],
     [{ errorCode: "plugin_task_operation_failed", providerFailureCategory: null }, "platform_error"],
+    [{ errorCode: "plugin_task_operation_unavailable", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "runner_harness_state_mismatch", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "cloud_trial_exhausted", providerFailureCategory: null }, "missing_access"],
     [{ errorCode: "cloud_trial_work_requires_model", providerFailureCategory: null }, "missing_access"],
@@ -661,6 +672,8 @@ describe("agentRunFailureCause", () => {
     [{ errorCode: "workspace_git_scan_failed", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "workspace_git_scan_output_limit", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "native_remote_recovery_lease_mismatch", providerFailureCategory: null }, "platform_error"],
+    [{ errorCode: "native_plugin_recovery_lease_mismatch", providerFailureCategory: null }, "platform_error"],
+    [{ errorCode: "native_plugin_recovery_termination_unconfirmed", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "runner_remote_provider_launch_unprepared", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "runner_remote_provider_artifact_incompatible", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "runner_remote_provider_verification_unavailable", providerFailureCategory: null }, "platform_error"],
@@ -669,7 +682,6 @@ describe("agentRunFailureCause", () => {
     [{ errorCode: "runner_ingress_startup_failed", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "native_controller_journal_behind_runner", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "native_provider_runtime_missing", providerFailureCategory: null }, "platform_error"],
-    [{ errorCode: "native_provider_state_incompatible", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "native_provider_session_closed", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "native_adopted_runner_authentication_timeout", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "native_predecessor_retirement_unproven", providerFailureCategory: null }, "platform_error"],
@@ -708,6 +720,10 @@ describe("agentRunFailureCause", () => {
     [{ errorCode: "chat_control_recovery_proof_unresolved", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "agent_interaction_denied", providerFailureCategory: null }, "missing_access"],
     [{ errorCode: "setup_failed", providerFailureCategory: "rate_limit" }, "platform_error"],
+    [{ errorCode: "paperclip_runner_attachment_staging_not_authorized", providerFailureCategory: null }, "task_changed"],
+    [{ errorCode: "paperclip_runner_attachment_staging_count_denied", providerFailureCategory: null }, "platform_error"],
+    [{ errorCode: "native_log_source_coverage_unproven", providerFailureCategory: null }, "platform_error"],
+    [{ errorCode: "runner_remote_process_identity_unavailable", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "adapter_failed", providerFailureCategory: null }, "agent_error"],
     [{ errorCode: "timeout", providerFailureCategory: null }, "agent_error"],
     [{ errorCode: "some_future_code", providerFailureCategory: null }, "unknown"],
@@ -766,6 +782,7 @@ describe("Paperclip runner adapter_type coverage", () => {
       opencode: "opencode_local",
       claude_managed: "claude_managed",
       aws_agentcore: "aws_agentcore",
+      azure_foundry: "azure_foundry",
       grok_bot: "grok_bot",
       muse: "muse",
       openai_dot: "openai_dot",

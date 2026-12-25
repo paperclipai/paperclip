@@ -65,10 +65,10 @@ export function findPluginRunnerTaskCleanupPendingError(error: unknown): PluginR
 }
 
 /**
- * Return an unresolved `pending_cleanup` plugin task lease for the same
- * company, issue, and agent. Used to hold automatic retries scheduled after
- * `plugin_runner_task_cleanup_pending` until the prior lease clears, even when
- * the failed replacement run (`retryOfRunId`) never owned that lease.
+ * Return an unresolved, retryable `pending_cleanup` plugin task lease for the
+ * same company, issue, and agent. Used to hold queued runs until the prior
+ * lease clears, even when the predecessor failed with another error, was
+ * superseded by a fresh continuation, or never owned that lease.
  */
 export async function findPendingPluginTaskLeaseCleanup(
   db: Db,
@@ -89,6 +89,7 @@ export async function findPendingPluginTaskLeaseCleanup(
       sql`${environmentLeases.metadata}->>'driver' = 'plugin'`,
       sql`${environmentLeases.metadata}->>'agentId' = ${agentId}`,
       sql`${environmentLeases.metadata}->'portableTaskSuccessor' is null`,
+      sql`coalesce(${environmentLeases.metadata}->'runnerTaskCleanupDiagnostic'->>'reason', '') not in (${sql.join([...PERMANENT_CLEANUP_FAILURE_REASONS].map((reason) => sql`${reason}`), sql`, `)})`,
     ))
     .limit(1);
   return row ?? null;

@@ -11,7 +11,7 @@ Routines are recurring tasks that fire on a schedule, webhook, or API call and c
 GET /api/companies/{companyId}/routines
 ```
 
-Returns all routines in the company. By default (when `view` is omitted), each item is a full `RoutineListItem` including triggers, `lastRun`, and `activeIssue`.
+Returns all routines in the company for board users and standard-trust agents. For `low_trust_review` agents, results are filtered to routines assigned to the requesting agent whose `projectId` is inside its resolved trust boundary. Agents whose trust resolution is `denied` receive an empty list (`[]`). By default (when `view` is omitted), each item is a full `RoutineListItem` including triggers, `lastRun`, and `activeIssue`.
 
 Optional query parameter:
 
@@ -25,7 +25,7 @@ Optional query parameter:
 GET /api/routines/{routineId}
 ```
 
-Returns routine details including triggers.
+Returns routine details including triggers. For `low_trust_review` agents, routines assigned to another agent or outside the resolved project boundary return `404 Not Found` (same as missing or cross-company routines). Agents with `denied` trust resolution also receive `404 Not Found`.
 
 Routine and trigger resource IDs must be complete UUIDs from the API response.
 Short prefixes and malformed IDs return the same `404` as a missing resource.
@@ -51,7 +51,7 @@ POST /api/companies/{companyId}/routines
 }
 ```
 
-**Agents can only create routines assigned to themselves.** Users can assign to any agent.
+**Standard-trust agents can only create routines assigned to themselves.** Users can assign to any agent. Agents with `low_trust_review` or `denied` trust resolution cannot create, modify, trigger, or suggest routines (`403 Forbidden` on routine mutations, manual runs, `POST /api/issues/{issueId}/routine-suggestions`, and `POST /api/issues/{issueId}/automation-proposals`). Similarly, non-standard trust agents receive `[]` from `GET /api/companies/{companyId}/folders`, `404 Not Found` from `GET /api/companies/{companyId}/folders/{folderId}`, `403 Forbidden` on routine/skill folder mutations, and redacted `folderId`/`folderPath` fields on skill reads.
 
 Fields:
 
@@ -93,7 +93,7 @@ PATCH /api/routines/{routineId}
 }
 ```
 
-All fields from create are updatable. `baseRevisionId` is optional for backward compatibility; when provided, stale values return `409 Conflict` with the current revision id. **Agents can only update routines assigned to themselves and cannot reassign a routine to another agent.**
+All fields from create are updatable. `baseRevisionId` is optional for backward compatibility; when provided, stale values return `409 Conflict` with the current revision id. **Standard-trust agents can only update routines assigned to themselves (or routines whose responsible person directed the run) and cannot reassign a routine to another agent.** Agents with `low_trust_review` or `denied` trust resolution cannot borrow a person's authority and cannot update, restore, trigger, or run any routine (`403 Forbidden`).
 
 When `env` contains a variable that an active plugin environment sets on its
 own tasks (`protectedEnvironmentKeys`), create and update still save it. The
@@ -108,6 +108,21 @@ GET /api/routines/{routineId}/revisions
 ```
 
 Returns append-only routine definition revisions newest first. Snapshots include routine fields and safe trigger metadata only; webhook secret values and `secretId` are never returned.
+
+## Get Revision Diff
+
+```
+GET /api/routines/{routineId}/revisions/{revisionId}/diff?baseRevisionId={baseRevisionId}
+```
+
+Returns a lightweight pair of sanitized routine revision snapshots (`baseRevision` and `targetRevision`), minimal routine metadata (`id`, `companyId`, `title`, `status`, `latestRevisionId`, `latestRevisionNumber`, `canRestore`), and display-name lookups (`lookups.agents`, `lookups.projects`, `lookups.secrets`).
+
+- **`baseRevisionId`** (optional query parameter):
+  - When omitted, defaults to the target revision's immediate predecessor (`revisionNumber < targetRevision.revisionNumber`), or `null` for revision 1.
+  - Pass a specific revision UUID to compare across multiple coalesced edits.
+  - Pass `baseRevisionId=none` to explicitly omit the base revision (`baseRevision: null`), useful for creation groups that include follow-up edits in the same turn.
+- **Security & redaction**: Plaintext `env` binding values are replaced with one-way `sha256:` digests so change detection works without returning raw values; `secret_ref` bindings include only secret IDs and resolved display names.
+- **Access errors**: Returns `404 Not Found` if the routine or revision does not exist or belongs to another company, `403 Forbidden` if an agent caller does not manage the routine, and `400 Bad Request` if `baseRevisionId` is neither a valid UUID nor `"none"`.
 
 ## Description Comment Reactions
 
@@ -124,7 +139,7 @@ Adds or removes a `done`, `check`, `thumbs_up` or `question` reaction on a routi
 POST /api/routines/{routineId}/revisions/{revisionId}/restore
 ```
 
-Restores a historical routine definition by creating a new latest revision copied from the selected revision. Historical revision rows, routine run history, and activity history are preserved. If restoring a deleted webhook trigger requires recreating it, the response can include one-time replacement secret material for that trigger.
+Restores a historical routine definition by creating a new latest revision copied from the selected revision. Historical revision rows, routine run history, and activity history are preserved. If restoring a deleted webhook trigger requires recreating it, the response can include one-time replacement secret material for that trigger. Optionally pass `{ "expectedLatestRevisionId": "{latestRevisionId}" }` in the JSON body to guard against restoring over newer concurrent edits (`409 Conflict` when stale).
 
 ## Add Trigger
 
@@ -371,3 +386,87 @@ To test a live webhook again, send `PATCH /api/routine-triggers/{id}` with `{ "s
 Trigger cards support removal with Undo. `PATCH` with `{ "archived": true }` excludes a trigger from routine detail and scheduling, and rejects its webhook deliveries. Setting `archived` back to `false` restores the same URL and credentials. `DELETE` remains the permanent deletion API.
 
 The webhook wizard and saved trigger editor warn about localhost, private-network addresses, Tailscale hostnames, and HTTP URLs without blocking setup. HTTPS does not imply public access: Tailscale Serve is private, while Funnel can expose the same hostname publicly. These warnings inspect the URL only; they do not resolve DNS or test internet reachability. Use [the HTTPS setup guide](https://docs.paperclip.ing/reference/deploy/https/) to configure public access when the sender is outside your network.
+
+## Routine Templates and Offers (Experimental)
+
+All routine template catalog and offer endpoints are gated behind the instance experimental feature flag `enableInstallableRoutines` (default `false`). When disabled, every endpoint below returns `404 Not Found`.
+
+### List Routine Templates
+
+```
+GET /api/companies/{companyId}/routine-templates
+```
+
+Returns bundled routine templates enriched with company context: connection readiness (`connected` / `missing`), suggested agent, and `installedRoutines` / `alreadyInstalled`. Installed copies are filtered through the same caller visibility and agent trust rules as `GET /api/companies/{companyId}/routines`, so private routines and routines inside private projects are never revealed to callers who cannot access them.
+
+Optional query parameters:
+
+| Parameter | Description |
+|-----------|-------------|
+| `q` | Case-insensitive substring search across name, tagline, slug, key, category, role, tags, and connections |
+| `category` | Filter by category (`chief-of-staff`, `engineering`, `quality-ops`, `support`, `community`) |
+| `connection` | Filter by required or optional connection key (e.g. `github`, `sentry`, `discord`, `plain`) |
+| `role` | Filter by `recommendedRole` |
+
+### Get Routine Template
+
+```
+GET /api/companies/{companyId}/routine-templates/{ref}
+```
+
+Resolves a bundled routine template by slug (e.g. `hourly-pr-followup`) or URL-encoded canonical key (e.g. `paperclipai%2Froutines%2Fhourly-pr-followup`). Returns full template details including unrendered `instructions`, `rawMarkdown`, `sampleOutput`, `defaultPolicies`, `setupFields` enriched with connection-derived `autoFillValue`, connection readiness, suggested agent, and caller-visible `installedRoutines`. Returns `404 Not Found` for unknown template references.
+
+### Install Routine Template
+
+```
+POST /api/companies/{companyId}/routine-templates/{ref}/install
+```
+
+Installs a bundled template as a normal, editable company routine with `originKind: "catalog_template"` and `originId` set to the template's canonical key.
+
+- **Permissions**: Board users require `tasks:assign`; standard-trust agents require routine mutation permission (and `low_trust_review` / `denied` agents receive `403 Forbidden`).
+- **Body**: Optional `{ title, assigneeAgentId, projectId, schedule, timezone, setupValues, instructions, startPaused }`.
+  - `schedule` supports `frequency` (`hourly`, `daily`, `weekdays`, `weekly`, `monthly`), `hour` (`0-23`), `minute` (`0-59`), `intervalHours` (must evenly divide 24: `1, 2, 3, 4, 6, 8, 12, 24`), `dayOfWeek` (required for `weekly`), and `dayOfMonth` (`1-28`, required for `monthly`).
+  - Missing required `setupFields` (when no explicit `instructions` override is provided) return `422 Unprocessable Entity` (`routine_template_missing_setup_fields`).
+  - When `startPaused: true`, the created routine has `status: "paused"` while its schedule trigger is created with `enabled: true` so enabling the routine later immediately activates scheduled runs.
+- **Response (`201 Created`)**: `{ routine: { id, title, status, originKind, originId }, triggerId, cadenceLabel, timezone, startPaused }`.
+
+### Recommend Routine Template on an Issue (Offer)
+
+```
+POST /api/issues/{issueId}/routine-template-offers
+```
+
+Creates a pending `recommend_routine_template` issue-thread interaction card on a readable, non-cancelled issue. Unlike task-scoped confirmation cards, pending routine template offers remain open when the issue finishes (`done`).
+
+- **Permissions**: Readable issue access; agents require routine mutation permission. Returns `404` for unreadable or cross-company issues and `409` (`routine_template_offer_issue_cancelled`) for cancelled issues.
+- **Body**: `{ templateRef, reason, title?, assigneeAgentId?, projectId?, schedule?, timezone?, setupValues?, customizedInstructions?, idempotencyKey? }`.
+  - When `customizedInstructions` is omitted, the offer payload stores both rendered `instructions` (for the initial `setupValues`) and unrendered `instructionTemplate` so clients can re-render previews live as setup fields change. When `customizedInstructions` is supplied, `instructionTemplate` is `null` and `customized` is `true`.
+- **Idempotency**: Reuses an existing `recommend_routine_template` interaction with the same `idempotencyKey` on the issue (returns `409 interaction_idempotency_conflict` if the key belongs to another interaction kind) or an existing pending offer for the same `templateKey` on the issue. Returns `201 Created` when newly created and `200 OK` when reusing an existing offer.
+
+### Accept Routine Template Offer
+
+```
+POST /api/issues/{issueId}/routine-template-offers/{interactionId}/accept
+```
+
+Board-only (`tasks:assign` required; agents receive `403 Forbidden`). Accepts a pending offer with optional inline customization overrides (`installRoutineTemplateSchema` body).
+
+- **Atomicity & idempotency**: Row locking, routine + schedule trigger installation, and writing `result.routineId` on the interaction happen in a single database transaction. Validation failures roll back cleanly leaving the offer `pending`. Concurrent or repeated accepts return `200 OK` with the already-installed routine without creating duplicates; retrying a legacy stranded claim adopts any existing non-archived routine rather than installing a second copy.
+- **Response (`200 OK`)**: `{ interaction, routine, triggerId, cadenceLabel, timezone, startPaused }`.
+
+### Decline Routine Template Offer
+
+```
+POST /api/issues/{issueId}/routine-template-offers/{interactionId}/decline
+```
+
+Board-only (agents receive `403 Forbidden`). Body: `{ reason? }`. Transitions a pending offer to `rejected` with `{ version: 1, outcome: "declined", decision: "declined", reason? }` and returns `200 OK` with the updated interaction.
+
+### Undo Declined Routine Template Offer
+
+```
+POST /api/issues/{issueId}/routine-template-offers/{interactionId}/undo-decline
+```
+
+Board-only (agents receive `403 Forbidden`). Reopens a `rejected` offer back to `pending` (clearing `result` and resolution metadata) and returns `200 OK` with the updated interaction. Returns `409` (`interaction_cannot_undo_decline`) if the offer is already accepted or otherwise not declined.

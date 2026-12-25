@@ -1,7 +1,19 @@
-import type { RecordColumnKind } from "@paperclipai/shared";
+import type { RecordColumnKind, RecordHydratedAttachment } from "@paperclipai/shared";
 import type { IndexedRecordOption } from "@/components/records/record-utils";
 
 export type RecordMutationKind = "created" | "updated" | "archived" | "unchanged";
+
+export interface ChatRecordMediaPreview {
+  kind: "image" | "video";
+  /** Primary media URL (image URL for images, video URL for videos). */
+  url: string;
+  /** Optional thumbnail/poster image URL when a video also has a thumbnail image. */
+  posterUrl?: string;
+  /** Human-readable filename or title used for accessible labels. */
+  label: string;
+  /** Optional hydrated media attachments for opening the full preview dialog. */
+  attachments?: RecordHydratedAttachment[];
+}
 
 export interface ChatRecordDatabaseRef {
   path: string;
@@ -39,6 +51,7 @@ export interface ChatRecordSummary {
   updatedAt?: string;
   updatedBy?: string;
   excerpt?: string;
+  media?: ChatRecordMediaPreview;
   properties: ChatRecordPropertyValue[];
   linkedTasks?: Array<{
     identifier: string;
@@ -62,6 +75,7 @@ export interface ChatRecordTableRow {
   href: string;
   mutation?: RecordMutationKind;
   status?: IndexedRecordOption;
+  media?: ChatRecordMediaPreview;
   cells: Record<
     string,
     {

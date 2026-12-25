@@ -27,6 +27,14 @@ import { STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
 import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "./native-runtime/remote-recovery-lease-mismatch.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
 import { PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX } from "./plugin-task-ownership.js";
+import {
+  PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
+  PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE,
+} from "./execution-workspace-policy.js";
+import {
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+} from "./native-runtime/native-staged-attachment-diagnostics.js";
 import { isProviderAccessActionRequired, providerAccessFailureSql } from "./ai-auth-failure.js";
 
 export const PERSON_OWNED_FAILURE_CODES = [
@@ -40,6 +48,7 @@ export const PERSON_OWNED_FAILURE_CODES = [
   "acpx_auth_required", "codex_auth_required", "claude_auth_required", "provider_auth_failed", "hermes_gateway_auth_failed",
   // A configuration choice the person must change.
   "native_provider_model_rejected", "provider_tool_definition_invalid", "turn_limit_exhausted", CLAUDE_CODE_VERSION_FAILURE,
+  "dot_remote_workspace_access_unavailable",
   // Budget stops.
   "budget_blocked", "budget_hard_stop", "budget_exceeded",
   // Provider usage limits that wait (and resume) as designed.
@@ -70,6 +79,9 @@ export const PERMANENT_FAILURE_CODES = [
   WORKSPACE_PROVIDER_FAILED_CODE,
   PLUGIN_TASK_OPERATION_FAILED_CODE,
   PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX,
+  PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
   ...TRUST_PRESET_DENY_REASONS,
 ] as const;
 
@@ -89,18 +101,22 @@ export const DEDICATED_WAIT_RETRY_FAILURE_CODES = [
   WORKSPACE_STORAGE_PENDING_CODE,
   WORKSPACE_STORAGE_INCOMPLETE_CODE,
   WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
+  PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE,
 ] as const;
 
 export function isWaitRetryFailureCode(code: string | null | undefined): boolean {
   return typeof code === "string" && (DEDICATED_WAIT_RETRY_FAILURE_CODES as readonly string[]).includes(code);
 }
 
+export const NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH = "native_plugin_recovery_lease_mismatch";
+export const NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED = "native_plugin_recovery_termination_unconfirmed";
+
 export const RESTART_CLASS_FAILURE_CODES = [
   "native_restart_recovery_blocked", "native_continuation_requires_reconciliation", "native_session_interrupted",
   "native_runner_process_exited", "server_shutdown_interrupted", "process_lost", "controller_lease_lost",
   "execution_finalization_deadline_exceeded", "local_runtime_api_listener_unavailable",
   "runner_remote_process_identity_unavailable", "continuation_user_authorization_missing", "runner_harness_state_mismatch",
-  NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH,
+  NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH,
 ] as const;
 
 /**
@@ -137,6 +153,7 @@ const TRANSIENT_SETUP_FAILURE_CODES = [
   "managed_project_auth_check_unavailable", "workspace_repository_busy", "workspace_repository_not_writable",
   PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE, "provider_transport_failed", PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE,
   REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE,
+  NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED,
 ] as const;
 
 export const SETUP_FAILURE_CODES = ["setup_failed", ...TRANSIENT_SETUP_FAILURE_CODES] as const;

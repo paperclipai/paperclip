@@ -1,5 +1,4 @@
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
-import { registerCloudPluginNotifications } from "../services/cloud-plugin-notifications.js";
 import { registerPluginAvailabilityDelivery } from "../services/plugin-availability-delivery.js";
 import { createPluginEventBus } from "../services/plugin-event-bus.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
@@ -79,8 +78,11 @@ it("delivers an opted-in request once when its plugin enters the catalog", async
     await check();
     expect(inbox).toHaveLength(0);
     const visible = await availablePluginNames(db);
-    expect(visible.has("mem0")).toBe(false);
+    expect(visible.has("mem0")).toBe(true);
+    expect(visible.has("paperclip-notebook")).toBe(false);
     expect(visible.has("slackbot")).toBe(false);
+    expect(visible.has("microsoft-teams-bot")).toBe(false);
+    expect(visible.has("microsoft-teams")).toBe(true);
     const pluginKey = "qa-available-tomorrow";
     const [plugin] = await db.insert(plugins).values({
       pluginKey, packageName: pluginKey, version: "1.0.0",
@@ -113,7 +115,7 @@ it("delivers an opted-in request once when its plugin enters the catalog", async
 }, 120_000);
 
 
-it("discovers pending opt-ins in two companies on Cloud scheduler startup", async () => {
+it("discovers pending opt-ins in two companies on delivery scheduler startup", async () => {
   const database = await startEmbeddedPostgresTestDatabase("plugin-notice-cloud-", { localOnly: true });
   const db = createDb(database.connectionString);
   const errors: unknown[] = [];
@@ -143,15 +145,11 @@ it("discovers pending opt-ins in two companies on Cloud scheduler startup", asyn
       ids.push(saved.body.id);
     }
     const received: string[] = [];
-    const worker = registerCloudPluginNotifications(db, coordinator, () => true, {
-      PAPERCLIP_AUTH_SECRET: "fixture-secret", PAPERCLIP_PRIMARY_HOST: "alpha.paperclip.test",
-      PAPERCLIP_CLOUD_API_ORIGIN: "https://harness.example.test", PAPERCLIP_MANAGED_CONFIG: "1",
-    }, async (url, init) => {
-      expect(String(url)).toBe("https://harness.example.test/v1/tenant/plugin-availability");
-      const notice = JSON.parse(String(init?.body));
-      expect(notice.email).toBe(email);
-      received.push(notice.issueId);
-      return new Response(null, { status: 202 });
+    const worker = registerPluginAvailabilityDelivery(db, coordinator, () => true, {
+      fallbackSend: async (notice) => {
+        expect(notice.email).toBe(email);
+        received.push(notice.issueId);
+      },
     });
     expect(worker).toBeDefined();
     await worker!.ready;

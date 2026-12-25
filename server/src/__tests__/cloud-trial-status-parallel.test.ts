@@ -1,7 +1,25 @@
-import { describe, expect, it } from "vitest";
-import { agents, heartbeatRuns, instanceSettings, issues, toolConnections } from "@paperclipai/db";
-import { createCloudTrialKeyStore } from "../services/cloud-trial-key-store.js";
-import { getCompanyCloudTrialStatus, resolveHeldTrialIssues } from "../services/cloud-trial-status.js";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  agents,
+  heartbeatRuns,
+  issues,
+  pluginCompanySettings,
+  plugins,
+  toolConnections,
+} from "@paperclipai/db";
+import type { TrialInferenceStatusResult } from "@paperclipai/plugin-sdk";
+import { createCloudTrialInferenceController } from "../services/cloud-trial-inference.js";
+import { resolveHeldTrialIssues } from "../services/cloud-trial-status.js";
+import { createCloudTrialState } from "../services/cloud-trial-types.js";
+import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
+import { createManagedTrialPluginEnv } from "./helpers/trial-inference-plugin-fixture.js";
+
+const PLUGIN_ID = "00000000-0000-0000-0000-000000000090";
+const CATALOG_KEY = "managed-trial-provider";
+const PLUGIN_KEY = "example.managed-trial-provider";
+
+let MANAGED_ENV: Record<string, string> = {};
+let cleanupManagedCatalog: (() => Promise<void>) | undefined;
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -13,12 +31,22 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-describe("getCompanyCloudTrialStatus parallel lookup overlap", () => {
-  it("overlaps onboarding config with agents query in wave 1 and overlaps blockedRun, heldIssues, and key fetch in wave 2", async () => {
+describe("getCompanyStatus parallel lookup overlap", () => {
+  beforeAll(async () => {
+    const catalog = await createManagedTrialPluginEnv(CATALOG_KEY, PLUGIN_KEY);
+    MANAGED_ENV = catalog.env;
+    cleanupManagedCatalog = catalog.cleanup;
+  });
+
+  afterAll(async () => {
+    await cleanupManagedCatalog?.();
+  });
+
+  it("overlaps plugin status RPC with agents query in wave 1 and overlaps blockedRun with heldIssues in wave 2", async () => {
     const companyId = "00000000-0000-0000-0000-000000000010";
     const agentId = "00000000-0000-0000-0000-000000000020";
 
-    const experimentalGate = deferred<Array<{ id: string; singletonKey: string; general: Record<string, unknown>; experimental: Record<string, unknown> }>>();
+    const pluginStatusGate = deferred<TrialInferenceStatusResult>();
     const agentsGate = deferred<Array<Record<string, unknown>>>();
     const runsGate = deferred<Array<Record<string, unknown>>>();
     const connectionsGate = deferred<Array<{ id: string }>>();
@@ -29,14 +57,22 @@ describe("getCompanyCloudTrialStatus parallel lookup overlap", () => {
     const fakeDb = {
       select: () => ({
         from: (table: unknown) => {
-          if (table === instanceSettings) {
-            started.push("instanceSettings");
-            const result = Object.assign(experimentalGate.promise, {
-              limit: () => experimentalGate.promise,
-            });
+          if (table === plugins) {
             return {
-              limit: () => experimentalGate.promise,
-              where: () => result,
+              where: () => ({
+                orderBy: async () => [
+                  {
+                    id: PLUGIN_ID,
+                    pluginKey: PLUGIN_KEY,
+                    manifestJson: { capabilities: ["ai.trial.provide"] },
+                  },
+                ],
+              }),
+            };
+          }
+          if (table === pluginCompanySettings) {
+            return {
+              where: async () => [],
             };
           }
           if (table === agents) {
@@ -82,29 +118,43 @@ describe("getCompanyCloudTrialStatus parallel lookup overlap", () => {
       }),
     } as never;
 
-    const keyStore = createCloudTrialKeyStore({
-      env: {
-        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
-        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-test-key",
-      },
+    const workerManager = {
+      isRunning: vi.fn((id: string) => id === PLUGIN_ID),
+      getWorker: vi.fn((id: string) =>
+        id === PLUGIN_ID
+          ? { supportedMethods: ["getTrialInferenceStatus", "resolveTrialInferenceCredentials"] }
+          : undefined,
+      ),
+      call: vi.fn((_id: string, method: string) => {
+        if (method === "getTrialInferenceStatus") {
+          started.push("pluginStatus");
+          return pluginStatusGate.promise;
+        }
+        throw new Error(`Unexpected RPC method: ${method}`);
+      }),
+    } as unknown as PluginWorkerManager;
+
+    const controller = createCloudTrialInferenceController({
+      env: MANAGED_ENV,
+      workerManager,
     });
 
-    const statusPromise = getCompanyCloudTrialStatus(fakeDb, companyId, keyStore, {
+    const statusPromise = controller.getCompanyStatus(fakeDb, companyId, {
       refreshUsage: false,
     });
 
-    await Promise.resolve();
-    expect(started).toContain("instanceSettings");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(started).toContain("pluginStatus");
     expect(started).toContain("agents");
 
-    experimentalGate.resolve([
-      {
-        id: "00000000-0000-0000-0000-000000000001",
-        singletonKey: "default",
-        general: {},
-        experimental: { enableCloudTrialInference: true },
-      },
-    ]);
+    pluginStatusGate.resolve({
+      enabled: true,
+      exhausted: false,
+      model: "openrouter/openai/gpt-6-luna",
+      limitUsd: 1.0,
+      usageUsd: 0.1,
+      remainingBudgetUsd: 0.9,
+    });
     agentsGate.resolve([
       {
         id: agentId,
@@ -141,7 +191,7 @@ describe("getCompanyCloudTrialStatus parallel lookup overlap", () => {
 
   it("observes a hold created while the active AI connection lookup is pending", async () => {
     const companyId = "00000000-0000-0000-0000-000000000012";
-    const keyStore = createCloudTrialKeyStore({ env: {} });
+    const state = createCloudTrialState({ env: {} });
     const connectionsGate = deferred<Array<{ id: string }>>();
 
     const fakeDb = {
@@ -169,10 +219,10 @@ describe("getCompanyCloudTrialStatus parallel lookup overlap", () => {
       }),
     } as never;
 
-    const heldPromise = resolveHeldTrialIssues(fakeDb, companyId, keyStore, true);
+    const heldPromise = resolveHeldTrialIssues(fakeDb, companyId, state, true);
     await Promise.resolve();
 
-    keyStore.holdIssue(companyId, {
+    state.holdIssue(companyId, {
       id: "issue-concurrent-1",
       identifier: "OPS-2",
       title: "Concurrent held work",
@@ -186,9 +236,9 @@ describe("getCompanyCloudTrialStatus parallel lookup overlap", () => {
 
   it("clears held issues and skips findHeldTrialIssuesFromDb when an active AI connection exists", async () => {
     const companyId = "00000000-0000-0000-0000-000000000011";
-    const keyStore = createCloudTrialKeyStore({ env: {} });
+    const state = createCloudTrialState({ env: {} });
     let heldIssuesQueryCount = 0;
-    keyStore.holdIssue(companyId, {
+    state.holdIssue(companyId, {
       id: "issue-1",
       identifier: "OPS-1",
       title: "Held work",
@@ -217,58 +267,52 @@ describe("getCompanyCloudTrialStatus parallel lookup overlap", () => {
       }),
     } as never;
 
-    const held = await resolveHeldTrialIssues(fakeDb, companyId, keyStore, true);
+    const held = await resolveHeldTrialIssues(fakeDb, companyId, state, true);
     expect(held).toEqual([]);
-    expect(keyStore.getHeldIssues(companyId)).toEqual([]);
+    expect(state.getHeldIssues(companyId)).toEqual([]);
     expect(heldIssuesQueryCount).toBe(0);
   });
 
-  it("still reconciles and clears stale in-memory holds when trial inference is disabled but trial agents remain", async () => {
+  it("still reconciles and clears stale in-memory holds when trial inference plugin reports disabled or is absent", async () => {
     const companyId = "00000000-0000-0000-0000-000000000013";
     const agentId = "00000000-0000-0000-0000-000000000023";
-    const keyStore = createCloudTrialKeyStore({ env: {} });
-    keyStore.holdIssue(companyId, {
-      id: "issue-stale-1",
-      identifier: "OPS-3",
-      title: "Stale held work",
-      assigneeAgentId: agentId,
-    });
+    let hasActiveConnection = false;
 
     const fakeDb = {
       select: () => ({
         from: (table: unknown) => {
-          if (table === instanceSettings) {
-            const rowsPromise = Promise.resolve([
-              {
-                id: "00000000-0000-0000-0000-000000000001",
-                singletonKey: "default",
-                general: {},
-                experimental: { enableCloudTrialInference: false },
-              },
-            ]);
-            const result = Object.assign(rowsPromise, {
-              limit: () => rowsPromise,
-            });
+          if (table === plugins) {
             return {
-              limit: () => rowsPromise,
-              where: () => result,
+              where: () => ({
+                orderBy: async () => [
+                  {
+                    id: PLUGIN_ID,
+                    pluginKey: PLUGIN_KEY,
+                    manifestJson: { capabilities: ["ai.trial.provide"] },
+                  },
+                ],
+              }),
             };
           }
+          if (table === pluginCompanySettings) {
+            return { where: async () => [] };
+          }
           if (table === agents) {
+            const rows = [
+              {
+                id: agentId,
+                companyId,
+                name: "Starter Agent",
+                role: "general",
+                title: null,
+                runtimeConfig: { cloudTrialInference: true },
+                createdByUserId: null,
+                lifecycleState: "active",
+                pauseReason: null,
+              },
+            ];
             return {
-              where: async () => [
-                {
-                  id: agentId,
-                  companyId,
-                  name: "Starter Agent",
-                  role: "general",
-                  title: null,
-                  runtimeConfig: { cloudTrialInference: true },
-                  createdByUserId: null,
-                  lifecycleState: "active",
-                  pauseReason: null,
-                },
-              ],
+              where: () => Object.assign(Promise.resolve(rows), { limit: async () => rows }),
             };
           }
           if (table === heartbeatRuns) {
@@ -283,7 +327,7 @@ describe("getCompanyCloudTrialStatus parallel lookup overlap", () => {
           if (table === toolConnections) {
             return {
               where: () => ({
-                limit: async () => [{ id: "conn-active-1" }],
+                limit: async () => (hasActiveConnection ? [{ id: "conn-active-1" }] : []),
               }),
             };
           }
@@ -295,13 +339,40 @@ describe("getCompanyCloudTrialStatus parallel lookup overlap", () => {
       }),
     } as never;
 
-    const status = await getCompanyCloudTrialStatus(fakeDb, companyId, keyStore, {
+    const workerManager = {
+      isRunning: vi.fn((id: string) => id === PLUGIN_ID),
+      getWorker: vi.fn((id: string) =>
+        id === PLUGIN_ID ? { supportedMethods: ["getTrialInferenceStatus"] } : undefined,
+      ),
+      call: vi.fn(async () => ({
+        enabled: false,
+        exhausted: false,
+        exhaustReason: "feature_disabled",
+      })),
+    } as unknown as PluginWorkerManager;
+
+    const controller = createCloudTrialInferenceController({
+      env: MANAGED_ENV,
+      workerManager,
+    });
+
+    // Seed an in-memory hold before the user connects their own AI provider.
+    const held = await controller.holdIssueForWorkGate(fakeDb, companyId, {
+      id: "issue-stale-1",
+      identifier: "OPS-3",
+      title: "Stale held work",
+      assigneeAgentId: agentId,
+    });
+    expect(held.held).toBe(true);
+
+    // Connect an AI provider; status read must reconcile and clear the stale hold even while disabled.
+    hasActiveConnection = true;
+    const status = await controller.getCompanyStatus(fakeDb, companyId, {
       refreshUsage: false,
     });
 
     expect(status.enabled).toBe(false);
     expect(status.heldIssueIds).toEqual([]);
-    expect(keyStore.getHeldIssues(companyId)).toEqual([]);
-    expect(keyStore.getGateReason(companyId)).toBeNull();
+    await expect(controller.assertTrialLlmNotBlocked(fakeDb, companyId, agentId)).resolves.toBeUndefined();
   });
 });

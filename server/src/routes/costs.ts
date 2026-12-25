@@ -63,7 +63,7 @@ export function parseCostLimit(query: Record<string, unknown>) {
   return limit;
 }
 
-const budgetOverviewScopeTypeSchema = z.enum(["company", "agent", "project"]);
+const budgetOverviewScopeTypeSchema = z.enum(["company", "agent", "project", "team"]);
 const budgetOverviewScopeIdSchema = z.string().uuid();
 
 function parseBudgetOverviewScope(query: Record<string, unknown>) {

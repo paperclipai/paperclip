@@ -1,6 +1,7 @@
-import { and, eq, inArray, ne, or, sql, type SQLWrapper } from "drizzle-orm";
+import { and, eq, inArray, notInArray, or, sql, type SQLWrapper } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { slackNativeProgressPolicy } from "./chat-channels/slack/native-progress.js";
+import { teamsNativeProgressPolicy } from "./chat-channels/microsoft-teams/native-progress.js";
 
 export const NATIVE_PUBLIC_PROGRESS_PHASE = "public";
 
@@ -24,14 +25,22 @@ const defaultPolicy: NativeProgressPolicy = {
 };
 
 export function nativeChatProgressPolicy(provider: string): NativeProgressPolicy {
-  return provider === "slack" ? slackNativeProgressPolicy : defaultPolicy;
+  if (provider === "slack") return slackNativeProgressPolicy;
+  if (provider === "microsoft-teams") return teamsNativeProgressPolicy;
+  return defaultPolicy;
 }
 
 export function nativeProgressBaseEligible(provider: SQLWrapper, base: { state: SQLWrapper; redactedError: SQLWrapper }) {
-  return or(inArray(base.state, ["pending", "retry", "streaming", "published"]),
-    and(eq(provider, "slack"), slackNativeProgressPolicy.additionalBaseEligibility(base)));
+  return or(
+    inArray(base.state, ["pending", "retry", "streaming", "published"]),
+    and(eq(provider, "slack"), slackNativeProgressPolicy.additionalBaseEligibility(base)),
+    and(eq(provider, "microsoft-teams"), teamsNativeProgressPolicy.additionalBaseEligibility(base)),
+  );
 }
 
 export function nativeProgressEventEligible(provider: SQLWrapper, eventCreatedAt: SQLWrapper, baseCreatedAt: SQLWrapper) {
-  return or(eq(provider, "slack"), and(ne(provider, "slack"), sql`${eventCreatedAt} >= ${baseCreatedAt} + interval '20 seconds'`));
+  return or(
+    inArray(provider, ["slack", "microsoft-teams"]),
+    and(notInArray(provider, ["slack", "microsoft-teams"]), sql`${eventCreatedAt} >= ${baseCreatedAt} + interval '20 seconds'`),
+  );
 }

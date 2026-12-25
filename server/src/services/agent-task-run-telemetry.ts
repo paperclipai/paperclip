@@ -21,6 +21,7 @@ import {
 } from "./native-runtime/native-agent-blocker.js";
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-runtime/native-run-payload-too-large.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "./native-runtime/native-sandbox-disk-full.js";
+import { PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED } from "./native-runtime/native-staged-attachment-diagnostics.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "./reviewed-chat-binding-diagnostics.js";
 import { trackAgentTaskCompleted, trackAgentTaskRun } from "@paperclipai/shared/telemetry";
 import { parseObject } from "../adapters/utils.js";
@@ -119,6 +120,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   remote_workspace_restore_failed: "platform_error",
   workspace_busy: "platform_error",
   native_execution_ownership_unverified: "platform_error",
+  native_portable_task_ownership_unverified: "platform_error",
   lease_released_before_terminal: "platform_error",
   plugin_worker_unavailable: "platform_error",
   plugin_runner_task_cleanup_pending: "platform_error",
@@ -136,6 +138,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   native_provider_session_closed: "platform_error",
   native_adopted_runner_authentication_timeout: "platform_error",
   native_predecessor_retirement_unproven: "platform_error",
+  native_log_source_coverage_unproven: "platform_error",
   native_failed_before_provider_turn: "platform_error",
   native_startup_cleanup_pending: "platform_error",
   native_pre_dispatch_failure: "platform_error",
@@ -172,6 +175,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   plugin_workspace_owner_mismatch: "missing_access",
   runner_remote_artifact_platform_mismatch: "missing_access",
   runner_remote_codex_artifact_unavailable: "missing_access",
+  dot_remote_workspace_access_unavailable: "missing_access",
   responsible_user_unauthorized: "missing_access",
   ...mapFailureCodes(RESPONSIBLE_USER_DENIAL_CODES, "missing_access"),
   [CLOUD_TRIAL_EXHAUSTED_ERROR_CODE]: "missing_access",
@@ -274,6 +278,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   legacy_disposition_repair_suppressed: "task_changed",
   heartbeat_wake_on_demand_disabled: "task_changed",
   chat_completion_outbox_owns_retry: "task_changed",
+  [PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED]: "task_changed",
 
   // Agent errors
   invalid_output: "agent_error",
@@ -309,6 +314,7 @@ const PROVIDER_CATEGORY_CODES = new Set([
   "provider_session_open_rejected",
   "native_provider_startup_rejected",
   "paperclip_runner_provider_failed",
+  "remote_workspace_restore_failed",
 ]);
 
 export function agentRunFailureCause(input: {
