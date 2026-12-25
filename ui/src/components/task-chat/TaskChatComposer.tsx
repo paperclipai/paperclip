@@ -1167,8 +1167,7 @@ export function TaskChatComposer({
     !uncertainSubmission &&
     !actionError &&
     !stopControl.error &&
-    !pendingTakeover &&
-    !(takeover && !takeoverVisible) &&
+    !((pendingTakeover || takeover) && !takeoverVisible) &&
     !(disabled && disabledReason),
   );
   const isCompact = canBeCompact && !compactExpanded;

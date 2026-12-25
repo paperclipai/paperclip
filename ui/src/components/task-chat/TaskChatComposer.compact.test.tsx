@@ -141,6 +141,22 @@ describe("TaskChatComposer compact single-line empty mode", () => {
     });
   }
 
+  it("stays compact while the pending card is open and expands once the card is dismissed", () => {
+    const takeover = {
+      id: "approval-1",
+      label: "Approve the paper sample",
+      content: <p>Approve it for the spring run?</p>,
+      onDismiss: vi.fn(),
+      onSkip: vi.fn(),
+      pendingCount: 1,
+    } as unknown as React.ComponentProps<typeof TaskChatComposer>["takeover"];
+    const pendingTakeover = { count: 1, label: "1 pending input", onOpen: vi.fn() };
+    renderCompact({ takeover, pendingTakeover });
+    expect(container.querySelector('[data-composer-compact="true"]')).not.toBeNull();
+    renderCompact({ takeover: null, pendingTakeover });
+    expect(container.querySelector('[data-composer-compact="true"]')).toBeNull();
+  });
+
   it("renders a single-line compact bar when empty with plus, 'Send a message', and only the agent avatar", () => {
     renderCompact();
 
