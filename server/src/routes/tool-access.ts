@@ -2620,7 +2620,12 @@ export function toolAccessRoutes(
         )];
         await assertAgentConnectionInstallAccess(db, req.actor, connection.companyId, changedAgentIds);
       }
-      const snapshot = await svc.putConnectionInstalls(connection.id, req.body, connectionRequestActor(req));
+      const snapshot = await svc.putConnectionInstalls(connection.id, req.body, connectionRequestActor(req), {
+        expectedExistingInstalls: existingInstalls.map((install) => ({
+          targetType: install.targetType,
+          targetId: install.targetId,
+        })),
+      });
       const hadCompanyInstall = existingInstalls.some((install) => install.targetType === "company");
       const hasCompanyInstall = requestedInstalls.some((install) => install.targetType === "company");
       if (hadCompanyInstall && !hasCompanyInstall) {
