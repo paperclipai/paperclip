@@ -5225,6 +5225,22 @@ describe("native harness persistence profiles", () => {
       ],
     });
   });
+
+  it.each(["claude", "codex", "pi", "antigravity"])(
+    "excludes nested Codex tmp roots from the %s ACPX recovery while preserving Codex sessions",
+    (agent) => {
+      const acpx = profile({ kind: "acpx", agent }, "acpx_runtime");
+      const sessionDirectory = acpxRuntimeSessionDirectoryName("session");
+      const excludeEntries = acpx.directories.find((directory) => directory.name === "acpx")!.excludeEntries;
+      expect(excludeEntries).toEqual(expect.arrayContaining([
+        `acpx/${sessionDirectory}/home/.codex/tmp`,
+        `acpx/${sessionDirectory}/home/.codex/.tmp`,
+      ]));
+      expect(excludeEntries.filter((entry) => entry === `acpx/${sessionDirectory}/home/.codex/tmp`)).toHaveLength(1);
+      expect(excludeEntries.filter((entry) => entry === `acpx/${sessionDirectory}/home/.codex/.tmp`)).toHaveLength(1);
+      expect(excludeEntries.filter((entry) => entry.includes("home/.codex/sessions"))).toEqual([]);
+    },
+  );
 });
 
 describe("verified native harness backups", () => {
@@ -6154,6 +6170,80 @@ describe("remote provider checkpoint snapshots", () => {
       expect(await readFile(join(replacement, sessionPath, "home/.codex/sessions/rollout.jsonl"), "utf8")).toBe("codex-rollout");
       await expect(access(join(replacement, sessionPath, "home/.codex/tmp"))).rejects.toMatchObject({ code: "ENOENT" });
       expect((await lstat(aliasPath)).isSymbolicLink()).toBe(true);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps an ACPX checkpoint over the tar-pipe fallback when Codex tmp aliases are present", async () => {
+    const root = await mkdtemp(join(tmpdir(), "acpx-codex-tar-pipe-checkpoint-"));
+    try {
+      const live = join(root, "live", "acpx");
+      const backup = join(root, "backup", "acpx");
+      const sessionPath = `acpx/${acpxRuntimeSessionDirectoryName("company:agent/session 1")}`;
+      const session = join(live, sessionPath);
+      const aliasDirectory = join(session, "home/.codex/tmp/arg0/codex-arg0AbC123");
+      const legacyAliasDirectory = join(session, "home/.codex/.tmp/arg0/codex-arg0AbC123");
+      await mkdir(join(session, "home/.codex/sessions"), { recursive: true });
+      for (const directory of [aliasDirectory, legacyAliasDirectory]) {
+        await mkdir(directory, { recursive: true });
+        await symlink("/usr/lib/node_modules/@openai/codex/bin/codex", join(directory, "codex"));
+        await symlink("/usr/lib/node_modules/@openai/codex/bin/codex-exec", join(directory, "codex-exec"));
+        await symlink("/usr/lib/node_modules/@openai/codex/bin/apply_patch", join(directory, "apply_patch"));
+        await writeFile(join(directory, ".lock"), "");
+      }
+      await writeFile(join(session, "home/.codex/sessions/rollout.jsonl"), "codex-rollout");
+      const persistence = resolveNativeHarnessPersistenceProfile({
+        provider: { kind: "acpx", agent: "antigravity" },
+        session: { normalizedSessionId: "company:agent/session 1", driverKind: "acpx_runtime" },
+      } as unknown as NativeExecutionInputV1);
+      const excludeEntries = persistence.directories.find(entry => entry.name === "acpx")!.excludeEntries;
+      // Execute-only runner: no syncOut, so the checkpoint travels as a base64 tar pipe.
+      const execute = async ({ command, args }: { command: string; args: string[] }) => {
+        const result = spawnSync(command, args, { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
+        return { exitCode: result.status, timedOut: false, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+      };
+      await syncRemoteRunnerDirectoryOut({ runner: { execute } as never,
+        sourcePath: live, targetPath: backup, mode: 0o700, excludeEntries });
+      expect(await readFile(join(backup, sessionPath, "home/.codex/sessions/rollout.jsonl"), "utf8")).toBe("codex-rollout");
+      await expect(access(join(backup, sessionPath, "home/.codex/tmp"))).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(access(join(backup, sessionPath, "home/.codex/.tmp"))).rejects.toMatchObject({ code: "ENOENT" });
+      expect((await lstat(join(aliasDirectory, "codex"))).isSymbolicLink()).toBe(true);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it.each([
+    ["a symlink inside the durable Codex sessions tree", "home/.codex/sessions/escape-link", "symlink"],
+    ["a symlink in the ACPX home root", "home/unexpected-link", "symlink"],
+    ["a FIFO in the ACPX home root", "home/unexpected-fifo", "fifo"],
+  ])("still rejects %s from an ACPX tar-pipe checkpoint and preserves the durable backup", async (_case, relativePath, kind) => {
+    const root = await mkdtemp(join(tmpdir(), "acpx-codex-pipe-unsafe-"));
+    try {
+      const live = join(root, "live", "acpx");
+      const backup = join(root, "backup", "acpx");
+      const sessionPath = `acpx/${acpxRuntimeSessionDirectoryName("company:agent/session 1")}`;
+      const session = join(live, sessionPath);
+      const aliasDirectory = join(session, "home/.codex/tmp/arg0/codex-arg0AbC123");
+      await mkdir(aliasDirectory, { recursive: true });
+      await mkdir(join(session, "home/.codex/sessions"), { recursive: true });
+      await symlink("/usr/lib/node_modules/@openai/codex/bin/codex", join(aliasDirectory, "codex"));
+      await writeFile(join(session, "home/.codex/sessions/rollout.jsonl"), "codex-rollout");
+      if (kind === "fifo") execFileSync("mkfifo", [join(session, relativePath)]);
+      else await symlink("/etc/passwd", join(session, relativePath));
+      await mkdir(join(backup, sessionPath, "home/.codex/sessions"), { recursive: true });
+      await writeFile(join(backup, sessionPath, "home/.codex/sessions/rollout.jsonl"), "durable-backup");
+      const persistence = resolveNativeHarnessPersistenceProfile({
+        provider: { kind: "acpx", agent: "antigravity" },
+        session: { normalizedSessionId: "company:agent/session 1", driverKind: "acpx_runtime" },
+      } as unknown as NativeExecutionInputV1);
+      const excludeEntries = persistence.directories.find(entry => entry.name === "acpx")!.excludeEntries;
+      const execute = async ({ command, args }: { command: string; args: string[] }) => {
+        const result = spawnSync(command, args, { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
+        return { exitCode: result.status, timedOut: false, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+      };
+      await expect(syncRemoteRunnerDirectoryOut({ runner: { execute } as never,
+        sourcePath: live, targetPath: backup, mode: 0o700, excludeEntries }))
+        .rejects.toThrow("runner_remote_checkpoint_archive_unsafe_entry");
+      expect(await readFile(join(backup, sessionPath, "home/.codex/sessions/rollout.jsonl"), "utf8")).toBe("durable-backup");
+      expect(await readdir(join(root, "backup"))).toEqual(["acpx"]);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
