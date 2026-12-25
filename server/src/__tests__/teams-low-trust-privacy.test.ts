@@ -30,6 +30,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import {
   authorizationService,
+  issueReadSqlCondition,
   type AuthorizationActor,
 } from "../services/authorization.js";
 import { authorizationReadScope } from "../services/authorization-read-scope.js";
@@ -318,7 +319,7 @@ describeEmbeddedPostgres("teams x low-trust privacy", { concurrent: false }, () 
 
     // Regression: private subtask without its own team grant is included in list filtering and run boundary containment
     const listedForScanner = await issuesSvc.list(company.id, {
-      actor: scannerActor,
+      readCondition: await issueReadSqlCondition(db, scannerActor),
       lowTrustBoundary: { ...scannerBoundary!, companyId: company.id },
     });
     expect(listedForScanner.map((row) => row.id)).toEqual(

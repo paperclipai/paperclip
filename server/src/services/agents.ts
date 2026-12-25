@@ -2,7 +2,7 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { type BudgetServiceHooks } from "./budgets.js";
 
-import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gte, isNotNull, isNull, lt, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, agentConfigRevisions, agentApiKeys, costEvents, heartbeatRuns, teamMembers, teams } from "@paperclipai/db";
 import {
@@ -15,6 +15,7 @@ import {
 } from "@paperclipai/shared";
 
 import { conflict, notFound, unprocessable } from "../errors.js";
+import { inUuidArray } from "../database-id-filter.js";
 
 import { preserveAgentInteractionPermissions } from "../lib/agent-interaction-permissions.js";
 import { normalizeAgentPermissions } from "../lib/agent-permissions.js";
@@ -220,7 +221,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
             await tx
               .select({ id: teams.id })
               .from(teams)
-              .where(and(eq(teams.companyId, current.companyId), inArray(teams.id, activeTeamIds)))
+              .where(and(eq(teams.companyId, current.companyId), inUuidArray(teams.id, activeTeamIds)))
               .for("update");
           }
 
@@ -303,7 +304,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
               .where(
                 and(
                   eq(teamMembers.companyId, current.companyId),
-                  inArray(teamMembers.teamId, activeTeamIds),
+                  inUuidArray(teamMembers.teamId, activeTeamIds),
                   eq(teamMembers.subjectType, "agent"),
                   ne(teamMembers.subjectId, current.id),
                 ),

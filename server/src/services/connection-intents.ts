@@ -608,7 +608,7 @@ function createConnectionIntentService(db: Db) {
     );
     if (hasTeamGrants) {
       const agentTeamIds = input.discovery?.agentTeamIds
-        ?? new Set(await getActorTeamIds(db, input.companyId, "agent", input.agentId));
+        ?? new Set(await getEffectiveAgentTeamIds(db, input.companyId, input.responsibleUserId, input.agentId));
       const teamGrants = grantsByConnection.flatMap(({ connection, grants }) => grants
         .filter((grant) => grant.kind === "team" && Boolean(grant.subjectTeamId) && agentTeamIds.has(grant.subjectTeamId!))
         .map((grant) => ({ connection, grant })));
@@ -657,13 +657,27 @@ function createConnectionIntentService(db: Db) {
     ));
   }
 
+  async function getEffectiveAgentTeamIds(
+    database: Db,
+    companyId: string,
+    userId: string,
+    agentId: string,
+  ): Promise<string[]> {
+    const [rawAgentTeamIds, userTeamIds] = await Promise.all([
+      getActorTeamIds(database, companyId, "agent", agentId),
+      getActorTeamIds(database, companyId, "user", userId),
+    ]);
+    const userTeamIdSet = new Set(userTeamIds);
+    return rawAgentTeamIds.filter((teamId) => userTeamIdSet.has(teamId));
+  }
+
   async function loadDiscoveryIndex(companyId: string, userId: string, agentId: string, connectionIds: string[]) {
     const grantsByConnection = new Map<string, DiscoveryGrant[]>();
     const catalogsByConnection = new Map<string, DiscoveryCatalogEntry[]>();
     const agentTeamIds = new Set<string>();
     if (!connectionIds.length) return { grantsByConnection, catalogsByConnection, agentTeamIds };
 
-    const teamIds = await getActorTeamIds(db, companyId, "agent", agentId);
+    const teamIds = await getEffectiveAgentTeamIds(db, companyId, userId, agentId);
     for (const teamId of teamIds) agentTeamIds.add(teamId);
 
     const grants = await db.select({
@@ -680,7 +694,7 @@ function createConnectionIntentService(db: Db) {
         and(eq(connectionGrants.kind, "user"), eq(connectionGrants.subjectUserId, userId)),
         and(eq(connectionGrants.kind, "agent"), eq(connectionGrants.subjectAgentId, agentId)),
         ...(teamIds.length > 0
-          ? [and(eq(connectionGrants.kind, "team"), inArray(connectionGrants.subjectTeamId, teamIds))]
+          ? [and(eq(connectionGrants.kind, "team"), inUuidArray(connectionGrants.subjectTeamId, teamIds))]
           : []),
       ),
     ));
@@ -760,7 +774,7 @@ function createConnectionIntentService(db: Db) {
     const grants = configured?.grants ?? (await access.listConnectionGrants(id, companyId)).grants;
     const resolvedAgentTeamIds = discovery?.agentTeamIds
       ?? (grants.some(grant => grant.status === "active" && grant.kind === "team" && Boolean(grant.subjectTeamId))
-        ? new Set(await getActorTeamIds(db, companyId, "agent", agentId))
+        ? new Set(await getEffectiveAgentTeamIds(db, companyId, userId, agentId))
         : undefined);
     if (connection.status === "archived" || !grants.some(grant => grant.status === "active" && grantMatchesAudience(grant, userId, agentId, resolvedAgentTeamIds))) {
       throw notFound("Configured connection was not found");
@@ -2009,7 +2023,7 @@ function createConnectionIntentService(db: Db) {
       const hasTeamGrantCandidate = grants.some((grant) => grant.kind === "team" && grant.status === "active" && Boolean(grant.subjectTeamId));
       const teamGrant = hasTeamGrantCandidate
         ? await (async () => {
-            const agentTeamIds = new Set(await getActorTeamIds(tx as unknown as Db, loaded.issue.companyId, "agent", payload.requestingAgentId));
+            const agentTeamIds = new Set(await getEffectiveAgentTeamIds(tx as unknown as Db, loaded.issue.companyId, userId, payload.requestingAgentId));
             return grants.find((grant) => grant.kind === "team" && grant.status === "active" && Boolean(grant.subjectTeamId) && agentTeamIds.has(grant.subjectTeamId!));
           })()
         : undefined;
