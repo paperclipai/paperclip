@@ -2948,5 +2948,56 @@ describe("trial-inference-plugin", () => {
       ).rejects.toThrow(/redirect is not allowed/i);
       expect(secretTargetHits).toBe(0);
     });
+
+    it("rejects guardedTrialInferenceFetch promptly when init.signal aborts or DNS stalls past deadline", async () => {
+      const fetchSpy = vi.fn<typeof fetch>();
+
+      // 1. Aborting init.signal while DNS lookup is stalled rejects promptly with the abort reason
+      const abortController = new AbortController();
+      const abortReason = new Error("fast-response cancelled");
+      const pendingFetch = guardedTrialInferenceFetch(
+        "https://stalled-dns.example.com/v1/chat/completions",
+        { method: "POST", signal: abortController.signal },
+        {
+          fetchImpl: fetchSpy,
+          dnsTimeoutMs: 5_000,
+          lookup: () => new Promise(() => {}),
+        },
+      );
+      queueMicrotask(() => abortController.abort(abortReason));
+      await expect(pendingFetch).rejects.toBe(abortReason);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // 2. Pre-aborted signal rejects immediately without calling DNS lookup or fetch
+      const lookupSpy = vi.fn();
+      const preAborted = new AbortController();
+      preAborted.abort(new Error("already cancelled"));
+      await expect(
+        guardedTrialInferenceFetch(
+          "https://stalled-dns.example.com/v1/chat/completions",
+          { method: "POST", signal: preAborted.signal },
+          {
+            fetchImpl: fetchSpy,
+            lookup: lookupSpy,
+          },
+        ),
+      ).rejects.toThrow("already cancelled");
+      expect(lookupSpy).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // 3. Stalled DNS lookup without abort rejects promptly at dnsTimeoutMs
+      await expect(
+        guardedTrialInferenceFetch(
+          "https://stalled-dns.example.com/v1/chat/completions",
+          { method: "POST" },
+          {
+            fetchImpl: fetchSpy,
+            dnsTimeoutMs: 25,
+            lookup: () => new Promise(() => {}),
+          },
+        ),
+      ).rejects.toThrow(/DNS lookup timed out after 25ms/i);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
   });
 });

@@ -48,6 +48,8 @@ export interface GuardedTrialInferenceFetchOptions extends ValidateTrialInferenc
   fetchImpl?: typeof fetch;
   /** Optional DNS lookup override for testing DNS-rebinding / private IP resolution checks. */
   lookup?: RemoteHttpEndpointLookup;
+  /** Maximum time in milliseconds to wait for DNS resolution (default 5000ms). */
+  dnsTimeoutMs?: number;
   /** Response header & idle body timeout in milliseconds when using pinned transport. */
   responseTimeoutMs?: number;
 }
@@ -351,8 +353,64 @@ export function validateTrialInferenceBaseUrl(
   return parsed.toString().replace(/\/+$/, "");
 }
 
+const DEFAULT_TRIAL_DNS_LOOKUP_TIMEOUT_MS = 5_000;
+
 function defaultTrialDnsLookup(hostname: string): Promise<Array<{ address: string; family: number }>> {
   return dnsLookup(hostname, { all: true, verbatim: true });
+}
+
+function abortReasonAsError(signal: AbortSignal): Error {
+  const reason = signal.reason;
+  if (reason instanceof Error) return reason;
+  const err = new Error(
+    typeof reason === "string" && reason.trim()
+      ? reason
+      : "Trial inference upstream request aborted",
+  );
+  err.name = "AbortError";
+  return err;
+}
+
+async function lookupTrialHostWithDeadline(
+  hostname: string,
+  lookup: RemoteHttpEndpointLookup,
+  timeoutMs: number,
+  signal?: AbortSignal | null,
+): Promise<Array<{ address: string; family: number }>> {
+  if (signal?.aborted) {
+    throw abortReasonAsError(signal);
+  }
+  const effectiveTimeoutMs =
+    typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.trunc(timeoutMs)
+      : DEFAULT_TRIAL_DNS_LOOKUP_TIMEOUT_MS;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const lookupPromise = lookup(hostname);
+  // Avoid unhandled rejections if lookup fails after timeout/abort wins the race.
+  lookupPromise.catch(() => undefined);
+  try {
+    return await Promise.race([
+      lookupPromise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Trial inference DNS lookup timed out after ${effectiveTimeoutMs}ms`));
+        }, effectiveTimeoutMs);
+        timer.unref?.();
+        if (signal) {
+          onAbort = () => {
+            reject(abortReasonAsError(signal));
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
 }
 
 function assertApprovedTrialResolvedAddress(address: string, allowLoopback: boolean): void {
@@ -367,9 +425,10 @@ function assertApprovedTrialResolvedAddress(address: string, allowLoopback: bool
 /**
  * SSRF-hardened fetch for trial inference upstream requests:
  * - Re-validates the destination URL (protocol, credentials, host classification).
- * - Resolves DNS and rejects any private, link-local, metadata, or disallowed
- *   loopback IP addresses, pinning the socket directly to the approved IP via
- *   `guardedRemoteHttpFetch` so DNS rebinding cannot redirect to internal hosts.
+ * - Resolves DNS with a bounded deadline and `init.signal` abort handling, rejects
+ *   any private, link-local, metadata, or disallowed loopback IP addresses, and
+ *   pins the socket directly to the approved IP via `guardedRemoteHttpFetch` so
+ *   DNS rebinding cannot redirect to internal hosts.
  * - Never follows HTTP redirects (`redirect: "error"` / rejects any 3xx response).
  */
 export async function guardedTrialInferenceFetch(
@@ -377,6 +436,9 @@ export async function guardedTrialInferenceFetch(
   init: RequestInit = {},
   options: GuardedTrialInferenceFetchOptions = {},
 ): Promise<Response> {
+  if (init.signal?.aborted) {
+    throw abortReasonAsError(init.signal);
+  }
   const endpoint = url instanceof URL ? url : new URL(url);
   validateTrialInferenceBaseUrl(endpoint.toString(), {
     env: options.env,
@@ -393,7 +455,12 @@ export async function guardedTrialInferenceFetch(
   let pinnedLookup: RemoteHttpEndpointLookup | undefined;
 
   if (isIP(bareHost) === 0 && (!usesCustomFetch || options.lookup !== undefined)) {
-    const resolved = await baseLookup(bareHost);
+    const resolved = await lookupTrialHostWithDeadline(
+      bareHost,
+      baseLookup,
+      options.dnsTimeoutMs ?? DEFAULT_TRIAL_DNS_LOOKUP_TIMEOUT_MS,
+      init.signal,
+    );
     if (resolved.length === 0) {
       throw new Error("Trial inference upstream hostname did not resolve");
     }
