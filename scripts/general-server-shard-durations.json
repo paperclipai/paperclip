@@ -305,7 +305,6 @@
     "server/src/__tests__/cursor-local-execute.test.ts": 4731,
     "server/src/__tests__/cursor-local-skill-injection.test.ts": 2017,
     "server/src/__tests__/cursor-local-skill-sync.test.ts": 1732,
-    "server/src/__tests__/customer-success-cloud.test.ts": 1410,
     "server/src/__tests__/customer-success-run-liveness.test.ts": 7396,
     "server/src/__tests__/customer-success.test.ts": 8799,
     "server/src/__tests__/dashboard-disconnect-retry.test.ts": 3609,
