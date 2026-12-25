@@ -554,8 +554,9 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     await fs.writeFile(path.join(directory, "SKILL.md"),
       "---\nname: release-review\ndescription: Review releases.\n---\n\n# Review\nInspect the release.\n", "utf8");
     const imported = (await svc.importFromSource(companyId, directory)).imported[0]!;
-    await svc.createVersion(companyId, imported.id, {}, null);
     const skill = (await svc.getById(companyId, imported.id))!;
+    expect(skill.currentVersionId).toBeTruthy();
+    expect(await svc.listVersions(companyId, skill.id)).toHaveLength(1);
     return { companyId, skill, directory };
   }
 
