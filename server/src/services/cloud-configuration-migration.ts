@@ -9,6 +9,8 @@ import { cloudConfigurationDigest, cloudRegistrationIdentityDigest, externalRegi
 import { cloudPackageEvidenceSchema, inspectCloudPackages, qualificationBlockerSchema } from "./cloud-package-qualification.js";
 import type { ResolvedBundledPlugin } from "./bundled-plugins.js";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
+import { isDatabaseTransaction } from "./membership-read-cache.js";
 
 const RECEIPT_KEY = "cloud-configuration-migration:v1";
 const CONFIGURATION_KEYS = ["adapter-settings:v1", "cloud-runtime-config:v1"];
@@ -146,11 +148,16 @@ export function cloudConfigurationMigrationService(db: CloudConfigurationDb, opt
       imageCatalogUnavailable?: boolean;
     }) {
       assertManaged();
-      const adapter = await adapters.inspectStored();
-      const runtime = await config.inspectStored();
+      const readBefore = async () => ({
+        adapter: await adapters.inspectStored(),
+        runtime: await config.inspectStored(),
+        registrations: await registrationSnapshot(db),
+      });
+      const { adapter, runtime, registrations: registrationsBefore } = isDatabaseTransaction(db)
+        ? await readBefore()
+        : await retryIdempotentDatabaseOperation(readBefore);
       if (!adapter || !runtime) throw new Error("Cloud configuration authority is incomplete");
       const configurationBefore = cloudConfigurationDigest({ adapter, runtime });
-      const registrationsBefore = await registrationSnapshot(db);
       const evidence = await inspectCloudPackages({ ...input, registrations: registrationsBefore });
       return db.transaction(async (tx) => {
         const row = await readRow(tx, true);

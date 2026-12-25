@@ -85,6 +85,14 @@ vi.mock("@/api/health", () => ({
   },
 }));
 
+vi.mock("@/api/agentSetupProgress", () => ({
+  agentSetupProgressApi: {
+    start: vi.fn().mockRejectedValue(new Error("handoff disabled in unit test")),
+    get: vi.fn(),
+    consumeGitHubApp: vi.fn(),
+  },
+}));
+
 vi.mock("@/api/tools", () => ({
   toolsApi: {
     listGallery: vi.fn().mockResolvedValue({ apps: [] }),
@@ -92,10 +100,6 @@ vi.mock("@/api/tools", () => ({
     listConnections: vi.fn().mockResolvedValue({ connections: [] }),
     connectApp: vi.fn(),
     startOAuth: vi.fn(),
-    getCloudConnectorEnrollment: vi.fn().mockResolvedValue({
-      configured: true,
-      status: "active",
-    }),
   },
 }));
 
@@ -308,7 +312,7 @@ describe("AppsConnect Antigravity routing and branding", () => {
     expect(host.textContent).not.toContain("Continue to sign in");
   });
 
-  it("offers GitHub personal access token fallback when managed GitHub is withheld", async () => {
+  it("offers GitHub personal access token and GitHub App fallbacks under Advanced when managed GitHub is withheld", async () => {
     const baseGithub = getConnectableAppDefinition("github")!;
     const githubWithoutManaged = {
       ...baseGithub,
@@ -328,13 +332,30 @@ describe("AppsConnect Antigravity routing and branding", () => {
     mocks.searchParams = new URLSearchParams({ source: "github" });
     renderAppsConnect();
 
-    let patButton: HTMLButtonElement | undefined;
+    let advancedButton: HTMLButtonElement | undefined;
     await vi.waitFor(() => {
       expect(host.textContent).toContain("GitHub sign-in is unavailable");
-      patButton = Array.from(host.querySelectorAll("button")).find(
-        (button) => button.textContent?.trim() === "Personal access token (advanced)",
+      advancedButton = Array.from(host.querySelectorAll("button")).find(
+        (button) => button.textContent?.trim() === "Advanced",
+      );
+      expect(advancedButton).toBeDefined();
+    });
+
+    flushSync(() => {
+      advancedButton!.click();
+    });
+
+    let patButton: HTMLButtonElement | undefined;
+    await vi.waitFor(() => {
+      const buttons = Array.from(host.querySelectorAll("button"));
+      patButton = buttons.find((button) =>
+        button.textContent?.includes("Personal access token (advanced)"),
+      );
+      const githubAppButton = buttons.find((button) =>
+        button.textContent?.includes("GitHub App (Bot identity)"),
       );
       expect(patButton).toBeDefined();
+      expect(githubAppButton).toBeDefined();
     });
 
     flushSync(() => {
@@ -347,10 +368,113 @@ describe("AppsConnect Antigravity routing and branding", () => {
     });
   });
 
-  it("defaults to managed Dreamdata sign-in when dreamdata.mcp is advertised and omits the agent instructions editor", async () => {
-    vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({
-      enableDreamdataConnector: true,
+  it("submits GitHub App (Bot identity) credentials cleanly when clicking Connect", async () => {
+    const baseGithub = getConnectableAppDefinition("github")!;
+    const githubWithoutManaged = {
+      ...baseGithub,
+      methods: baseGithub.methods.filter((method) => method.key !== "managed"),
+      ownershipAvailability: {
+        ...DEFAULT_OWNERSHIP_AVAILABILITY,
+        platform_shared: false,
+      },
+    };
+    vi.mocked(toolsApi.listGallery).mockResolvedValue({
+      apps: [githubWithoutManaged],
+      capabilities: {
+        canCreateOrganizationGrant: true,
+        canSetCompanyInstall: true,
+      },
     } as never);
+    vi.mocked(toolsApi.connectApp).mockResolvedValue({
+      application: { id: "app-1", name: "GitHub", slug: "github" },
+      connection: { id: "conn-1", name: "GitHub", authKind: "api_key" },
+    } as never);
+    mocks.searchParams = new URLSearchParams({ source: "github", method: "github-app" });
+    renderAppsConnect();
+
+    let manualAdvancedButton: HTMLButtonElement | undefined;
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("GitHub App (Bot identity)");
+      manualAdvancedButton = Array.from(host.querySelectorAll("button")).find(
+        (button) => button.textContent?.includes("Advanced — enter App ID & private key manually"),
+      );
+      expect(manualAdvancedButton).toBeDefined();
+    });
+
+    flushSync(() => {
+      manualAdvancedButton!.click();
+    });
+
+    const appIdInput = host.querySelector<HTMLInputElement>("#github-app-id");
+    const privateKeyInput = host.querySelector<HTMLTextAreaElement>("#github-app-private-key");
+    expect(appIdInput).not.toBeNull();
+    expect(privateKeyInput).not.toBeNull();
+
+    const setInputValue = (el: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+      const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value")!.set!;
+      setter.call(el, value);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+
+    flushSync(() => {
+      setInputValue(appIdInput!, "123456");
+      privateKeyInput!.focus();
+      setInputValue(privateKeyInput!, "-----BEGIN PRIVATE KEY-----\n");
+    });
+
+    const activeTextarea = host.querySelector<HTMLTextAreaElement>("#github-app-private-key");
+    expect(activeTextarea?.tagName).toBe("TEXTAREA");
+
+    flushSync(() => {
+      setInputValue(activeTextarea!, "-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----");
+      activeTextarea!.blur();
+    });
+
+    const maskedKeyInput = host.querySelector<HTMLInputElement>('input[type="password"][aria-label="GitHub App Private Key (PEM)"]');
+    expect(maskedKeyInput).not.toBeNull();
+    expect(host.textContent).not.toContain("-----BEGIN PRIVATE KEY-----");
+
+    const showButton = host.querySelector<HTMLButtonElement>('button[aria-label="Show private key"]');
+    expect(showButton).not.toBeNull();
+    flushSync(() => {
+      showButton!.click();
+    });
+    expect(host.querySelector<HTMLTextAreaElement>("#github-app-private-key")?.value).toContain("-----BEGIN PRIVATE KEY-----");
+
+    const hideButton = host.querySelector<HTMLButtonElement>('button[aria-label="Hide private key"]');
+    expect(hideButton).not.toBeNull();
+    flushSync(() => {
+      hideButton!.click();
+    });
+    expect(host.querySelector<HTMLInputElement>('input[type="password"][aria-label="GitHub App Private Key (PEM)"]')).not.toBeNull();
+
+    const connectButton = Array.from(host.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Connect",
+    );
+    expect(connectButton).toBeDefined();
+    expect(connectButton!.disabled).toBe(false);
+
+    flushSync(() => {
+      connectButton!.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(toolsApi.connectApp).toHaveBeenCalledWith(
+        "company-1",
+        expect.objectContaining({
+          galleryKey: "github",
+          connectionMethodKey: "github-app",
+          configValues: expect.objectContaining({ appId: "123456" }),
+          credentialValues: expect.objectContaining({
+            "credentials.privateKey": "-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----",
+          }),
+        }),
+      );
+    });
+  });
+
+  it("defaults to managed Dreamdata sign-in when dreamdata.mcp is advertised and omits the agent instructions editor", async () => {
     const baseDreamdata = getConnectableAppDefinition("dreamdata")!;
     const dreamdataWithManaged = {
       ...baseDreamdata,
@@ -378,9 +502,6 @@ describe("AppsConnect Antigravity routing and branding", () => {
   });
 
   it("falls back directly to combined local OAuth when managed dreamdata.mcp is unavailable", async () => {
-    vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({
-      enableDreamdataConnector: true,
-    } as never);
     const baseDreamdata = getConnectableAppDefinition("dreamdata")!;
     const dreamdataWithoutManaged = {
       ...baseDreamdata,
@@ -409,9 +530,6 @@ describe("AppsConnect Antigravity routing and branding", () => {
   });
 
   it("reaches Dreamdata local OAuth directly via ?method=mcp-oauth when managed dreamdata.mcp is withheld", async () => {
-    vi.mocked(instanceSettingsApi.getExperimental).mockResolvedValue({
-      enableDreamdataConnector: true,
-    } as never);
     const baseDreamdata = getConnectableAppDefinition("dreamdata")!;
     const dreamdataWithoutManaged = {
       ...baseDreamdata,

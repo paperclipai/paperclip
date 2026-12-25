@@ -17,6 +17,7 @@ import {
   sameOpenCodeProxyCompletionContract,
 } from "./opencode-proxy-task-envelope.js";
 import {
+  openCodeProxyCompactionNotification,
   openCodeProxyDelegationNotification,
   openCodeProxyItemNotification,
   openCodeProxyToolNotification,
@@ -234,10 +235,20 @@ async function pumpEvents(opened: HarnessSession): Promise<void> {
           turnId: event.turnId,
           payload,
         });
+    const compactionActivity = delegationActivity || toolActivity
+      ? null
+      : openCodeProxyCompactionNotification({
+          eventType: event.eventType,
+          threadId: opened.ids().driverSessionId,
+          turnId: event.turnId,
+          payload,
+        });
     if (delegationActivity) {
       send(delegationActivity);
     } else if (toolActivity) {
       send(toolActivity);
+    } else if (compactionActivity) {
+      send(compactionActivity);
     } else if (event.eventType === "turn.started") {
       if (typeof event.turnId === "string")
         announceTurnStarted(opened, event.turnId);

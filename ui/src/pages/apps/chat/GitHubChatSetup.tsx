@@ -11,7 +11,6 @@ import { agentsApi } from "@/api/agents";
 import { chatEndpointsApi } from "@/api/chatEndpoints";
 import { githubChatApi } from "@/api/githubChat";
 import { projectsApi } from "@/api/projects";
-import { toolsApi } from "@/api/tools";
 import { AgentSelect } from "@/components/AgentMultiSelect";
 import { GitHubAgentTrustWarning } from "@/components/GitHubAgentTrustWarning";
 import {
@@ -546,21 +545,13 @@ export function GitHubChatSetup() {
         </>
       ) : state?.state === "enrollment" ? (
         <>
-          <p className="text-sm">
-            Paperclip Cloud receives GitHub events and securely delivers them to
-            this instance.
+          <p className="text-sm text-muted-foreground">
+            GitHub webhook delivery requires a public HTTPS address for this Paperclip instance or an active webhook broker plugin.
           </p>
-          {footer("Connect Paperclip Cloud", async () => {
-            authorization.reserve();
-            const result = await toolsApi.startCloudConnectorEnrollment(
-              selectedCompanyId!,
-              undefined,
-              `/apps/chat/connect${window.location.search}`,
-            );
-            if (!result.verificationUrl)
-              throw new Error("Cloud enrollment could not be started");
-            await authorization.open(result.verificationUrl);
-          })}
+          <Button variant="ghost" onClick={() => setExisting(true)}>
+            Use existing App credentials
+          </Button>
+          {footer("Try again", refresh)}
         </>
       ) : state?.state === "recovery" ? (
         <>

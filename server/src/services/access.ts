@@ -1,5 +1,4 @@
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
@@ -31,6 +30,7 @@ import { conflict } from "../errors.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { authorizationService, type AuthorizationActor, type AuthorizationResource } from "./authorization.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
+import { grantsForHumanRole, normalizeHumanRole } from "./company-member-roles.js";
 import { deleteGoogleContentWhenAccessEnds } from "./tool-access/connections/google-content-retention.js";
 import { queueMemberGoogleRevocations } from "./tool-access/connections/google-pending-revocation.js";
 import {
@@ -805,7 +805,6 @@ export function accessService(db: Db) {
       await notifyDeferredExecutionEligibility(tx, { companyId });
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
-      await notifyStatusCardIssueChange(tx, companyId);
       const resetInProgress = await tx
         .update(issues)
         .set({
@@ -1281,7 +1280,7 @@ export function accessService(db: Db) {
         await sweepMemberConnectionAccess(tx, companyId, existing.principalId, now);
       }
 
-      return tx
+      const updated = await tx
         .update(companyMemberships)
         .set({
           membershipRole: nextMembershipRole,
@@ -1291,9 +1290,66 @@ export function accessService(db: Db) {
         .where(eq(companyMemberships.id, existing.id))
         .returning()
         .then((rows) => rows[0] ?? existing);
+      const roleRank: Record<string, number> = { viewer: 1, operator: 2, admin: 3, owner: 4 };
+      const orderedRoles = ["viewer", "operator", "admin", "owner"] as const;
+      const prevRole = normalizeHumanRole(existing.membershipRole, "operator");
+      const nextRole = normalizeHumanRole(nextMembershipRole, "operator");
+      if (
+        existing.principalType === "user" &&
+        data.membershipRole !== undefined &&
+        roleRank[nextRole]! < roleRank[prevRole]!
+      ) {
+        const nextAllowedKeys = new Set(grantsForHumanRole(nextRole).map((grant) => grant.permissionKey));
+        if (nextRole === "viewer") {
+          const viewerKeys = [...nextAllowedKeys];
+          await tx
+            .delete(principalPermissionGrants)
+            .where(
+              viewerKeys.length === 0
+                ? and(
+                    eq(principalPermissionGrants.companyId, companyId),
+                    eq(principalPermissionGrants.principalType, existing.principalType),
+                    eq(principalPermissionGrants.principalId, existing.principalId),
+                  )
+                : and(
+                    eq(principalPermissionGrants.companyId, companyId),
+                    eq(principalPermissionGrants.principalType, existing.principalType),
+                    eq(principalPermissionGrants.principalId, existing.principalId),
+                    notInArray(principalPermissionGrants.permissionKey, viewerKeys),
+                  ),
+            );
+        } else {
+          const revokedHigherRoleKeys = Array.from(
+            new Set(
+              orderedRoles
+                .filter((role) => roleRank[role]! > roleRank[nextRole]!)
+                .flatMap((role) => grantsForHumanRole(role).map((grant) => grant.permissionKey))
+                .filter((key) => !nextAllowedKeys.has(key)),
+            ),
+          );
+          if (revokedHigherRoleKeys.length > 0) {
+            await tx
+              .delete(principalPermissionGrants)
+              .where(
+                and(
+                  eq(principalPermissionGrants.companyId, companyId),
+                  eq(principalPermissionGrants.principalType, existing.principalType),
+                  eq(principalPermissionGrants.principalId, existing.principalId),
+                  inArray(principalPermissionGrants.permissionKey, revokedHigherRoleKeys),
+                ),
+              );
+          }
+        }
+      }
+      return updated;
     });
     if (result) {
       invalidateMembershipReadCache(db, {
+        companyId,
+        principalType: result.principalType as PrincipalType,
+        principalId: result.principalId,
+      });
+      invalidatePermissionGrantReadCache(db, {
         companyId,
         principalType: result.principalType as PrincipalType,
         principalId: result.principalId,

@@ -1,11 +1,14 @@
 import { index, integer, jsonb, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
-import type {
-  SmokeRunStatus,
-  SmokeRunStepPath,
-  SmokeRunStepStatus,
-  SmokeRunTrigger,
-} from "@paperclipai/shared";
 import { companies } from "./companies.js";
+
+// Retained in src/schema/ so Drizzle's migration snapshot parity check stays in
+// sync with 0166_smoke_lab_results.sql without issuing a destructive DROP TABLE
+// migration. Not re-exported from src/schema/index.ts after Smoke Lab moved out
+// of core.
+type SmokeRunTrigger = "manual" | "routine" | "ci";
+type SmokeRunStatus = "running" | "passed" | "failed" | "cancelled";
+type SmokeRunStepPath = "P1" | "P2" | "P3" | "P4" | "P5" | "P6" | "P7";
+type SmokeRunStepStatus = "pass" | "fail" | "skipped";
 
 export const smokeRuns = pgTable(
   "smoke_runs",

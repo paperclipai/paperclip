@@ -13,7 +13,7 @@ export type PreparedOAuthNavigation = {
 };
 
 type ParsedHandoff = {
-  kind: "paperclip_cloud";
+  kind: ToolOAuthHandoff["kind"];
   session: string;
   handoffPath: string;
   reauthPath: string;
@@ -23,10 +23,11 @@ type ParsedHandoff = {
 
 type PendingCloudHandoff = {
   version: 1;
+  kind?: ToolOAuthHandoff["kind"];
   session: string;
-  savedAt: number;
   handoffPath?: string;
   reauthPath?: string;
+  savedAt: number;
 };
 
 export class OAuthHandoffError extends Error {
@@ -77,8 +78,9 @@ function parseHandoff(value: unknown): ParsedHandoff | null {
     throw new OAuthHandoffError("Paperclip Cloud returned an invalid sign-in handoff.", "invalid_handoff");
   }
   const handoff = value as Record<string, unknown>;
+  const kind = handoff.kind;
   if (
-    handoff.kind !== "paperclip_cloud"
+    (kind !== "paperclip_cloud" && kind !== "tenant_background")
     || typeof handoff.session !== "string"
     || handoff.session.length < 16
     || handoff.session.length > 512
@@ -105,7 +107,7 @@ function parseHandoff(value: unknown): ParsedHandoff | null {
     reauthPath = validated;
   }
   return {
-    kind: "paperclip_cloud",
+    kind,
     session: handoff.session,
     handoffPath,
     reauthPath,
@@ -181,10 +183,11 @@ function exactReauthenticationTarget(
 /**
  * Resolve a start response into the next browser navigation.
  *
- * Managed handoff sessions are exchanged only through a validated same-origin
- * path (provided by the server or defaulting to the legacy Cloud endpoint for
- * backwards compatibility). Legacy, self-hosted, and direct provider OAuth keep
- * using the server-supplied authorization URL after the existing URL safety gate.
+ * Managed Cloud and broker plugin handoffs are exchanged only through a
+ * validated same-origin path (provided by the server or defaulting to the
+ * legacy `/cloud/connections/handoff` endpoint for backwards compatibility).
+ * Legacy, self-hosted, and direct provider OAuth keep using the server-supplied
+ * authorization URL after the existing URL safety gate.
  */
 export async function prepareOAuthNavigation(
   start: Pick<ToolOAuthStartResult, "authorizationUrl" | "handoff">,
@@ -230,6 +233,7 @@ export function savePendingCloudHandoff(
   if (!handoff) throw new OAuthHandoffError("Paperclip Cloud returned an invalid sign-in handoff.", "invalid_handoff");
   const pending: PendingCloudHandoff = {
     version: 1,
+    ...(handoff.kind !== "paperclip_cloud" ? { kind: handoff.kind } : {}),
     session: handoff.session,
     savedAt: Date.now(),
     ...(handoff.hasCustomHandoffPath ? { handoffPath: handoff.handoffPath } : {}),
@@ -251,14 +255,14 @@ export function readPendingCloudHandoff(
       || Date.now() - pending.savedAt > 15 * 60_000
     ) throw new Error("expired");
     const parsed = parseHandoff({
-      kind: "paperclip_cloud",
+      kind: pending.kind ?? "paperclip_cloud",
       session: pending.session,
       ...(pending.handoffPath !== undefined ? { handoffPath: pending.handoffPath } : {}),
       ...(pending.reauthPath !== undefined ? { reauthPath: pending.reauthPath } : {}),
     });
     if (!parsed) return null;
     return {
-      kind: "paperclip_cloud",
+      kind: parsed.kind,
       session: parsed.session,
       ...(parsed.hasCustomHandoffPath ? { handoffPath: parsed.handoffPath } : {}),
       ...(parsed.hasCustomReauthPath ? { reauthPath: parsed.reauthPath } : {}),

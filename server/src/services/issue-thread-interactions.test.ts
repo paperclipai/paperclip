@@ -59,9 +59,8 @@ function createFakeDb(args: {
       const statement = new PgDialect().sqlToQuery(query);
       expect(transactionDepth).toBeGreaterThan(0);
       expect(statement.params).toContain(interactionRow.companyId);
-      expect(statement.params).toContain(interactionRow.issueId);
-      if (statement.sql.includes("origin_kind")) return [{ id: interactionRow.issueId, originKind: null, originId: null }];
-      if (statement.sql.includes("with recursive affected")) return [{ issueId: interactionRow.issueId }];
+      expect(statement.params).toContainEqual([interactionRow.issueId]);
+      if (statement.sql.includes("affected(id) as")) return [{ issueId: interactionRow.issueId, isSeed: true, originKind: null, originId: null }];
       throw new Error(`Unexpected interaction fixture query: ${statement.sql}`);
     }),
     select: vi.fn(() => {
@@ -137,6 +136,7 @@ describe("issueThreadInteractionService", () => {
     ["request_confirmation", "board_only", {}, "human_only", "human_only", "explicit", "requested"],
     ["request_checkbox_confirmation", undefined, { request_checkbox_confirmation: { defaultPolicy: "not_creator" } }, "not_creator", "not_creator", "inherited", "requested"],
     ["request_item_verdicts", "anyone", { request_item_verdicts: { cap: "not_creator" } }, "anyone", "not_creator", "explicit", "company_cap"],
+    ["connection_intent", "anyone", { connection_intent: { cap: "human_only" } }, "anyone", "human_only", "explicit", "company_cap"],
   ] as const)(
     "resolves %s requested/default/cap policy snapshots",
     async (kind, requested, governance, expectedRequested, expectedEffective, expectedProvenance, expectedSource) => {

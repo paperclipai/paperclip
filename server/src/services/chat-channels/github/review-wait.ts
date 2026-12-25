@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { HttpError } from "../../../errors.js";
 import { chatRunSourceMessageId, chatRunSourceMessageIds } from "../run-origin.js";
+import { preparedStatement } from "../../prepared-statements.js";
 import { and, desc, eq, sql, type SQLWrapper } from "drizzle-orm";
 import {
   chatActions,
@@ -57,8 +58,6 @@ function inheritedReviewFields(reviews: typeof chatGitHubReviews) {
   };
 }
 
-const inheritedReviewQueries = new WeakMap<Db, ReturnType<typeof prepareInheritedReviewQuery>>();
-
 function prepareInheritedReviewQuery(db: Db) {
   return db.select(inheritedReviewFields(chatGitHubReviews)).from(chatMessageLinks)
     .innerJoin(chatConversations, and(eq(chatConversations.id, chatMessageLinks.conversationId),
@@ -82,14 +81,7 @@ function prepareInheritedReviewQuery(db: Db) {
 
 type InheritedReviewRow = Awaited<ReturnType<ReturnType<typeof prepareInheritedReviewQuery>["execute"]>>[number];
 
-function inheritedReviewQuery(db: Db) {
-  let query = inheritedReviewQueries.get(db);
-  if (!query) {
-    query = prepareInheritedReviewQuery(db);
-    inheritedReviewQueries.set(db, query);
-  }
-  return query;
-}
+const inheritedReviewQuery = preparedStatement(prepareInheritedReviewQuery);
 
 type InheritedReviewKey = { commentId: string; issueId: string; agentId: string };
 

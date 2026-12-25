@@ -18,12 +18,16 @@ function managedInstalls(config: ManagedInstanceConfig, env: ManagedConfigEnv) {
   return installs;
 }
 
+function managedCatalogKey(config: ManagedInstanceConfig, pluginKey: string, env: ManagedConfigEnv): string | undefined {
+  return managedInstalls(config, env).find(install => install.pluginKey === pluginKey)?.key;
+}
+
 function managedAutoInstalledCatalogKey(pluginKey: string, env: ManagedConfigEnv): string | null {
   const config = getManagedInstanceConfig(env);
   if (!config || config.plugins.autoInstall.length === 0) return null;
   try {
-    const install = managedInstalls(config, env).find((entry) => entry.pluginKey === pluginKey);
-    return install && config.plugins.autoInstall.includes(install.key) ? install.key : null;
+    const key = managedCatalogKey(config, pluginKey, env);
+    return key !== undefined && config.plugins.autoInstall.includes(key) ? key : null;
   } catch {
     return null;
   }
@@ -33,8 +37,16 @@ function managedEntry(section: "workerEnv" | "enabledCompanies", pluginKey: stri
   const config = getManagedInstanceConfig(env);
   const entries = config?.plugins[section];
   if (!config || !entries) return [];
-  const key = managedInstalls(config, env).find(install => install.pluginKey === pluginKey)?.key;
+  const key = managedCatalogKey(config, pluginKey, env);
   return key !== undefined && Object.hasOwn(entries, key) ? entries[key]! : [];
+}
+
+export function hasManagedPluginEnabledCompaniesScope(pluginKey: string, env: ManagedConfigEnv = process.env): boolean {
+  const config = getManagedInstanceConfig(env);
+  const entries = config?.plugins.enabledCompanies;
+  if (!config || !entries) return false;
+  const key = managedCatalogKey(config, pluginKey, env);
+  return key !== undefined && Object.hasOwn(entries, key);
 }
 
 export function managedPluginWorkerEnvGrant(pluginKey: string, env: ManagedConfigEnv = process.env): readonly string[] {

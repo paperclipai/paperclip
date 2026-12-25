@@ -1,12 +1,20 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
+import {
+  computeRunnerImageIdentity,
+  RUNNER_IMAGE_CONTEXT_INPUTS,
+} from "../../../scripts/runner-image-identity.mjs";
 import { readRunnerImageManifest, runnerImageTags, SLIM_DIGEST_ANNOTATION } from "../../../scripts/runner-image-publish.mjs";
 import {
+  compileDockerignoreGlob,
   formatOutputs,
   listRunnerImageRuns,
+  materializeRunnerBuildContext,
+  parseDockerignoreRules,
   parseResolveArguments,
   readRunnerInputs,
   resolveRunnerImage,
@@ -16,6 +24,8 @@ import {
   runResolveCommand,
   waitForRunnerImage,
 } from "../../../scripts/runner-image-resolve.mjs";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 
 const INPUTS = "1".repeat(64);
 const TAGS = runnerImageTags(INPUTS);
@@ -41,10 +51,28 @@ const registry = (tags: Record<string, Manifest>) => async (reference: string): 
 const current = { consumable: true, lock: "current" as const, inputsDigest: INPUTS };
 const NOTHING = { image: "", slimImage: "", buildContexts: [], labels: [], buildArgs: [] };
 const ASSERTING_DOCKERFILE = "FROM base AS build\nARG PAPERCLIP_RUNNER_EXPECT_INPUTS_DIGEST=\"\"\n";
-function checkout(dockerfile = ASSERTING_DOCKERFILE) {
+function writeTreeFile(root: string, relative: string, content: string) {
+  const target = path.join(root, ...relative.split("/"));
+  mkdirSync(path.dirname(target), { recursive: true });
+  writeFileSync(target, content);
+  return target;
+}
+
+function checkout(dockerfile = ASSERTING_DOCKERFILE, dockerignore = "node_modules\n**/node_modules\n") {
   const root = directory();
   mkdirSync(root, { recursive: true });
-  writeFileSync(path.join(root, "Dockerfile"), dockerfile);
+  writeTreeFile(root, "Dockerfile", dockerfile);
+  writeTreeFile(root, ".dockerignore", dockerignore);
+  for (const input of RUNNER_IMAGE_CONTEXT_INPUTS) {
+    if (!input.startsWith("packages/paperclip-") && input !== "patches") {
+      writeTreeFile(root, input, `input ${input}\n`);
+    }
+  }
+  writeTreeFile(root, "packages/paperclip-runner/package.json", "{}\n");
+  writeTreeFile(root, "packages/paperclip-runner/src/index.ts", "export const runner = 1;\n");
+  writeTreeFile(root, "packages/paperclip-eval-kernel/package.json", "{}\n");
+  writeTreeFile(root, "packages/paperclip-eval-kernel/src/index.ts", "export const kernel = 1;\n");
+  writeTreeFile(root, "patches/acpx@0.22.0.patch", "patch\n");
   return root;
 }
 
@@ -124,75 +152,186 @@ describe("the Runner an image build uses", () => {
 });
 
 describe("the inputs of a tree", () => {
-  type Call = { command: string; args: string[] };
-  function docker(calls: Call[], { digest = INPUTS, fail = "" } = {}) {
-    return (command: string, args: string[]) => {
-      calls.push({ command, args });
-      const target = args[args.indexOf("--target") + 1];
-      if (target === fail) return { status: 1 };
-      const destination = args[args.indexOf("--output") + 1].replace("type=local,dest=", "");
-      mkdirSync(destination, { recursive: true });
-      if (target === "runner-artifacts-identity") writeFileSync(path.join(destination, "runner-image-identity.json"), JSON.stringify({ digest }));
-      return { status: 0 };
-    };
-  }
   const lock = (state: "current" | "behind") => () => ({ state, detail: `lockfile ${state}` });
 
-  it("exports the build context, checks its lockfile, then computes the digest in the build", () => {
-    const calls: Call[] = [];
+  it("materializes the build context in Node, checks its lockfile, and computes the exact Runner identity digest without Docker", () => {
     const out = directory();
     const repo = checkout();
+    const expectedIdentity = computeRunnerImageIdentity(repo);
     const checked: string[] = [];
     const inputs = readRunnerInputs({
-      repoRoot: repo, directory: out, run: docker(calls),
-      lockState: (context: string) => { checked.push(context); return lock("current")(); },
+      repoRoot: repo,
+      directory: out,
+      lockState: (context: string) => {
+        checked.push(context);
+        // Simulate pnpm touching pnpm-lock.yaml during lockfile check; pure-Node readRunnerInputs restores committed bytes before hashing.
+        writeFileSync(path.join(context, "pnpm-lock.yaml"), "mutated-by-pnpm\n");
+        return lock("current")();
+      },
     });
-    expect(inputs).toEqual({ consumable: true, lock: "current", detail: "lockfile current", inputsDigest: INPUTS });
-    expect(calls.map((call) => [call.command, ...call.args])).toEqual([
-      ["docker", "buildx", "build", "--target", "runner-artifacts-context", "--output", `type=local,dest=${path.join(out, "context")}`, repo],
-      ["docker", "buildx", "build", "--target", "runner-artifacts-identity", "--output", `type=local,dest=${path.join(out, "identity")}`, repo],
-    ]);
+    expect(inputs).toEqual({
+      consumable: true,
+      lock: "current",
+      detail: "lockfile current",
+      inputsDigest: expectedIdentity.digest,
+    });
     expect(checked).toEqual([path.join(out, "context")]);
     expect(JSON.parse(readFileSync(path.join(out, "runner-image-inputs.json"), "utf8"))).toEqual(inputs);
+    expect(JSON.parse(readFileSync(path.join(out, "identity", "runner-image-identity.json"), "utf8")).digest).toBe(expectedIdentity.digest);
+  });
+
+  it("matches BuildKit .dockerignore exclusions, negations, executable bits, empty directories, and symlinks byte-for-byte", () => {
+    const realDockerignore = readFileSync(path.join(repoRoot, ".dockerignore"), "utf8");
+    const cleanBuildkitContext = checkout(ASSERTING_DOCKERFILE, "");
+    const dirtyRepo = checkout(ASSERTING_DOCKERFILE, realDockerignore);
+
+    for (const root of [cleanBuildkitContext, dirtyRepo]) {
+      writeTreeFile(root, "packages/paperclip-runner/runner/Cargo.toml", "[workspace]\n");
+      // Re-included files inside ignored directories and wildcards:
+      writeTreeFile(root, "packages/paperclip-runner/docs/capability-contract.md", "# contract\n");
+      writeTreeFile(root, "packages/paperclip-runner/generated/schema.md", "# generated md survives\n");
+      writeTreeFile(root, "packages/paperclip-runner/src/live/driver.test.ts", "export const test = 1;\n");
+      writeTreeFile(root, "packages/paperclip-runner/scripts/kimi-provider-pack-smoke.mjs", "export {};\n");
+      writeTreeFile(root, "packages/paperclip-runner/scripts/antigravity-provider-pack-smoke.mjs", "export {};\n");
+      writeTreeFile(root, "packages/paperclip-runner/test/fixtures/kimi-profile-v2-identity.json", "{}\n");
+      writeTreeFile(root, "packages/paperclip-runner/test/fixtures/grok-profile-v1-identity.json", "{}\n");
+      writeTreeFile(root, "packages/paperclip-runner/test/fixtures/copilot-profile-v3-identity.json", "{}\n");
+      writeTreeFile(root, "packages/paperclip-runner/test-fixtures/pi-acp/profile-v34-identity.json", "{}\n");
+      // Executable script mode & symlink & empty un-ignored directory:
+      const script = writeTreeFile(root, "packages/paperclip-runner/scripts/run.sh", "#!/bin/sh\n");
+      chmodSync(script, 0o755);
+      symlinkSync("../src/index.ts", path.join(root, "packages/paperclip-runner/scripts/linked.ts"));
+      mkdirSync(path.join(root, "packages/paperclip-runner/src/empty-dir"), { recursive: true });
+    }
+
+    // Add every kind of .dockerignore-excluded build artifact & doc/test file ONLY to dirtyRepo:
+    writeTreeFile(dirtyRepo, ".git/HEAD", "ref: refs/heads/master\n");
+    writeTreeFile(dirtyRepo, "node_modules/pkg/index.js", "ignored\n");
+    writeTreeFile(dirtyRepo, "packages/paperclip-runner/node_modules/pkg/index.js", "ignored\n");
+    writeTreeFile(dirtyRepo, "packages/paperclip-runner/dist/index.js", "ignored\n");
+    writeTreeFile(dirtyRepo, "packages/paperclip-runner/dist-browser/app.js", "ignored\n");
+    writeTreeFile(dirtyRepo, "packages/paperclip-eval-kernel/dist/index.js", "ignored\n");
+    writeTreeFile(dirtyRepo, "packages/paperclip-runner/runner/target/release/paperclip-runnerd", "ignored\n");
+    writeTreeFile(dirtyRepo, "packages/paperclip-runner/provider-assets/copilot", "ignored\n");
+    writeTreeFile(dirtyRepo, "packages/paperclip-runner/docs/other.md", "ignored\n");
+    writeTreeFile(dirtyRepo, "packages/paperclip-runner/README.md", "ignored\n");
+    writeTreeFile(dirtyRepo, "packages/paperclip-runner/scripts/other-smoke.mjs", "ignored\n");
+    writeTreeFile(dirtyRepo, "packages/paperclip-runner/scripts/helper.test.mjs", "ignored\n");
+    writeTreeFile(dirtyRepo, "packages/paperclip-runner/test/other.ts", "ignored\n");
+    writeTreeFile(dirtyRepo, "packages/paperclip-runner/test-fixtures/pi-acp/other.json", "ignored\n");
+    writeTreeFile(dirtyRepo, "packages/paperclip-runner/devtools/inspect.ts", "ignored\n");
+    writeTreeFile(dirtyRepo, "server/src/unrelated.ts", "outside runner inputs\n");
+
+    const expectedCleanIdentity = computeRunnerImageIdentity(cleanBuildkitContext);
+    const out = directory();
+    const resolvedInputs = readRunnerInputs({
+      repoRoot: dirtyRepo,
+      directory: out,
+      lockState: lock("current"),
+    });
+
+    expect(resolvedInputs.inputsDigest).toBe(expectedCleanIdentity.digest);
+    const materializedIdentity = JSON.parse(readFileSync(path.join(out, "identity", "runner-image-identity.json"), "utf8"));
+    expect(materializedIdentity).toEqual(expectedCleanIdentity);
+  });
+
+  it("supports character classes and escaping in .dockerignore globs", () => {
+    const rules = parseDockerignoreRules("# comment\npackages/paperclip-runner/tmp-[0-9].txt\n!packages/paperclip-runner/tmp-[!0-8].txt\n");
+    expect(rules).toHaveLength(2);
+    expect(compileDockerignoreGlob("a/[0-9]/b").test("a/5/b")).toBe(true);
+    expect(compileDockerignoreGlob("a/[0-9]/b").test("a///b")).toBe(false);
+    expect(compileDockerignoreGlob("a/[!0-8]/b").test("a/9/b")).toBe(true);
+    expect(compileDockerignoreGlob("a/[!0-8]/b").test("a/4/b")).toBe(false);
+    expect(compileDockerignoreGlob("a/[!0-8]/b").test("a///b")).toBe(false);
+  });
+
+  it("materializes the live repository checkout cleanly without copying node_modules or build outputs", () => {
+    const out = directory();
+    materializeRunnerBuildContext({ repoRoot, destination: out });
+    expect(existsSync(path.join(out, ".git"))).toBe(false);
+    expect(existsSync(path.join(out, "node_modules"))).toBe(false);
+    expect(existsSync(path.join(out, "packages/paperclip-runner/node_modules"))).toBe(false);
+    expect(existsSync(path.join(out, "packages/paperclip-runner/dist"))).toBe(false);
+    expect(existsSync(path.join(out, "packages/paperclip-runner/runner/target"))).toBe(false);
+    expect(existsSync(path.join(out, "packages/paperclip-runner/docs/capability-contract.md"))).toBe(true);
+    copyFileSyncSafe(path.join(repoRoot, "Dockerfile"), path.join(out, "Dockerfile"));
+    expect(computeRunnerImageIdentity(out).digest).toMatch(/^[0-9a-f]{64}$/);
   });
 
   it("computes no digest for a lockfile that is behind: no image is published for that tree", () => {
-    const calls: Call[] = [];
-    const inputs = readRunnerInputs({ repoRoot: checkout(), directory: directory(), run: docker(calls), lockState: lock("behind") });
+    let identityCalls = 0;
+    const inputs = readRunnerInputs({
+      repoRoot: checkout(),
+      directory: directory(),
+      lockState: lock("behind"),
+      computeIdentity: () => {
+        identityCalls += 1;
+        return computeRunnerImageIdentity(checkout());
+      },
+    });
     expect(inputs).toEqual({ consumable: true, lock: "behind", detail: "lockfile behind", inputsDigest: null });
-    expect(calls).toHaveLength(1);
+    expect(identityCalls).toBe(0);
   });
 
   it.each<[string, string]>([
     ["has no such argument", "FROM base AS build\nARG PAPERCLIP_BUILD_COMMIT=\"\"\n"],
     ["only names the argument in other text", "FROM base AS build\nRUN echo ARG PAPERCLIP_RUNNER_EXPECT_INPUTS_DIGEST\nARG PAPERCLIP_RUNNER_EXPECT_INPUTS_DIGEST_OLD=1\n"],
-  ])("runs no build for a Dockerfile that %s: its build could not refuse another Runner", (_label, dockerfile) => {
-    const calls: Call[] = [];
+  ])("materializes nothing for a Dockerfile that %s: its build could not refuse another Runner", (_label, dockerfile) => {
+    let materializeCalls = 0;
     const out = directory();
-    const inputs = readRunnerInputs({ repoRoot: checkout(dockerfile), directory: out, run: docker(calls), lockState: lock("current") });
+    const inputs = readRunnerInputs({
+      repoRoot: checkout(dockerfile),
+      directory: out,
+      materializeContext: () => {
+        materializeCalls += 1;
+        return out;
+      },
+      lockState: lock("current"),
+    });
     expect(inputs).toMatchObject({ consumable: false, lock: null, inputsDigest: null });
-    expect(calls).toEqual([]);
+    expect(materializeCalls).toBe(0);
     expect(JSON.parse(readFileSync(path.join(out, "runner-image-inputs.json"), "utf8"))).toEqual(inputs);
   });
 
-  it("fails, and leaves no result, when a build fails or reports no digest", () => {
-    for (const options of [{ fail: "runner-artifacts-context" }, { fail: "runner-artifacts-identity" }, { digest: "latest" }]) {
-      const out = directory();
-      expect(() => readRunnerInputs({ repoRoot: checkout(), directory: out, run: docker([], options), lockState: lock("current") }))
-        .toThrow(/failed \(exit 1\)|no inputs digest/);
-      expect(existsSync(path.join(out, "runner-image-inputs.json"))).toBe(false);
-    }
+  it("fails, and leaves no result, when context materialization fails or identity reports no digest", () => {
+    const missingRepo = checkout();
+    rmSync(path.join(missingRepo, "scripts/create-provider-pack-archive.mjs"));
+    const outMissing = directory();
+    expect(() => readRunnerInputs({ repoRoot: missingRepo, directory: outMissing, lockState: lock("current") }))
+      .toThrow(/Runner build context input is missing: scripts\/create-provider-pack-archive\.mjs/);
+    expect(existsSync(path.join(outMissing, "runner-image-inputs.json"))).toBe(false);
+
+    const outBadDigest = directory();
+    expect(() => readRunnerInputs({
+      repoRoot: checkout(),
+      directory: outBadDigest,
+      lockState: lock("current"),
+      computeIdentity: () => ({ digest: "latest" } as ReturnType<typeof computeRunnerImageIdentity>),
+    })).toThrow(/no inputs digest/);
+    expect(existsSync(path.join(outBadDigest, "runner-image-inputs.json"))).toBe(false);
   });
 
   it("refuses a directory that could hold the result of another tree", () => {
     const out = directory();
     mkdirSync(out);
     writeFileSync(path.join(out, "runner-image-inputs.json"), JSON.stringify(current));
-    const calls: Call[] = [];
-    expect(() => readRunnerInputs({ repoRoot: checkout(), directory: out, run: docker(calls), lockState: lock("current") })).toThrow(/is not empty/);
-    expect(calls).toEqual([]);
+    let materializeCalls = 0;
+    expect(() => readRunnerInputs({
+      repoRoot: checkout(),
+      directory: out,
+      materializeContext: () => {
+        materializeCalls += 1;
+        return out;
+      },
+      lockState: lock("current"),
+    })).toThrow(/is not empty/);
+    expect(materializeCalls).toBe(0);
   });
 });
+
+function copyFileSyncSafe(src: string, dst: string) {
+  writeFileSync(dst, readFileSync(src));
+}
 
 describe("command line", () => {
   const quiet = { log: () => {} };

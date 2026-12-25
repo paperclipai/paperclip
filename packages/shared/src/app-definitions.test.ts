@@ -280,12 +280,22 @@ describe("AppDefinition catalog", () => {
   it("validates all Wave 1 definitions", () =>
     expect(() => appDefinitionsSchema.parse(APP_DEFINITIONS)).not.toThrow());
   it("lists model providers as regular tagged catalog entries", () => {
-    const slugs = ["openai", "anthropic", "openrouter", "boundless", "xai", "antigravity", "github-copilot", "bedrock", "responses-api", "messages-api", "chat-completions-api", "local"];
+    const slugs = ["openai", "anthropic", "openrouter", "boundless", "youcom-inference", "microsoft-foundry", "xai", "antigravity", "github-copilot", "bedrock", "responses-api", "messages-api", "chat-completions-api", "local"];
     expect(APP_STORE_DEFINITIONS.filter(app => app.tags?.includes("model-provider")).map(app => app.slug).sort()).toEqual(slugs.sort());
     for (const slug of slugs) {
       const app = APP_STORE_DEFINITIONS.find(app => app.slug === slug)!;
       expect(app.methods.some(method => method.purpose === "ai" && method.transport === "runtime_auth")).toBe(true);
     }
+  });
+
+  it("keeps You.com inference separate from the hosted MCP tools", () => {
+    const slug = "youcom-inference";
+    expect(getAppStoreDefinition(slug)?.methods).toMatchObject([
+      { purpose: "ai", transport: "runtime_auth", auth: "api_key", keyPlacement: { name: "YDC_API_KEY" } },
+    ]);
+    expect(getAppStoreDefinition("youcom")?.methods.some(m => m.transport === "mcp_remote")).toBe(true);
+    expect(aiProviderSetupPreset(slug)).toEqual({ provider: slug });
+    expect(aiConnectionCatalogSlug("openai", { kind: slug, protocol: "chat" })).toBe(slug);
   });
 
   it("offers Boundless as a first-class AI connector with light/dark artwork and routing preset", () => {
@@ -318,7 +328,7 @@ describe("AppDefinition catalog", () => {
         "github",
         "discord",
         "slack",
-        "microsoft-teams",
+        "microsoft-teams-bot",
         "telegram",
         "notion",
         "posthog",
@@ -368,8 +378,14 @@ describe("AppDefinition catalog", () => {
   it("separates GitHub tools from the review bot without changing the provider identity", () => {
     const github = getConnectableAppDefinition("github")!;
     const bot = getConnectableAppDefinition("github-code-review-bot")!;
-    expect(github.methods.map((method) => method.key)).toEqual(["managed", "mcp-key"]);
+    expect(github.methods.map((method) => method.key)).toEqual(["managed", "mcp-key", "github-app"]);
     expect(github.methods.every((method) => method.purpose === "tool")).toBe(true);
+    expect(github.methods.find((method) => method.key === "github-app")).toMatchObject({
+      transport: "mcp_remote",
+      auth: "api_key",
+      credentialMinter: "github_app",
+      grantKinds: ["agent", "organization"],
+    });
     expect(bot.name).toBe("GitHub Code Review Bot");
     expect(bot.methods).toHaveLength(1);
     expect(bot.methods[0]).toMatchObject({ provider: "github", purpose: "channel", transport: "chat_sdk" });
@@ -390,6 +406,24 @@ describe("AppDefinition catalog", () => {
     expect(slackbot.methods[0]).toMatchObject({ provider: "slack", purpose: "channel", transport: "chat_sdk" });
     expect(slackbot.branding).toEqual(slack.branding);
     expect(slackbot.urlPatterns).toEqual([]);
+  });
+  it("isolates Microsoft Teams Bot under microsoft-teams-bot without colliding with aggregator Microsoft Teams", async () => {
+    const { aggregatorAppIdentity } = await import("./aggregator-app-catalog.js");
+    const teamsBot = getConnectableAppDefinition("microsoft-teams-bot")!;
+    expect(getConnectableAppDefinition("microsoft-teams")).toBeNull();
+    expect(teamsBot.name).toBe("Microsoft Teams Bot");
+    expect(teamsBot.experimentalFeatureKey).toBe("enableMicrosoftTeamsBot");
+    expect(teamsBot.branding).toEqual({ logoUrl: "/brands/apps/microsoft-teams.svg" });
+    expect(teamsBot.urlPatterns).toEqual([]);
+    expect(teamsBot.methods).toHaveLength(1);
+    expect(teamsBot.methods[0]).toMatchObject({
+      provider: "microsoft-teams",
+      purpose: "channel",
+      transport: "chat_sdk",
+    });
+    expect(aggregatorAppIdentity(teamsBot.slug)).toBe("microsoftteamsbot");
+    expect(aggregatorAppIdentity(teamsBot.name)).toBe("microsoftteamsbot");
+    expect(aggregatorAppIdentity("Microsoft Teams")).toBe("microsoftteams");
   });
   it("offers GitHub Copilot authentication as its own connector, separate from GitHub tools", () => {
     const github = getAppStoreDefinition("github")!;
@@ -450,7 +484,7 @@ describe("AppDefinition catalog", () => {
         publicFields: ["applicationId", "guildId"],
         resources: ["channel"],
       },
-      "microsoft-teams": {
+      "microsoft-teams-bot": {
         credentials: ["clientId", "tenantId", "clientSecret"],
         publicFields: ["clientId", "tenantId"],
         resources: ["team", "channel", "chat"],
@@ -473,7 +507,14 @@ describe("AppDefinition catalog", () => {
         key: "chat-agent",
         label: "Chat with an agent",
         purpose: "channel",
-        provider: slug === "github-code-review-bot" ? "github" : slug === "slackbot" ? "slack" : slug,
+        provider:
+          slug === "github-code-review-bot"
+            ? "github"
+            : slug === "slackbot"
+              ? "slack"
+              : slug === "microsoft-teams-bot"
+                ? "microsoft-teams"
+                : slug,
         transport: "chat_sdk",
         auth: "api_key",
         ownershipModes: ["customer"],
@@ -522,24 +563,24 @@ describe("AppDefinition catalog", () => {
       "Generate the webhook secret in Paperclip",
     );
     expect(channel("github-code-review-bot")?.guidanceMd).toContain("SSL-verified");
-    expect(channel("microsoft-teams")?.guidanceMd).toContain(
+    expect(channel("microsoft-teams-bot")?.guidanceMd).toContain(
       "resource-specific",
     );
-    expect(channel("microsoft-teams")?.guidanceMd).toContain(
+    expect(channel("microsoft-teams-bot")?.guidanceMd).toContain(
       "ChannelMessage.Read.Group",
     );
-    expect(channel("microsoft-teams")?.guidanceMd).toContain(
+    expect(channel("microsoft-teams-bot")?.guidanceMd).toContain(
       "ChatMessage.Read.Chat",
     );
-    expect(channel("microsoft-teams")?.guidanceMd).toContain(
+    expect(channel("microsoft-teams-bot")?.guidanceMd).toContain(
       "work or school organization",
     );
-    expect(channel("microsoft-teams")?.guidanceMd).toContain("teams.live.com");
-    expect(channel("microsoft-teams")?.guidanceMd).toContain("groupChat");
-    expect(channel("microsoft-teams")?.guidanceMd).toContain(
+    expect(channel("microsoft-teams-bot")?.guidanceMd).toContain("teams.live.com");
+    expect(channel("microsoft-teams-bot")?.guidanceMd).toContain("groupChat");
+    expect(channel("microsoft-teams-bot")?.guidanceMd).toContain(
       "receive every message",
     );
-    expect(channel("microsoft-teams")?.guidanceMd).toContain(
+    expect(channel("microsoft-teams-bot")?.guidanceMd).toContain(
       "One team install covers its standard channels",
     );
     expect(channel("telegram")?.guidanceMd).toContain(
@@ -994,7 +1035,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(332);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(334);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -1633,6 +1674,7 @@ describe("AppDefinition catalog", () => {
       "convex:rest-api-key:deployment",
       "descope:rest-api-key:projectId",
       "fibery:rest-api-key:workspace",
+      "github:github-app:appId",
       "grafana:rest-api-key:stack",
       "harvest:rest-api-key:accountId",
       "honcho:mcp-api-key:workspaceId",
@@ -1998,7 +2040,7 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     const dreamdata = getConnectableAppDefinition("dreamdata");
     expect(dreamdata).toBeDefined();
     expect(dreamdata!.name).toBe("Dreamdata");
-    expect(dreamdata!.experimentalFeatureKey).toBe("enableDreamdataConnector");
+    expect(dreamdata!.experimentalFeatureKey).toBeUndefined();
     expect(dreamdata!.branding).toEqual({
       logoUrl: "/brands/apps/dreamdata.png",
     });
@@ -6753,4 +6795,11 @@ it("includes Supermetrics as a hosted MCP OAuth DCR and API key connector", () =
   expect(app!.reviewedTools?.read).toHaveLength(18);
   expect(app!.reviewedTools?.write).toHaveLength(12);
   expect(app!.agentInstructions?.id).toBe("supermetrics-default-v1");
+});
+
+it("assigns at least one discovery category to every store-visible app definition", () => {
+  const uncategorized = APP_STORE_DEFINITIONS
+    .filter((app) => !Array.isArray(app.categories) || app.categories.length === 0)
+    .map((app) => app.slug);
+  expect(uncategorized).toEqual([]);
 });

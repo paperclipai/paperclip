@@ -2501,6 +2501,23 @@
       "evidenceLimit": "Provider documentation was unavailable or not readable during this review; metadata/registered source only. Account-bound proof remains outstanding."
     },
     {
+      "app": "github",
+      "method": "github-app",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Dedicated GitHub App bot identity for repository contents and pull requests via short-lived server-minted installation tokens (no Workflows permission).",
+      "evidence": [
+        "https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app",
+        "https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps"
+      ],
+      "reviewedAt": "2026-12-21",
+      "liveProof": "not-run",
+      "keyPermissions": "Configure Contents (Read & Write), Pull requests (Read & Write), Metadata (Read), and Workflows (No access) on the GitHub App; install only on target repositories. Paperclip mints short-lived 1-hour repo-scoped installation tokens server-side and never exposes the private key or raw tokens to low-trust sandboxes.",
+      "evidenceLimit": "Verified with unit and integration tests using generated RSA keys and mocked GitHub App token endpoints; live GitHub App install proof remains outstanding."
+    },
+    {
       "app": "gmail",
       "method": "customer-archive-oauth",
       "auth": "oauth",
@@ -3549,18 +3566,19 @@
       "policy": "provider-key",
       "requestedScopes": [],
       "capability": "provider-controlled",
-      "supportedActions": "Inspect HubSpot portal info; list, search, create, and update CRM contacts, companies, deals, and notes; manage CRM target account/contact lists and memberships; list and log CRM email engagements; send marketing single-send emails; and inspect marketing email statistics, email click/open events, and behavioral timeline events via the reviewed HubSpot REST adapter.",
+      "supportedActions": "Inspect HubSpot portal info; list, search, create, and update CRM contacts, companies, deals, notes, and tasks; manage CRM target account/contact lists and memberships; list and log CRM email engagements; send marketing single-send emails; and inspect marketing email statistics, email click/open events, and behavioral timeline events via the reviewed HubSpot REST adapter.",
       "evidence": [
         "https://developers.hubspot.com/docs/api/crm/understanding-the-crm",
+        "https://developers.hubspot.com/docs/api/crm/tasks",
         "https://developers.hubspot.com/docs/api/crm/lists",
         "https://developers.hubspot.com/docs/api/crm/email",
         "https://developers.hubspot.com/docs/api/marketing/marketing-emails",
         "https://developers.hubspot.com/docs/api/events/analytics-events",
         "https://developers.hubspot.com/docs/api/private-apps"
       ],
-      "reviewedAt": "2026-12-17",
-      "liveProof": "verified-live: Connected live against HubSpot Free CRM portal 248353035 (`account-info/v3/details` and `crm/v3/objects/contacts` returned HTTP 200). Expanded catalog to 23 tools (13 read, 9 write, 1 destructive). Live probes on `/crm/v3/lists/search` and `/crm/v3/objects/emails` returned HTTP 403 MISSING_SCOPES (`crm.lists.read`, `crm.objects.emails.read`) because the shared Free CRM Private App token currently lacks those scopes; `/marketing/v3/emails`, `/marketing/v3/emails/statistics/list`, `/email/public/v1/events`, and `/events/v3/events` returned HTTP 403 (Marketing Hub / `business-intelligence` Enterprise scopes).",
-      "keyPermissions": "Create a HubSpot Service Key (Settings → Integrations → Keys) or Private App token (pat-...) with CRM contacts, companies, deals, emails, and lists scopes (plus optional marketing-email, content, and business-intelligence scopes)."
+      "reviewedAt": "2026-12-23",
+      "liveProof": "verified-live (prior baseline) + unit-tested task expansion: Connected live on 2026-12-17 against HubSpot Free CRM portal 248353035 (`account-info/v3/details` and `crm/v3/objects/contacts` returned HTTP 200). Expanded catalog on 2026-12-23 to 25 tools (14 read, 10 write, 1 destructive) adding `hubspot_list_tasks` and `hubspot_create_task` against `/crm/v3/objects/tasks`; task actions were verified with unit tests and mocked responses, and live probes against `/crm/v3/objects/tasks` were not run in this change. Prior live probes on `/crm/v3/lists/search` and `/crm/v3/objects/emails` returned HTTP 403 MISSING_SCOPES (`crm.lists.read`, `crm.objects.emails.read`) because the shared Free CRM Private App token currently lacks those scopes; `/marketing/v3/emails`, `/marketing/v3/emails/statistics/list`, `/email/public/v1/events`, and `/events/v3/events` returned HTTP 403 (Marketing Hub / `business-intelligence` Enterprise scopes).",
+      "keyPermissions": "Create a HubSpot Service Key (Settings → Integrations → Keys) or Private App token (pat-...) with CRM contacts, companies, deals, notes, tasks, emails, and lists scopes (plus optional marketing-email, content, and business-intelligence scopes)."
     },
     {
       "app": "hugging-face",

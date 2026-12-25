@@ -120,6 +120,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   remote_workspace_restore_failed: "platform_error",
   workspace_busy: "platform_error",
   native_execution_ownership_unverified: "platform_error",
+  native_portable_task_ownership_unverified: "platform_error",
   lease_released_before_terminal: "platform_error",
   plugin_worker_unavailable: "platform_error",
   plugin_runner_task_cleanup_pending: "platform_error",
@@ -137,6 +138,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   native_provider_session_closed: "platform_error",
   native_adopted_runner_authentication_timeout: "platform_error",
   native_predecessor_retirement_unproven: "platform_error",
+  native_log_source_coverage_unproven: "platform_error",
   native_failed_before_provider_turn: "platform_error",
   native_startup_cleanup_pending: "platform_error",
   native_pre_dispatch_failure: "platform_error",
@@ -173,6 +175,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   plugin_workspace_owner_mismatch: "missing_access",
   runner_remote_artifact_platform_mismatch: "missing_access",
   runner_remote_codex_artifact_unavailable: "missing_access",
+  dot_remote_workspace_access_unavailable: "missing_access",
   responsible_user_unauthorized: "missing_access",
   ...mapFailureCodes(RESPONSIBLE_USER_DENIAL_CODES, "missing_access"),
   [CLOUD_TRIAL_EXHAUSTED_ERROR_CODE]: "missing_access",
@@ -311,6 +314,7 @@ const PROVIDER_CATEGORY_CODES = new Set([
   "provider_session_open_rejected",
   "native_provider_startup_rejected",
   "paperclip_runner_provider_failed",
+  "remote_workspace_restore_failed",
 ]);
 
 export function agentRunFailureCause(input: {

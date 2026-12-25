@@ -16,7 +16,8 @@ export interface ProjectGitAuthorization {
 export type ProjectWorkspaceSourceType = "local_path" | "git_repo" | "remote_managed" | "non_git_path";
 export type ProjectWorkspaceVisibility = "default" | "advanced";
 export type ProjectVisibility = "open" | "private";
-export type ProjectAccessSubjectType = "user" | "agent";
+export const PROJECT_ACCESS_SUBJECT_TYPES = ["user", "agent", "team"] as const;
+export type ProjectAccessSubjectType = (typeof PROJECT_ACCESS_SUBJECT_TYPES)[number];
 
 export interface ProjectAccessMember {
   id: string;
@@ -145,6 +146,8 @@ export interface Project {
   personalOwnerUserId?: string | null;
   /** Only this user and administrators may change the project audience. */
   privacyOwnerUserId?: string | null;
+  /** Optional owning team for team-scoped access and defaults. */
+  ownerTeamId?: string | null;
   status: ProjectStatus;
   leadAgentId: string | null;
   /**

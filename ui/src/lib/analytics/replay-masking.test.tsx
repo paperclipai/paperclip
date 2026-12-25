@@ -26,35 +26,26 @@ import { ArtifactPreview } from "@/components/artifacts/ArtifactCard";
 import { DocumentCard } from "@/components/artifacts/RichArtifactCards";
 import * as CompanyContext from "@/context/CompanyContext";
 import * as MarkdownPlainText from "@/lib/markdown-plain-text";
-import { buildPostHogInitOptions } from "./product-analytics";
 import {
   ANALYTICS_MASK_CLASS,
   ANALYTICS_MASK_TEXT_SELECTOR,
   ANALYTICS_NO_CAPTURE_CLASS,
   ANALYTICS_WORK_CONTENT_CLASS,
   REPLAY_WORK_CONTENT_ATTRIBUTE,
-  maskReplayText,
   workContentClassForCompany,
 } from "./privacy";
-import { isBlockedFromReplay, recordedTextOf as recordedTextOfWith, replayLeaks, stars } from "./replay-recording.test-utils";
+import { isBlockedFromReplay, recordedTextOf as recordedTextOfWith, replayLeaks, simulateReplayTextMask, stars } from "./replay-recording.test-utils";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
 const UI_SRC = join(import.meta.dirname, "../..");
 
-const options = buildPostHogInitOptions(
-  { token: "t", apiHost: "/_ph", uiHost: null, environment: "production", stackId: "s", replayEnabled: true },
-  "acme.paperclip.app",
-);
-
 function recordedText(node: Text): string {
   const parent = node.parentElement;
-  const masked = parent?.closest(options.session_recording.maskTextSelector) != null;
-  // Like rrweb: text inside the selector goes through `maskTextFn`.
-  return masked ? options.session_recording.maskTextFn(node.data, parent) : node.data;
+  const masked = parent?.closest(ANALYTICS_MASK_TEXT_SELECTOR) != null;
+  return masked ? simulateReplayTextMask(node.data, parent) : node.data;
 }
 
-// Through the options PostHog gets, so these cases also cover that wiring.
 const recordedTextOf = (html: string, text: string) => recordedTextOfWith(html, text, recordedText);
 
 function renderTaskPreview(description: string): string {
@@ -84,7 +75,6 @@ const WORK_CONTENT_SURFACES: Array<{ file: string; content: string }> = [
   { file: "components/artifacts/RichArtifactCards.tsx", content: "{columns.map(" },
   { file: "components/FileViewerSheet.tsx", content: "{lines.map(" },
   { file: "components/CommandPalette.tsx", content: "{issue.title}</span>" },
-  { file: "components/CloudTrialExhaustedModal.tsx", content: "{issue.title}</span>" },
   { file: "components/ExecutionWorkspaceCloseDialog.tsx", content: "{issue.title}</span>" },
   { file: "components/coordinator/CoordinatorAttentionTasks.tsx", content: "{task.title}</span>" },
   { file: "components/coordination/ResponsibilityCoordinationView.tsx", content: "{task.title}</span>" },
@@ -204,6 +194,9 @@ const MASKED_SURFACES: Array<{ file: string; content: string }> = [
   { file: "components/DecisionResolver.tsx", content: "{decision.title}" },
   { file: "components/TaskDecisionRecord.tsx", content: "{decision.inputValues![input.id]}" },
   { file: "components/IssueThreadInteractionCard.tsx", content: "<SuggestTasksCard" },
+  { file: "components/SuggestedTaskDetailDialog.tsx", content: "{subtitleParts.join(\" · \")}" },
+  { file: "components/SuggestedTaskDetailDialog.tsx", content: "Responsible: {assigneeLabel}" },
+  { file: "components/SuggestedTaskDetailDialog.tsx", content: "Billing: {task.billingCode}" },
   { file: "components/IssueThreadInteractionCard.tsx", content: "<ConnectionIntentInteractionBody" },
   { file: "components/IssueThreadInteractionCard.tsx", content: "<CompactDecisionAsk><PromptText>{compactTitle}" },
   { file: "components/IssueRecoveryActionCard.tsx", content: "{headline}" },
@@ -473,13 +466,6 @@ describe("session replay text masking", () => {
     }
   });
 
-  it("sends the marker selector and the work content mask function to session replay", () => {
-    expect(options.session_recording.maskTextSelector).toBe(ANALYTICS_MASK_TEXT_SELECTOR);
-    expect(options.session_recording.maskTextFn).toBe(maskReplayText);
-    expect(options.session_recording.maskAllInputs).toBe(true);
-    expect(options.session_recording.blockClass).toBe(ANALYTICS_NO_CAPTURE_CLASS);
-  });
-
   it("masks a voice transcript", () => {
     const html = renderToStaticMarkup(
       <VoiceTranscript agentName="Ada" entries={[{ id: "1", source: "user", text: "Read my latest Gmail", final: true, interrupted: false } as never]} />,
@@ -725,10 +711,5 @@ describe("session replay text masking", () => {
       window.matchMedia = prevMatchMedia;
       Reflect.deleteProperty(navigator, "clipboard");
     }
-  });
-
-  it("never lets autocapture record element text or attribute values", () => {
-    expect(options.mask_all_text).toBe(true);
-    expect(options.mask_all_element_attributes).toBe(true);
   });
 });

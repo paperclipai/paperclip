@@ -10,7 +10,7 @@ import {
   recoveryHandle,
   runningWorkerManager,
   tick,
-} from "./managed-environments.test-support.js";
+} from "./__tests__/managed-environments.test-support.js";
 
 describe("applyManagedEnvironments", () => {
   it("no-ops for self-hosted instances and for documents without environments", async () => {

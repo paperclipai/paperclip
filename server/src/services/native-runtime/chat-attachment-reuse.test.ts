@@ -39,6 +39,8 @@ import { issueService } from "../issues.js";
 import { mergeHeartbeatRunResultJson } from "../heartbeat-run-summary.js";
 import {
   authorizeChatConversationForBoundRun,
+  isBoundChatAuthorizationDenial,
+  isChatAttachmentPreDispatchDenial,
   prepareReusedChatAttachment,
   resolveExternalChatResponseWaitAuthorization,
   type ChatAttachmentReuseSource,
@@ -47,6 +49,14 @@ import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.
 import { validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
 
 describe("native same-conversation chat attachment reuse", () => {
+  it("classifies only known pre-dispatch attachment denial codes", () => {
+    expect(isChatAttachmentPreDispatchDenial(new Error("paperclip_runner_chat_attachment_binding_denied"))).toBe(true);
+    expect(isChatAttachmentPreDispatchDenial(new Error("paperclip_runner_chat_attachment_source_denied"))).toBe(true);
+    expect(isChatAttachmentPreDispatchDenial(new Error("paperclip_runner_chat_attachment_read_not_authorized"))).toBe(true);
+    expect(isBoundChatAuthorizationDenial(new Error("paperclip_runner_chat_attachment_source_denied"))).toBe(false);
+    expect(isChatAttachmentPreDispatchDenial(new Error("paperclip_runner_tool_binding_not_authorized"))).toBe(false);
+    expect(isChatAttachmentPreDispatchDenial(new Error("paperclip_runner_chat_attachment_read_scope_closed"))).toBe(false);
+  });
   let temporary: Awaited<
     ReturnType<typeof startEmbeddedPostgresTestDatabase>
   > | null = null;

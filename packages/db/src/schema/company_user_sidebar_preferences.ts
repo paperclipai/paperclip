@@ -8,6 +8,8 @@ export const companyUserSidebarPreferences = pgTable(
     companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
     userId: text("user_id").notNull(),
     projectOrder: jsonb("project_order").$type<string[]>().notNull().default([]),
+    /** Ordered sidebar pin keys; null until the user first saves pins in this company. */
+    pinnedNavigation: jsonb("pinned_navigation").$type<string[]>(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
