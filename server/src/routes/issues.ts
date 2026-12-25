@@ -18327,7 +18327,7 @@ export function issueRoutes(
             });
           }
         }
-        await logActivitiesBatch(db, activities);
+        if (activities.length > 0) await logActivitiesBatch(db, activities);
       }
 
       if (
