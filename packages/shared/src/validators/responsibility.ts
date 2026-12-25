@@ -78,6 +78,7 @@ const createResponsibilityFields = z.object({
   evidence: optionalText,
   /** Board: defaults to the acting user. Agent: defaults to the person its run works for. */
   ownerUserId: z.string().trim().min(1).optional(),
+  ownerTeamId: z.string().uuid().optional().nullable(),
   /** Board only; agents always create `proposed`. Board default: `active`. */
   status: z.enum(RESPONSIBILITY_STATUSES).optional(),
   /** Board only; agents always create `onboarding`. Board default: `manual`. */
@@ -155,6 +156,7 @@ export const updateResponsibilitySchema = z.object({
   /** Move it to the live area with this title (any case), made in the same transaction when there is none. Not with `areaId`. */
   areaTitle: title.optional(),
   runByAgentId: z.string().uuid().optional().nullable(),
+  ownerTeamId: z.string().uuid().optional().nullable(),
   evidence: optionalText,
   sortOrder: sortOrder.optional(),
   /** `null` clears the override. */

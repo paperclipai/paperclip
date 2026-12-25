@@ -835,4 +835,41 @@ describe("Slack contracts and transport", () => {
     ).rejects.toBe(rateLimitError);
     expect(insertedBatches).toEqual([]);
   });
+
+  it("surfaces distinct error codes for channel access, external Slack Connect, archived, and disabled-response rejections", async () => {
+    const missingApi = apiFor({});
+    missingApi.mockRejectedValueOnce(unprocessable("Channel not found", { code: "slack_channel_not_found" }));
+    await expect(authorizeSlackChannel(authority, missingApi, "C1")).rejects.toMatchObject({
+      status: 403,
+      details: { code: "slack_channel_not_accessible" },
+    });
+
+    await expect(
+      authorizeSlackChannel(authority, apiFor({ is_member: false }), "C1"),
+    ).rejects.toMatchObject({
+      status: 403,
+      details: { code: "slack_bot_not_in_channel" },
+    });
+
+    await expect(
+      authorizeSlackWrite(fakeDb([]), authority, apiFor({ is_archived: true }), "C1"),
+    ).rejects.toMatchObject({
+      status: 403,
+      details: { code: "slack_channel_archived" },
+    });
+
+    await expect(
+      authorizeSlackWrite(fakeDb([]), authority, apiFor({ is_ext_shared: true }), "C1"),
+    ).rejects.toMatchObject({
+      status: 403,
+      details: { code: "slack_external_channel_not_allowed" },
+    });
+
+    await expect(
+      authorizeSlackWrite(fakeDb([]), authority, apiFor({}), "C1"),
+    ).rejects.toMatchObject({
+      status: 403,
+      details: { code: "slack_channel_responses_disabled" },
+    });
+  });
 });

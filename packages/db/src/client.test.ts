@@ -242,6 +242,23 @@ describeEmbeddedPostgres("applyPendingMigrations", () => {
     20_000,
   );
 
+  it("treats the originally published 0582 as applied after its in-place correction", async () => {
+    const connectionString = await createTempDatabase();
+    const sql = postgres(connectionString, { max: 1, onnotice: () => {} });
+    try {
+      const currentHash = await migrationHash("0582_quarantined_artifacts_issues_to_private.sql");
+      const published = "67ba7b7f55c2075bf6892e37633c6abc7004e31df6c1b5956a4998dd36d5b42c";
+      const updated = await sql.unsafe(
+        `UPDATE "drizzle"."__drizzle_migrations" SET hash = '${published}' WHERE hash = '${currentHash}'`,
+      );
+      expect(updated.count).toBe(1);
+    } finally {
+      await sql.end();
+    }
+
+    await expect(inspectMigrations(connectionString)).resolves.toMatchObject({ status: "upToDate" });
+  }, 20_000);
+
   it("builds the heartbeat_runs wakeup request index concurrently and replays over an existing one", async () => {
     const connectionString = await createTempDatabase();
     const sql = postgres(connectionString, { max: 1, onnotice: () => {} });
@@ -254,7 +271,7 @@ describeEmbeddedPostgres("applyPendingMigrations", () => {
     expect(built!.indisunique).toBe(false);
     expect(built!.definition).toContain("ON public.heartbeat_runs USING btree (wakeup_request_id)");
 
-    const hash = await migrationHash("0570_heartbeat_runs_wakeup_request_index.sql");
+    const hash = await migrationHash("0584_heartbeat_runs_wakeup_request_index.sql");
     await sql`DELETE FROM drizzle.__drizzle_migrations WHERE hash=${hash}`;
     await applyPendingMigrations(connectionString);
     const [history] = await sql`SELECT count(*)::int count FROM drizzle.__drizzle_migrations WHERE hash=${hash}`;

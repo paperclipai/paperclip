@@ -115,14 +115,17 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
       return getById(updated.id);
     },
 
-    rejectPendingHire: async (id: string) => {
+    rejectPendingHire: async (id: string, expectedCompanyId?: string) => {
+      const pendingCondition = expectedCompanyId
+        ? and(eq(agents.id, id), eq(agents.companyId, expectedCompanyId), eq(agents.lifecycleState, "pending_approval"))
+        : and(eq(agents.id, id), eq(agents.lifecycleState, "pending_approval"));
       const [pending] = await db.select({ companyId: agents.companyId, status: agents.status }).from(agents)
-        .where(and(eq(agents.id, id), eq(agents.lifecycleState, "pending_approval"))).for("update");
+        .where(pendingCondition).for("update");
       if (!pending) return [];
       await effects.beforeStatusChange(db, pending.companyId, id, pending.status, "terminated");
       const rows = await db.update(agents).set({ status: "terminated", lifecycleState: "rejected",
         lifecycleVersion: sql`${agents.lifecycleVersion} + 1`, lifecycleOperation: null,
-        updatedAt: new Date() }).where(and(eq(agents.id, id), eq(agents.lifecycleState, "pending_approval"))).returning();
+        updatedAt: new Date() }).where(pendingCondition).returning();
       for (const row of rows) {
         await effects.clearPrimary(db, row.companyId, id);
         await db.update(agentApiKeys).set({ revokedAt: new Date() }).where(eq(agentApiKeys.agentId, id));
@@ -131,11 +134,17 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
       return rows;
     },
 
-    activatePendingApproval: async (id: string, approvedPayload?: Record<string, unknown> | null, requestedByUserId?: string | null) => {
+    activatePendingApproval: async (
+      id: string,
+      approvedPayload?: Record<string, unknown> | null,
+      requestedByUserId?: string | null,
+      expectedCompanyId?: string,
+    ) => {
       const activatedAgent = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
         const existing = await agentRecordQueries(txDb).getById(id);
         if (!existing || existing.status !== "pending_approval") return null;
+        if (expectedCompanyId && existing.companyId !== expectedCompanyId) return null;
         const patch = await effects.prepareHireApproval(txDb, existing, approvedPayload);
         const [company] = await tx.select({ status: companies.status }).from(companies).where(eq(companies.id, existing.companyId));
         const holds = existing.lifecycleHolds.filter(hold => hold !== "company_paused" && hold !== "company_archived");
@@ -146,7 +155,11 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
         const updated = await tx
           .update(agents)
           .set({ ...patch, status: "paused", lifecycleState: holds.length ? "pausing" : "preparing", lifecycleHolds: holds, pauseReason: holds[0] ?? null, lifecycleVersion: existing.lifecycleVersion + 1, lifecycleError: null, lifecycleOperation: sql`jsonb_build_object('id', ${randomUUID()}::text, 'hostComplete', false, 'completedPluginIds', '[]'::jsonb, 'attempts', 0, 'responsibleUserId', coalesce(nullif(${agents.lifecycleOperation}->'responsibleUserId', 'null'::jsonb), to_jsonb(${requestedByUserId ?? null}::text)))`, updatedAt: new Date() })
-          .where(and(eq(agents.id, id), eq(agents.status, "pending_approval")))
+          .where(
+            expectedCompanyId
+              ? and(eq(agents.id, id), eq(agents.companyId, expectedCompanyId), eq(agents.status, "pending_approval"))
+              : and(eq(agents.id, id), eq(agents.status, "pending_approval")),
+          )
           .returning()
           .then((rows) => rows[0] ?? null);
         if (!updated) return null;

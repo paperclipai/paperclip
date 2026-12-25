@@ -5,6 +5,7 @@ import { environmentRuntimeService } from "./environment-runtime.js";
 import {
   getRegisteredPluginWorkerManager,
   registerDbPluginWorkerManager,
+  unregisterDbPluginWorkerManager,
 } from "./plugin-worker-registry.js";
 
 function createFakeDbWithReadyPlugin(): Db {
@@ -71,5 +72,8 @@ describe("plugin-worker-registry", () => {
     await expect(runtime.supportsTasks({ lease: fakePluginLease })).resolves.toBe(true);
     expect(explicit.getWorker).toHaveBeenCalledWith("plugin-1");
     expect(registered.getWorker).not.toHaveBeenCalled();
+
+    unregisterDbPluginWorkerManager(db);
+    expect(getRegisteredPluginWorkerManager(db)).toBeUndefined();
   });
 });

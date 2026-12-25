@@ -1,5 +1,6 @@
 import { uiStyle } from "@/lib/ui-refresh";
-import { preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty } from "@paperclipai/shared";
+import { preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty, aiProviderForAdapterType } from "@paperclipai/shared";
+import { captureClientOnlyConnectionError } from "@/lib/analytics/connection-error-analytics";
 import {
   normalizeSubmittedBrowserCode,
   validateSubmittedBrowserCode,
@@ -9,7 +10,8 @@ import { matchesAdapterLoginTarget, useAdapterLoginCancellation } from "./useAda
 import { QueryStateConflictError } from "@/lib/query-client";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, antigravityModelGroup, isAccountBoundAcpxAgent } from "@/lib/native-model-catalog";
 import { resolveModelForAiConnectionChange, useConnectionModels } from "./ai-connections/useConnectionModels";
-import { agentHarnessName, agentHarnessType, agentRunner, paperclipRunnerProfileForHarness, normalizeClaudeRunnerOptions, type AgentRunnerChoice } from "@paperclipai/shared";
+import { agentHarnessName, agentHarnessType, agentRunner, isProviderApiRunnerProvider, paperclipRunnerProfileForHarness, normalizeClaudeRunnerOptions, type AgentRunnerChoice } from "@paperclipai/shared";
+import { adapterAvailabilityQueryOptions } from "../adapters/adapters-query";
 import { adaptersApi } from "../api/adapters";
 import { canQualifyRunnerEnvironment, qualifyRunnerEnvironment } from "../lib/qualify-claude-setup";
 import { aiRoutingHarness } from "@paperclipai/shared";
@@ -71,6 +73,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NativeSelect, SelectPopover } from "@/components/ui/select";
 import { AdapterMark } from "./AdapterMark";
+import { FoundryHiredAgentPanel } from "./foundry/FoundryHiredAgentPanel";
 import { FolderOpen, Heart, X, Copy, Check, ExternalLink, Loader2, TriangleAlert, Bug } from "lucide-react";
 import { asBoolean, asFiniteNumber, asObject, cn } from "../lib/utils";
 import { copyTextToClipboard } from "../lib/clipboard";
@@ -124,11 +127,11 @@ import { useProposalReview } from "../pages/secrets/proposal-review";
 import { AGENT_ACCESS_CONFIG_PATH_PREFIX } from "../lib/secret-delivery";
 import { shouldShowLegacyWorkingDirectoryField } from "../lib/legacy-agent-config";
 import { listAdapterOptions, listVisibleAdapterTypes } from "../adapters/metadata";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { useCloudInstance, useCloudInstanceStatus } from "@/hooks/useCloudInstance";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { getAdapterDisplay, getAdapterLabel } from "../adapters/adapter-display-registry";
 import { useDisabledAdaptersSync } from "../adapters/use-disabled-adapters";
-import { buildAgentUpdatePatch, omitUndefinedEntries, type AgentConfigOverlay } from "../lib/agent-config-patch";
+import { buildAgentUpdatePatch, buildEffectiveAdapterConfig, omitUndefinedEntries, type AgentConfigOverlay } from "../lib/agent-config-patch";
 import { useAdapterCapabilities } from "../adapters/use-adapter-capabilities";
 import { resolveForcedKubernetesEnvironment } from "../lib/forced-kubernetes-environment";
 import { codexReasoningEffortOptions } from "../lib/codex-reasoning-effort";
@@ -453,19 +456,14 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     [pendingProposals, editAgentId],
   );
   const proposalReview = useProposalReview(selectedCompanyId, []);
-  const { data: experimentalSettings } = useQuery({
+  const experimentalSettingsQuery = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () => instanceSettingsApi.getExperimental(),
   });
+  const experimentalSettings = experimentalSettingsQuery.data;
   const adapterPickerDisabledTypes = useMemo(() => {
     const raw = new Set(disabledTypes);
     const next = new Set(raw);
-    // Fail closed while settings load. Existing native agents still render
-    // their current value in edit mode, but the picker does not offer a fresh
-    // native selection until the explicit experimental opt-in is known true.
-    if (experimentalSettings?.enableNativeRunner !== true) {
-      next.add("paperclip_runner");
-    }
     if (experimentalSettings?.enableOpenAiDot !== true || raw.has("paperclip_runner")) {
       next.add("openai_dot");
     }
@@ -474,8 +472,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       next.add("copilot_runtime");
     }
     return next;
-  }, [disabledTypes, experimentalSettings?.enableNativeRunner, experimentalSettings?.enableOpenAiDot]);
-  const environmentsEnabled = experimentalSettings?.enableEnvironments === true;
+  }, [disabledTypes, experimentalSettings?.enableOpenAiDot]);
   // Managed-sandbox-only policy: every agent runs in the platform-managed
   // environment, so the form hides each host filesystem path and each
   // execution-engine choice. Declared here because the field gates below and
@@ -491,21 +488,19 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // "kubernetes" the instance FORCES all execution onto the managed Kubernetes
   // sandbox; "any"/absent leaves the full environment/adapter choice intact.
   // Reuses the same general-settings query the rest of the UI uses.
-  const { data: generalSettings } = useQuery({
+  const generalSettingsQuery = useQuery({
     queryKey: queryKeys.instance.generalSettings,
     queryFn: () => instanceSettingsApi.getGeneral(),
   });
-  const { data: instanceSettings } = useQuery({
+  const generalSettings = generalSettingsQuery.data;
+  const instanceSettingsQuery = useQuery({
     queryKey: queryKeys.instance.settings,
     queryFn: () => instanceSettingsApi.get(),
   });
+  const instanceSettings = instanceSettingsQuery.data;
 
-  const { data: environments = [] } = useQuery(companyEnvironmentsQuery(selectedCompanyId, {
-    // Load environments when the picker is enabled OR when execution is forced
-    // onto Kubernetes (so we can resolve and default to the managed K8s env even
-    // when the experimental environments picker is otherwise hidden).
-    enabled: environmentsEnabled || !isCreate || generalSettings?.executionMode === "kubernetes",
-  }));
+  const environmentsQuery = useQuery(companyEnvironmentsQuery(selectedCompanyId));
+  const environments = environmentsQuery.data ?? [];
 
   // Setting-driven: resolve whether the instance forces Kubernetes execution and
   // which loaded environment is the managed Kubernetes sandbox.
@@ -786,7 +781,9 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const adapterType = isCreate
     ? props.values.adapterType
     : overlay.adapterType ?? props.agent.adapterType;
-  const effectiveConfig = isCreate ? props.values.adapterSchemaValues ?? {} : { ...config, ...overlay.adapterConfig };
+  const effectiveConfig = isCreate
+    ? props.values.adapterSchemaValues ?? {}
+    : buildEffectiveAdapterConfig(config, overlay);
   const harnessType = agentHarnessType(adapterType, effectiveConfig);
   const isCodexHarness = harnessType === "codex_local";
   const runnerProfile = paperclipRunnerProfileForHarness(harnessType);
@@ -800,8 +797,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     return selected?.driver === "local" ? "" : rawCurrentDefaultEnvironmentId;
   }, [environments, rawCurrentDefaultEnvironmentId]);
   const runnerDiscovery = useQuery({
-    queryKey: queryKeys.adapters.availability(selectedCompanyId, rawCurrentDefaultEnvironmentId || null),
-    queryFn: () => adaptersApi.list({ companyId: selectedCompanyId!, environmentId: rawCurrentDefaultEnvironmentId || null }),
+    ...adapterAvailabilityQueryOptions(selectedCompanyId, rawCurrentDefaultEnvironmentId || null),
     enabled: Boolean(selectedCompanyId),
   });
   const runnerDiscoveryView = useQueryView(runnerDiscovery);
@@ -811,11 +807,6 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     ? (runner === "paperclip" || (runner === "auto" && runnerAvailability?.defaultRunner === "paperclip") ? "paperclip_runner" : harnessType)
     : adapterType;
   const isCursorCloudRunner = harnessType === "cursor_cloud" && fieldsAdapterType === "paperclip_runner";
-  useEffect(() => {
-    if (props.mode !== "create" || !isCursorCloudRunner || !props.values.defaultEnvironmentId) return;
-    props.onChange({ defaultEnvironmentId: "" });
-  }, [props.mode, isCursorCloudRunner, isCreate ? props.values.defaultEnvironmentId : undefined,
-    isCreate ? props.onChange : undefined]);
   useEffect(() => {
     if (props.mode !== "create" || !isRunnerHarness) return;
     const resolvedRunner = runner === "auto" ? runnerAvailability?.defaultRunner : runner;
@@ -841,12 +832,19 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const isDotRunner = runnerProvider === "openai_dot";
   const isGrokBotRunner = runnerProvider === "grok_bot";
   const isMuseRunner = runnerProvider === "muse";
+  const isAzureFoundryRunner = runnerProvider === "azure_foundry";
+  const isProviderApiRunner = isCursorCloudRunner || isProviderApiRunnerProvider(runnerProvider);
+  useEffect(() => {
+    if (props.mode !== "create" || !isProviderApiRunner || !props.values.defaultEnvironmentId) return;
+    props.onChange({ defaultEnvironmentId: "" });
+  }, [props.mode, isProviderApiRunner, isCreate ? props.values.defaultEnvironmentId : undefined,
+    isCreate ? props.onChange : undefined]);
   const productHarnessName = agentHarnessName(adapterType, effectiveConfig);
   const isAntigravityRunner = adapterType === "paperclip_runner" && productHarnessName === "antigravity_runtime";
   const isCopilotRunner = adapterType === "paperclip_runner" && productHarnessName === "copilot_runtime";
   const isDedicatedAcpxRunner = isAntigravityRunner || isCopilotRunner;
-  const isExternalRunner = isDotRunner || isGrokBotRunner || isMuseRunner;
-  const showAdapterTestEnvironmentButton = !isGrokBotRunner && (props.showAdapterTestEnvironmentButton ?? true);
+  const isExternalRunner = isDotRunner || isGrokBotRunner || isMuseRunner || isAzureFoundryRunner;
+  const showAdapterTestEnvironmentButton = !isGrokBotRunner && !isAzureFoundryRunner && (props.showAdapterTestEnvironmentButton ?? true);
   const showInlineAdapterTestEnvironmentButton =
     showAdapterTestEnvironmentButton && !props.onTestActionChange && !props.compactTestFeedback;
   const isLocal = !isExternalRunner && (adapterCaps.supportsInstructionsBundle || adapterCaps.supportsSkills || adapterCaps.supportsLocalAgentJwt);
@@ -1053,6 +1051,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // resolution catches that case and resolves no login environment. The Test
   // mutation surfaces the same case as a fail-closed error.
   const savedDefaultEnvironmentId = isCreate ? null : props.agent.defaultEnvironmentId ?? null;
+  const fieldsAdapterNeedsNoManagedSandbox =
+    getCapabilities(fieldsAdapterType).needsNoManagedSandbox === true;
   const { effectiveLoginEnvironmentId, savedLoginEnvironmentId } = useMemo(() => {
     const resolve = (agentDefaultEnvironmentId: string | null) => {
       try {
@@ -1067,6 +1067,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
           // visible ids so the resolver redirects that stale local default to the
           // managed sandbox instead of the hidden local id.
           visibleEnvironmentIds: environments.map((environment) => environment.id),
+          needsNoManagedSandbox: fieldsAdapterNeedsNoManagedSandbox,
         });
       } catch {
         return null;
@@ -1082,6 +1083,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     instanceSettings?.defaultEnvironmentId,
     environments,
     experimentalSettings?.enableManagedSandboxOnly,
+    fieldsAdapterNeedsNoManagedSandbox,
   ]);
   const effectiveLoginEnvironment = useMemo(
     () => environments.find((environment) => environment.id === effectiveLoginEnvironmentId) ?? null,
@@ -1161,10 +1163,10 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // Only applies in create mode and only once the K8s environment is loaded; if
   // none is available the UI surfaces a notice instead of silently selecting it.
   useEffect(() => {
-    if (!isCreate || !set || isCursorCloudRunner || !forcedKubernetes || !kubernetesEnvironment) return;
+    if (!isCreate || !set || isProviderApiRunner || !forcedKubernetes || !kubernetesEnvironment) return;
     if (currentDefaultEnvironmentId === kubernetesEnvironment.id) return;
     set({ defaultEnvironmentId: kubernetesEnvironment.id });
-  }, [isCreate, set, isCursorCloudRunner, forcedKubernetes, kubernetesEnvironment, currentDefaultEnvironmentId]);
+  }, [isCreate, set, isProviderApiRunner, forcedKubernetes, kubernetesEnvironment, currentDefaultEnvironmentId]);
 
   const runnableEnvironments = useMemo(
     () => environments.filter((environment) => {
@@ -1186,11 +1188,10 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // `runnableEnvironments` excludes the always-available Local environment, so a
   // single entry already means the user has more than one environment configured
   // (Local + that environment) and the override selector is meaningful.
-  const showEnvironmentOverrideControl = environmentsEnabled && (
+  const showEnvironmentOverrideControl =
     forcedKubernetes ||
     currentDefaultEnvironmentId.length > 0 ||
-    runnableEnvironments.length >= 1
-  );
+    runnableEnvironments.length >= 1;
   const inheritedEnvironmentLabel = instanceDefaultEnvironment
     ? environmentDisplayLabel(instanceDefaultEnvironment)
     : managedSandboxOnly
@@ -1200,7 +1201,30 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const modelProvider = adapterType === "opencode_local" && aiConnectionBindingSchema.safeParse(currentAiConnection).data?.provider === "openrouter" ? "openrouter" : runnerProvider;
   const runnerAcpxAgent = adapterType === "paperclip_runner" && runnerProvider === "acpx"
     ? String(isCreate ? props.values.adapterSchemaValues?.acpxAgent ?? "claude" : eff("adapterConfig", "acpxAgent", config.acpxAgent ?? "claude")) : undefined;
-  const cloud = Boolean(useCloudInstance());
+  const cloudStatus = useCloudInstanceStatus();
+  const cloud = Boolean(cloudStatus.cloud);
+  const effectiveDotEnvironmentId =
+    (rawCurrentDefaultEnvironmentId || null) ?? instanceSettings?.defaultEnvironmentId ?? null;
+  const effectiveDotEnvironment = effectiveDotEnvironmentId
+    ? environments.find((environment) => environment.id === effectiveDotEnvironmentId) ?? null
+    : null;
+  const dotWorkspaceAccessUnsupported =
+    experimentalSettings === undefined ||
+    experimentalSettingsQuery.isError ||
+    managedSandboxOnly ||
+    generalSettings === undefined ||
+    generalSettingsQuery.isError ||
+    forcedKubernetes ||
+    instanceSettings === undefined ||
+    instanceSettingsQuery.isError ||
+    !cloudStatus.isReady ||
+    cloud ||
+    (Boolean(effectiveDotEnvironmentId) && (
+      environmentsQuery.data === undefined ||
+      environmentsQuery.isError ||
+      effectiveDotEnvironment === null ||
+      effectiveDotEnvironment.driver !== "local"
+    ));
   const harnessPolicy = useCloudHarnessPolicy();
   const cloudHarnessAllowed = !cloud || harnessPolicy.isCloudHarnessAllowed(adapterType, { provider: runnerProvider, acpxAgent: runnerAcpxAgent });
   const modelAiBinding = aiConnectionBindingSchema.safeParse(currentAiConnection).data;
@@ -1387,7 +1411,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     perTurnOnly: runnerDiscovery.data?.find(item => item.type === "paperclip_runner")?.warmAdapters?.includes(productHarnessName) === false,
     availableHarnesses: cloud ? harnessPolicy.availableHarnesses : undefined,
     openAiDotEnabled: experimentalSettings?.enableOpenAiDot === true,
-    museEnabled: experimentalSettings?.enableMuse === true && experimentalSettings?.enableNativeRunner === true,
+    museEnabled: experimentalSettings?.enableMuse === true,
+    dotWorkspaceAccessUnsupported,
   };
 
   // Section toggle state — advanced always starts collapsed
@@ -1417,12 +1442,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       }
       return omitUndefinedEntries(next);
     }
-    const base = config as Record<string, unknown>;
-    const next = { ...base, ...overlay.adapterConfig };
-    if (adapterConfigPatch) {
-      Object.assign(next, adapterConfigPatch);
-    }
-    return omitUndefinedEntries(next);
+    return buildEffectiveAdapterConfig(config, overlay, adapterConfigPatch);
   }
 
   const testEnvironment = useMutation({
@@ -1499,6 +1519,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
         // visible ids so the resolver redirects that stale local default to the
         // managed sandbox instead of sending the hidden local id to the server.
         visibleEnvironmentIds: environmentList.map((environment) => environment.id),
+        needsNoManagedSandbox: getCapabilities(adapterType).needsNoManagedSandbox === true,
       });
       const adapterConfig = buildAdapterConfigForTest(adapterConfigPatch);
       const agentId = isCreate ? undefined : props.agent.id;
@@ -1527,7 +1548,30 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
             : adapterConfig.provider === "acpx" && adapterConfig.acpxAgent === "claude" ? "claude_local"
               : adapterType
           : adapterType;
-        return testAgentSetup({ companyId: selectedCompanyId, adapterType, providerAdapter, adapterConfig, agentId, aiConnection, environmentId, ...testRunnerSelection });
+        let resolvedEnvironment = environmentId
+          ? environmentList.find((environment) => environment.id === environmentId)
+          : undefined;
+        if (environmentId && !resolvedEnvironment) {
+          try {
+            environmentList = await queryClient.ensureQueryData(companyEnvironmentsQuery(selectedCompanyId));
+            resolvedEnvironment = environmentList.find((environment) => environment.id === environmentId);
+          } catch {
+            throw new Error(
+              "Could not load environment details to determine how to test this agent. Retry the test.",
+            );
+          }
+        }
+        return testAgentSetup({
+          companyId: selectedCompanyId,
+          adapterType,
+          providerAdapter,
+          adapterConfig,
+          agentId,
+          aiConnection,
+          environmentId,
+          environmentDriver: resolvedEnvironment?.driver ?? null,
+          ...testRunnerSelection,
+        });
       }
       return agentsApi.testEnvironment(selectedCompanyId, adapterType, { adapterConfig, agentId, aiConnection, environmentId, ...testRunnerSelection });
     },
@@ -1786,6 +1830,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
           ? eff("adapterConfig", "variant", String(config.variant ?? ""))
           : eff("adapterConfig", thinkingEffortKey, String(config[thinkingEffortKey] ?? ""));
   const showThinkingEffort = !(harnessType === "pi_local" && fieldsAdapterType === "paperclip_runner")
+    && !(harnessType === "opencode_local" && fieldsAdapterType === "paperclip_runner" && !currentThinkingEffort)
     && adapterType !== "gemini_local"
     && harnessType !== "cursor_cloud"
     && (adapterType !== "paperclip_runner" || isRunnerHarness);
@@ -2133,7 +2178,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       )}
 
       {/* ---- Execution ---- */}
-      {isCursorCloudRunner ? null : forcedKubernetes ? (
+      {isProviderApiRunner ? null : forcedKubernetes ? (
         // Instance execution policy forces the managed Kubernetes sandbox
         // (executionMode=kubernetes): never offer local / non-Kubernetes targets.
         // Render the environment read-only instead of the selectable picker.
@@ -2215,6 +2260,39 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
           )}
         </div>}
         <div data-agent-tile={panels ? "" : undefined} className={cn(cards ? cardBody : "px-4 pb-3 space-y-3")}>
+          {isAzureFoundryRunner && !isCreate && (
+            <FoundryHiredAgentPanel
+              foundryAgentName={String(eff("adapterConfig", "foundryAgentName", config.foundryAgentName) ?? props.agent.name)}
+              foundryAgentVersion={
+                typeof eff("adapterConfig", "foundryAgentVersion", config.foundryAgentVersion) === "string"
+                  ? String(eff("adapterConfig", "foundryAgentVersion", config.foundryAgentVersion))
+                  : null
+              }
+              foundryProtocol={
+                eff("adapterConfig", "foundryProtocol", config.foundryProtocol) === "a2a"
+                  ? "a2a"
+                  : "responses"
+              }
+              enablePaperclipMcp={Boolean(eff("adapterConfig", "enablePaperclipMcp", config.enablePaperclipMcp ?? false))}
+              maxEstimatedSessionCostUsd={
+                Number(eff("adapterConfig", "maxEstimatedSessionCostUsd", config.maxEstimatedSessionCostUsd ?? 5)) || 5
+              }
+              companyContextInstructions={String(
+                eff("adapterConfig", "companyContextInstructions", config.companyContextInstructions ?? "") ?? "",
+              )}
+              foundryPortalUrl={
+                typeof eff("adapterConfig", "foundryPortalUrl", config.foundryPortalUrl) === "string"
+                  ? String(eff("adapterConfig", "foundryPortalUrl", config.foundryPortalUrl))
+                  : null
+              }
+              onChangeProtocol={(next) => mark("adapterConfig", "foundryProtocol", next)}
+              onChangeEnablePaperclipMcp={(next) => mark("adapterConfig", "enablePaperclipMcp", next)}
+              onChangeMaxSessionCostUsd={(next) => mark("adapterConfig", "maxEstimatedSessionCostUsd", next)}
+              onChangeCompanyContextInstructions={(next) =>
+                mark("adapterConfig", "companyContextInstructions", next || undefined)
+              }
+            />
+          )}
           {showAdapterTypeField && isGrokBotRunner && (
             <Field label="Harness" hint={help.adapterType}>
               <div className="inline-flex items-center gap-1.5">
@@ -2224,7 +2302,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
               </div>
             </Field>
           )}
-          {showAdapterTypeField && !isGrokBotRunner && (() => {
+          {showAdapterTypeField && !isGrokBotRunner && !isAzureFoundryRunner && (() => {
             const currentHarnessChoice = activeManagedHarness
               ? activeManagedHarness.choiceId
               : isDotRunner
@@ -2248,9 +2326,9 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                 disabledTypes={adapterPickerDisabledTypes}
                 managedHarnesses={dropdownManagedHarnesses}
                 openAiDotEnabled={experimentalSettings?.enableOpenAiDot === true}
-                nativeRunnerEnabled={experimentalSettings?.enableNativeRunner === true}
+                nativeRunnerEnabled
                 nativeAcpxHarnessesEnabled
-                museEnabled={experimentalSettings?.enableMuse === true && experimentalSettings?.enableNativeRunner === true}
+                museEnabled={experimentalSettings?.enableMuse === true}
                 onChange={(choice) => {
                   if (choice === currentHarnessChoice) return;
                   const nextManagedKey = parseManagedAiHarnessChoiceId(choice);
@@ -2276,6 +2354,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                           model: nextManaged.resolvedModel,
                           effort: "",
                           modelReasoningEffort: "",
+                          reasoningEffort: "",
                           variant: "",
                           mode: "",
                         },
@@ -2381,6 +2460,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                           model: resolvedTransitionModel,
                           effort: dedicatedAcpx ? undefined : "",
                           modelReasoningEffort: dedicatedAcpx ? undefined : "",
+                          reasoningEffort: dedicatedAcpx ? undefined : "",
                           variant: dedicatedAcpx ? undefined : "",
                           mode: dedicatedAcpx ? undefined : "",
                           ...(external
@@ -2408,6 +2488,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
               onRetry={runnerDiscoveryView.retry} />
           )}
           {!isExternalRunner && !isCreate && selectedCompanyId && !activeManagedHarness && <AiConnectionField companyId={selectedCompanyId} agentId={props.agent.id} agentName={props.agent.name} adapterType={aiRoutingHarness(adapterType, eff("adapterConfig", "provider", config.provider), eff("adapterConfig", "acpxAgent", config.acpxAgent))}
+            pluginRunner={adapterType === "paperclip_runner" && upgradeEnvironment?.driver === "plugin"}
             routerAdapterType={adapterType} value={aiRuntimeConnectionBindingSchema.safeParse(currentAiConnection).data}
             model={String(eff("adapterConfig", "model", config.model) ?? "")} environmentId={currentDefaultEnvironmentId || undefined} legacy
             onChange={binding => {
@@ -2484,7 +2565,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
             </Field>
           )}
 
-          {renderAdapterFields("adapter")}
+          {!isAzureFoundryRunner && renderAdapterFields("adapter")}
           {isLocal && cloudHarnessAllowed && !hideModelForManagedHarness && (<>
               <ModelDropdown
                 models={models}
@@ -2588,7 +2669,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       </div>
 
       {/* ---- Configuration ---- */}
-      {(
+      {(!isAzureFoundryRunner || (!isCreate && typeof config.bootstrapPromptTemplate === "string" && Boolean(config.bootstrapPromptTemplate)) || hasConfigurationAdvancedFields) && (
         <div data-config-section="configuration" className={cn(!cards && "border-b border-border")}>
           {cards
             ? (untitled("configuration") ? null : <h3 className="text-sm font-medium mb-3">Configuration</h3>)
@@ -3225,6 +3306,16 @@ function DisplayedCodeLoginPanel({
     },
     onError: (error) => {
       if (!cancellation.isActive()) return;
+      captureClientOnlyConnectionError(error, {
+        companyId,
+        connectorKind: "ai_model",
+        connectorKey: aiProviderForAdapterType(adapterType),
+        adapterType,
+        authMethod: "device_login",
+        stage: "start",
+        flow: aiConnection ? "connections" : "new_agent",
+        fallbackCode: "device_login_start_failed",
+      });
       setStartError(describeError(error).body);
     },
   });
@@ -3501,7 +3592,19 @@ function DisplayedCodeLoginPanel({
       setStartError(null);
       setLatchedPrompt(null);
     },
-    onError: error => setStartError(describeError(error).body),
+    onError: (error) => {
+      captureClientOnlyConnectionError(error, {
+        companyId,
+        connectorKind: "ai_model",
+        connectorKey: aiProviderForAdapterType(adapterType),
+        adapterType,
+        authMethod: "device_login",
+        stage: "start",
+        flow: aiConnection ? "connections" : "new_agent",
+        fallbackCode: "device_login_retry_failed",
+      });
+      setStartError(describeError(error).body);
+    },
     onSettled: () => {
       retryingRef.current = false;
       setRetrying(false);
@@ -3896,6 +3999,16 @@ function SubmittedBrowserCodeLoginPanel({
     },
     onError: (error) => {
       if (!cancellation.isActive()) return;
+      captureClientOnlyConnectionError(error, {
+        companyId,
+        connectorKind: "ai_model",
+        connectorKey: "anthropic",
+        adapterType: "claude_local",
+        authMethod: "setup_token",
+        stage: "start",
+        flow: aiConnection ? "connections" : "new_agent",
+        fallbackCode: "setup_token_start_failed",
+      });
       setStartError(describeError(error).body);
     },
   });
@@ -4090,6 +4203,16 @@ function SubmittedBrowserCodeLoginPanel({
       agentsApi.submitClaudeSetupTokenBrowserCode(companyId, sessionId!, code),
     onError: (error) => {
       if (!cancellation.isActive()) return;
+      captureClientOnlyConnectionError(error, {
+        companyId,
+        connectorKind: "ai_model",
+        connectorKey: "anthropic",
+        adapterType: "claude_local",
+        authMethod: "setup_token",
+        stage: "callback",
+        flow: aiConnection ? "connections" : "new_agent",
+        fallbackCode: "setup_token_code_failed",
+      });
       setStartError(describeError(error).body);
     },
   });
@@ -4103,7 +4226,17 @@ function SubmittedBrowserCodeLoginPanel({
       setStoredSessionId(result.storedSessionId);
       onStored?.(result.storedSessionId);
     },
-    onError: () => {
+    onError: (error) => {
+      captureClientOnlyConnectionError(error, {
+        companyId,
+        connectorKind: "ai_model",
+        connectorKey: "anthropic",
+        adapterType: "claude_local",
+        authMethod: "setup_token",
+        stage: "finalize",
+        flow: aiConnection ? "connections" : "new_agent",
+        fallbackCode: "setup_token_complete_failed",
+      });
       setCompletionFailed(true);
     },
   });
@@ -4365,7 +4498,19 @@ function SubmittedBrowserCodeLoginPanel({
       setCodeValidationError(null);
       setSubmittedAttemptFailed(false);
     },
-    onError: error => setStartError(describeError(error).body),
+    onError: (error) => {
+      captureClientOnlyConnectionError(error, {
+        companyId,
+        connectorKind: "ai_model",
+        connectorKey: "anthropic",
+        adapterType: "claude_local",
+        authMethod: "setup_token",
+        stage: "start",
+        flow: aiConnection ? "connections" : "new_agent",
+        fallbackCode: "setup_token_retry_failed",
+      });
+      setStartError(describeError(error).body);
+    },
     onSettled: () => {
       retryingRef.current = false;
       setRetrying(false);
@@ -4706,7 +4851,7 @@ export function AdapterTypeDropdown({
   managedHarnesses = [],
   openAiDotEnabled = false,
   museEnabled = false,
-  nativeRunnerEnabled = false,
+  nativeRunnerEnabled = true,
   nativeAcpxHarnessesEnabled = false,
 }: {
   value: string;

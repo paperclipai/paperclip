@@ -1,6 +1,8 @@
 import { and, desc, eq, gt, sql, ne, or, inArray } from "drizzle-orm";
-import { activityLog, heartbeatRuns, toolInvocations, type Db } from "@paperclipai/db";
+import { activityLog, chatActions, heartbeatRuns, toolInvocations, type Db } from "@paperclipai/db";
 import { getSecretProvider } from "../secrets/provider-registry.js";
+import { isDefiniteSlackPreflightRejectionCode } from "./connectors/slack-write-errors.js";
+import { isDefiniteMicrosoftTeamsPreflightRejectionCode } from "./connectors/microsoft-teams-write-errors.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -43,7 +45,11 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
   const ancestry = await recoveryRunAncestry({ db, companyId: input.companyId,
     issueId: input.issueId, sourceRunIds: [input.runId] });
   if (!ancestry.some(source => source.id !== input.runId)) return null;
-  const [prior] = await db.select({ id: toolInvocations.id }).from(toolInvocations)
+  const priors = await db.select({
+    id: toolInvocations.id,
+    status: toolInvocations.status,
+    errorCode: toolInvocations.errorCode,
+  }).from(toolInvocations)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, toolInvocations.runId),
       eq(heartbeatRuns.companyId, input.companyId)))
     .where(and(eq(toolInvocations.companyId, input.companyId), eq(toolInvocations.issueId, input.issueId),
@@ -54,8 +60,48 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
       sql`${toolInvocations.startedAt} is not null`,
       sql`${heartbeatRuns.createdAt} < (select created_at from heartbeat_runs
         where id = ${input.runId} and company_id = ${input.companyId})`,
-    )).limit(1);
-  return prior?.id ?? null;
+    ));
+  if (priors.length === 0) return null;
+  const isSlackBotTool = input.toolName.startsWith("slack-bot.");
+  const isTeamsBotTool = input.toolName.startsWith("teams-bot.");
+  if (!isSlackBotTool && !isTeamsBotTool) {
+    return priors[0]!.id;
+  }
+  const actionKind = isTeamsBotTool ? "teams_tool_write" : "slack_tool_write";
+  const isDefinitePreflightRejection = isTeamsBotTool
+    ? isDefiniteMicrosoftTeamsPreflightRejectionCode
+    : isDefiniteSlackPreflightRejectionCode;
+  const priorIds = priors.map((prior) => prior.id);
+  const actionRows = await db
+    .select({
+      invocationId: sql<string>`${chatActions.payload}->>'invocationId'`,
+      status: chatActions.status,
+    })
+    .from(chatActions)
+    .where(
+      and(
+        eq(chatActions.companyId, input.companyId),
+        eq(chatActions.kind, actionKind),
+        sql<boolean>`${chatActions.payload}->>'invocationId' = any(${sql.param(priorIds)}::text[])`,
+      ),
+    );
+  const actionStatusByInvocationId = new Map(
+    actionRows.map((row) => [row.invocationId, row.status]),
+  );
+  for (const prior of priors) {
+    // Check the durable chat receipt first so an uncertain transport attempt
+    // is never skipped even if the gateway recorded a generic error code.
+    const actionStatus = actionStatusByInvocationId.get(prior.id);
+    if (actionStatus !== undefined) {
+      if (actionStatus === "processed" || actionStatus === "failed") continue;
+      return prior.id;
+    }
+    // Without a durable action row, only an explicitly allowlisted pre-flight
+    // rejection code proves the call was rejected before transport.
+    if (prior.status === "failed" && isDefinitePreflightRejection(prior.errorCode)) continue;
+    return prior.id;
+  }
+  return null;
 }
 
 /** Keep the mutation fence across provider/session replacement. Read operations

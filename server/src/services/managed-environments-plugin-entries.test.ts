@@ -13,7 +13,7 @@ import {
   recoveryHandle,
   tick,
   type RecoveryHandle,
-} from "./managed-environments.test-support.js";
+} from "./__tests__/managed-environments.test-support.js";
 
 describe("applyManagedEnvironments plugin entries", () => {
   const pluginEntry = (overrides: Record<string, unknown> = {}) => ({

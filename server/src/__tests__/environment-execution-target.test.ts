@@ -16,6 +16,7 @@ import {
 import {
   DEFAULT_SANDBOX_REMOTE_CWD,
   resolveEnvironmentExecutionTarget,
+  resolveEnvironmentExecutionTransport,
 } from "../services/environment-execution-target.js";
 
 const A = SANDBOX_STARTUP_SPAN_ATTRS;
@@ -1520,5 +1521,81 @@ describe("resolveEnvironmentExecutionTarget", () => {
         process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS = prev;
       }
     }
+  });
+
+  it("short-circuits resolveEnvironmentExecutionTransport for non-SSH drivers without resolving runtime config", async () => {
+    for (const driver of ["sandbox", "local", "plugin"] as const) {
+      const result = await resolveEnvironmentExecutionTransport({
+        db: {} as never,
+        companyId: "company-1",
+        adapterType: "paperclip_runner",
+        environment: { id: "env-1", driver, config: { provider: "daytona" } },
+        leaseId: "lease-1",
+        leaseMetadata: { remoteCwd: "/workspace" },
+      });
+      expect(result).toBeNull();
+    }
+    expect(mockResolveEnvironmentDriverConfigForRuntime).not.toHaveBeenCalled();
+
+    mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValueOnce({
+      driver: "ssh",
+      config: {
+        host: "ssh.example.test",
+        port: 2222,
+        username: "dev",
+        remoteWorkspacePath: "/srv/workspace",
+        useHostAuth: true,
+        privateKey: null,
+        knownHosts: null,
+        strictHostKeyChecking: true,
+      },
+    });
+    const sshTransport = await resolveEnvironmentExecutionTransport({
+      db: {} as never,
+      companyId: "company-1",
+      adapterType: "paperclip_runner",
+      environment: { id: "env-ssh", driver: "ssh", config: {} },
+      leaseId: "lease-ssh",
+      leaseMetadata: { remoteCwd: "/srv/workspace/run-1" },
+    });
+    expect(mockResolveEnvironmentDriverConfigForRuntime).toHaveBeenCalledTimes(1);
+    expect(sshTransport).toMatchObject({
+      host: "ssh.example.test",
+      port: 2222,
+      remoteCwd: "/srv/workspace/run-1",
+    });
+  });
+
+  it("reuses preResolvedSandboxConfig in resolveEnvironmentExecutionTarget without re-resolving runtime config", async () => {
+    const target = await resolveEnvironmentExecutionTarget({
+      db: {} as never,
+      companyId: "company-1",
+      adapterType: "paperclip_runner",
+      environment: { id: "env-1", driver: "sandbox", config: { provider: "daytona" } },
+      leaseId: "lease-1",
+      leaseMetadata: { remoteCwd: "/workspace", shellCommand: "bash" },
+      lease: { id: "lease-1" } as never,
+      preResolvedSandboxConfig: {
+        provider: "daytona",
+        timeoutMs: 120_000,
+        runnerLifecycleMode: "warm",
+        runnerIdleTimeoutMs: 900_000,
+        reuseLease: true,
+        streamRunLogs: false,
+      },
+    });
+
+    expect(mockResolveEnvironmentDriverConfigForRuntime).not.toHaveBeenCalled();
+    expect(target).toMatchObject({
+      kind: "remote",
+      transport: "sandbox",
+      providerKey: "daytona",
+      shellCommand: "bash",
+      remoteCwd: "/workspace",
+      timeoutMs: 120_000,
+      runnerLifecyclePolicy: { mode: "warm", idleTimeoutMs: 900_000 },
+      reusableLeaseConfigured: true,
+      streamRunLogs: false,
+    });
   });
 });

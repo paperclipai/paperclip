@@ -113,8 +113,17 @@ export function createEtagPaginatedClient({
   };
 }
 
+export function resolveHoneycombConfig(env = process.env, { dryRun = false } = {}) {
+  const dataset = env.HONEYCOMB_CI_DATASET?.trim() || "";
+  const team = env.HONEYCOMB_TEAM?.trim() || "";
+  const environment = env.HONEYCOMB_ENVIRONMENT?.trim() || "";
+  if (!dryRun && !dataset) throw new Error("HONEYCOMB_CI_DATASET is not configured");
+  return { dataset, team, environment };
+}
+
 export async function sendEvents(events, apiKey, dataset, fetcher = fetch, pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))) {
   if (!apiKey) throw new Error("HONEYCOMB_CI_API_KEY is not configured");
+  if (!dataset) throw new Error("HONEYCOMB_CI_DATASET is not configured");
   const transient = new Set([429, 500, 502, 503, 504]);
   for (let offset = 0; offset < events.length; offset += 250) {
     let pending = events.slice(offset, offset + 250);
@@ -244,10 +253,11 @@ async function main() {
   });
   trace.events[0].data["ci.profile_source"] = mode;
   if (pr) trace.events[0].data["ci.pr_number"] = pr.number;
-  const dataset = process.env.HONEYCOMB_CI_DATASET || "paperclip-ci";
-  const url = traceUrl(process.env.HONEYCOMB_TEAM || "paperclip", process.env.HONEYCOMB_ENVIRONMENT || "test", dataset, trace);
+  const dryRun = args.includes("--dry-run");
+  const { dataset, team, environment } = resolveHoneycombConfig(process.env, { dryRun });
+  const url = team && environment && dataset ? traceUrl(team, environment, dataset, trace) : null;
   if (arg("--output")) writeFileSync(arg("--output"), JSON.stringify(trace, null, 2));
-  if (!args.includes("--dry-run")) {
+  if (!dryRun) {
     // Publish the completed root only after every child has been accepted.
     // A failed partial export must not advertise complete coverage.
     await sendEvents(trace.events.slice(1), process.env.HONEYCOMB_CI_API_KEY, dataset);
@@ -255,8 +265,8 @@ async function main() {
   }
   const summary = [
     `### CI profile${pr ? ` for PR #${pr.number}` : " (historical job/step baseline)"}`,
-    "", `[Open the full CI waterfall in Honeycomb](${url})`, "",
-    `${trace.jobCount} jobs · ${(trace.wallMs / 1000).toFixed(1)} seconds elapsed · ${trace.events.length} spans`,
+    ...(url ? ["", `[Open the full CI waterfall in Honeycomb](${url})`] : ["", `Trace ID: \`${trace.traceId}\``]),
+    "", `${trace.jobCount} jobs · ${(trace.wallMs / 1000).toFixed(1)} seconds elapsed · ${trace.events.length} spans`,
     "", `${trace.checkCount} outside checks · ${(trace.windowMs / 1000).toFixed(1)} seconds until the last one finished`,
     ...(mode === "sampled" ? ["", `Sampled run (1 in ${sampleRate}): job and step timings, without per-test detail.`] : []),
     "", `GitHub run: ${run.html_url}/attempts/${attempt}`, "",

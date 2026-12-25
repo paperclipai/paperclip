@@ -70,6 +70,9 @@ export type CapabilitySemanticOperationId =
   | "remove_from_responsibility"
   | "list_routines"
   | "update_routine"
+  | "search_routine_templates"
+  | "get_routine_template"
+  | "recommend_routine_template"
   | "update_skill_details"
   | "list_record_databases"
   | "get_record_database"
@@ -140,6 +143,7 @@ export interface CapabilitySemanticScenarioPolicy {
   readonly allowOperations?: readonly CapabilitySemanticOperationId[];
   readonly denyOperations?: readonly CapabilitySemanticOperationId[];
   readonly allowedInteractionKinds?: readonly CapabilityInteractionKind[];
+  readonly enableInteractiveDecisionViews?: boolean;
   readonly enableGenericApiRequest?: boolean;
 }
 
@@ -263,6 +267,7 @@ export interface PaperclipSemanticRunContext {
   readonly policy?: {
     readonly deniedOperationIds?: readonly PaperclipSemanticActionId[];
     readonly allowedInteractionKinds?: readonly string[];
+    readonly enableInteractiveDecisionViews?: boolean;
   };
 }
 

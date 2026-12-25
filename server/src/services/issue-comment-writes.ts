@@ -1,4 +1,3 @@
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import type { PgInsertValue } from "drizzle-orm/pg-core";
 import { issueComments, type Db } from "@paperclipai/db";
@@ -11,7 +10,6 @@ export function insertIssueComment(
   input: PgInsertValue<typeof issueComments> & { companyId: string },
 ): Promise<Array<typeof issueComments.$inferSelect>> {
   return db.transaction(async tx => {
-    await notifyStatusCardIssueChange(tx, input.companyId);
     await notifyIssueRecovery(tx, { companyId: input.companyId,
       issueId: typeof input.issueId === "string" ? input.issueId : undefined });
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `company:${input.companyId}`);

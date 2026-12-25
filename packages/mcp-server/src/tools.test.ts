@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PaperclipApiClient } from "./client.js";
 import { readConfigFromEnv } from "./config.js";
-import { createPaperclipMcpServer } from "./index.js";
+import { createPaperclipMcpServer, resolveEnableInteractiveDecisionViews } from "./index.js";
 import { createToolDefinitions } from "./tools.js";
 
 function makeClient() {
@@ -129,6 +129,8 @@ describe("paperclip MCP tools", () => {
       priority: "medium",
       assigneeAgentId: "22222222-2222-2222-2222-222222222222",
       requestDepth: 0,
+      allowDuplicate: false,
+      visibility: "open",
     });
   });
 
@@ -417,30 +419,18 @@ describe("paperclip MCP tools", () => {
     expect(response.content[0]?.text).toContain("must not contain '..'");
   });
 
-  it("omits paperclipRequestDecisionView unless enableInteractiveDecisionViews is enabled", async () => {
+  it("always exposes paperclipRequestDecisionView", async () => {
     const defaultTools = createToolDefinitions(makeClient());
-    expect(defaultTools.some((tool) => tool.name === "paperclipRequestDecisionView")).toBe(false);
+    expect(defaultTools.some((tool) => tool.name === "paperclipRequestDecisionView")).toBe(true);
 
-    const envDisabledConfig = readConfigFromEnv({
+    const config = readConfigFromEnv({
       PAPERCLIP_API_URL: "http://localhost:3100/api",
       PAPERCLIP_API_KEY: "token-123",
     });
-    expect(envDisabledConfig.enableInteractiveDecisionViews).toBe(false);
-    expect(
-      createPaperclipMcpServer(envDisabledConfig).tools.some(
-        (tool) => tool.name === "paperclipRequestDecisionView",
-      ),
-    ).toBe(false);
-
-    const envEnabledConfig = readConfigFromEnv({
-      PAPERCLIP_API_URL: "http://localhost:3100/api",
-      PAPERCLIP_API_KEY: "token-123",
-      PAPERCLIP_ENABLE_INTERACTIVE_DECISION_VIEWS: "1",
-    });
-    expect(envEnabledConfig.enableInteractiveDecisionViews).toBe(true);
-    const enabledTools = createPaperclipMcpServer(envEnabledConfig).tools;
+    const enabledTools = createPaperclipMcpServer(config).tools;
     const decisionTool = enabledTools.find((tool) => tool.name === "paperclipRequestDecisionView");
     expect(decisionTool).toBeDefined();
+    expect(decisionTool!.description.length).toBeLessThanOrEqual(450);
 
     const fetchMock = vi.fn().mockResolvedValue(mockJsonResponse({ id: "dv-1", kind: "request_decision_view" }, 201));
     vi.stubGlobal("fetch", fetchMock);
