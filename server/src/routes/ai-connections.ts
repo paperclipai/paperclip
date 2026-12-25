@@ -65,26 +65,25 @@ export async function canManageAiConnections(db: Db, req: Request, companyId: st
  * The agent whose computer verifies a new Copilot token. An agent computer
  * environment runs only for a named agent, so the probe borrows one of the
  * company's agents the connection is saved for, preferring one that uses the
- * selected environment. Agents from another company are never used, and the
- * caller must be able to configure the agent: a reconnect does not check
- * agent_config:update for agentIds, so this check cannot rely on that guard.
+ * selected environment. Agents from another company are never used. The probe
+ * needs one agent, so only that agent's permission is checked: the caller must
+ * be able to configure it, because a reconnect does not check
+ * agent_config:update for agentIds. Without it the probe runs agentless.
  */
 async function copilotProbeAgentId(db: Db, req: Request, companyId: string, agentIds: readonly string[], environmentId?: string | null) {
   if (agentIds.length === 0) return undefined;
   const owned = await db.select({ id: agents.id, environmentId: agents.defaultEnvironmentId }).from(agents)
     .where(and(eq(agents.companyId, companyId), inArray(agents.id, [...agentIds])));
-  const ordered = agentIds.flatMap((id) => owned.filter((agent) => agent.id === id));
-  const access = accessService(db);
-  const configurable: typeof ordered = [];
-  for (const agent of ordered) {
-    const decision = await access.decide({
-      actor: req.actor,
-      action: "agent_config:update",
-      resource: { type: "agent", companyId, agentId: agent.id },
-    });
-    if (decision.allowed) configurable.push(agent);
-  }
-  return (environmentId ? configurable.find((agent) => agent.environmentId === environmentId) : undefined)?.id ?? configurable[0]?.id;
+  const byId = new Map(owned.map((agent) => [agent.id, agent]));
+  const ordered = agentIds.flatMap((id) => byId.get(id) ?? []);
+  const candidate = (environmentId ? ordered.find((agent) => agent.environmentId === environmentId) : undefined) ?? ordered[0];
+  if (!candidate) return undefined;
+  const decision = await accessService(db).decide({
+    actor: req.actor,
+    action: "agent_config:update",
+    resource: { type: "agent", companyId, agentId: candidate.id },
+  });
+  return decision.allowed ? candidate.id : undefined;
 }
 
 export async function assertAiConnectionCreateAccess(
