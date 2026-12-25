@@ -2242,6 +2242,12 @@
       "provider": "ZeroBounce",
       "catalogVisible": true,
       "localAsset": "/brands/apps/zerobounce.png"
+    },
+    {
+      "slug": "ateve",
+      "provider": "Ateve",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/ateve.png"
     }
   ]
 }
