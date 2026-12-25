@@ -422,7 +422,7 @@ describeEmbeddedPostgres("logActivity attribution stamping", () => {
       logActivitiesBatch(db, [
         activityInput({ companyId, actorType: "user", actorId: "other-request", agentId: null, entityType: "company", entityId: companyId }),
         activityInput({ companyId, actorType: "user", actorId: "explicit-key", agentId: null, entityType: "company", entityId: companyId, apiKeyId: explicitKeyId }),
-      ], []));
+      ], [], { requestApiKeyId: null }));
 
     const rows = await db
       .select({ actorId: activityLog.actorId, apiKeyId: activityLog.apiKeyId })
@@ -434,6 +434,38 @@ describeEmbeddedPostgres("logActivity attribution stamping", () => {
       { actorId: "explicit-key", apiKeyId: explicitKeyId },
     ]));
     expect(rows).toHaveLength(2);
+  });
+
+  it("stamps the request key on batches written for a single request", async () => {
+    const companyId = randomUUID();
+    const boardApiKeyId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip Request Batches",
+      issuePrefix: `Q${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    const row = (actorId: string) => activityInput({
+      companyId, actorType: "user", actorId, agentId: null, entityType: "company", entityId: companyId,
+    });
+    await withRequestActor({ type: "board", userId: "board-key-user", keyId: boardApiKeyId, source: "board_key" }, async () => {
+      await logActivitiesBatch(db, [row("single-row")], []);
+      await logActivitiesBatch(db, [row("first-row"), row("second-row")], []);
+    });
+
+    const rows = await db
+      .select({ actorId: activityLog.actorId, apiKeyId: activityLog.apiKeyId })
+      .from(activityLog)
+      .where(eq(activityLog.companyId, companyId));
+
+    expect(rows).toEqual(expect.arrayContaining([
+      { actorId: "single-row", apiKeyId: boardApiKeyId },
+      { actorId: "first-row", apiKeyId: boardApiKeyId },
+      { actorId: "second-row", apiKeyId: boardApiKeyId },
+    ]));
+    expect(rows).toHaveLength(3);
   });
 
   it("reuses a supplied redactor and skips nested savepoints when persistActivity runs inside a PgTransaction", async () => {

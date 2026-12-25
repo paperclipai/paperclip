@@ -93,6 +93,11 @@ export type ActivityDetailsRedactor = (
 
 export interface PersistActivityOptions {
   redactor?: ActivityDetailsRedactor;
+  /**
+   * Key used for rows that carry no `apiKeyId` of their own. Defaults to the
+   * current request's key. Writes that coalesce several requests pass `null`
+   * and put each caller's key on its own input.
+   */
   requestApiKeyId?: string | null;
 }
 
@@ -408,11 +413,11 @@ export async function logActivitiesBatch(
 ) {
   if (inputs.length === 0) return [];
   if (inputs.length === 1) {
-    const single = await logActivity(db, inputs[0]!, postCommitPublications, { ...options, requestApiKeyId: null });
+    const single = await logActivity(db, inputs[0]!, postCommitPublications, options);
     return single ? [single] : [];
   }
 
-  const preparedRows = await prepareActivityRows(db, inputs, { ...options, requestApiKeyId: null });
+  const preparedRows = await prepareActivityRows(db, inputs, options);
 
   const insertBatch = async (runner: Db) => {
     for (const { input } of preparedRows) {
