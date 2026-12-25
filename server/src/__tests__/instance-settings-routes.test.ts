@@ -809,16 +809,35 @@ describe("instance settings routes", () => {
     });
 
     it("rejects a write that changes a hidden experimental toggle", async () => {
-      process.env.PAPERCLIP_HIDDEN_SETTINGS = "instance.experimental.enableEnvironments";
+      process.env.PAPERCLIP_HIDDEN_SETTINGS = "instance.experimental.enableChatConnectors";
       const app = await createApp(adminActor);
 
       const res = await request(app)
         .patch("/api/instance/settings/experimental")
-        .send({ enableEnvironments: true });
+        .send({ enableChatConnectors: true });
 
       expect(res.status).toBe(403);
       expect(res.body.details).toMatchObject({ code: "settings_operator_managed" });
       expect(mockInstanceSettingsService.updateExperimental).not.toHaveBeenCalled();
+    });
+
+    it("ignores retired always-on enableNativeRunner and enableEnvironments writes even when experimental settings are hidden", async () => {
+      process.env.PAPERCLIP_HIDDEN_SETTINGS = "instance.experimental";
+      mockInstanceSettingsService.getExperimental.mockResolvedValue({
+        enableEnvironments: true,
+        enableNativeRunner: true,
+      });
+      const app = await createApp(adminActor);
+
+      const res = await request(app)
+        .patch("/api/instance/settings/experimental")
+        .send({ enableNativeRunner: false, enableEnvironments: false });
+
+      expect(res.status).toBe(200);
+      expect(mockInstanceSettingsService.updateExperimental).toHaveBeenCalledWith({
+        enableNativeRunner: false,
+        enableEnvironments: false,
+      });
     });
 
     it("enforces a wildcard allowlist at the API and preserves hidden values", async () => {
@@ -828,7 +847,7 @@ describe("instance settings routes", () => {
 
       const rejected = await request(app)
         .patch("/api/instance/settings/experimental")
-        .send({ enableEnvironments: true, enableIsolatedWorkspaces: true });
+        .send({ enableBuiltInAgents: true, enableIsolatedWorkspaces: true });
       expect(rejected.status).toBe(403);
       expect(rejected.body.details).toMatchObject({ code: "settings_operator_managed" });
       expect(mockInstanceSettingsService.updateExperimental).not.toHaveBeenCalled();
@@ -836,20 +855,20 @@ describe("instance settings routes", () => {
       // Existing full-form clients may echo hidden values without changing them.
       const allowed = await request(app)
         .patch("/api/instance/settings/experimental")
-        .send({ enableEnvironments: false, enableIsolatedWorkspaces: true });
+        .send({ enableBuiltInAgents: false, enableIsolatedWorkspaces: true });
       expect(allowed.status).toBe(200);
       expect(mockInstanceSettingsService.updateExperimental).toHaveBeenCalledWith({
-        enableEnvironments: false, enableIsolatedWorkspaces: true,
+        enableBuiltInAgents: false, enableIsolatedWorkspaces: true,
       });
     });
 
     it("does not let an allowlist exception bypass an explicit API restriction", async () => {
       process.env.PAPERCLIP_HIDDEN_SETTINGS =
-        "instance.experimental.*,!instance.experimental.enableEnvironments,instance.experimental.enableEnvironments";
+        "instance.experimental.*,!instance.experimental.enableBuiltInAgents,instance.experimental.enableBuiltInAgents";
       const app = await createApp(adminActor);
       const res = await request(app)
         .patch("/api/instance/settings/experimental")
-        .send({ enableEnvironments: true });
+        .send({ enableBuiltInAgents: true });
       expect(res.status).toBe(403);
       expect(res.body.details).toMatchObject({ code: "settings_operator_managed" });
       expect(mockInstanceSettingsService.updateExperimental).not.toHaveBeenCalled();
@@ -857,7 +876,7 @@ describe("instance settings routes", () => {
 
     it("allows writes to non-hidden experimental toggles while others are hidden", async () => {
       process.env.PAPERCLIP_HIDDEN_SETTINGS =
-        "instance.experimental.enableEnvironments,instance.experimental.enableServerInfoDebugView";
+        "instance.experimental.enableBuiltInAgents,instance.experimental.enableServerInfoDebugView";
       const app = await createApp(adminActor);
 
       const res = await request(app)
@@ -898,16 +917,20 @@ describe("instance settings routes", () => {
     });
   });
 
-  describe("Cloud staging experiments", () => {
+  describe("Operator-visible experimental settings", () => {
     it.each([
-      ["team.staging.paperclip.app", 200],
-      ["team.paperclip.app", 403],
+      ["team.paperclip.app", "enableChatConnectors", 200],
+      ["team.staging.paperclip.app", undefined, 403],
+      ["team.paperclip.app", undefined, 403],
     ] as const)(
-      "keeps private Notebook operator-only under the real hidden wildcard on %s",
-      async (primaryHost, visibleExperimentStatus) => {
+      "keeps private Notebook operator-only under the real hidden wildcard on %s (visible=%s)",
+      async (primaryHost, visibleExperimentalSettings, visibleExperimentStatus) => {
         vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "tenant-token");
         vi.stubEnv("PAPERCLIP_PRIMARY_HOST", primaryHost);
         vi.stubEnv("PAPERCLIP_HIDDEN_SETTINGS", "instance.experimental.*");
+        if (visibleExperimentalSettings !== undefined) {
+          vi.stubEnv("PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS", visibleExperimentalSettings);
+        }
         mockInstanceSettingsService.getExperimental.mockResolvedValue({
           enablePaperclipNotebook: false, enableChatConnectors: false,
         });
@@ -931,9 +954,12 @@ describe("instance settings routes", () => {
       },
     );
 
-    it.each(["team.staging.paperclip.app", "team.paperclip.app"])(
-      "reads Cloud-enabled isolation and rejects disabling it through the real service on %s",
-      async (primaryHost) => {
+    it.each([
+      ["team.staging.paperclip.app", "enableIsolatedWorkspaces"],
+      ["team.paperclip.app", undefined],
+    ] as const)(
+      "reads Cloud-enabled isolation and rejects disabling it through the real service on %s (visible=%s)",
+      async (primaryHost, visibleExperimentalSettings) => {
         const { instanceSettingsService } = await vi.importActual<typeof import("../services/instance-settings.js")>(
           "../services/instance-settings.js",
         );
@@ -947,6 +973,9 @@ describe("instance settings routes", () => {
         } as unknown as Parameters<typeof instanceSettingsService>[0];
         const service = instanceSettingsService(db, { runtimeEnv: {
           PAPERCLIP_PRIMARY_HOST: primaryHost,
+          ...(visibleExperimentalSettings !== undefined
+            ? { PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS: visibleExperimentalSettings }
+            : {}),
           PAPERCLIP_MANAGED_CONFIG: JSON.stringify({
             v: 1, mode: "cloud", catalogVersion: "test",
             features: { enableIsolatedWorkspaces: true }, plugins: { autoInstall: [] },
@@ -974,11 +1003,12 @@ describe("instance settings routes", () => {
     afterEach(() => vi.unstubAllEnvs());
 
     it.each(["instance.experimental", "instance.experimental.*"])(
-      "keeps hidden Cloud sandbox policy protected when staging reveals %s",
+      "keeps hidden Cloud sandbox policy protected when visible experimental settings reveal another control under %s",
       async (hidden) => {
         vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "tenant-token");
         vi.stubEnv("PAPERCLIP_PRIMARY_HOST", "team.staging.paperclip.app");
         vi.stubEnv("PAPERCLIP_HIDDEN_SETTINGS", hidden);
+        vi.stubEnv("PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS", "enableChatConnectors");
         mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: true });
         const app = createApp(localAdminActor());
         await request(app).patch("/api/instance/settings/experimental")
@@ -987,10 +1017,11 @@ describe("instance settings routes", () => {
       },
     );
 
-    it("lets a staging admin change hidden experiments but keeps general settings locked", async () => {
+    it("lets an admin change experiments exposed via PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS while keeping general settings locked", async () => {
       vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "tenant-token");
-      vi.stubEnv("PAPERCLIP_PRIMARY_HOST", "team.staging.paperclip.app");
+      vi.stubEnv("PAPERCLIP_PRIMARY_HOST", "team.paperclip.app");
       vi.stubEnv("PAPERCLIP_HIDDEN_SETTINGS", "instance.experimental,instance.experimental.*,instance.general.censorUsernameInLogs");
+      vi.stubEnv("PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS", "enableChatConnectors");
       const app = createApp({
         type: "board", userId: "admin-1", source: "cloud_tenant",
         isInstanceAdmin: false, canManageExperimentalSettings: true,
@@ -1001,9 +1032,9 @@ describe("instance settings routes", () => {
       expect(mockInstanceSettingsService.updateGeneral).not.toHaveBeenCalled();
     });
 
-    it("keeps production locked even with a staging request hostname", async () => {
+    it("keeps experiments locked on a staging hostname when PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS is unset", async () => {
       vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "tenant-token");
-      vi.stubEnv("PAPERCLIP_PRIMARY_HOST", "team.paperclip.app");
+      vi.stubEnv("PAPERCLIP_PRIMARY_HOST", "team.staging.paperclip.app");
       vi.stubEnv("PAPERCLIP_HIDDEN_SETTINGS", "instance.experimental.*");
       const app = createApp(localAdminActor());
       await request(app).patch("/api/instance/settings/experimental")
@@ -1011,9 +1042,10 @@ describe("instance settings routes", () => {
       expect(mockInstanceSettingsService.updateExperimental).not.toHaveBeenCalled();
     });
 
-    it("still denies ordinary board members on staging", async () => {
+    it("still denies ordinary board members even when PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS exposes a control", async () => {
       vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "tenant-token");
       vi.stubEnv("PAPERCLIP_PRIMARY_HOST", "team.staging.paperclip.app");
+      vi.stubEnv("PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS", "enableChatConnectors");
       const app = createApp({ type: "board", userId: "member-1", source: "session", isInstanceAdmin: false });
       await request(app).patch("/api/instance/settings/experimental").send({ enableChatConnectors: true }).expect(403);
       expect(mockInstanceSettingsService.updateExperimental).not.toHaveBeenCalled();

@@ -1,6 +1,7 @@
 import { Pin, PinOff } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { authApi } from "@/api/auth";
+import { useCompany } from "@/context/CompanyContext";
 import { usePinnedNavigation } from "@/hooks/usePinnedNavigation";
 import { agentChatPinKey } from "@/lib/navigation-pin-keys";
 import { queryKeys } from "@/lib/queryKeys";
@@ -11,7 +12,8 @@ export { agentChatPinKey };
 export function useAgentChatPins() {
   const session = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
   const userId = session.data?.user?.id ?? session.data?.session?.userId;
-  const navigation = usePinnedNavigation(userId);
+  const { selectedCompanyId } = useCompany();
+  const navigation = usePinnedNavigation(selectedCompanyId, userId);
   return { ...navigation, orderedKeys: navigation.pins };
 }
 

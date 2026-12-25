@@ -18,7 +18,10 @@ import { authorizationService, type AuthorizationActor } from "./authorization.j
 import { forbidden, HttpError, notFound } from "../errors.js";
 import { isGitHubHttpsRemoteUrl, resolveManagedGitHubCredential } from "./git-credentials.js";
 import type { PluginHostCallRefusalReason } from "@paperclipai/plugin-sdk";
-import { resolveGitHubOperationCredentials } from "./github-operation-credentials.js";
+import {
+  resolveGitHubOperationCredentials,
+  resolveGitHubWorkspacePrepareCredentials,
+} from "./github-operation-credentials.js";
 import { loadProjectRepositoryVisibility, normalizeProjectRepositoryUrl, projectRepositoryIsPrivate } from "./project-repositories.js";
 import { recordProjectLifecycleEvent } from "./resource-lifecycle-events.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
@@ -351,11 +354,18 @@ export function projectGitAuthorizationService(db: Db) {
           issueId, workspaceId: issue.executionWorkspaceId, projectWorkspaceId: workspace.id,
         });
         if (!isPrivate) return null;
-        const result = await resolveGitHubOperationCredentials(db, {
-          companyId: input.companyId,
-          runId: scope.runId,
-          agentId: scope.agentId,
-        });
+        const result = scope.operation === "prepare"
+          ? await resolveGitHubWorkspacePrepareCredentials(db, {
+              companyId: input.companyId,
+              runId: scope.runId,
+              agentId: scope.agentId,
+              remoteUrl: workspace.repoUrl,
+            })
+          : await resolveGitHubOperationCredentials(db, {
+              companyId: input.companyId,
+              runId: scope.runId,
+              agentId: scope.agentId,
+            });
         if (result.status !== "available") throw forbidden(result.reason ?? "Run GitHub authorization unavailable");
         return transientGitToken(result.env.PAPERCLIP_GIT_TOKEN);
       }

@@ -64,11 +64,11 @@ export function toolInputError(validator: ValidateFunction | undefined, input?: 
     if (typeof description === "string" && description.trim()) guidance.add(description.slice(0, 1000));
     if (guidance.size === 3) break;
   }
-  // A value that broke a pattern or format: the field's own description says the
+  // A value that broke a length, pattern or format constraint: the field's own description says the
   // rule in words (a client may not have been shown the pattern itself).
   for (const error of errors) {
     if (guidance.size === 3) break;
-    if (error.keyword !== "pattern" && error.keyword !== "format") continue;
+    if (error.keyword !== "minLength" && error.keyword !== "pattern" && error.keyword !== "format") continue;
     const node = schemaAtInstancePath(rootSchema, error.instancePath);
     const field = error.instancePath.split("/").filter(Boolean).at(-1);
     if (field && typeof node?.description === "string" && node.description.trim()) guidance.add(`${field}: ${node.description.slice(0, 1000)}`);

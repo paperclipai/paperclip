@@ -382,31 +382,49 @@ async function acquireCredentialHomeLock(
   const candidatePorts = credentialLeasePorts(home);
   let invalid: Error | null = null;
   let released = false;
-  try {
-    for (const port of candidatePorts) {
-      const server = createServer((socket) => socket.destroy());
-      try {
-        await listenForCredentialLease(server, port);
-      } catch (error) {
-        await closeCredentialLeaseServer(server);
-        if (errorCode(error) === "EADDRINUSE") continue;
-        throw new Error(
-          "Managed Codex credential ownership could not be established",
-          { cause: error },
+  const bindCandidate = async (port: number): Promise<Server | null> => {
+    const server = createServer((socket) => socket.destroy());
+    try {
+      await listenForCredentialLease(server, port);
+    } catch (error) {
+      await closeCredentialLeaseServer(server);
+      if (errorCode(error) === "EADDRINUSE") return null;
+      throw new Error(
+        "Managed Codex credential ownership could not be established",
+        { cause: error },
+      );
+    }
+    server.on("error", (error) => {
+      invalid ??= error;
+    });
+    server.on("close", () => {
+      if (!released) {
+        invalid ??= new Error(
+          "Managed Codex credential ownership listener closed unexpectedly",
         );
       }
-      server.on("error", (error) => {
-        invalid ??= error;
-      });
-      server.on("close", () => {
-        if (!released) {
-          invalid ??= new Error(
-            "Managed Codex credential ownership listener closed unexpectedly",
-          );
-        }
-      });
-      servers.push(server);
+    });
+    return server;
+  };
+  try {
+    // Bind the first quorum-sized slice in parallel; only probe remaining
+    // candidates when an unrelated listener occupies one of those ports.
+    const initialResults = await Promise.allSettled(
+      candidatePorts.slice(0, CREDENTIAL_LEASE_QUORUM).map(bindCandidate),
+    );
+    let bindError: unknown = null;
+    for (const result of initialResults) {
+      if (result.status === "fulfilled") {
+        if (result.value !== null) servers.push(result.value);
+      } else {
+        bindError ??= result.reason;
+      }
+    }
+    if (bindError !== null) throw bindError;
+    for (const port of candidatePorts.slice(CREDENTIAL_LEASE_QUORUM)) {
       if (servers.length === CREDENTIAL_LEASE_QUORUM) break;
+      const server = await bindCandidate(port);
+      if (server !== null) servers.push(server);
     }
     if (servers.length !== CREDENTIAL_LEASE_QUORUM) {
       throw new Error(
@@ -948,22 +966,37 @@ async function syncDirectoriesForArtifacts(
   home: string,
 ): Promise<void> {
   const dirs = new Set<string>([home]);
-  for (const artifact of paths) {
-    const parent = dirname(artifact);
-    if (parent !== home && await pathExists(parent)) dirs.add(parent);
+  const candidateParents = [...new Set(paths.map((artifact) => dirname(artifact)).filter((parent) => parent !== home))];
+  const existence = await Promise.allSettled(
+    candidateParents.map(async (parent) => ({ parent, exists: await pathExists(parent) })),
+  );
+  let firstError: unknown = null;
+  for (const result of existence) {
+    if (result.status === "fulfilled") {
+      if (result.value.exists) dirs.add(result.value.parent);
+    } else {
+      firstError ??= result.reason;
+    }
   }
-  for (const dir of dirs) {
-    await syncDirectoryDurably(dir);
-  }
+  if (firstError !== null) throw firstError;
+  const syncResults = await Promise.allSettled([...dirs].map((dir) => syncDirectoryDurably(dir)));
+  const syncFailure = syncResults.find(
+    (result): result is PromiseRejectedResult => result.status === "rejected",
+  );
+  if (syncFailure !== undefined) throw syncFailure.reason;
 }
 
 async function removeCredentialArtifacts(
   paths: readonly string[],
   home: string,
 ): Promise<void> {
-  for (const path of paths) {
-    await removeReplaceableCredential(path);
-  }
+  const removeResults = await Promise.allSettled(
+    paths.map((path) => removeReplaceableCredential(path)),
+  );
+  const removeFailure = removeResults.find(
+    (result): result is PromiseRejectedResult => result.status === "rejected",
+  );
+  if (removeFailure !== undefined) throw removeFailure.reason;
   // Sync even after ENOENT: a previous unlink may have succeeded before its
   // directory sync failed. Never report cleanup or finish preflight while the
   // removal can still be rolled back by a crash.

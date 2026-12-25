@@ -6,12 +6,17 @@ const iso = ms => new Date(ms).toISOString();
 function evidence() {
   const samples = Array.from({ length: 24 }, (_, slot) => slot).filter(slot => slot < 6 || slot >= 9).map(slot => {
     const queued = start + slot * HOUR;
-    return { slot, queuedAt: iso(queued), offeredAt: iso(queued + 100), claimedAt: iso(queued + 2000),
+    return { slot, issueId: "issue-" + slot, runId: "run-" + slot, assignmentId: "assignment-" + slot,
+      queuedAt: iso(queued), offeredAt: iso(queued + 100), claimedAt: iso(queued + 2000),
       nativeAcceptedAt: iso(queued + 2100), acceptedResultAt: iso(queued + 9000), finalizedAt: iso(queued + 10000),
-      nativeSucceeded: true, unattended: true, attempts: 1, documentSha256: "b".repeat(64) };
+      nativeSucceeded: true, documentMarkerVerified: true, unattended: true, attempts: 1, documentSha256: "b".repeat(64) };
   });
   return { qualification: { startedAt: iso(start), expiresAt: iso(expiry), deadlineEnforcedAt: iso(expiry + 1000), requestedPollIntervalMs: 5000 },
     provenance: { coreRevision: "a".repeat(40), runnerRevision: "b".repeat(40), protocolVersion: 1, mode: "live", profile: "muse-personal", environment: "local" },
+    assignments: samples.map(({ issueId, runId, assignmentId, offeredAt, claimedAt, nativeAcceptedAt, acceptedResultAt, finalizedAt }) => ({
+      id: assignmentId, issueId, runId, status: "settled", interventionObserved: false,
+      offeredAt, claimedAt, nativeAcceptedAt, acceptedResultAt, finalizedAt,
+    })),
     samples, cadence: { from: iso(start), to: iso(expiry), observedIntervals: 17279, withinSevenSeconds: 17000, missingIntervals: 0, maxUnobservedGapMs: 0, complete: true },
     idleWindows: [{ from: iso(start + 6 * HOUR), to: iso(start + 9 * HOUR), coverageComplete: true, healthy: true, activeAssignments: 0, unconsumedInputs: 0 }],
     cleanup: { authorityRevoked: true, detectorRemovalRequested: true, detectorRemoved: true, detectorEvidenceSource: "authenticated_worker_report", detectorEvidenceRecordedAt: iso(expiry + 1000), detectorObservationAt: iso(expiry + 1000), workerStopUnconfirmed: false, nativeEffectsUnknown: false }, interventions: [],
@@ -22,12 +27,70 @@ test("complete live evidence reports claim and full-response latency separately"
   assert.equal(result.qualificationPassed, true); assert.equal(result.releaseQualified, true);
   assert.equal(result.successfulNativeTasks, 21); assert.equal(result.queueToClaim.p95Ms, 2000);
   assert.equal(result.fullResponse.p95Ms, 10000); assert.equal(result.cost, null);
+  assert.equal(result.queueToOffer.p95Ms, 100);
+  assert.equal(result.offerToClaim.p95Ms, 1900);
+  assert.equal(result.claimToNativeAccept.p95Ms, 100);
+  assert.equal(result.nativeAcceptToResult.p95Ms, 6900);
+  assert.equal(result.resultToFinalization.p95Ms, 1000);
+});
+test("all retained receipts must match one unassisted server assignment each", () => {
+  const e = evidence();
+  e.assignments.reverse();
+  e.assignments.pop();
+  e.samples.shift();
+  assert.equal(qualificationReport(e, expiry + 2000).qualificationPassed, true);
+  for (const change of [
+    x => x.assignments.pop(), x => x.samples.pop(), x => delete x.assignments,
+    x => x.assignments[0].runId = x.assignments[1].runId,
+    x => x.assignments[0].finalizedAt = x.assignments[1].finalizedAt,
+    x => x.assignments[0].status = "fenced", x => x.assignments[0].interventionObserved = true,
+    x => delete x.assignments[0].interventionObserved,
+    x => delete x.samples[0].documentMarkerVerified,
+    x => x.samples[0].documentMarkerVerified = false,
+  ]) {
+    const x = evidence();
+    change(x);
+    const result = qualificationReport(x, expiry + 2000);
+    assert.equal(result.qualificationPassed, false, String(change));
+    assert.equal(result.releaseQualified, false);
+  }
+});
+test("incomplete timing stays unknown and a truncated document digest cannot qualify", () => {
+  const e = evidence();
+  e.samples[0].documentSha256 = "d".repeat(40);
+  const report = qualificationReport(e, expiry + 2000);
+  assert.equal(report.qualificationPassed, false);
+  assert.equal(report.samples[0].documentSha256, null);
+  delete e.samples[1].claimedAt;
+  const partial = qualificationReport(e, expiry + 2000);
+  assert.equal(partial.offerToClaim.count, 20);
+  assert.equal(partial.claimToNativeAccept.count, 20);
+  assert.equal(partial.queueToOffer.count, 21);
+});
+test("a sample in the reserved idle period cannot count even with two hours of later idle", () => {
+  const e = evidence();
+  const sample = e.samples.find(sample => sample.slot === 5);
+  sample.slot = 6;
+  for (const key of ["queuedAt", "offeredAt", "claimedAt", "nativeAcceptedAt", "acceptedResultAt", "finalizedAt"]) {
+    sample[key] = iso(Date.parse(sample[key]) + HOUR);
+  }
+  e.idleWindows[0].from = iso(start + 7 * HOUR);
+  const report = qualificationReport(e, expiry + 2000);
+  assert.equal(report.qualificationPassed, false);
+  assert.ok(report.reasons.includes("sample_slot_time_mismatch"));
 });
 test("synthetic evidence and old sixty-second cadence cannot qualify", () => {
   for (const change of [e => e.provenance.mode = "synthetic", e => e.qualification.requestedPollIntervalMs = 60000,
     e => { e.cadence.observedIntervals = 1440; e.cadence.withinSevenSeconds = 0; }]) {
     const e = evidence(); change(e); assert.equal(qualificationReport(e, expiry + 2000).qualificationPassed, false);
   }
+});
+test("distinct slot labels cannot reuse one hour of native receipts", () => {
+  const e = evidence();
+  for (const sample of e.samples) sample.queuedAt = iso(start + 1000);
+  const report = qualificationReport(e, expiry + 2000);
+  assert.equal(report.qualificationPassed, false);
+  assert.ok(report.reasons.includes("sample_slot_time_mismatch"));
 });
 test("missing cadence tails, idle gaps, claims, native completion and cleanup each fail closed", () => {
   const changes = [e => e.cadence.complete = false, e => e.cadence.missingIntervals = 1,
@@ -104,7 +167,7 @@ test("deadline cleanup remains incomplete until detector removal is requested an
     assert.ok(report.reasons.includes("deadline_cleanup_not_verified"));
   }
   const complete = qualificationReport(evidence(), expiry + 2000);
-  assert.equal(complete.schema, "paperclip.muse-qualification.v4");
+  assert.equal(complete.schema, "paperclip.muse-qualification.v5");
   assert.equal(complete.qualificationPassed, true); assert.equal(complete.releaseQualified, true);
   assert.equal(complete.deadlineCleanupVerified, true);
   assert.equal(complete.detectorRemovalRequested, true); assert.equal(complete.detectorRemovalReported, true);

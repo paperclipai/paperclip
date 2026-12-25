@@ -8,9 +8,12 @@ import { instanceSettingsService } from "./instance-settings.js";
 import { parseProjectExecutionWorkspacePolicy } from "./execution-workspace-policy.js";
 import { listProjectWorkspaceProviders, projectStorageForEnvironment } from "./project-workspace-provider.js";
 
+import type { AuthorizationActor } from "./authorization.js";
+
 export interface ProjectCreationEnvironment {
   userId?: string | null;
   agentId?: string | null;
+  actor?: AuthorizationActor;
   environmentId?: string;
   expectedStorageProviderPluginId?: string | null;
 }

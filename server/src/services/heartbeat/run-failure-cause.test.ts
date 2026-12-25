@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { normalizeRunFailureCause } from "@paperclipai/shared";
-import { failureCauseFromAdapterResult, failureCauseFromError, isNativePreDispatchTransientFailure } from "./run-failure-cause.js";
+import { failureCauseFromAdapterResult, failureCauseFromError, isNativePreDispatchTransientFailure, isVerifiedPreDispatchTaskWaitRun } from "./run-failure-cause.js";
 
 describe("run failure cause", () => {
   it("reads the first safe code from the error and at most three nested causes", () => {
@@ -50,5 +50,31 @@ describe("run failure cause", () => {
     expect(isNativePreDispatchTransientFailure({ ...run, errorCode: "native_session_interrupted" })).toBe(false);
     expect(isNativePreDispatchTransientFailure({ ...run, runtimeMode: "legacy" })).toBe(false);
     expect(isNativePreDispatchTransientFailure({ ...run, status: "cancelled" })).toBe(false);
+  });
+
+  it("verifies preDispatchTaskWait only with both a valid task-wait gate code and zero-provider-work proof", () => {
+    const wait = { version: 1, providerWorkStarted: false, errorCode: "issue_waiting_for_response" };
+    const fallback = { version: 1, providerWorkStarted: false, predecessorRunId: "run-1", replacedProviderLeaseIds: ["lease-1"] };
+    expect(isVerifiedPreDispatchTaskWaitRun({
+      runtimeMode: "native", status: "failed", errorCode: "native_predecessor_retirement_unproven",
+      resultJson: { predecessorRetirementFallback: fallback, preDispatchTaskWait: wait },
+    })).toBe(true);
+    expect(isVerifiedPreDispatchTaskWaitRun({
+      runtimeMode: "native", status: "failed", errorCode: "adapter_failed",
+      resultJson: { failureCause: "40001", nativePreDispatchFailure: { version: 1, providerWorkStarted: false }, preDispatchTaskWait: wait },
+    })).toBe(true);
+    // Fails closed without zero-provider-work proof or with a non-wait gate code.
+    expect(isVerifiedPreDispatchTaskWaitRun({
+      runtimeMode: "native", status: "failed", errorCode: "native_session_interrupted",
+      resultJson: { preDispatchTaskWait: wait },
+    })).toBe(false);
+    expect(isVerifiedPreDispatchTaskWaitRun({
+      runtimeMode: "native", status: "failed", errorCode: "native_predecessor_retirement_unproven",
+      resultJson: { predecessorRetirementFallback: fallback, preDispatchTaskWait: { ...wait, errorCode: "agent_not_invokable" } },
+    })).toBe(false);
+    expect(isVerifiedPreDispatchTaskWaitRun({
+      runtimeMode: "legacy", status: "failed", errorCode: "native_predecessor_retirement_unproven",
+      resultJson: { predecessorRetirementFallback: fallback, preDispatchTaskWait: wait },
+    })).toBe(false);
   });
 });

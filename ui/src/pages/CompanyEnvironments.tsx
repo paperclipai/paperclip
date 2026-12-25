@@ -49,6 +49,13 @@ import {
 import { QueryErrorState, QueryPlaceholder, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
   EnvironmentVariablesEditor,
   type EnvironmentVariablesEditorHandle,
 } from "@/components/environment-variables-editor";
@@ -62,7 +69,8 @@ import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { useToast } from "@/context/ToastContext";
 import { companyEnvironmentsQuery } from "@/lib/company-environments-query";
-import { environmentConnectionDetail } from "@/lib/environment-connection-detail";
+import { describeAzureFoundryConfig, environmentConnectionDetail } from "@/lib/environment-connection-detail";
+import { microsoftFoundryConnectionsQuery } from "@/lib/microsoft-foundry-query";
 import { environmentDisplayLabel, isPlatformManagedEnvironment } from "@/lib/managed-sandbox-environment";
 import { queryKeys } from "@/lib/queryKeys";
 import { companySecretsQueryOptions } from "@/lib/secrets-queries";
@@ -1374,15 +1382,22 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
 
   const experimentalSettingsQuery = useQuery({ queryKey: queryKeys.instance.experimentalSettings, queryFn: () => instanceSettingsApi.getExperimental() });
   const experimentalSettings = experimentalSettingsQuery.data;
-  const environmentsEnabled = experimentalSettings?.enableEnvironments === true;
   const managedSandboxOnly = experimentalSettings?.enableManagedSandboxOnly === true;
+  const azureFoundryEnabled = experimentalSettings?.enableAzureFoundry === true;
+  const foundryConnectionsQuery = useQuery({
+    ...microsoftFoundryConnectionsQuery(selectedCompanyId ?? ""),
+    enabled:
+      azureFoundryEnabled &&
+      isEnvironmentFormPage &&
+      Boolean(selectedCompanyId) &&
+      environmentForm.driver === "sandbox" &&
+      environmentForm.sandboxProvider === "azure-foundry",
+  });
 
-  const environmentsQuery = useQuery(
-    companyEnvironmentsQuery(selectedCompanyId, { enabled: environmentsEnabled }),
-  );
+  const environmentsQuery = useQuery(companyEnvironmentsQuery(selectedCompanyId));
   const { data: environments } = environmentsQuery;
   const environmentsView = useQueryView(environmentsQuery);
-  usePageContentReady(!experimentalSettingsQuery.isPending && (!selectedCompanyId || !environmentsEnabled || (!environmentsQuery.isPending && environmentsView.kind !== "reconnecting")));
+  usePageContentReady(!experimentalSettingsQuery.isPending && (!selectedCompanyId || (!environmentsQuery.isPending && environmentsView.kind !== "reconnecting")));
   const savedEnvironments = environments ?? [];
   // Delete preflight: the blast radius names what still references the
   // environment, and the agent list identifies which of this company's agents
@@ -1410,7 +1425,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
       ? ["environment-secret-refs", editingEnvironmentId]
       : ["environment-secret-refs", "none"],
     queryFn: () => environmentsApi.secretRefs(editingEnvironmentId!),
-    enabled: Boolean(editingEnvironmentId) && environmentsEnabled,
+    enabled: Boolean(editingEnvironmentId),
   });
   const environmentSecretRefsView = useQueryView(environmentSecretRefsQuery);
   const environmentSecretRefHints = useMemo<SecretRefHintsContextValue>(() => {
@@ -1432,7 +1447,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
     }
     return { status: "ready", hints };
   }, [editingEnvironmentId, environmentSecretRefsQuery.data, environmentSecretRefsView.kind]);
-  const { data: environmentCapabilities } = useQuery({ queryKey: selectedCompanyId ? ["environment-capabilities", selectedCompanyId] : ["environment-capabilities", "none"], queryFn: () => environmentsApi.capabilities(selectedCompanyId!), enabled: Boolean(selectedCompanyId) && environmentsEnabled, staleTime: 60_000, refetchOnWindowFocus: false });
+  const { data: environmentCapabilities } = useQuery({ queryKey: selectedCompanyId ? ["environment-capabilities", selectedCompanyId] : ["environment-capabilities", "none"], queryFn: () => environmentsApi.capabilities(selectedCompanyId!), enabled: Boolean(selectedCompanyId), staleTime: 60_000, refetchOnWindowFocus: false });
 
   const { data: secrets } = useQuery(companySecretsQueryOptions(selectedCompanyId));
   const createSecret = useMutation({
@@ -1826,7 +1841,12 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
   }
 
   const discoveredPluginSandboxProviders = Object.entries(environmentCapabilities?.sandboxProviders ?? {})
-    .filter(([provider, capability]) => provider !== "fake" && capability.supportsRunExecution)
+    .filter(
+      ([provider, capability]) =>
+        provider !== "fake" &&
+        capability.supportsRunExecution &&
+        (azureFoundryEnabled || provider !== "azure-foundry"),
+    )
     .map(([provider, capability]) => ({
       provider,
       displayName: capability.displayName || provider,
@@ -1989,16 +2009,6 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
     return <div className="text-sm text-muted-foreground">Select an organization context to manage environment secrets and bindings.</div>;
   }
 
-  if (!environmentsEnabled) {
-    return (
-      <div className="max-w-6xl space-y-4">
-        <div className="text-sm text-muted-foreground">
-          Enable Environments in instance experimental settings to manage shared execution targets.
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div className="max-w-6xl space-y-6" data-testid="instance-settings-environments-section">
       {!isEnvironmentFormPage ? (
@@ -2076,6 +2086,17 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                           Managed by Paperclip
                         </span>
                       ) : null}
+                      {environment.driver === "sandbox" && environment.config.provider === "azure-foundry" ? (() => {
+                        const foundryInfo = describeAzureFoundryConfig(environment.config);
+                        return (
+                          <span
+                            data-testid={`azure-foundry-topology-badge-${environment.id}`}
+                            className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-xs font-normal text-muted-foreground"
+                          >
+                            {foundryInfo.badge}
+                          </span>
+                        );
+                      })() : null}
                     </div>
                     {environment.description ? (
                       <div className="text-xs text-muted-foreground">{environment.description}</div>
@@ -2464,6 +2485,108 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
                       {selectedSandboxProvider.description}
                     </div>
                   ) : null}
+                  {environmentForm.sandboxProvider === "azure-foundry" ? (() => {
+                    const foundryInfo = describeAzureFoundryConfig(environmentForm.sandboxConfig);
+                    const foundryConns = foundryConnectionsQuery.data?.connections ?? [];
+                    const foundryConnCounts = new Map<string, number>();
+                    for (const conn of foundryConns) {
+                      const key = `${conn.name}::${conn.projectName}::${conn.accountName}`;
+                      foundryConnCounts.set(key, (foundryConnCounts.get(key) ?? 0) + 1);
+                    }
+                    const selectedConnId = typeof environmentForm.sandboxConfig.connectionId === "string"
+                      ? environmentForm.sandboxConfig.connectionId
+                      : "";
+                    return (
+                      <div className="space-y-3">
+                        <div
+                          data-testid="azure-foundry-form-topology-banner"
+                          className="flex flex-wrap items-center gap-2 rounded-md border border-border/60 bg-muted/40 px-3 py-2 text-xs"
+                        >
+                          <span className="font-medium text-foreground">{foundryInfo.modeLabel}</span>
+                          <span className="text-muted-foreground">·</span>
+                          <span
+                            data-testid="azure-foundry-form-topology-badge"
+                            className="inline-flex items-center rounded-full bg-background px-2 py-0.5 font-medium text-foreground ring-1 ring-border"
+                          >
+                            {foundryInfo.badge}
+                          </span>
+                        </div>
+                        <Field
+                          label="Saved Microsoft Foundry Connection"
+                          hint="Select a connected Microsoft Foundry project to supply Project Endpoint, Entra credentials, Blob snapshot storage, and BYO AKS settings automatically."
+                        >
+                          <Select
+                            value={selectedConnId || "__manual__"}
+                            onValueChange={(rawVal) => {
+                              const nextId = rawVal === "__manual__" ? "" : rawVal;
+                              const matched = foundryConns.find((c) => c.id === nextId);
+                              setEnvironmentForm((current) => {
+                                const cleaned = { ...current.sandboxConfig };
+                                for (const ownedKey of [
+                                  "projectEndpoint",
+                                  "authMode",
+                                  "tenantId",
+                                  "clientId",
+                                  "aksResourceId",
+                                  "blobContainerUrl",
+                                ]) {
+                                  delete cleaned[ownedKey];
+                                }
+                                return {
+                                  ...current,
+                                  sandboxConfig: {
+                                    ...cleaned,
+                                    connectionId: nextId,
+                                    ...(matched
+                                      ? {
+                                          projectEndpoint: matched.projectEndpoint,
+                                          authMode: matched.authMode,
+                                          ...(matched.tenantId ? { tenantId: matched.tenantId } : {}),
+                                          ...(matched.clientId ? { clientId: matched.clientId } : {}),
+                                          ...(matched.aksResourceId ? { aksResourceId: matched.aksResourceId } : {}),
+                                          ...(matched.blobAccountUrl && matched.blobContainer
+                                            ? {
+                                                blobContainerUrl: `${matched.blobAccountUrl.replace(/\/+$/, "")}/${matched.blobContainer}`,
+                                              }
+                                            : {}),
+                                        }
+                                      : {}),
+                                  },
+                                };
+                              });
+                            }}
+                          >
+                            <SelectTrigger aria-label="Saved Microsoft Foundry Connection" className="w-full">
+                              <SelectValue
+                                placeholder={
+                                  foundryConns.length > 0
+                                    ? "Configure manually or select a saved Foundry connection..."
+                                    : "No saved Microsoft Foundry connections yet (enter fields below or connect in Connectors)"
+                                }
+                              />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="__manual__">
+                                {foundryConns.length > 0
+                                  ? "Configure manually or select a saved Foundry connection..."
+                                  : "No saved Microsoft Foundry connections yet (enter fields below or connect in Connectors)"}
+                              </SelectItem>
+                              {foundryConns.map((conn) => {
+                                const isDup =
+                                  (foundryConnCounts.get(`${conn.name}::${conn.projectName}::${conn.accountName}`) ?? 0) > 1;
+                                return (
+                                  <SelectItem key={conn.id} value={conn.id}>
+                                    {conn.name} ({conn.projectName} · {conn.accountName}
+                                    {isDup ? ` · ${conn.id.slice(0, 6)}` : ""})
+                                  </SelectItem>
+                                );
+                              })}
+                            </SelectContent>
+                          </Select>
+                        </Field>
+                      </div>
+                    );
+                  })() : null}
                   {selectedSandboxSchema ? (
                     <JsonSchemaForm
                       schema={selectedSandboxSchema as any}

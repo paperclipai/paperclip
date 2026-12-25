@@ -109,13 +109,18 @@ function candidateQuery(scope: Scope, cursor: Cursor | undefined, sourceId: stri
     if (sourceId !== undefined) conditions.push(sql`${source.id} = ${sourceId}::uuid`);
     if (issueIds.length) conditions.push(sql`${source.issueId} in (${sql.join(issueIds.map(id => sql`${id}`), sql`, `)})`);
     // Blocker attention re-reads retention for its terminal source in eligible().
-    if (kind !== "blocker_attention") conditions.push(sql`(retention.id is null or retention.keep = false) and retention.archived_at is null`);
+    if (kind !== "blocker_attention") {
+      const retentionCompany = scope.companyId != null ? sql`${scope.companyId}::uuid` : source.companyId;
+      conditions.push(sql`not exists (select 1 from decision_retention retention
+        where retention.company_id = ${retentionCompany}
+          and retention.source_kind = ${sql.raw(`'${kind}'`)}
+          and retention.source_id = ${source.id}::text
+          and (retention.keep = true or retention.archived_at is not null))`);
+    }
     if (cursor?.sourceKind === kind) conditions.push(sql`${source.id}::text > ${cursor.sourceId}`);
-    const retention = kind === "blocker_attention" ? sql`` : sql`left join decision_retention retention on retention.company_id = ${source.companyId}
-      and retention.source_kind = ${kind} and retention.source_id = ${source.id}::text`;
-    return sql`(select ${kind}::text as source_kind, ${source.id}::text as source_id, ${source.companyId} as company_id,
+    return sql`(select ${sql.raw(`'${kind}'`)}::text as source_kind, ${source.id}::text as source_id, ${source.companyId} as company_id,
         ${source.activityAt} as activity_at, ${source.issueId} as issue_id
-      from ${source.from} inner join companies company on company.id = ${source.companyId} ${retention}
+      from ${source.from} inner join companies company on company.id = ${source.companyId}
       where ${sql.join(conditions, sql` and `)}
       order by ${source.id}::text limit ${CANDIDATE_PAGE_SIZE})`;
   });
@@ -362,11 +367,12 @@ export function attentionRetentionService(db: Db) {
       const [candidate] = await candidates(database, { companyId: entry.companyId, sourceKind: entry.sourceKind }, undefined, entry.rootId);
       if (!candidate) return null;
       const current = await eligible(database, candidate, entry.variant, true);
-      if (!current || current.dueAt > Date.now()) return current;
+      const now = new Date();
+      if (!current || current.dueAt > now.getTime()) return current;
       const retention = decisionRetentionService(database);
       const item = { sourceKind: current.sourceKind, subject: { id: current.sourceId }, activityAt: current.activityAt };
-      const state = (await retention.syncItems(current.companyId, [item])).get(`${current.sourceKind}:${current.sourceId}`)!;
-      await retention.autoArchive({ companyId: current.companyId, items: [{ ...item,
+      const state = (await retention.syncItems(current.companyId, [item], { notify: false })).get(`${current.sourceKind}:${current.sourceId}`)!;
+      await retention.autoArchive({ companyId: current.companyId, now, items: [{ ...item,
         keep: state.keep, archivedAt: state.archivedAt?.toISOString() ?? null, retentionVersion: state.version }] });
       return null;
     });
@@ -374,10 +380,24 @@ export function attentionRetentionService(db: Db) {
   return { load, check };
 }
 
-export function registerAttentionRetentionWork(coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
-  service: ReturnType<typeof attentionRetentionService>, canRun: () => boolean) {
+export const ATTENTION_RETENTION_PASS_INTERVAL_MS = 30_000;
+export const ATTENTION_RETENTION_RECONSTRUCTION_INTERVAL_MS = 30_000;
+
+export function registerAttentionRetentionWork(
+  coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
+  service: ReturnType<typeof attentionRetentionService>,
+  canRun: () => boolean,
+  options: { minimumPassIntervalMs?: number; reconstructionIntervalMs?: number } = {},
+) {
   return registerScopedDeadlineWork(coordinator, {
     queue: DELIVERY_QUEUES.attentionRetention,
+    minimumPassIntervalMs: options.minimumPassIntervalMs ?? ATTENTION_RETENTION_PASS_INTERVAL_MS,
+    reconstructionIntervalMs: options.reconstructionIntervalMs ?? ATTENTION_RETENTION_RECONSTRUCTION_INTERVAL_MS,
+    holdIdleWhileDeferred: false,
+    scopeKey: {
+      entry: entry => entry.companyId,
+      scope: scope => scope.companyId,
+    },
     decodeScope: hint => hint === "*" ? undefined : JSON.parse(hint) as Scope,
     matches: (entry, scope) => (!scope?.companyId || scope.companyId === entry.companyId)
       && (!scope?.sourceKind || scope.sourceKind === entry.sourceKind)

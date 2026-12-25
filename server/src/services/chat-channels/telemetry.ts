@@ -7,7 +7,7 @@ import type {
   SafeChatPublicationPayload,
 } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
-import { getTelemetryClient, trackCloudPostHogEvent } from "../../telemetry.js";
+import { emitServerTelemetryPluginEvent, getTelemetryClient } from "../../telemetry.js";
 import { resolveTelemetryPerson } from "../../telemetry-company-scope.js";
 import { chatConnectionTransport } from "./provider-catalog.js";
 
@@ -139,7 +139,7 @@ function emitCloudEventAfterCommit(
 ): void {
   afterTransactionCommit(() => {
     try {
-      trackCloudPostHogEvent(event, properties, context);
+      void emitServerTelemetryPluginEvent(event, properties, context);
     } catch (err) {
       logger.warn({ err, event }, "failed to emit chat channel telemetry");
     }

@@ -16,11 +16,13 @@ import { ComposerAddMenu } from "./ComposerAddMenu";
 import { QuestionForm } from "./QuestionForm";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Agent, HeartbeatRun, IssueAssigneeAdapterOverrides, IssueWorkMode } from "@paperclipai/shared";
+import { issuesApi } from "@/api/issues";
 import { agentsApi } from "@/api/agents";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { DRAFT_DEBOUNCE_MS } from "../../lib/composer-draft";
+import { clearCachedComposerModels } from "../../lib/composer-model-cache";
 import { getRecentAssigneeSelectionIds, trackRecentAssignee, trackRecentAssigneeUser } from "../../lib/recent-assignees";
 import {
   loadDraftAttachments,
@@ -302,7 +304,6 @@ async function placeCaretAtEnd() {
   flushSync(() => {
     document.dispatchEvent(new Event("selectionchange"));
   });
-  // Mention detection defers via requestAnimationFrame after input events.
   await flushAsync();
   await flushAsync();
 }
@@ -369,6 +370,21 @@ beforeEach(() => {
       expect(onAdd).toHaveBeenNthCalledWith(2, "Keep this request", undefined, undefined, undefined, attemptId);
       expect(editable().textContent).toBe("Next draft");
       expect(loadDraftSubmission("http-retry")).toBeNull();
+    });
+
+    it("warns that Cancel only stops retries when an unconfirmed send can be replayed", async () => {
+      const onAdd = vi.fn().mockRejectedValue(new CommentSubmissionUnknownError());
+      renderComposer({ onAdd, workMode: "standard", draftKey: "http-retry-warning" });
+      typeText("Ask Grok to review the plan");
+      await act(async () => sendButton().click());
+      await flushAsync();
+
+      const notice = container.querySelector('[data-testid="pending-send-notice"]');
+      expect(notice?.textContent).toContain("may already have received this message");
+      expect(notice?.textContent).toContain("Cancel only stops retries");
+      expect(notice?.textContent).toContain("Check before sending again.");
+      expect(notice?.textContent).toContain("Your message is saved on this device.");
+      expect(notice?.textContent).toContain("Resend now");
     });
 
     it("uploads an image and submits its receipt on plain HTTP", async () => {
@@ -701,6 +717,7 @@ beforeEach(() => {
       await flushAsync();
       expect(sendButton().disabled).toBe(true);
       expect(container.textContent).toContain("Sending when reconnected…");
+      expect(container.textContent).toContain("Browser storage is unavailable. Keep this tab open or copy your text before leaving.");
       expect(container.textContent).not.toContain("Discard draft");
       pressKey("Enter", { metaKey: true });
       await flushAsync();
@@ -1079,7 +1096,7 @@ beforeEach(() => {
 
     const composer = container.querySelector(
       '[data-testid="task-chat-composer-input"]',
-    )?.parentElement;
+    )?.closest(".paperclip-task-chat-composer");
 
     expect(composer?.className).toContain("p-(--sz-18px)");
     expect(composer?.className).not.toContain("p-2");
@@ -1136,9 +1153,7 @@ beforeEach(() => {
   it("scopes the wrapping placeholder override to the task-chat composer", () => {
     render(<TaskChatComposer onAdd={vi.fn()} workMode="standard" />);
 
-    expect(container.querySelector("[data-testid='task-chat-composer-input']")?.parentElement?.classList).toContain(
-      "paperclip-task-chat-composer",
-    );
+    expect(container.querySelector("[data-testid='task-chat-composer-input']")?.closest(".paperclip-task-chat-composer")).not.toBeNull();
   });
 
   it("uses a compact mobile editor that can grow with the message", () => {
@@ -1276,6 +1291,68 @@ beforeEach(() => {
     pressKey("Enter");
     await flushAsync();
     expect(onAdd).toHaveBeenCalledTimes(2);
+  });
+
+  it("lets Return insert a newline instead of submitting in the mobile task composer", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+    client.setQueryData(queryKeys.instance.experimentalSettings, { enableLegacyComposerSubmit: false });
+    const onAdd = vi.fn().mockResolvedValue(undefined);
+    render(
+      <QueryClientProvider client={client}>
+        <TaskChatComposer mobile onAdd={onAdd} workMode="standard" />
+      </QueryClientProvider>,
+    );
+
+    typeText("line one");
+    const enterEvent = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    act(() => {
+      editable().dispatchEvent(enterEvent);
+    });
+    await flushAsync();
+
+    expect(enterEvent.defaultPrevented).toBe(false);
+    expect(onAdd).not.toHaveBeenCalled();
+    expect(editable().textContent).toBe("line one");
+
+    act(() => {
+      sendButton().click();
+    });
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets Return insert a newline instead of submitting in the mobile new-task composer", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+    client.setQueryData(queryKeys.instance.experimentalSettings, { enableLegacyComposerSubmit: false });
+    const creation = {
+      value: "Create this task",
+      onChange: vi.fn(),
+      onSubmit: vi.fn().mockResolvedValue(undefined),
+      submitLabel: "Create task",
+      onSelectFiles: vi.fn(),
+      runSettings: null,
+      onRunSettingsChange: vi.fn(),
+    };
+    render(
+      <QueryClientProvider client={client}>
+        <TaskChatComposer mobile creation={creation} workMode="standard" />
+      </QueryClientProvider>,
+    );
+
+    const enterEvent = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    act(() => {
+      editable().dispatchEvent(enterEvent);
+    });
+    await flushAsync();
+
+    expect(enterEvent.defaultPrevented).toBe(false);
+    expect(creation.onSubmit).not.toHaveBeenCalled();
+
+    act(() => {
+      sendButton().click();
+    });
+    await flushAsync();
+    expect(creation.onSubmit).toHaveBeenCalledExactlyOnceWith(creation.value, "standard", null);
   });
 
   it("reflects an externally updated task mode after mounting", async () => {
@@ -1995,6 +2072,66 @@ beforeEach(() => {
     expect(onAttachImage).toHaveBeenCalledTimes(2);
     expect(onAttachImage).toHaveBeenCalledWith(text);
     expect(onAttachImage).toHaveBeenCalledWith(image);
+  });
+
+  it.each([
+    { text: "@pap-42", conversationMode: false },
+    { text: "@older task", conversationMode: true },
+  ])("finds $text outside the recent tasks and inserts it before sending", async ({ text, conversationMode }) => {
+    const search = vi.spyOn(issuesApi, "listCompact").mockResolvedValue([
+      { id: "old", identifier: "PAP-42", title: "Older task" },
+      { id: "current", identifier: "PAP-420", title: "Older task discussion" },
+      { id: "other", identifier: "PAP-421", title: "Older task followup" },
+      { id: "unrelated", identifier: "PAP-3", title: "Only matches a comment" },
+    ] as Awaited<ReturnType<typeof issuesApi.listCompact>>);
+    try {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      renderComposer({
+        onAdd,
+        companyId: "company-1",
+        currentIssueId: "current",
+        conversationMode,
+        workMode: "standard",
+        mentions: [
+          { id: "issue:other", name: "PAP-421 Older task followup", kind: "issue", issueId: "other", issueIdentifier: "PAP-421" },
+        ],
+      });
+      typeText(text);
+      await placeCaretAtEnd();
+      if (text === "@pap-42") {
+        // Neither shortcut should accept a prefix, indent, or send while loading.
+        for (const key of ["Tab", "Enter"]) {
+          const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+          flushSync(() => editable().dispatchEvent(event));
+          expect(event.defaultPrevented).toBe(true);
+        }
+        expect(editable().textContent).toBe(text);
+        expect(onAdd).not.toHaveBeenCalled();
+      }
+      await vi.waitFor(() => expect(document.querySelector('[data-testid="mention-autocomplete-menu"]')
+        ?.querySelectorAll("button")).toHaveLength(2));
+      expect(search).toHaveBeenCalledWith(
+        "company-1",
+        expect.objectContaining({ q: text.slice(1), projection: "index" }),
+        { signal: expect.any(AbortSignal) },
+      );
+      const menu = document.querySelector('[data-testid="mention-autocomplete-menu"]')!;
+      // A menu opening under a stationary pointer must not change Enter's target.
+      await act(() => {
+        autocompleteOption("PAP-421").dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      });
+      expect(menu.textContent).not.toContain("PAP-420");
+      expect(menu.textContent).not.toContain("PAP-3");
+      pressKey("Enter");
+      await flushAsync();
+      expect(onAdd).not.toHaveBeenCalled();
+      expect(editable().textContent).toBe("[PAP-42](/issues/PAP-42) ");
+      pressKey("Enter");
+      await flushAsync();
+      expect(onAdd).toHaveBeenCalledWith("[PAP-42](/issues/PAP-42)", undefined, undefined, undefined, expect.any(String));
+    } finally {
+      search.mockRestore();
+    }
   });
 
   it("inserts an @-mention from the autocomplete menu and posts it", async () => {
@@ -2986,6 +3123,7 @@ beforeEach(() => {
     const resetCatalog = () => {
       render(<></>);
       client.clear();
+      clearCachedComposerModels("task-company");
       client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     };
     const waitForEffort = () => vi.waitFor(async () => {

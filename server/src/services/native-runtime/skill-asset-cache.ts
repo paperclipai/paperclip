@@ -1,16 +1,19 @@
-import { withRuntimeAssetUse } from "./runtime-asset-retention.js";
+import { ensureSkillCacheDirectory } from "../skill-package-cache.js";
+import { runtimeAssetPaths, withRuntimeAssetUse } from "./runtime-asset-retention.js";
 import { constants as fsConstants, type BigIntStats } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import type { NativeRuntimeAssetReference } from "../../vendor/paperclip-runner/index.js";
-import type { FileManifestEntry } from "../file-manifest-cache.js";
+import { hasVerifiedFileManifestDigest, type FileManifestEntry } from "../file-manifest-cache.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 
 // A server-only receipt accompanies the directory through this preparation.
 // JSON adapter configuration and persisted run snapshots keep their existing shape.
 const prepared = Symbol("preparedSkill");
-export function preparedSkillSource(bundle: NativeRuntimeAssetReference) {
+const remoteBundles = new WeakSet<NativeRuntimeAssetReference>();
+export function preparedSkillSource(bundle: NativeRuntimeAssetReference, destination: "local" | "runner" = "local") {
+  if (destination === "runner") remoteBundles.add(bundle);
   return { source: bundle.rootPath, [prepared]: bundle };
 }
 
@@ -19,11 +22,12 @@ export function preparedSkillBundle(entry: { source: string; [prepared]?: Native
   return bundle?.rootPath === entry.source ? bundle : undefined;
 }
 
-export async function preparedSkillAvailable(entry: { source: string }) {
+export async function preparedSkillAvailable(entry: { source: string; [prepared]?: NativeRuntimeAssetReference }) {
+  // A remote receipt is reauthorized and resolved by the launch transport.
+  // It deliberately has no Core-side installation to check in a warm turn.
   const bundle = preparedSkillBundle(entry);
-  if (!bundle) return true;
-  return withRuntimeAssetUse(bundle.digest, async () =>
-    Boolean(await verifyCachedPublishedAsset(bundle.digest, bundle.manifestDigest)));
+  if (!bundle || remoteBundles.has(bundle)) return true;
+  return withRuntimeAssetUse(bundle.digest, () => installedSkillAvailable(bundle));
 }
 
 export type TreeSnapshotEntry = { path: string; signature: string };
@@ -38,7 +42,8 @@ type CachedSkill = {
 
 type CachedPublishedBundle = {
   bundle: NativeRuntimeAssetReference;
-  bundleSnapshot: TreeSnapshot;
+  bundleSnapshot: TreeSnapshot | null;
+  rootSignature?: string;
   manifestSignature: string;
   fileCount: number;
 };
@@ -162,6 +167,19 @@ export async function verifyAndCaptureTreeSnapshot(
       if (!expected) return false;
       seenFiles.add(nextRelative);
       const target = path.join(root, nextRelative);
+      const fastStat = await withStatSlot(() => fs.lstat(target, { bigint: true }).catch(() => null));
+      if (
+        fastStat
+        && fastStat.isFile()
+        && !fastStat.isSymbolicLink()
+        && fastStat.size === BigInt(expected.size)
+        && Boolean(fastStat.mode & 0o111n) === expected.executable
+        && (expected.mode === undefined || Number(fastStat.mode & 0o555n) === expected.mode)
+        && hasVerifiedFileManifestDigest(target, fastStat, expected.sha256)
+      ) {
+        files.push({ path: nextRelative, signature: fileStatSignature(fastStat) });
+        return true;
+      }
       return withReadSlot(async () => {
         const handle = await fs.open(target, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW).catch(() => null);
         if (!handle) return false;
@@ -238,6 +256,34 @@ function evictSkillEntry(key: string) {
   entries.delete(key);
 }
 
+// The manifest is committed last, after the complete read-only directory.
+// Mutable source trees and non-skill assets still require their full snapshots.
+export async function installedSkillAvailable(bundle: NativeRuntimeAssetReference): Promise<boolean> {
+  const target = runtimeAssetPaths(bundle.digest);
+  if (bundle.rootPath !== target.bundle) return false;
+  try {
+    const [root, manifest] = await Promise.all([
+      fs.lstat(target.bundle, { bigint: true }), fs.lstat(target.manifest, { bigint: true }),
+    ]);
+    if (!root.isDirectory() || (root.mode & 0o777n) !== 0o555n || !manifest.isFile() || (manifest.mode & 0o222n)) return false;
+    const cached = publishedBundles.get(publishedKey(bundle.digest, bundle.manifestDigest));
+    const rootSignature = dirStatSignature(root);
+    if (cached?.manifestSignature === fileStatSignature(manifest)) {
+      return (cached.rootSignature ?? cached.bundleSnapshot?.directories[0]?.signature) === rootSignature;
+    }
+    // Only trust an unchanged pair of inodes. A new process or replacement
+    // also validates the parent directories before opening the manifest.
+    await Promise.all([ensureSkillCacheDirectory(path.dirname(target.bundle)), ensureSkillCacheDirectory(path.dirname(target.manifest))]);
+    const signature = await verifyAndCaptureManifestSignature(target.manifest, bundle.manifestDigest);
+    if (!signature) return false;
+    rememberPublishedAsset(bundle, null, signature, rootSignature);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 export async function verifyCachedPublishedAsset(
   digest: string,
   manifestDigest: string,
@@ -248,7 +294,7 @@ export async function verifyCachedPublishedAsset(
 } | null> {
   const key = publishedKey(digest, manifestDigest);
   const cached = publishedBundles.get(key);
-  if (!cached) return null;
+  if (!cached?.bundleSnapshot) return null;
   const manifestPath = path.join(resolvePaperclipInstanceRoot(), "runtime-context-assets", "manifests", `${digest}.json`);
   const [manifestOk, treeOk] = await Promise.all([
     verifyFileSignature(manifestPath, cached.manifestSignature),
@@ -274,10 +320,11 @@ export async function verifyCachedPublishedAsset(
 
 export function rememberPublishedAsset(
   bundle: NativeRuntimeAssetReference,
-  bundleSnapshot: TreeSnapshot,
+  bundleSnapshot: TreeSnapshot | null,
   manifestSignature: string,
+  rootSignature?: string,
 ) {
-  const count = bundleSnapshot.files.length;
+  const count = bundleSnapshot?.files.length ?? 0;
   if (count > MAX_PUBLISHED_FILES) return;
   const key = publishedKey(bundle.digest, bundle.manifestDigest);
   const previous = publishedBundles.get(key);
@@ -293,7 +340,7 @@ export function rememberPublishedAsset(
     publishedFileCount -= publishedBundles.get(first)!.fileCount;
     publishedBundles.delete(first);
   }
-  publishedBundles.set(key, { bundle, bundleSnapshot, manifestSignature, fileCount: count });
+  publishedBundles.set(key, { bundle, bundleSnapshot, manifestSignature, rootSignature, fileCount: count });
   publishedFileCount += count;
 }
 

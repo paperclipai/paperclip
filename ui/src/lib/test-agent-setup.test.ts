@@ -31,10 +31,15 @@ const ready = {
 };
 beforeEach(() => testEnvironment.mockReset());
 afterEach(() => vi.restoreAllMocks());
-it.each(["environment_agent_required", "environment_agent_preparing", "environment_agent_approval_required"])("does not start a supplementary provider probe while %s", async code => {
+it.each(["environment_agent_required", "environment_agent_preparing", "environment_agent_approval_required", "environment_target_unavailable", "environment_target_failed", "environment_not_found"])("does not start a supplementary provider probe while %s", async code => {
   const pending = { ...ready, status: "warn", checks: [{ code, level: "warn", message: "Waiting for the agent computer" }] };
   testEnvironment.mockResolvedValue(pending);
   expect(await testAgentSetup(input)).toEqual(pending);
+  expect(testEnvironment).toHaveBeenCalledTimes(1);
+});
+it("does not start a supplementary legacy provider probe against a plugin environment", async () => {
+  testEnvironment.mockResolvedValue(ready);
+  expect(await testAgentSetup({ ...input, environmentDriver: "plugin" })).toEqual(ready);
   expect(testEnvironment).toHaveBeenCalledTimes(1);
 });
 it("does not launch an ambient provider hello test for a pool preview", async () => {

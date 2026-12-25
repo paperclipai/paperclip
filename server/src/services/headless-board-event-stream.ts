@@ -346,6 +346,7 @@ async function canActorAccessEventChannel(
       id: channels.id,
       companyId: channels.companyId,
       visibility: channels.visibility,
+      ownerTeamId: channels.ownerTeamId,
       createdByUserId: channels.createdByUserId,
       createdByAgentId: channels.createdByAgentId,
     })
@@ -562,6 +563,7 @@ async function prepareBatchAccessMaps(
           companyId: channels.companyId,
           path: channels.path,
           visibility: channels.visibility,
+          ownerTeamId: channels.ownerTeamId,
           createdByUserId: channels.createdByUserId,
           createdByAgentId: channels.createdByAgentId,
         })

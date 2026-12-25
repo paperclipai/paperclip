@@ -41,11 +41,22 @@ export function isUniqueViolation(error: unknown, constraintName?: string): bool
  * that carries the code is reachable only through `cause`. This helper walks
  * the `cause` chain, the same way `isUniqueViolation` does.
  */
-export function isForeignKeyViolation(error: unknown): boolean {
+export function isForeignKeyViolation(error: unknown, constraintName?: string): boolean {
   let current: unknown = error;
   for (let depth = 0; depth < MAX_CAUSE_DEPTH && current && typeof current === "object"; depth += 1) {
-    const candidate = current as { code?: unknown; cause?: unknown };
-    if (candidate.code === FOREIGN_KEY_VIOLATION) return true;
+    const candidate = current as {
+      code?: unknown;
+      constraint?: unknown;
+      constraint_name?: unknown;
+      message?: unknown;
+      cause?: unknown;
+    };
+    if (candidate.code === FOREIGN_KEY_VIOLATION) {
+      if (!constraintName) return true;
+      const constraint = candidate.constraint ?? candidate.constraint_name;
+      if (constraint === constraintName) return true;
+      if (typeof candidate.message === "string" && candidate.message.includes(constraintName)) return true;
+    }
     current = candidate.cause;
   }
   return false;
