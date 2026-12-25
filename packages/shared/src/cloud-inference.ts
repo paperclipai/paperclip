@@ -61,6 +61,15 @@ export interface CloudTrialHeldIssueSummary {
   heldAt: string;
 }
 
+export interface TrialMigrationModelOption {
+  provider: string;
+  model: string;
+  adapterType?: string;
+  runnerProvider?: string;
+  acpxAgent?: string;
+  label?: string;
+}
+
 export interface CloudTrialInferenceStatus {
   enabled: boolean;
   /** Assigned onboarding experiment variant ("baseline", "free_inference_1", or future variants). */
@@ -80,6 +89,8 @@ export interface CloudTrialInferenceStatus {
   spentUsdCents: number;
   remainingUsdCents: number;
   defaultModel: string;
+  /** Optional plugin-supplied migration target model options per AI provider. */
+  migrationTargetModels?: TrialMigrationModelOption[];
   /** Whether the requesting user has permission to migrate all trial agents in this company. */
   canMigrate: boolean;
   /** Non-terminated agents in this company currently configured to use Cloud starter inference. */
@@ -187,6 +198,36 @@ export function parseCloudTrialMigrationTargetsEnv(
   } catch {
     return {};
   }
+}
+
+/**
+ * Converts plugin-supplied `migrationTargetModels` into per-provider
+ * `CloudTrialMigrationTargetOverrides` recognized by
+ * `defaultMigrationTargetForProvider`. First valid entry per provider wins.
+ */
+export function migrationTargetOverridesFromOptions(
+  options?: readonly TrialMigrationModelOption[] | null,
+): CloudTrialMigrationTargetOverrides {
+  if (!options || options.length === 0) return {};
+  const knownProviders = new Set<string>(AI_PROVIDERS);
+  const result: CloudTrialMigrationTargetOverrides = {};
+  for (const option of options) {
+    const provider = option.provider?.trim();
+    const model = option.model?.trim();
+    if (!provider || !model || !knownProviders.has(provider)) continue;
+    const aiProvider = provider as AiProvider;
+    if (result[aiProvider]) continue;
+    const adapterType = option.adapterType?.trim();
+    const runnerProvider = option.runnerProvider?.trim();
+    const acpxAgent = option.acpxAgent?.trim();
+    result[aiProvider] = {
+      model,
+      ...(adapterType ? { adapterType } : {}),
+      ...(runnerProvider ? { runnerProvider } : {}),
+      ...(acpxAgent ? { acpxAgent } : {}),
+    };
+  }
+  return result;
 }
 
 /**

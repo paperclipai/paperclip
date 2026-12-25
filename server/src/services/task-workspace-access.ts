@@ -245,7 +245,20 @@ export async function assertTaskWorkspaceExecutionAccess(
     ]);
 
     const [issueDecision, ...projectDecisions] = decisions;
-    if (!issueDecision?.allowed) throw forbidden(issueDecision?.explanation ?? "Access denied");
+    if (!issueDecision?.allowed) {
+      if (issueDecision?.reason === "deny_low_trust_boundary") {
+        throw forbidden(issueDecision.explanation, { code: "low_trust_boundary_mismatch" });
+      }
+      if (issueDecision?.reason === "deny_policy_restricted") {
+        // Match authorization's issue:read inputs (no workspaceSourceProject) so a
+        // boundary on an external workspace source does not mask a missing-scope denial.
+        const issueTrust = resolveCoreTrustPreset({ companyId, agent, issue: task,
+          project: selectedProjects.find(project => project.id === task.projectId),
+          run: run ? { companyId: run.companyId, executionPolicy: run.contextSnapshot?.executionPolicy } : null });
+        if (issueTrust.kind === "denied") throw forbidden(issueTrust.detail, { code: issueTrust.reason });
+      }
+      throw forbidden(issueDecision?.explanation ?? "Access denied");
+    }
     const selection = task.workspaceSelection?.selection;
     const pending = task.workspacePendingSelection;
     const pendingSelection = pending?.expectedBindingRevision === task.workspaceBindingRevision ? pending.intent.selection : undefined;

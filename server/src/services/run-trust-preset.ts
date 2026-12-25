@@ -3,6 +3,8 @@ import { heartbeatRuns, type Db } from "@paperclipai/db";
 import { conflict } from "../errors.js";
 import { withHumanDirectedWork } from "./human-directed-work.js";
 import {
+  isAgentLowTrustPreset,
+  loadTeamDerivedLowTrustBoundary,
   resolveCoreTrustPreset,
   type ResolveCoreTrustPresetInput,
 } from "./trust-preset-resolver.js";
@@ -38,8 +40,18 @@ export async function resolveAndRetainRunTrustPreset(
     // Use the durable run policy, not a caller's possibly stale launch snapshot.
     // Resuming or editing a live policy may tighten this boundary, never erase it.
     const existingPolicy = run.contextSnapshot?.executionPolicy;
+    const teamBoundary =
+      input.teamBoundary !== undefined
+        ? input.teamBoundary
+        : isAgentLowTrustPreset(input.companyId, input.agent?.permissions)
+          ? await loadTeamDerivedLowTrustBoundary(tx, {
+              companyId: input.companyId,
+              agentId: input.agentId,
+            })
+          : null;
     const trustPreset = resolveCoreTrustPreset({
       ...input,
+      teamBoundary,
       run: { companyId: input.companyId, executionPolicy: existingPolicy },
     });
     if (trustPreset.kind !== "low_trust_review") {

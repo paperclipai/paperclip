@@ -162,6 +162,7 @@ describe("plugin Runner provider environment credentials", () => {
     ["opencode", { GROQ_API_KEY: "fixture-groq" }],
     ["opencode", { OPENCODE_API_KEY: "fixture-opencode" }],
     ["opencode", { PAPERCLIP_AI_PROVIDER_URL: "https://gateway.example.test/v1", PAPERCLIP_AI_PROVIDER_KEY: "fixture-gateway" }],
+    ["opencode", { PAPERCLIP_AI_PROXY_BASE_URL: "https://stack.example.test/api/internal/cloud-inference/v1", PAPERCLIP_AI_PROXY_TOKEN: "pctrial_fixture" }],
     ["opencode", { PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1", PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_fixture" }],
   ] as const)("transfers only the selected %s variables", async (provider, environment) => {
     const transfer = await preparePluginRunnerCredentials({ provider, identity: "revision", accountIdentity: "account",
@@ -205,6 +206,9 @@ describe("plugin Runner provider environment credentials", () => {
     ["opencode", { PAPERCLIP_AI_PROVIDER_KEY: "fixture-gateway" }],
     ["opencode", { OPENROUTER_API_KEY: "fixture-openrouter", PAPERCLIP_AI_PROVIDER_URL: "https://gateway.example.test/v1", PAPERCLIP_AI_PROVIDER_KEY: "fixture-gateway" }],
     ["opencode", { GEMINI_API_KEY: "fixture-gemini", OPENAI_API_KEY: "fixture-openai" }],
+    ["opencode", { PAPERCLIP_AI_PROXY_BASE_URL: "https://stack.example.test/api/internal/cloud-inference/v1" }],
+    ["opencode", { PAPERCLIP_AI_PROXY_TOKEN: "pctrial_fixture" }],
+    ["opencode", { PAPERCLIP_AI_PROXY_BASE_URL: "https://a.example.test/v1", PAPERCLIP_AI_PROXY_TOKEN: "pctrial_a", PAPERCLIP_OPENROUTER_PROXY_URL: "https://b.example.test/v1", PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_a" }],
     ["opencode", { PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1" }],
     ["opencode", { PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_fixture" }],
     ["opencode", { OPENROUTER_API_KEY: "fixture-openrouter", PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1", PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_fixture" }],
@@ -236,6 +240,51 @@ describe("plugin Runner provider environment credentials", () => {
       },
     });
     expect(transfer.writeback).toBeUndefined();
+  });
+  it("supports vendor-neutral PAPERCLIP_AI_PROXY_* standalone and preserves legacy wire shape when dual-emitted", async () => {
+    const genericOnly = await preparePluginRunnerCredentials({
+      provider: "opencode",
+      environment: {
+        ...blanks,
+        OPENROUTER_API_KEY: "",
+        PAPERCLIP_AI_PROXY_BASE_URL: "https://stack.example.test/api/internal/cloud-inference/v1",
+        PAPERCLIP_AI_PROXY_TOKEN: "pctrial_generic_token",
+      },
+    });
+    expect(genericOnly).toEqual({
+      accountIdentity: "cloud-trial",
+      credential: {
+        type: "provider-env",
+        provider: "opencode",
+        environment: {
+          PAPERCLIP_AI_PROXY_BASE_URL: "https://stack.example.test/api/internal/cloud-inference/v1",
+          PAPERCLIP_AI_PROXY_TOKEN: "pctrial_generic_token",
+        },
+      },
+    });
+
+    const dualEmit = await preparePluginRunnerCredentials({
+      provider: "opencode",
+      environment: {
+        ...blanks,
+        OPENROUTER_API_KEY: "",
+        PAPERCLIP_AI_PROXY_BASE_URL: "https://stack.example.test/api/internal/cloud-inference/v1",
+        PAPERCLIP_AI_PROXY_TOKEN: "pctrial_dual_token",
+        PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1",
+        PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_dual_token",
+      },
+    });
+    expect(dualEmit).toEqual({
+      accountIdentity: "cloud-trial",
+      credential: {
+        type: "provider-env",
+        provider: "opencode",
+        environment: {
+          PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1",
+          PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_dual_token",
+        },
+      },
+    });
   });
 });
 

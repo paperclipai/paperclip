@@ -3,6 +3,7 @@ import { AnimatePresence, MotionConfig, motion, useIsPresent, useReducedMotion }
 import { CARD_ENTER, CARD_EXIT } from "../onboarding/onboarding-motion";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  supportsYouComInference,
   aiConnectionBindingSchema,
   isAiConnectionCompatible,
   type AiRuntimeConnectionBinding,
@@ -20,7 +21,6 @@ import { AiConnectionSelect } from "./AiConnectionSelect";
 import { AiProviderSetup } from "./AiProviderSetup";
 import { AiConnectionCredentialStep } from "./AiConnectionCredentialStep";
 import { AiConnectionLegacyNotice } from "./AiConnectionManagement";
-import { isAiConnectionCompatibleForSelection } from "./model";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -92,6 +92,7 @@ export function AiConnectionField({
   legacy = false,
   readOnly = false,
   preferAdvanced = false,
+  pluginRunner = false,
   routerAdapterType,
   onUseHarnessAuth,
 }: {
@@ -106,9 +107,11 @@ export function AiConnectionField({
   legacy?: boolean;
   readOnly?: boolean;
   preferAdvanced?: boolean;
+  pluginRunner?: boolean;
   routerAdapterType?: string;
   onUseHarnessAuth?: () => void;
 }) {
+  const allowYouCom = supportsYouComInference(adapterType, pluginRunner);
   const multiProviderHarness = adapterType === "pi_local" || adapterType === "opencode_local";
   const supportedMultiProviders = adapterType === "opencode_local"
     ? ["anthropic", "openai", "google", "openrouter", "xai"]
@@ -183,12 +186,6 @@ export function AiConnectionField({
     );
   return (
     <div className="space-y-4">
-      {value && value.mode !== "router" && !isAiConnectionCompatibleForSelection(value, adapterType, model) && (
-        <p role="alert" className="text-sm text-destructive">
-          This connection does not support the current harness and model. Choose
-          a compatible connection before saving.
-        </p>
-      )}
       {(compatiblePools.length > 0 || value?.mode === "router") && <label className="block space-y-1 text-sm">
         AI connection
         <select className={cn("block w-full rounded-md border bg-background px-3 py-2", ANALYTICS_MASK_CLASS)} disabled={readOnly} value={value?.mode === "router" ? value.connectionId : ""} onChange={event => {
@@ -202,6 +199,7 @@ export function AiConnectionField({
         {value?.mode === "router" && <span className="text-muted-foreground">New tasks rotate. Existing tasks keep their account.</span>}
       </label>}
       {value?.mode !== "router" && <AiConnectionSelect
+        allowYouCom={allowYouCom}
         adapterType={adapterType}
         model={model}
         onUseHarnessAuth={onUseHarnessAuth}
@@ -236,6 +234,7 @@ export function AiConnectionField({
             providerGrid
             hideProviderHeading
             companyId={companyId} agentId={agentId} environmentId={environmentId}
+            allowYouCom={allowYouCom}
             advancedOnly={preferAdvanced}
             initialProtocol={adapterType === "claude_local" ? "messages" : adapterType === "codex_local" ? "responses" : "chat"}
             onCancel={() => preferAdvanced ? closeConnection() : showSetup(false)}

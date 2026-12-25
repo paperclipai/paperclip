@@ -1,7 +1,7 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import type { ReactNode } from "react";
-import { kit as hybrid } from "@/artifact-directions/directions/d4-hybrid";
-import { LAB_KINDS, type LabArtifact, type LabKind } from "@/artifact-directions/kit";
+import { kit as hybrid } from "../../support/artifact-directions/directions/d4-hybrid";
+import { LAB_KINDS, type LabArtifact, type LabKind } from "../../support/artifact-directions/kit";
 import {
   GROUPS,
   KIND_SPECIMENS,
@@ -9,14 +9,14 @@ import {
   PANEL_ARTIFACTS,
   THREAD_ATTACHMENTS,
   THREAD_WORK_PRODUCTS,
-} from "@/artifact-directions/fixtures";
-import { KindsSheet } from "@/artifact-directions/frames/KindsSheet";
-import { TASK_DETAIL_PANE_WIDTH } from "@/artifact-directions/frames/PanelFrame";
-import { Slot } from "@/artifact-directions/frames/Slot";
-import { SurfaceView } from "@/artifact-directions/frames/SurfaceView";
+} from "../../support/artifact-directions/fixtures";
+import { KindsSheet } from "../../support/artifact-directions/frames/KindsSheet";
+import { TASK_DETAIL_PANE_WIDTH } from "../../support/artifact-directions/frames/PanelFrame";
+import { Slot } from "../../support/artifact-directions/frames/Slot";
+import { SurfaceView } from "../../support/artifact-directions/frames/SurfaceView";
 
 /**
- * 4 · Hybrid from the artifact-directions lab (`ui/src/artifact-directions`):
+ * 4 · Hybrid from the artifact-directions lab (`ui/storybook/support/artifact-directions`):
  * Tint's containers, folders, filter bar and colour with Tactile's white
  * typeset paper. The surface stories render the kit inside the lab's static
  * mocks of the real chrome, exactly as the lab page does; the slot stories

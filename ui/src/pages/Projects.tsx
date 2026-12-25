@@ -73,7 +73,7 @@ function sortProjects(projects: Project[], sortField: ProjectSortField, sortDir:
 export function Projects() {
   const { selectedCompanyId } = useCompany();
   const workspace = useCoordinatorWorkspaceEnabled();
-  const pins = usePinnedNavigation(workspace.enabled && workspace.loaded ? workspace.userId : null);
+  const pins = usePinnedNavigation(selectedCompanyId, workspace.enabled && workspace.loaded ? workspace.userId : null);
   const { openNewProject } = useDialogActions();
   const { setBreadcrumbs } = useBreadcrumbs();
   const [query, setQuery] = useState("");

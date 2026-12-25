@@ -46,6 +46,68 @@ export type {
   OAuthBrokerErrorData,
 } from "./oauth-broker.js";
 export { oauthBrokerErrorData } from "./oauth-broker.js";
+import type {
+  McpBrokerIdentityParams,
+  McpBrokerIdentityResult,
+  McpBrokerSyncClientMirrorParams,
+  McpBrokerSyncClientMirrorResult,
+  McpBrokerSyncRevocationIndexParams,
+  McpBrokerSyncRevocationIndexResult,
+  McpBrokerVerifySubscriptionAuthorityParams,
+  McpBrokerVerifySubscriptionAuthorityResult,
+} from "./mcp-broker.js";
+export type {
+  McpBrokerIdentityParams,
+  McpBrokerIdentityResult,
+  McpBrokerSyncClientMirrorParams,
+  McpBrokerSyncClientMirrorResult,
+  McpBrokerSyncRevocationIndexParams,
+  McpBrokerSyncRevocationIndexResult,
+  McpBrokerVerifySubscriptionAuthorityParams,
+  McpBrokerVerifySubscriptionAuthorityResult,
+  McpBrokerErrorData,
+} from "./mcp-broker.js";
+export { mcpBrokerErrorData } from "./mcp-broker.js";
+import type {
+  TrialMigrationModelOption,
+  TrialInferenceGetStatusParams,
+  TrialInferenceStatusResult,
+  TrialInferenceResolveCredentialsParams,
+  TrialInferenceCredentialsResult,
+  TrialInferenceMarkExhaustedParams,
+  TrialInferenceOnAgentsMigratedParams,
+  TrialInferenceAckResult,
+} from "./trial-inference.js";
+export type {
+  TrialMigrationModelOption,
+  TrialInferenceGetStatusParams,
+  TrialInferenceStatusResult,
+  TrialInferenceResolveCredentialsParams,
+  TrialInferenceCredentialsResult,
+  TrialInferenceMarkExhaustedParams,
+  TrialInferenceOnAgentsMigratedParams,
+  TrialInferenceAckResult,
+} from "./trial-inference.js";
+import type {
+  InspectionAuthorityAuditContext,
+  InspectionAuthorizeReadParams,
+  InspectionAuthorizeReadResult,
+  InspectionLivenessTarget,
+  InspectionAuthorizeLivenessParams,
+  InspectionAuthorizeLivenessResult,
+  InspectionFormatResponseParams,
+  InspectionFormatResponseResult,
+} from "./inspection-authority.js";
+export type {
+  InspectionAuthorityAuditContext,
+  InspectionAuthorizeReadParams,
+  InspectionAuthorizeReadResult,
+  InspectionLivenessTarget,
+  InspectionAuthorizeLivenessParams,
+  InspectionAuthorizeLivenessResult,
+  InspectionFormatResponseParams,
+  InspectionFormatResponseResult,
+} from "./inspection-authority.js";
 /**
  * JSON-RPC 2.0 message types and protocol helpers for the host ↔ worker IPC
  * channel.
@@ -1859,6 +1921,66 @@ export interface HostToWorkerMethods {
     params: PluginChannelBrokerOperationParams,
     result: unknown,
   ];
+  /** Read MCP broker instance identity and credential generation via an operator-trusted `mcp.broker.provide` plugin. */
+  getMcpBrokerIdentity: [
+    params: McpBrokerIdentityParams,
+    result: McpBrokerIdentityResult,
+  ];
+  /** Publish an MCP client mirror page via an operator-trusted `mcp.broker.provide` plugin. Sensitive: never log. */
+  syncMcpClientMirror: [
+    params: McpBrokerSyncClientMirrorParams,
+    result: McpBrokerSyncClientMirrorResult,
+  ];
+  /** Publish an MCP revocation index page via an operator-trusted `mcp.broker.provide` plugin. Sensitive: never log. */
+  syncMcpRevocationIndex: [
+    params: McpBrokerSyncRevocationIndexParams,
+    result: McpBrokerSyncRevocationIndexResult,
+  ];
+  /** Verify a hosted MCP subscription authority proof via an operator-trusted `mcp.broker.provide` plugin. Sensitive: never log. */
+  verifyMcpSubscriptionAuthority: [
+    params: McpBrokerVerifySubscriptionAuthorityParams,
+    result: McpBrokerVerifySubscriptionAuthorityResult,
+  ];
+  /** Read managed trial inference status for a company via an operator-trusted `ai.trial.provide` plugin. */
+  getTrialInferenceStatus: [
+    params: TrialInferenceGetStatusParams,
+    result: TrialInferenceStatusResult | null,
+  ];
+  /** Resolve managed trial inference upstream credentials via an operator-trusted `ai.trial.provide` plugin. Sensitive: never log. */
+  resolveTrialInferenceCredentials: [
+    params: TrialInferenceResolveCredentialsParams,
+    result: TrialInferenceCredentialsResult | null,
+  ];
+  /** Notify an operator-trusted `ai.trial.provide` plugin that trial inference has been exhausted. */
+  markTrialInferenceExhausted: [
+    params: TrialInferenceMarkExhaustedParams,
+    result: TrialInferenceAckResult,
+  ];
+  /** Notify an operator-trusted `ai.trial.provide` plugin that trial agents have been migrated off starter inference. */
+  notifyTrialAgentsMigrated: [
+    params: TrialInferenceOnAgentsMigratedParams,
+    result: TrialInferenceAckResult,
+  ];
+  /** Authorize an incoming read-only inspection query via an operator-trusted `inspection.authority.provide` plugin. Sensitive: never log. */
+  authorizeInspectionRead: [
+    params: InspectionAuthorizeReadParams,
+    result: InspectionAuthorizeReadResult,
+  ];
+  /** Authorize an incoming run-liveness query via an operator-trusted `inspection.authority.provide` plugin. Sensitive: never log. */
+  authorizeInspectionLiveness: [
+    params: InspectionAuthorizeLivenessParams,
+    result: InspectionAuthorizeLivenessResult,
+  ];
+  /** Optionally format an already-redacted, bounded read-only inspection response via an operator-trusted `inspection.authority.provide` plugin. */
+  formatInspectionResponse: [
+    params: InspectionFormatResponseParams,
+    result: InspectionFormatResponseResult | null,
+  ];
+  /** Evaluate a team management or access-grant policy hook via a `teams.policy.provide` plugin. */
+  "teams.policy.evaluate": [
+    params: Record<string, unknown>,
+    result: { allowed?: boolean; reason?: string; code?: string } | null,
+  ];
 }
 
 /** Union of all host→worker method names. */
@@ -1935,6 +2057,18 @@ const optionalWorkerMethods = [
   "leaseBrokerEvents",
   "acknowledgeBrokerEvents",
   "runChannelBrokerOperation",
+  "getMcpBrokerIdentity",
+  "syncMcpClientMirror",
+  "syncMcpRevocationIndex",
+  "verifyMcpSubscriptionAuthority",
+  "getTrialInferenceStatus",
+  "resolveTrialInferenceCredentials",
+  "markTrialInferenceExhausted",
+  "notifyTrialAgentsMigrated",
+  "authorizeInspectionRead",
+  "authorizeInspectionLiveness",
+  "formatInspectionResponse",
+  "teams.policy.evaluate",
 ] as const;
 
 // Classify every RPC exactly once while keeping the public arrays usable with any method name.

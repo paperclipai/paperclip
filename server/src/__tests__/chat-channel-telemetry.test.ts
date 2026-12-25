@@ -25,15 +25,16 @@ vi.mock("../telemetry.js", () => ({
               .slice(0, 16),
         }
       : null,
-  trackCloudPostHogEvent: (
+  emitServerTelemetryPluginEvent: (
     event: string,
     properties?: Record<string, unknown>,
     context?: { userId?: string | null; companyId?: string | null },
   ) => {
     if (shouldThrow.value) {
-      throw new Error("simulated PostHog failure");
+      throw new Error("simulated telemetry failure");
     }
     cloudEvents.push({ event, properties, context });
+    return Promise.resolve("accepted" as const);
   },
 }));
 
@@ -49,7 +50,6 @@ import {
   resolveChatChannelSetupMethod,
   type ChatChannelTelemetryEndpoint,
 } from "../services/chat-channels/telemetry.js";
-import { buildCloudDirectEvent } from "../services/posthog-direct/event-shape.js";
 
 function makeEndpoint(
   overrides: Partial<ChatChannelTelemetryEndpoint> = {},
@@ -311,22 +311,6 @@ describe("chat channel PostHog telemetry", () => {
       expect(emitted.properties?.issue_id).toBe("issue-email-1");
       expect(JSON.stringify(emitted)).not.toContain("alice.customer");
       expect(JSON.stringify(emitted)).not.toContain("acme.example.com");
-
-      // Verify PostHog direct event sets workspace distinct_id and disables person profile
-      const direct = buildCloudDirectEvent(
-        {
-          event: emitted.event,
-          occurredAt: "2026-12-10T20:00:00.000Z",
-          properties: emitted.properties,
-        },
-        { companyId: emitted.context?.companyId ?? undefined },
-        { stackId: "stack-1", environment: "production" },
-      );
-      expect(direct.distinct_id).toBe("workspace:stack-1");
-      expect(direct.properties.$process_person_profile).toBe(false);
-      expect(direct.properties.company_id).toBe("company-1");
-      expect(direct.properties.provider).toBe("agentmail");
-      expect(direct.properties.issue_id).toBe("issue-email-1");
     });
 
     it("emits outbound messages for GitHub and generic future providers", () => {

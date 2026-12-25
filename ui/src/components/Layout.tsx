@@ -1,4 +1,4 @@
-import { uiStyle } from "@/lib/ui-refresh";
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { CoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
 import { CoordinatorChatReferencesProvider } from "./coordinator/CoordinatorChatReferences";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
@@ -6,6 +6,7 @@ import { useBrowserTimeZoneSync } from "@/hooks/useBrowserTimeZoneSync";
 import { useDesignSandbox } from "@/context/DesignSandboxContext";
 import { BoardDialogs } from "./BoardDialogs";
 import { CloudTrialGate } from "./CloudTrialGate";
+import { AiProviderConnectHostDialog } from "./ai-connections/AiProviderConnectHostDialog";
 import { ChatSetupSidebarProvider } from "@/context/ChatSetupSidebarContext";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { ArrowLeft } from "lucide-react";
@@ -319,23 +320,23 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   const hasSecondarySidebar = secondarySidebar != null;
   const mobileContextualNav = !isMobile ? null : isCompanySettingsRoute ? (
     <div className="border-b border-border px-4 pb-3">
-      <Suspense fallback={null}>
+      <Suspense fallback={<div aria-hidden="true" data-testid="mobile-contextual-nav-skeleton" className="h-9" />}>
         <CompanySettingsNav />
       </Suspense>
     </div>
   ) : isAgentChatRoute ? (
     <AgentConversationsSidebar mobileSwitcher />
   ) : shellRoute.builtInContextualSurface === "agent" && agentId ? (
-    <Suspense fallback={null}>
+    <Suspense fallback={<div aria-hidden="true" data-testid="mobile-contextual-nav-skeleton" className="h-11 border-b border-border bg-background" />}>
       <AgentContextualMobileNav agentRef={agentId} />
     </Suspense>
   ) : appDetailApplicationId ? (
-    <Suspense fallback={null}>
+    <Suspense fallback={<div aria-hidden="true" data-testid="mobile-contextual-nav-skeleton" className="h-11 border-b border-border bg-background" />}>
       <AppDetailMobileNav kind="application" applicationId={appDetailApplicationId} />
     </Suspense>
   ) : appsRouteHasRail(companyPathSegments, showAppsDeveloperTabs)
     && appsRouteHasMobileNav(location.pathname, showAppsDeveloperTabs) ? (
-    <Suspense fallback={null}>
+    <Suspense fallback={<div aria-hidden="true" data-testid="mobile-contextual-nav-skeleton" className="h-11 border-b border-border bg-background" />}>
       <AppsMobileNav />
     </Suspense>
   ) : null;
@@ -584,6 +585,19 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     main.addEventListener("scroll", recordScroll, { passive: true });
     return () => main.removeEventListener("scroll", recordScroll);
   }, []);
+
+  const taskPage = !isMobile && uiRefresh && streamlinedUiEnabled && companyPathSegments[0] === "issues"
+    ? (isTaskDetailRoute ? "detail" : "list")
+    : null;
+  const previousTaskPage = useRef(taskPage);
+  useLayoutEffect(() => {
+    const previous = previousTaskPage.current;
+    previousTaskPage.current = taskPage;
+    const main = mainContentRef.current;
+    if (!main || !previous || !taskPage || previous === taskPage) return;
+    main.dataset.taskTransition = taskPage === "detail" ? "open" : "return";
+    return () => { delete main.dataset.taskTransition; };
+  }, [taskPage, location.pathname]);
 
   useLayoutEffect(() => {
     const main = mainContentRef.current;
@@ -843,6 +857,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
       <DeferredCommandPalette />
       <BoardDialogs />
       <CloudTrialGate />
+      <AiProviderConnectHostDialog />
       {shortcutsOpen ? (
         <Suspense fallback={null}>
           <KeyboardShortcutsCheatsheet

@@ -683,3 +683,45 @@ it("materializes multi-file assets concurrently with bounded concurrency, read-o
   failSpy.mockRestore();
   expect(await readdir(stagingParent)).toEqual([]);
 });
+
+it("repairs cached instruction bundles when entry bytes change or a sibling file is deleted on disk", async () => {
+  serviceMocks.exportFiles.mockResolvedValue({
+    entryFile: "AGENTS.md",
+    files: {
+      "AGENTS.md": "# Primary instructions\n",
+      "NOTES.md": "# Sibling notes\n",
+    },
+  });
+  const input = {
+    db: {} as Db,
+    agent: { id: "agent-repair-test", companyId: "company-1", name: "RepairAgent", adapterConfig: {} },
+    runId: "instruction-cache-repair",
+    runtimeConfig: {},
+    runtimeSkillEntries: [],
+  };
+
+  const initial = await buildNativeRuntimeContext(input);
+  const rootPath = initial.instructions.bundle.rootPath;
+  const entryPath = path.join(rootPath, "AGENTS.md");
+  const siblingPath = path.join(rootPath, "NOTES.md");
+
+  // Tamper with cached entry file bytes: the instruction cache must detect and repair it.
+  await chmod(rootPath, 0o700);
+  await chmod(entryPath, 0o600);
+  await writeFile(entryPath, "# CORRUPTED ENTRY BYTES\n");
+  await chmod(entryPath, 0o444);
+  await chmod(rootPath, 0o555);
+
+  const repairedEntry = await buildNativeRuntimeContext(input);
+  expect(repairedEntry.instructions.bundle.digest).toBe(initial.instructions.bundle.digest);
+  expect(await readFile(entryPath, "utf8")).toBe("# Primary instructions\n");
+
+  // Delete a sibling file from the cached multi-file bundle: must detect and restore it.
+  await chmod(rootPath, 0o700);
+  await rm(siblingPath, { force: true });
+  await chmod(rootPath, 0o555);
+
+  const repairedSibling = await buildNativeRuntimeContext(input);
+  expect(repairedSibling.instructions.bundle.digest).toBe(initial.instructions.bundle.digest);
+  expect(await readFile(siblingPath, "utf8")).toBe("# Sibling notes\n");
+});

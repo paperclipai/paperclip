@@ -1,3 +1,4 @@
+import { RENDERED_TASK_MARKDOWN_KEYS } from "./task-markdown-context.js";
 export const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
 export const WAKE_COMMENT_IDS_KEY = "wakeCommentIds";
 /** The external chat conversation a wake answers. An issue can have several
@@ -87,10 +88,7 @@ export function withQueuedCommentIdsInRunContext(
   // mutation must force them to be rebuilt from the canonical comment ids.
   delete context.paperclipWake;
   delete context.paperclipWakeComment;
-  delete context.paperclipTaskMarkdown;
-  delete context.paperclipTaskMarkdownCompact;
-  delete context.paperclipTaskMarkdownAssignment;
-  delete context.paperclipTaskMarkdownAssignmentCompact;
+  for (const key of RENDERED_TASK_MARKDOWN_KEYS) delete context[key];
   delete context.paperclipTurnContext;
   return context;
 }

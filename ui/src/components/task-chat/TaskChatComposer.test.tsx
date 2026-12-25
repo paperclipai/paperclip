@@ -16,11 +16,13 @@ import { ComposerAddMenu } from "./ComposerAddMenu";
 import { QuestionForm } from "./QuestionForm";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Agent, HeartbeatRun, IssueAssigneeAdapterOverrides, IssueWorkMode } from "@paperclipai/shared";
+import { issuesApi } from "@/api/issues";
 import { agentsApi } from "@/api/agents";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { DRAFT_DEBOUNCE_MS } from "../../lib/composer-draft";
+import { clearCachedComposerModels } from "../../lib/composer-model-cache";
 import { getRecentAssigneeSelectionIds, trackRecentAssignee, trackRecentAssigneeUser } from "../../lib/recent-assignees";
 import {
   loadDraftAttachments,
@@ -302,7 +304,6 @@ async function placeCaretAtEnd() {
   flushSync(() => {
     document.dispatchEvent(new Event("selectionchange"));
   });
-  // Mention detection defers via requestAnimationFrame after input events.
   await flushAsync();
   await flushAsync();
 }
@@ -2013,6 +2014,66 @@ beforeEach(() => {
     expect(onAttachImage).toHaveBeenCalledWith(image);
   });
 
+  it.each([
+    { text: "@pap-42", conversationMode: false },
+    { text: "@older task", conversationMode: true },
+  ])("finds $text outside the recent tasks and inserts it before sending", async ({ text, conversationMode }) => {
+    const search = vi.spyOn(issuesApi, "listCompact").mockResolvedValue([
+      { id: "old", identifier: "PAP-42", title: "Older task" },
+      { id: "current", identifier: "PAP-420", title: "Older task discussion" },
+      { id: "other", identifier: "PAP-421", title: "Older task followup" },
+      { id: "unrelated", identifier: "PAP-3", title: "Only matches a comment" },
+    ] as Awaited<ReturnType<typeof issuesApi.listCompact>>);
+    try {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      renderComposer({
+        onAdd,
+        companyId: "company-1",
+        currentIssueId: "current",
+        conversationMode,
+        workMode: "standard",
+        mentions: [
+          { id: "issue:other", name: "PAP-421 Older task followup", kind: "issue", issueId: "other", issueIdentifier: "PAP-421" },
+        ],
+      });
+      typeText(text);
+      await placeCaretAtEnd();
+      if (text === "@pap-42") {
+        // Neither shortcut should accept a prefix, indent, or send while loading.
+        for (const key of ["Tab", "Enter"]) {
+          const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+          flushSync(() => editable().dispatchEvent(event));
+          expect(event.defaultPrevented).toBe(true);
+        }
+        expect(editable().textContent).toBe(text);
+        expect(onAdd).not.toHaveBeenCalled();
+      }
+      await vi.waitFor(() => expect(document.querySelector('[data-testid="mention-autocomplete-menu"]')
+        ?.querySelectorAll("button")).toHaveLength(2));
+      expect(search).toHaveBeenCalledWith(
+        "company-1",
+        expect.objectContaining({ q: text.slice(1), projection: "index" }),
+        { signal: expect.any(AbortSignal) },
+      );
+      const menu = document.querySelector('[data-testid="mention-autocomplete-menu"]')!;
+      // A menu opening under a stationary pointer must not change Enter's target.
+      await act(() => {
+        autocompleteOption("PAP-421").dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      });
+      expect(menu.textContent).not.toContain("PAP-420");
+      expect(menu.textContent).not.toContain("PAP-3");
+      pressKey("Enter");
+      await flushAsync();
+      expect(onAdd).not.toHaveBeenCalled();
+      expect(editable().textContent).toBe("[PAP-42](/issues/PAP-42) ");
+      pressKey("Enter");
+      await flushAsync();
+      expect(onAdd).toHaveBeenCalledWith("[PAP-42](/issues/PAP-42)", undefined, undefined, undefined, expect.any(String));
+    } finally {
+      search.mockRestore();
+    }
+  });
+
   it("inserts an @-mention from the autocomplete menu and posts it", async () => {
     const onAdd = vi.fn().mockResolvedValue(undefined);
     renderComposer({
@@ -3002,6 +3063,7 @@ beforeEach(() => {
     const resetCatalog = () => {
       render(<></>);
       client.clear();
+      clearCachedComposerModels("task-company");
       client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     };
     const waitForEffort = () => vi.waitFor(async () => {

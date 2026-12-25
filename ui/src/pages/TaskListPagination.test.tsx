@@ -214,17 +214,17 @@ function seedInboxQueries(streamlined: boolean) {
 }
 
 it.each([
-  { streamlined: false, tab: "mine" }, { streamlined: true, tab: "mine" },
-  { streamlined: false, tab: "recent" }, { streamlined: true, tab: "recent" },
-  { streamlined: true, tab: "unread" },
-] as const)("loads later task pages through the real Inbox (%j)", async ({ streamlined, tab }) => {
-  route.streamlined = streamlined;
+  { tab: "mine" },
+  { tab: "recent" },
+  { tab: "unread" },
+] as const)("loads later task pages through the real Inbox (%j)", async ({ tab }) => {
+  route.streamlined = true;
   route.pathname = `/inbox/${tab}`;
-  const pageSize = streamlined ? 100 : 500;
+  const pageSize = 100;
   const tasks = Array.from({ length: pageSize + 3 }, (_, index) => createIssue({
     id: `task-${index}`, companyId: "company-1", title: `Task ${index}`, parentId: null,
   }));
-  seedInboxQueries(streamlined);
+  seedInboxQueries(true);
   api.inboxMine.mockResolvedValue({ userId: "user-1", issues: tasks.slice(0, pageSize), contextIssues: [], failureRuns: [], failureIssueIds: [] });
   api.compact.mockImplementation(async (_company, filters) => filters.touchedByUserId
     ? tasks.slice(filters.offset ?? 0, (filters.offset ?? 0) + filters.limit) : []);
@@ -238,7 +238,7 @@ it.each([
   expect(laterPage).toMatchObject({ touchedByUserId: "me", offset: pageSize, limit: pageSize });
   expect(laterPage.inboxArchivedByUserId).toBe(tab === "mine" ? "me" : undefined);
   expect(laterPage.unreadForUserId).toBe(tab === "unread" ? "me" : undefined);
-  if (!streamlined || tab !== "mine") {
+  if (tab !== "mine") {
     const firstPage = api.compact.mock.calls.find(([, filters]) => filters.touchedByUserId && filters.inboxArchivedByUserId === laterPage.inboxArchivedByUserId && (filters.offset ?? 0) === 0)?.[1];
     expect({ ...firstPage, offset: pageSize }).toEqual(laterPage);
   }

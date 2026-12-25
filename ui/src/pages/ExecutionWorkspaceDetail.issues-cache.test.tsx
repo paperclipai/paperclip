@@ -118,9 +118,6 @@ vi.mock("@/plugins/slots", () => ({
   usePluginSlots: () => ({ slots: state.pluginSlots, isLoading: state.pluginSlotsLoading, errorMessage: null }),
 }));
 
-vi.mock("../components/SummarySlotCard", () => ({
-  SummarySlotCard: () => null,
-}));
 
 vi.mock("../components/ExecutionWorkspaceCloseDialog", () => ({
   ExecutionWorkspaceCloseDialog: () => null,

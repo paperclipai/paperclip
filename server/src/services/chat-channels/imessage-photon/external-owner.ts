@@ -9,7 +9,7 @@ import type { LiveEvent } from "@photon-ai/advanced-imessage";
 import { PhotonState } from "../../photon/state.js";
 import { writePhotonCheckpoint } from "../../photon/receiver.js";
 import type { ResolvedPhotonChatConfig } from "../../chat-sdk-runtime.js";
-import { MAX_ATTACHMENT_BYTES } from "../../../attachment-types.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES } from "../../../attachment-types.js";
 import { PHOTON_EXTERNAL_STATE, type PhotonExternalStore, type PhotonExternalLease } from "./external-store.js";
 import { assertPhotonExternalBinding, photonExternalBindingSchema, photonHash, readPhotonExternalState,
   parsePhotonExternalDelivery, type PhotonExternalBinding, type PhotonExternalIdentity, type PhotonExternalState, type PhotonResourceDescriptor } from "./external-contract.js";
@@ -152,7 +152,7 @@ export function createPhotonExternalOwner(options: { store: PhotonExternalStore;
       connectionId: identity.connectionId, runtimeGeneration: identity.runtimeGeneration, projectId: config.credentials.projectId,
       lineId: config.credentials.lineId, phoneNumber: config.credentials.phoneNumber, allocation: config.credentials.allocation ?? "dedicated",
       credentialFingerprint: fingerprint, bindingId: `photon-receiver:${photonHash([instance.instanceId, identity.companyId, identity.endpointId, identity.connectionId, identity.runtimeGeneration, fingerprint])}`,
-      intakeAfter: new Date(config.intakeAfter).toISOString(), maxFrameBytes: MAX_ATTACHMENT_BYTES + 1024 * 1024 });
+      intakeAfter: new Date(config.intakeAfter).toISOString(), maxFrameBytes: MAX_BUFFERED_ATTACHMENT_BYTES + 1024 * 1024 });
   }
   async function prepare(input: PhotonExternalHandoffInput): Promise<PhotonExternalState> {
     const { identity, lease } = input, binding = bindingFor(identity, input.config);

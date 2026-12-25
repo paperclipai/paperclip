@@ -33,6 +33,7 @@ import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { useLocation, useNavigate, useSearchParams } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { DatabaseShareDialog } from "@/components/records/DatabaseShareDialog";
+import { ExportDatabaseDialog } from "@/components/records/ExportDatabaseDialog";
 import { RecordBoardView } from "@/components/records/RecordBoardView";
 import {
   AddViewDialog,
@@ -107,6 +108,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
 
   const [editDatabaseOpen, setEditDatabaseOpen] = useState(false);
   const [shareDatabaseOpen, setShareDatabaseOpen] = useState(false);
+  const [exportDatabaseOpen, setExportDatabaseOpen] = useState(false);
   const [addViewOpen, setAddViewOpen] = useState(false);
   const [mutationError, setMutationError] = useState<string | null>(null);
 
@@ -1036,8 +1038,17 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       : deriveRecordDatabaseFolders(allKnownDatabases),
   );
 
+  const isBoardLayout = currentLayout === "board";
+
   return (
-    <div className={cn("space-y-2.5 pb-16 md:pb-8", ANALYTICS_WORK_CONTENT_CLASS)}>
+    <div
+      className={cn(
+        isBoardLayout
+          ? "flex min-h-(--sz-calc-38) flex-col gap-2.5 md:min-h-full"
+          : "space-y-2.5 pb-16 md:pb-8",
+        ANALYTICS_WORK_CONTENT_CLASS,
+      )}
+    >
       {effectiveViewSettings.showDatabaseTitle ? (
         <div className="space-y-1">
           <h1 className="inline-flex items-center gap-2 text-2xl font-semibold tracking-tight text-foreground">
@@ -1154,6 +1165,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
             onUpdateSettings={handleUpdateViewSettings}
             onOpenFilters={() => setFilterPopoverOpen(true)}
             onOpenSorts={() => setSortPopoverOpen(true)}
+            onOpenExport={() => setExportDatabaseOpen(true)}
             onOpenShare={
               isPrivateDatabase || canManageSchema
                 ? () => setShareDatabaseOpen(true)
@@ -1314,6 +1326,23 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         database={database}
         open={shareDatabaseOpen}
         onOpenChange={setShareDatabaseOpen}
+      />
+
+      <ExportDatabaseDialog
+        companyId={selectedCompanyId!}
+        database={database}
+        open={exportDatabaseOpen}
+        onOpenChange={setExportDatabaseOpen}
+        viewContext={{
+          viewName:
+            activeSavedView?.name ??
+            (currentLayout === "board" ? "Board" : "Default view"),
+          search: debouncedSearch,
+          filters,
+          sorts,
+          visibleColumnIds: visibleColumns.map((col) => col.id),
+          totalColumnCount: activeColumns.length,
+        }}
       />
 
       <RecordDetailDrawer

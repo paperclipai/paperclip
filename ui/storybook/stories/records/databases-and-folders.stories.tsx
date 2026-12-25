@@ -124,3 +124,25 @@ export const EmptyState: Story = {
     ).not.toBeInTheDocument();
   },
 };
+
+export const ExportDatabaseDialogFromKebabMenu: Story = {
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByText("Search Queries");
+
+    await userEvent.click(
+      canvas.getByRole("button", { name: "Actions for Search Queries" }),
+    );
+    await userEvent.click(
+      await within(document.body).findByRole("menuitem", { name: /Export/i }),
+    );
+
+    const dialog = await within(document.body).findByRole("dialog", {
+      name: "Export",
+    });
+    const d = within(dialog);
+    await expect(d.getByLabelText("Export format")).toHaveValue("markdown_csv");
+    await expect(d.getByLabelText("Include content")).toHaveValue("everything");
+    await expect(d.getByRole("button", { name: "Export" })).toBeEnabled();
+  },
+};

@@ -331,7 +331,13 @@ const secret = "run-search-test";
     const call = (item: Page["tools"][number]) => ({
       tool: CALL_TOOL, arguments: { name: item.name, ref: item.ref, arguments: { query: "deferred" } },
     });
-    const read = call(next.tools[0]!);
+    const mismatched = call({ ...next.tools[0]!, name: page.tools[0]!.name });
+    await expect(apps.execute(mismatched)).rejects.toMatchObject({
+      status: 403, reasonCode: "run_tool_unavailable", message: expect.stringContaining("paperclip_search_assigned_tools"),
+    });
+    expect(f.calls).toHaveLength(1);
+    const fresh = await apps.execute({ tool: SEARCH_TOOL, arguments: { query: "tool_0001" } }) as Page;
+    const read = call(fresh.tools[0]!);
     expect(await apps.isReadOnlyCall!(read)).toBe(true);
     expect(await apps.isReadOnlyCall!(call(page.tools[0]!))).toBe(false);
     await apps.execute(read);
@@ -352,6 +358,12 @@ const secret = "run-search-test";
       db, binding: f.auth, gateway: f.gateway, budget: { toolCatalog: { appToolDelivery: "deferred" } },
     });
     const search = (args: Record<string, unknown>) => apps.execute({ tool: SEARCH_TOOL, arguments: args });
+    const definition = apps.definitions().find(tool => tool.name === SEARCH_TOOL)!;
+    expect(definition.description).toMatch(/omit cursor.*first page/i);
+    expect(definition.inputSchema).toMatchObject({
+      properties: { cursor: { minLength: 1, description: expect.stringMatching(/omit cursor.*nextCursor/i) } },
+    });
+    await expect(search({ query: "tool", cursor: "" })).rejects.toThrow(/omit cursor/i);
     for (const field of ["query", "cursor", "limit"]) {
       const args = { query: "", schemaTool: "private-ref", [field]: field === "limit" ? 5 : "private-value" };
       await expect(search(args)).rejects.toThrow(

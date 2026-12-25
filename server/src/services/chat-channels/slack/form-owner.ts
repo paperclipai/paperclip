@@ -3,7 +3,7 @@ import { slackFormEnrollmentActionId, slackFormEnrollmentCompatibleActionIds } f
 import { acceptSlackFormRetirementLocally, transferSlackFormRetirement } from "./form-retirement-work.js";
 import { reconcileSlackFormNormalAck } from "./form-ack-work.js";
 import { HttpError } from "../../../errors.js";
-import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv, PaperclipCloudConnectorError } from "../../paperclip-cloud-connector.js";
+import { PaperclipCloudConnectorError } from "../../oauth-broker-types.js";
 import {
   hasRegisteredWebhookBrokerManager,
   probeWebhookBrokerPluginIdentityStatus,
@@ -24,9 +24,16 @@ import { SlackCloudReceiptError } from "./cloud-event.js";
 import { slackFormSetupRecord, parseSlackFormBinding, parseSlackFormPublicEnrollment, projectSlackIssuedFormGrant,
   type SlackFormPublicEnrollment, type SlackFormBinding } from "./cloud-forms.js";
 import { slackFormConnectorIdentity, type SlackFormConnectorIdentity } from "./cloud-consumer.js";
+import {
+  SLACK_FORM_ENROLLMENT_PENDING_REASON,
+  isDeferredSlackFormEnrollmentPublication,
+} from "./form-enrollment-wait.js";
 
 type Tx = Pick<Db, "select" | "insert" | "update">;
-export const SLACK_FORM_ENROLLMENT_PENDING_REASON = "form_publication_enrollment_pending";
+export {
+  SLACK_FORM_ENROLLMENT_PENDING_REASON,
+  isDeferredSlackFormEnrollmentPublication,
+};
 export async function clearWaitingSlackFormPublicationDeadlines(
   tx: Pick<Db, "update">,
   endpoint: { companyId: string; id: string },
@@ -421,14 +428,6 @@ export function createSlackFormConnectorAccess(
   db?: Db,
   options: { workerManager?: PluginWorkerManager | null; env?: NodeJS.ProcessEnv } = {},
 ) {
-  let cached: { config: NonNullable<ReturnType<typeof paperclipCloudConnectorConfigFromEnv>>; connector: ReturnType<typeof createPaperclipCloudConnector> } | undefined;
-  const legacyConnector = () => {
-    let config: ReturnType<typeof paperclipCloudConnectorConfigFromEnv>;
-    try { config = paperclipCloudConnectorConfigFromEnv(options.env); } catch { cached = undefined; return null; }
-    if (!config) { cached = undefined; return null; }
-    if (!cached || !isDeepStrictEqual(cached.config, config)) cached = { config, connector: createPaperclipCloudConnector({ config }) };
-    return cached.connector;
-  };
   const resolvePlugin = async (
     companyId?: string,
     method: "runChannelBrokerOperation" | "acknowledgeBrokerEvents" = "runChannelBrokerOperation",
@@ -455,37 +454,26 @@ export function createSlackFormConnectorAccess(
     return { broker, identity: pluginIdentity };
   };
   const connector = async (companyId?: string) => {
-    // Resolve the authorized broker plugin and its live identity BEFORE the
-    // legacy-connector guard so plugin-only setups start cleanly, and never
-    // retain a stale plugin identity across disablement or re-enrollment.
     const activePlugin = await resolvePlugin(companyId, "runChannelBrokerOperation");
-    if (activePlugin) {
-      const boundIdentity = activePlugin.identity;
-      return {
-        instanceIdentity: () => boundIdentity,
-        async acknowledgeEventsWithReceipts(values: { subject: string; companyId: string; leaseId: string; deliveryIds: string[] }) {
-          const ackPlugin = await resolvePlugin(values.companyId, "acknowledgeBrokerEvents");
-          if (!ackPlugin) return attention("form_connector_unavailable");
-          if (!isDeepStrictEqual(ackPlugin.identity, boundIdentity)) return attention("form_ack_instance_changed");
-          return ackPlugin.broker.acknowledgeEventsWithReceipts(values);
-        },
-        async slackFormOperation(input: { subject: string; companyId: string; operation: Record<string, unknown> }) {
-          return protocol(input);
-        },
-      };
-    }
-    return legacyConnector();
+    if (!activePlugin) return null;
+    const boundIdentity = activePlugin.identity;
+    return {
+      instanceIdentity: () => boundIdentity,
+      async acknowledgeEventsWithReceipts(values: { subject: string; companyId: string; leaseId: string; deliveryIds: string[] }) {
+        const ackPlugin = await resolvePlugin(values.companyId, "acknowledgeBrokerEvents");
+        if (!ackPlugin) return attention("form_connector_unavailable");
+        if (!isDeepStrictEqual(ackPlugin.identity, boundIdentity)) return attention("form_ack_instance_changed");
+        return ackPlugin.broker.acknowledgeEventsWithReceipts(values);
+      },
+      async slackFormOperation(input: { subject: string; companyId: string; operation: Record<string, unknown> }) {
+        return protocol(input);
+      },
+    };
   };
   const protocol: SlackFormProtocol = async input => {
     const activePlugin = await resolvePlugin(input.companyId, "runChannelBrokerOperation");
-    if (activePlugin) {
-      return activePlugin.broker.slackFormOperation(input);
-    }
-    const current = legacyConnector(), identity = slackFormConnectorIdentity(current);
-    if (!current || !identity) return attention("form_connector_unavailable");
-    const operation = Reflect.get(current, "slackFormOperation");
-    if (typeof operation !== "function") return attention("form_connector_unsupported");
-    return Reflect.apply(operation, current, [input]);
+    if (!activePlugin) return attention("form_connector_unavailable");
+    return activePlugin.broker.slackFormOperation(input);
   };
   const identity = async (companyId?: string): Promise<SlackFormConnectorIdentity | null> =>
     slackFormConnectorIdentity(await connector(companyId));
@@ -495,9 +483,8 @@ export function createSlackFormConnectorAccess(
     const uniqueIds = [...new Set(companyIds.filter((id) => typeof id === "string" && id.length > 0))];
     const map = new Map<string, SlackFormConnectorIdentity | null>();
     if (uniqueIds.length === 0) return map;
-    const legacyIdentity = slackFormConnectorIdentity(legacyConnector());
     if (!db || !hasRegisteredWebhookBrokerManager(db, options.workerManager)) {
-      for (const companyId of uniqueIds) map.set(companyId, legacyIdentity);
+      for (const companyId of uniqueIds) map.set(companyId, null);
       return map;
     }
     const pluginsByCompany = await resolveAuthorizedWebhookBrokersForCompanies(db, uniqueIds, {
@@ -524,7 +511,7 @@ export function createSlackFormConnectorAccess(
     for (const companyId of uniqueIds) {
       const plugin = pluginsByCompany.get(companyId);
       const pluginId = plugin ? identityByPlugin.get(plugin.pluginId) ?? null : null;
-      map.set(companyId, pluginId ?? legacyIdentity);
+      map.set(companyId, pluginId);
     }
     return map;
   };

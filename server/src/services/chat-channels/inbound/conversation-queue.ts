@@ -528,7 +528,12 @@ export function createChatConversationDeliveryQueue(db: Db, options: Conversatio
               threadOriginatorPart: normalized.message.photonReply.part,
             }
           : endpointRuntime.provider === "github" && typeof normalized.message?.sourceProviderMessageId === "string"
-            ? { githubSourceMessageId: normalized.message.sourceProviderMessageId } : {},
+            ? { githubSourceMessageId: normalized.message.sourceProviderMessageId }
+            : endpointRuntime.provider === "telegram" &&
+                (normalized.message as { telegramUnwrappedTaskCommand?: unknown } | undefined)
+                  ?.telegramUnwrappedTaskCommand === true
+              ? { telegramUnwrappedTaskCommand: true }
+              : {},
       author: {
         userId: externalId,
         userName:

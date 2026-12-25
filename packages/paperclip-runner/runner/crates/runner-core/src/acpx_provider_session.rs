@@ -431,15 +431,33 @@ pub(crate) fn goal_is_dormant(projection: &Value) -> bool {
 impl AcpxProviderSession {
     pub fn start(config: &AcpxProviderSessionConfig) -> Result<Self, LocalRunnerError> {
         config.validate()?;
+        let transport = AcpxSidecarTransport::start_for_agent(&config.transport, &config.agent)?;
+        Self::start_with_transport(config, transport)
+    }
+
+    pub fn start_with_transport(
+        config: &AcpxProviderSessionConfig,
+        mut transport: AcpxSidecarTransport,
+    ) -> Result<Self, LocalRunnerError> {
+        if let Err(error) = config.validate() {
+            let cleanup = transport.shutdown();
+            return Err(with_cleanup_error(error, cleanup));
+        }
         let mut tool_bridge = ProviderToolBridge::default();
-        tool_bridge
-            .prepare(config.tool_set.clone())
-            .map_err(|error| {
-                LocalRunnerError::invalid(format!("ACPX authorized tools are invalid: {error}"))
-            })?;
-        let reserved_tool_bridge = reserved_terminal_tool_bridge()?;
-        let mut transport =
-            AcpxSidecarTransport::start_for_agent(&config.transport, &config.agent)?;
+        if let Err(error) = tool_bridge.prepare(config.tool_set.clone()) {
+            let cleanup = transport.shutdown();
+            return Err(with_cleanup_error(
+                LocalRunnerError::invalid(format!("ACPX authorized tools are invalid: {error}")),
+                cleanup,
+            ));
+        }
+        let reserved_tool_bridge = match reserved_terminal_tool_bridge() {
+            Ok(bridge) => bridge,
+            Err(error) => {
+                let cleanup = transport.shutdown();
+                return Err(with_cleanup_error(error, cleanup));
+            }
+        };
         let bootstrap = bootstrap(&mut transport, config);
         let (identity, state, turn_controls, initial_goal) = match bootstrap {
             Ok(value) => value,
@@ -480,6 +498,14 @@ impl AcpxProviderSession {
 
     pub fn runtime_retired(&self) -> bool {
         self.runtime_retired
+    }
+
+    pub(crate) fn can_continue(&mut self) -> bool {
+        !self.closed
+            && self.failure.is_none()
+            && !self.transport_terminated
+            && !self.runtime_retired
+            && self.transport.is_usable()
     }
 
     pub fn process_id(&self) -> u32 {

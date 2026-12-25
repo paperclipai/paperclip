@@ -2,18 +2,15 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ArrowRight, Check, ChevronRight } from "lucide-react";
 import { PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
-import { DEFAULT_CODEX_LOCAL_MODEL } from "@paperclipai/adapter-codex-local";
 import {
-  ANTIGRAVITY_API_KEY_DEFAULT_MODEL,
   environmentLoginRequiresAgent,
   environmentSupportsLoginPty,
   preferredLoginEnvironmentId,
   type Agent,
   type AiConnectionBinding,
 } from "@paperclipai/shared";
-import { getUIAdapter } from "@/adapters";
 import { getAdapterDisplay } from "@/adapters/adapter-display-registry";
-import { adaptersApi } from "@/api/adapters";
+import { adapterAvailabilityQueryOptions } from "@/adapters/adapters-query";
 import { agentsApi } from "@/api/agents";
 import { environmentsApi } from "@/api/environments";
 import { instanceSettingsApi } from "@/api/instanceSettings";
@@ -37,17 +34,17 @@ import { cn } from "@/lib/utils";
 import { CONNECT_SOURCE_NAMES } from "../AdapterLoginChrome";
 import { AdapterMark } from "../AdapterMark";
 import { AgentCharacter } from "../AgentCharacter";
-import { defaultCreateValues } from "../agent-config-defaults";
 import { AiConnectionField } from "../ai-connections/AiConnectionField";
+import { getAntigravityAvailability } from "../onboarding/core-model-sources";
 import {
   hireManagedAiHarnessAgent,
   ManagedAiHarnessTiles,
   useManagedAiHarnessChoices,
 } from "./ManagedAiHarnessTiles";
 import {
+  buildConnectedProviderAdapterConfig,
   isCoreProviderAdapter,
   isSameHarnessSetupDraft,
-  mergeResumedDraftAdapterConfig,
   mergeResumedDraftRuntimeConfig,
   resolveWireAdapterSelection,
 } from "./agent-basics-config";
@@ -103,6 +100,7 @@ export function AgentBasicsDialog({
   setupAgentId,
   initialStep,
   onInvite,
+  onHireFoundry,
 }: {
   open: boolean;
   onClose: () => void;
@@ -113,6 +111,7 @@ export function AgentBasicsDialog({
   setupAgentId?: string;
   initialStep?: AgentBasicsStep;
   onInvite?: () => void;
+  onHireFoundry?: () => void;
 }) {
   const id = useId();
   const { selectedCompanyId: companyId } = useCompany();
@@ -150,19 +149,21 @@ export function AgentBasicsDialog({
   );
 
   const adaptersQuery = useQuery({
-    queryKey: queryKeys.adapters.availability(companyId ?? "none", null),
-    queryFn: () => adaptersApi.list({ companyId: companyId! }),
+    ...adapterAvailabilityQueryOptions(companyId ?? "none", null),
     enabled: open && Boolean(companyId),
   });
   const adaptersView = useQueryView(adaptersQuery);
   const adapters = adaptersView.data;
-  const nativeRunner = adapters?.find(
-    (adapter) =>
-      adapter.type === "paperclip_runner" &&
-      adapter.loaded &&
-      !adapter.disabled &&
-      adapter.supportedRunners?.length !== 0,
-  );
+  const {
+    nativeRunner,
+    qualified: antigravityQualified,
+    candidate: antigravityCandidate,
+    available: antigravityAvailable,
+  } = getAntigravityAvailability(adapters, {
+    cloud,
+    harnessPolicy,
+    requireQualifiedOrCandidate: false,
+  });
   const wrapperSupports = (harness: string) =>
     Boolean(nativeRunner) &&
     (!nativeRunner?.supportedAdapters || nativeRunner.supportedAdapters.includes(harness));
@@ -173,17 +174,7 @@ export function AgentBasicsDialog({
   const kimiAvailable =
     (!cloud || harnessPolicy.isCloudRunnerProviderAllowed("kimi")) &&
     wrapperSupports("kimi_local") &&
-    experimental.data?.enableNativeRunner === true &&
     PAPERCLIP_RUNNER_ACPX_PROFILES.some((profile) => profile.value === "kimi" && profile.qualified);
-  const antigravityQualified = PAPERCLIP_RUNNER_ACPX_PROFILES.some(
-    (profile) => profile.value === "antigravity" && profile.qualified,
-  );
-  const antigravityCandidate = nativeRunner?.candidateHarnesses?.find(
-    (candidate) => candidate.agent === "antigravity",
-  );
-  const antigravityAvailable =
-    (!cloud || harnessPolicy.isCloudRunnerProviderAllowed("antigravity")) &&
-    wrapperSupports("antigravity_runtime");
   const choices = useMemo(
     () => [
       ...(adapters ?? []).filter(
@@ -195,7 +186,7 @@ export function AgentBasicsDialog({
           isNewAgentAdapterAllowed(adapter.type, {
             cloud,
             harnessPolicy,
-            nativeRunnerEnabled: experimental.data?.enableNativeRunner === true,
+            nativeRunnerEnabled: true,
           }) &&
           (!cloud || adapter.type !== "cursor_cloud" || adapter.supportedRunners?.includes("paperclip")) &&
           !["process", "http"].includes(adapter.type) &&
@@ -205,7 +196,7 @@ export function AgentBasicsDialog({
       ...(antigravityAvailable ? [{ ...nativeRunner!, type: "antigravity_runtime" }] : []),
       ...(kimiAvailable ? [{ ...nativeRunner!, type: "kimi_runtime" }] : []),
     ],
-    [adapters, antigravityAvailable, cloud, copilotAvailable, experimental.data?.enableNativeRunner, harnessPolicy, kimiAvailable, nativeRunner],
+    [adapters, antigravityAvailable, cloud, copilotAvailable, harnessPolicy, kimiAvailable, nativeRunner],
   );
   const baseChoiceTypes = useMemo(() => choices.map((adapter) => adapter.type), [choices]);
   const managedHarnesses = useManagedAiHarnessChoices({
@@ -316,8 +307,7 @@ export function AgentBasicsDialog({
   ]);
 
   const envAdaptersQuery = useQuery({
-    queryKey: queryKeys.adapters.availability(companyId ?? "none", environmentId),
-    queryFn: () => adaptersApi.list({ companyId: companyId!, environmentId }),
+    ...adapterAvailabilityQueryOptions(companyId ?? "none", environmentId),
     enabled: connectStepActive && Boolean(companyId),
   });
   const envNativeRunner = (envAdaptersQuery.data ?? adapters)?.find(
@@ -632,56 +622,16 @@ export function AgentBasicsDialog({
         return;
       }
 
-      let builtAdapterConfig: Record<string, unknown>;
-      const requestAdapterType = isAntigravity ? "paperclip_runner" : connectionAdapter;
-
-      if (isAntigravity) {
-        const savedModel =
-          typeof existingAdapterConfig?.model === "string" && existingAdapterConfig.model.trim()
-            ? existingAdapterConfig.model.trim()
-            : "";
-        let resolvedModel = savedModel || (resolvedAntigravityCandidate?.model ?? "");
-        if (!resolvedModel) {
-          if (connection.aiConnection?.method === "api_key") {
-            resolvedModel = ANTIGRAVITY_API_KEY_DEFAULT_MODEL;
-          } else {
-            try {
-              const discovered = await agentsApi.adapterModels(companyId, "paperclip_runner", {
-                provider: "acpx",
-                acpxAgent: "antigravity",
-              });
-              resolvedModel = discovered[0]?.id ?? ANTIGRAVITY_API_KEY_DEFAULT_MODEL;
-            } catch {
-              resolvedModel = ANTIGRAVITY_API_KEY_DEFAULT_MODEL;
-            }
-          }
-        }
-        builtAdapterConfig = {
-          provider: "acpx",
-          acpxAgent: "antigravity",
-          acpxPermissionMode: "approve-all",
-          lifecycleMode: "per_turn",
-          ...(resolvedModel ? { model: resolvedModel } : {}),
-          ...(Object.keys(connection.env).length > 0 ? { env: connection.env } : {}),
-        };
-      } else {
-        builtAdapterConfig = getUIAdapter(connectionAdapter).buildAdapterConfig({
-          ...defaultCreateValues,
+      const { adapterType: requestAdapterType, adapterConfig } =
+        await buildConnectedProviderAdapterConfig({
+          companyId,
           adapterType: connectionAdapter,
-          runner: "auto",
-          resolvedRunner: defaultRunner,
-          model: connectionAdapter === "codex_local" ? DEFAULT_CODEX_LOCAL_MODEL : "",
-          dangerouslySkipPermissions: connectionAdapter === "claude_local",
-          dangerouslyBypassSandbox: false,
-          envBindings: connection.env,
+          connection,
+          existingAdapterConfig,
+          defaultRunner,
+          antigravityCandidateModel: resolvedAntigravityCandidate?.model,
+          environmentId,
         });
-      }
-
-      const adapterConfig = mergeResumedDraftAdapterConfig({
-        existingAdapterConfig,
-        builtAdapterConfig,
-        connection,
-      });
 
       const hired = await agentsApi.hire(companyId, {
         setupAgentId: created.id,
@@ -869,15 +819,19 @@ export function AgentBasicsDialog({
                     onChange={(event) => setName(event.target.value)}
                     className="h-12 text-base"
                   />
-                  {onInvite && (
-                    <Button
-                      type="button"
-                      variant="link"
-                      className="px-0 text-muted-foreground"
-                      onClick={onInvite}
-                    >
-                      Invite an external agent
-                    </Button>
+                  {(onInvite || (onHireFoundry && experimental.data?.enableAzureFoundry === true)) && (
+                    <div className="flex flex-wrap items-center gap-4 pt-1">
+                      {onHireFoundry && experimental.data?.enableAzureFoundry === true && (
+                        <Button type="button" variant="link" className="px-0 text-foreground" onClick={onHireFoundry}>
+                          Hire from Microsoft Foundry
+                        </Button>
+                      )}
+                      {onInvite && (
+                        <Button type="button" variant="link" className="px-0 text-muted-foreground" onClick={onInvite}>
+                          Invite an external agent
+                        </Button>
+                      )}
+                    </div>
                   )}
                 </div>
               ) : (

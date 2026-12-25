@@ -2,6 +2,10 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+// Load the dependency graph during collection so a cold transform cannot time
+// out the first test and leave it running against the next test’s SDK mock.
+// importFreshSentry still resets module state before each assertion group.
+import "./sentry";
 /**
  * Tests for the browser Sentry gate. Unlike the server gate,
  * `@sentry/browser` is a real development dependency of this package (see

@@ -20,11 +20,42 @@ export const distributionPluginCatalogSchema = z.object({
   }).strict()).max(100),
 }).strict();
 
+const spanEntries = z.array(z.string().max(64).regex(/^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*$/))
+  .max(32).refine(entries => new Set(entries).size === entries.length);
+const spanCatalogSchema = z.object({ names: spanEntries, operations: spanEntries }).strict();
+
+export type PluginSpanCatalog = {
+  namespace: string;
+  names: ReadonlySet<string>;
+  operations: ReadonlySet<string>;
+};
+
+// A single host-owned segment prevents collisions between namespace and suffix.
+// Invalid optional telemetry must never stop the plugin from loading.
+function readSpanCatalog(key: string, raw: unknown): PluginSpanCatalog | undefined {
+  if (!/^[a-z][a-z0-9-]{0,63}$/.test(key)) return;
+  const parsed = spanCatalogSchema.safeParse(raw);
+  if (!parsed.success) return;
+  return { namespace: key, names: new Set(parsed.data.names), operations: new Set(parsed.data.operations) };
+}
+
 export type DistributionPlugin = z.infer<typeof distributionPluginCatalogSchema>["plugins"][number] & {
   localPath: string;
+  spanCatalog?: PluginSpanCatalog;
   /** Normalized paths from the digest-verified package metadata. */
   entrypoints: { worker: string; ui?: string };
 };
+
+export function distributionSpanCatalog(
+  entries: readonly DistributionPlugin[],
+  selectedKeys: readonly string[] | null,
+  manifest: Pick<PaperclipPluginManifestV1, "id" | "version">,
+): PluginSpanCatalog | undefined {
+  return entries.find(entry =>
+    entry.pluginKey === manifest.id && entry.version === manifest.version &&
+    (selectedKeys === null || selectedKeys.includes(entry.key))
+  )?.spanCatalog;
+}
 
 function bundleEntrypoint(declared: unknown): string {
   const relative = typeof declared === "string" ? declared.replace(/^\.\//, "").replace(/\/$/, "") : "";
@@ -160,7 +191,7 @@ export function readDistributionPluginCatalog(
       const target = fs.statSync(path.join(localPath, relative));
       if (name === "ui" ? !target.isDirectory() : !target.isFile()) throw new Error("Distribution entrypoint is not prebuilt");
     }
-    return { ...entry, localPath, entrypoints: {
+    return { ...entry, localPath, spanCatalog: readSpanCatalog(entry.key, pkg.paperclipPlugin.spanCatalog), entrypoints: {
       worker: bundleEntrypoint(pkg.paperclipPlugin.worker),
       ...(pkg.paperclipPlugin.ui === undefined ? {} : { ui: bundleEntrypoint(pkg.paperclipPlugin.ui) }),
     } };

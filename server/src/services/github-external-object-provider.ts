@@ -2,7 +2,18 @@ import { createHash } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import type { ExternalObjectCanonicalUrl } from "@paperclipai/shared";
 import { DEFAULT_GITHUB_TOKEN_SECRET_NAMES, resolveGitHubApiCredential, type GitHubApiCredential } from "./git-credentials.js";
-import { ghFetch, gitHubApiBase, gitHubGraphqlUrl } from "./github-fetch.js";
+import { ghFetch, gitHubApiBase } from "./github-fetch.js";
+import {
+  DEFAULT_MERGE_QUEUE_TIMEOUT_MS,
+  MERGE_QUEUE_CACHE_MAX_ENTRIES,
+  fetchPullRequestMergeQueueStatus,
+  getSharedGitHubMergeQueueCache,
+  gitHubCredentialFingerprint,
+  isQueueablePullRequest,
+  matchesCompanySecretGitHubCache,
+  type PullRequestMergeQueueCacheEntry,
+  type PullRequestMergeQueueStatus,
+} from "./github-pull-request-cache.js";
 import type {
   ExternalObjectDetection,
   ExternalObjectDetector,
@@ -11,19 +22,28 @@ import type {
   ExternalObjectResolveResult,
 } from "./external-objects.js";
 
+export {
+  getSharedGitHubMergeQueueCache,
+  gitHubCredentialFingerprint,
+  matchesCompanySecretGitHubCache,
+  type PullRequestMergeQueueCacheEntry,
+  type PullRequestMergeQueueStatus,
+};
+
 type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
 type GitHubObjectResolver = Omit<ExternalObjectResolver, "resolve"> & {
   resolve(input: {
     companyId: string;
-    object: { externalId: string; sanitizedCanonicalUrl: string | null };
+    object: {
+      externalId: string;
+      sanitizedCanonicalUrl: string | null;
+      etag?: string | null;
+      lastResolvedAt?: Date | null;
+      statusKey?: string | null;
+    };
     signal?: AbortSignal;
   }): Promise<ExternalObjectResolveResult>;
-};
-
-export type PullRequestMergeQueueCacheEntry = {
-  status: PullRequestMergeQueueStatus;
-  expiresAt: number;
 };
 
 export interface GitHubExternalObjectProviderOptions {
@@ -32,6 +52,7 @@ export interface GitHubExternalObjectProviderOptions {
   mergeQueueTimeoutMs?: number;
   mergeQueueCacheTtlMs?: number;
   mergeQueueCache?: Map<string, PullRequestMergeQueueCacheEntry>;
+  rateLimitBackoff?: Map<string, number>;
   tokenProvider?: (companyId: string) => Promise<string | null> | string | null;
   /**
    * Resolve the credential and its source. Prefer this over `tokenProvider` when the
@@ -51,6 +72,35 @@ interface GitHubObjectIdentity {
 }
 
 const GITHUB_OBJECT_TTL_SECONDS = 300;
+const MAX_RATE_LIMIT_BACKOFF_SECONDS = 3_600;
+const PROBE_CACHE_MAX_ENTRIES = 500;
+const RATE_LIMIT_BACKOFF_MAX_ENTRIES = 500;
+
+const sharedRateLimitBackoffs = new WeakMap<object, Map<string, number>>();
+
+export function getSharedGitHubRateLimitBackoff(db: Db): Map<string, number> {
+  if (db === null || typeof db !== "object") {
+    return new Map<string, number>();
+  }
+  let map = sharedRateLimitBackoffs.get(db);
+  if (!map) {
+    map = new Map<string, number>();
+    sharedRateLimitBackoffs.set(db, map);
+  }
+  return map;
+}
+
+function isTerminalGitHubStatusKey(
+  objectType: GitHubObjectIdentity["objectType"],
+  statusKey: string | null | undefined,
+): boolean {
+  if (!statusKey) return false;
+  if (statusKey === "not_found") return true;
+  if (objectType === "pull_request") {
+    return statusKey === "merged" || statusKey === "closed";
+  }
+  return statusKey === "closed" || statusKey.startsWith("closed_");
+}
 
 function isGitHubHost(host: string) {
   const h = host.toLowerCase();
@@ -141,16 +191,32 @@ function displayKeyFor(identity: Pick<GitHubObjectIdentity, "objectType">) {
   return identity.objectType === "pull_request" ? "GitHub Pull Request" : "GitHub Issue";
 }
 
-function retryAfterSeconds(response: Response) {
-  const retryAfter = response.headers.get("retry-after");
-  if (retryAfter && /^[0-9]+$/.test(retryAfter)) return Number(retryAfter);
+function clampRetryAfterSeconds(seconds: number): number {
+  return Math.max(1, Math.min(MAX_RATE_LIMIT_BACKOFF_SECONDS, Math.ceil(seconds)));
+}
 
-  const reset = response.headers.get("x-ratelimit-reset");
-  if (reset && /^[0-9]+$/.test(reset)) {
-    return Math.max(1, Number(reset) - Math.floor(Date.now() / 1000));
+function retryAfterSeconds(response: Response) {
+  const retryAfter = response.headers.get("retry-after")?.trim();
+  if (retryAfter) {
+    if (/^[0-9]+$/.test(retryAfter)) return clampRetryAfterSeconds(Number(retryAfter));
+    const parsedDate = Date.parse(retryAfter);
+    if (Number.isFinite(parsedDate)) {
+      return clampRetryAfterSeconds((parsedDate - Date.now()) / 1000);
+    }
   }
 
-  return 300;
+  const reset = response.headers.get("x-ratelimit-reset")?.trim();
+  if (reset && /^[0-9]+$/.test(reset)) {
+    return clampRetryAfterSeconds(Number(reset) - Math.floor(Date.now() / 1000));
+  }
+
+  return GITHUB_OBJECT_TTL_SECONDS;
+}
+
+function isRateLimitedForbiddenResponse(response: Response): boolean {
+  if (response.headers.get("x-ratelimit-remaining") === "0") return true;
+  const retryAfter = response.headers.get("retry-after")?.trim();
+  return Boolean(retryAfter);
 }
 
 function rateLimitedResult(authenticated: boolean, retryAfterSeconds: number): ExternalObjectResolveResult {
@@ -162,6 +228,16 @@ function rateLimitedResult(authenticated: boolean, retryAfterSeconds: number): E
       ? "GitHub rate limit reached while refreshing this object. It will retry after the limit resets."
       : "GitHub rate limit reached while refreshing this object because no GitHub credential is configured, so requests are anonymous. Add a GitHub token to raise the limit.",
     retryAfterSeconds,
+  };
+}
+
+function repoNotAccessibleResult(identity: GitHubObjectIdentity): ExternalObjectResolveResult {
+  return {
+    ok: false,
+    liveness: "auth_required",
+    errorCode: "github_repo_not_accessible",
+    errorMessage: `GitHub returned not-found for ${identity.owner}/${identity.repo}. The repository may be private, deleted, or the configured GitHub credentials may lack access to it.`,
+    retryAfterSeconds: GITHUB_OBJECT_TTL_SECONDS,
   };
 }
 
@@ -177,8 +253,7 @@ function failureFromGitHubResponse(response: Response, authenticated: boolean): 
   }
 
   if (response.status === 403) {
-    const rateLimitRemaining = response.headers.get("x-ratelimit-remaining");
-    if (rateLimitRemaining === "0") {
+    if (isRateLimitedForbiddenResponse(response)) {
       return rateLimitedResult(authenticated, retryAfterSeconds(response));
     }
     return {
@@ -256,6 +331,7 @@ function notFoundSnapshot(identity: GitHubObjectIdentity, etag: string | null): 
 type RepoProbeOutcome = {
   visibility: "visible" | "hidden" | "rate_limited" | "uncertain";
   isPrivate: boolean | null;
+  retryAfterSeconds?: number;
 };
 
 async function probeRepoVisibility(
@@ -272,13 +348,13 @@ async function probeRepoVisibility(
       return { visibility: "visible", isPrivate: typeof body?.private === "boolean" ? body.private : null };
     }
     if (probe.status === 404) return { visibility: "hidden", isPrivate: null };
-    if (probe.status === 429) return { visibility: "rate_limited", isPrivate: null };
+    if (probe.status === 429) {
+      return { visibility: "rate_limited", isPrivate: null, retryAfterSeconds: retryAfterSeconds(probe) };
+    }
     if (probe.status === 403) {
-      // GitHub can return 403 for both "credentials lack access" and "rate limit
-      // reached". A rate-limited probe cannot tell the two apart, so treat it as
-      // a rate limit (retry later) instead of implying missing access.
-      const rateLimitRemaining = probe.headers.get("x-ratelimit-remaining");
-      if (rateLimitRemaining === "0") return { visibility: "rate_limited", isPrivate: null };
+      if (isRateLimitedForbiddenResponse(probe)) {
+        return { visibility: "rate_limited", isPrivate: null, retryAfterSeconds: retryAfterSeconds(probe) };
+      }
       return { visibility: "hidden", isPrivate: null };
     }
     return { visibility: "uncertain", isPrivate: null };
@@ -287,81 +363,14 @@ async function probeRepoVisibility(
   }
 }
 
-const PULL_REQUEST_MERGE_QUEUE_QUERY = `
-query ($owner: String!, $repo: String!, $number: Int!) {
-  repository(owner: $owner, name: $repo) {
-    pullRequest(number: $number) {
-      mergeQueueEntry {
-        state
-      }
-    }
-  }
-}
-`.trim();
-
-export type PullRequestMergeQueueStatus = {
-  inMergeQueue: boolean;
-  state: string | null;
-};
-
-type PullRequestMergeQueueOutcome = {
-  ok: boolean;
-  status: PullRequestMergeQueueStatus;
-};
-
-const DEFAULT_MERGE_QUEUE_TIMEOUT_MS = 1_500;
-const DEFAULT_MERGE_QUEUE_CACHE_TTL_MS = 30_000;
-const MERGE_QUEUE_CACHE_MAX_ENTRIES = 500;
-
-function isQueueablePullRequest(body: Record<string, unknown>): boolean {
-  const state = asString(body.state);
-  const draft = asBoolean(body.draft) ?? false;
-  const merged = (asBoolean(body.merged) ?? false) || Boolean(asString(body.merged_at));
-  return state === "open" && !draft && !merged;
-}
-
-async function fetchPullRequestMergeQueueStatus(
-  identity: GitHubObjectIdentity,
-  opts: { fetch: FetchLike; headers: Record<string, string>; signal?: AbortSignal; timeoutMs: number },
-): Promise<PullRequestMergeQueueOutcome> {
-  const timeoutSignal = AbortSignal.timeout(opts.timeoutMs);
-  const signal = opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal;
-  try {
-    const response = await opts.fetch(gitHubGraphqlUrl(identity.host), {
-      method: "POST",
-      headers: {
-        ...opts.headers,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        query: PULL_REQUEST_MERGE_QUEUE_QUERY,
-        variables: {
-          owner: identity.owner,
-          repo: identity.repo,
-          number: identity.number,
-        },
-      }),
-      signal,
-    });
-    if (!response.ok) return { ok: false, status: { inMergeQueue: false, state: null } };
-    const payload = await safeJson(response);
-    const data = asRecord(payload?.data);
-    const repository = asRecord(data?.repository);
-    const pullRequest = asRecord(repository?.pullRequest);
-    if (!pullRequest) return { ok: false, status: { inMergeQueue: false, state: null } };
-    const entry = asRecord(pullRequest.mergeQueueEntry);
-    if (!entry) return { ok: true, status: { inMergeQueue: false, state: null } };
-    return { ok: true, status: { inMergeQueue: true, state: asString(entry.state) } };
-  } catch {
-    return { ok: false, status: { inMergeQueue: false, state: null } };
-  }
-}
+const DEFAULT_MERGE_QUEUE_CACHE_TTL_MS = GITHUB_OBJECT_TTL_SECONDS * 1_000;
 
 function pullRequestSnapshot(
   identity: GitHubObjectIdentity,
   body: Record<string, unknown>,
   etag: string | null,
   mergeQueue: PullRequestMergeQueueStatus = { inMergeQueue: false, state: null },
+  credential: GitHubApiCredential | null = null,
 ): ExternalObjectResolverSnapshot {
   const title = asString(body.title);
   const state = asString(body.state) ?? "unknown";
@@ -438,6 +447,12 @@ function pullRequestSnapshot(
       draft,
       title,
       mergeable: asBoolean(body.mergeable),
+      ...(credential?.source === "company_secret" && credential.token.trim()
+        ? {
+            _credentialSource: "company_secret",
+            _credentialFingerprint: gitHubCredentialFingerprint(credential.token),
+          }
+        : {}),
       ...(inMergeQueue ? { inMergeQueue: true, ...(mergeQueue.state ? { mergeQueueState: mergeQueue.state } : {}) } : {}),
       ...(authorLogin ? { authorLogin } : {}),
       ...(headRef ? { headRef } : {}),
@@ -526,44 +541,119 @@ export function createGitHubExternalObjectProvider(
   // reference as "probe-verified not-found" using an out-of-date result.
 
   const probeCache = new Map<string, { outcome: RepoProbeOutcome; expiresAt: number }>();
+  const rateLimitBackoff = opts.rateLimitBackoff ?? getSharedGitHubRateLimitBackoff(db);
+
+  function credentialFingerprintFor(headers: Record<string, string>): string {
+    return createHash("sha256").update(headers.authorization ?? "anonymous").digest("hex");
+  }
+
+  function probeCacheKey(companyId: string, identity: GitHubObjectIdentity, headers: Record<string, string>): string {
+    return `${companyId}\u0000${credentialFingerprintFor(headers)}\u0000${identity.host.toLowerCase()}\u0000${identity.owner.toLowerCase()}\u0000${identity.repo.toLowerCase()}`;
+  }
+
+  function readCachedRepoVisibility(
+    companyId: string,
+    identity: GitHubObjectIdentity,
+    headers: Record<string, string>,
+  ): RepoProbeOutcome | null {
+    const key = probeCacheKey(companyId, identity, headers);
+    const cached = probeCache.get(key);
+    if (!cached) return null;
+    if (cached.expiresAt > Date.now()) return cached.outcome;
+    probeCache.delete(key);
+    return null;
+  }
+
+  function writeCachedRepoVisibility(
+    companyId: string,
+    identity: GitHubObjectIdentity,
+    headers: Record<string, string>,
+    outcome: RepoProbeOutcome,
+  ): void {
+    if (outcome.visibility !== "visible" && outcome.visibility !== "hidden") return;
+    const key = probeCacheKey(companyId, identity, headers);
+    probeCache.delete(key);
+    while (probeCache.size >= PROBE_CACHE_MAX_ENTRIES) {
+      const oldestKey = probeCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      probeCache.delete(oldestKey);
+    }
+    probeCache.set(key, { outcome, expiresAt: Date.now() + GITHUB_OBJECT_TTL_SECONDS * 1000 });
+  }
+
+  function rateLimitKeyFor(identity: GitHubObjectIdentity, headers: Record<string, string>): string {
+    return `${identity.host.toLowerCase()}\u0000${credentialFingerprintFor(headers)}`;
+  }
+
+  function readRateLimitBackoffSeconds(key: string): number | null {
+    const expiresAt = rateLimitBackoff.get(key);
+    if (expiresAt === undefined) return null;
+    const remainingMs = expiresAt - Date.now();
+    if (remainingMs > 0) return Math.max(1, Math.ceil(remainingMs / 1000));
+    rateLimitBackoff.delete(key);
+    return null;
+  }
+
+  function recordRateLimitBackoff(key: string, seconds: number): void {
+    const clampedSeconds = clampRetryAfterSeconds(seconds);
+    const candidateExpiresAt = Date.now() + clampedSeconds * 1000;
+    const existingExpiresAt = rateLimitBackoff.get(key);
+    const expiresAt = existingExpiresAt !== undefined && existingExpiresAt > candidateExpiresAt
+      ? existingExpiresAt
+      : candidateExpiresAt;
+    rateLimitBackoff.delete(key);
+    while (rateLimitBackoff.size >= RATE_LIMIT_BACKOFF_MAX_ENTRIES) {
+      const oldestKey = rateLimitBackoff.keys().next().value;
+      if (oldestKey === undefined) break;
+      rateLimitBackoff.delete(oldestKey);
+    }
+    rateLimitBackoff.set(key, expiresAt);
+  }
+
   async function cachedProbeRepoVisibility(
     companyId: string,
     identity: GitHubObjectIdentity,
     headers: Record<string, string>,
     signal: AbortSignal,
   ): Promise<RepoProbeOutcome> {
-    const credentialFingerprint = createHash("sha256").update(headers.authorization ?? "anonymous").digest("hex");
-    const key = `${companyId}\u0000${credentialFingerprint}\u0000${identity.owner.toLowerCase()}\u0000${identity.repo.toLowerCase()}`;
-    const cached = probeCache.get(key);
-    if (cached && cached.expiresAt > Date.now()) return cached.outcome;
+    const cached = readCachedRepoVisibility(companyId, identity, headers);
+    if (cached) return cached;
     const outcome = await probeRepoVisibility(identity, { fetch: fetchImpl, headers, signal });
-    if (outcome.visibility === "visible" || outcome.visibility === "hidden") {
-      probeCache.set(key, { outcome, expiresAt: Date.now() + GITHUB_OBJECT_TTL_SECONDS * 1000 });
-    }
+    writeCachedRepoVisibility(companyId, identity, headers, outcome);
     return outcome;
   }
 
   const mergeQueueTimeoutMs = opts.mergeQueueTimeoutMs ?? DEFAULT_MERGE_QUEUE_TIMEOUT_MS;
   const mergeQueueCacheTtlMs = opts.mergeQueueCacheTtlMs ?? DEFAULT_MERGE_QUEUE_CACHE_TTL_MS;
-  const mergeQueueCache = opts.mergeQueueCache ?? new Map<string, PullRequestMergeQueueCacheEntry>();
+  const mergeQueueCache = opts.mergeQueueCache ?? getSharedGitHubMergeQueueCache(db);
   async function cachedFetchPullRequestMergeQueueStatus(
     companyId: string,
     identity: GitHubObjectIdentity,
     headers: Record<string, string>,
     signal: AbortSignal,
-  ): Promise<PullRequestMergeQueueStatus> {
+    rateLimitKey: string,
+  ): Promise<{ ok: boolean; status: PullRequestMergeQueueStatus }> {
     const credentialFingerprint = createHash("sha256").update(headers.authorization ?? "anonymous").digest("hex");
     const key = `${companyId}\u0000${credentialFingerprint}\u0000${identity.host.toLowerCase()}\u0000${identity.owner.toLowerCase()}\u0000${identity.repo.toLowerCase()}\u0000${identity.number}`;
     const now = Date.now();
     const cached = mergeQueueCache.get(key);
-    if (cached && cached.expiresAt > now) return cached.status;
+    if (cached && cached.expiresAt > now) return { ok: true, status: cached.status };
     if (cached) mergeQueueCache.delete(key);
+    const graphqlRateLimitKey = `${rateLimitKey}\u0000graphql`;
+    if (readRateLimitBackoffSeconds(graphqlRateLimitKey) !== null) {
+      return { ok: false, status: { inMergeQueue: false, state: null } };
+    }
     const outcome = await fetchPullRequestMergeQueueStatus(identity, {
       fetch: fetchImpl,
       headers,
       signal,
       timeoutMs: mergeQueueTimeoutMs,
+      isRateLimitedForbidden: isRateLimitedForbiddenResponse,
+      retryAfterSeconds,
     });
+    if (outcome.rateLimitedRetryAfterSeconds !== undefined) {
+      recordRateLimitBackoff(graphqlRateLimitKey, outcome.rateLimitedRetryAfterSeconds);
+    }
     if (outcome.ok && mergeQueueCacheTtlMs > 0) {
       while (mergeQueueCache.size >= MERGE_QUEUE_CACHE_MAX_ENTRIES) {
         const oldestKey = mergeQueueCache.keys().next().value;
@@ -572,7 +662,7 @@ export function createGitHubExternalObjectProvider(
       }
       mergeQueueCache.set(key, { status: outcome.status, expiresAt: Date.now() + mergeQueueCacheTtlMs });
     }
-    return outcome.status;
+    return { ok: outcome.ok, status: outcome.status };
   }
 
   const detector: ExternalObjectDetector = {
@@ -639,7 +729,27 @@ export function createGitHubExternalObjectProvider(
         };
         if (token) headers.authorization = `Bearer ${token}`;
 
+        const rateLimitKey = rateLimitKeyFor(identity, headers);
+        const activeBackoffSeconds = readRateLimitBackoffSeconds(rateLimitKey);
+        if (activeBackoffSeconds !== null) {
+          return rateLimitedResult(authenticated, activeBackoffSeconds);
+        }
+
+        const cachedVisibility = readCachedRepoVisibility(companyId, identity, headers);
+        if (cachedVisibility?.visibility === "hidden") {
+          return repoNotAccessibleResult(identity);
+        }
+
         if (!companyScoped) {
+          if (cachedVisibility?.isPrivate === true) {
+            return {
+              ok: false,
+              liveness: "auth_required",
+              errorCode: "github_repo_requires_company_token",
+              errorMessage: `The ${identity.owner}/${identity.repo} repository is private. Add a GitHub token for this company to refresh this object.`,
+              retryAfterSeconds: GITHUB_OBJECT_TTL_SECONDS,
+            };
+          }
           // A server-environment token is instance-wide, so it can read repositories
           // this company cannot. Before reading with it, verify that the repository is
           // public RIGHT NOW. Never serve this authorization decision from the probe
@@ -649,16 +759,13 @@ export function createGitHubExternalObjectProvider(
           // only make the object look deleted — it can never expose private data.
           const probe = await probeRepoVisibility(identity, { fetch: fetchImpl, headers, signal });
           if (probe.visibility === "hidden") {
-            return {
-              ok: false,
-              liveness: "auth_required",
-              errorCode: "github_repo_not_accessible",
-              errorMessage: `GitHub returned not-found for ${identity.owner}/${identity.repo}. The repository may be private, deleted, or the configured GitHub credentials may lack access to it.`,
-              retryAfterSeconds: GITHUB_OBJECT_TTL_SECONDS,
-            };
+            writeCachedRepoVisibility(companyId, identity, headers, probe);
+            return repoNotAccessibleResult(identity);
           }
           if (probe.visibility === "rate_limited") {
-            return rateLimitedResult(authenticated, GITHUB_OBJECT_TTL_SECONDS);
+            const retryAfter = probe.retryAfterSeconds ?? GITHUB_OBJECT_TTL_SECONDS;
+            recordRateLimitBackoff(rateLimitKey, retryAfter);
+            return rateLimitedResult(authenticated, retryAfter);
           }
           if (probe.visibility === "uncertain") {
             return {
@@ -675,6 +782,9 @@ export function createGitHubExternalObjectProvider(
           // the server token can never fetch private details for a company that
           // did not authorize it.
           if (probe.isPrivate !== false) {
+            if (probe.isPrivate === true) {
+              writeCachedRepoVisibility(companyId, identity, headers, probe);
+            }
             return {
               ok: false,
               liveness: "auth_required",
@@ -689,10 +799,14 @@ export function createGitHubExternalObjectProvider(
 
         const apiKind = objectType === "pull_request" ? "pulls" : "issues";
         const url = `${gitHubApiBase(identity.host)}/repos/${encodeURIComponent(identity.owner)}/${encodeURIComponent(identity.repo)}/${apiKind}/${identity.number}`;
+        const conditionalEtag = object.etag?.trim();
+        const requestHeaders = conditionalEtag && object.lastResolvedAt && object.statusKey !== "not_found"
+          ? { ...headers, "if-none-match": conditionalEtag }
+          : headers;
 
         let response: Response;
         try {
-          response = await fetchImpl(url, { headers, signal });
+          response = await fetchImpl(url, { headers: requestHeaders, signal });
         } catch {
           return {
             ok: false,
@@ -704,6 +818,15 @@ export function createGitHubExternalObjectProvider(
         }
 
         const etag = response.headers.get("etag");
+        if (response.status === 304 && conditionalEtag) {
+          return {
+            ok: true,
+            notModified: true,
+            etag: etag ?? conditionalEtag,
+            ttlSeconds: GITHUB_OBJECT_TTL_SECONDS,
+            isTerminal: isTerminalGitHubStatusKey(objectType, object.statusKey),
+          };
+        }
         if (response.status === 404) {
           // GitHub deliberately returns 404 for repositories the credentials cannot
           // see, to avoid leaking that a private repo exists. A 404 therefore means
@@ -716,16 +839,12 @@ export function createGitHubExternalObjectProvider(
             return { ok: true, snapshot: notFoundSnapshot(identity, etag) };
           }
           if (probe.visibility === "hidden") {
-            return {
-              ok: false,
-              liveness: "auth_required",
-              errorCode: "github_repo_not_accessible",
-              errorMessage: `GitHub returned not-found for ${identity.owner}/${identity.repo}. The repository may be private, deleted, or the configured GitHub credentials may lack access to it.`,
-              retryAfterSeconds: GITHUB_OBJECT_TTL_SECONDS,
-            };
+            return repoNotAccessibleResult(identity);
           }
           if (probe.visibility === "rate_limited") {
-            return rateLimitedResult(authenticated, GITHUB_OBJECT_TTL_SECONDS);
+            const retryAfter = probe.retryAfterSeconds ?? GITHUB_OBJECT_TTL_SECONDS;
+            recordRateLimitBackoff(rateLimitKey, retryAfter);
+            return rateLimitedResult(authenticated, retryAfter);
           }
           return {
             ok: false,
@@ -737,7 +856,12 @@ export function createGitHubExternalObjectProvider(
         }
 
         const failure = failureFromGitHubResponse(response, authenticated);
-        if (failure) return failure;
+        if (failure) {
+          if (!failure.ok && failure.liveness === "rate_limited") {
+            recordRateLimitBackoff(rateLimitKey, failure.retryAfterSeconds ?? GITHUB_OBJECT_TTL_SECONDS);
+          }
+          return failure;
+        }
         if (!response.ok) {
           return {
             ok: false,
@@ -760,12 +884,18 @@ export function createGitHubExternalObjectProvider(
         }
 
         if (objectType === "pull_request") {
-          const mergeQueue = authenticated && isQueueablePullRequest(body)
-            ? await cachedFetchPullRequestMergeQueueStatus(companyId, identity, headers, signal)
-            : { inMergeQueue: false, state: null };
+          const mergeQueueResult = authenticated && isQueueablePullRequest(body)
+            ? await cachedFetchPullRequestMergeQueueStatus(companyId, identity, headers, signal, rateLimitKey)
+            : { ok: true, status: { inMergeQueue: false, state: null } };
           return {
             ok: true,
-            snapshot: pullRequestSnapshot(identity, body, etag, mergeQueue),
+            snapshot: pullRequestSnapshot(
+              identity,
+              body,
+              mergeQueueResult.ok ? etag : null,
+              mergeQueueResult.status,
+              credential,
+            ),
           };
         }
 
