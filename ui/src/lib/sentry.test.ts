@@ -2,6 +2,10 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+// Load the dependency graph during collection so a cold transform cannot time
+// out the first test and leave it running against the next test’s SDK mock.
+// importFreshSentry still resets module state before each assertion group.
+import "./sentry";
 /**
  * Tests for the browser Sentry gate. Unlike the server gate,
  * `@sentry/browser` is a real development dependency of this package (see
@@ -487,6 +491,68 @@ describe("unhandled rejection attribution through the gate", () => {
   });
 });
 
+function errorWithStack(type: "Error" | "RangeError", message: string, frames: string[]): Error {
+  const error = type === "RangeError" ? new RangeError(message) : new Error(message);
+  error.stack = [`${type}: ${message}`, ...frames.map((frame) => `    at ${frame}`)].join("\n");
+  return error;
+}
+
+const JAM_SCRIPT = "webpack://jam-extension/injected-scripts/host-network-events.js";
+const APP_FRAMES = [
+  "Navigation.<anonymous> (https://paperclip.staging.paperclip.app/assets/prod-C6Q7tISe.js:488:6566)",
+  "History.pushState (https://paperclip.staging.paperclip.app/assets/index-DmlKhyw1.js:426:382165)",
+  "push (https://paperclip.staging.paperclip.app/assets/index-DmlKhyw1.js:115:397846)",
+];
+
+describe("browser extension script errors with the real SDK", () => {
+  it("drops an error thrown by extension code and still sends an app error with an extension frame below it", async () => {
+    const Sentry = await vi.importActual<typeof import("@sentry/browser")>("@sentry/browser");
+    const events: Array<Record<string, unknown>> = [];
+    vi.doMock("@sentry/browser", () => ({
+      ...Sentry,
+      init: (options: Parameters<typeof Sentry.init>[0]) => Sentry.init({
+        ...options,
+        transport: () => ({ send: async () => ({}), flush: async () => true }),
+        beforeSend: async (event, hint) => {
+          const enriched = await options?.beforeSend?.(event, hint) ?? event;
+          events.push(enriched as unknown as Record<string, unknown>);
+          return enriched;
+        },
+      }),
+    }));
+    const gate = await importFreshSentry();
+    await gate.initBrowserErrorMonitoring(DSN, "staging");
+    try {
+      gate.captureBrowserException(errorWithStack("RangeError", "Invalid string length", [
+        "JSON.stringify (<anonymous>)",
+        `re.addMany (${JAM_SCRIPT}:2:13452)`,
+        `t2.persistEphemeral (${JAM_SCRIPT}:2:9996)`,
+        `t2.beforeNavigation (${JAM_SCRIPT}:2:10571)`,
+        ...APP_FRAMES,
+      ]));
+      gate.captureBrowserException(errorWithStack("Error", "extension listener failed", [
+        "onMessage (chrome-extension://abcdefghijklmnopabcdefghijklmnop/content.js:1:42)",
+        ...APP_FRAMES,
+      ]));
+      gate.captureBrowserException(errorWithStack("Error", "app failure under an extension wrapper", [
+        "loadIssue (https://paperclip.staging.paperclip.app/assets/index-DmlKhyw1.js:12:34)",
+        `t2.beforeNavigation (${JAM_SCRIPT}:2:10571)`,
+        ...APP_FRAMES,
+      ]));
+      gate.captureBrowserException(errorWithStack("Error", "plain app failure", APP_FRAMES));
+      await gate.initBrowserErrorMonitoring(DSN, "staging");
+      await Sentry.flush(2000);
+
+      const messages = events.map((event) =>
+        (event.exception as { values: Array<{ value: string }> }).values[0]?.value,
+      );
+      expect(messages).toEqual(["app failure under an extension wrapper", "plain app failure"]);
+    } finally {
+      await gate.teardownBrowserErrorMonitoring();
+    }
+  });
+});
+
 /**
  * Call the `integrations` option with the given default list. The real
  * `@sentry/browser` option type allows `integrations` to be an array instead
@@ -542,6 +608,35 @@ describe("buildBrowserSentryInitOptions", () => {
     expect(buildBrowserSentryInitOptions(DSN).ignoreErrors).toEqual(["__firefox__"]);
   });
 
+  it("denies only browser extension script URLs", async () => {
+    const { buildBrowserSentryInitOptions, BROWSER_EXTENSION_SCRIPT_URLS } = await importFreshSentry();
+    const denyUrls = buildBrowserSentryInitOptions(DSN).denyUrls ?? [];
+    const denied = (url: string) => denyUrls.some((pattern) =>
+      typeof pattern === "string" ? url.includes(pattern) : pattern.test(url),
+    );
+
+    expect(denyUrls).toEqual([...BROWSER_EXTENSION_SCRIPT_URLS]);
+    for (const url of [
+      "webpack://jam-extension/injected-scripts/host-network-events.js",
+      "chrome-extension://abcdefghijklmnop/content.js",
+      "moz-extension://0f1e2d3c/content.js",
+      "safari-extension://com.example.ext/content.js",
+      "safari-web-extension://4B2A/content.js",
+      "ms-browser-extension://ext/content.js",
+    ]) {
+      expect(denied(url), url).toBe(true);
+    }
+    for (const url of [
+      "https://paperclip.staging.paperclip.app/assets/index-DmlKhyw1.js",
+      "/assets/index-DmlKhyw1.js",
+      "blob:https://paperclip.staging.paperclip.app/0b6e",
+      "webpack://paperclip/src/main.tsx",
+      "https://cdn.example/chrome-extension-helper.js",
+    ]) {
+      expect(denied(url), url).toBe(false);
+    }
+  });
+
   it("names the plugin whose blob module raised an error, without its URL", async () => {
     const { buildBrowserSentryInitOptions } = await importFreshSentry();
     const origins = await import("./plugin-module-origins");
@@ -566,6 +661,59 @@ describe("buildBrowserSentryInitOptions", () => {
 
     const host = await beforeSend(eventFor("/assets/other.js") as never, { originalException: reason });
     expect(host?.tags).not.toHaveProperty("browser_plugin_module");
+  });
+
+  it("tags a chunk-load error with the reload recovery step that gave up", async () => {
+    const { buildBrowserSentryInitOptions } = await importFreshSentry();
+    const recovery = await import("./chunk-load-recovery");
+    window.sessionStorage.clear();
+    const beforeSend = buildBrowserSentryInitOptions(DSN).beforeSend!;
+    const eventFor = () => ({
+      exception: { values: [{ type: "TypeError", mechanism: { type: "generic", handled: true } }] },
+    });
+
+    // Earlier reloads in this tab already used every retry in the guard window.
+    const exhaustedPage = new TypeError("Importing a module script failed.");
+    const seeded = Date.now();
+    window.sessionStorage.setItem("paperclip:chunk-load-reload-at", String(seeded));
+    window.sessionStorage.setItem("paperclip:chunk-load-reload-attempts", `${seeded}:3`);
+    expect(recovery.reloadForChunkLoadError(exhaustedPage)).toBe(false);
+    const tagged = await beforeSend(eventFor() as never, { originalException: exhaustedPage });
+    expect(tagged?.tags).toMatchObject({ browser_chunk_reload: "retries_exhausted" });
+
+    const renderError = await beforeSend(eventFor() as never, { originalException: new Error("boom") });
+    expect(renderError?.tags).not.toHaveProperty("browser_chunk_reload");
+    expect(renderError?.tags).not.toHaveProperty("browser_chunk_reload_prior");
+    expect(tagged?.tags).not.toHaveProperty("browser_chunk_reload_prior");
+    window.sessionStorage.clear();
+  });
+
+  it("tags a chunk-load error that surfaced after an abandoned reload with that reload's outcome", async () => {
+    const { buildBrowserSentryInitOptions } = await importFreshSentry();
+    const recovery = await import("./chunk-load-recovery");
+    window.sessionStorage.clear();
+    const beforeSend = buildBrowserSentryInitOptions(DSN).beforeSend!;
+    const eventFor = () => ({
+      exception: { values: [{ type: "TypeError", mechanism: { type: "generic", handled: true } }] },
+    });
+    vi.useFakeTimers();
+    try {
+      const first = new TypeError("Importing a module script failed.");
+      expect(recovery.reloadForChunkLoadError(first)).toBe(true);
+      vi.advanceTimersByTime(recovery.RELOAD_ABANDONED_MS);
+      expect(recovery.readChunkLoadRecoveryOutcome(first)).toBe("reload_abandoned");
+
+      const later = new TypeError("Importing a module script failed.");
+      expect(recovery.reloadForChunkLoadError(later)).toBe(false);
+      const tagged = await beforeSend(eventFor() as never, { originalException: later });
+      expect(tagged?.tags).toMatchObject({
+        browser_chunk_reload: "disabled_after_abandon",
+        browser_chunk_reload_prior: "reload_abandoned",
+      });
+    } finally {
+      vi.useRealTimers();
+      window.sessionStorage.clear();
+    }
   });
 
   it("adds diagnostics without a transaction filter", async () => {
@@ -676,6 +824,55 @@ describe("captured event shape against the real @sentry/browser SDK", () => {
     }
   });
 
+  it("drops a network failure the API client handled when an outside fetch wrapper leaks it", async () => {
+    const captured: Record<string, unknown>[] = [];
+    const Sentry = await initRealSentryForTest((event) => { captured.push(event); });
+    const { apiFetch } = await import("../api/client");
+    const previousFetch = window.fetch;
+    const failure = new TypeError("Failed to fetch");
+    window.fetch = (() => Promise.reject(failure)) as typeof fetch;
+    try {
+      await expect(apiFetch("/api/tool-connections/connection-1/installs")).rejects.toBe(failure);
+      window.onunhandledrejection?.call(window, { reason: failure } as PromiseRejectionEvent);
+      await Sentry.flush(2000);
+      expect(captured).toEqual([]);
+
+      window.onunhandledrejection?.call(window, {
+        reason: new TypeError("Failed to fetch"),
+      } as PromiseRejectionEvent);
+      await Sentry.flush(2000);
+      expect(captured).toHaveLength(1);
+
+      const captureFailure = new TypeError("Failed to fetch");
+      window.fetch = (() => Promise.reject(captureFailure)) as typeof fetch;
+      await expect(apiFetch("/api/tool-connections/connection-1/catalog")).rejects.toBe(captureFailure);
+      Sentry.captureException(captureFailure);
+      await Sentry.flush(2000);
+      expect(captured).toHaveLength(2);
+    } finally {
+      window.fetch = previousFetch;
+      await Sentry.close();
+    }
+  });
+
+  it("still reports a non-network rejection that passed through the API client", async () => {
+    const captured: Record<string, unknown>[] = [];
+    const Sentry = await initRealSentryForTest((event) => { captured.push(event); });
+    const { apiFetch } = await import("../api/client");
+    const previousFetch = window.fetch;
+    const failure = new TypeError("Cannot read properties of undefined (reading 'headers')");
+    window.fetch = (() => Promise.reject(failure)) as typeof fetch;
+    try {
+      await expect(apiFetch("/api/health")).rejects.toBe(failure);
+      window.onunhandledrejection?.call(window, { reason: failure } as PromiseRejectionEvent);
+      await Sentry.flush(2000);
+      expect(captured).toHaveLength(1);
+    } finally {
+      window.fetch = previousFetch;
+      await Sentry.close();
+    }
+  });
+
   it("tags a stackless network rejection with who started the request, and no URL", async () => {
     const captured: Record<string, unknown>[] = [];
     const Sentry = await initRealSentryForTest((event) => { captured.push(event); });
@@ -708,6 +905,217 @@ describe("captured event shape against the real @sentry/browser SDK", () => {
       window.fetch = previousFetch;
       await Sentry.close();
     }
+  });
+
+  it("names what kind of value an uncaught global error threw, and whether the browser is automated", async () => {
+    const captured: Record<string, unknown>[] = [];
+    const Sentry = await initRealSentryForTest((event) => { captured.push(event); });
+    const report = (thrown: unknown) => window.onerror?.call(
+      window,
+      `Uncaught ${String(thrown)}`,
+      "https://tenant.example/assets/index-private.js",
+      449,
+      141515,
+      thrown as Error,
+    );
+    const stackless = new Error("stackless failure");
+    stackless.stack = "Error: stackless failure";
+    Object.defineProperty(navigator, "webdriver", { configurable: true, get: () => true });
+    try {
+      expect(window.onerror).toBeTypeOf("function");
+      report("844g8");
+      report(new Error("ordinary failure"));
+      report(stackless);
+      await Sentry.flush(2000);
+      expect(captured).toHaveLength(3);
+      expect(captured.map((event) => (event.tags as Record<string, unknown>).browser_thrown_kind))
+        .toEqual(["string", "error", "error_stackless"]);
+      expect(captured[0]).toMatchObject({
+        contexts: { browser_state: { automation: true } },
+        exception: { values: [{ value: "844g8", mechanism: { type: "auto.browser.global_handlers.onerror" } }] },
+      });
+      for (const event of captured) expect(event).not.toHaveProperty("request");
+    } finally {
+      delete (navigator as unknown as Record<string, unknown>).webdriver;
+      await Sentry.close();
+    }
+  });
+
+  it("does not tag a rejection or a caught exception with a thrown-value kind", async () => {
+    const captured: Record<string, unknown>[] = [];
+    const Sentry = await initRealSentryForTest((event) => { captured.push(event); });
+    try {
+      window.onunhandledrejection?.call(window, { reason: "rejected text" } as PromiseRejectionEvent);
+      Sentry.captureException(new Error("caught by app code"));
+      await Sentry.flush(2000);
+      expect(captured).toHaveLength(2);
+      for (const event of captured) expect(event).not.toHaveProperty("tags.browser_thrown_kind");
+      expect(captured[1]).toHaveProperty("contexts.browser_state.automation", false);
+    } finally {
+      await Sentry.close();
+    }
+  });
+
+  describe("scripts evaluated into the page", () => {
+    function typeErrorWithStack(message: string, frames: string[]): TypeError {
+      const error = new TypeError(message);
+      error.stack = [`TypeError: ${message}`, ...frames.map((frame) => `    at ${frame}`)].join("\n");
+      return error;
+    }
+    const reject = (reason: unknown) =>
+      window.onunhandledrejection?.call(window, { reason } as PromiseRejectionEvent);
+    const messagesOf = (events: Record<string, unknown>[]) => events.map((event) =>
+      (event.exception as { values: Array<{ value: string }> }).values[0]?.value,
+    );
+
+    it("drops uncaught errors whose every frame is a URL-less evaluated script", async () => {
+      const captured: Record<string, unknown>[] = [];
+      const Sentry = await initRealSentryForTest((event) => { captured.push(event); });
+      try {
+        // The recorded shapes of PAPERCLIP-FRONTEND-1T, -1V and -1X.
+        reject(typeErrorWithStack("Cannot read properties of undefined (reading 'David')", [
+          "<anonymous>:12:30",
+          "<anonymous>:11:301",
+        ]));
+        reject(typeErrorWithStack("Cannot read properties of undefined (reading 'status')", [
+          "<anonymous>:3:40",
+          "Array.map (<anonymous>)",
+          "<anonymous>:3:58",
+        ]));
+        reject(typeErrorWithStack("Cannot read properties of undefined (reading 'Nina')", [
+          "<anonymous>:1:327",
+          "<anonymous>:1:34",
+        ]));
+        const consoleError = typeErrorWithStack("console snippet failed", ["<anonymous>:2:7"]);
+        window.onerror?.call(window, `Uncaught ${consoleError.message}`, undefined, 2, 7, consoleError);
+        await Sentry.flush(2000);
+        expect(captured).toEqual([]);
+      } finally {
+        await Sentry.close();
+      }
+    });
+
+    it("still reports app frames, built-in-only stacks, eval from the bundle, and captured errors", async () => {
+      const captured: Record<string, unknown>[] = [];
+      const Sentry = await initRealSentryForTest((event) => { captured.push(event); });
+      try {
+        reject(typeErrorWithStack("app frame under evaluated code", [
+          "<anonymous>:1:20",
+          "loadIssue (https://paperclip.staging.paperclip.app/assets/index-DmlKhyw1.js:12:34)",
+        ]));
+        reject(typeErrorWithStack("built-in only", ["JSON.parse (<anonymous>)"]));
+        reject(typeErrorWithStack("eval from the bundle", [
+          "eval (eval at compile (https://paperclip.staging.paperclip.app/assets/index-DmlKhyw1.js:9:8), <anonymous>:3:9)",
+        ]));
+        Sentry.captureException(typeErrorWithStack("caught by app code", ["<anonymous>:1:5"]));
+        await Sentry.flush(2000);
+        expect(messagesOf(captured)).toEqual([
+          "app frame under evaluated code",
+          "built-in only",
+          "eval from the bundle",
+          "caught by app code",
+        ]);
+      } finally {
+        await Sentry.close();
+      }
+    });
+  });
+
+  describe("scripts that WebKit attributes to the page document", () => {
+    /** A WebKit stack: `name@url:line:col` lines with no message header. */
+    function webkitError<T extends Error>(error: T, frames: string[]): T {
+      error.stack = frames.join("\n");
+      return error;
+    }
+    const page = (path: string) => `${window.location.origin}${path}`;
+    const reject = (reason: unknown) =>
+      window.onunhandledrejection?.call(window, { reason } as PromiseRejectionEvent);
+    const messagesOf = (events: Record<string, unknown>[]) => events.map((event) =>
+      (event.exception as { values: Array<{ value: string }> }).values[0]?.value,
+    );
+
+    it("drops uncaught errors whose every located frame is the page document itself", async () => {
+      const captured: Record<string, unknown>[] = [];
+      const Sentry = await initRealSentryForTest((event) => { captured.push(event); });
+      try {
+        // The recorded shape of PAPERCLIP-FRONTEND-27/-28: two minified
+        // functions recursing at line 236 of `/ACME/dashboard`, a document
+        // whose real HTML is about 120 lines long.
+        const recursion = Array.from({ length: 24 }, (_, i) =>
+          i % 2 === 0 ? `Gk@${page("/ACME/dashboard")}:236:427` : `Ek@${page("/ACME/dashboard")}:236:70`);
+        const overflow = webkitError(new RangeError("Maximum call stack size exceeded."), [
+          ...recursion,
+          `Gk@${page("/ACME/dashboard")}:236:401`,
+          `@${page("/ACME/dashboard")}:206:51`,
+          `forEach@[native code]`,
+          `@${page("/ACME/dashboard")}:196:249`,
+        ]);
+        window.onerror?.call(window, overflow.message, page("/ACME/dashboard"), 236, 427, overflow);
+        // The recorded shape of PAPERCLIP-FRONTEND-26: a rejection the same
+        // injected script dispatched on its own promise implementation.
+        reject(webkitError(new Error("Na"), [
+          `@${page("/ACME/dashboard")}:204:338`,
+          `Hi@${page("/ACME/dashboard")}:203:221`,
+          `@${page("/ACME/dashboard")}:516:420`,
+        ]));
+        // The query string and fragment do not make a document a script.
+        reject(webkitError(new Error("Na"), [`Hi@${page("/ACME/issues?tab=all#top")}:203:221`]));
+        await Sentry.flush(2000);
+        expect(captured).toEqual([]);
+      } finally {
+        await Sentry.close();
+      }
+    });
+
+    it("still reports bundle frames, mixed stacks, other origins, plugin blob modules, built-in-only stacks, and captured errors", async () => {
+      const captured: Record<string, unknown>[] = [];
+      const Sentry = await initRealSentryForTest((event) => { captured.push(event); });
+      try {
+        reject(webkitError(new TypeError("bundle frame"), [
+          `loadIssue@${page("/assets/index-DmlKhyw1.js")}:12:34`,
+        ]));
+        reject(webkitError(new TypeError("vite dev module"), [
+          `render@${page("/@react-refresh")}:3:9`,
+        ]));
+        reject(webkitError(new TypeError("document frame over app code"), [
+          `Gk@${page("/ACME/dashboard")}:236:427`,
+          `loadIssue@${page("/assets/index-DmlKhyw1.js")}:12:34`,
+        ]));
+        reject(webkitError(new TypeError("other origin"), [
+          "Gk@https://translate.example.com/element/main:236:427",
+        ]));
+        // A plugin module loaded from a same-origin `blob:` URL is Paperclip
+        // code, not the page document. WebKit names it `fn@blob:<origin>/<id>`
+        // (also when the function is anonymous) and V8 keeps the `blob:` URL.
+        reject(webkitError(new TypeError("plugin blob module"), [
+          `render@blob:${window.location.origin}/0b5f1f4e-module:7:11`,
+        ]));
+        reject(webkitError(new TypeError("anonymous plugin blob module"), [
+          `@blob:${window.location.origin}/0b5f1f4e-module:9:3`,
+        ]));
+        const v8Blob = new TypeError("v8 plugin blob module");
+        v8Blob.stack = `TypeError: v8 plugin blob module\n    at render (blob:${window.location.origin}/0b5f1f4e-module:7:11)`;
+        reject(v8Blob);
+        reject(webkitError(new TypeError("built-in only"), ["forEach@[native code]"]));
+        Sentry.captureException(webkitError(new TypeError("caught by app code"), [
+          `Gk@${page("/ACME/dashboard")}:236:427`,
+        ]));
+        await Sentry.flush(2000);
+        expect(messagesOf(captured)).toEqual([
+          "bundle frame",
+          "vite dev module",
+          "document frame over app code",
+          "other origin",
+          "plugin blob module",
+          "anonymous plugin blob module",
+          "v8 plugin blob module",
+          "built-in only",
+          "caught by app code",
+        ]);
+      } finally {
+        await Sentry.close();
+      }
+    });
   });
 
   describe("posthog-js request timeouts", () => {

@@ -1,4 +1,4 @@
-import { Router } from "express";
+import { Router, type Request } from "express";
 import type { Db } from "@paperclipai/db";
 import {
   createFolderSchema,
@@ -11,11 +11,17 @@ import {
 import { validate } from "../middleware/validate.js";
 import { badRequest, forbidden } from "../errors.js";
 import { folderService, logActivity } from "../services/index.js";
+import { isBreakGlassRequested } from "../services/team-break-glass.js";
+import { assertStandardTrustAgent, isStandardTrustRequest } from "./agent-person-authz.js";
 import { assertCompanyAccess, getActorInfo } from "./authz.js";
 
 export function folderRoutes(db: Db) {
   const router = Router();
   const svc = folderService(db);
+
+  function assertAgentCanMutateFolders(req: Request, companyId: string) {
+    return assertStandardTrustAgent(db, req, companyId, "Low-trust agents cannot manage folders");
+  }
 
   function parseKind(value: unknown) {
     const result = folderKindSchema.safeParse(value);
@@ -26,13 +32,40 @@ export function folderRoutes(db: Db) {
   router.get("/companies/:companyId/folders", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    res.json(await svc.list(companyId, parseKind(req.query.kind)));
+    if (!(await isStandardTrustRequest(db, req, companyId))) {
+      res.json([]);
+      return;
+    }
+    res.json(
+      await svc.list(companyId, parseKind(req.query.kind), req.actor, {
+        breakGlass: isBreakGlassRequested(req.query as Record<string, unknown>),
+      }),
+    );
+  });
+
+  router.get("/companies/:companyId/folders/:folderId", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    const folderId = req.params.folderId as string;
+    assertCompanyAccess(req, companyId);
+    if (!(await isStandardTrustRequest(db, req, companyId))) {
+      res.status(404).json({ error: "Folder not found" });
+      return;
+    }
+    const folder = await svc.getById(companyId, folderId, req.actor, {
+      breakGlass: isBreakGlassRequested(req.query as Record<string, unknown>),
+    });
+    if (!folder) {
+      res.status(404).json({ error: "Folder not found" });
+      return;
+    }
+    res.json(folder);
   });
 
   router.post("/companies/:companyId/folders", validate(createFolderSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const created = await svc.create(companyId, req.body);
+    await assertAgentCanMutateFolders(req, companyId);
+    const created = await svc.create(companyId, req.body, req.actor);
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId,
@@ -56,7 +89,7 @@ export function folderRoutes(db: Db) {
       const companyId = req.params.companyId as string;
       assertCompanyAccess(req, companyId);
       if (req.actor.type !== "board" || !req.actor.userId) {
-        throw forbidden("A signed-in board user is required to create a personal skill folder");
+        throw forbidden("A signed-in user is required to create a personal skill folder");
       }
       const folder = await svc.ensureMyFolder(companyId, req.actor.userId, req.actor.userName ?? null, req.body.slug);
       const actor = getActorInfo(req);
@@ -80,7 +113,8 @@ export function folderRoutes(db: Db) {
     const companyId = req.params.companyId as string;
     const folderId = req.params.folderId as string;
     assertCompanyAccess(req, companyId);
-    const updated = await svc.update(companyId, folderId, req.body);
+    await assertAgentCanMutateFolders(req, companyId);
+    const updated = await svc.update(companyId, folderId, req.body, req.actor);
     if (!updated) {
       res.status(404).json({ error: "Folder not found" });
       return;
@@ -104,7 +138,8 @@ export function folderRoutes(db: Db) {
   router.post("/companies/:companyId/folders/items/move", validate(moveFolderItemSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const moved = await svc.moveItem(companyId, req.body);
+    await assertAgentCanMutateFolders(req, companyId);
+    const moved = await svc.moveItem(companyId, req.body, req.actor);
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId,
@@ -125,7 +160,8 @@ export function folderRoutes(db: Db) {
     const companyId = req.params.companyId as string;
     const folderId = req.params.folderId as string;
     assertCompanyAccess(req, companyId);
-    const updated = await svc.moveFolder(companyId, folderId, req.body);
+    await assertAgentCanMutateFolders(req, companyId);
+    const updated = await svc.moveFolder(companyId, folderId, req.body, req.actor);
     if (!updated) {
       res.status(404).json({ error: "Folder not found" });
       return;
@@ -150,7 +186,8 @@ export function folderRoutes(db: Db) {
     const companyId = req.params.companyId as string;
     const folderId = req.params.folderId as string;
     assertCompanyAccess(req, companyId);
-    const deleted = await svc.deleteFolder(companyId, folderId);
+    await assertAgentCanMutateFolders(req, companyId);
+    const deleted = await svc.deleteFolder(companyId, folderId, req.actor);
     if (!deleted) {
       res.status(404).json({ error: "Folder not found" });
       return;

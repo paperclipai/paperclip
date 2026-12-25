@@ -10,7 +10,7 @@ vi.mock("../services/budgets.js", async importOriginal => ({
 
 const mockAgentService = vi.hoisted(() => ({
   activatePendingApproval: vi.fn(),
-  getById: vi.fn(async () => ({ id: "agent-1" })),
+  getById: vi.fn(async () => ({ id: "agent-1", companyId: "company-1" })),
   create: vi.fn(),
   terminate: vi.fn(),
 }));
@@ -119,8 +119,7 @@ describe("approvalService resolution idempotency", () => {
 
     expect(result.applied).toBe(true);
     expect(mockAgentService.activatePendingApproval).toHaveBeenCalledWith(
-      "agent-1", approved.payload, approved.requestedByUserId,
-      { companyId: approved.companyId, requestedByAgentId: approved.requestedByAgentId },
+      "agent-1", approved.payload, approved.requestedByUserId, approved.companyId, approved.requestedByAgentId,
     );
     expect(mockNotifyHireApproved).toHaveBeenCalledTimes(1);
   });

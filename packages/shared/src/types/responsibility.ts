@@ -49,6 +49,8 @@ export interface Responsibility {
   companyId: string;
   /** Auth user id of the person who owns it. Always a person. */
   ownerUserId: string;
+  /** Optional owning team for team-scoped visibility and delegation. */
+  ownerTeamId?: string | null;
   /** The area it is filed under, or null. */
   areaId: string | null;
   title: string;
@@ -184,6 +186,8 @@ export interface ResponsibilityRollup {
   projects: number;
   /** Member routines that are not archived. */
   routines: number;
+  /** Distinct agent ids assigned to non-archived member routines. */
+  routineAgentIds: string[];
   openTasks: number;
   blockedTasks: number;
   /** Open tasks assigned to an agent. */

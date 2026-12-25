@@ -3,6 +3,9 @@ import type { Db } from "@paperclipai/db";
 import { documents, issueDocuments, issues } from "@paperclipai/db";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, readRunFailureCause, withoutSqlStatementText, type SourceTrustMetadata } from "@paperclipai/shared";
 import { documentService } from "./documents.js";
+import { assertLowTrustTaskWriteAllowed } from "./low-trust-privacy.js";
+import { HttpError } from "../errors.js";
+import { logger } from "../middleware/logger.js";
 import { isCommittedToolReceiptResult, semanticResultCandidates, summarizeRunErrorForModel } from "./heartbeat-run-summary.js";
 
 export { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY };
@@ -10,6 +13,7 @@ export const ISSUE_CONTINUATION_SUMMARY_TITLE = "Continuation Summary";
 export const ISSUE_CONTINUATION_SUMMARY_MAX_BODY_CHARS = 8_000;
 const SUMMARY_SECTION_MAX_CHARS = 1_200;
 const PATH_CANDIDATE_RE = /(?:^|[\s`"'(])((?:server|ui|packages|doc|scripts|\.github)\/[A-Za-z0-9._/-]+)/g;
+const IN_REVIEW_NEXT_ACTION = "Wait for reviewer feedback or approval before continuing executor work.";
 const WAITING_FOR_REVIEW_OR_APPROVAL_RE =
   /\bwait(?:ing)? for\b.{0,160}\b(?:review(?:er)?(?: feedback)?|approval|board|human|user|operator)\b/i;
 
@@ -134,12 +138,13 @@ function inferMode(issue: IssueSummaryInput, run: RunSummaryInput) {
 
 function inferNextAction(issue: IssueSummaryInput, run: RunSummaryInput, previousNextAction: string | null) {
   if (issue.status === "done") return "Review the completed issue output and close any remaining follow-up comments.";
-  if (issue.status === "in_review") return "Wait for reviewer feedback or approval before continuing executor work.";
+  if (issue.status === "in_review") return IN_REVIEW_NEXT_ACTION;
   if (run.status === "failed" || run.status === "timed_out") {
     return "Inspect the failed run, fix the cause, and resume from the most recent concrete action above.";
   }
   if (run.status === "cancelled") return "Confirm the cancellation reason before starting another run.";
-  return previousNextAction ?? "Resume implementation from the acceptance criteria, latest comments, and this summary.";
+  if (previousNextAction && previousNextAction !== IN_REVIEW_NEXT_ACTION) return previousNextAction;
+  return "Resume implementation from the acceptance criteria, latest comments, and this summary.";
 }
 
 function bulletList(items: string[], empty: string) {
@@ -295,12 +300,19 @@ export async function refreshIssueContinuationSummary(input: {
     db
       .select({
         id: issues.id,
+        companyId: issues.companyId,
         conversationAgentId: issues.conversationAgentId,
         identifier: issues.identifier,
         title: issues.title,
         description: issues.description,
         status: issues.status,
         priority: issues.priority,
+        visibility: issues.visibility,
+        privacyRootIssueId: issues.privacyRootIssueId,
+        privacyParentIssueId: issues.privacyParentIssueId,
+        assigneeAgentId: issues.assigneeAgentId,
+        projectId: issues.projectId,
+        executionPolicy: issues.executionPolicy,
       })
       .from(issues)
       .where(eq(issues.id, issueId))
@@ -315,16 +327,44 @@ export async function refreshIssueContinuationSummary(input: {
     agent,
     previousSummaryBody: existing?.body ?? null,
   });
-  const result = await documentService(db).upsertIssueDocument({
-    issueId,
-    key: ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
-    title: ISSUE_CONTINUATION_SUMMARY_TITLE,
-    format: "markdown",
-    body,
-    baseRevisionId: existing?.latestRevisionId ?? null,
-    changeSummary: `Refresh continuation summary after run ${run.id}`,
-    createdByAgentId: agent.id,
-    createdByRunId: run.id,
-  });
-  return result.document;
+  try {
+    const result = await documentService(db).upsertIssueDocument({
+      issueId,
+      key: ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
+      title: ISSUE_CONTINUATION_SUMMARY_TITLE,
+      format: "markdown",
+      body,
+      baseRevisionId: existing?.latestRevisionId ?? null,
+      changeSummary: `Refresh continuation summary after run ${run.id}`,
+      createdByAgentId: agent.id,
+      createdByRunId: run.id,
+      beforeLockedWrite: async (tx) => {
+        await assertLowTrustTaskWriteAllowed(
+          tx,
+          issue.companyId,
+          issue,
+          {
+            type: "agent",
+            agentId: agent.id,
+            runId: run.id,
+          },
+          { lockForUpdate: true },
+        );
+      },
+    });
+    return result.document;
+  } catch (err) {
+    if (
+      err instanceof HttpError &&
+      err.status === 403 &&
+      (err.details as { code?: string } | undefined)?.code === "low_trust_mixed_trust_write_blocked"
+    ) {
+      logger.warn(
+        { issueId, runId: run.id, agentId: agent.id },
+        "suppressed low-trust continuation summary write on shared or open task",
+      );
+      return null;
+    }
+    throw err;
+  }
 }

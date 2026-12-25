@@ -38,6 +38,21 @@ describe("optional original-clock callbacks reach the real shared UI helpers", (
     await sendChatMessage({ getByTestId: () => node } as never, "Hello");
     expect(fill).toHaveBeenCalledExactlyOnceWith("Hello", {}); expect(click).toHaveBeenCalledExactlyOnceWith({});
   });
+  it.each(["editor", "send control", "ownership", "none"])("prepares ownership at the submit boundary when the failure is %s", async failure => {
+    const steps: string[] = [];
+    const step = (name: string) => {
+      steps.push(name);
+      if (failure === name) throw new Error(name);
+    };
+    const node = { last: () => node, first: () => node, locator: () => node,
+      fill: async () => step("editor"),
+      click: async ({ trial }: { trial?: boolean }) => step(trial ? "send control" : "submit") };
+    const send = sendChatMessage({ getByTestId: () => node } as never, "Hello", undefined, async () => step("ownership"));
+    const expected = ["editor", "send control", "ownership", "submit"];
+    if (failure === "none") await send;
+    else await expect(send).rejects.toThrow(failure);
+    expect(steps).toEqual(failure === "none" ? expected : expected.slice(0, expected.indexOf(failure) + 1));
+  });
   it("slow result-link click cannot obtain a fresh verification/navigation budget", async () => {
     vi.useFakeTimers(); vi.setSystemTime(389_000);
     const click = vi.fn(async () => { vi.setSystemTime(391_000); }); const waitForURL = vi.fn();

@@ -12,6 +12,7 @@ import {
   nextIssueUpdatedFilterExpiryMs,
   normalizeIssueFilterState,
   readIssueUpdatedParams,
+  resolveFilteredTaskAgent,
   writeIssueUpdatedParams,
   resolveIssueFilterWorkspaceId,
   searchIssueFilterOptions,
@@ -92,6 +93,15 @@ describe("issue filters", () => {
     expect(applyIssueFilters(issues, defaultIssueFilterState, null, false)).toEqual(issues);
     expect(countActiveIssueFilters(defaultIssueFilterState, true)).toBe(0);
     expect(countActiveIssueFilters({ ...defaultIssueFilterState, showAgentCreatedTasks: true }, true)).toBe(1);
+  });
+
+  it("keeps agent-created board handoffs visible by default when scope is set", () => {
+    const handoff = makeIssue({ id: "handoff", scope: "board", createdByAgentId: "agent" });
+    const agentTask = makeIssue({ id: "agent-scoped", scope: "agent", createdByAgentId: "agent" });
+    const channelPost = makeIssue({ id: "channel", scope: "channel", createdByUserId: "person" });
+    const issues = [handoff, agentTask, channelPost];
+    expect(applyIssueFilters(issues, defaultIssueFilterState, null, true).map((issue) => issue.id)).toEqual(["handoff"]);
+    expect(applyIssueFilters(issues, { ...defaultIssueFilterState, showAgentCreatedTasks: true }, null, true).map((issue) => issue.id)).toEqual(["handoff", "agent-scoped", "channel"]);
   });
 
   it("selects only routine executions even when automatic tasks are hidden", () => {
@@ -413,5 +423,32 @@ describe("Updated filter", () => {
     expect(nextIssueUpdatedFilterExpiryMs(issues, null, now.getTime())).toBeNull();
     expect(nextIssueUpdatedFilterExpiryMs(issues, "custom", now.getTime())).toBeNull();
     expect(nextIssueUpdatedFilterExpiryMs([makeIssue({ id: "old", updatedAt: hoursAgo(30) })], "24h", now.getTime())).toBeNull();
+  });
+
+  it("counts and normalizes participantAgentId without filtering out non-assigned participant tasks client-side", () => {
+    const assigned = makeIssue({ id: "assigned", assigneeAgentId: "agent-1" });
+    const participated = makeIssue({ id: "participated", assigneeAgentId: "agent-2" });
+    const state = { ...defaultIssueFilterState, participantAgentId: "agent-1" };
+    expect(countActiveIssueFilters(state)).toBe(1);
+    expect(normalizeIssueFilterState({ participantAgentId: "agent-1" }).participantAgentId).toBe("agent-1");
+    expect(normalizeIssueFilterState({ participantAgentId: "" }).participantAgentId).toBeNull();
+    expect(applyIssueFilters([assigned, participated], state)).toEqual([assigned, participated]);
+  });
+
+  it("resolves a single filtered agent only when a specific agent is filtered", () => {
+    const agents = [
+      { id: "agent-1", name: "Antigravity" },
+      { id: "agent-2", name: "Codex" },
+    ];
+    expect(resolveFilteredTaskAgent(agents, "agent-1", [])).toEqual(agents[0]);
+    expect(resolveFilteredTaskAgent(agents, "agent-1", ["agent-1"])).toEqual(agents[0]);
+    expect(resolveFilteredTaskAgent(agents, "agent-1", ["agent-2"])).toBeUndefined();
+    expect(resolveFilteredTaskAgent(agents, "agent-1", ["agent-1", "agent-2"])).toBeUndefined();
+    expect(resolveFilteredTaskAgent(agents, null, ["agent-1"])).toEqual(agents[0]);
+    expect(resolveFilteredTaskAgent(agents, undefined, ["agent-1", "agent-2"])).toBeUndefined();
+    expect(resolveFilteredTaskAgent(agents, undefined, ["__me"])).toBeUndefined();
+    expect(resolveFilteredTaskAgent(agents, undefined, ["__unassigned"])).toBeUndefined();
+    expect(resolveFilteredTaskAgent(agents, undefined, [])).toBeUndefined();
+    expect(resolveFilteredTaskAgent(agents, "missing-agent", [])).toBeUndefined();
   });
 });

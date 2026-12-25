@@ -59,8 +59,6 @@ export const RULES = [
  * a reason. The list shrinks as surfaces migrate to the shared error handling.
  */
 export const ALLOWLIST = new Set([
-  "ui/src/artifact-directions/main.tsx:retry-false",
-  "ui/src/wizard-preview-main.tsx:retry-false",
   "ui/src/fixtures/TaskChatPerfHarness.tsx:retry-false",
   "ui/src/components/TaskChatThread.tsx:is-error-render",
   "ui/src/components/transcript/RunTranscriptView.tsx:is-error-render",
@@ -83,7 +81,6 @@ export const ENFORCED_FILES = new Set([
   "ui/src/components/AgentConversationsSidebar.tsx",
   "ui/src/components/BreadcrumbBar.production.tsx",
   "ui/src/components/BreadcrumbBar.tsx",
-  "ui/src/components/CaseRevisionRail.tsx",
   "ui/src/components/chat/AgentWorkPanels.tsx",
   "ui/src/components/FileViewerSheet.tsx",
   "ui/src/components/IssueRelatedWorkPanel.tsx",
@@ -105,7 +102,6 @@ export const ENFORCED_FILES = new Set([
   "ui/src/pages/AgentChats.tsx",
   "ui/src/pages/AgentDetail.production.tsx",
   "ui/src/pages/AgentDetail.tsx",
-  "ui/src/pages/CaseDetail.tsx",
   "ui/src/pages/CompanySettingsPluginPage.tsx",
   "ui/src/pages/ExecutionWorkspaceDetail.tsx",
   "ui/src/pages/GoalDetail.tsx",

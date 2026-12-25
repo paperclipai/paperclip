@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, ExternalLink, Loader2, MoreHorizontal, Plus, Search, Trash2, X } from "lucide-react";
 import { aiConnectionRouterAppDefinition, type AiConnectionPool, type AiConnectionPoolConfig, type AiConnectionPoolMember, type AiManagedConnectionSummary, type ToolConnection } from "@paperclipai/shared";
 import { PAPERCLIP_RUNNER_DEFAULT_MODELS } from "@paperclipai/adapter-utils";
-import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { aiConnectionPoolsApi, type PoolInspection } from "@/api/ai-connection-pools";
 import { describeError } from "@/api/errors";
 import { toolsApi } from "@/api/tools";
@@ -14,7 +14,7 @@ import { useToast } from "@/context/ToastContext";
 import { Link, useNavigate } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
 import { AppLogo } from "@/pages/apps/AppLogo";
-import { AppDetailHeader } from "@/pages/apps/AppDetail";
+import { AppDetailHeader, ConnectionBackLink } from "@/pages/apps/AppDetail";
 import { StepHeader } from "@/features/connections/ConnectionSetupHeader";
 import { Button } from "@/components/ui/button";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
@@ -49,7 +49,7 @@ function PoolConnector({ companyId, pluginKey, connection }: { companyId: string
   const client = useQueryClient();
   const { pushToast } = useToast();
   const { setBreadcrumbs } = useBreadcrumbs();
-  const accountsQuery = useQuery({ queryKey: ["pool-accounts", companyId], queryFn: () => aiConnectionsApi.list(companyId) });
+  const accountsQuery = useQuery(aiConnectionsQueryOptions(companyId));
   const poolsQuery = useQuery({ queryKey: ["ai-connection-pools", companyId], queryFn: () => aiConnectionPoolsApi.list(companyId), enabled: accountsQuery.data?.canManageConnections === true });
   const galleryQuery = useQuery({ queryKey: queryKeys.apps.gallery(companyId), queryFn: () => toolsApi.listGallery(companyId) });
   const accountsView = useQueryView(accountsQuery);
@@ -93,6 +93,7 @@ function PoolConnector({ companyId, pluginKey, connection }: { companyId: string
   }, [companyId, editing, canManage]);
   async function invalidate() {
     await Promise.all([
+      client.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) }),
       client.invalidateQueries({ queryKey: ["ai-connection-pools", companyId] }),
       client.invalidateQueries({ queryKey: queryKeys.tools.connections(companyId) }),
       client.invalidateQueries({ queryKey: queryKeys.tools.applications(companyId) }),
@@ -146,7 +147,8 @@ function PoolConnector({ companyId, pluginKey, connection }: { companyId: string
     })}
     {draft.members.length === 0 && <li className="px-4 py-6 text-sm text-muted-foreground">Add a connection to get started.</li>}
   </ol>;
-  return <div className={connection ? "space-y-6" : "mx-auto max-w-2xl"}>
+  return <div className={connection ? "mx-auto w-full max-w-3xl space-y-6" : "mx-auto max-w-2xl"}>
+    {connection ? <ConnectionBackLink label="Plugins" href="/apps" /> : null}
     {connection ? <div className="flex items-start justify-between gap-4">
       <AppDetailHeader appName={draft.name} connection={connection} logoEntry={logoEntry} brandKey={logoEntry.slug} allowRemoteLogo canRename={!disabled} status={editing?.enabled ? { label: "Connected", tone: "connected" } : { label: "Paused", tone: "paused" }} actionCount={null} renaming={renaming} nameDraft={nameDraft} renamePending={disabled} onNameDraftChange={setNameDraft} onRenameStart={() => { if (!disabled) { setNameDraft(draft.name); setRenaming(true); } }} onRenameCancel={() => setRenaming(false)} onRenameSubmit={value => void save({ ...draft, name: value })} />
       <DropdownMenu><DropdownMenuTrigger asChild><Button variant="ghost" size="icon-sm" aria-label="Manage connection pool"><MoreHorizontal className="size-4" /></Button></DropdownMenuTrigger><DropdownMenuContent className={ANALYTICS_MASK_CLASS} align="end"><DropdownMenuItem variant="destructive" disabled={busy || !canManage} onSelect={() => { setError(""); setRemoving(true); }}><Trash2 />Remove connection</DropdownMenuItem></DropdownMenuContent></DropdownMenu>

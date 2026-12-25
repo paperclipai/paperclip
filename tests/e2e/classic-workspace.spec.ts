@@ -19,7 +19,7 @@ test("expanding an already visible plan briefly highlights it and preserves keyb
     await page.setViewportSize({ width: 1440, height: 900 });
     const taskUrl = `/${company.issuePrefix}/issues/${issue.identifier}`;
     await page.goto(taskUrl);
-    const card = page.getByRole("link", { name: "Open Plan revision 1", exact: true });
+    const card = page.getByRole("link", { name: "Open Launch plan revision 1", exact: true });
     const pane = page.getByRole("tabpanel", { name: "Launch plan", exact: true });
     await expect(pane.getByText("Review the checklist.")).toBeVisible();
     await card.click();
@@ -37,7 +37,7 @@ test("expanding an already visible plan briefly highlights it and preserves keyb
     await card.press("Enter");
     await expect(pane).toBeFocused();
     await page.keyboard.press("Tab");
-    await expect(pane.getByRole("button", { name: "Open comments on plan" })).toBeFocused();
+    await expect(pane.getByRole("button", { name: "Revision 1, view revision history" })).toBeFocused();
     await card.press("Enter");
     await expect(pane).toBeFocused();
     await page.goto(`${taskUrl}#document-notes`);

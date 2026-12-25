@@ -1,0 +1,91 @@
+{
+  "schemaVersion": 1,
+  "slug": "weaviate",
+  "name": "Weaviate Cloud",
+  "description": "Inspect Weaviate Cloud cluster metadata, collection schemas, and stored vector objects, and create collections or insert objects from your Paperclip agents.",
+  "categories": [
+    "ai",
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/weaviate.png"
+  },
+  "urlPatterns": [
+    "https://console.weaviate.cloud/*",
+    "https://*.weaviate.cloud/*",
+    "https://*.weaviate.network/*"
+  ],
+  "docsUrl": "https://weaviate.io/developers/weaviate/api/rest",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "weaviate_get_collection",
+      "weaviate_get_meta",
+      "weaviate_get_object",
+      "weaviate_list_collections",
+      "weaviate_list_objects"
+    ],
+    "write": [
+      "weaviate_create_collection",
+      "weaviate_create_object"
+    ]
+  },
+  "agentInstructions": {
+    "id": "weaviate-default-v1",
+    "version": 1,
+    "text": "When working with Weaviate Cloud: inspect cluster metadata, collection schemas, and existing objects before creating collections or inserting records, and never create or mutate schema or objects unless the user explicitly asks to write data. Send only structured non-secret document properties matching the target collection schema—never credentials, tokens, or sensitive secrets. If a read fails, report the error clearly; if a write fails or times out, inspect existing collections or objects before retrying to avoid duplicates."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Weaviate Cloud",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect a Weaviate Cloud cluster with your cluster REST endpoint host and API key.",
+      "defaults": {
+        "serverUrl": "https://api.weaviate.cloud/v1"
+      },
+      "guidanceMd": "Open your cluster in the [Weaviate Cloud Console](https://console.weaviate.cloud/), copy the **REST Endpoint** host (ending in `.weaviate.cloud`) and an **API Key** (Read-Only or Admin). Paperclip stores the key in its encrypted vault and pins requests to your cluster's HTTPS host.",
+      "riskTier": "S3",
+      "tenantFields": [
+        {
+          "key": "clusterHost",
+          "label": "Weaviate Cloud cluster host",
+          "type": "text",
+          "required": true,
+          "placeholder": "my-cluster.c0.us-east-1.aws.weaviate.cloud",
+          "helperMd": "Paste your cluster REST endpoint host (or full https:// URL) from the Weaviate Cloud Console."
+        }
+      ],
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Weaviate Cloud API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Your Weaviate Cloud API key",
+          "secret": true,
+          "helperMd": "Copy a cluster API key from Weaviate Cloud Console -> API Keys."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://console.weaviate.cloud/",
+        "docs": "https://weaviate.io/developers/weaviate/api/rest"
+      }
+    }
+  ]
+}

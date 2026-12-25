@@ -1,19 +1,20 @@
 import { useLocation } from "@/lib/router";
-import { ChatDetailSidebar } from "./chat/ChatDetailSidebar";
+import { ChatDetailMobileNav, ChatDetailSidebar } from "./chat/ChatDetailSidebar";
 import { ChatSetupSidebar } from "./chat/ChatSetupNavigation";
 import { Store } from "lucide-react";
-import { DEVELOPER_TABS, advancedTabHref, isExperimentalToolTab } from "@/pages/tools/tool-tabs";
-import { useSmokeLabEnabled } from "@/hooks/useSmokeLabEnabled";
+import { DEVELOPER_TABS, advancedTabHref } from "@/pages/tools/tool-tabs";
+import { appsRouteHasMobileNav, isChatConnectPath } from "@/pages/apps/apps-rail";
+import { MobileContextualNav } from "./MobileContextualNav";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { contextualSidebarStyles } from "./contextual-sidebar-styles";
 
+const CHAT_DETAIL_PATH_RE = /\/apps\/chat\/([^/]+)(?:\/(?:settings|access|conversations|activity)|\/reviews(?:\/[^/]+)?)?\/?$/;
+
+export { appsRouteHasMobileNav };
+
 /** Developer tabs that are switched on for this instance; Gateways and Profiles stay hidden until they ship. */
-export function useAppsDeveloperTabs() {
-  const { enabled: smokeLabEnabled } = useSmokeLabEnabled();
-  return DEVELOPER_TABS.filter((tab) => {
-    if (tab.key === "gateways" || tab.key === "profiles") return false;
-    return !isExperimentalToolTab(tab.key) || smokeLabEnabled;
-  });
+export function useAppsDeveloperTabs(): readonly (typeof DEVELOPER_TABS)[number][] {
+  return DEVELOPER_TABS.filter((tab) => tab.key !== "gateways" && tab.key !== "profiles");
 }
 
 /**
@@ -25,8 +26,8 @@ export function AppsSidebar() {
   const { pathname } = useLocation();
   const developerTabs = useAppsDeveloperTabs();
 
-  if (pathname.endsWith("/apps/chat/connect")) return <ChatSetupSidebar />;
-  const chatDetail = pathname.match(/\/apps\/chat\/([^/]+)(?:\/(?:settings|access|conversations|activity)|\/reviews(?:\/[^/]+)?)?\/?$/);
+  if (isChatConnectPath(pathname)) return <ChatSetupSidebar />;
+  const chatDetail = pathname.match(CHAT_DETAIL_PATH_RE);
   if (chatDetail) return <ChatDetailSidebar endpointId={chatDetail[1]} />;
 
   return (
@@ -68,5 +69,38 @@ export function AppsSidebar() {
         ) : null}
       </nav>
     </aside>
+  );
+}
+
+export function AppsMobileNav() {
+  const { pathname } = useLocation();
+  const developerTabs = useAppsDeveloperTabs();
+
+  if (isChatConnectPath(pathname)) return null;
+  const chatDetail = pathname.match(CHAT_DETAIL_PATH_RE);
+  if (chatDetail) return <ChatDetailMobileNav endpointId={chatDetail[1]} />;
+  if (developerTabs.length === 0) return null;
+
+  return (
+    <MobileContextualNav
+      surface="apps"
+      ariaLabel="Plugins"
+      groups={[
+        {
+          key: "plugins",
+          items: [{ key: "all-plugins", to: "/apps", label: "All plugins", icon: Store, end: true }],
+        },
+        {
+          key: "developer",
+          items: developerTabs.map((tab) => ({
+            key: tab.key,
+            to: advancedTabHref(tab.key),
+            label: tab.label,
+            icon: tab.icon,
+            end: true,
+          })),
+        },
+      ]}
+    />
   );
 }

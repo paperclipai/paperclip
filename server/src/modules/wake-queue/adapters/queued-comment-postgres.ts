@@ -1,7 +1,6 @@
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { assertAgentInteraction } from "../../../services/agent-interaction-policy.js";
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
-import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
 import { notifyExternalAgentSettlement } from "../../external-agents/index.js";
 import { notifyNativeStatusReassessment } from "../../../services/native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../../../services/unsafe-workspace-export-notifications.js";
@@ -9,9 +8,9 @@ import { notifyCancelledWorkspacePreservation } from "../../../services/cancelle
 import { notifyInstructionCollection } from "../../../services/instruction-collection-notifications.js";
 import { notifyChatInboundWakeNotices } from "../../../services/chat-inbound-wake-notice-notifications.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, connectionIntentDeliveries, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import {
   buildQueuedCommentQueueSnapshot,
@@ -21,7 +20,9 @@ import {
   withQueuedCommentIdsInWakePayload,
 } from "../../../services/issue-queued-comment-queue.js";
 import { logActivity as persistActivityLogRow, type ActivityPublication } from "../../../services/activity-log.js";
+import { retryTransientLockContention } from "../../../services/transient-lock-contention.js";
 import { decideQueuedCommentWakeLookup } from "../domain/policy.js";
+import { queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { firstTurnClaimedCommentIds, firstTurnQueuedCommentIds, firstTurnWakeColumns } from "../../../services/native-runtime/first-turn-queued-input.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
 import { QueuedCommentMutationError } from "../application/queued-comment-use-cases.js";
@@ -70,7 +71,6 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
       if (!existing) return false;
       await assertAgentInteraction(tx, { companyId, actorAgentId: actor.actorType === "agent" ? actor.actorId : null,
         operation: "comment", issueId, texts: body === existing.body ? [] : [body], lock: true });
-      await notifyStatusCardIssueChange(tx, companyId);
       const updated = await tx
         .update(issueComments)
         .set({ body, updatedAt })
@@ -81,7 +81,6 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
     },
 
     async touchIssueUpdatedAt({ issueId, updatedAt }) {
-      await notifyStatusCardIssueChange(tx, companyId);
       await tx.update(issues).set({ updatedAt }).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)));
     },
 
@@ -115,6 +114,12 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
         .returning()
         .then((rows) => rows[0] ?? null);
       return row ? (row as IssueComment) : null;
+    },
+
+    async settleSavedResponseDelivery({ interactionId, now }) {
+      await tx.update(connectionIntentDeliveries).set({ deliveredAt: now }).where(and(
+        eq(connectionIntentDeliveries.interactionId, interactionId),
+        eq(connectionIntentDeliveries.companyId, companyId), isNull(connectionIntentDeliveries.deliveredAt)));
     },
 
     async cancelWake({ wakeId, reason, now }) {
@@ -162,6 +167,9 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
     },
 
     async buildQueueSnapshot({ issue, actor, wake, state, queueRun, activeRun }): Promise<IssueQueuedCommentQueue> {
+      const response = wake && queuedInteractionId(wake.payload)
+        ? await readQueuedInteractionResponse(tx, companyId, issue.id, wake.payload)
+        : null;
       const wakeCommentIds = queuedCommentIdsFromWakePayload(wake?.payload ?? null);
       const claimed = state === "deferred" ? firstTurnClaimedCommentIds(activeRun) : new Set<string>();
       if (wake) heldByFirstTurn = wakeCommentIds.filter((id) => claimed.has(id));
@@ -180,10 +188,13 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
               )
           : [];
       const byId = new Map(rows.map((row) => [row.id, row]));
-      const comments = commentIds.flatMap((id) => {
-        const row = byId.get(id);
-        return row && !row.deletedAt ? [row] : [];
-      });
+      const receiptEntry = response ? queuedInteractionEntry(response, actor) : null;
+      const comments: Array<IssueComment | (typeof rows)[number]> = wake && queuedInteractionId(wake.payload)
+        ? receiptEntry ? [receiptEntry.comment] : []
+        : commentIds.flatMap((id) => {
+            const row = byId.get(id);
+            return row && !row.deletedAt ? [row] : [];
+          });
 
       const assignedAgent = issue.assigneeAgentId
         ? await tx
@@ -219,6 +230,10 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
         actorType: actor.actorType,
         actorId: actor.actorId,
       });
+      if (wake && queuedInteractionId(wake.payload)) {
+        queue.entries = receiptEntry ? [receiptEntry] : [];
+        return queue;
+      }
       // Same view as the read path: what the starting run's first turn takes is sent.
       const firstTurnWake = wake && state === "deferred" && activeRun?.status === "running" && wakeCommentIds.length > 0
         ? await tx.select(firstTurnWakeColumns).from(agentWakeupRequests)
@@ -269,7 +284,11 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
 export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQueuePostgresAdapterDeps): QueuedCommentIssueLockWriter {
   return {
     async withLockedQueue(input, fn) {
-      return db.transaction(async (rawTx) => {
+      // This transaction locks the issue, then the wake, then the issue's
+      // running run. A concurrent transaction that locks that run before the
+      // issue makes Postgres abort one side with 40P01. Every write here goes
+      // through `tx` and the closure rebuilds its state, so retry it whole.
+      return retryTransientLockContention(() => db.transaction(async (rawTx) => {
         const tx = rawTx as unknown as Db;
         const companyId = input.issue.companyId;
 
@@ -297,7 +316,8 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
         const lookup = decideQueuedCommentWakeLookup({
           wakePresent: wakeRow !== null,
           wakeIssueIdMatches: readNonEmptyString(wakePayload.issueId) === input.issue.id,
-          hasQueuedCommentIds: queuedCommentIdsFromWakePayload(wakeRow?.payload ?? null).length > 0,
+          hasQueuedCommentIds: queuedCommentIdsFromWakePayload(wakeRow?.payload ?? null).length > 0
+            || Boolean(queuedInteractionId(wakeRow?.payload ?? null)),
           wakeStatus: wakeRow?.status ?? null,
           wakeHasRunId: Boolean(wakeRow?.runId),
         });
@@ -367,11 +387,12 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
           activeRun,
         });
 
-        const locked: LockedQueuedCommentState = { wake, state, queueRun, activeRun, queue };
+        const locked: LockedQueuedCommentState = { wake, state, queueRun, activeRun, queue,
+          savedResponse: Boolean(queuedInteractionId(wakeRow.payload)) };
         await assertAgentInteraction(tx, { companyId, actorAgentId: input.actor.actorType === "agent" ? input.actor.actorId : null,
           operation: "comment", issueId: input.issue.id, lock: true });
         return fn(locked, transaction);
-      });
+      }));
     },
   };
 }

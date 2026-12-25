@@ -5,17 +5,17 @@ import {
   createDb,
   documents,
   issues,
+  routines,
+} from "./index.js";
+import { pipelineStages, pipelineTransitions, pipelines } from "./schema/pipelines.js";
+import {
   pipelineAutomationExecutions,
   pipelineCaseBlockers,
-  pipelineCaseEvents,
   pipelineCaseIssueLinks,
   pipelineCases,
   pipelineDocuments,
-  pipelineStages,
-  pipelineTransitions,
-  pipelines,
-  routines,
-} from "./index.js";
+} from "./schema/pipeline_cases.js";
+import { pipelineCaseEvents } from "./schema/pipeline_case_events.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
