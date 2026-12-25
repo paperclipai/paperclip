@@ -2,9 +2,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
-import { companies, companySkills, createDb, projects, projectWorkspaces } from "@paperclipai/db";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import { companies, companySkillSources, companySkills, createDb, projects, projectWorkspaces } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -32,6 +32,17 @@ describeEmbeddedPostgres("company skill import key namespace", () => {
     return dir;
   }
 
+  async function waitForAdvisoryLockWaiter() {
+    for (let attempt = 0; attempt < 500; attempt += 1) {
+      const [row] = await db.execute<{ waiting: number }>(
+        sql`select count(*)::int as waiting from pg_locks where locktype = 'advisory' and not granted`,
+      );
+      if ((row?.waiting ?? 0) > 0) return;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error("The import never waited on the slug lock");
+  }
+
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-skill-import-key-");
     oldPaperclipHome = process.env.PAPERCLIP_HOME;
@@ -44,6 +55,7 @@ describeEmbeddedPostgres("company skill import key namespace", () => {
 
   afterEach(async () => {
     await db.delete(companySkills);
+    await db.delete(companySkillSources);
     await db.delete(projectWorkspaces);
     await db.delete(projects);
     await db.delete(companies);
@@ -195,48 +207,41 @@ describeEmbeddedPostgres("company skill import key namespace", () => {
     const loserDir = await writeSkill(path.join(managedRoot, "race-b"), "race-slug");
     const companyKey = `company/${companyId}/race-slug`;
 
-    // Reproduce the interleaving deterministically: the other directory's
-    // import commits the company key after this import has read it as free,
-    // once this import's create holds the slug lock and before it checks the key.
-    const originalTransaction = db.transaction.bind(db);
-    const slugLock = `${companyId}:race-slug`;
-    let injected = false;
-    const transactionSpy = vi.spyOn(db, "transaction").mockImplementation(((
-      run: (tx: typeof db) => Promise<unknown>,
-      config?: never,
-    ) => originalTransaction(async (tx) => {
-      const originalExecute = tx.execute.bind(tx);
-      (tx as { execute: unknown }).execute = async (query: { queryChunks?: unknown[] }) => {
-        const result = await originalExecute(query as never);
-        if (!injected && query.queryChunks?.includes(slugLock)) {
-          injected = true;
-          await db.insert(companySkills).values({
-            companyId,
-            key: companyKey,
-            slug: "race-slug",
-            name: "race-slug",
-            markdown: "# race-slug\n",
-            sourceType: "local_path",
-            sourceLocator: winnerDir,
-            trustLevel: "markdown_only",
-            compatibility: "compatible",
-            fileInventory: [{ path: "SKILL.md", kind: "skill" }],
-            metadata: { sourceKind: "local_path" },
-          });
-        }
-        return result;
-      };
-      return run(tx as never);
-    }, config)) as never);
+    // Reproduce the interleaving with the real slug lock: another transaction
+    // holds it, this import reads the company key as free and waits on the
+    // lock, then the other directory's row commits and the lock is released.
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let lockHeld!: () => void;
+    const held = new Promise<void>((resolve) => { lockHeld = resolve; });
+    const winner = db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${companyId}:race-slug`}, 0))`);
+      lockHeld();
+      await released;
+      await tx.insert(companySkills).values({
+        companyId,
+        key: companyKey,
+        slug: "race-slug",
+        name: "race-slug",
+        markdown: "# race-slug\n",
+        sourceType: "local_path",
+        sourceLocator: winnerDir,
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+        metadata: { sourceKind: "local_path" },
+      });
+    });
+    await held;
+    const importing = companySkillService(db).importFromSource(companyId, loserDir);
+    importing.catch(() => {});
+    await waitForAdvisoryLockWaiter();
+    release();
+    await winner;
 
-    try {
-      const result = await companySkillService(db).importFromSource(companyId, loserDir);
-      expect(injected).toBe(true);
-      expect(result.imported[0]?.key).toMatch(/^local\/[0-9a-f]{10}\/race-slug$/);
-      expect(result.imported[0]?.sourceLocator).toBe(loserDir);
-    } finally {
-      transactionSpy.mockRestore();
-    }
+    const result = await importing;
+    expect(result.imported[0]?.key).toMatch(/^local\/[0-9a-f]{10}\/race-slug$/);
+    expect(result.imported[0]?.sourceLocator).toBe(loserDir);
 
     const winnerRows = await db.select().from(companySkills).where(eq(companySkills.sourceLocator, winnerDir));
     expect(winnerRows.map((row) => row.key)).toEqual([companyKey]);
@@ -259,52 +264,31 @@ describeEmbeddedPostgres("company skill import key namespace", () => {
     const importDir = await writeSkill(path.join(managedRoot, "hidden-b"), "hidden-slug");
     const companyKey = `company/${companyId}/hidden-slug`;
 
-    // A row the importer cannot see: the key lookup misses it, the create
-    // under the slug lock finds it. Removing it after each failed attempt
-    // keeps the lookup blind on every retry.
-    const originalTransaction = db.transaction.bind(db);
-    const slugLock = `${companyId}:hidden-slug`;
-    let conflicts = 0;
-    const transactionSpy = vi.spyOn(db, "transaction").mockImplementation(((
-      run: (tx: typeof db) => Promise<unknown>,
-      config?: never,
-    ) => {
-      let injected = false;
-      return originalTransaction(async (tx) => {
-        const originalExecute = tx.execute.bind(tx);
-        (tx as { execute: unknown }).execute = async (query: { queryChunks?: unknown[] }) => {
-          const result = await originalExecute(query as never);
-          if (!injected && conflicts < 5 && query.queryChunks?.includes(slugLock)) {
-            injected = true;
-            conflicts += 1;
-            await db.insert(companySkills).values({
-              companyId,
-              key: companyKey,
-              slug: "hidden-slug",
-              name: "hidden-slug",
-              markdown: "# hidden-slug\n",
-              sourceType: "local_path",
-              sourceLocator: rivalDir,
-              trustLevel: "markdown_only",
-              compatibility: "compatible",
-              fileInventory: [{ path: "SKILL.md", kind: "skill" }],
-              metadata: { sourceKind: "local_path" },
-            });
-          }
-          return result;
-        };
-        return run(tx as never);
-      }, config).finally(async () => {
-        if (injected) await db.delete(companySkills).where(eq(companySkills.key, companyKey));
-      });
-    }) as never);
+    // A row this actor cannot see: its source is project-scoped and bound to
+    // no project. The key lookup misses it on every attempt; the create under
+    // the slug lock does not.
+    const [hiddenSource] = await db.insert(companySkillSources).values({
+      companyId, repositoryUrl: "https://github.com/fixture/hidden", fullName: "fixture/hidden",
+      trackingRef: "HEAD", accessScope: "projects",
+    }).returning();
+    await db.insert(companySkills).values({
+      companyId,
+      key: companyKey,
+      slug: "hidden-slug",
+      name: "hidden-slug",
+      markdown: "# hidden-slug\n",
+      sourceType: "local_path",
+      sourceLocator: rivalDir,
+      accessSourceId: hiddenSource!.id,
+      trustLevel: "markdown_only",
+      compatibility: "compatible",
+      fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+      metadata: { sourceKind: "local_path" },
+    });
+    const svc = companySkillService(db, { actor: { type: "board", userId: "importer", source: "local_implicit" } });
+    expect(await svc.list(companyId)).toHaveLength(0);
 
-    try {
-      await expect(companySkillService(db).importFromSource(companyId, importDir)).rejects.toMatchObject({ status: 409 });
-    } finally {
-      transactionSpy.mockRestore();
-    }
-    expect(conflicts).toBe(2);
+    await expect(svc.importFromSource(companyId, importDir)).rejects.toMatchObject({ status: 409 });
     expect(await db.select().from(companySkills).where(eq(companySkills.sourceLocator, importDir))).toHaveLength(0);
   }, 30_000);
 });
