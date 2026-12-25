@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { HttpError } from "../errors.js";
 import { findRepositoryCatalogUnavailableError } from "../services/repository-catalog-unavailable-error.js";
 import { loadGitHubGrantMetadata } from "../services/tool-access.js";
 
@@ -215,5 +216,23 @@ describe("GitHub grant metadata", () => {
       details: { code: "github_bad_response" },
     });
     expect(findRepositoryCatalogUnavailableError(badJsonError)).toBeNull();
+  });
+
+  it("rejects invalid access token headers without calling fetch, wrapping, or leaking secrets", async () => {
+    const request = vi.fn<typeof fetch>();
+    const thrown = await loadGitHubGrantMetadata(
+      "ghp_secret\r\nX-Injected: 1",
+      request,
+    ).catch((err) => err);
+
+    expect(request).not.toHaveBeenCalled();
+    expect(thrown).toBeInstanceOf(HttpError);
+    expect(thrown).toMatchObject({
+      status: 422,
+      details: { code: "oauth_reauthorization_required" },
+    });
+    expect(findRepositoryCatalogUnavailableError(thrown)).toBeNull();
+    expect(thrown.cause).toBeUndefined();
+    expect(String(thrown.message)).not.toContain("ghp_secret");
   });
 });
