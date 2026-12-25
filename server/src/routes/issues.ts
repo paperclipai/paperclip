@@ -179,7 +179,7 @@ import {
   isActorLowTrustReview,
   isAgentPositivelyLowTrust,
 } from "../services/low-trust-privacy.js";
-import { logActivitiesBatch } from "../services/activity-log.js";
+import { logActivitiesBatch, type LogActivityInput } from "../services/activity-log.js";
 import {
   evaluateEffectivePermissions,
   resolveRecordServiceActor,
@@ -18265,6 +18265,10 @@ export function issueRoutes(
               ),
             ),
           );
+        // Each run needs its own settlement (wakeup, execution lock, next dispatch), as when an
+        // agent is paused. They stop before the active run, whose end would start one of them.
+        // An agent has at most a few waiting runs per issue. The activity rows are written together.
+        const activities: LogActivityInput[] = [];
         for (const queuedRun of queuedRuns) {
           if (
             queuedRun.status !== "queued" ||
@@ -18285,7 +18289,7 @@ export function issueRoutes(
               },
             );
             if (cancelled?.status === "cancelled") {
-              await logActivity(db, {
+              activities.push({
                 companyId: cancelled.companyId,
                 actorType: actor.actorType,
                 actorId: actor.actorId,
@@ -18308,7 +18312,7 @@ export function issueRoutes(
               { err, issueId: existing.id, runId: queuedRun.id },
               "failed to cancel queued run for cancelled issue",
             );
-            await logActivity(db, {
+            activities.push({
               companyId: existing.companyId,
               actorType: actor.actorType,
               actorId: actor.actorId,
@@ -18323,6 +18327,7 @@ export function issueRoutes(
             });
           }
         }
+        await logActivitiesBatch(db, activities);
       }
 
       if (

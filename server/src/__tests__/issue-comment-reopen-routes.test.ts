@@ -185,6 +185,7 @@ vi.mock("../services/antigravity-swarm.js", async () => ({
 
 vi.mock("../services/activity-log.js", () => ({
   logActivity: mockLogActivity,
+  logActivitiesBatch: async (db: unknown, inputs: unknown[]) => Promise.all(inputs.map(input => mockLogActivity(db, input))),
 }));
 
 vi.mock("../services/agents.js", () => ({
