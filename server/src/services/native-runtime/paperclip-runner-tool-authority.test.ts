@@ -188,6 +188,17 @@ describe("PaperclipRunnerToolAuthority", () => {
     expect(description).not.toContain("get_identity");
   });
 
+  it("explains complete JSON reads without the script tool preview", () => {
+    for (const apiToolsEnabled of [true, false]) {
+      const authority = new PaperclipRunnerToolAuthority(db, {
+        companyId, agentId, issueId, runId, codeModeEnabled: true, apiToolsEnabled,
+      });
+      const tools = authority.definitions({ scriptPreview: false });
+      const description = tools.find(tool => tool.name === "run_paperclip_script")?.description;
+      expect(String(description).includes("getApiJson")).toBe(apiToolsEnabled);
+    }
+  });
+
   it("explains unavailable script calls and lets the caller discover a bound alternative", async () => {
     const authority = new PaperclipRunnerToolAuthority(db, {
       companyId, agentId, issueId, runId, codeModeEnabled: true, apiToolsEnabled: false,

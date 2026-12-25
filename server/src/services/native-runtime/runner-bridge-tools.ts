@@ -17,10 +17,20 @@ const documentKey = z.string().min(1).max(100).regex(new RegExp(taskDocumentKeyS
 const explicitTaskId = (activeTool: string) => z.uuid().describe(
   `Required task UUID from get_task_context, search_tasks, or create_task. Pass the requested task ID explicitly. For the active task, use ${activeTool} instead.`,
 );
+const taskBatchExample = `return Promise.all(args.ids.map(async taskId => {
+  try {
+    const {ok, status, data, artifact, code, message, error} = await paperclip.get_task({taskId});
+    return ok && data ? {taskId, ok, status, identifier: data.identifier}
+      : {taskId, ok, status, artifactId: artifact?.artifactId, error: error ?? code ?? message};
+  } catch (e) {
+    return {taskId, error: String(e)};
+  }
+}))`;
 const specs = [
   ["get_identity", "Read your agent identity, responsible person, permissions and currently available tools.", z.object({}).strict(), "read"],
   ["list_people", "List active company people and their IDs for human assignment; roles identify the owner.", z.object({ after: z.string().optional(), limit: z.number().int().min(1).max(100).default(50) }).strict(), "read"],
-  ["get_task", "Read another task through normal task permissions. Requires an explicit taskId UUID; use get_task_context with {} for the active task.", z.object({ taskId: explicitTaskId("get_task_context with {}") }).strict(), "read"],
+  ["get_task", `Read another task through normal task permissions. Requires an explicit taskId UUID; use get_task_context with {} for the active task. Check ok and data before reading fields. Large successes can return artifact and preview instead of data. Use call_api on the asset content with responseText for full details. Code Mode batch example with args.ids:
+${taskBatchExample}`, z.object({ taskId: explicitTaskId("get_task_context with {}") }).strict(), "read"],
   ["comment_on_task", "Post an attributed comment on an authorized task, without reopening or interrupting it. Use it to give an existing task's assignee a new or changed requirement, rather than creating a duplicate task or editing that task's workspace files, and set resume: true for such a requirement. If the assignee is running on that task now, the comment does not reach the run in progress: Paperclip saves it in the task's queue and delivers it at the start of the assignee's next turn on that task. With resume: true that delivery still happens if the assignee completes the task first; without it, a comment on finished work is only a note. Report a queued requirement as saved for the next turn, not as already applied. Requires an explicit taskId UUID; use report_progress with body and idempotencyKey for the active task.", z.object({ taskId: explicitTaskId("report_progress with body and idempotencyKey"), body: z.string().trim().min(1).max(20000), resume: z.boolean().optional() }).strict(), "mutation"],
   ["list_task_documents", "List documents on an authorized task. Requires an explicit taskId UUID; use list_documents with {} for the active task.", z.object({ taskId: explicitTaskId("list_documents with {}") }).strict(), "read"],
   ["read_task_document", "Read a document on an authorized task. Requires an explicit taskId UUID; use read_document with {key} for the active task.", z.object({ taskId: explicitTaskId("read_document with {key}"), key: documentKey }).strict(), "read"],
