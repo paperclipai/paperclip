@@ -369,6 +369,7 @@ import {
   buildDocumentReviewContext,
   buildPlanReviewContext,
 } from "../services/plan-review-context.js";
+import { isDispositionRecoveryRetryGuardRequired } from "../services/recovery/disposition-repair.js";
 import {
   decideIssueReviewPathRecovery,
   ISSUE_REVIEW_PATH_LOST_WAKE_REASON,
@@ -12012,9 +12013,13 @@ export function issueRoutes(
         // silently retry a new assignee from an old notice. All admission gates
         // below still apply, even for a board operator.
         if (
-          outcome === "restored" &&
-          sourceIssueStatus === "todo" &&
-          (activeRecoveryAction.kind === "deliberate_wait_without_target" || workspaceBaseRef || workspaceRetry)
+          isDispositionRecoveryRetryGuardRequired({
+            outcome,
+            sourceIssueStatus,
+            recoveryActionKind: activeRecoveryAction.kind,
+            hasWorkspaceBaseRef: Boolean(workspaceBaseRef),
+            hasWorkspaceRetry: Boolean(workspaceRetry),
+          })
         ) {
           if (
             lockedIssue.status !== "blocked" ||
