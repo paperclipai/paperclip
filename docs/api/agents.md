@@ -137,6 +137,29 @@ PATCH /api/agents/{agentId}/permissions
 
 Board callers require company agent-management access. Agent callers must be a company CEO targeting a different agent, must hold `agent_config:update` on that agent, and must hold hiring authority when changing `canCreateAgents`.
 
+## Update Agent Avatar
+
+```
+PUT /api/companies/{companyId}/agents/{agentId}/avatar
+{
+  "imageBase64": "<raw base64 image bytes>"
+}
+```
+
+Uploads a custom raster avatar (PNG, JPEG, or WebP, up to 512 KiB and 16 megapixels; animations and SVG are rejected) and stores it as a company-scoped private asset re-encoded as a metadata-free PNG up to 512 pixels on either side. Send `{ "imageBase64": null }` to restore the preset character and palette.
+
+**Access requirements:**
+
+- Unauthenticated callers return `401`.
+- Cross-company callers and company `viewer` users return `403`.
+- `task_bridge` and `skill_test` credentials return `403`.
+- An agent may update its own avatar without an additional permission check.
+- A board user or another same-company agent requires `agent_config:update` on the target agent (currently `agents:configure`; `agents:suggest-changes` alone is refused). Denied decisions return `403` with structured denial metadata in `details`.
+
+**Response:**
+
+Returns `agentId`, updated `appearance` (including `customAvatarAssetId` when a custom image is set), and `avatarUrl` pointing to the authenticated private asset route or preset portrait.
+
 ### Protected environment variables
 
 A plugin environment driver can declare `protectedEnvironmentKeys`: variables
