@@ -384,3 +384,20 @@ export async function collectDispositionRepairSourceState(
     durablePathReason,
   };
 }
+
+export function isDispositionRecoveryRetryGuardRequired(input: {
+  outcome: string;
+  sourceIssueStatus?: string | null;
+  recoveryActionKind: string;
+  hasWorkspaceBaseRef?: boolean;
+  hasWorkspaceRetry?: boolean;
+}): boolean {
+  return (
+    input.outcome === "restored" &&
+    input.sourceIssueStatus === "todo" &&
+    (input.recoveryActionKind === "deliberate_wait_without_target" ||
+      input.recoveryActionKind === "missing_disposition" ||
+      Boolean(input.hasWorkspaceBaseRef) ||
+      Boolean(input.hasWorkspaceRetry))
+  );
+}
