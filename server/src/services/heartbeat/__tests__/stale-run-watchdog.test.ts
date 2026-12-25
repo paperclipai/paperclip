@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { heartbeatRuns } from "@paperclipai/db";
-import { createStaleRunWatchdog } from "../stale-run-watchdog.js";
+import { createStaleRunWatchdog, STALE_RUN_MAX_AGE_MS } from "../stale-run-watchdog.js";
 
 const fourHoursAgo = new Date(Date.now() - 5 * 60 * 60 * 1000);
 const recentRun = new Date();
@@ -28,7 +28,15 @@ function mockFrom(rows: any[]) {
 }
 
 function mockWhere(rows: any[]) {
-  const where = vi.fn(() => Promise.resolve(rows));
+  const cutoff = Date.now() - STALE_RUN_MAX_AGE_MS;
+  const where = vi.fn(() => Promise.resolve(rows.filter((r: any) => {
+    if (r.status !== "running") return false;
+    const started = r.startedAt ? new Date(r.startedAt).getTime() : null;
+    const created = r.createdAt ? new Date(r.createdAt).getTime() : null;
+    if (started != null && started < cutoff) return true;
+    if (started == null && created != null && created < cutoff) return true;
+    return false;
+  })));
   return { where } as any;
 }
 
