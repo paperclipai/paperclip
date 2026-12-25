@@ -10,7 +10,10 @@ import {
   isAgentUsingCloudTrialInference,
   type AiConnectionMetadata,
 } from "@paperclipai/shared";
-import { OPENROUTER_ATTRIBUTION_HEADERS } from "@paperclipai/shared/openrouter-attribution";
+import {
+  isOpenRouterUrl,
+  OPENROUTER_ATTRIBUTION_HEADERS,
+} from "@paperclipai/shared/openrouter-attribution";
 import { unprocessable } from "../errors.js";
 import { assertCompanyAiBillingPolicyAllowsConnection } from "./ai-billing-policy.js";
 import { pipelineToResponse } from "../http/response-pipeline.js";
@@ -26,6 +29,7 @@ import {
   type CloudTrialProxyPluginUpstream,
   type PluginProxyTokenContext,
 } from "./cloud-trial-plugin-proxy.js";
+import { DEFAULT_TRIAL_INFERENCE_UPSTREAM_BASE_URL } from "./trial-inference-plugin.js";
 import { resolveHeldTrialIssues } from "./cloud-trial-status.js";
 
 export type { CloudTrialProxyPluginHooks, CloudTrialProxyPluginUpstream };
@@ -334,11 +338,17 @@ export function createCloudTrialProxy(
       return;
     }
 
-    const upstreamBaseUrl = pluginResolution.upstream.baseUrl;
+    const upstreamBaseUrl =
+      pluginResolution.upstream.upstreamBaseUrl
+      ?? pluginResolution.upstream.baseUrl
+      ?? pluginProxy.getCachedUpstreamBaseUrl(tokenRecord.companyId)
+      ?? DEFAULT_TRIAL_INFERENCE_UPSTREAM_BASE_URL;
     const upstreamApiKey = pluginResolution.upstream.apiKey;
     const currentAllowedModel = stripOpenRouterPrefix(pluginResolution.upstream.model);
     const extraUpstreamHeaders = pluginResolution.upstream.headers;
     const activePluginKey = pluginResolution.upstream.pluginKey;
+    const shouldAttachOpenRouterAttribution =
+      pluginResolution.upstream.upstreamBaseUrl === undefined || isOpenRouterUrl(upstreamBaseUrl);
 
     if (tokenRecord.allowedModel !== currentAllowedModel) {
       res.statusCode = 403;
@@ -455,7 +465,7 @@ export function createCloudTrialProxy(
         upstream = await fetchImpl(upstreamUrl, {
           method,
           headers: {
-            ...OPENROUTER_ATTRIBUTION_HEADERS,
+            ...(shouldAttachOpenRouterAttribution ? OPENROUTER_ATTRIBUTION_HEADERS : {}),
             ...(extraUpstreamHeaders ?? {}),
             accept: typeof req.headers.accept === "string" ? req.headers.accept : "application/json",
             authorization: `Bearer ${upstreamApiKey}`,
@@ -586,6 +596,9 @@ export function createCloudTrialProxy(
     prepareCloudTrialFastResponse,
     resolveFastResponseModel: pluginProxy.resolveFastResponseModel,
     getFastResponseModel: pluginProxy.getCachedFastResponseModel,
+    getCachedUpstreamBaseUrl: pluginProxy.getCachedUpstreamBaseUrl,
+    getCachedDefaultModel: pluginProxy.getCachedDefaultModel,
+    getCachedMigrationTargetModels: pluginProxy.getCachedMigrationTargetModels,
     recordPluginFastResponseModelFromStatus: pluginProxy.recordFastResponseModelFromStatus,
     getPluginExhaustionEpoch: pluginProxy.getPluginExhaustionEpoch,
     syncPluginStatusState: pluginProxy.syncPluginStatusState,

@@ -13,6 +13,7 @@ import {
   type TrialInferenceOnAgentsMigratedParams,
   type TrialInferenceResolveCredentialsParams,
   type TrialInferenceStatusResult,
+  type TrialMigrationModelOption,
 } from "@paperclipai/plugin-sdk";
 import { inUuidArray, isCanonicalUuid } from "../database-id-filter.js";
 import { logger } from "../middleware/logger.js";
@@ -30,6 +31,13 @@ export const TRIAL_INFERENCE_CAPABILITY = "ai.trial.provide" as const;
 export const TRIAL_INFERENCE_DEFAULT_TIMEOUT_MS = 5_000;
 export const TRIAL_INFERENCE_MIN_TIMEOUT_MS = 500;
 export const TRIAL_INFERENCE_MAX_TIMEOUT_MS = 15_000;
+export const DEFAULT_TRIAL_INFERENCE_UPSTREAM_BASE_URL = "https://openrouter.ai/api/v1" as const;
+
+export interface ValidateTrialInferenceBaseUrlOptions {
+  env?: NodeJS.ProcessEnv;
+  /** Explicit test override to permit loopback HTTP/HTTPS (127.0.0.1 / localhost / [::1]). */
+  allowLoopback?: boolean;
+}
 
 export type TrialInferenceMethodName =
   | "getTrialInferenceStatus"
@@ -52,14 +60,17 @@ export interface ResolveTrialInferencePluginOptions {
   method?: TrialInferenceMethodName;
   workerManager?: PluginWorkerManager | null;
   env?: NodeJS.ProcessEnv;
+  allowLoopback?: boolean;
   timeoutMs?: number;
   now?: () => number;
 }
 
 export interface ValidatedTrialInferenceCredentials {
   baseUrl: string;
+  upstreamBaseUrl?: string;
   apiKey: string;
   model: string;
+  defaultModel?: string;
   expiresAt: string | null;
   headers?: Record<string, string>;
 }
@@ -67,6 +78,7 @@ export interface ValidatedTrialInferenceCredentials {
 export interface TrialInferenceRpcCallOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
+  fallbackBaseUrl?: string;
 }
 
 export interface TrialInferencePluginClient {
@@ -183,12 +195,111 @@ export function trialInferenceWorkerSupportsMethod(
   return worker.supportedMethods.includes(method);
 }
 
+const MAX_TRIAL_MIGRATION_MODEL_OPTIONS = 50;
+
+function parseIpv4Octets(host: string): [number, number, number, number] | null {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!match) return null;
+  const octets = match.slice(1).map(Number);
+  if (octets.some((octet) => octet < 0 || octet > 255)) return null;
+  return octets as [number, number, number, number];
+}
+
+function isLoopbackIpv4(octets: [number, number, number, number]): boolean {
+  return octets[0] === 127;
+}
+
+function isPrivateOrReservedIpv4(octets: [number, number, number, number]): boolean {
+  const [a, b, c] = octets;
+  if (a === 0) return true; // 0.0.0.0/8 unspecified
+  if (a === 10) return true; // 10.0.0.0/8 RFC 1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC 1918
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 IETF protocol assignments
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 TEST-NET-1
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC 1918
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 TEST-NET-3
+  if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+  return false;
+}
+
+function extractMappedIpv4FromIpv6(host: string): [number, number, number, number] | null {
+  const dotted = /^(?:::ffff:|0:0:0:0:0:ffff:)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(host);
+  if (dotted) {
+    return parseIpv4Octets(dotted[1]!);
+  }
+  const hex = /^(?:::ffff:|0:0:0:0:0:ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (hex) {
+    const hi = Number.parseInt(hex[1]!, 16);
+    const lo = Number.parseInt(hex[2]!, 16);
+    return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+  }
+  return null;
+}
+
+function classifyTrialInferenceHost(rawHostname: string): "loopback" | "private" | "public" {
+  const normalized = rawHostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (!normalized) return "private";
+
+  if (isLoopbackHost(normalized) || normalized.endsWith(".localhost")) {
+    return "loopback";
+  }
+
+  const ipv4 = parseIpv4Octets(normalized);
+  if (ipv4) {
+    if (isLoopbackIpv4(ipv4)) return "loopback";
+    return isPrivateOrReservedIpv4(ipv4) ? "private" : "public";
+  }
+
+  if (normalized.includes(":")) {
+    if (normalized === "::1" || normalized === "0:0:0:0:0:0:0:1") {
+      return "loopback";
+    }
+    const mappedIpv4 = extractMappedIpv4FromIpv6(normalized);
+    if (mappedIpv4) {
+      if (isLoopbackIpv4(mappedIpv4)) return "loopback";
+      return isPrivateOrReservedIpv4(mappedIpv4) ? "private" : "public";
+    }
+    if (
+      normalized === "::"
+      || /^0(?::0){1,7}$/.test(normalized)
+      || /^f[cd][0-9a-f]{2}:/.test(normalized) // fc00::/7 ULA (incl. fd00:ec2::254)
+      || /^fe[89ab][0-9a-f]:/.test(normalized) // fe80::/10 link-local
+      || /^fe[cdef][0-9a-f]:/.test(normalized) // fec0::/10 site-local
+      || /^ff[0-9a-f]{2}:/.test(normalized) // ff00::/8 multicast
+      || /^64:ff9b(?::1)?:/.test(normalized) // NAT64 mapped ranges
+    ) {
+      return "private";
+    }
+    return "public";
+  }
+
+  if (
+    !normalized.includes(".")
+    || normalized.endsWith(".local")
+    || normalized.endsWith(".internal")
+    || normalized.endsWith(".home.arpa")
+  ) {
+    return "private";
+  }
+
+  return "public";
+}
+
 /**
- * Validates that a plugin-returned trial inference `baseUrl` uses HTTPS (or
- * loopback HTTP for local development/tests) and carries no embedded
- * credentials, query string, or fragment.
+ * Validates that a plugin-returned trial inference `baseUrl` / `upstreamBaseUrl`
+ * uses HTTPS (or loopback HTTP/HTTPS in local dev/tests unless production) and
+ * carries no embedded credentials, query string, fragment, or private/link-local
+ * SSRF destination.
  */
-export function validateTrialInferenceBaseUrl(rawUrl: string): string {
+export function validateTrialInferenceBaseUrl(
+  rawUrl: string,
+  options: ValidateTrialInferenceBaseUrlOptions = {},
+): string {
   const trimmed = rawUrl.trim();
   let parsed: URL;
   try {
@@ -201,14 +312,96 @@ export function validateTrialInferenceBaseUrl(rawUrl: string): string {
       "Trial inference plugin baseUrl must not contain credentials, query parameters, or fragments",
     );
   }
+  const env = options.env ?? process.env;
+  const isProduction = env.NODE_ENV?.trim().toLowerCase() === "production";
+  const allowLoopback = options.allowLoopback ?? !isProduction;
+  const hostClass = classifyTrialInferenceHost(parsed.hostname);
+
   const isHttps = parsed.protocol === "https:";
-  const isLoopbackHttp = parsed.protocol === "http:" && isLoopbackHost(parsed.hostname);
-  if (!isHttps && !isLoopbackHttp) {
+  const isHttp = parsed.protocol === "http:";
+  if (!isHttps && !(isHttp && hostClass === "loopback")) {
     throw new Error(
       "Trial inference plugin baseUrl must use HTTPS (or loopback HTTP in tests/local dev)",
     );
   }
+  if (hostClass === "loopback") {
+    if (!allowLoopback) {
+      throw new Error(
+        "Trial inference plugin baseUrl must not target loopback or private network hosts",
+      );
+    }
+  } else if (hostClass === "private") {
+    throw new Error(
+      "Trial inference plugin baseUrl must not target loopback or private network hosts",
+    );
+  }
   return parsed.toString().replace(/\/+$/, "");
+}
+
+function readOptionalTrimmedBoundedString(
+  value: unknown,
+  fieldName: string,
+  maxLength: number,
+): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") {
+    throw new Error(`Trial inference plugin returned invalid ${fieldName}`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > maxLength) {
+    throw new Error(`Trial inference plugin returned invalid ${fieldName}`);
+  }
+  return trimmed;
+}
+
+export function validateTrialMigrationModelOptions(
+  raw: unknown,
+): TrialMigrationModelOption[] | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (!Array.isArray(raw) || raw.length > MAX_TRIAL_MIGRATION_MODEL_OPTIONS) {
+    throw new Error("Trial inference plugin returned invalid migrationTargetModels");
+  }
+  const normalized: TrialMigrationModelOption[] = [];
+  for (const entry of raw) {
+    if (!isRecord(entry)) {
+      throw new Error("Trial inference plugin returned invalid migrationTargetModels");
+    }
+    const provider = readOptionalTrimmedBoundedString(entry.provider, "migrationTargetModels.provider", 100);
+    const model = readOptionalTrimmedBoundedString(entry.model, "migrationTargetModels.model", 200);
+    if (!provider || !model) {
+      throw new Error("Trial inference plugin returned invalid migrationTargetModels");
+    }
+    const adapterType = readOptionalTrimmedBoundedString(
+      entry.adapterType,
+      "migrationTargetModels.adapterType",
+      100,
+    );
+    const runnerProvider = readOptionalTrimmedBoundedString(
+      entry.runnerProvider,
+      "migrationTargetModels.runnerProvider",
+      100,
+    );
+    const acpxAgent = readOptionalTrimmedBoundedString(
+      entry.acpxAgent,
+      "migrationTargetModels.acpxAgent",
+      100,
+    );
+    const label = readOptionalTrimmedBoundedString(
+      entry.label,
+      "migrationTargetModels.label",
+      160,
+    );
+    normalized.push({
+      provider,
+      model,
+      ...(adapterType !== undefined ? { adapterType } : {}),
+      ...(runnerProvider !== undefined ? { runnerProvider } : {}),
+      ...(acpxAgent !== undefined ? { acpxAgent } : {}),
+      ...(label !== undefined ? { label } : {}),
+    });
+  }
+  return normalized;
 }
 
 export function validateTrialInferenceHeaders(
@@ -241,20 +434,54 @@ export function validateTrialInferenceHeaders(
 export function validateTrialInferenceCredentials(
   raw: unknown,
   nowMs: number = Date.now(),
+  options: ValidateTrialInferenceBaseUrlOptions & { fallbackBaseUrl?: string } = {},
 ): ValidatedTrialInferenceCredentials | null {
   if (raw === null || raw === undefined) return null;
   if (!isRecord(raw)) {
     throw new Error("Trial inference plugin returned an invalid credentials payload");
   }
-  const rawBaseUrl = typeof raw.baseUrl === "string" ? raw.baseUrl : "";
-  const baseUrl = validateTrialInferenceBaseUrl(rawBaseUrl);
+
+  let validatedUpstreamBaseUrl: string | undefined;
+  if (raw.upstreamBaseUrl !== undefined && raw.upstreamBaseUrl !== null) {
+    if (typeof raw.upstreamBaseUrl !== "string") {
+      throw new Error("Trial inference plugin returned an invalid baseUrl");
+    }
+    validatedUpstreamBaseUrl = validateTrialInferenceBaseUrl(raw.upstreamBaseUrl, options);
+  }
+
+  let validatedBaseUrl: string | undefined;
+  if (raw.baseUrl !== undefined && raw.baseUrl !== null) {
+    if (typeof raw.baseUrl !== "string") {
+      throw new Error("Trial inference plugin returned an invalid baseUrl");
+    }
+    validatedBaseUrl = validateTrialInferenceBaseUrl(raw.baseUrl, options);
+  }
+
+  let baseUrl: string;
+  if (validatedUpstreamBaseUrl !== undefined) {
+    baseUrl = validatedUpstreamBaseUrl;
+  } else if (validatedBaseUrl !== undefined) {
+    baseUrl = validatedBaseUrl;
+  } else if (raw.upstreamBaseUrl === undefined && raw.baseUrl === undefined) {
+    baseUrl = validateTrialInferenceBaseUrl(
+      options.fallbackBaseUrl ?? DEFAULT_TRIAL_INFERENCE_UPSTREAM_BASE_URL,
+      options,
+    );
+  } else {
+    throw new Error("Trial inference plugin returned an invalid baseUrl");
+  }
 
   const apiKey = typeof raw.apiKey === "string" ? raw.apiKey.trim() : "";
   if (!apiKey) {
     throw new Error("Trial inference plugin returned an empty credential");
   }
 
-  const model = typeof raw.model === "string" ? raw.model.trim() : "";
+  const defaultModel =
+    typeof raw.defaultModel === "string" && raw.defaultModel.trim()
+      ? raw.defaultModel.trim()
+      : undefined;
+
+  const model = (typeof raw.model === "string" ? raw.model.trim() : "") || defaultModel || "";
   if (!model) {
     throw new Error("Trial inference plugin returned an empty model");
   }
@@ -275,8 +502,10 @@ export function validateTrialInferenceCredentials(
 
   return {
     baseUrl,
+    ...(validatedUpstreamBaseUrl !== undefined ? { upstreamBaseUrl: validatedUpstreamBaseUrl } : {}),
     apiKey,
     model,
+    ...(defaultModel !== undefined ? { defaultModel } : {}),
     expiresAt,
     ...(headers ? { headers } : {}),
   };
@@ -296,6 +525,7 @@ function readOptionalNullableFiniteNumber(value: unknown): number | null | undef
 
 export function validateTrialInferenceStatusResult(
   raw: unknown,
+  options: ValidateTrialInferenceBaseUrlOptions = {},
 ): TrialInferenceStatusResult | null {
   if (raw === null || raw === undefined) return null;
   if (!isRecord(raw) || typeof raw.enabled !== "boolean" || typeof raw.exhausted !== "boolean") {
@@ -303,7 +533,18 @@ export function validateTrialInferenceStatusResult(
   }
   const exhaustReason = readOptionalNullableString(raw.exhaustReason);
   const model = readOptionalNullableString(raw.model);
+  const defaultModel = readOptionalNullableString(raw.defaultModel);
   const fastResponseModel = readOptionalNullableString(raw.fastResponseModel);
+  let upstreamBaseUrl: string | null | undefined;
+  if (raw.upstreamBaseUrl === null) {
+    upstreamBaseUrl = null;
+  } else if (raw.upstreamBaseUrl !== undefined) {
+    if (typeof raw.upstreamBaseUrl !== "string") {
+      throw new Error("Trial inference plugin returned an invalid baseUrl");
+    }
+    upstreamBaseUrl = validateTrialInferenceBaseUrl(raw.upstreamBaseUrl, options);
+  }
+  const migrationTargetModels = validateTrialMigrationModelOptions(raw.migrationTargetModels);
   const remainingBudgetUsd = readOptionalNullableFiniteNumber(raw.remainingBudgetUsd);
   const limitUsd = readOptionalNullableFiniteNumber(raw.limitUsd);
   const usageUsd = readOptionalNullableFiniteNumber(raw.usageUsd);
@@ -317,7 +558,10 @@ export function validateTrialInferenceStatusResult(
     exhausted: raw.exhausted,
     ...(exhaustReason !== undefined ? { exhaustReason } : {}),
     ...(model !== undefined ? { model } : {}),
+    ...(defaultModel !== undefined ? { defaultModel } : {}),
     ...(fastResponseModel !== undefined ? { fastResponseModel } : {}),
+    ...(upstreamBaseUrl !== undefined ? { upstreamBaseUrl } : {}),
+    ...(migrationTargetModels !== undefined ? { migrationTargetModels } : {}),
     ...(remainingBudgetUsd !== undefined ? { remainingBudgetUsd } : {}),
     ...(limitUsd !== undefined ? { limitUsd } : {}),
     ...(usageUsd !== undefined ? { usageUsd } : {}),
@@ -550,10 +794,14 @@ async function callTrialInferenceWithTimeout<M extends HostToWorkerMethodName & 
 
 export function createTrialInferencePluginClient(
   plugin: AuthorizedTrialInferencePlugin,
-  options: { timeoutMs?: number; now?: () => number } = {},
+  options: { timeoutMs?: number; now?: () => number; env?: NodeJS.ProcessEnv; allowLoopback?: boolean } = {},
 ): TrialInferencePluginClient {
   const timeoutMs = clampTrialInferenceTimeoutMs(options.timeoutMs);
   const now = options.now ?? Date.now;
+  const urlValidationOptions: ValidateTrialInferenceBaseUrlOptions = {
+    ...(options.env !== undefined ? { env: options.env } : {}),
+    ...(options.allowLoopback !== undefined ? { allowLoopback: options.allowLoopback } : {}),
+  };
 
   return {
     pluginId: plugin.pluginId,
@@ -571,7 +819,7 @@ export function createTrialInferencePluginClient(
         timeoutMs,
         callOptions,
       );
-      return validateTrialInferenceStatusResult(raw);
+      return validateTrialInferenceStatusResult(raw, urlValidationOptions);
     },
 
     async resolveCredentials(
@@ -585,7 +833,12 @@ export function createTrialInferencePluginClient(
         timeoutMs,
         callOptions,
       );
-      return validateTrialInferenceCredentials(raw, now());
+      return validateTrialInferenceCredentials(raw, now(), {
+        ...urlValidationOptions,
+        ...(callOptions?.fallbackBaseUrl !== undefined
+          ? { fallbackBaseUrl: callOptions.fallbackBaseUrl }
+          : {}),
+      });
     },
 
     async markExhausted(
@@ -627,5 +880,7 @@ export async function resolveTrialInferencePluginClient(
   return createTrialInferencePluginClient(plugin, {
     timeoutMs: options.timeoutMs,
     now: options.now,
+    env: options.env,
+    allowLoopback: options.allowLoopback,
   });
 }

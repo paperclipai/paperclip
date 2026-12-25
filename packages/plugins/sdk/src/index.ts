@@ -276,6 +276,7 @@ export type {
   McpBrokerVerifySubscriptionAuthorityParams,
   McpBrokerVerifySubscriptionAuthorityResult,
   McpBrokerErrorData,
+  TrialMigrationModelOption,
   TrialInferenceGetStatusParams,
   TrialInferenceStatusResult,
   TrialInferenceResolveCredentialsParams,

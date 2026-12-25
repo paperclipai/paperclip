@@ -14,6 +14,7 @@ import {
   CLOUD_TRIAL_DEFAULT_MODEL,
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
   defaultMigrationTargetForProvider,
+  migrationTargetOverridesFromOptions,
   parseCloudTrialMigrationTargetsEnv,
   resolveCloudTrialModel,
 } from "@paperclipai/shared";
@@ -293,6 +294,8 @@ describe("cloud-trial-inference", () => {
 
     // Raw key MUST NOT be in sandbox env!
     expect(runtime.env.OPENROUTER_API_KEY).toBe("");
+    expect(runtime.env.PAPERCLIP_AI_PROXY_BASE_URL).toBe("http://127.0.0.1:3100/api/internal/cloud-inference/v1");
+    expect(runtime.env.PAPERCLIP_AI_PROXY_TOKEN).toBe(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN);
     expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).toMatch(/^pctrial_/);
     expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).not.toContain("sk-or-v1-real-secret");
     expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_URL).toBe("http://127.0.0.1:3100/api/internal/cloud-inference/v1");
@@ -429,6 +432,42 @@ describe("cloud-trial-inference", () => {
       model: "gemini-3-pro",
     });
     expect(parseCloudTrialMigrationTargetsEnv("not-json")).toEqual({});
+
+    const pluginOverrides = migrationTargetOverridesFromOptions([
+      {
+        provider: "openai",
+        model: "gpt-6.5-plugin",
+        adapterType: "paperclip_runner",
+        runnerProvider: "codex",
+      },
+      {
+        provider: "openrouter",
+        model: "openrouter/anthropic/claude-sonnet-4-6",
+      },
+      {
+        provider: "unknown_provider",
+        model: "ignored-model",
+      },
+    ]);
+    expect(defaultMigrationTargetForProvider("openai", "subscription", undefined, pluginOverrides)).toEqual({
+      adapterType: "paperclip_runner",
+      runnerProvider: "codex",
+      model: "gpt-6.5-plugin",
+    });
+    expect(defaultMigrationTargetForProvider("openrouter", "api_key", undefined, pluginOverrides)).toEqual({
+      adapterType: "paperclip_runner",
+      runnerProvider: "opencode",
+      model: "openrouter/anthropic/claude-sonnet-4-6",
+    });
+    // Providers omitted from plugin options still fall back to shared defaults
+    expect(defaultMigrationTargetForProvider("anthropic", "subscription", undefined, pluginOverrides)).toEqual({
+      adapterType: "paperclip_runner",
+      runnerProvider: "claude",
+      model: "claude-sonnet-4-6",
+    });
+    // Empty/null plugin options fall back completely
+    expect(migrationTargetOverridesFromOptions(null)).toEqual({});
+    expect(migrationTargetOverridesFromOptions([])).toEqual({});
   });
 
   it("keeps resolved onboarding variant and trial inference state synced with overrides", () => {

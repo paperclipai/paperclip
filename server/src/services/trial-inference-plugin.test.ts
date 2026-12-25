@@ -13,7 +13,8 @@ import {
 import { cloudInferenceInternalProxyRoutes } from "../routes/cloud-inference.js";
 import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "./bundled-plugins.js";
 import { createCloudTrialInferenceController } from "./cloud-trial-inference.js";
-import { CloudTrialWorkRequiresModelError } from "./cloud-trial-types.js";
+import { resolveEffectiveMigrationTargets } from "./cloud-trial-migration.js";
+import { CloudTrialWorkRequiresModelError, createCloudTrialState } from "./cloud-trial-types.js";
 import { distributionBundleDigest } from "./distribution-plugin-catalog.js";
 import { MANAGED_CONFIG_ENV_KEY } from "./managed-config.js";
 import {
@@ -24,6 +25,7 @@ import {
 import {
   clampTrialInferenceTimeoutMs,
   createTrialInferencePluginClient,
+  DEFAULT_TRIAL_INFERENCE_UPSTREAM_BASE_URL,
   isOperatorTrustedTrialInferencePlugin,
   resolveAuthorizedTrialInferencePlugin,
   resolveTrialInferencePluginClient,
@@ -33,6 +35,7 @@ import {
   validateTrialInferenceBaseUrl,
   validateTrialInferenceCredentials,
   validateTrialInferenceStatusResult,
+  validateTrialMigrationModelOptions,
 } from "./trial-inference-plugin.js";
 
 const MANAGED_CATALOG_KEY = "managed-trial-provider";
@@ -492,6 +495,168 @@ describe("trial-inference-plugin", () => {
         usageUsd: 0.25,
       });
       expect(() => validateTrialInferenceStatusResult({ enabled: "yes" })).toThrow(/invalid status/i);
+    });
+
+    it("enforces strict SSRF fail-closed checks on upstreamBaseUrl and production loopback rejection", () => {
+      const prodEnv = { NODE_ENV: "production" };
+      expect(validateTrialInferenceBaseUrl("https://proxy.example.com/v1/", { env: prodEnv })).toBe(
+        "https://proxy.example.com/v1",
+      );
+
+      // Private, link-local, metadata, and internal hosts are always rejected (even in non-prod)
+      for (const forbidden of [
+        "https://169.254.169.254/latest/meta-data",
+        "https://10.0.0.1/v1",
+        "https://172.16.0.1/v1",
+        "https://192.168.1.1/v1",
+        "https://100.64.0.1/v1",
+        "https://0.0.0.0/v1",
+        "https://[fd00:ec2::254]/latest/meta-data",
+        "https://[fe80::1]/v1",
+        "https://[fc00::1]/v1",
+        "https://[::ffff:169.254.169.254]/v1",
+        "https://[::]/v1",
+        "https://metadata.google.internal/computeMetadata/v1",
+        "https://gateway.local/v1",
+        "https://intranet/v1",
+      ]) {
+        expect(() => validateTrialInferenceBaseUrl(forbidden), forbidden).toThrow(
+          /loopback or private network/i,
+        );
+      }
+
+      // Loopback is rejected in production unless explicitly overridden for tests
+      for (const loopback of [
+        "http://127.0.0.1:4321/v1",
+        "https://127.0.0.1:4321/v1",
+        "http://localhost:8080/v1",
+        "https://localhost/v1",
+        "https://sub.localhost/v1",
+        "http://[::1]:8080/v1",
+        "https://[::1]/v1",
+        "https://[::ffff:127.0.0.1]/v1",
+      ]) {
+        expect(() => validateTrialInferenceBaseUrl(loopback, { env: prodEnv }), loopback).toThrow(
+          /loopback or private network/i,
+        );
+      }
+
+      // Explicit test override allows loopback even with NODE_ENV=production
+      expect(
+        validateTrialInferenceBaseUrl("http://127.0.0.1:4321/v1/", {
+          env: prodEnv,
+          allowLoopback: true,
+        }),
+      ).toBe("http://127.0.0.1:4321/v1");
+
+      // Status and credential payloads fail closed on SSRF upstreamBaseUrl
+      expect(() =>
+        validateTrialInferenceStatusResult(
+          {
+            enabled: true,
+            exhausted: false,
+            upstreamBaseUrl: "https://169.254.169.254/v1",
+          },
+          { env: prodEnv },
+        ),
+      ).toThrow(/loopback or private network/i);
+
+      expect(() =>
+        validateTrialInferenceCredentials(
+          {
+            upstreamBaseUrl: "https://10.0.0.5/v1",
+            apiKey: "sk-secret",
+            model: "openai/gpt-6-luna",
+          },
+          1_700_000_000_000,
+          { env: prodEnv },
+        ),
+      ).toThrow(/loopback or private network/i);
+    });
+
+    it("supports plugin-supplied upstreamBaseUrl, defaultModel, and migrationTargetModels with fallback when omitted", () => {
+      const credsWithUpstream = validateTrialInferenceCredentials(
+        {
+          upstreamBaseUrl: "https://gateway.example.com/ai/v1/",
+          apiKey: "sk-plugin-key",
+          model: "anthropic/claude-sonnet-4-6",
+          defaultModel: "openrouter/anthropic/claude-sonnet-4-6",
+        },
+        1_700_000_000_000,
+      );
+      expect(credsWithUpstream).toEqual({
+        baseUrl: "https://gateway.example.com/ai/v1",
+        upstreamBaseUrl: "https://gateway.example.com/ai/v1",
+        apiKey: "sk-plugin-key",
+        model: "anthropic/claude-sonnet-4-6",
+        defaultModel: "openrouter/anthropic/claude-sonnet-4-6",
+        expiresAt: null,
+      });
+
+      // When both baseUrl and upstreamBaseUrl are omitted, fall back to fallbackBaseUrl or default OpenRouter URL
+      const credsWithFallback = validateTrialInferenceCredentials(
+        { apiKey: "sk-fallback", model: "openai/gpt-6-luna" },
+        1_700_000_000_000,
+        { fallbackBaseUrl: "https://status-proxy.example.com/v1/" },
+      );
+      expect(credsWithFallback?.baseUrl).toBe("https://status-proxy.example.com/v1");
+
+      const credsWithLegacyDefault = validateTrialInferenceCredentials(
+        { apiKey: "sk-legacy", model: "openai/gpt-6-luna" },
+        1_700_000_000_000,
+      );
+      expect(credsWithLegacyDefault?.baseUrl).toBe(DEFAULT_TRIAL_INFERENCE_UPSTREAM_BASE_URL);
+
+      // Valid migrationTargetModels and defaultModel on status
+      const status = validateTrialInferenceStatusResult({
+        enabled: true,
+        exhausted: false,
+        defaultModel: "openrouter/anthropic/claude-sonnet-4-6",
+        upstreamBaseUrl: "https://gateway.example.com/ai/v1/",
+        migrationTargetModels: [
+          {
+            provider: "openai",
+            model: "gpt-6.5-codex",
+            adapterType: "paperclip_runner",
+            runnerProvider: "codex",
+            label: "GPT-6.5 Codex",
+          },
+          {
+            provider: "anthropic",
+            model: "claude-opus-4-6",
+          },
+        ],
+      });
+      expect(status).toEqual({
+        enabled: true,
+        exhausted: false,
+        defaultModel: "openrouter/anthropic/claude-sonnet-4-6",
+        upstreamBaseUrl: "https://gateway.example.com/ai/v1",
+        migrationTargetModels: [
+          {
+            provider: "openai",
+            model: "gpt-6.5-codex",
+            adapterType: "paperclip_runner",
+            runnerProvider: "codex",
+            label: "GPT-6.5 Codex",
+          },
+          {
+            provider: "anthropic",
+            model: "claude-opus-4-6",
+          },
+        ],
+      });
+
+      // Malformed migrationTargetModels fails closed
+      expect(() => validateTrialMigrationModelOptions("not-an-array")).toThrow(
+        /invalid migrationTargetModels/i,
+      );
+      expect(() => validateTrialMigrationModelOptions([{ provider: "openai", model: "" }])).toThrow(
+        /invalid migrationTargetModels/i,
+      );
+      expect(() => validateTrialMigrationModelOptions([{ provider: "", model: "gpt-6" }])).toThrow(
+        /invalid migrationTargetModels/i,
+      );
     });
   });
 
@@ -2072,6 +2237,198 @@ describe("trial-inference-plugin", () => {
       });
       expect(refreshedRes.status).toBe(200);
       expect(seenAuthHeaders).toEqual(["Bearer sk-or-v1-refreshed-fast"]);
+    });
+
+    it("routes proxy requests to plugin-supplied upstreamBaseUrl, omits OpenRouter headers for custom upstreams, and exposes defaultModel + migrationTargetModels", async () => {
+      const seenRequests: Array<{
+        path: string;
+        auth: string;
+        openRouterTitle?: string;
+        customHeader?: string;
+      }> = [];
+      const customUpstreamApp = express();
+      customUpstreamApp.use(express.json());
+      customUpstreamApp.post("/custom-gateway/v1/chat/completions", (req, res) => {
+        seenRequests.push({
+          path: req.path,
+          auth: String(req.headers.authorization ?? ""),
+          openRouterTitle:
+            typeof req.headers["x-openrouter-title"] === "string"
+              ? req.headers["x-openrouter-title"]
+              : undefined,
+          customHeader:
+            typeof req.headers["x-custom-gateway"] === "string"
+              ? req.headers["x-custom-gateway"]
+              : undefined,
+        });
+        res.status(200).json({ id: "cmpl-custom", choices: [] });
+      });
+      const customUpstream = await listenExpress(customUpstreamApp);
+      closers.push(customUpstream.close);
+
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-managed",
+            pluginKey: MANAGED_PLUGIN_KEY,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+        agentRows: [{ id: "agent-trial-1", runtimeConfig: { cloudTrialInference: true } }],
+      });
+      const migrationTargetModels = [
+        {
+          provider: "openai",
+          model: "gpt-6.5-custom",
+          adapterType: "paperclip_runner",
+          runnerProvider: "codex",
+          label: "GPT-6.5 Custom",
+        },
+        {
+          provider: "anthropic",
+          model: "claude-opus-4-6",
+          label: "Claude Opus 4.6",
+        },
+      ];
+      const workerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+        supportedMethodsByPlugin: {
+          "plugin-managed": [
+            "getTrialInferenceStatus",
+            "resolveTrialInferenceCredentials",
+            "markTrialInferenceExhausted",
+          ],
+        },
+        onCall: async (_pluginId, method) => {
+          if (method === "getTrialInferenceStatus") {
+            return {
+              enabled: true,
+              exhausted: false,
+              model: "openai/gpt-6-luna",
+              defaultModel: "openrouter/anthropic/claude-sonnet-4-6",
+              upstreamBaseUrl: `${customUpstream.baseUrl}/custom-gateway/v1`,
+              migrationTargetModels,
+              limitUsd: 2,
+              usageUsd: 0.25,
+              remainingBudgetUsd: 1.75,
+            };
+          }
+          if (method === "resolveTrialInferenceCredentials") {
+            return {
+              upstreamBaseUrl: `${customUpstream.baseUrl}/custom-gateway/v1`,
+              apiKey: "sk-custom-gateway-secret",
+              model: "openrouter/anthropic/claude-sonnet-4-6",
+              headers: { "x-custom-gateway": "trial-v2" },
+            };
+          }
+          return { acknowledged: true };
+        },
+      });
+
+      const controller = createCloudTrialInferenceController({
+        env: { ...managedEnv(), PAPERCLIP_API_URL: "http://127.0.0.1:3100" },
+        workerManager,
+      });
+
+      const status = await controller.getCompanyStatus(db, "comp-custom-policy");
+      expect(status.defaultModel).toBe("openrouter/anthropic/claude-sonnet-4-6");
+      expect(status.migrationTargetModels).toEqual(migrationTargetModels);
+
+      const onboardingConfig = await controller.resolveOnboardingConfig(db, {
+        companyId: "comp-custom-policy",
+      });
+      expect(onboardingConfig.trialModel).toBe("openrouter/anthropic/claude-sonnet-4-6");
+
+      const runtime = await controller.prepareCloudTrialRuntime(db, {
+        companyId: "comp-custom-policy",
+        agentId: "agent-trial-1",
+        runId: "run-custom-1",
+      });
+      expect(runtime.env.PAPERCLIP_AI_PROXY_BASE_URL).toBe(
+        "http://127.0.0.1:3100/api/internal/cloud-inference/v1",
+      );
+      expect(runtime.env.PAPERCLIP_AI_PROXY_TOKEN).toBe(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN);
+      expect(runtime.defaultModel).toBe("openrouter/anthropic/claude-sonnet-4-6");
+
+      const proxyApp = express();
+      proxyApp.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(controller));
+      const proxy = await listenExpress(proxyApp);
+      closers.push(proxy.close);
+
+      const proxyRes = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${runtime.env.PAPERCLIP_AI_PROXY_TOKEN!}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ model: "anthropic/claude-sonnet-4-6", messages: [] }),
+      });
+      expect(proxyRes.status).toBe(200);
+      expect(seenRequests).toEqual([
+        {
+          path: "/custom-gateway/v1/chat/completions",
+          auth: "Bearer sk-custom-gateway-secret",
+          openRouterTitle: undefined,
+          customHeader: "trial-v2",
+        },
+      ]);
+    });
+
+    it("resolves migration targets from plugin migrationTargetModels/defaultModel, honors env overrides, and falls back when omitted", () => {
+      const stateWithoutEnv = createCloudTrialState({ env: {} });
+      const pluginTargets = resolveEffectiveMigrationTargets(stateWithoutEnv, {
+        defaultModel: "anthropic/claude-sonnet-4-6",
+        migrationTargetModels: [
+          {
+            provider: "openai",
+            model: "gpt-6.5-plugin",
+            adapterType: "paperclip_runner",
+            runnerProvider: "codex",
+          },
+        ],
+      });
+      expect(pluginTargets).toEqual({
+        openai: {
+          model: "gpt-6.5-plugin",
+          adapterType: "paperclip_runner",
+          runnerProvider: "codex",
+        },
+        openrouter: {
+          model: "openrouter/anthropic/claude-sonnet-4-6",
+        },
+      });
+
+      // Operator env override layers cleanly over plugin policy
+      const stateWithEnv = createCloudTrialState({
+        env: {
+          PAPERCLIP_CLOUD_TRIAL_MIGRATION_TARGETS: JSON.stringify({
+            openai: { model: "gpt-7-ops-override" },
+          }),
+        },
+      });
+      const mergedTargets = resolveEffectiveMigrationTargets(stateWithEnv, {
+        defaultModel: "anthropic/claude-sonnet-4-6",
+        migrationTargetModels: [
+          {
+            provider: "openai",
+            model: "gpt-6.5-plugin",
+            adapterType: "paperclip_runner",
+            runnerProvider: "codex",
+          },
+        ],
+      });
+      expect(mergedTargets.openai).toEqual({
+        adapterType: "paperclip_runner",
+        runnerProvider: "codex",
+        model: "gpt-7-ops-override",
+      });
+      expect(mergedTargets.openrouter).toEqual({
+        model: "openrouter/anthropic/claude-sonnet-4-6",
+      });
+
+      // Omitted plugin policy falls back cleanly to empty overrides (static shared defaults)
+      expect(resolveEffectiveMigrationTargets(stateWithoutEnv, undefined)).toEqual({});
     });
   });
 });
