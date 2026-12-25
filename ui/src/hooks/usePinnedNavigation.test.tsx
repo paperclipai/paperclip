@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { queryKeys } from "@/lib/queryKeys";
+import { markCachedSession, verifyCachedSession } from "@/lib/cached-session";
 import { legacyPinnedNavigationStorageKey, usePinnedNavigation } from "./usePinnedNavigation";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -13,6 +14,8 @@ const api = vi.hoisted(() => ({
   updatePinnedNavigation: vi.fn(),
 }));
 vi.mock("@/api/sidebarPreferences", () => ({ sidebarPreferencesApi: api }));
+// The session check never answers; tests confirm the session through the cache.
+vi.mock("@/api/auth", () => ({ authApi: { getSession: () => new Promise(() => {}) } }));
 
 const COMPANY = "company-a";
 const USER = "pin-review";
@@ -223,6 +226,35 @@ describe("usePinnedNavigation", () => {
     expect(api.updatePinnedNavigation).toHaveBeenCalledTimes(1);
     expect(server.pins).toEqual(["/apps", "/routines"]);
     expect(view.ref.current!.pins).toEqual(["/apps", "/routines"]);
+    await view.unmount();
+  });
+
+  it("does not save one account's browser pins into another signed-in account", async () => {
+    // The cookie now belongs to another person, but this browser kept pins for USER.
+    client.setQueryData(queryKeys.auth.session, { user: { id: "someone-else" } });
+    api.getPinnedNavigation.mockResolvedValue({ pins: null, updatedAt: null });
+    localStorage.setItem(legacyPinnedNavigationStorageKey(USER), JSON.stringify(["/skills"]));
+    const view = mount(client);
+    await view.render(); await flush();
+    expect(api.updatePinnedNavigation).not.toHaveBeenCalled();
+    await view.unmount();
+  });
+
+  it("waits for a cached session to be checked before saving this browser's pins", async () => {
+    markCachedSession(client);
+    api.getPinnedNavigation.mockResolvedValue({ pins: null, updatedAt: null });
+    localStorage.setItem(legacyPinnedNavigationStorageKey(USER), JSON.stringify(["/skills"]));
+    const view = mount(client);
+    await view.render(); await flush();
+    expect(api.updatePinnedNavigation).not.toHaveBeenCalled();
+    // The server confirms the cached session belongs to USER.
+    await act(async () => {
+      verifyCachedSession(client);
+      client.setQueryData(queryKeys.auth.session, { user: { id: USER } });
+    });
+    await flush();
+    expect(api.updatePinnedNavigation).toHaveBeenCalledWith(COMPANY, { pins: ["/skills"] });
+    expect(view.ref.current!.pins).toEqual(["/skills"]);
     await view.unmount();
   });
 

@@ -1,9 +1,10 @@
 import { useCallback, useMemo, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { isSidebarPinKeyForCompany, type SidebarPinnedNavigationPreference } from "@paperclipai/shared";
 import { sidebarPreferencesApi } from "@/api/sidebarPreferences";
 import { useQueryView } from "@/components/QueryView";
 import { queryKeys } from "@/lib/queryKeys";
+import { bindAccount } from "@/lib/account-scope";
 import { useAccountBoundMutation } from "./useAccountBoundMutation";
 export { projectPinKey } from "@/lib/navigation-pin-keys";
 
@@ -49,7 +50,14 @@ function inOrder<T>(scope: string, write: () => Promise<T>): Promise<T> {
   return next;
 }
 
+/** True when the server has confirmed that the signed-in account is `userId`. */
+function isSignedInAs(client: QueryClient, account: ReturnType<typeof bindAccount>, userId: string) {
+  const session = client.getQueryData<{ user?: { id?: string }; session?: { userId?: string } } | null>(queryKeys.auth.session);
+  return account.isCurrentAccount() && (session?.user?.id ?? session?.session?.userId) === userId;
+}
+
 async function loadPinnedNavigation(
+  client: QueryClient,
   companyId: string,
   userId: string,
   scope: string,
@@ -60,13 +68,18 @@ async function loadPinnedNavigation(
   // A browser that kept pins locally saves them once, so every client sees them.
   const legacy = readLegacyPinnedNavigation(companyId, userId);
   if (legacy === null) return saved;
+  // The server saves for the session's account, so only save this person's browser
+  // pins once the server has confirmed that this person is signed in.
+  const account = bindAccount(client);
+  await account.whenAccountReady();
+  if (!isSignedInAs(client, account, userId)) return saved;
   // Queue this write with the person's pin changes, so it cannot land after a newer one.
   return inOrder(scope, async () => {
     // A pin change cancels this read; its list wins.
-    if (signal.aborted) return saved;
+    if (signal.aborted || !isSignedInAs(client, account, userId)) return saved;
     // A pin change here or on another client may have saved pins since the read above.
     const latest = await sidebarPreferencesApi.getPinnedNavigation(companyId);
-    if (latest.pins !== null || signal.aborted) return latest;
+    if (latest.pins !== null || signal.aborted || !isSignedInAs(client, account, userId)) return latest;
     try {
       return await sidebarPreferencesApi.updatePinnedNavigation(companyId, { pins: legacy });
     } catch {
@@ -96,7 +109,7 @@ export function usePinnedNavigation(companyId: string | null | undefined, userId
   const scopeId = queryKey.join(":");
   const query = useQuery({
     queryKey,
-    queryFn: ({ signal }) => loadPinnedNavigation(companyId!, userId!, scopeId, signal),
+    queryFn: ({ signal }) => loadPinnedNavigation(queryClient, companyId!, userId!, scopeId, signal),
     enabled,
     staleTime: 30_000,
   });
