@@ -833,9 +833,16 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
       const window = page.responseText;
       if (offsetBytes === 0) pagination = page.pagination;
       totalBytes ??= window?.totalBytes;
-      if (typeof page.data !== "string" || window?.offsetBytes !== offsetBytes ||
+      if (window?.offsetBytes !== offsetBytes ||
           window.totalBytes !== totalBytes || (page.status === 206 && request.operationId !== assetContent)) {
         throw new _TypeError("Incomplete API response");
+      }
+      // One window holding the whole JSON body returns the parsed value.
+      if (typeof page.data !== "string") {
+        if (offsetBytes !== 0 || window.nextOffsetBytes !== null || !("data" in page)) {
+          throw new _TypeError("Incomplete API response");
+        }
+        return { data: page.data, pagination };
       }
       text += page.data;
       const next = window.nextOffsetBytes;
