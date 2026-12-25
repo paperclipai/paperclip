@@ -20,6 +20,7 @@ import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON }
 import { isRestoreHoldCandidateRecoveryAction, restoreHoldCandidateSql } from "./execution-blocker.js";
 import { NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
 import {
+  NATIVE_COMMAND_PAYLOAD_TOO_LARGE,
   NATIVE_RUN_CONFIGURATION_LIMIT_SQL_PATTERN,
   NATIVE_RUN_PAYLOAD_TOO_LARGE,
 } from "./native-runtime/native-run-payload-too-large.js";
@@ -241,7 +242,7 @@ export async function loadLatestInterruptionRuns(
         when ${heartbeatRuns.errorCode} = 'claude_cli_version_incompatible'
           and ${heartbeatRuns.error} like ${`%${LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER}%`}
           then ${LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER}
-        when ${heartbeatRuns.errorCode} = ${NATIVE_RUN_PAYLOAD_TOO_LARGE}
+        when ${heartbeatRuns.errorCode} in (${NATIVE_RUN_PAYLOAD_TOO_LARGE}, ${NATIVE_COMMAND_PAYLOAD_TOO_LARGE})
           or (${heartbeatRuns.status} = 'failed'
             and ${heartbeatRuns.errorCode} in ('native_session_interrupted', 'provider_session_open_rejected', 'native_provider_terminal_failed')
             and ${heartbeatRuns.error} ~* ${NATIVE_RUN_CONFIGURATION_LIMIT_SQL_PATTERN})

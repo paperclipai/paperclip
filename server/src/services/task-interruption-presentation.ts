@@ -29,6 +29,7 @@ import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } f
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
 import { isVerifiedPreDispatchTaskWaitRun } from "./heartbeat/run-failure-cause.js";
 import {
+  NATIVE_COMMAND_PAYLOAD_TOO_LARGE,
   NATIVE_RUN_PAYLOAD_TOO_LARGE,
   describeNativeRunConfigurationLimit,
   isNativeRunPayloadTooLarge,
@@ -332,7 +333,8 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     const unavailable = describeUnavailableCompanySecret(run.resultJson?.configurationIncomplete);
     if (unavailable) base.runtimeSecretFailure = unavailable;
   }
-  if (run.status === "failed" && (run.errorCode === NATIVE_RUN_PAYLOAD_TOO_LARGE || isNativeRunPayloadTooLarge(run.error))) {
+  if (run.status === "failed" && (run.errorCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
+    || run.errorCode === NATIVE_COMMAND_PAYLOAD_TOO_LARGE || isNativeRunPayloadTooLarge(run.error))) {
     base.configurationLimitFailure = describeNativeRunConfigurationLimit(run.error);
   }
   // A scheduled retry carries its setup_failed predecessor's cause; it has no error code of its own.
