@@ -994,7 +994,14 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       const app = express(); app.use(f.transfers.router);
       const put = (body: Buffer, type = "text/plain") => request(app).put(url.pathname + url.search).set("Content-Type", type).send(body);
       expect((await put(bytes.subarray(0, 4))).status).toBe(403);
-      expect((await put(Buffer.alloc(MAX_ATTACHMENT_BYTES + 1))).status).toBe(413);
+      expect(
+        (
+          await request(app)
+            .put(url.pathname + url.search)
+            .set("Content-Type", "text/plain")
+            .set("Content-Length", String(MAX_ATTACHMENT_BYTES + 1))
+        ).status,
+      ).toBe(413);
       expect((await put(bytes, "video/mp4")).status).toBe(403);
       expect((await f.call("paperclip_list_deliverables", { taskId: f.issue.id })).attachments).toHaveLength(0);
       expect((await put(bytes)).status).toBe(200);

@@ -302,18 +302,23 @@ export function githubConnectionEventService(
     const appliedAt = now();
     await notifyExternalObjectRefresh(database, companyId, { providerKey: "github", objectType: "pull_request",
       externalId: snapshot.externalId, ignoreExternalIdCase: true });
+    const isTerminal = snapshot.merged || snapshot.state === "closed";
     await database.update(externalObjects).set({
       statusKey: snapshot.statusKey,
       statusLabel: snapshot.statusLabel,
       statusCategory: snapshot.statusCategory,
       statusTone: snapshot.statusTone,
       statusIconKey: snapshot.statusIconKey,
-      isTerminal: snapshot.merged || snapshot.state === "closed",
+      liveness: "fresh",
+      isTerminal,
       data: sql`${externalObjects.data} || ${JSON.stringify(snapshot.data)}::jsonb`,
       remoteVersion: snapshot.remoteVersion,
       lastResolvedAt: appliedAt,
       lastChangedAt: appliedAt,
-      nextRefreshAt: appliedAt,
+      lastErrorAt: null,
+      lastErrorCode: null,
+      lastErrorMessage: null,
+      nextRefreshAt: isTerminal ? null : new Date(appliedAt.getTime() + 5 * 60_000),
       refreshStartedAt: null,
       refreshToken: null,
       updatedAt: appliedAt,

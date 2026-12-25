@@ -160,6 +160,7 @@ export interface HeartbeatRuntimeSelectionInput {
     managedAiRuntime: Awaited<ReturnType<typeof prepareManagedAiRuntime>> | undefined;
     codeModeEnabled?: boolean;
     interactiveDecisionViewsEnabled?: boolean;
+    installableRoutinesEnabled?: boolean;
     preparedInstructionsPromise?: Promise<Pick<HeartbeatRuntimeSelectionInput["config"], "runtimeConfig" | "instructionCopy">>;
   };
   recovery: { nativeLeaseOwner?: string; nativeRestartRecovery?: NativeRestartRecoveryClaim; onNativeExecutionLeaseAcquired?: () => Promise<void> };
@@ -891,7 +892,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           currentExecution: nativeExecution,
           executionTargetKind: executionTarget?.kind ?? "local",
           codeModeEnabled: input.config.codeModeEnabled === true,
-        interactiveDecisionViewsEnabled: input.config.interactiveDecisionViewsEnabled === true,
+          interactiveDecisionViewsEnabled: input.config.interactiveDecisionViewsEnabled === true,
+          installableRoutinesEnabled: input.config.installableRoutinesEnabled === true,
           lockedCurrentToolContractFingerprint: persistedProfile.nativeToolContractFingerprint,
         });
       }
@@ -1162,6 +1164,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         refreshTools: context.refreshTools === true,
         codeModeEnabled: input.config.codeModeEnabled === true,
         interactiveDecisionViewsEnabled: input.config.interactiveDecisionViewsEnabled === true,
+        installableRoutinesEnabled: input.config.installableRoutinesEnabled === true,
         buildExecution,
       });
       nativeExecution = nativeExecutionWithCheckpoint.execution;
@@ -1351,6 +1354,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                         {
                           codeModeEnabled: input.config.codeModeEnabled === true,
                           interactiveDecisionViewsEnabled: input.config.interactiveDecisionViewsEnabled === true,
+                          installableRoutinesEnabled: input.config.installableRoutinesEnabled === true,
                           liveApps: usesLiveApps(nativeExecution!),
                         },
                       ),

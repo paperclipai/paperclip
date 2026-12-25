@@ -13,7 +13,13 @@ import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceE
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
 import { mergeWindowComments, useIssueHistoryWindow } from "../hooks/useIssueHistoryWindow";
-import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
+import type {
+  AcceptRoutineTemplateOfferInput,
+  DeclineRoutineTemplateOfferInput,
+  IssueQueuedCommentQueue,
+  RecommendRoutineTemplateInteraction,
+} from "@paperclipai/shared";
+import type { RoutineTemplateOfferAcceptedSummary } from "@/components/routines/RoutineTemplateOfferCard";
 import { useTaskRunLiveUpdates } from "../context/LiveUpdatesProvider";
 import { liveRunRefetchInterval } from "../lib/live-runs-cache";
 import { useTaskRetry } from "../hooks/useTaskRetry";
@@ -1535,6 +1541,17 @@ type IssueDetailChatTabProps = {
     interaction: RequestDecisionViewInteraction,
     decision: { value: unknown; summary: string },
   ) => Promise<void>;
+  onAcceptRoutineTemplateOffer: (
+    interaction: RecommendRoutineTemplateInteraction,
+    body: AcceptRoutineTemplateOfferInput,
+  ) => Promise<RoutineTemplateOfferAcceptedSummary | void>;
+  onDeclineRoutineTemplateOffer: (
+    interaction: RecommendRoutineTemplateInteraction,
+    body?: DeclineRoutineTemplateOfferInput,
+  ) => Promise<void>;
+  onUndoDeclineRoutineTemplateOffer: (
+    interaction: RecommendRoutineTemplateInteraction,
+  ) => Promise<void>;
   assigneeUserId: string | null;
   onResumeFromBacklog?: () => Promise<void> | void;
   resumeFromBacklogPending?: boolean;
@@ -1545,8 +1562,6 @@ type IssueDetailChatTabProps = {
   externalReferences?: MarkdownExternalReferenceMap;
   emailThreadEnabled?: boolean;
 };
-
-const DesignSandboxTaskThread = lazy(() => import("../components/design-sandbox/DesignSandboxTaskThread"));
 
 const IssueDetailChatTab = memo(function IssueDetailChatTab({
   executionBlocked,
@@ -1657,6 +1672,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   onDismissInteraction,
   onSubmitInteractionVerdicts,
   onSubmitInteractionDecision,
+  onAcceptRoutineTemplateOffer,
+  onDeclineRoutineTemplateOffer,
+  onUndoDeclineRoutineTemplateOffer,
   assigneeUserId,
   onResumeFromBacklog,
   resumeFromBacklogPending,
@@ -1693,7 +1711,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const ThreadComponent = classicTaskInterfaceEnabled
     ? LazyIssueChatThread
     : TaskChatThread;
-  const designSandbox = useDesignSandbox();
   const queryClient = useQueryClient();
   const issueQueryRef = queryIssueId ?? issueId;
   const scrollLocation = useLocation();
@@ -3099,6 +3116,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             onDismissInteraction={onDismissInteraction}
             onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
             onSubmitInteractionDecision={onSubmitInteractionDecision}
+            onAcceptRoutineTemplateOffer={onAcceptRoutineTemplateOffer}
+            onDeclineRoutineTemplateOffer={onDeclineRoutineTemplateOffer}
+            onUndoDeclineRoutineTemplateOffer={onUndoDeclineRoutineTemplateOffer}
             issueWorkMode={issueWorkMode}
             onWorkModeChange={onWorkModeChange}
             stopPending={grokWork ? stopGrokWork.isPending : stopResponsePending}
@@ -3136,20 +3156,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     </div>
   );
 
-  return import.meta.env.DEV && designSandbox && !classicTaskInterfaceEnabled && !conversationMode ? (
-    <Suspense fallback={savedThread}>
-      <DesignSandboxTaskThread
-        previewMode="playback"
-        key={issueId}
-        header={threadHeader}
-        agentName={agentMap.get(issueAssigneeAgentId ?? "")?.name ?? "Preview agent"}
-        agent={agentMap.get(issueAssigneeAgentId ?? "")}
-        defaultConversation={issueQueryRef === "DES-1" || issueQueryRef === "DES-7"}
-      >
-        {savedThread}
-      </DesignSandboxTaskThread>
-    </Suspense>
-  ) : savedThread;
+  return savedThread;
 });
 
 type IssueDetailActivityTabProps = {
@@ -6116,6 +6123,60 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
   });
 
+  const acceptRoutineTemplateOffer = useMutation({
+    mutationFn: ({
+      interaction,
+      body,
+    }: {
+      interaction: RecommendRoutineTemplateInteraction;
+      body: AcceptRoutineTemplateOfferInput;
+    }) => issuesApi.acceptRoutineTemplateOffer(interaction.issueId, interaction.id, body),
+    onSuccess: async (response) => {
+      upsertInteractionInCache(response.interaction);
+      const companyId = response.interaction.companyId || resolvedCompanyId;
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["issues", "interactions"] }),
+        ...(companyId
+          ? [
+              queryClient.invalidateQueries({ queryKey: queryKeys.routines.list(companyId) }),
+              queryClient.invalidateQueries({
+                queryKey: queryKeys.routineTemplates.company(companyId),
+              }),
+            ]
+          : []),
+      ]);
+      invalidateIssueDetail();
+    },
+  });
+
+  const declineRoutineTemplateOffer = useMutation({
+    mutationFn: ({
+      interaction,
+      body,
+    }: {
+      interaction: RecommendRoutineTemplateInteraction;
+      body?: DeclineRoutineTemplateOfferInput;
+    }) => issuesApi.declineRoutineTemplateOffer(interaction.issueId, interaction.id, body),
+    onSuccess: async (updated) => {
+      upsertInteractionInCache(updated);
+      await queryClient.invalidateQueries({ queryKey: ["issues", "interactions"] });
+      invalidateIssueDetail();
+    },
+  });
+
+  const undoDeclineRoutineTemplateOffer = useMutation({
+    mutationFn: ({
+      interaction,
+    }: {
+      interaction: RecommendRoutineTemplateInteraction;
+    }) => issuesApi.undoDeclineRoutineTemplateOffer(interaction.issueId, interaction.id),
+    onSuccess: async (updated) => {
+      upsertInteractionInCache(updated);
+      await queryClient.invalidateQueries({ queryKey: ["issues", "interactions"] });
+      invalidateIssueDetail();
+    },
+  });
+
   const cancelInteraction = useMutation({
     mutationFn: ({
       interaction,
@@ -7885,6 +7946,53 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       await submitInteractionDecision.mutateAsync({ interaction, decision });
     },
     [submitInteractionDecision],
+  );
+  const handleAcceptRoutineTemplateOffer = useCallback(
+    async (
+      interaction: RecommendRoutineTemplateInteraction,
+      body: AcceptRoutineTemplateOfferInput,
+    ): Promise<RoutineTemplateOfferAcceptedSummary | void> => {
+      const response = await acceptRoutineTemplateOffer.mutateAsync({ interaction, body });
+      const installed = response.installed;
+      const routine = installed?.routine ?? response.routine;
+      const routineId = routine?.id ?? response.interaction.result?.routineId;
+      if (!routineId) return undefined;
+      const isPaused =
+        installed?.startPaused ??
+        response.startPaused ??
+        response.interaction.result?.startPaused ??
+        routine?.status === "paused";
+      return {
+        routineId,
+        routineTitle:
+          routine?.title ??
+          response.interaction.result?.routineTitle ??
+          body.title ??
+          interaction.payload.recommendedTitle,
+        cadenceLabel:
+          installed?.cadenceLabel ??
+          response.cadenceLabel ??
+          response.interaction.result?.cadenceLabel ??
+          interaction.payload.cadenceLabel,
+        status: isPaused ? "paused" : "active",
+      };
+    },
+    [acceptRoutineTemplateOffer],
+  );
+  const handleDeclineRoutineTemplateOffer = useCallback(
+    async (
+      interaction: RecommendRoutineTemplateInteraction,
+      body?: DeclineRoutineTemplateOfferInput,
+    ) => {
+      await declineRoutineTemplateOffer.mutateAsync({ interaction, body });
+    },
+    [declineRoutineTemplateOffer],
+  );
+  const handleUndoDeclineRoutineTemplateOffer = useCallback(
+    async (interaction: RecommendRoutineTemplateInteraction) => {
+      await undoDeclineRoutineTemplateOffer.mutateAsync({ interaction });
+    },
+    [undoDeclineRoutineTemplateOffer],
   );
   const canResumeFromBacklog =
     issue?.status === "backlog" &&
@@ -9718,7 +9826,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   mentions={mentionOptions}
                   conversationMode={!!issue.conversationAgentId}
                   secondaryQueriesReady={isConversationMode ? secondaryQueriesReady : true}
-                  onboardingAnalyticsUserId={conversation && session && (session.browserAnalytics || productAnalyticsActive) && issue.originKind === "onboarding_chat"
+                  onboardingAnalyticsUserId={conversation && session && productAnalyticsActive && issue.originKind === "onboarding_chat"
                     && issue.conversationUserId === session.session.userId ? session.session.userId : undefined}
                   composerPause={activePauseHold ? {
                     scope: activePauseHold.isRoot && childIssues.length === 0 ? "leaf" : "subtree",
@@ -9809,6 +9917,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   onDismissInteraction={async interaction => { await dismissInteraction.mutateAsync(interaction); }}
                   onSubmitInteractionVerdicts={handleSubmitInteractionVerdicts}
                   onSubmitInteractionDecision={handleSubmitInteractionDecision}
+                  onAcceptRoutineTemplateOffer={handleAcceptRoutineTemplateOffer}
+                  onDeclineRoutineTemplateOffer={handleDeclineRoutineTemplateOffer}
+                  onUndoDeclineRoutineTemplateOffer={handleUndoDeclineRoutineTemplateOffer}
                   assigneeUserId={issue.assigneeUserId ?? null}
                   onResumeFromBacklog={
                     canResumeFromBacklog ? handleResumeFromBacklog : undefined

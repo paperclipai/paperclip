@@ -8,10 +8,15 @@ import os from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { createHash } from "node:crypto";
-import { artifactBase, assertManifest, assertLockfile, buildBundle, descriptor, migrationCompatibility, validateBundle, verifyPublished, publishBundle } from "./cloud-migrator-artifacts.mjs";
+import {
+  assertManifest, assertLockfile, buildBundle, descriptor, migrationCompatibility,
+  validateBundle, verifyPublished, publishBundle, resolveArtifactBase, resolveArtifactBucket,
+} from "./cloud-migrator-artifacts.mjs";
 import { previewManifest, versionFor } from "./preview-artifacts.mjs";
 import { classifyMigrationSequence as classify } from "../packages/db/src/migration-compatibility.ts";
 
+const artifactBase = "https://migrator-artifacts.example.test/cloud-migrators/v1";
+const artifactBucket = "migrator-artifacts-test-bucket";
 const sha = "a".repeat(40);
 const migrations = {
   "0000_first": 'CREATE TABLE IF NOT EXISTS "widgets" ("id" uuid PRIMARY KEY NOT NULL);\n--> statement-breakpoint\nCREATE INDEX "widgets_idx" ON "widgets" ("id");\n',
@@ -45,13 +50,13 @@ function fixture(t) {
   writeFileSync(path.join(dir, "db.tgz"), dbArchive());
   writeFileSync(path.join(dir, "shared.tgz"), gzipSync(Buffer.concat([
     tarEntry("package/package.json", JSON.stringify(previewManifest({ name: "@paperclipai/shared", dependencies: {} }, sha))), Buffer.alloc(1024)])));
-  const manifest = buildBundle(dir, sha, { classify, exec: (cmd, args, options) => {
+  const manifest = buildBundle(dir, sha, { artifactBase, classify, exec: (cmd, args, options) => {
     assert.equal(cmd, "npm"); assert.ok(args.includes("--ignore-scripts"));
     const localRoot = JSON.parse(readFileSync(path.join(options.cwd, "package.json")));
     assert.deepEqual(localRoot.dependencies, { "@paperclipai/db": "file:db.tgz", "@paperclipai/shared": "file:shared.tgz" });
     const packages = { "": localRoot };
     for (const name of ["db", "shared"]) packages[`node_modules/@paperclipai/${name}`] = {
-      version: versionFor(sha), integrity: descriptor(readFileSync(path.join(dir, `${name}.tgz`)), "tgz").integrity,
+      version: versionFor(sha), integrity: descriptor(readFileSync(path.join(dir, `${name}.tgz`)), "tgz", { artifactBase }).integrity,
       resolved: `file:${name}.tgz`, ...(name === "db" ? { dependencies: { "@paperclipai/shared": versionFor(sha) } } : {}),
     };
     writeFileSync(path.join(options.cwd, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages }));
@@ -69,8 +74,22 @@ function fixture(t) {
 
 test("bundle pins the exact source pair and complete lockfile without new npm lookups", async (t) => {
   const { dir, manifest, fetchImpl } = fixture(t);
-  assert.deepEqual(validateBundle(dir, sha), manifest);
-  assert.deepEqual(await verifyPublished(sha, fetchImpl), manifest);
+  assert.deepEqual(validateBundle(dir, sha, { artifactBase }), manifest);
+  assert.deepEqual(await verifyPublished(sha, fetchImpl, { artifactBase }), manifest);
+});
+
+test("artifact origin and bucket require explicit valid configuration", () => {
+  assert.equal(resolveArtifactBase({ CLOUD_MIGRATOR_ARTIFACT_BASE: "https://cdn.example.test/cloud-migrators/v1/" }), "https://cdn.example.test/cloud-migrators/v1");
+  assert.equal(resolveArtifactBase({ CLOUD_MIGRATOR_PUBLIC_BASE_URL: "https://cdn.example.test/" }), "https://cdn.example.test/cloud-migrators/v1");
+  assert.equal(resolveArtifactBucket({ CLOUD_MIGRATOR_S3_BUCKET: artifactBucket }), artifactBucket);
+  for (const env of [{}, { CLOUD_MIGRATOR_ARTIFACT_BASE: "http://cdn.example.test/v1" },
+    { CLOUD_MIGRATOR_ARTIFACT_BASE: "https://user:pass@cdn.example.test/v1" },
+    { CLOUD_MIGRATOR_PUBLIC_BASE_URL: "https://cdn.example.test/?q=1" }]) {
+    assert.throws(() => resolveArtifactBase(env), /CLOUD_MIGRATOR_ARTIFACT_BASE/);
+  }
+  for (const env of [{}, { CLOUD_MIGRATOR_S3_BUCKET: "UPPERCASE" }, { CLOUD_MIGRATOR_S3_BUCKET: "bad/bucket" }]) {
+    assert.throws(() => resolveArtifactBucket(env), /CLOUD_MIGRATOR_S3_BUCKET/);
+  }
 });
 
 test("manifest publishes how each packed migration behaves under the previous release", (t) => {
@@ -96,7 +115,7 @@ test("manifest publishes how each packed migration behaves under the previous re
 test("migration compatibility is optional for earlier manifests and fails closed when malformed or stale", async (t) => {
   const { dir, manifest, files, fetchImpl } = fixture(t);
   const earlier = structuredClone(manifest); delete earlier.migrationCompatibility;
-  assert.doesNotThrow(() => assertManifest(earlier, sha));
+  assert.doesNotThrow(() => assertManifest(earlier, sha, { artifactBase }));
   for (const mutate of [
     (c) => { c.version = 2; },
     (c) => { c.migrations = []; },
@@ -114,24 +133,24 @@ test("migration compatibility is optional for earlier manifests and fails closed
     (c) => { c.migrations[1].reasons[0].code = 7; },
   ]) {
     const bad = structuredClone(manifest); mutate(bad.migrationCompatibility);
-    assert.throws(() => assertManifest(bad, sha), /Invalid migration compatibility data/);
+    assert.throws(() => assertManifest(bad, sha, { artifactBase }), /Invalid migration compatibility data/);
   }
-  assert.throws(() => buildBundle(dir, sha), /classifier/);
+  assert.throws(() => buildBundle(dir, sha, { artifactBase }), /classifier/);
   // A well-formed classification of different SQL must not be published or accepted.
   const stale = structuredClone(manifest);
   stale.migrationCompatibility = migrationCompatibility(dbArchive({ ...migrations, "0001_second": 'DROP TABLE "issues";\n' }), classify);
-  assertManifest(stale, sha);
+  assertManifest(stale, sha, { artifactBase });
   files.set(`${artifactBase}/${sha}/manifest.json`, Buffer.from(JSON.stringify(stale)));
-  await assert.rejects(verifyPublished(sha, fetchImpl), /does not match the packed migrations/);
+  await assert.rejects(verifyPublished(sha, fetchImpl, { artifactBase }), /does not match the packed migrations/);
   writeFileSync(path.join(dir, "manifest.json"), JSON.stringify(stale));
-  assert.throws(() => validateBundle(dir, sha), /does not match the packed migrations/);
+  assert.throws(() => validateBundle(dir, sha, { artifactBase }), /does not match the packed migrations/);
   writeFileSync(path.join(dir, "manifest.json"), JSON.stringify(earlier));
-  assert.throws(() => validateBundle(dir, sha), /does not match the packed migrations/);
+  assert.throws(() => validateBundle(dir, sha, { artifactBase }), /does not match the packed migrations/);
   assert.throws(() => migrationCompatibility(dbArchive({}), classify), /empty migration journal/);
   assert.throws(() => migrationCompatibility(dbArchive(), () => []), /one result per migration/);
   // The shipped journal repeats idx 178; order then follows the file name, as in the migrator.
   const repeated = structuredClone(manifest); repeated.migrationCompatibility.migrations[1].idx = 0;
-  assert.doesNotThrow(() => assertManifest(repeated, sha));
+  assert.doesNotThrow(() => assertManifest(repeated, sha, { artifactBase }));
 });
 
 test("source identity, content hashes, size, and origin fail closed", async (t) => {
@@ -142,12 +161,12 @@ test("source identity, content hashes, size, and origin fail closed", async (t) 
     (m) => { m.packages.shared.size = 0; },
     (m) => { m.lockfile.integrity = "sha1-weak"; },
   ]) {
-    const bad = structuredClone(manifest); mutate(bad); assert.throws(() => assertManifest(bad, sha));
+    const bad = structuredClone(manifest); mutate(bad); assert.throws(() => assertManifest(bad, sha, { artifactBase }));
   }
   files.set(manifest.packages.db.url, Buffer.from("corrupt"));
-  await assert.rejects(verifyPublished(sha, fetchImpl), /immutable pin/);
+  await assert.rejects(verifyPublished(sha, fetchImpl, { artifactBase }), /immutable pin/);
   writeFileSync(path.join(dir, "db.tgz"), "corrupt");
-  await assert.rejects(publishBundle(dir, sha, { exec: () => assert.fail("no upload before pair validation") }));
+  await assert.rejects(publishBundle(dir, sha, { artifactBase, artifactBucket, exec: () => assert.fail("no upload before pair validation") }));
 });
 
 test("lockfile rejects mutable, foreign, linked, and mismatched dependencies", (t) => {
@@ -176,21 +195,21 @@ test("publisher writes blobs first, marker last, and never overwrites existing o
     assert.equal(args[1], "put-object"); assert.equal(arg("--if-none-match"), "*");
     objects.add(arg("--key")); uploads.push(arg("--key")); return "{}";
   };
-  await publishBundle(dir, sha, { exec, fetchImpl });
+  await publishBundle(dir, sha, { exec, fetchImpl, artifactBase, artifactBucket });
   assert.equal(uploads.length, 4); assert.equal(uploads.at(-1), `cloud-migrators/v1/${sha}/manifest.json`);
-  await publishBundle(dir, sha, { exec, fetchImpl }); assert.equal(uploads.length, 4);
+  await publishBundle(dir, sha, { exec, fetchImpl, artifactBase, artifactBucket }); assert.equal(uploads.length, 4);
 });
 
 test("download failures and oversized objects never count as available", async (t) => {
   fixture(t);
-  for (const status of [403, 404, 500]) await assert.rejects(verifyPublished(sha, async () => new Response(null, { status })), /download failed/);
-  await assert.rejects(verifyPublished(sha, async () => new Response(Buffer.alloc(32 * 1024 * 1024 + 1))), /size limit/);
+  for (const status of [403, 404, 500]) await assert.rejects(verifyPublished(sha, async () => new Response(null, { status }), { artifactBase }), /download failed/);
+  await assert.rejects(verifyPublished(sha, async () => new Response(Buffer.alloc(32 * 1024 * 1024 + 1)), { artifactBase }), /size limit/);
 });
 
 test("real npm ci installs the new pair from pinned archives with an empty cache", async (t) => {
   const { dir } = fixture(t);
   // Real npm resolution uses local archives; neither package version exists on npm.
-  const manifest = buildBundle(dir, sha, { classify });
+  const manifest = buildBundle(dir, sha, { classify, artifactBase });
   const lock = JSON.parse(readFileSync(path.join(dir, "package-lock.json")));
   const requests = [];
   const server = createServer((req, res) => {

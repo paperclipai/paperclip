@@ -46,13 +46,14 @@ import {
 } from "../telemetry-request-context.js";
 import {
   createPluginWorkerTelemetrySink,
+  emitServerTelemetryPluginEvent,
   initTelemetry,
   isServerTelemetryActive,
   resetTelemetryForTests,
   setServerTelemetryPluginSink,
   shutdownTelemetry,
-  trackCloudPostHogEvent,
   trackCloudTrialExposure,
+  type ServerTelemetryPluginDispatchOutcome,
 } from "../telemetry.js";
 import { serverVersion } from "../version.js";
 
@@ -139,7 +140,7 @@ describe("server telemetry plugin sink", () => {
     );
   });
 
-  it("Cloud: dispatches trackCloudPostHogEvent and trackCloudTrialExposure to subscribed telemetry plugins", async () => {
+  it("Cloud: dispatches emitServerTelemetryPluginEvent and trackCloudTrialExposure to subscribed telemetry plugins", async () => {
     vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "tenant-token");
     vi.stubEnv("PAPERCLIP_CLOUD_STACK_ID", CLOUD_STACK_ID);
     initTelemetry({ enabled: true });
@@ -157,13 +158,13 @@ describe("server telemetry plugin sink", () => {
     setServerTelemetryPluginSink(sink);
     expect(isServerTelemetryActive()).toBe(true);
 
-    const delivered = await trackCloudPostHogEvent(
+    const outcome = await emitServerTelemetryPluginEvent(
       "cloud_trial.migrated",
       { provider: "anthropic", count: 2, ignoredObject: { secret: "nope" }, badNumber: Number.NaN },
       { userId: "user-42", companyId: "co-1" },
       { occurredAt: "2026-12-08T12:00:00.000Z" },
     );
-    expect(delivered).toBe(true);
+    expect(outcome).toBe("accepted");
 
     trackCloudTrialExposure({
       surface: "onboarding_wizard",
@@ -191,6 +192,7 @@ describe("server telemetry plugin sink", () => {
         distinctId: "user-42",
         companyId: "co-1",
         properties: {
+          version: serverVersion,
           company_id: "co-1",
           user_id: "user-42",
           provider: "anthropic",
@@ -250,12 +252,12 @@ describe("server telemetry plugin sink", () => {
       }, { isPluginAllowed: () => true }),
     );
 
-    const delivered = await trackCloudPostHogEvent(
+    const outcome = await emitServerTelemetryPluginEvent(
       "cloud_trial.migrated",
       { provider: "anthropic" },
       { userId: "user-42", companyId: "co-1" },
     );
-    expect(delivered).toBe(false);
+    expect(outcome).toBe("refused");
 
     trackCloudTrialExposure({
       surface: "onboarding_wizard",
@@ -305,12 +307,12 @@ describe("server telemetry plugin sink", () => {
       }, { isPluginAllowed: () => true }),
     );
 
-    const delivered = await trackCloudPostHogEvent(
+    const outcome = await emitServerTelemetryPluginEvent(
       "cloud_trial.migrated",
       { provider: "anthropic", $insert_id: "caller-dedupe-id" },
       { userId: "user-42", companyId: "co-1" },
     );
-    expect(delivered).toBe(true);
+    expect(outcome).toBe("timed_out");
 
     trackCloudTrialExposure({
       surface: "onboarding_wizard",
@@ -359,7 +361,7 @@ describe("server telemetry plugin sink", () => {
       }, { isPluginAllowed: () => true }),
     );
 
-    let eventPromise!: Promise<boolean>;
+    let eventPromise!: Promise<ServerTelemetryPluginDispatchOutcome>;
     let contextInsideRequest: ReturnType<typeof captureTelemetryEventContext>;
     let contextAfterResponse: ReturnType<typeof captureTelemetryEventContext>;
 
@@ -378,7 +380,7 @@ describe("server telemetry plugin sink", () => {
     app.post("/test/key-issued", (_req, res) => {
       contextInsideRequest = captureTelemetryEventContext();
       // Deliberately omit explicit contextOverride (like cloud_trial.key_issued).
-      eventPromise = trackCloudPostHogEvent("cloud_trial.key_issued", { provider: "openrouter" });
+      eventPromise = emitServerTelemetryPluginEvent("cloud_trial.key_issued", { provider: "openrouter" });
       trackCloudTrialExposure({
         surface: "onboarding_wizard",
         onboardingVariantOverride: "free_inference_1",
@@ -407,7 +409,7 @@ describe("server telemetry plugin sink", () => {
 
     for (const resolve of deferredResolves) resolve();
 
-    expect(await eventPromise).toBe(true);
+    expect(await eventPromise).toBe("accepted");
     await shutdownTelemetry();
 
     const keyIssued = received.find((m) => m.event === "cloud_trial.key_issued");
@@ -518,12 +520,12 @@ describe("server telemetry plugin sink", () => {
       }, { isPluginAllowed: () => true }),
     );
 
-    const delivered = await trackCloudPostHogEvent(
+    const outcome = await emitServerTelemetryPluginEvent(
       "cloud_trial.started",
       { source: "seed" },
       { userId: "user-1", companyId: "co-1" },
     );
-    expect(delivered).toBe(false);
+    expect(outcome).toBe("refused");
 
     trackCloudTrialExposure({
       surface: "onboarding_wizard",
@@ -546,12 +548,12 @@ describe("server telemetry plugin sink", () => {
       }, { isPluginAllowed: () => true }),
     );
 
-    const delivered = await trackCloudPostHogEvent(
+    const outcome = await emitServerTelemetryPluginEvent(
       "cloud_trial.started",
       { source: "onboarding_wizard" },
       { userId: "user-9", companyId: "co-9" },
     );
-    expect(delivered).toBe(false);
+    expect(outcome).toBe("refused");
     await shutdownTelemetry();
 
     expect(callMock).not.toHaveBeenCalled();
@@ -572,12 +574,12 @@ describe("server telemetry plugin sink", () => {
       }, { isPluginAllowed: () => true }),
     );
 
-    const delivered = await trackCloudPostHogEvent(
+    const outcome = await emitServerTelemetryPluginEvent(
       "cloud_trial.started",
       { source: "seed" },
       { userId: "user-7" },
     );
-    expect(delivered).toBe(false);
+    expect(outcome).toBe("refused");
     expect(received).toHaveLength(1);
     expect(received[0]).toMatchObject({
       event: "cloud_trial.started",
@@ -615,15 +617,15 @@ describe("server telemetry plugin sink", () => {
 
     // Company A allowed for plugin-a only; plugin-throw fails closed without throwing.
     expect(
-      await trackCloudPostHogEvent("cloud_trial.started", { source: "seed" }, { userId: "u-1", companyId: COMPANY_ID }),
-    ).toBe(true);
+      await emitServerTelemetryPluginEvent("cloud_trial.started", { source: "seed" }, { userId: "u-1", companyId: COMPANY_ID }),
+    ).toBe("accepted");
     expect(callMock).toHaveBeenCalledTimes(1);
     expect(callMock.mock.calls[0]?.[0]).toBe("plugin-a");
 
     // Instance-wide event (no companyId): predicate returns false -> refused.
     expect(
-      await trackCloudPostHogEvent("onboarding_opened", { step: "name_org" }, { userId: "u-1", companyId: null }),
-    ).toBe(false);
+      await emitServerTelemetryPluginEvent("onboarding_opened", { step: "name_org" }, { userId: "u-1", companyId: null }),
+    ).toBe("refused");
     expect(callMock).toHaveBeenCalledTimes(1);
     expect(seenScopes).toContainEqual({ pluginId: "plugin-a", companyId: null });
 
@@ -756,18 +758,18 @@ describePostgres("server telemetry plugin sink DB per-company isolation", () => 
 
     // Company A receives event via plugin.
     expect(
-      await trackCloudPostHogEvent("cloud_trial.started", { source: "seed" }, { userId: "u-a", companyId: companyA }),
-    ).toBe(true);
+      await emitServerTelemetryPluginEvent("cloud_trial.started", { source: "seed" }, { userId: "u-a", companyId: companyA }),
+    ).toBe("accepted");
     expect(callMock).toHaveBeenCalledTimes(1);
     expect(callMock.mock.calls[0]?.[0]).toBe(pluginId);
     expect(callMock.mock.calls[0]?.[2]).toMatchObject({
       properties: expect.objectContaining({ company_id: companyA }),
     });
 
-    // Company B is explicitly disabled -> plugin NEVER called; returns false.
+    // Company B is explicitly disabled -> plugin NEVER called; returns refused.
     expect(
-      await trackCloudPostHogEvent("cloud_trial.migrated", { provider: "anthropic" }, { userId: "u-b", companyId: companyB }),
-    ).toBe(false);
+      await emitServerTelemetryPluginEvent("cloud_trial.migrated", { provider: "anthropic" }, { userId: "u-b", companyId: companyB }),
+    ).toBe("refused");
     expect(callMock).toHaveBeenCalledTimes(1);
 
     await shutdownTelemetry();
@@ -863,18 +865,18 @@ describePostgres("server telemetry plugin sink DB per-company isolation", () => 
 
     // Instance-wide (company-less) event -> allowed for operator-managed plugin.
     expect(
-      await trackCloudPostHogEvent("onboarding_opened", { step: "name_org" }, { userId: "u-1", companyId: null }),
-    ).toBe(true);
+      await emitServerTelemetryPluginEvent("onboarding_opened", { step: "name_org" }, { userId: "u-1", companyId: null }),
+    ).toBe("accepted");
     // Company A (not disabled) -> allowed for operator-managed plugin.
     expect(
-      await trackCloudPostHogEvent("onboarding_step_completed", { step: "create_agent" }, { userId: "u-1", companyId: companyA }),
-    ).toBe(true);
+      await emitServerTelemetryPluginEvent("onboarding_step_completed", { step: "create_agent" }, { userId: "u-1", companyId: companyA }),
+    ).toBe("accepted");
     expect(callMock).toHaveBeenCalledTimes(2);
 
     // Company B (explicitly disabled via pluginCompanySettings) -> excluded.
     expect(
-      await trackCloudPostHogEvent("cloud_trial.started", { source: "onboarding_wizard" }, { userId: "u-2", companyId: companyB }),
-    ).toBe(false);
+      await emitServerTelemetryPluginEvent("cloud_trial.started", { source: "onboarding_wizard" }, { userId: "u-2", companyId: companyB }),
+    ).toBe("refused");
     expect(callMock).toHaveBeenCalledTimes(2);
 
     await shutdownTelemetry();
@@ -907,21 +909,21 @@ describePostgres("server telemetry plugin sink DB per-company isolation", () => 
 
     // Company A -> only scopedManagedId receives it (disabledStatusId is status='disabled').
     expect(
-      await trackCloudPostHogEvent("cloud_trial.started", { source: "seed" }, { userId: "u-1", companyId: companyA }),
-    ).toBe(true);
+      await emitServerTelemetryPluginEvent("cloud_trial.started", { source: "seed" }, { userId: "u-1", companyId: companyA }),
+    ).toBe("accepted");
     expect(callMock).toHaveBeenCalledTimes(1);
     expect(callMock.mock.calls[0]?.[0]).toBe(scopedManagedId);
 
     // Company B -> neither receives it (scopedManagedId restricted to companyA, disabledStatusId not ready).
     expect(
-      await trackCloudPostHogEvent("cloud_trial.migrated", { provider: "anthropic" }, { userId: "u-2", companyId: companyB }),
-    ).toBe(false);
+      await emitServerTelemetryPluginEvent("cloud_trial.migrated", { provider: "anthropic" }, { userId: "u-2", companyId: companyB }),
+    ).toBe("refused");
     expect(callMock).toHaveBeenCalledTimes(1);
 
     // Company-less instance event -> neither receives it (scopedManagedId is company-restricted, disabledStatusId not ready).
     expect(
-      await trackCloudPostHogEvent("onboarding_opened", { step: "name_org" }, { userId: "u-3", companyId: null }),
-    ).toBe(false);
+      await emitServerTelemetryPluginEvent("onboarding_opened", { step: "name_org" }, { userId: "u-3", companyId: null }),
+    ).toBe("refused");
     expect(callMock).toHaveBeenCalledTimes(1);
 
     // DB lookup failure -> fails closed without throwing.
@@ -942,8 +944,8 @@ describePostgres("server telemetry plugin sink DB per-company isolation", () => 
       ),
     );
     expect(
-      await trackCloudPostHogEvent("cloud_trial.key_issued", { provider: "openrouter" }, { userId: "u-4", companyId: companyA }),
-    ).toBe(false);
+      await emitServerTelemetryPluginEvent("cloud_trial.key_issued", { provider: "openrouter" }, { userId: "u-4", companyId: companyA }),
+    ).toBe("refused");
     expect(callMock).toHaveBeenCalledTimes(1);
 
     await shutdownTelemetry();

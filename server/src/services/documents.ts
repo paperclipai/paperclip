@@ -3,24 +3,34 @@ import { notifyIssueRecovery, notifyIssueGraphRecovery } from "./issue-recovery-
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { documentRevisions, documents, issueDocuments, issues, teams } from "@paperclipai/db";
+import { documentRevisions, documents, heartbeatRuns, issueDocuments, issues, teams } from "@paperclipai/db";
 import type { AuthorizationActor } from "./authorization.js";
 import { getActorTeamIds } from "./authorization-read-scope.js";
 import { authorizeAndAuditTeamBreakGlass } from "./team-break-glass.js";
-import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, issueDocumentKeySchema } from "@paperclipai/shared";
+import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, isUuidLike, issueDocumentKeySchema } from "@paperclipai/shared";
 import { conflict, notFound, payloadTooLarge, unprocessable } from "../errors.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
 import type { ImportIssueDocumentRow } from "./import-write-types.js";
 import { emitPlanCreatedAfterCommit } from "./product-telemetry.js";
-import {
-  resolveDocumentRestoreSourceTrust,
-  resolveDocumentWriteSourceTrust,
-} from "./document-source-trust.js";
 import { reconstructDocumentRevisionBodiesInTx } from "./document-revision-delta.js";
 
 // Stay below download_artifact's 10 MiB limit, including JSON escaping and metadata.
 export const ISSUE_DOCUMENT_BATCH_MAX_BYTES = 8 * 1024 * 1024;
+
+async function resolveVerifiedRunId(
+  tx: Pick<Db, "select">,
+  companyId: string,
+  runId: string | null | undefined,
+): Promise<string | null> {
+  if (!runId || !isUuidLike(runId)) return null;
+  const [row] = await tx
+    .select({ id: heartbeatRuns.id })
+    .from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)))
+    .limit(1);
+  return row ? row.id : null;
+}
 
 function normalizeDocumentKey(key: string) {
   const normalized = key.trim().toLowerCase();
@@ -362,6 +372,7 @@ export function documentService(db: Db) {
       createdByRunId?: string | null;
       sourceTrust?: typeof documents.$inferInsert.sourceTrust;
       lockedDocumentStrategy?: "conflict" | "create_new_document";
+      beforeLockedWrite?: (tx: Db) => Promise<void>;
     }, options: { initialTaskCreation?: boolean } = {}) => {
       const key = normalizeDocumentKey(input.key);
       const issue = await db
@@ -382,6 +393,9 @@ export function documentService(db: Db) {
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         try {
           return await db.transaction(async (tx) => {
+          if (input.beforeLockedWrite) {
+            await input.beforeLockedWrite(tx as unknown as Db);
+          }
           const now = new Date();
           const existing = await tx
             .select({
@@ -424,13 +438,8 @@ export function documentService(db: Db) {
             ], lock: true,
           });
 
-          const { createdByRunId, sourceTrust: resolvedSourceTrust } = await resolveDocumentWriteSourceTrust({
-            db: tx as unknown as Db,
-            issue,
-            createdByAgentId: input.createdByAgentId,
-            createdByRunId: input.createdByRunId,
-            explicitSourceTrust: input.sourceTrust,
-          });
+          const createdByRunId = await resolveVerifiedRunId(tx, issue.companyId, input.createdByRunId);
+          const resolvedSourceTrust = null;
 
           if (existing) {
             if (existing.lockedAt) {
@@ -856,19 +865,10 @@ export function documentService(db: Db) {
           });
         }
 
-        const restoreTrust = await resolveDocumentRestoreSourceTrust({
-          db: tx as unknown as Db,
-          issue,
-          restoringAgentId: input.createdByAgentId,
-          restoringUserId: input.createdByUserId,
-          restoringRunId: input.createdByRunId,
-          originalRevisionAgentId: revision.createdByAgentId,
-          originalRevisionRunId: revision.createdByRunId,
-        });
-
         await notifyIssueGraphRecovery(tx, { companyId: existing.companyId, issueId: existing.issueId });
         const now = new Date();
         const nextRevisionNumber = existing.latestRevisionNumber + 1;
+        const verifiedRunId = await resolveVerifiedRunId(tx, existing.companyId, input.createdByRunId);
         const [restoredRevision] = await tx
           .insert(documentRevisions)
           .values({
@@ -879,9 +879,9 @@ export function documentService(db: Db) {
             format: revision.format,
             body: revision.body,
             changeSummary: `Restored from revision ${revision.revisionNumber}`,
-            createdByAgentId: restoreTrust.revisionCreatedByAgentId,
-            createdByUserId: restoreTrust.revisionCreatedByUserId,
-            createdByRunId: restoreTrust.revisionCreatedByRunId,
+            createdByAgentId: input.createdByAgentId ?? null,
+            createdByUserId: input.createdByUserId ?? null,
+            createdByRunId: verifiedRunId,
             createdAt: now,
           })
           .returning();
@@ -896,7 +896,7 @@ export function documentService(db: Db) {
             latestRevisionNumber: nextRevisionNumber,
             updatedByAgentId: input.createdByAgentId ?? null,
             updatedByUserId: input.createdByUserId ?? null,
-            sourceTrust: restoreTrust.sourceTrust,
+            sourceTrust: null,
             updatedAt: now,
           })
           .where(eq(documents.id, existing.id));
@@ -919,7 +919,7 @@ export function documentService(db: Db) {
             latestRevisionNumber: nextRevisionNumber,
             updatedByAgentId: input.createdByAgentId ?? null,
             updatedByUserId: input.createdByUserId ?? null,
-            sourceTrust: restoreTrust.sourceTrust,
+            sourceTrust: null,
             updatedAt: now,
           },
         };

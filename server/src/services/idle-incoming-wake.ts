@@ -20,8 +20,48 @@ import type {
   VerifiedIdleCapabilities,
 } from "./idle-incoming-wake-capability.js";
 import { githubConnectionEventBindings } from "./github-connection-events.js";
-import { cloudStackAuthConfigFromEnv } from "./cloud-stack-jws.js";
+import type { CloudStackEnvironment } from "./cloud-stack-jws.js";
+import type { WebhookBrokerIdentity } from "./webhook-broker-identity.js";
 import { hasConnectionEventWakeReceiver } from "./connection-event-wake.js";
+import {
+  WEBHOOK_BROKER_ENVIRONMENT_ENV_KEY,
+  WEBHOOK_BROKER_INSTANCE_ID_ENV_KEY,
+} from "./webhook-broker-event-auth.js";
+
+const VALID_BROKER_ENVIRONMENTS = new Set<CloudStackEnvironment>([
+  "development",
+  "test",
+  "staging",
+  "production",
+]);
+
+function readHostWebhookBrokerIdentity(
+  env: NodeJS.ProcessEnv = process.env,
+): WebhookBrokerIdentity | undefined {
+  const instanceId =
+    env[WEBHOOK_BROKER_INSTANCE_ID_ENV_KEY]?.trim()
+    || env.PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID?.trim();
+  const environment =
+    env[WEBHOOK_BROKER_ENVIRONMENT_ENV_KEY]?.trim()
+    || env.PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT?.trim();
+  if (
+    !instanceId
+    || !environment
+    || !VALID_BROKER_ENVIRONMENTS.has(environment as CloudStackEnvironment)
+  ) {
+    return undefined;
+  }
+  return Object.freeze({
+    instanceId,
+    environment: environment as CloudStackEnvironment,
+  });
+}
+
+export interface IdleWebhookBrokerIdentities {
+  slack?: WebhookBrokerIdentity | null;
+  photon?: WebhookBrokerIdentity | null;
+  github?: WebhookBrokerIdentity | null;
+}
 
 export interface IdleIncomingWakeProof {
   capability: IdleIncomingWakeCapability;
@@ -60,6 +100,7 @@ export async function readIdleIncomingWakeProof(
     now?: () => number;
     inspectionNow?: number;
     mcpBrokerIdentitySnapshot?: IdleMcpBrokerIdentitySnapshot;
+    webhookBrokerIdentities?: IdleWebhookBrokerIdentities;
   },
 ): Promise<IdleIncomingWakeProof | undefined> {
   const capability = input.capabilities?.incomingWake;
@@ -108,10 +149,13 @@ export async function readIdleIncomingWakeProof(
         expiresAt: row.expiresAt === null ? null : new Date(row.expiresAt).toISOString() })),
     });
   }
+  const hostBrokerIdentity = readHostWebhookBrokerIdentity();
   if (capability.routes.includes("slack-broker-events-v1")) {
-    const config = cloudStackAuthConfigFromEnv();
+    const slackIdentity = input.webhookBrokerIdentities?.slack === undefined
+      ? hostBrokerIdentity
+      : (input.webhookBrokerIdentities.slack ?? undefined);
     const slack = await readSlackIdleIncomingProof(tx, { capabilities: input.capabilities,
-      identity: config ? { instanceId: config.instanceId, environment: config.environment } : undefined,
+      identity: slackIdentity,
       receiverBound: hasConnectionEventWakeReceiver(input.receiverOwner), beforeRead, remaining,
       registeredOptions: slackHasRegisteredOptionsAtCurrentBuild });
     if (slack) {
@@ -121,9 +165,11 @@ export async function readIdleIncomingWakeProof(
     }
   }
   if (capability.routes.includes("photon-broker-events-v1")) {
-    const config = cloudStackAuthConfigFromEnv();
+    const photonIdentity = input.webhookBrokerIdentities?.photon === undefined
+      ? hostBrokerIdentity
+      : (input.webhookBrokerIdentities.photon ?? undefined);
     const photon = await readPhotonIdleIncomingProof(tx, { capabilities: input.capabilities!,
-      identity: config ? { instanceId: config.instanceId, environment: config.environment } : undefined,
+      identity: photonIdentity,
       receiverOwner: input.receiverOwner as Db, receiverBound: hasConnectionEventWakeReceiver(input.receiverOwner), beforeRead, remaining, inspectionNow });
     if (!photon) throw new Error("Photon incoming ownership is not settled");
     proof.endpointIds.push(...photon.endpointIds); proof.connectionIds.push(...photon.connectionIds);
@@ -143,10 +189,12 @@ export async function readIdleIncomingWakeProof(
     return proof;
   }
   const broker = capability.githubBroker;
-  const config = cloudStackAuthConfigFromEnv();
+  const githubIdentity = input.webhookBrokerIdentities?.github === undefined
+    ? hostBrokerIdentity
+    : (input.webhookBrokerIdentities.github ?? undefined);
   if (
     !broker ||
-    config?.instanceId !== broker.instanceId ||
+    githubIdentity?.instanceId !== broker.instanceId ||
     !hasConnectionEventWakeReceiver(input.receiverOwner)
   )
     throw new Error("Incoming GitHub receiver is not bound");

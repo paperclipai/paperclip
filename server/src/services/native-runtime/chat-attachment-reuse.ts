@@ -27,7 +27,7 @@ import {
 
 import {
   isAllowedContentType,
-  MAX_ATTACHMENT_BYTES,
+  MAX_BUFFERED_ATTACHMENT_BYTES,
   normalizeContentType,
 } from "../../attachment-types.js";
 import { getStorageService } from "../../storage/index.js";
@@ -1849,7 +1849,7 @@ async function loadSource(
   if (
     !row ||
     row.byteSize < (allowEmpty ? 0 : 1) ||
-    row.byteSize > MAX_ATTACHMENT_BYTES ||
+    row.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES ||
     !isAllowedContentType(normalizeContentType(row.contentType)) ||
     !/^[a-f0-9]{64}$/iu.test(row.sha256)
   ) {
@@ -1966,7 +1966,7 @@ export async function authorizePaperclipChatAttachmentReadInTransaction(
   if (
     !row ||
     row.byteSize < 0 ||
-    row.byteSize > MAX_ATTACHMENT_BYTES ||
+    row.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES ||
     !isAllowedContentType(normalizeContentType(row.contentType)) ||
     !/^[a-f0-9]{64}$/iu.test(row.sha256)
   ) {
@@ -2115,7 +2115,7 @@ export async function listAuthorizedChatAttachments(input: {
       for (const row of scanned) {
         if (
           row.byteSize < 0 ||
-          row.byteSize > MAX_ATTACHMENT_BYTES ||
+          row.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES ||
           !isAllowedContentType(row.contentType) ||
           !/^[a-f0-9]{64}$/iu.test(row.sha256)
         ) {
@@ -2396,7 +2396,7 @@ async function readSourceBytes(
     for await (const chunk of object.stream) {
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += buffer.length;
-      if (total > source.byteSize || total > MAX_ATTACHMENT_BYTES) {
+      if (total > source.byteSize || total > MAX_BUFFERED_ATTACHMENT_BYTES) {
         object.stream.destroy();
         throw new Error(
           "paperclip_runner_chat_attachment_source_size_mismatch",

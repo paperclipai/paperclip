@@ -10,7 +10,10 @@ import {
   isAgentUsingCloudTrialInference,
   type AiConnectionMetadata,
 } from "@paperclipai/shared";
-import { OPENROUTER_ATTRIBUTION_HEADERS } from "@paperclipai/shared/openrouter-attribution";
+import {
+  isOpenRouterUrl,
+  OPENROUTER_ATTRIBUTION_HEADERS,
+} from "@paperclipai/shared/openrouter-attribution";
 import { unprocessable } from "../errors.js";
 import { assertCompanyAiBillingPolicyAllowsConnection } from "./ai-billing-policy.js";
 import { pipelineToResponse } from "../http/response-pipeline.js";
@@ -26,6 +29,10 @@ import {
   type CloudTrialProxyPluginUpstream,
   type PluginProxyTokenContext,
 } from "./cloud-trial-plugin-proxy.js";
+import {
+  DEFAULT_TRIAL_INFERENCE_UPSTREAM_BASE_URL,
+  guardedTrialInferenceFetch,
+} from "./trial-inference-plugin.js";
 import { resolveHeldTrialIssues } from "./cloud-trial-status.js";
 
 export type { CloudTrialProxyPluginHooks, CloudTrialProxyPluginUpstream };
@@ -334,11 +341,16 @@ export function createCloudTrialProxy(
       return;
     }
 
-    const upstreamBaseUrl = pluginResolution.upstream.baseUrl;
+    const upstreamBaseUrl =
+      pluginResolution.upstream.upstreamBaseUrl
+      ?? pluginResolution.upstream.baseUrl
+      ?? pluginProxy.getCachedUpstreamBaseUrl(tokenRecord.companyId)
+      ?? DEFAULT_TRIAL_INFERENCE_UPSTREAM_BASE_URL;
     const upstreamApiKey = pluginResolution.upstream.apiKey;
     const currentAllowedModel = stripOpenRouterPrefix(pluginResolution.upstream.model);
     const extraUpstreamHeaders = pluginResolution.upstream.headers;
     const activePluginKey = pluginResolution.upstream.pluginKey;
+    const shouldAttachOpenRouterAttribution = isOpenRouterUrl(upstreamBaseUrl);
 
     if (tokenRecord.allowedModel !== currentAllowedModel) {
       res.statusCode = 403;
@@ -452,18 +464,28 @@ export function createCloudTrialProxy(
       const upstreamUrl = `${upstreamBaseUrl}/${normalizedSubpath}`;
       let upstream: Response;
       try {
-        upstream = await fetchImpl(upstreamUrl, {
-          method,
-          headers: {
-            ...OPENROUTER_ATTRIBUTION_HEADERS,
-            ...(extraUpstreamHeaders ?? {}),
-            accept: typeof req.headers.accept === "string" ? req.headers.accept : "application/json",
-            authorization: `Bearer ${upstreamApiKey}`,
-            ...(forwardBody ? { "content-type": "application/json" } : {}),
+        upstream = await guardedTrialInferenceFetch(
+          upstreamUrl,
+          {
+            method,
+            headers: {
+              ...(shouldAttachOpenRouterAttribution ? OPENROUTER_ATTRIBUTION_HEADERS : {}),
+              ...(extraUpstreamHeaders ?? {}),
+              accept: typeof req.headers.accept === "string" ? req.headers.accept : "application/json",
+              authorization: `Bearer ${upstreamApiKey}`,
+              ...(forwardBody ? { "content-type": "application/json" } : {}),
+            },
+            ...(forwardBody ? { body: new Uint8Array(forwardBody) } : {}),
+            signal: AbortSignal.any([upstreamAbort.signal, AbortSignal.timeout(PROXY_REQUEST_TIMEOUT_MS)]),
           },
-          ...(forwardBody ? { body: new Uint8Array(forwardBody) } : {}),
-          signal: AbortSignal.any([upstreamAbort.signal, AbortSignal.timeout(PROXY_REQUEST_TIMEOUT_MS)]),
-        });
+          {
+            env: env as NodeJS.ProcessEnv,
+            allowLoopback: state.allowLoopback,
+            fetchImpl: state.customFetchImpl ?? (fetchImpl !== fetch ? fetchImpl : undefined),
+            lookup: state.lookup,
+            responseTimeoutMs: PROXY_REQUEST_TIMEOUT_MS,
+          },
+        );
       } catch (err) {
         if (upstreamAbort.signal.aborted || res.writableEnded) return;
         res.statusCode = 502;
@@ -586,6 +608,9 @@ export function createCloudTrialProxy(
     prepareCloudTrialFastResponse,
     resolveFastResponseModel: pluginProxy.resolveFastResponseModel,
     getFastResponseModel: pluginProxy.getCachedFastResponseModel,
+    getCachedUpstreamBaseUrl: pluginProxy.getCachedUpstreamBaseUrl,
+    getCachedDefaultModel: pluginProxy.getCachedDefaultModel,
+    getCachedMigrationTargetModels: pluginProxy.getCachedMigrationTargetModels,
     recordPluginFastResponseModelFromStatus: pluginProxy.recordFastResponseModelFromStatus,
     getPluginExhaustionEpoch: pluginProxy.getPluginExhaustionEpoch,
     syncPluginStatusState: pluginProxy.syncPluginStatusState,

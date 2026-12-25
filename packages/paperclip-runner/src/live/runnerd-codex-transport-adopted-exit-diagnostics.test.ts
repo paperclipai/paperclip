@@ -22,6 +22,7 @@ describe("adopted runner exit diagnostics", () => {
           runnerLifecycle: "recoverable_failure",
           runnerSettled: true,
           runnerRecoverableFailure: "transport_reconnect_grace_exceeded",
+          runnerDiagnostics: ["Authorization: Bearer sk-secret-token-value-1234", "closed after grace"],
         },
       });
       const richPromise = runnerdRecoveryInternals
@@ -44,6 +45,9 @@ describe("adopted runner exit diagnostics", () => {
       await vi.advanceTimersByTimeAsync(275);
       const richCaught = await richPromise;
       expect(richCaught.message).toContain("native_adopted_runner_exited");
+      expect(richCaught.message).toContain("recoverableFailure=transport_reconnect_grace_exceeded");
+      expect(richCaught.message).toContain("lifecycle=recoverable_failure");
+      expect(richCaught.message).not.toContain("sk-secret-token-value-1234");
       expect(richCaught.code).toBe("runner_remote_process_identity_unavailable");
       expect(richCaught.remoteRunnerRecovery).toEqual(richExitError.remoteRunnerRecovery);
 
@@ -154,6 +158,8 @@ describe("adopted runner exit diagnostics", () => {
         (error: unknown) => error as AdoptedRecoveryError,
       );
       expect(caught.message).toContain("native_adopted_runner_exited");
+      expect(caught.message).toContain("recoverableFailure=transport_reconnect_grace_exceeded");
+      expect(caught.message).toContain("phase=completed");
       expect(caught.code).toBe("runner_remote_process_identity_unavailable");
       expect(caught.remoteRunnerRecovery).toEqual(richExitError.remoteRunnerRecovery);
     } finally {

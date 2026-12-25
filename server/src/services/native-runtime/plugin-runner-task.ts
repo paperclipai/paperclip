@@ -1,4 +1,4 @@
-import { measureRunPhase } from "../execution-preparation-timing.js";
+import { measureRunPhase, recordRunWorktree } from "../execution-preparation-timing.js";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { isNonRetryablePluginTaskError, readPluginTaskError } from "../plugin-task-error.js";
@@ -27,6 +27,7 @@ import {
   pluginRunnerStateMatchesIdentity,
   recordSettledPluginRunnerTaskExitState,
 } from "./predecessor-retirement.js";
+import { createSameTaskRetirementTransport } from "./plugin-runner-task-retirement.js";
 
 const RELAUNCH_TICKET_TTL_MS = 60_000;
 
@@ -55,6 +56,7 @@ async function createStoppedPluginRunnerTaskError(
     runnerExitEvidence: formatStoppedPluginTaskStatus(status, durableState),
   });
   if (
+    status.sessionStateAvailable === true &&
     settledExitPolicy &&
     readStateRecord &&
     diagnosticMatchesSettledRunnerExit(error.remoteRunnerRecovery, settledExitPolicy) &&
@@ -236,11 +238,13 @@ export function createPluginRunnerTaskOwner(input: {
   const configuredEnvironmentFields = (launchesRunner: boolean) =>
     input.configuredEnvironmentVersion === 1 && launchesRunner ? { configuredEnvironment: { ...input.configuredEnvironment } } : {};
   let configuredEnvironmentDelivered: boolean | undefined = launched ? undefined : false;
+  const retirementTransport = createSameTaskRetirementTransport(taskId);
   const call = async (operation: PluginEnvironmentTaskOperation) => {
     const phase = ({ prepare: "execution.plugin_prepare", check_project_auth: "execution.plugin_project_auth",
       submit: "execution.plugin_submit", connection: "execution.plugin_connection" } as const)[operation.kind as "prepare" | "check_project_auth" | "submit" | "connection"];
+    const taskFn = retirementTransport.resolve(operation.kind, input.task);
     return parseEnvironmentTaskResult(operation, taskId, await (phase
-      ? measureRunPhase(phase, () => input.task(operation, { expectedTaskId: taskId })) : input.task(operation, { expectedTaskId: taskId })));
+      ? measureRunPhase(phase, () => taskFn(operation, { expectedTaskId: taskId })) : taskFn(operation, { expectedTaskId: taskId })));
   };
   const sendStopOnce = (): Promise<void> => {
     if (stopSent) return Promise.resolve();
@@ -349,7 +353,7 @@ export function createPluginRunnerTaskOwner(input: {
       stoppedState = state;
       const code = state.exitCode ?? (state.phase === "completed" ? 0 : 1);
       const identity = submitted ? preparedIdentity : input.priorIdentity ?? preparedIdentity;
-      if (submitted && !stopRequested && !released && state.sessionStateAvailable === true && identity && (state.phase !== "completed" || code !== 0)) {
+      if (submitted && !stopRequested && !released && identity && (state.phase !== "completed" || code !== 0)) {
         return readStoppedPluginTaskCompletionDiagnostic({
           status: state,
           readState: () => call({ kind: "read_state", identity, ...(!submitted && input.resumeFrom ? { resumeFrom: input.resumeFrom } : {}) }),
@@ -546,6 +550,12 @@ export function createPluginRunnerTaskOwner(input: {
         rejectFailure(error);
         confirmStopped(1, error);
         return;
+      }
+      // A provider can accept before entry into the workspace. Wait for
+      // running status or authenticated ingress, even on the overlap path.
+      const stateAtSubmit = result?.kind === "accepted" && result.worktreeState;
+      if (stateAtSubmit) {
+        void running.then(() => recordRunWorktree(native.identity.runId, stateAtSubmit), () => {});
       }
       markSubmitAccepted();
       let pollAttempt = 0;
@@ -959,6 +969,7 @@ export function createPluginRunnerTaskOwner(input: {
     return stoppedState?.executionStopped === true && completed && !detached;
   };
   return { launcher, registration, driver, readWorkspaceFile, writeWorkspaceFile, release, resume, retireSupersededTask,
+    withSameTaskRetirementTransport: retirementTransport.runWith,
     // A warm transport outlives its first lease and invocation's private home.
     credentialsUpdated: async (event: PrpEvent) => { await input.onCredentialsUpdated?.(event); },
     // This is a lease-bound Launcher receipt, not a terminal phase or a sent

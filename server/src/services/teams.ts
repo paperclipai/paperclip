@@ -361,11 +361,12 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
       db
         .select({
           teamId: teamMembers.teamId,
+          subjectType: teamMembers.subjectType,
           count: sql<number>`count(*)::int`,
         })
         .from(teamMembers)
         .where(and(eq(teamMembers.companyId, companyId), inUuidArray(teamMembers.teamId, teamIds)))
-        .groupBy(teamMembers.teamId),
+        .groupBy(teamMembers.teamId, teamMembers.subjectType),
       principal
         ? db
             .select({
@@ -384,22 +385,38 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
         : Promise.resolve([]),
     ]);
 
-    const countByTeam = new Map(countRows.map((row) => [row.teamId, row.count]));
+    const countsByTeam = new Map<string, { humanCount: number; agentCount: number }>();
+    for (const row of countRows) {
+      const entry = countsByTeam.get(row.teamId) ?? { humanCount: 0, agentCount: 0 };
+      if (row.subjectType === "user") entry.humanCount += row.count;
+      else if (row.subjectType === "agent") entry.agentCount += row.count;
+      countsByTeam.set(row.teamId, entry);
+    }
     const roleByTeam = new Map(actorMemberRows.map((row) => [row.teamId, row.role]));
 
-    return rows.map((row) => ({
-      ...row,
-      memberCount: countByTeam.get(row.id) ?? 0,
-      currentActorRole: roleByTeam.get(row.id) ?? null,
-      ...(breakGlassIds?.has(row.id) ? { breakGlass: true } : {}),
-    }));
+    return rows.map((row) => {
+      const counts = countsByTeam.get(row.id) ?? { humanCount: 0, agentCount: 0 };
+      return {
+        ...row,
+        memberCount: counts.humanCount + counts.agentCount,
+        humanCount: counts.humanCount,
+        agentCount: counts.agentCount,
+        currentActorRole: roleByTeam.get(row.id) ?? null,
+        ...(breakGlassIds?.has(row.id) ? { breakGlass: true } : {}),
+      };
+    });
   }
 
   return {
     async listTeams(
       companyId: string,
       actor: AuthorizationActor,
-      opts?: { includeArchived?: boolean; breakGlass?: boolean },
+      opts?: {
+        includeArchived?: boolean;
+        breakGlass?: boolean;
+        subjectType?: TeamMemberSubjectType;
+        subjectId?: string;
+      },
     ): Promise<Team[]> {
       const includeArchived = opts?.includeArchived === true;
       const breakGlass = opts?.breakGlass === true;
@@ -450,7 +467,36 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
         }
       }
 
-      return enrichTeams(companyId, visibleRows, actor, breakGlassIds);
+      let filteredRows = visibleRows;
+      let subjectRoleByTeam: Map<string, TeamMemberRole> | null = null;
+      if (opts?.subjectType && opts?.subjectId) {
+        if (filteredRows.length === 0) return [];
+        const visibleIds = filteredRows.map((row) => row.id);
+        const memberRows = await db
+          .select({
+            teamId: teamMembers.teamId,
+            role: teamMembers.role,
+          })
+          .from(teamMembers)
+          .where(
+            and(
+              eq(teamMembers.companyId, companyId),
+              inUuidArray(teamMembers.teamId, visibleIds),
+              eq(teamMembers.subjectType, opts.subjectType),
+              eq(teamMembers.subjectId, opts.subjectId),
+            ),
+          );
+        if (memberRows.length === 0) return [];
+        subjectRoleByTeam = new Map(memberRows.map((row) => [row.teamId, row.role]));
+        filteredRows = filteredRows.filter((row) => subjectRoleByTeam!.has(row.id));
+      }
+
+      const enriched = await enrichTeams(companyId, filteredRows, actor, breakGlassIds);
+      if (!subjectRoleByTeam) return enriched;
+      return enriched.map((team) => ({
+        ...team,
+        subjectRole: subjectRoleByTeam!.get(team.id) ?? null,
+      }));
     },
 
     async getTeam(
@@ -541,6 +587,8 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
       return {
         ...created,
         memberCount: principal ? 1 : 0,
+        humanCount: principal?.subjectType === "user" ? 1 : 0,
+        agentCount: principal?.subjectType === "agent" ? 1 : 0,
         currentActorRole: principal ? "lead" : null,
       };
     },
