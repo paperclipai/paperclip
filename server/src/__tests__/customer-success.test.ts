@@ -28,6 +28,8 @@ import {
 import {
   customerSuccessRoutes,
   fitInspectionResponse,
+  RUN_LIVENESS_AUDIENCE,
+  RUN_LIVENESS_TYPE,
   verifyInspectionPermit,
 } from "../routes/customer-success.js";
 import { agentIdentityService } from "../services/agent-identity.js";
@@ -1127,13 +1129,13 @@ describe("customer-success read authority", () => {
         .delete(schema.pluginCompanySettings)
         .where(eq(schema.pluginCompanySettings.pluginId, pluginRow.id));
 
-      // 6. Fail-closed when operator-trusted plugin worker is stopped (no downgrade to legacy).
+      // 6. Fail-closed (503) when operator-trusted plugin worker is stopped (no downgrade to legacy).
       isRunning = false;
       const workerDown = await request(app)
         .post("/api/customer-success/v1/read")
         .set("x-operator-permit", "valid-permit-token")
         .send(agentQuery);
-      expect(workerDown.status).toBe(403);
+      expect(workerDown.status).toBe(503);
 
       // 7. Disallowed formatter contentType fails closed (502).
       isRunning = true;
@@ -1146,6 +1148,102 @@ describe("customer-success read authority", () => {
         .set("x-operator-permit", "valid-permit-token")
         .send(agentQuery);
       expect(badFormat.status).toBe(502);
+
+      // 8. Failed authority plugin (status: "error") fails closed (503) on BOTH /read and /run-liveness
+      // even when legacy inspection + run-authority env vars and valid signed Cloud permits are configured.
+      isRunning = false;
+      await db
+        .update(schema.plugins)
+        .set({ status: "error", lastError: "worker startup failed" })
+        .where(eq(schema.plugins.id, pluginRow.id));
+
+      const legacyKeys = generateKeyPairSync("ed25519");
+      const legacyJwks = {
+        keys: [{ ...legacyKeys.publicKey.export({ format: "jwk" }), kid: "cloud" }],
+      };
+      vi.stubEnv("PAPERCLIP_CUSTOMER_SUCCESS_INSPECTION_ENABLED", "true");
+      vi.stubEnv("PAPERCLIP_CUSTOMER_SUCCESS_AUTHORITY_ENABLED", "true");
+      vi.stubEnv("PAPERCLIP_CLOUD_STACK_ID", "fixture-stack");
+      vi.stubEnv("PAPERCLIP_CUSTOMER_SUCCESS_CLOUD_ORIGIN", "https://cloud.example.test");
+      vi.stubEnv("PAPERCLIP_CUSTOMER_SUCCESS_INSPECTION_JWKS", JSON.stringify(legacyJwks));
+      const legacyFetch = vi.fn().mockResolvedValue(Response.json({ consumed: true }));
+      vi.stubGlobal("fetch", legacyFetch);
+
+      try {
+        const nowSec = Math.floor(Date.now() / 1000);
+        const signToken = (typ: string, payload: Record<string, unknown>) => {
+          const header = Buffer.from(
+            JSON.stringify({ alg: "EdDSA", typ, kid: "cloud" }),
+          ).toString("base64url");
+          const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+          const input = `${header}.${body}`;
+          return `${input}.${sign(null, Buffer.from(input), legacyKeys.privateKey).toString("base64url")}`;
+        };
+
+        const legacyReadToken = signToken(INSPECTION_PERMIT_TYPE, {
+          v: 1,
+          iss: "paperclip-cloud",
+          aud: INSPECTION_AUDIENCE,
+          sub: "fixture-stack",
+          iat: nowSec,
+          exp: nowSec + 60,
+          jti: randomUUID(),
+          bindingVersion: 1,
+          grantId: randomUUID(),
+          requestId: randomUUID(),
+          agentId,
+          keyId: "sha256:fixture",
+          runId,
+          query: agentQuery,
+        });
+        const legacyLivenessToken = signToken(RUN_LIVENESS_TYPE, {
+          v: 1,
+          iss: "paperclip-cloud",
+          aud: RUN_LIVENESS_AUDIENCE,
+          sub: "fixture-stack",
+          iat: nowSec,
+          exp: nowSec + 60,
+          jti: randomUUID(),
+          companyId,
+          agentId,
+          runId,
+        });
+
+        const errorRead = await request(app)
+          .post("/api/customer-success/v1/read")
+          .set(INSPECTION_HEADER, legacyReadToken)
+          .send(agentQuery);
+        expect(errorRead.status).toBe(503);
+
+        const errorLiveness = await request(app)
+          .post("/api/customer-success/v1/run-liveness")
+          .set(INSPECTION_HEADER, legacyLivenessToken)
+          .send(livenessBody);
+        expect(errorLiveness.status).toBe(503);
+
+        // Disabled authority plugin also fails closed (403) without restoring legacy access.
+        await db
+          .update(schema.plugins)
+          .set({ status: "disabled" })
+          .where(eq(schema.plugins.id, pluginRow.id));
+
+        const disabledRead = await request(app)
+          .post("/api/customer-success/v1/read")
+          .set(INSPECTION_HEADER, legacyReadToken)
+          .send(agentQuery);
+        expect(disabledRead.status).toBe(403);
+
+        const disabledLiveness = await request(app)
+          .post("/api/customer-success/v1/run-liveness")
+          .set(INSPECTION_HEADER, legacyLivenessToken)
+          .send(livenessBody);
+        expect(disabledLiveness.status).toBe(403);
+
+        expect(legacyFetch).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+        vi.unstubAllGlobals();
+      }
     } finally {
       await db.delete(schema.pluginCompanySettings).where(eq(schema.pluginCompanySettings.pluginId, pluginRow.id));
       await db.delete(schema.plugins).where(eq(schema.plugins.id, pluginRow.id));

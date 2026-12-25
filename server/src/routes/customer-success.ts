@@ -231,7 +231,19 @@ export function customerSuccessRoutes(db: Db, storage: StorageService, options: 
         },
         "Inspection read denied: authority plugin unavailable",
       );
-      throw forbidden("Inspection authority is unavailable");
+      throw new HttpError(503, "Inspection authority is unavailable");
+    }
+    if (pluginCandidates.status === "excluded") {
+      logger.warn(
+        {
+          pluginKey: pluginCandidates.pluginKey,
+          requestPath: req.path,
+          allowed: false,
+          code: "PLUGIN_DISABLED",
+        },
+        "Inspection read denied: authority plugin disabled",
+      );
+      throw forbidden("Inspection is disabled");
     }
     if (pluginCandidates.status === "candidates") {
       if (req.headers.authorization || req.headers.cookie)
@@ -491,7 +503,20 @@ export function customerSuccessRoutes(db: Db, storage: StorageService, options: 
         },
         "Inspection run-liveness denied: authority plugin unavailable",
       );
-      throw forbidden("Run authority is unavailable");
+      throw new HttpError(503, "Run authority is unavailable");
+    }
+    if (pluginCandidates.status === "excluded") {
+      logger.warn(
+        {
+          pluginKey: pluginCandidates.pluginKey,
+          requestPath: req.path,
+          operation: "run.liveness",
+          allowed: false,
+          code: "PLUGIN_DISABLED",
+        },
+        "Inspection run-liveness denied: authority plugin disabled",
+      );
+      throw forbidden("Run authority is disabled");
     }
     if (pluginCandidates.status === "candidates") {
       if (req.headers.authorization || req.headers.cookie)

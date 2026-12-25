@@ -84,7 +84,12 @@ function managedEnv(
 }
 
 function createFakeDb(options: {
-  readyPlugins: Array<{ id: string; pluginKey: string; manifestJson: Record<string, unknown> | null }>;
+  readyPlugins: Array<{
+    id: string;
+    pluginKey: string;
+    status?: string;
+    manifestJson: Record<string, unknown> | null;
+  }>;
   disabledRows?: Array<{ pluginId: string; companyId?: string; enabled: boolean }>;
 }) {
   const selectSpy = vi.fn();
@@ -238,6 +243,7 @@ describe("inspection-authority-plugin", () => {
           {
             id: "plugin-1",
             pluginKey: MANAGED_PLUGIN_KEY,
+            status: "ready",
             manifestJson: { capabilities: [INSPECTION_AUTHORITY_CAPABILITY] },
           },
         ],
@@ -252,6 +258,67 @@ describe("inspection-authority-plugin", () => {
       });
 
       expect(resolved.status).toBe("unavailable");
+    });
+
+    it("fails closed with status unavailable when a configured authority plugin is in error, installed, or upgrade_pending status", async () => {
+      for (const status of ["error", "installed", "upgrade_pending"] as const) {
+        const { db } = createFakeDb({
+          readyPlugins: [
+            {
+              id: "plugin-1",
+              pluginKey: MANAGED_PLUGIN_KEY,
+              status,
+              manifestJson: { capabilities: [INSPECTION_AUTHORITY_CAPABILITY] },
+            },
+          ],
+        });
+        const workerManager = createFakeWorkerManager({ runningIds: [] });
+
+        const resolved = await resolveInspectionAuthorityPlugin(db, {
+          method: "authorizeInspectionRead",
+          companyId: "company-1",
+          workerManager,
+          env: managedEnv(root),
+        });
+
+        expect(resolved.status).toBe("unavailable");
+      }
+
+      const { db: disabledDb } = createFakeDb({
+        readyPlugins: [
+          {
+            id: "plugin-1",
+            pluginKey: MANAGED_PLUGIN_KEY,
+            status: "disabled",
+            manifestJson: { capabilities: [INSPECTION_AUTHORITY_CAPABILITY] },
+          },
+        ],
+      });
+      const disabledRes = await resolveInspectionAuthorityPlugin(disabledDb, {
+        method: "authorizeInspectionRead",
+        companyId: "company-1",
+        workerManager: createFakeWorkerManager({ runningIds: [] }),
+        env: managedEnv(root),
+      });
+      expect(disabledRes.status).toBe("excluded");
+
+      const { db: uninstalledDb } = createFakeDb({
+        readyPlugins: [
+          {
+            id: "plugin-1",
+            pluginKey: MANAGED_PLUGIN_KEY,
+            status: "uninstalled",
+            manifestJson: { capabilities: [INSPECTION_AUTHORITY_CAPABILITY] },
+          },
+        ],
+      });
+      const uninstalledRes = await resolveInspectionAuthorityPlugin(uninstalledDb, {
+        method: "authorizeInspectionRead",
+        companyId: "company-1",
+        workerManager: createFakeWorkerManager({ runningIds: [] }),
+        env: managedEnv(root),
+      });
+      expect(uninstalledRes).toEqual({ status: "none" });
     });
 
     it("returns none for methods omitted from a running plugin's supportedMethods", async () => {

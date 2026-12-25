@@ -1,7 +1,7 @@
 import type { IncomingHttpHeaders } from "node:http";
-import { and, asc, eq, inArray, type SQLWrapper } from "drizzle-orm";
+import { and, asc, eq, inArray, ne, type SQLWrapper } from "drizzle-orm";
 import { pluginCompanySettings, plugins, type Db } from "@paperclipai/db";
-import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import type { PaperclipPluginManifestV1, PluginStatus } from "@paperclipai/shared";
 import {
   JsonRpcCallError,
   PLUGIN_RPC_ERROR_CODES,
@@ -53,12 +53,14 @@ export interface AuthorizedInspectionAuthorityPlugin {
 export type ReadyInspectionAuthorityPluginRow = {
   id: string;
   pluginKey: string;
+  status?: PluginStatus;
   manifestJson: PaperclipPluginManifestV1 | null;
 };
 
 export type InspectionAuthorityCandidateResolution =
   | { status: "none" }
   | { status: "unavailable"; pluginKey: string; reason: string }
+  | { status: "excluded"; pluginKey: string; reason: string }
   | {
       status: "candidates";
       candidates: ReadyInspectionAuthorityPluginRow[];
@@ -403,17 +405,18 @@ export function validateFormatResponseResult(
   return { serialized, contentType };
 }
 
-async function loadReadyInspectionAuthorityPluginRows(
+async function loadInstalledInspectionAuthorityPluginRows(
   db: Db,
 ): Promise<ReadyInspectionAuthorityPluginRow[]> {
   return db
     .select({
       id: plugins.id,
       pluginKey: plugins.pluginKey,
+      status: plugins.status,
       manifestJson: plugins.manifestJson,
     })
     .from(plugins)
-    .where(eq(plugins.status, "ready"))
+    .where(ne(plugins.status, "uninstalled"))
     .orderBy(asc(plugins.pluginKey), asc(plugins.id));
 }
 
@@ -492,9 +495,12 @@ async function loadPluginsDisabledForAnyCompany(
  * - Performs ZERO DB reads when no `PluginWorkerManager` is registered or when
  *   `PAPERCLIP_MANAGED_CONFIG.plugins.autoInstall` has no managed plugins.
  * - Ignores third-party (non-auto-installed) plugins declaring the capability.
- * - If a ready operator-trusted plugin declares `"inspection.authority.provide"`
- *   but its worker is not running, returns `{ status: "unavailable" }` so the
- *   caller fails closed instead of downgrading to legacy env verification.
+ * - If a configured operator-trusted plugin declares `"inspection.authority.provide"`
+ *   but is in `"error"`, `"installed"`, or `"upgrade_pending"` state, or is `"ready"`
+ *   with a non-running worker, returns `{ status: "unavailable" }` so the caller
+ *   fails closed instead of downgrading to legacy env verification.
+ * - If a configured operator-trusted plugin is in `"disabled"` state, returns
+ *   `{ status: "excluded" }` so the caller fails closed instead of downgrading.
  * - If a ready running worker explicitly omits `method` from `supportedMethods`,
  *   it does not claim that endpoint and returns `{ status: "none" }`.
  */
@@ -511,8 +517,9 @@ export async function resolveInspectionAuthorityCandidates(
   const env = options.env ?? process.env;
   if (!hasAnyManagedAutoInstalledPlugin(env)) return { status: "none" };
 
-  const readyPlugins = await loadReadyInspectionAuthorityPluginRows(db);
-  const trustedCapable = readyPlugins.filter((plugin) => {
+  const installedPlugins = await loadInstalledInspectionAuthorityPluginRows(db);
+  const trustedCapable = installedPlugins.filter((plugin) => {
+    if (plugin.status === "uninstalled") return false;
     if (options.pluginKey && plugin.pluginKey !== options.pluginKey) return false;
     const manifest = plugin.manifestJson;
     if (!manifest?.capabilities?.includes(INSPECTION_AUTHORITY_CAPABILITY)) return false;
@@ -523,11 +530,35 @@ export async function resolveInspectionAuthorityCandidates(
   if (trustedCapable.length === 0) return { status: "none" };
 
   const runningSupporting: ReadyInspectionAuthorityPluginRow[] = [];
-  let unavailablePluginKey: string | null = null;
+  let unavailable: { pluginKey: string; reason: string } | null = null;
+  let disabled: { pluginKey: string; reason: string } | null = null;
 
   for (const plugin of trustedCapable) {
+    if (plugin.status === "disabled") {
+      if (!disabled) {
+        disabled = {
+          pluginKey: plugin.pluginKey,
+          reason: "Inspection authority plugin is disabled",
+        };
+      }
+      continue;
+    }
+    if (plugin.status !== undefined && plugin.status !== "ready") {
+      if (!unavailable) {
+        unavailable = {
+          pluginKey: plugin.pluginKey,
+          reason: `Inspection authority plugin is not ready (status: ${plugin.status})`,
+        };
+      }
+      continue;
+    }
     if (!workerManager.isRunning(plugin.id)) {
-      if (!unavailablePluginKey) unavailablePluginKey = plugin.pluginKey;
+      if (!unavailable) {
+        unavailable = {
+          pluginKey: plugin.pluginKey,
+          reason: "Inspection authority plugin worker is not running",
+        };
+      }
       continue;
     }
     if (!inspectionAuthorityWorkerSupportsMethod(workerManager, plugin.id, options.method)) {
@@ -540,11 +571,19 @@ export async function resolveInspectionAuthorityCandidates(
     return { status: "candidates", candidates: runningSupporting, workerManager };
   }
 
-  if (unavailablePluginKey) {
+  if (unavailable) {
     return {
       status: "unavailable",
-      pluginKey: unavailablePluginKey,
-      reason: "Inspection authority plugin worker is not running",
+      pluginKey: unavailable.pluginKey,
+      reason: unavailable.reason,
+    };
+  }
+
+  if (disabled) {
+    return {
+      status: "excluded",
+      pluginKey: disabled.pluginKey,
+      reason: disabled.reason,
     };
   }
 
