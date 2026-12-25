@@ -33,7 +33,7 @@ import {
   downloadPhotonAttachment,
   type PhotonAttachmentLocator,
 } from "./attachments.js";
-import { MAX_ATTACHMENT_BYTES } from "../../attachment-types.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES } from "../../attachment-types.js";
 import {
   extractPhotonLinkPreviewUrls,
   isStandalonePhotonRichLinkText,
@@ -261,7 +261,7 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
   private makeClient(): GrpcAdvancedIMessage {
     return createOwnedPhotonClient({ address: this.authentication.address, token: () => this.authentication.token(), tls: true,
       retry: false, autoIdempotency: false, timeout: 25_000,
-      channelOptions: { "grpc.max_receive_message_length": MAX_ATTACHMENT_BYTES + 1024 * 1024 } });
+      channelOptions: { "grpc.max_receive_message_length": MAX_BUFFERED_ATTACHMENT_BYTES + 1024 * 1024 } });
   }
   get client(): GrpcAdvancedIMessage {
     if (this.usefulClient) throw new Error("External Photon unary calls require their useful-operation owner");
@@ -798,7 +798,7 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
         file.data instanceof Blob
           ? Buffer.from(await file.data.arrayBuffer())
           : Buffer.from(file.data as ArrayBuffer);
-      if (bytes.length > MAX_ATTACHMENT_BYTES)
+      if (bytes.length > MAX_BUFFERED_ATTACHMENT_BYTES)
         throw new Error("Attachment exceeds the configured size limit");
       lastId = await this.sendPart(
         publicationId,

@@ -77,6 +77,7 @@ import type {
   ToolAppMetadataPreflightResult,
 } from "@paperclipai/shared";
 import { api, detachInflightGet, type RequestOptions } from "./client";
+import { providerToolIconsApi } from "./provider-tool-icons";
 
 /**
  * Tools & Access API client (Phase 6, PAP-10389).
@@ -128,16 +129,6 @@ export type ToolGalleryResponse = {
   };
 };
 export type ToolMcpGatewaysResponse = { gateways: ToolMcpGatewayWithTokens[] };
-export type CloudConnectorEnrollmentStatus = {
-  configured: boolean;
-  status: "not_configured" | "unenrolled" | "pending" | "active" | "suspended" | "unverified" | "misconfigured" | "unreachable";
-  brokerBaseUrl: string;
-  instanceId: string | null;
-  environment: "development" | "test" | "staging" | "production";
-  origins: string[];
-  verificationUrl?: string;
-  expiresAt?: string;
-};
 export type CreateGatewayTokenInput = Omit<CreateToolMcpGatewayToken, "expiresAt"> & {
   expiresAt?: string | Date | null;
 };
@@ -315,10 +306,6 @@ export type ToolPolicyTestResponse = {
 };
 
 export const toolsApi = {
-  getCloudConnectorEnrollment: () =>
-    api.get<CloudConnectorEnrollmentStatus>("/tools/oauth/cloud-connector/enrollment"),
-  startCloudConnectorEnrollment: (companyId: string, label?: string, returnTo?: string) =>
-    api.post<CloudConnectorEnrollmentStatus>("/tools/oauth/cloud-connector/enrollment", { companyId, label, returnTo }),
   // --- Applications ---
   listGallery: (companyId: string) =>
     api.get<ToolGalleryResponse>(`/companies/${companyId}/tools/gallery`).then((gallery) => {
@@ -427,7 +414,7 @@ export const toolsApi = {
     ),
   putConnectionInstalls: (
     connectionId: string,
-    installs: Array<{ targetType: "company" | "agent"; targetId: string }>,
+    installs: Array<{ targetType: "company" | "agent" | "team"; targetId: string }>,
   ) =>
     api.put<ToolConnectionInstallSnapshot>(
       `/tool-connections/${connectionId}/installs`,
@@ -507,7 +494,7 @@ export const toolsApi = {
   refreshCatalog: (connectionId: string) =>
     api.post<ToolCatalogRefreshResult>(`/tool-connections/${connectionId}/catalog/refresh`, {}),
   listProviderToolIcons: (companyId: string) =>
-    api.get<ProviderToolIconsResponse>(`/companies/${companyId}/tool-icons`),
+    providerToolIconsApi.list(companyId),
   listCatalog: (connectionId: string, options?: RequestOptions) =>
     options
       ? api.get<ToolCatalogResponse>(`/tool-connections/${connectionId}/catalog`, options)

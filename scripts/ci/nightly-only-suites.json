@@ -410,12 +410,6 @@
       "measuredMs": 31522
     },
     {
-      "path": "server/src/__tests__/status-cards.test.ts",
-      "category": "recovery-idle-maintenance-soak",
-      "reason": "Heavy status-cards integration suite (30.7s in run 45238253588)",
-      "measuredMs": 30724
-    },
-    {
       "path": "server/src/__tests__/storage-outage-wait.test.ts",
       "category": "recovery-idle-maintenance-soak",
       "reason": "Real-clock soak, watchdog, drain, sweep, archive, or heavy lifecycle integration (20.1s in run 45238253588)",

@@ -22,9 +22,7 @@ export const NATIVE_RUN_CONFIGURATION_LIMIT_SQL_PATTERN =
   + "|native_run_payload_too_large)";
 
 export const NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION =
-  "This agent's run setup is too large to start. Its connected tools, its instructions or its skills and context "
-  + "together exceed what one run can carry. Paperclip does not repeat this automatically, because the same setup "
-  + "would fail again. Turn off connectors or skills this agent does not need, or shorten its instructions, then press Retry.";
+  "This agent's setup is too large to start. Shorten its instructions or unpin unused skills, then press Retry.";
 
 const CONFIGURATION_LIMIT_PATTERNS: ReadonlyArray<{
   pattern: RegExp;
@@ -76,13 +74,17 @@ const CONFIGURATION_LIMIT_PATTERNS: ReadonlyArray<{
   {
     pattern: /ACPX sidecar request exceeds the frame limit/i,
     message:
-      "This agent's skills, instructions, and connected tools together exceed the 1 MiB session startup limit. Unpin skills or turn off connectors this agent does not need, then press Retry.",
+      "This agent's skills, instructions, and connected tools together exceed the 1 MiB session startup limit. Shorten the instructions or unpin unused skills, then press Retry.",
     manageSkills: true,
   },
   {
-    pattern: /(?:Codex )?authorized tool set exceeds the operation limit|Codex tool input schema exceeds the 1 MiB limit/i,
-    message:
-      "This agent's connected tools exceed the provider's tool limit. Turn off connectors or tools this agent does not need, then press Retry.",
+    pattern: /(?:Codex )?authorized tool set exceeds the operation limit/i,
+    message: "Paperclip included too many tools for this run to start. If Retry fails again, report this run to support.",
+    manageSkills: false,
+  },
+  {
+    pattern: /Codex tool input schema exceeds the 1 MiB limit/i,
+    message: "One tool's input definition exceeds the 1 MiB limit for Codex. Report this run to support.",
     manageSkills: false,
   },
   {

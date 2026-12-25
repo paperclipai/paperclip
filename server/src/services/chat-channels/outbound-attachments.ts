@@ -20,7 +20,7 @@ import type {
 
 import {
   isAllowedContentType,
-  MAX_ATTACHMENT_BYTES,
+  MAX_BUFFERED_ATTACHMENT_BYTES,
 } from "../../attachment-types.js";
 
 import type { StorageService } from "../../storage/types.js";
@@ -91,7 +91,7 @@ export async function hydrateOutboundAttachment(input: {
   if (
     !Number.isSafeInteger(input.byteSize) ||
     input.byteSize <= 0 ||
-    input.byteSize > MAX_ATTACHMENT_BYTES ||
+    input.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES ||
     !/^[0-9a-f]{64}$/iu.test(input.sha256)
   ) {
     throw new OutboundAttachmentHydrationError(
@@ -156,7 +156,7 @@ export async function hydrateOutboundAttachment(input: {
     for await (const chunk of object.stream) {
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       bytes += buffer.length;
-      if (bytes > input.byteSize || bytes > MAX_ATTACHMENT_BYTES) {
+      if (bytes > input.byteSize || bytes > MAX_BUFFERED_ATTACHMENT_BYTES) {
         object.stream.destroy();
         throw new OutboundAttachmentHydrationError(
           "Chat publication attachment exceeded its streaming byte limit",
@@ -233,7 +233,7 @@ export function createOutboundAttachments(db: Db, options: OutboundAttachmentsOp
           (publication.commentId &&
             row.issueCommentId !== publication.commentId) ||
           row.byteSize <= 0 ||
-          row.byteSize > MAX_ATTACHMENT_BYTES ||
+          row.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES ||
           !row.objectKey.trim() ||
           !/^[0-9a-f]{64}$/iu.test(row.sha256) ||
           !isAllowedContentType(row.contentType)

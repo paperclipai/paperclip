@@ -1815,7 +1815,6 @@ describe("issue comment reopen routes", () => {
           detailsDefaultOpen: false,
         },
         metadata,
-        sourceTrust: null,
       },
       mockTx,
     );

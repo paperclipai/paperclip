@@ -193,6 +193,10 @@ function registerModuleMocks() {
     secretService: () => mockSecretService,
   }));
 
+  vi.doMock("../services/agent-secret-bindings.js", () => ({
+    assertAgentAuthorizedSecretRefs: vi.fn(async () => undefined),
+  }));
+
   vi.doMock("../services/environments.js", () => ({
     environmentService: () => mockEnvironmentService,
   }));
@@ -216,6 +220,11 @@ function registerModuleMocks() {
 
   vi.doMock("../services/instance-settings.js", () => ({
     instanceSettingsService: () => mockInstanceSettingsService,
+  }));
+
+  vi.doMock("../routes/agent-person-authz.js", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../routes/agent-person-authz.js")>()),
+    isStandardTrustRequest: vi.fn(async () => true),
   }));
 
   vi.doMock("../services/index.js", () => ({

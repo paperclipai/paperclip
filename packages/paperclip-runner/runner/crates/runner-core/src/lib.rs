@@ -13,6 +13,7 @@ mod acpx_tool_failure_feedback;
 mod acpx_turn_dispatch;
 mod attachment_download;
 pub mod aws_agentcore_provider;
+pub mod azure_foundry_provider;
 pub mod claude_managed_provider;
 pub mod codex_provider;
 mod codex_startup_trust;
@@ -389,3 +390,5 @@ mod tests {
 
 #[cfg(unix)]
 pub mod runtime_notifications;
+#[cfg(unix)]
+pub mod runtime_skills;

@@ -1,3 +1,4 @@
+import { RENDERED_TASK_MARKDOWN_KEYS } from "../../lib/task-markdown-context.js";
 import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { assertProviderApiPlacementPolicy, resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
@@ -166,15 +167,9 @@ export function applyConcurrentWorkspaceNoteToContext(
   context.paperclipTaskMarkdownAssignment = appendConcurrentWorkspaceNote(
     context.paperclipTaskMarkdownAssignment,
   );
-  if (typeof context.paperclipTaskMarkdownCompact === "string") {
-    context.paperclipTaskMarkdownCompact = appendConcurrentWorkspaceNote(
-      context.paperclipTaskMarkdownCompact,
-    );
-  }
-  if (typeof context.paperclipTaskMarkdownAssignmentCompact === "string") {
-    context.paperclipTaskMarkdownAssignmentCompact = appendConcurrentWorkspaceNote(
-      context.paperclipTaskMarkdownAssignmentCompact,
-    );
+  for (const key of RENDERED_TASK_MARKDOWN_KEYS) {
+    if (key === "paperclipTaskMarkdown" || key === "paperclipTaskMarkdownAssignment") continue;
+    if (typeof context[key] === "string") context[key] = appendConcurrentWorkspaceNote(context[key]);
   }
 }
 
@@ -343,7 +338,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   };
   const executionForcedToKubernetes =
     isExecutionForcedToKubernetes(executionPolicy);
-  if (providerApiPlacement) assertProviderApiPlacementPolicy(executionPolicy);
+  if (providerApiPlacement) assertProviderApiPlacementPolicy(executionPolicy, providerApiPlacement.provider);
   let selectedEnvironmentId = environmentResolution.environmentId;
   let kubernetesEnvironment: Awaited<ReturnType<typeof environmentsSvc.findKubernetesEnvironment>> = null;
   if (executionForcedToKubernetes && !providerApiPlacement && !startsNoHostProcess) {
@@ -758,6 +753,41 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   if (retainedDirectory && !boundTaskDirectory) throw new WorkspaceValidationFailure("The saved Retry task directory is unavailable.", {
     workspaceValidation: { reason: "isolated_task_directory_binding_mismatch", issueId },
   });
+  // When preparation will detach and replace the retained plugin task workspace
+  // (for example, a peer review or reassignment in the same plugin environment),
+  // the new run starts without a retained workspace and must select a repository-free
+  // task directory instead of inheriting a default git_worktree strategy.
+  const canReplaceTaskDirectory = Boolean(
+    issueRef &&
+    issueContext?.assigneeAgentId === agent.id &&
+    !executionProjectId &&
+    !issueRef.projectWorkspaceId &&
+    !taskWorkspaceIntent &&
+    !input.task.freshWorkspace &&
+    !nativeRecoveryExecutionWorkspaceId &&
+    !persistedNativeExecutionInput,
+  );
+  let detachedPluginWorkspaceId: string | null = null;
+  if (!controllerOnly && !detachedCrossStorageReview && selectedEnvironmentForConfig) {
+    for (const workspace of [existingExecutionWorkspace, reusableExistingExecutionWorkspace]) {
+      if (!workspace) continue;
+      if (
+        evaluateRetainedPluginTaskWorkspaceOwnership({
+          workspace,
+          agentId: agent.id,
+          adapterType: agent.adapterType,
+          environment: selectedEnvironmentForConfig,
+          allowDetachOnReassignment: !nativeRecoveryExecutionWorkspaceId && !persistedNativeExecutionInput,
+          canReplaceTaskDirectory,
+          issueId,
+          issueExecutionWorkspaceId: issueRef?.executionWorkspaceId ?? null,
+        }) === "detach_and_replace"
+      ) {
+        detachedPluginWorkspaceId = workspace.id;
+        break;
+      }
+    }
+  }
   const useIsolatedTaskDirectory = !controllerOnly && issueRef !== null && (detachedCrossStorageReview || reuseTaskDirectory || (fresh && !workspaceProjectContext?.hasWorkspace && !issueRef.projectWorkspaceId) || shouldUseIsolatedTaskDirectory({
     trustPreset: trustPreset.kind,
     environmentDriver: selectedEnvironmentForConfig?.driver ?? null,
@@ -765,8 +795,17 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     mode: requestedExecutionWorkspaceMode,
     hasProjectWorkspace: workspaceProjectContext?.hasWorkspace ?? false,
     projectWorkspaceId: issueRef.projectWorkspaceId,
-    hasSelectedExecutionWorkspace: Boolean(issueRef.executionWorkspaceId || boundSourceWorkspace) ||
-      requestedShouldReuseExisting || taskWorkspaceIntent?.selection.kind === "existing",
+    hasSelectedExecutionWorkspace:
+      Boolean(
+        (issueRef.executionWorkspaceId && issueRef.executionWorkspaceId !== detachedPluginWorkspaceId) ||
+        (boundSourceWorkspace && boundSourceWorkspace.id !== detachedPluginWorkspaceId),
+      ) ||
+      (requestedShouldReuseExisting &&
+        (!detachedPluginWorkspaceId ||
+          (reusableExistingExecutionWorkspace?.id !== detachedPluginWorkspaceId &&
+            existingExecutionWorkspace?.id !== detachedPluginWorkspaceId))) ||
+      (taskWorkspaceIntent?.selection.kind === "existing" &&
+        taskWorkspaceIntent.selection.workspaceId !== detachedPluginWorkspaceId),
     workspaceStrategies: [
       config.workspaceStrategy,
       issueAssigneeOverrides?.adapterConfig?.workspaceStrategy,

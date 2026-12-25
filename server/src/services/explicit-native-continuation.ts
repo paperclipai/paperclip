@@ -43,6 +43,8 @@ import { undeliveredLegacyUserCommentIds } from "./queued-comment-delivery.js";
 import { canResumePreservedResultFinalization } from "./preserved-result-finalization.js";
 import { isServerReplacementInterruption } from "./server-replacement-interruption.js";
 import { normalizeAgentNameKey } from "./agent-name-key.js";
+import { WORKSPACE_STORAGE_RETRY_CODES } from "./workspace-provider-failure.js";
+import { canonicalExecutionUuid, isCanonicalExecutionUuid } from "./execution-identity.js";
 import { liftInterruptionBlock } from "./interruption-block-release.js";
 import { COORDINATOR_BUSY_MESSAGE, lockSourceCoordinator } from "./source-coordinator-lock.js";
 
@@ -119,7 +121,7 @@ function continuationDecisionHolds(companyId: string, wait: { issueId: SQL; acto
           and not (${issueThreadInteractions.payload} ?| array['toolAction', 'secretProposal', 'connectionAuthorization'])
           and coalesce(${issueThreadInteractions.payload} #>> '{target,type}', '') <> 'issue_document')
           and not exists (select 1 from ${heartbeatRuns} admitted
-            where admitted.company_id = ${companyId} and admitted.id::text = ${wait.taskRetrySourceRunId}
+            where admitted.company_id = ${companyId} and admitted.id = ${canonicalExecutionUuid(wait.taskRetrySourceRunId)}
               and admitted.created_at > ${issueThreadInteractions.createdAt}))))
     or exists (select 1 from ${issueApprovals} inner join ${approvals}
       on ${approvals.id} = ${issueApprovals.approvalId} and ${approvals.companyId} = ${companyId}
@@ -281,7 +283,7 @@ export async function admitExplicitNativeContinuation(input: {
         join ${nativeRunFinalizations} finalized on finalized.run_id = completed.id and finalized.company_id = completed.company_id
         join ${nativeRunResults} result on result.id = finalized.result_id and result.run_id = completed.id and result.company_id = completed.company_id
         where completed.company_id = ${companyId} and result.issue_id = ${issueId}
-          and completed.id::text = coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')
+          and completed.id = ${canonicalExecutionUuid(sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`)}
           and completed.runtime_mode = 'native' and completed.status = 'succeeded' and finalized.phase = 'committed'
           and result.schema_status = 'accepted' and ${sql.raw(nativeEffectiveRunTerminalStateSqlText("result.result_json"))} = 'succeeded')`,
     )),
@@ -351,10 +353,13 @@ export async function admitExplicitNativeContinuation(input: {
   for (const action of sourceChecks) {
     const runId = action.evidence.runId ?? action.evidence.sourceRunId;
     if (typeof runId !== "string") return blocked("source_missing", "The stopped run could not be identified. Your message is saved.");
-    // Text comparison keeps malformed historical evidence a hold, not a UUID cast error.
-    let [run] = await db.select({ ...continuationRunFields, runnerProfileJson: preflightProfile }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id}::text = ${runId}`,
-    ));
+    // Canonical UUID validation keeps malformed historical evidence a hold
+    // without casting heartbeat_runs.id::text (which defeats heartbeat_runs_pkey).
+    let [run] = isCanonicalExecutionUuid(runId)
+      ? await db.select({ ...continuationRunFields, runnerProfileJson: preflightProfile }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId),
+      ))
+      : [];
     if (!run || run.agentId !== agentId || !terminal.includes(run.status) ||
         (run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId) !== issueId ||
         !run.finishedAt) return blocked("source_unavailable", "The previous execution has not finished or its owner changed. Your message is saved.");
@@ -878,6 +883,15 @@ function isShutdownInterruptedPreparation(run: typeof heartbeatRuns.$inferSelect
     && evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false;
 }
 
+function isBootstrapWorkspaceStorageFailure(run: typeof heartbeatRuns.$inferSelect): boolean {
+  const recovery = run.resultJson?.executionRecovery;
+  const evidence = recovery && typeof recovery === "object" && !Array.isArray(recovery)
+    ? recovery as Record<string, unknown> : null;
+  return run.status === "failed" && run.errorCode !== null
+    && WORKSPACE_STORAGE_RETRY_CODES.has(run.errorCode)
+    && evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false;
+}
+
 /** Re-admit a bounded automatic retry without lending it its parent's receipt.
  * The caller holds the task lock and creates the successor in this transaction.
  * Unchanged user messages and plain task Retries are renewable; Interrupt and
@@ -904,6 +918,7 @@ export async function admitExplicitContinuationRetry(input: {
     eq(heartbeatRuns.agentId, agentId),
   )).for("update");
   const shutdownInterrupted = Boolean(parent && isShutdownInterruptedPreparation(parent));
+  const workspaceStorageBootstrapFailed = Boolean(parent && isBootstrapWorkspaceStorageFailure(parent));
   const releasedClaim = Boolean(task && task.executionRunId === null && shutdownInterrupted);
   if (!task || task.assigneeAgentId !== agentId || (task.executionRunId !== input.parentRunId && !releasedClaim) ||
       ["done", "cancelled"].includes(task.status) || !parent ||
@@ -918,7 +933,7 @@ export async function admitExplicitContinuationRetry(input: {
   if (!explicit || !z.string().guid().safeParse(explicit.previousRunId).success || explicit.failedRunId) return null;
   const authority = explicit.commentId === null
     ? await readTaskRetryRetryAuthority(db, { companyId, issueId, agentId, parentRunId: parent.id, explicit,
-      workspaceSelectionRenewable: shutdownInterrupted })
+      workspaceSelectionRenewable: shutdownInterrupted || workspaceStorageBootstrapFailed })
     : await readCommentRetryAuthority(db, { companyId, issueId, parentRunId: parent.id, explicit });
   if (!authority) return null;
   const [superseding] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(

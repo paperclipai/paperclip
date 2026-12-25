@@ -4,24 +4,10 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
-// Pause the first transaction that announces a status-card change. In the
+// Pause the first transaction right before updating the issue row. In the
 // unowned-checkout adoption, that happens between the run lock and the issue
 // update, which is the window where a concurrent issue -> run locker can join.
-const pauseGate = vi.hoisted(() => ({ armed: false, reached: () => {}, release: Promise.resolve() }));
-vi.mock("../services/status-card-notifications.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../services/status-card-notifications.js")>();
-  return {
-    ...actual,
-    notifyStatusCardIssueChange: async (...args: Parameters<typeof actual.notifyStatusCardIssueChange>) => {
-      if (pauseGate.armed) {
-        pauseGate.armed = false;
-        pauseGate.reached();
-        await pauseGate.release;
-      }
-      return actual.notifyStatusCardIssueChange(...args);
-    },
-  };
-});
+const pauseGate = { armed: false, reached: () => {}, release: Promise.resolve() };
 
 const { issueService } = await import("../services/issues.js");
 
@@ -41,7 +27,15 @@ describeEmbeddedPostgres("checkout adoption lock order", () => {
     await database?.cleanup();
   });
 
-  const newService = () => issueService(db);
+  const newService = () =>
+    issueService(db, {
+      onBeforeAdoptUnownedCheckoutUpdate: async () => {
+        if (!pauseGate.armed) return;
+        pauseGate.armed = false;
+        pauseGate.reached();
+        await pauseGate.release;
+      },
+    });
 
   const lockWaiters = async () => (await db.execute<{ count: number }>(sql`select count(*)::int as count
     from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`))[0]?.count ?? 0;
@@ -72,7 +66,7 @@ describeEmbeddedPostgres("checkout adoption lock order", () => {
       assigneeAgentId: agentId, checkoutRunId: null, executionRunId, executionLockedAt: new Date(),
     });
 
-    const svc = issueService(db);
+    const svc = newService();
     let release!: () => void;
     const reached = new Promise<void>((resolve) => { pauseGate.reached = resolve; });
     pauseGate.release = new Promise<void>((resolve) => { release = resolve; });

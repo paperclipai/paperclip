@@ -61,7 +61,10 @@ export function companySkillPolicyRoutes(db: Db) {
 
   async function currentPrincipal(req: Request, companyId: string): Promise<SkillPolicyPrincipal> {
     if (req.actor.type === "agent" && req.actor.agentId) {
-      return policies.resolveAgentPrincipal(companyId, req.actor.agentId);
+      return policies.resolveAgentPrincipal(companyId, req.actor.agentId, {
+        onBehalfOfUserId: req.actor.onBehalfOfUserId ?? null,
+        authorizingUserId: req.actor.authorizingUserId ?? null,
+      });
     }
     if (req.actor.type === "board") {
       return { type: "board", id: req.actor.userId ?? "board", role: "board" };

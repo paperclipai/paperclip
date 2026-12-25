@@ -429,7 +429,8 @@ export function activityRoutes(db: Db) {
         typeof req.query.commentIds === "string" && req.query.commentIds ? req.query.commentIds.split(",") : [],
       );
       if (!parsed.success) throw badRequest("commentIds must contain at most 100 UUIDs");
-      res.json(await svc.inputFactsForIssue(issue.companyId, issue.id, parsed.data));
+      const inputFacts = await svc.inputFactsForIssue(issue.companyId, issue.id, parsed.data);
+      res.json(inputFacts);
       return;
     }
     const rows = await (req.query.view === "recent" ? svc.forIssue(issue.id, 50, issue.companyId) : svc.forIssue(issue.id, undefined, issue.companyId));
@@ -438,9 +439,10 @@ export function activityRoutes(db: Db) {
       return;
     }
     const [redacted, named] = await Promise.all([
-      withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows).then((withoutGoogle) =>
-        redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, withoutGoogle),
-      ),
+      withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows)
+        .then((withoutGoogle) =>
+          redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, withoutGoogle),
+        ),
       svc.withActorNames(rows),
     ]);
     res.json(

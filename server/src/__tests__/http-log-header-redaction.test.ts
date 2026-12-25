@@ -26,6 +26,8 @@ describe("HTTP logger credential header redaction", () => {
     "x-example-secret",
     "x-example-api-key",
     "x-example-cookie",
+    "x-operator-permit",
+    "x-inspection-permit",
   ])("keeps %s values out of request logs", async (header) => {
     const canary = `header-value-canary-${header}`;
     const { app, chunks } = captureLogs();
@@ -61,7 +63,10 @@ describe("HTTP logger credential header redaction", () => {
   it.each([
     ["authorization", true],
     ["X-Paperclip-Claim-Token", true],
+    ["x-operator-permit", true],
+    ["X-Inspection-Permit", true],
     ["sec-websocket-key", true],
+    ["permissions", false],
     ["content-type", false],
     ["accept", false],
     ["keep-alive", false],
@@ -69,4 +74,53 @@ describe("HTTP logger credential header redaction", () => {
   ] as const)("classifies %s as credential=%s", (name, expected) => {
     expect(isCredentialHeaderName(name)).toBe(expected);
   });
+
+  it.each([
+    [200, "/api/customer-success/v1/read"],
+    [403, "/api/customer-success/v1/read"],
+    [503, "/api/customer-success/v1/read-v2"],
+    [200, "/api/customer-success/v1/read-v3"],
+    [401, "/api/customer-success/v1/run-liveness"],
+    [403, "/api/%63ustomer-success/v1/read"],
+  ] as const)(
+    "omits request headers, response headers, and bodies on inspection route %i %s",
+    async (status, path) => {
+      const permitCanary = "eyJhbGciOiJFZERTQSJ9.permit-secret-canary.sig";
+      const customHeaderCanary = "arbitrary-vendor-assertion-canary";
+      const authCanary = "Bearer bearer-secret-canary";
+      const bodyCanary = "search-pattern-body-canary";
+      const respHeaderCanary = "resp-header-secret-canary";
+      const { app, chunks } = captureLogs();
+      app.use(express.json());
+      app.use((_req, res) => {
+        res.setHeader("x-vendor-response-debug", respHeaderCanary);
+        if (status >= 500) {
+          (res as { err?: Error }).err = new Error(`Failed with ${permitCanary}`);
+        }
+        res.status(status).json({ error: status >= 400 ? "denied" : undefined, ok: status < 400 });
+      });
+
+      const response = await request(app)
+        .post(path)
+        .set("x-operator-permit", permitCanary)
+        .set("x-vendor-assertion", customHeaderCanary)
+        .set("authorization", authCanary)
+        .send({ operation: "runs.search", patterns: [bodyCanary] });
+
+      expect(response.status).toBe(status);
+      const output = chunks.join("");
+      expect(output).not.toContain(permitCanary);
+      expect(output).not.toContain(customHeaderCanary);
+      expect(output).not.toContain(authCanary);
+      expect(output).not.toContain(bodyCanary);
+      expect(output).not.toContain(respHeaderCanary);
+
+      const log = JSON.parse(output.trim());
+      expect(log.req.headers).toBeUndefined();
+      expect(log.res.headers).toBeUndefined();
+      if (status >= 400) {
+        expect(log.reqBody).toBe("[REDACTED]");
+      }
+    },
+  );
 });

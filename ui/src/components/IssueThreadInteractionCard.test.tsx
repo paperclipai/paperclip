@@ -1566,6 +1566,26 @@ describe("IssueThreadInteractionCard tool-action card", () => {
     expect(host.textContent).toContain("Launch checklist");
   });
 
+  it.each(["default", "coordinator-decision"] as const)(
+    "renders multiline previewMarkdown in a scrollable container above collapsed Arguments (%s)",
+    (presentationVariant) => {
+      const interaction = structuredClone(pendingToolActionWriteInteraction);
+      interaction.payload.toolAction!.previewMarkdown =
+        "Reply to thread · **Recipient Email:** alex@acme.com\n\n**Markdown Content:**\n\nHi Alex,\n\nWe credited your invoice and sent an updated receipt.";
+      const host = renderCard({ interaction, presentationVariant });
+      const preview = host.querySelector('[data-testid="tool-action-preview"]');
+      expect(preview).not.toBeNull();
+      expect(preview?.className).toContain("max-h-(--tc-tool-action-preview-max-h)");
+      expect(preview?.className).toContain("overflow-auto");
+      expect(preview?.className).toContain("overscroll-y-contain");
+      expect(preview?.textContent).toContain("alex@acme.com");
+      expect(preview?.textContent).toContain("We credited your invoice and sent an updated receipt.");
+      const details = host.querySelector("details");
+      expect(details).not.toBeNull();
+      expect(details?.open).toBe(false);
+    },
+  );
+
   it("keeps an approved connection wait actionable without showing execution or another approval", () => {
     const interaction = structuredClone(runningToolActionInteraction);
     interaction.payload.toolAction!.expiresAt = null;
@@ -1581,19 +1601,52 @@ describe("IssueThreadInteractionCard tool-action card", () => {
       .toContain("Reconnect");
   });
 
-  it.each(["default", "coordinator-decision"] as const)("renders the full redacted proposal as plain text before approval (%s)", async (presentationVariant) => {
+  it.each(["default", "coordinator-decision"] as const)("pretty-prints valid JSON arguments as plain text when unfolded (%s)", async (presentationVariant) => {
     const interaction = structuredClone(pendingToolActionWriteInteraction);
-    interaction.payload.toolAction!.argumentsSummaryJson = JSON.stringify({ text: '<img src="x" onerror="alert(1)">', apiKey: "[redacted]" });
+    const args = { text: '<img src="x" onerror="alert(1)">', apiKey: "[redacted]" };
+    interaction.payload.toolAction!.argumentsSummaryJson = JSON.stringify(args);
     const accept = vi.fn();
     const host = renderCard({ interaction, onAcceptInteraction: accept, presentationVariant });
     const details = host.querySelector("details")!;
     expect(details.open).toBe(false);
     await act(async () => details.querySelector("summary")!.click());
     expect(details.open).toBe(true);
-    expect(details.querySelector("pre")?.textContent).toBe(interaction.payload.toolAction!.argumentsSummaryJson);
+    expect(details.querySelector("pre")?.textContent).toBe(JSON.stringify(args, null, 2));
     expect(details.querySelector("img")).toBeNull();
     expect(details.textContent).toContain("[redacted]");
     expect(accept).not.toHaveBeenCalled();
+  });
+
+  it.each(["default", "coordinator-decision"] as const)("falls back to raw arguments text when unfolded JSON is malformed (%s)", async (presentationVariant) => {
+    const interaction = structuredClone(pendingToolActionWriteInteraction);
+    const rawMalformed = '{"text":"truncated value...';
+    interaction.payload.toolAction!.argumentsSummaryJson = rawMalformed;
+    const host = renderCard({ interaction, presentationVariant });
+    const details = host.querySelector("details")!;
+    await act(async () => details.querySelector("summary")!.click());
+    expect(details.open).toBe(true);
+    expect(details.querySelector("pre")?.textContent).toBe(rawMalformed);
+  });
+
+  it("falls back to raw arguments text when unfolded JSON exceeds nesting depth cap", async () => {
+    const interaction = structuredClone(pendingToolActionWriteInteraction);
+    const deeplyNested = `${"[".repeat(40)}1${"]".repeat(40)}`;
+    interaction.payload.toolAction!.argumentsSummaryJson = deeplyNested;
+    const host = renderCard({ interaction });
+    const details = host.querySelector("details")!;
+    await act(async () => details.querySelector("summary")!.click());
+    expect(details.open).toBe(true);
+    expect(details.querySelector("pre")?.textContent).toBe(deeplyNested);
+  });
+
+  it("omits the destructive action warning banner while keeping accessible destructive cue on the approve button", () => {
+    const interaction = structuredClone(pendingToolActionWriteInteraction);
+    interaction.payload.toolAction!.risk = "destructive";
+    const host = renderCard({ interaction, onAcceptInteraction: vi.fn(), onRejectInteraction: vi.fn() });
+    expect(host.textContent).not.toContain("Destructive action — runs once immediately when approved.");
+    const approve = Array.from(host.querySelectorAll("button")).find(button => button.textContent === "Approve & run");
+    expect(approve).toBeDefined();
+    expect(approve?.getAttribute("aria-description")).toContain("Destructive action");
   });
 
   it.each([undefined, { secret: "must not render" }, "x".repeat(20_001)])("withholds missing, malformed or oversized proposal details (%#)", summary => {
