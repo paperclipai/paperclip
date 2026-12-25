@@ -532,6 +532,21 @@ A failed Sentry import or a failed init never stops the server and never
 breaks the browser app. Both runtimes fall through to a single diagnostic
 log line and keep running with no error monitoring.
 
+### A Sentry client started before the server
+
+A preload (`node --require` or `node --import`) can start a Sentry client
+before the server loads. If that loader registers a reporter on
+`Symbol.for("paperclip.serverErrorReporter")`, the server sends its own
+reports to that reporter and does not import `@sentry/node`.
+
+If the loader starts a client but registers no reporter, the server finds
+the running client and does not start a second one. It logs one diagnostic,
+and its own error reports are not sent. The running client still captures
+uncaught exceptions with its own settings. Two clients in one process are
+not supported: when a CommonJS client and an ESM client both run, each
+wraps the HTTP server's `emit` again on every request, and the server
+eventually fails with `RangeError: Maximum call stack size exceeded`.
+
 ### Default capture set
 
 The lists below name every event and every context field this feature
