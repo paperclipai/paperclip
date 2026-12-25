@@ -1296,7 +1296,7 @@ html[data-fixed-task-viewport] #root {
 }
 
 .paperclip-app-shell[data-mobile="true"][data-layout-chat] #main-content {
-  padding-bottom: var(--tc-composer-visible-nav-offset);
+  padding-bottom: 0;
 }
 
 .paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] #main-content {
@@ -1308,35 +1308,49 @@ html[data-fixed-task-viewport] #root {
   bottom: 0;
 }
 
-.paperclip-app-shell[data-mobile="true"][data-keyboard-open="true"][data-layout-chat] #main-content {
-  padding-bottom: 0;
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"])[data-layout-chat] .task-chat-loading-shell {
+  padding-bottom: var(--tc-composer-visible-nav-offset);
 }
 
-/* Reading away from the latest message tucks the composer away with
-   the auto-hiding bottom nav so the thread takes the full height; heading back
-   toward the latest message brings both back. The shell clips the dock as it
-   slides below the main column. Typing (keyboard open) never collapses it. */
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"])[data-layout-chat] #main-content {
-  transition: padding-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
+/* Mobile task chat keeps the scroller full-height with invariant bottom
+   padding so showing or hiding the composer and bottom nav never resizes the
+   main pane or jumps the reading position. Both bars move on the compositor
+   via transform. Typing (keyboard open) keeps the composer in normal flex flow
+   above the keyboard. */
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-thread"] {
+  position: relative;
 }
 
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-composer-dock"] {
+  position: absolute;
+  inset-inline: 0;
+  bottom: calc(var(--mobile-nav-height) + var(--sz-safe-bottom));
+  z-index: 20;
+  padding-bottom: calc(var(--spacing) * 2.5);
+  transform: translateY(0);
+  will-change: transform;
   transition:
-    margin-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo)),
+    transform var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo)),
     visibility 0s;
 }
 
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"])[data-layout-chat] #main-content[data-mobile-nav="hidden"] {
-  padding-bottom: 0;
-}
-
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-composer-dock"] {
-  margin-bottom: calc(-1 * var(--task-composer-dock-height, 0px));
+  transform: translateY(calc(100% + var(--mobile-nav-height) + var(--sz-safe-bottom)));
   visibility: hidden;
   pointer-events: none;
   transition:
-    margin-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit)) var(--mobile-nav-motion-ease, var(--motion-ease-standard)),
+    transform var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit)) var(--mobile-nav-motion-ease, var(--motion-ease-standard)),
     visibility 0s linear var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit));
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-scroller"] > .paperclip-mobile-thread,
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-task-chat-empty-scroller] {
+  padding-bottom: calc(var(--task-composer-dock-height, 0px) + var(--mobile-nav-height) + var(--sz-safe-bottom) + var(--spacing) * 3);
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-scroller"] ~ button {
+  bottom: calc(var(--task-composer-dock-height, 0px) + var(--mobile-nav-height) + var(--sz-safe-bottom) + var(--spacing) * 3);
+  transition: bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
 }
 
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-scroller"] ~ button {
@@ -1393,18 +1407,22 @@ html[data-fixed-task-viewport] #root {
   bottom: calc(var(--task-composer-dock-height, 0px) + var(--spacing) * 3);
 }
 
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"])[data-layout-scrub] #main-content[data-mobile-nav="hidden"] {
-  padding-bottom: var(--tc-composer-visible-nav-offset);
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] [data-testid="task-chat-scroller"] > .paperclip-mobile-thread {
+  padding-bottom: calc(var(--task-takeover-resting-dock-height, var(--task-composer-dock-height, 0px)) + var(--mobile-nav-height) + var(--sz-safe-bottom) + var(--tc-takeover-thread-gap, calc(var(--spacing) * 4)));
 }
 
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] > [data-testid="task-chat-composer-dock"] {
-  margin-bottom: 0;
+  transform: translateY(0);
   visibility: visible;
   pointer-events: none;
 }
 
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] > [data-testid="task-chat-composer-dock"] > * {
   pointer-events: auto;
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] [data-testid="task-chat-scroller"] ~ button {
+  bottom: calc(var(--task-composer-dock-height, 0px) + var(--mobile-nav-height) + var(--sz-safe-bottom) + var(--spacing) * 3);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2660,6 +2678,35 @@ html[data-fixed-task-viewport] #root {
   width: 100%;
   overflow-wrap: anywhere;
   white-space: normal;
+}
+
+.paperclip-task-chat-composer[data-composer-compact="true"] .paperclip-mdxeditor .mdxeditor-root-contenteditable {
+  height: 2rem;
+  min-height: 2rem;
+  line-height: 2rem;
+}
+
+.paperclip-task-chat-composer[data-composer-compact="true"] .paperclip-mdxeditor [class*="_placeholder_"] {
+  display: flex;
+  align-items: center;
+  top: 0;
+  height: 2rem;
+  min-height: 2rem;
+  padding-top: 0;
+  padding-bottom: 0;
+  line-height: 1.25;
+  transform: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.paperclip-task-chat-composer[data-composer-compact="true"] .paperclip-mdxeditor [class*="_placeholder_"] > p {
+  margin: 0;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .paperclip-mdxeditor-content {

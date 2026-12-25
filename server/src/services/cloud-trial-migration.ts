@@ -55,9 +55,12 @@ export function resolveEffectiveMigrationTargets(
     pluginPolicy?.migrationTargetModels,
   );
   if (!pluginOverrides.openrouter && pluginPolicy?.defaultModel?.trim()) {
-    pluginOverrides.openrouter = {
-      model: resolveCloudTrialModel(pluginPolicy.defaultModel),
-    };
+    const normalizedDefaultModel = resolveCloudTrialModel(pluginPolicy.defaultModel);
+    if (normalizedDefaultModel) {
+      pluginOverrides.openrouter = {
+        model: normalizedDefaultModel,
+      };
+    }
   }
   const envOverrides = state.configuredMigrationTargets();
   const merged: CloudTrialMigrationTargetOverrides = { ...pluginOverrides };
@@ -154,6 +157,19 @@ export async function migrateCloudTrialAgents(
     }
   }
 
+  const targetSpec = defaultMigrationTargetForProvider(
+    input.provider,
+    input.method,
+    input.model,
+    resolveEffectiveMigrationTargets(state, pluginPolicy),
+  );
+  if (!targetSpec) {
+    throw badRequest(
+      `No migration target model is configured for provider "${input.provider}". Provide a model or supply migrationTargetModels from the trial inference plugin.`,
+      { code: "cloud_trial_migration_model_required", provider: input.provider },
+    );
+  }
+
   // 3. Check & add missing connection install access atomically under the
   // connection write lock so concurrent access changes are never overwritten.
   if (targets.length > 0) {
@@ -205,12 +221,6 @@ export async function migrateCloudTrialAgents(
     }
   }
 
-  const targetSpec = defaultMigrationTargetForProvider(
-    input.provider,
-    input.method,
-    input.model,
-    resolveEffectiveMigrationTargets(state, pluginPolicy),
-  );
   const binding = {
     provider: input.provider,
     method: input.method,

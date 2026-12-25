@@ -109,22 +109,6 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
     />
   );
 
-  if (isMobile && mobileToolbar) {
-    return (
-      <div className="h-(--sz-60px) shrink-0 flex items-center border-b border-border px-2">
-        {mobileToolbar}
-      </div>
-    );
-  }
-
-  if (breadcrumbs.length === 0) {
-    return (
-      <div className="h-(--sz-60px) shrink-0 flex items-center justify-end border-b border-border px-4 md:px-6">
-        {globalToolbarSlots}
-      </div>
-    );
-  }
-
   const menuButton = isMobile && (
     <Button
       variant="ghost"
@@ -136,6 +120,23 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
       <Menu className="h-5 w-5" />
     </Button>
   );
+
+  if (isMobile && mobileToolbar) {
+    return (
+      <div className="h-(--sz-60px) shrink-0 flex items-center border-b border-border px-2">
+        {menuButton}
+        <div className="flex min-w-0 flex-1 items-center">{mobileToolbar}</div>
+      </div>
+    );
+  }
+
+  if (breadcrumbs.length === 0) {
+    return (
+      <div className="h-(--sz-60px) shrink-0 flex items-center justify-end border-b border-border px-4 md:px-6">
+        {globalToolbarSlots}
+      </div>
+    );
+  }
 
   const currentCrumb = breadcrumbs[breadcrumbs.length - 1];
   const taskHeader = taskDetailLayout && currentCrumb.taskHeaderRef;

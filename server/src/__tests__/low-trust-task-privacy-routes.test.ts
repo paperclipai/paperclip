@@ -1042,6 +1042,22 @@ describeEmbeddedPostgres("low-trust task privacy enforcement (PAP-14483)", { con
     expect(reloadedChild?.assigneeAgentId).toBeNull();
   }, 20_000);
 
+  async function runMigration0582() {
+    const migrationPath = fileURLToPath(
+      new URL(
+        "../../../packages/db/src/migrations/0582_quarantined_artifacts_issues_to_private.sql",
+        import.meta.url,
+      ),
+    );
+    const migrationStatements = readFileSync(migrationPath, "utf8")
+      .split(/-->\s*statement-breakpoint/g)
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
+    await db.transaction(async (tx) => {
+      for (const stmt of migrationStatements) await tx.execute(sql.raw(stmt));
+    });
+  }
+
   it("migration 0582 idempotently privatizes open tasks containing quarantined comments, documents, annotation comments, or work products", async () => {
     const fixture = await seedFixture();
     const quarantinedTrust = {
@@ -1304,23 +1320,8 @@ describeEmbeddedPostgres("low-trust task privacy enforcement (PAP-14483)", { con
       })
       .returning();
 
-    const migrationPath = fileURLToPath(
-      new URL(
-        "../../../packages/db/src/migrations/0582_quarantined_artifacts_issues_to_private.sql",
-        import.meta.url,
-      ),
-    );
-    const migrationStatements = readFileSync(migrationPath, "utf8")
-      .split(/-->\s*statement-breakpoint/g)
-      .map((part) => part.trim())
-      .filter((part) => part.length > 0);
-
     // Execute migration twice to prove idempotency
-    for (let run = 0; run < 2; run += 1) {
-      for (const stmt of migrationStatements) {
-        await db.execute(sql.raw(stmt));
-      }
-    }
+    for (let run = 0; run < 2; run += 1) await runMigration0582();
 
     const fetchIssue = async (id: string) =>
       (await db.select().from(issues).where(eq(issues.id, id)))[0]!;
@@ -1446,5 +1447,67 @@ describeEmbeddedPostgres("low-trust task privacy enforcement (PAP-14483)", { con
         }),
       ]),
     );
+  }, 20_000);
+
+  it("migration 0582 ends a quarantined chat with a standard-trust agent instead of violating its conversation identity", async () => {
+    const fixture = await seedFixture();
+    const quarantinedTrust = {
+      preset: LOW_TRUST_REVIEW_PRESET,
+      disposition: "quarantined" as const,
+      sourceAgentId: fixture.lowTrustA.id,
+    };
+    const chatValues = (agentId: string, title: string): typeof issues.$inferInsert => ({
+      companyId: fixture.companyId,
+      projectId: fixture.openProject.id,
+      title,
+      status: "in_review",
+      priority: "medium",
+      visibility: "open",
+      scope: "chat",
+      assigneeAgentId: agentId,
+      conversationAgentId: agentId,
+      conversationUserId: fixture.ownerId,
+      conversationState: "waiting",
+      responsibleUserId: fixture.ownerId,
+      createdByUserId: fixture.ownerId,
+    });
+    const [standardChat] = await db
+      .insert(issues)
+      .values(chatValues(fixture.standardAgent.id, "Chat with Standard Engineer"))
+      .returning();
+    const [lowTrustChat] = await db
+      .insert(issues)
+      .values(chatValues(fixture.lowTrustA.id, "Chat with PR Review Bot A"))
+      .returning();
+    for (const chat of [standardChat!, lowTrustChat!]) {
+      await db.insert(issueComments).values({
+        companyId: fixture.companyId,
+        issueId: chat.id,
+        authorAgentId: fixture.lowTrustA.id,
+        authorType: "agent",
+        body: "Quarantined chat reply",
+        sourceTrust: quarantinedTrust,
+      });
+    }
+
+    for (let run = 0; run < 2; run += 1) await runMigration0582();
+
+    const fetchIssue = async (id: string) =>
+      (await db.select().from(issues).where(eq(issues.id, id)))[0]!;
+    expect(await fetchIssue(standardChat!.id)).toMatchObject({
+      visibility: "private",
+      status: "in_review",
+      assigneeAgentId: null,
+      conversationAgentId: null,
+      conversationUserId: null,
+      conversationState: null,
+    });
+    expect(await fetchIssue(lowTrustChat!.id)).toMatchObject({
+      visibility: "private",
+      assigneeAgentId: fixture.lowTrustA.id,
+      conversationAgentId: fixture.lowTrustA.id,
+      conversationUserId: fixture.ownerId,
+      conversationState: "waiting",
+    });
   }, 20_000);
 });

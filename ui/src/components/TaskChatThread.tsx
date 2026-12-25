@@ -4114,6 +4114,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                   <>
                     {items.length === 0 && !tailRunId && !optimisticRunnerStartup && !(conversationMode && queuedMessageQueue) && !scrollingHistory?.hasMore ? (
                       <div
+                        data-task-chat-empty-scroller=""
                         className={cn("min-h-0 flex-1 overflow-y-auto", ANALYTICS_MASK_CLASS)}
                       >
                         {threadHeaderWithBlockers || pendingQuestions.isError || decisionReceipts.isError || decisionReceipts.hasNextPage || taskHandoffs.isError || taskHandoffs.hasNextPage ? (
@@ -4350,6 +4351,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onPendingAssigneeChange={setPendingComposerAssignee}
                           issueStatus={issueStatus}
                           mobile={isMobile}
+                          compactWhenEmpty={!conversationMode && streamlinedUiEnabled}
                           draftKey={draftKey}
                           queuedEdit={queuedEdit}
                           onSaveQueuedEdit={saveQueuedEdit}

@@ -91,8 +91,9 @@ load from `blob:` URLs. `<style>` elements need the per-response nonce, which
 the page publishes in `<meta property="csp-nonce">`. The framing, `base-uri`,
 `object-src` and `form-action` directives are locked down. Images may come from
 any https origin. Network access is limited to the same origin, `wss:` for the
-voice media transport, the public npm registry (adapter versions), and the browser error-reporting endpoint from
-`SENTRY_DSN_FRONTEND`/`SENTRY_DSN`.
+voice media transport, the public npm registry (adapter versions), and any
+origins explicitly configured through `PAPERCLIP_UI_CSP_CONNECT_ORIGINS` or
+`PAPERCLIP_UI_CSP_EXTRA_SOURCES`.
 
 Untrusted HTML (HTML previews, MCP app views, announcement animations) renders
 in a sandboxed frame loaded from `/_paperclip/sandboxed-frame`. The frame gets

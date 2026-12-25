@@ -54,7 +54,6 @@ import {
 import { eq } from "drizzle-orm";
 import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-config.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
-import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
 import { resolveVisibleExperimentalSettings } from "./settings-visibility.js";
 import { forbidden } from "../errors.js";
 import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./instance-settings-cache.js";
@@ -533,18 +532,12 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
   const runtimeEnv = options.runtimeEnv ?? process.env;
   const managedConfig = getManagedInstanceConfig(runtimeEnv);
   const explicitVisible = resolveVisibleExperimentalSettings(runtimeEnv);
-  const stagingFallback = !explicitVisible.configured && isCloudStagingInstance(runtimeEnv);
-  const hasVisibleExperimentalOverrides = explicitVisible.configured
-    ? explicitVisible.keys.size > 0
-    : stagingFallback;
-  const isVisibleExperimentalSetting = explicitVisible.configured
-    ? (key: string) => explicitVisible.keys.has(key)
-    : isCloudStagingExperimentalSetting;
+  const hasVisibleExperimentalOverrides = explicitVisible.configured && explicitVisible.keys.size > 0;
   const enforcedManagedConfig = hasVisibleExperimentalOverrides && managedConfig
     ? {
       ...managedConfig,
       features: Object.fromEntries(Object.entries(managedConfig.features)
-        .filter(([key, enabled]) => enabled || !isVisibleExperimentalSetting(key))),
+        .filter(([key, enabled]) => enabled || !explicitVisible.keys.has(key))),
     }
     : managedConfig;
   // Same posture for PAPERCLIP_SETTING_DEFAULTS: parsed once, applied per

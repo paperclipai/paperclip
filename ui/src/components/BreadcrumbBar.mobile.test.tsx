@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BreadcrumbBar } from "./BreadcrumbBar";
+import { BreadcrumbBar as ProductionBreadcrumbBar } from "./BreadcrumbBar.production";
 import { BreadcrumbProvider, useBreadcrumbs, type Breadcrumb, type BreadcrumbPanelControl } from "../context/BreadcrumbContext";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -63,15 +64,18 @@ vi.mock("@/lib/router", async () => {
 function SeedBreadcrumbs({
   crumbs,
   panelControl = null,
+  mobileToolbar = null,
 }: {
   crumbs: Breadcrumb[];
   panelControl?: BreadcrumbPanelControl | null;
+  mobileToolbar?: ReactNode | null;
 }) {
-  const { setBreadcrumbs, setBreadcrumbPanelControl } = useBreadcrumbs();
+  const { setBreadcrumbs, setBreadcrumbPanelControl, setMobileToolbar } = useBreadcrumbs();
   useEffect(() => {
     setBreadcrumbs(crumbs);
     setBreadcrumbPanelControl(panelControl);
-  }, [crumbs, panelControl, setBreadcrumbs, setBreadcrumbPanelControl]);
+    setMobileToolbar(mobileToolbar);
+  }, [crumbs, panelControl, mobileToolbar, setBreadcrumbs, setBreadcrumbPanelControl, setMobileToolbar]);
   return null;
 }
 
@@ -186,4 +190,35 @@ describe("BreadcrumbBar mobile behavior", () => {
     expect(items[1]!.className).toContain("flex-1");
     expect(items[1]!.className).toContain("min-w-0");
   });
+
+  it.each([
+    ["BreadcrumbBar", BreadcrumbBar],
+    ["ProductionBreadcrumbBar", ProductionBreadcrumbBar],
+  ] as const)(
+    "preserves the Open sidebar menu button when a custom mobileToolbar is rendered in %s",
+    (_label, BarComponent) => {
+      act(() => {
+        root.render(
+          <MemoryRouter>
+            <BreadcrumbProvider>
+              <SeedBreadcrumbs
+                crumbs={[{ label: "Task" }]}
+                mobileToolbar={<div data-testid="custom-mobile-toolbar">Back to inbox</div>}
+              />
+              <BarComponent />
+            </BreadcrumbProvider>
+          </MemoryRouter>,
+        );
+      });
+
+      const menuButton = container.querySelector<HTMLButtonElement>('button[aria-label="Open sidebar"]');
+      expect(menuButton).not.toBeNull();
+      expect(container.querySelector('[data-testid="custom-mobile-toolbar"]')).not.toBeNull();
+
+      act(() => {
+        menuButton!.click();
+      });
+      expect(mockState.toggleSidebar).toHaveBeenCalledTimes(1);
+    },
+  );
 });

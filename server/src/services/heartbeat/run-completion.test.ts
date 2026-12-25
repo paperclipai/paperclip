@@ -66,7 +66,7 @@ import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { heartbeatService } from "../heartbeat.js";
 import { publishLiveEvent } from "../live-events.js";
 import { reportRunFailure } from "../run-failure-report.js";
-import { captureRunFailure } from "../../sentry.js";
+import { reportServerRunFailure as captureRunFailure } from "../../error-reporter.js";
 import { SshWorkspacePathUnavailableError } from "../ssh-workspace-path-reason.js";
 import { RepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { ManagedProjectAuthCheckUnavailableError } from "../managed-project-auth-check-unavailable-error.js";
@@ -78,9 +78,9 @@ import { pluginTaskResumeRefused } from "../plugin-task-resume.js";
 import { executionWorkspaceService } from "../execution-workspaces.js";
 
 vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
-vi.mock("../../sentry.js", async importOriginal => {
-  const actual = await importOriginal<typeof import("../../sentry.js")>();
-  return { ...actual, captureRunFailure: vi.fn(actual.captureRunFailure) };
+vi.mock("../../error-reporter.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../../error-reporter.js")>();
+  return { ...actual, reportServerRunFailure: vi.fn(actual.reportServerRunFailure) };
 });
 vi.mock("../run-failure-report.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../run-failure-report.js")>();
