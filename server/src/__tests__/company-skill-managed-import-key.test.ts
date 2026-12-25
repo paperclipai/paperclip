@@ -196,21 +196,21 @@ describeEmbeddedPostgres("company skill import key namespace", () => {
     const companyKey = `company/${companyId}/race-slug`;
 
     // Reproduce the interleaving deterministically: the other directory's
-    // import commits the company key after this import has read it as free
-    // and before its own insert runs.
-    const originalInsert = db.insert.bind(db);
+    // import commits the company key after this import has read it as free,
+    // once this import's create holds the slug lock and before it checks the key.
+    const originalTransaction = db.transaction.bind(db);
+    const slugLock = `${companyId}:race-slug`;
     let injected = false;
-    const insertSpy = vi.spyOn(db, "insert").mockImplementation(((table: typeof companySkills) => {
-      const builder = originalInsert(table);
-      if (table !== companySkills) return builder;
-      const originalValues = builder.values.bind(builder);
-      (builder as { values: unknown }).values = (values: { key?: string; sourceLocator?: string | null }) => {
-        const query = originalValues(values as never);
-        if (injected || values.key !== companyKey || values.sourceLocator !== loserDir) return query;
-        injected = true;
-        const originalThen = query.then.bind(query);
-        (query as { then: unknown }).then = (onFulfilled: never, onRejected: never) =>
-          originalInsert(companySkills).values({
+    const transactionSpy = vi.spyOn(db, "transaction").mockImplementation(((
+      run: (tx: typeof db) => Promise<unknown>,
+      config?: never,
+    ) => originalTransaction(async (tx) => {
+      const originalExecute = tx.execute.bind(tx);
+      (tx as { execute: unknown }).execute = async (query: { queryChunks?: unknown[] }) => {
+        const result = await originalExecute(query as never);
+        if (!injected && query.queryChunks?.includes(slugLock)) {
+          injected = true;
+          await db.insert(companySkills).values({
             companyId,
             key: companyKey,
             slug: "race-slug",
@@ -222,11 +222,12 @@ describeEmbeddedPostgres("company skill import key namespace", () => {
             compatibility: "compatible",
             fileInventory: [{ path: "SKILL.md", kind: "skill" }],
             metadata: { sourceKind: "local_path" },
-          }).then(() => originalThen(onFulfilled, onRejected));
-        return query;
+          });
+        }
+        return result;
       };
-      return builder;
-    }) as never);
+      return run(tx as never);
+    }, config)) as never);
 
     try {
       const result = await companySkillService(db).importFromSource(companyId, loserDir);
@@ -234,7 +235,7 @@ describeEmbeddedPostgres("company skill import key namespace", () => {
       expect(result.imported[0]?.key).toMatch(/^local\/[0-9a-f]{10}\/race-slug$/);
       expect(result.imported[0]?.sourceLocator).toBe(loserDir);
     } finally {
-      insertSpy.mockRestore();
+      transactionSpy.mockRestore();
     }
 
     const winnerRows = await db.select().from(companySkills).where(eq(companySkills.sourceLocator, winnerDir));
