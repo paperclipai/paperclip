@@ -9,7 +9,7 @@ import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { agents, agentWakeupRequests, chatActions, companies, environmentLeases, heartbeatRuns, issueRecoveryActions,
   issues, nativeRunFinalizations, projects, type Db } from "@paperclipai/db";
 import { HEARTBEAT_RUN_STATUSES, readProviderFailure, type TaskInterruptionPresentation } from "@paperclipai/shared";
-import { captureTaskInterruptionFailure } from "../sentry.js";
+import { reportTaskInterruptionFailure } from "../error-reporter.js";
 import { isAiAuthenticationActionRequired, isAiAuthenticationBlocked, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks, describeClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
@@ -792,7 +792,7 @@ async function emitTaskInterruptionFailures(params: {
         .where(and(eq(agents.companyId, companyId), inArray(agents.id, missingAgentIds)))).map(row => [row.id, row.adapterType]))
     : null;
   for (const { issueId, run, runStatus, intentId } of sentryFailures) {
-    captureTaskInterruptionFailure({ companyId, taskId: issueId, agentId: run.agentId!,
+    reportTaskInterruptionFailure({ companyId, taskId: issueId, agentId: run.agentId!,
       runId: run.id, runStatus, intentId, runErrorCode: run.errorCode ?? null,
       agentAdapter: agentMap.get(run.agentId!)?.adapterType ?? extraAdapters?.get(run.agentId!) ?? "unknown" });
   }

@@ -207,16 +207,16 @@ motion tokens. Keep page padding stable while the navigation moves, and honor
 reduced-motion preferences.
 
 Mobile task conversations size their shell to the visible viewport, with one
-message scroller and a normal flex footer for the composer. Navigation stays at
-the layout viewport bottom, behind the keyboard.
+full-height message scroller and constant bottom padding for the resting
+composer and navigation. Navigation stays at the layout viewport bottom, behind
+the keyboard.
 
-A task conversation is the one exception to stable page padding. Its message
-scroller drives the navigation, measured from the latest message. Reading back
-through the thread slides the composer and the navigation away together, and
-the thread takes the freed height. The chrome hides only after the reader is
-farther back than that freed height, so hiding never snaps the thread to the
-latest message. Moving back toward the latest message, or reaching it, brings
-both back. An open keyboard always keeps the composer on screen.
+The message scroller drives both bars, measured from the latest message. The
+composer overlays the bottom of the thread above the navigation so reading back
+through the thread slides both bars away together on the compositor without
+resizing the scroller or shifting the reading position. Moving back toward the
+latest message, or reaching it, brings both back with zero layout jump. An open
+keyboard keeps the composer in flow above the keyboard.
 
 Cold task opens reveal the instruction and recent conversation independently of
 recovery, related metadata, and historical run activity. Saved document cards,

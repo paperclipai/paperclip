@@ -148,16 +148,15 @@ export function SidebarAccountMenu({
   const hasPluginFooterAction = !footerActionError && footerActionSlots.length > 0;
   const hasPluginAccountMenuAction = !accountMenuActionError && accountMenuActionSlots.length > 0;
   const hasPluginHeaderMeta = !headerMetaError && headerMetaSlots.length > 0;
-  // Self-hosted invites need the `users:invite` grant. Offer the shortcut only
-  // to boards with role-default access (company owner/admin/operator,
-  // instance admins, local boards). The server checks the actual grants.
-  const canInviteMembers = useCanInviteCompanyMembers(!isCloud);
-  const inviteHref = !isCloud && canInviteMembers ? INVITES_PATH : null;
-  const showInvite =
+  // Invites need the `users:invite` grant. Skip the access check and hide the
+  // shortcut when the hosting operator hides either Members or Invites.
+  const inviteSurfaceVisible =
     hiddenSettingsLoaded &&
-    inviteHref !== null &&
     !hidesCompanyPage(hiddenSettings, "company.members") &&
     !hidesCompanyPage(hiddenSettings, "company.invites");
+  const canInviteMembers = useCanInviteCompanyMembers(inviteSurfaceVisible);
+  const inviteHref = canInviteMembers ? INVITES_PATH : null;
+  const showInvite = inviteSurfaceVisible && inviteHref !== null;
   const showStandaloneInvite = !hasPluginAccountMenuAction && showInvite;
   const [internalOpen, setInternalOpen] = useState(false);
   const { isMobile, setSidebarOpen } = useSidebar();
