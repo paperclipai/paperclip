@@ -17,7 +17,6 @@ import { sessionCodec as acpxSessionCodec } from "@paperclipai/adapter-utils/acp
 import { PAPERCLIP_RUNTIME_MCP_NAMES } from "../services/heartbeat/mcp-server-names.js";
 
 describe("adapter session codecs", () => {
-<<<<<<< HEAD
   it.each([claudeSessionCodec.serialize, claudeSessionCodec.deserialize])("keeps only normalized Claude remote identity and valid conversation references", transform => {
     const params = {
       sessionId: "11111111-1111-4111-8111-111111111111",
