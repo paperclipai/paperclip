@@ -2,9 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { ChildProcess, execFileSync } from "node:child_process";
+import { ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { startLocalBrowserLogin } from "./local-ai-browser-login.js";
+import { PYTHON_PTY_BRIDGE, startLocalBrowserLogin } from "./local-ai-browser-login.js";
 import { resolveCodexCommand } from "../vendor/paperclip-runner/index.js";
 
 vi.mock("../vendor/paperclip-runner/index.js", () => ({
@@ -59,6 +59,75 @@ function resolveFixtureCodexCommand(home: string): string {
   if (typeof result.command !== "string") throw new Error("Fixture resolver returned no executable");
   return result.command;
 }
+
+function findPython3(): string {
+  for (const candidate of ["python3", "python"]) {
+    const probe = spawnSync(
+      candidate,
+      ["-c", "import sys; raise SystemExit(0 if sys.version_info[0] == 3 else 1)"],
+      { encoding: "utf8", timeout: 5000 },
+    );
+    if (!probe.error && probe.status === 0) return candidate;
+  }
+  throw new Error("Python 3 executable is required to test PYTHON_PTY_BRIDGE");
+}
+
+function runBridgeWithWaitStatus(python3Executable: string, waitStatus: number) {
+  const harness = [
+    "import json, sys, types",
+    "import os as real_os",
+    "bridge = sys.argv[1]",
+    "status = int(sys.argv[2])",
+    "wifexited = getattr(real_os, 'WIFEXITED', lambda s: (s & 0x7f) == 0)",
+    "wexitstatus = getattr(real_os, 'WEXITSTATUS', lambda s: (s >> 8) & 0xff)",
+    "wifsignaled = getattr(real_os, 'WIFSIGNALED', lambda s: (s & 0x7f) not in (0, 0x7f))",
+    "wtermsig = getattr(real_os, 'WTERMSIG', lambda s: s & 0x7f)",
+    "fake_os = types.SimpleNamespace(",
+    "    environ=real_os.environ,",
+    "    execvpe=lambda *args: None,",
+    "    killpg=lambda *args: None,",
+    "    kill=lambda *args: None,",
+    "    waitpid=lambda pid, opts: (pid, status),",
+    "    read=lambda fd, n: b'',",
+    "    write=lambda fd, data: len(data),",
+    "    WIFEXITED=wifexited,",
+    "    WEXITSTATUS=wexitstatus,",
+    "    WIFSIGNALED=wifsignaled,",
+    "    WTERMSIG=wtermsig,",
+    ")",
+    "fake_pty = types.SimpleNamespace(fork=lambda: (42, 99))",
+    "fake_select = types.SimpleNamespace(select=lambda r, w, e: ([99], [], []))",
+    "fake_signal = types.SimpleNamespace(SIG_BLOCK=0, SIG_UNBLOCK=1, SIGTERM=15, SIGKILL=9, pthread_sigmask=lambda *args: None, signal=lambda *args: None)",
+    "sys.modules['os'] = fake_os",
+    "sys.modules['pty'] = fake_pty",
+    "sys.modules['select'] = fake_select",
+    "sys.modules['signal'] = fake_signal",
+    "sys.argv = ['bridge', 'fake-command']",
+    "try:",
+    "    exec(compile(bridge, 'PYTHON_PTY_BRIDGE', 'exec'), {'__name__': '__main__'})",
+    "except SystemExit as exit_event:",
+    "    print(json.dumps({'exitCode': exit_event.code}))",
+  ].join("\n");
+  return spawnSync(python3Executable, ["-c", harness, PYTHON_PTY_BRIDGE, String(waitStatus)], {
+    encoding: "utf8",
+    timeout: 10000,
+  });
+}
+
+describe("PYTHON_PTY_BRIDGE Python 3.8 wait status compatibility", () => {
+  it.each([
+    ["clean exit 0", 0, 0],
+    ["non-zero exit 7", 7 << 8, 7],
+    ["signal termination SIGTERM", os.constants.signals.SIGTERM, -os.constants.signals.SIGTERM],
+    ["non-exited non-signaled status", 0x7f | (19 << 8), 1],
+  ])("maps %s without os.waitstatus_to_exitcode", (_label, waitStatus, expectedExitCode) => {
+    const result = runBridgeWithWaitStatus(findPython3(), waitStatus);
+    expect(result.error).toBeUndefined();
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout.trim())).toEqual({ exitCode: expectedExitCode });
+  });
+});
 
 describe("Windows browser subscription login", () => {
   it.each(["anthropic", "openai"] as const)("rejects %s sign-in immediately with supported-host guidance", (provider) => {
@@ -283,5 +352,33 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
     await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5000 });
     expect(JSON.stringify(login)).not.toContain("private-provider-error");
     expect(login.authorizationUrl).toBeUndefined();
+  });
+
+  it.each([
+    ["clean exit", "import sys; print('pty-ok'); sys.exit(0)", 0, "pty-ok"],
+    ["non-zero exit", "import sys; print('pty-fail'); sys.exit(7)", 7, "pty-fail"],
+  ])("runs real PTY bridge with os.waitstatus_to_exitcode removed (%s)", async (_label, childScript, expectedCode, expectedOutput) => {
+    const harness = [
+      "import os, sys",
+      "if hasattr(os, 'waitstatus_to_exitcode'):",
+      "    delattr(os, 'waitstatus_to_exitcode')",
+      "bridge = sys.argv[1]",
+      "sys.argv = ['bridge', sys.executable, '-c', sys.argv[2]]",
+      "exec(compile(bridge, 'PYTHON_PTY_BRIDGE', 'exec'), {'__name__': '__main__'})",
+    ].join("\n");
+    const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const child = spawn(findPython3(), ["-u", "-c", harness, PYTHON_PTY_BRIDGE, childScript], {
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
+      child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+      child.once("error", reject);
+      child.once("close", (code) => resolve({ code, stdout, stderr }));
+    });
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(expectedCode);
+    expect(result.stdout).toContain(expectedOutput);
   });
 });
