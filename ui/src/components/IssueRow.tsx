@@ -138,13 +138,13 @@ export function InboxArchiveButton({
       disabled={disabled}
       className={cn(
         "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-md text-xs font-medium text-muted-foreground transition-opacity hover:bg-accent hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100 disabled:pointer-events-none disabled:opacity-30",
-        iconOnly ? "size-7 sm:pointer-fine:opacity-0" : compact ? "h-5 px-2 py-0 opacity-0" : "px-2 py-1 opacity-0",
+        iconOnly ? "size-7 sm:pointer-fine:opacity-0" : cn("pointer-coarse:size-7 pointer-coarse:px-0 pointer-fine:opacity-0", compact ? "h-5 px-2 py-0" : "px-2 py-1"),
       )}
       aria-label={label}
       title={iconOnly ? label : undefined}
     >
       <Icon className="size-3.5" aria-hidden />
-      {iconOnly ? null : label}
+      {iconOnly ? null : <span className="pointer-coarse:hidden">{label}</span>}
     </button>
   );
 }
