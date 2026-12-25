@@ -1115,7 +1115,7 @@ export function CompanyImport() {
     queryFn: () => instanceSettingsApi.getExperimental(),
   });
   const runnerInstalled = availableAdapterTypes?.has("paperclip_runner") === true;
-  const nativeRunnerAvailable = runnerInstalled && experimentalSettings?.enableNativeRunner === true;
+  const nativeRunnerAvailable = runnerInstalled;
   const dotAvailable = runnerInstalled && experimentalSettings?.enableOpenAiDot === true;
   const museAvailable = nativeRunnerAvailable && experimentalSettings?.enableMuse === true;
   const cloud = Boolean(useCloudInstance());

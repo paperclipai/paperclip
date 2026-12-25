@@ -37,6 +37,7 @@ export type {
   LinuxProcessStartOptions,
   NativeAcpxAgent,
   NativeAcpxPermissionMode,
+  NativeAzureFoundryTurnInput,
   NativeCodexApprovalPolicy,
   NativeExecutionInput,
   NativeExecutionInputV4,
@@ -129,6 +130,7 @@ export const admitToolInputSchema = runner.admitToolInputSchema;
 export const TOOL_INPUT_SCHEMA_MAX_BYTES = runner.TOOL_INPUT_SCHEMA_MAX_BYTES;
 export const canonicalToolInputSchema = runner.canonicalToolInputSchema;
 export const runnerLaunchPreparationDigest = runner.runnerLaunchPreparationDigest;
+export const validatePreparedRunnerLaunch = runner.validatePreparedRunnerLaunch;
 export const runnerLaunchRunDigest = runner.runnerLaunchRunDigest;
 export const inspectWarmRunTransition = runner.inspectWarmRunTransition;
 export const inspectStagedRunAttachment = runner.inspectStagedRunAttachment;
@@ -207,6 +209,8 @@ export const parseHarnessRuntimeRequestResolution =
   runner.parseHarnessRuntimeRequestResolution;
 export const parseNativeExecutionInput = runner.parseNativeExecutionInput;
 export const buildNativeModelEnvelope = runner.buildNativeModelEnvelope;
+export const NATIVE_EXECUTION_INPUT_SCHEMA_V6 = runner.NATIVE_EXECUTION_INPUT_SCHEMA_V6;
+export const NATIVE_MODEL_ENVELOPE_SCHEMA = runner.NATIVE_MODEL_ENVELOPE_SCHEMA;
 export const isProviderMode = runner.isProviderMode;
 export const codexUsageBaselineForNextRun = runner.codexUsageBaselineForNextRun;
 export const parseNativeRuntimeContext = runner.parseNativeRuntimeContext;
@@ -292,3 +296,4 @@ export const parseNativeCursorCloudConfig = runner.parseNativeCursorCloudConfig;
 export const archiveCursorCloudSessionCheckpoint = runner.archiveCursorCloudSessionCheckpoint;
 export const materializeNativeRuntimeSkills = runner.materializeNativeRuntimeSkills;
 export const remoteSkillNameFormatter = runner.remoteSkillNameFormatter;
+export const withInteractiveDecisionViewRequestHumanInput = runner.withInteractiveDecisionViewRequestHumanInput;

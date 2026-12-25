@@ -68,6 +68,7 @@ export function orderProgramsLpt(programs = PROGRAMS) {
 }
 
 export const SANDBOX_PROVIDERS = [
+  "packages/plugins/sandbox-providers/azure-foundry",
   "packages/plugins/sandbox-providers/boxd",
   "packages/plugins/sandbox-providers/cloudflare",
   "packages/plugins/sandbox-providers/cloudflare/bridge-template",

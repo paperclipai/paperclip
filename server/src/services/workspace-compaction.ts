@@ -1,7 +1,7 @@
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { serverGit } from "./server-git.js";
 
 // Directory names that hold regenerable output: installed dependencies, build
 // output, and tool caches. Compaction removes a directory only when its name is
@@ -41,32 +41,47 @@ const MAX_WALK_DEPTH = 12;
 // Git process cannot hold the reaper.
 const GIT_READ_TIMEOUT_MS = 60_000;
 
+const HARDENED_GIT_READ_FLAGS = [
+  "-c", "core.fsmonitor=false",
+  "-c", "core.hooksPath=/dev/null",
+  "-c", "protocol.file.allow=never",
+  "-c", "core.sshCommand=false",
+  "-c", "credential.helper=",
+  "-c", "safe.bareRepository=explicit",
+] as const;
+
 async function runGitRead(
   worktreePath: string,
   args: string[],
   options: { signal?: AbortSignal; input?: string; okExitCodes?: number[] } = {},
 ) {
-  return await new Promise<string>((resolve, reject) => {
-    const child = execFile(
-      "git",
-      ["-C", worktreePath, ...args],
-      { cwd: worktreePath, timeout: GIT_READ_TIMEOUT_MS, signal: options.signal, maxBuffer: 16 * 1024 * 1024 },
-      (error, stdout) => {
-        const exitCode = (error as { code?: unknown } | null)?.code;
-        if (!error || (typeof exitCode === "number" && options.okExitCodes?.includes(exitCode))) {
-          resolve(stdout);
-          return;
-        }
-        reject(error);
+  try {
+    const result = await serverGit(
+      ["-C", worktreePath, ...HARDENED_GIT_READ_FLAGS, ...args],
+      {
+        cwd: worktreePath,
+        timeout: GIT_READ_TIMEOUT_MS,
+        signal: options.signal,
+        maxBuffer: 16 * 1024 * 1024,
+        input: options.input,
+        env: {
+          ...process.env,
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_TERMINAL_PROMPT: "0",
+          GIT_NO_LAZY_FETCH: "1",
+        },
       },
     );
-    // Git can exit before it reads stdin (or never reads it). A write to the
-    // closed pipe then fails with EPIPE; the exit status above already reports
-    // any real failure, so the stream error is not a second outcome.
-    child.stdin?.on("error", () => {});
-    if (options.input === undefined) child.stdin?.end();
-    else child.stdin?.end(options.input);
-  });
+    return result.stdout;
+  } catch (error) {
+    const exitCode = (error as { code?: unknown; stdout?: unknown } | null)?.code;
+    if (typeof exitCode === "number" && options.okExitCodes?.includes(exitCode)) {
+      const stdout = (error as { stdout?: unknown }).stdout;
+      return typeof stdout === "string" ? stdout : "";
+    }
+    throw error;
+  }
 }
 
 function splitNul(output: string) {
@@ -118,8 +133,16 @@ async function filterRemovableCandidates(worktreePath: string, candidates: strin
 // points at the main repository. A main checkout has a `.git` directory, and
 // compaction never touches one.
 export async function isLinkedGitWorktree(worktreePath: string) {
-  const stat = await fs.lstat(path.join(worktreePath, ".git")).catch(() => null);
-  return stat?.isFile() === true;
+  const gitFilePath = path.join(worktreePath, ".git");
+  const stat = await fs.lstat(gitFilePath).catch(() => null);
+  if (stat?.isFile() !== true || stat.size > 4096) return false;
+  const content = await fs.readFile(gitFilePath, "utf8").catch(() => null);
+  if (!content) return false;
+  const match = /^gitdir:\s*([^\r\n\0]+)\s*$/.exec(content.trim());
+  if (!match?.[1]) return false;
+  const targetDir = path.resolve(worktreePath, match[1].trim());
+  const targetStat = await fs.stat(targetDir).catch(() => null);
+  return targetStat?.isDirectory() === true;
 }
 
 // Lists the regenerable directories in a worktree, as paths relative to the

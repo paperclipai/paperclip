@@ -17,9 +17,23 @@ export async function importAgentEnvironmentSkills(db: Db, agent: { companyId: s
   await environmentSkillConfig(db, agent.companyId, environment, {});
 }
 
+export async function importAgentEnvironmentSkillsBestEffort(
+  db: Db,
+  agent: { id: string; companyId: string; defaultEnvironmentId: string | null },
+  context = "agent setup",
+): Promise<void> {
+  try {
+    await importAgentEnvironmentSkills(db, agent);
+  } catch (err) {
+    logger.warn(
+      { err, agentId: agent.id, companyId: agent.companyId },
+      `Could not import environment skills during ${context}`,
+    );
+  }
+}
+
 export function importAgentEnvironmentSkillsInBackground(db: Db, agent: { id: string; companyId: string; defaultEnvironmentId: string | null }) {
-  void trackIdleWork(importAgentEnvironmentSkills(db, agent)).catch(err =>
-    logger.warn({ err, agentId: agent.id, companyId: agent.companyId }, "Could not import environment skills during agent setup"));
+  void trackIdleWork(importAgentEnvironmentSkillsBestEffort(db, agent, "agent setup"));
 }
 
 /** Environment capabilities join the normal authorized, versioned skill selection. */

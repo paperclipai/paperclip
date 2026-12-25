@@ -6,12 +6,30 @@ import { resolveProviderApiPlacement } from "./provider-api-placement.js";
 import { evaluateExecutionAllowlist } from "../execution-allowlist.js";
 
 const placement = { kind: "provider_api", provider: "cursor_cloud", controller: "paperclip" };
+const foundryPlacement = { kind: "provider_api", provider: "azure_foundry", controller: "paperclip" };
+const foundryConnectionId = "00000000-0000-4000-8000-000000000099";
 const agent = { adapterType: "paperclip_runner", adapterConfig: {
   provider: "cursor_cloud", model: "caller-model", repoUrl: "https://github.com/example/qualification",
 } };
-function execution(provider: "cursor_cloud" | "codex") {
+const foundryAgent = { adapterType: "paperclip_runner", adapterConfig: {
+  provider: "azure_foundry", connectionId: foundryConnectionId, foundryAgentName: "pc-langgraph-architect",
+  foundryProtocol: "responses", enablePaperclipMcp: true,
+} };
+function execution(provider: "cursor_cloud" | "azure_foundry" | "codex") {
   return buildNativeExecutionInput({ companyId: randomUUID(), agentId: randomUUID(), runId: randomUUID(), provider,
-    model: "caller-model", ...(provider === "cursor_cloud" ? { cursorCloud: { schema: "paperclip.cursor-cloud.config.v1" as const, repos: [{ url: "https://github.com/example/qualification" }] } } : {}),
+    model: provider === "azure_foundry" ? null : "caller-model",
+    ...(provider === "cursor_cloud" ? { cursorCloud: { schema: "paperclip.cursor-cloud.config.v1" as const, repos: [{ url: "https://github.com/example/qualification" }] } } : {}),
+    ...(provider === "azure_foundry" ? {
+      azureFoundryProfile: {
+        profileId: `${foundryConnectionId}:pc-langgraph-architect`,
+        connectionId: foundryConnectionId,
+        projectEndpoint: "https://pcfoundry.services.ai.azure.com/api/projects/paperclip-e2e",
+        agentName: "pc-langgraph-architect",
+        protocol: "responses" as const,
+        enablePaperclipMcp: true,
+      },
+      maxEstimatedSessionCostUsd: 25,
+    } : {}),
     issue: { id: randomUUID(), identifier: "API-1", title: "Bound task", description: null, workMode: "standard" },
     taskPrompt: "Complete the task", normalizedSessionId: randomUUID(),
     workspace: { id: randomUUID(), cwd: "/private/controller", repoUrl: null, repoRef: null, branchName: null },
@@ -52,5 +70,38 @@ describe("provider API controller placement", () => {
     expect(resolveProviderApiPlacement({ agent, run: { ...run, driverKind: null, runnerProfileJson: { nativeExecutionInput } } })).toEqual(placement);
     expect(() => resolveProviderApiPlacement({ agent, run: { ...run, runnerProfileJson: { ...run.runnerProfileJson, backend: "codex_app_server" } } })).toThrow("binding_mismatch");
     expect(() => resolveProviderApiPlacement({ agent, run: { ...run, driverKind: "codex_app_server" } })).toThrow("binding_mismatch");
+  });
+
+  it("derives and restores Microsoft Foundry API placement while refusing host authority overrides", () => {
+    expect(resolveProviderApiPlacement({ agent: foundryAgent })).toEqual(foundryPlacement);
+    // Regression: configs saved by earlier normalizePaperclipRunnerAdapterConfig versions carry codexPermissionMode: "never".
+    expect(resolveProviderApiPlacement({
+      agent: { ...foundryAgent, adapterConfig: { ...foundryAgent.adapterConfig, codexPermissionMode: "never", lifecycleMode: "per_turn" } },
+    })).toEqual(foundryPlacement);
+    expect(() => resolveProviderApiPlacement({
+      agent: { ...foundryAgent, adapterConfig: { ...foundryAgent.adapterConfig, codexPermissionMode: "on-request" } },
+    })).toThrow();
+    for (const key of ["command", "extraArgs", "cwd", "workspaceStrategy", "workspaceRuntime", "executionPlacement", "providerApiPlacement", "controllerPlacement", "apiOnly"]) {
+      expect(() => resolveProviderApiPlacement({
+        agent: { ...foundryAgent, adapterConfig: { ...foundryAgent.adapterConfig, [key]: key === "extraArgs" ? ["--execute"] : "injected" } },
+      })).toThrow();
+    }
+    for (const patch of [{ foundryAgentName: "" }, { env: { NODE_OPTIONS: "--require=untrusted" } }, { homeMode: "preconfigured" }, { lifecycleMode: "warm" }]) {
+      expect(() => resolveProviderApiPlacement({
+        agent: { ...foundryAgent, adapterConfig: { ...foundryAgent.adapterConfig, ...patch } },
+      })).toThrow();
+    }
+    const nativeExecutionInput = execution("azure_foundry");
+    const run = {
+      runtimeMode: "native",
+      driverKind: "azure_foundry_agent_api",
+      runnerProfileJson: { backend: "azure_foundry_agent_api", executionPlacement: foundryPlacement, nativeExecutionInput },
+    };
+    expect(resolveProviderApiPlacement({ agent: { adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } }, run })).toEqual(foundryPlacement);
+    expect(() => resolveProviderApiPlacement({ agent: foundryAgent, run: { ...run, driverKind: "cursor_cloud_api" } })).toThrow("binding_mismatch");
+    expect(() => resolveProviderApiPlacement({
+      agent: foundryAgent,
+      run: { ...run, runnerProfileJson: { ...run.runnerProfileJson, executionPlacement: placement } },
+    })).toThrow("binding_mismatch");
   });
 });

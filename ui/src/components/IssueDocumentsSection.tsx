@@ -45,7 +45,6 @@ import {
 import { Check, Copy, Diff, Download, FilePenLine, FileText, Lock, MoreHorizontal, Plus, Trash2, Unlock, X } from "lucide-react";
 import { DocumentDiffModal } from "./DocumentDiffModal";
 import { DocumentFrameHeader, type DocumentFrameHeaderRevisionActor } from "./DocumentFrameHeader";
-import { SourceTrustBadge } from "./SourceTrustBadge";
 import { Badge } from "@/components/ui/badge";
 
 type DraftState = {
@@ -1266,7 +1265,6 @@ function AccountIssueDocumentsSection({
                 documentKey={doc.key}
                 folded={isFolded}
                 onToggleFolded={() => toggleFoldedDocument(doc.key)}
-                sourceTrustSlot={<SourceTrustBadge sourceTrust={doc.sourceTrust} artifactLabel="document" />}
                 revisionMenu={{
                   open: revisionMenuOpenKey === doc.key,
                   onOpenChange: (open) => setRevisionMenuOpenKey(open ? doc.key : null),

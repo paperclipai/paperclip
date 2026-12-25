@@ -226,13 +226,19 @@ export function getAssignedMcpGateway(db: Db): ToolGatewayService {
 }
 
 /** No configured gateway means no authorized connection tools or instructions. */
-export async function resolveAssignedConnectionInstructionsForRun(db: Db, binding: { companyId: string; agentId: string; runId: string }) {
+export async function resolveAssignedConnectionInstructionsForRun(
+  db: Db,
+  binding: { companyId: string; agentId: string; runId: string; prewarmContext?: { responsibleUserId: string | null } },
+) {
   const gateway = assignedMcpGateways.get(db);
   return gateway ? gateway.resolveConnectionInstructionsForRun(binding) : null;
 }
 
 /** MCP Skills: approved skills of the agent's usable connections; none without a configured gateway. */
-export async function resolveMcpConnectionSkillsForRun(db: Db, binding: { companyId: string; agentId: string; runId: string }) {
+export async function resolveMcpConnectionSkillsForRun(
+  db: Db,
+  binding: { companyId: string; agentId: string; runId: string; prewarmContext?: { responsibleUserId: string | null } },
+) {
   const gateway = assignedMcpGateways.get(db);
   return gateway ? gateway.resolveConnectionSkillsForRun(binding) : null;
 }
@@ -366,12 +372,28 @@ export function formatAssignedToolGatewayError(error: unknown): unknown {
     return error;
   }
   const code = /[_.-]/.test(error.reasonCode) ? error.reasonCode : `gateway_${error.reasonCode}`;
-  if (error.message === code || error.message.startsWith(`${code}:`)) {
+  const instructions =
+    error.reasonCode === "approval_required" &&
+    error.details &&
+    typeof error.details === "object" &&
+    typeof (error.details as Record<string, unknown>).instructions === "string"
+      ? ((error.details as Record<string, unknown>).instructions as string).trim()
+      : "";
+  const baseMessage =
+    error.message === code || error.message.startsWith(`${code}:`)
+      ? error.message
+      : `${code}: ${error.message}`;
+  const trimmedBase = baseMessage.trimEnd();
+  const nextMessage =
+    instructions.length > 0 && !trimmedBase.includes(instructions)
+      ? `${/[.!?]$/.test(trimmedBase) ? trimmedBase : `${trimmedBase}.`} ${instructions}`
+      : baseMessage;
+  if (nextMessage === error.message) {
     return error;
   }
   const formatted = new ToolGatewayHttpError(
     error.status,
-    `${code}: ${error.message}`,
+    nextMessage,
     error.reasonCode,
     error.details,
   );

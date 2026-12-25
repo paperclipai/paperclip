@@ -33,6 +33,7 @@ export const TELEGRAM_POLLING_OFFSET_KEY = "telegram:polling-offset";
 const TELEGRAM_POLLING_LONG_POLL_TIMEOUT_SECONDS = 25;
 const TELEGRAM_POLLING_REQUEST_TIMEOUT_MS = 35_000;
 const TELEGRAM_POLLING_MAX_BACKOFF_MS = 30_000;
+const TELEGRAM_POLLING_MAX_RETRY_AFTER_MS = 2_147_000_000;
 const TELEGRAM_POLLING_INITIAL_BACKOFF_MS = 1_000;
 const TELEGRAM_POLLING_MAX_UPDATE_RETRIES = 5;
 
@@ -184,7 +185,8 @@ export class TelegramPollingLoop {
   }
 
   private async run(signal: AbortSignal): Promise<void> {
-    let offset = await this.loadOffset().catch(() => undefined);
+    let offset: number | undefined;
+    let offsetLoaded = false;
     let failureStreak = 0;
     let lastFailedUpdateId: number | null = null;
     let sameUpdateFailureCount = 0;
@@ -193,6 +195,12 @@ export class TelegramPollingLoop {
       try {
         const owned = await this.assertOwned();
         if (!owned || signal.aborted) return;
+
+        if (!offsetLoaded) {
+          offset = await this.loadOffset();
+          offsetLoaded = true;
+          if (signal.aborted) return;
+        }
 
         const requestTimeoutMs = Math.max(
           TELEGRAM_POLLING_REQUEST_TIMEOUT_MS,
@@ -249,7 +257,10 @@ export class TelegramPollingLoop {
             typeof body.parameters?.retry_after === "number" &&
             Number.isFinite(body.parameters.retry_after) &&
             body.parameters.retry_after > 0
-              ? body.parameters.retry_after * 1_000
+              ? Math.min(
+                  TELEGRAM_POLLING_MAX_RETRY_AFTER_MS,
+                  body.parameters.retry_after * 1_000,
+                )
               : Math.min(
                   TELEGRAM_POLLING_MAX_BACKOFF_MS,
                   TELEGRAM_POLLING_INITIAL_BACKOFF_MS * 2 ** (failureStreak - 1),
@@ -258,7 +269,6 @@ export class TelegramPollingLoop {
           continue;
         }
 
-        failureStreak = 0;
         const rawUpdates = Array.isArray(body.result) ? body.result : [];
         const validUpdates: TelegramPolledUpdate[] = [];
         for (const candidate of rawUpdates) {
@@ -325,6 +335,7 @@ export class TelegramPollingLoop {
               await this.saveOffset(nextOffset);
               lastFailedUpdateId = null;
               sameUpdateFailureCount = 0;
+              failureStreak = 0;
               continue;
             }
             batchFailed = true;
@@ -332,6 +343,7 @@ export class TelegramPollingLoop {
           }
           lastFailedUpdateId = null;
           sameUpdateFailureCount = 0;
+          failureStreak = 0;
           const nextOffset = batchMaxUpdateId + 1;
           offset = nextOffset;
           await this.saveOffset(nextOffset);
@@ -345,6 +357,8 @@ export class TelegramPollingLoop {
             ),
             signal,
           );
+        } else {
+          failureStreak = 0;
         }
       } catch (error) {
         if (signal.aborted) return;
@@ -504,7 +518,7 @@ export async function handleTelegramPollingFatalError(
   const message =
     input.status === 401
       ? "Telegram rejected the bot token during long-polling. Reconnect this bot with a valid BotFather token."
-      : `Telegram long-polling failed (${input.status}): ${input.description}. Reconnect this bot in Settings.`;
+      : `Telegram long-polling failed (${input.status}): ${redactSensitiveText(input.description)}. Reconnect this bot in Settings.`;
   const shouldInvalidate = await db.transaction(async (tx) => {
     const endpoint = await input.runtimeCallbackEndpoint(
       tx,

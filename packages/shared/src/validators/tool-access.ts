@@ -42,6 +42,11 @@ import {
 } from "../mcp-remote-headers.js";
 import { jsonSchemaSchema } from "./json-schema.js";
 import { objectWithoutDefaults } from "./partial.js";
+import {
+  CONNECTION_GRANT_KINDS,
+  CONNECTION_GRANT_MEMBER_SUBJECT_TYPES,
+  TOOL_CONNECTION_INSTALL_TARGET_TYPES,
+} from "../types/tool-access.js";
 
 export const toolApplicationTypeSchema = z.enum(TOOL_APPLICATION_TYPES);
 export const toolApplicationStatusSchema = z.enum(TOOL_APPLICATION_STATUSES);
@@ -70,7 +75,8 @@ export const vercelConnectGrantSummarySchema = z.object({
   expiresAt: z.string().datetime({ offset: true }).optional(),
   lastVerifiedAt: z.string().datetime({ offset: true }).optional(),
 }).strict();
-export const connectionGrantKindSchema = z.enum(["organization", "user", "agent"]);
+export const connectionGrantKindSchema = z.enum(CONNECTION_GRANT_KINDS);
+export const connectionGrantMemberSubjectTypeSchema = z.enum(CONNECTION_GRANT_MEMBER_SUBJECT_TYPES);
 export const connectionGrantStatusSchema = z.enum(["active", "revoked", "expired", "needs_reauthorization"]);
 export const createConnectionGrantDelegationSchema = z.object({
   agentId: z.string().guid(),
@@ -83,7 +89,7 @@ export const replaceDedicatedAccountAgentsSchema = z.object({
 export type ReplaceDedicatedAccountAgents = z.infer<typeof replaceDedicatedAccountAgentsSchema>;
 export const toolConnectionCredentialPolicySchema = z.enum(["shared", "per_user", "per_user_with_fallback", "per_agent"]);
 export const toolConnectionStatusSchema = z.enum(["draft", "active", "disabled", "archived"]);
-export const toolConnectionInstallTargetTypeSchema = z.enum(["company", "agent"]);
+export const toolConnectionInstallTargetTypeSchema = z.enum(TOOL_CONNECTION_INSTALL_TARGET_TYPES);
 export const toolCredentialPlacementSchema = z.enum(["header", "env", "url"]);
 export const toolConnectionKindSchema = z.enum(TOOL_CONNECTION_KINDS);
 export const toolConnectionHealthStatusSchema = z.enum(TOOL_CONNECTION_HEALTH_STATUSES);
@@ -154,13 +160,30 @@ export const toolCredentialSecretRefSchema = z.object({
 
 /** The account's display name and provider id are all a caller may set. Paperclip writes everything else. */
 export const createConnectionInstallationSchema = z.object({
+  kind: z.enum(["organization", "team"]).optional(),
+  subjectTeamId: z.string().guid().optional().nullable(),
   providerTenant: z.object({
     name: z.string().trim().min(1).max(200).optional(),
     externalId: z.string().trim().min(1).max(400).optional(),
   }).strict().optional(),
   credentialSecretRefs: z.array(toolCredentialSecretRefSchema).max(50).optional(),
   isDefault: z.boolean().optional(),
-}).strict();
+}).strict().superRefine((value, ctx) => {
+  if (value.kind === "team" && !value.subjectTeamId) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["subjectTeamId"],
+      message: "Team connection grants require subjectTeamId",
+    });
+  }
+  if (value.kind !== "team" && value.subjectTeamId) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["subjectTeamId"],
+      message: "subjectTeamId is only allowed when kind is 'team'",
+    });
+  }
+});
 
 export const mcpConnectionCredentialRefSchema = z.object({
   name: z.string().trim().min(1).max(120),
@@ -238,6 +261,7 @@ export const connectionGrantSchema = z.object({
   kind: connectionGrantKindSchema,
   subjectUserId: z.string().nullable(),
   subjectAgentId: z.string().guid().nullable().optional(),
+  subjectTeamId: z.string().guid().nullable().optional(),
   providerTenant: z.object({
     name: z.string().trim().min(1).max(200).optional(),
     externalId: z.string().trim().min(1).max(400).optional(),
@@ -285,11 +309,12 @@ export const connectionGrantSchema = z.object({
   createdAt: z.coerce.date(),
   updatedAt: z.coerce.date(),
 }).superRefine((grant, ctx) => {
-  const validSubject = (grant.kind === "user" && Boolean(grant.subjectUserId) && !grant.subjectAgentId)
-    || (grant.kind === "agent" && Boolean(grant.subjectAgentId) && !grant.subjectUserId)
-    || (grant.kind === "organization" && !grant.subjectUserId && !grant.subjectAgentId);
+  const validSubject = (grant.kind === "user" && Boolean(grant.subjectUserId) && !grant.subjectAgentId && !grant.subjectTeamId)
+    || (grant.kind === "agent" && Boolean(grant.subjectAgentId) && !grant.subjectUserId && !grant.subjectTeamId)
+    || (grant.kind === "team" && Boolean(grant.subjectTeamId) && !grant.subjectUserId && !grant.subjectAgentId)
+    || (grant.kind === "organization" && !grant.subjectUserId && !grant.subjectAgentId && !grant.subjectTeamId);
   if (!validSubject) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["kind"], message: "User and agent grants require exactly their matching subject; organization grants cannot have a subject" });
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["kind"], message: "User, agent, and team grants require exactly their matching subject; organization grants cannot have a subject" });
   }
   if (grant.externalCredential && grant.credentialSecretRefs.length > 0) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["credentialSecretRefs"], message: "External grants cannot also contain Paperclip secret references" });
@@ -311,9 +336,23 @@ export type PutToolConnectionInstalls = z.infer<typeof putToolConnectionInstalls
  * "empty list" as the mental model, so the wire format carries the emptiness and
  * the copy layer translates it.
  */
-export const replaceConnectionGrantMembersSchema = z.object({
-  memberUserIds: z.array(z.string().trim().min(1).max(500)).max(1000),
+export const connectionGrantMemberSpecSchema = z.object({
+  subjectType: z.enum(["user", "agent", "team"]),
+  subjectId: z.string().trim().min(1).max(500),
 }).strict();
+
+export const replaceConnectionGrantMembersSchema = z.object({
+  memberUserIds: z.array(z.string().trim().min(1).max(500)).max(1000).optional(),
+  members: z.array(connectionGrantMemberSpecSchema).max(1000).optional(),
+}).strict().superRefine((value, ctx) => {
+  if (value.memberUserIds === undefined && value.members === undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["memberUserIds"],
+      message: "Provide either memberUserIds or members",
+    });
+  }
+});
 
 export type ReplaceConnectionGrantMembersInput = z.infer<typeof replaceConnectionGrantMembersSchema>;
 

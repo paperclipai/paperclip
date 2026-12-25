@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { skillSourceRetryAt } from './skill-source-retry.js';
 import { and, asc, eq, inArray, isNotNull, isNull, lte, or, sql } from 'drizzle-orm';
 import { activityLog, agents, authUsers, heartbeatRuns, companies, companyMemberships, companySkillSources, companySkillSourceEntries,
-  projectSkillSources, projectWorkspaces, projects, type Db } from '@paperclipai/db';
+  projectSkillSources, projectWorkspaces, projects, teams, teamSkillSources, type Db } from '@paperclipai/db';
 import type { ProjectSkillRepository } from '@paperclipai/shared';
 import { authorizationService, type AuthorizationActor } from './authorization.js';
 import { skillSourceGitHubReader } from './skill-source-github-access.js';
@@ -268,7 +268,11 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
     const due = await db.select().from(companySkillSources).where(and(inArray(companySkillSources.companyId, ids),
       eq(companySkillSources.enabled, true), eq(companySkillSources.automaticUpdates, true), lte(companySkillSources.nextSyncAt, now),
       or(isNull(companySkillSources.leaseToken), lte(companySkillSources.leaseExpiresAt, now)),
-      or(eq(companySkillSources.accessScope, 'company'), sql`exists (select 1 from ${projectSkillSources} b where b.source_id = ${companySkillSources.id} and b.company_id = ${companySkillSources.companyId} and b.active)`)))
+      or(
+        eq(companySkillSources.accessScope, 'company'),
+        and(eq(companySkillSources.accessScope, 'projects'), sql`exists (select 1 from ${projectSkillSources} b where b.source_id = ${companySkillSources.id} and b.company_id = ${companySkillSources.companyId} and b.active)`),
+        and(eq(companySkillSources.accessScope, 'teams'), sql`exists (select 1 from ${teamSkillSources} tb inner join ${teams} t on t.id = tb.team_id and t.company_id = tb.company_id where tb.skill_source_id = ${companySkillSources.id} and tb.company_id = ${companySkillSources.companyId} and t.archived_at is null)`),
+      )))
       .orderBy(asc(companySkillSources.nextSyncAt)).limit(10);
     for (const entry of due) {
       if (shutdown.signal.aborted) break;

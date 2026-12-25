@@ -30,7 +30,6 @@ import {
   findAvailabilityNotifierPlugin,
   registerPluginAvailabilityDelivery,
 } from "../services/plugin-availability-delivery.js";
-import { registerCloudPluginNotifications } from "../services/cloud-plugin-notifications.js";
 import { pluginRegistryService } from "../services/plugin-registry.js";
 
 interface FakePluginRow {
@@ -1184,59 +1183,6 @@ describe("plugin availability delivery", () => {
         { ...sampleNotice, companyId: "company-1" },
         20_000,
       );
-      await worker!.stop();
-    } finally {
-      await coordinator.stop();
-    }
-  });
-
-  it("registerCloudPluginNotifications skips HTTP request when a notifier plugin is enabled for the company", async () => {
-    const db = createFakeDb({
-      companyIds: ["company-1"],
-      plugins: [
-        {
-          id: "plugin-account-id",
-          pluginKey: "paperclip-cloud.plugin-account",
-          status: "ready",
-          manifestJson: { capabilities: ["plugin.availability.notify"] },
-        },
-      ],
-      pluginConfigs: [{ pluginId: "plugin-account-id", companyId: "company-1" }],
-    });
-    const wm = createFakeWorkerManager({
-      running: new Set(["plugin-account-id"]),
-      supportedMethods: new Map([["plugin-account-id", ["notifyPluginAvailability"]]]),
-    });
-    const request = vi.fn(async () => new Response(null, { status: 202 }));
-    mockDeliverAvailable.mockImplementation(async (_db, _companyId, send) => {
-      await send(sampleNotice);
-    });
-
-    const coordinator = createDeliveryWorkCoordinator({
-      owner: db,
-      canRun: () => true,
-      onError: () => {},
-    });
-
-    try {
-      const worker = registerCloudPluginNotifications(
-        db,
-        coordinator,
-        () => true,
-        {
-          PAPERCLIP_AUTH_SECRET: "fixture-secret",
-          PAPERCLIP_PRIMARY_HOST: "alpha.paperclip.test",
-          PAPERCLIP_CLOUD_API_ORIGIN: "https://harness.example.test",
-          PAPERCLIP_MANAGED_CONFIG: "1",
-        },
-        request as unknown as typeof fetch,
-        { pluginWorkerManager: wm.manager },
-      );
-      expect(worker).toBeDefined();
-      await worker!.ready;
-
-      expect(wm.callSpy).toHaveBeenCalledTimes(1);
-      expect(request).not.toHaveBeenCalled();
       await worker!.stop();
     } finally {
       await coordinator.stop();

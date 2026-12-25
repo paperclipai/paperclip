@@ -49,6 +49,8 @@ import {
   encodeChannelBytes,
   decodeChannelBytes,
   hostCallRefusalErrorData,
+  oauthBrokerErrorData,
+  mcpBrokerErrorData,
 } from "@paperclipai/plugin-sdk";
 import type {
   JsonRpcId,
@@ -79,8 +81,23 @@ import { traceparentFromContextToken } from "../instrumentation.js";
 // Constants
 // ---------------------------------------------------------------------------
 
-/** Maximum grace period before retiring a worker whose read-only fast-response lookup hung past its timeout. */
+/** Maximum grace period before retiring a worker whose bounded lookup/trial RPC hung past its timeout. */
 const FAST_RESPONSE_ABANDON_RETIRE_GRACE_MS = 2_000;
+
+const BOUNDED_LOOKUP_RECOVERY_METHODS = new Set<HostToWorkerMethodName>([
+  "resolveFastResponseRuntime",
+  "getTrialInferenceStatus",
+  "resolveTrialInferenceCredentials",
+  "markTrialInferenceExhausted",
+  "notifyTrialAgentsMigrated",
+  "authorizeInspectionRead",
+  "authorizeInspectionLiveness",
+  "formatInspectionResponse",
+]);
+
+function isBoundedLookupRecoveryMethod(method: HostToWorkerMethodName): boolean {
+  return BOUNDED_LOOKUP_RECOVERY_METHODS.has(method);
+}
 
 /** Default timeout for RPC calls in milliseconds. */
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
@@ -318,6 +335,83 @@ const MAX_DUPLEX_ROUTE_TOMBSTONES = 4096;
  * rate-limits the record so a flood of dropped chunks writes at most one line
  * per window with a running count. */
 const EXECUTE_LOG_DROP_LOG_INTERVAL_MS = 1_000;
+
+/**
+ * Host→worker RPC methods whose parameters and responses carry live OAuth
+ * tokens, authorization codes, or single-use handoff/state secrets. Neither
+ * params, results, nor raw worker output may ever be logged in plaintext.
+ */
+export const SENSITIVE_PLUGIN_RPC_METHODS: ReadonlySet<string> = new Set([
+  "startBrokerAuthorization",
+  "startMcpOAuthRelaySession",
+  "claimBrokerCredentials",
+  "refreshBrokerCredentials",
+  "revokeBrokerToken",
+  "syncMcpClientMirror",
+  "syncMcpRevocationIndex",
+  "verifyMcpSubscriptionAuthority",
+  "resolveTrialInferenceCredentials",
+  "authorizeInspectionRead",
+  "authorizeInspectionLiveness",
+]);
+
+const MCP_BROKER_SENSITIVE_RPC_METHODS: ReadonlySet<string> = new Set([
+  "syncMcpClientMirror",
+  "syncMcpRevocationIndex",
+  "verifyMcpSubscriptionAuthority",
+]);
+
+const TRIAL_INFERENCE_SENSITIVE_RPC_METHODS: ReadonlySet<string> = new Set([
+  "resolveTrialInferenceCredentials",
+]);
+
+const INSPECTION_AUTHORITY_SENSITIVE_RPC_METHODS: ReadonlySet<string> = new Set([
+  "authorizeInspectionRead",
+  "authorizeInspectionLiveness",
+]);
+
+const SENSITIVE_RAW_LINE_PATTERN = /"(?:accessToken|refreshToken|apiKey|token|permit|code|state|returnState|redemptionId|session|claimId|deviceKey|proof)"\s*:/i;
+
+export function isSensitivePluginRpcMethod(method: string): boolean {
+  return SENSITIVE_PLUGIN_RPC_METHODS.has(method);
+}
+
+export function sanitizeSensitiveRpcError(
+  method: string,
+  error: { code: number; message: string; data?: unknown },
+): { code: number; message: string; data?: unknown } {
+  if (!isSensitivePluginRpcMethod(method)) return error;
+  if (TRIAL_INFERENCE_SENSITIVE_RPC_METHODS.has(method)) {
+    return {
+      code: error.code,
+      message: `Trial inference RPC "${method}" failed`,
+    };
+  }
+  if (INSPECTION_AUTHORITY_SENSITIVE_RPC_METHODS.has(method)) {
+    return {
+      code: error.code,
+      message: `Inspection authority RPC "${method}" failed`,
+    };
+  }
+  if (MCP_BROKER_SENSITIVE_RPC_METHODS.has(method)) {
+    const brokerData = mcpBrokerErrorData(error.data);
+    return {
+      code: error.code,
+      message: brokerData
+        ? `MCP broker RPC "${method}" failed (${brokerData.brokerErrorCode})`
+        : `MCP broker RPC "${method}" failed`,
+      ...(brokerData ? { data: brokerData } : {}),
+    };
+  }
+  const brokerData = oauthBrokerErrorData(error.data);
+  return {
+    code: error.code,
+    message: brokerData
+      ? `OAuth broker RPC "${method}" failed (${brokerData.brokerErrorCode})`
+      : `OAuth broker RPC "${method}" failed`,
+    ...(brokerData ? { data: brokerData } : {}),
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -1227,10 +1321,24 @@ export function createPluginWorkerHandle(
     try {
       message = parseMessage(line);
     } catch (err) {
+      const hasPendingSensitive = [...pendingRequests.values()].some((pending) =>
+        isSensitivePluginRpcMethod(pending.method),
+      );
+      const redactRaw = hasPendingSensitive || SENSITIVE_RAW_LINE_PATTERN.test(line);
       if (err instanceof JsonRpcParseError) {
-        log.warn({ rawLine: line.slice(0, 200) }, "unparsable message from worker");
+        log.warn(
+          redactRaw
+            ? { rawLineLength: line.length, redacted: true }
+            : { rawLine: line.slice(0, 200) },
+          "unparsable message from worker",
+        );
       } else {
-        log.warn({ err }, "error parsing worker message");
+        log.warn(
+          redactRaw
+            ? { errName: err instanceof Error ? err.name : typeof err, redacted: true }
+            : { err },
+          "error parsing worker message",
+        );
       }
       return;
     }
@@ -1368,6 +1476,19 @@ export function createPluginWorkerHandle(
 
     if (method === "onEvent" && isRecord(params.event)) {
       const companyId = readNonEmptyString(params.event.companyId);
+      return companyId ? { companyId } : null;
+    }
+
+    if (
+      (method === "authorizeInspectionRead" || method === "formatInspectionResponse")
+      && isRecord(params.query)
+    ) {
+      const companyId = readNonEmptyString(params.query.companyId);
+      return companyId ? { companyId } : null;
+    }
+
+    if (method === "authorizeInspectionLiveness" && isRecord(params.target)) {
+      const companyId = readNonEmptyString(params.target.companyId);
       return companyId ? { companyId } : null;
     }
 
@@ -3900,12 +4021,15 @@ export function createPluginWorkerHandle(
         );
         return;
       }
-      if (method === "resolveFastResponseRuntime" && timedOutFastResponseLookups.size > 0) {
+      if (isBoundedLookupRecoveryMethod(method) && timedOutFastResponseLookups.size > 0) {
         onWorkerSettled?.();
         reject(
           new JsonRpcCallError({
             code: PLUGIN_RPC_ERROR_CODES.TIMEOUT,
-            message: `Worker for "${pluginId}" has an unsettled timed-out fast-response lookup`,
+            message:
+              method === "resolveFastResponseRuntime"
+                ? `Worker for "${pluginId}" has an unsettled timed-out fast-response lookup`
+                : `Worker for "${pluginId}" has an unsettled timed-out "${method}" call`,
           }),
         );
         return;
@@ -3941,7 +4065,7 @@ export function createPluginWorkerHandle(
           calls.add(finish);
         }
         if (method === "environmentInspectLease") unsettledInspections.add(finish);
-        if (method === "resolveFastResponseRuntime") unsettledFastResponseLookups.add(finish);
+        if (isBoundedLookupRecoveryMethod(method)) unsettledFastResponseLookups.add(finish);
       }
       if (observeResult && startupContextId) {
         let processing: Promise<void> | undefined, finish!: () => void;
@@ -4003,7 +4127,7 @@ export function createPluginWorkerHandle(
             message: `RPC call "${method}" timed out after ${timeout}ms`,
           }),
         );
-        if (method === "resolveFastResponseRuntime" && unsettledCalls.has(id)) {
+        if (isBoundedLookupRecoveryMethod(method) && unsettledCalls.has(id)) {
           timedOutFastResponseLookups.add(id);
           const abandonGraceMs = Math.min(timeout, FAST_RESPONSE_ABANDON_RETIRE_GRACE_MS);
           abandonRetireTimer = setTimeout(() => {
@@ -4012,8 +4136,8 @@ export function createPluginWorkerHandle(
             readyToRetireFastResponseLookups.add(id);
             if (!maybeRetireAbandonedFastResponseWorker()) {
               log.warn(
-                { pluginId, requestId: id, timeoutMs: timeout, graceMs: abandonGraceMs },
-                "fast-response runtime lookup remained unsettled past grace period; deferring worker retirement until in-flight work settles",
+                { pluginId, method, requestId: id, timeoutMs: timeout, graceMs: abandonGraceMs },
+                "bounded plugin lookup remained unsettled past grace period; deferring worker retirement until in-flight work settles",
               );
             }
           }, abandonGraceMs);
@@ -4037,7 +4161,7 @@ export function createPluginWorkerHandle(
             }
             settle(resolve, response.result as HostToWorkerMethods[M][1]);
           } else if ("error" in response && response.error) {
-            settle(reject, new JsonRpcCallError(response.error));
+            settle(reject, new JsonRpcCallError(sanitizeSensitiveRpcError(method, response.error)));
           } else {
             settle(reject, new Error(`Unexpected response format for "${method}"`));
           }
@@ -4066,9 +4190,11 @@ export function createPluginWorkerHandle(
         clearExecuteRoute(invocation?.id);
         reject(
           new Error(
-            `Failed to send "${method}" to worker: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
+            isSensitivePluginRpcMethod(method)
+              ? `Failed to send "${method}" to worker`
+              : `Failed to send "${method}" to worker: ${
+                  err instanceof Error ? err.message : String(err)
+                }`,
           ),
         );
         maybeRetireAbandonedFastResponseWorker();

@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { beforeAll, afterAll, describe, expect, it, vi } from "vitest";
-import { createDb, agentWakeupRequests, authUsers, companyMemberships, connectionGrants, executionWorkspaces, heartbeatRuns, instanceUserRoles, issues, projectAccessMembers, projects, projectWorkspaces, resourceLifecycleEvents, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
+import { createDb, agents, agentWakeupRequests, authUsers, companyMemberships, connectionGrants, executionWorkspaces, heartbeatRuns, instanceUserRoles, issues, projectAccessMembers, projects, projectWorkspaces, resourceLifecycleEvents, runIdentityContexts, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { ghFetch } from "../services/github-fetch.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -480,10 +480,68 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     it("never lends project consent to low-trust foreground preparation", async () => {
       const f = await projectAuthorizationFixture();
       await f.service.set(f.input.companyId, f.project.id, "A", f.selected.id);
-      await db.update(issues).set({ sourceTrust: { preset: LOW_TRUST_REVIEW_PRESET, disposition: "quarantined", sourceIssueId: f.input.issueId } })
-        .where(eq(issues.id, f.input.issueId));
+      await db.update(agents).set({
+        permissions: {
+          trustPreset: LOW_TRUST_REVIEW_PRESET,
+          authorizationPolicy: {
+            trustPreset: LOW_TRUST_REVIEW_PRESET,
+            trustBoundary: {
+              mode: LOW_TRUST_REVIEW_PRESET,
+              companyId: f.input.companyId,
+              projectIds: [f.project.id],
+              allowedToolClasses: [],
+            },
+          },
+        },
+      }).where(eq(agents.id, f.input.agentId));
       vault.resolveUserSecretValue.mockClear();
+      await expect(f.service.resolve(f.request, { ...f.scope, workspaceId: f.workspace.id, operation: "prepare", runId: f.input.runId, agentId: f.input.agentId })).rejects.toThrow("low-trust");
       await expect(f.service.resolve(f.request, { ...f.scope, runId: f.input.runId, agentId: f.input.agentId })).rejects.toThrow("low-trust");
+      expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
+    });
+    it("allows controller-only foreground prepare for an in-boundary low-trust run while keeping non-prepare and out-of-boundary scopes denied", async () => {
+      const f = await projectAuthorizationFixture();
+      await db.update(agents).set({
+        permissions: {
+          trustPreset: LOW_TRUST_REVIEW_PRESET,
+          authorizationPolicy: {
+            trustPreset: LOW_TRUST_REVIEW_PRESET,
+            trustBoundary: {
+              mode: LOW_TRUST_REVIEW_PRESET,
+              companyId: f.input.companyId,
+              projectIds: [f.project.id],
+            },
+          },
+        },
+      }).where(eq(agents.id, f.input.agentId));
+      const baseScope = { ...f.scope, workspaceId: f.workspace.id, runId: f.input.runId, agentId: f.input.agentId };
+      expect(await f.service.resolve(f.request, { ...baseScope, operation: "prepare" })).toBe("test-token-A");
+      const [identityAfterPrepare] = await db.select({ github: runIdentityContexts.github })
+        .from(runIdentityContexts).where(eq(runIdentityContexts.runId, f.input.runId));
+      expect((identityAfterPrepare?.github as { status?: string } | null)?.status).not.toBe("available");
+
+      vault.resolveUserSecretValue.mockClear();
+      await expect(f.service.resolve(f.request, { ...baseScope, operation: "inspect" })).rejects.toThrow("low-trust");
+      await expect(f.service.resolve(f.request, { ...baseScope, operation: "remove" })).rejects.toThrow("low-trust");
+      await expect(f.service.resolve(f.request, baseScope)).rejects.toThrow("low-trust");
+      expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
+
+      const [otherProject] = await db.insert(projects).values({ companyId: f.input.companyId, name: "Other project" }).returning();
+      await db.update(agents).set({
+        permissions: {
+          trustPreset: LOW_TRUST_REVIEW_PRESET,
+          authorizationPolicy: {
+            trustPreset: LOW_TRUST_REVIEW_PRESET,
+            trustBoundary: {
+              mode: LOW_TRUST_REVIEW_PRESET,
+              companyId: f.input.companyId,
+              projectIds: [otherProject.id],
+            },
+          },
+        },
+      }).where(eq(agents.id, f.input.agentId));
+      vault.resolveUserSecretValue.mockClear();
+      await expect(f.service.resolve(f.request, { ...baseScope, operation: "prepare" })).rejects.toThrow("low-trust");
       expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
     });
     it("requires a board project writer and grant owner on the consent route", async () => {
