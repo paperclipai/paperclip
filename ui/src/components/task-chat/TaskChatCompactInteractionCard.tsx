@@ -317,7 +317,7 @@ function ActionRow({
   hint?: string | null;
 }) {
   return (
-    <div className="mt-3 flex flex-wrap items-center gap-2">
+    <div data-takeover-actions className="mt-3 flex flex-wrap items-center gap-2">
       {hint ? (
         <span className="mr-auto text-xs text-muted-foreground">{hint}</span>
       ) : (
