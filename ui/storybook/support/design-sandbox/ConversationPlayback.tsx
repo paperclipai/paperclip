@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Pause, Play, RotateCcw } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
-import { Button } from "../ui/button";
-import { TaskChatThreadView } from "../task-chat/TaskChatThreadView";
-import { transcriptToTaskChatItems } from "../task-chat/transcript-adapter";
-import { parseCssTimeMs } from "../task-chat/motion-tokens";
-import type { TaskChatMessageItem } from "../task-chat/task-chat-model";
+import { Button } from "@/components/ui/button";
+import { TaskChatThreadView } from "@/components/task-chat/TaskChatThreadView";
+import { transcriptToTaskChatItems } from "@/components/task-chat/transcript-adapter";
+import { parseCssTimeMs } from "@/components/task-chat/motion-tokens";
+import type { TaskChatMessageItem } from "@/components/task-chat/task-chat-model";
 import { CONVERSATION_PLAYBACK_STAGES, conversationPlaybackSnapshot, previewHistory, SYNTHETIC_FINAL, PLAYBACK_FOLLOW_UP_STAGE, PLAYBACK_FOLLOW_UP, PLAYBACK_VERIFICATION_FINAL } from "./task-thread-fixtures";
 import { ConversationPlaybackTurn } from "./ConversationPlaybackTurn";
 import { settledPreviewReply } from "./settled-preview-reply";
