@@ -9,7 +9,6 @@ const mockNavigate = vi.fn();
 const mockUseLocation = vi.fn();
 const mockUseHiddenSettings = vi.fn();
 const mockUseTeamsEnabled = vi.fn();
-const mockUseCloudInstance = vi.fn();
 const mockUseCompany = vi.fn();
 const mockUsePluginSlots = vi.fn();
 
@@ -24,10 +23,6 @@ vi.mock("@/hooks/useHiddenSettings", () => ({
 
 vi.mock("@/hooks/useTeamsEnabled", () => ({
   useTeamsEnabled: () => mockUseTeamsEnabled(),
-}));
-
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => mockUseCloudInstance(),
 }));
 
 vi.mock("@/context/CompanyContext", () => ({
@@ -52,7 +47,6 @@ describe("CompanySettingsNav", () => {
     mockUseLocation.mockReturnValue({ pathname: "/PAP/company/settings" });
     mockUseHiddenSettings.mockReturnValue({ hidden: new Set<string>() });
     mockUseTeamsEnabled.mockReturnValue({ enabled: false, loaded: true, error: null, retry: vi.fn() });
-    mockUseCloudInstance.mockReturnValue(false);
     mockUseCompany.mockReturnValue({ selectedCompanyId: "company-1" });
     mockUsePluginSlots.mockReturnValue({
       slots: [
@@ -150,5 +144,18 @@ describe("CompanySettingsNav", () => {
     });
     const selectOn = container.querySelector("select") as HTMLSelectElement;
     expect(Array.from(selectOn.options).map((opt) => opt.textContent)).toContain("Teams");
+  });
+
+  it("hides the Import tab when company.import is in hiddenSettings", () => {
+    mockUseHiddenSettings.mockReturnValue({ hidden: new Set(["company.import"]) });
+    root = createRoot(container);
+    flushSync(() => {
+      root!.render(<CompanySettingsNav />);
+    });
+
+    const select = container.querySelector("select") as HTMLSelectElement;
+    const optionTexts = Array.from(select.options).map((opt) => opt.textContent);
+    expect(optionTexts).toContain("Export");
+    expect(optionTexts).not.toContain("Import");
   });
 });
