@@ -68,6 +68,11 @@ const RESERVED_PI_CREDENTIAL_NAMES = new Set<string>([
   "NLSPATH",
 ]);
 
+const isReservedPiCredentialName = (name: string) => /^(?:PAPERCLIP_|NODE_|NPM_)/i.test(name) || RESERVED_PI_CREDENTIAL_NAMES.has(name.toUpperCase());
+
+/** Pinned Pi interpolates `$NAME` and `${NAME}`; `$$` and `$!` are escapes. */
+const PI_VARIABLE_REFERENCE = /\$(?:[$!]|\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g;
+
 export function piProviderConfiguration(environment?: NodeJS.ProcessEnv): {
   json: string; digest: string; credentialNames: readonly string[];
 } | undefined {
@@ -80,9 +85,13 @@ export function piProviderConfiguration(environment?: NodeJS.ProcessEnv): {
   const names = new Set<string>();
   const credential = (value: unknown) => {
     if (typeof value !== "string" || value.trimStart().startsWith("!")) throw invalid();
+    // Pi would send a referenced value to the provider's own endpoint.
+    for (const [, braced, plain] of value.matchAll(PI_VARIABLE_REFERENCE)) {
+      const name = braced ?? plain;
+      if (name && isReservedPiCredentialName(name)) throw invalid();
+    }
     if (/^[A-Z][A-Z0-9_]{0,127}$/.test(value)) {
-      if (/^(?:PAPERCLIP_|NODE_|NPM_|npm_)/.test(value)
-        || RESERVED_PI_CREDENTIAL_NAMES.has(value)) throw invalid();
+      if (isReservedPiCredentialName(value)) throw invalid();
       names.add(value);
     }
   };
