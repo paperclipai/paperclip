@@ -99,20 +99,20 @@ export function OnboardingCloudProviderSetup({
         : "Use Bedrock or another model gateway"}
     </Button>
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogContent className="max-h-(--sz-85vh) overflow-y-auto sm:max-w-2xl" onKeyDown={event => event.stopPropagation()}>
+      <DialogContent
+        aria-describedby={undefined}
+        className="max-h-(--sz-85vh) overflow-y-auto sm:max-w-2xl"
+        onKeyDown={event => event.stopPropagation()}
+      >
         <DialogHeader>
-          <DialogTitle>Connect a cloud or gateway model provider</DialogTitle>
-          <DialogDescription>
-            {azureFoundryEnabled
-              ? "Connect Microsoft Foundry, Amazon Bedrock, OpenRouter, or a custom OpenAI/Anthropic gateway for your agent."
-              : "Connect Amazon Bedrock, OpenRouter, or a custom OpenAI/Anthropic gateway for your agent."}
-          </DialogDescription>
+          <DialogTitle>Connect a model provider</DialogTitle>
         </DialogHeader>
         <AiProviderSetup
           companyId={companyId}
           agentId={agentId}
           environmentId={environmentId}
           advancedOnly
+          hideProviderHeading
           submitLabel="Save connection"
           onCancel={() => setOpen(false)}
           onComplete={binding => { setOpen(false); onComplete(binding); }}
