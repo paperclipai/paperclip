@@ -3,15 +3,13 @@ import type { InstanceExperimentalSettings } from "@paperclipai/shared";
 import { QueryClient, QueryClientContext, useQuery } from "@tanstack/react-query";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { queryKeys } from "@/lib/queryKeys";
-import { resolveStreamlinedUiEnabled } from "./useStreamlinedUiEnabled";
 import { useCoordinatorWorkspaceEnabled } from "./useCoordinatorWorkspaceEnabled";
 
-/** On only when opted in and the streamlined shell (which hosts it) is on. */
+/** On only when opted in. */
 export function resolveCombinedInboxTasksEnabled(
   settings: Partial<Pick<InstanceExperimentalSettings, "enableCombinedInboxTasks" | "enableStreamlinedUi">> | null | undefined,
 ): boolean {
-  return settings?.enableCombinedInboxTasks === true
-    && resolveStreamlinedUiEnabled({ enableStreamlinedUi: settings.enableStreamlinedUi ?? true });
+  return settings?.enableCombinedInboxTasks === true;
 }
 
 let detachedClient: QueryClient | null = null;
@@ -43,8 +41,7 @@ export function useCombinedInboxTasksEnabled(): { enabled: boolean; loaded: bool
   if (!contextClient) return { enabled: false, loaded: true };
 
   return {
-    // Coordinator keeps Inbox under More and owns its separate Tasks/Needs You IA.
-    enabled: !coordinator.enabled && resolveCombinedInboxTasksEnabled(query.data),
-    loaded: query.isFetched && coordinator.loaded,
+    enabled: coordinator.enabled || resolveCombinedInboxTasksEnabled(query.data),
+    loaded: coordinator.loaded && (coordinator.enabled || query.isFetched),
   };
 }

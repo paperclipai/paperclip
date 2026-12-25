@@ -2,8 +2,8 @@ import { appendSemanticToolReceipt } from "../semantic-tool-receipt.js";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { cursorToolIdentity } from "./cursor-plan-tool-identity.js";
-import { describe, expect, it, vi } from "vitest";
-import { AcpxProviderProcessLostError } from "./codex-runtime-adapter.js";
+import { describe, expect, it, vi, type Mock } from "vitest";
+import { AcpxProviderProcessLostError } from "./acpx-runtime-adapter.js";
 import { QUALIFIED_ACPX_PROFILES } from "./qualified-profiles.js";
 
 import type { AcpRuntimeEvent } from "acpx/runtime";
@@ -31,7 +31,7 @@ describe("Codex ACPX harness driver", () => {
   it("captures the direct driver's normalized input only when the exact proposal is retained", async () => {
     const fixture = driverFixture({ agent: "copilot", model: "explicit-test-model", providerPolicy: { readOnly: true } }, { runtimeEvents: [] });
     const session = await fixture.driver.openSession({ runId: "run-normalized-receipt", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
-    await session.startTurn({ message: { text: "Complete" } });
+    await session.startTurn({ message: { role: "user", text: "Complete" } });
     const { schema: _, attentionRequests: __, artifacts: ___, ...raw } = completedResult();
     const commit = vi.fn(), capture = vi.fn((value: unknown) => { expect(commit).not.toHaveBeenCalled(); return commit; });
     const handler = fixture.hostOptions!.semanticTools!.handler;
@@ -52,13 +52,25 @@ describe("Codex ACPX harness driver", () => {
     expect(events.find(event => event.eventType === "run.result.proposed")?.payload).toEqual(capture.mock.calls[0]![0]);
     await session.close({ reason: "same-invocation normalization verified" });
   });
+  it("records the runner bridge's input coercion diagnostics as run events", async () => {
+    const fixture = driverFixture({ agent: "claude", model: "explicit-test-model", providerPolicy: { readOnly: true } }, { runtimeEvents: [] });
+    const session = await fixture.driver.openSession({ runId: "run-coercion", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Work" } });
+    const message = JSON.stringify({ schema: "paperclip.runner.tool-input-coerced/v1", tool: "paperclip_finish", paths: ["/continuation"] });
+    fixture.hostOptions!.semanticTools!.onDiagnostic!(message);
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    expect(events.filter(event => event.eventType === "harness.diagnostic").map(event => event.payload))
+      .toContainEqual({ code: "runner_tool_bridge_diagnostic", message });
+    await session.close({ reason: "coercion recorded" });
+  });
   it("does not commit a direct normalized input digest when proposal retention is backpressured", async () => {
     const fixture = driverFixture({ agent: "copilot", model: "explicit-test-model", providerPolicy: { readOnly: true } }, {
       maxBufferedEvents: 4, terminalEventReserve: 0,
       runtimeEvents: Array.from({ length: 8 }, (_, n) => ({ type: "text_delta" as const, stream: "output" as const, text: `bounded-${n}` })),
     });
     const session = await fixture.driver.openSession({ runId: "run-normalized-pressure", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
-    await session.startTurn({ message: { text: "Complete" } });
+    await session.startTurn({ message: { role: "user", text: "Complete" } });
     await vi.waitFor(async () => expect((await session.transcript!()).eventCount).toBeGreaterThanOrEqual(4));
     const commit = vi.fn(), capture = vi.fn(() => commit);
     await expect(fixture.hostOptions!.semanticTools!.handler({ tool: PRP_COMPLETION_TOOL_NAME, callId: "finish", arguments: completedResult(),
@@ -98,32 +110,32 @@ describe("Codex ACPX harness driver", () => {
   it.each(["cursor", "copilot"] as const)("emits partial Cursor metadata only for admitted Cursor, preserving %s settlement", async agent => {
     const fixture = driverFixture({ agent, model: "explicit-test-model", providerPolicy: { readOnly: true } }, { runtimeEvents: [] });
     const session = await fixture.driver.openSession({ runId: "run-native-usage", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
-    const before = { promptMessageIds: [], requestTokenUsage: {} };
-    const after = { lastRequestId: "provider-turn-1", promptMessageIds: ["prompt-1"], requestTokenUsage: {}, cursorPromptUsage: {
-      request_id: "provider-turn-1", prompt_message_id: "prompt-1", receipt: {
+    const before = { requestTokenUsage: {} };
+    const after = { lastRequestId: "provider-turn-1", requestTokenUsage: {}, cursorPromptReceipt: {
+      request_id: "provider-turn-1", receipt: {
         schema: "paperclip.cursor.native-usage.v1", source: "native_turn_ended", promptId: "12345678-1234-1234-1234-123456789abc", completeness: "partial",
         reasons: ["native_counter_semantics_unverified"], observations: [{ invocationId: "invocation-1", role: "parent", nativeRun: 1, sequence: 1, counters: { inputTokens: 7 } }],
         limits: { maxObservations: 64, maxInvocations: 64, maxBytes: 16384 }, truncated: false,
       },
     } };
     fixture.host.status.mockResolvedValueOnce(before as never).mockResolvedValue(after as never);
-    await session.startTurn({ message: { text: "fixture" } });
+    await session.startTurn({ message: { role: "user", text: "fixture" } });
     fixture.finishTurn({ status: "completed", stopReason: "end_turn" });
     const events = await collectUntil(session.events(), "turn.completed");
     const notices = events.filter(e => e.eventType === "provider.notice.recorded" && e.payload.category === "cursor_native_usage_observed");
     expect(notices).toHaveLength(agent === "cursor" ? 1 : 0);
-    expect(events.filter(e => e.eventType === "usage.updated")).toEqual([]);
+    expect(events.filter(e => e.eventType === "usage.reported")).toEqual([]);
     expect(events.at(-1)?.eventType).toBe("turn.completed");
     await session.close({ reason: "partial diagnostics verified" });
   });
 
   it.each(["tool-1", "tool with spaces", "🧭/plan", "x".repeat(300)])("binds a native Cursor plan request to its actual projected tool identity: %s", async toolCallId => {
     const fixture = driverFixture({ agent: "cursor", model: "explicit-test-model", mode: "plan", providerPolicy: { readOnly: false } }, {
-      runtimeEvents: [{ type: "tool_call", tag: "tool_call", toolCallId, title: "arbitrary tool display", kind: "execute", status: "pending" }],
+      runtimeEvents: [{ type: "tool_call", tag: "tool_call", toolCallId, title: "arbitrary tool display", kind: "execute", status: "pending", text: "arbitrary tool display" }],
     });
     const session = await fixture.driver.openSession({ runId: "run-plan-identity", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
     const toolEvents = collectUntil(session.events(), "tool.execution.started");
-    const { turnId } = await session.startTurn({ message: { text: "Plan" } });
+    const { turnId } = await session.startTurn({ message: { role: "user", text: "Plan" } });
     const tool = (await toolEvents).find(e => e.eventType === "tool.execution.started")!;
     const created = collectUntil(session.events(), "runtime_request.created");
     const callback = fixture.host.startTurn.mock.calls[0]![0].onExtensionRequest!;
@@ -145,7 +157,7 @@ describe("Codex ACPX harness driver", () => {
     ];
     const fixture = driverFixture({ agent, model: "explicit-model", providerPolicy: { readOnly: true } }, { runtimeEvents });
     const session = await fixture.driver.openSession({ runId: "other-provider-identity", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
-    const { turnId } = await session.startTurn({ message: { text: "fixture" } });
+    const { turnId } = await session.startTurn({ message: { role: "user", text: "fixture" } });
     fixture.finishTurn({ status: "completed" });
     const events = await collectUntil(session.events(), "turn.completed");
     const messages = events.filter(event => event.payload.kind === "agentMessage");
@@ -162,13 +174,13 @@ describe("Codex ACPX harness driver", () => {
     runtimeEvents.push(chunk(undefined, "Info: native session activity"));
     const fixture = driverFixture({ agent: "copilot", model: "explicit-model", providerPolicy: { readOnly: true } }, { runtimeEvents });
     const session = await fixture.driver.openSession({ runId: "run-copilot-boundaries", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
-    await session.startTurn({ message: { text: "Answer exactly" } });
+    await session.startTurn({ message: { role: "user", text: "Answer exactly" } });
     fixture.finishTurn({ status: scenario === "cancelled" ? "cancelled" : "completed" });
     const events = await collectUntil(session.events(), scenario === "cancelled" ? "turn.interrupted" : "turn.completed");
     const interim = events.find(event => event.eventType === "item.delta" && event.payload.text === "EXACT_MARKER");
     expect(interim).toBeDefined();
     expect(events.some(event => event.eventType === "item.delta" && event.payload.text === "Info: native session activity")).toBe(true);
-    const commentary = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage" && event.payload.channel === "commentary");
+    const commentary = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage" && event.payload.channel === "progress" && event.payload.providerPhase === "commentary");
     expect(commentary.map(event => event.payload.text)).toEqual(["EXACT_MARKER"]);
     expect(commentary[0]!.itemId).toBe(interim!.itemId);
     const final = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage" && event.payload.channel === "final");
@@ -179,7 +191,7 @@ describe("Codex ACPX harness driver", () => {
   it("keeps Pi retry-only activity as a rich notice without inventing a final answer", async () => {
     const fixture = driverFixture({ agent: "pi", model: "openrouter/deepseek/deepseek-v4-flash-0731", providerPolicy: { readOnly: true } }, { runtimeEvents: [] });
     const session = await fixture.driver.openSession({ runId: "run-pi-notice", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
-    await session.startTurn({ message: { text: "Work" } });
+    await session.startTurn({ message: { role: "user", text: "Work" } });
     const input = fixture.host.startTurn.mock.calls[0]![0];
     await input.onExtensionNotification!("paperclip/pi_notice", { sessionId: "backend-1", category: "auto_retry_end", summary: "Retry did not recover.", severity: "warning", details: { attempt: 2, success: false } });
     fixture.finishTurn({ status: "completed" });
@@ -201,11 +213,15 @@ describe("Codex ACPX harness driver", () => {
     }
     const fixture = driverFixture({ agent: "pi", model: "openrouter/deepseek/deepseek-v4-flash-0731", providerPolicy: { readOnly: true } }, { runtimeEvents });
     const session = await fixture.driver.openSession({ runId: "run-pi-boundaries", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
-    await session.startTurn({ message: { text: "Answer exactly" } });
+    await session.startTurn({ message: { role: "user", text: "Answer exactly" } });
     fixture.finishTurn({ status: scenario === "cancelled" ? "cancelled" : "completed" });
     const events = await collectUntil(session.events(), scenario === "missing-end" ? "turn.failed" : scenario === "cancelled" ? "turn.interrupted" : "turn.completed");
-    expect(events.some(event => event.eventType === "item.delta" && event.payload.text === "Calling finish.")).toBe(true);
-    const final = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage");
+    const progressDelta = events.find(event => event.eventType === "item.delta" && event.payload.text === "Calling finish.");
+    expect(progressDelta).toBeDefined();
+    const progress = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage" && event.payload.channel === "progress");
+    expect(progress.map(event => event.payload.text)).toEqual(["Calling finish."]);
+    expect(progress[0]?.itemId).toBe(progressDelta?.itemId);
+    const final = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage" && event.payload.channel === "final");
     expect(final.map(event => event.payload.text)).toEqual(scenario === "exact-final" ? ["EXACT_MARKER"] : []);
     await session.close({ reason: "native attribution verified" });
   });
@@ -233,13 +249,13 @@ describe("Codex ACPX harness driver", () => {
     }
     const fixture = driverFixture({ agent: "kimi", model: "kimi-for-coding", providerPolicy: { readOnly: true } }, { runtimeEvents });
     const session = await fixture.driver.openSession({ runId: "run-kimi-boundaries", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
-    const { turnId } = await session.startTurn({ message: { text: "Answer exactly" } });
+    const { turnId } = await session.startTurn({ message: { role: "user", text: "Answer exactly" } });
     fixture.finishTurn({ status: scenario === "cancelled" ? "cancelled" : "completed" });
     const events = await collectUntil(session.events(), scenario === "missing-end" ? "turn.failed" : scenario === "cancelled" ? "turn.interrupted" : "turn.completed");
     const progress = events.find(event => event.eventType === "item.delta" && event.payload.text === "Calling finish.")!;
     expect(progress).toBeDefined();
     expect(progress.itemId).toBe(`${turnId}:assistant-message:${id(1)}`);
-    const commentary = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage" && event.payload.channel === "commentary");
+    const commentary = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage" && event.payload.channel === "progress" && event.payload.providerPhase === "commentary");
     expect(commentary.filter(event => event.payload.text === "Calling finish.")).toHaveLength(1);
     expect(commentary[0]!.itemId).toBe(progress.itemId);
     const final = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage" && event.payload.channel === "final");
@@ -256,34 +272,34 @@ describe("Codex ACPX harness driver", () => {
     const session = await fixture.driver.openSession({ runId: "run-controls", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
     expect(fixture.hostOptions?.providerPolicy).toEqual({ readOnly: true });
     expect(session.turnControlCapabilities?.()).toEqual({ steering: true, queuedFollowUp: true });
-    const { turnId } = await session.startTurn({ message: { text: "Work" } });
+    const { turnId } = await session.startTurn({ message: { role: "user", text: "Work" } });
     const turnInput = fixture.host.startTurn.mock.calls[0]![0];
-    const context = { requestId: 0, signal: new AbortController().signal };
+    const context = { requestId: 0, signal: new AbortController().signal, responseDelivery: Promise.resolve() };
     await expect(turnInput.onExtensionRequest!("provider/request", { sessionId: "agent-1" }, context)).rejects.toThrow(/session mismatch/);
-    await session.steer!({ turnId, correlationId: "control-1", message: { text: "Change focus" } });
-    await session.steer!({ turnId, correlationId: "control-2", mode: "follow_up", message: { text: "Then validate" } });
+    await session.steer!({ turnId, correlationId: "control-1", message: { role: "user", text: "Change focus" } });
+    await session.steer!({ turnId, correlationId: "control-2", mode: "follow_up", message: { role: "user", text: "Then validate" } });
     expect(fixture.host.steerActiveTurn).toHaveBeenCalledExactlyOnceWith("Change focus", `run-controls:${turnId}`);
     expect(fixture.host.queueFollowUp).toHaveBeenCalledExactlyOnceWith("Then validate", `run-controls:${turnId}`);
     expect(fixture.host.interruptActiveTurn).not.toHaveBeenCalled();
-    await expect(session.steer!({ turnId, correlationId: "control-2", message: { text: "Duplicate" } })).rejects.toThrow(/already attempted/);
-    await expect(session.steer!({ turnId: "wrong-turn", message: { text: "Stale" } })).rejects.toThrow();
+    await expect(session.steer!({ turnId, correlationId: "control-2", message: { role: "user", text: "Duplicate" } })).rejects.toThrow(/already attempted/);
+    await expect(session.steer!({ turnId: "wrong-turn", message: { role: "user", text: "Stale" } })).rejects.toThrow();
     fixture.finishTurn({ status: "completed" });
     const events = await collectUntil(session.events(), "turn.completed");
     expect(events.filter(event => event.payload.kind === "steering_acknowledgement").map(event => event.payload.mode)).toEqual(["steer", "follow_up"]);
     for (const event of events) expect(validatePrpEvent(event).ok).toBe(true);
-    await expect(session.steer!({ turnId, message: { text: "Already settled" } })).rejects.toThrow();
+    await expect(session.steer!({ turnId, message: { role: "user", text: "Already settled" } })).rejects.toThrow();
     await session.close({ reason: "controls verified" });
   });
 
   it("rejects unnegotiated controls and retains ambiguous delivery attempts", async () => {
     const fixture = driverFixture({ agent: "pi", model: "openrouter/deepseek/deepseek-v4-flash-0731", providerPolicy: { readOnly: true } }, { runtimeEvents: [] });
     const session = await fixture.driver.openSession({ runId: "run-controls", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
-    const { turnId } = await session.startTurn({ message: { text: "Work" } });
-    await expect(session.steer!({ turnId, message: { text: "No handshake" } })).rejects.toThrow(/did not negotiate/);
+    const { turnId } = await session.startTurn({ message: { role: "user", text: "Work" } });
+    await expect(session.steer!({ turnId, message: { role: "user", text: "No handshake" } })).rejects.toThrow(/did not negotiate/);
     expect(fixture.host.steerActiveTurn).not.toHaveBeenCalled();
     fixture.host.steeringCapability.mockReturnValue({ steering: true, queuedFollowUp: false });
     fixture.host.steerActiveTurn.mockRejectedValueOnce(new Error("delivery acknowledgement lost"));
-    const input = { turnId, correlationId: "ambiguous", message: { text: "Maybe delivered" } };
+    const input = { turnId, correlationId: "ambiguous", message: { role: "user" as const, text: "Maybe delivered" } };
     await expect(session.steer!(input)).rejects.toThrow(/acknowledgement lost/);
     await expect(session.steer!(input)).rejects.toThrow(/already attempted/);
     expect(fixture.host.steerActiveTurn).toHaveBeenCalledOnce();
@@ -442,6 +458,155 @@ describe("Codex ACPX harness driver", () => {
     });
   });
 
+  it("keeps Claude status banners out of the answer as status notices", async () => {
+    const fixture = driverFixture({ agent: "claude", model: "claude-sonnet-5" }, {
+      runtimeEvents: [
+        { type: "text_delta", stream: "output", messageId: "m1", text: "Reading the worker." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "\n\nCompacting completed." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "**Warning:** Stop hook blocked continuation" },
+        { type: "text_delta", stream: "output", messageId: "m1", text: " Fixed it." },
+      ],
+    });
+    const session = await fixture.driver.openSession({ runId: "run-claude-banners", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Fix it" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    for (const event of events) validatePrpEvent(event);
+    const notices = events.filter(e => e.eventType === "provider.notice.recorded").map(e => e.payload);
+    expect(notices).toEqual([
+      expect.objectContaining({ category: "context_compaction", details: [{ name: "Phase", value: "running" }] }),
+      expect.objectContaining({ category: "context_compaction", details: [{ name: "Phase", value: "completed" }] }),
+      expect.objectContaining({ category: "provider_informational", severity: "warning", summary: "Stop hook blocked continuation" }),
+    ]);
+    expect(notices[0].noticeId).toBe(notices[1].noticeId);
+    const final = events.find(e => e.eventType === "item.completed" && e.payload.channel === "final");
+    expect(final?.payload.text).toBe("Reading the worker. Fixed it.");
+    expect(events.filter(e => e.eventType === "item.delta").map(e => e.payload.text).join("")).toBe("Reading the worker. Fixed it.");
+    await session.close({ reason: "banners classified" });
+  });
+
+  it("breaks a Claude compaction thrashing loop mid-turn with context_window_exhausted", async () => {
+    const fixture = driverFixture({ agent: "claude", model: "claude-sonnet-5-5" }, {
+      runtimeEvents: [
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "\n\nCompacting completed." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+      ],
+    });
+    const session = await fixture.driver.openSession({ runId: "run-claude-compact-loop", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Continue Figma updates" } });
+    fixture.finishTurn({ status: "cancelled", stopReason: "cancelled" });
+    const events = await collectUntil(session.events(), "turn.failed");
+    for (const event of events) validatePrpEvent(event);
+    expect(fixture.host.interruptActiveTurn).toHaveBeenCalledWith("context_window_exhausted");
+    const failed = events.find(e => e.eventType === "turn.failed");
+    expect(failed?.payload).toMatchObject({
+      status: "failed",
+      error: {
+        code: "context_window_exhausted",
+      },
+    });
+    await session.close({ reason: "compaction loop broken" });
+  });
+
+  it("allows repeated Claude compactions when real tool progress occurs between them", async () => {
+    const fixture = driverFixture({ agent: "claude", model: "claude-sonnet-5-5" }, {
+      runtimeEvents: [
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "\n\nCompacting completed." },
+        { type: "tool_call", tag: "tool_call", toolCallId: "tc-figma-1", title: "Figma", kind: "execute", status: "completed", text: "Figma (completed)" } as AcpRuntimeEvent,
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "\n\nCompacting completed." },
+        { type: "text_delta", stream: "output", messageId: "m1", text: "Finished updating the page." },
+      ],
+    });
+    const session = await fixture.driver.openSession({ runId: "run-claude-compact-progress", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Update Figma" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    for (const event of events) validatePrpEvent(event);
+    expect(fixture.host.interruptActiveTurn).not.toHaveBeenCalled();
+    await session.close({ reason: "compaction with progress completed" });
+  });
+
+  it("does not abort an in-flight Claude compaction on 30-second Compacting... keepalive banners", async () => {
+    const fixture = driverFixture({ agent: "claude", model: "claude-fable-5-2" }, {
+      runtimeEvents: [
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+        { type: "text_delta", stream: "thought", tag: "agent_thought_chunk", text: "Interleaved thought chunk." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "\n\nCompacting completed." },
+        { type: "text_delta", stream: "output", messageId: "m1", text: "All ten frames render." },
+      ],
+    });
+    const session = await fixture.driver.openSession({ runId: "run-claude-compact-keepalive", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Render Phase 1 frames" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    for (const event of events) validatePrpEvent(event);
+    expect(fixture.host.interruptActiveTurn).not.toHaveBeenCalled();
+    const notices = events
+      .filter(e => e.eventType === "provider.notice.recorded" && e.payload.category === "context_compaction")
+      .map(e => e.payload);
+    expect(notices.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(notices.map(n => n.noticeId)).size).toBe(1);
+    expect(notices.at(-1)).toMatchObject({
+      category: "context_compaction",
+      details: [{ name: "Phase", value: "completed" }],
+    });
+    const final = events.find(e => e.eventType === "item.completed" && e.payload.channel === "final");
+    expect(final?.payload.text).toBe("All ten frames render.");
+    await session.close({ reason: "in-flight compaction keepalive completed" });
+  });
+
+  it("emits completed progress agentMessage at mid-turn text-to-tool boundaries", async () => {
+    const fixture = driverFixture({ agent: "claude", model: "claude-sonnet-5" }, {
+      runtimeEvents: [
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "I've cloned the repository. " },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Checking UI dependencies next." },
+        { type: "tool_call", tag: "tool_call", toolCallId: "tc-1", title: "Bash", kind: "execute", status: "in_progress", text: "Bash (in_progress)" } as AcpRuntimeEvent,
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "All checks pass." },
+      ],
+    });
+    const session = await fixture.driver.openSession({ runId: "run-claude-progress", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Check it" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    for (const event of events) validatePrpEvent(event);
+    const progress = events.filter(e => e.eventType === "item.completed" && e.payload.kind === "agentMessage" && e.payload.channel === "progress");
+    expect(progress).toHaveLength(1);
+    expect(progress[0]!.payload).toMatchObject({
+      kind: "agentMessage",
+      channel: "progress",
+      providerPhase: "commentary",
+      text: "I've cloned the repository. Checking UI dependencies next.",
+    });
+    const firstDeltas = events.filter(e => e.eventType === "item.delta" && e.payload.kind === "agentMessage").slice(0, 2);
+    expect(progress[0]!.itemId).toBe(firstDeltas[0]!.itemId);
+    await session.close({ reason: "mid-turn progress verified" });
+  });
+
+  it("preserves mid-turn progress segments longer than 4,000 characters without truncating saved transcripts", async () => {
+    const longSegment = `Summary: ${"x".repeat(4_500)}`;
+    const fixture = driverFixture({ agent: "claude", model: "claude-sonnet-5" }, {
+      runtimeEvents: [
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: longSegment },
+        { type: "tool_call", tag: "tool_call", toolCallId: "tc-1", title: "Bash", kind: "execute", status: "in_progress", text: "Bash (in_progress)" } as AcpRuntimeEvent,
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Done." },
+      ],
+    });
+    const session = await fixture.driver.openSession({ runId: "run-claude-long-progress", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Check it" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    for (const event of events) validatePrpEvent(event);
+    const progress = events.filter(e => e.eventType === "item.completed" && e.payload.kind === "agentMessage" && e.payload.channel === "progress");
+    expect(progress).toHaveLength(1);
+    expect(progress[0]!.payload.text).toBe(longSegment);
+    await session.close({ reason: "long progress preserved" });
+  });
+
   it("opens the qualified Claude profile through the shared driver", async () => {
     const fixture = driverFixture({
       agent: "claude",
@@ -469,7 +634,7 @@ describe("Codex ACPX harness driver", () => {
       model: "claude-sonnet-5",
     });
     expect(
-      fixture.hostOptions?.managedCodexCredentialSourcePath,
+      fixture.hostOptions?.managedCredentialSourcePath,
     ).toBeUndefined();
     await session.close({ reason: "qualified Claude driver verified" });
   });
@@ -543,13 +708,15 @@ describe("Codex ACPX harness driver", () => {
           event.eventType === "item.completed") &&
         event.payload.kind === "agentMessage",
     );
-    expect(assistantEvents).toHaveLength(2);
+    expect(assistantEvents).toHaveLength(3);
     expect(assistantEvents.map((event) => event.itemId)).toEqual([
       `${turnId}:assistant-message`,
       `${turnId}:assistant-message`,
+      `${turnId}:assistant-message:segment:1`,
     ]);
     expect(assistantEvents.map((event) => event.payload.channel)).toEqual([
       "unknown",
+      "progress",
       "final",
     ]);
     await expect(session.snapshot()).resolves.toMatchObject({
@@ -685,11 +852,11 @@ describe("Codex ACPX harness driver", () => {
         signal: new AbortController().signal,
       }),
     ).rejects.toThrow("does not match");
-    await session.interrupt({ turnId, reason: "user cancelled" });
+    await session.interrupt!({ turnId, reason: "user cancelled" });
     expect(fixture.host.interruptActiveTurn).toHaveBeenCalledWith(
       "user cancelled",
     );
-    await expect(session.interrupt({ turnId: "stale-turn" })).rejects.toThrow(
+    await expect(session.interrupt!({ turnId: "stale-turn" })).rejects.toThrow(
       "is not the active turn",
     );
     await session.close({ reason: "cancelled" });
@@ -1263,13 +1430,13 @@ describe("Codex ACPX harness driver", () => {
       const fixture = driverFixture({}, { closeSettlementTimeoutMs: 1 });
       const hostA = {
         ...fixture.host,
-        close: vi.fn(async () => {
+        close: vi.fn(async (_input: { reason: string }): Promise<void> => {
           throw new Error("host A cleanup failed");
         }),
       };
       const hostB = {
         ...fixture.host,
-        close: vi.fn(async () => {
+        close: vi.fn(async (_input: { reason: string }): Promise<void> => {
           throw new Error("host B cleanup failed");
         }),
       };
@@ -1578,7 +1745,7 @@ describe("Codex ACPX harness driver", () => {
     ).rejects.toThrow("awaiting canonical terminal-event retention");
     expect(dynamicToolHandler).not.toHaveBeenCalled();
     await expect(
-      session.interrupt({ turnId, reason: "too late" }),
+      session.interrupt!({ turnId, reason: "too late" }),
     ).rejects.toThrow("awaiting canonical terminal-event retention");
     expect(fixture.host.interruptActiveTurn).not.toHaveBeenCalled();
     await expect(session.snapshot()).resolves.toMatchObject({
@@ -1733,7 +1900,7 @@ describe("Codex ACPX harness driver", () => {
     const fixture = driverFixture({ agent: "copilot", model: "gpt-5.6-luna", providerPolicy: { readOnly: false } }, { eventStreamFailure: failure.promise });
     const session = await fixture.driver.openSession({ runId: "run-provider-death", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
     const created = collectUntil(session.events(), "runtime_request.created");
-    const { turnId } = await session.startTurn({ message: { text: "Edit the file" } });
+    const { turnId } = await session.startTurn({ message: { role: "user", text: "Edit the file" } });
     const callback = fixture.host.startTurn.mock.calls[0]![0].onPermissionRequest!;
     const controller = new AbortController();
     const response = callback({ inferredKind: "edit", raw: {
@@ -1867,11 +2034,11 @@ describe("Codex ACPX harness driver", () => {
   it.each(["cursor-tool", "native\u0000tool", "native\u007ftool"].flatMap(toolCallId => ["written", "failed"].map(outcome => ({ toolCallId, outcome }))))("binds Cursor denial evidence to its original tool and response write: $outcome/$toolCallId", async ({ outcome, toolCallId }) => {
     const command = "printf 'sensitive-value' > /workspace/denied.txt";
     const fixture = driverFixture({ agent: "cursor", model: "explicit-test-model", providerPolicy: { readOnly: false } }, {
-      runtimeEvents: [{ type: "tool_call", tag: "tool_call", toolCallId, title: "Run command", kind: "execute", status: "pending", rawInput: { command } }],
+      runtimeEvents: [{ type: "tool_call", tag: "tool_call", toolCallId, title: "Run command", kind: "execute", status: "pending", text: "Run command", rawInput: { command } }],
     });
     const session = await fixture.driver.openSession({ runId: "run-cursor-receipt", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
     const origin = collectUntil(session.events(), "tool.execution.started");
-    const { turnId } = await session.startTurn({ message: { text: "Request the command." } });
+    const { turnId } = await session.startTurn({ message: { role: "user", text: "Request the command." } });
     const originEvents = await origin;
     const created = collectUntil(session.events(), "runtime_request.created");
     const callback = fixture.host.startTurn.mock.calls[0]![0].onPermissionRequest!;
@@ -1914,7 +2081,7 @@ describe("Codex ACPX harness driver", () => {
     const fixture = driverFixture({ agent, providerPolicy: { readOnly: false } }, { runtimeEvents });
     const session = await fixture.driver.openSession({ runId: "run-attached", normalizedSessionId: "session-1", workingDirectory: "/fixture/workspace" });
     const completed = collectUntil(session.events(), "turn.completed");
-    const { turnId } = await session.startTurn({ message: { text: "Start attached work." } });
+    const { turnId } = await session.startTurn({ message: { role: "user", text: "Start attached work." } });
     fixture.finishTurn({ status: "completed", stopReason: "end_turn" });
     const events = await completed;
     const evidence = events.filter(event => event.eventType === "provider.notice.recorded" && event.payload.category === "copilot_tool_evidence_v1");
@@ -1948,6 +2115,7 @@ describe("Codex ACPX harness driver", () => {
     const providerResponse = onElicitation(
       {
         mode: "form",
+        sessionId: "backend-1",
         message: "Choose deployment settings.",
         requestedSchema: {
           type: "object",
@@ -2037,6 +2205,8 @@ describe("Codex ACPX harness driver", () => {
       onElicitation(
         {
           mode: "form",
+          sessionId: "backend-1",
+          message: "Provide a value.",
           requestedSchema: {
             type: "object",
             properties: { value: { type: "string" } },
@@ -2073,6 +2243,8 @@ describe("Codex ACPX harness driver", () => {
     const providerResponse = onElicitation(
       {
         mode: "form",
+        sessionId: "backend-1",
+        message: "Provide a value.",
         requestedSchema: {
           type: "object",
           properties: { value: { type: "string" } },
@@ -2120,6 +2292,8 @@ describe("Codex ACPX harness driver", () => {
     const providerResponse = onElicitation(
       {
         mode: "form",
+        sessionId: "backend-1",
+        message: "Provide a value.",
         requestedSchema: {
           type: "object",
           properties: { value: { type: "string" } },
@@ -2166,6 +2340,8 @@ describe("Codex ACPX harness driver", () => {
     const providerResponse = onElicitation(
       {
         mode: "form",
+        sessionId: "backend-1",
+        message: "Provide a value.",
         requestedSchema: {
           type: "object",
           properties: { value: { type: "string" } },
@@ -2234,6 +2410,8 @@ describe("Codex ACPX harness driver", () => {
     const providerResponse = onElicitation(
       {
         mode: "form",
+        sessionId: "backend-1",
+        message: "Provide a value.",
         requestedSchema: {
           type: "object",
           properties: { value: { type: "string" } },
@@ -2315,6 +2493,44 @@ describe("Codex ACPX harness driver", () => {
       activeTurnId: null,
     });
     await recovery.session!.close({ reason: "recovery verified" });
+  });
+
+  it("refuses recovery from a changed, cleared or newly set harness state directory", async () => {
+    const opened = driverFixture({ harnessStateDirectory: "/state" });
+    const session = await opened.driver.openSession({
+      runId: "run-state-directory",
+      normalizedSessionId: "session-1",
+      workingDirectory: "/workspace",
+    });
+    const snapshot = await session.snapshot();
+    await session.close({ reason: "prepare state directory recovery" });
+    expect(snapshot.harnessStateDirectory).toBe("/state");
+    expect(opened.openHost.mock.calls[0]![0]).toMatchObject({ harnessStateDirectory: "/state" });
+
+    const { harnessStateDirectory: _saved, ...unset } = snapshot;
+    for (const [saved, configured] of [
+      [snapshot, "/moved"],
+      [snapshot, undefined],
+      [unset, "/state"],
+    ] as const) {
+      const fixture = driverFixture(configured === undefined ? {} : { harnessStateDirectory: configured });
+      await expect(fixture.driver.recoverSession!(saved)).resolves.toEqual({
+        recovered: false,
+        reason: "persisted ACPX session keeps its state in a different harness state directory",
+        failureClass: "provider_attach_refused",
+      });
+      expect(fixture.readRecoveryWorkspace).not.toHaveBeenCalled();
+      expect(fixture.openHost).not.toHaveBeenCalled();
+    }
+
+    const recovery = await opened.driver.recoverSession!(snapshot);
+    expect(recovery).toMatchObject({ recovered: true });
+    await expect(recovery.session!.snapshot()).resolves.toMatchObject({ harnessStateDirectory: "/state" });
+    await recovery.session!.close({ reason: "recovery verified" });
+    const plain = driverFixture();
+    const plainSession = await plain.driver.openSession({ runId: "run-plain", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    expect(await plainSession.snapshot()).not.toHaveProperty("harnessStateDirectory");
+    await plainSession.close({ reason: "test" });
   });
 
   it("rejects a pre-aborted recovery before reading its workspace", async () => {
@@ -3025,6 +3241,38 @@ describe("Codex ACPX harness driver", () => {
     expect(fixture.openHost).toHaveBeenCalledOnce();
     await session.close({ reason: "bounded recovery rejected" });
   });
+
+  it("preserves the original typed cause when ACPX recovery fails", async () => {
+    const mismatchError = Object.assign(
+      new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+      {
+        data: { schema: "paperclip/environment-task-error-code/v1", errorCode: "runner_revision_mismatch" },
+        pluginTaskError: { operation: "prepare", errorCode: "runner_revision_mismatch" },
+      },
+    );
+    const fixture = driverFixture(
+      {},
+      {
+        readRecoveryWorkspace: async () => {
+          throw mismatchError;
+        },
+      },
+    );
+    const session = await fixture.driver.openSession({
+      runId: "run-acpx-recovery-cause",
+      normalizedSessionId: "session-1",
+      workingDirectory: "/workspace",
+    });
+    const snapshot = await session.snapshot();
+    await session.close({ reason: "prepare acpx recovery cause" });
+
+    const recovery = await fixture.driver.recoverSession!(snapshot);
+    expect(recovery).toEqual({
+      recovered: false,
+      reason: mismatchError.message,
+    });
+    expect(recovery.cause).toBe(mismatchError);
+  });
 });
 
 function driverFixture(
@@ -3149,12 +3397,12 @@ function driverFixture(
 function recoveryWorkspaceLease(
   path = "/workspace",
 ): AcpxRecoveryWorkspaceLease & {
-  assertHeld: ReturnType<typeof vi.fn>;
-  close: ReturnType<typeof vi.fn>;
+  assertHeld: Mock<() => void>;
+  close: Mock<() => Promise<void>>;
 } {
   return {
     path,
-    assertHeld: vi.fn(),
+    assertHeld: vi.fn<() => void>(),
     close: vi.fn(async () => undefined),
   };
 }
@@ -3179,6 +3427,7 @@ function fakeHost(createTurn: () => AcpxRuntimeTurn, onClose: () => void) {
       workspacePath: "/workspace",
       workspaceDigest: `sha256:${"b".repeat(64)}`,
       runtimeRoot: "/runtime/acpx/session-1",
+      commandDigest: `sha256:${"c".repeat(64)}`,
       profileDigest: `sha256:${"a".repeat(64)}`,
       requestedModel: "gpt-5.6-sol",
       effectiveModel: "gpt-5.6-sol",
@@ -3197,7 +3446,7 @@ function fakeHost(createTurn: () => AcpxRuntimeTurn, onClose: () => void) {
     steerActiveTurn: vi.fn(async (_text: string, _requestId?: string) => undefined),
     queueFollowUp: vi.fn(async (_text: string, _requestId?: string) => undefined),
     interruptActiveTurn: vi.fn(async () => undefined),
-    close: vi.fn(async () => {
+    close: vi.fn(async (_input: { reason: string }) => {
       onClose();
     }),
   };

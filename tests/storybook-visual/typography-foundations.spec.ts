@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { THREAD_PREVIEW_CASES } from "../../ui/src/components/design-sandbox/task-thread-fixtures";
+import { THREAD_PREVIEW_CASES } from "../../ui/storybook/support/design-sandbox/task-thread-fixtures";
 
 async function openStory(page: Page, id: string) {
   await page.goto(`/iframe.html?id=${id}&viewMode=story&globals=theme:dark`);
@@ -390,7 +390,7 @@ test("mixed-font tool text shares one uninterrupted shimmer loop", async ({ page
     const animations = element.getAnimations({ subtree: true });
     const animation = animations.find(candidate => (candidate as CSSAnimation).animationName === "shimmer-text-slide")!;
     const timing = animation.effect!.getTiming();
-    const keyframes = animation.effect!.getKeyframes();
+    const keyframes = (animation.effect as KeyframeEffect).getKeyframes();
     // Sample the old dead zone: the background must keep moving after 60%.
     animation.pause();
     animation.currentTime = Number(timing.duration) * 0.65;

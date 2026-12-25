@@ -40,7 +40,11 @@ describePostgres("sidebar badge failure candidates", () => {
     const queries: CapturedQuery[] = [];
     const actual = await sidebarBadgeService(captureSidebarQueries(db, queries)).get(fixture.companyId, options);
     const expectedCandidates = await observedSidebarFailures(db, fixture.companyId, options?.currentUserId);
-    const candidates = await db.$client.unsafe(queries[0]!.sql, queries[0]!.params as never[]).values();
+    const shortCircuited = options?.currentUserId !== undefined && !options.currentUserId;
+    expect(queries).toHaveLength(shortCircuited ? 0 : 1);
+    const candidates = shortCircuited
+      ? []
+      : await db.$client.unsafe(queries[0]!.sql, queries[0]!.params as never[]).values();
     const normalize = (rows: unknown[][]) => rows.map(row => JSON.stringify(row)).sort();
     expect(normalize(candidates.map(row => [...row.slice(0, 3), new Date(String(row[3])).toISOString()]))).toEqual(normalize(
       expectedCandidates.map(row => [row.id, row.scopeKind, row.issueId, row.createdAt.toISOString()]),
@@ -66,7 +70,7 @@ describePostgres("sidebar badge failure candidates", () => {
         return (table: Parameters<Db["insert"]>[0]) => {
           if (table === companies) return { values: (values: (typeof companies.$inferInsert)[]) => {
             companyIds = values.map(row => row.id!);
-            fixtures.push({ ...fixture, companyId: companyIds[0]!, foreignCompanyId: companyIds[1]! });
+            fixtures.push({ ...fixture, companyId: companyIds[0]! as typeof fixture.companyId, foreignCompanyId: companyIds[1]! as typeof fixture.foreignCompanyId });
             return target.insert(companies).values(values);
           }};
           if (table === approvals) return { values: async (values: typeof approvals.$inferInsert) => {

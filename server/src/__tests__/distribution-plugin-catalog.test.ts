@@ -3,16 +3,16 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
-import { distributionBundleDigest, distributionPluginActivationGuard, readDistributionPluginCatalog } from "../services/distribution-plugin-catalog.js";
+import { distributionSpanCatalog, distributionBundleDigest, distributionPluginActivationGuard, readDistributionPluginCatalog } from "../services/distribution-plugin-catalog.js";
 import { BUNDLED_PLUGIN_CATALOG, resolveBundledPluginInstalls } from "../services/bundled-plugins.js";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
-function fixture() {
+function fixture(spanCatalog?: unknown) {
   const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "distribution-plugin-"))); roots.push(root);
   const localPath = path.join(root, "distribution", "acme.widget");
   mkdirSync(path.join(localPath, "dist", "ui"), { recursive: true });
-  writeFileSync(path.join(localPath, "package.json"), JSON.stringify({ name: "@acme/plugin-widget", version: "1.0.0", paperclipPlugin: { manifest: "./dist/manifest.js", worker: "./dist/worker.js", ui: "./dist/ui/" } }));
+  writeFileSync(path.join(localPath, "package.json"), JSON.stringify({ name: "@acme/plugin-widget", version: "1.0.0", paperclipPlugin: { spanCatalog, manifest: "./dist/manifest.js", worker: "./dist/worker.js", ui: "./dist/ui/" } }));
   writeFileSync(path.join(localPath, "dist", "manifest.js"), "export default {};");
   writeFileSync(path.join(localPath, "dist", "worker.js"), "export default {};");
   const entry = { key: "acme.widget", pluginKey: "acme.widget", version: "1.0.0", directory: "acme.widget", digest: distributionBundleDigest(localPath) };
@@ -20,6 +20,28 @@ function fixture() {
   save(); return { root, localPath, entry, save };
 }
 describe("image-owned plugin catalogs", () => {
+  it("binds static telemetry to the selected image key, plugin identity and version", () => {
+    const { root, entry, save } = fixture({ names: ["cache.read"], operations: ["lookup"] });
+    const read = () => readDistributionPluginCatalog(root, BUNDLED_PLUGIN_CATALOG);
+    expect(read()[0]?.spanCatalog).toBeUndefined(); // dotted namespace
+    save([{ ...entry, key: "widget" }]);
+    const entries = read();
+    const manifest = { id: entry.pluginKey, version: entry.version };
+    expect(distributionSpanCatalog(entries, ["widget"], manifest)).toEqual({
+      namespace: "widget", names: new Set(["cache.read"]), operations: new Set(["lookup"]),
+    });
+    expect(distributionSpanCatalog(entries, [], manifest)).toBeUndefined();
+    expect(distributionSpanCatalog(entries, null, { ...manifest, id: "other" })).toBeUndefined();
+    expect(distributionSpanCatalog(entries, null, { ...manifest, version: "2.0.0" })).toBeUndefined();
+  });
+  it("ignores an invalid catalog as a unit", () => {
+    for (const names of [["a/b"], ["a..b"], ["a".repeat(65)], ["same", "same"],
+      Array.from({ length: 33 }, (_, i) => "a" + i)]) {
+      const { root, entry, save } = fixture({ names, operations: ["lookup"] });
+      save([{ ...entry, key: "widget" }]);
+      expect(readDistributionPluginCatalog(root, BUNDLED_PLUGIN_CATALOG)[0]?.spanCatalog).toBeUndefined();
+    }
+  });
   it("preserves images without a distribution catalog", () => {
     expect(readDistributionPluginCatalog("/nonexistent/catalog", BUNDLED_PLUGIN_CATALOG)).toEqual([]);
   });
@@ -28,6 +50,19 @@ describe("image-owned plugin catalogs", () => {
     const installs = resolveBundledPluginInstalls(["daytona", "acme.widget"], { catalogRoot: root, env: {}, enforceCatalogRoot: true });
     expect(installs.map(({ key }) => key)).toEqual(["daytona", "acme.widget"]);
     expect(installs[1]?.localPath).toBe(localPath);
+  });
+  it("accepts only bounded and distinct provider API key names as worker credentials", () => {
+    const { root, entry, save } = fixture();
+    save([{ ...entry, workerCredentialEnv: ["EXAMPLE_API_KEY", "SECOND_API_KEY"] }]);
+    expect(readDistributionPluginCatalog(root, BUNDLED_PLUGIN_CATALOG)[0]?.workerCredentialEnv)
+      .toEqual(["EXAMPLE_API_KEY", "SECOND_API_KEY"]);
+    for (const invalid of [
+      [], ["NODE_OPTIONS"], ["DATABASE_URL"], ["example_API_KEY"], ["EXAMPLE_API_KEY=value"],
+      ["EXAMPLE_API_KEY", "EXAMPLE_API_KEY"], Array.from({ length: 17 }, (_, i) => `EXAMPLE_${i}_API_KEY`),
+    ]) {
+      save([{ ...entry, workerCredentialEnv: invalid }]);
+      expect(() => readDistributionPluginCatalog(root, BUNDLED_PLUGIN_CATALOG)).toThrow(/workerCredentialEnv/);
+    }
   });
   it("rejects tampered bundle bytes before importing manifest code", () => {
     const { root, localPath } = fixture();

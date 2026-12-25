@@ -87,6 +87,39 @@ function parseStructuredToolResult(result: string | undefined) {
   };
 }
 
+const MAX_PRETTY_JSON_DEPTH = 32;
+const MAX_PRETTY_JSON_CHARS = 100_000;
+
+function exceedsJsonDepth(value: unknown, maxDepth: number): boolean {
+  const stack: Array<{ node: unknown; depth: number }> = [{ node: value, depth: 0 }];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (current.depth > maxDepth) return true;
+    const node = current.node;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) {
+        stack.push({ node: node[i], depth: current.depth + 1 });
+      }
+    } else if (node !== null && typeof node === "object") {
+      for (const child of Object.values(node as Record<string, unknown>)) {
+        stack.push({ node: child, depth: current.depth + 1 });
+      }
+    }
+  }
+  return false;
+}
+
+export function formatBoundedJsonText(raw: string): string {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (exceedsJsonDepth(parsed, MAX_PRETTY_JSON_DEPTH)) return raw;
+    const formatted = JSON.stringify(parsed, null, 2);
+    return formatted.length <= MAX_PRETTY_JSON_CHARS ? formatted : raw;
+  } catch {
+    return raw;
+  }
+}
+
 export function formatToolPayload(value: unknown): string {
   if (typeof value === "string") {
     try {
@@ -242,7 +275,7 @@ export function summarizeToolResult(
   isError: boolean | undefined,
   density: TranscriptDensity = "comfortable",
 ): string {
-  if (!result) return isError ? "Tool failed" : "Waiting for result";
+  if (!result) return isError ? "Tool failed" : "Waiting for result"; // query-error-ok: tool-result flag, not a query read
   const structured = parseStructuredToolResult(result);
   if (structured) {
     if (structured.body) {

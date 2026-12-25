@@ -24,8 +24,6 @@ export { agentInstructionsService, syncInstructionsBundleConfigFromFilePath } fr
 export { assetService } from "./assets.js";
 export { documentService, extractLegacyPlanBody } from "./documents.js";
 export { artifactReviewDocumentService } from "./artifact-review-documents.js";
-export { statusCardService } from "./status-cards.js";
-export { finalizeStatusCardsForStalledGeneration } from "./status-card-finalization.js";
 export { documentAnnotationService } from "./document-annotations.js";
 export {
   ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
@@ -40,8 +38,10 @@ export {
   ISSUE_LIST_MAX_LIMIT,
   issueService,
   type IssueFilters,
+  type IssueListOptions,
 } from "./issues.js";
 export { issueThreadInteractionService } from "./issue-thread-interactions.js";
+export { expirePendingInteractionsOnClosedIssues } from "./closed-issue-interaction-sweep.js";
 export { githubConnectionEventService, type GitHubConnectionEventPollResult } from "./github-connection-events.js";
 export {
   assertIssueReviewVerdictActorAllowed,
@@ -72,6 +72,7 @@ export {
   type ExternalObjectResolverSnapshot,
 } from "./external-objects.js";
 export { goalService } from "./goals.js";
+export { responsibilityService } from "./responsibilities.js";
 export { activityService, type ActivityFilters } from "./activity.js";
 export { workTimelineService, normalizeTimelineWindow } from "./work-timeline.js";
 export { attentionService } from "./attention.js";
@@ -98,8 +99,9 @@ export {
   VercelConnectClientError,
   type VercelConnectClient,
 } from "./vercel-connect.js";
-export { smokeLabService } from "./smoke-lab.js";
 export { backfillLegacyToolOAuthTokens } from "./tool-oauth-legacy-backfill.js";
+export { recordExistingCredentialDestinations } from "./connection-credential-destination-startup.js";
+export { tagConnectionOAuthTokenSecrets } from "./connection-oauth-secret-purpose.js";
 export { toolAccessPolicyService } from "./tool-access-policy.js";
 export { routineService } from "./routines.js";
 export { costService } from "./costs.js";
@@ -117,7 +119,21 @@ export { classifyIssueGraphLiveness, type IssueLivenessFinding } from "./recover
 export { dashboardService } from "./dashboard.js";
 export { sidebarBadgeService } from "./sidebar-badges.js";
 export { sidebarPreferenceService } from "./sidebar-preferences.js";
+export { recentTaskService } from "./recent-tasks.js";
 export { resourceMembershipService, type ResourceMembershipPolicyHook } from "./resource-memberships.js";
+export {
+  teamService,
+  type TeamPolicyAction,
+  type TeamPolicyDecision,
+  type TeamPolicyHook,
+  type TeamPolicyHookInput,
+  type TeamServiceOptions,
+} from "./teams.js";
+export {
+  registerTeamPolicyHook,
+  getRegisteredTeamPolicyHook,
+  evaluateTeamPolicyHook,
+} from "./team-policy-hook.js";
 export { inboxDismissalService } from "./inbox-dismissals.js";
 export { accessService } from "./access.js";
 export {
@@ -145,7 +161,7 @@ export {
   type ManagedInstanceConfig,
 } from "./managed-config.js";
 export { bootstrapExecutionPolicyFromEnv } from "./execution-policy-bootstrap.js";
-export { applyManagedEnvironments } from "./managed-environments.js";
+export { applyManagedEnvironments, createManagedEnvironmentRecovery } from "./managed-environments.js";
 export { buildExportFidelityReport, collectExportFidelityCounts } from "./export-fidelity.js";
 export { companyPortabilityService } from "./company-portability.js";
 export { teamsCatalogService } from "./teams-catalog.js";
@@ -198,7 +214,6 @@ export {
   type ActivityPublication,
   type LogActivityInput,
 } from "./activity-log.js";
-export { summarySlotService, SUMMARIZER_BUILT_IN_KEY } from "./summary-slots.js";
 export { notifyHireApproved, type NotifyHireApprovedInput } from "./hire-hook.js";
 export { publishLiveEvent, subscribeCompanyLiveEvents } from "./live-events.js";
 export {
@@ -219,3 +234,12 @@ export {
 } from "./remote-agent-profiles.js";
 
 export { decisionModelService, defineDecisionFeature } from "./decision-models.js";
+export {
+  recordsService,
+  RecordGenerationConflictError,
+  RecordPropertiesValidationError,
+  redactUnauthorizedRecordActivityRows,
+  resolveRecordServiceActor,
+  evaluateEffectivePermissions,
+  type RecordServiceActor,
+} from "./records.js";

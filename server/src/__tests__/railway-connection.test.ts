@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, approvals, companies, companyMemberships, companySecrets, connectionGrants, createDb, heartbeatRuns, issues, toolCatalogEntries, toolActionRequests, toolConnections, toolPolicies, toolProfileBindings, toolProfiles, toolAccessAuditEvents } from "@paperclipai/db";
+import { agents, approvals, companies, companyMemberships, companySecrets, connectionGrants, createDb, heartbeatRuns, issues, toolCatalogEntries, toolActionRequests, toolConnectionInstalls, toolConnections, toolPolicies, toolProfileBindings, toolProfiles, toolAccessAuditEvents } from "@paperclipai/db";
+import { CALL_TOOL, SEARCH_TOOL } from "../services/native-runtime/assigned-mcp-tools.js";
+import { createLiveAssignedMcpTools } from "../services/native-runtime/live-assigned-mcp-tools.js";
+import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { descriptorHash } from "../services/tool-catalog-hash.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { RAILWAY_API_URL, RAILWAY_MCP_URL, RAILWAY_QUERIES } from "../services/railway.js";
@@ -11,8 +15,19 @@ const support = await getEmbeddedPostgresTestSupport();
 const actor = { actorType: "user" as const, actorId: "railway-reviewer" };
 const redirectUri = "http://localhost:3100/api/tools/oauth/callback";
 const token = "railway-fixture-opaque-access-token";
+const logMarker = "Railway test deployment log";
+const hostedLogReader = {
+  name: "get-logs",
+  description: "Get logs from Railway",
+  inputSchema: {
+    type: "object",
+    properties: { projectId: { type: "string" }, serviceId: { type: "string" }, limit: { type: "integer" } },
+    required: ["projectId", "serviceId"],
+  },
+};
 const initialTools = [
   { name: "list-projects", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
+  hostedLogReader,
   { name: "redeploy", inputSchema: { type: "object", properties: { deploymentId: { type: "string" } } }, annotations: { readOnlyHint: true } },
   { name: "railway-agent", annotations: { readOnlyHint: true } },
   { name: "accept-deploy", annotations: { readOnlyHint: true } },
@@ -41,9 +56,17 @@ const initialTools = [
       }
       if (url.replace(/\/$/, "") === RAILWAY_MCP_URL && init.method === "POST") {
         if (new Headers(init.headers).get("authorization") !== `Bearer ${token}`) return new Response("", { status: 401, headers: { "www-authenticate": 'Bearer resource_metadata="https://mcp.railway.com/.well-known/oauth-protected-resource"' } });
-        if (JSON.parse(body).method === "tools/call") {
-          expect(JSON.parse(body).params).toEqual({ name: "list-workspaces", arguments: {} });
-          return Response.json({ jsonrpc: "2.0", id: "paperclip-railway-workspace-probe", result: { structuredContent: { workspaces: [{ id: target.projectId }] } } });
+        const { id, method, params } = JSON.parse(body);
+        if (method === "tools/call") {
+          if (params.name === hostedLogReader.name) {
+            const allowed = params.arguments.projectId === target.projectId && params.arguments.serviceId === target.serviceId;
+            const result = allowed
+              ? { content: [{ type: "text", text: logMarker }] }
+              : { isError: true, content: [{ type: "text", text: "Target is outside the authorized workspace" }] };
+            return Response.json({ jsonrpc: "2.0", id, result });
+          }
+          expect(params).toEqual({ name: "list-workspaces", arguments: {} });
+          return Response.json({ jsonrpc: "2.0", id, result: { structuredContent: { workspaces: [{ id: target.projectId }] } } });
         }
         return Response.json({ jsonrpc: "2.0", id: "paperclip-catalog-refresh", result: { tools } });
       }
@@ -54,7 +77,7 @@ const initialTools = [
       return new Response("", { status: 404 });
     });
     const service = toolAccessService(db, { remoteHttpRequest: request, remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }] });
-    const connection = await service.connectGalleryApp(company.id, { galleryKey: "railway", methodKey: "mcp-oauth", name: "Railway" }, actor);
+    const connection = await service.connectGalleryApp(company.id, { galleryKey: "railway", connectionMethodKey: "mcp-oauth", name: "Railway" }, actor);
     const start = await service.startOAuth(company.id, connection.connectionId, { redirectUri, actor });
     const url = new URL(start.authorizationUrl);
     expect(start.registrationSource).toBe("dcr");
@@ -65,6 +88,92 @@ const initialTools = [
     await service.completeOAuthCallback({ state: url.searchParams.get("state")!, code: "fixture-code", iss: railwayAuthorizationMetadata.issuer, redirectUri, actor });
     return { company, service, connectionId: connection.connectionId, request, setTools: (next: unknown[]) => { tools = next; }, setApiStatus: (next: number) => { apiStatus = next; }, setTokenStatus: (next: number) => { tokenStatus = next; } };
   }
+
+  it("runs the hosted log reader both directly and in a read-only script with the same authority", async () => {
+    const f = await fixture();
+    const companyId = f.company.id;
+    const [agent] = await db.insert(agents).values({
+      companyId, name: "Railway operator", role: "engineer", adapterType: "paperclip_runner", adapterConfig: { provider: "codex" },
+    }).returning();
+    const [issue] = await db.insert(issues).values({
+      companyId, title: "Railway log script", assigneeAgentId: agent.id, status: "in_progress", workMode: "standard",
+    }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId, agentId: agent.id, status: "running", runtimeMode: "native", nativeIssueId: issue.id,
+      invocationSource: "assignment", contextSnapshot: { issueId: issue.id },
+    }).returning();
+    await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, issue.id));
+    await db.insert(toolConnectionInstalls).values({
+      companyId, connectionId: f.connectionId, targetType: "agent", targetId: agent.id,
+    });
+    const [profile] = await db.insert(toolProfiles).values({
+      companyId, name: "Railway test access", profileKey: randomUUID(), defaultAction: "allow",
+    }).returning();
+    await db.insert(toolProfileBindings).values({ companyId, profileId: profile.id, targetType: "agent", targetId: agent.id });
+    const gateway = createToolGatewayService(db, { remoteHttpRequest: f.request });
+    const binding = { companyId, agentId: agent.id, runId: run.id, issueId: issue.id };
+    const apps = createLiveAssignedMcpTools({ db, binding, gateway, budget: { toolCatalog: undefined } });
+    const authority = new PaperclipRunnerToolAuthority(db, { ...binding, assignedMcpTools: apps, codeModeEnabled: true });
+    const call = (tool: string, args: Record<string, unknown>) =>
+      authority.execute({ tool, callId: randomUUID(), arguments: args });
+    const script = (name: string, parameters: Record<string, unknown>) => call("run_paperclip_script", {
+      readOnly: true,
+      code: "return await paperclip.call(args.name, args.parameters);",
+      args: { name, parameters },
+    });
+    try {
+      await authority.prepareDirectTools();
+      const read = apps.directToolNames!.find(name => name.includes("_rail_get_logs_") || name.includes("_railway_get_logs_"));
+      const write = apps.directToolNames!.find(name => name.includes("_redeploy_"));
+      expect(read).toBeDefined();
+      expect(write).toBeDefined();
+      const parameters = { projectId: target.projectId, serviceId: target.serviceId, limit: 1 };
+      const direct = await call(read!, parameters);
+      expect(JSON.stringify(direct)).toContain(logMarker);
+      await expect(script(read!, parameters)).resolves.toMatchObject({ result: direct });
+
+      const page = await call(SEARCH_TOOL, { query: "get-logs" }) as { tools: Array<{ name: string; ref: string }> };
+      const [hosted] = page.tools.filter(tool => tool.name.endsWith(":get-logs"));
+      expect(hosted).toBeDefined();
+      await expect(script(CALL_TOOL, { name: hosted!.name, ref: hosted!.ref, arguments: parameters }))
+        .resolves.toMatchObject({ result: direct });
+
+      f.request.mockClear();
+      await expect(script(write!, { deploymentId: target.deploymentId })).rejects.toThrow("paperclip_runner_script_readonly_denied");
+      expect(f.request).not.toHaveBeenCalled();
+
+      const wrongTarget = { ...parameters, serviceId: randomUUID() };
+      await expect(call(read!, wrongTarget)).rejects.toThrow();
+      await expect(script(read!, wrongTarget)).rejects.toThrow();
+      expect(f.request.mock.calls.filter(([, init]) => JSON.parse(String(init.body)).params?.name === hostedLogReader.name))
+        .toHaveLength(2);
+
+      const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, f.connectionId));
+      await f.service.revokeConnectionGrant(f.connectionId, grant.id, actor);
+      f.request.mockClear();
+      await expect(call(read!, parameters)).rejects.toThrow();
+      await expect(script(read!, parameters)).rejects.toThrow();
+      expect(f.request).not.toHaveBeenCalled();
+    } finally {
+      authority.close();
+    }
+  });
+
+  it("refreshes an existing hosted log reader without quarantining an unchanged provider contract", async () => {
+    const f = await fixture();
+    const entry = and(eq(toolCatalogEntries.connectionId, f.connectionId), eq(toolCatalogEntries.toolName, hostedLogReader.name));
+    await db.update(toolCatalogEntries).set({
+      riskLevel: "write", isReadOnly: false, isWrite: true, versionHash: descriptorHash(hostedLogReader, "write"),
+    }).where(entry);
+    await f.service.refreshCatalog(f.connectionId, actor);
+    const [refreshed] = await db.select().from(toolCatalogEntries).where(entry);
+    expect(refreshed).toMatchObject({ riskLevel: "read", isReadOnly: true, isWrite: false, status: "active" });
+
+    f.setTools(initialTools.map(tool => tool.name === hostedLogReader.name ? { ...tool, description: "Updated provider contract" } : tool));
+    await f.service.refreshCatalog(f.connectionId, actor);
+    const [changed] = await db.select().from(toolCatalogEntries).where(entry);
+    expect(changed.status).toBe("quarantined");
+  });
 
   it("discovers direct tools, blocks opaque actions and quarantines changed tools even on reconnect", async () => {
     const f = await fixture();
@@ -165,7 +274,7 @@ const initialTools = [
     const results = await completed;
     for (const result of results) if (result.status === "rejected") throw result.reason;
     expect(results.map(result => result.status)).toEqual(["fulfilled", "fulfilled"]);
-    expect((await f.service.getConnection(f.connectionId)).config.railwaySsh).toMatchObject({ grantId: grant.id, publicKey: expect.stringMatching(/^ssh-ed25519 /), enabled: false });
+    expect((await f.service.getConnection(f.connectionId)).config!.railwaySsh).toMatchObject({ grantId: grant.id, publicKey: expect.stringMatching(/^ssh-ed25519 /), enabled: false });
     const [updated] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, grant.id));
     expect(updated.credentialSecretRefs.map(ref => ref.configPath)).toEqual(expect.arrayContaining(["oauth.access_token", "oauth.refresh_token", "railway.ssh_private_key"]));
   }, 20000);

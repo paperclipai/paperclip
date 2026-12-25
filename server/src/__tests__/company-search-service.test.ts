@@ -4,12 +4,15 @@ import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
+  assets,
   companies,
   createDb,
   documents,
+  issueAttachments,
   issueComments,
   issueDocuments,
   issueAccessGrants,
+  issueRelations,
   issueLabels,
   issueWorkProducts,
   issues,
@@ -22,6 +25,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { captureClientQueries, captureTransactionQueries } from "./helpers/query-plan.js";
 import {
   COMPANY_SEARCH_BRANCH_FETCH_LIMIT,
   companySearchBranchFetchLimit,
@@ -93,6 +97,8 @@ describeEmbeddedPostgres("companySearchService", () => {
   }, 20_000);
 
   afterEach(async () => {
+    await db.delete(issueAttachments);
+    await db.delete(assets);
     await db.delete(issueDocuments);
     await db.delete(documents);
     await db.delete(issueComments);
@@ -174,6 +180,29 @@ describeEmbeddedPostgres("companySearchService", () => {
     });
     return id;
   }
+
+  it("returns glyph-only blocker state for blocked results without blocker details (BUG-07)", async () => {
+    const companyId = await createCompany();
+    const parent = await createIssue(companyId, { title: "Launch parent", status: "blocked" });
+    const blocker = await createIssue(companyId, { title: "Hidden blocker detail", status: "todo", identifier: "SRCH-2" });
+    const open = await createIssue(companyId, { title: "Launch open", status: "todo" });
+    await db.insert(issueRelations).values({ companyId, issueId: blocker, relatedIssueId: parent, type: "blocks" });
+    try {
+      const result = await svc.search(companyId, companySearchQuerySchema.parse({ q: "launch", scope: "issues" }));
+      const blocked = result.results.find((row) => row.id === parent)?.issue;
+      expect(blocked?.blockerAttention).toMatchObject({ state: "needs_attention", unresolvedBlockerCount: 1 });
+      expect(Object.keys(blocked!.blockerAttention!).sort()).toEqual([
+        "attentionBlockerCount", "coveredBlockerCount", "reason", "sampleBlockerIdentifier",
+        "sampleStalledBlockerIdentifier", "stalledBlockerCount", "state", "unresolvedBlockerCount",
+      ]);
+      expect(blocked?.blockerAttention?.sampleBlockerIdentifier).toBeNull();
+      expect(JSON.stringify(result)).not.toContain("Hidden blocker detail");
+      expect(JSON.stringify(result)).not.toContain(blocker);
+      expect(result.results.find((row) => row.id === open)?.issue).not.toHaveProperty("blockerAttention");
+    } finally {
+      await db.delete(issueRelations);
+    }
+  });
 
   it("paginates issue-result-only searches before unrelated entity competition", async () => {
     const companyId = await createCompany();
@@ -368,6 +397,37 @@ describeEmbeddedPostgres("companySearchService", () => {
     expect(result.results[0]?.snippets[0]).toMatchObject({ field: "document", label: "Hermes Parser Plan" });
     expect(result.results[0]?.snippets[0]?.highlights.length).toBeGreaterThan(0);
     expect(result.countsByType.document).toBe(1);
+  });
+
+  it("keeps private task artifacts out of an unrelated member's search", async () => {
+    const previousMode = process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+    process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce";
+    try {
+      const companyId = await createCompany();
+      const agentId = await createAgent(companyId, { name: "Private Writer" });
+      const ownerId = `owner-${randomUUID()}`, outsiderId = `outsider-${randomUUID()}`;
+      const privateId = randomUUID();
+      await createIssue(companyId, { id: privateId, title: "Confidential work", visibility: "private",
+        privacyRootIssueId: privateId, responsibleUserId: ownerId });
+      const documentId = randomUUID();
+      await db.insert(documents).values({ id: documentId, companyId, title: "Confidential draft",
+        latestBody: "Launch code nightjar-secret for internal review.", format: "markdown", createdByAgentId: agentId });
+      await db.insert(issueDocuments).values({ companyId, issueId: privateId, documentId, key: "announcement" });
+      const conditionFor = async (userId: string) => ({
+        issueReadCondition: await issueReadSqlCondition(db, { type: "board", userId, source: "session" }),
+      });
+      const query = companySearchQuerySchema.parse({ q: "nightjar-secret" });
+
+      const outsider = await svc.search(companyId, query, await conditionFor(outsiderId));
+      expect(outsider.results.filter(row => row.type === "artifact")).toEqual([]);
+      expect(outsider.countsByType.artifact).toBe(0);
+      const owner = await svc.search(companyId, query, await conditionFor(ownerId));
+      expect(owner.results.filter(row => row.type === "artifact")).toHaveLength(1);
+      expect(owner.countsByType.artifact).toBe(1);
+    } finally {
+      if (previousMode === undefined) delete process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+      else process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = previousMode;
+    }
   });
 
   it("searches artifact projections through the artifacts scope", async () => {
@@ -1001,5 +1061,214 @@ describeEmbeddedPostgres("companySearchService", () => {
       if (previousMode === undefined) delete process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
       else process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = previousMode;
     }
+  });
+
+  it("inlines literal LIMITs and skips redundant count queries when branch fetches do not saturate", async () => {
+    const companyId = await createCompany();
+    const issueId = await createIssue(companyId, { title: "fastcount needle issue" });
+    await createAgent(companyId, { name: "fastcount needle agent" });
+    await createProject(companyId, { name: "fastcount needle project" });
+    await db.insert(issueWorkProducts).values({
+      companyId,
+      issueId,
+      type: "artifact",
+      provider: "paperclip",
+      externalId: `wp-${randomUUID()}`,
+      title: "fastcount needle artifact",
+      summary: "summary",
+      status: "ready",
+    });
+
+    const { result, queries } = await captureClientQueries(db, () =>
+      svc.search(companyId, companySearchQuerySchema.parse({ q: "fastcount needle", scope: "all", limit: 10 })),
+    );
+
+    expect(result.countsByType.issue).toBe(1);
+    expect(result.countsByType.agent).toBe(1);
+    expect(result.countsByType.project).toBe(1);
+    expect(result.countsByType.artifact).toBe(1);
+
+    const redundantCountQueries = queries.filter((q) =>
+      /select\s+count\(\*\)::int/i.test(q.query) &&
+      /\bfrom\s+"(agents|projects|issue_documents|issue_work_products|issue_attachments)"/i.test(q.query),
+    );
+    expect(redundantCountQueries).toHaveLength(0);
+
+    const searchLimitQueries = queries.filter((q) =>
+      /\bfrom\s+"(agents|projects)"(?=\s|$)/i.test(q.query) || q.query.includes("'result'::text AS kind"),
+    );
+    expect(searchLimitQueries.length).toBeGreaterThanOrEqual(3);
+    for (const q of searchLimitQueries) {
+      expect(q.query).toMatch(/\blimit\s+11\b/i);
+      expect(q.query).not.toMatch(/\blimit\s+\$\d+/i);
+    }
+
+    // Overflow case: when branch fetch saturates (limit=1 -> fetchLimit=2, 3 matching rows),
+    // fallback count queries still compute exact totals, including deduplicating
+    // attachment-backed work products identically across page sizes.
+    const agentId = await createAgent(companyId, { name: "fastcount needle agent 2" });
+    await createAgent(companyId, { name: "fastcount needle agent 3" });
+    await createProject(companyId, { name: "fastcount needle project 2" });
+    await createProject(companyId, { name: "fastcount needle project 3" });
+    const [assetRow] = await db
+      .insert(assets)
+      .values({
+        companyId,
+        provider: "local_disk",
+        objectKey: `test/${randomUUID()}.txt`,
+        contentType: "text/plain",
+        byteSize: 16,
+        sha256: randomUUID().replace(/-/g, "").repeat(2),
+        originalFilename: "fastcount-needle-attachment.txt",
+        createdByAgentId: agentId,
+      })
+      .returning();
+    const [attachmentRow] = await db
+      .insert(issueAttachments)
+      .values({
+        companyId,
+        issueId,
+        assetId: assetRow!.id,
+      })
+      .returning();
+    await db.insert(issueWorkProducts).values([
+      {
+        companyId,
+        issueId,
+        type: "artifact",
+        provider: "paperclip",
+        externalId: `wp-${randomUUID()}`,
+        title: "fastcount needle artifact 2",
+        summary: "summary 2",
+        status: "ready",
+        metadata: { attachmentId: attachmentRow!.id },
+      },
+      {
+        companyId,
+        issueId,
+        type: "artifact",
+        provider: "paperclip",
+        externalId: `wp-${randomUUID()}`,
+        title: "fastcount needle artifact 3",
+        summary: "summary 3",
+        status: "ready",
+      },
+    ]);
+
+    const unsaturated = await svc.search(
+      companyId,
+      companySearchQuerySchema.parse({ q: "fastcount needle", scope: "all", limit: 10 }),
+    );
+    const saturated = await svc.search(
+      companyId,
+      companySearchQuerySchema.parse({ q: "fastcount needle", scope: "all", limit: 1 }),
+    );
+    expect(unsaturated.countsByType.agent).toBe(3);
+    expect(unsaturated.countsByType.project).toBe(3);
+    expect(unsaturated.countsByType.artifact).toBe(3);
+    expect(saturated.countsByType.agent).toBe(3);
+    expect(saturated.countsByType.project).toBe(3);
+    expect(saturated.countsByType.artifact).toBe(3);
+  });
+
+  it("uses pg_trgm-friendly artifact count predicates, single-pass conditional aggregation, GROUPING SETS, and deferred description projection", async () => {
+    const companyId = await createCompany();
+    const agentId = await createAgent(companyId, { name: "Slack integration bot" });
+    const projectId = await createProject(companyId, { name: "Slack connector" });
+    const titleIssueId = await createIssue(companyId, {
+      identifier: "TST-101",
+      title: "Slack webhook retry policy",
+      description: "Retries failed deliveries",
+      status: "todo",
+      priority: "high",
+      assigneeAgentId: agentId,
+      projectId,
+    });
+    const descOnlyIssueId = await createIssue(companyId, {
+      identifier: "TST-102",
+      title: "Webhook queue monitor",
+      description: "Tracks Slack delivery timeouts in production",
+      status: "done",
+      priority: "low",
+    });
+    const docId = randomUUID();
+    await db.insert(documents).values({
+      id: docId,
+      companyId,
+      title: null,
+      latestBody: "Slack alert runbook",
+      format: "markdown",
+      createdByAgentId: agentId,
+    });
+    await db.insert(issueDocuments).values({
+      companyId,
+      issueId: titleIssueId,
+      documentId: docId,
+      key: "slack-runbook",
+    });
+    await db.insert(issueWorkProducts).values([
+      {
+        companyId,
+        issueId: titleIssueId,
+        type: "artifact",
+        provider: "paperclip",
+        externalId: `wp-${randomUUID()}`,
+        title: "Slack trace 1",
+        summary: null,
+        status: "ready",
+      },
+      {
+        companyId,
+        issueId: titleIssueId,
+        type: "artifact",
+        provider: "paperclip",
+        externalId: `wp-${randomUUID()}`,
+        title: "Slack trace 2",
+        summary: null,
+        status: "ready",
+      },
+    ]);
+
+    const { queries: clientQueries, result: txCaptured } = await captureClientQueries(db, () => captureTransactionQueries(db, (txDb) => companySearchService(txDb).search(companyId, companySearchQuerySchema.parse({ q: "slack", scope: "all", limit: 1 }))));
+    const captured = { result: txCaptured.result, queries: [...clientQueries, ...txCaptured.queries] };
+
+    expect(captured.result.countsByType.issue).toBe(2);
+    expect(captured.result.countsByType.artifact).toBe(3);
+    expect(captured.result.countsByType.agent).toBe(1);
+    expect(captured.result.countsByType.project).toBe(1);
+    expect(captured.result.filterOptionCounts.status).toEqual({ todo: 1, done: 1 });
+    expect(captured.result.filterOptionCounts.priority).toEqual({ high: 1, low: 1 });
+    expect(captured.result.filterOptionCounts.assigneeAgentId).toEqual({ [agentId]: 1 });
+    expect(captured.result.filterOptionCounts.projectId).toEqual({ [projectId]: 1 });
+    expect(captured.result.filterOptionCounts.updatedWithin["24h"]).toBe(2);
+
+    const fullPage = await svc.search(companyId, companySearchQuerySchema.parse({ q: "slack", scope: "issues", limit: 10 }));
+    const descMatch = fullPage.results.find((row) => row.id === descOnlyIssueId);
+    expect(descMatch?.matchedFields).toEqual(["description"]);
+
+    const issueSearchSql = captured.queries.find((q) => q.query.includes("matched AS MATERIALIZED"))?.query ?? "";
+    expect(issueSearchSql).toContain("FILTER (WHERE");
+    expect(issueSearchSql).toContain("GROUP BY GROUPING SETS");
+    const matchedScanCount = (issueSearchSql.match(/\bFROM matched m\b/g) ?? []).length;
+    expect(matchedScanCount).toBeLessThanOrEqual(4);
+    expect(issueSearchSql).toContain("INNER JOIN issues issue_text");
+
+    const artifactSearchQueries = captured.queries.filter(
+      (q) =>
+        q.query.includes("count(*) OVER()::int") &&
+        /\bfrom\s+"(issue_documents|issue_work_products|issue_attachments)"/i.test(q.query),
+    );
+    expect(artifactSearchQueries).toHaveLength(3);
+    for (const q of artifactSearchQueries) {
+      expect(q.query).not.toMatch(/coalesce\([^)]+\)\s+ILIKE/i);
+      expect(q.query).not.toMatch(/\bESCAPE\b/i);
+      expect(q.query).not.toMatch(/\blimit\s+\$\d+/i);
+    }
+    const separateArtifactCountQueries = captured.queries.filter(
+      (q) =>
+        /select\s+count\(\*\)::int/i.test(q.query) &&
+        /\bfrom\s+"(issue_documents|issue_work_products|issue_attachments)"/i.test(q.query),
+    );
+    expect(separateArtifactCountQueries).toHaveLength(0);
   });
 });

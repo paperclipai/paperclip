@@ -1,20 +1,26 @@
-import { createReusableLeaseHandoff, preserveReusableLeaseHandoff, withoutReusableLeaseHandoff } from "./environment-lease-handoff.js";
+import { createReusableLeaseHandoff, preserveReusableLeaseHandoff, SUPERSEDED_REUSABLE_SANDBOX_KEY, withoutReusableLeaseHandoff } from "./environment-lease-handoff.js";
+import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { clearRemoteWorkspaceLocationForReleasedLease } from "./remote-workspace-snapshot-retention.js";
 import { notifyNativeEnvironmentSettlement } from "./native-environment-settlement-notifications.js";
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { notifyEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { withoutCleanupVerification } from "./cleanup-verification-proof.js";
+import { withEnvironmentLeaseController } from "./environment-lease-controller.js";
+import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { randomUUID } from "node:crypto";
 
 import { SANDBOX_PLATFORM_PROBE_METADATA_KEY } from "./environment-custom-image-runtime.js";
-import { and, asc, desc, eq, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
+import { reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
   builtInManagedResources,
   companies,
   companySecretBindings,
+  environmentAccessMembers,
   environmentCustomImageSetupSessions,
   environmentLeases,
   sandboxCreationOperations,
@@ -24,6 +30,7 @@ import {
   instanceSettings,
   issues,
   projects,
+  teams,
 } from "@paperclipai/db";
 import {
   ENVIRONMENT_DRIVERS,
@@ -41,18 +48,42 @@ import {
   type EnvironmentLeaseStatus,
   type UpdateEnvironment,
 } from "@paperclipai/shared";
-import { conflict, forbidden } from "../errors.js";
+import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logActivity } from "./activity-log.js";
+import { getActorTeamIds } from "./authorization-read-scope.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import {
   resourceStatus,
   stockHash,
   type ManagedResourceStockStatus,
 } from "./managed-resource-drift.js";
+import {
+  archiveManagedPluginEnvironment as archiveManagedPluginEnvironmentRow,
+  ensureManagedPluginEnvironment as ensureManagedPluginEnvironmentRow,
+  findManagedPluginEnvironment as findManagedPluginEnvironmentRow,
+  type ManagedPluginEnvironmentInput,
+  type ManagedPluginEnvironmentReconcileAction,
+} from "./managed-plugin-environments.js";
 
+/** Lease policies whose sandbox outlives its run: a reusable warm sandbox, and a
+ * retain-on-failure sandbox kept stopped as a workspace-restore source. The
+ * delete blast radius, the atomic delete guard and the consented teardown must
+ * all use this one list, or a delete can orphan a sandbox. */
+export const KEPT_SANDBOX_LEASE_POLICIES = ["reuse_by_environment", "retain_on_failure"] as const;
+
+/**
+ * Record a started sandbox as its creation operation's lease. The provider has
+ * already created the sandbox, so losing a lock race here must not fail the
+ * run. This transaction locks the run row, then the lease insert takes a
+ * key-share lock on its parent issue and workspace; a writer holding one of
+ * those and then waiting for the run closes a lock cycle and PostgreSQL aborts
+ * this transaction. The rollback is whole (the operation stays `pending` and
+ * no lease row exists), so a bounded fresh attempt re-proves every check.
+ * `attach` must therefore only write through `tx`.
+ */
 export async function attachSandboxCreation(db: Db, id: string, scope: { companyId: string; environmentId: string; heartbeatRunId?: string | null },
   attach: (tx: Db) => Promise<EnvironmentLease>): Promise<EnvironmentLease> {
-  return db.transaction(async tx => {
+  return retryTransientLockContention(() => db.transaction(async tx => {
     await assertEnvironmentCompanyBinding(tx as unknown as Db, scope.environmentId, scope.companyId);
     const [operation] = await tx.select().from(sandboxCreationOperations)
       .where(and(eq(sandboxCreationOperations.id, id), eq(sandboxCreationOperations.companyId, scope.companyId),
@@ -73,15 +104,38 @@ export async function attachSandboxCreation(db: Db, id: string, scope: { company
     await tx.update(sandboxCreationOperations).set({ state: "attached", leaseId: lease.id, updatedAt: new Date() })
       .where(eq(sandboxCreationOperations.id, id));
     return lease;
-  });
+  }));
 }
 
-export async function assertEnvironmentCompanyBinding(db: Db, environmentId: string, companyId: string): Promise<void> {
-  const [environment] = await db.select({ id: environments.id }).from(environments)
-    .where(eq(environments.id, environmentId)).for("update");
-  if (!environment) throw new Error("Sandbox creation environment no longer exists");
-  const bindings = await db.select({ companyId: builtInManagedResources.companyId }).from(builtInManagedResources)
-    .where(and(eq(builtInManagedResources.resourceKind, "environment"), eq(builtInManagedResources.resourceId, environmentId)));
+export async function assertEnvironmentCompanyBinding(
+  db: Db,
+  environmentId: string,
+  companyId: string,
+  options?: { inTransaction?: boolean },
+): Promise<void> {
+  let envExists: boolean;
+  let bindings: Array<{ companyId: string }>;
+  if (options?.inTransaction) {
+    // Only pipeline when the caller already supplies a single transaction
+    // connection so environments FOR UPDATE executes strictly before the
+    // built_in_managed_resources read on the same backend.
+    const [envRows, bindingRows] = await Promise.all([
+      db.select({ id: environments.id }).from(environments)
+        .where(eq(environments.id, environmentId)).for("update"),
+      db.select({ companyId: builtInManagedResources.companyId }).from(builtInManagedResources)
+        .where(and(eq(builtInManagedResources.resourceKind, "environment"), eq(builtInManagedResources.resourceId, environmentId))),
+    ]);
+    envExists = Boolean(envRows[0]);
+    bindings = bindingRows;
+  } else {
+    const [environment] = await db.select({ id: environments.id }).from(environments)
+      .where(eq(environments.id, environmentId)).for("update");
+    envExists = Boolean(environment);
+    if (!envExists) throw new Error("Sandbox creation environment no longer exists");
+    bindings = await db.select({ companyId: builtInManagedResources.companyId }).from(builtInManagedResources)
+      .where(and(eq(builtInManagedResources.resourceKind, "environment"), eq(builtInManagedResources.resourceId, environmentId)));
+  }
+  if (!envExists) throw new Error("Sandbox creation environment no longer exists");
   if (bindings.length && !bindings.some(binding => binding.companyId === companyId)) {
     throw forbidden("The selected environment belongs to another company.", { code: "environment_company_mismatch" });
   }
@@ -153,17 +207,6 @@ export interface ManagedSandboxEnvironmentInput {
   extraMetadata?: Record<string, unknown>;
   /** Version label recorded with the stock binding; hashes remain the drift authority. */
   stockVersion?: string;
-  /**
-   * Asserts the caller's deployment gives no operator any path to hand-edit
-   * this row (currently only true for the PAPERCLIP_MANAGED_CONFIG applier,
-   * where `enableManagedSandboxOnly` removes the tenant's own environment
-   * choice entirely). When set, a plain content-hash mismatch against a real
-   * prior binding is treated as ordinary stock drift instead of an operator
-   * customization to protect — see the `operator_modified` handling below.
-   * Leave unset for any caller (self-hosted `kubernetes-execution-mode`
-   * bootstrap, tests, admin routes) where an operator could realistically
-   * have edited the row through the normal environments UI/API.
-   */
   platformFullyManaged?: boolean;
 }
 
@@ -185,7 +228,11 @@ export interface ManagedSandboxEnvironmentReconcileResult {
 
 function cloneRecord(value: unknown, fallback: Record<string, unknown> | null = null): Record<string, unknown> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return fallback;
-  return { ...(value as Record<string, unknown>) };
+  const record = value as Record<string, unknown>;
+  if (Object.prototype.hasOwnProperty.call(record, "__proto__")) {
+    return { ...record };
+  }
+  return Object.assign({}, record);
 }
 
 function readEnum<T extends string>(value: string | null, allowed: readonly T[], fieldName: string): T | null {
@@ -213,8 +260,8 @@ function toEnvironment(row: EnvironmentRow): Environment {
     description: row.description ?? null,
     driver: readEnum(row.driver, ENVIRONMENT_DRIVERS, "environment driver") ?? "local",
     status: readEnum(row.status, ENVIRONMENT_STATUSES, "environment status") ?? "active",
-    config: cloneRecord(row.config, {}) ?? {},
-    envVars: cloneRecord(row.envVars, {}) ?? {},
+    config: cloneRecord(row.config) ?? {},
+    envVars: cloneRecord(row.envVars) ?? {},
     metadata: cloneRecord(row.metadata),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -258,7 +305,7 @@ function resolveKubernetesConfig(
   return companyIdOrConfig;
 }
 
-function toEnvironmentLease(row: EnvironmentLeaseRow): EnvironmentLease {
+export function toEnvironmentLease(row: EnvironmentLeaseRow): EnvironmentLease {
   return {
     id: row.id,
     companyId: row.companyId,
@@ -621,35 +668,19 @@ export function environmentService(db: Db) {
         );
         if (operatorReaffirmedArchive) stockStatus = "operator_modified";
 
-        // `platformFullyManaged` callers (currently: the PAPERCLIP_MANAGED_CONFIG
-        // applier) assert that nothing in their deployment can hand-edit this
-        // row — the product gives a cloud-harness tenant no path to it, unlike
-        // the general self-hosted contract this function otherwise protects
-        // (see "classifies operator drift" in environment-service.test.ts,
-        // which exercises a real operator edit and must keep winning). Under
-        // that assertion, a plain content-hash mismatch against a real prior
-        // binding can only be drift between two platform-driven reconciliation
-        // passes (e.g. a stock hash recorded by an older app build before a
-        // later stock field was added), never a customization to protect —
-        // apply it like any other stock-outdated row.
-        //
-        // Two things the bypass must never touch:
-        // - A row with NO matching binding. `row` can be a same-name sandbox
-        //   row that was never Paperclip-managed (the fallback lookup above).
-        //   It also reads as `operator_modified`, but there is no prior
-        //   platform pass to have drifted from — adopting it would overwrite
-        //   a tenant-created environment and stamp it managed. Require a
-        //   binding for this exact row, so "prior binding" is enforced, not
-        //   just documented.
-        // - Archive-reaffirmation. A `sandbox_image` update must never
-        //   resurrect a row something else deliberately kept archived after
-        //   Paperclip's own provider-unavailability archival, so that path
-        //   still skips below regardless of this flag.
+        const platformOwnedRow = row.metadata?.managedByPaperclip === true;
+        const platformArchivedRow = row.status === "archived" &&
+          typeof rowArchiveToken === "string" &&
+          matchingBindings.some((binding) =>
+            binding.defaultsJson.status === "archived" &&
+            binding.defaultsJson[MANAGED_ENVIRONMENT_ARCHIVE_TOKEN_DEFAULTS_KEY] === rowArchiveToken,
+          );
         if (
           input.platformFullyManaged &&
           stockStatus === "operator_modified" &&
           !operatorReaffirmedArchive &&
-          matchingBindings.length > 0
+          platformOwnedRow &&
+          (row.status === "active" || platformArchivedRow)
         ) {
           stockStatus = "stock_update_available";
         }
@@ -757,7 +788,9 @@ export function environmentService(db: Db) {
               mergeManagedEnvironmentMetadata(row.metadata, desiredMetadata, keys),
             ),
             status: "active",
-            updatedAt: new Date(),
+            updatedAt: row.status === "active" && stockHash(row.config) === stockHash(desiredConfig)
+              ? row.updatedAt
+              : new Date(),
           })
           .where(eq(environments.id, row.id))
           .returning()
@@ -954,6 +987,281 @@ export function environmentService(db: Db) {
       return row ? toEnvironment(row) : null;
     },
 
+    listAccessMembers: async (companyId: string, environmentId: string) => {
+      return db
+        .select()
+        .from(environmentAccessMembers)
+        .where(
+          and(
+            eq(environmentAccessMembers.companyId, companyId),
+            eq(environmentAccessMembers.environmentId, environmentId),
+          ),
+        )
+        .orderBy(asc(environmentAccessMembers.createdAt));
+    },
+
+    addAccessMember: async (
+      companyId: string,
+      environmentId: string,
+      input: {
+        subjectType: "user" | "agent" | "team";
+        subjectId: string;
+        createdByUserId?: string | null;
+      },
+    ) => {
+      const [envRow] = await db
+        .select({ id: environments.id })
+        .from(environments)
+        .where(eq(environments.id, environmentId))
+        .limit(1);
+      if (!envRow) throw notFound("Environment not found");
+
+      if (input.subjectType === "team") {
+        const [teamRow] = await db
+          .select({ id: teams.id })
+          .from(teams)
+          .where(
+            and(
+              eq(teams.companyId, companyId),
+              eq(teams.id, input.subjectId),
+              isNull(teams.archivedAt),
+            ),
+          )
+          .limit(1);
+        if (!teamRow) throw unprocessable("Team not found or archived in company");
+      } else if (input.subjectType === "agent") {
+        const [agentRow] = await db
+          .select({ id: agents.id })
+          .from(agents)
+          .where(and(eq(agents.companyId, companyId), eq(agents.id, input.subjectId)))
+          .limit(1);
+        if (!agentRow) throw unprocessable("Agent not found in company");
+      } else if (!input.subjectId.trim()) {
+        throw unprocessable("subjectId is required");
+      }
+
+      const [inserted] = await db
+        .insert(environmentAccessMembers)
+        .values({
+          companyId,
+          environmentId,
+          subjectType: input.subjectType,
+          subjectId: input.subjectId,
+          createdByUserId: input.createdByUserId ?? null,
+        })
+        .onConflictDoNothing()
+        .returning();
+      if (inserted) return inserted;
+      const [existing] = await db
+        .select()
+        .from(environmentAccessMembers)
+        .where(
+          and(
+            eq(environmentAccessMembers.companyId, companyId),
+            eq(environmentAccessMembers.environmentId, environmentId),
+            eq(environmentAccessMembers.subjectType, input.subjectType),
+            eq(environmentAccessMembers.subjectId, input.subjectId),
+          ),
+        )
+        .limit(1);
+      return existing!;
+    },
+
+    removeAccessMember: async (
+      companyId: string,
+      environmentId: string,
+      memberIdOrSubject:
+        | string
+        | { subjectType: "user" | "agent" | "team"; subjectId: string },
+    ) => {
+      const whereClause =
+        typeof memberIdOrSubject === "string"
+          ? and(
+              eq(environmentAccessMembers.companyId, companyId),
+              eq(environmentAccessMembers.environmentId, environmentId),
+              eq(environmentAccessMembers.id, memberIdOrSubject),
+            )
+          : and(
+              eq(environmentAccessMembers.companyId, companyId),
+              eq(environmentAccessMembers.environmentId, environmentId),
+              eq(environmentAccessMembers.subjectType, memberIdOrSubject.subjectType),
+              eq(environmentAccessMembers.subjectId, memberIdOrSubject.subjectId),
+            );
+      const [deleted] = await db
+        .delete(environmentAccessMembers)
+        .where(whereClause)
+        .returning();
+      return deleted ?? null;
+    },
+
+    canActorAccessEnvironment: async (
+      companyId: string,
+      environmentId: string,
+      actor: {
+        userId?: string | null;
+        agentId?: string | null;
+        responsibleUserId?: string | null;
+      },
+    ): Promise<boolean> => {
+      const members = await db
+        .select({
+          subjectType: environmentAccessMembers.subjectType,
+          subjectId: environmentAccessMembers.subjectId,
+        })
+        .from(environmentAccessMembers)
+        .where(
+          and(
+            eq(environmentAccessMembers.companyId, companyId),
+            eq(environmentAccessMembers.environmentId, environmentId),
+          ),
+        );
+      // Default open when an environment has zero rows in environment_access_members.
+      if (members.length === 0) return true;
+
+      const hasTeamMember = members.some((m) => m.subjectType === "team");
+      const principalMatches = async (subjectType: "user" | "agent", subjectId: string): Promise<boolean> => {
+        if (members.some((m) => m.subjectType === subjectType && m.subjectId === subjectId)) {
+          return true;
+        }
+        if (!hasTeamMember) return false;
+        const teamIds = await getActorTeamIds(db, companyId, subjectType, subjectId);
+        return members.some((m) => m.subjectType === "team" && teamIds.includes(m.subjectId));
+      };
+
+      // Respect agent ∩ responsibleUser intersection when an agent launches/uses an environment.
+      if (actor.agentId) {
+        if (!(await principalMatches("agent", actor.agentId))) return false;
+        if (actor.responsibleUserId) {
+          if (!(await principalMatches("user", actor.responsibleUserId))) return false;
+        }
+        return true;
+      }
+      if (actor.userId) {
+        return principalMatches("user", actor.userId);
+      }
+      return false;
+    },
+
+    assertActorAccess: async (
+      companyId: string,
+      environmentId: string,
+      actor: {
+        userId?: string | null;
+        agentId?: string | null;
+        responsibleUserId?: string | null;
+      },
+    ): Promise<void> => {
+      const members = await db
+        .select({
+          subjectType: environmentAccessMembers.subjectType,
+          subjectId: environmentAccessMembers.subjectId,
+        })
+        .from(environmentAccessMembers)
+        .where(
+          and(
+            eq(environmentAccessMembers.companyId, companyId),
+            eq(environmentAccessMembers.environmentId, environmentId),
+          ),
+        );
+      if (members.length === 0) return;
+
+      const hasTeamMember = members.some((m) => m.subjectType === "team");
+      const principalMatches = async (subjectType: "user" | "agent", subjectId: string): Promise<boolean> => {
+        if (members.some((m) => m.subjectType === subjectType && m.subjectId === subjectId)) {
+          return true;
+        }
+        if (!hasTeamMember) return false;
+        const teamIds = await getActorTeamIds(db, companyId, subjectType, subjectId);
+        return members.some((m) => m.subjectType === "team" && teamIds.includes(m.subjectId));
+      };
+
+      let allowed = false;
+      if (actor.agentId) {
+        allowed = await principalMatches("agent", actor.agentId);
+        if (allowed && actor.responsibleUserId) {
+          allowed = await principalMatches("user", actor.responsibleUserId);
+        }
+      } else if (actor.userId) {
+        allowed = await principalMatches("user", actor.userId);
+      }
+      if (!allowed) {
+        throw forbidden("Actor does not have access to this execution environment", {
+          code: "environment_access_denied",
+        });
+      }
+    },
+
+    filterAccessibleEnvironments: async (
+      companyId: string,
+      items: Environment[],
+      actor: {
+        userId?: string | null;
+        agentId?: string | null;
+        responsibleUserId?: string | null;
+      },
+    ): Promise<Environment[]> => {
+      if (items.length === 0) return [];
+      const envIds = items.map((item) => item.id);
+      const allMembers = await db
+        .select({
+          environmentId: environmentAccessMembers.environmentId,
+          subjectType: environmentAccessMembers.subjectType,
+          subjectId: environmentAccessMembers.subjectId,
+        })
+        .from(environmentAccessMembers)
+        .where(
+          and(
+            eq(environmentAccessMembers.companyId, companyId),
+            inArray(environmentAccessMembers.environmentId, envIds),
+          ),
+        );
+      if (allMembers.length === 0) return items;
+
+      const membersByEnv = new Map<string, Array<{ subjectType: string; subjectId: string }>>();
+      let anyTeam = false;
+      for (const m of allMembers) {
+        if (m.subjectType === "team") anyTeam = true;
+        const bucket = membersByEnv.get(m.environmentId);
+        if (bucket) bucket.push(m);
+        else membersByEnv.set(m.environmentId, [m]);
+      }
+
+      const [agentTeamIds, userTeamIds] = await Promise.all([
+        anyTeam && actor.agentId ? getActorTeamIds(db, companyId, "agent", actor.agentId) : Promise.resolve<string[]>([]),
+        anyTeam && (actor.responsibleUserId ?? actor.userId)
+          ? getActorTeamIds(db, companyId, "user", (actor.responsibleUserId ?? actor.userId)!)
+          : Promise.resolve<string[]>([]),
+      ]);
+
+      const matches = (
+        envMembers: Array<{ subjectType: string; subjectId: string }>,
+        subjectType: "user" | "agent",
+        subjectId: string,
+        teamIds: readonly string[],
+      ) =>
+        envMembers.some(
+          (m) =>
+            (m.subjectType === subjectType && m.subjectId === subjectId) ||
+            (m.subjectType === "team" && teamIds.includes(m.subjectId)),
+        );
+
+      return items.filter((item) => {
+        const envMembers = membersByEnv.get(item.id);
+        if (!envMembers || envMembers.length === 0) return true;
+        if (actor.agentId) {
+          if (!matches(envMembers, "agent", actor.agentId, agentTeamIds)) return false;
+          if (actor.responsibleUserId) {
+            return matches(envMembers, "user", actor.responsibleUserId, userTeamIds);
+          }
+          return true;
+        }
+        if (actor.userId) {
+          return matches(envMembers, "user", actor.userId, userTeamIds);
+        }
+        return false;
+      });
+    },
+
     /**
      * List the companies that own an environment through a built-in managed
      * resource binding. A managed sandbox row binds to each company that the
@@ -975,6 +1283,7 @@ export function environmentService(db: Db) {
     },
 
     getLeaseById: async (id: string): Promise<EnvironmentLease | null> => {
+      if (!id.trim()) return null;
       const row = await db
         .select()
         .from(environmentLeases)
@@ -1058,6 +1367,35 @@ export function environmentService(db: Db) {
     ensureManagedSandboxEnvironment,
 
     archiveManagedSandboxEnvironment,
+
+    /**
+     * Ensure the instance-level row of one managed-config plugin entry,
+     * validating its driver config through the plugin environment validator.
+     * Adopts an unmarked row for the same plugin and driver (see
+     * `managed-plugin-environments.ts`).
+     */
+    ensureManagedPluginEnvironment: async (
+      input: ManagedPluginEnvironmentInput,
+    ): Promise<{ environment: Environment; action: ManagedPluginEnvironmentReconcileAction }> => {
+      const result = await ensureManagedPluginEnvironmentRow(db, input);
+      return { environment: toEnvironment(result.row), action: result.action };
+    },
+
+    /** Archive the active row of a managed plugin entry whose plugin is not running. */
+    archiveManagedPluginEnvironment: async (
+      input: { pluginKey: string; driverKey: string },
+    ): Promise<Environment | null> => {
+      const row = await archiveManagedPluginEnvironmentRow(db, input);
+      return row ? toEnvironment(row) : null;
+    },
+
+    /** The marked row of a managed plugin entry, archived or not. */
+    findManagedPluginEnvironment: async (
+      input: { pluginKey: string; driverKey: string },
+    ): Promise<Environment | null> => {
+      const row = await findManagedPluginEnvironmentRow(db, input);
+      return row ? toEnvironment(row) : null;
+    },
 
     /**
      * Idempotently ensure a managed Kubernetes sandbox environment exists for
@@ -1271,7 +1609,7 @@ export function environmentService(db: Db) {
             sql`not exists (
               select 1 from ${environmentLeases}
               where ${environmentLeases.environmentId} = ${environments.id}
-                and ${environmentLeases.leasePolicy} = 'reuse_by_environment'
+                and ${inArray(environmentLeases.leasePolicy, [...KEPT_SANDBOX_LEASE_POLICIES])}
                 and ${environmentLeases.status} in ('active', 'released', 'retained', 'failed')
             )`,
           ),
@@ -1374,6 +1712,7 @@ export function environmentService(db: Db) {
         db
           .select({
             leaseId: environmentLeases.id,
+            leasePolicy: environmentLeases.leasePolicy,
             executionWorkspaceId: environmentLeases.executionWorkspaceId,
             executionWorkspaceName: executionWorkspaces.name,
             issueId: environmentLeases.issueId,
@@ -1386,7 +1725,7 @@ export function environmentService(db: Db) {
           .where(
             and(
               eq(environmentLeases.environmentId, id),
-              eq(environmentLeases.leasePolicy, "reuse_by_environment"),
+              inArray(environmentLeases.leasePolicy, [...KEPT_SANDBOX_LEASE_POLICIES]),
               inArray(environmentLeases.status, ["active", "released", "retained", "failed"]),
             ),
           ),
@@ -1406,6 +1745,7 @@ export function environmentService(db: Db) {
       const pendingCleanupLeaseCount = countFromRows(pendingCleanupLeaseRows);
       const reusableSandboxLeaseHolders = reusableSandboxLeaseRows.map((row) => ({
         leaseId: row.leaseId,
+        leasePolicy: row.leasePolicy,
         executionWorkspaceId: row.executionWorkspaceId,
         executionWorkspaceName: row.executionWorkspaceName,
         issueId: row.issueId,
@@ -1454,10 +1794,46 @@ export function environmentService(db: Db) {
       environmentId: string,
       filters: {
         status?: string;
+        companyId?: string;
+        leasePolicy?: string;
+        reusableForRunId?: string;
+        executionWorkspaceId?: string | null;
+        issueId?: string | null;
+        agentId?: string;
+        excludeKeptAfterReplacement?: boolean;
       } = {},
     ): Promise<EnvironmentLease[]> => {
-      const conditions = [eq(environmentLeases.environmentId, environmentId)];
+      const conditions: SQL[] = [eq(environmentLeases.environmentId, environmentId)];
+      if (filters.companyId) conditions.push(eq(environmentLeases.companyId, filters.companyId));
       if (filters.status) conditions.push(eq(environmentLeases.status, filters.status));
+      if (filters.leasePolicy) conditions.push(eq(environmentLeases.leasePolicy, filters.leasePolicy));
+      if (filters.excludeKeptAfterReplacement) {
+        conditions.push(reusableSandboxNotKeptAfterReplacementSql());
+      }
+      if (filters.reusableForRunId) {
+        conditions.push(
+          or(
+            inArray(environmentLeases.status, ["released", "retained"]),
+            and(
+              eq(environmentLeases.status, "active"),
+              eq(environmentLeases.heartbeatRunId, filters.reusableForRunId),
+            ),
+          )!,
+        );
+      }
+      if (filters.executionWorkspaceId !== undefined) {
+        if (filters.executionWorkspaceId !== null) {
+          conditions.push(eq(environmentLeases.executionWorkspaceId, filters.executionWorkspaceId));
+        } else {
+          conditions.push(isNull(environmentLeases.executionWorkspaceId));
+          if (filters.issueId) {
+            conditions.push(eq(environmentLeases.issueId, filters.issueId));
+          }
+        }
+      }
+      if (filters.agentId) {
+        conditions.push(sql`${environmentLeases.metadata}->>'agentId' = ${filters.agentId}`);
+      }
       const rows = await db
         .select()
         .from(environmentLeases)
@@ -1529,7 +1905,8 @@ export function environmentService(db: Db) {
         releasedAt: null,
         failureReason: null,
         cleanupStatus: null,
-        metadata: withoutReusableLeaseHandoff(withoutCleanupVerification(input.metadata)),
+        // The holder stamp is written with the row that makes the lease active.
+        metadata: withEnvironmentLeaseController(withoutReusableLeaseHandoff(withoutCleanupVerification(input.metadata))),
         createdAt: now,
         updatedAt: now,
       };
@@ -1556,14 +1933,18 @@ export function environmentService(db: Db) {
         input.replacesReusableLeaseId ||
         input.reusesReusableLeaseId
           ? await db.transaction(async (tx) => {
-              if (input.heartbeatRunId) await notifyNativeEnvironmentSettlement(tx, {
-                companyId: input.companyId, runId: input.heartbeatRunId,
-              });
-              if (input.assertCompanyBinding) {
-                await assertEnvironmentCompanyBinding(tx as unknown as Db, input.environmentId, input.companyId);
-              }
+              await Promise.all([
+                input.heartbeatRunId
+                  ? notifyNativeEnvironmentSettlement(tx, { companyId: input.companyId, runId: input.heartbeatRunId })
+                  : Promise.resolve(),
+                input.assertCompanyBinding
+                  ? assertEnvironmentCompanyBinding(tx as unknown as Db, input.environmentId, input.companyId, { inTransaction: true })
+                  : Promise.resolve(),
+                input.replacesReusableLeaseId
+                  ? notifyChatInboundWakeNotices(tx, { companyId: input.companyId })
+                  : Promise.resolve(),
+              ]);
               if (input.replacesReusableLeaseId) {
-                await notifyChatInboundWakeNotices(tx, { companyId: input.companyId });
                 const retired = await tx
                   .update(environmentLeases)
                   .set({
@@ -1595,6 +1976,11 @@ export function environmentService(db: Db) {
                         "released",
                         "retained",
                       ]),
+                      // A source whose harness backup was restored into another
+                      // lease holds older session state. That claim and this
+                      // handoff compete on this row, so only one of them wins.
+                      sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${SUPERSEDED_REUSABLE_SANDBOX_KEY})`,
+                      sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? 'portableTaskSuccessor')`,
                     ),
                   )
                   .returning();
@@ -1605,9 +1991,13 @@ export function environmentService(db: Db) {
                 }
                 const handoff = createReusableLeaseHandoff(retired[0]!, { ...values, id: replacementLeaseId! });
                 values.metadata = { ...values.metadata, reusableLeasePredecessor: handoff };
-                await tx.update(environmentLeases).set({ metadata: {
-                  ...retired[0]!.metadata, reusableLeaseSuccessor: handoff,
-                } }).where(eq(environmentLeases.id, retired[0]!.id));
+                const [, insertedRows] = await Promise.all([
+                  tx.update(environmentLeases).set({ metadata: {
+                    ...retired[0]!.metadata, reusableLeaseSuccessor: handoff,
+                  } }).where(eq(environmentLeases.id, retired[0]!.id)),
+                  tx.insert(environmentLeases).values(values).returning(),
+                ]);
+                return insertedRows[0] ?? null;
               }
               if (input.reusesReusableLeaseId) {
                 const [previous] = await tx.select({ metadata: environmentLeases.metadata }).from(environmentLeases)
@@ -1621,7 +2011,8 @@ export function environmentService(db: Db) {
                     expiresAt: input.expiresAt ?? null,
                     failureReason: null,
                     cleanupStatus: null,
-                    metadata: preserveReusableLeaseHandoff(previous?.metadata ?? null, withoutCleanupVerification(input.metadata)),
+                    metadata: withEnvironmentLeaseController(
+                      preserveReusableLeaseHandoff(previous?.metadata ?? null, withoutCleanupVerification(input.metadata))),
                     updatedAt: now,
                   })
                   .where(
@@ -1721,7 +2112,7 @@ export function environmentService(db: Db) {
             (options?.cleanupStatus !== undefined && previous.cleanupStatus !== options.cleanupStatus) ||
             (status !== "retained" && !previous.releasedAt))) {
           await notifyChatInboundWakeNotices(tx, {
-            companyId: previous.companyId, issueId: previous.issueId ?? undefined,
+            companyId: previous.companyId, issueId: previous.issueId ?? undefined, runId: previous.heartbeatRunId,
           });
         }
         if (previous.heartbeatRunId && ["active", "pending_cleanup"].includes(previous.status)
@@ -1729,6 +2120,11 @@ export function environmentService(db: Db) {
           await notifyRetainedNativeSessionCleanup(tx, {
             companyId: previous.companyId, runId: previous.heartbeatRunId,
           });
+          // Messages saved behind a finished run wait for its cleanup to
+          // settle. Reconsider them through normal deferred admission.
+          await notifyDeferredExecutionWork(tx, { companyId: previous.companyId });
+          await promoteDeferredWorkIntents(tx, { companyId: previous.companyId, trigger: "lock_released", issueId: previous.issueId,
+            runId: previous.heartbeatRunId });
         }
         if (previous.creationOperationId && previous.status === "pending_cleanup" && options?.cleanupStatus === "success" && status !== "pending_cleanup") {
           await tx.update(sandboxCreationOperations).set({ state: "resolved", updatedAt: now })
@@ -1863,11 +2259,15 @@ export function environmentService(db: Db) {
     ): Promise<EnvironmentLease[]> => {
       const now = new Date();
       const rows = await db.transaction(async tx => {
-        const [run] = await tx.select({ companyId: heartbeatRuns.companyId }).from(heartbeatRuns)
-          .where(eq(heartbeatRuns.id, heartbeatRunId)).limit(1);
+        const [run] = await tx.select({ companyId: heartbeatRuns.companyId,
+          issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')` })
+          .from(heartbeatRuns).where(eq(heartbeatRuns.id, heartbeatRunId)).limit(1);
         if (run) {
           await notifyEnvironmentCleanup(tx, { companyId: run.companyId, runId: heartbeatRunId });
           await notifyRetainedNativeSessionCleanup(tx, { companyId: run.companyId, runId: heartbeatRunId });
+          await notifyDeferredExecutionWork(tx, { companyId: run.companyId });
+          await promoteDeferredWorkIntents(tx, { companyId: run.companyId, trigger: "lock_released",
+            issueId: run.issueId && /^[0-9a-f-]{36}$/i.test(run.issueId) ? run.issueId : null, runId: heartbeatRunId });
         }
         return tx.update(environmentLeases)
         .set({

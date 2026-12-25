@@ -7,9 +7,9 @@ import os from "node:os";
 import path from "node:path";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, authUsers, companies, companyMemberships, createDb, closeRegisteredClients, environments, heartbeatRuns, issues, plugins, principalPermissionGrants, toolConnectionInstalls } from "@paperclipai/db";
+import { activityLog, agents, authUsers, companies, companyMemberships, createDb, closeRegisteredClients, environments, heartbeatRuns, issues, plugins, principalPermissionGrants, toolConnections, toolConnectionInstalls } from "@paperclipai/db";
 import { type AiConnectionBinding, type AiConnectionPoolMember, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentRoutes } from "../routes/agents.js";
@@ -25,11 +25,12 @@ import { toolAccessService } from "../services/tool-access.js";
 import { waitForPendingRunFailureReports } from "../services/run-failure-report.js";
 import { accessService } from "../services/access.js";
 import { configureAgentLifecycle } from "../services/agent-lifecycle.js";
+import { updateAgentConfigurationInTransaction } from "../services/agent-configuration-transaction.js";
 
 const captureRunFailure = vi.hoisted(() => vi.fn());
-vi.mock("../sentry.js", async (importOriginal) => ({
-  ...await importOriginal<typeof import("../sentry.js")>(),
-  captureRunFailure,
+vi.mock("../error-reporter.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../error-reporter.js")>(),
+  reportServerRunFailure: captureRunFailure,
 }));
 
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -92,6 +93,11 @@ async function fixture(provider: "anthropic" | "openai", method: "api_key" | "su
 function hired(response: request.Response) {
   expect(response.status, JSON.stringify(response.body)).toBe(201);
   return response.body.agent ?? response.body;
+}
+
+async function markLegacyAdoption(connectionId: string) {
+  const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+  await db.update(toolConnections).set({ config: { ...connection.config, aiLegacyAdoption: true } }).where(eq(toolConnections.id, connectionId));
 }
 
 async function poolFixture(f: Awaited<ReturnType<typeof fixture>>, extraMembers: AiConnectionPoolMember[] = []) {
@@ -257,8 +263,10 @@ describe("agent-created hires use managed AI connections", () => {
     } finally { unregisterServerAdapter(adapterType); }
   });
 
-  it.each(["model", "engine", "environment", "harness", "connection"] as const)("probes a changed %s selection and preserves the saved configuration on failure", async (selection) => {
+  it.each((["model", "engine", "environment", "harness", "connection"] as const).flatMap(selection =>
+    [false, true].map(legacy => ({ selection, legacy }))))("checks a changed $selection selection (legacy: $legacy)", async ({ selection, legacy }) => {
     const f = await fixture("openai");
+    if (legacy) await markLegacyAdoption(f.account.connectionId);
     await db.insert(principalPermissionGrants).values({ companyId: f.companyId, principalType: "user", principalId: f.userId, permissionKey: "agents:configure" });
     const [environment] = await db.select().from(environments).where(eq(environments.driver, "local"));
     const adapterType = selection === "harness" ? "paperclip_runner" : f.adapterType;
@@ -273,11 +281,15 @@ describe("agent-created hires use managed AI connections", () => {
         : { adapterConfig: { [selection]: selection === "model" ? "changed-model" : "cli" } };
     try {
       const response = await request(f.app).patch(`/api/agents/${f.agentId}`).send(patch);
-      expect(response.status, JSON.stringify(response.body)).toBe(422);
-      expect(probe).toHaveBeenCalledOnce();
+      expect(response.status, JSON.stringify(response.body)).toBe(legacy ? 422 : 200);
+      expect(probe).toHaveBeenCalledTimes(legacy ? 1 : 0);
       const [saved] = await db.select().from(agents).where(eq(agents.id, f.agentId));
-      expect(saved).toMatchObject({ adapterType: f.adapterType, adapterConfig: {}, defaultEnvironmentId: null,
-        runtimeConfig: { aiConnection: f.binding } });
+      if (legacy) {
+        expect(saved).toMatchObject({ adapterType: f.adapterType, adapterConfig: {}, defaultEnvironmentId: null,
+          runtimeConfig: { aiConnection: f.binding } });
+      } else {
+        expect(saved).toMatchObject(patch);
+      }
     } finally { unregisterServerAdapter(adapterType); }
   });
 
@@ -286,7 +298,7 @@ describe("agent-created hires use managed AI connections", () => {
     const otherOwner = `other-${f.companyId}`;
     await db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: otherOwner, membershipRole: "member", status: "active" });
     const account = await aiConnectionService(db).save(f.companyId, otherOwner, { provider: "openai", method: "api_key", ownership: "shared", name: "Shared credential, restricted installation", apiKey: "fixture", agentIds: [f.agentId], allAgents: false }, "fixture");
-    await toolAccessService(db).replaceConnectionGrantMembers(account.connectionId, account.grantId, [f.userId], { userId: otherOwner });
+    await toolAccessService(db).replaceConnectionGrantMembers(account.connectionId, account.grantId, [f.userId], { actorType: "user", actorId: otherOwner });
     const member: AiConnectionPoolMember = { id: randomUUID(), binding: { ...account, provider: "openai", method: "api_key", mode: "shared" }, profile: { provider: "codex", model: "gpt-5.6-sol" } };
     const p = await poolFixture(f, [member]);
     const agent = hired(await request(f.app).post(`/api/companies/${f.companyId}/agents`).send({ name: "Restricted pool teammate", role: "engineer", adapterType: f.adapterType, runtimeConfig: { aiConnection: p.binding } }));
@@ -315,8 +327,9 @@ describe("agent-created hires use managed AI connections", () => {
   });
 
   for (const operation of ["test", "save"] as const) {
-    it.each([401, 403, 429, 503, null])(`${operation} changes API-key health only for a provider rejection (status: %s)`, async (status) => {
+    it.each([401, 403, 429, 503, null])(`${operation} changes API-key health only for a provider rejection (legacy save; status: %s)`, async (status) => {
       const f = await fixture("anthropic", "api_key");
+      if (operation === "save") await markLegacyAdoption(f.account.connectionId);
       await db.insert(principalPermissionGrants).values({ companyId: f.companyId, principalType: "user", principalId: f.userId, permissionKey: "agents:configure" });
       const original = getServerAdapter(f.adapterType);
       registerServerAdapter({ ...original, testEnvironment: async () => ({ adapterType: f.adapterType, status: "pass", checks: [], testedAt: new Date().toISOString() }) });
@@ -334,8 +347,9 @@ describe("agent-created hires use managed AI connections", () => {
     });
   }
 
-  it.each(["test", "save"] as const)("%s marks a hello-test authentication rejection as needing attention and reconnect repairs the same default", async (operation) => {
+  it.each(["test", "save"] as const)("%s marks a hello-test authentication rejection as needing attention and reconnect repairs the same default (legacy save)", async (operation) => {
     const f = await fixture("anthropic", "subscription");
+    if (operation === "save") await markLegacyAdoption(f.account.connectionId);
     await db.insert(principalPermissionGrants).values({ companyId: f.companyId, principalType: "user", principalId: f.userId, permissionKey: "agents:configure" });
     const original = getServerAdapter(f.adapterType);
     registerServerAdapter({ ...original, testEnvironment: async () => ({
@@ -575,14 +589,17 @@ describe("hired agents sharing a subscription", () => {
     const worker = configureAgentLifecycle(db, { requiredPluginIds: async () => [], runPlugin: async () => "complete", runHost: async () => "complete" });
     try { await worker.process(agentId); } finally { await worker.stop(); }
   }
-  it("keeps a credential-lock timeout on automatic retry without blocking the task or starting a provider", async () => {
+  it("starts a hired agent without acquiring an AI connection execution lock", async () => {
     const f = await fixture("openai", "subscription");
-    const agent = hired(await request(f.app).post(`/api/companies/${f.companyId}/agent-hires`).send({ name: "Waiting teammate", role: "engineer", adapterType: f.adapterType, runner: "legacy", reportsTo: f.agentId, adapterConfig: { engine: "cli" }, runtimeConfig: { heartbeat: { enabled: false } } }));
+    const agent = hired(await request(f.app).post(`/api/companies/${f.companyId}/agent-hires`).send({ name: "Concurrent teammate", role: "engineer", adapterType: f.adapterType, runner: "legacy", reportsTo: f.agentId, adapterConfig: { engine: "cli" }, runtimeConfig: { heartbeat: { enabled: false } } }));
     // Only an operator may set host execution paths after the agent is hired.
     await db.update(agents).set({ adapterConfig: { ...agent.adapterConfig, cwd: home } }).where(eq(agents.id, agent.id));
     await finishSetup(agent.id);
-    const [issue] = await db.insert(issues).values({ companyId: f.companyId, title: "Wait for credential rotation", status: "todo", assigneeAgentId: agent.id, responsibleUserId: f.userId, createdByUserId: f.userId }).returning();
-    const execute = vi.fn(async () => ({ exitCode: 0, signal: null, timedOut: false, resultJson: {} }));
+    const [issue] = await db.insert(issues).values({ companyId: f.companyId, title: "Use the account concurrently", status: "todo", assigneeAgentId: agent.id, responsibleUserId: f.userId, createdByUserId: f.userId }).returning();
+    const execute = vi.fn(async () => {
+      await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, issue.id));
+      return { exitCode: 0, signal: null, timedOut: false, resultJson: {} };
+    });
     registerServerAdapter({ ...getServerAdapter(f.adapterType), execute });
     const lock = vi.spyOn(codexAdapter, "withAccountHomeSecretMutationLock")
       .mockRejectedValueOnce(Object.assign(new Error("quota refresh holds company lock"), { code: WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE }));
@@ -590,27 +607,17 @@ describe("hired agents sharing a subscription", () => {
     try {
       const run = await heartbeat.invoke(agent.id, "assignment", { issueId: issue.id, wakeReason: "issue_assigned", responsibleUserId: f.userId }, "system");
       expect(run).not.toBeNull();
-      await expect.poll(async () => (await heartbeat.getRun(run!.id))?.status, { timeout: 20_000 }).toBe("cancelled");
+      await expect.poll(async () => (await heartbeat.getRun(run!.id))?.status, { timeout: 20_000 }).toBe("succeeded");
       await heartbeat.drainActiveRunExecutions();
-      const cancelled = await heartbeat.getRun(run!.id);
-      expect(cancelled).toMatchObject({ errorCode: "ai_connection_busy", resultJson: {
-        executionRecovery: { kind: "ai_connection_wait", providerWorkStarted: false },
-        cancellation: {
-          source: "control_plane", expected: true, initiator: { type: "system" },
-          reason: "Waiting for shared AI credentials",
-          recordedAt: cancelled!.finishedAt!.toISOString(),
-        },
-      } });
+      const completed = await heartbeat.getRun(run!.id);
+      expect(completed?.errorCode).toBeNull();
       await waitForPendingRunFailureReports();
       expect(captureRunFailure.mock.calls.filter(([report]) => report.runId === run!.id)).toHaveLength(0);
-      const retries = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run!.id));
-      expect(retries).toHaveLength(1);
-      expect(retries[0]).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "ai_connection_busy" });
-      expect(retries[0].resultJson?.cancellation).toBeUndefined();
-      const [savedIssue] = await db.select().from(issues).where(eq(issues.id, issue.id));
-      expect(savedIssue.status).not.toBe("blocked");
-      expect(savedIssue.executionRunId).toBe(retries[0].id);
-      expect(execute).not.toHaveBeenCalled();
+      expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.retryOfRunId, run!.id), eq(heartbeatRuns.scheduledRetryReason, "ai_connection_busy"),
+      ))).toEqual([]);
+      expect(execute).toHaveBeenCalledOnce();
+      expect(lock).not.toHaveBeenCalled();
       expect(await aiConnectionService(db).list(f.companyId, f.userId)).toEqual([expect.objectContaining({ status: "connected" })]);
     } finally {
       lock.mockRestore();
@@ -649,6 +656,135 @@ describe("hired agents sharing a subscription", () => {
       unregisterServerAdapter(f.adapterType);
     }
   });
+
+  it("serializes overlapping starter-agent creates, scopes limits per company, and rejects starter pools", async () => {
+    const starterPluginKey = `fixture.starter-ai-${randomUUID()}`;
+    const starterManifest: PaperclipPluginManifestV1 = {
+      id: starterPluginKey, apiVersion: 1, version: "0.1.0", displayName: "Starter AI", description: "Single-agent starter fixture",
+      author: "Tests", categories: ["connector"], capabilities: ["ai.providers.provide"],
+      aiProvider: {
+        name: "Starter AI", description: "Starter inference", protocol: "responses", harnesses: ["codex_local"],
+        managedHarness: { baseHarness: "codex_local", label: "Starter AI", hideFromPlugins: true, hideModelSelector: true, autoEnable: true, hideFromProviderPicker: true, onboardingAutoAssign: true },
+      },
+      entrypoints: { worker: "worker.js" },
+    };
+    await db.insert(plugins).values({ pluginKey: starterPluginKey, packageName: starterPluginKey, version: "0.1.0", manifestJson: starterManifest, status: "ready" });
+
+    async function setupStarterCompany() {
+      const f = await fixture("openai");
+      await db.update(agents).set({ runtimeConfig: {} }).where(eq(agents.id, f.agentId));
+      const [conn] = await db.select().from(toolConnections).where(eq(toolConnections.id, f.account.connectionId));
+      const existingAi = (conn!.config as Record<string, unknown>).ai as Record<string, unknown>;
+      await db.update(toolConnections).set({
+        config: {
+          ...conn!.config,
+          ai: { ...existingAi, routing: { kind: "plugin", pluginKey: starterPluginKey, protocol: "responses", auth: "bearer", models: [{ id: "gpt-5.6-sol", label: "Starter" }] } },
+        },
+      }).where(eq(toolConnections.id, f.account.connectionId));
+      const boardApp = express();
+      boardApp.use(express.json());
+      boardApp.use((req, _res, next) => {
+        req.actor = { type: "board", userId: f.userId, source: "session", isInstanceAdmin: true, companyIds: [f.companyId] };
+        next();
+      });
+      boardApp.use("/api", agentRoutes(db));
+      boardApp.use(errorHandler);
+      return { ...f, boardApp };
+    }
+
+    async function runContendedUnderStarterLock<T>(
+      companyId: string,
+      minWaiters: number,
+      startWriters: () => Promise<T>[],
+    ): Promise<PromiseSettledResult<T>[]> {
+      let lockHeld!: () => void;
+      let releaseLock!: () => void;
+      const lockHeldPromise = new Promise<void>((resolve) => { lockHeld = resolve; });
+      const releaseLockPromise = new Promise<void>((resolve) => { releaseLock = resolve; });
+      let released = false;
+      const ensureReleased = () => { if (!released) { released = true; releaseLock(); } };
+      const lockHolder = db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`ai-starter-agent:${companyId}:${starterPluginKey}`}, 0))`);
+        lockHeld();
+        await releaseLockPromise;
+      });
+      await lockHeldPromise;
+      // Attach Promise.allSettled immediately so started writers never emit unhandled rejections if polling fails.
+      const settled = Promise.allSettled(startWriters());
+      try {
+        await expect.poll(async () => {
+          const rows = await db.execute<{ waiting: number }>(sql`
+            select count(*)::int as waiting from pg_stat_activity
+            where datname = current_database() and wait_event_type = 'Lock' and wait_event = 'advisory'
+          `);
+          return Number((rows as unknown as Array<{ waiting: number }>)[0]?.waiting ?? 0);
+        }, { timeout: 10_000 }).toBeGreaterThanOrEqual(minWaiters);
+      } finally {
+        ensureReleased();
+        await lockHolder;
+        await settled;
+      }
+      return settled;
+    }
+
+    const [company1, company2] = await Promise.all([setupStarterCompany(), setupStarterCompany()]);
+    const bindingFor = (c: Awaited<ReturnType<typeof setupStarterCompany>>) => ({
+      provider: "openai" as const, method: "api_key" as const, mode: "delegated" as const,
+      connectionId: c.account.connectionId, grantId: c.account.grantId,
+    });
+    const company1Binding = bindingFor(company1);
+
+    // 1. Overlapping POST /agents requests serialize and allow only one starter agent in company1.
+    const postOutcomes = await runContendedUnderStarterLock(company1.companyId, 1, () => [
+      request(company1.boardApp).post(`/api/companies/${company1.companyId}/agents`).send({
+        name: "Starter Agent A", role: "engineer", adapterType: "codex_local",
+        adapterConfig: { model: "gpt-5.6-sol" }, runtimeConfig: { aiConnection: company1Binding },
+      }).then((res) => res),
+      request(company1.boardApp).post(`/api/companies/${company1.companyId}/agents`).send({
+        name: "Starter Agent B", role: "engineer", adapterType: "codex_local",
+        adapterConfig: { model: "gpt-5.6-sol" }, runtimeConfig: { aiConnection: company1Binding },
+      }).then((res) => res),
+    ]);
+    const responses = postOutcomes.map((outcome) => {
+      expect(outcome.status).toBe("fulfilled");
+      return (outcome as PromiseFulfilledResult<request.Response>).value;
+    });
+    expect(responses.map((r) => r.status).sort((a, b) => a - b)).toEqual([201, 422]);
+    expect(responses.find((r) => r.status === 422)?.body.details?.code).toBe("ai_connection_single_agent_limit");
+    const company1StarterRows = (await db.select({ runtimeConfig: agents.runtimeConfig }).from(agents).where(eq(agents.companyId, company1.companyId)))
+      .filter((row) => (row.runtimeConfig as { aiConnection?: { connectionId?: string } } | null)?.aiConnection?.connectionId === company1.account.connectionId);
+    expect(company1StarterRows).toHaveLength(1);
+
+    // 2. Company-scoped limits: two concurrent DB transactions in company2 both block on the starter lock and serialize.
+    const company2AgentB = randomUUID();
+    await db.insert(agents).values({ id: company2AgentB, companyId: company2.companyId, name: "Company2 Second", role: "engineer", adapterType: "codex_local", runtimeConfig: {} });
+    const company2Binding = bindingFor(company2);
+    const patchOutcomes = await runContendedUnderStarterLock(company2.companyId, 2, () => [
+      db.transaction((tx) => updateAgentConfigurationInTransaction(tx as unknown as typeof db, company2.agentId, { runtimeConfig: { aiConnection: company2Binding } })),
+      db.transaction((tx) => updateAgentConfigurationInTransaction(tx as unknown as typeof db, company2AgentB, { runtimeConfig: { aiConnection: company2Binding } })),
+    ]);
+    expect(patchOutcomes.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    const rejectedPatches = patchOutcomes.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+    expect(rejectedPatches).toHaveLength(1);
+    expect(rejectedPatches[0]!.reason).toMatchObject({ status: 422, details: { code: "ai_connection_single_agent_limit" } });
+
+    // 3. Adding a starter connection to a connection pool is rejected.
+    await instanceSettingsService(db).updateExperimental({ enableAiConnectionRouters: true });
+    const routerPluginKey = `fixture.pool-starter-${company1.companyId}`;
+    await db.insert(plugins).values({
+      pluginKey: routerPluginKey, packageName: routerPluginKey, version: "0.1.0", status: "ready",
+      manifestJson: {
+        id: routerPluginKey, apiVersion: 1, version: "0.1.0", displayName: "Router fixture", description: "Fixture",
+        author: "Tests", categories: ["connector"], capabilities: ["ai.connections.route"],
+        aiConnectionRouter: { name: "Router fixture", description: "Fixture" }, entrypoints: { worker: "worker.js" },
+      },
+    });
+    const starterPoolMember: AiConnectionPoolMember = { id: randomUUID(), binding: company1Binding, profile: { provider: "codex", model: "gpt-5.6-sol" } };
+    await expect(aiConnectionRouterService(db).save(routerPluginKey, {
+      companyId: company1.companyId,
+      config: { name: "Starter pool", enabled: true, mode: "round_robin", thresholdPercent: 90, members: [starterPoolMember] },
+    }, company1.userId)).rejects.toMatchObject({ status: 422, details: { code: "ai_connection_single_agent_limit" } });
+  }, 30_000);
 });
 
 

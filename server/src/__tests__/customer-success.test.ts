@@ -1,5 +1,5 @@
-import { randomUUID, generateKeyPairSync, createHash, createHmac, sign } from "node:crypto";
-import { mkdtemp, writeFile, rm, symlink, stat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, writeFile, rm, symlink, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Readable } from "node:stream";
@@ -9,36 +9,39 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import * as schema from "@paperclipai/db";
 import {
-  INSPECTION_AUDIENCE,
-  INSPECTION_HEADER,
-  INSPECTION_PERMIT_TYPE,
   INSPECTION_RESOURCES,
+  inspectionReadPath,
   parseInspectionQuery,
   type InspectionQuery,
-  type InspectionPermit,
 } from "@paperclipai/shared";
-import { customerSuccessRunAuthority } from "../services/customer-success-authority.js";
 import {
   readCustomerSuccessResource,
   inspectionReaders,
+  RUN_SUMMARY_COLUMNS,
+  primaryKeyColumns,
 } from "../services/customer-success-inspection.js";
-import { customerSuccessRoutes, verifyInspectionPermit } from "../routes/customer-success.js";
+import {
+  customerSuccessRoutes,
+  fitInspectionResponse,
+} from "../routes/customer-success.js";
 import { agentIdentityService } from "../services/agent-identity.js";
-import { createLocalAgentJwt, verifyLocalAgentJwt } from "../agent-auth-jwt.js";
+import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "../services/bundled-plugins.js";
+import { distributionBundleDigest } from "../services/distribution-plugin-catalog.js";
+import { INSPECTION_AUTHORITY_CAPABILITY } from "../services/inspection-authority-plugin.js";
+import { MANAGED_CONFIG_ENV_KEY } from "../services/managed-config.js";
+import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { redactAgentAdapterConfig } from "../redaction.js";
 import type { StorageService } from "../storage/types.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
-describe("customer-success read authority", () => {
+describe("customer-success inspection catalog and routes", () => {
   let db: schema.Db;
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let directory: string;
   let companyId: string;
   let otherCompanyId: string;
   let agentId: string;
-  let runId: string;
-  let bearer: string;
   const storage: StorageService = {
     provider: "local_disk",
     putFile: async () => {
@@ -81,12 +84,7 @@ describe("customer-success read authority", () => {
       .values({ companyId, name: "Managed inspection fixture", adapterType: "process" })
       .returning();
     agentId = agent.id;
-    const [run] = await db
-      .insert(schema.heartbeatRuns)
-      .values({ companyId, agentId, status: "running", startedAt: new Date() })
-      .returning();
-    runId = run.id;
-    bearer = createLocalAgentJwt(agentId, companyId, "process", runId)!;
+    await agentIdentityService(db).ensureAgentIdentity(companyId, agentId);
   });
   afterAll(async () => {
     await database?.cleanup();
@@ -95,51 +93,6 @@ describe("customer-success read authority", () => {
     await rm(directory, { recursive: true, force: true });
   });
 
-  it("unprovisioned reads never generate a key, strict authority requires a current managed run", async () => {
-    await expect(customerSuccessRunAuthority(db, bearer)).rejects.toThrow("unprovisioned");
-    expect(await db.select().from(schema.agentIdentityKeys)).toHaveLength(0);
-    const key = await agentIdentityService(db).ensureAgentIdentity(companyId, agentId);
-    expect(await customerSuccessRunAuthority(db, bearer)).toEqual({
-      version: 1,
-      active: true,
-      instanceId: "inspection-home",
-      companyId,
-      agentId,
-      runId,
-      keyId: key.keyId,
-    });
-    await expect(customerSuccessRunAuthority(db, "ordinary-api-key")).rejects.toThrow(
-      "managed-run",
-    );
-    await db.update(schema.agents).set({ status: "paused" }).where(eq(schema.agents.id, agentId));
-    await expect(customerSuccessRunAuthority(db, bearer)).rejects.toThrow("not active");
-    await db.update(schema.agents).set({ status: "idle" }).where(eq(schema.agents.id, agentId));
-    await db
-      .update(schema.heartbeatRuns)
-      .set({ resultJson: { executionCancellation: { state: "requested" } } })
-      .where(eq(schema.heartbeatRuns.id, runId));
-    await expect(customerSuccessRunAuthority(db, bearer)).rejects.toThrow("not active");
-    await db
-      .update(schema.heartbeatRuns)
-      .set({ resultJson: null, status: "succeeded" })
-      .where(eq(schema.heartbeatRuns.id, runId));
-    await expect(customerSuccessRunAuthority(db, bearer)).rejects.toThrow("not active");
-    await db
-      .update(schema.heartbeatRuns)
-      .set({ status: "running" })
-      .where(eq(schema.heartbeatRuns.id, runId));
-  });
-  it("rejects legacy signatures, missing instance claims and foreign-instance derived tokens", async () => {
-    const [header, payload] = bearer.split(".");
-    const input = `${header}.${payload}`;
-    const legacy = `${input}.${createHmac("sha256", "inspection-local-fixture").update(input).digest("base64url")}`;
-    expect(verifyLocalAgentJwt(legacy)).not.toBeNull();
-    expect(verifyLocalAgentJwt(legacy, { strictRunAuthority: true })).toBeNull();
-    vi.stubEnv("PAPERCLIP_INSTANCE_ID", "development-clone");
-    const foreign = createLocalAgentJwt(agentId, companyId, "process", runId)!;
-    vi.stubEnv("PAPERCLIP_INSTANCE_ID", "inspection-home");
-    await expect(customerSuccessRunAuthority(db, foreign)).rejects.toThrow("managed-run");
-  });
   it("every catalog reader is company scoped, paginated, and leaves the complete database unchanged", async () => {
     const snapshot = async () => {
       const tables = await db.execute(
@@ -352,114 +305,167 @@ describe("customer-success read authority", () => {
       }),
     ).rejects.toThrow("not found");
   });
-  it("tenant requests verify exact Cloud permit parameters, consume centrally, reject cookies and unknown paths", async () => {
-    vi.stubEnv("PAPERCLIP_CUSTOMER_SUCCESS_INSPECTION_ENABLED", "true");
-    vi.stubEnv("PAPERCLIP_CLOUD_STACK_ID", "fixture-stack");
-    vi.stubEnv("PAPERCLIP_CUSTOMER_SUCCESS_CLOUD_ORIGIN", "https://cloud.example.test");
-    vi.stubEnv("PAPERCLIP_CUSTOMER_SUCCESS_AUTHORITY_ENABLED", "true");
-    const keys = generateKeyPairSync("ed25519");
-    const jwks = { keys: [{ ...keys.publicKey.export({ format: "jwk" }), kid: "cloud" }] };
-    vi.stubEnv("PAPERCLIP_CUSTOMER_SUCCESS_INSPECTION_JWKS", JSON.stringify(jwks));
-    const query: InspectionQuery = {
-      operation: "get",
-      resource: "companies",
-      companyId,
-      resourceId: companyId,
+  it("fails closed without an authority plugin and fits an oversized list page when plugin-authorized", async () => {
+    const noPluginApp = express();
+    noPluginApp.use(express.json());
+    noPluginApp.use("/api/customer-success/v1", customerSuccessRoutes(db, storage));
+    noPluginApp.use(errorHandler);
+    expect(
+      (
+        await request(noPluginApp)
+          .post("/api/customer-success/v1/read")
+          .send({ operation: "get", resource: "companies", companyId, resourceId: companyId })
+      ).status,
+    ).toEqual(403);
+    expect((await request(noPluginApp).get("/api/customer-success/v1/run-authority")).status).toEqual(404);
+    expect((await request(noPluginApp).post("/api/customer-success/v1/unknown").send({})).status).toEqual(404);
+
+    const catalogKey = "managed-pagination-authority";
+    const pluginKey = "operator.pagination-authority-test";
+    const catalogRoot = await mkdtemp(join(directory, "pagination-plugin-"));
+    const bundleDir = join(catalogRoot, "distribution", catalogKey);
+    await mkdir(join(bundleDir, "dist"), { recursive: true });
+    await writeFile(
+      join(bundleDir, "package.json"),
+      JSON.stringify({
+        version: "0.1.0",
+        paperclipPlugin: { manifest: "./dist/manifest.js", worker: "./dist/worker.js" },
+      }),
+    );
+    await writeFile(join(bundleDir, "dist/manifest.js"), "export default {};");
+    await writeFile(join(bundleDir, "dist/worker.js"), "export {};");
+    await writeFile(
+      join(catalogRoot, "distribution/catalog.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          {
+            key: catalogKey,
+            pluginKey,
+            version: "0.1.0",
+            directory: catalogKey,
+            digest: distributionBundleDigest(bundleDir),
+          },
+        ],
+      }),
+    );
+    const [pluginRow] = await db
+      .insert(schema.plugins)
+      .values({
+        pluginKey,
+        packageName: "@example/pagination-authority",
+        version: "0.1.0",
+        status: "ready",
+        manifestJson: {
+          id: pluginKey,
+          apiVersion: 1,
+          version: "0.1.0",
+          displayName: "Pagination Inspection Authority",
+          description: "Test inspection authority plugin",
+          author: "Tests",
+          categories: ["connector"],
+          capabilities: [INSPECTION_AUTHORITY_CAPABILITY],
+          entrypoints: { worker: "./worker.js" },
+        },
+      })
+      .returning();
+
+    const managedEnv: NodeJS.ProcessEnv = {
+      [BUNDLED_CATALOG_ROOT_ENV_VAR]: catalogRoot,
+      [MANAGED_CONFIG_ENV_KEY]: JSON.stringify({
+        v: 1,
+        mode: "cloud",
+        catalogVersion: "1",
+        features: {},
+        plugins: { autoInstall: [catalogKey] },
+      }),
     };
-    const now = Math.floor(Date.now() / 1000);
-    const claims: InspectionPermit = {
-      v: 1,
-      iss: "paperclip-cloud",
-      aud: INSPECTION_AUDIENCE,
-      sub: "fixture-stack",
-      iat: now,
-      exp: now + 60,
-      jti: randomUUID(),
-      bindingVersion: 1,
-      grantId: randomUUID(),
-      requestId: randomUUID(),
-      agentId,
-      keyId: "sha256:fixture",
-      runId,
-      query,
-    };
-    function token(value = claims, privateKey = keys.privateKey) {
-      const header = Buffer.from(
-        JSON.stringify({ alg: "EdDSA", typ: INSPECTION_PERMIT_TYPE, kid: "cloud" }),
-      ).toString("base64url");
-      const body = Buffer.from(JSON.stringify(value)).toString("base64url");
-      const input = `${header}.${body}`;
-      return `${input}.${sign(null, Buffer.from(input), privateKey).toString("base64url")}`;
+    const workerManager = {
+      isRunning: (id: string) => id === pluginRow.id,
+      getWorker: (id: string) =>
+        id === pluginRow.id
+          ? { processToken: Symbol("worker"), supportedMethods: ["authorizeInspectionRead"] }
+          : undefined,
+      call: vi.fn(async () => ({ allowed: true })),
+    } as unknown as PluginWorkerManager;
+
+    try {
+      const [bulky] = await db
+        .insert(schema.companies)
+        .values({ name: "Bulky", issuePrefix: "BLK" })
+        .returning();
+      await db.insert(schema.issues).values(
+        Array.from({ length: 40 }, (_, index) => ({
+          companyId: bulky.id,
+          title: `Large task ${index}`,
+          description: "x".repeat(200 * 1024),
+        })),
+      );
+      const app = express();
+      app.use(express.json());
+      app.use(
+        "/api/customer-success/v1",
+        customerSuccessRoutes(db, storage, {
+          pluginWorkerManager: workerManager,
+          inspectionAuthorityEnv: managedEnv,
+        }),
+      );
+      app.use(errorHandler);
+      async function page(offset: number) {
+        const query: InspectionQuery = {
+          operation: "list",
+          resource: "tasks",
+          companyId: bulky.id,
+          limit: 25,
+          offset,
+        };
+        return request(app)
+          .post("/api/customer-success/v1/read")
+          .set("x-operator-permit", "valid-permit")
+          .send(query);
+      }
+      const ordered = (
+        await db
+          .select({ id: schema.issues.id })
+          .from(schema.issues)
+          .where(eq(schema.issues.companyId, bulky.id))
+          .orderBy(schema.issues.id)
+      ).map((row) => row.id);
+
+      const first = await page(5);
+      expect(first.status).toEqual(200);
+      expect(first.headers["cache-control"]).toEqual("no-store");
+      expect(Buffer.byteLength(first.text)).toBeLessThanOrEqual(2 * 1024 * 1024);
+      const count = first.body.items.length;
+      expect(count).toBeGreaterThan(0);
+      expect(count).toBeLessThan(20);
+      expect(first.body.nextOffset).toEqual(5 + count);
+      expect(first.body.items.map((item: { id: string }) => item.id)).toEqual(ordered.slice(5, 5 + count));
+
+      const second = await page(first.body.nextOffset);
+      expect(second.status).toEqual(200);
+      const next = second.body.items.map((item: { id: string }) => item.id);
+      expect(next).toEqual(ordered.slice(5 + count, 5 + count + next.length));
+    } finally {
+      await db.delete(schema.plugins).where(eq(schema.plugins.id, pluginRow.id));
+      await rm(catalogRoot, { recursive: true, force: true });
     }
-    const fetcher = vi.fn().mockResolvedValue(Response.json({ consumed: true }));
-    vi.stubGlobal("fetch", fetcher);
-    const app = express();
-    app.use(express.json());
-    app.use("/api/customer-success/v1", customerSuccessRoutes(db, storage));
-    app.use(errorHandler);
-    const response = await request(app)
-      .post("/api/customer-success/v1/read")
-      .set(INSPECTION_HEADER, token())
-      .send(query);
-    expect(response.status).toEqual(200);
-    expect(response.headers["cache-control"]).toEqual("no-store");
-    expect(fetcher).toHaveBeenCalledOnce();
-    expect(fetcher.mock.calls[0][0]).toEqual(
-      "https://cloud.example.test/v1/customer-success/permits/consume",
-    );
-    expect(
-      (
-        await request(app)
-          .post("/api/customer-success/v1/read")
-          .set(INSPECTION_HEADER, token())
-          .send({ ...query, resource: "agents" })
-      ).status,
-    ).toEqual(403);
-    expect(
-      (
-        await request(app)
-          .post("/api/customer-success/v1/read")
-          .set(INSPECTION_HEADER, token())
-          .set("Cookie", "session=ignored")
-          .send(query)
-      ).status,
-    ).toEqual(403);
-    expect(
-      (
-        await request(app)
-          .get("/api/customer-success/v1/run-authority")
-          .set("Authorization", `Bearer ${bearer}`)
-      ).status,
-    ).toEqual(200);
-    expect((await request(app).post("/api/customer-success/v1/unknown").send({})).status).toEqual(
-      404,
-    );
-    fetcher.mockResolvedValue(new Response("", { status: 503 }));
-    expect(
-      (
-        await request(app)
-          .post("/api/customer-success/v1/read")
-          .set(INSPECTION_HEADER, token())
-          .send(query)
-      ).status,
-    ).toEqual(403);
-    expect(() =>
-      verifyInspectionPermit(token({ ...claims, sub: "other-stack" }), jwks, "fixture-stack"),
-    ).toThrow();
-    expect(() =>
-      verifyInspectionPermit(token({ ...claims, exp: now }), jwks, "fixture-stack"),
-    ).toThrow();
-    expect(() =>
-      verifyInspectionPermit(token({ ...claims, exp: now + 61 }), jwks, "fixture-stack"),
-    ).toThrow();
-    expect(() =>
-      verifyInspectionPermit(
-        token(claims, generateKeyPairSync("ed25519").privateKey),
-        jwks,
-        "fixture-stack",
-      ),
-    ).toThrow();
   });
+
+  it("returns null only when a single item cannot fit, and fits only list pages", () => {
+    const files = { kind: "files", truncated: true, items: ["a".repeat(40), "b".repeat(40), "c".repeat(40)] };
+    expect(fitInspectionResponse(files, "files.list", 0, 120)).toBeNull();
+    const small = { items: [1, 2, 3], nextOffset: null };
+    expect(fitInspectionResponse(small, "list", 0, 1024)).toEqual(JSON.stringify(small));
+    const big = { items: ["a".repeat(40), "b".repeat(40), "c".repeat(40)], nextOffset: 3 };
+    expect(JSON.parse(fitInspectionResponse(big, "list", 10, 120)!)).toEqual({
+      items: ["a".repeat(40), "b".repeat(40)],
+      nextOffset: 12,
+    });
+    expect(fitInspectionResponse({ items: ["a".repeat(200), "b"], nextOffset: null }, "list", 0, 100)).toBeNull();
+    expect(fitInspectionResponse({ content: "a".repeat(200) }, "get", 0, 100)).toBeNull();
+  });
+
   it("reads assigned repository URLs, snapshotted skill files, and workspace downloads with existing file restrictions", async () => {
     const root = await mkdtemp(join(directory, "workspace-"));
     await writeFile(join(root, "result.bin"), Buffer.alloc(2 * 1024 * 1024, 7));
@@ -559,7 +565,7 @@ describe("customer-success read authority", () => {
         companyId,
         companySkillId: skill.id,
         revisionNumber: 1,
-        fileInventory: [{ path: "SKILL.md", kind: "markdown", sizeBytes: 9, content: "# Example" }],
+        fileInventory: [{ path: "SKILL.md", kind: "markdown", content: "# Example" }],
       })
       .returning();
     await db
@@ -587,6 +593,172 @@ describe("customer-success read authority", () => {
       parentId: skill.id,
     })) as { items: unknown[] };
     expect(versions.items).toHaveLength(1);
+  });
+  it("counts by status, orders newest first, and returns lean run summaries, company scoped", async () => {
+    const [company, other] = await db
+      .insert(schema.companies)
+      .values([
+        { name: "Counted", issuePrefix: "CNT" },
+        { name: "Elsewhere", issuePrefix: "ELS" },
+      ])
+      .returning();
+    const [countedAgent] = await db
+      .insert(schema.agents)
+      .values({ companyId: company.id, name: "Counted agent", adapterType: "process" })
+      .returning();
+    const [otherAgent] = await db
+      .insert(schema.agents)
+      .values({ companyId: other.id, name: "Other agent", adapterType: "process" })
+      .returning();
+    const heavy = { transcript: "x".repeat(200_000) };
+    const at = (minutes: number) => new Date(Date.UTC(2026, 0, 1, 0, minutes));
+    const runs = await db
+      .insert(schema.heartbeatRuns)
+      .values([
+        { companyId: company.id, agentId: countedAgent.id, status: "succeeded", createdAt: at(1), startedAt: at(1), finishedAt: at(3), resultJson: heavy, contextSnapshot: heavy },
+        { companyId: company.id, agentId: countedAgent.id, status: "failed", createdAt: at(5), startedAt: at(5), finishedAt: at(6), errorCode: "adapter_failed", resultJson: heavy },
+        { companyId: company.id, agentId: countedAgent.id, status: "failed", createdAt: at(9), startedAt: at(9), resultJson: heavy },
+        { companyId: other.id, agentId: otherAgent.id, status: "failed", createdAt: at(20) },
+      ])
+      .returning();
+    await db.insert(schema.issues).values([
+      { companyId: company.id, title: "Open", status: "todo" },
+      { companyId: company.id, title: "Shipped", status: "done" },
+      { companyId: other.id, title: "Not ours", status: "done" },
+    ]);
+
+    expect(
+      await readCustomerSuccessResource(db, storage, { operation: "count", resource: "runs", companyId: company.id }),
+    ).toEqual({ total: 3, byStatus: { succeeded: 1, failed: 2 } });
+    expect(
+      await readCustomerSuccessResource(db, storage, { operation: "count", resource: "tasks", companyId: company.id }),
+    ).toEqual({ total: 2, byStatus: { todo: 1, done: 1 } });
+    expect(
+      await readCustomerSuccessResource(db, storage, {
+        operation: "count",
+        resource: "comments",
+        companyId: company.id,
+      }),
+    ).toEqual({ total: 0, byStatus: null });
+
+    const latest = (await readCustomerSuccessResource(db, storage, {
+      operation: "list",
+      resource: "runs",
+      companyId: company.id,
+      order: "newest",
+      view: "summary",
+      limit: 1,
+    })) as { items: Array<Record<string, unknown>>; nextOffset: number | null };
+    expect(latest.items.map((r) => r.id)).toEqual([runs[2].id]);
+    expect(latest.nextOffset).toEqual(1);
+    expect(Object.keys(latest.items[0]).sort()).toEqual([...RUN_SUMMARY_COLUMNS, "diagnostics", "durationMs"].sort());
+    expect(latest.items[0].durationMs).toBeNull();
+    expect(latest.items[0].diagnostics).toEqual([]);
+    expect(JSON.stringify(latest).length).toBeLessThan(2_000);
+
+    const page = (await readCustomerSuccessResource(db, storage, {
+      operation: "list",
+      resource: "runs",
+      companyId: company.id,
+      order: "newest",
+      view: "summary",
+      limit: 2,
+      offset: 1,
+    })) as { items: Array<Record<string, unknown>> };
+    expect(page.items.map((r) => [r.id, r.durationMs])).toEqual([
+      [runs[1].id, 60_000],
+      [runs[0].id, 120_000],
+    ]);
+    const oldest = (await readCustomerSuccessResource(db, storage, {
+      operation: "list",
+      resource: "runs",
+      companyId: company.id,
+      order: "oldest",
+      limit: 1,
+    })) as { items: Array<Record<string, unknown>> };
+    expect(oldest.items[0].id).toEqual(runs[0].id);
+    expect(oldest.items[0]).toHaveProperty("resultJson");
+
+    const one = (await readCustomerSuccessResource(db, storage, {
+      operation: "get",
+      resource: "runs",
+      companyId: company.id,
+      resourceId: runs[1].id,
+      view: "summary",
+    })) as Record<string, unknown>;
+    expect(one).toMatchObject({ id: runs[1].id, status: "failed", errorCode: "adapter_failed", durationMs: 60_000 });
+    expect(one).not.toHaveProperty("resultJson");
+    expect(one).not.toHaveProperty("contextSnapshot");
+  });
+  it("ordered pages cover rows that share a creation time exactly once", async () => {
+    for (const resource of INSPECTION_RESOURCES)
+      expect(primaryKeyColumns(inspectionReaders[resource].table).length, resource).toBeGreaterThan(0);
+    const [company] = await db
+      .insert(schema.companies)
+      .values({ name: "Labelled", issuePrefix: "LBL" })
+      .returning();
+    const [issue] = await db.insert(schema.issues).values({ companyId: company.id, title: "Tagged" }).returning();
+    const labels = await db
+      .insert(schema.labels)
+      .values(Array.from({ length: 5 }, (_, i) => ({ companyId: company.id, name: `label-${i}`, color: "#000000" })))
+      .returning();
+    const createdAt = new Date(Date.UTC(2026, 0, 2));
+    await db
+      .insert(schema.issueLabels)
+      .values(labels.map((label) => ({ companyId: company.id, issueId: issue.id, labelId: label.id, createdAt })));
+    for (const order of ["newest", "oldest"] as const) {
+      const seen: string[] = [];
+      for (let offset = 0; offset < labels.length; offset += 2) {
+        const page = (await readCustomerSuccessResource(db, storage, {
+          operation: "list",
+          resource: "taskLabels",
+          companyId: company.id,
+          order,
+          limit: 2,
+          offset,
+        })) as { items: Array<{ labelId: string }> };
+        seen.push(...page.items.map((row) => row.labelId));
+      }
+      expect(seen.sort()).toEqual(labels.map((label) => label.id).sort());
+    }
+  });
+  it("count, order, view, and runs.search are bounded and take their versioned read paths", () => {
+    expect(inspectionReadPath(parseInspectionQuery({ operation: "list", resource: "runs", companyId }))).toEqual("/read");
+    for (const value of [
+      { operation: "count", resource: "runs", companyId },
+      { operation: "list", resource: "runs", companyId, order: "newest" },
+      { operation: "get", resource: "runs", companyId, resourceId: agentId, view: "summary" },
+    ])
+      expect(inspectionReadPath(parseInspectionQuery(value))).toEqual("/read-v2");
+    for (const value of [
+      { operation: "count", resource: "runs" },
+      { operation: "runs.search", patterns: ["paperclip_git_storage_limit"] },
+      { operation: "runs.search", companyId, patterns: ["paperclip_git_storage_limit"], includeExcerpts: true },
+    ])
+      expect(inspectionReadPath(parseInspectionQuery(value))).toEqual("/read-v3");
+    for (const value of [
+      { operation: "count", companyId },
+      { operation: "list", resource: "runs" },
+      { operation: "count", resource: "runs", companyId, resourceId: agentId },
+      { operation: "get", resource: "runs", companyId, resourceId: agentId, order: "newest" },
+      { operation: "list", resource: "runs", companyId, order: "random" },
+      { operation: "list", resource: "tasks", companyId, view: "summary" },
+      { operation: "list", resource: "runs", companyId, view: "full" },
+      { operation: "runs.log", companyId, resourceId: agentId, view: "summary" },
+      { operation: "runs.search", patterns: [] },
+      { operation: "runs.search", patterns: ["a", "b", "c", "d", "e", "f"] },
+      { operation: "runs.search", patterns: ["dup", "DUP"] },
+      { operation: "runs.search", patterns: ["paperclip_git_storage_limit"], includeExcerpts: true },
+      { operation: "runs.search", patterns: ["ok"], resource: "runs" },
+      {
+        operation: "runs.search",
+        patterns: ["ok"],
+        createdAfter: "2026-11-25T00:00:00Z",
+        createdBefore: "2026-11-24T00:00:00Z",
+      },
+      { operation: "list", resource: "runs", companyId, patterns: ["nope"] },
+    ])
+      expect(() => parseInspectionQuery(value)).toThrow();
   });
   it("the operation contract has no writes, credentials or unknown parameters", () => {
     for (const value of [

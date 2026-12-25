@@ -25,6 +25,12 @@ export const githubReviewPolicySchema = z
       .max(GITHUB_REVIEW_EVENTS.length),
     issueOpened: z.boolean().optional(),
     issueOpenedInstructions: z.string().max(12000).optional(),
+    checkName: z
+      .string()
+      .trim()
+      .max(100)
+      .refine((value) => !/[\r\n]/.test(value), "Check name must be a single line.")
+      .optional(),
     reviewDrafts: z.boolean(),
     reviewBotAuthors: z.boolean(),
     includeAuthors: shortList,
@@ -135,7 +141,9 @@ export const githubReviewAssessmentSchema = z
             line: z.number().int().positive(),
             side: z.enum(["LEFT", "RIGHT"]),
             severity: z.enum(["info", "warning", "error"]),
-            category: z.string().min(1).max(80),
+            category: z.string().min(1).max(80).describe(
+              "Use an exact value from begin_review.findingCategories for this assessment. Categories are configured per repository; do not invent values. If none apply, put the finding in summary. read_pull_request metadata also includes reviewPolicy.findingCategories.",
+            ),
             body: z.string().trim().min(1).max(12000),
           })
           .strict(),

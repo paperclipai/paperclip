@@ -1,3 +1,6 @@
+import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES } from "../attachment-types.js";
+import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { projectGitAuthorizationService } from "./project-git-authorization.js";
 import { createLiveEventDelivery } from "../realtime/live-event-delivery.js";
 import { createLiveRunEventRedactor } from "./live-run-event-redaction.js";
@@ -34,11 +37,14 @@ import type {
   PluginExecutionWorkspaceMetadata,
 } from "@paperclipai/plugin-sdk";
 import type { CreateIssueThreadInteraction, InviteJoinType, IssueDocumentSummary, IssueRelationIssueSummary, PermissionKey, PrincipalType } from "@paperclipai/shared";
-import { pluginOperationIssueOriginKind } from "@paperclipai/shared";
+import { normalizeRepositoryIdentity, pluginOperationIssueOriginKind, RUN_STARTUP_STAGES, type RepositoryIdentity, type RunStartupStage } from "@paperclipai/shared";
+import { reportPluginStartupStage } from "./run-startup-stage.js";
 import { companyService } from "./companies.js";
 import { agentService } from "./agents.js";
 import { projectService } from "./projects.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";
+import { instanceSettingsService } from "./instance-settings.js";
+import { notFound } from "../errors.js";
 import { issueService } from "./issues.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { goalService } from "./goals.js";
@@ -50,6 +56,7 @@ import { approvalService } from "./approvals.js";
 import { getStorageService } from "../storage/index.js";
 import { subscribeCompanyLiveEvents } from "./live-events.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { connect as netConnect, type Socket } from "node:net";
 import path from "node:path";
 import { pluginRegistryService } from "./plugin-registry.js";
 import { pluginStateStore } from "./plugin-state-store.js";
@@ -75,11 +82,10 @@ import { createPluginSecretsHandler } from "./plugin-secrets-handler.js";
 import { logActivity } from "./activity-log.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
-import { lookup as dnsLookup } from "node:dns/promises";
-import type { IncomingMessage, RequestOptions as HttpRequestOptions } from "node:http";
-import { request as httpRequest } from "node:http";
-import { request as httpsRequest } from "node:https";
-import { isIP } from "node:net";
+import {
+  guardedRemoteHttpFetch,
+  type GuardedRemoteHttpFetchOptions,
+} from "./remote-http-fetch.js";
 import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { accessService } from "./access.js";
@@ -93,10 +99,12 @@ import {
 } from "./authorization.js";
 import { redactEventPayload, sanitizeRecord } from "../redaction.js";
 import type { WorkerHostCallContext } from "@paperclipai/plugin-sdk";
+import { WORKSPACE_OPERATION_FAILURE_REASONS } from "@paperclipai/plugin-sdk";
 import {
   normalizeProviderFamily,
   SANDBOX_STARTUP_SPAN_ATTRS,
 } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
+import type { PluginSpanCatalog } from "./distribution-plugin-catalog.js";
 import { recordProviderPluginSpan, type ParsedTraceparent } from "../instrumentation.js";
 
 // ---------------------------------------------------------------------------
@@ -112,225 +120,140 @@ const DNS_LOOKUP_TIMEOUT_MS = 5_000;
 /** Only these protocols are allowed for plugin HTTP requests. */
 const ALLOWED_PROTOCOLS = new Set(["http:", "https:"]);
 const TELEMETRY_EVENT_NAME_REGEX = /^[a-z0-9][a-z0-9_-]*$/;
+const MAX_PLUGIN_FETCH_RESPONSE_BYTES = 200 * 1024 * 1024;
 
-/**
- * Check if an IP address is in a private/reserved range (RFC 1918, loopback,
- * link-local, etc.) that plugins should never be able to reach.
- *
- * Handles IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1) which Node's
- * dns.lookup may return depending on OS configuration.
- */
-function isPrivateIP(ip: string): boolean {
-  const lower = ip.toLowerCase();
+export type PluginHttpFetchGuardOverrides = Pick<
+  GuardedRemoteHttpFetchOptions,
+  "lookup" | "socketFactory" | "unpinnedFetch" | "connectTimeoutMs"
+>;
 
-  // Unwrap IPv4-mapped IPv6 addresses (::ffff:x.x.x.x) and re-check as IPv4
-  const v4MappedMatch = lower.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
-  if (v4MappedMatch && v4MappedMatch[1]) return isPrivateIP(v4MappedMatch[1]);
-
-  // IPv4 patterns
-  if (ip.startsWith("10.")) return true;
-  if (ip.startsWith("172.")) {
-    const second = parseInt(ip.split(".")[1]!, 10);
-    if (second >= 16 && second <= 31) return true;
-  }
-  if (ip.startsWith("192.168.")) return true;
-  if (ip.startsWith("127.")) return true;                   // loopback
-  if (ip.startsWith("169.254.")) return true;               // link-local
-  if (ip === "0.0.0.0") return true;
-
-  // IPv6 patterns
-  if (lower === "::1") return true;                          // loopback
-  if (lower.startsWith("fc") || lower.startsWith("fd")) return true; // ULA
-  if (lower.startsWith("fe80")) return true;                 // link-local
-  if (lower === "::") return true;
-
-  return false;
-}
-
-/**
- * Validate a URL for plugin fetch: protocol whitelist + private IP blocking.
- *
- * SSRF Prevention Strategy:
- * 1. Parse and validate the URL syntax
- * 2. Enforce protocol whitelist (http/https only)
- * 3. Resolve the hostname to IP(s) via DNS
- * 4. Validate that ALL resolved IPs are non-private
- * 5. Pin the first safe IP into the URL so fetch() does not re-resolve DNS
- *
- * This prevents DNS rebinding attacks where an attacker controls DNS to
- * resolve to a safe IP during validation, then to a private IP when fetch() runs.
- *
- * @returns Request-routing metadata used to connect directly to the resolved IP
- *          while preserving the original hostname for HTTP Host and TLS SNI.
- */
-interface ValidatedFetchTarget {
-  parsedUrl: URL;
-  resolvedAddress: string;
-  hostHeader: string;
-  tlsServername?: string;
-  useTls: boolean;
-}
-
-async function validateAndResolveFetchUrl(urlString: string): Promise<ValidatedFetchTarget> {
-  let parsed: URL;
+async function readBoundedResponseText(
+  response: Response,
+  maxBytes: number,
+): Promise<string> {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
   try {
-    parsed = new URL(urlString);
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        chunks.length = 0;
+        await reader.cancel().catch(() => {});
+        throw new Error(`Response body exceeded ${maxBytes} bytes`);
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function executePluginGuardedFetch(
+  urlString: string,
+  init: RequestInit | undefined,
+  controller: AbortController,
+  overrides?: PluginHttpFetchGuardOverrides,
+): Promise<{
+  status: number;
+  statusText: string;
+  headers: Record<string, string>;
+  body: string;
+}> {
+  let endpoint: URL;
+  try {
+    endpoint = new URL(urlString);
   } catch {
     throw new Error(`Invalid URL: ${urlString}`);
   }
 
-  if (!ALLOWED_PROTOCOLS.has(parsed.protocol)) {
+  if (!ALLOWED_PROTOCOLS.has(endpoint.protocol)) {
     throw new Error(
-      `Disallowed protocol "${parsed.protocol}" — only http: and https: are permitted`,
+      `Disallowed protocol "${endpoint.protocol}" — only http: and https: are permitted`,
     );
   }
 
-  // Resolve the hostname to an IP and check for private ranges.
-  // We pin the resolved IP into the URL to eliminate the TOCTOU window
-  // between DNS resolution here and the second resolution fetch() would do.
-  const originalHostname = parsed.hostname.replace(/^\[|\]$/g, ""); // strip IPv6 brackets
-  const hostHeader = parsed.host; // includes port if non-default
-
-  // Race the DNS lookup against a timeout to prevent indefinite hangs
-  // when DNS is misconfigured or unresponsive.
-  const dnsPromise = dnsLookup(originalHostname, { all: true });
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    setTimeout(
-      () => reject(new Error(`DNS lookup timed out after ${DNS_LOOKUP_TIMEOUT_MS}ms for ${originalHostname}`)),
-      DNS_LOOKUP_TIMEOUT_MS,
-    );
-  });
-
-  try {
-    const results = await Promise.race([dnsPromise, timeoutPromise]);
-    if (results.length === 0) {
-      throw new Error(`DNS resolution returned no results for ${originalHostname}`);
-    }
-
-    // Filter to only non-private IPs instead of rejecting the entire request
-    // when some IPs are private. This handles multi-homed hosts that resolve
-    // to both private and public addresses.
-    const safeResults = results.filter((entry) => !isPrivateIP(entry.address));
-    if (safeResults.length === 0) {
-      throw new Error(
-        `All resolved IPs for ${originalHostname} are in private/reserved ranges`,
+  const headers = new Headers(init?.headers);
+  if (endpoint.username || endpoint.password) {
+    if (!headers.has("authorization")) {
+      const credentials = `${decodeURIComponent(endpoint.username)}:${decodeURIComponent(endpoint.password)}`;
+      headers.set(
+        "authorization",
+        `Basic ${Buffer.from(credentials, "utf8").toString("base64")}`,
       );
     }
-
-    const resolved = safeResults[0]!;
-    return {
-      parsedUrl: parsed,
-      resolvedAddress: resolved.address,
-      hostHeader,
-      tlsServername: parsed.protocol === "https:" && isIP(originalHostname) === 0
-        ? originalHostname
-        : undefined,
-      useTls: parsed.protocol === "https:",
-    };
-  } catch (err) {
-    // Re-throw our own errors; wrap DNS failures
-    if (err instanceof Error && (
-      err.message.startsWith("All resolved IPs") ||
-      err.message.startsWith("DNS resolution returned") ||
-      err.message.startsWith("DNS lookup timed out")
-    )) throw err;
-    throw new Error(`DNS resolution failed for ${originalHostname}: ${(err as Error).message}`);
-  }
-}
-
-function buildPinnedRequestOptions(
-  target: ValidatedFetchTarget,
-  init?: RequestInit,
-): { options: HttpRequestOptions & { servername?: string }; body: string | undefined } {
-  const headers = new Headers(init?.headers);
-  const method = init?.method ?? "GET";
-  const body = init?.body === undefined || init?.body === null
-    ? undefined
-    : typeof init.body === "string"
-      ? init.body
-      : String(init.body);
-
-  headers.set("Host", target.hostHeader);
-  if (body !== undefined && !headers.has("content-length") && !headers.has("transfer-encoding")) {
-    headers.set("content-length", String(Buffer.byteLength(body)));
+    endpoint.username = "";
+    endpoint.password = "";
   }
 
-  const pathname = `${target.parsedUrl.pathname}${target.parsedUrl.search}`;
-  const auth = target.parsedUrl.username || target.parsedUrl.password
-    ? `${decodeURIComponent(target.parsedUrl.username)}:${decodeURIComponent(target.parsedUrl.password)}`
-    : undefined;
+  const normalizedBody =
+    init?.body === undefined || init?.body === null
+      ? undefined
+      : typeof init.body === "string" ||
+          init.body instanceof URLSearchParams ||
+          Buffer.isBuffer(init.body) ||
+          init.body instanceof ArrayBuffer ||
+          ArrayBuffer.isView(init.body)
+        ? init.body
+        : String(init.body);
 
-  return {
-    options: {
-      protocol: target.parsedUrl.protocol,
-      host: target.resolvedAddress,
-      port: target.parsedUrl.port
-        ? Number(target.parsedUrl.port)
-        : target.useTls
-          ? 443
-          : 80,
-      path: pathname,
-      method,
-      headers: Object.fromEntries(headers.entries()),
-      auth,
-      servername: target.tlsServername,
-    },
-    body,
+  const requestSignal = init?.signal
+    ? AbortSignal.any([controller.signal, init.signal])
+    : controller.signal;
+  const openedSockets = new Set<Socket>();
+  const baseSocketFactory =
+    overrides?.socketFactory ??
+    ((target) => netConnect({ host: target.address, port: target.port }));
+  const socketFactory: GuardedRemoteHttpFetchOptions["socketFactory"] = (target) => {
+    const socket = baseSocketFactory(target);
+    openedSockets.add(socket);
+    return socket;
   };
-}
 
-async function executePinnedHttpRequest(
-  target: ValidatedFetchTarget,
-  init: RequestInit | undefined,
-  signal: AbortSignal,
-): Promise<{ status: number; statusText: string; headers: Record<string, string>; body: string }> {
-  const { options, body } = buildPinnedRequestOptions(target, init);
+  try {
+    const response = await guardedRemoteHttpFetch(
+      endpoint,
+      {
+        ...init,
+        headers,
+        body: normalizedBody,
+        signal: requestSignal,
+        redirect: "manual",
+      },
+      {
+        ...overrides,
+        socketFactory,
+        allowPrivateNetwork: false,
+        dnsTimeoutMs: DNS_LOOKUP_TIMEOUT_MS,
+        responseTimeoutMs: PLUGIN_FETCH_TIMEOUT_MS,
+        error: (message, code) => Object.assign(new Error(message), { code }),
+      },
+    );
 
-  const response = await new Promise<IncomingMessage>((resolve, reject) => {
-    const requestFn = target.useTls ? httpsRequest : httpRequest;
-    const req = requestFn({ ...options, signal }, resolve);
-
-    req.on("error", reject);
-
-    if (body !== undefined) {
-      req.write(body);
-    }
-    req.end();
-  });
-
-  const MAX_RESPONSE_BODY_BYTES = 200 * 1024 * 1024; // 200 MB
-  const chunks: Buffer[] = [];
-  let totalBytes = 0;
-  await new Promise<void>((resolve, reject) => {
-    response.on("data", (chunk: Buffer | string) => {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      totalBytes += buf.length;
-      if (totalBytes > MAX_RESPONSE_BODY_BYTES) {
-        chunks.length = 0;
-        response.destroy(new Error(`Response body exceeded ${MAX_RESPONSE_BODY_BYTES} bytes`));
-        return;
-      }
-      chunks.push(buf);
+    const responseHeaders: Record<string, string> = {};
+    response.headers.forEach((value, key) => {
+      responseHeaders[key] = value;
     });
-    response.on("end", resolve);
-    response.on("error", reject);
-  });
 
-  const headers: Record<string, string> = {};
-  for (const [key, value] of Object.entries(response.headers)) {
-    if (Array.isArray(value)) {
-      headers[key] = value.join(", ");
-    } else if (value !== undefined) {
-      headers[key] = value;
+    return {
+      status: response.status,
+      statusText: response.statusText,
+      headers: responseHeaders,
+      body: await readBoundedResponseText(response, MAX_PLUGIN_FETCH_RESPONSE_BYTES),
+    };
+  } catch (error) {
+    controller.abort();
+    throw error;
+  } finally {
+    for (const socket of openedSockets) {
+      socket.destroy();
     }
   }
-
-  return {
-    status: response.statusCode ?? 500,
-    statusText: response.statusMessage ?? "",
-    headers,
-    body: Buffer.concat(chunks).toString("utf8"),
-  };
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -349,6 +272,14 @@ function sanitizeWorkspaceText(value: string): string {
   const trimmed = value.trim();
   if (!trimmed || UUID_PATTERN.test(trimmed)) return "";
   return trimmed;
+}
+
+/** Repository identity for a plugin-facing workspace; the host ID comes only from Core metadata. */
+function pluginWorkspaceRepository(
+  repoUrl: string | null | undefined,
+  metadata: Record<string, unknown> | null | undefined,
+): RepositoryIdentity | null {
+  return normalizeRepositoryIdentity(repoUrl, metadata?.githubRepositoryId);
 }
 
 function sanitizeWorkspacePath(cwd: string | null): string {
@@ -537,8 +468,11 @@ const KNOWN_PROVIDER_SPAN_NAMES: ReadonlySet<string> = new Set([
   "postUploadCommand",
   "session.open",
   "session.close",
+  "lease.wait_for_teardown", "lease.lookup", "lease.refresh", "lease.channel_cleanup",
+  "lease.start", "lease.recover", "lease.wait_transition", "lease.force_stop", "lease.verify", "lease.workspace", "lease.sentinel",
+  "lease.shell", "lease.create", "lease.expiry", "lease.cleanup",
   "plugin.worker", "plugin.host.identity.read", "plugin.host.config.read", "plugin.host.progress.read", "plugin.host.progress.write",
-  "plugin.workspace.prepare", "plugin.storage.queue", "plugin.storage.execute",
+  "plugin.workspace.prepare", "plugin.workspace.failure", "plugin.storage.queue", "plugin.storage.execute",
   "plugin.runtime.queue", "plugin.runtime.prepare", "plugin.runtime.reconcile", "plugin.runtime.verify",
   "plugin.remote.request", "plugin.remote.operation", "plugin.remote.lifecycle",
 ]);
@@ -549,7 +483,11 @@ const KNOWN_PROVIDER_SPAN_NAMES: ReadonlySet<string> = new Set([
  * these spans today, so the segment is the literal `daytona`. When a second
  * provider emits provider spans, derive the segment from the normalized
  * `provider` family attribute on the span instead of this literal. */
-function clampProviderSpanName(raw: unknown): string {
+function clampProviderSpanName(raw: unknown, catalog?: PluginSpanCatalog): string {
+  if (catalog && typeof raw === "string" && raw.startsWith("plugin.ext.")) {
+    const suffix = raw.slice("plugin.ext.".length);
+    if (catalog.names.has(suffix)) return `plugin.ext.${catalog.namespace}.${suffix}`;
+  }
   const name = typeof raw === "string" && KNOWN_PROVIDER_SPAN_NAMES.has(raw) ? raw : "other";
   return name.startsWith("plugin.") ? name : `sandbox.daytona.${name}`;
 }
@@ -564,8 +502,12 @@ const PROVIDER_SPAN_ATTR_ALLOWLIST: ReadonlySet<string> = new Set<string>([
   SPAN_ATTRS.transferWallMs,
   SPAN_ATTRS.transferGuardCount,
   SPAN_ATTRS.transferDirection,
-  "plugin.operation", "plugin.reused", "plugin.item_count", "plugin.bytes", "plugin.call_count",
+  SPAN_ATTRS.state,
+  "plugin.operation", "plugin.reused", "plugin.item_count", "plugin.bytes", "plugin.call_count", "plugin.failure_reason",
 ]);
+
+/** The closed value set for `plugin.failure_reason`: a workspace operation failure reason, or `unknown`. */
+const KNOWN_PLUGIN_FAILURE_REASONS: ReadonlySet<string> = new Set<string>([...WORKSPACE_OPERATION_FAILURE_REASONS, "unknown"]);
 
 /** The subset of allowed keys that carry a finite number. */
 const PROVIDER_SPAN_NUMERIC_ATTRS: ReadonlySet<string> = new Set<string>([
@@ -581,6 +523,12 @@ const KNOWN_SPAN_OUTCOMES: ReadonlySet<string> = new Set(["ok", "skipped", "fail
 /** The closed value set for the `transfer.direction` attribute. */
 const KNOWN_TRANSFER_DIRECTIONS: ReadonlySet<string> = new Set(["inbound", "outbound"]);
 
+// Settled states plus the transitions a start waits out; anything else is dropped.
+const PROVIDER_STARTUP_STATES: ReadonlySet<string> = new Set([
+  "started", "stopped", "archived", "error", "other",
+  "starting", "stopping", "restoring", "archiving", "resizing",
+]);
+
 /**
  * Re-clamp the worker-sent attributes at the trust boundary. Drop every key that
  * is not on the allowlist. Re-map `provider` through `normalizeProviderFamily`,
@@ -590,16 +538,25 @@ const KNOWN_TRANSFER_DIRECTIONS: ReadonlySet<string> = new Set(["inbound", "outb
  */
 export function clampProviderSpanAttributes(
   raw: Record<string, unknown> | undefined,
+  catalog?: PluginSpanCatalog,
 ): Record<string, string | number | boolean> {
   const clamped: Record<string, string | number | boolean> = {};
   if (!raw) return clamped;
   for (const [key, value] of Object.entries(raw)) {
     if (!PROVIDER_SPAN_ATTR_ALLOWLIST.has(key)) continue;
+    if (key === SPAN_ATTRS.state) {
+      if (typeof value === "string" && PROVIDER_STARTUP_STATES.has(value)) clamped[key] = value;
+      continue;
+    }
     if (key === "plugin.operation") {
-      if (typeof value === "string" && ["request", "queue.wait", "launch.wait", "mount.refresh", "guest.setup", "process.execute", "script.workspace", "script.git", "script.settings", "script.publication", "cleanup", "process.start", "hello", "checkpoint.load"].includes(value)) clamped[key] = value;
+      if (typeof value === "string" && (catalog?.operations.has(value) || ["request", "queue.wait", "launch.wait", "mount.refresh", "guest.setup", "process.execute", "script.workspace", "script.git", "script.settings", "script.publication", "cleanup", "process.start", "hello", "checkpoint.load"].includes(value))) clamped[key] = value;
       continue;
     }
     if (key === "plugin.reused") { if (typeof value === "boolean") clamped[key] = value; continue; }
+    if (key === "plugin.failure_reason") {
+      if (typeof value === "string" && KNOWN_PLUGIN_FAILURE_REASONS.has(value)) clamped[key] = value;
+      continue;
+    }
     if (key === SPAN_ATTRS.provider) {
       clamped[key] = normalizeProviderFamily(typeof value === "string" ? value : undefined);
       continue;
@@ -708,6 +665,7 @@ export function recordWorkerProviderSpan(
     relationship?: unknown;
   },
   context: WorkerHostCallContext | undefined,
+  catalog?: PluginSpanCatalog,
 ): void {
   const parent = parseTraceparent(context?.traceparent);
   if (!parent) return; // reject a missing or malformed traceparent
@@ -725,10 +683,10 @@ export function recordWorkerProviderSpan(
     if (enclosing && (!times || (!linked && times.startTimeMs < enclosing.startTimeMs) || times.endTimeMs > enclosing.endTimeMs)) return;
     const status = clampSpanStatus(params.status);
     const childParent = recordProviderPluginSpan({
-      name: clampProviderSpanName(params.name),
+      name: clampProviderSpanName(params.name, catalog),
       parent,
       ...(linked ? { linked: true } : {}),
-      attributes: clampProviderSpanAttributes(params.attributes),
+      attributes: clampProviderSpanAttributes(params.attributes, catalog),
       ...(status ? { status } : {}),
       ...(times ? { startTimeMs: times.startTimeMs, endTimeMs: times.endTimeMs } : {}),
     });
@@ -747,9 +705,11 @@ export function buildHostServices(
   eventBus: PluginEventBus,
   notifyWorker?: (method: string, params: unknown) => void,
   options: {
+    spanCatalog?: PluginSpanCatalog;
     pluginWorkerManager?: PluginWorkerManager;
     manifest?: import("@paperclipai/shared").PaperclipPluginManifestV1;
     heartbeatRuntimeEnv?: Record<string, string | undefined>;
+    httpFetchGuard?: PluginHttpFetchGuardOverrides;
   } = {},
 ): HostServices & { dispose(): void } {
   const registry = pluginRegistryService(db);
@@ -1730,7 +1690,7 @@ export function buildHostServices(
         return registry.upsertEntity(pluginId, params as any) as any;
       },
       async list(params) {
-        return registry.listEntities(pluginId, params as any) as any;
+        return registry.listEntities(pluginId, params) as any;
       },
     },
 
@@ -1763,16 +1723,20 @@ export function buildHostServices(
 
     http: {
       async fetch(params) {
-        // SSRF protection: validate protocol whitelist + block private IPs.
-        // Resolve once, then connect directly to that IP to prevent DNS rebinding.
-        const target = await validateAndResolveFetchUrl(params.url);
-
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), PLUGIN_FETCH_TIMEOUT_MS);
 
         try {
           const init = params.init as RequestInit | undefined;
-          return await executePinnedHttpRequest(target, init, controller.signal);
+          return await executePluginGuardedFetch(
+            params.url,
+            init,
+            controller,
+            options.httpFetchGuard,
+          );
+        } catch (error) {
+          controller.abort();
+          throw error;
         } finally {
           clearTimeout(timeout);
         }
@@ -1784,6 +1748,17 @@ export function buildHostServices(
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         return secretsHandler.resolve({ ...params, companyId });
+      },
+    },
+
+    environmentTasks: {
+      async reportStartupStage(params) {
+        // Display only: the tracker accepts it during this plugin's own task operation.
+        const stage = (params as { stage?: unknown } | undefined)?.stage;
+        const taskId = (params as { taskId?: unknown } | undefined)?.taskId;
+        if (typeof taskId !== "string" || !taskId || typeof stage !== "string"
+          || !(RUN_STARTUP_STAGES as readonly string[]).includes(stage)) return;
+        reportPluginStartupStage(pluginId, taskId, stage as RunStartupStage);
       },
     },
 
@@ -1884,7 +1859,7 @@ export function buildHostServices(
         // host-side, and record the span through the real tracer. The capability
         // gate in `createHostClientHandlers` already rejected an ungranted
         // plugin before this runs.
-        recordWorkerProviderSpan(params, context);
+        recordWorkerProviderSpan(params, context, options.spanCatalog);
       },
     },
 
@@ -1938,6 +1913,7 @@ export function buildHostServices(
             repoRef: row.repoRef,
             defaultRef: row.defaultRef,
             isPrimary: row.isPrimary,
+            repository: pluginWorkspaceRepository(row.repoUrl, row.metadata),
             createdAt: row.createdAt.toISOString(),
             updatedAt: row.updatedAt.toISOString(),
           };
@@ -1960,6 +1936,9 @@ export function buildHostServices(
           repoRef: row?.repoRef ?? project.codebase.repoRef,
           defaultRef: row?.defaultRef ?? project.codebase.defaultRef,
           isPrimary: true,
+          repository: row
+            ? pluginWorkspaceRepository(row.repoUrl, row.metadata)
+            : pluginWorkspaceRepository(project.codebase.repoUrl, null),
           createdAt: (row?.createdAt ?? project.createdAt).toISOString(),
           updatedAt: (row?.updatedAt ?? project.updatedAt).toISOString(),
         };
@@ -1986,6 +1965,9 @@ export function buildHostServices(
           repoRef: row?.repoRef ?? project.codebase.repoRef,
           defaultRef: row?.defaultRef ?? project.codebase.defaultRef,
           isPrimary: true,
+          repository: row
+            ? pluginWorkspaceRepository(row.repoUrl, row.metadata)
+            : pluginWorkspaceRepository(project.codebase.repoUrl, null),
           createdAt: (row?.createdAt ?? project.createdAt).toISOString(),
           updatedAt: (row?.updatedAt ?? project.updatedAt).toISOString(),
         };
@@ -2101,10 +2083,14 @@ export function buildHostServices(
         // Push the non-member visibility predicate into the list query so private
         // issues are filtered at the SQL layer before they can reach a plugin.
         const readCondition = await issueReadSqlCondition(db, pluginIssuePrivacyActor);
-        return applyWindow(
-          (await issues.list(companyId, { ...(params as any), readCondition })) as Issue[],
-          params,
-        );
+        const limit = parseWindowValue(params.limit);
+        const queried = (await issues.list(companyId, {
+          ...(params as any),
+          readCondition,
+          limit: limit === 0 ? 1 : limit ?? undefined,
+          offset: parseWindowValue(params.offset) ?? 0,
+        })) as Issue[];
+        return limit === 0 ? [] : queried;
       },
       async get(params) {
         const companyId = ensureCompanyId(params.companyId);
@@ -2762,7 +2748,7 @@ export function buildHostServices(
         // paired user is an active human member at apply time and never trusts
         // the plugin-supplied identity — matching the createComment bar.
         if (!params.actorUserId) {
-          throw new Error("actorUserId is required to respond to an interaction on behalf of a board user");
+          throw new Error("actorUserId is required to respond to an interaction on behalf of a user");
         }
         await requireActiveHumanMember(companyId, params.actorUserId);
 
@@ -2857,8 +2843,13 @@ export function buildHostServices(
         // plugin: gate on the parent issue's visibility, same null response.
         if (!(await pluginCanReadIssue(await issues.getById(attachment.issueId)))) return null;
 
-        const maxBytes = typeof params.maxBytes === "number" && params.maxBytes > 0 ? params.maxBytes : null;
-        if (maxBytes !== null && attachment.byteSize > maxBytes) {
+        const requestedMaxBytes =
+          typeof params.maxBytes === "number" && params.maxBytes > 0 ? params.maxBytes : null;
+        const maxBytes =
+          requestedMaxBytes !== null
+            ? Math.min(requestedMaxBytes, MAX_BUFFERED_ATTACHMENT_BYTES)
+            : MAX_BUFFERED_ATTACHMENT_BYTES;
+        if (attachment.byteSize > maxBytes) {
           throw new Error(
             `attachment ${attachment.id} is ${attachment.byteSize} bytes, over the ${maxBytes}-byte cap`,
           );
@@ -2872,7 +2863,7 @@ export function buildHostServices(
           total += buf.length;
           // Defense in depth: enforce the cap during streaming too, so a
           // metadata/object size mismatch can never exceed the requested cap.
-          if (maxBytes !== null && total > maxBytes) {
+          if (total > maxBytes) {
             object.stream.destroy();
             throw new Error(`attachment ${attachment.id} exceeded the ${maxBytes}-byte cap while reading`);
           }
@@ -2930,7 +2921,7 @@ export function buildHostServices(
         // decision routes are board-only). Re-verify active membership at apply
         // time; never trust the plugin-supplied identity.
         if (!params.actorUserId) {
-          throw new Error("actorUserId is required to decide an approval on behalf of a board user");
+          throw new Error("actorUserId is required to decide an approval on behalf of a user");
         }
         await requireActiveHumanMember(companyId, params.actorUserId);
 
@@ -3087,6 +3078,9 @@ export function buildHostServices(
         await ensurePluginAvailableForCompany(companyId);
         const agent = await agents.getById(params.agentId);
         requireInCompany("Agent", agent, companyId);
+        const origin = currentPluginInteractionOrigin();
+        await assertAgentInteraction(db, { companyId, actorAgentId: origin?.agentId,
+          operation: "assign", targetAgentId: params.agentId, texts: params.prompt ? [params.prompt] : [] });
         const run = await heartbeat.wakeup(params.agentId, {
           source: "automation",
           triggerDetail: "system",
@@ -3100,8 +3094,8 @@ export function buildHostServices(
               pluginKey,
             },
           },
-          requestedByActorType: "system",
-          requestedByActorId: pluginId,
+          requestedByActorType: origin ? "agent" : "system",
+          requestedByActorId: origin?.agentId ?? pluginId,
         });
         if (!run) throw new Error("Agent wakeup was skipped by heartbeat policy");
         return { runId: run.id };
@@ -3381,15 +3375,14 @@ export function buildHostServices(
         const policy = params.policy ? sanitizeRecord(params.policy) : null;
         if (params.resourceType === "agent") {
           const agent = requireInCompany("Agent", await agents.getById(params.resourceId), companyId);
-          const permissions = agent.permissions && typeof agent.permissions === "object"
-            ? { ...(agent.permissions as Record<string, unknown>) }
-            : {};
-          if (policy) permissions.authorizationPolicy = policy;
-          else delete permissions.authorizationPolicy;
-          await db
-            .update(agentsTable)
-            .set({ permissions, updatedAt: new Date() })
-            .where(eq(agentsTable.id, agent.id));
+          await db.transaction(async tx => {
+            await assertAgentInteraction(tx, { companyId, operation: "configure", targetAgentId: agent.id, lock: "update" });
+            await tx.update(agentsTable)
+              .set({ permissions: policy
+                ? sql`jsonb_set(${agentsTable.permissions}, '{authorizationPolicy}', ${JSON.stringify(policy)}::jsonb)`
+                : sql`${agentsTable.permissions} - 'authorizationPolicy'`, updatedAt: new Date() })
+              .where(eq(agentsTable.id, agent.id));
+          });
         } else if (params.resourceType === "project") {
           const project = requireInCompany("Project", await projects.getById(params.resourceId), companyId);
           const executionWorkspacePolicy = project.executionWorkspacePolicy && typeof project.executionWorkspacePolicy === "object"
@@ -3402,16 +3395,18 @@ export function buildHostServices(
             .set({ executionWorkspacePolicy, updatedAt: new Date() })
             .where(eq(projectsTable.id, project.id));
         } else if (params.resourceType === "issue") {
-          const issue = requireInCompany("Issue", await issues.getById(params.resourceId), companyId);
-          const executionPolicy = issue.executionPolicy && typeof issue.executionPolicy === "object"
-            ? { ...(issue.executionPolicy as Record<string, unknown>) }
-            : {};
-          if (policy) executionPolicy.authorizationPolicy = policy;
-          else delete executionPolicy.authorizationPolicy;
-          await db
-            .update(issuesTable)
-            .set({ executionPolicy, updatedAt: new Date() })
-            .where(eq(issuesTable.id, issue.id));
+          await db.transaction(async tx => {
+            const [locked] = await tx.select().from(issuesTable).where(and(
+              eq(issuesTable.id, params.resourceId), eq(issuesTable.companyId, companyId))).for("update");
+            const issue = requireInCompany("Issue", locked ?? null, companyId);
+            await assertAgentInteraction(tx, { companyId, operation: "edit", issueId: issue.id, lock: true });
+            const executionPolicy = issue.executionPolicy && typeof issue.executionPolicy === "object"
+              ? { ...(issue.executionPolicy as Record<string, unknown>) } : {};
+            if (policy) executionPolicy.authorizationPolicy = policy;
+            else delete executionPolicy.authorizationPolicy;
+            await tx.update(issuesTable).set({ executionPolicy, updatedAt: new Date() })
+              .where(and(eq(issuesTable.id, issue.id), eq(issuesTable.companyId, companyId)));
+          });
         } else {
           const company = await companies.getById(params.resourceId);
           if (!company || company.id !== companyId) throw new Error("Company not found");

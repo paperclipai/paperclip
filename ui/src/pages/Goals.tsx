@@ -1,13 +1,14 @@
 import { useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { goalsApi } from "../api/goals";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
-import { queryKeys } from "../lib/queryKeys";
+import { usePageContentReady } from "../hooks/usePageContentReady";
+import { companyGoalsQuery } from "../lib/company-goals-query";
 import { GoalTree } from "../components/GoalTree";
 import { EmptyState } from "../components/EmptyState";
 import { PageSkeleton } from "../components/PageSkeleton";
+import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { Button } from "@/components/ui/button";
 import { Target, Plus } from "lucide-react";
 
@@ -20,26 +21,44 @@ export function Goals() {
     setBreadcrumbs([{ label: "Goals" }]);
   }, [setBreadcrumbs]);
 
-  const { data: goals, isLoading, error } = useQuery({
-    queryKey: queryKeys.goals.list(selectedCompanyId!),
-    queryFn: () => goalsApi.list(selectedCompanyId!),
+  const goalsQuery = useQuery({
+    ...companyGoalsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId,
   });
+  const { data: goals, isLoading } = goalsQuery;
+  const goalsView = useQueryView(goalsQuery);
+  usePageContentReady(
+    !selectedCompanyId ||
+      (!isLoading && !goalsQuery.isPending && goalsView.kind !== "loading" && goalsView.kind !== "reconnecting"),
+    null,
+    { enabled: Boolean(selectedCompanyId) },
+  );
 
   if (!selectedCompanyId) {
-    return <EmptyState icon={Target} message="Select an organization to view goals." />;
+    return <EmptyState placement="upper" icon={Target} message="Select an organization to view goals." />;
   }
 
-  if (isLoading) {
+  // Keep a loaded list on screen through a failed refetch; only a real
+  // failure, or an outage before the first load, replaces the page.
+  if (isLoading || goalsView.kind === "reconnecting") {
     return <PageSkeleton variant="list" />;
+  }
+  if (goalsView.kind === "error") {
+    return (
+      <QueryErrorState
+        size="page"
+        error={goalsView.error}
+        action="load goals"
+        onRetry={goalsView.retry}
+        retrying={goalsView.isFetching}
+      />
+    );
   }
 
   return (
     <div className="space-y-4">
-      {error && <p className="text-sm text-destructive">{error.message}</p>}
-
       {goals && goals.length === 0 && (
-        <EmptyState
+        <EmptyState placement="upper"
           icon={Target}
           message="No goals yet."
           action="Add Goal"

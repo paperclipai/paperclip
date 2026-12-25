@@ -12,9 +12,11 @@ import {
   attentionTaskRef,
   buildAttentionFilterOptions,
   buildDeskShelves,
+  buildPriorityShelves,
   countActiveAttentionFilters,
   defaultAttentionFilterState,
   filterAttentionItems,
+  getAttentionSortOptions,
   groupAttentionItems,
   isInlineResolvable,
   loadAttentionGroupBy,
@@ -45,6 +47,10 @@ function buildItem(overrides: Partial<AttentionItem> = {}): AttentionItem {
     createdAt: "2026-07-09T12:00:00Z",
     updatedAt: "2026-07-09T12:00:00Z",
     relatedIssue: null,
+    audience: { kind: "pool", userId: null, reason: "none" },
+    stale: null,
+    required: false,
+    changeFingerprint: "fixture.other", closeModes: ["archive", "snooze"], obligationKey: null, obligationLeadId: null,
     project: null,
     workspace: null,
     expiresAt: null,
@@ -104,9 +110,16 @@ describe("isInlineResolvable", () => {
     expect(isInlineResolvable(buildItem({ sourceKind: "review", inlineResolvable: false }))).toBe(false);
   });
 
-  it("deep-links recovery/failure/budget rows rather than inlining", () => {
-    for (const kind of ["recovery_action", "failed_run", "budget_alert", "blocker_attention"] as AttentionSourceKind[]) {
+  it("deep-links recovery/blocker/agent-error rows rather than inlining", () => {
+    for (const kind of ["recovery_action", "blocker_attention", "agent_error_alert"] as AttentionSourceKind[]) {
       expect(isInlineResolvable(buildItem({ sourceKind: kind, inlineResolvable: true }))).toBe(false);
+    }
+  });
+
+  it("inlines failed-run Retry and budget verbs only when the server flags them (PAP-749 Rule 7)", () => {
+    for (const kind of ["failed_run", "budget_alert"] as AttentionSourceKind[]) {
+      expect(isInlineResolvable(buildItem({ sourceKind: kind, inlineResolvable: true }))).toBe(true);
+      expect(isInlineResolvable(buildItem({ sourceKind: kind, inlineResolvable: false }))).toBe(false);
     }
   });
 });
@@ -118,6 +131,7 @@ describe("attentionBadgeCount", () => {
       generatedAt: "2026-07-09T12:00:00Z",
       totalCount: 3,
       deskBadgeCount: 2,
+      viewCounts: { mine: 2, unassigned: 1, company: 0, archived: 0, all: 3 },
       nextCursor: "next-page",
       countsBySourceKind: {} as AttentionFeed["countsBySourceKind"],
       items: [buildItem({ id: "1" }), buildItem({ id: "2" }), buildItem({ id: "3" })],
@@ -402,6 +416,16 @@ describe("attentionDetailLine (§7)", () => {
     expect(line).toContain("exit code 1");
   });
 
+  it("shows budget amounts as dollars, not cents (PAP-767)", () => {
+    const line = attentionDetailLine(
+      buildItem({
+        sourceKind: "budget_alert",
+        detail: { kind: "budget", observedPercent: 100, amountObserved: 10000, amountLimit: 10000, images: [] },
+      }),
+    );
+    expect(line).toBe("100% of budget used ($100.00 / $100.00)");
+  });
+
   it("returns null when there is no detail block", () => {
     expect(attentionDetailLine(buildItem({ detail: null }))).toBeNull();
   });
@@ -671,6 +695,111 @@ describe("planAttentionRenderRows (PAP-13784 incremental rendering)", () => {
     expect(plan.groupRows.get("g1")).toHaveLength(3);
     expect(plan.snoozedRows).toHaveLength(2);
     expect(plan.dismissedRows).toHaveLength(0);
+    expect(plan.hasMoreRows).toBe(true);
+  });
+});
+
+describe("personalized prioritization sort & shelves", () => {
+  it("exposes Priority first only when prioritization is active", () => {
+    expect(getAttentionSortOptions(false).map(([k]) => k)).toEqual(["newest", "oldest"]);
+    expect(getAttentionSortOptions(true).map(([k]) => k)).toEqual(["priority", "newest", "oldest"]);
+  });
+
+  it("sortAttentionItems('priority') preserves server rank order regardless of activity timestamp", () => {
+    const olderHighPriority = buildItem({ id: "high", rank: 1, activityAt: "2026-07-01T00:00:00Z" });
+    const newerLowPriority = buildItem({ id: "low", rank: 2, activityAt: "2026-07-09T12:00:00Z" });
+    expect(sortAttentionItems([newerLowPriority, olderHighPriority], "priority").map((i) => i.id)).toEqual([
+      "high",
+      "low",
+    ]);
+  });
+
+  it("buildPriorityShelves pins Decide now above Prioritized in server rank order", () => {
+    const now = Date.parse("2026-07-09T12:00:00Z");
+    const dueToday = buildItem({ id: "due", rank: 3, decideBy: "today" });
+    const topRanked = buildItem({ id: "top", rank: 1 });
+    const secondRanked = buildItem({ id: "second", rank: 2 });
+    const shelves = buildPriorityShelves([secondRanked, dueToday, topRanked], now);
+    expect(shelves.map((s) => [s.key, s.items.map((i) => i.id)])).toEqual([
+      ["desk:decide-now", ["due"]],
+      ["desk:prioritized", ["top", "second"]],
+    ]);
+  });
+
+  it("handles realistic large priority feeds (400 cards) deterministically across filtering, shelves, and grouping", () => {
+    const now = Date.parse("2026-07-09T12:00:00Z");
+    const projects = [
+      { id: "p1", name: "Core", color: "#3366ff", urlKey: "core", icon: null },
+      { id: "p2", name: "Billing", color: "#22aa66", urlKey: "billing", icon: null },
+      { id: "p3", name: "Marketing", color: "#dd7722", urlKey: "marketing", icon: null },
+      null,
+    ] as const;
+    const total = 400;
+    const largeFeed: AttentionItem[] = Array.from({ length: total }, (_, index) => {
+      // Supply cards out of rank order to prove priority sorting reorders cleanly.
+      const rank = total - index;
+      const project = projects[index % projects.length];
+      return buildItem({
+        id: `card-${rank}`,
+        rank,
+        decideBy: index % 25 === 0 ? "today" : null,
+        sourceKind: index % 3 === 0 ? "approval" : "decision",
+        project,
+        subject: {
+          kind: index % 3 === 0 ? "approval" : "decision",
+          id: `s-${rank}`,
+          companyId: "c1",
+          title: index % 4 === 0 ? `Billing check #${rank}` : `Routine review #${rank}`,
+          identifier: null,
+          status: null,
+          href: null,
+        },
+        activityAt: new Date(now - index * 60_000).toISOString(),
+        priority: {
+          score: (rank % 4),
+          quickUnblock: rank % 5 === 0,
+          quickUnblockProb: rank % 5 === 0 ? 0.9 : 0.1,
+          scoredAt: "2026-07-09T11:00:00Z",
+          profileVersion: 2,
+        },
+      });
+    });
+
+    const filtered = filterAttentionItems(largeFeed, defaultAttentionFilterState, "Billing");
+    expect(filtered.length).toBeGreaterThan(100);
+
+    // Ungrouped priority shelves: Decide now pinned first, then Prioritized in strictly ascending rank order.
+    const shelves = buildPriorityShelves(filtered, now);
+    expect(shelves.map((s) => s.key)).toEqual(["desk:decide-now", "desk:prioritized"]);
+    const decideNowIds = shelves[0]!.items.map((i) => i.id);
+    const prioritizedRanks = shelves[1]!.items.map((i) => i.rank);
+    expect(decideNowIds.length).toBeGreaterThan(0);
+    expect(shelves[0]!.items.every((i) => i.decideBy === "today")).toBe(true);
+    expect(prioritizedRanks).toEqual([...prioritizedRanks].sort((a, b) => a - b));
+
+    // Grouped by project with priority sort preserves rank order inside each project bucket.
+    const sorted = sortAttentionItems(filtered, "priority");
+    const grouped = groupAttentionItems(sorted, "project");
+    expect(grouped.reduce((sum, g) => sum + g.items.length, 0)).toBe(filtered.length);
+    for (const group of grouped) {
+      const ranks = group.items.map((i) => i.rank);
+      expect(ranks).toEqual([...ranks].sort((a, b) => a - b));
+    }
+
+    // Render-row budget caps DOM work deterministically even on large priority feeds.
+    const plan = planAttentionRenderRows({
+      groups: shelves,
+      collapsedGroupKeys: new Set(),
+      snoozedItems: [],
+      snoozedOpen: false,
+      dismissedItems: [],
+      dismissedOpen: false,
+      limit: 50,
+    });
+    const renderedCount =
+      (plan.groupRows.get("desk:decide-now")?.length ?? 0) +
+      (plan.groupRows.get("desk:prioritized")?.length ?? 0);
+    expect(renderedCount).toBe(50);
     expect(plan.hasMoreRows).toBe(true);
   });
 });

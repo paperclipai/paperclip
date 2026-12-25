@@ -1,3 +1,11 @@
+import { CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT } from "../progress-reasons.js";
+import {
+  classifyOutboundChatMessageKind,
+  emitChatChannelMessageAfterCommit,
+} from "../telemetry.js";
+import { slackAnswerNeedsFreshReply, enqueueSlackProgressCompletion } from "../slack/public-progress.js";
+import { notifyChatNativeProgress } from "../../chat-native-progress-notifications.js";
+import type { ChatPublicationPreparationWait } from "./preparation.js";
 import { notifyChatResponseAvailability } from "../../chat-response-availability.js";
 import { notifyVoicePublication } from "../../voice/voice-reply-notifications.js";
 import { createGitHubPublicationPolicy } from "../github/publication-policy.js";
@@ -23,6 +31,7 @@ import {
 import { chatCredentialMutationLease, CREDENTIAL_MUTATION_LEASE_TTL_MS, type CredentialMutationLeaseGuard } from "../../chat-credential-mutation-lease.js";
 
 import { slackExplicitPublicationDuplicate } from "../../connectors/slack-publication.js";
+import { microsoftTeamsExplicitPublicationDuplicate } from "../../connectors/microsoft-teams-publication.js";
 
 import { PhotonError } from "../../photon/cloud.js";
 
@@ -33,8 +42,6 @@ import {
   and,
   eq,
   inArray,
-  lt,
-  or,
   sql,
 } from "drizzle-orm";
 
@@ -49,6 +56,7 @@ import {
   chatMessageLinks,
   chatPublications,
   chatTeamsFileTransfers,
+  issueComments,
   issueThreadInteractions,
 } from "@paperclipai/db";
 import type {
@@ -80,8 +88,9 @@ import {
   shouldStreamSafePublicationText,
 } from "../../chat-publication-stream.js";
 
-import { publicationTransportOrderKey } from "./order.js";
+import { earlierPublicationBlocksRow } from "./order.js";
 import { isExplicitOperatorPublication } from "./policy.js";
+import { chatConversationColumnsWithoutGuidance } from "../conversation-columns.js";
 import type { EndpointRecord } from "../runtime-types.js";
 import type { createChatPublicationAuthorization } from "./authorization.js";
 import type { createChatPublicationTaskControl } from "./task-control.js";
@@ -90,6 +99,7 @@ import type { createChatPublicationPreparation } from "./preparation.js";
 import type { createChatPublicationTransport } from "./transport.js";
 type PublicationWorkerOptions = Pick<ReturnType<typeof createChatPublicationReplacement>, "runOwnershipMilestoneSupersessionReason" | "runPublicationToReplace" | "receiptReactionCompletionRunId" | "inboundWakePublicationToReplace" | "interactionResolutionPublicationToReplace" | "interactionPromptPublicationToReplace" | "progressSupersededByFastResponse" | "runProgressSupersededByPublishedInteraction" | "taskStatusPublicationToReplace" | "closeProgressToReplace"> & {
   CAPABILITIES: Record<ChatProvider, ChatAdapterCapabilities>;
+  prepareSlackFormPublication?: ReturnType<typeof import("../slack/form-publication.js").createSlackFormPublicationStage>;
   authorizeRetainedChatSourcePublication: (tx: DbOrTransaction, publication: typeof chatPublications.$inferSelect) => Promise<boolean>;
   claimPublicationTransportAuthorization: ReturnType<typeof createChatPublicationAuthorization>["claimPublicationTransportAuthorization"];
   commitTaskControlCompletion: ReturnType<typeof createChatPublicationTaskControl>["commitTaskControlCompletion"];
@@ -127,7 +137,13 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
     },
   ): Promise<string[]> {
     if (
-      !["discord", "slack", "telegram", "github"].includes(input.endpoint.provider)
+      ![
+        "discord",
+        "slack",
+        "telegram",
+        "github",
+        "microsoft-teams",
+      ].includes(input.endpoint.provider)
     ) return [];
     const runId = input.closedProgressRunId ??
       (await receiptReactionCompletionRunId(tx, input.publication, input.payload));
@@ -388,28 +404,25 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
       });
       return;
     }
+    const explicitTeamsDelivery = await microsoftTeamsExplicitPublicationDuplicate(db, publication);
+    if (explicitTeamsDelivery === "unresolved") {
+      return;
+    }
+    if (explicitTeamsDelivery === "delivered") {
+      await db.transaction(async (tx) => {
+        await notifyChatPublicationWork(tx, publication);
+        return tx.update(chatPublications).set({ state: "cancelled", redactedError: "Identical response already delivered by Microsoft Teams tool", updatedAt: new Date() }).where(and(eq(chatPublications.id, publication.id), inArray(chatPublications.state, ["pending", "retry"])));
+      });
+      return;
+    }
     const earlierOpenPublication = await db
       .select({ id: chatPublications.id })
       .from(chatPublications)
       .where(
         and(
+          eq(chatPublications.companyId, publication.companyId),
           eq(chatPublications.conversationId, publication.conversationId),
-          or(
-            lt(chatPublications.createdAt, publication.createdAt),
-            and(
-              eq(chatPublications.createdAt, publication.createdAt),
-              lt(
-                publicationTransportOrderKey(chatPublications),
-                publication.payload.transportPart?.orderKey ?? publication.id,
-              ),
-            ),
-          ),
-          inArray(chatPublications.state, [
-            "pending",
-            "retry",
-            "streaming",
-            "delivery_unknown",
-          ]),
+          earlierPublicationBlocksRow(chatPublications, publication),
         ),
       )
       .limit(1)
@@ -424,6 +437,8 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
       const settlePublicationFailure = async (
         error: unknown,
         credentialLease?: CredentialMutationLeaseGuard,
+        providerInvocation: "possible" | "not_started" = "possible",
+        preparationWait?: ChatPublicationPreparationWait,
       ) => {
         try {
           await finalizePublicationFailure(
@@ -432,6 +447,8 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
             providerAccepted,
             publicationRuntimeContext,
             credentialLease ?? publicationLease,
+            providerInvocation,
+            preparationWait,
           );
         } catch (finalizationError) {
           // If the provider accepted the message, a failed receipt write
@@ -462,7 +479,7 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
             .where(eq(chatEndpoints.id, publication.endpointId))
             .then((result) => result[0] ?? null),
           db
-            .select()
+            .select(chatConversationColumnsWithoutGuidance)
             .from(chatConversations)
             .where(eq(chatConversations.id, publication.conversationId))
             .then((result) => result[0] ?? null),
@@ -634,7 +651,7 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
         // because it now occupies the next FIFO slot.
         const progressSupersessionReason =
           (await runOwnershipMilestoneSupersessionReason(publication)) ??
-          ((await progressSupersededByFastResponse(publication)) ? "Acknowledged by contextual fast response" : null) ??
+          ((await progressSupersededByFastResponse(publication)) ? CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT : null) ??
           ((await runProgressSupersededByPublishedInteraction(publication))
             ? "Run progress was superseded by its provider interaction"
             : null);
@@ -642,6 +659,9 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
           await publicationLease.assertOwned();
           await db.transaction(async (tx) => {
             await notifyChatPublicationWork(tx, publication);
+            if (progressSupersessionReason === CONTEXTUAL_FAST_RESPONSE_ACKNOWLEDGEMENT) {
+              await notifyChatNativeProgress(tx, { companyId: publication.companyId, issueId: publication.issueId });
+            }
             return tx
               .update(chatPublications)
               .set({
@@ -685,7 +705,8 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                 publication,
                 endpoint,
               );
-              const replaceProviderMessageId = endpoint.provider !== "imessage-photon" && CAPABILITIES[endpoint.provider]
+              const freshSlackAnswer = endpoint.provider === "slack" && slackAnswerNeedsFreshReply(publication, payload);
+              const replaceProviderMessageId = !freshSlackAnswer && endpoint.provider !== "imessage-photon" && CAPABILITIES[endpoint.provider]
                 .messageEdits
                 ? (closedProgress?.providerMessageId ??
                   (await interactionResolutionPublicationToReplace(
@@ -759,9 +780,11 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
               // identity until conditional settlement.
               if (authorizationClaim.preparedText !== null)
                 payload = { ...payload, text: authorizationClaim.preparedText };
-              const telegramDraft =
+              let telegramDraft: Awaited<ReturnType<typeof reserveTelegramPublicationDraft>> | null = null;
+              if (
                 authorizationClaim.endpoint.provider === "telegram" &&
                 authorizationClaim.conversation.isDirectMessage &&
+                !publication.idempotencyKey.startsWith("control:") &&
                 !replaceProviderMessageId &&
                 !payload.transportPart &&
                 !payload.card &&
@@ -773,15 +796,34 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                   authorizationClaim.endpoint,
                   currentPublicationRuntimeContext,
                 ))
-                  ? await reserveTelegramPublicationDraft({
-                      endpoint: authorizationClaim.endpoint,
-                      conversation: authorizationClaim.conversation,
-                      publication,
-                      text: renderPublicationTransportText(payload),
-                      credentialLease,
-                      runtimeContext: currentPublicationRuntimeContext,
-                    })
-                  : null;
+              ) {
+                try {
+                  telegramDraft = await reserveTelegramPublicationDraft({
+                    endpoint: authorizationClaim.endpoint,
+                    conversation: authorizationClaim.conversation,
+                    publication,
+                    text: renderPublicationTransportText(payload),
+                    credentialLease,
+                    runtimeContext: currentPublicationRuntimeContext,
+                  });
+                } catch (error) {
+                  await settlePublicationFailure(error, credentialLease, "not_started");
+                  return;
+                }
+              }
+              let stageSlackForm: Exclude<Awaited<ReturnType<NonNullable<PublicationWorkerOptions["prepareSlackFormPublication"]>>>, ChatPublicationPreparationWait> | undefined;
+              try {
+                const preparation = await options.prepareSlackFormPublication?.(authorizationClaim.endpoint, publication);
+                if (preparation == null || typeof preparation === "function") {
+                  stageSlackForm = preparation;
+                } else {
+                  await settlePublicationFailure(new Error(preparation.reason), credentialLease, "not_started", preparation);
+                  return;
+                }
+              } catch (error) {
+                await settlePublicationFailure(error, credentialLease, "not_started");
+                return;
+              }
               const sent = await postSafePublication({
                 endpoint: authorizationClaim.endpoint,
                 conversation: authorizationClaim.conversation,
@@ -862,6 +904,9 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                 await credentialLease.assertOwned(tx);
                 const committedAt = new Date();
                 await notifyChatPublicationWork(tx, publication);
+                if (publication.payload.progressState === "working") {
+                  await notifyChatNativeProgress(tx, { companyId: publication.companyId, issueId: publication.issueId });
+                }
                 await notifyVoicePublication(tx, authorizationClaim.endpoint, publication.conversationId);
                 const [completedPublication] = await tx
                   .update(chatPublications)
@@ -886,6 +931,8 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                     "Chat publication ownership changed before commit",
                   );
                 }
+                if (freshSlackAnswer) await enqueueSlackProgressCompletion(tx, publication);
+                await stageSlackForm?.(tx);
                 if (telegramDraft) {
                   const completedDraft = await tx
                     .update(chatActions)
@@ -995,6 +1042,56 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                       ),
                     );
                 }
+                const isControlPublication =
+                  publication.idempotencyKey.startsWith("control:");
+                const isInboundWakeNotice = Boolean(
+                  parseInboundWakePublicationKey(publication.idempotencyKey),
+                );
+                const authoredComment =
+                  !isControlPublication && !isInboundWakeNotice && publication.commentId
+                    ? await tx
+                        .select({
+                          authorType: issueComments.authorType,
+                          authorUserId: issueComments.authorUserId,
+                        })
+                        .from(issueComments)
+                        .where(
+                          and(
+                            eq(issueComments.companyId, publication.companyId),
+                            eq(issueComments.id, publication.commentId),
+                          ),
+                        )
+                        .limit(1)
+                        .then((rows) => rows[0] ?? null)
+                    : null;
+                const outboundActorKind =
+                  isControlPublication || isInboundWakeNotice
+                    ? "system"
+                    : authoredComment?.authorType === "user"
+                      ? "linked_user"
+                      : authoredComment?.authorType === "system"
+                        ? "system"
+                        : "agent";
+                const outboundActorUserId =
+                  authoredComment?.authorType === "user"
+                    ? authoredComment.authorUserId
+                    : authorizationClaim.endpoint.sponsorUserId;
+                emitChatChannelMessageAfterCommit({
+                  endpoint: authorizationClaim.endpoint,
+                  direction: "outbound",
+                  messageKind: classifyOutboundChatMessageKind({
+                    provider: authorizationClaim.endpoint.provider,
+                    idempotencyKey: publication.idempotencyKey,
+                    payload,
+                  }),
+                  conversationId: publication.conversationId,
+                  issueId: publication.issueId,
+                  actorKind: outboundActorKind,
+                  actorUserId: outboundActorUserId,
+                  hasAttachments: Boolean(payload.attachmentIds && payload.attachmentIds.length > 0),
+                  isTest: authorizationClaim.endpoint.status === "verifying",
+                  isEdit: Boolean(replaceProviderMessageId),
+                });
                 if (authorizationActionId) {
                   const processedAuthorization = await tx
                     .update(chatActions)

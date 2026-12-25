@@ -35,7 +35,10 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { tracingInstanceHost } from "./tracing-instance-host.js";
 import { checkExactPeerVersions } from "./peer-version-check.js";
+import { stripSecretBearingUrlParts } from "./credential-names.js";
+import { withUrlScrubbingExporter } from "./telemetry-url-scrub.js";
 
 export { checkExactPeerVersions } from "./peer-version-check.js";
 
@@ -453,6 +456,85 @@ export function resolveServiceVersion(
   return buildStamp || gitCommit || envVersion || "unknown";
 }
 
+const LIVE_SPAN_URL_KEYS = ["http.url", "http.target", "url.full", "url.original", "url.path"] as const;
+const LIVE_SPAN_DELETED_QUERY_KEYS = ["url.query", "url.fragment"] as const;
+
+export function scrubLiveSpanUrlAttributes(
+  span: { attributes?: Record<string, unknown>; setAttribute(name: string, value: string): unknown },
+  requestUrl?: string,
+): void {
+  const attrs = span.attributes;
+  if (typeof requestUrl === "string" && requestUrl.length > 0 && attrs && typeof attrs === "object") {
+    const strippedTarget = stripSecretBearingUrlParts(requestUrl);
+    if ("http.target" in attrs && attrs["http.target"] !== strippedTarget) {
+      span.setAttribute("http.target", strippedTarget);
+      attrs["http.target"] = strippedTarget;
+    }
+  }
+  if (!attrs || typeof attrs !== "object") return;
+  for (const key of LIVE_SPAN_URL_KEYS) {
+    const value = attrs[key];
+    if (typeof value !== "string") continue;
+    const stripped = stripSecretBearingUrlParts(value);
+    if (stripped !== value) {
+      span.setAttribute(key, stripped);
+      attrs[key] = stripped;
+    }
+  }
+  for (const key of LIVE_SPAN_DELETED_QUERY_KEYS) {
+    if (key in attrs) {
+      delete attrs[key];
+    }
+  }
+}
+
+export function buildHttpInstrumentationConfig(): {
+  requestHook: (
+    span: { attributes?: Record<string, unknown>; setAttribute(name: string, value: string): unknown },
+    request: unknown,
+  ) => void;
+} {
+  return {
+    requestHook(span, request) {
+      const requestUrl =
+        request && typeof request === "object" && "url" in request && typeof (request as { url?: unknown }).url === "string"
+          ? (request as { url: string }).url
+          : undefined;
+      scrubLiveSpanUrlAttributes(span, requestUrl);
+    },
+  };
+}
+
+function withFragmentAndUrlScrubbingExporter<
+  S extends { attributes: Readonly<Record<string, unknown>> },
+  E extends {
+    export(spans: S[], resultCallback: (result: unknown) => void): void;
+    shutdown(): Promise<void>;
+    forceFlush?(): Promise<void>;
+  },
+>(exporter: E): E {
+  const urlScrubbed = withUrlScrubbingExporter(exporter);
+  return new Proxy(urlScrubbed, {
+    get(target, property, receiver) {
+      if (property === "export") {
+        return (spans: S[], resultCallback: (result: unknown) => void) => {
+          const cleaned = spans.map((span) => {
+            if (!("url.fragment" in span.attributes)) return span;
+            const nextAttrs = { ...span.attributes };
+            delete nextAttrs["url.fragment"];
+            return Object.create(span, {
+              attributes: { value: nextAttrs, enumerable: true },
+            }) as S;
+          });
+          return target.export(cleaned, resultCallback);
+        };
+      }
+      const value = Reflect.get(target, property, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 async function bootstrapOtel(endpoint: string): Promise<void> {
   const { protocol, packageName: exporterPackage } = resolveProtocol();
 
@@ -498,30 +580,40 @@ async function bootstrapOtel(endpoint: string): Promise<void> {
     // eslint-disable-next-line no-console
     console.log(`[paperclip] OpenTelemetry service.version=${serviceVersion}`);
 
+    const exporter = withFragmentAndUrlScrubbingExporter((protocol === "grpc"
+      ? new OTLPTraceExporter({ url: endpoint })
+      : new OTLPTraceExporter()) as Parameters<typeof withUrlScrubbingExporter>[0]) as never;
     const sdk = new NodeSDK({
+      // This integration exports traces only. NodeSDK otherwise creates
+      // default OTLP metric/log exporters even when none were configured.
+      metricReaders: [],
+      logRecordProcessors: [],
       resource: resourceFromAttributes({
         [ATTR_SERVICE_NAME]: process.env.OTEL_SERVICE_NAME || "paperclip",
         [ATTR_SERVICE_VERSION]: serviceVersion,
       }),
-      // For the HTTP protocols OTEL_EXPORTER_OTLP_ENDPOINT is a *base* URL
-      // and the exporter appends /v1/traces only when it reads the env var
-      // itself — an explicit `url` is used verbatim and would silently POST
-      // to the wrong path. Pass `url` only for gRPC, which has no path.
-      // `importExporter` types `OTLPTraceExporter` as `=> unknown` so the
-      // module graph stays free of the optional OTLP/SDK packages. Without
-      // that type, `traceExporter` needs `SpanExporter`, and an import of
-      // `SpanExporter` breaks the compile when the optional packages are
-      // absent. Cast to `never` instead: `never` is assignable to
-      // `SpanExporter` and needs no import.
-      traceExporter: (protocol === "grpc"
-        ? new OTLPTraceExporter({ url: endpoint })
-        : new OTLPTraceExporter()) as never,
+      ...(process.env.PAPERCLIP_TRACING_INSTANCE_HOST === "true" ? {
+        spanProcessors: [
+          {
+            onStart(span: { attributes?: Record<string, unknown>; setAttribute(name: string, value: string): unknown }) {
+              scrubLiveSpanUrlAttributes(span);
+              const host = tracingInstanceHost(process.env);
+              if (host) span.setAttribute("paperclip.instance.host", host);
+            },
+            onEnd() {},
+            async forceFlush() {},
+            async shutdown() {},
+          },
+          new sdkNode.tracing.BatchSpanProcessor(exporter),
+        ],
+      } : { traceExporter: exporter }),
       instrumentations: [
         getNodeAutoInstrumentations({
           // Too chatty for this workload.
           "@opentelemetry/instrumentation-fs": { enabled: false },
           "@opentelemetry/instrumentation-dns": { enabled: false },
           "@opentelemetry/instrumentation-net": { enabled: false },
+          "@opentelemetry/instrumentation-http": buildHttpInstrumentationConfig() as never,
         }),
       ],
     });

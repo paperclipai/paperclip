@@ -1,6 +1,7 @@
+import { describeError } from "@/api/errors";
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { onChunkLoadReloadAbandoned, reloadForChunkLoadError } from "@/lib/chunk-load-recovery";
-import { captureBrowserException } from "@/lib/sentry";
+import { reportBrowserException } from "@/lib/browser-error-reporter";
 
 type AppErrorBoundaryState = {
   error: Error | null;
@@ -48,7 +49,7 @@ export class AppErrorBoundary extends Component<{ children: ReactNode }, AppErro
 
   private report(error: unknown, info: ErrorInfo): void {
     console.error("App shell crashed", { error, componentStack: info.componentStack });
-    captureBrowserException(error, { boundary: "app", componentStack: info.componentStack });
+    reportBrowserException(error, { boundary: "app", componentStack: info.componentStack });
   }
 
   override render() {
@@ -71,7 +72,7 @@ export class AppErrorBoundary extends Component<{ children: ReactNode }, AppErro
           </p>
         </div>
         <pre className="overflow-auto rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive whitespace-pre-wrap">
-          {error.message}
+          {describeError(error).body}{/* // query-error-ok: error boundary; crash diagnostics, not a query read */}
         </pre>
         <div>
           <button

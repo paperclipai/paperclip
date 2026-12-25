@@ -14,12 +14,19 @@ import {
   chatGitHubReviews,
   type Db,
 } from "@paperclipai/db";
-import type { GitHubReviewEventContext } from "@paperclipai/shared";
+import {
+  resolveGitHubReviewCheckName,
+  type GitHubReviewEventContext,
+} from "@paperclipai/shared";
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import {
-  githubBotRepositoryToken,
+  githubBotRepositoryClient,
   githubBotRequest,
 } from "./chat-github-client.js";
+
+export const GITHUB_REVIEW_CHECK_HEAD_POLL_MS = 5_000;
+export const GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS = 300_000;
+const UNCHANGED_HEAD_POLL_LIMIT = Math.ceil(Math.log2(GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS / GITHUB_REVIEW_CHECK_HEAD_POLL_MS));
 
 /** Check status follows the ordinary chat delivery/task/run. This outbox never
  * schedules an agent. Assessments are published by the governed review tool. */
@@ -40,6 +47,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
       ...config.configuration.repositories[event.repositoryId],
     };
     if (policy.ratingThreshold === null && !admitted) return;
+    const checkName = resolveGitHubReviewCheckName(policy.checkName);
     await db.transaction(async tx => {
       await notifyGitHubReviewChecks(tx, { companyId: endpoint.companyId, endpointId: endpoint.id,
         repositoryId: event.repositoryId, number: event.pullNumber });
@@ -55,6 +63,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             event,
             admitted,
             reason,
+            checkName,
             runtimeGeneration:
               (endpoint.setup as { runtimeGeneration?: number })
                 .runtimeGeneration ?? 0,
@@ -118,6 +127,13 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             ...source.configuration.repositories[event.repositoryId],
           };
           const conclusion = policy.ratingThreshold === null ? "neutral" : "action_required";
+          // Keep the check name pinned from admission/first publication so a
+          // mid-review config rename never strands an in_progress check run.
+          const checkName = resolveGitHubReviewCheckName(
+            (typeof fresh.result?.checkName === "string" ? fresh.result.checkName : undefined) ??
+              (typeof fresh.payload.checkName === "string" ? fresh.payload.checkName : undefined) ??
+              policy.checkName,
+          );
           const title =
             state === "manual_required"
               ? "Authorized manual review required"
@@ -127,8 +143,8 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                   ? "Review execution did not complete"
                   : state === "running"
                     ? "Agent is reviewing this commit"
-                    : "Waiting for the assigned agent";
-          const token = await githubBotRepositoryToken(
+                    : "Queued for agent";
+          const github = await githubBotRepositoryClient(
             db,
             action.companyId,
             action.endpointId,
@@ -139,13 +155,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           const request = <T>(
             path: string,
             options?: Parameters<typeof githubBotRequest>[3],
-          ) =>
-            githubBotRequest<T>(
-              lease.fetch,
-              token,
-              `${prefix}${path}`,
-              options,
-            );
+          ) => github<T>(`${prefix}${path}`, options);
           const current = await request<{ head: { sha: string } }>(
             `/pulls/${event.pullNumber}`,
           );
@@ -175,6 +185,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             });
             return;
           }
+          let postedCheckId = typeof fresh.result?.checkId === "string" ? fresh.result.checkId : undefined;
           if (fresh.result?.state !== state) {
             const origin = runtimePublicOrigin();
             const detailsPath = review
@@ -192,7 +203,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 app?: { id?: number };
               }>;
             }>(
-              `/commits/${event.headSha}/check-runs?check_name=Paperclip%20Review&per_page=100`,
+              `/commits/${event.headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&per_page=100`,
             );
             const check = checks.check_runs.find(
               (check) =>
@@ -210,7 +221,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
               {
                 method: updateCheck ? "PATCH" : "POST",
                 body: {
-                  name: "Paperclip Review",
+                  name: checkName,
                   head_sha: event.headSha,
                   external_id: externalId,
                   ...(detailsUrl ? { details_url: detailsUrl } : {}),
@@ -225,6 +236,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 },
               },
             );
+            postedCheckId = String(posted.id);
             if (review)
               await lease.commit(async (tx) => {
                 await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
@@ -247,7 +259,24 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                     ),
                   );
               });
+          } else if (review && !review.checkId && postedCheckId) {
+            await lease.commit(async (tx) => {
+              await tx
+                .update(chatGitHubReviews)
+                .set({ checkId: postedCheckId, updatedAt: new Date() })
+                .where(
+                  and(
+                    eq(chatGitHubReviews.id, review.id),
+                    isNull(chatGitHubReviews.checkId),
+                    isNull(chatGitHubReviews.assessment),
+                  ),
+                );
+            });
           }
+          const savedPolls = Number(fresh.result?.unchangedPolls);
+          const unchangedPolls = fresh.status === "received" && fresh.result?.state === state
+            ? Math.min(UNCHANGED_HEAD_POLL_LIMIT, (Number.isSafeInteger(savedPolls) && savedPolls > 0 ? savedPolls : 0) + 1)
+            : 0;
           await lease.commit(async (tx) => {
             await tx
               .update(chatActions)
@@ -255,9 +284,12 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 status: status === "completed" ? "processed" : "received",
                 result: {
                   state,
+                  checkName,
+                  ...(postedCheckId ? { checkId: postedCheckId } : {}),
                   attempts: 0,
                   retryable: true,
-                  retryAt: new Date(Date.now() + 5000).toISOString(),
+                  unchangedPolls,
+                  retryAt: new Date(Date.now() + Math.min(GITHUB_REVIEW_CHECK_MAX_HEAD_POLL_MS, GITHUB_REVIEW_CHECK_HEAD_POLL_MS * 2 ** unchangedPolls)).toISOString(),
                 },
                 updatedAt: new Date(),
               })

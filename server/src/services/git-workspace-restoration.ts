@@ -1,3 +1,5 @@
+import { ifGitFails, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
+import { assertRepositorySourceAllowed } from "./managed-sandbox-host-floor.js";
 import { restorePointSavesIgnoredFile } from "./git-restore-point.js";
 import { validateGitWorkspaceContents, type GitWorkspaceContents } from "./git-workspace-contents.js";
 import { recoverGitExpirationLocks, type GitExpirationLockLocation } from "./git-workspace-expiration-locks.js";
@@ -5,11 +7,11 @@ import fs from "node:fs/promises";
 import { constants } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFile as execFileCallback } from "node:child_process";
+import { serverGit } from "./server-git.js";
 import { createHash } from "node:crypto";
 import { resolveManagedProjectWorkspaceDir, resolvePaperclipInstanceRoot } from "../home-paths.js";
-import { materializeManagedProjectWorkspace } from "./managed-repository-checkout.js";
-import { promisify } from "node:util";
+import { materializeManagedProjectWorkspace, RepositoryRefNotFoundError, readManagedRepositoryPreparationFailure } from "./managed-repository-checkout.js";
+import { readGitConnectionFailure } from "./git-connection-failure.js";
 import type { GitRemoteAuthProvider } from "./git-credentials.js";
 import { isRuntimeOwnedGitBranch } from "./execution-workspace-branch-ownership.js";
 import { recordedIsolatedRemoteSource, verifiedRecordedIsolatedRemoteSource, materializeIsolatedRemoteWorkspaceSource } from "./isolated-remote-workspace-source.js";
@@ -20,7 +22,6 @@ import type { StorageService } from "../storage/types.js";
 import { PROJECT_REPOSITORIES_DIR } from "@paperclipai/adapter-utils/git-workspace-sync";
 import { OWNED_NESTED_REF_LIMIT, forgetExpiredNestedRepositoryWorktree, nestedRepositoryBaseCandidates, readLinkedNestedCheckout, recordedNestedRepositoryBase, type LinkedNestedCheckout } from "./nested-repository-worktrees.js";
 
-const execFile = promisify(execFileCallback);
 const shaPattern = /^[a-f0-9]{40}$/;
 export const GIT_CACHE_RESTORATION_KEY = "gitCacheRestoration";
 export const GIT_CACHE_EXPIRATION_REASON = "reproducible_git_cache_expired";
@@ -68,6 +69,12 @@ export async function verifiedGitCacheSource(workspace: Workspace, sourcePath: s
     if (sourcePath !== privateSource) throw new GitCacheRestorationFailure();
     return (await verifiedRecordedIsolatedRemoteSource(workspace))!;
   }
+  return verifiedManagedGitObjectSource(workspace, sourcePath);
+}
+
+/** Read immutable commit objects from the company/project cache. This does not
+ * certify the files or restore-point contents of an isolated task checkout. */
+export async function verifiedManagedGitObjectSource(workspace: Workspace, sourcePath: string) {
   if (!managedSourcePaths(workspace).includes(sourcePath)) throw new GitCacheRestorationFailure();
   const root = resolvePaperclipInstanceRoot();
   const actual = await fs.realpath(sourcePath);
@@ -79,8 +86,67 @@ export async function verifiedGitCacheSource(workspace: Workspace, sourcePath: s
   return sourcePath;
 }
 
+export type GitCacheRestorationStep = "recipe" | "trash_recovery" | "source_check" | "source_materialize" | "source_verify"
+  | "restore_point" | "saved_commit" | "workspace_contents";
+export type WorkspaceRestorationFailureKind = "remote_unavailable" | "auth_rejected" | "commit_unavailable" | "timeout"
+  | "verification" | "filesystem" | "git_command" | "unknown";
+
+export const GIT_CACHE_RESTORATION_FAILED_CODE = "git_cache_restoration_failed";
+
 export class GitCacheRestorationFailure extends Error {
-  constructor() { super("The saved workspace commit could not be restored. Check repository access and retry."); }
+  readonly code = GIT_CACHE_RESTORATION_FAILED_CODE;
+  readonly step: GitCacheRestorationStep | null;
+  readonly kind: WorkspaceRestorationFailureKind | null;
+  constructor(diagnostic: { step: GitCacheRestorationStep; kind: WorkspaceRestorationFailureKind } | null = null) {
+    super("The saved workspace commit could not be restored. Check repository access and retry.");
+    this.step = diagnostic?.step ?? null;
+    this.kind = diagnostic?.kind ?? null;
+  }
+}
+
+export function classifyWorkspaceRestorationError(error: unknown): WorkspaceRestorationFailureKind {
+  if (error instanceof GitCacheRestorationFailure) return error.kind ?? "verification";
+  if (!(error instanceof Error)) return "unknown";
+  const connection = readGitConnectionFailure(error);
+  if (connection) {
+    if (connection.reason === "authentication_failed") return "auth_rejected";
+    return connection.reason === "connection_timeout" ? "timeout" : "remote_unavailable";
+  }
+  if (error instanceof RepositoryRefNotFoundError) return "commit_unavailable";
+  const details = error as Error & { code?: unknown; killed?: unknown; stderr?: unknown };
+  const preparationFailure = readManagedRepositoryPreparationFailure(error);
+  const commandCode = preparationFailure?.code ?? details.code;
+  const code = typeof commandCode === "string" ? commandCode : null;
+  if (commandCode === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return "git_command";
+  if (preparationFailure?.timedOut || details.killed === true || commandCode === "ETIMEDOUT" || error.name === "AbortError" || error.name === "TimeoutError") return "timeout";
+  if (["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH"].includes(code ?? "")) return "remote_unavailable";
+  if (["ENOENT", "ENOTDIR", "EISDIR", "EACCES", "EPERM", "ENOSPC", "EROFS", "EMFILE", "ENFILE", "ELOOP", "ENAMETOOLONG", "EBUSY", "EIO", "EDQUOT"].includes(code ?? "")) return "filesystem";
+  const stderr = typeof details.stderr === "string" ? details.stderr.slice(0, 16_384)
+    : Buffer.isBuffer(details.stderr) ? details.stderr.subarray(0, 16_384).toString("utf8") : error.message.slice(0, 16_384);
+  const lines = stderr.split(/\r?\n/).map(line => line.trim());
+  if (lines.some(line => /^(?:error|fatal): (?:cannot|could not|unable to) (?:open|create|write|lock|read|stat|mkdir|unlink|remove|rename)\b.*: (?:Permission denied|Operation not permitted|Read-only file system|No space left on device)\.?$/i.test(line)
+    || /^(?:error|fatal): unable to access ['"](?![a-z][a-z0-9+.-]*:\/\/)[^'"\r\n]+['"]: (?:Permission denied|Operation not permitted|Read-only file system)\.?$/i.test(line))) return "filesystem";
+  if (lines.some(line => /^fatal: Authentication failed for ['"][^'"\r\n]+['"]$/i.test(line)
+    || /^fatal: could not read (?:Username|Password) for ['"][^'"\r\n]+['"]: terminal prompts disabled$/i.test(line)
+    || /^fatal: unable to access ['"][^'"\r\n]+['"]: The requested URL returned error: 40[13]$/i.test(line)
+    || /^remote: (?:Invalid username or (?:password|token)|Permission [^\r\n]+ denied|Support for password authentication was removed|Password authentication is not supported)/i.test(line)
+    || /^(?:[^\s:@]+@)?[a-z0-9][a-z0-9.-]*: Permission denied \((?:publickey|password|keyboard-interactive)(?:,[a-z-]+)*\)\.?$/i.test(line))) {
+    return "auth_rejected";
+  }
+  if (/not our ref|couldn't find remote ref|no such remote ref|unadvertised object|did not send all necessary objects/i.test(stderr)) {
+    return "commit_unavailable";
+  }
+  if (/could not resolve host|unable to access|could not read from remote repository|does not appear to be a git repository|repository .*not found|connection (refused|timed out|reset)/i.test(stderr)) {
+    return "remote_unavailable";
+  }
+  if (typeof details.stderr === "string" || typeof commandCode === "number") return "git_command";
+  return "unknown";
+}
+
+export function restorationFailureAt(step: GitCacheRestorationStep, error: unknown) {
+  throwIfRepositoryUnavailable(error);
+  if (error instanceof GitCacheRestorationFailure && error.step) return error;
+  return new GitCacheRestorationFailure({ step, kind: classifyWorkspaceRestorationError(error) });
 }
 
 export function readGitCacheRestoration(workspace: Workspace): GitCacheRestoration | null {
@@ -127,7 +193,7 @@ function validateRestorePoints(recipe: GitCacheRestoration, workspace: { company
 }
 
 export async function gitCacheCommand(cwd: string, args: string[], signal?: AbortSignal) {
-  const result = await execFile("git", ["-c", "core.fsmonitor=false", "-C", cwd, ...args], {
+  const result = await serverGit(["-c", "core.fsmonitor=false", "-C", cwd, ...args], {
     timeout: 60_000, signal, maxBuffer: 16 * 1024 * 1024,
     env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
   });
@@ -137,17 +203,20 @@ export async function gitCacheCommand(cwd: string, args: string[], signal?: Abor
 /** A fresh object store proves the object came from upstream, not our cache. */
 export async function verifyRemoteGitCommit(repoUrl: string, commit: string, resolveGitAuth: GitRemoteAuthProvider, signal?: AbortSignal) {
   if (!shaPattern.test(commit)) throw new GitCacheRestorationFailure();
+  await assertRepositorySourceAllowed(repoUrl);
   const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-git-proof-"));
   try {
     const auth = await resolveGitAuth(repoUrl);
     const env = { ...process.env, ...auth?.env, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull };
     const options = { timeout: 60_000, signal, maxBuffer: 1024 * 1024, env };
-    await execFile("git", ["init", "--bare", temporary], options);
-    await execFile("git", [...auth?.configArgs ?? [], "-C", temporary, "fetch", "--no-tags", "--no-recurse-submodules", "--depth=1", "--", repoUrl, commit], options);
-    const result = await execFile("git", ["-C", temporary, "rev-parse", "FETCH_HEAD^{commit}"], options);
+    await serverGit(["init", "--bare", temporary], options);
+    await serverGit([...auth?.configArgs ?? [], "-C", temporary, "fetch", "--no-tags", "--no-recurse-submodules", "--depth=1", "--", repoUrl, commit], options);
+    const result = await serverGit(["-C", temporary, "rev-parse", "FETCH_HEAD^{commit}"], options);
     if (result.stdout.trim() !== commit) throw new GitCacheRestorationFailure();
-  } catch { throw new GitCacheRestorationFailure(); }
-  finally { await fs.rm(temporary, { recursive: true, force: true }); }
+  } catch (error) {
+    throwIfRepositoryUnavailable(error);
+    throw new GitCacheRestorationFailure();
+  } finally { await fs.rm(temporary, { recursive: true, force: true }); }
 }
 
 let templateFiles: Promise<Map<string, Buffer>> | undefined;
@@ -156,7 +225,7 @@ async function stockGitFiles() {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-git-template-"));
     const files = new Map<string, Buffer>();
     try {
-      await execFile("git", ["init", "--bare", root], { timeout: 10_000,
+      await serverGit(["init", "--bare", root], { timeout: 10_000,
         env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull } });
       for (const name of ["description", "info/exclude", ...(await fs.readdir(path.join(root, "hooks"))).map(name => `hooks/${name}`)]) {
         files.set(name, await fs.readFile(path.join(root, name)));
@@ -245,7 +314,7 @@ async function assertCommitMessageSaved(cwd: string, gitDir: string, signal?: Ab
   const message = await readCommitMessage(gitDir);
   if (message === null) return;
   const saved = [(await gitCacheCommand(cwd, ["log", "-1", "--format=%B"], signal)).trim(),
-    ...(await gitCacheCommand(cwd, ["log", "-g", "--format=%B%x00", "HEAD"], signal).catch(() => "")).split("\0").map(entry => entry.trim())];
+    ...(await gitCacheCommand(cwd, ["log", "-g", "--format=%B%x00", "HEAD"], signal)).split("\0").map(entry => entry.trim())];
   if (!saved.includes(message.trim())) throw new Error("uncommitted_git_message");
 }
 
@@ -261,7 +330,7 @@ async function ownedNestedRefs(linked: LinkedNestedCheckout, signal?: AbortSigna
 async function ownedNestedReflogs(linked: LinkedNestedCheckout, refs: Array<[string, string]>, signal?: AbortSignal) {
   const commits = new Set<string>();
   for (const [, ref] of refs) {
-    for (const line of (await gitCacheCommand(linked.checkout, ["reflog", "show", "--format=%H", ref], signal).catch(() => "")).split("\n")) {
+    for (const line of (await gitCacheCommand(linked.checkout, ["reflog", "show", "--format=%H", ref], signal)).split("\n")) {
       if (shaPattern.test(line.trim())) commits.add(line.trim());
     }
     if (commits.size > MANAGED_CHECKOUT_LOCAL_TIP_LIMIT) throw new Error("managed_checkout_local_tip_budget");
@@ -270,7 +339,7 @@ async function ownedNestedReflogs(linked: LinkedNestedCheckout, refs: Array<[str
 }
 
 async function assertOwnedNestedHead(linked: LinkedNestedCheckout, signal?: AbortSignal) {
-  const head = (await gitCacheCommand(linked.checkout, ["symbolic-ref", "--quiet", "HEAD"], signal).catch(() => "")).trim();
+  const head = (await gitCacheCommand(linked.checkout, ["symbolic-ref", "--quiet", "HEAD"], signal).catch(ifGitFails(() => ""))).trim();
   if (head && !head.startsWith(`refs/heads/${linked.branchPrefix}`)) throw new Error("unowned_nested_worktree_branch");
 }
 
@@ -315,7 +384,7 @@ export async function assertReproducibleManagedCheckout(checkout: string, input:
   const localTips = new Set([
     ...(await gitCacheCommand(checkout, ["rev-parse", "--verify", "HEAD^{commit}"], signal)).split("\n"),
     ...linked ? owned.map(([sha]) => sha) : (await gitCacheCommand(checkout, ["for-each-ref", "--format=%(objectname)"], signal)).split("\n"),
-    ...(await gitCacheCommand(checkout, ["reflog", "show", ...linked ? [] : ["--all"], "--format=%H", ...linked ? ["HEAD"] : []], signal).catch(() => "")).split("\n"),
+    ...(await gitCacheCommand(checkout, ["reflog", "show", ...linked ? [] : ["--all"], "--format=%H", ...linked ? ["HEAD"] : []], signal)).split("\n"),
     ...linked ? await ownedNestedReflogs(linked, owned, signal) : [],
   ].map(line => line.trim()).filter(sha => shaPattern.test(sha)));
   if (localTips.size > MANAGED_CHECKOUT_LOCAL_TIP_LIMIT) throw new Error("managed_checkout_local_tip_budget");
@@ -338,9 +407,9 @@ export async function provenManagedCheckoutHistory(checkout: string, repoUrl: st
   const head = (await gitCacheCommand(checkout, ["rev-parse", "--verify", "HEAD^{commit}"], signal)).trim();
   const shas = (output: string) => output.split("\n").map(line => line.trim()).filter(sha => shaPattern.test(sha));
   const covered = new Set([head,
-    ...shas(await gitCacheCommand(checkout, ["reflog", "show", "--format=%H", "HEAD"], signal).catch(() => "")),
-    ...shas(await gitCacheCommand(checkout, ["rev-parse", "--verify", "-q", "ORIG_HEAD^{commit}"], signal).catch(() => ""))]);
-  const reflogs = [...new Set((await gitCacheCommand(checkout, ["reflog", "show", "--all", "--format=%H %gD"], signal).catch(() => ""))
+    ...shas(await gitCacheCommand(checkout, ["reflog", "show", "--format=%H", "HEAD"], signal)),
+    ...shas(await gitCacheCommand(checkout, ["rev-parse", "--verify", "-q", "ORIG_HEAD^{commit}"], signal).catch(ifGitFails(() => "")))]);
+  const reflogs = [...new Set((await gitCacheCommand(checkout, ["reflog", "show", "--all", "--format=%H %gD"], signal))
     .split("\n").map(line => line.trim().split(" ")).filter(([sha]) => shaPattern.test(sha ?? ""))
     .map(([sha, selector]) => `${sha} ${(selector ?? "").startsWith("refs/remotes/") ? "remote" : "local"}`))].map(entry => entry.split(" "));
   if (reflogs.length > MANAGED_CHECKOUT_LOCAL_TIP_LIMIT) throw new Error("managed_checkout_local_tip_budget");
@@ -353,7 +422,7 @@ export async function provenManagedCheckoutHistory(checkout: string, repoUrl: st
     ...shas(await gitCacheCommand(checkout, ["for-each-ref", "--format=%(objectname)", "refs/remotes"], signal)),
     ...reflogs.filter(([, selector]) => remote(selector)).map(([sha]) => sha!),
   ])];
-  const current = (await gitCacheCommand(checkout, ["symbolic-ref", "--quiet", "HEAD"], signal).catch(() => "")).trim();
+  const current = (await gitCacheCommand(checkout, ["symbolic-ref", "--quiet", "HEAD"], signal).catch(ifGitFails(() => ""))).trim();
   const otherTips = (await gitCacheCommand(checkout, ["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/tags"], signal))
     .split("\n").map(line => line.trim().split(" ")).filter(([sha, ref]) => shaPattern.test(sha ?? "") && ref !== current).map(([sha]) => sha!);
   if (otherTips.length && await hasCommitsMissingUpstream(checkout, otherTips, repoUrl, resolveGitAuth, signal, [head])) {
@@ -377,8 +446,8 @@ async function provenNestedWorktreeHistory(linked: LinkedNestedCheckout, repoUrl
   const head = (await gitCacheCommand(checkout, ["rev-parse", "--verify", "HEAD^{commit}"], signal)).trim();
   const shas = (output: string) => output.split("\n").map(line => line.trim()).filter(sha => shaPattern.test(sha));
   const covered = new Set([head,
-    ...shas(await gitCacheCommand(checkout, ["reflog", "show", "--format=%H", "HEAD"], signal).catch(() => "")),
-    ...shas(await gitCacheCommand(checkout, ["rev-parse", "--verify", "-q", "ORIG_HEAD^{commit}"], signal).catch(() => ""))]);
+    ...shas(await gitCacheCommand(checkout, ["reflog", "show", "--format=%H", "HEAD"], signal)),
+    ...shas(await gitCacheCommand(checkout, ["rev-parse", "--verify", "-q", "ORIG_HEAD^{commit}"], signal).catch(ifGitFails(() => "")))]);
   const allOwned = await ownedNestedRefs(linked, signal);
   const remotePrefix = `refs/heads/${linked.branchPrefix}remotes/`;
   const owned = allOwned.filter(([, ref]) => !ref.startsWith(remotePrefix));
@@ -386,7 +455,7 @@ async function provenNestedWorktreeHistory(linked: LinkedNestedCheckout, repoUrl
     ...await ownedNestedReflogs(linked, allOwned.filter(([, ref]) => ref.startsWith(remotePrefix)), signal)])];
   const recorded = new Set([...owned.map(([sha]) => sha), ...await ownedNestedReflogs(linked, owned, signal)]);
   if (recorded.size + covered.size + remoteTracked.length > MANAGED_CHECKOUT_LOCAL_TIP_LIMIT) throw new Error("managed_checkout_local_tip_budget");
-  const current = (await gitCacheCommand(checkout, ["symbolic-ref", "--quiet", "HEAD"], signal).catch(() => "")).trim();
+  const current = (await gitCacheCommand(checkout, ["symbolic-ref", "--quiet", "HEAD"], signal).catch(ifGitFails(() => ""))).trim();
   const otherTips = owned.filter(([, ref]) => ref !== current).map(([sha]) => sha);
   if (otherTips.length && await hasCommitsMissingUpstream(checkout, otherTips, repoUrl, resolveGitAuth, signal, [head])) {
     throw new Error("unpushed_managed_checkout_branches");
@@ -414,23 +483,24 @@ export async function hasCommitsMissingUpstream(checkout: string, localTips: str
 
 async function commitsMissingUpstream(checkout: string, localTips: string[], repoUrl: string,
   resolveGitAuth: GitRemoteAuthProvider, signal?: AbortSignal, covered: string[] = [], limit?: number) {
+  await assertRepositorySourceAllowed(repoUrl);
   const store = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-git-checkout-proof-"));
   try {
     const options = { timeout: 120_000, signal, maxBuffer: 16 * 1024 * 1024, cwd: os.tmpdir(),
       env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull } };
-    await execFile("git", ["init", "--bare", "--quiet", store], options);
+    await serverGit(["init", "--bare", "--quiet", store], options);
     const common = (await gitCacheCommand(checkout, ["rev-parse", "--path-format=absolute", "--git-common-dir"], signal)).trim();
     await fs.writeFile(path.join(store, "objects", "info", "alternates"), `${path.join(await fs.realpath(common), "objects")}\n`);
     try {
       const auth = await resolveGitAuth(repoUrl);
-      await execFile("git", [...auth?.configArgs ?? [], "-C", store, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
+      await serverGit([...auth?.configArgs ?? [], "-C", store, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
         "--", repoUrl, "+refs/heads/*:refs/upstream/heads/*", "+refs/tags/*:refs/upstream/tags/*"],
         { ...options, env: { ...options.env, ...auth?.env } });
     } catch (error) {
       if (signal?.aborted) throw error;
       throw new Error("managed_checkout_upstream_unavailable");
     }
-    const missing = await execFile("git", ["-C", store, "rev-list", ...(limit ? [`--max-count=${limit}`] : []), ...localTips,
+    const missing = await serverGit(["-C", store, "rev-list", ...(limit ? [`--max-count=${limit}`] : []), ...localTips,
       "--not", "--glob=refs/upstream/*", ...covered], options);
     return missing.stdout.split("\n").map(line => line.trim()).filter(Boolean);
   } finally {
@@ -475,9 +545,9 @@ async function assertReproducibleFetchHead(cwd: string, gitDir: string, signal?:
   }
   for (const commit of commits) {
     signal?.throwIfAborted();
-    const objectType = await gitCacheCommand(cwd, ["cat-file", "-t", commit], signal).catch(() => "");
+    const objectType = await gitCacheCommand(cwd, ["cat-file", "-t", commit], signal).catch(ifGitFails(() => ""));
     const ancestor = objectType.trim() === "commit" && await gitCacheCommand(cwd, ["merge-base", "--is-ancestor", commit, "HEAD"], signal)
-      .then(() => true, () => false);
+      .then(() => true, ifGitFails(() => false));
     signal?.throwIfAborted();
     if (ancestor) continue;
     if (!verifyFetchedCommit) throw new Error("unverified_fetched_commit");
@@ -521,9 +591,9 @@ export async function assertReproducibleGitFiles(cwd: string, signal?: AbortSign
       if (await fs.lstat(path.join(root, name)).then(() => true, (e: NodeJS.ErrnoException) => { if(e.code === "ENOENT") return false; throw e; })) throw new Error("unsupported_local_git_state");
     }
   }
-  const original = options.restorePoint ? null : await gitCacheCommand(cwd, ["rev-parse", "--verify", "ORIG_HEAD"], signal).catch(() => null);
+  const original = options.restorePoint ? null : await gitCacheCommand(cwd, ["rev-parse", "--verify", "ORIG_HEAD"], signal).catch(ifGitFails(() => null));
   if (original) await gitCacheCommand(cwd, ["merge-base", "--is-ancestor", original.trim(), "HEAD"], signal)
-    .catch(() => { throw new Error("unique_original_head"); });
+    .catch(ifGitFails(() => { throw new Error("unique_original_head"); }));
   if (gitDir !== common) {
     const allowed = new Set(["HEAD", "ORIG_HEAD", "FETCH_HEAD", "index", "commondir", "gitdir", "logs", "refs", "COMMIT_EDITMSG", "index.lock", "HEAD.lock"]);
     if ((await fs.readdir(gitDir)).some(name => !allowed.has(name))) throw new Error("unknown_worktree_git_files");
@@ -541,7 +611,7 @@ export async function assertReproducibleGitFiles(cwd: string, signal?: AbortSign
     const message = await readCommitMessage(gitDir);
     if (message !== null && message.trim() !== (await gitCacheCommand(cwd, ["log", "-1", "--format=%B"], signal)).trim()) {
       const saved = options.restorePoint
-        ? (await gitCacheCommand(cwd, ["log", "-g", "--format=%B%x00", "HEAD"], signal).catch(() => "")).split("\0").map(entry => entry.trim())
+        ? (await gitCacheCommand(cwd, ["log", "-g", "--format=%B%x00", "HEAD"], signal)).split("\0").map(entry => entry.trim())
         : [];
       if (!saved.includes(message.trim())) throw new Error("uncommitted_git_message");
     }
@@ -554,7 +624,7 @@ export async function assertReproducibleGitFiles(cwd: string, signal?: AbortSign
   if ((await gitCacheCommand(cwd, ["for-each-ref", "--format=%(refname)", "refs/stash", "refs/replace"], signal)).trim()) throw new Error("unique_git_refs");
   // Rewrites can leave commits reachable only from this worktree's reflog.
   for (const commit of options.restorePoint ? [] : new Set((await gitCacheCommand(cwd, ["reflog", "show", "--format=%H", "HEAD"], signal)).split("\n").filter(Boolean))) {
-    await gitCacheCommand(cwd, ["merge-base", "--is-ancestor", commit, "HEAD"], signal).catch(() => { throw new Error("unique_reflog_commits"); });
+    await gitCacheCommand(cwd, ["merge-base", "--is-ancestor", commit, "HEAD"], signal).catch(ifGitFails(() => { throw new Error("unique_reflog_commits"); }));
   }
   return regenerable;
 }
@@ -713,9 +783,12 @@ export function gitRestorePointExpired(recipe: GitCacheRestoration) {
 
 export async function restoreGitCacheBase(workspace: Workspace, recipe: GitCacheRestoration, resolveGitAuth: GitRemoteAuthProvider,
   storage?: StorageService, options: { freshStart?: boolean } = {}) {
-  if (readGitCacheRestoration(workspace)?.commit !== recipe.commit) throw new GitCacheRestorationFailure();
+  let step: GitCacheRestorationStep = "recipe";
   try {
+    if (readGitCacheRestoration(workspace)?.commit !== recipe.commit) throw new GitCacheRestorationFailure();
+    step = "trash_recovery";
     await finishGitCacheTrash(workspace);
+    step = "source_check";
     const present = await fs.lstat(recipe.sourcePath).then(() => true, (error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return false;
       throw error;
@@ -730,33 +803,38 @@ export async function restoreGitCacheBase(workspace: Workspace, recipe: GitCache
         if (!entry.isDirectory() || entry.isSymbolicLink() || await fs.realpath(parent) !== parent) throw new GitCacheRestorationFailure();
       }
     }
+    step = present ? "source_verify" : "source_materialize";
     const cwd = present ? await verifiedGitCacheSource(workspace, recipe.sourcePath)
       : recipe.sourceKind === "isolated_remote"
         ? await materializeIsolatedRemoteWorkspaceSource({ companyId: recipe.companyId, issueId: recipe.sourceIssueId,
           repoUrl: recipe.repoUrl, resolveGitAuth })
         : (await materializeManagedProjectWorkspace(recipe.sourcePath, { repoUrl: recipe.repoUrl, resolveGitAuth })).cwd;
+    step = "source_verify";
     await verifiedGitCacheSource(workspace, recipe.sourcePath);
     if (!cwd) throw new GitCacheRestorationFailure();
     if (options.freshStart) return cwd;
+    step = "restore_point";
     if (recipe.restorePoint) {
       await ensureGitRestorePointCommit({ storage: storage ?? getStorageService(), workspace: { companyId: workspace.companyId, id: workspace.id },
         ref: recipe.restorePoint, repositoryCwd: cwd });
     }
+    step = "saved_commit";
     await ensureSavedGitCommit(cwd, recipe.repoUrl, recipe.commit, resolveGitAuth);
     return cwd;
-  } catch { throw new GitCacheRestorationFailure(); }
+  } catch (error) { throw restorationFailureAt(step, error); }
 }
 
 export async function ensureSavedGitCommit(cwd: string, repoUrl: string, commit: string, resolveGitAuth: (url: string) => Promise<{ configArgs: string[]; env: Record<string, string> } | null>) {
   if (!shaPattern.test(commit)) throw new GitCacheRestorationFailure();
-  if (await gitCacheCommand(cwd, ["cat-file", "-e", `${commit}^{commit}`]).then(() => true, () => false)) return;
+  if (await gitCacheCommand(cwd, ["cat-file", "-e", `${commit}^{commit}`]).then(() => true, ifGitFails(() => false))) return;
   try {
+    await assertRepositorySourceAllowed(repoUrl);
     const auth = await resolveGitAuth(repoUrl);
-    await execFile("git", [...auth?.configArgs ?? [], "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, "fetch", "--no-tags", "--no-recurse-submodules", "--", repoUrl, commit], {
-      timeout: 60_000, maxBuffer: 1024 * 1024, env: { ...process.env, ...auth?.env, GIT_TERMINAL_PROMPT: "0" },
+    await serverGit([...auth?.configArgs ?? [], "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, "fetch", "--no-tags", "--no-recurse-submodules", "--", repoUrl, commit], {
+      timeout: 60_000, maxBuffer: 1024 * 1024, network: true, env: { ...process.env, ...auth?.env, GIT_TERMINAL_PROMPT: "0" },
     });
     if ((await gitCacheCommand(cwd, ["rev-parse", `${commit}^{commit}`])).trim() !== commit) throw new GitCacheRestorationFailure();
-  } catch { throw new GitCacheRestorationFailure(); }
+  } catch (error) { throw restorationFailureAt("saved_commit", error); }
 }
 
 /** Runtime callers must bind the recipe to the selected workspace and base. */

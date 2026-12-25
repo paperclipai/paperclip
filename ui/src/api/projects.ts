@@ -2,12 +2,13 @@ import type {
   Project,
   ProjectAccessMember,
   ProjectRepositoryOptions,
+  ProjectEnvironmentOptions,
   ProjectGitAuthorization,
   ProjectWorkspace,
   WorkspaceOperation,
   WorkspaceRuntimeControlTarget,
 } from "@paperclipai/shared";
-import { api } from "./client";
+import { api, type RequestOptions } from "./client";
 import { sanitizeWorkspaceRuntimeControlTarget } from "./workspace-runtime-control";
 
 function withCompanyScope(path: string, companyId?: string) {
@@ -21,10 +22,15 @@ function projectPath(id: string, companyId?: string, suffix = "") {
 }
 
 export const projectsApi = {
+  environmentOptions: (companyId: string, options?: RequestOptions) =>
+    options
+      ? api.get<ProjectEnvironmentOptions>(`/companies/${companyId}/project-environments`, options)
+      : api.get<ProjectEnvironmentOptions>(`/companies/${companyId}/project-environments`),
+  gitAuthorizationOptions: (companyId: string) => api.get<ProjectGitAuthorization["options"]>(`/companies/${companyId}/project-git-authorizations`),
   gitAuthorization: (id: string) => api.get<ProjectGitAuthorization>(projectPath(id, undefined, "/git-authorization")),
   setGitAuthorization: (id: string, grantId: string | null) => api.put<ProjectGitAuthorization>(projectPath(id, undefined, "/git-authorization"), { grantId }),
   repositoryOptions: (companyId: string) => api.get<ProjectRepositoryOptions>(`/companies/${companyId}/project-repositories`),
-  setRepositories: (id: string, repositoryIds: string[]) => api.put<Project>(projectPath(id, undefined, "/repositories"), { repositoryIds }),
+  setRepositories: (id: string, repositoryIds: string[], gitAuthorizationGrantId?: string, defaultRepositoryId?: string) => api.put<Project>(projectPath(id, undefined, "/repositories"), { repositoryIds, ...(gitAuthorizationGrantId ? { gitAuthorizationGrantId } : {}), ...(defaultRepositoryId ? { defaultRepositoryId } : {}) }),
   list: (companyId: string, opts: { includeArchived?: boolean } = {}) => {
     const params = new URLSearchParams();
     if (opts.includeArchived) params.set("includeArchived", "true");
@@ -40,7 +46,7 @@ export const projectsApi = {
     api.get<ProjectAccessMember[]>(projectPath(id, companyId, "/access-members")),
   addAccessMember: (
     id: string,
-    data: { subjectType: "user" | "agent"; subjectId: string },
+    data: { subjectType: "user" | "agent" | "team"; subjectId: string },
     companyId?: string,
   ) => api.post<ProjectAccessMember>(projectPath(id, companyId, "/access-members"), data),
   removeAccessMember: (id: string, memberId: string, companyId?: string) =>

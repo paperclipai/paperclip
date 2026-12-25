@@ -197,10 +197,22 @@ export interface PluginEnvironmentDriverDeclaration {
   requiresAgent?: boolean;
   /** Provides Runner execution, resource preparation, and PRP connections via environmentTask. */
   supportsTasks?: boolean;
+  /** Accept projected inventories (1) or compact package offers (2) with directory fallback. */
+  runtimeSkillPackagesVersion?: 1 | 2;
+  defaultMaxConcurrentRuns?: number;
+  supportedAdapters?: string[];
   freshWorkspaceVersion?: 1;
   creationOperationVersion?: 1;
   /** Codex task retention and authorized run attachment, version 1. */
   warmTaskVersion?: 1;
+  /**
+   * Harnesses (the `supportedAdapters` names) this driver has proven it keeps
+   * warm, in addition to Claude and Codex. Core runs any other harness one turn
+   * at a time on a Runner task driver.
+   */
+  warmAdapters?: string[];
+  sessionHandoffVersion?: 1;
+  protectedEnvironmentKeys?: string[];
   /** Stable driver key, unique within the plugin. Namespaced by plugin ID at runtime. */
   driverKey: string;
   /**
@@ -264,6 +276,8 @@ export interface PluginEnvironmentDriverDeclaration {
    * never starts a login.
    */
   supportsLoginPty?: boolean;
+  /** Browser login can acquire a dedicated environment lease before any agent exists. */
+  supportsAgentlessLogin?: boolean;
   /**
    * Deprecated alias for `supportsLoginPty`. It exists only so an external
    * plugin manifest that declares the old name still loads. The manifest
@@ -481,6 +495,15 @@ export interface PluginManagedSkillResolution {
   } | null;
 }
 
+export interface IssuePluginChatEmbed {
+  runId: string;
+  agentId: string;
+  pluginKey: string;
+  slotId: string;
+  lastSeq: number;
+  recordedAt: string;
+}
+
 /**
  * Declares a UI extension slot the plugin fills with a React component.
  *
@@ -500,6 +523,8 @@ export interface PluginUiSlotDeclaration {
    * Required for `detailTab`, `taskDetailView`, and `contextMenuItem`.
    */
   entityTypes?: PluginUiSlotEntityType[];
+  /** Only show this agent detail tab when the agent uses this plugin environment driver key. */
+  agentEnvironmentDriver?: string;
   /** Also offer this agent detail tab for manual selection beside a task.
    * It uses the running agent, or the assigned agent while idle.
    * Matching run activity and readiness also open the panel automatically.
@@ -509,8 +534,23 @@ export interface PluginUiSlotDeclaration {
    */
   taskSidePanel?: {
     availabilityPath: string;
+    closePath?: string;
     /** Runtime activity that requests automatic opening; manual selection needs no mapping. */
     activation?: { namespace: string; activityKey: string };
+  };
+  /**
+   * Also render this agent detail tab inline below the agent's reply in task
+   * and agent chat threads whenever a run records the declared runtime activity.
+   * GET `availabilityPath` with `:entityId` replaced by the run's agent ID
+   * (plus `runId` and `issueId` query parameters) returns `{ available: boolean }`.
+   */
+  chatEmbed?: {
+    availabilityPath: string;
+    closePath?: string;
+    /** Runtime activity that attaches this embed to a turn in chat. */
+    activation: { namespace: string; activityKey: string };
+    /** When true, prefer inline chat embedding over auto-opening TaskSidePanel. */
+    preferInline?: boolean;
   };
 
   /**
@@ -526,6 +566,16 @@ export interface PluginUiSlotDeclaration {
    * Defaults to host-defined ordering if omitted.
    */
   order?: number;
+  /**
+   * Lifecycle scope for `appShellOverlay` slots.
+   * - `"shell"` (default): mounted inside the company application shell,
+   *   disposed on account/company changes, sign-out, and during onboarding.
+   * - `"session"`: mounted once at the signed-in app root across routes
+   *   (including onboarding and company switches), disposed only on account
+   *   change or sign-out. Intended for headless runtime slots such as
+   *   analytics or observability.
+   */
+  mountScope?: "shell" | "session";
 }
 
 /**
@@ -719,8 +769,12 @@ export interface PaperclipPluginManifestV1 {
   workspaceProvider?: {
     /** Supports bounded run completion separately from removal-safety inspection. */
     finalizationVersion?: 1;
+    workspaceVerificationVersion?: 1;
     supportsMergeAncestry?: boolean;
+    recoveryPullRequestVersion?: 1;
     freshWorkspaceVersion?: 1;
+    /** Accepts the run's selected environment (one of this plugin's drivers) in workspace params. */
+    workspaceEnvironmentVersion?: 1;
     modes: Array<"shared_workspace" | "isolated_workspace" | "operator_branch">;
     strategies: Array<"project_primary" | "git_worktree">;
     defaultForProjects?: {
@@ -732,6 +786,17 @@ export interface PaperclipPluginManifestV1 {
   resourceLifecycle?: Array<"agent" | "project" | "agent_runtime">;
   /** Opt into the native pooled-connection catalog, setup, and management UI. */
   aiConnectionRouter?: { name: string; description: string };
+  /** Opt into the native AI Connections catalog and dynamic runtime auth for a plugin-managed AI provider. */
+  aiProvider?: import("../ai-provider-plugin.js").AiProviderPluginDescriptor;
+  /**
+   * Optional webhook broker channel declaration. Requires `webhooks.broker.provide`.
+   * The plugin acts only as an untrusted transport/crypto broker; Core always
+   * performs canonical provider byte/signature verification, DB delivery
+   * idempotency, and DB-only idle-wake checks.
+   */
+  webhookBroker?: {
+    channels?: import("../constants.js").WebhookBrokerChannel[];
+  };
   /** Entrypoint paths relative to the package root. */
   entrypoints: {
     /** Path to the worker entrypoint (required). */
@@ -747,12 +812,22 @@ export interface PaperclipPluginManifestV1 {
   webhooks?: PluginWebhookDeclaration[];
   /** Agent tools this plugin contributes. Requires `agent.tools.register` capability. */
   tools?: PluginToolDeclaration[];
+  /**
+   * Connector types this plugin adds to the Connectors catalog. Each entry
+   * uses the built-in app-definition schema; the host namespaces its slug by
+   * plugin key. Declaring an app grants no tools: agents get tools only from
+   * a connection installed for them or for the whole company. Requires the
+   * `connectors.provide` capability.
+   */
+  apps?: import("./app-definition.js").AppDefinition[];
   /** Restricted plugin-owned database namespace declaration. */
   database?: PluginDatabaseDeclaration;
   /** Scoped JSON API routes mounted under `/api/plugins/:pluginId/api/*`. */
   apiRoutes?: PluginApiRouteDeclaration[];
   /** Environment drivers this plugin contributes. Requires `environment.drivers.register` capability. */
   environmentDrivers?: PluginEnvironmentDriverDeclaration[];
+  /** Ordered environment drivers for new harness logins started on this plugin. */
+  loginDriverPreference?: string[];
   /** Suggested company-scoped agents this plugin can provision and resolve by stable key. */
   agents?: PluginManagedAgentDeclaration[];
   /** Suggested company-scoped projects this plugin can provision and resolve by stable key. */
@@ -920,6 +995,8 @@ export interface PluginCompanySettings {
  * Query filter for `ctx.entities.list`.
  */
 export interface PluginEntityQuery {
+  scopeKind?: PluginStateScopeKind;
+  scopeId?: string;
   /** Optional filter by entity type (e.g. 'project', 'issue'). */
   entityType?: string;
   /** Optional filter by external system identifier. */

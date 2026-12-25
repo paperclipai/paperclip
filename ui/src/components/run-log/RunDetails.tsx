@@ -1,3 +1,5 @@
+import { uiStyle } from "@/lib/ui-refresh";
+import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { heartbeatsApi } from "../../api/heartbeats";
@@ -8,6 +10,7 @@ import { Collapsible, CollapsibleTrigger, CollapsibleContent } from "@/component
 import { type HeartbeatRun, type WorkspaceOperation } from "@paperclipai/shared";
 import { redactHomePathUserSegments, redactHomePathUserSegmentsInValue } from "@paperclipai/adapter-utils";
 import { Badge } from "@/components/ui/badge";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 export const RUN_LOG_PAGE_BYTES = 256_000;
 
@@ -207,7 +210,7 @@ export function RunInvocationCard({
             {commandLine && (
               <div className="text-xs break-all">
                 <span className="text-muted-foreground">Command: </span>
-                <span className="font-mono">{commandLine}</span>
+                <span className={cn("font-mono", ANALYTICS_MASK_CLASS)}>{commandLine}</span>
               </div>
             )}
             {Array.isArray(payload.commandNotes) && payload.commandNotes.length > 0 && (
@@ -217,7 +220,7 @@ export function RunInvocationCard({
                   {payload.commandNotes
                     .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
                     .map((note, idx) => (
-                      <li key={`${idx}-${note}`} className="text-xs break-all font-mono">
+                      <li key={`${idx}-${note}`} className={cn("text-xs break-all font-mono", ANALYTICS_MASK_CLASS)}>
                         {note}
                       </li>
                     ))}
@@ -227,7 +230,7 @@ export function RunInvocationCard({
             {payload.prompt !== undefined && (
               <div>
                 <div className="text-xs text-muted-foreground mb-1">Prompt</div>
-                <pre className="bg-neutral-100 dark:bg-neutral-950 rounded-md p-2 text-xs overflow-x-auto whitespace-pre-wrap">
+                <pre className={cn(`${uiStyle("bg-neutral-100 dark:bg-neutral-950", "bg-muted")} rounded-md p-2 text-xs overflow-x-auto whitespace-pre-wrap`, ANALYTICS_MASK_CLASS)}>
                   {typeof payload.prompt === "string"
                     ? redactPathText(payload.prompt, censorUsernameInLogs)
                     : JSON.stringify(redactPathValue(payload.prompt, censorUsernameInLogs), null, 2)}
@@ -237,7 +240,7 @@ export function RunInvocationCard({
             {payload.context !== undefined && (
               <div>
                 <div className="text-xs text-muted-foreground mb-1">Context</div>
-                <pre className="bg-neutral-100 dark:bg-neutral-950 rounded-md p-2 text-xs overflow-x-auto whitespace-pre-wrap">
+                <pre className={cn(`${uiStyle("bg-neutral-100 dark:bg-neutral-950", "bg-muted")} rounded-md p-2 text-xs overflow-x-auto whitespace-pre-wrap`, ANALYTICS_MASK_CLASS)}>
                   {JSON.stringify(redactPathValue(payload.context, censorUsernameInLogs), null, 2)}
                 </pre>
               </div>
@@ -245,7 +248,7 @@ export function RunInvocationCard({
             {payload.env !== undefined && (
               <div>
                 <div className="text-xs text-muted-foreground mb-1">Environment</div>
-                <pre className="bg-neutral-100 dark:bg-neutral-950 rounded-md p-2 text-xs overflow-x-auto whitespace-pre-wrap font-mono">
+                <pre className={cn(`${uiStyle("bg-neutral-100 dark:bg-neutral-950", "bg-muted")} rounded-md p-2 text-xs overflow-x-auto whitespace-pre-wrap font-mono`, ANALYTICS_MASK_CLASS)}>
                   {formatEnvForDisplay(payload.env, censorUsernameInLogs)}
                 </pre>
               </div>
@@ -297,13 +300,13 @@ function workspaceOperationPhaseLabel(phase: WorkspaceOperation["phase"]) {
 function workspaceOperationStatusTone(status: WorkspaceOperation["status"]) {
   switch (status) {
     case "succeeded":
-      return "border-green-500/20 bg-green-500/10 text-green-700 dark:text-green-300";
+      return uiStyle("border-green-500/20 bg-green-500/10 text-green-700 dark:text-green-300", "border-success/30 bg-success-surface text-success");
     case "failed":
-      return "border-red-500/20 bg-red-500/10 text-red-700 dark:text-red-300";
+      return uiStyle("border-red-500/20 bg-red-500/10 text-red-700 dark:text-red-300", "border-destructive/30 bg-danger-surface text-destructive");
     case "running":
-      return "border-blue-500/20 bg-blue-500/10 text-blue-700 dark:text-blue-300";
+      return uiStyle("border-blue-500/20 bg-blue-500/10 text-blue-700 dark:text-blue-300", "border-info/30 bg-info-surface text-info");
     case "skipped":
-      return "border-yellow-500/20 bg-yellow-500/10 text-yellow-700 dark:text-yellow-300";
+      return uiStyle("border-yellow-500/20 bg-yellow-500/10 text-yellow-700 dark:text-yellow-300", "border-warning/30 bg-warning-surface text-warning");
     default:
       return "border-border bg-muted/40 text-muted-foreground";
   }
@@ -330,13 +333,16 @@ function WorkspaceOperationLogViewer({
   censorUsernameInLogs: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const { data: logData, isLoading, error } = useQuery({
+  const logQuery = useQuery({
     queryKey: ["workspace-operation-log", operation.id],
     queryFn: () => heartbeatsApi.workspaceOperationLog(operation.id),
     enabled: open && Boolean(operation.logRef),
     refetchInterval: open && operation.status === "running" ? 2000 : false,
   });
 
+  const logView = useQueryView(logQuery);
+  const { data: logData } = logQuery;
+  const isLoading = logView.kind === "loading" || logView.kind === "reconnecting";
   const chunks = useMemo(
     () => (logData?.content ? parseStoredLogContent(logData.content) : []),
     [logData?.content],
@@ -354,28 +360,24 @@ function WorkspaceOperationLogViewer({
       {open && (
         <div className="rounded-md border border-border bg-background/70 p-2">
           {isLoading && <div className="text-xs text-muted-foreground">Loading log...</div>}
-          {error && (
-            <div className="text-xs text-destructive">
-              {error instanceof Error ? error.message : "Failed to load workspace operation log"}
-            </div>
-          )}
-          {!isLoading && !error && chunks.length === 0 && (
+          {logView.kind === "error" && <QueryErrorState size="inline" error={logView.error} onRetry={logView.retry} retrying={logView.isFetching} />}
+          {!isLoading && logView.kind !== "error" && chunks.length === 0 && (
             <div className="text-xs text-muted-foreground">No persisted log lines.</div>
           )}
           {chunks.length > 0 && (
-            <div className="max-h-64 overflow-y-auto rounded bg-neutral-100 p-2 font-mono text-xs dark:bg-neutral-950">
+            <div className={`max-h-64 overflow-y-auto rounded ${uiStyle("bg-neutral-100 p-2 font-mono text-xs dark:bg-neutral-950", "bg-muted p-2 font-mono text-xs")}`}>
               {chunks.map((chunk, index) => (
                 <div key={`${chunk.ts}-${index}`} className="flex gap-2">
-                  <span className="shrink-0 text-neutral-500">
+                  <span className={uiStyle("shrink-0 text-neutral-500", "shrink-0 text-muted-foreground")}>
                     {new Date(chunk.ts).toLocaleTimeString("en-US", { hour12: false })}
                   </span>
                   <span
                     className={cn(
                       "shrink-0 w-14",
                       chunk.stream === "stderr"
-                        ? "text-red-600 dark:text-red-300"
+                        ? uiStyle("text-red-600 dark:text-red-300", "text-destructive")
                         : chunk.stream === "system"
-                          ? "text-blue-600 dark:text-blue-300"
+                          ? uiStyle("text-blue-600 dark:text-blue-300", "text-info")
                           : "text-muted-foreground",
                     )}
                   >
@@ -461,8 +463,8 @@ export function WorkspaceOperationsSection({
               )}
               {operation.stderrExcerpt && operation.stderrExcerpt.trim() && (
                 <div>
-                  <div className="mb-1 text-xs text-red-700 dark:text-red-300">stderr excerpt</div>
-                  <pre className="rounded-md bg-red-50 p-2 text-xs whitespace-pre-wrap break-all text-red-800 dark:bg-neutral-950 dark:text-red-100">
+                  <div className={uiStyle("mb-1 text-xs text-red-700 dark:text-red-300", "mb-1 text-xs text-destructive")}>stderr excerpt</div>
+                  <pre className={cn(uiStyle("rounded-md bg-red-50 p-2 text-xs whitespace-pre-wrap break-all text-red-800 dark:bg-neutral-950 dark:text-red-100", "rounded-md bg-danger-surface p-2 text-xs whitespace-pre-wrap break-all text-destructive"), ANALYTICS_MASK_CLASS)}>
                     {redactPathText(operation.stderrExcerpt, censorUsernameInLogs)}
                   </pre>
                 </div>
@@ -470,7 +472,7 @@ export function WorkspaceOperationsSection({
               {operation.stdoutExcerpt && operation.stdoutExcerpt.trim() && (
                 <div>
                   <div className="mb-1 text-xs text-muted-foreground">stdout excerpt</div>
-                  <pre className="rounded-md bg-neutral-100 p-2 text-xs whitespace-pre-wrap break-all dark:bg-neutral-950">
+                  <pre className={cn(uiStyle("rounded-md bg-neutral-100 p-2 text-xs whitespace-pre-wrap break-all dark:bg-neutral-950", "rounded-md bg-muted p-2 text-xs whitespace-pre-wrap break-all"), ANALYTICS_MASK_CLASS)}>
                     {redactPathText(operation.stdoutExcerpt, censorUsernameInLogs)}
                   </pre>
                 </div>

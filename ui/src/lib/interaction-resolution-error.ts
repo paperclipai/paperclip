@@ -28,6 +28,8 @@ export const INTERACTION_AUDIENCE_DENIAL_CODES = [
   "interaction_governed_action_denied",
   "interaction_run_attribution_required",
   "interaction_scope_denied",
+  "human_review_required",
+  "formal_approval_forbidden",
 ] as const;
 
 /**
@@ -40,6 +42,9 @@ const INTERACTION_SETTLED_CODES = [
   "interaction_superseded",
   "interaction_stale_target",
   "interaction_issue_closed",
+  "approved_tool_target_changed",
+  "approved_tool_managed_arguments_changed",
+  "formal_approval_unavailable",
 ] as const;
 
 export type InteractionResolutionFailureKind = "audience_denied" | "settled" | "transient";

@@ -23,6 +23,9 @@ function createSelectChain(rows: SelectRow[] | ((table: unknown) => SelectRow[])
         where() {
           return query;
         },
+        orderBy() {
+          return query;
+        },
         for() {
           return query;
         },
@@ -56,15 +59,24 @@ function createFakeDb(args: {
       const statement = new PgDialect().sqlToQuery(query);
       expect(transactionDepth).toBeGreaterThan(0);
       expect(statement.params).toContain(interactionRow.companyId);
-      expect(statement.params).toContain(interactionRow.issueId);
-      if (statement.sql.includes("origin_kind")) return [{ id: interactionRow.issueId, originKind: null, originId: null }];
-      if (statement.sql.includes("with recursive affected")) return [{ issueId: interactionRow.issueId }];
+      expect(statement.params).toContainEqual([interactionRow.issueId]);
+      if (statement.sql.includes("affected(id) as")) return [{ issueId: interactionRow.issueId, isSeed: true, originKind: null, originId: null }];
       throw new Error(`Unexpected interaction fixture query: ${statement.sql}`);
     }),
     select: vi.fn(() => {
       selectCallCount += 1;
       const rows = selectCallCount === 1 ? [interactionRow] : (args.parentRows ?? []);
-      return createSelectChain(table => getTableName(table as never) === "issues" ? [{ status: "in_progress" }] : rows);
+      return createSelectChain(table => {
+        if (getTableName(table as never) === "agent_wakeup_requests") return [];
+        if (getTableName(table as never) === "issues") return [{
+          id: interactionRow.issueId, companyId: interactionRow.companyId, status: "in_progress",
+          assigneeAgentId: interactionRow.createdByAgentId, conversationAgentId: null,
+        }];
+        if (getTableName(table as never) === "agents") return [{
+          id: interactionRow.createdByAgentId, companyId: interactionRow.companyId, permissions: {},
+        }];
+        return rows;
+      });
     }),
     update: vi.fn((table: unknown) => ({
       set(values: Record<string, unknown>) {
@@ -124,6 +136,7 @@ describe("issueThreadInteractionService", () => {
     ["request_confirmation", "board_only", {}, "human_only", "human_only", "explicit", "requested"],
     ["request_checkbox_confirmation", undefined, { request_checkbox_confirmation: { defaultPolicy: "not_creator" } }, "not_creator", "not_creator", "inherited", "requested"],
     ["request_item_verdicts", "anyone", { request_item_verdicts: { cap: "not_creator" } }, "anyone", "not_creator", "explicit", "company_cap"],
+    ["connection_intent", "anyone", { connection_intent: { cap: "human_only" } }, "anyone", "human_only", "explicit", "company_cap"],
   ] as const)(
     "resolves %s requested/default/cap policy snapshots",
     async (kind, requested, governance, expectedRequested, expectedEffective, expectedProvenance, expectedSource) => {
@@ -299,16 +312,18 @@ describe("issueThreadInteractionService", () => {
     });
     expect(state.interactionUpdates).toHaveLength(1);
     expect(state.issueTouches).toHaveLength(1);
-    expect(state.inserts).toEqual([
-      expect.objectContaining({
-        table: "issue_question_response_deliveries",
-        values: expect.objectContaining({
-          interactionId: "interaction-2",
-          correlationId: "question-response:interaction-2",
-          payloadSha256: expect.any(String),
+    expect(state.inserts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          table: "issue_question_response_deliveries",
+          values: expect.objectContaining({
+            interactionId: "interaction-2",
+            correlationId: "question-response:interaction-2",
+            payloadSha256: expect.any(String),
+          }),
         }),
-      }),
-    ]);
+      ]),
+    );
   });
 
   it("withdraws an unlinked pending interaction with attribution and rejects repeats", async () => {

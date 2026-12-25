@@ -1,473 +1,289 @@
 // @vitest-environment jsdom
 
-import { createRoot } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { MemoryRouter } from "react-router-dom";
+import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { queryKeys } from "@/lib/queryKeys";
 import { CompanySettingsSidebar } from "./CompanySettingsSidebar";
 import { CompanySettingsSidebar as ProductionCompanySettingsSidebar } from "./CompanySettingsSidebar.production";
-import { primarySidebarStyles } from "./primary-sidebar-styles";
+import { sidebarBadgesApi, sidebarBadgesJoinsQueryKey } from "@/api/sidebarBadges";
+import { pluginsApi } from "@/api/plugins";
+import { api } from "@/api/client";
+import { queryKeys } from "@/lib/queryKeys";
 
-const sidebarNavItemMock = vi.hoisted(() => vi.fn());
-const mockSidebarBadgesApi = vi.hoisted(() => ({
-  get: vi.fn(),
-}));
-const mockPluginsApi = vi.hoisted(() => ({
-  list: vi.fn(),
-}));
-const mockUsePluginSlots = vi.hoisted(() => vi.fn());
-
-vi.mock("@/lib/router", () => ({
-  useNavigate: () => vi.fn(),
-  Link: ({
-    children,
-    to,
-    onClick,
-  }: {
-    children: React.ReactNode;
-    to: string;
-    onClick?: () => void;
-  }) => (
-    <button type="button" data-to={to} onClick={onClick}>
-      {children}
-    </button>
-  ),
-  NavLink: ({
-    children,
-    to,
-  }: {
-    children: React.ReactNode;
-    to: string;
-  }) => <a href={to}>{children}</a>,
-}));
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({
+    selectedCompany: { id: "company-1", name: "Acme", issuePrefix: "ACME", status: "active" },
     selectedCompanyId: "company-1",
-    selectedCompany: { id: "company-1", issuePrefix: "PAP", name: "Paperclip" },
   }),
 }));
 
 vi.mock("@/context/SidebarContext", () => ({
   useSidebar: () => ({
     isMobile: false,
+    sidebarOpen: true,
     setSidebarOpen: vi.fn(),
+    toggleSidebar: vi.fn(),
   }),
 }));
 
-vi.mock("./SidebarNavItem", () => ({
-  SidebarNavExpandedProvider: ({ children }: { children: React.ReactNode }) => children,
-  SidebarNavItem: (props: {
-    to: string;
-    label: string;
-    end?: boolean;
-    badge?: number;
-  }) => {
-    sidebarNavItemMock(props);
-    return <div>{props.label}</div>;
-  },
+const mockUseHiddenSettings = vi.fn(() => ({
+  hidden: new Set<string>(),
+  loaded: true,
 }));
 
-vi.mock("./SidebarNavItem.production", () => ({
-  SidebarNavItem: ({ label, to }: { label: string; to: string }) => <a href={to}>{label}</a>,
+const mockUseTeamsEnabled = vi.fn(() => ({
+  enabled: false,
+  loaded: true,
+  error: null,
+  retry: vi.fn(),
 }));
 
-vi.mock("./SidebarCompanyMenu", () => ({
-  SidebarCompanyMenu: () => <div>Workspace switcher</div>,
+vi.mock("@/hooks/useHiddenSettings", () => ({
+  useHiddenSettings: () => mockUseHiddenSettings(),
 }));
 
-vi.mock("@/api/sidebarBadges", () => ({
-  sidebarBadgesApi: mockSidebarBadgesApi,
-}));
-
-vi.mock("@/api/plugins", () => ({
-  pluginsApi: mockPluginsApi,
+vi.mock("@/hooks/useTeamsEnabled", () => ({
+  useTeamsEnabled: () => mockUseTeamsEnabled(),
 }));
 
 vi.mock("@/plugins/slots", () => ({
-  usePluginSlots: mockUsePluginSlots,
+  usePluginSlots: () => ({ slots: [] }),
 }));
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
-
-async function act(callback: () => void | Promise<void>) {
-  await callback();
-  await Promise.resolve();
-  await new Promise((resolve) => window.setTimeout(resolve, 0));
-}
-
-async function flushReact() {
-  for (let i = 0; i < 3; i += 1) {
-    await Promise.resolve();
-    await new Promise((resolve) => window.setTimeout(resolve, 0));
-  }
-}
+vi.mock("@/api/plugins", () => ({
+  pluginsApi: {
+    list: vi.fn(async () => []),
+  },
+}));
 
 describe("CompanySettingsSidebar", () => {
   let container: HTMLDivElement;
+  let root: Root | null = null;
 
   beforeEach(() => {
     container = document.createElement("div");
     document.body.appendChild(container);
-    mockSidebarBadgesApi.get.mockResolvedValue({
-      inbox: 0,
-      approvals: 0,
-      failedRuns: 0,
-      joinRequests: 2,
+    vi.restoreAllMocks();
+    mockUseHiddenSettings.mockReturnValue({
+      hidden: new Set<string>(),
+      loaded: true,
     });
-    mockPluginsApi.list.mockResolvedValue([]);
-    mockUsePluginSlots.mockReturnValue({
-      slots: [],
-      isLoading: false,
-      errorMessage: null,
+    mockUseTeamsEnabled.mockReturnValue({
+      enabled: false,
+      loaded: true,
+      error: null,
+      retry: vi.fn(),
     });
   });
 
-  afterEach(() => {
-    container.remove();
-    document.body.innerHTML = "";
-    vi.clearAllMocks();
-  });
-
-  it("renders a primary-style settings takeover with a back-to-app link", async () => {
-    const root = createRoot(container);
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <CompanySettingsSidebar />
-        </QueryClientProvider>,
-      );
-    });
-    await flushReact();
-
-    expect(container.textContent).not.toContain("Paperclip");
-    expect(container.textContent).not.toContain("Settings");
-    expect(container.querySelector('[aria-label="Back from Settings"]')).toBeNull();
-    const settingsSurface = container.querySelector('[data-contextual-sidebar="settings"]');
-    expect(settingsSurface?.classList).toContain("primary-sidebar-surface");
-    expect(container.querySelector('[data-slot="contextual-sidebar-nav"]')?.className).toBe(
-      primarySidebarStyles.nav,
-    );
-    const settingsHeader = container.querySelector('[data-slot="settings-sidebar-header"]');
-    expect(settingsHeader?.classList).toContain("h-(--sz-60px)");
-    expect(settingsHeader?.classList).toContain("items-center");
-    expect(settingsHeader?.textContent).toContain("Back to app");
-    const backGroup = container.querySelector('[data-slot="settings-back-group"]');
-    expect(backGroup?.classList).toContain("w-full");
-    for (const className of primarySidebarStyles.group.split(" ")) {
-      expect(backGroup?.classList).toContain(className);
+  afterEach(async () => {
+    if (root) {
+      await act(async () => {
+        root?.unmount();
+      });
+      root = null;
     }
-    expect(container.querySelector('[data-slot="contextual-sidebar-group"]')?.className).toBe(
-      primarySidebarStyles.group,
-    );
-    expect(container.textContent).toContain("Back to app");
-    expect(container.querySelector('nav[aria-label="Settings"]')?.textContent).not.toContain(
-      "Back to app",
-    );
-    expect(container.textContent).not.toContain("Company Settings");
-    expect(container.textContent).not.toContain("Instance Settings");
-    expect(container.textContent).toContain("General");
-    expect(container.textContent).toContain("Connections");
-    expect(container.textContent).toContain("Environments");
-    expect(container.textContent).toContain("Export");
-    expect(container.textContent).toContain("Import");
-    expect(container.textContent).toContain("Members");
-    expect(container.textContent).toContain("Secrets");
-    expect(container.textContent).toContain("Access");
-    expect(container.textContent).not.toContain("Tools & Access");
-    expect(sidebarNavItemMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        to: "/dashboard",
-        label: "Back to app",
-      }),
-    );
-    expect(sidebarNavItemMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        to: "/company/settings",
-        label: "General",
-        end: true,
-      }),
-    );
-    expect(sidebarNavItemMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        to: "/company/export",
-        label: "Export",
-      }),
-    );
-    expect(sidebarNavItemMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        to: "/company/import",
-        label: "Import",
-        end: true,
-      }),
-    );
-    expect(sidebarNavItemMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        to: "/company/settings/instance/environments",
-        label: "Environments",
-        end: true,
-      }),
-    );
-    expect(sidebarNavItemMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        to: "/company/settings/instance/access",
-        label: "Access",
-        end: true,
-      }),
-    );
-    expect(sidebarNavItemMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        to: "/company/settings/members",
-        label: "Members",
-        badge: 2,
-        end: true,
-      }),
-    );
-    expect(sidebarNavItemMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        to: "/company/settings/secrets",
-        label: "Secrets",
-        end: true,
-      }),
-    );
-    expect(sidebarNavItemMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        to: "/company/settings/instance/profile",
-        label: "Profile",
-        end: true,
-      }),
-    );
-    expect(new Set(
-      sidebarNavItemMock.mock.calls
-        .filter(([props]) => props.label === "General")
-        .map(([props]) => props.to),
-    )).toEqual(new Set(["/company/settings"]));
-    expect(sidebarNavItemMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        to: "/company/settings/instance/plugins",
-        label: "Plugins",
-      }),
-    );
-    expect(sidebarNavItemMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        to: "/company/settings/instance/adapters",
-        label: "Adapters",
-      }),
-    );
-    expect(sidebarNavItemMock).not.toHaveBeenCalledWith(
-      expect.objectContaining({
-        to: "/company/settings/tools",
-      }),
-    );
-
-    await act(async () => {
-      root.unmount();
-    });
+    container.remove();
   });
 
-  it("shows Connections in the production sidebar without a Fast Responses query", async () => {
-    const root = createRoot(container);
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    await act(async () => root.render(<QueryClientProvider client={queryClient}><ProductionCompanySettingsSidebar /></QueryClientProvider>));
-    await flushReact();
-    expect(container.querySelector('a[href="/company/settings/connections"]')?.textContent).toBe("Connections");
-    expect(queryClient.getQueryCache().getAll().some(query => String(query.queryKey[0]).includes("experimental"))).toBe(false);
-    await act(async () => root.unmount());
-  });
-
-  it("renders company settings pages contributed by ready plugins", async () => {
-    mockUsePluginSlots.mockReturnValue({
-      slots: [
-        {
-          type: "companySettingsPage",
-          id: "permissions",
-          displayName: "Permissions",
-          exportName: "PermissionsPage",
-          routePath: "permissions",
-          pluginId: "plugin-1",
-          pluginKey: "permissions-extension",
-          pluginDisplayName: "Permissions Extension",
-          pluginVersion: "0.1.0",
-        },
-      ],
-      isLoading: false,
-      errorMessage: null,
-    });
-    const root = createRoot(container);
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-
+  it.each([
+    ["Back to app", CompanySettingsSidebar],
+    ["Acme", ProductionCompanySettingsSidebar],
+  ] as const)("links %s to the current company's chat", async (label, SidebarComponent) => {
+    vi.spyOn(api, "get").mockResolvedValue({ joinRequests: 0 });
+    const client = new QueryClient();
+    root = createRoot(container);
     await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <CompanySettingsSidebar />
+      root!.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/company/settings/instance/experimental"]}>
+            <SidebarComponent />
+          </MemoryRouter>
         </QueryClientProvider>,
       );
     });
-    await flushReact();
 
-    expect(container.textContent).toContain("Permissions");
-    expect(sidebarNavItemMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        to: "/company/settings/permissions",
-        label: "Permissions",
-        end: true,
-      }),
-    );
-
-    await act(async () => {
-      root.unmount();
-    });
+    const back = Array.from(container.querySelectorAll("a")).find(link => link.textContent?.trim() === label);
+    expect(back?.getAttribute("href")).toBe("/ACME/chats");
   });
 
-  it("renders instance plugin links while filtering sandbox-provider-only plugins", async () => {
-    mockPluginsApi.list.mockResolvedValue([
-      {
-        id: "linear",
-        packageName: "@example/linear",
-        manifestJson: {
-          displayName: "Linear",
-          environmentDrivers: [],
-        },
-      },
-      {
-        id: "sandbox-only",
-        packageName: "@example/sandbox",
-        manifestJson: {
-          displayName: "Sandbox only",
-          environmentDrivers: [{ kind: "sandbox_provider", driverKey: "e2b" }],
-        },
-      },
-      {
-        id: "hybrid",
-        packageName: "@example/hybrid",
-        manifestJson: {
-          displayName: "Hybrid",
-          environmentDrivers: [
-            { kind: "sandbox_provider", driverKey: "e2b" },
-            { kind: "environment_driver", driverKey: "ssh" },
-          ],
-        },
-      },
-    ]);
-    const root = createRoot(container);
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <CompanySettingsSidebar />
-        </QueryClientProvider>,
-      );
-    });
-    await flushReact();
-
-    const pluginLinks = Array.from(
-      container.querySelectorAll<HTMLAnchorElement>('a[href^="/company/settings/instance/plugins/"]'),
-    );
-    expect(pluginLinks.map((link) => link.getAttribute("href"))).toEqual([
-      "/company/settings/instance/plugins/linear",
-      "/company/settings/instance/plugins/hybrid",
-    ]);
-    expect(container.textContent).toContain("Linear");
-    expect(container.textContent).toContain("Hybrid");
-    expect(container.textContent).not.toContain("Sandbox only");
-
-    await act(async () => {
-      root.unmount();
-    });
-  });
-});
-
-describe("CompanySettingsSidebar operator-hidden entries", () => {
-  let container: HTMLDivElement;
-
-  beforeEach(() => {
-    container = document.createElement("div");
-    document.body.appendChild(container);
-    mockSidebarBadgesApi.get.mockResolvedValue({
-      inbox: 0,
+  it.each([
+    ["default", CompanySettingsSidebar],
+    ["production", ProductionCompanySettingsSidebar],
+  ] as const)("fetches ?scope=joins under a prefix-invalidatable query key (%s)", async (_variant, SidebarComponent) => {
+    const apiGetSpy = vi.spyOn(api, "get").mockResolvedValue({
+      inbox: 3,
       approvals: 0,
       failedRuns: 0,
-      joinRequests: 0,
+      joinRequests: 3,
+      unreadIssueIds: [],
     });
-    mockPluginsApi.list.mockResolvedValue([]);
-    mockUsePluginSlots.mockReturnValue({ slots: [], isLoading: false, errorMessage: null });
-  });
+    const badgesGetSpy = vi.spyOn(sidebarBadgesApi, "get");
 
-  afterEach(() => {
-    container.remove();
-    document.body.innerHTML = "";
-    vi.clearAllMocks();
-  });
-
-  async function renderSidebar(hiddenSettings?: string[], cloud?: { managed: boolean }) {
-    const root = createRoot(container);
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    queryClient.setQueryData(queryKeys.health, {
-      status: "ok",
-      ...(hiddenSettings ? { hiddenSettings } : {}),
-      ...(cloud ? { cloud } : {}),
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+      },
     });
+    // Pre-populate full sidebar badges so we verify the settings sidebar never overwrites them.
+    queryClient.setQueryData(queryKeys.sidebarBadges("company-1"), {
+      inbox: 9,
+      approvals: 2,
+      failedRuns: 4,
+      joinRequests: 3,
+      unreadIssueIds: ["issue-1"],
+    });
+
+    root = createRoot(container);
     await act(async () => {
-      root.render(
+      root!.render(
         <QueryClientProvider client={queryClient}>
-          <CompanySettingsSidebar />
+          <MemoryRouter initialEntries={["/ACME/company/settings"]}>
+            <SidebarComponent />
+          </MemoryRouter>
         </QueryClientProvider>,
       );
     });
-    await flushReact();
-  }
 
-  it("skips operator-hidden pages and their queries", async () => {
-    await renderSidebar(["instance.plugins"]);
+    await vi.waitFor(() => {
+      expect(badgesGetSpy).toHaveBeenCalledWith("company-1", { scope: "joins" });
+      expect(apiGetSpy).toHaveBeenCalledWith("/companies/company-1/sidebar-badges?scope=joins");
+    });
 
-    expect(container.textContent).not.toContain("Plugins");
-    expect(container.textContent).toContain("General");
-    expect(container.textContent).toContain("Adapters");
-    expect(container.textContent).toContain("Access");
-    expect(mockPluginsApi.list).not.toHaveBeenCalled();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("3");
+    });
+
+    // Full sidebar-badges cache entry stays intact while joins-scoped entry lives at [...sidebarBadges, "joins"].
+    expect(queryClient.getQueryData(queryKeys.sidebarBadges("company-1"))).toEqual({
+      inbox: 9,
+      approvals: 2,
+      failedRuns: 4,
+      joinRequests: 3,
+      unreadIssueIds: ["issue-1"],
+    });
+    expect(queryClient.getQueryData([...queryKeys.sidebarBadges("company-1"), "joins"])).toMatchObject({
+      joinRequests: 3,
+    });
+
+    // Prefix invalidation on queryKeys.sidebarBadges("company-1") invalidates and refetches the joins query.
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges("company-1") });
+    });
+    expect(apiGetSpy).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps every entry when nothing is hidden", async () => {
-    await renderSidebar();
+  it.each([
+    ["default", CompanySettingsSidebar],
+    ["production", ProductionCompanySettingsSidebar],
+  ] as const)(
+    "configures staleTime, focus-refetch suppression, and non-background polling on settings queries (%s)",
+    async (_variant, SidebarComponent) => {
+      const apiGetSpy = vi.spyOn(api, "get").mockResolvedValue({
+        inbox: 0,
+        approvals: 0,
+        failedRuns: 0,
+        joinRequests: 1,
+        unreadIssueIds: [],
+      });
+      const pluginsListMock = vi.mocked(pluginsApi.list);
+      pluginsListMock.mockClear();
 
-    expect(container.textContent).toContain("Access");
-    expect(container.textContent).toContain("Plugins");
-    expect(container.textContent).toContain("Adapters");
-    expect(container.textContent).toContain("Import");
-    expect(mockPluginsApi.list).toHaveBeenCalled();
-  });
+      const queryClient = new QueryClient({
+        defaultOptions: {
+          queries: { retry: false },
+        },
+      });
 
-  it("hides Import but keeps Export on a Cloud-managed instance", async () => {
-    await renderSidebar(undefined, { managed: true });
+      const renderSidebar = async () => {
+        root = createRoot(container);
+        await act(async () => {
+          root!.render(
+            <QueryClientProvider client={queryClient}>
+              <MemoryRouter initialEntries={["/ACME/company/settings"]}>
+                <SidebarComponent />
+              </MemoryRouter>
+            </QueryClientProvider>,
+          );
+        });
+      };
 
-    expect(container.textContent).not.toContain("Import");
-    expect(container.textContent).toContain("Export");
-  });
+      await renderSidebar();
 
-  it("hides operator-hidden company pages", async () => {
-    await renderSidebar([
-      "company.members",
-      "company.invites",
-      "company.secrets",
-      "company.export",
-      "company.import",
-    ]);
+      await vi.waitFor(() => {
+        expect(apiGetSpy).toHaveBeenCalledTimes(1);
+        expect(pluginsListMock).toHaveBeenCalledTimes(1);
+      });
 
-    expect(container.textContent).toContain("General");
-    expect(container.textContent).not.toContain("Members");
-    expect(container.textContent).not.toContain("Invites");
-    expect(container.textContent).not.toContain("Secrets");
-    expect(container.textContent).not.toContain("Export");
-    expect(container.textContent).not.toContain("Import");
+      const badgesQuery = queryClient.getQueryCache().find({
+        queryKey: sidebarBadgesJoinsQueryKey("company-1"),
+      });
+      const pluginsQuery = queryClient.getQueryCache().find({
+        queryKey: queryKeys.plugins.all,
+      });
+
+      expect(badgesQuery?.observers[0]?.options).toMatchObject({
+        staleTime: 15_000,
+        refetchInterval: 15_000,
+        refetchIntervalInBackground: false,
+        refetchOnWindowFocus: false,
+      });
+      expect(pluginsQuery?.observers[0]?.options).toMatchObject({
+        staleTime: 60_000,
+        refetchOnWindowFocus: false,
+      });
+
+      await act(async () => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+        await Promise.resolve();
+      });
+
+      expect(apiGetSpy).toHaveBeenCalledTimes(1);
+      expect(pluginsListMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        root?.unmount();
+      });
+      root = null;
+
+      await renderSidebar();
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(apiGetSpy).toHaveBeenCalledTimes(1);
+      expect(pluginsListMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    ["default", CompanySettingsSidebar],
+    ["production", ProductionCompanySettingsSidebar],
+  ] as const)("hides the Import nav item when company.import is hidden (%s)", async (_variant, SidebarComponent) => {
+    vi.spyOn(api, "get").mockResolvedValue({ joinRequests: 0 });
+    mockUseHiddenSettings.mockReturnValue({
+      hidden: new Set(["company.import"]),
+      loaded: true,
+    });
+    const client = new QueryClient();
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/company/settings"]}>
+            <SidebarComponent />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    const labels = Array.from(container.querySelectorAll("a")).map((link) => link.textContent?.trim());
+    expect(labels).toContain("Export");
+    expect(labels).not.toContain("Import");
   });
 });

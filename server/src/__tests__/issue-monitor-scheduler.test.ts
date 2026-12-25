@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
 import {
   costEvents,
@@ -10,6 +10,7 @@ import {
   agents,
   companies,
   companySkills,
+  completionContracts,
   createDb,
   documentRevisions,
   documents,
@@ -21,6 +22,8 @@ import {
   issueRecoveryActions,
   issueDocuments,
   issues,
+  nativeRunFinalizations,
+  nativeRunResults,
   workspaceRuntimeServices,
 } from "@paperclipai/db";
 import {
@@ -28,10 +31,29 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.ts";
+import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.ts";
 import { normalizeIssueExecutionPolicy, parseIssueExecutionState } from "../services/issue-execution-policy.ts";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { resolveAndRetainRunTrustPreset } from "../services/run-trust-preset.js";
+import { issueWithinResolvedLowTrustBoundary } from "../services/low-trust-runtime-containment.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+// These process fixtures do not consume skills. Keep the real scheduler,
+// execution lifecycle and selection snapshot, without a cold catalog expansion
+// competing with the monitor's existing three-second settlement assertion.
+vi.mock("../services/company-skills.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../services/company-skills.js")>();
+  return { ...actual, companySkillService: (...args: Parameters<typeof actual.companySkillService>) => {
+    const service = actual.companySkillService(...args);
+    return { ...service, withRuntimeSkillEntries: async <T>(_companyId: string,
+      options: Parameters<typeof service.withRuntimeSkillEntries>[1],
+      consume: (entries: Awaited<ReturnType<typeof service.listRuntimeSkillEntries>>) => T | Promise<T>) => {
+      await options.selectVersions?.([]);
+      return consume([]);
+    } };
+  } };
+});
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSUE_MONITOR_TEST_DATABASE_URL");
 const embeddedPostgresSupport = external ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -115,6 +137,9 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     await db.delete(activityLog);
     await db.delete(environmentLeases);
     await db.delete(workspaceRuntimeServices);
+    await db.delete(nativeRunFinalizations);
+    await db.delete(nativeRunResults);
+    await db.delete(completionContracts);
     await db.delete(issues);
     await db.delete(costEvents);
     await db.delete(heartbeatRuns);
@@ -166,7 +191,7 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
 
     const monitorAttemptCount = input?.monitorAttemptCount ?? 0;
-    const monitor = {
+    const monitor: Record<string, unknown> = {
       nextCheckAt: nextCheckAt.toISOString(),
       notes: "Check deploy",
       scheduledBy: "assignee",
@@ -314,8 +339,11 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     expect((await db.select().from(agentWakeupRequests)).filter(wake => wake.reason === "issue_monitor_due")).toHaveLength(1);
   });
 
-  it("explains held monitor dispatch without replaying uncertain execution", async () => {
-    const { companyId, issueId, agentId, nextCheckAt } = await seedFixture();
+  // Before the fresh-continuation fallback this hold deferred the monitor for
+  // a person. The due monitor is an ordinary continuation: it now settles the
+  // hold and starts one fresh run, without replaying the interrupted execution.
+  it("continues a held task in a fresh run when its monitor is due, without replaying uncertain execution", async () => {
+    const { companyId, issueId, agentId } = await seedFixture();
     const sourceRunId = randomUUID();
     await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId,
       runtimeMode: "legacy", status: "interrupted", errorCode: "process_lost",
@@ -326,26 +354,19 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
       evidence: { runId: sourceRunId }, nextAction: "Inspect the interrupted execution before continuing." }).returning();
     const heartbeat = heartbeatService(db);
     const tickAt = new Date("2026-04-11T12:31:00.000Z");
-    expect((await heartbeat.tickTimers(tickAt)).enqueued).toBe(0);
-    expect((await heartbeat.tickTimers(new Date(tickAt.getTime() + 30_000))).enqueued).toBe(0);
-    const [waiting] = await db.select().from(issues).where(eq(issues.id, issueId));
-    expect(waiting.monitorNextCheckAt).toEqual(nextCheckAt);
-    expect(waiting.monitorWakeRequestedAt).toBeNull();
-    expect(waiting.monitorAttemptCount).toBe(0);
-    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(1);
-    const diagnostics = (await db.select().from(activityLog).where(eq(activityLog.entityId, issueId)))
-      .filter(row => row.action === "issue.monitor_deferred");
-    expect(diagnostics).toHaveLength(1);
-    expect(diagnostics[0]?.details).toMatchObject({ nextCheckAt: nextCheckAt.toISOString(),
-      reason: "execution_reconciliation_required", blockerCause: "legacy_execution_requires_reconciliation", attemptCount: 0 });
-    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id)))[0]?.status).toBe("active");
-    await db.update(issueRecoveryActions).set({ status: "resolved", resolvedAt: new Date(),
-      evidence: { runId: sourceRunId, executionReconciliation: { action: "continue" } } }).where(eq(issueRecoveryActions.id, hold!.id));
-    expect((await heartbeat.tickTimers(new Date(tickAt.getTime() + 60_000))).enqueued).toBe(1);
-    expect((await heartbeat.tickTimers(new Date(tickAt.getTime() + 90_000))).enqueued).toBe(0);
-    const [triggered] = await db.select().from(issues).where(eq(issues.id, issueId));
-    expect(triggered.monitorAttemptCount).toBe(1);
-    expect(triggered.monitorNextCheckAt).toBeNull();
+    // The due monitor reaches the fallback, which records one pending fresh
+    // continuation and coalesces the monitor wake into it.
+    await heartbeat.tickTimers(tickAt);
+    const [settled] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id));
+    expect(settled).toMatchObject({ status: "resolved", outcome: "restored" });
+    expect(settled!.evidence).toMatchObject({ continuationDelivery: "pending",
+      freshContinuation: { sourceRunId, trigger: "continuation_wake" } });
+    // The continuation worker starts it once, as a fresh session.
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const successors = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, sourceRunId));
+    expect(successors).toHaveLength(1);
+    expect(successors[0]!.contextSnapshot).toMatchObject({ forceFreshSession: true, previousRunId: sourceRunId });
   });
 
   it("recovers a rejected native monitor call and delivers the corrected schedule once", async () => {
@@ -392,6 +413,128 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     expect(triggered.monitorAttemptCount).toBe(1);
     const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
     expect(wakes.filter(wake => wake.reason === "issue_monitor_due")).toHaveLength(1);
+  });
+
+  it("keeps low-trust limits on the run a reviewer's self-wake starts", async () => {
+    const { companyId, issueId, agentId } = await seedFixture();
+    const runId = randomUUID();
+    const policy = { trustPreset: "low_trust_review", authorizationPolicy: { trustPreset: "low_trust_review",
+      trustBoundary: { mode: "low_trust_review", companyId, rootIssueId: issueId } } };
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId,
+      runtimeMode: "native", status: "running", contextSnapshot: { issueId, executionPolicy: policy } });
+    await db.update(issues).set({ executionRunId: runId, executionPolicy: null, executionState: null,
+      visibility: "private", privacyRootIssueId: issueId,
+      monitorNextCheckAt: null, monitorNotes: null, monitorScheduledBy: null }).where(eq(issues.id, issueId));
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, issueId, agentId, runId });
+    const monitor = { nextCheckAt: new Date(Date.now() + 60_000).toISOString(), notes: "Check the review again." };
+    const call = (idempotencyKey: string) => authority.execute({
+      tool: "set_task_monitor", callId: randomUUID(), arguments: { idempotencyKey, monitor },
+    });
+    try {
+      await expect(call("run-only-trust")).rejects.toThrow(/runtime:manage/);
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.monitorNextCheckAt).toBeNull();
+      await db.update(agents).set({ permissions: { trustPreset: "low_trust_review" } }).where(eq(agents.id, agentId));
+      await db.update(issues).set({ executionPolicy: policy }).where(eq(issues.id, issueId));
+      await expect(call("task-trust")).resolves.toMatchObject({ monitor: { status: "scheduled" } });
+    } finally {
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    }
+    expect((await heartbeatService(db).tickTimers(new Date(Date.parse(monitor.nextCheckAt) + 1_000))).enqueued).toBe(1);
+    const [woken] = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)))
+      .filter(run => run.id !== runId);
+    expect(woken).toBeDefined();
+    await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, woken!.id));
+    const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const retained = await resolveAndRetainRunTrustPreset(db, { companyId, agentId, runId: woken!.id,
+      agent: { companyId, permissions: agent!.permissions }, issue: { companyId, executionPolicy: issue!.executionPolicy } });
+    expect(retained.trustPreset).toMatchObject({ kind: "low_trust_review", boundary: { rootIssueId: issueId } });
+  });
+
+  it("refuses a low-trust self-wake on a human-directed task outside the boundary", async () => {
+    // A board user directed a projectless task to a reviewer whose boundary
+    // covers only one project. The directed run may work the exact task, but a
+    // system monitor wake carries no human request, so its run would fail setup.
+    const { companyId, issueId, agentId } = await seedFixture();
+    const runId = randomUUID();
+    const boundaryProjectId = randomUUID();
+    const permissions = { trustPreset: "low_trust_review", authorizationPolicy: { trustPreset: "low_trust_review",
+      trustBoundary: { mode: "low_trust_review", companyId, projectIds: [boundaryProjectId] } } };
+    await db.update(agents).set({ permissions }).where(eq(agents.id, agentId));
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId,
+      runtimeMode: "native", status: "running", contextSnapshot: { issueId } });
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", reason: "issue_commented",
+      status: "claimed", runId, requestedByActorType: "user", requestedByActorId: "board-user",
+      payload: { issueId, _paperclipWakeContext: { source: "issue.comment" } } });
+    await db.update(issues).set({ executionRunId: runId, executionPolicy: null, executionState: null,
+      visibility: "private", privacyRootIssueId: issueId,
+      monitorNextCheckAt: null, monitorNotes: null, monitorScheduledBy: null }).where(eq(issues.id, issueId));
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, issueId, agentId, runId });
+    const monitor = { nextCheckAt: new Date(Date.now() + 60_000).toISOString(), notes: "Check CI again." };
+    try {
+      await expect(authority.execute({ tool: "set_task_monitor", callId: randomUUID(),
+        arguments: { idempotencyKey: "directed-outside-boundary", monitor } })).rejects.toThrow(/runtime:manage/);
+      const [unchanged] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(unchanged.monitorNextCheckAt).toBeNull();
+      expect(unchanged.executionPolicy).toBeNull();
+
+      // The same reviewer keeps its self-wake once the task is inside its boundary.
+      await db.update(agents).set({ permissions: { ...permissions, authorizationPolicy: { ...permissions.authorizationPolicy,
+        trustBoundary: { ...permissions.authorizationPolicy.trustBoundary, issueIds: [issueId] } } } })
+        .where(eq(agents.id, agentId));
+      await expect(authority.execute({ tool: "set_task_monitor", callId: randomUUID(),
+        arguments: { idempotencyKey: "inside-boundary", monitor } })).resolves.toMatchObject({ monitor: { status: "scheduled" } });
+
+      // Clearing schedules no wake, so the directed run can still remove its own
+      // saved monitor after the task falls outside the boundary again.
+      await db.update(agents).set({ permissions }).where(eq(agents.id, agentId));
+      await expect(authority.execute({ tool: "set_task_monitor", callId: randomUUID(),
+        arguments: { idempotencyKey: "directed-clear", monitor: null } })).resolves.toMatchObject({ monitor: { nextCheckAt: null } });
+      const [cleared] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(cleared.monitorNextCheckAt).toBeNull();
+    } finally {
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    }
+  });
+
+  it("covers root-issue descendants for a low-trust self-wake in one bounded ancestry query", async () => {
+    const { companyId, issueId: rootIssueId } = await seedFixture();
+    const prefix = (await db.select().from(companies).where(eq(companies.id, companyId)))[0]!.issuePrefix;
+    const childId = randomUUID();
+    const grandchildId = randomUUID();
+    const siblingId = randomUUID();
+    await db.insert(issues).values([
+      { id: childId, companyId, title: "Child", parentId: rootIssueId, issueNumber: 2, identifier: `${prefix}-2` },
+      { id: grandchildId, companyId, title: "Grandchild", parentId: childId, issueNumber: 3, identifier: `${prefix}-3` },
+      { id: siblingId, companyId, title: "Unrelated", issueNumber: 4, identifier: `${prefix}-4` },
+    ]);
+    const boundary = { mode: "low_trust_review", companyId, rootIssueId } as Parameters<
+      typeof issueWithinResolvedLowTrustBoundary>[0]["boundary"];
+    // A dedicated client so the meter is installed before its first statement.
+    const url = external ?? tempDb!.connectionString;
+    const metered = createDb(url);
+    const meter = meterDatabaseStatements(metered, url);
+    const covers = (id: string, scope = boundary) =>
+      issueWithinResolvedLowTrustBoundary({ db: metered, boundary: scope, issue: { companyId, id, projectId: null } });
+    try {
+      await metered.execute(sql`select 1`);
+      const before = meter.read();
+      meter.startLog();
+      // Two levels of parents still cost one statement and one round trip.
+      await expect(covers(grandchildId)).resolves.toBe(true);
+      const log = meter.stopLog();
+      const after = meter.read();
+      expect({ statements: after.statements - before.statements, waits: after.waits - before.waits },
+        log.map(entry => entry.sql).join("\n---\n")).toEqual({ statements: 1, waits: 1 });
+      await expect(covers(childId)).resolves.toBe(true);
+      await expect(covers(siblingId)).resolves.toBe(false);
+      await expect(covers(grandchildId, { ...boundary, companyId: randomUUID() })).resolves.toBe(false);
+    } finally {
+      meter.uninstall();
+      await metered.$client.end({ timeout: 1 });
+    }
   });
 
   it.each(["replaced", "cleared", "reassigned", "completed"] as const)("fences a monitor %s after claim but before wake admission", async (change) => {
@@ -477,6 +620,29 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
     expect(await db.select().from(heartbeatRuns)).toHaveLength(1);
     expect(await db.select().from(issueRecoveryActions)).toMatchObject([{ ownerType: "board", evidence: { runId: sourceRunId } }]);
+  });
+
+  it("wakes the assignee when a quota monitor's conversation retry budget is exhausted", async () => {
+    const sourceRunId = randomUUID();
+    const { companyId, issueId, agentId } = await seedFixture({
+      monitor: { serviceName: PROVIDER_QUOTA_MONITOR_SERVICE_NAME, externalRef: sourceRunId },
+    });
+    await db.insert(heartbeatRuns).values({
+      id: sourceRunId, companyId, agentId, status: "failed", errorCode: "provider_quota",
+      finishedAt: new Date("2026-04-11T12:00:00.000Z"), contextSnapshot: { issueId },
+      scheduledRetryAttempt: 2,
+      resultJson: {
+        conversationContinuation: "continue_conversation_v1",
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+      },
+    });
+    await heartbeatService(db).tickTimers(new Date("2026-04-11T12:31:00.000Z"));
+    const wakeups = await db.select().from(agentWakeupRequests);
+    expect(wakeups).toHaveLength(1);
+    expect(wakeups[0]).toMatchObject({ agentId, reason: "issue_monitor_due" });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, sourceRunId))).toHaveLength(0);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue.monitorNextCheckAt).toBeNull();
   });
 
   it("wakes a cross-agent review participant for provider quota monitors", async () => {
@@ -765,5 +931,221 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
       .where(eq(activityLog.entityId, issueId));
     expect(JSON.stringify(activity.map((row) => row.details))).not.toContain("provider.example");
     expect(activity.find((row) => row.action === "issue.monitor_triggered")?.details).not.toHaveProperty("externalRef");
+  });
+
+  it("triggers and runs a due monitor on an in_progress task even when unresolved blockers exist", async () => {
+    const { issueId, agentId, companyId } = await seedFixture();
+    await db.update(companies).set({ defaultResponsibleUserId: "local-board" }).where(eq(companies.id, companyId));
+    const [blocker] = await db.insert(issues).values({ companyId, title: "Unfinished dependency", status: "todo" }).returning();
+    await db.insert(issueRelations).values({ companyId, issueId: blocker.id, relatedIssueId: issueId, type: "blocks" });
+    const heartbeat = heartbeatService(db);
+    const tickAt = new Date("2026-04-11T12:31:00.000Z");
+
+    const result = await heartbeat.tickIssueMonitors(tickAt);
+
+    expect(result.triggered).toBe(1);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue?.monitorNextCheckAt).toBeNull();
+    expect(issue?.monitorAttemptCount).toBe(1);
+
+    const wakeup = await db
+      .select()
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.agentId, agentId))
+      .then((rows) => rows.find((row) => row.reason === "issue_monitor_due") ?? null);
+    expect(wakeup).not.toBeNull();
+    expect(wakeup?.status).not.toBe("skipped");
+    expect(wakeup?.runId).toBeTruthy();
+
+    await waitForHeartbeatIdle();
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wakeup!.runId!));
+    expect(run?.status).toBe("succeeded");
+    expect(run?.startedAt).not.toBeNull();
+  });
+
+  it("still blocks a forged issue_monitor_due wakeup when no claimed monitor exists on a dependency-blocked task", async () => {
+    const { issueId, agentId, companyId } = await seedFixture();
+    await db.update(issues).set({
+      monitorNextCheckAt: null,
+      monitorWakeRequestedAt: null,
+      executionPolicy: null,
+    }).where(eq(issues.id, issueId));
+    const [blocker] = await db.insert(issues).values({ companyId, title: "Unfinished dependency", status: "todo" }).returning();
+    await db.insert(issueRelations).values({ companyId, issueId: blocker.id, relatedIssueId: issueId, type: "blocks" });
+    const heartbeat = heartbeatService(db);
+    const nextCheckAt = "2026-04-11T12:30:00.000Z";
+
+    const run = await heartbeat.wakeup(agentId, {
+      source: "on_demand",
+      triggerDetail: "manual",
+      reason: "issue_monitor_due",
+      payload: { issueId, nextCheckAt },
+      contextSnapshot: { issueId, source: "issue.monitor", wakeReason: "issue_monitor_due", nextCheckAt },
+    });
+
+    expect(run).toBeNull();
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(0);
+  });
+
+  it("cancels a queued monitor run if the dependency-blocked task moves to blocked before claim", async () => {
+    const { issueId, agentId, companyId, nextCheckAt } = await seedFixture();
+    await db.update(companies).set({ defaultResponsibleUserId: "local-board" }).where(eq(companies.id, companyId));
+    const [blocker] = await db.insert(issues).values({ companyId, title: "Unfinished dependency", status: "todo" }).returning();
+    await db.insert(issueRelations).values({ companyId, issueId: blocker.id, relatedIssueId: issueId, type: "blocks" });
+    const nextCheckAtIso = nextCheckAt.toISOString();
+    const wakeupId = randomUUID();
+    const queuedRunId = randomUUID();
+    await db.update(issues).set({ status: "blocked", monitorNextCheckAt: null, monitorWakeRequestedAt: null }).where(eq(issues.id, issueId));
+    await db.insert(agentWakeupRequests).values({
+      id: wakeupId,
+      companyId,
+      agentId,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_monitor_due",
+      idempotencyKey: `issue-monitor:${issueId}:${nextCheckAtIso}`,
+      payload: { issueId, nextCheckAt: nextCheckAtIso },
+      status: "queued",
+      runId: queuedRunId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: queuedRunId,
+      companyId,
+      agentId,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      status: "queued",
+      wakeupRequestId: wakeupId,
+      contextSnapshot: { issueId, source: "issue.monitor", wakeReason: "issue_monitor_due", nextCheckAt: nextCheckAtIso },
+    });
+
+    await heartbeatService(db).resumeQueuedRuns();
+    await waitForHeartbeatIdle();
+
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queuedRunId));
+    expect(run?.status).toBe("cancelled");
+    expect(run?.startedAt).toBeNull();
+  });
+
+  it.each(["fresh_continuation", "explicit_user_continuation"] as const)(
+    "dispatches a due monitor when an older stopped native run has a leftover %s-superseded finalization",
+    async (replacementDenied) => {
+      const { companyId, issueId, agentId, nextCheckAt } = await seedFixture();
+      const supersededRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: supersededRunId,
+        companyId,
+        agentId,
+        nativeIssueId: issueId,
+        runtimeMode: "native",
+        status: "failed",
+        nativePhase: "observed",
+        errorCode: "adapter_failed",
+        finishedAt: new Date("2026-04-11T11:00:00.000Z"),
+        contextSnapshot: { issueId },
+      });
+      await db.insert(nativeRunFinalizations).values({
+        runId: supersededRunId,
+        companyId,
+        issueId,
+        phase: "observed",
+        attempt: 1,
+        recoveryState: "resuming_session",
+        leaseOwner: "default:resume:stale",
+        leaseExpiresAt: new Date("2026-04-11T11:15:00.000Z"),
+        failureDetail: { replacementDenied },
+      });
+
+      const heartbeat = heartbeatService(db);
+      expect(await heartbeat.nextIssueMonitorAt()).toBe(nextCheckAt.getTime());
+
+      const tickAt = new Date("2026-04-11T12:31:00.000Z");
+      const result = await heartbeat.tickIssueMonitors(tickAt);
+      expect(result.triggered).toBe(1);
+
+      const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
+      expect(wakes.filter((wake) => wake.reason === "issue_monitor_due")).toHaveLength(1);
+    },
+  );
+
+  it("still holds a due monitor when an unsuperseded or accepted-result native finalization is pending", async () => {
+    const unsuperseded = await seedFixture();
+    const unsupersededRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: unsupersededRunId,
+      companyId: unsuperseded.companyId,
+      agentId: unsuperseded.agentId,
+      nativeIssueId: unsuperseded.issueId,
+      runtimeMode: "native",
+      status: "failed",
+      nativePhase: "observed",
+      finishedAt: new Date("2026-04-11T11:00:00.000Z"),
+      contextSnapshot: { issueId: unsuperseded.issueId },
+    });
+    await db.insert(nativeRunFinalizations).values({
+      runId: unsupersededRunId,
+      companyId: unsuperseded.companyId,
+      issueId: unsuperseded.issueId,
+      phase: "observed",
+      attempt: 1,
+      recoveryState: "resuming_session",
+      failureDetail: null,
+    });
+
+    const acceptedResult = await seedFixture();
+    const acceptedRunId = randomUUID();
+    const contractId = randomUUID();
+    const resultId = randomUUID();
+    await db.insert(completionContracts).values({
+      id: contractId,
+      companyId: acceptedResult.companyId,
+      issueId: acceptedResult.issueId,
+      revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1",
+      policyVersion: "test",
+      risk: "standard",
+      completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: {},
+      canonicalSha256: contractId,
+      createdByActorType: "system",
+      createdByActorId: "test",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: acceptedRunId,
+      companyId: acceptedResult.companyId,
+      agentId: acceptedResult.agentId,
+      nativeIssueId: acceptedResult.issueId,
+      completionContractId: contractId,
+      runtimeMode: "native",
+      status: "succeeded",
+      nativePhase: "workspace_finalizing",
+      finishedAt: new Date("2026-04-11T11:00:00.000Z"),
+      contextSnapshot: { issueId: acceptedResult.issueId },
+    });
+    await db.insert(nativeRunResults).values({
+      id: resultId,
+      companyId: acceptedResult.companyId,
+      issueId: acceptedResult.issueId,
+      runId: acceptedRunId,
+      completionContractId: contractId,
+      serverFingerprint: resultId,
+      canonicalSha256: resultId,
+      schemaStatus: "accepted",
+      resultJson: { terminal: { runTerminalState: "succeeded" } },
+    });
+    await db.insert(nativeRunFinalizations).values({
+      runId: acceptedRunId,
+      companyId: acceptedResult.companyId,
+      issueId: acceptedResult.issueId,
+      phase: "workspace_finalizing",
+      attempt: 1,
+      resultId,
+      failureDetail: { replacementDenied: "fresh_continuation" },
+    });
+
+    const heartbeat = heartbeatService(db);
+    expect(await heartbeat.nextIssueMonitorAt()).toBeNull();
+    expect((await heartbeat.tickIssueMonitors(new Date("2026-04-11T12:31:00.000Z"))).triggered).toBe(0);
   });
 });

@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "slug": "baserow",
+  "name": "Baserow",
+  "description": "Inspect Baserow table schemas and read, search, create, update, or delete rows via Baserow's Database API.",
+  "categories": [
+    "data",
+    "productivity"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/baserow.png"
+  },
+  "urlPatterns": [
+    "https://api.baserow.io/*"
+  ],
+  "docsUrl": "https://baserow.io/api-docs",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "baserow_list_fields",
+      "baserow_list_rows",
+      "baserow_get_row"
+    ],
+    "write": [
+      "baserow_create_row",
+      "baserow_update_row"
+    ],
+    "destructive": [
+      "baserow_delete_row"
+    ]
+  },
+  "agentInstructions": {
+    "id": "baserow-default-v1",
+    "version": 1,
+    "text": "When working with Baserow: call baserow_list_fields and baserow_list_rows or baserow_get_row first to confirm exact field names and existing records while keeping page sizes small; treat create, update, and delete row calls as stateful writes that modify table data, and verify the target table ID and row ID before writing. Send only the specific table IDs, row IDs, search filters, and field values required for the task—never unrelated secrets or credentials. If a call fails, is rate-limited, or a write times out with an unknown outcome, report the error cleanly and re-read the table before retrying any write so duplicate rows are not created."
+  },
+  "methods": [
+    {
+      "key": "database-token",
+      "label": "Baserow Database Token",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect a Baserow database using a scoped Baserow Database Token from Account Settings -> Database tokens.",
+      "defaults": {
+        "serverUrl": "https://api.baserow.io"
+      },
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "Database token",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Enter Baserow database token",
+          "helperMd": "Create a database token in Baserow under Settings -> Database tokens with the table permissions your agents need."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Token "
+      },
+      "guidanceMd": "Inspect Baserow table fields and rows, and create, update, or delete rows using human-readable field names via a scoped Baserow Database Token.",
+      "riskTier": "S3",
+      "consoleLinks": {
+        "docs": "https://baserow.io/api-docs",
+        "keys": "https://baserow.io/settings/tokens"
+      }
+    }
+  ]
+}

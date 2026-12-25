@@ -2,6 +2,7 @@ import { z } from "zod";
 import { PROJECT_STATUSES, PROJECT_ICON_NAMES } from "../constants.js";
 import { envConfigSchema } from "./secret.js";
 import { trustAuthorizationPolicySchema } from "./trust-policy.js";
+import { PROJECT_ACCESS_SUBJECT_TYPES } from "../types/project.js";
 import { objectWithoutDefaults } from "./partial.js";
 
 export const projectDiscoverySchema = z.object({
@@ -27,7 +28,6 @@ export const projectExecutionWorkspacePolicySchema = z
     sharedWorkspaceConcurrency: z.enum(["auto", "serialize", "allow"]).optional(),
     defaultMode: z.enum(["shared_workspace", "isolated_workspace", "operator_branch", "adapter_default"]).optional(),
     allowIssueOverride: z.boolean().optional(),
-    defaultProjectWorkspaceId: z.string().guid().optional().nullable(),
     environmentId: z.string().guid().optional().nullable(),
     storageProviderPluginId: z.string().uuid().optional().nullable(),
     workspaceStrategy: executionWorkspaceStrategySchema.optional().nullable(),
@@ -66,30 +66,38 @@ const projectWorkspaceFields = {
   runtimeConfig: projectWorkspaceRuntimeConfigSchema.optional().nullable(),
 };
 
-function validateProjectWorkspace(value: Record<string, unknown>, ctx: z.RefinementCtx) {
-  const sourceType = value.sourceType ?? "local_path";
-  const hasCwd = typeof value.cwd === "string" && value.cwd.trim().length > 0;
-  const hasRepo = typeof value.repoUrl === "string" && value.repoUrl.trim().length > 0;
-  const hasRemoteRef = typeof value.remoteWorkspaceRef === "string" && value.remoteWorkspaceRef.trim().length > 0;
+function hasText(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length > 0;
+}
 
-  if (sourceType === "remote_managed") {
-    if (!hasRemoteRef && !hasRepo) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "Remote-managed workspace requires remoteWorkspaceRef or repoUrl.",
-        path: ["remoteWorkspaceRef"],
-      });
-    }
-    return;
+/** Whether a project workspace names somewhere to prepare a task from, by the same rule the create/update validators enforce. */
+export function isProjectWorkspaceSourceConfigured(source: {
+  sourceType?: unknown;
+  cwd?: unknown;
+  repoUrl?: unknown;
+  remoteWorkspaceRef?: unknown;
+}): boolean {
+  if ((source.sourceType ?? "local_path") === "remote_managed") {
+    return hasText(source.remoteWorkspaceRef) || hasText(source.repoUrl);
   }
+  return hasText(source.cwd) || hasText(source.repoUrl);
+}
 
-  if (!hasCwd && !hasRepo) {
+function validateProjectWorkspace(value: Record<string, unknown>, ctx: z.RefinementCtx) {
+  if (isProjectWorkspaceSourceConfigured(value)) return;
+  if (value.sourceType === "remote_managed") {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
-      message: "Workspace requires at least one of cwd or repoUrl.",
-      path: ["cwd"],
+      message: "Remote-managed workspace requires remoteWorkspaceRef or repoUrl.",
+      path: ["remoteWorkspaceRef"],
     });
+    return;
   }
+  ctx.addIssue({
+    code: z.ZodIssueCode.custom,
+    message: "Workspace requires at least one of cwd or repoUrl.",
+    path: ["cwd"],
+  });
 }
 
 export const createProjectWorkspaceSchema = z.object({
@@ -112,9 +120,12 @@ const projectFields = {
   goalIds: z.array(z.string().guid()).optional(),
   name: z.string().min(1),
   description: z.string().optional().nullable(),
-  visibility: z.enum(["open", "private"]).optional().default("open"),
+  visibility: z.enum(["open", "private"]).optional(),
+  ownerTeamId: z.string().guid().optional().nullable(),
   status: z.enum(PROJECT_STATUSES).optional().default("backlog"),
   leadAgentId: z.string().guid().optional().nullable(),
+  // PAP-749 task 1d: the project's decision owner (a user). `null` clears it.
+  decisionOwnerUserId: z.string().min(1).optional().nullable(),
   targetDate: z.string().optional().nullable(),
   color: z.string().optional().nullable(),
   icon: z.enum(PROJECT_ICON_NAMES).optional().nullable(),
@@ -126,7 +137,10 @@ const projectFields = {
 export const createProjectSchema = z.object({
   idempotencyKey: z.string().trim().min(1).max(255).optional(),
   ...projectFields,
+  environmentId: z.string().guid().optional(),
+  expectedStorageProviderPluginId: z.string().guid().nullable().optional(),
   workspace: createProjectWorkspaceSchema.optional(),
+  gitAuthorizationGrantId: z.string().uuid().optional(),
   repositoryIds: z.array(z.string().regex(/^\d+$/)).optional(),
   repositoryUrls: z.array(z.string().url().max(2000)).max(100).optional(),
 });
@@ -140,7 +154,7 @@ export const updateProjectSchema = objectWithoutDefaults(
 export type UpdateProject = z.infer<typeof updateProjectSchema>;
 
 export const addProjectAccessMemberSchema = z.object({
-  subjectType: z.enum(["user", "agent"]),
+  subjectType: z.enum(PROJECT_ACCESS_SUBJECT_TYPES),
   subjectId: z.string().min(1),
 });
 

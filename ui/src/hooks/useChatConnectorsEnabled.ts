@@ -1,3 +1,5 @@
+import { isChatProviderEnabled } from "@paperclipai/shared";
+import { useQueryView } from "@/components/QueryView";
 import { useContext } from "react";
 import {
   QueryClient,
@@ -9,14 +11,14 @@ import { queryKeys } from "@/lib/queryKeys";
 
 let detachedClient: QueryClient | null = null;
 
-/** Independent default-off visibility gates; these do not pause existing provider delivery. */
+/** Default-off visibility gate for experimental chat connectors; does not pause existing provider delivery. */
 export function useChatConnectorsEnabled(): {
   enabled: boolean;
+  microsoftTeamsBotEnabled: boolean;
   loaded: boolean;
-  githubEnabled: boolean;
 } {
   const contextClient = useContext(QueryClientContext);
-  const { data, isFetched, isError } = useQuery(
+  const query = useQuery(
     {
       queryKey: queryKeys.instance.experimentalSettings,
       queryFn: () => instanceSettingsApi.getExperimental(),
@@ -24,11 +26,18 @@ export function useChatConnectorsEnabled(): {
     },
     contextClient ?? (detachedClient ??= new QueryClient()),
   );
-  if (!contextClient)
-    return { enabled: false, githubEnabled: false, loaded: true };
+  const { data, isFetched } = query;
+  const view = useQueryView(query);
+  if (!contextClient) {
+    return {
+      enabled: false,
+      microsoftTeamsBotEnabled: false,
+      loaded: true,
+    };
+  }
   return {
-    enabled: !isError && data?.enableChatConnectors === true,
-    githubEnabled: !isError && data?.enableGitHubReviewBots === true,
+    enabled: view.kind !== "error" && data?.enableChatConnectors === true,
+    microsoftTeamsBotEnabled: view.kind !== "error" && data?.enableMicrosoftTeamsBot === true,
     loaded: isFetched,
   };
 }
@@ -37,12 +46,10 @@ export function useChatConnectorsEnabled(): {
 export function chatProviderVisible(
   provider: string | null | undefined,
   chatEnabled: boolean,
-  githubEnabled: boolean,
+  microsoftTeamsBotEnabled = false,
 ) {
-  return (
-    provider === "agentmail" ||
-    (provider === "github" || provider === "github-code-review-bot"
-      ? githubEnabled
-      : chatEnabled)
-  );
+  return isChatProviderEnabled(provider, {
+    enableChatConnectors: chatEnabled,
+    enableMicrosoftTeamsBot: microsoftTeamsBotEnabled,
+  });
 }

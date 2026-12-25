@@ -33,9 +33,24 @@ issue, or human privacy system.
 
 V1 standard work remains company-visible by default: board users and in-company
 actors can inspect company work objects unless a separate access-control feature
-changes that behavior. Low-trust containment instead limits what the low-trust
-agent can read or mutate through the Paperclip API and prevents raw untrusted
-output from being automatically promoted into higher-trust agent context.
+changes that behavior. Low-trust containment applies in two directions:
+
+- **Inbound isolation:** limits what the low-trust agent can read or mutate
+  through the Paperclip API and requires sandboxed, isolated-workspace execution.
+- **Outbound quarantine via privacy (state-based write lock):** tasks created by
+  a low-trust agent (including tasks created when a board user accepts a
+  low-trust agent's `suggest_tasks` proposal) are forced `visibility: "private"`
+  and stay hidden from standard-trust agents (`404` and zero list/search
+  metadata) until a human explicitly shares or publishes them via the Task
+  Properties **Share…** / **Make public** controls (`POST /api/issues/:id/access-grants`
+  or `PATCH /api/issues/:id`). Low-trust agents cannot create open tasks or write
+  to any task or `restricted` record database that a standard-trust agent can
+  read (`403 low_trust_mixed_trust_write_blocked` /
+  `403 low_trust_mixed_trust_db_write_blocked`). Sharing a private task or
+  private project with a standard-trust agent, or making a task public,
+  automatically unassigns low-trust assignees in the affected subtree; revoking
+  the standard-trust grant on a still-private task re-enables low-trust writes.
+  For multi-round untrusted work under an open parent, create a private subtask.
 
 Low-trust agents cannot read or mutate privileged agent configuration or company
 skill configuration through direct grants. Persistent instruction edits are also
@@ -48,8 +63,9 @@ themselves, and subtasks of their own tasks, within their permitted project or
 root-task scope. Creation uses the normal task-assignment permission checks,
 including explicit assignment restrictions and the responsible user's authority,
 even for an unassigned task. Other assignees must be explicitly within the trust
-boundary; board-user assignments remain forbidden. New tasks retain the creator's
-effective containment policy and quarantined source attribution. An exact issue-id
+boundary; board-user assignments remain forbidden, and assigning to a
+standard-trust agent is rejected (`403`). New tasks retain the creator's
+effective containment policy and `visibility: "private"`. An exact issue-id
 scope does not implicitly authorize new descendants, and a permitted parent does
 not grant access to an unrelated project. An explicit root-task scope includes
 its descendants. Self-assigned decomposition is not a delegation cycle.
@@ -59,6 +75,14 @@ Agents must surface failed instruction-save receipts and explain when the curren
 run lacks direct-chat authority or the user lacks editing permission. The user
 can request the edit in their authorized chat or apply it directly. Creating
 another task does not authorize the instruction change.
+
+When a low-trust agent's task is in a project outside its boundary, setup fails
+the run with the typed `project_access_denied` code and the denied project ID
+before provider work starts. The task notice links Manage project access. That
+exact pre-dispatch shape is an owner action, so it stays on the task instead of
+the unexpected Sentry run-failure stream. The legacy `setup_failed` code and the
+denial message alone never suppress a report, and
+`PAPERCLIP_SENTRY_RUN_FAILURES=all` still reports it.
 
 ## Direct-chat instruction edits
 
@@ -98,7 +122,10 @@ instructions. Legacy board assignment requests remain valid through their existi
 assignment source, reason, and human requester, without trusting old plugin human
 attribution. A board backlog assignment is retained as a completed assignment
 request with no run, so it authorizes the later system launch without starting
-work prematurely. No separate permission table or client-supplied human identity is needed. Responsible-user
+work prematurely. A board member's own Retry of the task is recorded as a Retry
+request with that member as requester, so it authorizes the retried run.
+Automatic restart and provider-limit retries, and Retries an agent requests
+through a Retry grant, do not count. No separate permission table or client-supplied human identity is needed. Responsible-user
 attribution, external connector sender attribution, and agent claims do not qualify.
 
 At dispatch and API authorization, Paperclip checks the live run and current
@@ -118,8 +145,7 @@ company-boundary checks.
 
 ## Child→Parent Reporting Under Containment
 
-The direct-parent report comment (`doc/execution-semantics.md` §6, "Child→Parent
-Reporting") is **off by default** for `low_trust_review`: a contained run reads
+The direct-parent report comment is **off by default** for `low_trust_review`: a contained run reads
 untrusted input, so a free-prose comment into the higher-trust parent thread is
 a prompt-injection promotion path. Contained reviewers report by completing
 their own review issue (`done` — the verdict is the deliverable; the
@@ -140,6 +166,19 @@ runtime boundary:
 - inline sensitive environment values such as API keys and tokens are rejected
 - workspace runtime-service mutations are denied unless the boundary explicitly
   grants the `runtime.manage` tool class
+- company-wide `runtime:manage` stays denied, but the assignee may use
+  `set_task_monitor` to schedule or clear a self-wake on its own in-boundary
+  task; monitors that create recovery tasks or escalate to the board are denied
+- that self-wake is allowed only when the agent, project and task policies
+  alone resolve the same low-trust boundary as the run, so the woken run keeps
+  the same limits; a boundary carried only by the run snapshot is denied
+- the task must be inside that boundary itself: a task reachable only as
+  human-directed work cannot schedule a self-wake, because the woken run carries
+  no human request and would fail its setup check; that run can still clear
+  its own self-wake monitor, because clearing schedules no wake
+- the assignee cannot clear or replace a monitor it does not own: a
+  board-scheduled, recovery, escalation or provider-quota monitor still needs
+  `runtime:manage`
 
 When the task's project has no configured workspace and no layer specifies a
 workspace strategy, sandbox execution uses a private directory for that company

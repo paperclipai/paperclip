@@ -1,16 +1,23 @@
+import { assertCredentialDestination } from "../../connection-credential-destination.js";
 import { nativeProviderCatalogFor } from "../../native-provider-catalogs.js";
 import { restConnectorFor } from "../../connectors/rest-registry.js";
 import { isBrowserUseConnection } from "../../browser-use-client.js";
 import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { connectionGrantMembers, connectionGrantDelegations, connectionGrants, companyMemberships, toolApplications, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
+import { agents, connectionGrantMembers, connectionGrantDelegations, connectionGrants, companyMemberships, teamMembers, teams, toolApplications, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import type { ConnectionTokenIssuanceOutcome, ConnectionTokenRequest, ConnectionTokenResponse } from "@paperclipai/shared";
-import { forbidden, HttpError, unprocessable } from "../../../errors.js";
+import { forbidden, HttpError, notFound, unprocessable } from "../../../errors.js";
+import { connectionSourceSlug } from "@paperclipai/shared";
+import { agentLowTrustPermissionsSql } from "../connection-access-boundary.js";
+import { pluginAppCatalogFor } from "../../plugin-app-catalog.js";
 import { secretService } from "../../secrets.js";
 import { toolAccessPolicyService } from "../../tool-access-policy.js";
+import { getActorTeamIds, safeTeamUuidSql } from "../../authorization-read-scope.js";
+import { readCachedToolApplicationById } from "../../tool-access-read-cache.js";
 import type { ToolAccessAudit } from "../audit.js";
 import { createTokenBrokerAdmission, lockAuthorizedBrokerResponsibleMembership } from "./admission.js";
 import { createTokenIssuanceRecorder } from "./issuance.js";
+import { agentGrantPreference, agentGrantScope } from "../connections/agent-grant.js";
 import { createConnectionTokenExchange } from "./exchange.js";
 import { CONNECTION_TOKEN_MINT_TOOL_NAME, assertScopeSubset, bearerTokenHash, connectionTokenBrokerEnabled, defaultScopesForConnection, inferConnectionTokenPath, normalizeConnectionTokenScopes, parentScopesForConnection, requestedTtlSeconds } from "./configuration.js";
 type TokenBrokerDependencies = {
@@ -35,11 +42,7 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
   async function getConnectionApplication(
     connection: typeof toolConnections.$inferSelect,
   ) {
-    const [application] = await db
-      .select()
-      .from(toolApplications)
-      .where(eq(toolApplications.id, connection.applicationId));
-    return application ?? null;
+    return readCachedToolApplicationById(db, connection.applicationId);
   }
   return {
     loadBrokerRunContext,
@@ -59,10 +62,16 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
         input.connectionId,
         input.companyId,
       );
+      // A plugin connector's connections reach no agent while its plugin is
+      // not ready or no longer provides it, token exchange included.
+      if (!(await pluginAppCatalogFor(db, [connection])).isAvailable(connectionSourceSlug(connection))) {
+        throw notFound("This connector is not available. Its plugin is disabled or no longer provides it.");
+      }
       const nativeProvider = nativeProviderCatalogFor(connection);
       if (nativeProvider) throw forbidden(`${nativeProvider.name} credentials stay in the governed tool gateway and cannot be exported.`);
       if (restConnectorFor(connection)) throw forbidden("Deployment connection credentials stay in the governed tool gateway and cannot be exported.");
       if (isBrowserUseConnection(connection)) throw forbidden("Browser Use credentials stay in the governed tool gateway and cannot be exported.");
+      if (connection.transport === "plugin") throw forbidden("Plugin connector credentials stay in the governed tool gateway and cannot be exported.");
       if (connection.connectionPurpose === "ai") throw unprocessable("AI credentials are available only through the runtime resolver");
       const application = await getConnectionApplication(connection);
       const brokerEnabled = connectionTokenBrokerEnabled(connection);
@@ -145,7 +154,38 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
           and(
             eq(toolConnectionInstalls.companyId, connection.companyId),
             eq(toolConnectionInstalls.connectionId, connection.id),
-            sql`((${toolConnectionInstalls.targetType} = 'company' and ${toolConnectionInstalls.targetId} = ${connection.companyId}) or (${toolConnectionInstalls.targetType} = 'agent' and ${toolConnectionInstalls.targetId} = ${input.agentId}))`,
+            sql`(
+              (${toolConnectionInstalls.targetType} = 'agent' and ${toolConnectionInstalls.targetId} = ${input.agentId})
+              or (
+                ${toolConnectionInstalls.targetType} = 'team'
+                and exists (
+                  select 1 from ${teamMembers} tm
+                  inner join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+                  where tm.company_id = ${connection.companyId}
+                    and tm.team_id = ${safeTeamUuidSql(sql`${toolConnectionInstalls.targetId}`)}
+                    and tm.subject_type = 'agent'
+                    and tm.subject_id = ${input.agentId}
+                    and t.archived_at is null
+                    ${runContext.responsibleUserId ? sql`and exists (
+                      select 1 from ${teamMembers} tm_user
+                      where tm_user.company_id = ${connection.companyId}
+                        and tm_user.team_id = tm.team_id
+                        and tm_user.subject_type = 'user'
+                        and tm_user.subject_id = ${runContext.responsibleUserId}
+                    )` : sql``}
+                )
+              )
+              or (
+                ${toolConnectionInstalls.targetType} = 'company'
+                and ${toolConnectionInstalls.targetId} = ${connection.companyId}
+                and not exists (
+                  select 1 from ${agents}
+                  where ${agents.id} = ${input.agentId}
+                    and ${agents.companyId} = ${connection.companyId}
+                    and ${agentLowTrustPermissionsSql(agents.permissions)}
+                )
+              )
+            )`,
           ),
         )
         .limit(1);
@@ -220,9 +260,10 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
               eq(connectionGrants.companyId, connection.companyId),
               eq(connectionGrants.connectionId, connection.id),
               eq(connectionGrants.kind, "agent"),
-              eq(connectionGrants.subjectAgentId, input.agentId),
+              agentGrantScope(db, input.agentId),
             ),
           )
+          .orderBy(...agentGrantPreference(input.agentId))
           .limit(1);
         if (!grant) {
           await fail(
@@ -341,6 +382,63 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
         );
       }
       if (!grant) {
+        const activeTeamGrants = await db
+          .select()
+          .from(connectionGrants)
+          .where(
+            and(
+              eq(connectionGrants.companyId, connection.companyId),
+              eq(connectionGrants.connectionId, connection.id),
+              eq(connectionGrants.kind, "team"),
+              eq(connectionGrants.status, "active"),
+            ),
+          );
+        if (activeTeamGrants.length > 0) {
+          const [agentTeamIds, userTeamIds] = await Promise.all([
+            getActorTeamIds(db, connection.companyId, "agent", input.agentId),
+            actingUserId
+              ? getActorTeamIds(db, connection.companyId, "user", actingUserId)
+              : Promise.resolve([] as string[]),
+          ]);
+          const agentTeamSet = new Set(agentTeamIds);
+          const userTeamSet = new Set(userTeamIds);
+          const matchingTeamGrant = activeTeamGrants.find((candidate) =>
+            candidate.subjectTeamId
+            && agentTeamSet.has(candidate.subjectTeamId)
+            && (!actingUserId || userTeamSet.has(candidate.subjectTeamId)),
+          );
+          if (matchingTeamGrant) {
+            grant = matchingTeamGrant;
+          } else {
+            const [orgGrant] = await db
+              .select({ id: connectionGrants.id })
+              .from(connectionGrants)
+              .where(
+                and(
+                  eq(connectionGrants.companyId, connection.companyId),
+                  eq(connectionGrants.connectionId, connection.id),
+                  eq(connectionGrants.kind, "organization"),
+                  eq(connectionGrants.isDefault, true),
+                  eq(connectionGrants.status, "active"),
+                ),
+              )
+              .limit(1);
+            if (!orgGrant) {
+              await fail(
+                404,
+                "Team connection grant not found",
+                "denied",
+                "team_grant_not_found",
+                {
+                  connection: { uid: connection.uid },
+                  subject,
+                },
+              );
+            }
+          }
+        }
+      }
+      if (!grant) {
         grant = await ensureDefaultOrganizationGrant(connection);
       }
 
@@ -397,21 +495,41 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
               .then((rows) => rows[0] ?? null)
           : null;
         const audience = await db
-          .select({ subjectId: connectionGrantMembers.subjectId })
+          .select({
+            subjectType: connectionGrantMembers.subjectType,
+            subjectId: connectionGrantMembers.subjectId,
+          })
           .from(connectionGrantMembers)
           .where(
             and(
               eq(connectionGrantMembers.companyId, connection.companyId),
               eq(connectionGrantMembers.grantId, grant.id),
-              eq(connectionGrantMembers.subjectType, "user"),
             ),
           );
-        if (
-          (actingUserId !== null && !activeAudienceMember) ||
-          (audience.length > 0 &&
-            (!actingUserId ||
-              !audience.some((member) => member.subjectId === actingUserId)))
-        ) {
+        let audienceAllowed = !(actingUserId !== null && !activeAudienceMember);
+        if (audienceAllowed && audience.length > 0) {
+          const userIds = new Set(audience.filter((m) => m.subjectType === "user").map((m) => m.subjectId));
+          const agentIds = new Set(audience.filter((m) => m.subjectType === "agent").map((m) => m.subjectId));
+          const teamIds = new Set(audience.filter((m) => m.subjectType === "team").map((m) => m.subjectId));
+          const [agentTeamIds, userTeamIds] = teamIds.size > 0
+            ? await Promise.all([
+                getActorTeamIds(db, connection.companyId, "agent", input.agentId),
+                actingUserId
+                  ? getActorTeamIds(db, connection.companyId, "user", actingUserId)
+                  : Promise.resolve([] as string[]),
+              ])
+            : [[], []];
+          const userInAudience = actingUserId !== null && (
+            userIds.has(actingUserId) || userTeamIds.some((id) => teamIds.has(id))
+          );
+          if (agentIds.size > 0 || teamIds.size > 0) {
+            const agentInAudience = agentIds.has(input.agentId) || agentTeamIds.some((id) => teamIds.has(id));
+            audienceAllowed = agentInAudience && (actingUserId === null || userInAudience);
+          } else {
+            audienceAllowed = userInAudience;
+          }
+        }
+        if (!audienceAllowed) {
           await fail(
             403,
             "The acting user is not in this grant's audience",
@@ -652,6 +770,7 @@ export function createConnectionTokenBroker(db: Db, { now, secrets, policySvc, a
             },
             tx,
           );
+          await assertCredentialDestination(tx as unknown as Db, connection);
           const minted = await mintExchangeConnectionToken(
             {
               connection: credentialConnection,

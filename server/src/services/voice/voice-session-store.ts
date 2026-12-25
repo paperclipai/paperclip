@@ -112,7 +112,7 @@ export function voiceSessionStore(db: Db, options: { allowLocalBoard: boolean; n
     const boundary = policy?.trustBoundary;
     if (!call || !line || !endpoint.allowDirectMessages || session.mode !== "inbound_phone" || session.callerId !== `guest:${call.id}` || call.providerSessionId !== session.providerSessionId || call.generation !== context.generation || call.credentialFingerprint !== context.fingerprint || call.toolTokenHash !== session.toolTokenHash || !["guest_intake", "ended"].includes(call.state)
       || !task || task.hiddenAt || task.status === "cancelled" || task.originKind !== "chat_channel" || task.originId !== endpoint.id || task.assigneeAgentId !== session.assignedAgentId || session.assignedAgentId !== endpoint.assignedAgentId
-      || task.sourceTrust?.preset !== LOW_TRUST_REVIEW_PRESET || task.sourceTrust.disposition !== "quarantined" || policy?.trustPreset !== LOW_TRUST_REVIEW_PRESET || boundary?.mode !== LOW_TRUST_REVIEW_PRESET || boundary.companyId !== endpoint.companyId || boundary.rootIssueId !== task.id
+      || task.visibility !== "private" || policy?.trustPreset !== LOW_TRUST_REVIEW_PRESET || boundary?.mode !== LOW_TRUST_REVIEW_PRESET || boundary.companyId !== endpoint.companyId || boundary.rootIssueId !== task.id
       || boundary.issueIds?.length !== 1 || boundary.issueIds[0] !== task.id || boundary.allowedAgentIds?.length !== 1 || boundary.allowedAgentIds[0] !== session.assignedAgentId || boundary.allowedToolClasses?.length !== 0 || boundary.allowedSecretBindingIds?.length !== 0) throw forbidden("The low-trust phone task boundary is no longer available");
     // The line selects environments for future calls. Accepted work keeps its
     // task's saved sandbox, subject to current availability and company scope.
@@ -159,11 +159,15 @@ export function voiceSessionStore(db: Db, options: { allowLocalBoard: boolean; n
     return { ...context, session, conversation, task };
   }
   async function reserve(input: {
-    companyId: string; endpointId: string; caller: VoiceCaller; idempotencyKey: string; requestFingerprint: string; maxDurationSeconds: number; mode?: "browser" | "outbound_phone" | "inbound_phone"; providerSessionId?: string; toolToken?: string;
+    companyId: string; endpointId: string; caller: VoiceCaller; idempotencyKey: string; requestFingerprint: string; maxDurationSeconds: number; mode?: "browser" | "outbound_phone" | "inbound_phone"; providerSessionId?: string; toolToken?: string; webhookBounded?: boolean;
     /** Runs only for a NEW request and in the same transaction as the session. */
     prepareBinding(tx: VoiceTransaction): Promise<{ issueId: string; conversationId: string }>;
   }) {
     return db.transaction(async (tx) => {
+      if (input.webhookBounded) {
+        await tx.execute(sql`set local lock_timeout = '500ms'`);
+        await tx.execute(sql`set local statement_timeout = '2000ms'`);
+      }
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`voice:${input.companyId}:${input.caller.id}:${input.idempotencyKey}`}, 0))`);
       await authorizeCaller(tx, input.companyId, input.caller);
       const previous = await tx.select().from(chatVoiceSessions).where(and(eq(chatVoiceSessions.companyId, input.companyId), eq(chatVoiceSessions.callerId, input.caller.id), eq(chatVoiceSessions.idempotencyKey, input.idempotencyKey))).then((rows) => rows[0]);
@@ -359,6 +363,8 @@ export function voiceSessionStore(db: Db, options: { allowLocalBoard: boolean; n
     accept(tx: VoiceTransaction, context: Awaited<ReturnType<typeof authorizeSession>>, text: string, providerToolCallId: string): Promise<string>;
   }) {
     return db.transaction(async (tx) => {
+      await tx.execute(sql`set local lock_timeout = '500ms'`);
+      await tx.execute(sql`set local statement_timeout = '2000ms'`);
       const context = await authorizeSession(tx, input.companyId, input.sessionId), { session } = context;
       if (session.endpointId !== input.endpointId || session.providerSessionId !== input.envelope.session_id || !timingSafeEqual(Buffer.from(session.toolTokenHash, "hex"), Buffer.from(voiceTokenHash(input.token), "hex"))) throw forbidden("Voice tool scope does not match this session");
       if (session.state === "connecting") {

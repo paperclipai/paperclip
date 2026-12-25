@@ -1,3 +1,4 @@
+import type { ChatPublicationPreparationWait } from "./preparation.js";
 import { notifyChatResponseAvailability } from "../../chat-response-availability.js";
 import { notifyChatEndpointConfiguration } from "../configuration-work-notifications.js";
 import { notifyChatConnectionHealth } from "../connection-health-notifications.js";
@@ -41,6 +42,7 @@ import { safeChatTaskUrl } from "../../chat-task-url.js";
 import { classifyChatPublicationError } from "../../chat-publication-errors.js";
 
 import { ATTACHMENT_FAILURE_NOTICE_PREFIX, definiteAttachmentProviderRejection, attachmentFailureKind } from "./policy.js";
+import { abortTelegramPublicationDraftAttempt } from "../telegram/publication-drafts.js";
 type PublicationFailuresOptions = {
   FailedChatRetryPublicationReadError: ReturnType<typeof createChatFailedRunRetry>["FailedChatRetryPublicationReadError"];
   MAX_ERROR_TEXT: number;
@@ -58,14 +60,19 @@ export function createChatPublicationFailures(db: Db, options: PublicationFailur
     providerAccepted = false,
     runtimeContext?: LifecycleRuntimeFence | null,
     credentialLease?: CredentialMutationLeaseGuard,
+    providerInvocation: "possible" | "not_started" = "possible",
+    preparationWait?: ChatPublicationPreparationWait,
   ): Promise<boolean> {
     const attempts = publication.attempts + 1;
+    const waitingBeforeSend = !providerAccepted && providerInvocation === "not_started" && preparationWait?.kind === "wait";
     const disposition = providerAccepted
       ? {
           kind: "delivery_unknown" as const,
           reason:
             "Provider accepted the publication, but Paperclip could not confirm its durable result",
         }
+      : waitingBeforeSend && preparationWait
+        ? { kind: "retry" as const, retryAfterMs: preparationWait.retryAfterMs, reason: preparationWait.reason }
       : error instanceof NativeChatReviewPresentationContentionError
         ? { kind: "retry" as const, retryAfterMs: 250, reason: error.message }
         : error instanceof FailedChatRetryPublicationReadError
@@ -88,7 +95,7 @@ export function createChatPublicationFailures(db: Db, options: PublicationFailur
                   ),
                   reason: error.message,
                 }
-              : classifyChatPublicationError(error, attempts);
+              : classifyChatPublicationError(error, attempts, providerInvocation);
     const failure = redactSensitiveText(disposition.reason).slice(
       0,
       MAX_ERROR_TEXT,
@@ -100,6 +107,7 @@ export function createChatPublicationFailures(db: Db, options: PublicationFailur
     const terminalRetry =
       disposition.kind === "retry" &&
       disposition.providerRateLimit !== true &&
+      !waitingBeforeSend &&
       attempts >= 5;
     const attachmentFailure = attachmentFailureKind(publication.payload);
     const attachmentFailureRuntimeContext =
@@ -111,8 +119,40 @@ export function createChatPublicationFailures(db: Db, options: PublicationFailur
         ? runtimeContext
         : null;
     let invalidateCurrentRuntime = false;
+    let effectiveWaitRetryMs: number | undefined =
+      waitingBeforeSend && disposition.kind === "retry"
+        ? disposition.retryAfterMs
+        : undefined;
     const finalized = await db.transaction(async (tx) => {
       await credentialLease?.assertOwned(tx);
+      let waitRetryMs: number | null =
+        disposition.kind === "retry" && !terminalRetry
+          ? disposition.retryAfterMs
+          : null;
+      if (waitingBeforeSend && preparationWait?.stillWaiting && waitRetryMs !== null) {
+        const scheduledWaitRetryMs = waitRetryMs;
+        try {
+          const stillWaiting = await tx.transaction((savepoint) =>
+            preparationWait.stillWaiting!(savepoint),
+          );
+          if (!stillWaiting) waitRetryMs = null;
+        } catch (waitCheckError) {
+          logger.debug(
+            {
+              endpointId: publication.endpointId,
+              publicationId: publication.id,
+              error: redactSensitiveText(
+                waitCheckError instanceof Error
+                  ? waitCheckError.message
+                  : String(waitCheckError),
+              ).slice(0, MAX_ERROR_TEXT),
+            },
+            "chat publication wait recheck skipped",
+          );
+          waitRetryMs = Math.min(scheduledWaitRetryMs, 2_000);
+        }
+      }
+      effectiveWaitRetryMs = waitRetryMs ?? 0;
       const state =
         disposition.kind === "retry" && !terminalRetry
           ? "retry"
@@ -127,10 +167,9 @@ export function createChatPublicationFailures(db: Db, options: PublicationFailur
         .update(chatPublications)
         .set({
           state,
+          ...(waitingBeforeSend ? { attempts: publication.attempts } : {}),
           nextAttemptAt:
-            disposition.kind === "retry" && !terminalRetry
-              ? new Date(Date.now() + disposition.retryAfterMs)
-              : null,
+            waitRetryMs !== null ? new Date(Date.now() + waitRetryMs) : null,
           redactedError: failure,
           updatedAt: new Date(),
         })
@@ -161,7 +200,7 @@ export function createChatPublicationFailures(db: Db, options: PublicationFailur
                   : state === "cancelled"
                     ? "task_control_destination_unavailable"
                     : "task_control_transport_failed",
-              attempts,
+              attempts: waitingBeforeSend ? publication.attempts : attempts,
               retryable: state === "retry",
             },
             updatedAt: new Date(),
@@ -177,6 +216,15 @@ export function createChatPublicationFailures(db: Db, options: PublicationFailur
               sql`(${chatActions.result}->>'attempts')::int = ${attempts}`,
             ),
           );
+      }
+      if (state !== "delivery_unknown") {
+        await abortTelegramPublicationDraftAttempt(tx, {
+          companyId: publication.companyId,
+          endpointId: publication.endpointId,
+          publicationId: publication.id,
+          attempts,
+          publicationState: state,
+        });
       }
 
       const currentEndpoint =
@@ -316,15 +364,34 @@ export function createChatPublicationFailures(db: Db, options: PublicationFailur
       await invalidateRuntime(publication.endpointId).catch(() => undefined);
     }
     if (finalized) {
-      logger.warn(
-        {
-          endpointId: publication.endpointId,
-          publicationId: publication.id,
-          error: failure,
-          disposition: disposition.kind,
-        },
-        "chat publication failed",
-      );
+      if (waitingBeforeSend) {
+        logger.debug(
+          {
+            endpointId: publication.endpointId,
+            publicationId: publication.id,
+            reason: failure,
+            retryAfterMs: effectiveWaitRetryMs,
+          },
+          "chat publication waiting before send",
+        );
+      } else {
+        logger.warn(
+          {
+            endpointId: publication.endpointId,
+            publicationId: publication.id,
+            error: failure,
+            disposition: disposition.kind,
+            ...(providerAccepted
+              ? {
+                  cause: redactSensitiveText(
+                    error instanceof Error ? error.message : String(error),
+                  ).slice(0, MAX_ERROR_TEXT),
+                }
+              : {}),
+          },
+          "chat publication failed",
+        );
+      }
     }
     return finalized;
   }

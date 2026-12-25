@@ -1,0 +1,101 @@
+{
+  "schemaVersion": 1,
+  "slug": "coingecko",
+  "name": "CoinGecko",
+  "description": "Look up live cryptocurrency prices, market caps, trending coins, and global market data via CoinGecko's v3 REST API.",
+  "categories": [
+    "analytics",
+    "data"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/coingecko.svg"
+  },
+  "urlPatterns": [
+    "https://api.coingecko.com/api/v3*"
+  ],
+  "docsUrl": "https://docs.coingecko.com/reference/introduction",
+  "methods": [
+    {
+      "key": "rest-public",
+      "transport": "rest_api",
+      "auth": "none",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "One-click access to CoinGecko's public v3 market data API with no API key required.",
+      "defaults": {
+        "serverUrl": "https://api.coingecko.com/api/v3"
+      },
+      "guidanceMd": "Connect directly to CoinGecko's public v3 REST API (`https://api.coingecko.com/api/v3`). No credentials are required; rate limits follow CoinGecko's public tier.",
+      "riskTier": "S1",
+      "label": "Connect public CoinGecko API",
+      "consoleLinks": {
+        "docs": "https://docs.coingecko.com/reference/introduction"
+      },
+      "warnings": [
+        "All CoinGecko actions are read-only and start Allowed."
+      ]
+    },
+    {
+      "key": "rest-api-key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Use a CoinGecko Demo API key (`x-cg-demo-api-key`) for higher rate limits.",
+      "defaults": {
+        "serverUrl": "https://api.coingecko.com/api/v3"
+      },
+      "guidanceMd": "Paste a CoinGecko Demo API key from the CoinGecko Developer Dashboard. Paperclip sends it in the `x-cg-demo-api-key` header against `https://api.coingecko.com/api/v3`.",
+      "riskTier": "S1",
+      "label": "Use a CoinGecko Demo API key",
+      "credentialFields": [
+        {
+          "key": "api_key",
+          "label": "CoinGecko Demo API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "CG-...",
+          "secret": true,
+          "helperMd": "CoinGecko Demo API key for higher read-only rate limits on https://api.coingecko.com/api/v3."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "x-cg-demo-api-key",
+        "prefix": null
+      },
+      "consoleLinks": {
+        "keys": "https://www.coingecko.com/en/developers/dashboard",
+        "docs": "https://docs.coingecko.com/reference/introduction"
+      },
+      "warnings": [
+        "All CoinGecko actions are read-only and start Allowed."
+      ]
+    }
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "coingecko_get_coin",
+      "coingecko_get_coin_markets",
+      "coingecko_get_global",
+      "coingecko_get_simple_price",
+      "coingecko_get_trending",
+      "coingecko_ping",
+      "coingecko_search"
+    ],
+    "write": [],
+    "destructive": []
+  },
+  "agentInstructions": {
+    "id": "coingecko-default-v1",
+    "version": 1,
+    "title": "CoinGecko operational guidance",
+    "text": "## CoinGecko connector guidance\n\n- **Resolve exact CoinGecko IDs first**: CoinGecko uses lowercase slug IDs (e.g., `bitcoin`, `ethereum`, `solana`), not ticker symbols. Call `coingecko_search` when unsure of a coin's ID.\n- **Prefer lightweight endpoints**: Use `coingecko_get_simple_price` for quick spot prices and `coingecko_get_coin_markets` for ranked market tables before calling `coingecko_get_coin`.\n- **Respect rate limits**: Batch up to 50 coin IDs into a single `coingecko_get_simple_price` or `coingecko_get_coin_markets` request instead of looping one coin at a time."
+  }
+}

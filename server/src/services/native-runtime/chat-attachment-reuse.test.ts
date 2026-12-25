@@ -29,7 +29,7 @@ import {
   toolApplications,
   toolConnections,
 } from "@paperclipai/db";
-import { createDatabaseResponseCapture, installDatabaseResponseCapture } from "@paperclipai/db/response-capture";
+import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "../../__tests__/helpers/full-database-response-capture.js";
 
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
@@ -39,6 +39,8 @@ import { issueService } from "../issues.js";
 import { mergeHeartbeatRunResultJson } from "../heartbeat-run-summary.js";
 import {
   authorizeChatConversationForBoundRun,
+  isBoundChatAuthorizationDenial,
+  isChatAttachmentPreDispatchDenial,
   prepareReusedChatAttachment,
   resolveExternalChatResponseWaitAuthorization,
   type ChatAttachmentReuseSource,
@@ -47,6 +49,14 @@ import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.
 import { validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
 
 describe("native same-conversation chat attachment reuse", () => {
+  it("classifies only known pre-dispatch attachment denial codes", () => {
+    expect(isChatAttachmentPreDispatchDenial(new Error("paperclip_runner_chat_attachment_binding_denied"))).toBe(true);
+    expect(isChatAttachmentPreDispatchDenial(new Error("paperclip_runner_chat_attachment_source_denied"))).toBe(true);
+    expect(isChatAttachmentPreDispatchDenial(new Error("paperclip_runner_chat_attachment_read_not_authorized"))).toBe(true);
+    expect(isBoundChatAuthorizationDenial(new Error("paperclip_runner_chat_attachment_source_denied"))).toBe(false);
+    expect(isChatAttachmentPreDispatchDenial(new Error("paperclip_runner_tool_binding_not_authorized"))).toBe(false);
+    expect(isChatAttachmentPreDispatchDenial(new Error("paperclip_runner_chat_attachment_read_scope_closed"))).toBe(false);
+  });
   let temporary: Awaited<
     ReturnType<typeof startEmbeddedPostgresTestDatabase>
   > | null = null;
@@ -322,7 +332,7 @@ describe("native same-conversation chat attachment reuse", () => {
     const deliveries = await db.select().from(chatDeliveries).where(eq(chatDeliveries.endpointId, endpointId));
     const bulk = randomBytes(64 * 1024).toString("base64");
     const events: Array<Record<string, unknown>> = [];
-    let capture: ReturnType<typeof createDatabaseResponseCapture> | undefined;
+    let capture: ReturnType<typeof createFullDatabaseResponseCapture> | undefined;
     try {
       await db.update(chatEndpoints).set({ communicationInstructions: bulk,
         setup: { ...endpoint.setup, unusedContent: bulk } as typeof endpoint.setup,
@@ -335,7 +345,7 @@ describe("native same-conversation chat attachment reuse", () => {
           .where(eq(chatDeliveries.id, delivery.id));
       }
       const now = Date.now();
-      capture = createDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
+      capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
       installDatabaseResponseCapture(db, { chatMessageLinks, chatDeliveries, chatConversations, chatEndpoints,
         chatEndpointResources, chatExternalPrincipals, chatIdentityLinks, companyMemberships }, capture);
       for (const lockMode of ["read", "blocking", "nonblocking"] as const) {
@@ -564,6 +574,9 @@ describe("native same-conversation chat attachment reuse", () => {
     });
     const preparedId = (first as { prepared: { attachmentId: string } })
       .prepared.attachmentId;
+    const [preparationComment] = await db.select().from(issueComments)
+      .where(eq(issueComments.id, (first as { prepared: { commentId: string } }).prepared.commentId));
+    expect(preparationComment.metadata).toMatchObject({ attachmentPreparation: { attachmentId: preparedId } });
     const attachments = await db
       .select({
         id: issueAttachments.id,

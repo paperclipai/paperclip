@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import type { ReactNode } from "react";
 import { Clock, Pencil, ShieldCheck } from "lucide-react";
 import type { ToolRiskLevel } from "@paperclipai/shared";
@@ -7,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { EnforcementBanner } from "@/components/EnforcementBanner";
 import { CapabilityBadges, DecisionBadge, RiskBadge } from "@/pages/tools/shared";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 /**
  * Action approval card (PAP-10787 / PAP-10778, surfaces 11/12/99).
@@ -133,10 +135,10 @@ function initials(name: string): string {
 function bindingRows(binding: ActionCardBinding, isStale: boolean): BindingRow[] {
   const catalogValue = isStale && binding.previousCatalogSha256 ? (
     <span className="inline-flex flex-wrap items-center gap-1.5">
-      <span className="text-muted-foreground line-through decoration-amber-500" title="Previous catalog hash">
+      <span className={`text-muted-foreground line-through ${uiStyle("decoration-amber-500", "decoration-warning/30")}`} title="Previous catalog hash">
         {shortSha(binding.previousCatalogSha256)}
       </span>
-      <span className="text-amber-600 dark:text-amber-400" title="Current catalog hash">
+      <span className={uiStyle("text-amber-600 dark:text-amber-400", "text-warning")} title="Current catalog hash">
         {shortSha(binding.catalogSha256)}
       </span>
     </span>
@@ -160,7 +162,7 @@ function bindingRows(binding: ActionCardBinding, isStale: boolean): BindingRow[]
       label: "Payload",
       value: (
         <span className="inline-flex items-center gap-1.5">
-          <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+          <ShieldCheck className={uiStyle("h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400", "h-3.5 w-3.5 shrink-0 text-success")} />
           <span>{shortSha(binding.payloadSha256)}</span>
           <span className="font-sans text-(length:--text-micro) uppercase tracking-normal text-muted-foreground">signed</span>
         </span>
@@ -222,7 +224,7 @@ export function ActionCard({
     <Card
       className={cn(
         "gap-0 py-0",
-        isStale && "border-amber-500/50 dark:border-amber-500/40",
+        isStale && uiStyle("border-amber-500/50 dark:border-amber-500/40", "border-warning/30"),
         className,
       )}
       data-variant={variant}
@@ -267,7 +269,7 @@ export function ActionCard({
         {/* JSON input */}
         <div className="space-y-1">
           <p className="text-xs font-medium uppercase tracking-normal text-muted-foreground">Input</p>
-          <pre className="overflow-x-auto rounded-md border border-border bg-muted/40 p-3 font-mono text-xs leading-relaxed text-foreground">
+          <pre className={cn("overflow-x-auto rounded-md border border-border bg-muted/40 p-3 font-mono text-xs leading-relaxed text-foreground", ANALYTICS_MASK_CLASS)}>
             {json}
           </pre>
         </div>
@@ -275,7 +277,7 @@ export function ActionCard({
         {/* Why I'm asking */}
         <div className="space-y-1">
           <p className="text-xs font-medium uppercase tracking-normal text-muted-foreground">Why I&apos;m asking</p>
-          <p className="text-sm text-muted-foreground">
+          <p className={cn("text-sm text-muted-foreground", ANALYTICS_MASK_CLASS)}>
             {reason}
             {policyNumber != null ? (
               <>

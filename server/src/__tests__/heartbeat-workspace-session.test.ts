@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { execFile as execFileCallback } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -7,6 +8,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { agents } from "@paperclipai/db";
 import { sessionCodec as codexSessionCodec } from "@paperclipai/adapter-codex-local/server";
 import { resolveDefaultAgentWorkspaceDir } from "../home-paths.js";
+import { assertLowTrustExecutionTarget } from "../services/low-trust-runtime-containment.js";
 import {
   applyPersistedExecutionWorkspaceConfig,
   assertGitSensitiveAdapterWorkspaceValid,
@@ -64,6 +66,8 @@ function buildResolvedWorkspace(overrides: Partial<ResolvedWorkspaceForRun> = {}
     warnings: [],
     baseCwdFallback: false,
     materializationFailures: [],
+    additionalWorkspaces: [],
+    referencedProjectFailures: [],
     ...overrides,
   };
 }
@@ -96,6 +100,7 @@ function buildWorkspaceValidationInput(
       worktreePath: null,
       warnings: [],
       created: false,
+      branchCreatedByRuntime: false,
       baseRefSha: null,
     },
     persistedExecutionWorkspace: {
@@ -104,15 +109,16 @@ function buildWorkspaceValidationInput(
       projectId: "project-1",
       projectWorkspaceId: "workspace-1",
       sourceIssueId: "issue-1",
-      mode: "project_workspace",
+      mode: "shared_workspace",
       strategyType: "project_primary",
       name: "Primary workspace",
       status: "active",
+      deliveryState: "unknown",
       cwd: "/tmp/project",
       repoUrl: null,
       baseRef: null,
       branchName: null,
-      providerType: "local_path",
+      providerType: "local_fs",
       providerRef: null,
       derivedFromExecutionWorkspaceId: null,
       lastUsedAt: new Date("2026-06-06T00:00:00.000Z"),
@@ -234,17 +240,18 @@ function standardTrustResolution(): TrustPresetResolution {
   };
 }
 
-function buildIssueAncestryDb(rows: Array<{ id: string; companyId: string; parentId: string | null }>) {
-  const queue = [...rows];
+function buildIssueAncestryDb(
+  rows: Array<{ id: string; companyId: string; parentId: string | null }>,
+  rootIssueId = "issue-1",
+) {
+  // Answers the single recursive ancestry query: walk from the first row.
+  const byId = new Map(rows.map((row) => [row.id, row]));
   return {
-    select: () => ({
-      from: () => ({
-        where: () => {
-          const row = queue.shift();
-          return Promise.resolve(row ? [row] : []);
-        },
-      }),
-    }),
+    execute: async () => {
+      let cursor: (typeof rows)[number] | undefined = rows[0];
+      while (cursor && cursor.id !== rootIssueId) cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
+      return [{ is_descendant: Boolean(cursor) }];
+    },
   };
 }
 
@@ -296,7 +303,7 @@ describe("assertGitSensitiveAdapterWorkspaceValid", () => {
       buildWorkspaceValidationInput({
         executionWorkspace: {
           ...input.executionWorkspace,
-          cwd: null,
+          cwd: "",
         },
       }),
       "missing_effective_cwd",
@@ -439,8 +446,38 @@ describe("assertGitSensitiveAdapterWorkspaceValid", () => {
         },
       }),
       "missing_git_metadata",
-      "has no .git metadata",
+      "is not inside a git worktree",
     );
+  });
+
+  it("accepts a workspace-linked issue when adapter cwd is a subdirectory inside a git worktree", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-git-parent-"));
+    try {
+      const cwd = path.join(root, "nested", "project");
+      await fs.mkdir(cwd, { recursive: true });
+      await execFile("git", ["init"], { cwd: root });
+
+      const input = buildWorkspaceValidationInput();
+
+      await expect(
+        assertGitSensitiveAdapterWorkspaceValid(
+          buildWorkspaceValidationInput({
+            resolvedWorkspace: buildResolvedWorkspace({ cwd }),
+            executionWorkspace: {
+              ...input.executionWorkspace,
+              baseCwd: cwd,
+              cwd,
+            },
+            persistedExecutionWorkspace: {
+              ...input.persistedExecutionWorkspace!,
+              cwd,
+            },
+          }),
+        ),
+      ).resolves.toBeUndefined();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 
   it("does not apply the git-sensitive workspace guard to non-local execution targets", async () => {
@@ -1086,7 +1123,7 @@ describe("requiresPushCapabilityPreflight", () => {
 });
 
 describe("stripHostWorkspaceProvision", () => {
-  it.each(["sandbox", "ssh"])("removes nested and top-level runtime commands immutably for %s", selectedEnvironmentDriver => {
+  it("removes nested and top-level runtime commands immutably", () => {
     const config = { runtimeProvisionCommand: "top-level", workspaceStrategy: { type: "git_worktree", provisionCommand: "host", runtimeProvisionCommand: "nested" } };
     const original = structuredClone(config);
     expect(stripHostWorkspaceProvision({ config, skipHostProvision: true }))
@@ -1189,6 +1226,70 @@ describe("preflightLowTrustWorkspaceIsolation", () => {
       },
       resolveSelectedEnvironmentDriver: async () => "sandbox",
     })).resolves.toBe("sandbox");
+  });
+
+  it("allows plugin-backed (Paperclip Computer) low-trust runs for paperclip_runner while rejecting non-runner adapters and ssh hosts", async () => {
+    await expect(preflightLowTrustWorkspaceIsolation({
+      trustPreset: lowTrustResolution(),
+      isolatedWorkspacesEnabled: true,
+      effectiveExecutionWorkspaceMode: "isolated_workspace",
+      adapterType: "paperclip_runner",
+      issue: {
+        companyId: "company-1",
+        id: "issue-1",
+        projectId: "project-1",
+      },
+      resolveSelectedEnvironmentDriver: async () => "plugin",
+    })).resolves.toBe("plugin");
+
+    await expect(preflightLowTrustWorkspaceIsolation({
+      trustPreset: lowTrustResolution(),
+      isolatedWorkspacesEnabled: true,
+      effectiveExecutionWorkspaceMode: "isolated_workspace",
+      adapterType: "claude_local",
+      issue: {
+        companyId: "company-1",
+        id: "issue-1",
+        projectId: "project-1",
+      },
+      resolveSelectedEnvironmentDriver: async () => "plugin",
+    })).rejects.toMatchObject({
+      status: 422,
+      details: expect.objectContaining({
+        code: "low_trust_requires_sandbox_environment",
+      }),
+    });
+
+    await expect(preflightLowTrustWorkspaceIsolation({
+      trustPreset: lowTrustResolution(),
+      isolatedWorkspacesEnabled: true,
+      effectiveExecutionWorkspaceMode: "isolated_workspace",
+      adapterType: "paperclip_runner",
+      issue: {
+        companyId: "company-1",
+        id: "issue-1",
+        projectId: "project-1",
+      },
+      resolveSelectedEnvironmentDriver: async () => "ssh",
+    })).rejects.toMatchObject({
+      status: 422,
+      details: expect.objectContaining({
+        code: "low_trust_requires_sandbox_environment",
+      }),
+    });
+
+    expect(() => assertLowTrustExecutionTarget({
+      resolution: lowTrustResolution(),
+      executionTarget: { kind: "remote", transport: "sandbox" },
+    })).not.toThrow();
+    expect(() => assertLowTrustExecutionTarget({
+      resolution: lowTrustResolution(),
+      executionTarget: null,
+    })).toThrow("isolated remote sandbox execution target");
+    expect(() => assertLowTrustExecutionTarget({
+      resolution: lowTrustResolution(),
+      executionTarget: { kind: "local" },
+    })).toThrow("isolated remote sandbox execution target");
   });
 
   it("allows child issues inside a rootIssueId low-trust boundary during workspace preflight", async () => {
@@ -1404,8 +1505,8 @@ describe("mergeExecutionWorkspaceMetadataForPersistence", () => {
       baseRefSha: null,
     });
 
-    expect(metadata.createdByRuntime).toBe(false);
-    expect(metadata.gitBranchOwnershipVersion).toBe(1);
+    expect(metadata?.createdByRuntime).toBe(false);
+    expect(metadata?.gitBranchOwnershipVersion).toBe(1);
   });
 
   it("does not downgrade recorded runtime ownership after worktree reuse", () => {
@@ -1425,8 +1526,8 @@ describe("mergeExecutionWorkspaceMetadataForPersistence", () => {
       baseRefSha: null,
     });
 
-    expect(metadata.createdByRuntime).toBe(true);
-    expect(metadata.gitBranchOwnershipVersion).toBe(1);
+    expect(metadata?.createdByRuntime).toBe(true);
+    expect(metadata?.gitBranchOwnershipVersion).toBe(1);
   });
 
   it("merges config snapshot for newly realized workspaces", () => {
@@ -1708,6 +1809,62 @@ describe("effective run execution workspace config freshness", () => {
     expect(decision.changedCategories).toContain(category);
   });
 
+  describe("provider-owned storage", () => {
+    const pluginEnvironment = (template: string) => ({
+      selectedEnvironmentId: "environment-1",
+      driver: "plugin",
+      config: { pluginKey: "example.sandbox", driverKey: "tasks", driverConfig: { template } },
+    });
+
+    it("records environment drift as a refresh that persists the new fingerprint", () => {
+      const base = buildWorkspaceConfigMetadata({ environment: pluginEnvironment("template-a") });
+      const next = buildWorkspaceConfigMetadata({ environment: pluginEnvironment("template-b") });
+
+      const decision = resolveExecutionWorkspaceConfigFreshness({
+        hasExistingWorkspace: true,
+        existingWorkspaceMetadata: persistedWorkspaceConfigFingerprint(base),
+        nextMetadata: next,
+        providerOwnedStorage: true,
+      });
+      const policy = resolveExecutionWorkspaceReuseProvisioningPolicy({
+        requestedShouldReuseExisting: true,
+        workspaceConfigFreshness: decision,
+      });
+
+      expect(decision).toMatchObject({ action: "refresh", shouldReuseExisting: true, changedCategories: ["environment"] });
+      expect(policy).toMatchObject({ shouldRestoreExistingWorkspace: true, shouldPersistLatestWorkspaceConfigMetadata: true });
+    });
+
+    it("still replaces on environment drift when Core owns the workspace", () => {
+      const decision = resolveExecutionWorkspaceConfigFreshness({
+        hasExistingWorkspace: true,
+        existingWorkspaceMetadata: persistedWorkspaceConfigFingerprint(
+          buildWorkspaceConfigMetadata({ environment: pluginEnvironment("template-a") }),
+        ),
+        nextMetadata: buildWorkspaceConfigMetadata({ environment: pluginEnvironment("template-b") }),
+      });
+
+      expect(decision.action).toBe("replace");
+    });
+
+    it("still replaces when another replacement-class category drifts alongside the environment", () => {
+      const decision = resolveExecutionWorkspaceConfigFreshness({
+        hasExistingWorkspace: true,
+        existingWorkspaceMetadata: persistedWorkspaceConfigFingerprint(
+          buildWorkspaceConfigMetadata({ environment: pluginEnvironment("template-a") }),
+        ),
+        nextMetadata: buildWorkspaceConfigMetadata({
+          environment: pluginEnvironment("template-b"),
+          repoRef: "origin/release",
+        }),
+        providerOwnedStorage: true,
+      });
+
+      expect(decision.action).toBe("replace");
+      expect(decision.changedCategories).toEqual(expect.arrayContaining(["environment", "repo"]));
+    });
+  });
+
   it("keeps replacement-class drift visible when explicit reuse restores the old workspace", () => {
     const base = buildWorkspaceConfigMetadata();
     const next = buildWorkspaceConfigMetadata({
@@ -1802,6 +1959,21 @@ describe("effective run execution workspace config freshness", () => {
       realizeWorkspace,
     })).rejects.toThrow(/restore command failed/);
     expect(realizeWorkspace).not.toHaveBeenCalled();
+
+    const originalError = Object.assign(new Error("Repository visibility is unavailable"), { status: 422, details: { code: "github_auth_required" } });
+    const caught = await provisionExecutionWorkspaceForFreshnessDecision({
+      requestedShouldReuseExisting: true,
+      existingExecutionWorkspaceId: "workspace-old",
+      issueRef: { id: "issue-1", identifier: "TEST-42" },
+      runId: "run-1",
+      workspaceConfigFreshness: decision,
+      restoreExistingWorkspace: async () => {
+        throw originalError;
+      },
+      realizeWorkspace,
+    }).catch((err: unknown) => err);
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).cause).toBe(originalError);
   });
 
   it.each([
@@ -1975,6 +2147,22 @@ describe("effective run execution workspace config freshness", () => {
     expect(serialized).toContain("runtime services");
     expect(serialized).not.toContain("pnpm dev");
     expect(serialized).not.toContain("0.0.0.0");
+  });
+
+  it("reports actual reuse when freshness policy requested replacement", () => {
+    const decision = resolveExecutionWorkspaceConfigFreshness({
+      hasExistingWorkspace: true,
+      existingWorkspaceMetadata: {},
+      nextMetadata: buildWorkspaceConfigMetadata(),
+    });
+    const operation = buildWorkspaceConfigFreshnessOperation({
+      decision, hasExistingWorkspace: true, reuseRequested: true,
+      workspaceReused: true, configSnapshotRefreshed: true,
+      previousWorkspaceId: "same", activeWorkspaceId: "same",
+    });
+    expect(operation?.metadata.action).toBe("replace");
+    expect(operation?.system).toContain("reused execution workspace");
+    expect(operation?.system).not.toContain("replaced execution workspace");
   });
 
   it("does not record a freshness operation when an unchanged workspace is simply reused", () => {
@@ -2703,6 +2891,53 @@ describe("effective run session config freshness", () => {
     expect(next.fingerprints.sessionFingerprint.canonicalJson).not.toContain("Version two instructions");
   });
 
+  it("retains a session across relocated durable instruction and versioned skill caches", async () => {
+    const metadata = (home: string, contentHash = "sha256:entry-v1", versionId = "skill-version-1") => {
+      const runtimeSkills = [{ key: "paperclip", runtimeName: "paperclip", versionId,
+        currentVersionId: versionId, source: `${home}/packages/skill`, sourceStatus: "available" }];
+      return buildSessionConfigMetadata({
+        adapterType: "paperclip_runner",
+        effectiveAdapterConfig: { model: "gpt-5.4-mini", instructionsBundleMode: "managed",
+          instructionsRootPath: `${home}/instructions`, instructionsFilePath: `${home}/instructions/AGENTS.md`,
+          instructionsEntryFile: "AGENTS.md", paperclipRuntimeSkills: runtimeSkills },
+        managedInstructions: { entryFile: "AGENTS.md", contentHash },
+        runtimeSkills,
+      });
+    };
+    const before = await metadata("/retired-controller");
+    const after = await metadata("/replacement-controller");
+    const freshness = (next: SessionConfigMetadata) => resolveTaskSessionConfigFreshness({
+      hasTaskSession: true, configuredModel: "gpt-5.4-mini",
+      taskSessionParams: sessionParamsWithConfigMetadata(before), configMetadata: next,
+    });
+    expect(freshness(after).reset).toBe(false);
+    expect(after.fingerprints.sessionFingerprint.canonicalJson).not.toContain("/replacement-controller");
+    expect(freshness(await metadata("/replacement-controller", "sha256:entry-v2")).changedCategories).toContain("instructions");
+    expect(freshness(await metadata("/replacement-controller", "sha256:entry-v1", "skill-version-2")).changedCategories).toContain("runtimeSkills");
+  });
+
+  it("retains a legacy managed-instruction session after verified import removes the old home", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "legacy-instruction-session-"));
+    const body = "Preserve this exact agent identity and instructions.\n";
+    await fs.writeFile(path.join(root, "AGENTS.md"), body);
+    const config = { model: "gpt-5.4-mini", instructionsBundleMode: "managed", instructionsRootPath: root,
+      instructionsFilePath: path.join(root, "AGENTS.md"), instructionsEntryFile: "AGENTS.md" };
+    const before = await buildSessionConfigMetadata({ adapterType: "paperclip_runner", effectiveAdapterConfig: config });
+    await fs.rm(root, { recursive: true });
+    const managedInstructions = { entryFile: "AGENTS.md", contentHash: "sha256:" + createHash("sha256").update(body).digest("hex") };
+    const metadata = (contentHash = managedInstructions.contentHash, model = config.model, retainManagedInstructionPaths = false) =>
+      buildSessionConfigMetadata({ adapterType: "paperclip_runner", effectiveAdapterConfig: { ...config, model },
+        managedInstructions: { ...managedInstructions, contentHash }, retainManagedInstructionPaths });
+    const after = await metadata();
+    const decide = (current: SessionConfigMetadata, compatible: SessionConfigMetadata[] = []) => resolveTaskSessionConfigFreshness({
+      hasTaskSession: true, configuredModel: config.model, taskSessionParams: sessionParamsWithConfigMetadata(before),
+      configMetadata: current, compatibleConfigMetadata: compatible });
+    expect(decide(after)).toMatchObject({ reset: true, changedCategories: ["adapterConfig"] });
+    expect(decide(after, [await metadata(undefined, undefined, true)]).reset).toBe(false);
+    expect(decide(await metadata("sha256:changed"), [await metadata("sha256:changed", undefined, true)]).reset).toBe(true);
+    expect(decide(await metadata(undefined, "different-model"), [await metadata(undefined, "different-model", true)]).reset).toBe(true);
+  });
+
   it("does not read unbounded legacy instructions paths for config fingerprints", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-session-fingerprint-"));
     const instructionsPath = path.join(root, "AGENTS.md");
@@ -3333,6 +3568,23 @@ describe("isWorkspaceSyncConflictFailure", () => {
     expect(isWorkspaceSyncConflictFailure("no Codex credentials provisioned for managed home")).toBe(false);
     expect(isWorkspaceSyncConflictFailure(null)).toBe(false);
     expect(isWorkspaceSyncConflictFailure("")).toBe(false);
+  });
+});
+
+describe("native lifecycle default and saved task sessions", () => {
+  const native = (lifecycle: Record<string, unknown>) => buildSessionConfigMetadata({
+    adapterType: "paperclip_runner",
+    effectiveAdapterConfig: { provider: "codex", model: "gpt-6.1-sol", codexPermissionMode: "never", ...lifecycle },
+  });
+
+  it("keeps a session saved before migration 0443 cleared the stored per_turn default", async () => {
+    // Before the migration the agent stored per_turn; afterwards it stores nothing.
+    expect((await native({})).fingerprint).toBe((await native({ lifecycleMode: "per_turn" })).fingerprint);
+  });
+
+  it("still starts a new session for an explicit change to warm", async () => {
+    expect((await native({ lifecycleMode: "warm", idleTimeoutMs: 300_000 })).fingerprint)
+      .not.toBe((await native({ lifecycleMode: "per_turn" })).fingerprint);
   });
 });
 

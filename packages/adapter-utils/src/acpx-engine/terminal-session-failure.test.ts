@@ -6,6 +6,8 @@ describe("terminal session failure diagnostics", () => {
     "API Error: 400 tools.17.custom.name: String should have at most 128 characters",
     "tools[0].input_schema: invalid schema",
     "Invalid schema for function 'read-file': unsupported type",
+    "INVALID_ARGUMENT (code 400): GenerateContentRequest.tools[0].function_declarations[16].parameters.properties[blocks].items: missing field.",
+    "GenerateContentRequest.tools[0].function_declarations[16].parameters.properties[ops].items: missing field.",
   ])("rejects unchanged tool definitions: %s", (details) => {
     const failure = { category: "service", details };
     expect(classifyToolDefinitionFailure(failure)).toEqual({
@@ -87,12 +89,25 @@ describe("terminal session failure diagnostics", () => {
     );
   });
 
-  it("redacts unknown inherited launch values while preserving public process context", () => {
+  it("keeps opaque inherited values private while preserving public process settings", () => {
     const diagnostic = sanitizeTerminalSessionFailure({
       category: "service",
       details: "request_id=req_123 inherited-canary A /workspace",
     }, { UNEXPECTED_VARIABLE: "inherited-canary", ANOTHER_VARIABLE: "A", HOME: "/workspace" });
     expect(diagnostic.details).toBe("request_id=req_123 ***REDACTED*** ***REDACTED*** /workspace");
+  });
+
+  it("masks an inherited Bedrock token without a credential label", () => {
+    const token = "opaque-bedrock-credential";
+    const diagnostic = sanitizeTerminalSessionFailure({ category: "access", details: `upstream rejected ${token}` }, { AWS_BEARER_TOKEN_BEDROCK: token });
+    expect(diagnostic.details).toBe("upstream rejected ***REDACTED***");
+  });
+
+  it("preserves ordinary key selectors and short launch flags", () => {
+    const details = "column created_at does not exist; model gpt-6.1-sol; safely retry";
+    expect(sanitizeTerminalSessionFailure({ category: "service", details }, {
+      SORT_KEY: "created_at", FEATURE_FLAG: "1", WORKER_COUNT: "2", MODE: "safe",
+    }).details).toBe(details);
   });
 
   it("preserves known boolean settings, HTTP codes and request IDs", () => {

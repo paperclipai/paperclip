@@ -10,6 +10,7 @@ import { readTaskQuestionContext } from "../issue-question-context.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
 import { finalizeNativeRun, pendingNativeGovernance } from "./native-run-finalizer.js";
+import { enqueueOwnQuestionDismissalWake, ownQuestionWaitReleasedByDismissal } from "./own-question-wait.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
@@ -68,14 +69,12 @@ describe("historical task questions", () => {
     expect(feedback).not.toContain("waiting for a response");
     expect(feedback).not.toContain("Tell the user");
     expect(feedback).not.toContain(f.question.id);
-    const blockedFeedback = await nativeCompletionFeedback(db, f.runId, {
+    await expect(nativeCompletionFeedback(db, f.runId, {
       ...done, reportedWorkDisposition: "blocked",
       completionClaim: { ...done.completionClaim, objectiveSatisfied: false },
       blocker: { reasonCode: "missing_access", reason: "Missing test environment access",
         owner: { name: "Environment owner", kind: "user" }, unblockAction: "Grant test access", scope: "task_wide" },
-    });
-    expect(blockedFeedback).toContain("Explain why work cannot continue");
-    expect(blockedFeedback).not.toContain(f.question.id);
+    })).rejects.toThrow("request_human_input");
     const authority = new PaperclipRunnerToolAuthority(db, f);
     expect(await authority.execute({ tool: "get_task_context", callId: "context", arguments: {} }))
       .toMatchObject({ taskQuestionContext: { questions: [{ id: f.question.id, historical: true }], truncated: false } });
@@ -155,17 +154,86 @@ describe("historical task questions", () => {
     expect(feedback).not.toContain("Tell the user");
   });
 
-  it.each(["current", "newer-message", "dismissed-question", "dismissed-review"])("commits the correct native task status (%s)", async mode => {
+  it.each([
+    "current",
+    "newer-message",
+    "dismissed-question",
+    "dismissed-review",
+    "newer-message-review",
+    "newer-message-addressed-review",
+    "newer-message-wrong-addressee-review",
+    "newer-message-not-creator-policy-review",
+    "newer-message-governed-review",
+  ])("commits the correct native task status (%s)", async mode => {
     const f = await fixture();
-    const historical = mode !== "current";
-    if (mode === "newer-message") await message(f);
-    if (mode === "dismissed-review") {
+    const historical = ![
+      "current",
+      "newer-message-governed-review",
+      "newer-message-wrong-addressee-review",
+      "newer-message-not-creator-policy-review",
+    ].includes(mode);
+    if (
+      mode === "dismissed-review" ||
+      mode === "newer-message-review" ||
+      mode === "newer-message-addressed-review" ||
+      mode === "newer-message-wrong-addressee-review" ||
+      mode === "newer-message-not-creator-policy-review"
+    ) {
+      await db.update(issueThreadInteractions).set({
+        kind: "request_confirmation",
+        addresseeUserId:
+          mode === "newer-message-addressed-review"
+            ? "board-user"
+            : mode === "newer-message-wrong-addressee-review"
+              ? "other-reviewer"
+              : null,
+        payload: {
+          version: 1,
+          prompt: "Provide app configuration",
+          target: { type: "custom", key: "native_completion_review" },
+        },
+      }).where(eq(issueThreadInteractions.id, f.question.id));
+    }
+    if (mode === "newer-message-not-creator-policy-review") {
+      await db.update(issues).set({ reviewPolicy: "not_creator" }).where(eq(issues.id, f.issueId));
+    }
+    if (mode === "newer-message-governed-review") {
       await db.update(issueThreadInteractions).set({ kind: "request_confirmation", payload: { version: 1,
-        prompt: "Provide app configuration", target: { type: "custom", key: "native_completion_review" } } })
+        prompt: "Approve external write",
+        toolAction: {
+          version: 1,
+          actionRequestId: randomUUID(),
+          invocationId: randomUUID(),
+          toolName: "send_email",
+          toolDisplayName: "Send email",
+          connectionId: null,
+          applicationId: null,
+          appDisplayName: "Gmail",
+          risk: "write",
+          previewMarkdown: "Send email",
+          argumentsSummaryJson: "{}",
+          argumentsHash: "hash",
+          expiresAt: null,
+        },
+        target: { type: "custom", key: "native_completion_review" } } })
         .where(eq(issueThreadInteractions.id, f.question.id));
     }
+    if (mode.startsWith("newer-message")) await message(f);
     if (mode.startsWith("dismissed-")) {
       await issueThreadInteractionService(db).dismissInteraction({ id: f.issueId, companyId: f.companyId }, f.question.id, { userId: "board-user" });
+    }
+    if (mode === "newer-message-review" || mode === "newer-message-addressed-review") {
+      expect(await gate(f)).toBeNull();
+      const feedback = await nativeCompletionFeedback(db, f.runId, done);
+      expect(feedback).not.toContain("still waiting for a response");
+      expect(feedback).not.toContain(f.question.id);
+    }
+    if (
+      mode === "newer-message-governed-review" ||
+      mode === "newer-message-wrong-addressee-review" ||
+      mode === "newer-message-not-creator-policy-review"
+    ) {
+      expect(await gate(f)).toEqual({ kind: "interaction", id: f.question.id });
     }
     const contractId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
     const contractSha256 = "historical-question-contract";
@@ -196,6 +264,8 @@ describe("historical task questions", () => {
       .toEqual([expect.objectContaining({ reasonCode: historical ? "completion_contract_satisfied" : "governed_gate_pending" })]);
     if (mode === "dismissed-review") {
       expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.question.id)))[0]).toMatchObject({ status: "expired", dismissedByUserId: "board-user" });
+    } else if (mode === "newer-message-review" || mode === "newer-message-addressed-review") {
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.question.id)))[0]).toMatchObject({ status: "expired", dismissedByUserId: null });
     } else if (historical) {
       expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.question.id)))
         .toEqual([expect.objectContaining({ status: "pending", result: null, resolvedAt: null })]);
@@ -209,6 +279,76 @@ describe("historical task questions", () => {
         .toEqual([]);
       expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))
         .toEqual([]);
+    }
+  });
+
+  it.each(["unreported", "unreported-dismissed", "unreported-answered", "verified"])("keeps the agent's own unanswered question open after an unreported turn (%s)", async mode => {
+    const f = await fixture();
+    await message(f);
+    if (mode === "unreported-dismissed") {
+      await issueThreadInteractionService(db).dismissInteraction({ id: f.issueId, companyId: f.companyId }, f.question.id, { userId: "board-user" });
+    }
+    if (mode === "unreported-answered") {
+      await db.update(issueThreadInteractions).set({ status: "answered", resolvedByUserId: "board-user", resolvedAt: new Date(),
+        result: { version: 1, answers: [{ questionId: "configuration", optionIds: ["configured"] }] } })
+        .where(eq(issueThreadInteractions.id, f.question.id));
+    }
+    const contractId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
+    const contractSha256 = "own-question-contract";
+    await db.insert(completionContracts).values({ id: contractId, companyId: f.companyId, issueId: f.issueId,
+      revision: 1, schemaVersion: "paperclip.completion-contract.v1", policyVersion: "test", risk: "low",
+      completionAuthority: "agent_claim_policy", incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { revision: "standalone-v1", objective: "Verify configuration", criteria: [{ id: "objective", requirement: "Verify configuration" }] },
+      canonicalSha256: contractSha256, createdByActorType: "system", createdByActorId: "test" });
+    await db.update(heartbeatRuns).set({ completionContractId: contractId, completionContractSha256: contractSha256,
+      nativeSessionId: sessionId, runnerInstanceId: runnerId }).where(eq(heartbeatRuns.id, f.runId));
+    const [verified] = await db.insert(issueWorkProducts).values({ companyId: f.companyId, issueId: f.issueId,
+      type: "artifact", provider: "test", title: "Configuration verification", status: "completed", reviewState: "approved" }).returning();
+    const workProductRef = `work_product:${verified.id}`;
+    const providerRef = "provider:opencode:agent-message";
+    const result: PrpStructuredRunResult = mode === "verified"
+      ? { ...CONTROL_PLANE_CONFORMANCE_RESULT,
+        completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim,
+          criteria: [{ criterionId: "objective", status: "satisfied", evidenceRefs: [workProductRef] }] },
+        evidence: [{ kind: "work_product", ref: workProductRef }],
+        verification: [{ commandOrCheck: "Configuration verification", status: "passed", artifactRef: workProductRef }] }
+      : { ...CONTROL_PLANE_CONFORMANCE_RESULT,
+        summary: "I will not write the configuration until the answer arrives. Ending turn to await the answer.",
+        completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, objectiveSatisfied: true, remainingWork: [],
+          criteria: [{ criterionId: "objective", status: "satisfied", evidenceRefs: [providerRef] }] },
+        evidence: [{ ref: providerRef }], verification: [], artifacts: [], attentionRequests: [] };
+    const port = new PaperclipControlPlanePort(db, { ...f, sessionId, completionContractId: contractId,
+      completionContractSha256: contractSha256, sourceInstanceId: runnerId, controlPlaneSourceInstanceId: randomUUID() });
+    await port.openRun({ identity: { ...f, sessionId }, backendKind: "mock", sourceInstanceId: runnerId });
+    await port.completeRun({ result, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, callerResultId: randomUUID() });
+    await finalizeNativeRun({ db, runId: f.runId, workspaceFinalizeStatus: "succeeded" });
+    const waits = mode === "unreported";
+    expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status).toBe(waits ? "in_review" : "done");
+    expect(await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, f.issueId)))
+      .toEqual([expect.objectContaining({ toStatus: waits ? "in_review" : "done",
+        ...(waits ? { reasonCode: "own_question_unanswered" } : {}) })]);
+    if (waits) {
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.question.id)))[0])
+        .toMatchObject({ status: "pending", resolvedAt: null });
+      const scope = { companyId: f.companyId, issueId: f.issueId, interactionId: f.question.id };
+      expect(await ownQuestionWaitReleasedByDismissal(db, scope)).toBeNull();
+      const [second] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
+        kind: "ask_user_questions", status: "pending", sourceRunId: f.runId, createdByAgentId: f.agentId,
+        title: "Second question", payload: f.question.payload }).returning();
+      await issueThreadInteractionService(db).dismissInteraction({ id: f.issueId, companyId: f.companyId }, f.question.id, { userId: "board-user" });
+      expect(await ownQuestionWaitReleasedByDismissal(db, scope)).toBeNull();
+      const wakeIds: Array<string | null> = [];
+      const dismissSecond = () => issueThreadInteractionService(db).dismissInteraction({ id: f.issueId, companyId: f.companyId },
+        second!.id, { userId: "board-user" }, async tx => {
+          wakeIds.push(await enqueueOwnQuestionDismissalWake(tx, { ...scope, interactionId: second!.id }));
+        });
+      await dismissSecond();
+      await dismissSecond();
+      expect(await ownQuestionWaitReleasedByDismissal(db, { ...scope, interactionId: second!.id })).toEqual({ agentId: f.agentId });
+      expect(wakeIds).toHaveLength(1);
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))
+        .toEqual([expect.objectContaining({ id: wakeIds[0], agentId: f.agentId, status: "queued", reason: "issue_question_dismissed",
+          requestedByActorId: "native-status-committer", idempotencyKey: `issue_question_dismissed:${second!.id}` })]);
     }
   });
 

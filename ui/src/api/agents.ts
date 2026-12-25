@@ -38,8 +38,7 @@ import type {
   ClearAgentErrorResponse,
   AgentApiKeyScope,
 } from "@paperclipai/shared";
-import { isUuidLike, normalizeAgentUrlKey } from "@paperclipai/shared";
-import { ApiError, api } from "./client";
+import { api, type RequestOptions } from "./client";
 
 export interface AgentKey {
   id: string;
@@ -52,6 +51,7 @@ export interface AgentKey {
 export interface AdapterModel {
   id: string;
   label: string;
+  access?: string;
 }
 
 export interface DetectedAdapterModel {
@@ -83,6 +83,11 @@ export interface AgentHireResponse {
   approval: Approval | null;
 }
 
+export interface AgentActivitySummary {
+  count: number;
+  capped: boolean;
+}
+
 export interface AgentPermissionUpdate {
   canCreateAgents: boolean;
   canCreateSkills: boolean;
@@ -99,6 +104,23 @@ export interface AgentWakeRequest {
   idempotencyKey?: string | null;
   forceFreshSession?: boolean;
   debug?: { providerTrace: "raw" };
+}
+
+export type AgentPrewarmSource = "composer" | "onboarding";
+export type AgentPrewarmMode = "memory_only" | "full";
+
+export interface AgentPrewarmRequest {
+  source?: AgentPrewarmSource;
+  mode?: AgentPrewarmMode;
+  previousAgentId?: string;
+  projectId?: string | null;
+  issueId?: string | null;
+  mentionedSkillKeys?: string[];
+}
+
+export interface AgentPrewarmResponse {
+  status: "accepted" | "debounced" | "skipped";
+  agentId?: string;
 }
 
 function withCompanyScope(path: string, companyId?: string) {
@@ -120,39 +142,23 @@ export const agentsApi = {
     api.put<{ agentId: string; appearance: import("@paperclipai/shared").AgentAppearance; avatarUrl: string }>(`/companies/${companyId}/agents/${agentId}/avatar`, { imageBase64 }),
   getIdentity: (id: string, companyId?: string) =>
     api.get<AgentPublicIdentity | null>(agentPath(id, companyId, "/identity")),
+  activitySummary: (id: string, params: { since: string; cap?: number }, companyId?: string) => {
+    const search = new URLSearchParams({ since: params.since });
+    if (params.cap !== undefined) search.set("cap", String(params.cap));
+    return api.get<AgentActivitySummary>(agentPath(id, companyId, `/activity-summary?${search.toString()}`));
+  },
   adoptAiConnection: (agentId: string, interactionId: string, connectionId: string, companyId: string) =>
     api.post<ConnectionIntentInteraction>(withCompanyScope(`/agents/${agentId}/connection-intents/${interactionId}/adopt`, companyId), { connectionId }),
 
-  list: (companyId: string) => api.get<Agent[]>(`/companies/${companyId}/agents`),
+  list: (companyId: string, options?: RequestOptions) =>
+    options
+      ? api.get<Agent[]>(`/companies/${companyId}/agents`, options)
+      : api.get<Agent[]>(`/companies/${companyId}/agents`),
   org: (companyId: string) => api.get<OrgNode[]>(`/companies/${companyId}/org`),
   listConfigurations: (companyId: string) =>
     api.get<Record<string, unknown>[]>(`/companies/${companyId}/agent-configurations`),
-  get: async (id: string, companyId?: string) => {
-    try {
-      return await api.get<AgentDetail>(agentPath(id, companyId));
-    } catch (error) {
-      // Backward-compat fallback: if backend shortname lookup reports ambiguity,
-      // resolve using company agent list while ignoring terminated agents.
-      if (
-        !(error instanceof ApiError) ||
-        error.status !== 409 ||
-        !companyId ||
-        isUuidLike(id)
-      ) {
-        throw error;
-      }
-
-      const urlKey = normalizeAgentUrlKey(id);
-      if (!urlKey) throw error;
-
-      const agents = await api.get<Agent[]>(`/companies/${companyId}/agents`);
-      const matches = agents.filter(
-        (agent) => agent.status !== "terminated" && normalizeAgentUrlKey(agent.urlKey) === urlKey,
-      );
-      if (matches.length !== 1) throw error;
-      return api.get<AgentDetail>(agentPath(matches[0]!.id, companyId));
-    }
-  },
+  get: (id: string, companyId?: string, options?: RequestOptions) =>
+    api.get<AgentDetail>(agentPath(id, companyId), options),
   getConfiguration: (id: string, companyId?: string) =>
     api.get<import("@paperclipai/shared").AgentConfigurationResponse>(agentPath(id, companyId, "/configuration")),
   listConfigRevisions: (id: string, companyId?: string) =>
@@ -171,8 +177,10 @@ export const agentsApi = {
     api.patch<Agent & import("@paperclipai/shared").AgentConfigurationResponse>(agentPath(id, companyId), data),
   updatePermissions: (id: string, data: AgentPermissionUpdate, companyId?: string) =>
     api.patch<AgentDetail>(agentPath(id, companyId, "/permissions"), data),
-  instructionsBundle: (id: string, companyId?: string) =>
-    api.get<AgentInstructionsBundle>(agentPath(id, companyId, "/instructions-bundle")),
+  instructionsBundle: (id: string, companyId?: string, options?: RequestOptions) =>
+    options
+      ? api.get<AgentInstructionsBundle>(agentPath(id, companyId, "/instructions-bundle"), options)
+      : api.get<AgentInstructionsBundle>(agentPath(id, companyId, "/instructions-bundle")),
   updateInstructionsBundle: (
     id: string,
     data: {
@@ -180,20 +188,30 @@ export const agentsApi = {
       rootPath?: string | null;
       entryFile?: string;
       clearLegacyPromptTemplate?: boolean;
+      requireExistingEntry?: boolean;
     },
     companyId?: string,
   ) => api.patch<AgentInstructionsBundle>(agentPath(id, companyId, "/instructions-bundle"), data),
-  instructionsFile: (id: string, relativePath: string, companyId?: string) =>
-    api.get<AgentInstructionsFileDetail>(
-      agentPath(id, companyId, `/instructions-bundle/file?path=${encodeURIComponent(relativePath)}`),
-    ),
+  instructionsFile: (id: string, relativePath: string, companyId?: string, options?: RequestOptions) =>
+    options
+      ? api.get<AgentInstructionsFileDetail>(
+        agentPath(id, companyId, `/instructions-bundle/file?path=${encodeURIComponent(relativePath)}`),
+        options,
+      )
+      : api.get<AgentInstructionsFileDetail>(
+        agentPath(id, companyId, `/instructions-bundle/file?path=${encodeURIComponent(relativePath)}`),
+      ),
   saveInstructionsFile: (
     id: string,
     data: { path: string; content: string; baseRevisionId?: string | null; baseHash?: string | null; clearLegacyPromptTemplate?: boolean },
     companyId?: string,
   ) => api.put<AgentInstructionsFileDetail>(agentPath(id, companyId, "/instructions-bundle/file"), data),
-  instructionCandidates: (id: string, companyId?: string) =>
-    api.get<AgentInstructionCandidate[]>(agentPath(id, companyId, "/instructions-bundle/candidates")),
+  renameInstructionsFile: (id: string, data: { path: string; renameTo: string; content: string; baseHash: string | null }, companyId?: string) =>
+    api.put<AgentInstructionsFileDetail>(agentPath(id, companyId, "/instructions-bundle/file"), data),
+  instructionCandidates: (id: string, companyId?: string, options?: RequestOptions) =>
+    options
+      ? api.get<AgentInstructionCandidate[]>(agentPath(id, companyId, "/instructions-bundle/candidates"), options)
+      : api.get<AgentInstructionCandidate[]>(agentPath(id, companyId, "/instructions-bundle/candidates")),
   resolveInstructionCandidate: (id: string, runId: string, data: ResolveAgentInstructionCandidate, companyId?: string) =>
     api.post<AgentInstructionsFileDetail>(agentPath(id, companyId, `/instructions-bundle/candidates/${runId}/resolve`), data),
   instructionHistory: (id: string, path: string, companyId?: string, cursor?: string) =>
@@ -206,6 +224,12 @@ export const agentsApi = {
     api.post<AgentInstructionsFileDetail>(agentPath(id, companyId, "/instructions-bundle/restore"), data),
   downloadInstructionsFile: (id: string, relativePath: string, companyId?: string) =>
     `/api${agentPath(id, companyId, `/instructions-bundle/file?path=${encodeURIComponent(relativePath)}&download=true`)}`,
+  rawInstructionsFile: (id: string, relativePath: string, companyId?: string, contentHash?: string | null) =>
+    `/api${agentPath(
+      id,
+      companyId,
+      `/instructions-bundle/file?path=${encodeURIComponent(relativePath)}&raw=true${contentHash ? `&v=${encodeURIComponent(contentHash)}` : ""}`,
+    )}`,
   deleteInstructionsFile: (id: string, relativePath: string, companyId?: string, baseHash?: string) =>
     api.delete<AgentInstructionsBundle>(
       agentPath(id, companyId, `/instructions-bundle/file?path=${encodeURIComponent(relativePath)}${baseHash ? `&baseHash=${baseHash}` : ""}`),
@@ -219,8 +243,8 @@ export const agentsApi = {
   terminate: (id: string, companyId?: string) => api.post<Agent>(agentPath(id, companyId, "/terminate"), {}),
   remove: (id: string, companyId?: string) => api.delete<{ ok: true }>(agentPath(id, companyId)),
   listKeys: (id: string, companyId?: string) => api.get<AgentKey[]>(agentPath(id, companyId, "/keys")),
-  skills: (id: string, companyId?: string) =>
-    api.get<AgentSkillSnapshot>(agentPath(id, companyId, "/skills")),
+  skills: (id: string, companyId?: string, options?: RequestOptions) =>
+    api.get<AgentSkillSnapshot>(agentPath(id, companyId, "/skills"), options),
   syncSkills: (
     id: string,
     desiredSkills: Array<string | AgentDesiredSkillEntry>,
@@ -270,10 +294,12 @@ export const agentsApi = {
       testCredentials?: Record<string, string>;
       environmentId?: string | null;
     },
+    options?: RequestOptions,
   ) =>
     api.post<AdapterEnvironmentTestResult>(
       `/companies/${companyId}/adapters/${type}/test-environment`,
       data,
+      options,
     ),
   getAdapterAuthSignal: (companyId: string, type: string, environmentId?: string | null) => {
     const query = environmentId ? `?environmentId=${encodeURIComponent(environmentId)}` : "";
@@ -326,7 +352,7 @@ export const agentsApi = {
   startAdapterAuthLogin: (
     companyId: string,
     type: string,
-    data: { environmentId: string; ttlSeconds?: number; aiConnection?: import("@paperclipai/shared").AiConnectionLoginIntent },
+    data: { environmentId: string; agentId?: string; ttlSeconds?: number; aiConnection?: import("@paperclipai/shared").AiConnectionLoginIntent },
   ) =>
     api.post<AdapterAuthSessionResponse>(
       `/companies/${encodeURIComponent(companyId)}/adapters/${encodeURIComponent(type)}/login-sessions`,
@@ -335,18 +361,18 @@ export const agentsApi = {
   // The owner response repeats the live prompt on every read while the
   // session holds an active public status, so this polling call carries the
   // same no-store request option as the active-session read below.
-  getAdapterAuthLoginStatus: (companyId: string, type: string, sessionId: string) =>
+  getAdapterAuthLoginStatus: (companyId: string, type: string, sessionId: string, options?: { signal?: AbortSignal }) =>
     api.get<AdapterAuthSessionOwnerResponse>(
       `/companies/${encodeURIComponent(companyId)}/adapters/${encodeURIComponent(type)}/login-sessions/${encodeURIComponent(sessionId)}`,
-      { cache: "no-store" },
+      { cache: "no-store", ...options },
     ),
   // Reads the caller's active login session for one company and adapter, with
   // no session id, so the browser rediscovers its own session after a reload
   // with no local state. A 404 means no active session for the caller.
-  getActiveAdapterAuthLoginSession: (companyId: string, type: string) =>
+  getActiveAdapterAuthLoginSession: (companyId: string, type: string, options?: { signal?: AbortSignal; fresh?: boolean }) =>
     api.get<AdapterAuthSessionOwnerResponse>(
       `/companies/${encodeURIComponent(companyId)}/adapters/${encodeURIComponent(type)}/login-sessions/active`,
-      { cache: "no-store" },
+      { cache: "no-store", ...options },
     ),
   cancelAdapterAuthLogin: (companyId: string, type: string, sessionId: string) =>
     api.post<AdapterAuthSessionOwnerResponse>(
@@ -369,27 +395,29 @@ export const agentsApi = {
     ),
   startClaudeSetupTokenLogin: (
     companyId: string,
-    data: { environmentId: string; overwrite?: ClaudeSetupTokenOverwrite; aiConnection?: import("@paperclipai/shared").AiConnectionLoginIntent },
+    data: { environmentId: string; agentId?: string; overwrite?: ClaudeSetupTokenOverwrite; aiConnection?: import("@paperclipai/shared").AiConnectionLoginIntent },
   ) =>
     api.post<ClaudeSetupTokenSessionOwnerResponse>(
       `/companies/${encodeURIComponent(companyId)}/setup-token-login-sessions`,
       { adapterType: "claude_local", ...data },
     ),
-  getClaudeSetupTokenLoginStatus: (companyId: string, sessionId: string) =>
+  getClaudeSetupTokenLoginStatus: (companyId: string, sessionId: string, options?: { signal?: AbortSignal }) =>
     api.get<ClaudeSetupTokenSessionResponse>(
       `/companies/${encodeURIComponent(companyId)}/setup-token-login-sessions/${encodeURIComponent(sessionId)}`,
+      options,
     ),
   // Reads the caller's active Claude setup-token login session, with no
   // session id, so the browser rediscovers its own session after a reload with
   // no local state. A 404 means no active session for the caller.
-  getActiveClaudeSetupTokenLoginSession: (companyId: string) =>
+  getActiveClaudeSetupTokenLoginSession: (companyId: string, options?: { signal?: AbortSignal; fresh?: boolean }) =>
     api.get<ClaudeSetupTokenSessionOwnerResponse>(
       `/companies/${encodeURIComponent(companyId)}/setup-token-login-sessions/active`,
-      { cache: "no-store" },
+      { cache: "no-store", ...options },
     ),
-  getClaudeSetupTokenLoginPrompt: (companyId: string, sessionId: string) =>
+  getClaudeSetupTokenLoginPrompt: (companyId: string, sessionId: string, options?: { signal?: AbortSignal }) =>
     api.get<ClaudeSetupTokenSessionPrompt>(
       `/companies/${encodeURIComponent(companyId)}/setup-token-login-sessions/${encodeURIComponent(sessionId)}/prompt`,
+      options,
     ),
   submitClaudeSetupTokenBrowserCode: (companyId: string, sessionId: string, browserCode: string) =>
     api.post<ClaudeSetupTokenSessionResponse>(
@@ -408,6 +436,20 @@ export const agentsApi = {
     ),
   availableSkills: () =>
     api.get<{ skills: AvailableSkill[] }>("/skills/available"),
+  prewarm: async (
+    id: string,
+    body?: AgentPrewarmRequest,
+    companyId?: string,
+  ): Promise<AgentPrewarmResponse | null> => {
+    try {
+      return await api.post<AgentPrewarmResponse>(
+        agentPath(id, companyId, "/prewarm"),
+        body ?? {},
+      );
+    } catch {
+      return null;
+    }
+  },
 };
 
 export interface AvailableSkill {

@@ -1,5 +1,4 @@
 import { createReadStream } from "node:fs";
-import { pipeline } from "node:stream/promises";
 import { Router, type Request, type Response } from "express";
 import { ZodError } from "zod";
 import type { Db } from "@paperclipai/db";
@@ -14,6 +13,7 @@ import {
   type WorkspaceFileListResponse,
 } from "@paperclipai/shared";
 import { badRequest, HttpError, notFound, unprocessable } from "../errors.js";
+import { pipelineToResponse } from "../http/response-pipeline.js";
 import { workspaceFileResourceService } from "../services/workspace-file-resources.js";
 import type { PreparedWorkspaceFileDownload } from "../services/workspace-file-resources.js";
 import type { RemoteWorkspaceFiles } from "../services/remote-workspace-files.js";
@@ -25,6 +25,7 @@ import {
 } from "../services/workspace-git-operation-scheduler.js";
 
 export type WorkspaceFileResourceService = {
+  resolveIssueId(rawId: string): Promise<string>;
   getIssue(issueId: string): Promise<{ companyId: string }>;
   availability(
     issueId: string,
@@ -362,6 +363,22 @@ export function fileResourceRoutes(db: Db, opts: {
   const limiter = opts.limiter ?? createFileResourceLimiter();
   const listLimiter = opts.listLimiter ?? createFileResourceListLimiter();
   const availabilityLimiter = opts.availabilityLimiter ?? createFileResourceAvailabilityLimiter();
+
+  // Resolve issue identifiers (e.g. "PAP-39") to UUIDs, matching the issues router.
+  // Only board actors can use these routes. Other actors keep the raw value so a
+  // denied request's activity row never records the UUID behind a guessed identifier.
+  router.param("issueId", async (req, _res, next, rawId) => {
+    if (req.actor.type !== "board") {
+      next();
+      return;
+    }
+    try {
+      req.params.issueId = await serviceFor(req).resolveIssueId(String(rawId));
+      next();
+    } catch (err) {
+      next(err);
+    }
+  });
 
   async function logAvailabilityAttempt(input: {
     companyId: string;
@@ -883,15 +900,15 @@ export function fileResourceRoutes(db: Db, opts: {
             }),
           });
 
+          res.attachment(safeAttachmentFilename(result.resource.title));
           res.setHeader("Content-Type", result.resource.contentType ?? "application/octet-stream");
           if (result.resource.byteSize != null) {
             res.setHeader("Content-Length", String(result.resource.byteSize));
           }
           res.setHeader("Cache-Control", "private, max-age=60");
           res.setHeader("X-Content-Type-Options", "nosniff");
-          res.setHeader("Content-Disposition", `attachment; filename="${safeAttachmentFilename(result.resource.title)}"`);
-          if ("stream" in result) await pipeline(result.stream, res);
-          else await pipeline(createReadStream(result.realPath), res);
+          if ("stream" in result) await pipelineToResponse(result.stream, res);
+          else await pipelineToResponse(createReadStream(result.realPath), res);
         } finally { if ("stream" in result) await result.cleanup(); }
         return;
       }

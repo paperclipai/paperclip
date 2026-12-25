@@ -5,6 +5,7 @@ import type { Readable } from "node:stream";
 import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { executionWorkspaces, issues, projects, projectWorkspaces } from "@paperclipai/db";
+import { normalizeIssueIdentifier } from "@paperclipai/shared";
 import type {
   NormalizedWorkspaceFileAvailabilityQuery,
   ResolvedWorkspaceResource,
@@ -29,6 +30,7 @@ import {
 } from "./workspace-git-operation-scheduler.js";
 
 export const WORKSPACE_FILE_TEXT_MAX_BYTES = 512 * 1024;
+export const WORKSPACE_FILE_HTML_MAX_BYTES = 10 * 1024 * 1024;
 export const WORKSPACE_FILE_MEDIA_MAX_BYTES = 10 * 1024 * 1024;
 export const WORKSPACE_FILE_LIST_DEFAULT_LIMIT = 25;
 export const WORKSPACE_FILE_LIST_MAX_LIMIT = 100;
@@ -39,6 +41,7 @@ const MAX_RELATIVE_PATH_BYTES = 4096;
 const TEXT_SNIFF_BYTES = 4096;
 const MAX_LIST_DEPTH = 20;
 const GIT_STATUS_MAX_BUFFER_BYTES = 1024 * 1024;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LOCAL_PROJECT_WORKSPACE_SOURCE_TYPES = new Set(["local_path", "non_git_path", "git_repo", "git_worktree"]);
 
 export interface WorkspaceFileScanContext {
@@ -187,10 +190,19 @@ type PreparedAvailabilityTarget =
   | { candidate: WorkspaceCandidate; error?: never }
   | { candidate?: never; error: HttpError };
 
-function previewCapForKind(kind: WorkspaceFilePreviewKind) {
-  return kind === "image" || kind === "video" || kind === "pdf"
-    ? WORKSPACE_FILE_MEDIA_MAX_BYTES
-    : WORKSPACE_FILE_TEXT_MAX_BYTES;
+function isHtmlContentType(contentType: string | null | undefined) {
+  const normalized = contentType?.toLowerCase().split(";")[0]?.trim();
+  return normalized === "text/html" || normalized === "application/xhtml+xml";
+}
+
+function previewCapForKind(kind: WorkspaceFilePreviewKind, contentType?: string | null) {
+  if (kind === "image" || kind === "video" || kind === "pdf") {
+    return WORKSPACE_FILE_MEDIA_MAX_BYTES;
+  }
+  if (kind === "text" && isHtmlContentType(contentType)) {
+    return WORKSPACE_FILE_HTML_MAX_BYTES;
+  }
+  return WORKSPACE_FILE_TEXT_MAX_BYTES;
 }
 
 function safeRejectedAvailabilityPath(input: string) {
@@ -392,7 +404,7 @@ function listItemFromStat(input: {
 }): WorkspaceFileListItem {
   const contentType = contentTypeForPath(input.relativePath);
   const previewKind = previewKindForKnownContentType(contentType) ?? "unsupported";
-  const previewable = previewKind !== "unsupported" && input.stat.size <= previewCapForKind(previewKind);
+  const previewable = previewKind !== "unsupported" && input.stat.size <= previewCapForKind(previewKind, contentType);
 
   return {
     kind: "file",
@@ -599,7 +611,7 @@ async function statLocalCandidate(candidate: WorkspaceCandidate, normalized: Nor
     previewKind = await sniffUnknownPreviewKind(targetReal);
   }
 
-  const cap = previewCapForKind(previewKind);
+  const cap = previewCapForKind(previewKind, contentType);
   const tooLarge = stat.size > cap;
   const unsupported = previewKind === "unsupported";
   const denialReason = tooLarge ? "too_large" : unsupported ? "unsupported_content" : null;
@@ -1073,7 +1085,7 @@ export function workspaceFileResourceService(db: Db, actor?: AuthorizationActor,
     if (entry.kind === "directory") return { ...directoryResource({ candidate, relativePath: entry.relativePath }), source: access.source };
     const contentType = contentTypeForPath(entry.relativePath);
     const previewKind = previewKindForKnownContentType(contentType) ?? (entry.text ? "text" : "unsupported");
-    const tooLarge = entry.byteSize! > previewCapForKind(previewKind);
+    const tooLarge = entry.byteSize! > previewCapForKind(previewKind, contentType);
     return {
       kind: "file", provider: candidate.provider, title: path.posix.basename(entry.relativePath),
       displayPath: candidate.projectName ? `${candidate.projectName} / ${entry.relativePath}` : entry.relativePath,
@@ -1143,7 +1155,17 @@ export function workspaceFileResourceService(db: Db, actor?: AuthorizationActor,
     }
     return visible;
   }
+  // Visibility is not checked here; getIssue applies the privacy-scoped read.
+  async function resolveIssueId(rawId: string): Promise<string> {
+    const identifier = normalizeIssueIdentifier(rawId);
+    if (!identifier) return rawId;
+    const [issue] = await db.select({ id: issues.id }).from(issues).where(eq(issues.identifier, identifier)).limit(1);
+    return issue?.id ?? rawId;
+  }
+
   async function getIssue(issueId: string): Promise<IssueRow> {
+    // A non-UUID value would make Postgres reject the uuid comparison with a 500.
+    if (!UUID_RE.test(issueId)) throw notFound("Issue not found");
     const [issue] = await db.select().from(issues).where(and(eq(issues.id, issueId), actor ? await issueReadSqlCondition(db, actor) : undefined)).limit(1);
     if (!issue) throw notFound("Issue not found");
     return issue;
@@ -1814,7 +1836,7 @@ export function workspaceFileResourceService(db: Db, actor?: AuthorizationActor,
             if (resource.kind !== "file" || !resource.capabilities.preview) {
               throw unprocessable("Workspace file cannot be previewed", { code: resource.denialReason ?? "not_regular_file" });
             }
-            const data = await access.read(normalized.relativePath, { maxBytes: previewCapForKind(resource.previewKind) });
+            const data = await access.read(normalized.relativePath, { maxBytes: previewCapForKind(resource.previewKind, resource.contentType) });
             if (resource.previewKind === "text" && !looksLikeText(data.subarray(0, Math.min(data.length, TEXT_SNIFF_BYTES)))) {
               throw unprocessable("Workspace file is not a text file", { code: "binary_content" });
             }
@@ -1844,7 +1866,7 @@ export function workspaceFileResourceService(db: Db, actor?: AuthorizationActor,
       if (!resolved.resource.capabilities.preview) {
         throw unprocessable("Workspace file cannot be previewed", { code: resolved.resource.denialReason ?? "unsupported_content" });
       }
-      const cap = previewCapForKind(resolved.resource.previewKind);
+      const cap = previewCapForKind(resolved.resource.previewKind, resolved.resource.contentType);
       const data = await readStableFile(resolved.realPath, cap);
       if (resolved.resource.previewKind === "text" && !looksLikeText(data.subarray(0, Math.min(data.length, TEXT_SNIFF_BYTES)))) {
         throw unprocessable("Workspace file is not a text file", { code: "binary_content" });
@@ -1871,7 +1893,7 @@ export function workspaceFileResourceService(db: Db, actor?: AuthorizationActor,
         if (!resolved.resource.capabilities.preview) {
           throw unprocessable("Workspace file cannot be previewed", { code: resolved.resource.denialReason ?? "unsupported_content" });
         }
-        const cap = previewCapForKind(resolved.resource.previewKind);
+        const cap = previewCapForKind(resolved.resource.previewKind, resolved.resource.contentType);
         const data = await readStableFile(resolved.realPath, cap);
         if (resolved.resource.previewKind === "text" && !looksLikeText(data.subarray(0, Math.min(data.length, TEXT_SNIFF_BYTES)))) {
           throw unprocessable("Workspace file is not a text file", { code: "binary_content" });
@@ -1955,6 +1977,7 @@ export function workspaceFileResourceService(db: Db, actor?: AuthorizationActor,
   }
 
   return {
+    resolveIssueId,
     getIssue,
     availability,
     list,

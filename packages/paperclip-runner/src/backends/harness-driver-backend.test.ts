@@ -1,8 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 
 import type { HarnessDriver, HarnessSession, PersistedHarnessSession } from "../contracts/harness-driver.js";
+import {
+  NativeRunnerSourceReconciliationRequiredError,
+  PROVIDER_ATTACH_REFUSED,
+  PROVIDER_SIDE_EFFECT_PENDING,
+  PROVIDER_STATE_INCOMPATIBLE,
+  runnerRecoveryFailureClass,
+} from "../contracts/harness-driver.js";
 import type { PrpEvent, PrpStructuredRunResult, PrpTerminalState } from "../protocol/replay-contract.js";
-import { NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
+import { NativeSessionProtocolIntegrityError, type NativeSession } from "../contracts/native-session-backend.js";
 import { HarnessDriverBackend } from "./harness-driver-backend.js";
 
 const result: PrpStructuredRunResult = {
@@ -54,8 +61,13 @@ function prpEvent(sourceSeq: number, eventType: PrpEvent["eventType"], payload: 
 
 const runtimeResolutions: unknown[] = [];
 
+function cancelSession(session: NativeSession, input: Parameters<NonNullable<NativeSession["cancel"]>>[0]) {
+  if (!session.cancel) throw new Error("backend session does not support cancellation");
+  return session.cancel(input);
+}
+
 class FakeHarnessSession implements HarnessSession {
-  ids() { return { driverSessionId: "driver-1", providerSessionId: "provider-1" }; }
+  ids(): ReturnType<HarnessSession["ids"]> { return { driverSessionId: "driver-1", providerSessionId: "provider-1" }; }
   async *events() {
     yield prpEvent(1, "run.result.proposed", result);
     yield prpEvent(2, "turn.completed", { status: "completed" });
@@ -112,6 +124,25 @@ describe("HarnessDriverBackend", () => {
     expect(startTurn).toHaveBeenCalledExactlyOnceWith({ message });
   });
 
+  it.each([
+    { cancelled: false, failureCleanup: false, retainUnsettledRemoteRunner: true },
+    { cancelled: true, failureCleanup: false, retainUnsettledRemoteRunner: false },
+    { cancelled: true, failureCleanup: true, retainUnsettledRemoteRunner: true },
+  ])("asks to retain an unsettled remote Runner on close only when the run was not stopped (cancelled=$cancelled, failureCleanup=$failureCleanup)",
+    async ({ cancelled, failureCleanup, retainUnsettledRemoteRunner }) => {
+      const close = vi.fn(async () => {});
+      const session = Object.assign(new FakeHarnessSession(), { close });
+      const backend = new HarnessDriverBackend({ ...driver, openSession: async () => session });
+      const opened = await backend.openSession({ identity: {
+        runId: "run-1", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1",
+      } });
+      if (cancelled) await cancelSession(opened, { reason: failureCleanup ? "Native session event consumption failed." : "Stop requested",
+        signal: new AbortController().signal, ...(failureCleanup ? { failureCleanup } : {}) }).cleanup;
+      if (failureCleanup) expect(await opened.result()).toBeNull();
+      await opened.close({ reason: "native session execution complete" });
+      expect(close).toHaveBeenCalledExactlyOnceWith({ reason: "native session execution complete", retainUnsettledRemoteRunner });
+    });
+
   it("forwards reasoning when the provider explicitly supports it", async () => {
     const startTurn = vi.fn(async () => ({ turnId: "turn-1" }));
     const session = Object.assign(new FakeHarnessSession(), { startTurn, supportsTurnReasoning: () => true });
@@ -162,6 +193,34 @@ describe("HarnessDriverBackend", () => {
     expect((await recovered.session!.capabilities()).steering).toBe(supported);
     expect(steer).not.toHaveBeenCalled();
   });
+  it("preserves a later accepting turn when the same result already has a terminal", async () => {
+    class LaterTurnSession extends FakeHarnessSession {
+      override async snapshot(): Promise<PersistedHarnessSession> {
+        const snapshot = await super.snapshot();
+        return {
+          ...snapshot, activeTurnId: "turn-2",
+          semanticResult: { ...snapshot.semanticResult!, turnId: "turn-2" },
+          terminalTurns: [{ turnId: "turn-1", fingerprint: JSON.stringify({
+            status: "completed", semanticResult: canonicalTestJson(result),
+          }) }],
+        };
+      }
+    }
+    const session = new LaterTurnSession();
+    const recoverSession = vi.fn(async (_snapshot: PersistedHarnessSession) => ({ recovered: true, session }));
+    const backend = new HarnessDriverBackend({ ...driver, openSession: async () => session, recoverSession });
+    const opened = await backend.openSession({ identity: {
+      runId: "run-1", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1",
+    } });
+    const checkpoint = JSON.parse(JSON.stringify(await opened.snapshot()));
+    await backend.recoverSession(checkpoint, { signal: new AbortController().signal });
+    expect(recoverSession.mock.calls[0]![0].semanticResult?.turnId).toBe("turn-2");
+    // Legacy checkpoints cannot distinguish a later acceptance from the first terminal.
+    delete checkpoint.activeSemanticTurnId;
+    await backend.recoverSession(checkpoint, { signal: new AbortController().signal });
+    expect(recoverSession.mock.calls[1]![0].semanticResult?.turnId).toBe("turn-1");
+  });
+
   it("retains Codex accounting and startup state through a serialized native checkpoint", async () => {
     const fields = { workingDirectory: "/workspace/selected", codexUsageBaseline: {
       baseline: { inputTokens: 100, outputTokens: 20 },
@@ -186,6 +245,30 @@ describe("HarnessDriverBackend", () => {
     expect(await restored.session!.snapshot()).toMatchObject(fields);
     checkpoint.codexUsageBaseline.latest.inputTokens = 999;
     expect(recover.mock.calls[0]![0].codexUsageBaseline!.latest.inputTokens).toBe(150);
+  });
+
+  it.each([true, false])("carries the provider-turn wait marker through a serialized native checkpoint only while waiting (%s)", async (awaiting) => {
+    class WaitSession extends FakeHarnessSession {
+      override async snapshot(): Promise<PersistedHarnessSession> {
+        return { ...(await super.snapshot()), semanticResult: undefined, activeTurnId: null,
+          ...(awaiting ? { awaitingProviderTurn: true } : {}) };
+      }
+    }
+    const original = new HarnessDriverBackend({ ...driver, openSession: async () => new WaitSession() });
+    const session = await original.openSession({ identity: {
+      runId: "run-1", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1",
+    } });
+    const checkpoint = JSON.parse(JSON.stringify(await session.snapshot()));
+    const recover = vi.fn(async (_snapshot: PersistedHarnessSession) => ({ recovered: true, session: new WaitSession() }));
+    await new HarnessDriverBackend({ ...driver, recoverSession: recover })
+      .recoverSession(checkpoint, { signal: new AbortController().signal });
+    if (awaiting) {
+      expect(checkpoint.awaitingProviderTurn).toBe(true);
+      expect(recover.mock.calls[0]![0].awaitingProviderTurn).toBe(true);
+    } else {
+      expect(checkpoint).not.toHaveProperty("awaitingProviderTurn");
+      expect(recover.mock.calls[0]![0]).not.toHaveProperty("awaitingProviderTurn");
+    }
   });
 
   it("rejects and closes a provider session without a durable provider identity", async () => {
@@ -323,6 +406,98 @@ describe("HarnessDriverBackend", () => {
     expect(recoveredDispositionAllowance).toBe(true);
   });
 
+  it("keeps the runner's closed class of a failed recovery", async () => {
+    const commandFailure = Object.defineProperty(new Error("PRP command run.attach failed"), "runnerCommandResult", {
+      value: { status: "failed", commandType: "run.attach",
+        result: { code: "command_execution_failed", message: "saved launch profile changed",
+          classification: PROVIDER_STATE_INCOMPATIBLE } },
+      enumerable: false,
+    });
+    expect(runnerRecoveryFailureClass(commandFailure)).toBe(PROVIDER_STATE_INCOMPATIBLE);
+    expect(runnerRecoveryFailureClass(new Error("wrapped", { cause: commandFailure }))).toBe(PROVIDER_STATE_INCOMPATIBLE);
+    expect(runnerRecoveryFailureClass(new Error(`text only: ${PROVIDER_STATE_INCOMPATIBLE}`))).toBeUndefined();
+    const unclassified = Object.defineProperty(new Error("PRP command run.attach failed"), "runnerCommandResult", {
+      value: { status: "failed", result: { code: "command_execution_failed", classification: "other" } },
+      enumerable: false,
+    });
+    expect(runnerRecoveryFailureClass(unclassified)).toBeUndefined();
+    for (const classification of [PROVIDER_ATTACH_REFUSED, PROVIDER_SIDE_EFFECT_PENDING]) {
+      const refused = Object.defineProperty(new Error("PRP command run.attach failed"), "runnerCommandResult", {
+        value: { status: "failed", result: { code: "command_execution_failed", classification } },
+        enumerable: false,
+      });
+      expect(runnerRecoveryFailureClass(new Error("wrapped", { cause: refused }))).toBe(classification);
+    }
+    const pendingSource = new NativeRunnerSourceReconciliationRequiredError("semantic");
+    expect(pendingSource.message).toBe("native_runner_source_semantic_reconciliation_required");
+    expect(runnerRecoveryFailureClass(pendingSource)).toBe(PROVIDER_SIDE_EFFECT_PENDING);
+    expect(runnerRecoveryFailureClass(new Error("wrapped", { cause: new NativeRunnerSourceReconciliationRequiredError("runtime") })))
+      .toBe(PROVIDER_SIDE_EFFECT_PENDING);
+    expect(runnerRecoveryFailureClass(new Error("native_runner_source_semantic_reconciliation_required"))).toBeUndefined();
+
+    const backend = new HarnessDriverBackend({
+      ...driver,
+      recoverSession: async () => ({ recovered: false, reason: String(commandFailure),
+        failureClass: runnerRecoveryFailureClass(commandFailure) }),
+    });
+    await expect(backend.recoverSession({
+      backendKind: "runner", driverKind: "fake", sessionId: "driver-1", providerSessionId: "provider-1",
+      providerIdentity,
+      identity: { runId: "run-2", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1" },
+    }, { signal: new AbortController().signal })).resolves.toEqual({
+      recovered: false, reason: "Error: PRP command run.attach failed", failureClass: PROVIDER_STATE_INCOMPATIBLE,
+    });
+
+    const mismatchError = Object.assign(
+      new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+      {
+        data: { schema: "paperclip/environment-task-error-code/v1", errorCode: "runner_revision_mismatch" },
+        pluginTaskError: { operation: "prepare", errorCode: "runner_revision_mismatch" },
+      },
+    );
+    const mismatchBackend = new HarnessDriverBackend({
+      ...driver,
+      recoverSession: async () => {
+        const result = { recovered: false, reason: String(mismatchError) };
+        Object.defineProperty(result, "cause", { value: mismatchError, enumerable: false });
+        return result;
+      },
+    });
+    const forwarded = await mismatchBackend.recoverSession({
+      backendKind: "runner", driverKind: "fake", sessionId: "driver-1", providerSessionId: "provider-1",
+      providerIdentity,
+      identity: { runId: "run-2", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1" },
+    }, { signal: new AbortController().signal });
+    expect(forwarded).toEqual({ recovered: false, reason: String(mismatchError) });
+    expect(forwarded.cause).toBe(mismatchError);
+  });
+
+  it("builds a native snapshot from the driver's boundary snapshot only when asked for that sequence", async () => {
+    const boundarySnapshot = vi.fn((sourceSeq: number): PersistedHarnessSession | null => sourceSeq !== 7 ? null : {
+      driverKind: "fake", driverSessionId: "driver-1", providerSessionId: "provider-1", providerIdentity,
+      activeTurnId: null, semanticResult: null, awaitingProviderTurn: true, lastSourceSequence: 7 });
+    class BoundarySession extends FakeHarnessSession {
+      boundarySnapshot = boundarySnapshot;
+      override async snapshot(): Promise<PersistedHarnessSession> {
+        return { ...(await super.snapshot()), activeTurnId: "provider-1", lastSourceSequence: 9 };
+      }
+    }
+    const backend = new HarnessDriverBackend({ ...driver, async openSession() { return new BoundarySession(); } });
+    const session = await backend.openSession({ identity: {
+      runId: "run-boundary", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1",
+    } });
+    const signal = new AbortController().signal;
+    await expect(session.snapshot({ signal, sourceSeq: 7 })).resolves.toMatchObject({
+      cursor: "7", activeTurnId: null, semanticResult: null, awaitingProviderTurn: true });
+    expect(boundarySnapshot).toHaveBeenCalledExactlyOnceWith(7);
+    const current = await session.snapshot();
+    expect(current).toMatchObject({ cursor: "9", activeTurnId: "provider-1" });
+    expect(current).not.toHaveProperty("awaitingProviderTurn");
+    expect(boundarySnapshot).toHaveBeenCalledOnce();
+    await expect(session.snapshot({ signal, sourceSeq: 8 })).resolves.toMatchObject({ cursor: "9", activeTurnId: "provider-1" });
+    expect(boundarySnapshot).toHaveBeenLastCalledWith(8);
+  });
+
   it("preserves a consumed disposition allowance in native snapshots", async () => {
     class ConsumedRecoverySession extends FakeHarnessSession {
       override async snapshot(): Promise<PersistedHarnessSession> {
@@ -399,6 +574,62 @@ describe("HarnessDriverBackend", () => {
     expect(receivedSignal).toBe(controller.signal);
   });
 
+  it.each(["result", "missing", "turn", "terminal", "normalized", "transient"] as const)("verifies settled replay evidence (%s)", async (change) => {
+    const normalizedSummary = "Backend adapter completed with [REDACTED] output.";
+    const saved = {
+      backendKind: "runner" as const,
+      driverKind: "fake", sessionId: "driver-1", providerSessionId: "provider-1",
+      identity: { runId: "run-1", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1" },
+      activeTurnId: null, semanticResult: { ...result, summary: normalizedSummary },
+      terminal: { schema: "paperclip.prp.terminal.v1", turnTerminalState: "completed",
+        runTerminalState: "succeeded", reportedWorkDisposition: "done" } as const,
+      terminalTurns: [{ turnId: "turn-1", fingerprint: "terminal-1" }],
+    };
+    class ReplayedSession extends FakeHarnessSession {
+      readonly replaysSettledResult = true;
+      private failed = false;
+      override async snapshot(): Promise<PersistedHarnessSession> {
+        if (change === "transient" && !this.failed) {
+          this.failed = true;
+          throw new Error("snapshot unavailable");
+        }
+        return {
+          ...await super.snapshot(), activeTurnId: null,
+          semanticResult: change === "missing" ? null : {
+            turnId: change === "turn" ? "turn-2" : "turn-1", fingerprint: "result",
+            result: change === "result" ? { ...result, summary: "Another reply" } : result,
+          },
+          terminalTurns: [{ turnId: "turn-1", fingerprint: change === "terminal" ? "terminal-2" : "terminal-1" }],
+        };
+      }
+    }
+    const backend = new HarnessDriverBackend({
+      ...driver, async recoverSession() { return { recovered: true, session: new ReplayedSession() }; },
+    });
+    const { session } = await backend.recoverSession(saved, {
+      signal: new AbortController().signal,
+      normalizeReplayPayload: payload => payload.summary === result.summary
+        ? { ...payload, summary: normalizedSummary } : payload,
+    });
+    try {
+      const recovery = session!.recoverySnapshot!(saved);
+      if (change === "normalized") {
+        await expect(recovery).resolves.toMatchObject({ settledResultTurnId: "turn-1" });
+      } else if (change === "transient") {
+        await expect(recovery).rejects.toThrow("snapshot unavailable");
+        await expect(session!.recoverySnapshot!(saved)).resolves.toMatchObject({ settledResultTurnId: "turn-1" });
+      } else {
+        await expect(recovery).rejects.toMatchObject({
+          code: "native_event_replay_conflict", recovery: "operator_required",
+        });
+        await expect(session!.snapshot()).rejects.toMatchObject({ code: "native_event_replay_conflict" });
+        await expect(session!.result()).rejects.toMatchObject({ code: "native_event_replay_conflict" });
+      }
+    } finally {
+      await session!.close({ reason: "test cleanup" });
+    }
+  });
+
   it("does not resurrect a settled turn across repeated backend recovery", async () => {
     const terminal: PrpTerminalState = {
       schema: "paperclip.prp.terminal.v1",
@@ -463,6 +694,9 @@ describe("HarnessDriverBackend", () => {
     expect(firstRecovery.recovered).toBe(true);
     const firstSession = firstRecovery.session!;
     const firstRecoveredSnapshot = await firstSession.snapshot();
+    await expect(firstSession.recoverySnapshot!(settledSnapshot)).resolves.toEqual({
+      checkpoint: firstRecoveredSnapshot, settledResultTurnId: null,
+    });
     expect(firstRecoveredSnapshot).toMatchObject({
       activeTurnId: null,
       semanticResult: result,
@@ -542,6 +776,21 @@ describe("HarnessDriverBackend", () => {
     expect(session.identity()).toEqual({ ...originalIdentity, runId: "run-2" });
   });
 
+  it.each([undefined, 30_000])("preserves the cancellation terminal bound through open and recovery (%s)", async bound => {
+    const harness = new FakeHarnessSession();
+    const backend = new HarnessDriverBackend({ ...driver, async openSession() { return harness; }, async recoverSession() { return { recovered: true, session: harness }; } }, undefined, bound);
+    const identity = { companyId: "company-1", agentId: "agent-1", issueId: "issue-1", runId: "run-1", sessionId: "session-1" };
+    const opened = await backend.openSession({ identity });
+    const snapshot = await opened.snapshot({ signal: new AbortController().signal });
+    const recovered = await backend.recoverSession(snapshot, { signal: new AbortController().signal });
+    expect(recovered.recovered).toBe(true);
+    for (const session of [opened, recovered.session!]) {
+      const cancellation = session.cancel!({ reason: "durable wait", signal: new AbortController().signal });
+      expect(cancellation.terminalDrainTimeoutMs).toBe(bound);
+      await cancellation.cleanup;
+    }
+  });
+
   it("restores a persisted terminal before the recovered stream is consumed", async () => {
     const recoveryDriver: HarnessDriver = {
       ...driver,
@@ -588,6 +837,36 @@ describe("HarnessDriverBackend", () => {
       terminal,
       turnId: "turn-1",
     });
+  });
+
+  async function terminalsAfterEachTurnEnd(turnEnds: Array<Record<string, unknown>>) {
+    class TurnEndsSession extends FakeHarnessSession {
+      override async *events() {
+        for (const [index, payload] of turnEnds.entries()) yield prpEvent(index + 1, "turn.completed", payload);
+      }
+    }
+    const backend = new HarnessDriverBackend({ ...driver, async openSession() { return new TurnEndsSession(); } });
+    const session = await backend.openSession({
+      identity: { runId: "run-1", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1" },
+    });
+    const terminals: Array<PrpTerminalState | null> = [];
+    for await (const _event of session.events()) terminals.push((await session.snapshot()).terminal ?? null);
+    return terminals;
+  }
+
+  it("leaves the run terminal open when a turn ends waiting for the provider's own next turn", async () => {
+    await expect(terminalsAfterEachTurnEnd([{ status: "completed", awaitingProviderTurn: true }])).resolves.toEqual([null]);
+  });
+
+  it("sets the run terminal when a turn ends without waiting for the provider", async () => {
+    const [terminal] = await terminalsAfterEachTurnEnd([{ status: "completed" }]);
+    expect(terminal).toMatchObject({ turnTerminalState: "completed", runTerminalState: "succeeded" });
+  });
+
+  it("sets the run terminal at the first turn end that does not wait for the provider", async () => {
+    const [waiting, settled] = await terminalsAfterEachTurnEnd([{ status: "completed", awaitingProviderTurn: true }, { status: "completed" }]);
+    expect(waiting).toBeNull();
+    expect(settled).toMatchObject({ turnTerminalState: "completed", runTerminalState: "succeeded" });
   });
 
   it("reconstructs a missing top-level terminal from a completed semantic turn", async () => {
@@ -896,7 +1175,7 @@ describe("HarnessDriverBackend", () => {
     );
     class TerminalThenIntegrityFailure extends FakeHarnessSession {
       goal = vi.fn(async () => null);
-      steer = vi.fn(async () => ({ correlationId: "blocked-steer" }));
+      steer = vi.fn(async () => {});
       override async *events() {
         yield* super.events();
         throw fault;
@@ -1022,8 +1301,8 @@ describe("HarnessDriverBackend", () => {
     const session = await backend.openSession({
       identity: { runId: "run-1", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1" }, workingDirectory: "/workspace",
     });
-    if (journalOnly) session.revokeTurnPublication();
-    else await session.cancel({ reason: "durable governed wait", signal: new AbortController().signal }).cleanup;
+    if (journalOnly) session.revokeTurnPublication!();
+    else await cancelSession(session, { reason: "durable governed wait", signal: new AbortController().signal }).cleanup;
     const events = [];
     for await (const event of session.events()) events.push(event);
     expect(events.filter(event => event.payload.kind === "agentMessage")).toHaveLength(0);
@@ -1039,7 +1318,7 @@ describe("HarnessDriverBackend", () => {
       identity: { runId: "run-1", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1" },
       workingDirectory: "/workspace",
     });
-    await session.cancel({ reason: "user stop during startup", signal: new AbortController().signal }).cleanup;
+    await cancelSession(session, { reason: "user stop during startup", signal: new AbortController().signal }).cleanup;
     await expect(session.startTurn({ message: { role: "user", text: "cancelled work" } }))
       .rejects.toThrow("native_session_cancelled");
     expect(start).not.toHaveBeenCalled();
@@ -1062,7 +1341,7 @@ describe("HarnessDriverBackend", () => {
     });
     const iterator = session.events()[Symbol.asyncIterator]();
     await iterator.next();
-    await session.cancel({ reason: "operator stop", signal: new AbortController().signal }).cleanup;
+    await cancelSession(session, { reason: "operator stop", signal: new AbortController().signal }).cleanup;
     await expect(iterator.next()).resolves.toMatchObject({ value: { eventType: "runtime_request.cancelled", sourceSeq: 3 } });
     await expect(iterator.next()).resolves.toMatchObject({ value: { eventType: "turn.failed", sourceSeq: 4 } });
     await expect(iterator.next()).resolves.toMatchObject({ done: true });
@@ -1087,7 +1366,7 @@ describe("HarnessDriverBackend", () => {
     });
     const iterator = session.events()[Symbol.asyncIterator]();
     await iterator.next();
-    await expect(session.cancel({ reason: "operator stop", signal: new AbortController().signal }).cleanup).rejects.toThrow("no active provider turn");
+    await expect(cancelSession(session, { reason: "operator stop", signal: new AbortController().signal }).cleanup).rejects.toThrow("no active provider turn");
     await expect(iterator.next()).resolves.toMatchObject({ value: { eventType: "turn.cancelled", sourceSeq: 2,
       payload: { status: "cancelled", providerTerminalState: "completed", reason: "cancelled_after_provider_completed" } } });
     await expect(iterator.next()).resolves.toMatchObject({ value: { eventType: "run.terminal", sourceSeq: 3,
@@ -1095,6 +1374,68 @@ describe("HarnessDriverBackend", () => {
     await expect(iterator.next()).resolves.toMatchObject({ done: true });
     await expect(session.result()).resolves.toBeNull();
     await expect(session.snapshot()).resolves.toMatchObject({ terminal: { runTerminalState: "cancelled" } });
+  });
+
+  it.each([
+    { title: "a Stop", stop: true, terminal: { turnTerminalState: "cancelled", runTerminalState: "cancelled", reportedWorkDisposition: "yielded" } },
+    { title: "anything else", stop: false, terminal: null },
+  ])("records how a wait for the provider's own next turn ended when $title ends it", async ({ stop, terminal }) => {
+    let end!: () => void;
+    const ended = new Promise<void>(resolve => { end = resolve; });
+    class WaitingSession extends FakeHarnessSession {
+      override async *events() {
+        yield prpEvent(1, "turn.completed", { status: "completed", awaitingProviderTurn: true });
+        await ended;
+        yield prpEvent(2, "item.completed", { kind: "interrupt_acknowledgement", status: "provider_turn_wait_ended" });
+      }
+      async interrupt() { end(); }
+      override async snapshot(): Promise<PersistedHarnessSession> {
+        return { ...(await super.snapshot()), semanticResult: null, activeTurnId: null, awaitingProviderTurn: true };
+      }
+    }
+    const backend = new HarnessDriverBackend({ ...driver, async openSession() { return new WaitingSession(); } });
+    const session = await backend.openSession({
+      identity: { runId: "run-1", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1" },
+      workingDirectory: "/workspace",
+    });
+    const iterator = session.events()[Symbol.asyncIterator]();
+    await iterator.next();
+    await expect(session.snapshot()).resolves.toMatchObject({ terminal: null, awaitingProviderTurn: true });
+    if (stop) await cancelSession(session, { reason: "operator stop", signal: new AbortController().signal }).cleanup;
+    else end();
+    await expect(iterator.next()).resolves.toMatchObject({ value: { eventType: "item.completed", sourceSeq: 2 } });
+    const saved = await session.snapshot();
+    if (terminal) expect(saved.terminal).toMatchObject(terminal);
+    else expect(saved.terminal).toBeNull();
+    expect(saved.awaitingProviderTurn).toBeUndefined();
+    await expect(session.result()).resolves.toBeNull();
+  });
+
+  it("re-enables awaitingProviderTurn on a later turn after an earlier wait ended", async () => {
+    class MultiTurnWaitingSession extends FakeHarnessSession {
+      override async *events() {
+        yield prpEvent(1, "turn.completed", { status: "completed", awaitingProviderTurn: true });
+        yield prpEvent(2, "item.completed", { kind: "interrupt_acknowledgement", status: "provider_turn_wait_ended" });
+        yield prpEvent(3, "turn.started", { status: "inProgress" });
+        yield prpEvent(4, "turn.completed", { status: "completed", awaitingProviderTurn: true });
+      }
+      override async snapshot(): Promise<PersistedHarnessSession> {
+        return { ...(await super.snapshot()), semanticResult: null, activeTurnId: null, awaitingProviderTurn: true };
+      }
+    }
+    const backend = new HarnessDriverBackend({ ...driver, async openSession() { return new MultiTurnWaitingSession(); } });
+    const session = await backend.openSession({
+      identity: { runId: "run-1", sessionId: "session-1", companyId: "company-1", issueId: "issue-1", agentId: "agent-1" },
+      workingDirectory: "/workspace",
+    });
+    const iterator = session.events()[Symbol.asyncIterator]();
+    await iterator.next();
+    await expect(session.snapshot()).resolves.toMatchObject({ awaitingProviderTurn: true });
+    await iterator.next();
+    expect((await session.snapshot()).awaitingProviderTurn).toBeUndefined();
+    await iterator.next();
+    await iterator.next();
+    await expect(session.snapshot()).resolves.toMatchObject({ awaitingProviderTurn: true });
   });
 
   it("does not synthesize a fallback after explicit run cancellation", async () => {
@@ -1120,7 +1461,7 @@ describe("HarnessDriverBackend", () => {
     });
     const iterator = session.events()[Symbol.asyncIterator]();
     await expect(iterator.next()).resolves.toMatchObject({ value: { eventType: "runtime_request.created" } });
-    await session.cancel({
+    await cancelSession(session, {
       reason: "operator cancelled the run",
       signal: new AbortController().signal,
     }).cleanup;

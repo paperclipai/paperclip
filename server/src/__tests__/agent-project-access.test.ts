@@ -45,12 +45,12 @@ describe("additive project access", () => {
   }
   const board = { type: "board" as const, source: "local_implicit" as const };
 
-  it("keeps a historical denial blocked after the task moves to an allowed project but retains its source", async () => {
+  it("keeps a historical denial blocked after the task moves to an allowed project but explicitly retains its source", async () => {
     const f = await seed();
     const [source] = await db.insert(projectWorkspaces).values({ companyId: f.companyId, projectId: f.selected[1]!.id,
       name: "Original repository", cwd: "/tmp/project-access-original" }).returning();
     await db.update(issues).set({ projectWorkspaceId: source!.id,
-      workspaceSelection: { version: 1, source: "project", selection: {
+      workspaceSelection: { version: 1, source: "explicit", selection: {
         kind: "configured_source", projectWorkspaceId: source!.id, mode: "managed_isolated",
       } } }).where(eq(issues.id, f.issue.id));
     const moved = await issueService(db).update(f.issue.id, { projectId: f.selected[0]!.id });
@@ -67,6 +67,23 @@ describe("additive project access", () => {
     await expect(assertTaskWorkspaceExecutionAccess(db, actor, f.companyId, { issueId: f.issue.id })).resolves.toBeDefined();
   });
 
+  it("re-derives a project-derived workspace source when moving an unbound task to an allowed project", async () => {
+    const f = await seed();
+    const [deniedSource] = await db.insert(projectWorkspaces).values({ companyId: f.companyId, projectId: f.selected[1]!.id,
+      name: "Original repository", cwd: "/tmp/project-access-original" }).returning();
+    const [allowedSource] = await db.insert(projectWorkspaces).values({ companyId: f.companyId, projectId: f.selected[0]!.id,
+      name: "Allowed repository", cwd: "/tmp/project-access-allowed" }).returning();
+    await db.update(issues).set({ projectWorkspaceId: deniedSource!.id,
+      workspaceSelection: { version: 1, source: "project", selection: {
+        kind: "configured_source", projectWorkspaceId: deniedSource!.id, mode: "managed_isolated",
+      } } }).where(eq(issues.id, f.issue.id));
+    const moved = await issueService(db).update(f.issue.id, { projectId: f.selected[0]!.id });
+    expect(moved).toMatchObject({ projectId: f.selected[0]!.id, projectWorkspaceId: allowedSource!.id });
+    const actor = { type: "agent" as const, source: "agent_key" as const, agentId: f.agentId, companyId: f.companyId };
+    await expect(assertTaskWorkspaceExecutionAccess(db, actor, f.companyId, { issueId: f.issue.id })).resolves.toBeDefined();
+    expect(await taskInterruptionPresentation(db, moved!)).toMatchObject({ canRetry: true, projectAccess: { ready: true } });
+  });
+
   it.each(["applied", "pending"] as const)("rechecks the selected source after an %s repair instead of the old denied project", async repair => {
     const f = await seed();
     const [source] = await db.insert(projectWorkspaces).values({ companyId: f.companyId, projectId: f.selected[0]!.id,
@@ -74,12 +91,14 @@ describe("additive project access", () => {
     await db.update(heartbeatRuns).set({ errorCode: "project_access_denied", error: null,
       resultJson: { projectAccessDenied: { projectId: f.selected[1]!.id } } }).where(eq(heartbeatRuns.id, f.runId));
     const moved = await issueService(db).update(f.issue.id, { projectId: f.selected[0]!.id });
+    let pendingBindingRevision: number | null = null;
     if (repair === "applied") {
       await issueService(db).update(f.issue.id, { projectWorkspaceId: source!.id, workspaceSelectionActor: board });
     } else {
-      await executionWorkspaceService(db).selectTaskWorkspace({ companyId: f.companyId, issueId: f.issue.id, actor: board,
+      const scheduled = await executionWorkspaceService(db).selectTaskWorkspace({ companyId: f.companyId, issueId: f.issue.id, actor: board,
         selection: { kind: "configured_source", projectWorkspaceId: source!.id, mode: "managed_isolated" },
-        expectedBindingRevision: 0, requestKey: randomUUID() });
+        expectedBindingRevision: moved!.workspaceBindingRevision, requestKey: randomUUID() });
+      pendingBindingRevision = scheduled.bindingRevision;
     }
     expect(await taskInterruptionPresentation(db, moved!)).toMatchObject({ canRetry: true, projectAccess: { ready: true } });
     // The original denied source was not granted, and presentation creates no execution.
@@ -87,7 +106,7 @@ describe("additive project access", () => {
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId))).toHaveLength(0);
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(1);
     if (repair === "pending") {
-      await db.update(issues).set({ workspaceBindingRevision: 2 }).where(eq(issues.id, f.issue.id));
+      await db.update(issues).set({ workspaceBindingRevision: pendingBindingRevision! + 1 }).where(eq(issues.id, f.issue.id));
       const stale = await taskInterruptionPresentation(db, moved!);
       expect(stale).toMatchObject({ state: "failed", canRetry: false, userAction: null });
       expect(stale).not.toHaveProperty("projectAccess");
@@ -193,5 +212,52 @@ describe("additive project access", () => {
     expect((await request(api).get(`/agents/${f.agentId}/project-access`)).body).toMatchObject({ canManage: false });
     expect((await request(api).post(`/agents/${f.agentId}/project-access`).send({ projectIds: [f.selected[1]!.id] })).status).toBe(403);
     expect((await request(api).get(`/agents/${other.agentId}/project-access`)).status).toBe(404);
+  });
+
+  it("runs a private task in its owner's personal project without granting that project", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), ownerId = `owner-${randomUUID()}`;
+    await db.insert(companies).values({ id: companyId, name: "Personal private tasks", issuePrefix: `P${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "CEO", adapterType: "process", status: "idle" });
+    await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: agentId, membershipRole: "member", status: "active" });
+    const [personal, shared] = await db.insert(projects).values([
+      { companyId, name: "My private tasks", visibility: "private", personalOwnerUserId: ownerId, privacyOwnerUserId: ownerId },
+      { companyId, name: "Private team project", visibility: "private", privacyOwnerUserId: ownerId },
+    ]).returning();
+    const task = async (projectId: string) => (await db.insert(issues).values({ companyId, title: "Private chat", status: "todo",
+      assigneeAgentId: agentId, projectId, visibility: "private", responsibleUserId: ownerId }).returning())[0]!;
+    const actor = { type: "agent" as const, source: "agent_key" as const, agentId, companyId };
+    const personalTask = await task(personal!.id);
+    await db.update(issues).set({ privacyRootIssueId: personalTask.id }).where(eq(issues.id, personalTask.id));
+
+    // The agent can work the task it was given; the personal project stays unreadable.
+    await expect(assertTaskWorkspaceExecutionAccess(db, actor, companyId, { issueId: personalTask.id })).resolves.toMatchObject({ task: { id: personalTask.id } });
+    await expect(assertTaskWorkspaceSourceProjectAccess(db, actor, companyId, personal!.id)).rejects.toThrow(/not an access member/);
+
+    // An execution workspace from the personal project is not a bare container.
+    const [ownerFiles] = await db.insert(executionWorkspaces).values({ companyId, projectId: personal!.id, name: "Owner workspace",
+      cwd: "/tmp/personal-owner-workspace", mode: "isolated_workspace", strategyType: "git_worktree" }).returning();
+    await db.update(issues).set({ executionWorkspaceId: ownerFiles!.id }).where(eq(issues.id, personalTask.id));
+    await expect(assertTaskWorkspaceExecutionAccess(db, actor, companyId, { issueId: personalTask.id, workspaceId: ownerFiles!.id }))
+      .rejects.toThrow(/not an access member/);
+    await db.update(issues).set({ executionWorkspaceId: null }).where(eq(issues.id, personalTask.id));
+
+    // A shared private project, or a personal project that provides files, still needs membership.
+    const sharedTask = await task(shared!.id);
+    await db.update(issues).set({ privacyRootIssueId: sharedTask.id }).where(eq(issues.id, sharedTask.id));
+    await expect(assertTaskWorkspaceExecutionAccess(db, actor, companyId, { issueId: sharedTask.id })).rejects.toThrow(/not an access member/);
+    await expect(assertTaskWorkspaceExecutionAccess(db, actor, companyId, { issueId: sharedTask.id })).rejects.toBeInstanceOf(ProjectAccessDeniedError);
+    await expect(assertTaskWorkspaceSourceProjectAccess(db, actor, companyId, shared!.id)).rejects.toBeInstanceOf(ProjectAccessDeniedError);
+    await db.insert(projectWorkspaces).values({ companyId, projectId: personal!.id, name: "Owner files", cwd: "/tmp/personal-owner-files" });
+    await expect(assertTaskWorkspaceExecutionAccess(db, actor, companyId, { issueId: personalTask.id })).rejects.toThrow(/not an access member/);
+    await expect(assertTaskWorkspaceExecutionAccess(db, actor, companyId, { issueId: personalTask.id })).rejects.toBeInstanceOf(ProjectAccessDeniedError);
+
+    // A stale or unbound workspace id fails with a typed non-retryable binding code.
+    await expect(
+      assertTaskWorkspaceExecutionAccess(db, actor, companyId, { issueId: personalTask.id, workspaceId: randomUUID() }),
+    ).rejects.toMatchObject({
+      status: 403,
+      message: "Task workspace binding is unavailable",
+      details: { code: "task_workspace_binding_unavailable" },
+    });
   });
 });

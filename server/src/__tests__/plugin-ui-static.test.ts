@@ -109,6 +109,38 @@ describe("plugin UI static route", () => {
     expect(mockRegistry.getConfig).not.toHaveBeenCalled();
   });
 
+  it.each([200, 404])("resolves plugin keys without querying the UUID column (%s)", async (status) => {
+    readyPlugin(createPluginPackage("export const marker = 'key-bundle';\n"));
+    const plugin = await mockRegistry.getById();
+    mockRegistry.getById.mockClear();
+    mockRegistry.getById.mockRejectedValue(Object.assign(new Error("Failed query"), {
+      cause: Object.assign(new Error("invalid input syntax for type uuid"), { code: "22P02" }),
+    }));
+    mockRegistry.getByKey.mockResolvedValue(status === 200 ? plugin : null);
+    const app = await createApp({ type: "none", source: "none" });
+
+    const res = await request(app).get("/_plugins/paperclip.example/ui/index.js");
+
+    expect(res.status).toBe(status);
+    if (status === 200) expect(res.text).toContain("key-bundle");
+    expect(mockRegistry.getById).not.toHaveBeenCalled();
+    expect(mockRegistry.getByKey).toHaveBeenCalledWith("paperclip.example");
+  });
+
+  it("preserves key fallback for UUID-shaped plugin keys", async () => {
+    readyPlugin(createPluginPackage("export const marker = 'fallback-bundle';\n"));
+    const plugin = await mockRegistry.getById();
+    mockRegistry.getById.mockResolvedValue(null);
+    mockRegistry.getByKey.mockResolvedValue(plugin);
+    const app = await createApp({ type: "none", source: "none" });
+
+    const res = await request(app).get(`/_plugins/${pluginId}/ui/index.js`);
+
+    expect(res.status).toBe(200);
+    expect(res.text).toContain("fallback-bundle");
+    expect(mockRegistry.getByKey).toHaveBeenCalledWith(pluginId);
+  });
+
   it("requires authentication before reading company-scoped devUiUrl config", async () => {
     readyPlugin(createPluginPackage());
     const app = await createApp({ type: "none", source: "none" });
@@ -160,5 +192,40 @@ describe("plugin UI static route", () => {
       "http://localhost:5173/index.js",
       expect.objectContaining({ signal: expect.any(Object) }),
     );
+    expect(res.headers["x-content-type-options"]).toBe("nosniff");
+  });
+
+  it("emits X-Content-Type-Options: nosniff and enables wildcard CORS and .map files only in explicit development mode", async () => {
+    const packageRoot = createPluginPackage("export const marker = 'prod-bundle';\n");
+    writeFileSync(path.join(packageRoot, "dist", "ui", "index.js.map"), '{"version":3}');
+    readyPlugin(packageRoot);
+
+    process.env.NODE_ENV = "development";
+    const devApp = await createApp({ type: "none", source: "none" });
+    const devJs = await request(devApp).get(`/_plugins/${pluginId}/ui/index.js`).expect(200);
+    expect(devJs.headers["x-content-type-options"]).toBe("nosniff");
+    expect(devJs.headers["access-control-allow-origin"]).toBe("*");
+
+    const devMap = await request(devApp).get(`/_plugins/${pluginId}/ui/index.js.map`).expect(200);
+    expect(devMap.headers["x-content-type-options"]).toBe("nosniff");
+    expect(devMap.text).toContain('"version":3');
+
+    delete process.env.NODE_ENV;
+    const packagedApp = await createApp({ type: "none", source: "none" });
+    const packagedJs = await request(packagedApp).get(`/_plugins/${pluginId}/ui/index.js`).expect(200);
+    expect(packagedJs.headers["x-content-type-options"]).toBe("nosniff");
+    expect(packagedJs.headers["access-control-allow-origin"]).toBeUndefined();
+
+    const packagedMap = await request(packagedApp).get(`/_plugins/${pluginId}/ui/index.js.map`).expect(404);
+    expect(packagedMap.body).toEqual({ error: "File not found" });
+
+    process.env.NODE_ENV = "production";
+    const prodApp = await createApp({ type: "none", source: "none" });
+    const prodJs = await request(prodApp).get(`/_plugins/${pluginId}/ui/index.js`).expect(200);
+    expect(prodJs.headers["x-content-type-options"]).toBe("nosniff");
+    expect(prodJs.headers["access-control-allow-origin"]).toBeUndefined();
+
+    const prodMap = await request(prodApp).get(`/_plugins/${pluginId}/ui/index.js.map`).expect(404);
+    expect(prodMap.body).toEqual({ error: "File not found" });
   });
 });

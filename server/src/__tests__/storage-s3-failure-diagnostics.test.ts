@@ -1,9 +1,13 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { Readable } from "node:stream";
+import { Readable, Writable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { CreateMultipartUploadCommand, S3Client, UploadPartCommand } from "@aws-sdk/client-s3";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import type { heartbeatRuns } from "@paperclipai/db";
+import { collectRunFailureDiagnostics } from "../services/run-failure-diagnostics.js";
 import { storageFailureDiagnosticsFor } from "../storage/failure-diagnostics.js";
+import { isStorageUnavailableError, recordedStorageFailureDiagnostics } from "../storage/storage-unavailable.js";
 import { createS3StorageProvider } from "../storage/s3-provider.js";
 import { putS3Multipart } from "../storage/s3-multipart.js";
 
@@ -80,6 +84,118 @@ describe("S3 storage failure diagnostics", () => {
 
     await expect(s3.getObject({ objectKey: "missing" })).rejects.toMatchObject({ status: 404 });
     await expect(s3.headObject({ objectKey: "missing" })).resolves.toEqual({ exists: false });
+  });
+
+  it("names a response body that was cut off after its headers arrived", async () => {
+    handler = (req, res) => {
+      res.writeHead(200, { "content-type": "application/octet-stream", "content-length": "1024", "x-amz-request-id": "req-body-1" });
+      res.write(Buffer.alloc(16), () => req.socket.destroy());
+    };
+    const object = await provider().getObject({ objectKey: "company/snapshot.bin" });
+    const error = await (async () => { for await (const _chunk of object.stream) { /* drain */ } })().catch((err: unknown) => err);
+
+    expect(error).toMatchObject({ message: "aborted", code: "ECONNRESET" });
+    expect(storageFailureDiagnosticsFor(error)).toEqual({
+      provider: "s3",
+      operation: "read_object_body",
+      errorCode: "ECONNRESET",
+      httpStatus: 200,
+      requestId: "req-body-1",
+      attempts: 1,
+    });
+    const report = collectRunFailureDiagnostics(
+      { id: "run", errorCode: "setup_failed", resultJson: null } as typeof heartbeatRuns.$inferSelect,
+      { error: new Error("Workspace restore failed", { cause: error }), phase: "setup" },
+    );
+    expect(report.execution).toMatchObject({
+      storageOperation: "read_object_body",
+      storageErrorCode: "ECONNRESET",
+      storageHttpStatus: 200,
+      storageRequestId: "req-body-1",
+    });
+  });
+
+  it("does not handle a body error that its consumer left unhandled", async () => {
+    handler = (_req, res) => res.end("ok");
+    const { stream } = await provider().getObject({ objectKey: "k" });
+    const failure = new Error("unhandled body failure");
+    expect(() => stream.emit("error", failure)).toThrow(failure);
+    expect(storageFailureDiagnosticsFor(failure)).toMatchObject({ operation: "read_object_body" });
+  });
+
+  it("records a stalled resumable response body aborted by AbortSignal.timeout as storage unavailable", async () => {
+    const activeResponses: ServerResponse[] = [];
+    handler = (_req, res) => {
+      activeResponses.push(res);
+      res.writeHead(200, {
+        "content-type": "application/octet-stream",
+        "content-length": "1024",
+        etag: '"etag-stalled-1"',
+        "x-amz-request-id": "req-body-timeout-1",
+      });
+      res.write(Buffer.alloc(16));
+    };
+    const signal = AbortSignal.timeout(80);
+    try {
+      const object = await provider().getObject({ objectKey: "company/stalled.bin", signal });
+      const sink = new Writable({ write(_chunk, _enc, cb) { cb(); } });
+      const error = await pipeline(object.stream, sink, { signal }).catch((err: unknown) => err);
+
+      expect(isStorageUnavailableError(error)).toBe(true);
+      expect(recordedStorageFailureDiagnostics(error)).toMatchObject({
+        provider: "s3",
+        operation: "read_object_body",
+        errorCode: "TimeoutError",
+        httpStatus: 200,
+        requestId: "req-body-timeout-1",
+      });
+    } finally {
+      for (const res of activeResponses) res.destroy();
+    }
+  });
+
+  it("does not attribute a timeout that fires after the response body already finished", async () => {
+    handler = (_req, res) => {
+      res.writeHead(200, {
+        "content-type": "application/octet-stream",
+        "content-length": "4",
+        etag: '"etag-done-1"',
+        "x-amz-request-id": "req-body-done-1",
+      });
+      res.end("done");
+    };
+    const signal = AbortSignal.timeout(60);
+    const object = await provider().getObject({ objectKey: "company/done.bin", signal });
+    const sink = new Writable({ write(_chunk, _enc, cb) { cb(); } });
+    await pipeline(object.stream, sink, { signal });
+    await new Promise(resolve => setTimeout(resolve, 90));
+    expect(signal.aborted).toBe(true);
+    expect(isStorageUnavailableError(signal.reason)).toBe(false);
+  });
+
+  it("does not treat a stalled response body aborted by user cancellation as storage unavailable", async () => {
+    const activeResponses: ServerResponse[] = [];
+    handler = (_req, res) => {
+      activeResponses.push(res);
+      res.writeHead(200, {
+        "content-type": "application/octet-stream",
+        "content-length": "1024",
+        etag: '"etag-cancel-1"',
+        "x-amz-request-id": "req-body-cancel-1",
+      });
+      res.write(Buffer.alloc(16));
+    };
+    const stop = new AbortController();
+    try {
+      const object = await provider().getObject({ objectKey: "company/cancel.bin", signal: stop.signal });
+      const sink = new Writable({ write(_chunk, _enc, cb) { cb(); } });
+      setTimeout(() => stop.abort(new Error("Cancelled by a user")), 40);
+      const error = await pipeline(object.stream, sink, { signal: stop.signal }).catch((err: unknown) => err);
+
+      expect(isStorageUnavailableError(error)).toBe(false);
+    } finally {
+      for (const res of activeResponses) res.destroy();
+    }
   });
 
   it("names the multipart step that failed and ignores unsafe provider fields", async () => {

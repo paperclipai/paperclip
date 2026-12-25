@@ -1,17 +1,24 @@
 import { createHash } from "node:crypto";
-import { constants, createReadStream, createWriteStream, promises as fs } from "node:fs";
+import { constants, createReadStream, createWriteStream, promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
-import { Transform } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGzip, createGunzip } from "node:zlib";
 import { extract, pack } from "tar-stream";
+import type { SkillPackageFileMapping } from "@paperclipai/db";
 import type { CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared";
 import { REPOSITORY_CONTENT_DIR } from "./skill-repository-package.js";
 import { assertSkillSnapshotPath, skillFileBytes, skillSnapshotHash, MAX_SKILL_SNAPSHOT_BYTES, MAX_SKILL_SNAPSHOT_FILES } from "./skill-snapshot.js";
+import { recordFileManifestVerification } from "./file-manifest-cache.js";
 
 export const MAX_SKILL_PACKAGE_BYTES = MAX_SKILL_SNAPSHOT_BYTES;
 export const MAX_SKILL_PACKAGE_FILES = MAX_SKILL_SNAPSHOT_FILES;
 export const MAX_SKILL_MANIFEST_BYTES = 48 * 1024 * 1024;
+export const MAX_SKILL_PACKAGE_PATH_LENGTH = 4096;
+export class SkillPackageFileTooLarge extends Error {}
+export function assertSkillPackageFileSize(size: number, maxBytes = Number.MAX_SAFE_INTEGER) {
+  if (size > maxBytes) throw new SkillPackageFileTooLarge("Skill file exceeds the requested byte limit");
+}
 export type SkillPackageFile = {
   path: string;
   kind: CompanySkillVersionFileInventoryEntry["kind"];
@@ -26,6 +33,23 @@ export type SkillPackageManifest = {
   totalBytes: number;
   files: SkillPackageFile[];
 };
+
+// A historical mapping selects and renames files. Only the manifest describes the bytes and modes.
+export function mappedSkillPackageFiles(manifest: SkillPackageManifest, mappings: readonly SkillPackageFileMapping[] | null) {
+  if (!mappings) return manifest.files.map(file => {
+    assertSkillSnapshotPath(file.path);
+    return { ...file, sourcePath: file.path };
+  });
+  const byPath = new Map(manifest.files.map(file => [file.path, file]));
+  return mappings.map(({ path, sourcePath, kind, encoding }) => {
+    assertSkillSnapshotPath(path);
+    assertSkillSnapshotPath(sourcePath);
+    const file = byPath.get(sourcePath);
+    if (!file) throw new Error("Skill version references a missing package file");
+    return { ...file, path, sourcePath, kind, encoding: encoding ?? file.encoding };
+  });
+}
+
 const kinds = new Set(["skill", "markdown", "reference", "script", "asset", "other"]);
 export const packageSha256 = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 
@@ -41,7 +65,7 @@ export function validateSkillPackageManifest(value: unknown): SkillPackageManife
     assertSkillSnapshotPath(file.path);
     // A portable repository fork adds one generated directory to scanner-accepted paths.
     const sourcePath = file.path.startsWith(`${REPOSITORY_CONTENT_DIR}/`) ? file.path.slice(REPOSITORY_CONTENT_DIR.length + 1) : file.path;
-    if (sourcePath.length > 4096 || sourcePath.split("/").length > 64 || paths.has(file.path)
+    if (sourcePath.length > MAX_SKILL_PACKAGE_PATH_LENGTH || sourcePath.split("/").length > 64 || paths.has(file.path)
       || !kinds.has(file.kind) || !["utf8", "base64"].includes(file.encoding) || typeof file.executable !== "boolean"
       || !Number.isSafeInteger(file.size) || file.size < 0 || !/^[a-f0-9]{64}$/.test(file.sha256)) throw new Error("Invalid skill package file");
     paths.add(file.path);
@@ -77,15 +101,20 @@ export function skillPackageManifestBytes(manifest: SkillPackageManifest): Buffe
       executable: file.executable, size: file.size, sha256: file.sha256 })) }));
 }
 
+const HASH_STREAM_HIGH_WATER_MARK = 256 * 1024;
+
 export function boundedHashStream(maxBytes: number) {
   const hash = createHash("sha256");
   let bytes = 0;
-  const stream = new Transform({ transform(chunk: Buffer, _encoding, done) {
-    bytes += chunk.length;
-    if (bytes > maxBytes) return done(new Error("Skill package stream exceeds its byte bound"));
-    hash.update(chunk);
-    done(null, chunk);
-  } });
+  const stream = new Transform({
+    highWaterMark: HASH_STREAM_HIGH_WATER_MARK,
+    transform(chunk: Buffer, _encoding, done) {
+      bytes += chunk.length;
+      if (bytes > maxBytes) return done(new Error("Skill package stream exceeds its byte bound"));
+      hash.update(chunk);
+      done(null, chunk);
+    },
+  });
   return { stream, result: () => ({ bytes, sha256: hash.digest("hex") }) };
 }
 
@@ -113,32 +142,151 @@ export async function writeSkillPackageArchive(filename: string, files: CompanyS
   }
 }
 
-export async function extractSkillPackageArchive(filename: string, directory: string, manifest: SkillPackageManifest, signal?: AbortSignal) {
+const EXTRACT_WRITE_CONCURRENCY = 24;
+const EXTRACT_BUFFERED_ENTRY_MAX_BYTES = 4 * 1024 * 1024;
+const EXTRACT_BUFFERED_INFLIGHT_MAX_BYTES = 16 * 1024 * 1024;
+
+export async function extractSkillPackageArchive(filename: string | Buffer, directory: string, manifest: SkillPackageManifest,
+  signal?: AbortSignal, destinations?: ReadonlyMap<string, string>) {
   const archive = extract();
   const expected = new Map(manifest.files.map(file => [`files/${file.path}`, file]));
   const expanded = boundedHashStream(MAX_SKILL_PACKAGE_BYTES + MAX_SKILL_PACKAGE_FILES * 8192);
-  const reading = pipeline(createReadStream(filename), createGunzip(), expanded.stream, archive, { signal });
+  const reading = pipeline(typeof filename === "string" ? createReadStream(filename) : Readable.from([filename]), createGunzip(), expanded.stream, archive, { signal });
   void reading.catch(() => {});
+  const umask = process.umask();
+  const rootDir = path.resolve(directory);
+  const dirPromises = new Map<string, Promise<void>>();
+  const ensureDir = (dir: string): Promise<void> => {
+    const resolved = path.resolve(dir);
+    if (resolved === rootDir) return Promise.resolve();
+    let existing = dirPromises.get(resolved);
+    if (!existing) {
+      existing = fs.mkdir(resolved, { recursive: true, mode: 0o700 }).then(() => undefined);
+      dirPromises.set(resolved, existing);
+    }
+    return existing;
+  };
+  const pendingWrites = new Set<Promise<void>>();
+  let inFlightBytes = 0;
+  let hasWriteError = false;
+  let firstWriteError: unknown;
+  const waiters: Array<() => void> = [];
+  const notifyWaiters = () => {
+    while (waiters.length) waiters.shift()!();
+  };
+  const releaseWriteCapacity = (entryBytes: number) => {
+    inFlightBytes -= entryBytes;
+    notifyWaiters();
+  };
+  const reserveWriteCapacity = async (entryBytes: number) => {
+    while (pendingWrites.size >= EXTRACT_WRITE_CONCURRENCY
+      || (inFlightBytes > 0 && inFlightBytes + entryBytes > EXTRACT_BUFFERED_INFLIGHT_MAX_BYTES)) {
+      if (hasWriteError) throw firstWriteError;
+      signal?.throwIfAborted();
+      await new Promise<void>((resolve, reject) => {
+        const wake = () => {
+          signal?.removeEventListener("abort", aborted);
+          resolve();
+        };
+        const aborted = () => {
+          const index = waiters.indexOf(wake);
+          if (index >= 0) waiters.splice(index, 1);
+          reject(signal!.reason);
+        };
+        waiters.push(wake);
+        signal?.addEventListener("abort", aborted, { once: true });
+      });
+    }
+    if (hasWriteError) throw firstWriteError;
+    signal?.throwIfAborted();
+    inFlightBytes += entryBytes;
+  };
   try {
     for await (const entry of archive) {
+      if (hasWriteError) throw firstWriteError;
       signal?.throwIfAborted();
       const file = expected.get(entry.header.name);
       if (!file || entry.header.type !== "file" || entry.header.size !== file.size
         || entry.header.mode !== (file.executable ? 0o555 : 0o444)) throw new Error("Unexpected skill package archive entry");
       expected.delete(entry.header.name);
-      const target = path.join(directory, file.path);
-      await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-      const digest = boundedHashStream(file.size);
-      const output = await fs.open(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, file.executable ? 0o555 : 0o444);
-      await pipeline(entry, digest.stream, output.createWriteStream(), { signal });
-      const actual = digest.result();
-      if (actual.bytes !== file.size || actual.sha256 !== file.sha256) throw new Error("Skill package file checksum mismatch");
+      // Archive entries are never filesystem paths. Only the validated
+      // manifest and the selected version's mapping can name an output.
+      const relative = destinations ? destinations.get(file.path) : file.path;
+      if (!relative) {
+        entry.resume();
+        continue;
+      }
+      const target = path.join(directory, assertSkillSnapshotPath(relative));
+      const mode = file.executable ? 0o555 : 0o444;
+      if (file.size <= EXTRACT_BUFFERED_ENTRY_MAX_BYTES) {
+        await reserveWriteCapacity(file.size);
+        let handedOff = false;
+        try {
+          const buffer = Buffer.alloc(file.size);
+          let bytes = 0;
+          for await (const chunk of entry) {
+            signal?.throwIfAborted();
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            if (bytes + buf.length > file.size) throw new Error("Skill package stream exceeds its byte bound");
+            buf.copy(buffer, bytes);
+            bytes += buf.length;
+          }
+          if (bytes !== file.size || packageSha256(buffer) !== file.sha256) throw new Error("Skill package file checksum mismatch");
+          if (hasWriteError) throw firstWriteError;
+          signal?.throwIfAborted();
+          const writeTask = (async () => {
+            await ensureDir(path.dirname(target));
+            signal?.throwIfAborted();
+            const output = await fs.open(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, mode);
+            let stat: BigIntStats | undefined;
+            try {
+              // Direct publication has no later copy step to restore umask-filtered bits.
+              if (mode & umask) await output.chmod(mode);
+              if (buffer.length > 0) await output.writeFile(buffer, { signal });
+              if (!destinations) stat = await output.stat({ bigint: true });
+            } finally {
+              await output.close();
+            }
+            if (stat) recordFileManifestVerification(target, stat, file.sha256);
+          })().catch(error => {
+            if (!hasWriteError) {
+              hasWriteError = true;
+              firstWriteError = error;
+            }
+          }).finally(() => {
+            pendingWrites.delete(writeTask);
+            releaseWriteCapacity(file.size);
+          });
+          pendingWrites.add(writeTask);
+          handedOff = true;
+        } finally {
+          if (!handedOff) releaseWriteCapacity(file.size);
+        }
+      } else {
+        await ensureDir(path.dirname(target));
+        const digest = boundedHashStream(file.size);
+        const output = await fs.open(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, mode);
+        let stat: BigIntStats | undefined;
+        try {
+          if (mode & umask) await output.chmod(mode);
+          await pipeline(entry, digest.stream, output.createWriteStream({ autoClose: false }), { signal });
+          const actual = digest.result();
+          if (actual.bytes !== file.size || actual.sha256 !== file.sha256) throw new Error("Skill package file checksum mismatch");
+          if (!destinations) stat = await output.stat({ bigint: true });
+        } finally {
+          await output.close();
+        }
+        if (stat) recordFileManifestVerification(target, stat, file.sha256);
+      }
     }
     await reading;
+    await Promise.all([...pendingWrites]);
+    if (hasWriteError) throw firstWriteError;
     if (expected.size) throw new Error("Skill package archive is incomplete");
   } catch (error) {
     archive.destroy(error as Error);
     await reading.catch(() => {});
+    await Promise.allSettled([...pendingWrites]);
     throw error;
   }
 }

@@ -1,6 +1,15 @@
 // @vitest-environment jsdom
 
 import { flushSync } from "react-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { issuesApi } from "@/api/issues";
+import { queryKeys } from "@/lib/queryKeys";
+import { EditorMentionChips } from "./EditorMentionChips";
+import { LinkExtension, LinkNode, $createLinkNode, $isLinkNode, registerLink, TOGGLE_LINK_COMMAND } from "@lexical/link";
+import { createEditor, $createParagraphNode, $createTextNode, $createLineBreakNode, $getRoot, $getSelection,
+  $isRangeSelection, $isElementNode, $createNodeSelection, $setSelection, DecoratorNode,
+  PASTE_COMMAND, COMMAND_PRIORITY_HIGH, type LexicalEditor } from "lexical";
+import { registerRichText } from "@lexical/rich-text";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { buildIssueReferenceHref, buildProjectMentionHref, buildRoutineMentionHref, buildSkillMentionHref } from "@paperclipai/shared";
@@ -17,10 +26,14 @@ import {
   placeCaretAtEditableEnd,
   shouldAcceptAutocompleteKey,
 } from "./MarkdownEditor";
+import { MentionAwareLinkNode, mentionAwareLinkNodeReplacement } from "../lib/mention-aware-link-node";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 
 const mdxEditorMockState = vi.hoisted(() => ({
+  linkValidator: null as ((url: string) => boolean) | null,
+  pluginDefinitions: [] as unknown[],
   emitMountEmptyReset: false,
+  editableOnMount: true,
   emitMountParseError: false,
   emitMountSilentEmptyState: false,
   throwOnRender: false,
@@ -71,12 +84,14 @@ vi.mock("@mdxeditor/editor", async () => {
       onError,
       className,
       suppressHtmlProcessing,
+      plugins,
     }: {
       markdown: string;
       placeholder?: string;
       onChange?: (value: string, initialMarkdownNormalize?: boolean) => void;
       onError?: (error: unknown) => void;
       suppressHtmlProcessing?: boolean;
+      plugins?: unknown[];
       className?: string;
     },
     forwardedRef: React.ForwardedRef<{
@@ -88,6 +103,7 @@ vi.mock("@mdxeditor/editor", async () => {
     if (mdxEditorMockState.throwOnRender) {
       throw new Error("Rich editor render crashed");
     }
+    mdxEditorMockState.pluginDefinitions = plugins ?? [];
     mdxEditorMockState.markdownValues.push(markdown);
     mdxEditorMockState.suppressHtmlProcessingValues.push(Boolean(suppressHtmlProcessing));
     const [content, setContent] = React.useState(markdown);
@@ -168,7 +184,7 @@ vi.mock("@mdxeditor/editor", async () => {
         ref={editableRef}
         data-testid="mdx-editor"
         className={className}
-        contentEditable
+        contentEditable={mdxEditorMockState.editableOnMount}
         suppressContentEditableWarning
         onKeyDown={(event) => {
           if (event.key === "Delete" || event.key === "Backspace") {
@@ -183,7 +199,7 @@ vi.mock("@mdxeditor/editor", async () => {
         }}
       >
         {/* The real editor paints resolved text, never the escapes that carried it in. */}
-        {content.replace(/\\</g, "<") || placeholder || ""}
+        {content.replace(/\\</g, "<").replace(/(?:&#x20;)+$/, (suffix) => " ".repeat(suffix.length / 6)) || placeholder || ""}
       </div>
     );
   });
@@ -192,16 +208,21 @@ vi.mock("@mdxeditor/editor", async () => {
     CodeMirrorEditor: () => null,
     MDXEditor,
     codeBlockPlugin: () => ({}),
+    addExportVisitor$: Symbol("addExportVisitor$"),
+    addImportVisitor$: Symbol("addImportVisitor$"),
     codeMirrorPlugin: () => ({}),
     createRootEditorSubscription$: Symbol("createRootEditorSubscription$"),
     headingsPlugin: () => ({}),
     imagePlugin: () => ({}),
     linkDialogPlugin: () => ({}),
-    linkPlugin: () => ({}),
+    linkPlugin: (options: { validateUrl: (url: string) => boolean }) => {
+      mdxEditorMockState.linkValidator = options.validateUrl;
+      return {};
+    },
     listsPlugin: () => ({}),
     markdownShortcutPlugin: () => ({}),
     quotePlugin: () => ({}),
-    realmPlugin: (plugin: unknown) => plugin,
+    realmPlugin: (plugin: unknown) => () => plugin,
     tablePlugin: () => ({}),
     thematicBreakPlugin: () => ({}),
   };
@@ -209,10 +230,6 @@ vi.mock("@mdxeditor/editor", async () => {
 
 vi.mock("../lib/mention-deletion", () => ({
   mentionDeletionPlugin: () => ({}),
-}));
-
-vi.mock("../lib/paste-normalization", () => ({
-  pasteNormalizationPlugin: () => ({}),
 }));
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -327,7 +344,11 @@ describe("MarkdownEditor", () => {
     container.remove();
     Range.prototype.getBoundingClientRect = originalRangeRect;
     vi.clearAllMocks();
+    vi.unstubAllGlobals();
+    mdxEditorMockState.linkValidator = null;
+    mdxEditorMockState.pluginDefinitions = [];
     mdxEditorMockState.emitMountEmptyReset = false;
+    mdxEditorMockState.editableOnMount = true;
     mdxEditorMockState.emitMountParseError = false;
     mdxEditorMockState.emitMountSilentEmptyState = false;
     mdxEditorMockState.throwOnRender = false;
@@ -337,6 +358,115 @@ describe("MarkdownEditor", () => {
     mdxEditorMockState.markdownValues = [];
     mdxEditorMockState.insertedMarkdownValues = [];
     mdxEditorMockState.suppressHtmlProcessingValues = [];
+  });
+
+  it.each([false, true])("handles submission, newlines, and IME confirmation (raw fallback=%s)", async (fallback) => {
+    mdxEditorMockState.emitMountParseError = fallback;
+    const onSubmit = vi.fn();
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<MarkdownEditor value="hello" onChange={() => {}} onSubmit={onSubmit} submitKey="enter" />);
+    });
+    await flush();
+    if (fallback) {
+      await vi.waitFor(() => expect(container.querySelector("textarea")).not.toBeNull());
+    }
+    const input = container.querySelector(fallback ? "textarea" : '[contenteditable="true"]')!;
+    for (const modifiers of [{ shiftKey: true }, { isComposing: true }, { keyCode: 229 }]) {
+      const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...modifiers });
+      await act(() => { input.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(false);
+    }
+    expect(onSubmit).not.toHaveBeenCalled();
+    const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    await act(() => { input.dispatchEvent(enter); });
+    expect(enter.defaultPrevented).toBe(true);
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    await act(() => root.unmount());
+  });
+
+  it("supports bullet and numbered list editing in the raw fallback textarea", async () => {
+    mdxEditorMockState.emitMountParseError = true;
+    let currentValue = "1. first";
+    const root = createRoot(container);
+    const renderEditor = () => {
+      root.render(
+        <MarkdownEditor
+          value={currentValue}
+          onChange={(next) => {
+            currentValue = next;
+            renderEditor();
+          }}
+          onSubmit={vi.fn()}
+          submitKey="enter"
+        />,
+      );
+    };
+    await act(async () => { renderEditor(); });
+    await flush();
+    await vi.waitFor(() => expect(container.querySelector("textarea")).not.toBeNull());
+
+    const textarea = container.querySelector("textarea")!;
+    textarea.setSelectionRange(currentValue.length, currentValue.length);
+    await act(() => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(currentValue).toBe("1. first\n2. ");
+
+    textarea.setSelectionRange(currentValue.length, currentValue.length);
+    await act(() => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+    });
+    expect(currentValue).toBe("1. first\n   1. ");
+
+    textarea.setSelectionRange(currentValue.length, currentValue.length);
+    await act(() => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(currentValue).toBe("1. first\n2. ");
+
+    textarea.setSelectionRange(currentValue.length, currentValue.length);
+    await act(() => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true }));
+    });
+    expect(currentValue).toBe("1. first\n");
+
+    await act(() => root.unmount());
+  });
+
+  it("keeps ordinary document editors on Command/Ctrl+Enter", async () => {
+    const onSubmit = vi.fn();
+    const root = createRoot(container);
+    await act(async () => { root.render(<MarkdownEditor value="hello" onChange={() => {}} onSubmit={onSubmit} />); });
+    await flush();
+    const input = container.querySelector('[contenteditable="true"]')!;
+    await act(() => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+    expect(onSubmit).not.toHaveBeenCalled();
+    await act(() => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, metaKey: true })); });
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    await act(() => root.unmount());
+  });
+
+  it("uses the latest change handler without rendering the rich editor again for a local echo", async () => {
+    const root = createRoot(container);
+    const first = vi.fn();
+    const latest = vi.fn();
+    await act(async () => root.render(<MarkdownEditor value="hello" onChange={first} />));
+    await flush();
+    const input = container.querySelector('[contenteditable="true"]')!;
+    const type = (text: string) => act(() => {
+      input.textContent = text;
+      input.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    });
+    await type("hello!");
+    await flush();
+    expect(first).toHaveBeenCalledWith("hello!");
+    const renderCount = mdxEditorMockState.markdownValues.length;
+    await act(async () => root.render(<MarkdownEditor value="hello!" onChange={latest} />));
+    expect(mdxEditorMockState.markdownValues).toHaveLength(renderCount);
+    await type("hello!!");
+    expect(latest).toHaveBeenCalledWith("hello!!");
+    await act(() => root.unmount());
   });
 
   it("applies async external value updates once the editor ref becomes ready", async () => {
@@ -362,8 +492,8 @@ describe("MarkdownEditor", () => {
       );
     });
 
-    await flush();
-    expect(container.textContent).toContain("Loaded plan body");
+    // The mock installs its ref on a timer, then React commits setMarkdown.
+    await vi.waitFor(() => expect(container.textContent).toContain("Loaded plan body"));
 
     await act(async () => {
       root.unmount();
@@ -393,6 +523,188 @@ describe("MarkdownEditor", () => {
       root.unmount();
     });
   });
+
+  async function createSelectedTextPasteHarness() {
+    class ClipboardData {
+      private data = new Map<string, string>();
+      get types() { return [...this.data.keys()]; }
+      setData(type: string, value: string) { this.data.set(type === "text" ? "text/plain" : type, value); }
+      getData(type: string) { return this.data.get(type === "text" ? "text/plain" : type) ?? ""; }
+    }
+    class ClipboardEvent extends Event {
+      readonly clipboardData: DataTransfer | null;
+      constructor(type: string, options: ClipboardEventInit = {}) {
+        super(type, options);
+        this.clipboardData = options.clipboardData ?? null;
+      }
+    }
+    vi.stubGlobal("ClipboardEvent", ClipboardEvent);
+    vi.stubGlobal("DataTransfer", ClipboardData);
+    const root = createRoot(container);
+    await act(async () => root.render(<MarkdownEditor value={'{"status":"pending"}'} onChange={vi.fn()} />));
+    await flush();
+    const validator = mdxEditorMockState.linkValidator;
+    if (!validator || !LinkExtension.build) throw new Error("Production link policy was not registered");
+    class InlineMediaNode extends DecoratorNode<null> {
+      static getType() { return "test-inline-media"; }
+      static clone(node: InlineMediaNode) { return new InlineMediaNode(node.getKey()); }
+      createDOM() { return document.createElement("img"); }
+      updateDOM() { return false; }
+      decorate() { return null; }
+      isInline() { return true; }
+    }
+    const editor = createEditor({ namespace: "selected-text-paste", nodes: [LinkNode, InlineMediaNode], onError(error) { throw error; } });
+    const stores = LinkExtension.build(editor, { validateUrl: validator, attributes: undefined }, undefined as never);
+    const unregister = [registerLink(editor, stores)];
+    for (const definition of mdxEditorMockState.pluginDefinitions) {
+      const plugin = definition as { init?: (realm: { pub: (signal: unknown, value: unknown) => void }) => void };
+      plugin.init?.({ pub: (_signal, value) => {
+        if (!Array.isArray(value)) return;
+        for (const subscription of value) {
+          if (typeof subscription === "function") {
+            unregister.push((subscription as (editor: LexicalEditor) => () => void)(editor));
+          }
+        }
+      } });
+    }
+    unregister.push(registerRichText(editor));
+    return {
+      editor,
+      paste(text: string, softBreak = false, html?: string) {
+        const data = new DataTransfer(); data.setData("text/plain", text);
+        if (html) data.setData("text/html", html);
+        const event = new ClipboardEvent("paste", { clipboardData: data, cancelable: true });
+        editor.update(() => {
+          const node = $createTextNode('{"status":"pending"}');
+          $getRoot().clear().append($createParagraphNode().append(node));
+          node.select(0, node.getTextContentSize());
+          if (softBreak) {
+            const ending = $createTextNode("second line");
+            node.getParentOrThrow().append($createLineBreakNode(), ending);
+            const selection = $getSelection();
+            if (!$isRangeSelection(selection)) throw new Error("Expected range");
+            selection.focus.set(ending.getKey(), ending.getTextContentSize(), "text");
+          }
+          editor.dispatchCommand(PASTE_COMMAND, event);
+        }, { discrete: true });
+        return editor.getEditorState().read(() => ({ text: $getRoot().getTextContent(),
+          links: $getRoot().getAllTextNodes().map(node => node.getParent()).filter($isLinkNode).map(node => node.getURL()) }));
+      },
+      formats() { return editor.getEditorState().read(() => $getRoot().getAllTextNodes().map(node => ({ text: node.getTextContent(), bold: node.hasFormat("bold") }))); },
+      yieldsPaste(kind: "files" | "collapsed" | "token" | "decorator") {
+        const data = new DataTransfer(); data.setData("text/plain", "replacement words");
+        if (kind === "files") data.setData("Files", "image.png");
+        const event = new ClipboardEvent("paste", { clipboardData: data, cancelable: true });
+        let forwarded = false;
+        const remove = editor.registerCommand(PASTE_COMMAND, received => {
+          forwarded = received === event;
+          return true;
+        }, COMMAND_PRIORITY_HIGH);
+        try {
+          editor.update(() => {
+            const node = kind === "decorator" ? new InlineMediaNode() : $createTextNode("keep this");
+            $getRoot().clear().append($createParagraphNode().append(node));
+            if (node instanceof InlineMediaNode) {
+              const selection = $createNodeSelection(); selection.add(node.getKey()); $setSelection(selection);
+            } else {
+              if (kind === "token") node.setMode("token");
+              node.select(0, kind === "collapsed" ? 0 : node.getTextContentSize());
+            }
+            editor.dispatchCommand(PASTE_COMMAND, event);
+          }, { discrete: true });
+          return { forwarded, prevented: event.defaultPrevented };
+        } finally { remove(); }
+      },
+      link(url: string, payload: "string" | "object", decorator: boolean) {
+        let handled = false;
+        editor.update(() => {
+          const node = decorator ? new InlineMediaNode() : $createTextNode("link label");
+          $getRoot().clear().append($createParagraphNode().append(node));
+          if (decorator) {
+            const selection = $createNodeSelection(); selection.add(node.getKey()); $setSelection(selection);
+          } else if (node instanceof InlineMediaNode) throw new Error("Expected text");
+          else node.select(0, node.getTextContentSize());
+          handled = editor.dispatchCommand(TOGGLE_LINK_COMMAND, payload === "string" ? url : { url, title: "Report" });
+        }, { discrete: true });
+        return editor.getEditorState().read(() => {
+          const paragraph = $getRoot().getFirstChildOrThrow();
+          const links = $isElementNode(paragraph) ? paragraph.getChildren().filter($isLinkNode) : [];
+          return { handled, links: links.map(node => ({ url: node.getURL(), href: node.sanitizeUrl(node.getURL()) })) };
+        });
+      },
+      async close() {
+        for (const cleanup of unregister.reverse()) cleanup();
+        await act(async () => root.unmount());
+        vi.unstubAllGlobals();
+      },
+    };
+  }
+
+  it.each(['{"status":"ready","items":[1,2]}', '{"email":"user@example.test"}', "replacement words", "first line\nsecond line", "/workspace/report.json", "reports/status.md", "#document-report", "v1.2.3", "https://", "www."])(
+    "replaces selected text through the real paste command for %j", async replacement => {
+      const harness = await createSelectedTextPasteHarness();
+      try { expect(harness.paste(replacement)).toEqual({ text: replacement, links: [] }); }
+      finally { await harness.close(); }
+    },
+  );
+
+  it("replaces selected text across a soft line break", async () => {
+    const harness = await createSelectedTextPasteHarness();
+    try { expect(harness.paste('{"status":"ready"}', true)).toEqual({ text: '{"status":"ready"}', links: [] }); }
+    finally { await harness.close(); }
+  });
+
+  it("replaces selected text with rich HTML through the native paste owner", async () => {
+    const harness = await createSelectedTextPasteHarness();
+    const replacement = '{"email":"user@example.test"}';
+    try {
+      expect(harness.paste(replacement, false, `<strong>${replacement}</strong>`)).toEqual({ text: replacement, links: [] });
+      expect(harness.formats()).toEqual([{ text: replacement, bold: true }]);
+    } finally { await harness.close(); }
+  });
+
+  it("keeps a genuine URL from an HTML clipboard as an intentional link", async () => {
+    const harness = await createSelectedTextPasteHarness();
+    const url = "https://example.test/report";
+    try { expect(harness.paste(url, false, `<a href="${url}">${url}</a>`)).toEqual({ text: '{"status":"pending"}', links: [url] }); }
+    finally { await harness.close(); }
+  });
+
+  it.each(["https://example.test/report?q=1#section", "http://example.test", "//cdn.example.test/image.png", "www.example.test", "mailto:user@example.test", "user@example.test", "user+updates@sub.example.test", "user@bücher.de", "josé@example.test"])(
+    "keeps selected-text URL paste as an intentional link (%s)", async url => {
+      const harness = await createSelectedTextPasteHarness();
+      try { expect(harness.paste(url)).toEqual({ text: '{"status":"pending"}', links: [url] }); }
+      finally { await harness.close(); }
+    },
+  );
+
+  it.each(["files", "collapsed", "token", "decorator"] as const)(
+    "leaves %s paste with its existing handler", async kind => {
+      const harness = await createSelectedTextPasteHarness();
+      try { expect(harness.yieldsPaste(kind)).toEqual({ forwarded: true, prevented: false }); }
+      finally { await harness.close(); }
+    },
+  );
+
+  it.each(["/issues/TEST-1#document-report", "reports/status.md", "../report.md", "#document-report", "mailto:user@example.test"])(
+    "preserves manual and decorator link destination %s", async url => {
+      const harness = await createSelectedTextPasteHarness();
+      try {
+        expect(harness.link(url, "object", false)).toEqual({ handled: true, links: [{ url, href: url === "reports/status.md" ? "https://reports/status.md" : url }] });
+        expect(harness.link(url, "string", true)).toEqual({ handled: true, links: [{ url, href: url === "reports/status.md" ? "https://reports/status.md" : url }] });
+      } finally { await harness.close(); }
+    },
+  );
+
+  it.each(["javascript:alert(1)", "data:text/html,unsafe", "vbscript:unsafe"])(
+    "preserves executable link guards for %s", async url => {
+      const harness = await createSelectedTextPasteHarness();
+      try {
+        expect(harness.link(url, "string", true)).toEqual({ handled: false, links: [] });
+        expect(harness.link(url, "object", false)).toEqual({ handled: true, links: [{ url, href: "about:blank" }] });
+      } finally { await harness.close(); }
+    },
+  );
 
   it("allows a user to clear loaded text as the first editor change", async () => {
     const handleChange = vi.fn();
@@ -461,11 +773,15 @@ describe("MarkdownEditor", () => {
       });
 
       await flush();
-      const editable = container.querySelector('[contenteditable="true"]');
-      expect(editable).not.toBeNull();
-      const mentionObserverCountAfterInitialRender = MockMutationObserver.instances.filter(
-        (observer) => observer.observe.mock.calls.some(([target]) => target === editable),
-      ).length;
+      const host = container.querySelector(".paperclip-mdxeditor-scope");
+      // The health observer also watches the host, but only the mention
+      // observer tracks when Lexical enables editing.
+      const mentionObservers = () => MockMutationObserver.instances.filter(
+        (observer) => observer.observe.mock.calls.some(([target, options]) =>
+          target === host && options?.attributeFilter?.includes("contenteditable")),
+      );
+      const initial = mentionObservers();
+      expect(initial).toHaveLength(1);
 
       await act(async () => {
         root.render(
@@ -478,15 +794,7 @@ describe("MarkdownEditor", () => {
       });
 
       await flush();
-
-      // A separate rich-editor health observer is expected to recreate when the
-      // controlled value changes. This assertion only covers the mention
-      // decoration observer that attaches to the editable element itself.
-      expect(
-        MockMutationObserver.instances.filter(
-          (observer) => observer.observe.mock.calls.some(([target]) => target === editable),
-        ),
-      ).toHaveLength(mentionObserverCountAfterInitialRender);
+      expect(mentionObservers()).toEqual(initial);
     } finally {
       await act(async () => {
         root.unmount();
@@ -747,6 +1055,120 @@ describe("MarkdownEditor", () => {
     // stray `\<` would leak into a prompt.
     expect(handleChange).toHaveBeenCalledWith(value);
     expect(handleChange.mock.calls.every(([next]) => !String(next).includes("\\<"))).toBe(true);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it.each([
+    ["Steer the current turn&#x20;", "Steer the current turn "],
+    ["Steer the current turn &#x20;\n", "Steer the current turn  \n"],
+    ["Use `&#x20;`&#x20;", "Use `&#x20;` "],
+    ["First line&#x20;\nsecond&#x20;\n", "First line&#x20;\nsecond \n"],
+    ["**bold&#x20;**&#x20;\n", "**bold&#x20;** \n"],
+    ["First line&#x20;\nsecond", "First line&#x20;\nsecond"],
+    ["**bold&#x20;**\n", "**bold&#x20;**\n"],
+    ["Use \\&#x20;", "Use \\&#x20;"],
+    ["```text\n&#x20;", "```text\n&#x20;"],
+    ["    &#x20;", "    &#x20;"],
+  ])("stores trailing editor spaces without changing literal entities: %s", async (exported, stored) => {
+    mdxEditorMockState.emitMountChange = exported;
+    const handleChange = vi.fn();
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<MarkdownEditor value="Draft" onChange={handleChange} />);
+    });
+    await flush();
+
+    expect(handleChange).toHaveBeenCalledWith(stored);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("stores intraword underscores as typed instead of the exporter's escaped form", async () => {
+    const value = "Your final answer must be exactly E2E_ASK_12_journey_1793913565974_507b01b8.";
+    // The real exporter escapes every literal underscore, including inside words.
+    mdxEditorMockState.emitMountChange =
+      "Your final answer must be exactly E2E\\_ASK\\_12\\_journey\\_1793913565974\\_507b01b8.";
+    const handleChange = vi.fn();
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <MarkdownEditor value={value} onChange={handleChange} placeholder="Markdown body" />,
+      );
+    });
+
+    await flush();
+
+    expect(handleChange).toHaveBeenCalledWith(value);
+    expect(handleChange.mock.calls.every(([next]) => !String(next).includes("\\_"))).toBe(true);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("round-trips code with its backslashes while storing prose underscores as typed", async () => {
+    const stored = "Run snake_case:\n\n```py\nprint('a\\_b')\n```\n\nThen `keep\\_this` and \\_\\_init\\_\\_.";
+    // The exporter escapes the prose underscore; code and the boundary run are as typed.
+    mdxEditorMockState.emitMountChange =
+      "Run snake\\_case:\n\n```py\nprint('a\\_b')\n```\n\nThen `keep\\_this` and \\_\\_init\\_\\_.";
+    const handleChange = vi.fn();
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<MarkdownEditor value={stored} onChange={handleChange} placeholder="Markdown body" />);
+    });
+
+    await flush();
+
+    expect(handleChange).toHaveBeenCalledWith(stored);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("stores a pasted command's `=` as typed instead of the highlight exporter's escaped form", async () => {
+    const value = "Run node -e 'const fs=require(\"fs\");x.map(a=>a)' then check a == b.\n\n```js\nconst keep\\=1\n```";
+    // MDXEditor's highlight extension escapes every prose `=`; code is exported as typed.
+    mdxEditorMockState.emitMountChange =
+      "Run node -e 'const fs\\=require(\"fs\");x.map(a\\=>a)' then check a \\=\\= b.\n\n```js\nconst keep\\=1\n```";
+    const handleChange = vi.fn();
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<MarkdownEditor value={value} onChange={handleChange} placeholder="Markdown body" />);
+    });
+
+    await flush();
+
+    expect(handleChange).toHaveBeenCalledWith(value);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("keeps a code span after an escaped HTML-like tag byte-identical", async () => {
+    const stored = "<div>\n`a\\_b` and snake_case";
+    // The exporter escapes the `<` (reversed on storage) and the prose underscore.
+    mdxEditorMockState.emitMountChange = "\\<div>\n`a\\_b` and snake\\_case";
+    const handleChange = vi.fn();
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<MarkdownEditor value={stored} onChange={handleChange} placeholder="Markdown body" />);
+    });
+
+    await flush();
+
+    expect(handleChange).toHaveBeenCalledWith(stored);
 
     await act(async () => {
       root.unmount();
@@ -1369,14 +1791,14 @@ describe("MarkdownEditor", () => {
   it("places the caret after a plain action command", () => {
     const editable = document.createElement("div");
     editable.contentEditable = "true";
-    editable.textContent = "/goal\u00a0";
+    editable.innerHTML = '<p><span data-lexical-text="true">/goal </span></p>';
     document.body.appendChild(editable);
 
     expect(placeCaretAtEditableEnd(editable)).toBe(true);
 
     const selection = window.getSelection();
-    expect(selection?.anchorNode).toBe(editable);
-    expect(selection?.anchorOffset).toBe(1);
+    expect(selection?.anchorNode).toBe(editable.querySelector("span")?.firstChild);
+    expect(selection?.anchorOffset).toBe("/goal ".length);
 
     editable.remove();
   });
@@ -1404,15 +1826,20 @@ describe("MarkdownEditor", () => {
       },
     ],
     matchText = "Paperclip App",
+    onSubmit?: () => void,
+    text = "@Pap",
   ): Promise<{ option: HTMLButtonElement; root: ReturnType<typeof createRoot>; menu: HTMLElement }> {
     const root = createRoot(container);
 
     await act(async () => {
       root.render(
         <MarkdownEditor
-          value="@Pap"
+          value={text}
+          currentIssueId="current"
           onChange={handleChange}
           mentions={mentions}
+          onSubmit={onSubmit}
+          submitKey="enter"
         />,
       );
     });
@@ -1426,7 +1853,7 @@ describe("MarkdownEditor", () => {
 
     const selection = window.getSelection();
     const range = document.createRange();
-    range.setStart(textNode!, "@Pap".length);
+    range.setStart(textNode!, text.length);
     range.collapse(true);
     selection?.removeAllRanges();
     selection?.addRange(range);
@@ -1443,6 +1870,56 @@ describe("MarkdownEditor", () => {
     expect(menu).toBeTruthy();
     return { option: option!, root, menu: menu! };
   }
+
+  it("accepts a mention on Enter before submitting the message", async () => {
+    const onSubmit = vi.fn();
+    const handleChange = vi.fn();
+    const { root } = await openMentionMenuFor(handleChange, undefined, undefined, onSubmit);
+    const editable = container.querySelector('[contenteditable="true"]')!;
+    const shiftEnter = new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true, cancelable: true });
+    await act(() => { editable.dispatchEvent(shiftEnter); });
+    expect(shiftEnter.defaultPrevented).toBe(false);
+    expect(handleChange).not.toHaveBeenCalled();
+    await act(() => { editable.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(handleChange).toHaveBeenCalled();
+    await act(() => { root.unmount(); });
+  });
+
+  it("updates the selected task before Enter can accept a shorter ID from the previous frame", async () => {
+    const { root, menu } = await openMentionMenuFor(vi.fn(), [
+      { kind: "issue", id: "issue:10", name: "PAP-10 First", issueIdentifier: "PAP-10" },
+      { kind: "issue", id: "issue:104", name: "PAP-104 Second", issueIdentifier: "PAP-104" },
+    ], "PAP-10", undefined, "@PAP-10");
+    const editable = container.querySelector('[contenteditable="true"]')!;
+    expect(menu.querySelector("button")?.textContent).toContain("First");
+    act(() => {
+      const text = editable.firstChild as Text;
+      text.appendData("4");
+      window.getSelection()?.collapse(text, text.length);
+      editable.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(menu.querySelector("button")?.textContent).toContain("Second");
+    await act(() => { root.unmount(); });
+  });
+
+  it.each(["Enter", "Tab"])("does not accept a stale task on %s before selectionchange", async (key) => {
+    const onChange = vi.fn();
+    const onSubmit = vi.fn();
+    const { root } = await openMentionMenuFor(onChange, [
+      { kind: "issue", id: "issue:10", name: "PAP-10 First", issueIdentifier: "PAP-10" },
+    ], "PAP-10", onSubmit, "@PAP-10");
+    const editable = container.querySelector('[contenteditable="true"]')!;
+    const text = editable.firstChild as Text;
+    text.appendData("4");
+    window.getSelection()?.collapse(text, text.length);
+    const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+    await act(() => { editable.dispatchEvent(event); });
+    expect(event.defaultPrevented).toBe(true);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(onSubmit).not.toHaveBeenCalled();
+    await act(() => { root.unmount(); });
+  });
 
   it("accepts mention selection from a touch tap", async () => {
     const handleChange = vi.fn();
@@ -1463,6 +1940,20 @@ describe("MarkdownEditor", () => {
     await act(async () => {
       root.unmount();
     });
+  });
+
+  it("shows recent tasks alongside a large directory and omits the current task", async () => {
+    const directory = Array.from({ length: 500 }, (_, i) => ({ id: `agent:${i}`, name: `Agent ${i}` }));
+    const { root, menu } = await openMentionMenuFor(vi.fn(), [
+      ...directory,
+      { id: "issue:current", name: "PAP-1 Current", kind: "issue", issueId: "current", issueIdentifier: "PAP-1" },
+      { id: "issue:other", name: "PAP-2 Other", kind: "issue", issueId: "other", issueIdentifier: "PAP-2" },
+    ], "Agent 0", undefined, "@");
+    const rows = Array.from(menu.querySelectorAll("button"));
+    expect(rows).toHaveLength(50);
+    expect(rows.slice(0, 5).some(row => row.textContent?.includes("PAP-2"))).toBe(true);
+    expect(menu.textContent).not.toContain("PAP-1");
+    await act(() => root.unmount());
   });
 
   it("inserts a compact issue link when an @task reference is selected", async () => {
@@ -1509,6 +2000,7 @@ describe("MarkdownEditor", () => {
           name: "PAP-102 @task references",
           issueId: "issue-1",
           issueIdentifier: "PAP-102",
+          issueStatus: { status: "done" },
         },
       ],
       "PAP-102",
@@ -1517,10 +2009,222 @@ describe("MarkdownEditor", () => {
     expect(option.textContent).toContain("PAP-102");
     expect(option.textContent).toContain("@task references");
     expect(option.textContent).toContain("Task");
+    expect(option.querySelector("svg")?.getAttribute("aria-label")).toBe("Done");
+    expect(option.querySelector("svg")?.getAttribute("width")).toBe("14");
 
     await act(async () => {
       root.unmount();
     });
+  });
+
+  it("shows mention names and status without changing the editor's underlying labels", async () => {
+    const root = createRoot(container);
+    const onChange = vi.fn();
+    await act(() => root.render(
+      <MarkdownEditor value="" onChange={onChange} mentions={[
+        { id: "agent:iris", kind: "agent", name: "Iris" },
+        { id: "issue:1", kind: "issue", name: "PAP-1 Work", issueIdentifier: "PAP-1", issueStatus: { status: "done" }, issueAssigneeKey: "agent:iris" },
+      ]} />,
+    ));
+    const editor = createEditor({
+      nodes: [MentionAwareLinkNode, mentionAwareLinkNodeReplacement],
+      onError(error) { throw error; },
+    });
+    const editable = container.querySelector<HTMLElement>('[contenteditable="true"]')!;
+    editor.setRootElement(editable);
+    editor.update(() => {
+      const paragraph = $createParagraphNode();
+      for (const [href, label] of [
+        ["agent://iris", "@Iris"], ["project://spring", "@Spring"],
+        ["user://local-board", "@Local user"], ["/issues/PAP-1", "PAP-1"],
+        ["user://paperclip-id:AbC123", "@Taylor Lee"],
+      ]) {
+        paragraph.append($createLinkNode(href).append($createTextNode(label)), $createTextNode(" "));
+      }
+      $getRoot().append(paragraph);
+    }, { discrete: true });
+
+    await vi.waitFor(() => expect(editable.querySelector('[data-mention-display] svg[aria-label="Done"]')).toBeTruthy());
+    const displays = editable.querySelectorAll("[data-mention-display]");
+    expect(displays[0].textContent).toBe("Iris");
+    expect(displays[1].textContent).toBe("Spring");
+    expect(displays[2].querySelector('[data-slot="avatar-fallback"]')?.textContent).toBe("LU");
+    expect(displays[2].textContent).not.toContain("@");
+    const person = editable.querySelector('a[href="user://paperclip-id:AbC123"]');
+    expect(person?.getAttribute("data-mention-kind")).toBe("user");
+    expect(person?.querySelector('[data-slot="avatar-fallback"]')?.textContent).toBe("TL");
+    expect(person?.querySelector("[data-mention-display]")?.textContent).toContain("Taylor Lee");
+    const task = displays[3].closest("a")!;
+    task.dispatchEvent(new MouseEvent("mouseenter"));
+    await vi.waitFor(() => {
+      const preview = document.querySelector('[data-slot="popover-content"]');
+      expect(preview?.textContent).toContain("Work");
+      expect(preview?.textContent).toContain("Done");
+      expect(preview?.textContent).toContain("Iris");
+    });
+    task.dispatchEvent(new MouseEvent("mouseleave"));
+    await vi.waitFor(() => expect(document.querySelector('[data-slot="popover-content"]')).toBeNull());
+    expect(editor.getEditorState().read(() => $getRoot().getTextContent())).toBe("@Iris @Spring @Local user PAP-1 @Taylor Lee ");
+    expect(onChange).not.toHaveBeenCalled();
+    editor.setRootElement(null);
+    await act(() => root.unmount());
+  });
+
+  it("keeps earlier chips on undo and redo when Lexical enables editing after mount", async () => {
+    mdxEditorMockState.editableOnMount = false;
+    const root = createRoot(container);
+    await act(() => root.render(
+      <MarkdownEditor value="" onChange={() => {}} mentions={[
+        { id: "issue:1", kind: "issue", name: "PAP-1 Work", issueIdentifier: "PAP-1", issueStatus: { status: "todo" } },
+      ]} />,
+    ));
+    const editor = createEditor({
+      nodes: [MentionAwareLinkNode, mentionAwareLinkNodeReplacement],
+      onError(error) { throw error; },
+    });
+    const editable = container.querySelector<HTMLElement>('[data-testid="mdx-editor"]')!;
+    editable.setAttribute("contenteditable", "true");
+    editor.setRootElement(editable);
+    const snapshot = (selected: boolean) => {
+      editor.update(() => {
+        const paragraph = $createParagraphNode().append(
+          $createLinkNode("agent://iris").append($createTextNode("@Iris")),
+          $createTextNode(" "),
+          $createLinkNode("/issues/PAP-1").append($createTextNode("PAP-1")),
+          $createTextNode(" "),
+          selected ? $createLinkNode("user://local-board").append($createTextNode("@Local user")) : $createTextNode("@loc"),
+        );
+        $getRoot().clear().append(paragraph);
+      }, { discrete: true });
+      return editor.getEditorState();
+    };
+    const before = snapshot(false);
+    const after = snapshot(true);
+    const expectChips = async (kinds: string[]) => {
+      await vi.waitFor(() => {
+        const links = Array.from(editable.querySelectorAll("a"));
+        expect(links.map(link => link.dataset.mentionKind)).toEqual(kinds);
+        expect(links[0].querySelector("[data-mention-display]")?.textContent).toBe("Iris");
+        expect(links[1].querySelector('svg[aria-label="Todo"]')).toBeTruthy();
+      });
+    };
+    await expectChips(["agent", "issue", "user"]);
+    editor.setEditorState(before);
+    await expectChips(["agent", "issue"]);
+    expect(editable.textContent).toContain("@loc");
+    editor.setEditorState(after);
+    await expectChips(["agent", "issue", "user"]);
+    editor.setRootElement(null);
+    await act(() => root.unmount());
+  });
+
+  it("refreshes visible older task chips when the company issue list changes", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = createRoot(container);
+    const display = document.createElement("span");
+    const link = document.createElement("a");
+    document.body.append(link);
+    link.append(display);
+    const read = vi.spyOn(issuesApi, "listCompact").mockResolvedValue([
+      { id: "one", identifier: "PAP-1", title: "Initial", status: "todo" },
+    ] as Awaited<ReturnType<typeof issuesApi.listCompact>>);
+    let visibility: (visible: boolean) => void;
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(callback: (entries: { isIntersecting: boolean }[]) => void) {
+        visibility = visible => callback([{ isIntersecting: visible }]);
+      }
+      observe() {}
+      disconnect() {}
+    });
+    try {
+      await act(() => root.render(
+        <QueryClientProvider client={client}>
+          <EditorMentionChips companyId="company" directory={new Map()}
+            chips={[{ display, kind: "issue", identifier: "PAP-1", label: "PAP-1" }]} />
+        </QueryClientProvider>,
+      ));
+      expect(read).not.toHaveBeenCalled();
+      await act(() => visibility(true));
+      await vi.waitFor(() => expect(display.querySelector('[aria-label="Todo"]')).toBeTruthy());
+      read.mockResolvedValue([
+        { id: "other", identifier: "PAP-10", title: "Another", status: "todo" },
+        { id: "one", identifier: "PAP-1", title: "Updated", status: "done" },
+      ] as Awaited<ReturnType<typeof issuesApi.listCompact>>);
+      await client.invalidateQueries({ queryKey: queryKeys.issues.list("company") });
+      await vi.waitFor(() => expect(display.querySelector('[aria-label="Done"]')).toBeTruthy());
+      link.dispatchEvent(new MouseEvent("mouseenter"));
+      await vi.waitFor(() => expect(document.querySelector("[data-quicklook]")?.textContent).toContain("Updated"));
+      read.mockRejectedValue({ status: 503 });
+      await client.invalidateQueries({ queryKey: queryKeys.issues.list("company") });
+      await vi.waitFor(() => expect(document.querySelector("[data-quicklook]")?.textContent).toContain("Couldn’t refresh"));
+      expect(display.querySelector('[aria-label="Done"]')).toBeTruthy();
+      expect(document.querySelector("[data-quicklook]")?.textContent).toContain("Updated");
+    } finally {
+      await act(() => root.unmount());
+      read.mockRestore();
+      client.clear();
+      link.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps recent details on temporary failure but drops them after loss of access", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = createRoot(container);
+    const display = document.createElement("span");
+    const link = document.createElement("a");
+    document.body.append(link);
+    link.append(display);
+    const read = vi.spyOn(issuesApi, "listCompact").mockRejectedValue({ status: 503 });
+    try {
+      await act(() => root.render(
+        <QueryClientProvider client={client}>
+          <EditorMentionChips companyId="company" directory={new Map()} chips={[{
+            display, kind: "issue", identifier: "PAP-1", label: "PAP-1",
+            task: { id: "issue:one", kind: "issue", name: "PAP-1 Recent", issueIdentifier: "PAP-1", issueStatus: { status: "done" } },
+          }]} />
+        </QueryClientProvider>,
+      ));
+      link.dispatchEvent(new MouseEvent("mouseenter"));
+      await vi.waitFor(() => expect(document.querySelector("[data-quicklook]")?.textContent).toContain("Couldn’t refresh"));
+      expect(document.querySelector("[data-quicklook]")?.textContent).toContain("Recent");
+      expect(display.querySelector('[aria-label="Done"]')).toBeTruthy();
+      read.mockRejectedValue({ status: 403 });
+      await client.invalidateQueries({ queryKey: queryKeys.issues.list("company") });
+      await vi.waitFor(() => expect(document.querySelector("[data-quicklook]")).toBeNull());
+      expect(display.querySelector("svg")).toBeNull();
+      expect(display.textContent).toBe("PAP-1");
+      read.mockRejectedValue({ status: 503 });
+      await client.invalidateQueries({ queryKey: queryKeys.issues.list("company") });
+      await flush();
+      expect(display.querySelector("svg")).toBeNull();
+    } finally {
+      await act(() => root.unmount());
+      read.mockRestore();
+      client.clear();
+      link.remove();
+    }
+  });
+
+  it("requests a double-density thumbnail for a local mention photo", async () => {
+    const src = vi.spyOn(HTMLImageElement.prototype, "src", "set");
+    try {
+      const { root } = await openMentionMenuFor(vi.fn(), [
+        { id: "user:local-board", userId: "local-board", kind: "user", name: "Local user", userImage: "/api/assets/photo/content" },
+      ], "Local user", undefined, "@Loc");
+      await act(() => root.unmount());
+      expect(src).toHaveBeenCalledWith("/api/assets/photo/content?size=32");
+    } finally {
+      src.mockRestore();
+    }
+  });
+
+  it("uses the local user's avatar in the mention menu", async () => {
+    const { option, root } = await openMentionMenuFor(vi.fn(), [
+      { id: "user:local-board", userId: "local-board", kind: "user", name: "Local user" },
+    ], "Local user", undefined, "@Loc");
+    expect(option.querySelector('[data-slot="avatar-fallback"]')?.textContent).toBe("LU");
+    await act(() => root.unmount());
   });
 
   it("marks the autocomplete portal as floating UI for modal pointer handling", async () => {

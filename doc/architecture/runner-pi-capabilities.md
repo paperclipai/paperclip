@@ -3,7 +3,7 @@
 ## Current profile identity
 
 Pi runs as **profile 37** on `pi-acp` 0.0.33 and
-`@earendil-works/pi-coding-agent` 1.0.0. Its `commandDigest` attests the
+`@earendil-works/pi-coding-agent` 1.7.0. Its `commandDigest` attests the
 upstream release: the package versions, the Node version and the complete
 distribution closure for each qualified platform. The closure includes the
 patched wrapper, the runtime helper and the Paperclip extension, so a change to
@@ -51,6 +51,18 @@ for the exact source/image evidence and merge status.
 
 All dated checkpoints below describe historical qualification attempts. Their
 failures and profile numbers are retained; they are not current release gates.
+
+Pi 1.7.0 (December 2026) replaced 1.0.0 to take the undici 8.12.4 security
+fixes. Since 1.6.0, Pi publishes exact dependency pins instead of a bundled
+`npm-shrinkwrap.json`, and pins `brace-expansion` 5.0.12 itself, so the
+materializer no longer applies a brace-expansion patch. It now checks that
+every dependency Pi declares installs at exactly that version and that every
+`undici`, `brace-expansion` and `minimatch` copy in the lock is the reviewed
+release. Pi 1.7.0 pins minimatch 11.0.3, so the distribution overrides it to
+11.0.8 (`PI_SECURITY_OVERRIDES`); the override fails closed when Pi changes
+that pin, so the next Pi upgrade reviews it again. The
+profile version is unchanged; the new `commandDigest` starts saved Pi sessions
+fresh.
 
 ## User-selected models (2026-10-06)
 
@@ -1247,8 +1259,10 @@ This is trusted controller timing policy, outside the immutable Pi wrapper/profi
 closure; it does not change profile 13, runtime 1.0.0, or the explicit model.
 
 The credential-free closed-startup regression requires the real
-`session_ensure_failed` rejection within 60 seconds, with no prompt, no provider
-identity and confirmed cleanup. Its child watchdog is 80 seconds (20 seconds for
-cleanup after admission), inside a 90-second test timeout. Failed evidence stays
+`provider_authentication` rejection within 60 seconds, with no prompt, no provider
+identity and confirmed cleanup. Pi reports the missing credential with ACP's
+authentication-required error, so the rejection names that typed category instead
+of the generic `session_ensure_failed`. Its child watchdog is 80 seconds (20
+seconds for cleanup after admission), inside a 90-second test timeout. Failed evidence stays
 in its reported temporary directory. These margins do not extend production
 command deadlines or qualify a target platform without a fresh run.

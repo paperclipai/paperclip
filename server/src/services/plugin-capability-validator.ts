@@ -107,6 +107,7 @@ const OPERATION_CAPABILITIES: Record<string, readonly PluginCapability[]> = {
   "approvals.respond": ["approvals.respond"],
   "approvals.decide": ["approvals.respond"],
   "activity.log": ["activity.log.write"],
+  "environmentTasks.reportStartupStage": ["environment.drivers.register"],
   "metrics.write": ["metrics.write"],
   "telemetry.track": ["telemetry.track"],
   "db.migrate": ["database.namespace.migrate"],
@@ -168,6 +169,14 @@ const UI_SLOT_CAPABILITIES: Record<PluginUiSlotType, PluginCapability> = {
   globalToolbarButton: "ui.action.register",
   appShellOverlay: "ui.action.register",
   organizationSwitcher: "ui.sidebar.register",
+  companyMembersHeaderAction: "ui.action.register",
+  sidebarFooterAction: "ui.action.register",
+  sidebarAccountMenuAction: "ui.action.register",
+  sidebarAccountMenuHeaderMeta: "ui.action.register",
+  chatSetupMethod: "ui.action.register",
+  onboardingStepBanner: "ui.action.register",
+  trialBlockedBanner: "ui.action.register",
+  trialGateOverlay: "ui.action.register",
   toolbarButton: "ui.action.register",
   contextMenuItem: "ui.action.register",
   commentAnnotation: "ui.commentAnnotation.register",
@@ -175,6 +184,7 @@ const UI_SLOT_CAPABILITIES: Record<PluginUiSlotType, PluginCapability> = {
   settingsPage: "instance.settings.register",
   companySettingsPage: "instance.settings.register",
   routeSidebar: "ui.sidebar.register",
+  resourceAccessAudience: "ui.action.register",
 };
 
 /**
@@ -205,11 +215,15 @@ const LAUNCHER_PLACEMENT_CAPABILITIES: Record<
  */
 const FEATURE_CAPABILITIES: Record<string, PluginCapability> = {
   tools: "agent.tools.register",
+  apps: "connectors.provide",
   jobs: "jobs.schedule",
   webhooks: "webhooks.receive",
+  webhookBroker: "webhooks.broker.provide",
   database: "database.namespace.migrate",
   environmentDrivers: "environment.drivers.register",
   workspaceProvider: "workspaces.manage",
+  aiConnectionRouter: "ai.connections.route",
+  aiProvider: "ai.providers.provide",
   agents: "agents.managed",
   projects: "projects.managed",
   routines: "routines.managed",

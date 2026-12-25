@@ -6,6 +6,7 @@ import type {
   ProjectExecutionWorkspacePolicy,
   SharedWorkspaceConcurrency,
 } from "@paperclipai/shared";
+import { HttpError } from "../errors.js";
 import { asString, parseObject } from "../adapters/utils.js";
 
 export type ParsedExecutionWorkspaceMode = Exclude<ExecutionWorkspaceMode, "inherit" | "reuse_existing">;
@@ -27,7 +28,10 @@ export type UnrunnableWorktreeIssueRef = {
 
 function cloneRecord(value: Record<string, unknown> | null | undefined): Record<string, unknown> | null {
   if (!value) return null;
-  return { ...value };
+  if (Object.prototype.hasOwnProperty.call(value, "__proto__")) {
+    return { ...value };
+  }
+  return Object.assign({}, value);
 }
 
 function parseExecutionWorkspaceStrategy(raw: unknown): ExecutionWorkspaceStrategy | null {
@@ -94,7 +98,11 @@ export function isUnrunnableWorktreeCombo(input: {
   resolvedStrategy: string | null | undefined;
   reusableExecutionWorkspaceAvailable?: boolean | null;
   hasResolvablePriorSessionWorkspace?: boolean | null;
+  /** The wake continues a cut-off run in a new isolated workspace that the run
+   * prepares itself (`create_new`); it never needs the task's old binding. */
+  freshIsolatedContinuation?: boolean | null;
 }): boolean {
+  if (input.freshIsolatedContinuation === true) return false;
   if (input.resolvedMode !== "isolated_workspace" && input.resolvedMode !== "operator_branch") return false;
   if (input.resolvedStrategy !== "git_worktree") return false;
   if (input.issue.projectId || input.issue.projectWorkspaceId) return false;
@@ -110,8 +118,6 @@ export function parseProjectExecutionWorkspacePolicy(raw: unknown): ProjectExecu
   const enabled = typeof parsed.enabled === "boolean" ? parsed.enabled : false;
   const workspaceStrategy = parseExecutionWorkspaceStrategy(parsed.workspaceStrategy);
   const defaultMode = asString(parsed.defaultMode, "");
-  const defaultProjectWorkspaceId =
-    typeof parsed.defaultProjectWorkspaceId === "string" ? parsed.defaultProjectWorkspaceId : undefined;
   const allowIssueOverride =
     typeof parsed.allowIssueOverride === "boolean" ? parsed.allowIssueOverride : undefined;
   const sharedWorkspaceConcurrency = parseSharedWorkspaceConcurrency(parsed.sharedWorkspaceConcurrency);
@@ -134,7 +140,6 @@ export function parseProjectExecutionWorkspacePolicy(raw: unknown): ProjectExecu
     ...(sharedWorkspaceConcurrency ? { sharedWorkspaceConcurrency } : {}),
     ...(normalizedDefaultMode ? { defaultMode: normalizedDefaultMode } : {}),
     ...(allowIssueOverride !== undefined ? { allowIssueOverride } : {}),
-    ...(defaultProjectWorkspaceId ? { defaultProjectWorkspaceId } : {}),
     ...(workspaceStrategy ? { workspaceStrategy } : {}),
     ...(parsed.workspaceRuntime && typeof parsed.workspaceRuntime === "object" && !Array.isArray(parsed.workspaceRuntime)
       ? { workspaceRuntime: { ...(parsed.workspaceRuntime as Record<string, unknown>) } }
@@ -274,6 +279,7 @@ export function selectEnvironmentExecutionWorkspaceSettings(
 
 export type ExecutionWorkspaceEnvironmentSource =
   | "issue"
+  | "run"
   | "agent"
   | "instance"
   | "default"
@@ -293,6 +299,17 @@ export class ManagedSandboxUnavailableError extends Error {
     );
     this.name = "ManagedSandboxUnavailableError";
   }
+}
+
+export function lowTrustIssueEnvironmentIdForResolution(
+  trustKind: string,
+  issueExecutionWorkspaceSettings: unknown,
+): string | null {
+  return trustKind === "low_trust_review"
+    ? (parseIssueExecutionWorkspaceSettings(issueExecutionWorkspaceSettings, {
+        includeEnvironmentId: true,
+      })?.environmentId ?? null)
+    : null;
 }
 
 export function resolveExecutionWorkspaceEnvironmentId(input: {
@@ -478,7 +495,14 @@ export function buildExecutionWorkspaceAdapterConfig(input: {
     }
   }
 
-  return { ...nextConfig, ...input.adapterConfigOverrides };
+  const { env: overrideEnv, ...overrideWithoutEnv } = input.adapterConfigOverrides ?? {};
+  return {
+    ...nextConfig,
+    ...overrideWithoutEnv,
+    ...(overrideEnv === undefined
+      ? {}
+      : { env: { ...parseObject(nextConfig.env), ...parseObject(overrideEnv) } }),
+  };
 }
 
 export function taskWorkspaceRuntimeSelectionEnabled(input: {
@@ -493,6 +517,57 @@ export function canApplyTaskWorkspaceSelectionAtAdmission(input: {
   admittedInput: unknown;
   restarting: boolean;
   hasLeaseOwner: boolean;
+  nativeReview?: boolean;
 }): boolean {
-  return input.admittedInput == null && !input.restarting && !input.hasLeaseOwner;
+  return input.admittedInput == null && !input.restarting && !input.hasLeaseOwner && !input.nativeReview;
+}
+
+export const PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE = "pending_task_workspace_recovery_settling";
+export const PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE = "pending_task_workspace_recovery_hold";
+
+export type PendingTaskWorkspaceRecoveryHoldReason =
+  | "running_holder"
+  | "recovery_lease"
+  | "run_active"
+  | "finalization_pending"
+  | "environment_lease"
+  | "environment_cleanup_failed"
+  | "workspace_finalize_running"
+  | "workspace_finalize_failed"
+  | "accepted_result_unfinalized";
+
+export class PendingTaskWorkspaceRecoveryHoldError extends HttpError {
+  readonly code: string;
+  readonly reason: PendingTaskWorkspaceRecoveryHoldReason;
+  readonly settling: boolean;
+
+  constructor(
+    message: string,
+    options: {
+      reason: PendingTaskWorkspaceRecoveryHoldReason;
+      settling: boolean;
+    },
+  ) {
+    const code = options.settling
+      ? PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE
+      : PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE;
+    super(409, message, { code, reason: options.reason, settling: options.settling });
+    this.name = "PendingTaskWorkspaceRecoveryHoldError";
+    this.code = code;
+    this.reason = options.reason;
+    this.settling = options.settling;
+  }
+}
+
+export function findPendingTaskWorkspaceRecoveryHoldError(
+  error: unknown,
+): PendingTaskWorkspaceRecoveryHoldError | null {
+  const pending: unknown[] = [error];
+  for (let seen = 0; pending.length > 0 && seen < 16; seen += 1) {
+    const current = pending.shift();
+    if (current instanceof PendingTaskWorkspaceRecoveryHoldError) return current;
+    if (current instanceof AggregateError) pending.push(...current.errors);
+    if (current instanceof Error && current.cause !== undefined) pending.push(current.cause);
+  }
+  return null;
 }

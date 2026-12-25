@@ -1,3 +1,6 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
+import type { IssueDisplayStatus } from "@paperclipai/shared";
+
 /**
  * Canonical status & priority color definitions.
  *
@@ -16,15 +19,35 @@
 // isolated to the Conference Room route/nav/API and does not control task
 // status presentation.
 
+export const progressSegmentClasses: Record<IssueDisplayStatus, string> = uiRefresh ? {
+  backlog: "bg-(--status-task-backlog)/40",
+  todo: "bg-(--status-task-todo)",
+  in_progress: "bg-(--status-task-in_progress)",
+  monitoring: "bg-(--status-task-monitoring)",
+  in_review: "bg-(--status-task-in_review)",
+  done: "bg-(--status-task-done)",
+  blocked: "bg-(--status-task-blocked)",
+  cancelled: "bg-(--status-task-cancelled)/60",
+} : {
+  backlog: "bg-muted-foreground/40",
+  todo: "bg-blue-500",
+  in_progress: "bg-yellow-500",
+  monitoring: "bg-(--status-task-monitoring)",
+  in_review: "bg-violet-500",
+  done: "bg-green-500",
+  blocked: "bg-red-500",
+  cancelled: "bg-neutral-400",
+};
+
 /** StatusIcon circle: text + border classes */
 export const issueStatusIcon: Record<string, string> = {
   backlog: "text-muted-foreground border-muted-foreground",
-  todo: "text-amber-600 border-amber-600 dark:text-amber-400 dark:border-amber-400",
-  in_progress: "text-blue-600 border-blue-600 dark:text-blue-400 dark:border-blue-400",
-  in_review: "text-violet-600 border-violet-600 dark:text-violet-400 dark:border-violet-400",
-  done: "text-green-600 border-green-600 dark:text-green-400 dark:border-green-400",
-  cancelled: "text-neutral-500 border-neutral-500",
-  blocked: "text-red-600 border-red-600 dark:text-red-400 dark:border-red-400",
+  todo: uiStyle("text-amber-600 border-amber-600 dark:text-amber-400 dark:border-amber-400", "text-(--status-task-icon-todo) border-current"),
+  in_progress: uiStyle("text-blue-600 border-blue-600 dark:text-blue-400 dark:border-blue-400", "text-(--status-task-icon-in_progress) border-current"),
+  in_review: uiStyle("text-violet-600 border-violet-600 dark:text-violet-400 dark:border-violet-400", "text-(--status-task-icon-in_review) border-current"),
+  done: uiStyle("text-green-600 border-green-600 dark:text-green-400 dark:border-green-400", "text-(--status-task-icon-done) border-current"),
+  cancelled: uiStyle("text-neutral-500 border-neutral-500", "text-muted-foreground border-muted-foreground"),
+  blocked: uiStyle("text-red-600 border-red-600 dark:text-red-400 dark:border-red-400", "text-(--status-task-icon-blocked) border-current"),
 };
 
 export const issueStatusIconDefault = "text-muted-foreground border-muted-foreground";
@@ -32,34 +55,26 @@ export const issueStatusIconDefault = "text-muted-foreground border-muted-foregr
 /** Text-only color for issue statuses (dropdowns, labels) */
 export const issueStatusText: Record<string, string> = {
   backlog: "text-muted-foreground",
-  todo: "text-amber-600 dark:text-amber-400",
-  in_progress: "text-blue-600 dark:text-blue-400",
-  in_review: "text-violet-600 dark:text-violet-400",
-  done: "text-green-600 dark:text-green-400",
-  cancelled: "text-neutral-500",
-  blocked: "text-red-600 dark:text-red-400",
+  todo: uiStyle("text-amber-600 dark:text-amber-400", "text-(--status-task-label-todo)"),
+  in_progress: uiStyle("text-blue-600 dark:text-blue-400", "text-(--status-task-label-in_progress)"),
+  in_review: uiStyle("text-violet-600 dark:text-violet-400", "text-(--status-task-label-in_review)"),
+  done: uiStyle("text-green-600 dark:text-green-400", "text-(--status-task-label-done)"),
+  cancelled: uiStyle("text-neutral-500", "text-muted-foreground"),
+  blocked: uiStyle("text-red-600 dark:text-red-400", "text-(--status-task-label-blocked)"),
 };
 
 export const issueStatusTextDefault = "text-muted-foreground";
 
-// ---------------------------------------------------------------------------
-// Brand `.task-chip` status palette (PAP-75 / status-reference.html)
-//
-// Colour-named, 1px border, light + dark — values straight from paperclip.ing
-// `brand.css`. Shared by the agents section (PAP-80) and the All Projects page
-// (PAP-91); PAP-99 brings it to issue/task status chips, adding `violet` for
-// `in_review`.
-// ---------------------------------------------------------------------------
 
 export type BrandChipColor = "gray" | "blue" | "amber" | "green" | "violet" | "red";
 
 export const brandChipBadge: Record<BrandChipColor, string> = {
-  gray: "bg-[#F5F3F0] text-[#52585D] border-[#A8AEB2] dark:bg-[#6e696024] dark:text-[#9A958A] dark:border-[#9e958a73]",
-  blue: "bg-[#DBEAFE] text-[#1D4ED8] border-[#2563EB] dark:bg-[#2563eb2e] dark:text-[#2563EB] dark:border-[#2563eb73]",
-  amber: "bg-[#FEF3C7] text-[#B45309] border-[#F59E0B] dark:bg-[#f59e0b24] dark:text-[#F59E0B] dark:border-[#f59e0b73]",
-  green: "bg-[#DCFCE7] text-[#188A3C] border-[#22C55E] dark:bg-[#22c55e1f] dark:text-[#22C55E] dark:border-[#22c55e73]",
-  violet: "bg-[#EDE9FE] text-[#5B21B6] border-[#7C3AED] dark:bg-[#7c3aed2e] dark:text-[#7C3AED] dark:border-[#7c3aed73]",
-  red: "bg-[#FEE2E2] text-[#991B1B] border-[#DC2626] dark:bg-[#dc26262e] dark:text-[#DC2626] dark:border-[#dc262673]",
+  gray: uiStyle("bg-[#F5F3F0] text-[#52585D] border-[#A8AEB2] dark:bg-[#6e696024] dark:text-[#9A958A] dark:border-[#9e958a73]", "chip-tone"),
+  blue: uiStyle("bg-[#DBEAFE] text-[#1D4ED8] border-[#2563EB] dark:bg-[#2563eb2e] dark:text-[#2563EB] dark:border-[#2563eb73]", "chip-tone chip-blue"),
+  amber: uiStyle("bg-[#FEF3C7] text-[#B45309] border-[#F59E0B] dark:bg-[#f59e0b24] dark:text-[#F59E0B] dark:border-[#f59e0b73]", "chip-tone chip-amber"),
+  green: uiStyle("bg-[#DCFCE7] text-[#188A3C] border-[#22C55E] dark:bg-[#22c55e1f] dark:text-[#22C55E] dark:border-[#22c55e73]", "chip-tone chip-green"),
+  violet: uiStyle("bg-[#EDE9FE] text-[#5B21B6] border-[#7C3AED] dark:bg-[#7c3aed2e] dark:text-[#7C3AED] dark:border-[#7c3aed73]", "chip-tone chip-violet"),
+  red: uiStyle("bg-[#FEE2E2] text-[#991B1B] border-[#DC2626] dark:bg-[#dc26262e] dark:text-[#DC2626] dark:border-[#dc262673]", "chip-tone chip-red"),
 };
 
 // ---------------------------------------------------------------------------
@@ -75,34 +90,34 @@ export const statusBadge: Record<string, string> = {
   // shared run-status red entry below.
   active: `border ${brandChipBadge.green}`,
   running: `border ${brandChipBadge.blue}`, // r1 made this blue; r3 routes through brandChipBadge.blue.
-  scheduled_retry: "bg-sky-100 text-sky-700 dark:bg-sky-900/50 dark:text-sky-300",
+  scheduled_retry: uiStyle("bg-sky-100 text-sky-700 dark:bg-sky-900/50 dark:text-sky-300", brandChipBadge.blue),
   paused: `border ${brandChipBadge.amber}`,
   idle: `border ${brandChipBadge.gray}`,
   archived: "bg-muted text-muted-foreground",
 
   // Goal statuses
   planned: "bg-muted text-muted-foreground",
-  achieved: "bg-green-100 text-green-700 dark:bg-green-900/50 dark:text-green-300",
-  completed: "bg-green-100 text-green-700 dark:bg-green-900/50 dark:text-green-300",
+  achieved: uiStyle("bg-green-100 text-green-700 dark:bg-green-900/50 dark:text-green-300", brandChipBadge.green),
+  completed: uiStyle("bg-green-100 text-green-700 dark:bg-green-900/50 dark:text-green-300", brandChipBadge.green),
 
   // Run statuses
-  failed: "bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300",
-  timed_out: "bg-orange-100 text-orange-700 dark:bg-orange-900/50 dark:text-orange-300",
-  succeeded: "bg-green-100 text-green-700 dark:bg-green-900/50 dark:text-green-300",
-  ok: "bg-green-100 text-green-700 dark:bg-green-900/50 dark:text-green-300",
-  warning: "bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300",
-  error: "bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300",
-  info: "bg-sky-100 text-sky-700 dark:bg-sky-900/50 dark:text-sky-300",
-  terminated: "bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300",
-  pending: "bg-yellow-100 text-yellow-700 dark:bg-yellow-900/50 dark:text-yellow-300",
+  failed: uiStyle("bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300", brandChipBadge.red),
+  timed_out: uiStyle("bg-orange-100 text-orange-700 dark:bg-orange-900/50 dark:text-orange-300", brandChipBadge.amber),
+  succeeded: uiStyle("bg-green-100 text-green-700 dark:bg-green-900/50 dark:text-green-300", brandChipBadge.green),
+  ok: uiStyle("bg-green-100 text-green-700 dark:bg-green-900/50 dark:text-green-300", brandChipBadge.green),
+  warning: uiStyle("bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300", brandChipBadge.amber),
+  error: uiStyle("bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300", brandChipBadge.red),
+  info: uiStyle("bg-sky-100 text-sky-700 dark:bg-sky-900/50 dark:text-sky-300", brandChipBadge.blue),
+  terminated: uiStyle("bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300", brandChipBadge.red),
+  pending: uiStyle("bg-yellow-100 text-yellow-700 dark:bg-yellow-900/50 dark:text-yellow-300", brandChipBadge.amber),
   // Skill Studio test-run "queued" aligns with pending (yellow). PAP-12962 D6.
-  queued: "bg-yellow-100 text-yellow-700 dark:bg-yellow-900/50 dark:text-yellow-300",
+  queued: uiStyle("bg-yellow-100 text-yellow-700 dark:bg-yellow-900/50 dark:text-yellow-300", brandChipBadge.amber),
 
   // Approval statuses
-  pending_approval: "bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300",
-  revision_requested: "bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300",
-  approved: "bg-green-100 text-green-700 dark:bg-green-900/50 dark:text-green-300",
-  rejected: "bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300",
+  pending_approval: uiStyle("bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300", brandChipBadge.amber),
+  revision_requested: uiStyle("bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300", brandChipBadge.amber),
+  approved: uiStyle("bg-green-100 text-green-700 dark:bg-green-900/50 dark:text-green-300", brandChipBadge.green),
+  rejected: uiStyle("bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300", brandChipBadge.red),
 
   // Case statuses (PAP-12968 E3) — `draft` is the neutral pre-work state,
   // rendered as a muted gray alias of `backlog`/`planned`. The other case
@@ -112,26 +127,26 @@ export const statusBadge: Record<string, string> = {
   // Issue statuses — consistent hues with issueStatusIcon above (PAP-75 brand
   // mapping: todo → amber, in_progress → blue "liveness").
   backlog: "bg-muted text-muted-foreground",
-  todo: "bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300",
-  in_progress: "bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300",
-  in_review: "bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300",
-  blocked: "bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300",
-  done: "bg-green-100 text-green-700 dark:bg-green-900/50 dark:text-green-300",
+  todo: uiStyle("bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300", brandChipBadge.amber),
+  in_progress: uiStyle("bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300", brandChipBadge.blue),
+  in_review: uiStyle("bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300", brandChipBadge.violet),
+  blocked: uiStyle("bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300", brandChipBadge.red),
+  done: uiStyle("bg-green-100 text-green-700 dark:bg-green-900/50 dark:text-green-300", brandChipBadge.green),
   cancelled: "bg-muted text-muted-foreground",
 
   // Tool access — policy decisions, catalog, and runtime health (Tools & Access, PAP-10389)
-  allowed: "bg-green-100 text-green-700 dark:bg-green-900/50 dark:text-green-300",
-  denied: "bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300",
-  block: "bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300",
-  "require-approval": "bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300",
-  redacted: "bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300",
-  "rate-limit": "bg-orange-100 text-orange-700 dark:bg-orange-900/50 dark:text-orange-300",
-  deferred: "bg-sky-100 text-sky-700 dark:bg-sky-900/50 dark:text-sky-300",
+  allowed: uiStyle("bg-green-100 text-green-700 dark:bg-green-900/50 dark:text-green-300", brandChipBadge.green),
+  denied: uiStyle("bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300", brandChipBadge.red),
+  block: uiStyle("bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300", brandChipBadge.red),
+  "require-approval": uiStyle("bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300", brandChipBadge.amber),
+  redacted: uiStyle("bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300", brandChipBadge.violet),
+  "rate-limit": uiStyle("bg-orange-100 text-orange-700 dark:bg-orange-900/50 dark:text-orange-300", brandChipBadge.amber),
+  deferred: uiStyle("bg-sky-100 text-sky-700 dark:bg-sky-900/50 dark:text-sky-300", brandChipBadge.blue),
   hidden: "bg-muted text-muted-foreground",
-  quarantined: "bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300",
-  "runtime-error": "bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300",
-  healthy: "bg-green-100 text-green-700 dark:bg-green-900/50 dark:text-green-300",
-  degraded: "bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300",
+  quarantined: uiStyle("bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300", brandChipBadge.red),
+  "runtime-error": uiStyle("bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300", brandChipBadge.red),
+  healthy: uiStyle("bg-green-100 text-green-700 dark:bg-green-900/50 dark:text-green-300", brandChipBadge.green),
+  degraded: uiStyle("bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300", brandChipBadge.amber),
   unchecked: "bg-muted text-muted-foreground",
 };
 
@@ -154,17 +169,13 @@ export const agentStatusColor: Record<string, AgentBadgeColor> = {
 
 export const agentStatusColorDefault: AgentBadgeColor = "gray";
 
-// Brand `.task-chip` styles per colour name live in `brandChipBadge` below —
-// `AgentBadgeColor` is a subset of `BrandChipColor`, so agent badges index
-// straight into it. (A byte-identical `agentStatusBadge` duplicate map was
-// collapsed into `brandChipBadge` in the Run 2 review; DECISION-SHEET.md A1.)
 
 /** Heartbeat-capsule fill (solid) per colour name. gray darkens in dark mode. */
 export const agentStatusCapsule: Record<AgentBadgeColor, string> = {
-  gray: "bg-[#A8AEB2] dark:bg-[#6E6960]",
-  blue: "bg-[#2563EB]",
-  amber: "bg-[#F59E0B]",
-  red: "bg-[#DC2626]",
+  gray: uiStyle("bg-[#A8AEB2] dark:bg-[#6E6960]", "bg-(--status-agent-idle)"),
+  blue: uiStyle("bg-[#2563EB]", "bg-(--status-agent-running)"),
+  amber: uiStyle("bg-[#F59E0B]", "bg-(--status-agent-paused)"),
+  red: uiStyle("bg-[#DC2626]", "bg-(--status-agent-error)"),
 };
 
 /** Per-status capsule motion (running pulses, error blinks). Honors reduced-motion. */
@@ -174,40 +185,16 @@ export const agentStatusMotion: Record<string, string> = {
 };
 
 
-/**
- * Brand blue TEXT pair (the text hues of `brandChipBadge.blue`) for non-chip
- * "Running" labels — Gallery feedback round 1: running-state copy uses the
- * canonical status blue, not cyan/teal. Kept here so components stay free of
- * hex literals (token-gate scope).
- */
-export const runningLabelText = "text-[#1D4ED8] dark:text-[#2563EB]";
-
-/**
- * Liveness-blue badge recipe — the shared "Live" / "Running" pill treatment
- * (translucent blue fill + border + blue text). One source of truth so every
- * live/running indicator reads as the same blue.
- */
-export const liveBlueBadge = "bg-blue-500/10 border-blue-500/30 text-blue-600 dark:text-blue-400";
-
-/**
- * Issue/task status → brand colour name (PAP-75). `in_progress` is blue
- * (liveness), `todo` amber (queued), `in_review` violet (awaiting review),
- * `done` green, `blocked` red, `backlog`/`cancelled` gray (inert).
- */
-
-// ---------------------------------------------------------------------------
-// Inline banner tones (built-in agents provenance / paused notices)
-//
-// Softer, full-width banner surface derived from the same brand hue anchors as
-// `brandChipBadge`. `info` carries provenance/informational context, `warning`
-// carries paused/attention context, and `danger` carries failed actions. Consumed by
-// `<InlineBanner>` so feature banners stay token-backed instead of hand-rolling
-// per-instance `bg-yellow-*`/`bg-blue-*` recipes.
-// ---------------------------------------------------------------------------
+export const runningLabelText = uiStyle("text-[#1D4ED8] dark:text-[#2563EB]", "text-info");
+export const liveBlueBadge = uiStyle("bg-blue-500/10 border-blue-500/30 text-blue-600 dark:text-blue-400", brandChipBadge.blue);
 
 export type BannerTone = "info" | "warning" | "danger";
 
-export const brandBanner: Record<BannerTone, string> = {
+export const brandBanner: Record<BannerTone, string> = uiRefresh ? {
+  info: "bg-info-surface text-info border-info/25",
+  warning: "bg-warning-surface text-warning border-warning/25",
+  danger: "bg-danger-surface text-destructive border-destructive/25",
+} : {
   info: "border-[#2563EB]/40 bg-[#DBEAFE]/50 text-[#1D4ED8] dark:border-[#2563eb59] dark:bg-[#2563eb14] dark:text-[#93C5FD]",
   warning: "border-[#F59E0B]/50 bg-[#FEF3C7]/60 text-[#B45309] dark:border-[#f59e0b59] dark:bg-[#f59e0b12] dark:text-[#F59E0B]",
   // PAP-14031: aligned to the proven `failed`/`error` chip recipe (bg-red-100 /
@@ -222,6 +209,7 @@ export const issueStatusColor: Record<string, BrandChipColor> = {
   backlog: "gray",
   todo: "amber",
   in_progress: "blue",
+  ...(uiRefresh && { monitoring: "blue", in_queue: "blue" } as const),
   in_review: "violet",
   done: "green",
   blocked: "red",
@@ -256,10 +244,13 @@ export const taskStatusVar: Record<string, string> = {
   backlog: "--status-task-backlog",
   todo: "--status-task-todo",
   in_progress: "--status-task-in_progress",
+  monitoring: "--status-task-monitoring",
   in_review: "--status-task-in_review",
   done: "--status-task-done",
   blocked: "--status-task-blocked",
   cancelled: "--status-task-cancelled",
+  // Covered-blocked: the blocked shape on the in-progress blue (mirrors the icon var).
+  in_queue: "--status-task-in_progress",
 };
 export const taskStatusVarDefault = "--status-task-backlog";
 
@@ -275,6 +266,7 @@ export const taskStatusIconVar: Record<string, string> = {
   backlog: "--status-task-icon-backlog",
   todo: "--status-task-icon-todo",
   in_progress: "--status-task-icon-in_progress",
+  monitoring: "--status-task-icon-monitoring",
   in_review: "--status-task-icon-in_review",
   done: "--status-task-icon-done",
   blocked: "--status-task-icon-blocked",
@@ -288,29 +280,25 @@ export const taskStatusIconVarDefault = "--status-task-icon-backlog";
 // ---------------------------------------------------------------------------
 
 export const agentStatusDot: Record<string, string> = {
-  running: "bg-blue-400 animate-pulse", // Gallery feedback r1: running dot = blue, not cyan.
-  active: "bg-green-400",
-  paused: "bg-yellow-400",
-  idle: "bg-yellow-400",
-  pending_approval: "bg-amber-400",
-  error: "bg-red-400",
-  archived: "bg-neutral-400",
+  running: uiStyle("bg-blue-400 animate-pulse", "bg-(--status-agent-running) motion-safe:animate-pulse"),
+  active: uiStyle("bg-green-400", "bg-success"),
+  paused: uiStyle("bg-yellow-400", "bg-(--status-agent-paused)"),
+  idle: uiStyle("bg-yellow-400", "bg-(--status-agent-idle)"),
+  pending_approval: uiStyle("bg-amber-400", "bg-warning"),
+  error: uiStyle("bg-red-400", "bg-(--status-agent-error)"),
+  archived: uiStyle("bg-neutral-400", "bg-muted-foreground"),
 };
 
-export const agentStatusDotDefault = "bg-neutral-400";
-
-// ---------------------------------------------------------------------------
-// Priority colors
-// ---------------------------------------------------------------------------
+export const agentStatusDotDefault = uiStyle("bg-neutral-400", "bg-muted-foreground");
 
 export const priorityColor: Record<string, string> = {
-  critical: "text-red-600 dark:text-red-400",
-  high: "text-orange-600 dark:text-orange-400",
-  medium: "text-yellow-600 dark:text-yellow-400",
-  low: "text-blue-600 dark:text-blue-400",
+  critical: uiStyle("text-red-600 dark:text-red-400", "text-destructive"),
+  high: uiStyle("text-orange-600 dark:text-orange-400", "text-(--priority-high)"),
+  medium: uiStyle("text-yellow-600 dark:text-yellow-400", "text-warning"),
+  low: uiStyle("text-blue-600 dark:text-blue-400", "text-muted-foreground"),
 };
 
-export const priorityColorDefault = "text-yellow-600 dark:text-yellow-400";
+export const priorityColorDefault = uiStyle("text-yellow-600 dark:text-yellow-400", priorityColor.medium!);
 
 // ---------------------------------------------------------------------------
 // External object status — colors & severity ranking
@@ -322,7 +310,6 @@ export const priorityColorDefault = "text-yellow-600 dark:text-yellow-400";
 // Tone reuse rationale (see UX spec §1):
 //   unknown   → backlog hue (muted, dashed circle)
 //   open      → todo / blue
-//   waiting   → amber (distinct from internal in_progress yellow)
 //   running   → status blue (gallery r2; was cyan), animated when motion is allowed
 //   succeeded → done / green
 //   failed    → red
@@ -334,35 +321,35 @@ export const priorityColorDefault = "text-yellow-600 dark:text-yellow-400";
 
 export const externalObjectStatusIcon: Record<string, string> = {
   unknown: "text-muted-foreground border-muted-foreground",
-  open: "text-blue-600 border-blue-600 dark:text-blue-400 dark:border-blue-400",
-  waiting: "text-amber-600 border-amber-600 dark:text-amber-400 dark:border-amber-400",
-  running: "text-blue-600 border-blue-600 dark:text-blue-400 dark:border-blue-400", // Gallery feedback r2: running = status blue (pulse animation still distinguishes it from static blue `open`).
-  succeeded: "text-green-600 border-green-600 dark:text-green-400 dark:border-green-400",
-  merged: "text-violet-600 border-violet-600 dark:text-violet-400 dark:border-violet-400",
-  failed: "text-red-600 border-red-600 dark:text-red-400 dark:border-red-400",
-  blocked: "text-red-600 border-red-600 dark:text-red-400 dark:border-red-400",
-  closed: "text-neutral-500 border-neutral-500",
-  archived: "text-neutral-500 border-neutral-500",
-  auth_required: "text-amber-600 border-amber-600 dark:text-amber-400 dark:border-amber-400",
-  rate_limited: "text-amber-600 border-amber-600 dark:text-amber-400 dark:border-amber-400",
-  unreachable: "text-red-600 border-red-600 dark:text-red-400 dark:border-red-400",
+  open: uiStyle("text-blue-600 border-blue-600 dark:text-blue-400 dark:border-blue-400", "text-info border-info"),
+  waiting: uiStyle("text-amber-600 border-amber-600 dark:text-amber-400 dark:border-amber-400", "text-warning border-warning"),
+  running: uiStyle("text-blue-600 border-blue-600 dark:text-blue-400 dark:border-blue-400", "text-info border-info"), // Gallery feedback r2: running = status blue (pulse animation still distinguishes it from static blue `open`).
+  succeeded: uiStyle("text-green-600 border-green-600 dark:text-green-400 dark:border-green-400", "text-success border-success"),
+  merged: uiStyle("text-violet-600 border-violet-600 dark:text-violet-400 dark:border-violet-400", "text-review border-review"),
+  failed: uiStyle("text-red-600 border-red-600 dark:text-red-400 dark:border-red-400", "text-destructive border-destructive"),
+  blocked: uiStyle("text-red-600 border-red-600 dark:text-red-400 dark:border-red-400", "text-destructive border-destructive"),
+  closed: uiStyle("text-neutral-500 border-neutral-500", "text-muted-foreground border-muted-foreground"),
+  archived: uiStyle("text-neutral-500 border-neutral-500", "text-muted-foreground border-muted-foreground"),
+  auth_required: uiStyle("text-amber-600 border-amber-600 dark:text-amber-400 dark:border-amber-400", "text-warning border-warning"),
+  rate_limited: uiStyle("text-amber-600 border-amber-600 dark:text-amber-400 dark:border-amber-400", "text-warning border-warning"),
+  unreachable: uiStyle("text-red-600 border-red-600 dark:text-red-400 dark:border-red-400", "text-destructive border-destructive"),
 };
 
 export const externalObjectStatusIconDefault = "text-muted-foreground border-muted-foreground";
 
 export const externalObjectStatusBadge: Record<string, string> = {
   unknown: "bg-muted text-muted-foreground",
-  open: "bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300",
-  waiting: "bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300",
-  running: "bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300", // Gallery feedback r2: running = status blue (now shares tint with `open`; liveness animation differentiates).
-  succeeded: "bg-green-100 text-green-700 dark:bg-green-900/50 dark:text-green-300",
-  failed: "bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300",
-  blocked: "bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300",
+  open: uiStyle("bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300", brandChipBadge.blue),
+  waiting: uiStyle("bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300", brandChipBadge.amber),
+  running: uiStyle("bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300", brandChipBadge.blue), // Gallery feedback r2: running = status blue (now shares tint with `open`; liveness animation differentiates).
+  succeeded: uiStyle("bg-green-100 text-green-700 dark:bg-green-900/50 dark:text-green-300", brandChipBadge.green),
+  failed: uiStyle("bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300", brandChipBadge.red),
+  blocked: uiStyle("bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300", brandChipBadge.red),
   closed: "bg-muted text-muted-foreground",
   archived: "bg-muted text-muted-foreground",
-  auth_required: "bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300",
-  rate_limited: "bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300",
-  unreachable: "bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300",
+  auth_required: uiStyle("bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300", brandChipBadge.amber),
+  rate_limited: uiStyle("bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300", brandChipBadge.amber),
+  unreachable: uiStyle("bg-red-100 text-red-700 dark:bg-red-900/50 dark:text-red-300", brandChipBadge.red),
 };
 
 export const externalObjectStatusBadgeDefault = "bg-muted text-muted-foreground";

@@ -1,7 +1,8 @@
-import { LOW_TRUST_REVIEW_PRESET, type PermissionKey } from "@paperclipai/shared";
+import { DEFAULT_TRUST_PRESET, type PermissionKey } from "@paperclipai/shared";
 
 /** Direct grants for newly activated standard agents. Existing agents are not backfilled. */
 export const NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS = [
+  "agents:read",
   "agents:configure",
   "agents:suggest-changes",
   "skills:create",
@@ -38,21 +39,27 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function presetImpliesNonStandardTrust(value: unknown): boolean {
+  return value !== undefined && value !== null && value !== DEFAULT_TRUST_PRESET;
+}
+
 /**
  * Mirrors the agent-source low-trust markers consumed by
- * resolveCoreTrustPreset: the low-trust review preset (top-level or inside
- * authorizationPolicy) or a low-trust boundary. Defaults must never grant
- * agent-creation authority to a low-trust agent.
+ * resolveCoreTrustPreset: the low-trust review preset (or any unrecognized
+ * non-standard preset, failing closed like resolveCoreTrustPreset) top-level
+ * or inside authorizationPolicy, or a low-trust boundary. Defaults must never
+ * grant agent-creation authority or company-wide tool access to a low-trust
+ * agent.
  */
 export function permissionsImplyLowTrust(permissions: unknown): boolean {
   const record = asRecord(permissions);
   if (!record) return false;
   const authorizationPolicy = asRecord(record.authorizationPolicy);
   return (
-    record.trustPreset === LOW_TRUST_REVIEW_PRESET ||
-    authorizationPolicy?.trustPreset === LOW_TRUST_REVIEW_PRESET ||
-    asRecord(record.reviewPreset)?.id === LOW_TRUST_REVIEW_PRESET ||
-    asRecord(authorizationPolicy?.reviewPreset)?.id === LOW_TRUST_REVIEW_PRESET ||
+    presetImpliesNonStandardTrust(record.trustPreset) ||
+    presetImpliesNonStandardTrust(authorizationPolicy?.trustPreset) ||
+    presetImpliesNonStandardTrust(asRecord(record.reviewPreset)?.id) ||
+    presetImpliesNonStandardTrust(asRecord(authorizationPolicy?.reviewPreset)?.id) ||
     asRecord(authorizationPolicy?.trustBoundary) !== null
   );
 }
@@ -67,33 +74,57 @@ export function permissionsImplyLowTrust(permissions: unknown): boolean {
 export type AgentPermissionsContext = "create" | "stored";
 
 export function defaultAgentPermissions(
-  options?: { lowTrust?: boolean; context?: AgentPermissionsContext },
+  options?: { lowTrust?: boolean; context?: AgentPermissionsContext; role?: string | null },
 ): NormalizedAgentPermissions {
   return {
-    canCreateAgents: options?.context === "create" && options?.lowTrust !== true,
+    // A CEO row without a recorded hiring restriction keeps its legacy hiring
+    // authority, so reads report what enforcement allows.
+    canCreateAgents: (options?.context === "create" || options?.role === "ceo") && options?.lowTrust !== true,
     canCreateSkills: true,
   };
 }
 
+/**
+ * Records who turned off a CEO's hiring through the permissions control.
+ * Several ordinary writes save canCreateAgents: false without meaning to
+ * restrict a CEO: a full-object save of a stale read, an import update whose
+ * manifest omits the field, and the low-trust default. So a saved false
+ * restricts a CEO only together with this record.
+ */
+export const CEO_HIRING_DENIAL_KEY = "ceoHiringDeniedBy";
+export type CeoHiringDenial = { actorType: "user" | "agent"; actorId: string | null; at: string };
+
+export function ceoHiringDenial(permissions: unknown): CeoHiringDenial | null {
+  const denial = asRecord(asRecord(permissions)?.[CEO_HIRING_DENIAL_KEY]);
+  return denial && (denial.actorType === "user" || denial.actorType === "agent") && typeof denial.at === "string"
+    ? { actorType: denial.actorType, actorId: typeof denial.actorId === "string" ? denial.actorId : null, at: denial.at }
+    : null;
+}
+
 export function normalizeAgentPermissions(
   permissions: unknown,
-  options?: { context?: AgentPermissionsContext },
+  options?: { context?: AgentPermissionsContext; role?: string | null },
 ): NormalizedAgentPermissions {
+  const lowTrust = permissionsImplyLowTrust(permissions);
   const defaults = defaultAgentPermissions({
-    lowTrust: permissionsImplyLowTrust(permissions),
+    lowTrust,
     context: options?.context ?? "stored",
+    role: options?.role,
   });
   const record = asRecord(permissions);
   if (!record) {
     return defaults;
   }
 
+  const { [CEO_HIRING_DENIAL_KEY]: _denial, ...rest } = record;
+  const denial = ceoHiringDenial(record);
+  let canCreateAgents = typeof record.canCreateAgents === "boolean" ? record.canCreateAgents : defaults.canCreateAgents;
+  // An unrecorded false on a CEO is not a restriction the board chose.
+  if (options?.role === "ceo" && canCreateAgents === false && !denial) canCreateAgents = !lowTrust;
   return {
-    ...record,
-    canCreateAgents:
-      typeof record.canCreateAgents === "boolean"
-        ? record.canCreateAgents
-        : defaults.canCreateAgents,
+    ...rest,
+    ...(canCreateAgents === false && denial ? { [CEO_HIRING_DENIAL_KEY]: denial } : {}),
+    canCreateAgents,
     canCreateSkills:
       typeof record.canCreateSkills === "boolean"
         ? record.canCreateSkills

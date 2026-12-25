@@ -1,14 +1,64 @@
-import { receiverLeaseKey as leaseKeyForProvider } from "./receiver-policy.js";
+import { isLeasedChatEndpoint, receiverLeaseKey as leaseKeyForProvider } from "./receiver-policy.js";
 import type { EndpointRow, DbTransaction, RuntimeContext, InboundRuntimeContext } from "../runtime-types.js";
 import { randomUUID } from "node:crypto";
-import { and, eq, lte } from "drizzle-orm";
+import { and, eq, lte, sql } from "drizzle-orm";
 import { chatEndpointLeases } from "@paperclipai/db";
 import { conflict } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
 import type { Db } from "@paperclipai/db";
 import type { ChatRuntime } from "../../chat-runtime.js";
+import { columnPlaceholder, preparedStatement } from "../../prepared-statements.js";
 import type { createChatMessageLifecycle } from "../inbound/lifecycle.js";
 import type { DiscordGatewayOwnership } from "../runtime-types.js";
+
+const insertReceiverLeaseStatement = preparedStatement((db) =>
+  db
+    .insert(chatEndpointLeases)
+    .values({
+      companyId: sql.placeholder("companyId"),
+      endpointId: sql.placeholder("endpointId"),
+      leaseKey: sql.placeholder("leaseKey"),
+      token: sql.placeholder("token"),
+      expiresAt: sql`${columnPlaceholder("expiresAt", chatEndpointLeases.expiresAt)}`,
+    })
+    .onConflictDoNothing()
+    .returning({ id: chatEndpointLeases.id })
+    .prepare("chat_receiver_lease_insert"),
+);
+
+const reclaimReceiverLeaseStatement = preparedStatement((db) =>
+  db
+    .update(chatEndpointLeases)
+    .set({
+      token: sql`${sql.placeholder("token")}`,
+      expiresAt: sql`${columnPlaceholder("expiresAt", chatEndpointLeases.expiresAt)}`,
+      updatedAt: sql`${columnPlaceholder("now", chatEndpointLeases.updatedAt)}`,
+    })
+    .where(
+      and(
+        eq(chatEndpointLeases.companyId, sql.placeholder("companyId")),
+        eq(chatEndpointLeases.endpointId, sql.placeholder("endpointId")),
+        eq(chatEndpointLeases.leaseKey, sql.placeholder("leaseKey")),
+        lte(chatEndpointLeases.expiresAt, columnPlaceholder("now", chatEndpointLeases.expiresAt)),
+      ),
+    )
+    .returning({ id: chatEndpointLeases.id })
+    .prepare("chat_receiver_lease_reclaim"),
+);
+
+const releaseReceiverLeaseStatement = preparedStatement((db) =>
+  db
+    .delete(chatEndpointLeases)
+    .where(
+      and(
+        eq(chatEndpointLeases.companyId, sql.placeholder("companyId")),
+        eq(chatEndpointLeases.endpointId, sql.placeholder("endpointId")),
+        eq(chatEndpointLeases.leaseKey, sql.placeholder("leaseKey")),
+        eq(chatEndpointLeases.token, sql.placeholder("token")),
+      ),
+    )
+    .prepare("chat_receiver_lease_release"),
+);
 type OwnershipOptions = {
   runtime: Pick<ChatRuntime, "get" | "removeEndpoint">;
   runtimeVersions: Map<string, string>;
@@ -18,6 +68,7 @@ type OwnershipOptions = {
   discordGatewayOwnerships: Map<string, DiscordGatewayOwnership>;
   discordGatewayStopTasks: Set<Promise<void>>;
   isShuttingDown: () => boolean;
+  isRuntimeInitializing: (endpointId: string, context: RuntimeContext) => boolean;
   onStopped?: (endpointId: string) => void;
   readonly discordGatewayLeaseTtlMs?: number;
   readonly discordGatewayLeaseRenewalIntervalMs?: number;
@@ -29,6 +80,7 @@ const DISCORD_GATEWAY_LEASE_WAIT_MS = 20_000;
 const DISCORD_GATEWAY_LEASE_POLL_MS = 100;
 export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
   const { runtime, runtimeVersions, runtimeCallbackEndpoint, redactError, leasedChatProvider, discordGatewayOwnerships, discordGatewayStopTasks } = options;
+  const finiteLeaseOwners = new Map<DiscordGatewayOwnership, Promise<void>>();
   function discordGatewayNotOwnedError() {
     return conflict(
       "Another Paperclip server owns this Discord Gateway connection; retry shortly",
@@ -51,16 +103,13 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
   async function releaseDiscordGatewayLeaseRow(
     ownership: DiscordGatewayOwnership,
   ): Promise<void> {
-    await db
-      .delete(chatEndpointLeases)
-      .where(
-        and(
-          eq(chatEndpointLeases.companyId, ownership.companyId),
-          eq(chatEndpointLeases.endpointId, ownership.endpointId),
-          eq(chatEndpointLeases.leaseKey, ownership.leaseKey),
-          eq(chatEndpointLeases.token, ownership.token),
-        ),
-      )
+    await releaseReceiverLeaseStatement(db)
+      .execute({
+        companyId: ownership.companyId,
+        endpointId: ownership.endpointId,
+        leaseKey: ownership.leaseKey,
+        token: ownership.token,
+      })
       .catch((error) => {
         logger.warn(
           {
@@ -82,8 +131,18 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
       clearInterval(ownership.renewTimer);
       ownership.renewTimer = null;
     }
+    const finiteBody = finiteLeaseOwners.get(ownership);
     ownership.stopPromise = (async () => {
+      if (finiteBody) {
+        // Renewal loss can enter stop while this finite operation is still
+        // retaining a real provider result. Fence now, release only after its
+        // body and the already-started renewal have both settled.
+        await finiteBody;
+        const renewal = ownership.renewal;
+        if (renewal) await renewal;
+      }
       if (
+        !options.isShuttingDown() &&
         stopOptions.removeRuntime !== false &&
         ownership.context.endpointRuntime &&
         runtime.get(ownership.endpointId) === ownership.context.endpointRuntime
@@ -101,34 +160,47 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
       }
       // The listener is stopped before the lease is released. A standby can
       // therefore acquire immediately without overlapping Gateway sessions.
-      await releaseDiscordGatewayLeaseRow(ownership);
-      if (discordGatewayOwnerships.get(ownership.endpointId) === ownership) {
-        discordGatewayOwnerships.delete(ownership.endpointId);
+      // Service shutdown owns releasing lease rows and clearing the map after
+      // runtime.shutdown() finishes so neither an in-flight stop nor an
+      // init-failure stop during shutdown orphans a lease row.
+      if (!options.isShuttingDown()) {
+        await releaseDiscordGatewayLeaseRow(ownership);
+        if (discordGatewayOwnerships.get(ownership.endpointId) === ownership) {
+          discordGatewayOwnerships.delete(ownership.endpointId);
+        }
+        if (stopOptions.notifyStopped !== false) options.onStopped?.(ownership.endpointId);
       }
-      if (!options.isShuttingDown() && stopOptions.notifyStopped !== false) options.onStopped?.(ownership.endpointId);
     })();
-    discordGatewayStopTasks.add(ownership.stopPromise);
-    void ownership.stopPromise.finally(() => {
-      if (ownership.stopPromise) {
-        discordGatewayStopTasks.delete(ownership.stopPromise);
-      }
+    const attempt = ownership.stopPromise;
+    discordGatewayStopTasks.add(attempt);
+    void attempt.then(() => { discordGatewayStopTasks.delete(attempt); }, () => {
+      discordGatewayStopTasks.delete(attempt);
+      // Preserve this finite owner for an ordinary same-owner cleanup retry;
+      // never retain a rejected promise as a fake completed stop receipt.
+      if (finiteBody && ownership.stopPromise === attempt) ownership.stopPromise = null;
     });
-    return ownership.stopPromise;
+    return attempt;
+  }
+
+  function canRenewLocalOwnership(ownership: DiscordGatewayOwnership): boolean {
+    if (
+      options.isShuttingDown() ||
+      ownership.stopping ||
+      discordGatewayOwnerships.get(ownership.endpointId) !== ownership ||
+      ownership.context.discordGatewayOwned !== true
+    ) {
+      return false;
+    }
+    if (finiteLeaseOwners.has(ownership)) return true;
+    return ownership.context.endpointRuntime === undefined
+      ? options.isRuntimeInitializing(ownership.endpointId, ownership.context)
+      : runtime.get(ownership.endpointId) === ownership.context.endpointRuntime;
   }
 
   async function renewDiscordGatewayOwnership(
     ownership: DiscordGatewayOwnership,
   ): Promise<boolean> {
-    if (
-      options.isShuttingDown() ||
-      ownership.stopping ||
-      discordGatewayOwnerships.get(ownership.endpointId) !== ownership ||
-      ownership.context.discordGatewayOwned !== true ||
-      ownership.context.endpointRuntime === undefined ||
-      runtime.get(ownership.endpointId) !== ownership.context.endpointRuntime
-    ) {
-      return false;
-    }
+    if (!canRenewLocalOwnership(ownership)) return false;
     const proposedExpiresAt = new Date(
       Date.now() +
       (options.discordGatewayLeaseTtlMs ?? DISCORD_GATEWAY_LEASE_TTL_MS),
@@ -158,7 +230,8 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
         },
         ["verifying", "active", "attention"],
       );
-      if (!current || !leasedChatProvider(current.provider)) return false;
+      if (!current || current.companyId !== ownership.companyId || !isLeasedChatEndpoint(current)
+          || !canRenewLocalOwnership(ownership)) return false;
       const expiresAt = new Date(
         now.getTime() +
         (options.discordGatewayLeaseTtlMs ?? DISCORD_GATEWAY_LEASE_TTL_MS),
@@ -235,7 +308,7 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
     if (ownership.renewal) return ownership.renewal;
     ownership.renewal = renewDiscordGatewayOwnership(ownership)
       .then((owned) => {
-        if (owned) return;
+        if (owned || options.isShuttingDown()) return;
         logger.warn(
           { endpointId: ownership.endpointId },
           "lost Discord Gateway ownership; stopping the local listener",
@@ -247,6 +320,7 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
         void stopDiscordGatewayOwnership(ownership);
       })
       .catch((error) => {
+        if (options.isShuttingDown()) return;
         logger.warn(
           {
             endpointId: ownership.endpointId,
@@ -265,6 +339,7 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
   async function ensureDiscordGatewayRuntimeIsCurrent(
     endpointId: string,
     context: RuntimeContext,
+    verification?: { renewLease: true },
   ): Promise<boolean> {
     const ownership = discordGatewayOwnerships.get(endpointId);
     if (
@@ -277,7 +352,12 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
     ) {
       return false;
     }
-    if (ownership.expiresAt.getTime() <= Date.now()) {
+    if (verification?.renewLease) {
+      if (ownership.renewal) await ownership.renewal;
+      if (!canRenewLocalOwnership(ownership)) return false;
+      await refreshDiscordGatewayOwnership(ownership);
+      if (!canRenewLocalOwnership(ownership)) return false;
+    } else if (ownership.expiresAt.getTime() <= Date.now()) {
       // A host can resume after the local TTL while its durable token is still
       // authoritative. Reclaim that exact token before accepting buffered
       // callbacks. A standby takeover changes the token, so the CAS fails and
@@ -308,6 +388,7 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
   ): Promise<DiscordGatewayOwnership | null> {
     const receiverLeaseKey = leaseKeyForProvider(endpoint.provider)!;
     const local = discordGatewayOwnerships.get(endpoint.id);
+    if (local && finiteLeaseOwners.has(local)) return null;
     if (
       local &&
       !local.stopping &&
@@ -331,31 +412,23 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
         now.getTime() +
         (options.discordGatewayLeaseTtlMs ?? DISCORD_GATEWAY_LEASE_TTL_MS),
       );
-      const inserted = await db
-        .insert(chatEndpointLeases)
-        .values({
-          companyId: endpoint.companyId,
-          endpointId: endpoint.id,
-          leaseKey: receiverLeaseKey,
-          token,
-          expiresAt,
-        })
-        .onConflictDoNothing()
-        .returning({ id: chatEndpointLeases.id });
+      const inserted = await insertReceiverLeaseStatement(db).execute({
+        companyId: endpoint.companyId,
+        endpointId: endpoint.id,
+        leaseKey: receiverLeaseKey,
+        token,
+        expiresAt,
+      });
       const reclaimed = inserted.length
         ? inserted
-        : await db
-          .update(chatEndpointLeases)
-          .set({ token, expiresAt, updatedAt: now })
-          .where(
-            and(
-              eq(chatEndpointLeases.companyId, endpoint.companyId),
-              eq(chatEndpointLeases.endpointId, endpoint.id),
-              eq(chatEndpointLeases.leaseKey, receiverLeaseKey),
-              lte(chatEndpointLeases.expiresAt, now),
-            ),
-          )
-          .returning({ id: chatEndpointLeases.id });
+        : await reclaimReceiverLeaseStatement(db).execute({
+            companyId: endpoint.companyId,
+            endpointId: endpoint.id,
+            leaseKey: receiverLeaseKey,
+            token,
+            expiresAt,
+            now,
+          });
       if (reclaimed.length) {
         const ownership: DiscordGatewayOwnership = {
           companyId: endpoint.companyId,
@@ -380,6 +453,38 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
     }
   }
 
+  /** Normal renewable receiver lease for a finite, allocation-free operation.
+   * Never stops/replaces an existing local runtime merely to acquire authority. */
+  async function withReceiverLease<T>(endpoint: EndpointRow, context: RuntimeContext,
+    work: (ownership: DiscordGatewayOwnership) => Promise<T>): Promise<T> {
+    const previous = discordGatewayOwnerships.get(endpoint.id);
+    if (previous?.stopping && finiteLeaseOwners.has(previous)) {
+      // A failed cleanup still owns this exact token; finish that same stop
+      // before another normal operation can acquire new business authority.
+      await stopDiscordGatewayOwnership(previous, { removeRuntime: false, notifyStopped: false });
+      finiteLeaseOwners.delete(previous); previous.context.discordGatewayOwned = false;
+    }
+    if (discordGatewayOwnerships.has(endpoint.id) || runtime.get(endpoint.id)) throw discordGatewayNotOwnedError();
+    const owned = await acquireDiscordGatewayOwnership(endpoint, context, false);
+    if (!owned) throw discordGatewayNotOwnedError();
+    let settled!: () => void;
+    finiteLeaseOwners.set(owned, new Promise<void>(resolve => { settled = resolve; }));
+    context.discordGatewayOwned = true;
+    let result!: T;
+    let primary: { error: unknown } | undefined;
+    try { result = await work(owned); }
+    catch (error) { primary = { error }; }
+    finally { settled(); }
+    try { await stopDiscordGatewayOwnership(owned, { removeRuntime: false, notifyStopped: false }); }
+    catch (cleanup) {
+      if (primary) throw new AggregateError([primary.error, cleanup], "Receiver operation and exact lease cleanup failed");
+      throw cleanup;
+    }
+    finiteLeaseOwners.delete(owned); context.discordGatewayOwned = false;
+    if (primary) throw primary.error;
+    return result;
+  }
+
   function discordGatewayRuntimeIsCurrent(
     endpointId: string,
     context: RuntimeContext,
@@ -395,5 +500,5 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
       runtime.get(endpointId) === context.endpointRuntime
     );
   }
-  return { discordGatewayNotOwnedError, isDiscordGatewayNotOwnedError, releaseDiscordGatewayLeaseRow, stopDiscordGatewayOwnership, renewDiscordGatewayOwnershipForMessageAdmission, ensureDiscordGatewayRuntimeIsCurrent, acquireDiscordGatewayOwnership, discordGatewayRuntimeIsCurrent };
+  return { withReceiverLease, discordGatewayNotOwnedError, isDiscordGatewayNotOwnedError, releaseDiscordGatewayLeaseRow, stopDiscordGatewayOwnership, renewDiscordGatewayOwnershipForMessageAdmission, ensureDiscordGatewayRuntimeIsCurrent, acquireDiscordGatewayOwnership, discordGatewayRuntimeIsCurrent };
 }

@@ -1,4 +1,6 @@
+import { throwIfRepositoryUnavailable, withRepositoryNotices, withServerRepositoriesHeld } from "./server-git.js";
 import type { WorkspaceCheckpointMetrics } from "./workspace-checkpoint.js";
+import { pointWorktreesToRun } from "./worktree-run-paths.js";
 import { workspaceSeedGeneration, workspaceSeedCloneSnapshot, readWorkspaceSeedGeneration, publishWorkspaceSeedGeneration } from "./workspace-seed-cache.js";
 import { writeCheckpointBaseline, workspaceCheckpointScript, readCheckpointSnapshot, validateCheckpointPayload } from "./workspace-checkpoint.js";
 import { execFile as execFileCallback } from "node:child_process";
@@ -9,7 +11,7 @@ import {
   promises as fs,
 } from "node:fs";
 import os from "node:os";
-import { createWorkspaceManifest, WorkspaceManifestMap, workspacePaths, workspacePathMatcher, writeWorkspacePaths, isPathManifest, type WorkspacePaths } from "./workspace-manifest.js";
+import { assertWorkspaceManifestDiskSpace, createWorkspaceManifest, WorkspaceManifestMap, workspacePaths, workspacePathMatcher, writeWorkspacePaths, isPathManifest, type WorkspacePaths } from "./workspace-manifest.js";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
@@ -28,6 +30,7 @@ import {
   integrateImportedGitHead,
   readGitWorkspaceSnapshot,
   readManagedWorkspaceRepositories,
+  listProjectRepositoryStagingPaths,
   copyCloneTree,
   disposeGitWorkspaceSnapshot,
   ReferencedSourceIgnoreScanLimitExceededError,
@@ -326,6 +329,13 @@ async function delay(ms: number): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
+function repositoryFolders(repositories: NonNullable<GitWorkspaceSnapshot["repositories"]>, parent: string): string[] {
+  return repositories.flatMap((repository) => {
+    const folder = path.join(parent, repository.path);
+    return [folder, ...repositoryFolders(repository.snapshot.repositories ?? [], folder)];
+  });
+}
+
 /**
  * Backoff before each automatic retry of a workspace copy-back: three total
  * attempts. A failed copy-back otherwise retains the sandbox for board repair,
@@ -412,6 +422,7 @@ export async function resolveReferencedSourceIgnore(localPath: string): Promise<
       failureReason = null;
       break;
     } catch (error) {
+      throwIfRepositoryUnavailable(error);
       failureReason = error instanceof ReferencedSourceIgnoreScanLimitExceededError
         ? REFERENCED_SOURCE_IGNORE_FAILURE_REASONS.limitExceeded
         : REFERENCED_SOURCE_IGNORE_FAILURE_REASONS.scanFailed;
@@ -451,6 +462,37 @@ export interface SandboxTransferProgressOptions {
   onProgress?: (transferredBytes: number, totalBytes: number | null) => void | Promise<void>;
 }
 
+export const MAX_SANDBOX_SYNC_TIMEOUT_MS = 30 * 60_000;
+export const DEFAULT_SANDBOX_SYNC_TIMEOUT_MS = 300_000;
+
+export interface SandboxSyncOptions {
+  minimumTimeoutMs?: number;
+}
+
+/** Scales a sandbox sync timeout from payload size, bounded at {@link MAX_SANDBOX_SYNC_TIMEOUT_MS}. */
+export function sandboxSyncTimeoutMsForBytes(
+  byteSize: number,
+  msPerMiB = 1_000,
+): number {
+  if (!Number.isSafeInteger(byteSize) || byteSize <= 0) return 0;
+  return Math.min(
+    MAX_SANDBOX_SYNC_TIMEOUT_MS,
+    60_000 + Math.ceil(byteSize / 1024 ** 2) * msPerMiB,
+  );
+}
+
+/** Returns {@link SandboxSyncOptions} when byte size requires extending past the 300s default. */
+export function resolveSandboxSyncOptions(
+  byteSize: number | null,
+  msPerMiB = 1_000,
+): SandboxSyncOptions | undefined {
+  if (byteSize === null) return undefined;
+  const timeoutMs = sandboxSyncTimeoutMsForBytes(byteSize, msPerMiB);
+  return timeoutMs > DEFAULT_SANDBOX_SYNC_TIMEOUT_MS
+    ? { minimumTimeoutMs: timeoutMs }
+    : undefined;
+}
+
 /**
  * A single source→target file or directory transfer within a sync operation.
  * Mirrors the plugin SDK `PluginSyncFileMapping`; kept as a local structural
@@ -463,8 +505,17 @@ export interface SandboxSyncFileMapping {
   targetPath: string;
   kind: "file" | "directory";
   mode?: number;
+  /** Directory glob patterns; literal root-relative paths when preserving source entries. */
   exclude?: string[];
   followSymlinks?: boolean;
+  /**
+   * Outbound directory transfers preserve source entry names, including `._*`
+   * and provider scratch-like names. In this mode `exclude` contains literal
+   * root-relative paths; providers omit only those paths and scratch paths
+   * created by this exact transfer. Archive member and symlink validation stay
+   * unchanged. Ignored for syncIn/files.
+   */
+  preserveSourceEntries?: boolean;
   /**
    * Advisory read-write intent for the sandbox target. `"rw"` marks a target the
    * agent may change and keep; `"ro"` marks a read-only tree. An absent value
@@ -561,9 +612,9 @@ export interface SandboxManagedRuntimeClient {
    * orchestrator falls back to the tar + base64 `writeFile`/`run` path so
    * behavior is byte-identical to a provider that never opted in.
    */
-  syncIn?(operations: SandboxSyncOperation[]): Promise<SandboxSyncResult>;
+  syncIn?(operations: SandboxSyncOperation[], options?: SandboxSyncOptions): Promise<SandboxSyncResult>;
   /** Optional native outbound transfer. See {@link syncIn}. */
-  syncOut?(operations: SandboxSyncOperation[]): Promise<SandboxSyncResult>;
+  syncOut?(operations: SandboxSyncOperation[], options?: SandboxSyncOptions): Promise<SandboxSyncResult>;
 }
 
 /**
@@ -887,6 +938,12 @@ async function persistDurableSeedArchive(input: {
   if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
     throw new Error("workspace_durable_seed_root_invalid");
   }
+  const source = await fs.lstat(input.sourcePath);
+  if (source.isSymbolicLink() || !source.isFile()) {
+    throw new Error("workspace_durable_seed_invalid");
+  }
+  // A seed is a full archive copy; refuse it before it consumes the host reserve.
+  assertWorkspaceManifestDiskSpace(parent, source.size);
   const temporary = path.join(
     parent,
     `.${path.basename(input.targetPath)}.${randomUUID()}.tmp`,
@@ -900,12 +957,14 @@ async function persistDurableSeedArchive(input: {
   }
 }
 
+const EMPTY_POSIX_TAR_EOF_BLOCK = Buffer.alloc(1024);
+
 async function execTar(args: string[]): Promise<void> {
+  const env = process.platform === "darwin" && process.env.COPYFILE_DISABLE !== "1"
+    ? { ...process.env, COPYFILE_DISABLE: "1" }
+    : process.env;
   await execFile("tar", args, {
-    env: {
-      ...process.env,
-      COPYFILE_DISABLE: "1",
-    },
+    env,
     maxBuffer: 32 * 1024 * 1024,
   });
 }
@@ -916,6 +975,13 @@ export async function createTarballFromDirectory(input: {
   exclude?: string[];
   followSymlinks?: boolean;
 }): Promise<void> {
+  const entries = await fs.readdir(input.localDir);
+  if (entries.length === 0) {
+    // An empty POSIX/USTAR archive is two 512-byte zero blocks. Writing it
+    // directly avoids spawning a `tar` subprocess and temp dir for empty dirs.
+    await fs.writeFile(input.archivePath, EMPTY_POSIX_TAR_EOF_BLOCK);
+    return;
+  }
   const excludeArgs = ["._*", ...(input.exclude ?? [])].flatMap((entry) => ["--exclude", entry]);
   // Archive the directory's top-level entries BY NAME rather than ".". Archiving
   // "." embeds a "./" self-entry whose mode/mtime tar then tries to restore onto
@@ -927,10 +993,7 @@ export async function createTarballFromDirectory(input: {
   // matches and any named entry it matches.
   await withTempDir("paperclip-tar-list-", async (directory) => {
     const list = path.join(directory, "entries.nul");
-    const file = await fs.open(list, "wx", 0o600);
-    try {
-      for await (const entry of await fs.opendir(input.localDir)) await file.writeFile(`${entry.name}\0`);
-    } finally { await file.close(); }
+    await fs.writeFile(list, `${entries.join("\0")}\0`, { mode: 0o600, flag: "wx" });
     await execTar(["-c", "--no-xattrs", ...(input.followSymlinks ? ["-h"] : []),
       "-f", input.archivePath, "-C", input.localDir, ...excludeArgs, "--null", "-T", list]);
   });
@@ -1285,6 +1348,7 @@ export async function prepareSandboxManagedRuntime(input: {
   // Upload progress sink. Threaded for the byte-counting transport rewrite; the
   // child task wires it into writeFile/readFile.
   onProgress?: RuntimeProgressSink;
+  onNotice?: RuntimeProgressSink;
   onRuntimeProgress?: RuntimeStatusSink;
   // Optional host span runner for the workspace tarball build. When present, the
   // host builds both workspace tarballs inside one span named `pack`, so the
@@ -1378,6 +1442,7 @@ export async function prepareSandboxManagedRuntime(input: {
     return [`${relative}/.git`, ...repositoryGitPaths(repo.snapshot.repositories ?? [], relative)];
   });
   const repositoryMetadataExcludes = repositoryGitPaths(repositories);
+  const repositoryStagingExcludes = syncWorkspace ? await listProjectRepositoryStagingPaths(input.workspaceLocalDir) : [];
   let managedIgnored: Awaited<ReturnType<typeof createWorkspaceManifest>> | null = null;
   let ignoredPaths = input.workspaceFileMode === "all" ? undefined : gitSnapshot?.ignoredPaths;
   if (!gitSnapshot && repositories.length) {
@@ -1414,6 +1479,7 @@ export async function prepareSandboxManagedRuntime(input: {
   const workspaceArchiveExclude = mergeExcludes(
     [".paperclip-runtime"],
     repositoryMetadataExcludes,
+    repositoryStagingExcludes,
     input.workspaceFileMode === "all" ? [] : SANDBOX_WORKSPACE_HEAVY_DIR_EXCLUDES,
     input.workspaceFileMode === "all" && !gitSnapshot ? [] : [...GIT_ARCHIVE_EXCLUDES],
     input.workspaceExclude,
@@ -1421,6 +1487,7 @@ export async function prepareSandboxManagedRuntime(input: {
   );
   const restoreExclude = mergeExcludes(
     repositoryMetadataExcludes,
+    repositoryStagingExcludes,
     input.workspaceFileMode === "all" ? [] : SANDBOX_WORKSPACE_HEAVY_DIR_EXCLUDES,
     input.workspaceFileMode === "all" && !gitSnapshot ? [] : [...GIT_ARCHIVE_EXCLUDES],
     [".paperclip-runtime"],
@@ -1959,6 +2026,10 @@ export async function prepareSandboxManagedRuntime(input: {
         throw result.reason;
       }
     }
+    if (input.workspaceFileMode === "all" && stageWorkspace && baselineSnapshot && !gitSnapshot) {
+      await pointWorktreesToRun({ localDir: input.workspaceLocalDir, runDir: workspaceRemoteDir, entries: baselineSnapshot.entries, onNotice: input.onNotice ?? input.onProgress,
+        run: (command) => input.client.run(command, { timeoutMs: 15_000 }) });
+    }
   });
 
   const assetDirs = Object.fromEntries(
@@ -2005,7 +2076,9 @@ export async function prepareSandboxManagedRuntime(input: {
       // tasks never share scratch state.
       if (syncWorkspace) {
         outboundTasks.push(() =>
-          withWorkspaceRestoreDiagnostics("workspace", () => runStepSpan("restore.workspace", async () => {
+          withWorkspaceRestoreDiagnostics("workspace", () => runStepSpan("restore.workspace", () => withRepositoryNotices(
+            (message) => (input.onNotice ?? restoreSink)?.(message), () => withServerRepositoriesHeld(
+            [input.workspaceLocalDir, ...repositoryFolders(repositories, input.workspaceLocalDir)], async () => {
             // Each repository owns its Git history and merge. The parent baseline also
             // records child files so restart recovery has their original merge inputs.
             for (const repository of repositories) {
@@ -2202,8 +2275,11 @@ export async function prepareSandboxManagedRuntime(input: {
                       }
                       if (captured) {
                         const output = path.join(tempDir, "checkpoint");
+                        // The checkpoint output is an exact copy that the host validates entry
+                        // by entry. Ordinary export applies the host umask and drops `._*` names,
+                        // which turns a legitimate workspace file into a permanent mismatch.
                         const outbound: SandboxSyncOperation[] = [{ operationId: nextSyncOperationId(), files: [
-                          { sourcePath: remoteOutput, targetPath: output, kind: "directory" },
+                          { sourcePath: remoteOutput, targetPath: output, kind: "directory", preserveSourceEntries: true },
                         ] }];
                         assertSyncOperationsConfined(outbound, { sourceRoots: [runtimeRootDir], targetRoots: [tempDir] });
                         await withWorkspaceRestoreStep("workspace_transfer", () => input.client.syncOut!(outbound));
@@ -2293,6 +2369,10 @@ export async function prepareSandboxManagedRuntime(input: {
                       sourceDir: extractedDir,
                       ...(checkpointSnapshot ? { snapshots: { source: checkpointSnapshot } } : {}),
                       targetDir: input.workspaceLocalDir,
+                      checkRepositories: true,
+                      runDir: workspaceRemoteDir,
+                      onRepositoryFilesLeftOut: (message) => (input.onNotice ?? restoreSink)?.(message),
+                      onFilesNotWritten: (message) => (input.onNotice ?? restoreSink)?.(message),
                       // Runs under the merge lock, before the first host write.
                       beforeApply: async () => {
                         markHostWriteStarted();
@@ -2322,7 +2402,7 @@ export async function prepareSandboxManagedRuntime(input: {
                 }
               }
             }));
-          }), restoreSink, (diagnostic) => { outboundDiagnostics[0] = diagnostic; }),
+          }, { retryDelaysMs: input.workspaceRestoreRetryDelaysMs }))), restoreSink, (diagnostic) => { outboundDiagnostics[0] = diagnostic; }),
         );
       }
 

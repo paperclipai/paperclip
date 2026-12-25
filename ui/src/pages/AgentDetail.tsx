@@ -1,11 +1,27 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
+import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { describeError } from "../api/errors";
 import { useSelectedHeartbeatRun } from "../hooks/useSelectedHeartbeatRun";
 import { grokBotApi } from "@/api/grokBot";
-import { GrokBotWorkSummary } from "@/components/GrokBotWorkSummary";
-import { PrimaryAgentIndicator, SetPrimaryAgentButton } from "@/components/primary-agent/PrimaryAgentPresentation";
+import { GROK_BOT_APPROVAL_GUIDANCE } from "@/components/GrokBotWorkSummary";
+import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
+import { findManagedAiHarnessForAgent } from "@/components/ai-connections/managed-harness";
+import { AppLogo } from "@/pages/apps/AppLogo";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
+import { ProviderFailureNotice } from "@/components/ProviderFailureNotice";
+import {
+  AI_PROVIDER_PLUGIN_HARNESSES,
+  agentHarnessType,
+  aiRuntimeConnectionBindingSchema,
+  readProviderFailure,
+  runFailureMessage,
+  type AiRuntimeConnectionBinding,
+} from "@paperclipai/shared";
 import { AgentConnectionInstructions } from "@/features/connections/ConnectionInstructions";
 import type { AgentInstructionCandidate, AgentInstructionsBundle } from "@paperclipai/shared";
 import { InstructionHistory } from "../components/InstructionHistory";
+import { SleepingZs } from "../components/onboarding/SleepingZs";
 import { AgentCharacter } from "../components/AgentCharacter";
 import { characterStateForAgent } from "@paperclipai/shared";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useRef } from "react";
@@ -13,25 +29,36 @@ import { useParams, useNavigate, useLocation, Link, Navigate, useBeforeUnload, t
 import { useQuery, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   agentsApi,
-  type AgentKey,
   type ClaudeLoginResult,
   type AgentPermissionUpdate,
 } from "../api/agents";
+import { KeysTab } from "./agent-detail/KeysTab";
+export { KeysTab };
 import { builtInAgentsApi, type BuiltInManagedResourceKind } from "../api/builtInAgents";
-import { companySkillsApi } from "../api/companySkills";
 import { heartbeatsApi } from "../api/heartbeats";
-import { instanceSettingsApi } from "../api/instanceSettings";
+import { runCancellationLabel } from "../lib/run-cancellation-label";
+import { stopFailedNativeRun } from "../lib/native-run-stop";
 import { ApiError } from "../api/client";
 import { activityApi } from "../api/activity";
 import { accessApi } from "../api/access";
 import { issuesApi } from "../api/issues";
-import { projectsApi } from "../api/projects";
 import { usePanel } from "../context/PanelContext";
 import { useSidebar } from "../context/SidebarContext";
 import { useCompany } from "../context/CompanyContext";
+import { useDialogActions } from "../context/DialogContext";
 import { useToastActions } from "../context/ToastContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
+import {
+  AGENT_DETAIL_STALE_TIME_MS,
+  agentDetailQueryKey,
+  fetchAgentDetailWithAliases,
+} from "../lib/agent-detail-query";
+import {
+  consumeRunObservedLive,
+  isTerminalRunStatus,
+  markRunObservedLive,
+} from "../lib/heartbeat-run-cache";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { AgentSkillsTab } from "./agent-skills/AgentSkillsTab";
 import { AgentConfigForm } from "../components/AgentConfigForm";
@@ -39,10 +66,16 @@ import { agentDisplayAdapterType, getAdapterDisplay } from "../adapters/adapter-
 import { adapterLabels, roleLabels, help } from "../components/agent-config-primitives";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { useAdapterCapabilities } from "@/adapters/use-adapter-capabilities";
-import { MarkdownEditor } from "../components/MarkdownEditor";
+import {
+  AgentInstructionFileView,
+  classifyInstructionFile,
+  isSvgInstructionFile,
+  preloadMarkdownEditor,
+  type InstructionViewMode,
+} from "./agent-detail/AgentInstructionFileView";
 import { assetsApi } from "../api/assets";
 import { StatusBadge } from "../components/StatusBadge";
-import { AgentLifecycleStatus, useAgentLifecycleStatus } from "../components/AgentLifecycleStatus";
+import { AgentPausePill, AgentLifecycleStatus, keyCreationBlockReasonFor, useAgentLifecycleStatus } from "../components/AgentLifecycleStatus";
 import { MarkdownBody } from "../components/MarkdownBody";
 import { CopyText } from "../components/CopyText";
 import { IssueRow } from "../components/IssueRow";
@@ -60,21 +93,28 @@ import { BuiltInBundlePanel } from "../components/BuiltInBundlePanel";
 import { ConfigureBuiltInAgentModal } from "../components/ConfigureBuiltInAgentModal";
 import { TrustPresetSection } from "../components/TrustPresetSection";
 import { AgentProjectAccessSettings } from "../components/AgentProjectAccessSettings";
+import {
+  AgentOverviewTeamsRow,
+  AgentPermissionsTeamsSection,
+} from "../components/teams/PrincipalTeamMemberships";
 import { FileTree, buildFileTree } from "../components/FileTree";
 import { ScrollToBottom } from "../components/ScrollToBottom";
 import { SourceResolvedFoldCallout } from "../components/SourceResolvedFoldCallout";
 import { SourceResolvedFoldBadge } from "../components/SourceResolvedFoldBadge";
 import { readSourceResolvedWatchdogFold } from "../lib/source-resolved-watchdog-fold";
-import { formatDate, relativeTime, formatTokens, visibleRunCostUsd, visibleRunTokenTotal, hasUnavailableProviderAccounting, supportsRawProviderTrace } from "../lib/utils";
+import { indexRecoveredRetryRuns } from "../lib/recovered-retry-runs";
+import { RecoveredAttemptNotice, RecoveredRetryDisclosure } from "../components/RecoveredRetryDisclosure";
+import { formatCents, formatDate, relativeTime, formatTokens, visibleRunCostUsd, visibleRunTokenTotal, hasUnavailableProviderAccounting, supportsRawProviderTrace } from "../lib/utils";
 import { cn } from "../lib/utils";
+import { getRunSnapshotIssueId, invocationSourceLabel, runInvocationSource } from "../lib/heartbeat-runs";
+import { ProviderLimitMessage } from "../components/ProviderLimitMessage";
 import { RunRetryDetails } from "../components/RunRetryDetails";
 import { Button } from "@/components/ui/button";
-import { Tabs } from "@/components/ui/tabs";
-import { PageTabBar } from "../components/PageTabBar";
 import { AuditFeed } from "./audit/AuditFeed";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
+  Paperclip,
   CheckCircle2,
   XCircle,
   Clock,
@@ -83,16 +123,23 @@ import {
   Slash,
   RotateCcw,
   Plus,
-  Key,
   Eye,
-  EyeOff,
   Copy,
+  CodeXml,
   ChevronRight,
   ChevronDown,
   ArrowLeft,
+  ArrowUpRight,
   HelpCircle,
   FolderOpen,
   AlertTriangle,
+  History as HistoryIcon,
+  Activity as ActivityIcon,
+  PlayCircle,
+  ReceiptText,
+  Gauge,
+  Pencil,
+  Trash2,
 } from "lucide-react";
 import { Collapsible, CollapsibleTrigger, CollapsibleContent } from "@/components/ui/collapsible";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -113,13 +160,62 @@ import {
 import { ResponsibleUserDenialNotice } from "../components/ResponsibleUserDenialNotice";
 import { RunWorkspaceRecoverySurface } from "../components/RunWorkspaceRecoverySurface";
 import { RunnerInspector } from "../components/RunnerInspector";
-import { HoneycombRunLink } from "../components/HoneycombRunLink";
+import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
 import {
   ProviderTraceStatusBadge,
   runRequestedProviderTrace,
 } from "../components/ProviderTraceStatusBadge";
 import { buildPermissionsForTrustPreset, getTrustPreset } from "../lib/trust-policy-ui";
 import { agentRouteRef } from "../lib/utils";
+import { syncAgentRouteAfterRename } from "./agent-detail/agent-route";
+import { InstructionsBundleSettings } from "./agent-detail/InstructionsBundleSettings";
+import { AgentAllowedConnectors } from "./agent-detail/AgentAllowedConnectors";
+import { AgentAuditTab } from "./AgentAuditTab";
+import { AgentDirectReports } from "./agent-detail/AgentDirectReports";
+import { instructionFileDateLabel } from "./agent-detail/instruction-file-date";
+import { indexInstructionFiles } from "./agent-detail/instruction-file-index";
+import { AgentConfigSaveBar } from "./agent-detail/AgentConfigSaveBar";
+import { markdownFileName } from "./agent-detail/markdown-file-name";
+import { AgentReportingManager } from "./agent-detail/AgentReportingManager";
+import { AgentChip, AgentMetricTile, AgentPanel, AgentSectionHeading } from "../components/agent-detail/AgentPanels";
+import { AgentHistoryDialog } from "./agent-detail/AgentHistoryDialog";
+import {
+  AGENT_DETAIL_HEARTBEATS_LIMIT, OVERVIEW_RECENT_TASKS_LIMIT,
+  agentDetailBoardAccessQueryOptions,
+  agentDetailBuiltInAgentsQueryOptions,
+  agentDetailCompanyAgentsQueryOptions,
+  agentDetailHeartbeatsQueryOptions,
+  agentOverviewActivitySummaryQueryOptions,
+  agentOverviewCompanySkillsCacheQueryOptions,
+  agentOverviewCompanySkillsListCacheQueryOptions,
+  agentOverviewRecentIssuesQueryOptions,
+  agentOverviewSkillsSnapshotQueryOptions,
+  resolveAgentDetailQueryGates,
+  selectAgentOverviewRecentIssues,
+  selectAgentOverviewSkillNames,
+} from "./agent-detail/overview-queries";
+import { experimentalSettingsQueryOptions } from "./records/records-queries";
+import {
+  isAgentDetailReadinessGateEnabled,
+  resolveAgentDetailPageContentReady,
+  resolveInitialInstructionEntryFile,
+  resolvePromptsTabPageContentReady,
+} from "./agent-detail/agent-detail-readiness";
+import { usePageContentReady } from "../hooks/usePageContentReady";
+import { agentRuntimeStateQueryOptions } from "../lib/agent-runtime-state-query";
+import { countSince, formatWindowCount } from "./agent-detail/overview-counts";
+import { InlineEditor } from "../components/InlineEditor";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+export { syncAgentRouteAfterRename };
 import { humanAgentCreatorUserId, resolveAgentCreatorLabel } from "../lib/agent-creator";
 import {
   isStarred,
@@ -129,10 +225,12 @@ import {
 } from "../hooks/useResourceMemberships";
 import { Badge } from "@/components/ui/badge";
 import {
-  AGENT_DETAIL_NAVIGATION,
   agentDetailHref,
+  agentDetailSegment,
+  agentDetailViewLabel,
   agentLegacyAuditSection,
   agentScopedAuditHref,
+  isAgentAuditView,
   parseAgentDetailView,
   type AgentDetailView,
 } from "./agent-detail-navigation";
@@ -147,17 +245,18 @@ export {
   heartbeatProgressLogLineKey,
   RunInvocationCard,
 } from "../components/run-log/RunDetails";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 
 const AgentAdvancedTab = lazy(() => import("./AgentAdvancedTab").then(module => ({ default: module.AgentAdvancedTab })));
 
 const runStatusIcons: Record<string, { icon: typeof CheckCircle2; color: string }> = {
-  succeeded: { icon: CheckCircle2, color: "text-green-600 dark:text-green-400" },
-  failed: { icon: XCircle, color: "text-red-600 dark:text-red-400" },
-  running: { icon: Loader2, color: "text-blue-600 dark:text-blue-400" }, // Gallery feedback r1: running = status blue, not cyan.
-  queued: { icon: Clock, color: "text-yellow-600 dark:text-yellow-400" },
-  scheduled_retry: { icon: Clock, color: "text-sky-600 dark:text-sky-400" },
-  timed_out: { icon: Timer, color: "text-orange-600 dark:text-orange-400" },
-  cancelled: { icon: Slash, color: "text-neutral-500 dark:text-neutral-400" },
+  succeeded: { icon: CheckCircle2, color: uiStyle("text-green-600 dark:text-green-400", "text-success") },
+  failed: { icon: XCircle, color: uiStyle("text-red-600 dark:text-red-400", "text-destructive") },
+  running: { icon: Loader2, color: uiStyle("text-blue-600 dark:text-blue-400", "text-info") }, // Gallery feedback r1: running = status blue, not cyan.
+  queued: { icon: Clock, color: uiStyle("text-yellow-600 dark:text-yellow-400", "text-warning") },
+  scheduled_retry: { icon: Clock, color: uiStyle("text-sky-600 dark:text-sky-400", "text-info") },
+  timed_out: { icon: Timer, color: uiStyle("text-orange-600 dark:text-orange-400", "text-warning") },
+  cancelled: { icon: Slash, color: uiStyle("text-neutral-500 dark:text-neutral-400", "text-muted-foreground") },
 };
 
 function formatOrgChainHealthPath(agent: AgentDetailRecord) {
@@ -165,43 +264,6 @@ function formatOrgChainHealthPath(agent: AgentDetailRecord) {
     .map((entry) => `${entry.name}${entry.status !== "active" && entry.status !== "idle" ? ` (${entry.status})` : ""}`)
     .join(" -> ") ?? agent.name;
 }
-
-function isMarkdown(pathValue: string) {
-  return pathValue.toLowerCase().endsWith(".md");
-}
-
-function shouldUseMarkdownInstructionsEditor(input: {
-  selectedFileExists: boolean;
-  selectedPath: string;
-  detail?: { markdown?: boolean } | null;
-  summary?: { markdown?: boolean } | null;
-}) {
-  const metadataMarkdown = input.detail?.markdown ?? input.summary?.markdown;
-  if (typeof metadataMarkdown === "boolean") return metadataMarkdown;
-  return isMarkdown(input.selectedPath);
-}
-
-const sourceLabels: Record<string, string> = {
-  timer: "Timer",
-  assignment: "Assignment",
-  on_demand: "On-demand",
-  automation: "Automation",
-};
-
-/** @deprecated Use AGENT_DETAIL_NAVIGATION for contextual navigation. */
-export const AGENT_DETAIL_TABS = AGENT_DETAIL_NAVIGATION.flatMap((section) => section.items);
-
-const LEGACY_AGENT_DETAIL_TABS = [
-  { value: "dashboard", label: "Dashboard" },
-  { value: "instructions", label: "Instructions" },
-  { value: "skills", label: "Skills" },
-  { value: "configuration", label: "Configuration" },
-  { value: "secrets", label: "Secrets" },
-  { value: "tools", label: "Tools" },
-  { value: "runs", label: "Runs" },
-  { value: "audit", label: "Audit" },
-  { value: "budget", label: "Budget" },
-] as const;
 
 export const DISCARD_AGENT_CONFIG_CHANGES_MESSAGE = "Discard unsaved agent configuration changes?";
 
@@ -256,7 +318,7 @@ function setsEqual<T>(left: Set<T>, right: Set<T>) {
   return true;
 }
 
-function runMetrics(run: HeartbeatRun) {
+export function runMetrics(run: HeartbeatRun) {
   const usage = (run.usageJson ?? null) as Record<string, unknown> | null;
   const result = (run.resultJson ?? null) as Record<string, unknown> | null;
   const usageUnavailable = hasUnavailableProviderAccounting(result);
@@ -268,8 +330,7 @@ function runMetrics(run: HeartbeatRun) {
     "cached_input_tokens",
     "cache_read_input_tokens",
   );
-  const cost =
-    visibleRunCostUsd(usage, result);
+  const cost = visibleRunCostUsd(usage, result);
   const provider = asNonEmptyString(usage?.provider) ?? null;
   const model = asNonEmptyString(usage?.model) ?? null;
   return {
@@ -290,6 +351,53 @@ export function runDetailRefetchIntervalMs(status: HeartbeatRun["status"]): 5000
   return false;
 }
 
+const UNTITLED_AGENT_VIEWS: ReadonlySet<AgentDetailView> = new Set(["overview", "instructions", "budgets"]);
+
+function agentViewDescription(view: AgentDetailView, name: string): string | null {
+  switch (view) {
+    case "runtime":
+      return `How ${name} runs: harness, model and environment.`;
+    case "secrets":
+      return "Secrets this agent can reach. Values are never shown here.";
+    case "permissions":
+      return `What ${name} may do without asking, and where.`;
+    case "activity":
+      return `Everything ${name} did and everything done to ${name}.`;
+    case "runs":
+      return `Every execution of ${name}, newest first.`;
+    case "costs":
+      return `What ${name} spent, by model.`;
+    default:
+      return null;
+  }
+}
+
+const AI_PROVIDER_PLUGIN_HARNESS_SET = new Set<string>(AI_PROVIDER_PLUGIN_HARNESSES);
+
+export function agentDetailHeaderAiAccountsQueryOptions(input: {
+  companyId: string | null | undefined;
+  agentId: string | null | undefined;
+  adapterType: string | null | undefined;
+  adapterConfig?: Record<string, unknown> | null;
+  aiBinding: AiRuntimeConnectionBinding | undefined;
+  isRedirectingToDefaultTab: boolean;
+}) {
+  const harnessType = input.adapterType ? agentHarnessType(input.adapterType, input.adapterConfig ?? undefined) : null;
+  const canMatchManagedHarness = Boolean(
+    !input.isRedirectingToDefaultTab
+    && input.companyId
+    && input.agentId
+    && harnessType
+    && AI_PROVIDER_PLUGIN_HARNESS_SET.has(harnessType)
+    && input.aiBinding
+    && (input.aiBinding.mode === "shared" || input.aiBinding.mode === "delegated")
+    && input.aiBinding.method === "api_key",
+  );
+  return aiConnectionsQueryOptions(input.companyId, {
+    enabled: canMatchManagedHarness,
+  });
+}
+
 export function AgentDetail() {
   const { companyPrefix, agentId, tab: urlTab, runId: urlRunId } = useParams<{
     companyPrefix?: string;
@@ -298,11 +406,20 @@ export function AgentDetail() {
     runId?: string;
   }>();
   const { companies, selectedCompanyId, setSelectedCompanyId } = useCompany();
+  const { pushToast } = useToastActions();
   const { closePanel } = usePanel();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const location = useLocation();
+  const previewPause = import.meta.env.DEV && new URLSearchParams(location.search).get("preview") === "pause";
+  const [previewPhase, setPreviewPhase] = useState<"ready" | "pausing" | "paused" | "resuming">("ready");
+  const previewPending = previewPhase === "pausing" || previewPhase === "resuming";
+  useEffect(() => {
+    if (!previewPause || (previewPhase !== "pausing" && previewPhase !== "resuming")) return;
+    const timer = window.setTimeout(() => setPreviewPhase(previewPhase === "pausing" ? "paused" : "ready"), 1800);
+    return () => window.clearTimeout(timer);
+  }, [previewPause, previewPhase]);
   const [actionError, setActionError] = useState<string | null>(null);
   const [dismissedLeftAgentIds, setDismissedLeftAgentIds] = useState<Set<string>>(() => new Set());
   const activeView: AgentDetailView = urlRunId ? "run-detail"
@@ -321,12 +438,18 @@ export function AgentDetail() {
             : activeView === "runtime"
               ? "configuration"
               : activeView;
-  const needsOverviewData = activeView === "overview";
-  const needsRunData = activeView === "run-detail";
-  const shouldLoadHeartbeats = needsOverviewData || needsRunData;
+  const {
+    isRedirectingToDefaultTab,
+    needsOverviewData,
+    shouldLoadHeartbeats,
+  } = resolveAgentDetailQueryGates({ urlTab, urlRunId, activeView });
   const [configDirty, setConfigDirty] = useState(false);
   const [configSaving, setConfigSaving] = useState(false);
-  const saveConfigActionRef = useRef<(() => void) | null>(null);
+  const [configSaveVersion, setConfigSaveVersion] = useState(0);
+  const onConfigSaved = useCallback(() => setConfigSaveVersion(value => value + 1), []);
+  const [pendingLeave, setPendingLeave] = useState<HTMLAnchorElement | null>(null);
+  const leaveBypassRef = useRef(false);
+  const saveConfigActionRef = useRef<(() => Promise<boolean> | boolean | void) | null>(null);
   const cancelConfigActionRef = useRef<(() => void) | null>(null);
   const { isMobile } = useSidebar();
   const routeAgentRef = agentId ?? "";
@@ -337,20 +460,25 @@ export function AgentDetail() {
   }, [companies, companyPrefix]);
   const lookupCompanyId = routeCompanyId ?? selectedCompanyId ?? undefined;
   const canFetchAgent = routeAgentRef.length > 0 && (isUuidLike(routeAgentRef) || Boolean(lookupCompanyId));
-  const setSaveConfigAction = useCallback((fn: (() => void) | null) => { saveConfigActionRef.current = fn; }, []);
+  const setSaveConfigAction = useCallback((fn: (() => Promise<boolean> | boolean | void) | null) => { saveConfigActionRef.current = fn; }, []);
   const setCancelConfigAction = useCallback((fn: (() => void) | null) => { cancelConfigActionRef.current = fn; }, []);
   const prepareAgentNavigation = useCallback(() => {
     if (activeView === "advanced" && configSaving) return false;
     return confirmAgentConfigNavigation(configDirty);
   }, [activeView, configDirty, configSaving]);
   const agentQuery = useQuery<AgentDetailRecord>({
-    queryKey: [...queryKeys.agents.detail(routeAgentRef), lookupCompanyId ?? null],
-    queryFn: () => agentsApi.get(routeAgentRef, lookupCompanyId),
+    queryKey: agentDetailQueryKey(routeAgentRef, lookupCompanyId),
+    queryFn: () => fetchAgentDetailWithAliases(queryClient, routeAgentRef, lookupCompanyId),
     enabled: canFetchAgent,
+    staleTime: AGENT_DETAIL_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
   const { data: agent, isLoading, error } = agentQuery;
   const agentView = useQueryView(agentQuery);
-  const lifecycle = useAgentLifecycleStatus(agent);
+  const lifecycle = useAgentLifecycleStatus(
+    isRedirectingToDefaultTab ? undefined : agent,
+    { initialDataUpdatedAt: agentQuery.dataUpdatedAt },
+  );
   const resolvedCompanyId = agent?.companyId ?? selectedCompanyId;
   const canonicalAgentRef = agent ? agentRouteRef(agent) : routeAgentRef;
   const handleLegacyTabChange = useCallback((next: string) => {
@@ -359,30 +487,26 @@ export function AgentDetail() {
   }, [canonicalAgentRef, navigate, prepareAgentNavigation, routeAgentRef]);
   const agentLookupRef = agent?.id ?? routeAgentRef;
   const resolvedAgentId = agent?.id ?? null;
-  const { data: boardAccess } = useQuery({
-    queryKey: queryKeys.access.currentBoardAccess,
-    queryFn: () => accessApi.getCurrentBoardAccess(),
-  });
+  const { data: boardAccess } = useQuery(agentDetailBoardAccessQueryOptions({ enabled: !isRedirectingToDefaultTab }));
   const canUseProviderTrace =
     boardAccess?.source === "local_implicit" ||
     boardAccess?.isInstanceAdmin === true;
-  const membershipsQuery = useResourceMemberships(resolvedCompanyId);
+  const membershipsQuery = useResourceMemberships(isRedirectingToDefaultTab ? null : resolvedCompanyId);
   const membershipMutation = useResourceMembershipMutation(resolvedCompanyId);
   const agentMembershipState = resolvedAgentId
     ? resourceMembershipState(membershipsQuery.data, "agent", resolvedAgentId)
     : "joined";
 
-  const { data: experimentalSettings } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-    enabled: !!resolvedCompanyId,
-  });
+  const { data: experimentalSettings } = useQuery(
+    experimentalSettingsQueryOptions({ enabled: !isRedirectingToDefaultTab && !!resolvedCompanyId }),
+  );
   const builtInAgentsEnabled = experimentalSettings?.enableBuiltInAgents === true;
-  const { data: builtInStates } = useQuery({
-    queryKey: queryKeys.builtInAgents.list(resolvedCompanyId!),
-    queryFn: () => builtInAgentsApi.list(resolvedCompanyId!),
-    enabled: !!resolvedCompanyId && builtInAgentsEnabled,
-  });
+  const { data: builtInStates } = useQuery(
+    agentDetailBuiltInAgentsQueryOptions({
+      companyId: resolvedCompanyId,
+      enabled: !isRedirectingToDefaultTab && builtInAgentsEnabled,
+    }),
+  );
   const builtInState = builtInAgentsEnabled
     ? builtInStates?.find((entry) => entry.agentId === resolvedAgentId) ?? null
     : null;
@@ -446,59 +570,136 @@ export function AgentDetail() {
           ? "disable"
           : null;
 
-  const { data: runtimeState } = useQuery({
-    queryKey: queryKeys.agents.runtimeState(resolvedAgentId ?? routeAgentRef),
-    queryFn: () => agentsApi.runtimeState(resolvedAgentId!, resolvedCompanyId ?? undefined),
-    enabled: Boolean(resolvedAgentId) && needsOverviewData,
-  });
+  const { data: runtimeState } = useQuery(
+    agentRuntimeStateQueryOptions({
+      agentId: resolvedAgentId,
+      fallbackAgentRef: routeAgentRef,
+      companyId: resolvedCompanyId,
+      enabled: needsOverviewData,
+    }),
+  );
 
-  const { data: heartbeats } = useQuery({
-    queryKey: queryKeys.heartbeats(resolvedCompanyId!, agent?.id ?? undefined),
-    queryFn: () => heartbeatsApi.list(resolvedCompanyId!, agent?.id ?? undefined),
-    enabled: !!resolvedCompanyId && !!agent?.id && shouldLoadHeartbeats,
-  });
+  const agentAiBinding = useMemo(
+    () => aiRuntimeConnectionBindingSchema.safeParse(asRecord(agent?.runtimeConfig)?.aiConnection).data,
+    [agent?.runtimeConfig],
+  );
+  const { data: headerAiAccounts } = useQuery(
+    agentDetailHeaderAiAccountsQueryOptions({
+      companyId: resolvedCompanyId,
+      agentId: resolvedAgentId,
+      adapterType: agent?.adapterType,
+      adapterConfig: asRecord(agent?.adapterConfig),
+      aiBinding: agentAiBinding,
+      isRedirectingToDefaultTab,
+    }),
+  );
+  const headerManagedHarness = useMemo(
+    () =>
+      agent
+        ? findManagedAiHarnessForAgent({
+            harnessType: agentHarnessType(agent.adapterType, agent.adapterConfig),
+            aiConnection: agentAiBinding,
+            connections: headerAiAccounts?.connections,
+            pluginProviders: headerAiAccounts?.pluginProviders,
+          })
+        : null,
+    [agent, agentAiBinding, headerAiAccounts?.connections, headerAiAccounts?.pluginProviders],
+  );
 
-  const { data: allIssues } = useQuery({
-    queryKey: [...queryKeys.issues.list(resolvedCompanyId!), "participant-agent", resolvedAgentId ?? "__none__"],
-    queryFn: () => issuesApi.list(resolvedCompanyId!, { participantAgentId: resolvedAgentId! }),
-    enabled: !!resolvedCompanyId && !!resolvedAgentId && needsOverviewData,
-  });
+  const heartbeatsQuery = useQuery(
+    agentDetailHeartbeatsQueryOptions({
+      companyId: resolvedCompanyId,
+      agentId: agent?.id,
+      enabled: shouldLoadHeartbeats,
+    }),
+  );
+  const { data: heartbeats } = heartbeatsQuery;
+  const heartbeatsView = useQueryView(heartbeatsQuery);
 
-  const { data: allAgents } = useQuery({
-    queryKey: queryKeys.agents.list(resolvedCompanyId!),
-    queryFn: () => agentsApi.list(resolvedCompanyId!),
-    enabled: !!resolvedCompanyId && needsOverviewData,
-  });
+  const allIssuesQuery = useQuery(
+    agentOverviewRecentIssuesQueryOptions({
+      companyId: resolvedCompanyId,
+      agentId: resolvedAgentId,
+      enabled: needsOverviewData,
+    }),
+  );
+  const { data: allIssues } = allIssuesQuery;
+  const allIssuesView = useQueryView(allIssuesQuery);
 
-  const { data: skillSnapshot } = useQuery({
-    queryKey: queryKeys.agents.skills(resolvedAgentId ?? "__none__"),
-    queryFn: () => agentsApi.skills(resolvedAgentId!, resolvedCompanyId ?? undefined),
-    enabled: Boolean(resolvedCompanyId && resolvedAgentId && needsOverviewData),
-  });
+  const { data: allAgents } = useQuery(
+    agentDetailCompanyAgentsQueryOptions({
+      companyId: resolvedCompanyId,
+      enabled: needsOverviewData,
+    }),
+  );
 
-  const { data: overviewCompanySkills } = useQuery({
-    queryKey: queryKeys.companySkills.list(resolvedCompanyId ?? "__none__"),
-    queryFn: () => companySkillsApi.list(resolvedCompanyId!),
-    enabled: Boolean(resolvedCompanyId && needsOverviewData),
-  });
+  const { data: skillSnapshot } = useQuery(
+    agentOverviewSkillsSnapshotQueryOptions({
+      companyId: resolvedCompanyId,
+      agentId: resolvedAgentId,
+      enabled: needsOverviewData,
+    }),
+  );
+
+  const { data: overviewCompanySkills } = useQuery(
+    agentOverviewCompanySkillsCacheQueryOptions({
+      companyId: resolvedCompanyId,
+    }),
+  );
+
+  const { data: overviewCompanySkillsList } = useQuery(
+    agentOverviewCompanySkillsListCacheQueryOptions({
+      companyId: resolvedCompanyId,
+    }),
+  );
 
   const assignedIssues = useMemo(
-    () => [...(allIssues ?? [])].sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()),
+    () => selectAgentOverviewRecentIssues(allIssues),
     [allIssues],
   );
   const reportsToAgent = (allAgents ?? []).find((a) => a.id === agent?.reportsTo);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const headerUpdate = useMutation({
+    mutationFn: ({ target, patch }: { target: AgentDetailRecord; patch: Record<string, unknown> }) =>
+      agentsApi.update(target.id, patch, resolvedCompanyId ?? undefined),
+    onSuccess: (updated, { target }) => {
+      if (resolvedCompanyId) queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(resolvedCompanyId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.agents.configRevisions(target.id) });
+      if (!syncAgentRouteAfterRename(queryClient, navigate, target, updated, urlTab ?? "overview")) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(target.id) });
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agentRouteRef(target)) });
+      }
+    },
+  });
+  const saveHeaderField = async (patch: { name?: string; title?: string | null }) => {
+    if (!agent) return;
+    if (configDirty || configSaving) {
+      setActionError(`Save or discard your unsaved changes before you change the ${patch.name === undefined ? "title" : "name"}.`);
+      return;
+    }
+    setActionError(null);
+    try {
+      await headerUpdate.mutateAsync({ target: agent, patch });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Could not save that change");
+    }
+  };
   const directReports = (allAgents ?? []).filter((a) => a.reportsTo === agent?.id && a.status !== "terminated");
-  const overviewSkillNames = useMemo(() => {
-    const namesByKey = new Map((overviewCompanySkills ?? []).map((skill) => [skill.key, skill.name]));
-    return (skillSnapshot?.desiredSkills ?? []).map((key) => namesByKey.get(key) ?? key);
-  }, [overviewCompanySkills, skillSnapshot?.desiredSkills]);
+  const overviewSkillNames = useMemo(
+    () =>
+      selectAgentOverviewSkillNames(
+        skillSnapshot,
+        overviewCompanySkillsList ?? overviewCompanySkills,
+      ),
+    [overviewCompanySkills, overviewCompanySkillsList, skillSnapshot],
+  );
   const mobileLiveRun = useMemo(
     () => (heartbeats ?? []).find((r) => r.status === "running" || r.status === "queued") ?? null,
     [heartbeats],
   );
 
   useEffect(() => {
-    if (!agent) return;
+    if (!agent || isRedirectingToDefaultTab) return;
     if (activeView === "advanced" && (configSaving || configDirty)) return;
     if (urlRunId) {
       if (routeAgentRef !== canonicalAgentRef) {
@@ -506,13 +707,12 @@ export function AgentDetail() {
       }
       return;
     }
-    if (legacyAuditSection) return;
     const canonicalTab = activeView === "run-detail" ? "overview" : activeView;
-    if (routeAgentRef !== canonicalAgentRef || urlTab !== canonicalTab) {
+    if (routeAgentRef !== canonicalAgentRef || urlTab !== agentDetailSegment(canonicalTab)) {
       navigate(`${agentDetailHref(canonicalAgentRef, canonicalTab)}${location.search}`, { replace: true });
       return;
     }
-  }, [agent, routeAgentRef, canonicalAgentRef, urlRunId, urlTab, activeView, configSaving, configDirty, legacyAuditSection, navigate, location.search]);
+  }, [agent, routeAgentRef, canonicalAgentRef, urlRunId, urlTab, activeView, configSaving, configDirty, navigate, location.search]);
 
   useEffect(() => {
     if (!agent?.companyId || agent.companyId === selectedCompanyId) return;
@@ -548,6 +748,49 @@ export function AgentDetail() {
     },
     onError: (err) => {
       setActionError(err instanceof Error ? err.message : "Action failed");
+    },
+  });
+
+  const finishSetup = useMutation({
+    mutationFn: async () => {
+      if (!agent || !resolvedCompanyId) throw new Error("Select an organization to finish setup.");
+      if (configDirty && saveConfigActionRef.current) {
+        const saved = await Promise.resolve(saveConfigActionRef.current());
+        if (saved === false) return null;
+      }
+      const fresh = await agentsApi.get(agent.id, resolvedCompanyId);
+      return agentsApi.hire(resolvedCompanyId, {
+        setupAgentId: fresh.id,
+        name: fresh.name,
+        appearance: fresh.appearance,
+        role: fresh.role,
+        reportsTo: fresh.reportsTo,
+        adapterType: fresh.adapterType,
+        adapterConfig: fresh.adapterConfig,
+        defaultEnvironmentId: fresh.defaultEnvironmentId,
+        runtimeConfig: fresh.runtimeConfig,
+        budgetMonthlyCents: fresh.budgetMonthlyCents,
+      });
+    },
+    onSuccess: (response) => {
+      if (!response) return;
+      setActionError(null);
+      queryClient.setQueryData(queryKeys.agents.detail(response.agent.id), response.agent);
+      queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(routeAgentRef) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agentLookupRef) });
+      if (resolvedCompanyId) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(resolvedCompanyId) });
+        queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(resolvedCompanyId) });
+      }
+      pushToast({
+        title: response.agent.status === "pending_approval" ? "Agent submitted for approval" : "Agent ready",
+        tone: "success",
+      });
+    },
+    onError: (err) => {
+      const message = describeError(err).body;
+      setActionError(message);
+      pushToast({ title: "Could not finish setup", body: message, tone: "error" });
     },
   });
 
@@ -588,13 +831,10 @@ export function AgentDetail() {
     } else {
       crumbs.push({ label: agentName, href: agentDetailHref(canonicalAgentRef) });
       if (urlRunId) {
-        crumbs.push({ label: "Runs", href: agent?.id ? agentScopedAuditHref(agent.id, "runs") : undefined });
+        crumbs.push({ label: "Runs", href: agentDetailHref(canonicalAgentRef, "runs") });
         crumbs.push({ label: `Run ${urlRunId.slice(0, 8)}` });
       } else {
-        const item = AGENT_DETAIL_NAVIGATION
-          .flatMap((section) => section.items)
-          .find((candidate) => candidate.value === activeView);
-        crumbs.push({ label: item?.label ?? "Overview" });
+        crumbs.push({ label: agentDetailViewLabel(activeView === "run-detail" ? "overview" : activeView) });
       }
     }
     setBreadcrumbs(crumbs);
@@ -653,14 +893,16 @@ export function AgentDetail() {
       ) {
         return;
       }
-      if (prepareAgentNavigation()) return;
+      if (leaveBypassRef.current) return;
       event.preventDefault();
       event.stopPropagation();
+      if (activeView === "advanced" && configSaving) return;
+      setPendingLeave(anchor);
     }
 
     document.addEventListener("click", handleDocumentClick, true);
     return () => document.removeEventListener("click", handleDocumentClick, true);
-  }, [configDirty, prepareAgentNavigation]);
+  }, [activeView, configDirty, configSaving]);
 
   useEffect(() => {
     if (!configDirty) return;
@@ -691,20 +933,41 @@ export function AgentDetail() {
     return () => window.removeEventListener("popstate", handlePopState, true);
   }, [configDirty, prepareAgentNavigation]);
 
+  usePageContentReady(
+    resolveAgentDetailPageContentReady({
+      canFetchAgent,
+      agentViewKind: agentView.kind,
+      agentLoading: isLoading,
+      hasAgent: Boolean(agent),
+      isRedirectingToDefaultTab,
+      activeView,
+      overviewIssuesViewKind: allIssuesView.kind,
+      overviewHeartbeatsViewKind: heartbeatsView.kind,
+    }),
+    null,
+    {
+      enabled: isAgentDetailReadinessGateEnabled({
+        routeAgentRef,
+        activeView,
+        agentViewKind: agentView.kind,
+        isRedirectingToDefaultTab,
+      }),
+    },
+  );
+
   if (isLoading || agentView.kind === "reconnecting") return <PageSkeleton variant="detail" />;
   if (agentView.kind === "error") {
     return <QueryErrorState size="page" error={error} action="load this agent" onRetry={agentView.retry} retrying={agentView.isFetching} />;
   }
   if (!agent) return null;
-  if (!urlRunId && legacyAuditSection) {
-    return <Navigate to={agentScopedAuditHref(agent.id, legacyAuditSection)} replace />;
-  }
-  if (!urlRunId && !urlTab) {
-    return <Navigate to={agentDetailHref(canonicalAgentRef)} replace />;
+  if (isRedirectingToDefaultTab) {
+    return <Navigate to={`${agentDetailHref(canonicalAgentRef)}${location.search}`} replace />;
   }
   const currentAgent = lifecycle.data && (lifecycle.data.lifecycleVersion ?? 0) >= (agent.lifecycleVersion ?? 0)
     ? { ...agent, ...lifecycle.data } : agent;
-  const isPendingApproval = currentAgent.status === "pending_approval";
+  const keyCreationBlockReason = keyCreationBlockReasonFor(currentAgent);
+  const isNeedsSetup = keyCreationBlockReason === "setup";
+  const isPendingApproval = keyCreationBlockReason === "pending_approval";
   const hasInvalidOrgChain = agent.orgChainHealth?.status === "invalid_org_chain";
   const pausedEscalationWarning = !hasInvalidOrgChain ? agent.orgChainHealth?.escalationWarning ?? null : null;
   const showConfigActionBar = (
@@ -719,10 +982,16 @@ export function AgentDetail() {
   const agentStarPending = agentMembershipPending && membershipMutation.variables?.starred !== undefined;
   const agentJoinLeavePending = agentMembershipPending && membershipMutation.variables?.starred === undefined;
 
+  const pauseState = previewPause ? previewPhase : currentAgent.lifecycleState ?? currentAgent.status;
+  const sleeping = pauseState === "paused";
+  const characterState = sleeping ? "sleepy" : characterStateForAgent(currentAgent.status);
+  const showPausePill = (previewPause || !currentAgent.lifecycleError)
+    && (pauseState === "pausing" || pauseState === "paused" || pauseState === "resuming");
+
   return (
-    <div className={cn("agent-settings-content mx-auto max-w-5xl space-y-8", `agent-settings-${activeView}`)}>
+    <div className={cn("agent-settings-content mx-auto max-w-5xl space-y-8", `agent-settings-${activeView}`, showConfigActionBar && "agent-settings-with-save-bar")}>
       {showLeftAgentNotice ? (
-        <div className="flex items-center gap-3 border border-yellow-300/35 bg-yellow-300/10 px-3 py-2 text-sm text-yellow-900 dark:text-yellow-100">
+        <div className={`flex flex-wrap items-center gap-3 border ${uiStyle("border-yellow-300/35 bg-yellow-300/10 px-3 py-2 text-sm text-yellow-900 dark:text-yellow-100", "border-warning/30 bg-warning-surface px-3 py-2 text-sm text-warning")}`}>
           <p className="min-w-0 flex-1">
             You left this agent. It no longer appears in your sidebar.
           </p>
@@ -747,7 +1016,7 @@ export function AgentDetail() {
           />
           <button
             type="button"
-            className="h-6 w-6 shrink-0 text-yellow-900/70 hover:text-yellow-900 dark:text-yellow-100/70 dark:hover:text-yellow-100"
+            className={uiStyle("h-6 w-6 shrink-0 text-yellow-900/70 hover:text-yellow-900 dark:text-yellow-100/70 dark:hover:text-yellow-100", "h-6 w-6 shrink-0 text-warning hover:text-foreground")}
             aria-label="Dismiss agent membership notice"
             onClick={() => setDismissedLeftAgentIds((current) => new Set(current).add(agent.id))}
           >
@@ -756,29 +1025,29 @@ export function AgentDetail() {
         </div>
       ) : null}
       {pausedEscalationWarning ? (
-        <div className="flex items-start gap-3 border border-amber-300/35 bg-amber-300/10 px-3 py-2 text-sm text-amber-900 dark:text-amber-100">
+        <div className={`flex items-start gap-3 border ${uiStyle("border-amber-300/35 bg-amber-300/10 px-3 py-2 text-sm text-amber-900 dark:text-amber-100", "border-warning/30 bg-warning-surface px-3 py-2 text-sm text-warning")}`}>
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
           <div className="min-w-0 space-y-1">
             <p className="font-medium">Escalation path is paused</p>
-            <p className="text-amber-900/90 dark:text-amber-100/90">{pausedEscalationWarning}</p>
+            <p className={uiStyle("text-amber-900/90 dark:text-amber-100/90", "text-warning")}>{pausedEscalationWarning}</p>
           </div>
         </div>
       ) : null}
       {hasInvalidOrgChain ? (
-        <div className="flex items-start gap-3 border border-amber-300/35 bg-amber-300/10 px-3 py-2 text-sm text-amber-900 dark:text-amber-100">
+        <div className={`flex items-start gap-3 border ${uiStyle("border-amber-300/35 bg-amber-300/10 px-3 py-2 text-sm text-amber-900 dark:text-amber-100", "border-warning/30 bg-warning-surface px-3 py-2 text-sm text-warning")}`}>
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
           <div className="min-w-0 space-y-1">
             <p className="font-medium">Invalid reporting chain</p>
-            <p className="text-amber-900/90 dark:text-amber-100/90">
+            <p className={uiStyle("text-amber-900/90 dark:text-amber-100/90", "text-warning")}>
               {agent.name} cannot accept tasks or start runs until its reporting chain is repaired.
             </p>
-            <p className="break-words font-mono text-xs text-amber-900/80 dark:text-amber-100/80">
+            <p className={`break-words font-mono text-xs ${uiStyle("text-amber-900/80 dark:text-amber-100/80", "text-warning")}`}>
               {formatOrgChainHealthPath(agent)}
             </p>
             {agent.orgChainHealth?.repairGuidance ? (
-              <p className="text-amber-900/85 dark:text-amber-100/85">{agent.orgChainHealth.repairGuidance}</p>
+              <p className={uiStyle("text-amber-900/85 dark:text-amber-100/85", "text-warning")}>{agent.orgChainHealth.repairGuidance}</p>
             ) : (
-              <p className="text-amber-900/85 dark:text-amber-100/85">
+              <p className={uiStyle("text-amber-900/85 dark:text-amber-100/85", "text-warning")}>
                 Assign this agent to an active manager/root, or explicitly pause or terminate the affected agent/subtree.
               </p>
             )}
@@ -786,80 +1055,147 @@ export function AgentDetail() {
         </div>
       ) : null}
       {/* Header */}
-      <header className="flex flex-wrap items-center justify-between gap-5 border-b border-border pb-6">
-        <div className="flex min-w-0 items-center gap-4">
-          <div role="img" aria-label={`${agent.name} avatar`} className="shrink-0">
-            <AgentCharacter agent={agent} state={characterStateForAgent(currentAgent.status)} size={96} trackingScope="page" />
+      <header className="agent-character-header flex items-center gap-2">
+        <div role="img" aria-label={`${agent.name} avatar`} className="relative shrink-0">
+          <AgentCharacter agent={agent} state={characterState === "rest" ? "idle" : characterState} size={128} className="agent-header-character" transitionStates trackingScope="page" followCursor />
+          {sleeping && !agent.appearance?.customAvatarAssetId && <SleepingZs />}
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex min-w-0 items-center gap-2">
+            <InlineEditor
+              as="h1"
+              value={agent.name}
+              fitContent
+              placeholder="Agent name"
+              className="min-w-0 truncate text-2xl font-semibold leading-8 text-foreground"
+              onSave={(name) => saveHeaderField({ name })}
+            />
+            <PrimaryAgentCrownButton agent={agent} />
+            <AgentPausePill state={showPausePill ? pauseState : undefined} />
           </div>
-          <div className="min-w-0 space-y-1">
-            <div className="flex items-center gap-2"><h1 className="truncate text-2xl font-semibold tracking-tight">{agent.name}</h1><PrimaryAgentIndicator agentId={agent.id} companyId={agent.companyId} /></div>
-            <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              {agent.adapterType === "claude_local" || agent.adapterType === "codex_local"
-                ? <img src={`/brands/${agent.adapterType === "claude_local" ? "claude" : "codex"}-color.svg`} className="size-4" alt="" />
+          <div className="mt-1 flex min-w-0 items-center gap-2 text-sm leading-5 text-muted-foreground">
+            <Link
+              to={agentDetailHref(canonicalAgentRef, "runtime")}
+              aria-label={`Open ${headerManagedHarness?.label ?? getAdapterDisplay(agentDisplayAdapterType(agent)).label} harness settings`}
+              className="flex shrink-0 items-center gap-1 rounded-sm no-underline transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+            >
+              {headerManagedHarness ? (
+                <AppLogo
+                  name={headerManagedHarness.label}
+                  brandKey={headerManagedHarness.slug}
+                  logoUrl={headerManagedHarness.logoUrl}
+                  darkLogoUrl={headerManagedHarness.darkLogoUrl}
+                  size={16}
+                  compact
+                />
+              ) : agent.adapterType === "claude_local" || agent.adapterType === "codex_local"
+                ? <img src={`/brands/${agent.adapterType === "claude_local" ? "claude" : "codex"}-color.svg`} className="-ml-0.5 size-4" alt="" />
                 : null}
-              <span>{getAdapterDisplay(agentDisplayAdapterType(agent)).label}</span><span>·</span>
-              <span>{agent.title || roleLabels[agent.role] || agent.role}</span>
-            </div>
-            <AgentLifecycleStatus agent={currentAgent} refreshError={lifecycle.isError} onRetry={() => agentAction.mutate("retryLifecycle")} retryPending={agentAction.isPending} />
-            <SetPrimaryAgentButton agent={agent} />
+              <span>{headerManagedHarness?.label ?? getAdapterDisplay(agentDisplayAdapterType(agent)).label}</span>
+            </Link>
+            <span aria-hidden="true">•</span>
+            <InlineEditor
+              fitContent
+              value={agent.title ?? ""}
+              nullable
+              placeholder={roleLabels[agent.role] ?? agent.role}
+              className="agent-header-custom-title min-w-0 truncate text-sm leading-5 text-muted-foreground"
+              onSave={(title) => saveHeaderField({ title: title || null })}
+            />
           </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <StarToggle
-            size="button"
-            starred={agentStarred}
-            pending={agentStarPending}
-            resourceName={agent.name}
-            onToggle={(next) => membershipMutation.mutate({
-              resourceType: "agent",
-              resourceId: agent.id,
-              resourceName: agent.name,
-              starred: next,
-            })}
-          />
-          <AgentActionButtons
+          <AgentLifecycleStatus
             agent={currentAgent}
-            companyId={resolvedCompanyId}
-            assignLabel="Assign Task"
-            showStatus={false}
-            actionsDisabled={agentAction.isPending || (activeView === "advanced" && configSaving)}
-            workActionsDisabled={hasInvalidOrgChain}
-            workActionsDisabledReason="Repair this agent's reporting chain before assigning tasks or starting runs"
-            hasPendingNavigationChanges={configDirty}
-            onBeforeNavigate={prepareAgentNavigation}
-            onActionError={setActionError}
-            onTerminateSuccess={() => navigate("/agents/all", { replace: true })}
-            hideTerminate={Boolean(builtInState)}
-            pauseConfirm={
-              builtInState
-                ? {
-                    title: `Pause the ${builtInState.definition.displayName}?`,
-                    description: (
-                      <>
-                        {builtInFeatureLabel} depends on this agent. While paused,{" "}
-                        {builtInFeatureLabel.toLowerCase()} generation is skipped and the{" "}
-                        {builtInFeatureLabel} page shows a warning.
-                      </>
-                    ),
-                  }
-                : undefined
-            }
-          >
-            {mobileLiveRun && (
-              <Link
-                to={`/agents/${canonicalAgentRef}/runs/${mobileLiveRun.id}`}
-                className="sm:hidden flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-blue-500/10 hover:bg-blue-500/20 transition-colors no-underline"
-              >
-                <span className="relative flex h-2 w-2">
-                  <span className="animate-pulse absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75" />
-                  <span className="relative inline-flex rounded-full h-2 w-2 bg-blue-500" />
-                </span>
-                <span className="text-(length:--text-micro) font-medium text-blue-600 dark:text-blue-400">Live</span>
-              </Link>
-            )}
-          </AgentActionButtons>
+            refreshError={lifecycle.isError}
+            onRetry={() => agentAction.mutate("retryLifecycle")}
+            retryPending={agentAction.isPending}
+          />
         </div>
+        {previewPause ? (
+          <Button
+            variant="outline"
+            disabled={previewPending}
+            onClick={() => setPreviewPhase(previewPhase === "paused" ? "resuming" : "pausing")}
+          >
+            {previewPhase === "paused" || previewPhase === "resuming" ? "Preview resume" : "Preview pause"}
+          </Button>
+        ) : <AgentActionButtons
+          agent={currentAgent}
+          companyId={resolvedCompanyId}
+          assignLabel="New task"
+          size="default"
+          assignIcon={Paperclip}
+          showChat
+          showStatus={false}
+          workActionsInMenu
+          menuItems={[{ label: "Agent history", icon: HistoryIcon, onSelect: () => setHistoryOpen(true) }]}
+          actionsDisabled={agentAction.isPending || (activeView === "advanced" && configSaving)}
+          workActionsDisabled={hasInvalidOrgChain}
+          workActionsDisabledReason="Repair this agent's reporting chain before assigning tasks or starting runs"
+          hasPendingNavigationChanges={configDirty}
+          onBeforeNavigate={prepareAgentNavigation}
+          onActionError={setActionError}
+          onTerminateSuccess={() => navigate("/agents/all", { replace: true })}
+          hideTerminate={Boolean(builtInState)}
+          pauseConfirm={
+            builtInState
+              ? {
+                  title: `Pause the ${builtInState.definition.displayName}?`,
+                  description: (
+                    <>
+                      {builtInFeatureLabel} depends on this agent. While paused,{" "}
+                      {builtInFeatureLabel.toLowerCase()} generation is skipped and the{" "}
+                      {builtInFeatureLabel} page shows a warning.
+                    </>
+                  ),
+                }
+              : undefined
+          }
+        >
+          {mobileLiveRun && (
+            <Link
+              to={`/agents/${canonicalAgentRef}/runs/${mobileLiveRun.id}`}
+              className={`sm:hidden flex items-center gap-1.5 px-2 py-0.5 rounded-full ${uiStyle("bg-blue-500/10 hover:bg-blue-500/20", "bg-info-surface hover:bg-selected")} transition-colors no-underline`}
+            >
+              <span className="relative flex h-2 w-2">
+                <span className={`animate-pulse absolute inline-flex h-full w-full rounded-full ${uiStyle("bg-blue-400", "bg-interactive")} opacity-75`} />
+                <span className={uiStyle("relative inline-flex rounded-full h-2 w-2 bg-blue-500", "relative inline-flex rounded-full h-2 w-2 bg-interactive")} />
+              </span>
+              <span className={`text-(length:--text-micro) font-medium ${uiStyle("text-blue-600 dark:text-blue-400", "text-info")}`}>Live</span>
+            </Link>
+          )}
+        </AgentActionButtons>}
       </header>
+      <AgentHistoryDialog agent={agent} companyId={resolvedCompanyId ?? undefined} open={historyOpen} onOpenChange={setHistoryOpen} />
+      <AlertDialog open={pendingLeave !== null} onOpenChange={(open) => (open ? undefined : setPendingLeave(null))}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Discard unsaved changes?</AlertDialogTitle>
+            <AlertDialogDescription>
+              You have unsaved changes to {agent.name}&rsquo;s {activeView === "runtime" ? "harness settings" : activeView === "secrets" ? "secrets and variables" : activeView === "advanced" ? "configuration" : "instructions"}. If you continue, they&rsquo;ll be lost.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter className="sm:justify-between">
+            <AlertDialogCancel>Keep editing</AlertDialogCancel>
+            <AlertDialogAction
+              className={`bg-destructive ${uiStyle("text-white", "text-destructive-foreground")} hover:bg-destructive/90`}
+              onClick={() => {
+                const anchor = pendingLeave;
+                setPendingLeave(null);
+                cancelConfigActionRef.current?.();
+                if (!anchor) return;
+                leaveBypassRef.current = true;
+                try {
+                  anchor.click();
+                } finally {
+                  leaveBypassRef.current = false;
+                }
+              }}
+            >
+              Discard changes
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {builtInState && (
         <InlineBanner
@@ -910,9 +1246,34 @@ export function AgentDetail() {
       )}
 
       {actionError && <p className="text-sm text-destructive">{actionError}</p>}
+      {isNeedsSetup && (
+        <InlineBanner
+          tone="info"
+          title="Finish agent setup"
+          actions={
+            activeView === "runtime" ? (
+              <Button
+                size="sm"
+                onClick={() => finishSetup.mutate()}
+                disabled={finishSetup.isPending || configSaving}
+              >
+                {finishSetup.isPending ? "Finishing…" : "Finish setup"}
+              </Button>
+            ) : (
+              <Button variant="outline" size="sm" asChild>
+                <Link to={`/agents/${canonicalAgentRef}/runtime`}>
+                  Configure harness
+                </Link>
+              </Button>
+            )
+          }
+        >
+          This agent is paused until setup is finished. Review its harness settings below, then finish setup to activate it.
+        </InlineBanner>
+      )}
       {isPendingApproval && (
-        <div className="flex flex-wrap items-center gap-3 rounded-md border border-amber-300/60 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-400/40 dark:bg-amber-950/30 dark:text-amber-200">
-          <span>This agent is pending board approval and cannot be invoked yet.</span>
+        <div className={`flex flex-wrap items-center gap-3 rounded-md border ${uiStyle("border-amber-300/60 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-400/40 dark:bg-amber-950/30 dark:text-amber-200", "border-warning/30 bg-warning-surface px-3 py-2 text-sm text-warning")}`}>
+          <span>This agent is awaiting approval. It can run once approved.</span>
           <Button
             variant="outline"
             size="sm"
@@ -925,9 +1286,20 @@ export function AgentDetail() {
         </div>
       )}
 
-      {activeView !== "run-detail" && activeView !== "channels" && <h2 className="text-xl font-semibold">{activeView === "secrets" ? "Secrets & variables" : AGENT_DETAIL_NAVIGATION.flatMap(section => section.items).find(item => item.value === activeView)?.label}</h2>}
+      {activeView !== "run-detail" && activeView !== "channels" && !UNTITLED_AGENT_VIEWS.has(activeView) ? (
+        <div className="mb-4 space-y-1">
+          <h2 className="text-lg font-semibold text-foreground">{agentDetailViewLabel(activeView)}</h2>
+          {agentViewDescription(activeView, agent.name) ? (
+            <p className="text-sm text-muted-foreground">{agentViewDescription(activeView, agent.name)}</p>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* View content */}
+      {isAgentAuditView(activeView) && resolvedCompanyId ? (
+        <AgentAuditTab agent={agent} companyId={resolvedCompanyId} section={activeView} />
+      ) : null}
+
       {activeView === "overview" && (
         <AgentOverview
           agent={agent}
@@ -936,6 +1308,7 @@ export function AgentDetail() {
           runtimeState={runtimeState}
           reportsToAgent={reportsToAgent}
           directReportCount={directReports.length}
+          directReports={directReports}
           skillNames={overviewSkillNames}
           agentRouteId={canonicalAgentRef}
         />
@@ -946,6 +1319,7 @@ export function AgentDetail() {
           agent={agent}
           companyId={resolvedCompanyId ?? undefined}
           showSaveNotice={false}
+          onSaved={onConfigSaved}
           onDirtyChange={setConfigDirty}
           onSaveActionChange={setSaveConfigAction}
           onCancelActionChange={setCancelConfigAction}
@@ -964,6 +1338,7 @@ export function AgentDetail() {
             onSaveActionChange={setSaveConfigAction}
             onCancelActionChange={setCancelConfigAction}
             onSavingChange={setConfigSaving}
+            onSaved={onConfigSaved}
             updatePermissions={updatePermissions}
             canConfigureProviderTrace={canUseProviderTrace}
             content="runtime"
@@ -982,6 +1357,7 @@ export function AgentDetail() {
             onSaveActionChange={setSaveConfigAction}
             onCancelActionChange={setCancelConfigAction}
             onSavingChange={setConfigSaving}
+            onSaved={onConfigSaved}
             updatePermissions={updatePermissions}
             content="secrets"
           />
@@ -1012,6 +1388,7 @@ export function AgentDetail() {
             onSaveActionChange={setSaveConfigAction}
             onCancelActionChange={setCancelConfigAction}
             onSavingChange={setConfigSaving}
+            onSaved={onConfigSaved}
             updatePermissions={updatePermissions}
             content="permissions"
           />
@@ -1020,7 +1397,12 @@ export function AgentDetail() {
 
       {activeView === "api-keys" && (
         <div className="max-w-3xl">
-          <KeysTab agentId={agent.id} companyId={resolvedCompanyId ?? undefined} />
+          <KeysTab
+            agentId={agent.id}
+            companyId={resolvedCompanyId ?? undefined}
+            keyCreationBlockReason={keyCreationBlockReason}
+            setupHref={`/agents/${canonicalAgentRef}/runtime`}
+          />
         </div>
       )}
 
@@ -1054,13 +1436,10 @@ export function AgentDetail() {
         />
       )}
 
-      {showConfigActionBar && <footer className="sticky bottom-0 z-10 flex flex-wrap items-center justify-between gap-3 border-t border-border bg-background py-4">
-        <p role="status" className="text-xs text-muted-foreground">{configSaving ? "Saving changes…" : configDirty ? "You have unsaved changes." : ""}</p>
-        <div className="flex gap-2">
-          <Button variant="ghost" disabled={!configDirty || configSaving} onClick={() => cancelConfigActionRef.current?.()}>Discard</Button>
-          <Button disabled={!configDirty || configSaving} onClick={() => {Promise.resolve(saveConfigActionRef.current?.()).catch(() => {});}}>{configSaving ? "Saving…" : "Save changes"}</Button>
-        </div>
-      </footer>}
+      {showConfigActionBar && <AgentConfigSaveBar key={`${agent.id}-${activeView}`} dirty={configDirty} saving={configSaving} savedVersion={configSaveVersion}
+        onDiscard={() => cancelConfigActionRef.current?.()}
+        onSave={() => { Promise.resolve(saveConfigActionRef.current?.()).catch(() => {}); }} />}
+
 
     </div>
   );
@@ -1078,19 +1457,6 @@ function SummaryRow({ label, children }: { label: string; children: React.ReactN
 }
 
 export type LatestRunIssue = { id: string; title: string; status: string; identifier?: string | null };
-
-/**
- * The id of the issue a run works on, read from its context snapshot. Newer
- * snapshots use `issueId`; older ones use `taskId`. Returns undefined for pure
- * timer heartbeats that carry no task reference.
- */
-export function getRunSnapshotIssueId(
-  run: Pick<HeartbeatRun, "contextSnapshot">,
-): string | undefined {
-  const ctx = run.contextSnapshot as Record<string, unknown> | null;
-  const issueId = ctx?.issueId ?? ctx?.taskId;
-  return issueId ? String(issueId) : undefined;
-}
 
 /**
  * Resolve the Live Run section's two navigation destinations and the task (if
@@ -1173,6 +1539,7 @@ function LatestRunCard({
 
   if (!run) return null;
 
+  const source = runInvocationSource(run);
   const isLive = run.status === "running" || run.status === "queued";
   // Fold any directly-fetched fallback issue into the lookup, keyed by the same
   // snapshot id used to resolve the row so it hits regardless of id-vs-slug.
@@ -1186,7 +1553,7 @@ function LatestRunCard({
         })
       : issuesById;
   const { task, runHref, rowHref } = resolveLatestRunNavigation(run, agentId, effectiveIssuesById);
-  const statusInfo = runStatusIcons[run.status] ?? { icon: Clock, color: "text-neutral-400" };
+  const statusInfo = runStatusIcons[run.status] ?? { icon: Clock, color: uiStyle("text-neutral-400", "text-muted-foreground") };
   const StatusIcon = statusInfo.icon;
 
   return (
@@ -1199,8 +1566,8 @@ function LatestRunCard({
           <h3 className="flex items-center gap-2 text-sm font-medium transition-colors hover:text-foreground">
             {isLive && (
               <span className="relative flex h-2 w-2">
-                <span className="animate-pulse absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-blue-500" />
+                <span className={`animate-pulse absolute inline-flex h-full w-full rounded-full ${uiStyle("bg-blue-400", "bg-interactive")} opacity-75`} />
+                <span className={uiStyle("relative inline-flex rounded-full h-2 w-2 bg-blue-500", "relative inline-flex rounded-full h-2 w-2 bg-interactive")} />
               </span>
             )}
             <span>{isLive ? "Live Run" : "Latest Run"}</span>
@@ -1215,7 +1582,7 @@ function LatestRunCard({
         to={rowHref}
         className={cn(
           "block border rounded-lg p-4 space-y-2 w-full no-underline transition-colors hover:bg-muted/50 cursor-pointer",
-          isLive ? "border-blue-500/30 shadow-(--shadow-extract-14)" : "border-border"
+          isLive ? uiStyle("border-blue-500/30 shadow-(--shadow-extract-14)", "border-info/30 shadow-(--shadow-extract-14)") : "border-border"
         )}
       >
         <div className="flex items-center gap-2">
@@ -1227,19 +1594,19 @@ function LatestRunCard({
               <span className="font-mono text-xs text-muted-foreground">
                 {task.identifier ?? task.id.slice(0, 8)}
               </span>
-              <span className="truncate text-xs">{task.title}</span>
+              <span className={cn("truncate text-xs", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span>
             </>
           ) : (
             <>
               <span className="font-mono text-xs text-muted-foreground">{run.id.slice(0, 8)}</span>
               <Badge variant="ghost" className={cn(
                 "px-1.5 text-(length:--text-nano)",
-                run.invocationSource === "timer" ? "bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300"
-                  : run.invocationSource === "assignment" ? "bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300"
-                  : run.invocationSource === "on_demand" ? "bg-cyan-100 text-cyan-700 dark:bg-cyan-900/50 dark:text-cyan-300"
+                source === "timer" ? uiStyle("bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300", "bg-info-surface text-info")
+                  : source === "assignment" ? uiStyle("bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300", "bg-review-surface text-review")
+                  : source === "on_demand" ? uiStyle("bg-cyan-100 text-cyan-700 dark:bg-cyan-900/50 dark:text-cyan-300", "bg-info-surface text-info")
                   : "bg-muted text-muted-foreground"
               )}>
-                {sourceLabels[run.invocationSource] ?? run.invocationSource}
+                {invocationSourceLabel(source)}
               </Badge>
             </>
           )}
@@ -1262,11 +1629,8 @@ export function AgentOverview({
   agent,
   runs,
   assignedIssues,
-  runtimeState,
-  reportsToAgent,
-  directReportCount,
+  directReports = [],
   skillNames,
-  agentRouteId,
 }: {
   agent: AgentDetailRecord;
   runs: HeartbeatRun[];
@@ -1274,26 +1638,17 @@ export function AgentOverview({
   runtimeState?: AgentRuntimeState;
   reportsToAgent?: Agent;
   directReportCount: number;
+  directReports?: Agent[];
   skillNames: string[];
   agentRouteId: string;
 }) {
-  const designSandbox = useDesignSandbox();
-  const issuesById = useMemo(() => {
-    const map = new Map<string, (typeof assignedIssues)[number]>();
-    for (const issue of assignedIssues) map.set(issue.id, issue);
-    return map;
-  }, [assignedIssues]);
-  const configuredModel = agent.adapterType === "paperclip_runner" && agent.adapterConfig.provider === "muse"
-    ? "Managed by Muse"
-    : asNonEmptyString(agent.adapterConfig?.model)
-    ?? asNonEmptyString(agent.adapterConfig?.modelName)
-    ?? asNonEmptyString(agent.runtimeConfig?.model)
-    ?? "Adapter default";
-  const lastRun = runs[0] ?? null;
-  const identity = useQuery({
-    queryKey: [...queryKeys.agents.identity(agent.id), lastRun?.id, lastRun?.status],
-    queryFn: () => agentsApi.getIdentity(agent.id, agent.companyId),
-  });
+  const agentRef = agentRouteRef(agent);
+  const { openNewIssue } = useDialogActions();
+  const taskSuggestions = [
+    "Research a topic and summarize the key findings",
+    "Create a step-by-step plan for a project",
+    "Review a document and suggest improvements",
+  ];
   const hasHumanCreator = Boolean(humanAgentCreatorUserId(agent.createdByUserId));
   const userDirectory = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(agent.companyId),
@@ -1301,118 +1656,121 @@ export function AgentOverview({
     enabled: hasHumanCreator,
   });
   const creatorLabel = resolveAgentCreatorLabel(agent.createdByUserId, userDirectory.data?.users);
+  const creatorFailed = hasHumanCreator && queryViewKind(userDirectory) === "error";
+  const activitySummary = useQuery(
+    agentOverviewActivitySummaryQueryOptions({
+      companyId: agent.companyId,
+      agentId: agent.id,
+      enabled: true,
+    }),
+  );
+  const now = Date.now();
+  const weekAgo = now - 7 * 24 * 60 * 60 * 1000;
+  const twoDaysAgo = now - 2 * 24 * 60 * 60 * 1000;
+  const activityThisWeek = {
+    count: activitySummary.data?.count ?? 0,
+    atLeast: Boolean(activitySummary.data?.capped),
+  };
+  const runsThisWeek = countSince(runs, weekAgo, AGENT_DETAIL_HEARTBEATS_LIMIT);
+  const recentFailures = countSince(runs, twoDaysAgo, AGENT_DETAIL_HEARTBEATS_LIMIT, (run) => run.status === "failed");
+  const budget = agent.budgetMonthlyCents ?? 0;
+  const spent = agent.spentMonthlyCents ?? 0;
+  const budgetPercent = budget > 0 ? Math.round((spent / budget) * 100) : null;
   return (
-    <div className="space-y-6">
-      <LatestRunCard runs={runs} agentId={agentRouteId} issuesById={issuesById} />
+    <div className="flex flex-col gap-(--agent-detail-band-gap)">
+      <div className="grid grid-cols-1 gap-(--agent-detail-module-gap) sm:grid-cols-2 lg:grid-cols-4">
+        <AgentMetricTile
+          icon={ActivityIcon}
+          value={activitySummary.isLoading ? "–" : formatWindowCount(activityThisWeek)}
+          label="Activity"
+          description="Events this week"
+          to={agentDetailHref(agentRef, "activity")}
+        />
+        <AgentMetricTile
+          icon={PlayCircle}
+          value={formatWindowCount(runsThisWeek)}
+          label="Runs"
+          description={`${formatWindowCount(recentFailures)} failed in the last 2 days`}
+          to={agentDetailHref(agentRef, "runs")}
+        />
+        <AgentMetricTile
+          icon={ReceiptText}
+          value={formatCents(spent)}
+          label="Costs"
+          description="Month to date"
+          to={agentDetailHref(agentRef, "costs")}
+        />
+        <AgentMetricTile
+          icon={Gauge}
+          value={budgetPercent === null ? "–" : `${budgetPercent}%`}
+          label="Budget used"
+          description={budgetPercent === null ? "No monthly budget set" : `of ${formatCents(budget)} this month`}
+          to={agentDetailHref(agentRef, "budgets")}
+        />
+        <AgentPanel title="Profile" className="min-h-(--agent-detail-tile-min-h) sm:col-span-2" aria-label="Profile"
+          meta={<span className={creatorFailed ? "text-destructive" : undefined}>
+            {creatorFailed ? "Could not load creator" : creatorLabel ? `Created by ${creatorLabel} · ${formatDate(agent.createdAt)}` : `Created ${formatDate(agent.createdAt)}`}
+          </span>}>
+          <div className="flex flex-col pb-3">
+            <AgentReportingManager key={agent.id} agent={agent} />
+            {directReports.length > 0 && <div className="flex flex-col gap-1.5 px-(--agent-detail-module-inset) py-1.5 text-sm">
+              <span className="text-muted-foreground">Direct reports:</span>
+              <AgentDirectReports reports={directReports} />
+            </div>}
+            <AgentOverviewTeamsRow
+              companyId={agent.companyId}
+              agentId={agent.id}
+              isLowTrust={getTrustPreset(agent.permissions) === "low_trust_review"}
+            />
 
-      <div className="grid gap-4 md:grid-cols-2">
-        <section className="rounded-lg border border-border p-4" aria-labelledby="agent-identity-heading">
-          <div className="mb-4 flex items-center justify-between gap-3">
-            <h3 id="agent-identity-heading" className="text-sm font-medium">Identity</h3>
-            <StatusBadge status={agent.status} />
           </div>
-          <div className="space-y-3">
-            <SummaryRow label="Role"><span className="text-sm">{roleLabels[agent.role] ?? agent.role}</span></SummaryRow>
-            <SummaryRow label="Title"><span className="text-sm">{agent.title ?? "Not set"}</span></SummaryRow>
-            <SummaryRow label="Reports to">
-              {reportsToAgent ? (
-                <Link className="text-sm hover:underline" to={agentDetailHref(agentRouteRef(reportsToAgent))}>
-                  {reportsToAgent.name}
-                </Link>
-              ) : <span className="text-sm">Board</span>}
-            </SummaryRow>
-            <SummaryRow label="Direct reports"><span className="text-sm tabular-nums">{directReportCount}</span></SummaryRow>
-            {hasHumanCreator && queryViewKind(userDirectory) === "error" ? (
-              <SummaryRow label="Created by"><span className="text-sm text-destructive">Could not load creator</span></SummaryRow>
-            ) : creatorLabel ? (
-              <SummaryRow label="Created by"><span className="text-sm">{creatorLabel}</span></SummaryRow>
-            ) : null}
-            <SummaryRow label="Public key">
-              {identity.isPending || queryViewKind(identity) === "reconnecting" ? <span className="text-sm text-muted-foreground">Loading…</span>
-                : queryViewKind(identity) === "error" ? <span className="text-sm text-muted-foreground">Could not load public key</span>
-                : identity.data ? (
-                  <CopyText text={identity.data.publicKeyPem} ariaLabel="Copy public key" title="Copy public key">
-                    <span className="font-mono text-sm">{identity.data.keyId.slice(0, 19)}…</span>
-                  </CopyText>
-                ) : (
-                  <div className="text-sm">
-                    <div>Not created yet</div>
-                    <div className="text-xs text-muted-foreground">Created automatically on the next managed run</div>
-                  </div>
-                )}
-            </SummaryRow>
+        </AgentPanel>
+        <AgentPanel
+          title="Skills"
+          meta={<span>{skillNames.length} enabled</span>}
+          className="min-h-(--agent-detail-tile-min-h) sm:col-span-2"
+          aria-label="Skills"
+        >
+          <div className="flex flex-wrap gap-1.5 px-(--agent-detail-module-inset) pt-1 pb-(--agent-detail-module-inset)">
+            {skillNames.map((name) => <AgentChip key={name} className="h-7 px-2">{name}</AgentChip>)}
+            <Link to={agentDetailHref(agentRef, "skills")} className="inline-flex h-7 items-center gap-1.5 rounded-md border border-dashed border-border px-2 py-1 text-sm text-muted-foreground no-underline transition-colors hover:bg-accent hover:text-foreground">
+              Explore skills <ArrowUpRight className="size-3.5" aria-hidden />
+            </Link>
           </div>
-        </section>
-
-        <section className="rounded-lg border border-border p-4" aria-labelledby="agent-runtime-heading">
-          <div className="mb-4 flex items-center justify-between gap-3">
-            <h3 id="agent-runtime-heading" className="text-sm font-medium">Harness / Runtime</h3>
-            <Link className="text-xs text-muted-foreground hover:text-foreground" to={agentDetailHref(agentRouteId, "runtime")}>Configure</Link>
-          </div>
-          <div className="space-y-3">
-            <SummaryRow label="Adapter"><span className="text-sm">{getAdapterDisplay(agentDisplayAdapterType(agent)).label}</span></SummaryRow>
-            {agent.adapterType === "paperclip_runner" && agent.adapterConfig.provider === "grok_bot" ? <><SummaryRow label="Execution"><span className="text-sm">Runs in Grok Bot</span></SummaryRow><SummaryRow label="Usage"><span className="text-sm">Not reported</span></SummaryRow></> : <SummaryRow label="Model"><span className="max-w-64 truncate text-sm font-mono">{configuredModel}</span></SummaryRow>}
-            <SummaryRow label="Session"><span className="max-w-64 truncate text-sm font-mono">{runtimeState?.sessionDisplayId ?? runtimeState?.sessionId ?? "No session"}</span></SummaryRow>
-            <SummaryRow label="Last run">
-              <span className="text-sm">{lastRun ? `${lastRun.status} · ${relativeTime(lastRun.createdAt)}` : "No runs"}</span>
-            </SummaryRow>
-            {agent.adapterType === "paperclip_runner" && agent.adapterConfig.provider === "grok_bot" && <GrokBotWorkSummary companyId={agent.companyId} agentId={agent.id} />}
-          </div>
-        </section>
-
-        <section className="rounded-lg border border-border p-4" aria-labelledby="agent-capabilities-heading">
-          <h3 id="agent-capabilities-heading" className="mb-3 text-sm font-medium">Capabilities</h3>
-          {agent.capabilities?.trim() ? (
-            <MarkdownBody className="text-sm [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">{agent.capabilities}</MarkdownBody>
-          ) : (
-            <p className="text-sm text-muted-foreground">No capability summary has been added.</p>
-          )}
-        </section>
-
-        <section className="rounded-lg border border-border p-4" aria-labelledby="agent-skills-heading">
-          <div className="mb-3 flex items-center justify-between gap-3">
-            <h3 id="agent-skills-heading" className="text-sm font-medium">Skills</h3>
-            <Link className="text-xs text-muted-foreground hover:text-foreground" to={agentDetailHref(agentRouteId, "skills")}>Manage</Link>
-          </div>
-          {skillNames.length > 0 ? (
-            <div className="flex flex-wrap gap-2">
-              {skillNames.slice(0, 8).map((skill) => <Badge key={skill} variant="secondary">{skill}</Badge>)}
-              {skillNames.length > 8 ? <Badge variant="outline">+{skillNames.length - 8} more</Badge> : null}
-            </div>
-          ) : (
-            <p className="text-sm text-muted-foreground">No skills enabled.</p>
-          )}
-        </section>
+        </AgentPanel>
       </div>
 
-      <section className="space-y-3" aria-labelledby="agent-recent-tasks-heading">
-        <div className="flex items-center justify-between">
-          <h3 id="agent-recent-tasks-heading" className="text-sm font-medium">Recent Tasks</h3>
-          <Link
-            to={`/issues?participantAgentId=${agent.id}`}
-            className="text-xs text-muted-foreground hover:text-foreground transition-colors"
-          >
-            See All &rarr;
-          </Link>
-        </div>
+      <section className="flex flex-col gap-3" aria-label="Recent tasks">
+        <AgentSectionHeading
+          title="Recent tasks"
+          action={
+            <Link to={`/issues?participantAgentId=${agent.id}`} className="text-xs text-muted-foreground no-underline transition-colors hover:text-foreground">
+              See all tasks
+            </Link>
+          }
+        />
         {assignedIssues.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No recent tasks.</p>
+          <div className="flex flex-col gap-3">
+            <p className="text-sm text-muted-foreground">Start with a suggested task</p>
+            <ul className="overflow-hidden rounded-lg border border-border bg-(--agent-detail-tile) divide-y divide-dashed divide-border" aria-label="Suggested tasks">
+              {taskSuggestions.map((title) => (
+                <li key={title}>
+                  <button
+                    type="button"
+                    className="flex w-full items-center gap-3 px-4 py-4 text-left text-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:bg-muted focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                    onClick={() => openNewIssue({ title, assigneeAgentId: agent.id })}
+                  >
+                    <Paperclip className="size-4 shrink-0" aria-hidden />
+                    <span className="min-w-0 flex-1">{title}</span>
+                    <ChevronRight className="size-4 shrink-0" aria-hidden />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
         ) : (
-          <div className="overflow-hidden rounded-lg border border-border">
-            {designSandbox ? <TaskSummaryList issues={assignedIssues.slice(0, 6)} /> : assignedIssues.slice(0, 6).map((issue) => (
-              <IssueRow
-                key={issue.id}
-                issue={issue}
-                presentation="task"
-                metadata={<span className="text-xs text-muted-foreground">{relativeTime(issue.updatedAt)}</span>}
-                showDivider
-              />
-            ))}
-            {assignedIssues.length > 6 && (
-              <div className="border-t border-border px-3 py-2 text-center text-xs text-muted-foreground">
-                +{assignedIssues.length - 6} more tasks
-              </div>
-            )}
+          <div className="overflow-hidden rounded-lg border border-border bg-(--agent-detail-tile)">
+            <TaskSummaryList issues={assignedIssues.slice(0, OVERVIEW_RECENT_TASKS_LIMIT)} />
           </div>
         )}
       </section>
@@ -1421,29 +1779,6 @@ export function AgentOverview({
 }
 
 /* ---- Agent Configure Page ---- */
-
-/**
- * Agent detail URLs use a name-derived key, so updates that change the agent's
- * name (a rename or a config-revision rollback) can invalidate the reference
- * currently in the URL. When that happens, refetching the old reference would
- * 404 with "Agent not found". Instead, drop the stale cached queries and
- * replace the URL with the new canonical reference. Returns true when a
- * redirect happened.
- */
-export function syncAgentRouteAfterRename(
-  queryClient: QueryClient,
-  navigate: NavigateFunction,
-  previous: { id: string; urlKey?: string | null; name?: string | null },
-  updated: { id: string; urlKey?: string | null; name?: string | null },
-  tab: string,
-): boolean {
-  const previousRef = agentRouteRef(previous);
-  const nextRef = agentRouteRef(updated);
-  if (nextRef === previousRef) return false;
-  queryClient.removeQueries({ queryKey: queryKeys.agents.detail(previousRef) });
-  navigate(`/agents/${nextRef}/${tab}`, { replace: true });
-  return true;
-}
 
 export function AgentRevisionsTab({
   agent,
@@ -1520,6 +1855,7 @@ export function ConfigurationTab({
   onSaveActionChange,
   onCancelActionChange,
   onSavingChange,
+  onSaved,
   updatePermissions,
   hidePromptTemplate,
   hideInstructionsFile,
@@ -1532,6 +1868,7 @@ export function ConfigurationTab({
   onSaveActionChange: (save: (() => void) | null) => void;
   onCancelActionChange: (cancel: (() => void) | null) => void;
   onSavingChange: (saving: boolean) => void;
+  onSaved?: () => void;
   updatePermissions: { mutate: (permissions: AgentPermissionUpdate) => void; isPending: boolean };
   hidePromptTemplate?: boolean;
   hideInstructionsFile?: boolean;
@@ -1552,14 +1889,13 @@ export function ConfigurationTab({
         ? queryKeys.agents.adapterModels(companyId, agent.adapterType, null, catalogProvider)
         : ["agents", "none", "adapter-models", agent.adapterType],
     queryFn: () => agentsApi.adapterModels(companyId!, agent.adapterType, { provider: catalogProvider }),
-    enabled: Boolean(companyId) && content === "runtime" && !["openai_dot", "grok_bot", "muse"].includes(catalogProvider ?? ""),
+    enabled: Boolean(companyId) && content === "runtime" && !["openai_dot", "grok_bot", "muse", "azure_foundry"].includes(catalogProvider ?? ""),
   });
 
   const lowTrustSelected = getTrustPreset(agent.permissions) === "low_trust_review";
 
   const { data: boundaryProjects, isLoading: boundaryProjectsLoading } = useQuery({
-    queryKey: companyId ? queryKeys.projects.list(companyId) : ["projects", "__low-trust-disabled"],
-    queryFn: () => projectsApi.list(companyId!),
+    ...companyProjectsQuery(companyId ?? ""),
     enabled: Boolean(companyId && lowTrustSelected) && content === "permissions",
   });
 
@@ -1578,6 +1914,7 @@ export function ConfigurationTab({
       setAwaitingRefreshAfterSave(true);
     },
     onSuccess: (updated, { target }) => {
+      if (lastAgentRef.current.id === target.id) onSaved?.();
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(target.id) });
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.configRevisions(target.id) });
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(target.companyId) });
@@ -1636,7 +1973,7 @@ export function ConfigurationTab({
             : "Disabled unless explicitly granted.";
 
   return (
-    <div className="agent-settings-form space-y-6">
+    <div className={cn("agent-settings-form", content === "permissions" ? "flex flex-col gap-(--agent-detail-module-gap)" : "space-y-6")}>
       {content !== "permissions" ? <AgentConfigForm
         mode="edit"
         agent={agent}
@@ -1650,15 +1987,18 @@ export function ConfigurationTab({
         hidePromptTemplate={hidePromptTemplate}
         hideInstructionsFile={hideInstructionsFile}
         content={content === "runtime" ? "configuration" : "secrets"}
-        sectionLayout="cards"
+        sectionLayout="panels"
         environmentVariablesPlacement={content === "secrets" ? "secrets" : "configuration"}
         compactTestFeedback
-        sectionOrder={["identity", "adapter", "configuration", "environment", "environment-variables", "run-policy"]}
-        sectionTitles={{ adapter: "Adapter", configuration: "Configuration", identity: "Agent identity" }}
+        sectionOrder={["adapter", "configuration", "environment", "environment-variables"]}
+        hiddenSections={["identity", "run-policy"]}
+        sectionTitles={{ adapter: "", configuration: "", environment: "" }}
         canConfigureProviderTrace={canConfigureProviderTrace}
       /> : null}
 
       {content === "permissions" ? <TrustPresetSection
+        layout="cards"
+        aside={companyId ? <AgentAllowedConnectors agentId={agent.id} companyId={companyId} /> : null}
         projectAccessEditor={<AgentProjectAccessSettings agent={agent} />}
         permissions={agent.permissions}
         disabled={updatePermissions.isPending}
@@ -1682,10 +2022,18 @@ export function ConfigurationTab({
         }
       /> : null}
 
-      {content === "permissions" ? <div>
-        <h3 className="text-sm font-medium mb-3">Permissions</h3>
-        <div className="border border-border rounded-lg p-4 space-y-4">
-          <div className="flex items-center justify-between gap-4 text-sm">
+      {content === "permissions" && companyId ? (
+        <AgentPermissionsTeamsSection
+          companyId={companyId}
+          agentId={agent.id}
+          agentName={agent.name}
+          isLowTrust={getTrustPreset(agent.permissions) === "low_trust_review"}
+        />
+      ) : null}
+
+      {content === "permissions" ? <AgentPanel title="Capabilities" aria-label="Capabilities">
+        <div className="flex flex-col pb-3">
+          <div className="flex min-h-11 items-center justify-between gap-4 px-(--agent-detail-module-inset) py-2 text-sm">
             <div className="space-y-1">
               <div>Can create new agents</div>
               <p className="text-xs text-muted-foreground">
@@ -1693,6 +2041,7 @@ export function ConfigurationTab({
               </p>
             </div>
             <ToggleSwitch
+              aria-label={uiRefresh ? "Can create new agents" : undefined}
               checked={canCreateAgents}
               onCheckedChange={() =>
                 updatePermissions.mutate({
@@ -1704,7 +2053,7 @@ export function ConfigurationTab({
               disabled={updatePermissions.isPending}
             />
           </div>
-          <div className="flex items-center justify-between gap-4 text-sm">
+          <div className="flex min-h-11 items-center justify-between gap-4 px-(--agent-detail-module-inset) py-2 text-sm">
             <div className="space-y-1">
               <div>Can create/import skills</div>
               <p className="text-xs text-muted-foreground">
@@ -1712,6 +2061,7 @@ export function ConfigurationTab({
               </p>
             </div>
             <ToggleSwitch
+              aria-label={uiRefresh ? "Can create/import skills" : undefined}
               checked={canCreateSkills}
               onCheckedChange={() =>
                 updatePermissions.mutate({
@@ -1723,7 +2073,7 @@ export function ConfigurationTab({
               disabled={updatePermissions.isPending}
             />
           </div>
-          <div className="flex items-center justify-between gap-4 text-sm">
+          <div className="flex min-h-11 items-center justify-between gap-4 px-(--agent-detail-module-inset) py-2 text-sm">
             <div className="space-y-1">
               <div>Can assign tasks</div>
               <p className="text-xs text-muted-foreground">
@@ -1731,6 +2081,7 @@ export function ConfigurationTab({
               </p>
             </div>
             <ToggleSwitch
+              aria-label={uiRefresh ? "Can assign tasks" : undefined}
               checked={canAssignTasks}
               onCheckedChange={() =>
                 updatePermissions.mutate({
@@ -1743,12 +2094,36 @@ export function ConfigurationTab({
             />
           </div>
         </div>
-      </div> : null}
+      </AgentPanel> : null}
     </div>
   );
 }
 
 /* ---- Prompts Tab ---- */
+
+function readAgentFileConflict(error: unknown): { path: string; currentHash: string | null } | null {
+  if (!(error instanceof ApiError) || error.status !== 409) return null;
+  const body = error.body && typeof error.body === "object"
+    ? (error.body as { code?: unknown; details?: unknown })
+    : null;
+  const details = body?.details && typeof body.details === "object"
+    ? (body.details as { code?: unknown; path?: unknown; currentHash?: unknown })
+    : null;
+  const code = typeof details?.code === "string"
+    ? details.code
+    : typeof body?.code === "string"
+      ? body.code
+      : null;
+  if (code !== "AGENT_FILE_CONFLICT") return null;
+  const path = typeof details?.path === "string" ? details.path : null;
+  const currentHash = typeof details?.currentHash === "string"
+    ? details.currentHash
+    : details?.currentHash === null
+      ? null
+      : undefined;
+  if (!path || currentHash === undefined) return null;
+  return { path, currentHash };
+}
 
 export function PromptsTab({
   agent,
@@ -1758,8 +2133,10 @@ export function PromptsTab({
   onCancelActionChange,
   onSavingChange,
   showSaveNotice = true,
+  onSaved,
 }: {
   showSaveNotice?: boolean;
+  onSaved?: () => void;
   agent: Agent;
   companyId?: string;
   onDirtyChange: (dirty: boolean) => void;
@@ -1770,10 +2147,24 @@ export function PromptsTab({
   const queryClient = useQueryClient();
   const { selectedCompanyId } = useCompany();
   const { isMobile } = useSidebar();
-  const [selectedFile, setSelectedFileState] = useState<string>("AGENTS.md");
-  const [instructionMode, setInstructionMode] = useState<"read" | "edit" | "raw">("read");
+  const initialEntryFile = useMemo(
+    () => resolveInitialInstructionEntryFile(asRecord(agent.adapterConfig)),
+    [agent.adapterConfig],
+  );
+  const [selectedFileState, setSelectedFileState] = useState<{
+    agentId: string;
+    path: string;
+    explicit: boolean;
+  }>(() => ({
+    agentId: agent.id,
+    path: initialEntryFile,
+    explicit: false,
+  }));
+  const selectedFile = selectedFileState.agentId === agent.id ? selectedFileState.path : initialEntryFile;
+  const hasExplicitFileSelection = selectedFileState.agentId === agent.id && selectedFileState.explicit;
+  const [instructionMode, setInstructionMode] = useState<InstructionViewMode>("raw");
   const [showFilePanel, setShowFilePanel] = useState(false);
-  const [draft, setDraft] = useState<string | null>(null);
+  const [draft, setDraft] = useState<{ path: string; content: string } | null>(null);
   const draftBaseRevisionRef = useRef<string | null | undefined>(undefined);
   const draftBaseHashRef = useRef<string | null | undefined>(undefined);
   const [candidateRunId, setCandidateRunId] = useState<string | null>(null);
@@ -1785,8 +2176,17 @@ export function PromptsTab({
     rootPath: string;
     entryFile: string;
   } | null>(null);
-  const [newFilePath, setNewFilePath] = useState("");
-  const [showNewFileInput, setShowNewFileInput] = useState(false);
+  const [fileNameDraft, setFileNameDraft] = useState<string | null>(null);
+  const [editingFileName, setEditingFileName] = useState(false);
+  const [fileNameError, setFileNameError] = useState<string | null>(null);
+  const fileNameInputRef = useRef<HTMLInputElement>(null);
+  const [fileSaveInProgress, setFileSaveInProgress] = useState(false);
+  const fileSaveLock = useRef(false);
+  const [copyVisible, setCopyVisible] = useState(false);
+  const [copyNotice, setCopyNotice] = useState<"copied" | "error" | null>(null);
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(copyTimer.current), []);
+  useEffect(() => { clearTimeout(copyTimer.current); setCopyNotice(null); }, [agent.id, selectedFile]);
   const [pendingFiles, setPendingFiles] = useState<string[]>([]);
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set());
   const [filePanelWidth, setFilePanelWidth] = useState(260);
@@ -1806,39 +2206,51 @@ export function PromptsTab({
   const markEditorInteracted = useCallback(() => {
     editorInteractedRef.current = true;
   }, []);
-  const setSelectedFile = useCallback((filePath: string) => {
+  const changeInstructionMode = useCallback((mode: InstructionViewMode) => {
     editorInteractedRef.current = false;
+    setInstructionMode(mode);
+  }, []);
+  const setSelectedFile = useCallback((
+    filePath: string,
+    mode: InstructionViewMode = "raw",
+    explicit = false,
+  ) => {
+    changeInstructionMode(mode);
     draftBaseRevisionRef.current = undefined;
     draftBaseHashRef.current = undefined;
     setCandidateRunId(null);
-    setSelectedFileState(filePath);
-  }, []);
+    setSelectedFileState({ agentId: agent.id, path: filePath, explicit });
+  }, [agent.id, changeInstructionMode]);
+
+  const initialEntryFileRef = useRef(initialEntryFile);
+  initialEntryFileRef.current = initialEntryFile;
 
   useEffect(() => {
-    editorInteractedRef.current = false;
-    setSelectedFile("AGENTS.md");
-    setInstructionMode("read");
+    setSelectedFile(initialEntryFileRef.current);
     setShowFilePanel(false);
     setDraft(null);
     setReadOnlyCandidateRunId(null);
     setBundleDraft(null);
-    setNewFilePath("");
-    setShowNewFileInput(false);
+    setFileNameDraft(null);
+    setEditingFileName(false);
+    setFileNameError(null);
     setPendingFiles([]);
     setExpandedDirs(new Set());
     setAwaitingRefresh(false);
     lastFileVersionRef.current = null;
     externalBundleRef.current = null;
-  }, [agent.id]);
+  }, [agent.id, setSelectedFile]);
 
   const getCapabilities = useAdapterCapabilities();
   const isLocal = getCapabilities(agent.adapterType).supportsInstructionsBundle;
 
-  const { data: bundle, isLoading: bundleLoading } = useQuery({
+  const { data: bundle, isLoading: bundleLoading, error: bundleError, refetch: refetchBundle, isFetching: bundleFetching } = useQuery({
     queryKey: queryKeys.agents.instructionsBundle(agent.id),
-    queryFn: () => agentsApi.instructionsBundle(agent.id, companyId),
+    queryFn: ({ signal }) => agentsApi.instructionsBundle(agent.id, companyId, { signal }),
     enabled: Boolean(companyId && isLocal),
-    refetchInterval: draft === null ? 5000 : false,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    refetchInterval: draft === null ? 30_000 : false,
   });
 
   const persistedMode = bundle?.mode ?? "managed";
@@ -1848,9 +2260,9 @@ export function PromptsTab({
   const currentMode = bundleDraft?.mode ?? persistedMode;
   const currentEntryFile = bundleDraft?.entryFile ?? bundle?.entryFile ?? "AGENTS.md";
   const currentRootPath = bundleDraft?.rootPath ?? persistedRootPath;
-  const fileOptions = useMemo(
-    () => bundle?.files.map((file) => file.path) ?? [],
-    [bundle],
+  const { paths: fileOptions, filesByPath } = useMemo(
+    () => indexInstructionFiles(bundle?.files),
+    [bundle?.files],
   );
   const bundleMatchesDraft = Boolean(
     bundle &&
@@ -1858,31 +2270,84 @@ export function PromptsTab({
     currentEntryFile === bundle.entryFile &&
     currentRootPath === persistedRootPath,
   );
-  const visibleFilePaths = useMemo(
-    () => bundleMatchesDraft
-      ? [...new Set([currentEntryFile, ...fileOptions, ...pendingFiles])]
-      : [currentEntryFile, ...pendingFiles],
-    [bundleMatchesDraft, currentEntryFile, fileOptions, pendingFiles],
-  );
+  const draftPath = draft?.path ?? null;
+  const visibleFilePathsKey = (bundleMatchesDraft
+    ? [...new Set([currentEntryFile, ...fileOptions, ...pendingFiles, ...(draftPath !== null ? [draftPath] : [])])]
+    : [...new Set([currentEntryFile, ...pendingFiles, ...(draftPath !== null ? [draftPath] : [])])]
+  ).join("\0");
+  const visibleFilePaths = useMemo(() => visibleFilePathsKey.split("\0"), [visibleFilePathsKey]);
   const fileTree = useMemo(
     () => buildFileTree(Object.fromEntries(visibleFilePaths.map((filePath) => [filePath, ""]))),
     [visibleFilePaths],
   );
   const selectedOrEntryFile = selectedFile || currentEntryFile;
+  const displayedFilePath = fileNameDraft ?? selectedOrEntryFile;
+  const namingPrefix = displayedFilePath.replace(/\.md$/i, "");
+  const renamedFilePath = fileNameDraft === null ? selectedOrEntryFile : markdownFileName(fileNameDraft.replace(/\.md$/i, ""));
+  const nameConflict = renamedFilePath !== selectedOrEntryFile && visibleFilePaths.some(path => path.toLowerCase() === renamedFilePath?.toLowerCase());
+  const fileNameInvalid = !renamedFilePath || nameConflict;
+  useEffect(() => {
+    if (editingFileName) fileNameInputRef.current?.focus();
+  }, [editingFileName]);
+  const supportsInlineMediaPreview = persistedMode === "managed";
   const selectedFileExists = bundleMatchesDraft && fileOptions.includes(selectedOrEntryFile);
-  const selectedFileSummary = bundle?.files.find((file) => file.path === selectedOrEntryFile) ?? null;
+  const selectedFileSummary = filesByPath.get(selectedOrEntryFile) ?? null;
+  const preliminaryFileKind = classifyInstructionFile({
+    path: selectedOrEntryFile,
+    binary: selectedFileSummary?.binary,
+    markdown: selectedFileSummary?.markdown,
+    allowMediaPreview: supportsInlineMediaPreview,
+  });
+  const isDirectMediaFile =
+    supportsInlineMediaPreview &&
+    ((preliminaryFileKind === "image" && !isSvgInstructionFile(selectedOrEntryFile)) ||
+      preliminaryFileKind === "video" ||
+      preliminaryFileKind === "audio" ||
+      preliminaryFileKind === "pdf");
+  const optimisticInitialEntryFetch =
+    !bundle &&
+    !bundleError &&
+    selectedOrEntryFile === initialEntryFile &&
+    !pendingFiles.includes(selectedOrEntryFile);
 
   const { data: selectedFileDetail, isLoading: fileLoading, error: fileError } = useQuery({
     queryKey: queryKeys.agents.instructionsFile(agent.id, selectedOrEntryFile),
-    queryFn: () => agentsApi.instructionsFile(agent.id, selectedOrEntryFile, companyId),
-    enabled: Boolean(companyId && isLocal && selectedFileExists),
-    refetchInterval: draft === null ? 5000 : false,
+    queryFn: ({ signal }) => agentsApi.instructionsFile(agent.id, selectedOrEntryFile, companyId, { signal }),
+    enabled: Boolean(
+      companyId &&
+      isLocal &&
+      !isDirectMediaFile &&
+      (selectedFileExists || optimisticInitialEntryFetch),
+    ),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    refetchInterval: draft === null ? 30_000 : false,
+    retry: (failureCount, err) => {
+      if (err instanceof ApiError && err.status === 404) return false;
+      return failureCount < 2;
+    },
   });
+
+  usePageContentReady(
+    resolvePromptsTabPageContentReady({
+      isLocal,
+      hasBundle: Boolean(bundle),
+      bundleLoading,
+      hasBundleError: Boolean(bundleError),
+      selectedFileExists,
+      isDirectMediaFile,
+      hasSelectedFileDetail: selectedFileDetail !== undefined,
+      fileLoading,
+      hasFileError: Boolean(fileError),
+    }),
+  );
 
   const candidates = useQuery({
     queryKey: queryKeys.agents.instructionCandidates(agent.id),
-    queryFn: () => agentsApi.instructionCandidates(agent.id, companyId),
-    enabled: Boolean(companyId && isLocal && currentMode === "managed"),
+    queryFn: ({ signal }) => agentsApi.instructionCandidates(agent.id, companyId, { signal }),
+    enabled: Boolean(companyId && isLocal && bundle && currentMode === "managed"),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   // Whole-folder failures belong to their run's diagnostics. They have no
   // preserved edits to resolve and do not describe the current saved files.
@@ -1898,12 +2363,11 @@ export function PromptsTab({
     },
     onSuccess: ({ candidate, file, agentId: requestedAgentId }) => {
       if (candidateAgentRef.current !== requestedAgentId) return;
-      setSelectedFile(candidate.entryFile);
+      setSelectedFile(candidate.entryFile, "edit", true);
       if (file) queryClient.setQueryData(queryKeys.agents.instructionsFile(agent.id, candidate.entryFile), file);
       draftBaseRevisionRef.current = file?.revision?.id ?? null;
       setCandidateRunId(candidate.runId);
-      setDraft(candidate.content);
-      setInstructionMode("edit");
+      setDraft(candidate.content === null ? null : { path: candidate.entryFile, content: candidate.content });
     },
   });
   const resolveCandidate = useMutation({
@@ -1963,6 +2427,7 @@ export function PromptsTab({
     },
     onSuccess: (file, variables) => {
       setDraft(null);
+      setFileNameError(null);
       draftBaseRevisionRef.current = undefined;
       draftBaseHashRef.current = undefined;
       queryClient.setQueryData(queryKeys.agents.instructionsFile(agent.id, variables.path), file);
@@ -1973,6 +2438,7 @@ export function PromptsTab({
           path: file.path, size: file.size, language: file.language, markdown: file.markdown,
           isEntryFile: file.isEntryFile, editable: file.editable, deprecated: file.deprecated,
           virtual: file.virtual, binary: file.binary, contentHash: file.contentHash,
+          createdAt: file.createdAt, updatedAt: file.updatedAt,
         }],
       } : previous);
       setPendingFiles((prev) => prev.filter((f) => f !== variables.path));
@@ -1981,11 +2447,16 @@ export function PromptsTab({
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id) });
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.urlKey) });
     },
-    onError: () => setAwaitingRefresh(false),
+    onError: (error) => {
+      setAwaitingRefresh(false);
+      if (readAgentFileConflict(error)) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.instructionsBundle(agent.id) });
+      }
+    },
   });
 
   const deleteFile = useMutation({
-    mutationFn: (relativePath: string) => agentsApi.deleteInstructionsFile(agent.id, relativePath, companyId, bundle?.files.find(file => file.path === relativePath)?.contentHash),
+    mutationFn: (relativePath: string) => agentsApi.deleteInstructionsFile(agent.id, relativePath, companyId, filesByPath.get(relativePath)?.contentHash),
     onMutate: () => {
       editorInteractedRef.current = false;
       setAwaitingRefresh(true);
@@ -2008,19 +2479,28 @@ export function PromptsTab({
 
   useEffect(() => {
     if (!bundle) return;
+    if (editingFileName || fileNameDraft !== null) return;
+    if (draft && draft.path === selectedFile) return;
     if (!bundleMatchesDraft) {
       if (selectedFile !== currentEntryFile) setSelectedFile(currentEntryFile);
       return;
     }
     const availablePaths = bundle.files.map((file) => file.path);
+    if (pendingFiles.includes(selectedFile)) return;
     if (availablePaths.length === 0) {
       if (selectedFile !== bundle.entryFile) setSelectedFile(bundle.entryFile);
+      return;
+    }
+    if (!hasExplicitFileSelection && bundle.entryFile && selectedFile !== bundle.entryFile) {
+      setSelectedFile(
+        availablePaths.includes(bundle.entryFile) ? bundle.entryFile : availablePaths[0]!,
+      );
       return;
     }
     if (!availablePaths.includes(selectedFile) && selectedFile !== currentEntryFile && !pendingFiles.includes(selectedFile)) {
       setSelectedFile(availablePaths.includes(bundle.entryFile) ? bundle.entryFile : availablePaths[0]!);
     }
-  }, [bundle, bundleMatchesDraft, currentEntryFile, pendingFiles, selectedFile]);
+  }, [bundle, bundleMatchesDraft, currentEntryFile, draft, editingFileName, fileNameDraft, hasExplicitFileSelection, pendingFiles, selectedFile, setSelectedFile]);
 
   useEffect(() => {
     const nextExpanded = new Set<string>();
@@ -2073,18 +2553,6 @@ export function PromptsTab({
   }, [awaitingRefresh, currentMode, currentRootPath, selectedFileDetail, selectedFileExists, selectedOrEntryFile]);
 
   useEffect(() => {
-    if (!bundle) return;
-    setBundleDraft((current) => {
-      if (current) return current;
-      return {
-        mode: persistedMode,
-        rootPath: persistedRootPath,
-        entryFile: bundle.entryFile,
-      };
-    });
-  }, [bundle, persistedMode, persistedRootPath]);
-
-  useEffect(() => {
     if (!bundle || currentMode !== "external") return;
     externalBundleRef.current = {
       rootPath: currentRootPath,
@@ -2094,13 +2562,54 @@ export function PromptsTab({
   }, [bundle, currentEntryFile, currentMode, currentRootPath, selectedOrEntryFile]);
 
   const currentContent = selectedFileExists ? (selectedFileDetail?.content ?? "") : "";
-  const displayValue = draft ?? currentContent;
-  const useMarkdownEditor = shouldUseMarkdownInstructionsEditor({
-    selectedFileExists,
-    selectedPath: selectedOrEntryFile,
-    detail: selectedFileDetail,
-    summary: selectedFileSummary,
+  const activeDraft = draft && draft.path === selectedOrEntryFile ? draft.content : null;
+  const displayValue = activeDraft ?? currentContent;
+  const saveFileConflict = readAgentFileConflict(saveFile.error);
+  const deletedFileSaveConflict = Boolean(
+    saveFileConflict &&
+    saveFileConflict.path === selectedOrEntryFile &&
+    saveFileConflict.currentHash === null &&
+    activeDraft !== null,
+  );
+  const fileRecreatedOnServer = Boolean(
+    saveFileConflict &&
+    saveFileConflict.path === selectedOrEntryFile &&
+    saveFileConflict.currentHash !== null,
+  );
+  const draftFileDeletedInBundle = Boolean(
+    bundle &&
+    bundleMatchesDraft &&
+    activeDraft !== null &&
+    !pendingFiles.includes(selectedOrEntryFile) &&
+    !selectedFileExists &&
+    Boolean(draftBaseHashRef.current),
+  );
+  const deletedFileConflict = deletedFileSaveConflict || (draftFileDeletedInBundle && !fileRecreatedOnServer);
+  const selectedFileBinary = selectedFileDetail?.binary ?? selectedFileSummary?.binary ?? false;
+  const selectedFileKind = classifyInstructionFile({
+    path: selectedOrEntryFile,
+    binary: selectedFileBinary,
+    markdown: selectedFileDetail?.markdown ?? selectedFileSummary?.markdown,
+    allowMediaPreview: supportsInlineMediaPreview,
   });
+  const canEditSelectedFile =
+    selectedFileKind === "markdown" ||
+    selectedFileKind === "text" ||
+    (selectedFileKind === "image" &&
+      isSvgInstructionFile(selectedOrEntryFile) &&
+      !selectedFileBinary &&
+      (selectedFileDetail !== undefined || !selectedFileExists));
+  const selectedFileContentHash =
+    selectedFileSummary?.contentHash ?? selectedFileDetail?.contentHash;
+  const resolveRelativeAssetUrl = useCallback(
+    (relativePath: string) => agentsApi.rawInstructionsFile(
+      agent.id,
+      relativePath,
+      companyId,
+      filesByPath.get(relativePath)?.contentHash,
+    ),
+    [agent.id, companyId, filesByPath],
+  );
   const bundleDirty = Boolean(
     bundleDraft &&
       (
@@ -2109,9 +2618,9 @@ export function PromptsTab({
         bundleDraft.entryFile !== (bundle?.entryFile ?? "AGENTS.md")
       ),
   );
-  const fileDirty = draft !== null && draft !== currentContent;
+  const fileDirty = (fileNameDraft !== null && fileNameDraft !== selectedOrEntryFile) || (activeDraft !== null && activeDraft !== currentContent) || pendingFiles.includes(selectedOrEntryFile);
   const isDirty = bundleDirty || fileDirty || candidateRunId !== null;
-  const isSaving = updateBundle.isPending || saveFile.isPending || resolveCandidate.isPending || loadCandidate.isPending || refreshCandidateBase.isPending || deleteFile.isPending || awaitingRefresh;
+  const isSaving = fileSaveInProgress || updateBundle.isPending || saveFile.isPending || resolveCandidate.isPending || loadCandidate.isPending || refreshCandidateBase.isPending || deleteFile.isPending || awaitingRefresh;
 
   useEffect(() => { onSavingChange(isSaving); }, [onSavingChange, isSaving]);
   useEffect(() => { onDirtyChange(isDirty); }, [onDirtyChange, isDirty]);
@@ -2125,7 +2634,14 @@ export function PromptsTab({
 
   useEffect(() => {
     onSaveActionChange(isDirty ? () => {
+      if (fileSaveLock.current) return;
       const save = async () => {
+        if (fileNameInvalid) {
+          setFileNameError(nameConflict ? "A file with this name already exists." : "Use letters, numbers, hyphens or underscores.");
+          setEditingFileName(true);
+          return;
+        }
+        setFileNameError(null);
         const shouldClearLegacy =
           Boolean(bundle?.legacyPromptTemplateActive) || Boolean(bundle?.legacyBootstrapPromptTemplateActive);
         if (bundleDirty && bundleDraft) {
@@ -2138,6 +2654,35 @@ export function PromptsTab({
         if (candidateRunId) {
           await resolveCandidate.mutateAsync({ runId: candidateRunId, content: displayValue,
             baseRevisionId: draftBaseRevisionRef.current ?? null });
+        } else if (fileDirty && renamedFilePath && renamedFilePath !== selectedOrEntryFile) {
+          fileSaveLock.current = true;
+          setFileSaveInProgress(true);
+          try {
+            const latest = await agentsApi.instructionsBundle(agent.id, companyId);
+            const sourceHash = draftBaseHashRef.current ?? selectedFileDetail?.contentHash;
+            if (selectedFileExists && !sourceHash) throw new Error("Reload this file before renaming; your draft is retained.");
+            const copied = selectedFileExists || selectedOrEntryFile === currentEntryFile
+              ? await agentsApi.renameInstructionsFile(agent.id, {
+                  path: selectedOrEntryFile, renameTo: renamedFilePath, content: displayValue, baseHash: selectedFileExists ? sourceHash! : null,
+                }, companyId)
+              : await agentsApi.saveInstructionsFile(agent.id, { path: renamedFilePath, content: displayValue, baseHash: null }, companyId);
+            queryClient.setQueryData(queryKeys.agents.instructionsFile(agent.id, renamedFilePath), copied);
+            queryClient.setQueryData<AgentInstructionsBundle>(queryKeys.agents.instructionsBundle(agent.id), {
+              ...latest,
+              entryFile: selectedOrEntryFile === currentEntryFile ? renamedFilePath : latest.entryFile,
+              files: [...latest.files.filter(file => file.path !== selectedOrEntryFile), copied],
+            });
+            setBundleDraft(null);
+            setPendingFiles([]);
+            setDraft(null);
+            setFileNameDraft(null);
+            setSelectedFile(renamedFilePath, "raw", true);
+            queryClient.invalidateQueries({ queryKey: queryKeys.agents.instructionsBundle(agent.id) });
+            queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id) });
+          } catch (error) {
+            setFileNameError(error instanceof Error ? error.message : "Could not save the file. Your unsaved edits are retained.");
+            return;
+          }
         } else if (fileDirty) {
           await saveFile.mutateAsync({
             path: selectedOrEntryFile,
@@ -2147,8 +2692,11 @@ export function PromptsTab({
             clearLegacyPromptTemplate: shouldClearLegacy,
           });
         }
+        onSaved?.();
       };
-      void save().catch(() => undefined);
+      void save().catch(() => {
+        // Mutation errors (updateBundle, resolveCandidate, saveFile) are surfaced in their dedicated alerts.
+      }).finally(() => { fileSaveLock.current = false; setFileSaveInProgress(false); });
     } : null);
   }, [
     bundle,
@@ -2160,11 +2708,21 @@ export function PromptsTab({
     fileDirty,
     isDirty,
     onSaveActionChange,
+    onSaved,
     selectedFileDetail?.revision?.id,
     currentEntryFile,
     currentMode,
     saveFile,
     selectedOrEntryFile,
+    renamedFilePath,
+    fileNameInvalid,
+    nameConflict,
+    selectedFileExists,
+    currentContent,
+    selectedFileDetail?.contentHash,
+    agent.id,
+    companyId,
+    queryClient,
     updateBundle,
   ]);
 
@@ -2174,16 +2732,71 @@ export function PromptsTab({
       draftBaseHashRef.current = undefined;
       setCandidateRunId(null);
       resolveCandidate.reset();
+      saveFile.reset();
       setDraft(null);
-      if (bundle) {
-        setBundleDraft({
-          mode: persistedMode,
-          rootPath: persistedRootPath,
-          entryFile: bundle.entryFile,
-        });
-      }
+      setPendingFiles([]);
+      setFileNameDraft(null);
+      setEditingFileName(false);
+      setFileNameError(null);
+      if (pendingFiles.includes(selectedOrEntryFile) || deletedFileConflict) setSelectedFile(currentEntryFile);
+      setBundleDraft(null);
     } : null);
-  }, [bundle, isDirty, onCancelActionChange, persistedMode, persistedRootPath, resolveCandidate]);
+  }, [isDirty, onCancelActionChange, resolveCandidate, saveFile, pendingFiles, selectedOrEntryFile, deletedFileConflict, currentEntryFile, setSelectedFile]);
+
+  const handleRecreateDeletedFile = useCallback(() => {
+    if (fileSaveLock.current || !deletedFileConflict || activeDraft === null) return;
+    fileSaveLock.current = true;
+    setFileSaveInProgress(true);
+    setFileNameError(null);
+    const shouldClearLegacy =
+      Boolean(bundle?.legacyPromptTemplateActive) || Boolean(bundle?.legacyBootstrapPromptTemplateActive);
+    void saveFile
+      .mutateAsync({
+        path: selectedOrEntryFile,
+        content: displayValue,
+        ...(bundle?.persistence === "agent_files" ? { baseHash: null } : {}),
+        ...(selectedOrEntryFile === currentEntryFile && currentMode === "managed" ? { baseRevisionId: null } : {}),
+        clearLegacyPromptTemplate: shouldClearLegacy,
+      })
+      .then(() => {
+        onSaved?.();
+      })
+      .catch(() => {
+        // saveFile.error surfaces the failure in the editor alert.
+      })
+      .finally(() => {
+        fileSaveLock.current = false;
+        setFileSaveInProgress(false);
+      });
+  }, [
+    activeDraft,
+    bundle?.legacyBootstrapPromptTemplateActive,
+    bundle?.legacyPromptTemplateActive,
+    bundle?.persistence,
+    currentEntryFile,
+    currentMode,
+    deletedFileConflict,
+    displayValue,
+    onSaved,
+    saveFile,
+    selectedOrEntryFile,
+  ]);
+
+  const handleDiscardDeletedFileDraft = useCallback(() => {
+    draftBaseRevisionRef.current = undefined;
+    draftBaseHashRef.current = undefined;
+    setCandidateRunId(null);
+    resolveCandidate.reset();
+    saveFile.reset();
+    setDraft(null);
+    setPendingFiles([]);
+    setFileNameDraft(null);
+    setEditingFileName(false);
+    setFileNameError(null);
+    setBundleDraft(null);
+    setSelectedFile(currentEntryFile);
+    queryClient.invalidateQueries({ queryKey: queryKeys.agents.instructionsBundle(agent.id) });
+  }, [agent.id, currentEntryFile, queryClient, resolveCandidate, saveFile, setSelectedFile]);
 
   const handleSeparatorDrag = useCallback((event: React.MouseEvent) => {
     event.preventDefault();
@@ -2223,12 +2836,28 @@ export function PromptsTab({
     return <PromptsTabSkeleton />;
   }
 
+  // Without the bundle the selected file cannot be matched to its saved
+  // version, so an editor here would start blank and could save over it.
+  if (!bundle && bundleError) {
+    const loadError = describeError(bundleError, { action: "load instruction files" });
+    return (
+      <div className="space-y-3">
+        <p role="alert" className="text-sm text-destructive">
+          {loadError.title}. {loadError.body} Editing is unavailable until they load.
+        </p>
+        <Button type="button" variant="outline" size="sm" disabled={bundleFetching} onClick={() => void refetchBundle()}>
+          Retry
+        </Button>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
       {(bundle?.warnings ?? []).length > 0 && (
         <div className="space-y-2">
           {(bundle?.warnings ?? []).map((warning) => (
-            <div key={warning} className="rounded-md border border-sky-500/25 bg-sky-500/10 px-3 py-2 text-xs text-sky-900 dark:text-sky-100">
+            <div key={warning} className={uiStyle("rounded-md border border-sky-500/25 bg-sky-500/10 px-3 py-2 text-xs text-sky-900 dark:text-sky-100", "rounded-md border border-info/30 bg-info-surface px-3 py-2 text-xs text-info")}>
               {warning}
             </div>
           ))}
@@ -2238,186 +2867,59 @@ export function PromptsTab({
         Saved instructions affect the next run. Active runs keep the instructions they started with, and instruction changes may start a fresh adapter session.
       </p>}
 
-      <Collapsible defaultOpen={currentMode === "external"}>
-        <CollapsibleTrigger className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors group">
-          <ChevronRight className="h-3 w-3 transition-transform group-data-[state=open]:rotate-90" />
-          Advanced
-        </CollapsibleTrigger>
-        <CollapsibleContent className="pt-4 pb-6">
-          <TooltipProvider>
-            <div className="grid gap-x-6 gap-y-4 md:grid-cols-(--gtc-18)">
-              <label className="space-y-1.5 min-w-0">
-                <span className="text-xs font-medium text-muted-foreground flex items-center gap-1">
-                  Mode
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <HelpCircle className="h-3 w-3 text-muted-foreground cursor-help" />
-                    </TooltipTrigger>
-                    <TooltipContent side="right" sideOffset={4}>
-                      Managed: Paperclip stores and serves the instructions bundle. External: you provide a path on disk where the instructions live.
-                    </TooltipContent>
-                  </Tooltip>
-                </span>
-                <div className="flex gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant={currentMode === "managed" ? "default" : "outline"}
-                    onClick={() => {
-                      if (currentMode === "external") {
-                        externalBundleRef.current = {
-                          rootPath: currentRootPath,
-                          entryFile: currentEntryFile,
-                          selectedFile: selectedOrEntryFile,
-                        };
-                      }
-                      const nextEntryFile = currentEntryFile || "AGENTS.md";
-                      setBundleDraft({
-                        mode: "managed",
-                        rootPath: bundle?.managedRootPath ?? currentRootPath,
-                        entryFile: nextEntryFile,
-                      });
-                      setSelectedFile(nextEntryFile);
-                    }}
-                  >
-                    Managed
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant={currentMode === "external" ? "default" : "outline"}
-                    onClick={() => {
-                      const externalBundle = externalBundleRef.current;
-                      const nextEntryFile = externalBundle?.entryFile ?? currentEntryFile ?? "AGENTS.md";
-                      setBundleDraft({
-                        mode: "external",
-                        rootPath: externalBundle?.rootPath ?? (bundle?.mode === "external" ? (bundle.rootPath ?? "") : ""),
-                        entryFile: nextEntryFile,
-                      });
-                      setSelectedFile(externalBundle?.selectedFile ?? nextEntryFile);
-                    }}
-                  >
-                    External
-                  </Button>
-                </div>
-              </label>
-              <label className="space-y-1.5 min-w-0">
-                <span className="text-xs font-medium text-muted-foreground flex items-center gap-1">
-                  Root path
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <HelpCircle className="h-3 w-3 text-muted-foreground cursor-help" />
-                    </TooltipTrigger>
-                    <TooltipContent side="right" sideOffset={4}>
-                      The absolute directory on disk where the instructions bundle lives. In managed mode this is set by Paperclip automatically.
-                    </TooltipContent>
-                  </Tooltip>
-                </span>
-                {currentMode === "managed" ? (
-                  <div className="flex items-center gap-1.5 font-mono text-xs text-muted-foreground pt-1.5">
-                    <span className="min-w-0 truncate" title={currentRootPath || undefined}>{currentRootPath || "(managed)"}</span>
-                    {currentRootPath && (
-                      <CopyText text={currentRootPath} className="shrink-0">
-                        <Copy className="h-3.5 w-3.5" />
-                      </CopyText>
-                    )}
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-1.5">
-                    <Input
-                      value={currentRootPath}
-                      onChange={(event) => {
-                        const nextRootPath = event.target.value;
-                        externalBundleRef.current = {
-                          rootPath: nextRootPath,
-                          entryFile: currentEntryFile,
-                          selectedFile: selectedOrEntryFile,
-                        };
-                        setBundleDraft({
-                          mode: "external",
-                          rootPath: nextRootPath,
-                          entryFile: currentEntryFile,
-                        });
-                      }}
-                      className="font-mono text-sm"
-                      placeholder="/absolute/path/to/agent/prompts"
-                    />
-                    {currentRootPath && (
-                      <CopyText text={currentRootPath} className="shrink-0">
-                        <Copy className="h-3.5 w-3.5" />
-                      </CopyText>
-                    )}
-                  </div>
-                )}
-              </label>
-              <label className="space-y-1.5">
-                <span className="text-xs font-medium text-muted-foreground flex items-center gap-1">
-                  Entry file
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <HelpCircle className="h-3 w-3 text-muted-foreground cursor-help" />
-                    </TooltipTrigger>
-                    <TooltipContent side="right" sideOffset={4}>
-                      The main file the agent reads first when loading instructions. Defaults to AGENTS.md.
-                    </TooltipContent>
-                  </Tooltip>
-                </span>
-                <Input
-                  value={currentEntryFile}
-                  onChange={(event) => {
-                    const nextEntryFile = event.target.value || "AGENTS.md";
-                    const nextSelectedFile = selectedOrEntryFile === currentEntryFile
-                      ? nextEntryFile
-                      : selectedOrEntryFile;
-                    if (currentMode === "external") {
-                      externalBundleRef.current = {
-                        rootPath: currentRootPath,
-                        entryFile: nextEntryFile,
-                        selectedFile: nextSelectedFile,
-                      };
-                    }
-                    if (selectedOrEntryFile === currentEntryFile) setSelectedFile(nextEntryFile);
-                    setBundleDraft({
-                      mode: currentMode,
-                      rootPath: currentRootPath,
-                      entryFile: nextEntryFile,
-                    });
-                  }}
-                  className="font-mono text-sm"
-                />
-              </label>
-            </div>
-          </TooltipProvider>
-        </CollapsibleContent>
-      </Collapsible>
+      <InstructionsBundleSettings
+        agentId={agent.id}
+        agentUrlKey={agent.urlKey}
+        companyId={companyId}
+        mode={persistedMode}
+        rootPath={persistedRootPath}
+        entryFile={bundle?.entryFile ?? "AGENTS.md"}
+        blocked={isDirty}
+        onSwitched={() => setBundleDraft(null)}
+      />
 
       <div
         ref={containerRef}
-        className="grid min-w-0 gap-3"
+        className="grid min-w-0 agent-instruction-panels"
         style={
           instructionsSideBySide
-            ? { gridTemplateColumns: `${filePanelWidth}px 0.5rem minmax(0, 1fr)` }
+            ? { gridTemplateColumns: `${filePanelWidth}px var(--agent-identity-resizer-width) minmax(0, 1fr)` }
             : undefined
         }
       >
-        <div className={cn(
-          "min-w-0 w-full border border-border rounded-lg p-3 space-y-3",
+        <div data-agent-tile="" className={cn(
+          "min-w-0 w-full space-y-3 self-start rounded-lg bg-(--agent-detail-tile) p-(--agent-identity-panel-gap)",
           isMobile && showFilePanel && "block",
           isMobile && !showFilePanel && "hidden",
         )}>
           <div className="flex items-center justify-between">
-            <h4 className="text-sm font-medium">Files</h4>
+            <h4 className="text-sm font-semibold text-foreground">Files</h4>
             <div className="flex items-center gap-1">
-              {!showNewFileInput && (
+              {(
                 <Button
                   type="button"
-                  size="icon"
-                  variant="outline"
-                  className="h-7 w-7"
+                  size="icon-xs"
+                  variant="ghost"
                   aria-label="Add agent file"
-                  onClick={() => setShowNewFileInput(true)}
+                  disabled={isSaving}
+                  onClick={() => {
+                    if (isDirty && !window.confirm(DISCARD_AGENT_CONFIG_CHANGES_MESSAGE)) return;
+                    saveFile.reset();
+                    let candidate = "Untitled.md";
+                    let suffix = 2;
+                    while (fileOptions.some(path => path.toLowerCase() === candidate.toLowerCase())) candidate = `Untitled-${suffix++}.md`;
+                    setPendingFiles([candidate]);
+                    setSelectedFile(candidate, "edit", true);
+                    draftBaseRevisionRef.current = null;
+                    draftBaseHashRef.current = null;
+                    setDraft({ path: candidate, content: "" });
+                    setFileNameDraft(null);
+                    setFileNameError(null);
+                    setEditingFileName(true);
+                    setShowFilePanel(false);
+                  }}
                 >
-                  +
+                  <Plus className="size-4" />
                 </Button>
               )}
               {isMobile && (
@@ -2433,57 +2935,10 @@ export function PromptsTab({
               )}
             </div>
           </div>
-          {showNewFileInput && (
-            <div className="space-y-2">
-              <Input
-                value={newFilePath}
-                onChange={(event) => setNewFilePath(event.target.value)}
-                placeholder="TOOLS.md"
-                className="font-mono text-sm"
-                autoFocus
-                onKeyDown={(event) => {
-                  if (event.key === "Escape") {
-                    setShowNewFileInput(false);
-                    setNewFilePath("");
-                  }
-                }}
-              />
-              <div className="flex gap-2">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="default"
-                  className="flex-1"
-                  disabled={!newFilePath.trim() || newFilePath.includes("..")}
-                  onClick={() => {
-                    const candidate = newFilePath.trim();
-                    if (!candidate || candidate.includes("..")) return;
-                    setPendingFiles((prev) => prev.includes(candidate) ? prev : [...prev, candidate]);
-                    setSelectedFile(candidate);
-                    setDraft("");
-                    setNewFilePath("");
-                    setShowNewFileInput(false);
-                  }}
-                >
-                  Create
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="flex-1"
-                  onClick={() => {
-                    setShowNewFileInput(false);
-                    setNewFilePath("");
-                  }}
-                >
-                  Cancel
-                </Button>
-              </div>
-            </div>
-          )}
           <FileTree
-            nodes={fileTree}
+            nodes={fileTree.map(function labelDraft(node): typeof node {
+              return { ...node, name: node.path === selectedOrEntryFile ? displayedFilePath.split("/").pop()! : node.name, children: node.children.map(labelDraft) };
+            })}
             selectedFile={selectedOrEntryFile}
             expandedDirs={expandedDirs}
             checkedFiles={new Set()}
@@ -2494,22 +2949,30 @@ export function PromptsTab({
               return next;
             })}
             onSelectFile={(filePath) => {
-              setSelectedFile(filePath);
-              setInstructionMode("read");
-              if (!fileOptions.includes(filePath)) setDraft("");
+              if (filePath === selectedOrEntryFile) return;
+              if (isDirty && !window.confirm(DISCARD_AGENT_CONFIG_CHANGES_MESSAGE)) return;
+              saveFile.reset();
+              setDraft(null);
+              setPendingFiles([]);
+              setFileNameDraft(null);
+              setEditingFileName(false);
+              setFileNameError(null);
+              setSelectedFile(filePath, "raw", true);
+              if (!fileOptions.includes(filePath)) setDraft({ path: filePath, content: "" });
               if (isMobile) setShowFilePanel(false);
             }}
             onToggleCheck={() => {}}
             showCheckboxes={false}
-            wrapLabels
+            wrapLabels={false}
+            fileRowClassName={(node) => cn("agent-instruction-file-row font-mono", pendingFiles.includes(node.path) && "agent-instruction-file-pending italic text-muted-foreground/60")}
             renderFileExtra={(node) => {
-              const file = bundle?.files.find((entry) => entry.path === node.path);
+              const file = filesByPath.get(node.path);
               if (!file) return null;
               if (file.deprecated) {
                 return (
                   <Tooltip>
                     <TooltipTrigger asChild>
-                      <span className="ml-3 shrink-0 rounded border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200 px-1.5 py-0.5 text-(length:--text-nano) uppercase tracking-wide cursor-help">
+                      <span className={`ml-3 shrink-0 rounded border ${uiStyle("border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200", "border-warning/30 bg-warning-surface text-warning")} px-1.5 py-0.5 text-(length:--text-nano) uppercase tracking-wide cursor-help`}>
                         virtual file
                       </span>
                     </TooltipTrigger>
@@ -2520,8 +2983,8 @@ export function PromptsTab({
                 );
               }
               return (
-                <span className="ml-3 shrink-0 rounded border border-border text-muted-foreground px-1.5 py-0.5 text-(length:--text-nano) uppercase tracking-wide">
-                  {file.isEntryFile ? "entry" : `${file.size}b`}
+                <span className={cn("ml-3 shrink-0 rounded text-muted-foreground px-1.5 py-0.5 font-sans text-(length:--text-nano) uppercase tracking-wide", file.isEntryFile && "bg-(--agent-detail-tile-chip)")}>
+                  {file.isEntryFile ? "ROOT" : `${file.size}b`}
                 </span>
               );
             }}
@@ -2536,8 +2999,8 @@ export function PromptsTab({
           />
         )}
 
-        <div className={cn("min-w-0 w-full overflow-hidden border border-border rounded-lg p-4 space-y-3", isMobile && showFilePanel && "hidden")}>
-          <div className="flex items-center justify-between gap-3">
+        <div data-agent-tile="" className={cn("min-w-0 w-full overflow-hidden rounded-lg bg-(--agent-detail-tile)", isMobile && showFilePanel && "hidden")}>
+          <div className="agent-identity-preview-header flex items-center justify-between gap-3 px-(--agent-identity-panel-gap) pt-(--agent-identity-panel-gap) pb-5">
             <div className="flex items-center gap-2 min-w-0">
               {isMobile && (
                 <Button
@@ -2550,49 +3013,110 @@ export function PromptsTab({
                   <FolderOpen className="h-3.5 w-3.5" />
                 </Button>
               )}
-              <div className="min-w-0">
-                <h4 className="text-sm font-medium font-mono truncate">{selectedOrEntryFile}</h4>
+              <div className="flex min-w-0 flex-col gap-1.5">
+                <div className="agent-identity-file-heading flex min-w-0 items-center gap-2">
+                  {editingFileName ? (
+                    <div className="agent-identity-preview-title flex min-w-0 items-baseline font-mono text-(length:--agent-identity-preview-title-size)">
+                      <input ref={fileNameInputRef} aria-label="Markdown file name" autoFocus
+                        value={fileNameDraft === null && pendingFiles.includes(selectedOrEntryFile) ? "" : namingPrefix}
+                        placeholder={selectedOrEntryFile.replace(/\.md$/i, "")}
+                        aria-invalid={fileNameInvalid || undefined}
+                        disabled={isSaving}
+                        className="agent-identity-file-name-input min-w-0 bg-transparent text-foreground outline-none placeholder:italic placeholder:text-muted-foreground/50"
+                        onChange={(event) => { setFileNameDraft(`${event.target.value}.md`); setFileNameError(null); }}
+                        onBlur={() => { if (!fileNameInvalid) setEditingFileName(false); }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") { event.preventDefault(); if (!fileNameInvalid) setEditingFileName(false); }
+                          if (event.key === "Escape") { setFileNameDraft(null); setEditingFileName(false); setFileNameError(null); }
+                        }}
+                      />
+                      <span className="text-muted-foreground/50">.md</span>
+                    </div>
+                  ) : (
+                    <button type="button" disabled={isSaving || Boolean(candidateRunId) || selectedFileSummary?.deprecated || selectedFileDetail?.binary || !selectedOrEntryFile.endsWith(".md")}
+                      aria-label={`Rename ${displayedFilePath}`} onClick={() => setEditingFileName(true)}
+                      className={cn("agent-identity-preview-title min-w-0 truncate rounded font-mono text-(length:--agent-identity-preview-title-size) text-left hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring", pendingFiles.includes(selectedOrEntryFile) ? "italic text-muted-foreground/60" : "text-foreground")}>
+                      {displayedFilePath}
+                    </button>
+                  )}
+                  <AgentChip>{currentMode === "external" ? "Managed externally" : "Managed by you"}</AgentChip>
+                </div>
                 <p className="text-xs text-muted-foreground">
                   {selectedFileExists
                     ? selectedFileSummary?.deprecated
                       ? "Deprecated virtual file"
-                      : `${selectedFileDetail?.language ?? "text"} file`
-                    : "New file in this bundle"}
+                      : instructionFileDateLabel(selectedFileDetail ?? selectedFileSummary)
+                    : deletedFileConflict
+                      ? "Removed from this bundle"
+                      : "New file in this bundle"}
                 </p>
               </div>
             </div>
             <div className="flex items-center gap-2">
-              <div className="flex items-center rounded-md border border-border p-0.5" role="group" aria-label="Instruction file view">
-                {(["read", "edit", "raw"] as const).map((mode) => (
-                  <Button
-                    key={mode}
-                    type="button"
-                    size="sm"
-                    variant={instructionMode === mode ? "secondary" : "ghost"}
-                    className="capitalize"
-                    aria-pressed={instructionMode === mode}
-                    onClick={() => setInstructionMode(mode)}
-                  >
-                    {mode}
-                  </Button>
-                ))}
-              </div>
-              {!fileLoading && (
-                <CopyText
-                  text={displayValue}
-                  ariaLabel="Copy instructions file as markdown"
-                  title="Copy as markdown"
-                  copiedLabel="Copied"
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-border text-muted-foreground hover:bg-accent hover:text-foreground"
+              <span role="status" aria-hidden={!copyVisible} className={cn("agent-file-copy-notice flex items-center gap-1.5 whitespace-nowrap text-xs text-muted-foreground", !copyVisible && "opacity-0", copyNotice === "error" && "text-destructive")}>
+                {copyNotice === "copied" && <CheckCircle2 className="size-3.5" aria-hidden />}
+                {copyNotice === "copied" ? "File copied" : copyNotice === "error" ? "Copy failed" : null}
+              </span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                className={cn("size-8", instructionMode === "edit" && "bg-(--agent-detail-tile-chip) text-foreground")}
+                aria-pressed={instructionMode === "edit"}
+                aria-label={instructionMode === "edit" ? `Stop editing ${selectedOrEntryFile}` : `Edit ${selectedOrEntryFile}`}
+                title={instructionMode === "edit" ? "Stop editing" : "Edit"}
+                disabled={!canEditSelectedFile}
+                onMouseEnter={() => { if (selectedFileKind === "markdown") preloadMarkdownEditor(); }}
+                onFocus={() => { if (selectedFileKind === "markdown") preloadMarkdownEditor(); }}
+                onClick={() => changeInstructionMode(instructionMode === "edit" ? "raw" : "edit")}
+              >
+                <Pencil className="size-4" />
+              </Button>
+              {selectedFileKind === "markdown" && !fileLoading && !fileError && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  className={cn("size-8", instructionMode === "source" && "bg-(--agent-detail-tile-chip) text-foreground")}
+                  aria-pressed={instructionMode === "source"}
+                  aria-label={`Edit source for ${selectedOrEntryFile}`}
+                  title="Edit Markdown source"
+                  onClick={() => changeInstructionMode(instructionMode === "source" ? "raw" : "source")}
                 >
-                  <Copy className="h-3.5 w-3.5" />
-                </CopyText>
+                  <CodeXml className="size-4" />
+                </Button>
+              )}
+              {!fileLoading && canEditSelectedFile && (
+                <Button type="button" variant="ghost" size="icon-xs" className="size-8"
+                  aria-label="Copy instructions file as markdown" title="Copy as markdown"
+                  onClick={async () => {
+                    clearTimeout(copyTimer.current);
+                    setCopyVisible(true);
+                    try { await copyTextToClipboard(displayValue); setCopyNotice("copied"); }
+                    catch { setCopyNotice("error"); }
+                    copyTimer.current = setTimeout(() => setCopyVisible(false), 5000);
+                  }}>
+                  <Copy className="size-4" />
+                </Button>
+              )}
+              {selectedOrEntryFile === currentEntryFile && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span tabIndex={0} aria-label="This file is required" className="inline-flex">
+                      <Button type="button" variant="ghost" size="icon-xs" className="size-8" aria-label={`Delete ${selectedOrEntryFile}`} disabled><Trash2 className="size-4" /></Button>
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent>This file is required</TooltipContent>
+                </Tooltip>
               )}
               {selectedFileExists && !selectedFileSummary?.deprecated && selectedOrEntryFile !== currentEntryFile && (
                 <Button
                   type="button"
-                  size="sm"
-                  variant="outline"
+                  size="icon-xs"
+                  variant="ghost"
+                  className="size-8"
+                  aria-label={`Delete ${selectedOrEntryFile}`}
+                  title="Delete file"
                   onClick={() => {
                     if (confirm(`Delete ${selectedOrEntryFile}?`)) {
                       deleteFile.mutate(selectedOrEntryFile, {
@@ -2605,12 +3129,14 @@ export function PromptsTab({
                   }}
                   disabled={deleteFile.isPending}
                 >
-                  Delete
+                  <Trash2 className="size-4" />
                 </Button>
               )}
             </div>
           </div>
 
+          <div aria-hidden className="h-px" />
+          <div className="space-y-3 px-(--agent-identity-panel-gap) pt-4 empty:hidden">
           {currentMode === "managed" && preservedCandidates.length > 0 && (
             <div className="space-y-3">
               <p className="text-sm font-medium">Preserved instruction edits</p>
@@ -2638,7 +3164,7 @@ export function PromptsTab({
                         className="inline-flex items-center gap-2 rounded-md border border-border px-3 py-2 text-sm text-muted-foreground hover:bg-accent hover:text-foreground">
                         <Copy className="h-3.5 w-3.5" />Copy preserved edits
                       </CopyText>
-                      <pre className="overflow-x-auto whitespace-pre-wrap break-words rounded-md border border-border bg-muted p-3 font-mono text-sm">{candidate.content}</pre>
+                      <pre className={cn("overflow-x-auto whitespace-pre-wrap break-words rounded-md border border-border bg-muted p-3 font-mono text-sm", ANALYTICS_MASK_CLASS)}>{candidate.content}</pre>
                     </div>
                   )}
                 </div>
@@ -2648,13 +3174,43 @@ export function PromptsTab({
           {candidateRunId && <div role="status" className="space-y-3">
             <p className="text-sm text-muted-foreground">Reviewing preserved edits. Save to apply your resolved draft and close this preserved edit.</p>
             <details><summary className="cursor-pointer text-sm text-muted-foreground">Compare current instructions</summary>
-              <pre className="whitespace-pre-wrap break-words rounded-md border border-border p-3 font-mono text-sm">{currentContent}</pre>
+              <pre className={cn("whitespace-pre-wrap break-words rounded-md border border-border p-3 font-mono text-sm", ANALYTICS_MASK_CLASS)}>{currentContent}</pre>
             </details>
             {draftBaseRevisionRef.current !== (selectedFileDetail?.revision?.id ?? null) && <p className="text-sm text-destructive">The current instructions changed after this draft was loaded. Refresh the current revision, compare the instructions, and save your resolved draft again.</p>}
             {(resolveCandidate.error || draftBaseRevisionRef.current !== (selectedFileDetail?.revision?.id ?? null)) && <Button type="button" variant="outline" size="sm" disabled={isSaving} onClick={() => refreshCandidateBase.mutate()}>Refresh current revision</Button>}
           </div>}
           {(candidates.error || loadCandidate.error || resolveCandidate.error || refreshCandidateBase.error) && <p role="alert" className="text-sm text-destructive">{(candidates.error ?? loadCandidate.error ?? resolveCandidate.error ?? refreshCandidateBase.error)?.message} Your preserved edits remain available.</p>}
-          {(saveFile.error || fileError || updateBundle.error) && <p role="alert" className="text-sm text-destructive">{(saveFile.error ?? fileError ?? updateBundle.error)?.message} Your unsaved edits are retained.</p>}
+          {(fileNameError || (editingFileName && fileNameInvalid)) && <p role="alert" className="text-sm text-destructive">{fileNameError ?? (nameConflict ? "A file with this name already exists." : "Use letters, numbers, hyphens or underscores.")}</p>}
+          {deletedFileConflict && (
+            <div role="alert" className="space-y-2 rounded-md border border-destructive/40 bg-destructive/5 p-3">
+              <p className="text-sm text-destructive">
+                {saveFile.error
+                  ? `${describeError(saveFile.error, { action: "save this file" }).body} ${selectedOrEntryFile} was deleted outside this editor. Your unsaved edits are retained.`
+                  : `${selectedOrEntryFile} was deleted outside this editor. Your unsaved edits are retained.`}
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={isSaving}
+                  onClick={handleRecreateDeletedFile}
+                >
+                  Recreate file
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={isSaving}
+                  onClick={handleDiscardDeletedFileDraft}
+                >
+                  Discard draft
+                </Button>
+              </div>
+            </div>
+          )}
+          {!deletedFileConflict && (saveFile.error || (selectedFileExists ? fileError : null) || updateBundle.error) && <p role="alert" className="text-sm text-destructive">{(saveFile.error ?? (selectedFileExists ? fileError : null) ?? updateBundle.error)?.message} Your unsaved edits are retained.</p>}
           {selectedFileDetail?.receipt?.materialization === "pending" && <p role="status" className="text-sm text-muted-foreground">Revision saved. The instruction file still needs to be rebuilt from the saved revision.</p>}
           {selectedFileDetail?.revision && currentMode === "managed" && bundle?.persistence !== "agent_files" && <InstructionHistory
             key={selectedOrEntryFile} agentId={agent.id} companyId={companyId} path={selectedOrEntryFile}
@@ -2667,73 +3223,51 @@ export function PromptsTab({
               queryClient.invalidateQueries({ queryKey: queryKeys.agents.instructionsBundle(agent.id) });
             }}
           />}
-          {selectedFileDetail?.binary ? (
-            <div className="space-y-3 rounded-md border border-border p-4">
-              <p className="text-sm text-muted-foreground">This file is preserved with the agent directory. Download it to view its contents.</p>
-              <a className="text-sm text-primary underline" href={agentsApi.downloadInstructionsFile(agent.id, selectedOrEntryFile, companyId)} download>Download {selectedOrEntryFile}</a>
-            </div>
-          ) : selectedFileExists && fileLoading && !selectedFileDetail ? (
-            <PromptEditorSkeleton />
-          ) : instructionMode === "read" ? (
-            <div className="min-h-(--sz-420px) rounded-md border border-border bg-background p-4">
-              {displayValue.trim() ? (
-                useMarkdownEditor ? (
-                  <MarkdownBody className="max-w-none text-sm leading-7 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
-                    {displayValue}
-                  </MarkdownBody>
-                ) : (
-                  <pre className="whitespace-pre-wrap break-words font-sans text-sm leading-7">{displayValue}</pre>
-                )
-              ) : (
-                <p className="text-sm text-muted-foreground">This instruction file is empty.</p>
-              )}
-            </div>
-          ) : instructionMode === "raw" ? (
-            <pre
-              data-testid="instructions-raw-source"
-              className="min-h-(--sz-420px) overflow-x-auto whitespace-pre-wrap break-words rounded-md border border-border bg-muted p-4 font-mono text-sm leading-7"
-            >
-              {displayValue}
-            </pre>
-          ) : useMarkdownEditor ? (
-            <div
-              onBeforeInputCapture={markEditorInteracted}
-              onDropCapture={markEditorInteracted}
-              onInput={markEditorInteracted}
-              onKeyDownCapture={markEditorInteracted}
-              onPasteCapture={markEditorInteracted}
-              onPointerDownCapture={markEditorInteracted}
-            >
-              <MarkdownEditor
-                key={selectedOrEntryFile}
-                value={displayValue}
-                onChange={(value) => {
-                  if (!editorInteractedRef.current) return;
-                  if (draftBaseRevisionRef.current === undefined) draftBaseRevisionRef.current = selectedFileDetail?.revision?.id ?? null;
-                  if (draftBaseHashRef.current === undefined) draftBaseHashRef.current = selectedFileDetail?.contentHash ?? null;
-                  setDraft(value ?? "");
-                }}
-                placeholder="# Agent instructions"
-                className="min-w-0 overflow-hidden"
-                contentClassName="min-h-(--sz-420px) max-w-full break-words text-sm leading-7"
-                imageUploadHandler={async (file) => {
-                  const namespace = `agents/${agent.id}/instructions/${selectedOrEntryFile.replaceAll("/", "-")}`;
-                  const asset = await uploadMarkdownImage.mutateAsync({ file, namespace });
-                  return asset.contentPath;
-                }}
-              />
+          </div>
+          {!isDirectMediaFile && selectedFileExists && fileLoading && !selectedFileDetail ? (
+            <div className="px-(--agent-identity-panel-gap) py-5">
+              <PromptEditorSkeleton />
             </div>
           ) : (
-            <textarea
-              aria-label="Instruction file editor"
+            <AgentInstructionFileView
+              filePath={selectedOrEntryFile}
+              kind={selectedFileKind}
+              mode={canEditSelectedFile ? instructionMode : "raw"}
               value={displayValue}
-              onChange={(event) => {
-                if (draftBaseRevisionRef.current === undefined) draftBaseRevisionRef.current = selectedFileDetail?.revision?.id ?? null;
-                  if (draftBaseHashRef.current === undefined) draftBaseHashRef.current = selectedFileDetail?.contentHash ?? null;
-                setDraft(event.target.value);
+              size={selectedFileDetail?.size ?? selectedFileSummary?.size}
+              rawUrl={agentsApi.rawInstructionsFile(agent.id, selectedOrEntryFile, companyId, selectedFileContentHash)}
+              downloadUrl={agentsApi.downloadInstructionsFile(agent.id, selectedOrEntryFile, companyId)}
+              autoFocus={!editingFileName}
+              editorSkeleton={<PromptEditorSkeleton />}
+              onEnterEdit={() => changeInstructionMode("edit")}
+              onEditorInteract={() => {
+                editorInteractedRef.current = true;
               }}
-              className="min-h-(--sz-420px) w-full min-w-0 rounded-md border border-border bg-transparent px-3 py-2 font-mono text-sm outline-none"
-              placeholder="File contents"
+              onMarkdownChange={(next) => {
+                if (!editorInteractedRef.current) return;
+                if (draftBaseRevisionRef.current === undefined) draftBaseRevisionRef.current = selectedFileDetail?.revision?.id ?? null;
+                if (draftBaseHashRef.current === undefined) draftBaseHashRef.current = selectedFileDetail?.contentHash ?? null;
+                setDraft({ path: selectedOrEntryFile, content: next });
+              }}
+              onTextChange={(next) => {
+                if (draftBaseRevisionRef.current === undefined) draftBaseRevisionRef.current = selectedFileDetail?.revision?.id ?? null;
+                if (draftBaseHashRef.current === undefined) draftBaseHashRef.current = selectedFileDetail?.contentHash ?? null;
+                const lineEnding = currentContent.match(/\r\n|\r|\n/)?.[0];
+                const content = instructionMode === "source" && lineEnding === "\r\n"
+                  ? next.replaceAll("\n", "\r\n")
+                  : next;
+                setDraft({ path: selectedOrEntryFile, content });
+              }}
+              onUploadImage={async (file) => {
+                // A drop can upload before the first click or keystroke. Mark
+                // the editor dirty before the async insert, or Save stays off
+                // and the new image reference is discarded.
+                editorInteractedRef.current = true;
+                const namespace = `agents/${agent.id}/instructions/${selectedOrEntryFile.replaceAll("/", "-")}`;
+                const asset = await uploadMarkdownImage.mutateAsync({ file, namespace });
+                return asset.contentPath;
+              }}
+              resolveRelativeAssetUrl={supportsInlineMediaPreview ? resolveRelativeAssetUrl : undefined}
             />
           )}
         </div>
@@ -2799,8 +3333,21 @@ function PromptEditorSkeleton() {
 
 /* ---- Runs Tab ---- */
 
-function RunListItem({ run, isSelected, agentId }: { run: HeartbeatRun; isSelected: boolean; agentId: string }) {
-  const statusInfo = runStatusIcons[run.status] ?? { icon: Clock, color: "text-neutral-400" };
+function RunListItem({
+  run,
+  isSelected,
+  agentId,
+  isRecoveredAttempt = false,
+}: {
+  run: HeartbeatRun;
+  isSelected: boolean;
+  agentId: string;
+  isRecoveredAttempt?: boolean;
+}) {
+  const source = runInvocationSource(run);
+  const statusInfo = isRecoveredAttempt
+    ? { icon: RotateCcw, color: "text-muted-foreground" }
+    : (runStatusIcons[run.status] ?? { icon: Clock, color: uiStyle("text-neutral-400", "text-muted-foreground") });
   const StatusIcon = statusInfo.icon;
   const metrics = runMetrics(run);
   const summary = run.resultJson
@@ -2812,7 +3359,8 @@ function RunListItem({ run, isSelected, agentId }: { run: HeartbeatRun; isSelect
     <Link
       to={isSelected ? `/agents/${agentId}/runs` : `/agents/${agentId}/runs/${run.id}`}
       className={cn(
-        "flex flex-col gap-1 w-full px-3 py-2.5 text-left border-b border-border last:border-b-0 transition-colors no-underline text-inherit",
+        "flex flex-col gap-1 w-full py-2.5 text-left border-b border-border last:border-b-0 transition-colors no-underline text-inherit",
+        isRecoveredAttempt ? "pl-6 pr-3 bg-muted/15" : "px-3",
         isSelected ? "bg-accent/40" : "hover:bg-accent/20",
       )}
     >
@@ -2823,12 +3371,12 @@ function RunListItem({ run, isSelected, agentId }: { run: HeartbeatRun; isSelect
         </span>
         <Badge variant="ghost" className={cn(
           "px-1.5 text-(length:--text-nano)",
-          run.invocationSource === "timer" ? "bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300"
-            : run.invocationSource === "assignment" ? "bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300"
-            : run.invocationSource === "on_demand" ? "bg-cyan-100 text-cyan-700 dark:bg-cyan-900/50 dark:text-cyan-300"
+          source === "timer" ? uiStyle("bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300", "bg-info-surface text-info")
+            : source === "assignment" ? uiStyle("bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300", "bg-review-surface text-review")
+            : source === "on_demand" ? uiStyle("bg-cyan-100 text-cyan-700 dark:bg-cyan-900/50 dark:text-cyan-300", "bg-info-surface text-info")
             : "bg-muted text-muted-foreground"
         )}>
-          {sourceLabels[run.invocationSource] ?? run.invocationSource}
+          {invocationSourceLabel(source)}
         </Badge>
         {sourceResolvedFold ? <SourceResolvedFoldBadge showIcon={false} className="shrink-0 text-(length:--text-nano) py-0" /> : null}
         <span className="ml-auto text-(length:--text-micro) text-muted-foreground shrink-0">
@@ -2869,16 +3417,35 @@ export function RunsTab({
   adapterConfig: Record<string, unknown>;
 }) {
   const { isMobile } = useSidebar();
+  const [expandedWinnerIds, setExpandedWinnerIds] = useState<Record<string, boolean>>({});
 
   // Sort by created descending
-  const sorted = [...runs].sort(
-    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+  const sorted = useMemo(
+    () => [...runs].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()),
+    [runs],
+  );
+  const recoveryIndex = useMemo(() => indexRecoveredRetryRuns(sorted, (run) => run.id), [sorted]);
+  const topLevelRuns = useMemo(
+    () => sorted.filter((run) => !recoveryIndex.recoveredByRunId.has(run.id)),
+    [recoveryIndex.recoveredByRunId, sorted],
   );
 
-  // On mobile, don't auto-select so the list shows first; on desktop, auto-select latest
-  const effectiveRunId = isMobile ? selectedRunId : (selectedRunId ?? sorted[0]?.id ?? null);
+  // On mobile, don't auto-select so the list shows first; on desktop, auto-select latest top-level run
+  const effectiveRunId = isMobile ? selectedRunId : (selectedRunId ?? topLevelRuns[0]?.id ?? sorted[0]?.id ?? null);
+  const selectedWinnerId = effectiveRunId ? recoveryIndex.recoveredByRunId.get(effectiveRunId) : undefined;
+  useEffect(() => {
+    if (!selectedWinnerId) return;
+    setExpandedWinnerIds((prev) => ({ ...prev, [selectedWinnerId]: true }));
+  }, [selectedWinnerId]);
+  const isWinnerExpanded = (winnerId: string) =>
+    expandedWinnerIds[winnerId] !== undefined
+      ? Boolean(expandedWinnerIds[winnerId])
+      : selectedWinnerId === winnerId;
+  const toggleWinner = (winnerId: string) =>
+    setExpandedWinnerIds((prev) => ({ ...prev, [winnerId]: !isWinnerExpanded(winnerId) }));
   const selection = useSelectedHeartbeatRun(sorted, effectiveRunId, companyId, agentId);
   const selectedRun = selection.run;
+  const selectedRecoveredByRunId = selectedRun ? (recoveryIndex.recoveredByRunId.get(selectedRun.id) ?? null) : null;
   if (selectedRunId && !selectedRun) {
     if (selection.loading) return <p className="text-sm text-muted-foreground">Loading run…</p>;
     return <div role="alert">
@@ -2887,6 +3454,34 @@ export function RunsTab({
     </div>;
   }
   if (runs.length === 0 && !selectedRun) return <p className="text-sm text-muted-foreground">No runs yet.</p>;
+
+  const renderRunRows = (highlightSelection: boolean) =>
+    topLevelRuns.map((run) => {
+      const healedAttempts = recoveryIndex.healedAttemptsByWinnerId.get(run.id) ?? [];
+      return (
+        <div key={run.id} className="border-b border-border last:border-b-0">
+          <RunListItem run={run} isSelected={highlightSelection && run.id === effectiveRunId} agentId={agentRouteId} />
+          {healedAttempts.length > 0 ? (
+            <RecoveredRetryDisclosure
+              compact
+              count={healedAttempts.length}
+              expanded={isWinnerExpanded(run.id)}
+              onToggle={() => toggleWinner(run.id)}
+            >
+              {healedAttempts.map((attempt) => (
+                <RunListItem
+                  key={attempt.id}
+                  run={attempt}
+                  isSelected={highlightSelection && attempt.id === effectiveRunId}
+                  agentId={agentRouteId}
+                  isRecoveredAttempt
+                />
+              ))}
+            </RecoveredRetryDisclosure>
+          ) : null}
+        </div>
+      );
+    });
 
   // Mobile: show either run list OR run detail with back button
   if (isMobile) {
@@ -2900,15 +3495,13 @@ export function RunsTab({
             <ArrowLeft className="h-3.5 w-3.5" />
             Back to runs
           </Link>
-          <RunDetail key={selectedRun.id} run={selectedRun} agentRouteId={agentRouteId} adapterType={adapterType} adapterConfig={adapterConfig} />
+          <RunDetail key={selectedRun.id} run={selectedRun} agentRouteId={agentRouteId} adapterType={adapterType} adapterConfig={adapterConfig} recoveredByRunId={selectedRecoveredByRunId} />
         </div>
       );
     }
     return (
       <div className="border border-border rounded-lg overflow-x-hidden">
-        {sorted.map((run) => (
-          <RunListItem key={run.id} run={run} isSelected={false} agentId={agentRouteId} />
-        ))}
+        {renderRunRows(false)}
       </div>
     );
   }
@@ -2922,16 +3515,14 @@ export function RunsTab({
         selectedRun ? "w-72" : "w-full",
       )}>
         <div className="sticky top-4 overflow-y-auto" style={{ maxHeight: "calc(100vh - 2rem)" }}>
-        {sorted.map((run) => (
-          <RunListItem key={run.id} run={run} isSelected={run.id === effectiveRunId} agentId={agentRouteId} />
-        ))}
+        {renderRunRows(true)}
         </div>
       </div>
 
       {/* Right: run detail — natural height, page scrolls */}
       {selectedRun && (
         <div className="flex-1 min-w-0 pl-4">
-          <RunDetail key={selectedRun.id} run={selectedRun} agentRouteId={agentRouteId} adapterType={adapterType} adapterConfig={adapterConfig} />
+          <RunDetail key={selectedRun.id} run={selectedRun} agentRouteId={agentRouteId} adapterType={adapterType} adapterConfig={adapterConfig} recoveredByRunId={selectedRecoveredByRunId} />
         </div>
       )}
     </div>
@@ -2975,45 +3566,82 @@ export function RunAccountingMetrics({ run }: { run: HeartbeatRun }) {
   );
 }
 
-function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }: { run: HeartbeatRun; agentRouteId: string; adapterType: string; adapterConfig: Record<string, unknown> }) {
+export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, recoveredByRunId = null }: { run: HeartbeatRun; agentRouteId: string; adapterType: string; adapterConfig: Record<string, unknown>; recoveredByRunId?: string | null }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const { data: hydratedRun } = useQuery({
     queryKey: queryKeys.runDetail(initialRun.id),
-    queryFn: () => heartbeatsApi.get(initialRun.id),
+    queryFn: ({ signal }) => heartbeatsApi.get(initialRun.id, { signal }),
     enabled: Boolean(initialRun.id),
+    staleTime: (query) =>
+      isTerminalRunStatus((query.state.data ?? initialRun).status) ? Infinity : 0,
+    refetchOnWindowFocus: false,
     refetchInterval: (query) => runDetailRefetchIntervalMs(
       (query.state.data ?? initialRun).status,
     ),
   });
   const run = hydratedRun ?? initialRun;
-  const { data: boardAccess } = useQuery({
-    queryKey: queryKeys.access.currentBoardAccess,
-    queryFn: () => accessApi.getCurrentBoardAccess(),
-  });
+  const isTerminalRun = isTerminalRunStatus(run.status);
+  const terminalCapturingDeadlineRef = useRef<number | null>(null);
+  useEffect(() => {
+    terminalCapturingDeadlineRef.current = null;
+  }, [run.id, isTerminalRun]);
+  useEffect(() => {
+    if (!run.id) return;
+    if (!isTerminalRun) {
+      markRunObservedLive(queryClient, "run-detail", run.id);
+      return;
+    }
+    if (consumeRunObservedLive(queryClient, "run-detail", run.id)) {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.providerTraceMetadata(run.companyId, [run.id]),
+      });
+    }
+  }, [isTerminalRun, queryClient, run.companyId, run.id]);
+  const { data: boardAccess } = useQuery(agentDetailBoardAccessQueryOptions());
   const canUseProviderTrace =
     boardAccess?.source === "local_implicit" ||
     boardAccess?.isInstanceAdmin === true;
-  const { data: experimentalSettings } = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
+  const runToolbarSlotsResult = usePluginSlots({
+    slotTypes: ["toolbarButton"],
+    entityType: "run",
+    companyId: run.companyId,
+    enabled: Boolean(run.companyId),
   });
-  const paperclipDeveloperMode =
-    experimentalSettings?.enablePaperclipDeveloperMode === true;
+  const runToolbarSlots = runToolbarSlotsResult?.errorMessage
+    ? []
+    : (runToolbarSlotsResult?.slots ?? []);
   const canRerunWithProviderTrace = canUseProviderTrace && supportsRawProviderTrace(adapterType, adapterConfig);
   const { data: providerTraceRows } = useQuery({
     queryKey: queryKeys.providerTraceMetadata(run.companyId, [run.id]),
-    queryFn: () => heartbeatsApi.providerTraceMetadata(run.companyId, [run.id]),
+    queryFn: ({ signal }) => heartbeatsApi.providerTraceMetadata(run.companyId, [run.id], { signal }),
     enabled: canUseProviderTrace,
-    refetchInterval:
-      run.status === "running" || run.status === "queued" ? 3000 : false,
+    staleTime: (query) => {
+      if (!isTerminalRun) return 0;
+      const trace = query.state.data?.[0];
+      return trace?.status === "capturing" ? 0 : Infinity;
+    },
+    refetchOnWindowFocus: false,
+    refetchInterval: (query) => {
+      if (run.status === "running" || run.status === "queued") return 3000;
+      if (isTerminalRun && query.state.data?.[0]?.status === "capturing") {
+        const now = Date.now();
+        if (terminalCapturingDeadlineRef.current === null) {
+          terminalCapturingDeadlineRef.current = now + 15_000;
+        }
+        return now < terminalCapturingDeadlineRef.current ? 3000 : false;
+      }
+      return false;
+    },
   });
   const providerTraceMetadata = providerTraceRows?.[0] ?? null;
   const metrics = runMetrics(run);
   const { data: userDirectory } = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(run.companyId),
-    queryFn: () => accessApi.listUserDirectory(run.companyId),
+    queryFn: ({ signal }) => accessApi.listUserDirectory(run.companyId, { signal }),
     enabled: Boolean(run.companyId && run.responsibleUserId),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const responsibleUserName = useMemo(() => {
     if (!run.responsibleUserId) return null;
@@ -3033,8 +3661,13 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
 
   const grokWork = run.driverKind === "grok_bot_mcp";
   const cancelRun = useMutation({
-    mutationFn: () => grokWork ? grokBotApi.stop(run.companyId, run.agentId, run.id) : heartbeatsApi.cancel(run.id),
-    onSuccess: () => {
+    mutationFn: () => {
+      if (grokWork) return grokBotApi.stop(run.companyId, run.agentId, run.id);
+      if (run.status !== "failed") return heartbeatsApi.cancel(run.id);
+      return stopFailedNativeRun(initialRun.id, initialRun.companyId);
+    },
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.runDetail(run.id) });
       queryClient.invalidateQueries({ queryKey: queryKeys.heartbeats(run.companyId, run.agentId) });
     },
   });
@@ -3075,6 +3708,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
   });
 
   const canRetryRun = (run.status === "failed" || run.status === "timed_out")
+    && !recoveredByRunId
     && run.execution?.phase !== "recovery_needed" && !run.execution?.successorRunId;
   const retryPayload = useMemo(() => {
     const payload: Record<string, unknown> = {};
@@ -3123,7 +3757,9 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
 
   const { data: touchedIssues } = useQuery({
     queryKey: queryKeys.runIssues(run.id),
-    queryFn: () => activityApi.issuesForRun(run.id),
+    queryFn: ({ signal }) => activityApi.issuesForRun(run.id, { signal }),
+    staleTime: isTerminalRun ? 60_000 : 0,
+    refetchOnWindowFocus: false,
   });
   const touchedIssueIds = useMemo(
     () => Array.from(new Set((touchedIssues ?? []).map((issue) => issue.issueId))),
@@ -3180,12 +3816,15 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
 
   return (
     <div className="space-y-4 min-w-0">
+      {recoveredByRunId ? (
+        <RecoveredAttemptNotice winnerRunId={recoveredByRunId} agentRouteId={agentRouteId} />
+      ) : null}
       {/* Workspace-validation recovery: surfaces the recovery card when this run was declined over a
           git workspace it could not validate, wired to the same reconcile / repair / re-issue /
           break-glass handlers as the task detail page. */}
       <RunWorkspaceRecoverySurface run={run} />
       <AiConnectionPoolRunDetails context={run.contextSnapshot} />
-      {grokWork && <p className="text-sm text-muted-foreground">Runs in Grok Bot. Usage not reported. Stopping this session revokes Paperclip authority; remote execution may continue. Open the Grok Bot desktop app to inspect it. This view contains Paperclip-reported activity.</p>}
+      {grokWork && <p className="text-sm text-muted-foreground">Runs in Grok Bot. Usage not reported. Stopping this session revokes Paperclip authority; remote execution may continue. This view contains Paperclip-reported activity. {isRunning ? GROK_BOT_APPROVAL_GUIDANCE : "Open the Grok Bot desktop app to inspect it."}</p>}
       {/* Run summary card */}
       <div className="border border-border rounded-lg overflow-hidden">
         <div className="flex flex-col sm:flex-row">
@@ -3198,7 +3837,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
                 requested={runRequestedProviderTrace(run.contextSnapshot)}
                 showOff
               />
-              {(run.status === "running" || run.status === "queued") && (
+              {(run.status === "running" || run.status === "queued" || (run.status === "failed" && run.driverKind !== "grok_bot_mcp" && run.execution?.canStop === true)) && (
                 <Button
                   variant="ghost"
                   size="sm"
@@ -3206,7 +3845,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
                   onClick={() => cancelRun.mutate()}
                   disabled={cancelRun.isPending}
                 >
-                  {grokWork ? cancelRun.isPending ? "Stopping Paperclip work…" : "Stop Paperclip work" : cancelRun.isPending ? "Cancelling…" : "Cancel"}
+                  {runCancellationLabel({ grokWork, isFailed: run.status === "failed", isPending: cancelRun.isPending })}
                 </Button>
               )}
               {canResumeLostRun && (
@@ -3242,10 +3881,18 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
                 <Eye className="h-3.5 w-3.5 mr-1" />
                 Inspect run
               </Button>
-              <HoneycombRunLink
-                runId={run.id}
-                enabled={paperclipDeveloperMode && canUseProviderTrace}
-              />
+              {runToolbarSlots.map((slot) => (
+                <PluginSlotMount
+                  key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
+                  slot={slot}
+                  context={{
+                    companyId: run.companyId,
+                    entityType: "run",
+                    entityId: run.id,
+                  }}
+                  fallback={null}
+                />
+              ))}
               {canRerunWithProviderTrace && !["queued", "running"].includes(run.status) ? (
                 <Button
                   variant="ghost"
@@ -3286,7 +3933,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
                 className="text-xs text-muted-foreground"
               >
                 On behalf of{" "}
-                <span className="text-foreground">
+                <span className={cn("text-foreground", ANALYTICS_MASK_CLASS)}>
                   {responsibleUserName ?? responsibleUserLabel(null)}
                 </span>
               </div>
@@ -3294,7 +3941,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
             {Boolean(run.identityHistory?.length) && (
               <details className="text-xs text-muted-foreground" data-testid="run-identity-history">
                 <summary className="cursor-pointer">GitHub identity history</summary>
-                <ol className="mt-2 space-y-2">
+                <ol className={cn("mt-2 space-y-2", ANALYTICS_MASK_CLASS)}>
                   {run.identityHistory!.map((identity) => {
                     const person = userDirectory?.users.find((entry) => entry.principalId === identity.responsibleUserId);
                     return (
@@ -3313,6 +3960,11 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
                   })}
                 </ol>
               </details>
+            )}
+            {cancelRun.error && (
+              <div className="text-xs text-destructive" role="alert">
+                {cancelRun.error instanceof Error ? cancelRun.error.message : "Failed to stop run"}
+              </div>
             )}
             {resumeRun.isError && ( // query-error-ok: mutation result, not a query
               <div className="text-xs text-destructive">
@@ -3343,9 +3995,11 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
               </div>
             )}
             <AgentFileRunNotice resultJson={run.resultJson} />
-            {run.error && (
+            {run.errorCode !== "sandbox_disk_full" && readProviderFailure(run.resultJson?.providerFailure) ? (
+              <ProviderFailureNotice failure={readProviderFailure(run.resultJson?.providerFailure)!} />
+            ) : runFailureMessage(run) && (
               <div className="text-xs">
-                <span className="text-red-600 dark:text-red-400">{run.error}</span>
+                <span className="text-destructive"><ProviderLimitMessage>{runFailureMessage(run)!}</ProviderLimitMessage></span>
                 {run.errorCode && <span className="text-muted-foreground ml-1">({run.errorCode})</span>}
               </div>
             )}
@@ -3372,7 +4026,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
                     Login URL:
                     <a
                       href={claudeLoginResult.loginUrl}
-                      className="text-blue-600 underline underline-offset-2 ml-1 break-all dark:text-blue-400"
+                      className={uiStyle("text-blue-600 underline underline-offset-2 ml-1 break-all dark:text-blue-400", "text-info underline underline-offset-2 ml-1 break-all")}
                       target="_blank"
                       rel="noreferrer"
                     >
@@ -3383,12 +4037,12 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
                 {claudeLoginResult && (
                   <>
                     {!!claudeLoginResult.stdout && (
-                      <pre className="bg-neutral-100 dark:bg-neutral-950 rounded-md p-3 text-xs font-mono text-foreground overflow-x-auto whitespace-pre-wrap">
+                      <pre className={cn(`${uiStyle("bg-neutral-100 dark:bg-neutral-950", "bg-muted")} rounded-md p-3 text-xs font-mono text-foreground overflow-x-auto whitespace-pre-wrap`, ANALYTICS_MASK_CLASS)}>
                         {claudeLoginResult.stdout}
                       </pre>
                     )}
                     {!!claudeLoginResult.stderr && (
-                      <pre className="bg-neutral-100 dark:bg-neutral-950 rounded-md p-3 text-xs font-mono text-red-700 dark:text-red-300 overflow-x-auto whitespace-pre-wrap">
+                      <pre className={cn(`${uiStyle("bg-neutral-100 dark:bg-neutral-950 rounded-md p-3 text-xs font-mono text-red-700 dark:text-red-300", "bg-muted rounded-md p-3 text-xs font-mono text-destructive")} overflow-x-auto whitespace-pre-wrap`, ANALYTICS_MASK_CLASS)}>
                         {claudeLoginResult.stderr}
                       </pre>
                     )}
@@ -3403,7 +4057,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
               />
             )}
             {hasNonZeroExit && (
-              <div className="text-xs text-red-600 dark:text-red-400">
+              <div className={uiStyle("text-xs text-red-600 dark:text-red-400", "text-xs text-destructive")}>
                 Exit code {run.exitCode}
                 {run.signal && <span className="text-muted-foreground ml-1">(signal: {run.signal})</span>}
               </div>
@@ -3423,7 +4077,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
             >
               <ChevronRight className={cn("h-3 w-3 transition-transform", sessionOpen && "rotate-90")} />
               Session
-              {sessionChanged && <span className="text-yellow-400 ml-1">(changed)</span>}
+              {sessionChanged && <span className={uiStyle("text-yellow-400 ml-1", "text-warning ml-1")}>(changed)</span>}
             </button>
             {sessionOpen && (
               <div className="px-4 pb-3 space-y-1 text-xs">
@@ -3486,7 +4140,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
               >
                 <div className="flex items-center gap-2 min-w-0">
                   <StatusBadge status={issue.status} />
-                  <span className="truncate">{issue.title}</span>
+                  <span className={cn("truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{issue.title}</span>
                 </div>
                 <span className="font-mono text-muted-foreground shrink-0 ml-2">{issue.identifier ?? issue.issueId.slice(0, 8)}</span>
               </Link>
@@ -3498,8 +4152,8 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
       {/* stderr excerpt for failed runs */}
       {run.stderrExcerpt && (
         <div className="space-y-1">
-          <span className="text-xs font-medium text-red-600 dark:text-red-400">stderr</span>
-          <pre className="bg-neutral-100 dark:bg-neutral-950 rounded-md p-3 text-xs font-mono text-red-700 dark:text-red-300 overflow-x-auto whitespace-pre-wrap">{run.stderrExcerpt}</pre>
+          <span className={uiStyle("text-xs font-medium text-red-600 dark:text-red-400", "text-xs font-medium text-destructive")}>stderr</span>
+          <pre className={cn(`${uiStyle("bg-neutral-100 dark:bg-neutral-950 rounded-md p-3 text-xs font-mono text-red-700 dark:text-red-300", "bg-muted rounded-md p-3 text-xs font-mono text-destructive")} overflow-x-auto whitespace-pre-wrap`, ANALYTICS_MASK_CLASS)}>{run.stderrExcerpt}</pre>
         </div>
       )}
 
@@ -3507,7 +4161,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
       {run.stdoutExcerpt && !run.logRef && (
         <div className="space-y-1">
           <span className="text-xs font-medium text-muted-foreground">stdout</span>
-          <pre className="bg-neutral-100 dark:bg-neutral-950 rounded-md p-3 text-xs font-mono text-foreground overflow-x-auto whitespace-pre-wrap">{run.stdoutExcerpt}</pre>
+          <pre className={cn(`${uiStyle("bg-neutral-100 dark:bg-neutral-950", "bg-muted")} rounded-md p-3 text-xs font-mono text-foreground overflow-x-auto whitespace-pre-wrap`, ANALYTICS_MASK_CLASS)}>{run.stdoutExcerpt}</pre>
         </div>
       )}
 
@@ -3532,184 +4186,6 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
             : undefined
         }
       />
-    </div>
-  );
-}
-
-/* ---- Keys Tab ---- */
-
-export function KeysTab({ agentId, companyId }: { agentId: string; companyId?: string }) {
-  const queryClient = useQueryClient();
-  const { pushToast } = useToastActions();
-  const [newKeyName, setNewKeyName] = useState("");
-  const [newToken, setNewToken] = useState<string | null>(null);
-  const [tokenVisible, setTokenVisible] = useState(false);
-  const [copied, setCopied] = useState(false);
-
-  const { data: keys, isLoading } = useQuery({
-    queryKey: queryKeys.agents.keys(agentId),
-    queryFn: () => agentsApi.listKeys(agentId, companyId),
-  });
-
-  const createKey = useMutation({
-    mutationFn: () => agentsApi.createKey(agentId, newKeyName.trim() || "Default", companyId),
-    onSuccess: (data) => {
-      setNewToken(data.token);
-      setTokenVisible(true);
-      setNewKeyName("");
-      queryClient.invalidateQueries({ queryKey: queryKeys.agents.keys(agentId) });
-    },
-  });
-
-  const revokeKey = useMutation({
-    mutationFn: (keyId: string) => agentsApi.revokeKey(agentId, keyId, companyId),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.agents.keys(agentId) });
-    },
-  });
-
-  function copyToken() {
-    if (!newToken) return;
-    void copyTextToClipboard(newToken)
-      .then(() => {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
-      })
-      .catch(() => {
-        pushToast({ title: "Copy failed", body: "Clipboard access is unavailable.", tone: "error" });
-      });
-  }
-
-  const activeKeys = (keys ?? []).filter((k: AgentKey) => !k.revokedAt);
-  const revokedKeys = (keys ?? []).filter((k: AgentKey) => k.revokedAt);
-
-  return (
-    <div className="space-y-6">
-      {/* New token banner */}
-      {newToken && (
-        <div className="border border-yellow-300 dark:border-yellow-600/40 bg-yellow-50 dark:bg-yellow-500/5 rounded-lg p-4 space-y-2">
-          <p className="text-sm font-medium text-yellow-700 dark:text-yellow-400">
-            API key created — copy it now, it will not be shown again.
-          </p>
-          <div className="flex items-center gap-2">
-            <code className="flex-1 bg-neutral-100 dark:bg-neutral-950 rounded px-3 py-1.5 text-xs font-mono text-green-700 dark:text-green-300 truncate">
-              {tokenVisible ? newToken : newToken.replace(/./g, "•")}
-            </code>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              onClick={() => setTokenVisible((v) => !v)}
-              title={tokenVisible ? "Hide" : "Show"}
-            >
-              {tokenVisible ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              onClick={copyToken}
-              title="Copy"
-            >
-              <Copy className="h-3.5 w-3.5" />
-            </Button>
-            {copied && <span className="text-xs text-green-400">Copied!</span>}
-          </div>
-          <Button
-            variant="ghost"
-            size="sm"
-            className="text-muted-foreground text-xs"
-            onClick={() => setNewToken(null)}
-          >
-            Dismiss
-          </Button>
-        </div>
-      )}
-
-      {/* Create new key */}
-      <div className="border border-border rounded-lg p-4 space-y-3">
-        <h3 className="text-xs font-medium text-muted-foreground flex items-center gap-2">
-          <Key className="h-3.5 w-3.5" />
-          Create API Key
-        </h3>
-        <p className="text-xs text-muted-foreground">
-          API keys allow this agent to authenticate calls to the Paperclip server.
-        </p>
-        <div className="flex items-center gap-2">
-          <Input
-            placeholder="Key name (e.g. production)"
-            value={newKeyName}
-            onChange={(e) => setNewKeyName(e.target.value)}
-            className="h-8 text-sm"
-            onKeyDown={(e) => {
-              if (e.key === "Enter") createKey.mutate();
-            }}
-          />
-          <Button
-            size="sm"
-            onClick={() => createKey.mutate()}
-            disabled={createKey.isPending}
-          >
-            <Plus className="h-3.5 w-3.5 mr-1" />
-            Create
-          </Button>
-        </div>
-      </div>
-
-      {/* Active keys */}
-      {isLoading && <p className="text-sm text-muted-foreground">Loading keys...</p>}
-
-      {!isLoading && activeKeys.length === 0 && !newToken && (
-        <p className="text-sm text-muted-foreground">No active API keys.</p>
-      )}
-
-      {activeKeys.length > 0 && (
-        <div>
-          <h3 className="text-xs font-medium text-muted-foreground mb-2">
-            Active Keys
-          </h3>
-          <div className="border border-border rounded-lg divide-y divide-border">
-            {activeKeys.map((key: AgentKey) => (
-              <div key={key.id} className="flex items-center justify-between px-4 py-2.5">
-                <div>
-                  <span className="text-sm font-medium">{key.name}</span>
-                  <span className="text-xs text-muted-foreground ml-3">
-                    Created {formatDate(key.createdAt)}
-                  </span>
-                </div>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="text-destructive hover:text-destructive text-xs"
-                  onClick={() => revokeKey.mutate(key.id)}
-                  disabled={revokeKey.isPending}
-                >
-                  Revoke
-                </Button>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Revoked keys */}
-      {revokedKeys.length > 0 && (
-        <div>
-          <h3 className="text-xs font-medium text-muted-foreground mb-2">
-            Revoked Keys
-          </h3>
-          <div className="border border-border rounded-lg divide-y divide-border opacity-50">
-            {revokedKeys.map((key: AgentKey) => (
-              <div key={key.id} className="flex items-center justify-between px-4 py-2.5">
-                <div>
-                  <span className="text-sm line-through">{key.name}</span>
-                  <span className="text-xs text-muted-foreground ml-3">
-                    Revoked {key.revokedAt ? formatDate(key.revokedAt) : ""}
-                  </span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
     </div>
   );
 }

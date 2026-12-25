@@ -1,5 +1,13 @@
 export const COMPANY_STATUSES = ["active", "paused", "archived"] as const;
-export const ISSUE_SUMMARIES_MAX_IDS = 5;
+/**
+ * IDs per `/issues/summaries` request. Large enough that a typical recent-task
+ * list is one request; callers split longer lists into parallel chunks.
+ */
+export const ISSUE_SUMMARIES_MAX_IDS = 50;
+/** Tasks per chat bootstrap request. The list preloads larger sets in chunks. */
+export const ISSUE_CHAT_BOOTSTRAP_MAX_IDS = 10;
+/** Tasks per keyed bulk document read; keeps a routine's case inventory in one request. */
+export const ISSUE_DOCUMENT_BATCH_MAX_IDS = 200;
 export type CompanyStatus = (typeof COMPANY_STATUSES)[number];
 
 export const DEPLOYMENT_MODES = ["local_trusted", "authenticated"] as const;
@@ -198,6 +206,12 @@ export const ISSUE_STATUSES = [
 ] as const;
 export type IssueStatus = (typeof ISSUE_STATUSES)[number];
 
+/** Read-only task presentation. Monitoring never grants execution authority. */
+export const ISSUE_DISPLAY_STATUSES = [
+  "backlog", "todo", "in_progress", "monitoring", "in_review", "done", "blocked", "cancelled",
+] as const;
+export type IssueDisplayStatus = (typeof ISSUE_DISPLAY_STATUSES)[number];
+
 export const INBOX_MINE_ISSUE_STATUSES = [
   "backlog",
   "todo",
@@ -214,21 +228,18 @@ export const ISSUE_REVIEW_POLICIES = ["anyone", "not_creator", "human_only"] as 
 export type IssueReviewPolicy = (typeof ISSUE_REVIEW_POLICIES)[number];
 export const ISSUE_WORK_MODES = ["standard", "ask", "planning", "skill_test"] as const;
 export type IssueWorkMode = (typeof ISSUE_WORK_MODES)[number];
+export const ISSUE_SCOPES = ["board", "channel", "agent", "chat"] as const;
+export type IssueScope = (typeof ISSUE_SCOPES)[number];
 export const ISSUE_HARNESS_KINDS = ["skill_test"] as const;
 export type IssueHarnessKind = (typeof ISSUE_HARNESS_KINDS)[number];
 export const MAX_ISSUE_REQUEST_DEPTH = 1024;
-
-export const SUMMARY_SLOT_SCOPE_KINDS = [
-  "project",
-  "workspaces_overview",
-  "project_workspace",
-  "execution_workspace",
-] as const;
-export type SummarySlotScopeKind = (typeof SUMMARY_SLOT_SCOPE_KINDS)[number];
-export const SUMMARY_SLOT_KEYS = ["header"] as const;
-export type SummarySlotKey = (typeof SUMMARY_SLOT_KEYS)[number];
-export const SUMMARY_SLOT_STATUSES = ["idle", "generating", "failed"] as const;
-export type SummarySlotStatus = (typeof SUMMARY_SLOT_STATUSES)[number];
+/**
+ * Deepest task tree an agent (or automation acting for one) may create: a root
+ * task plus one level of children. A deeper request is not rejected; the new
+ * task is parented at this depth instead, as a sibling of the requester. Board
+ * users are not limited, and existing deeper trees stay valid.
+ */
+export const MAX_AGENT_TASK_HIERARCHY_DEPTH = 2;
 
 export const ISSUE_COMMENT_AUTHOR_TYPES = ["user", "agent", "system"] as const;
 export type IssueCommentAuthorType = (typeof ISSUE_COMMENT_AUTHOR_TYPES)[number];
@@ -263,7 +274,32 @@ export const ISSUE_THREAD_INTERACTION_KINDS = [
   "request_confirmation",
   "request_checkbox_confirmation",
   "request_item_verdicts",
+  "request_decision_view",
   "connection_intent",
+  // Server-authored offer to repeat a finished task as a routine
+  // (experimental `enableResponsibilities`). Not creatable through the generic
+  // interactions endpoint; see server/src/services/routine-suggestions.ts.
+  "suggest_routine",
+  // Server-authored offer recommending a ready-made routine template from the
+  // bundled catalog (experimental `enableInstallableRoutines`). Not creatable
+  // through the generic interactions endpoint; created via the dedicated
+  // routine-template-offers endpoint.
+  "recommend_routine_template",
+  // Server-authored bar an agent proposes in a responsibility's bar
+  // conversation (experimental `enableResponsibilities`). Not creatable through
+  // the generic interactions endpoint; see
+  // server/src/services/responsibility-bars.ts.
+  "propose_responsibility_bar",
+  // Server-authored automation an agent proposes in a task's automation
+  // conversation (experimental `enableResponsibilities`). Not creatable through
+  // the generic interactions endpoint; see
+  // server/src/services/responsibility-automation-conversations.ts.
+  "propose_automation",
+  // Server-authored change set an agent proposes for a person's Dashboard in
+  // their dashboard conversation (experimental `enableResponsibilities`). Not
+  // creatable through the generic interactions endpoint; see
+  // server/src/services/responsibility-dashboard.ts.
+  "propose_dashboard_changes",
 ] as const;
 export type IssueThreadInteractionKind = (typeof ISSUE_THREAD_INTERACTION_KINDS)[number];
 
@@ -328,6 +364,15 @@ export function legacyIssueThreadInteractionResolverPolicyAlias(
 
 export const REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT = 200;
 export const REQUEST_ITEM_VERDICTS_ITEM_LIMIT = REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT;
+export const REQUEST_DECISION_VIEW_MAX_HTML_BYTES = 256 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_DATA_BYTES = 128 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_MEDIA_COUNT = 24;
+export const REQUEST_DECISION_VIEW_MAX_MEDIA_VALUE_BYTES = 256 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_TOTAL_MEDIA_BYTES = 1024 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_RESULT_VALUE_BYTES = 128 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_SUMMARY_CHARS = 2000;
+export const REQUEST_DECISION_VIEW_MIN_HEIGHT = 160;
+export const REQUEST_DECISION_VIEW_MAX_HEIGHT = 640;
 
 export const ISSUE_THREAD_INTERACTION_STATUSES = [
   "pending",
@@ -353,6 +398,34 @@ export const TASK_WATCHDOG_PRODUCT_BUG_ORIGIN_KIND = "task_watchdog_product_bug"
 // Marks the single onboarding "first task" so surfaces can special-case it
 // (e.g. suppress the seeded-description bubble and rely on a seeded greeting).
 export const ONBOARDING_FIRST_TASK_ORIGIN_KIND = "onboarding_first_task";
+/**
+ * The task that holds a conversation with an agent about one responsibility's
+ * bar (experimental `enableResponsibilities`); its origin id is the
+ * responsibility id. See packages/shared/src/responsibility-bars.ts.
+ */
+export const RESPONSIBILITY_BAR_ORIGIN_KIND = "responsibility_bar";
+/**
+ * The task that holds a conversation with an agent about turning one manual
+ * task into an automation (experimental `enableResponsibilities`); its origin
+ * id is that task's id. See packages/shared/src/responsibility-automation.ts.
+ */
+export const AUTOMATION_CONVERSATION_ORIGIN_KIND = "automation_conversation";
+/**
+ * The small task asking the agent with the best view of one responsibility to
+ * write its status (experimental `enableResponsibilities`); its origin id is
+ * the responsibility id. See packages/shared/src/responsibility-status-reports.ts.
+ */
+export const RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND = "responsibility_status_update";
+/**
+ * The task that holds a conversation with an agent about one person's
+ * Dashboard: its areas and the responsibilities they own (experimental
+ * `enableResponsibilities`); its origin id is the person's user id and its
+ * origin fingerprint the mode (`create` or `edit`). See
+ * packages/shared/src/responsibility-dashboard.ts.
+ */
+export const RESPONSIBILITY_DASHBOARD_ORIGIN_KIND = "responsibility_dashboard";
+export const ONBOARDING_CHAT_ORIGIN_KIND = "onboarding_chat";
+export const ONBOARDING_WELCOME_CHOICE_KEY_PREFIX = "onboarding-welcome-choice:";
 
 export const ISSUE_ORIGIN_KINDS = [
   "manual",
@@ -365,7 +438,12 @@ export const ISSUE_ORIGIN_KINDS = [
   "task_watchdog",
   TASK_WATCHDOG_PRODUCT_BUG_ORIGIN_KIND,
   ONBOARDING_FIRST_TASK_ORIGIN_KIND,
+  ONBOARDING_CHAT_ORIGIN_KIND,
   "chat_channel",
+  RESPONSIBILITY_BAR_ORIGIN_KIND,
+  AUTOMATION_CONVERSATION_ORIGIN_KIND,
+  RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND,
+  RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
 ] as const;
 export type BuiltInIssueOriginKind = (typeof ISSUE_ORIGIN_KINDS)[number];
 export type PluginIssueOriginKind = `plugin:${string}`;
@@ -403,6 +481,14 @@ export const ISSUE_RECOVERY_ACTION_OWNER_TYPES = [
   "system",
 ] as const;
 export type IssueRecoveryActionOwnerType = (typeof ISSUE_RECOVERY_ACTION_OWNER_TYPES)[number];
+
+/**
+ * Wake reason for an agent whose child or blocker stalled on a recovery action
+ * that needs the board. Woken once per stall (one recovery action).
+ */
+export const ISSUE_BLOCKER_STALLED_WAKE_REASON = "issue_blocker_stalled" as const;
+export const ISSUE_BLOCKER_STALL_RELATIONS = ["child", "blocker"] as const;
+export type IssueBlockerStallRelation = (typeof ISSUE_BLOCKER_STALL_RELATIONS)[number];
 
 export const ISSUE_RECOVERY_ACTION_OUTCOMES = [
   "restored",
@@ -453,6 +539,9 @@ export type IssueReferenceSourceKind = (typeof ISSUE_REFERENCE_SOURCE_KINDS)[num
 
 export const DOCUMENT_ANNOTATION_THREAD_STATUSES = ["open", "resolved"] as const;
 export type DocumentAnnotationThreadStatus = (typeof DOCUMENT_ANNOTATION_THREAD_STATUSES)[number];
+
+export const DOCUMENT_ANNOTATION_COMMENT_REACTIONS = ["done", "check", "thumbs_up", "question"] as const;
+export type DocumentAnnotationCommentReactionName = (typeof DOCUMENT_ANNOTATION_COMMENT_REACTIONS)[number];
 
 export const DOCUMENT_ANNOTATION_ANCHOR_STATES = ["active", "stale", "orphaned"] as const;
 export type DocumentAnnotationAnchorState = (typeof DOCUMENT_ANNOTATION_ANCHOR_STATES)[number];
@@ -574,6 +663,94 @@ export const PROJECT_STATUSES = [
 ] as const;
 export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
 
+/** Responsibilities (experimental, `enableResponsibilities`). */
+export const RESPONSIBILITY_STATUSES = ["proposed", "active", "let_go", "dismissed"] as const;
+export type ResponsibilityStatus = (typeof RESPONSIBILITY_STATUSES)[number];
+
+export const RESPONSIBILITY_SOURCES = ["manual", "onboarding"] as const;
+export type ResponsibilitySource = (typeof RESPONSIBILITY_SOURCES)[number];
+
+/**
+ * Status of a responsibility, derived from its metric against its target.
+ * `not_measured`: no metric name, no target, or no current reading yet.
+ * Work under the responsibility does not change it (see the work summary).
+ */
+export const RESPONSIBILITY_HEALTH = ["behind", "at_risk", "on_track", "not_measured"] as const;
+export type ResponsibilityHealth = (typeof RESPONSIBILITY_HEALTH)[number];
+
+/** The values a person may set as a manual status override. */
+export const RESPONSIBILITY_HEALTH_OVERRIDES = ["behind", "at_risk", "on_track"] as const;
+export type ResponsibilityHealthOverride = (typeof RESPONSIBILITY_HEALTH_OVERRIDES)[number];
+
+/** `at_least`: higher is better (attainment = current / target). `at_most`: lower is better (target / current). */
+export const RESPONSIBILITY_METRIC_DIRECTIONS = ["at_least", "at_most"] as const;
+export type ResponsibilityMetricDirection = (typeof RESPONSIBILITY_METRIC_DIRECTIONS)[number];
+
+/** Attainment at or above 1 is on track; at or above this (and below 1) is at risk; below it is behind. */
+export const RESPONSIBILITY_AT_RISK_THRESHOLD = 0.75;
+
+/** A current reading older than this many days is reported as stale. */
+export const RESPONSIBILITY_METRIC_STALE_DAYS = 14;
+
+/** An unfinished project whose target date is within this many days is "due soon". */
+export const RESPONSIBILITY_DUE_SOON_DAYS = 7;
+
+/** Tasks completed within this many days count as "recently completed". */
+export const RESPONSIBILITY_RECENTLY_COMPLETED_DAYS = 7;
+
+/** Per-item work-summary signals (one per project, task or routine) beyond this many collapse into one "more" line. */
+export const RESPONSIBILITY_WORK_SIGNAL_ITEM_LIMIT = 5;
+
+/** Most artifacts listed in a responsibility detail, newest first. */
+export const RESPONSIBILITY_DETAIL_ARTIFACT_LIMIT = 50;
+
+/** `artifactsTotal` in a responsibility detail counts up to this many, then stops. */
+export const RESPONSIBILITY_ARTIFACT_COUNT_LIMIT = 1000;
+
+/** Most loose tasks listed in the overview; `loose.openTaskCount` is always complete. */
+export const RESPONSIBILITY_LOOSE_TASK_LIMIT = 50;
+
+/** Most loose projects and routines listed in the overview; their counts are always complete. */
+export const RESPONSIBILITY_LOOSE_LIST_LIMIT = 100;
+
+/** Work-summary signal kinds, in the order the summary lists them within a tone. */
+export const RESPONSIBILITY_WORK_SIGNAL_KINDS = [
+  "metric_stale",
+  "project_late",
+  "routine_failed",
+  "task_blocked",
+  "project_due_soon",
+  "routine_paused",
+  "tasks_open_agent",
+  "tasks_open_person",
+  "tasks_open_unassigned",
+  "tasks_completed_recently",
+  "routine_active",
+] as const;
+export type ResponsibilityWorkSignalKind = (typeof RESPONSIBILITY_WORK_SIGNAL_KINDS)[number];
+
+/** Signal tones, in summary order: what needs attention first. */
+export const RESPONSIBILITY_WORK_SIGNAL_TONES = ["attention", "neutral", "good"] as const;
+export type ResponsibilityWorkSignalTone = (typeof RESPONSIBILITY_WORK_SIGNAL_TONES)[number];
+
+/** Responsibility areas: broad nouns a company cares about, with no owner. */
+export const RESPONSIBILITY_AREA_STATUSES = ["proposed", "active", "archived"] as const;
+export type ResponsibilityAreaStatus = (typeof RESPONSIBILITY_AREA_STATUSES)[number];
+
+export const RESPONSIBILITY_AREA_SOURCES = ["manual", "onboarding"] as const;
+export type ResponsibilityAreaSource = (typeof RESPONSIBILITY_AREA_SOURCES)[number];
+
+export const RESPONSIBILITY_DELEGATION_MODES = [
+  "plan_with_me",
+  "prepare_i_decide",
+  "handle_and_tell_me",
+  "own_from_now_on",
+] as const;
+export type ResponsibilityDelegationMode = (typeof RESPONSIBILITY_DELEGATION_MODES)[number];
+
+/** Most member tasks listed in a responsibility detail; rollup counts are not limited. */
+export const RESPONSIBILITY_DETAIL_TASK_LIMIT = 200;
+
 export const ENVIRONMENT_DRIVERS = ["local", "ssh", "sandbox", "plugin"] as const;
 export type EnvironmentDriver = (typeof ENVIRONMENT_DRIVERS)[number];
 
@@ -645,7 +822,13 @@ export type RoutineActivityGatePolicy = (typeof ROUTINE_ACTIVITY_GATE_POLICIES)[
 export const ROUTINE_ACTIVITY_GATE_SCOPES = ["company", "project"] as const;
 export type RoutineActivityGateScope = (typeof ROUTINE_ACTIVITY_GATE_SCOPES)[number];
 
-export const ROUTINE_TRIGGER_KINDS = ["schedule", "webhook", "api"] as const;
+/**
+ * `heartbeat` is a standing check (experimental `enableResponsibilities`): it
+ * never fires a run by itself. Instead the routine's agent carries out the
+ * routine's instructions each time its heartbeat timer wakes it, and reports
+ * the outcome. See server/src/services/routine-standing-checks.ts.
+ */
+export const ROUTINE_TRIGGER_KINDS = ["schedule", "webhook", "api", "heartbeat"] as const;
 export type RoutineTriggerKind = (typeof ROUTINE_TRIGGER_KINDS)[number];
 
 export const ROUTINE_TRIGGER_SIGNING_MODES = ["bearer", "app_webhook", "hmac_sha256", "github_hmac", "fireflies_hmac", "none"] as const;
@@ -664,14 +847,19 @@ export const ROUTINE_RUN_STATUSES = [
  ] as const;
 export type RoutineRunStatus = (typeof ROUTINE_RUN_STATUSES)[number];
 
-export const ROUTINE_RUN_SOURCES = ["schedule", "manual", "api", "webhook"] as const;
+/** `heartbeat`: a standing check's reported outcome (no task is created per check). */
+export const ROUTINE_RUN_SOURCES = ["schedule", "manual", "api", "webhook", "heartbeat"] as const;
 export type RoutineRunSource = (typeof ROUTINE_RUN_SOURCES)[number];
 
 // "import" marks agents parked by a company import (safety default) so the UI
 // can explain the pause and offer a scoped bulk-resume; "system" remains the
 // reason for platform-managed pauses (plugins, built-ins).
-export const PAUSE_REASONS = ["manual", "budget", "system", "company_archived", "import", "setup"] as const;
+export const PAUSE_REASONS = ["manual", "budget", "emergency_stop", "system", "company_archived", "import", "setup"] as const;
 export type PauseReason = (typeof PAUSE_REASONS)[number];
+
+export const AI_BILLING_POLICIES = ["allow_paid", "subscription_only"] as const;
+export type AiBillingPolicy = (typeof AI_BILLING_POLICIES)[number];
+export const AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE = "ai_billing_policy_subscription_only" as const;
 
 export const PROJECT_COLORS = [
   "#6366f1", // indigo
@@ -732,7 +920,7 @@ export type SecretProviderConfigHealthStatus =
 export const SECRET_STATUSES = ["active", "disabled", "archived", "deleted"] as const;
 export type SecretStatus = (typeof SECRET_STATUSES)[number];
 
-export const SECRET_SCOPES = ["company", "user", "instance"] as const;
+export const SECRET_SCOPES = ["company", "user", "instance", "team"] as const;
 export type SecretScope = (typeof SECRET_SCOPES)[number];
 
 export const SECRET_MANAGED_MODES = ["paperclip_managed", "external_reference"] as const;
@@ -872,14 +1060,33 @@ export const FINANCE_UNITS = [
 ] as const;
 export type FinanceUnit = (typeof FINANCE_UNITS)[number];
 
-export const BUDGET_SCOPE_TYPES = ["company", "agent", "project"] as const;
+export const BUDGET_SCOPE_TYPES = ["company", "agent", "project", "team"] as const;
 export type BudgetScopeType = (typeof BUDGET_SCOPE_TYPES)[number];
 
-export const BUDGET_METRICS = ["billed_cents"] as const;
+export const BUDGET_METRICS = ["billed_cents", "attempted_runs"] as const;
 export type BudgetMetric = (typeof BUDGET_METRICS)[number];
 
-export const BUDGET_WINDOW_KINDS = ["calendar_month_utc", "lifetime"] as const;
+export const BUDGET_WINDOW_KINDS = [
+  "calendar_month_utc",
+  "lifetime",
+  "rolling_24h",
+  "rolling_72h",
+  "rolling_7d",
+] as const;
 export type BudgetWindowKind = (typeof BUDGET_WINDOW_KINDS)[number];
+
+export const BUDGET_RUN_ATTEMPT_TRIGGERS = [
+  "manual",
+  "scheduled",
+  "delegated",
+  "webhook",
+  "retried",
+  "pre_lease_failed",
+] as const;
+export type BudgetRunAttemptTrigger = (typeof BUDGET_RUN_ATTEMPT_TRIGGERS)[number];
+
+export const BUDGET_RUN_ATTEMPT_OUTCOMES = ["admitted", "blocked", "pre_lease_failed"] as const;
+export type BudgetRunAttemptOutcome = (typeof BUDGET_RUN_ATTEMPT_OUTCOMES)[number];
 
 export const BUDGET_THRESHOLD_TYPES = ["soft", "hard"] as const;
 export type BudgetThresholdType = (typeof BUDGET_THRESHOLD_TYPES)[number];
@@ -939,20 +1146,43 @@ export const RUN_LIVENESS_STATES = [
 ] as const;
 export type RunLivenessState = (typeof RUN_LIVENESS_STATES)[number];
 
+/**
+ * Startup steps of a run between its claim and its first agent turn, in the
+ * order they happen on every execution environment. A run moves only forward
+ * through this list within one execution attempt. The board shows the current
+ * step instead of a generic "Thinking" until the agent's turn starts.
+ */
+export const RUN_STARTUP_STAGES = [
+  "getting_ready",
+  "starting_environment",
+  "preparing_workspace",
+  "restoring_session",
+  "connecting_tools",
+  "starting_agent",
+] as const;
+export type RunStartupStage = (typeof RUN_STARTUP_STAGES)[number];
+
 export const LIVE_EVENT_TYPES = [
   "heartbeat.run.queued",
   "heartbeat.run.status",
   "heartbeat.run.progress",
+  "heartbeat.run.startup_stage",
   "heartbeat.run.event",
   "heartbeat.run.log",
   "heartbeat.run.activity",
+  "heartbeat.run.tool_progress",
   "agent.session.goal.changed",
   "agent.status",
+  "agent.runtime_state.updated",
   "activity.logged",
   "external_object.updated",
   "plugin.ui.updated",
   "plugin.worker.crashed",
   "plugin.worker.restarted",
+  "agent_setup_progress.updated",
+  "ai_provider.budget_exhausted",
+  "cloud_trial.status.updated",
+  "team.break_glass_read",
 ] as const;
 export type LiveEventType = (typeof LIVE_EVENT_TYPES)[number];
 
@@ -1003,6 +1233,7 @@ export type JoinRequestStatus = (typeof JOIN_REQUEST_STATUSES)[number];
 
 export const PERMISSION_KEYS = [
   "agents:create",
+  "agents:read",
   "agents:configure",
   "agents:suggest-changes",
   "skills:create",
@@ -1022,7 +1253,9 @@ export const PERMISSION_KEYS = [
   "tasks:assign",
   "tasks:assign_scope",
   "tasks:manage_active_checkouts",
+  "tasks:retry",
   "joins:approve",
+  "teams:create",
 ] as const;
 export type PermissionKey = (typeof PERMISSION_KEYS)[number];
 
@@ -1090,7 +1323,7 @@ export type ToolProfileEntrySelectorType = (typeof TOOL_PROFILE_ENTRY_SELECTOR_T
 export const TOOL_PROFILE_ENTRY_EFFECTS = ["include", "exclude"] as const;
 export type ToolProfileEntryEffect = (typeof TOOL_PROFILE_ENTRY_EFFECTS)[number];
 
-export const TOOL_PROFILE_BINDING_TARGET_TYPES = ["company", "agent", "project", "routine", "issue", "gateway"] as const;
+export const TOOL_PROFILE_BINDING_TARGET_TYPES = ["company", "agent", "project", "routine", "issue", "gateway", "team"] as const;
 export type ToolProfileBindingTargetType = (typeof TOOL_PROFILE_BINDING_TARGET_TYPES)[number];
 
 export const TOOL_MCP_GATEWAY_STATUSES = ["draft", "active", "disabled", "archived"] as const;
@@ -1223,6 +1456,8 @@ export const TOOL_CONNECTION_LIFECYCLE_EVENT_TYPES = [
   "reconnected",
   "disconnected",
   "actions_quarantined",
+  "google_access_ended",
+  "google_access_not_ended",
 ] as const;
 export type ToolConnectionLifecycleEventType = (typeof TOOL_CONNECTION_LIFECYCLE_EVENT_TYPES)[number];
 
@@ -1322,6 +1557,14 @@ export type PluginCategory = (typeof PLUGIN_CATEGORIES)[number];
  */
 export const PLUGIN_CAPABILITIES = [
   "ai.connections.route",
+  "ai.providers.provide",
+  /**
+   * Provide managed starter-trial inference status, ephemeral upstream
+   * credentials, exhaustion notifications, and migration callbacks. Core
+   * validates upstream URLs, enforces model allowlists and per-run proxy
+   * isolation, and restricts selection strictly to operator-trusted plugins.
+   */
+  "ai.trial.provide",
   // Data Read
   "companies.read",
   "projects.read",
@@ -1356,6 +1599,7 @@ export const PLUGIN_CAPABILITIES = [
   "authorization.grants.read",
   "authorization.policies.read",
   "authorization.audit.read",
+  "teams.read",
   "database.namespace.read",
   // Data Write
   "issues.create",
@@ -1388,6 +1632,10 @@ export const PLUGIN_CAPABILITIES = [
   "access.invites.write",
   "authorization.grants.write",
   "authorization.policies.write",
+  "teams.write",
+  "teams.members.write",
+  "teams.grants.write",
+  "teams.policy.provide",
   "agent.sessions.create",
   "agent.sessions.list",
   "agent.sessions.send",
@@ -1395,6 +1643,7 @@ export const PLUGIN_CAPABILITIES = [
   "activity.log.write",
   "metrics.write",
   "telemetry.track",
+  "telemetry.events.subscribe",
   "database.namespace.migrate",
   "database.namespace.write",
   "external.objects.detect",
@@ -1409,13 +1658,40 @@ export const PLUGIN_CAPABILITIES = [
   "events.emit",
   "jobs.schedule",
   "webhooks.receive",
+  /**
+   * Provide an untrusted transport/crypto broker for outbound webhook bindings,
+   * leased event batches, acknowledgements, and channel broker operations.
+   * Core always performs canonical provider byte/signature verification, DB
+   * delivery idempotency, and DB-only idle-wake checks.
+   */
+  "webhooks.broker.provide",
   "api.routes.register",
   "http.outbound",
   "secrets.read-ref",
   "environment.drivers.register",
   "local.folders",
+  "plugin.availability.notify",
   // Agent Tools
   "agent.tools.register",
+  // Connectors
+  "connectors.provide",
+  "oauth.broker.provide",
+  /**
+   * Provide a transport/crypto broker for hosted MCP control-plane operations
+   * (client mirror sync, revocation index sync, subscription authority
+   * verification, and broker instance identity). Core validates all receipts,
+   * digests, and authority bindings locally and restricts selection strictly
+   * to operator-trusted plugins.
+   */
+  "mcp.broker.provide",
+  /**
+   * Provide external authorization, replay fencing, and optional response
+   * formatting for read-only operator inspection requests and run-liveness
+   * checks. Core always owns query parsing, read-only database execution,
+   * secret/credential redaction, company-scope enforcement, and response size
+   * bounds, and restricts selection strictly to operator-trusted plugins.
+   */
+  "inspection.authority.provide",
   // UI
   "instance.settings.register",
   "ui.sidebar.register",
@@ -1426,6 +1702,15 @@ export const PLUGIN_CAPABILITIES = [
   "ui.action.register",
 ] as const;
 export type PluginCapability = (typeof PLUGIN_CAPABILITIES)[number];
+
+/** Generic channel identifiers supported by `webhooks.broker.provide` plugins. */
+export const WEBHOOK_BROKER_CHANNELS = [
+  "slack-events",
+  "slack-forms",
+  "github-app",
+  "photon-receiver",
+] as const;
+export type WebhookBrokerChannel = (typeof WEBHOOK_BROKER_CHANNELS)[number];
 
 export const PLUGIN_DATABASE_NAMESPACE_MODES = ["schema"] as const;
 export type PluginDatabaseNamespaceMode = (typeof PLUGIN_DATABASE_NAMESPACE_MODES)[number];
@@ -1490,12 +1775,21 @@ export const PLUGIN_UI_SLOT_TYPES = [
   "globalToolbarButton",
   "appShellOverlay",
   "organizationSwitcher",
+  "companyMembersHeaderAction",
+  "sidebarFooterAction",
+  "sidebarAccountMenuAction",
+  "sidebarAccountMenuHeaderMeta",
+  "chatSetupMethod",
+  "onboardingStepBanner",
+  "trialBlockedBanner",
+  "trialGateOverlay",
   "toolbarButton",
   "contextMenuItem",
   "commentAnnotation",
   "commentContextMenuItem",
   "settingsPage",
   "companySettingsPage",
+  "resourceAccessAudience",
 ] as const;
 export type PluginUiSlotType = (typeof PLUGIN_UI_SLOT_TYPES)[number];
 

@@ -45,6 +45,28 @@ describe("plugin provider span host handler", () => {
     mockRecordSpan.mockReset();
   });
 
+  it("scopes names and operations to one host and preserves linked timing rules", async () => {
+    const services = buildHostServices({} as never, "record", "acme.widget", createEventBusStub(), undefined, {
+      spanCatalog: { namespace: "widget", names: new Set(["cache.read"]), operations: new Set(["lookup"]) },
+    });
+    const ctx = { traceparent: VALID_TRACEPARENT } as WorkerHostCallContext;
+    const span = { name: "plugin.ext.cache.read", attributes: { "plugin.operation": "lookup", text: "drop" } };
+    await services.tracer.record(span, ctx);
+    expect(mockRecordSpan.mock.calls[0]?.[0]).toMatchObject({ name: "plugin.ext.widget.cache.read" });
+    expect(mockRecordSpan.mock.calls[0]?.[0].attributes).toEqual({ "plugin.operation": "lookup" });
+    await servicesFor().tracer.record(span, ctx);
+    expect(mockRecordSpan.mock.calls[1]?.[0].name).toBe("sandbox.daytona.other");
+    expect(mockRecordSpan.mock.calls[1]?.[0].attributes).toEqual({});
+    await services.tracer.record({ name: "plugin.ext.other.cache.read" }, ctx);
+    expect(mockRecordSpan.mock.calls[2]?.[0].name).toBe("sandbox.daytona.other");
+    const endTimeMs = Date.now();
+    const linked = { ...span, relationship: "linked" as const, startTimeMs: endTimeMs - 50, endTimeMs };
+    await services.tracer.record(linked, ctx);
+    expect(mockRecordSpan).toHaveBeenCalledTimes(3);
+    await services.tracer.record({ ...linked, name: "plugin.remote.lifecycle" }, ctx);
+    expect(mockRecordSpan.mock.calls[3]?.[0]).toMatchObject({ linked: true, attributes: { "plugin.operation": "lookup" } });
+  });
+
   it("records a span with the clamped name and the allowlisted attributes", async () => {
     const services = servicesFor();
     await services.tracer.record(
@@ -332,6 +354,51 @@ describe("clampProviderSpanAttributes", () => {
 });
 
 describe("nested worker timing receipts",()=>{
+ it("keeps lease verification beneath its worker and clamps provider state", () => {
+  mockRecordSpan.mockReset();
+  const rootParent = { traceId: "0af7651916cd43dd8448eb211c80319c", spanId: "1111111111111111", traceFlags: 1 };
+  const verifyParent = { ...rootParent, spanId: "2222222222222222" };
+  mockRecordSpan.mockReturnValueOnce(rootParent).mockReturnValueOnce(verifyParent);
+  const now = Date.now();
+  recordWorkerProviderSpan({ name: "plugin.worker", startTimeMs: now - 100, endTimeMs: now, children: [
+    { name: "lease.verify", startTimeMs: now - 90, endTimeMs: now - 10, children: [
+      { name: "lease.sentinel", startTimeMs: now - 80, endTimeMs: now - 20,
+        attributes: { "paperclip.sandbox.startup.state": "archived", token: "private-token" } },
+    ] },
+  ] }, { traceparent: VALID_TRACEPARENT });
+  expect(mockRecordSpan.mock.calls[1][0]).toMatchObject({ name: "sandbox.daytona.lease.verify", parent: rootParent });
+  expect(mockRecordSpan.mock.calls[2][0]).toMatchObject({ name: "sandbox.daytona.lease.sentinel", parent: verifyParent,
+    startTimeMs: now - 80, endTimeMs: now - 20, attributes: { "paperclip.sandbox.startup.state": "archived" } });
+  expect(JSON.stringify(mockRecordSpan.mock.calls)).not.toContain("private-token");
+  expect(clampProviderSpanAttributes({ "paperclip.sandbox.startup.state": "private-state" })).toEqual({});
+  for (const state of ["starting", "stopping", "restoring", "archiving", "resizing"]) {
+    expect(clampProviderSpanAttributes({ "paperclip.sandbox.startup.state": state })).toEqual({ "paperclip.sandbox.startup.state": state });
+  }
+ });
+
+ it("admits a workspace failure span with only a closed failure reason", () => {
+  mockRecordSpan.mockReset();
+  const now = Date.now();
+  recordWorkerProviderSpan({ name: "plugin.workspace.failure", startTimeMs: now - 1, endTimeMs: now, status: { code: 2 },
+    attributes: { "plugin.failure_reason": "storage_grant_unavailable", message: "Project mount grants unavailable" } }, { traceparent: VALID_TRACEPARENT });
+  expect(mockRecordSpan.mock.calls[0][0]).toMatchObject({ name: "plugin.workspace.failure", attributes: { "plugin.failure_reason": "storage_grant_unavailable" } });
+  expect(JSON.stringify(mockRecordSpan.mock.calls)).not.toContain("mount grants");
+  expect(clampProviderSpanAttributes({ "plugin.failure_reason": "unknown" })).toEqual({ "plugin.failure_reason": "unknown" });
+  expect(clampProviderSpanAttributes({ "plugin.failure_reason": "token=private" })).toEqual({});
+  expect(clampProviderSpanAttributes({ "plugin.failure_reason": 1 })).toEqual({});
+ });
+
+ it("admits every closed lease phase and rejects dynamic phase names", () => {
+  mockRecordSpan.mockReset();
+  const names = ["lease.wait_for_teardown", "lease.lookup", "lease.refresh", "lease.channel_cleanup",
+    "lease.start", "lease.recover", "lease.wait_transition", "lease.force_stop", "lease.verify", "lease.workspace", "lease.sentinel", "lease.shell",
+    "lease.create", "lease.expiry", "lease.cleanup", "lease.private-resource-id"];
+  for (const name of names) recordWorkerProviderSpan({ name }, { traceparent: VALID_TRACEPARENT });
+  expect(mockRecordSpan.mock.calls.map(call => call[0].name)).toEqual([
+    ...names.slice(0, -1).map(name => `sandbox.daytona.${name}`), "sandbox.daytona.other",
+  ]);
+ });
+
  it("uses host-generated parents, clamps content and bounds child clocks",()=>{
   mockRecordSpan.mockReset();
   const childParent={traceId:"0af7651916cd43dd8448eb211c80319c",spanId:"1111111111111111",traceFlags:1};

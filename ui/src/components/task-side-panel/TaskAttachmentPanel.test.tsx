@@ -1,123 +1,249 @@
 // @vitest-environment jsdom
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { queryKeys } from "@/lib/queryKeys";
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { TaskAttachmentPanel, TextAttachmentPreview, readTextPreview, TEXT_PREVIEW_MAX_BYTES } from "./TaskAttachmentPanel";
-import { isTextAttachment } from "@/lib/issue-attachments";
-import { readTaskSidePanelState, taskPanelAttachmentTab, writeTaskSidePanelState } from "@/lib/task-side-panel-state";
-vi.mock("@/components/MarkdownBody", () => ({ MarkdownBody: ({ children }: { children: string }) => <article data-rendered>{children}</article> }));
+import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { IssueAttachment, WorkspaceFileContent } from "@paperclipai/shared";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { issuesApi } from "@/api/issues";
+import { FileContentViewer } from "@/components/FileViewerSheet";
+import {
+  HTML_PREVIEW_MAX_BYTES,
+  RAW_SOURCE_DISABLED_TITLE,
+  TEXT_PREVIEW_MAX_BYTES,
+} from "@/lib/text-preview";
+import { TaskAttachmentPanel, TextAttachmentPreview } from "./TaskAttachmentPanel";
+
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-afterEach(() => { window.localStorage.clear(); vi.unstubAllGlobals(); });
 
-describe("text attachment tabs", () => {
-  it("does not fetch missing or oversized attachments and offers download for oversized files", async () => {
-    const fetch = vi.fn(); vi.stubGlobal("fetch", fetch);
-    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
-    client.setQueryData(queryKeys.issues.attachments("task"), [{ id: "large", originalFilename: "large.txt", contentType: "text/plain", byteSize: TEXT_PREVIEW_MAX_BYTES + 1, contentPath: "/api/attachments/large/content" }]);
-    const host = document.createElement("div"); const root = createRoot(host);
-    await act(async () => root.render(<QueryClientProvider client={client}><TaskAttachmentPanel issueId="task" attachmentId="missing" /></QueryClientProvider>));
-    expect(host.textContent).toContain("File no longer available");
-    await act(async () => root.render(<QueryClientProvider client={client}><TaskAttachmentPanel issueId="task" attachmentId="large" /></QueryClientProvider>));
-    expect(host.textContent).toContain("too large");
-    expect(host.querySelector("a")?.textContent).toBe("Download file");
-    expect(fetch).not.toHaveBeenCalled();
-    await act(async () => root.unmount()); client.clear();
+let root: Root;
+let container: HTMLDivElement;
+let client: QueryClient;
+
+function makeAttachment(overrides: Partial<IssueAttachment> = {}): IssueAttachment {
+  return {
+    id: "att-1",
+    companyId: "company-1",
+    issueId: "issue-1",
+    issueCommentId: null,
+    assetId: "asset-1",
+    provider: "local_disk",
+    objectKey: "company-1/att-1",
+    contentType: "text/html",
+    byteSize: 1024,
+    sha256: "abc",
+    originalFilename: "viewer.html",
+    createdByAgentId: null,
+    createdByUserId: null,
+    createdAt: new Date("2026-01-01T00:00:00.000Z"),
+    updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+    contentPath: "/api/attachments/att-1/content",
+    ...overrides,
+  };
+}
+
+function makeHtmlResponse(body: string) {
+  const bytes = new TextEncoder().encode(body);
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes);
+        controller.close();
+      },
+    }),
+    { status: 200, headers: { "Content-Type": "text/html" } },
+  );
+}
+
+async function flush() {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+beforeEach(() => {
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  client.clear();
+  container.remove();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe("HTML preview size limits and raw-source guard", () => {
+  it("allows toggling to raw view for small HTML files", async () => {
+    await act(async () => {
+      root.render(
+        <TextAttachmentPreview
+          title="small.html"
+          text="<h1>Hello</h1>"
+          byteSize={14}
+          markdown={false}
+          html
+          downloadUrl="/api/attachments/att-1/content?download=1"
+        />,
+      );
+    });
+
+    expect(container.querySelector("iframe")).not.toBeNull();
+    const rawButton = container.querySelector<HTMLButtonElement>('button[aria-label="Raw"]');
+    expect(rawButton?.disabled).toBe(false);
+
+    await act(async () => {
+      rawButton?.click();
+    });
+    expect(container.querySelector("iframe")).toBeNull();
+    expect(container.querySelector("pre")?.textContent).toBe("<h1>Hello</h1>");
   });
 
-  it("classifies text without treating PDF or images as text", () => {
-    for (const [contentType, originalFilename] of [["text/plain", "notes.txt"], ["application/octet-stream", "AGENTS.md"], ["application/json", "report.json"]]) expect(isTextAttachment({ contentType, originalFilename })).toBe(true);
-    expect(isTextAttachment({ contentType: "application/pdf", originalFilename: "report.pdf" })).toBe(false);
-    expect(isTextAttachment({ contentType: "image/png", originalFilename: "fake.txt" })).toBe(false);
+  it("disables raw view and stays rendered for HTML files over 512 KiB", async () => {
+    await act(async () => {
+      root.render(
+        <TextAttachmentPreview
+          title="viewer.html"
+          text="<h1>Large HTML</h1>"
+          byteSize={4_454_710}
+          markdown={false}
+          html
+          downloadUrl="/api/attachments/att-1/content?download=1"
+        />,
+      );
+    });
+
+    expect(container.querySelector("iframe")).not.toBeNull();
+    const rawButton = container.querySelector<HTMLButtonElement>('button[aria-label="Raw"]');
+    expect(rawButton?.disabled).toBe(true);
+    expect(rawButton?.title).toBe(RAW_SOURCE_DISABLED_TITLE);
+    expect(container.querySelector("pre")).toBeNull();
   });
-  it("retains attachment tabs when workspace browsing is disabled", () => {
-    const tab = taskPanelAttachmentTab("file-1", "AGENTS.md");
-    writeTaskSidePanelState("user", "company", "task", { state: { tabs: [tab], activeTabId: tab.id }, launcherOpen: false, userInteracted: true, autoPlanHandled: false, updatedAt: 1 });
-    expect(readTaskSidePanelState("user", "company", "task", false)?.state.tabs).toEqual([tab]);
-    expect(taskPanelAttachmentTab("file-1", "Renamed.md").id).toBe(tab.id);
+
+  it("previews HTML attachments between 512 KiB and 10 MiB while keeping raw view disabled", async () => {
+    const largeHtml = `<h1>Gallery</h1><!-- ${"x".repeat(TEXT_PREVIEW_MAX_BYTES + 128)} -->`;
+    vi.spyOn(issuesApi, "listAttachments").mockResolvedValue([
+      makeAttachment({ byteSize: largeHtml.length }),
+    ]);
+    const fetchMock = vi.fn(async () => makeHtmlResponse(largeHtml));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TaskAttachmentPanel issueId="issue-1" attachmentId="att-1" />
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+    await flush();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const iframe = container.querySelector("iframe");
+    expect(iframe).not.toBeNull();
+    expect(iframe?.getAttribute("sandbox")).toBe("allow-scripts");
+    const rawButton = container.querySelector<HTMLButtonElement>('button[aria-label="Raw"]');
+    expect(rawButton?.disabled).toBe(true);
   });
-  it("switches rendered/raw Markdown and keeps a download action", async () => {
-    const host = document.createElement("div"); document.body.append(host);
-    const root = createRoot(host);
-    await act(async () => root.render(<TextAttachmentPreview title="AGENTS.md" markdown text="# Charter" downloadUrl="/api/attachments/file-1/content?download=1" />));
-    expect(host.querySelector("[data-rendered]")).not.toBeNull();
-    const raw = host.querySelector<HTMLButtonElement>('button[aria-label="Raw"]');
-    const rendered = host.querySelector<HTMLButtonElement>('button[aria-label="Rendered"]');
-    expect(raw?.querySelector("svg")).not.toBeNull();
-    expect(rendered?.querySelector("svg")).not.toBeNull();
-    expect(raw?.textContent).toBe("");
-    await act(async () => raw!.click());
-    expect(host.querySelector("pre")?.textContent).toBe("# Charter");
-    expect(host.querySelector("a")?.getAttribute("href")).toContain("download=1");
-    await act(async () => rendered!.click());
-    expect(host.querySelector("[data-rendered]")).not.toBeNull();
-    await act(async () => root.unmount()); host.remove();
+
+  it("keeps plain-text attachments capped at 512 KiB and HTML attachments capped at 10 MiB", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    vi.spyOn(issuesApi, "listAttachments").mockResolvedValue([
+      makeAttachment({
+        id: "att-text",
+        originalFilename: "notes.txt",
+        contentType: "text/plain",
+        byteSize: TEXT_PREVIEW_MAX_BYTES + 1,
+      }),
+      makeAttachment({
+        id: "att-huge-html",
+        originalFilename: "huge.html",
+        contentType: "text/html",
+        byteSize: HTML_PREVIEW_MAX_BYTES + 1,
+      }),
+    ]);
+
+    for (const attachmentId of ["att-text", "att-huge-html"]) {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <TaskAttachmentPanel issueId="issue-1" attachmentId={attachmentId} />
+          </QueryClientProvider>,
+        );
+      });
+      await flush();
+      expect(container.textContent).toContain("This file is too large or is not supported for text preview.");
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
   });
-  it("renders CSV cells safely and switches to the exact raw source beside download", async () => {
-    const host = document.createElement("div"); const root = createRoot(host);
-    const text = 'Name,Notes,Amount\n"Lee, Sam","<script>hello</script>",12\nJo,"line 1\nline 2",';
-    await act(async () => root.render(<TextAttachmentPreview title="export.csv" markdown={false} csv text={text} downloadUrl="/download" />));
-    expect(host.querySelector("table")).not.toBeNull();
-    expect(host.textContent).toContain("2 rows");
-    expect(host.querySelector("td")?.textContent).toBe("Lee, Sam");
-    expect(host.querySelector("script")).toBeNull();
-    expect(host.querySelector("header")?.lastElementChild?.getAttribute("href")).toBe("/download");
-    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Raw"]')!.click());
-    expect(host.querySelector("pre")?.textContent).toBe(text);
-    expect(host.querySelector("table")).toBeNull();
-    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Rendered"]')!.click());
-    expect(host.querySelector("table")).not.toBeNull();
-    await act(async () => root.unmount());
+
+  it("prioritizes HTML over CSV when an .html attachment has contentType text/csv", async () => {
+    const htmlWithCsvMime = `<h1>Report</h1><!-- ${"x".repeat(TEXT_PREVIEW_MAX_BYTES + 128)} -->`;
+    vi.spyOn(issuesApi, "listAttachments").mockResolvedValue([
+      makeAttachment({
+        originalFilename: "report.html",
+        contentType: "text/csv",
+        byteSize: htmlWithCsvMime.length,
+      }),
+    ]);
+    vi.stubGlobal("fetch", vi.fn(async () => makeHtmlResponse(htmlWithCsvMime)));
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TaskAttachmentPanel issueId="issue-1" attachmentId="att-1" />
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+    await flush();
+
+    expect(container.querySelector("iframe")).not.toBeNull();
+    expect(container.querySelector("table")).toBeNull();
+    expect(container.querySelector<HTMLButtonElement>('button[aria-label="Raw"]')?.disabled).toBe(true);
   });
-  it("shows plain text literally without Markdown controls", async () => {
-    const host = document.createElement("div"); const root = createRoot(host);
-    await act(async () => root.render(<TextAttachmentPreview title="notes.txt" markdown={false} text="<script>alert(1)</script>" downloadUrl="/download" />));
-    expect(host.querySelector("script")).toBeNull();
-    expect(host.querySelector("pre")?.textContent).toContain("<script>");
-    expect(host.querySelector('[aria-label="Markdown view"]')).toBeNull();
-    expect(host.querySelector('a[aria-label="Download notes.txt"] svg')).not.toBeNull();
-    await act(async () => root.unmount());
-  });
-  it("renders HTML in an opaque sandbox, switches to literal source, and keeps download beside the controls", async () => {
-    const html = '<h1>Report</h1><script>parent.document.cookie</script>';
-    const host = document.createElement("div"); const root = createRoot(host);
-    await act(async () => root.render(<TextAttachmentPreview title="report.html" markdown={false} html text={html} downloadUrl="/download" />));
-    const frame = host.querySelector("iframe");
-    expect(frame?.getAttribute("sandbox")).toBe("allow-scripts");
-    expect(frame?.getAttribute("referrerpolicy")).toBe("no-referrer");
-    expect(frame?.getAttribute("srcdoc")).toContain("Content-Security-Policy");
-    expect(host.querySelector("script")).toBeNull();
-    const toggle = host.querySelector('[aria-label="HTML view"]');
-    expect(toggle?.nextElementSibling?.getAttribute("href")).toBe("/download");
-    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Raw"]')!.click());
-    expect(host.querySelector("iframe")).toBeNull();
-    expect(host.querySelector("pre")?.textContent).toBe(html);
-    expect(host.querySelector('[aria-label="Raw"]')?.getAttribute("aria-pressed")).toBe("true");
-    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Rendered"]')!.click());
-    expect(host.querySelector("iframe")).not.toBeNull();
-    await act(async () => root.unmount());
-  });
-  it("opens HTML from an authorized attachment and resets the view for the next file", async () => {
-    const fetch = vi.fn(); vi.stubGlobal("fetch", fetch);
-    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
-    client.setQueryData(queryKeys.issues.attachments("task"), ["one", "two"].map(id => ({ id, originalFilename: `${id}.html`, contentType: "text/html", byteSize: 20, contentPath: `/api/attachments/${id}/content` })));
-    for (const id of ["one", "two"]) client.setQueryData(["task-text-attachment", "task", id], `<h1>${id}</h1>`);
-    const host = document.createElement("div"); const root = createRoot(host);
-    const panel = (id: string) => <QueryClientProvider client={client}><TaskAttachmentPanel issueId="task" attachmentId={id} /></QueryClientProvider>;
-    await act(async () => root.render(panel("one")));
-    expect(host.querySelector("iframe")?.getAttribute("title")).toBe("one.html rendered HTML");
-    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Raw"]')!.click());
-    await act(async () => root.render(panel("two")));
-    expect(host.querySelector("iframe")?.getAttribute("title")).toBe("two.html rendered HTML");
-    expect(fetch).not.toHaveBeenCalled();
-    await act(async () => root.unmount()); client.clear();
-  });
-  it("rejects HTTP errors, oversized responses and binary data", async () => {
-    await expect(readTextPreview(new Response("denied", { status: 403 }))).rejects.toThrow("403");
-    await expect(readTextPreview(new Response("x".repeat(TEXT_PREVIEW_MAX_BYTES + 1)))).rejects.toThrow("too large");
-    await expect(readTextPreview(new Response("binary\0data"))).rejects.toThrow("binary");
-    expect(await readTextPreview(new Response(""))).toBe("");
-    expect(await readTextPreview(new Response("héllo"))).toBe("héllo");
+
+  it("keeps FileContentViewer on rendered HTML when byteSize exceeds 512 KiB and announces load", async () => {
+    const onLoaded = vi.fn();
+    const content: WorkspaceFileContent = {
+      resource: {
+        kind: "file",
+        provider: "local_disk",
+        title: "viewer.html",
+        displayPath: "viewer.html",
+        workspaceLabel: "Workspace",
+        workspaceKind: "project_workspace",
+        workspaceId: "ws-1",
+        projectId: "proj-1",
+        projectName: "Project",
+        contentType: "text/html",
+        byteSize: 4_454_710,
+        previewKind: "text",
+        denialReason: null,
+        capabilities: { preview: true, download: true, listChildren: false },
+      },
+      content: {
+        encoding: "utf8",
+        data: "<h1>Large Workspace HTML</h1>",
+      },
+    };
+
+    await act(async () => {
+      root.render(
+        <FileContentViewer
+          content={content}
+          highlightedLine={null}
+          previewMode="raw"
+          onLoaded={onLoaded}
+        />,
+      );
+    });
+
+    expect(container.querySelector("iframe")).not.toBeNull();
+    expect(container.querySelector("pre")).toBeNull();
+    expect(onLoaded).toHaveBeenCalledWith("HTML preview loaded.");
   });
 });

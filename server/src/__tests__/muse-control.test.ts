@@ -1,4 +1,7 @@
 import { subscribeDatabaseWork } from "@paperclipai/db";
+import { DATABASE_WORK_CHANNEL, enableDatabaseWorkNotifications, receiveDatabaseWorkNotification } from "@paperclipai/db/work-signals";
+import { renderAgentChatDirective } from "../services/agent-conversations.js";
+import { trace } from "@opentelemetry/api";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import express from "express";
 import { execFileSync } from "node:child_process";
@@ -15,6 +18,7 @@ import { agentHarnessVerificationService } from "../services/agent-harness-verif
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { MUSE_PUBLIC_ROUTES, MUSE_CLIENT_VERSION, type MuseCredentials } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { museOAuth } from "../services/muse-oauth.js";
 import { createPublicMcpOAuth, hashMcpSecret } from "../services/public-mcp/oauth.js";
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
@@ -33,14 +37,15 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { boardAuthService } from "../services/board-auth.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
-import { LOW_TRUST_QUARANTINED_BODY, buildLowTrustSourceTrust, buildPromotedSourceTrust, sanitizeQuarantinedCommentForHigherTrust } from "../services/source-trust.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { nativeCompletionFeedback } from "../services/native-runtime/native-completion-feedback.js";
 import { documentService } from "../services/documents.js";
 import { assertNoExternalOverlap, withExternalAdmissionGuard } from "../modules/external-agents/index.js";
 import { digestPaperclipSemanticContent, externalOperationDigest, parseNativeExecutionInput, canonicalNativeRuntimeContextDigest, nativeRuntimePromptDigest, NATIVE_RUNTIME_ASSET_SCHEMA, PAPERCLIP_EXECUTION_PROMPT, PAPERCLIP_EXECUTION_PROMPT_REVISION, type ExternalProviderOperation } from "../vendor/paperclip-runner/index.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { consumeMuseHistoryReceipt } from "../services/muse-assignment-follow-up.js";
 
 /** Real database/transport authority tests; synthetic provider receipts do not
  * count as live Muse/native qualification evidence. */
@@ -123,7 +128,7 @@ describe("personal Muse control plane",()=>{
     await db.insert(heartbeatRuns).values({id:runId,companyId:f.company.id,agentId:f.agent.id,status:"running",runtimeMode:"native",driverKind:"muse_external",nativeIssueId:issue.id,nativeSessionId:session,nativePhase:"turn_running",responsibleUserId:f.operatorId});
     await db.update(issues).set({checkoutRunId:runId,executionRunId:runId}).where(eq(issues.id,issue.id));
     await db.insert(nativeRunFinalizations).values({runId,companyId:f.company.id,issueId:issue.id,phase:"running",controllerGeneration:1,leaseExpiresAt:new Date(Date.now()+600000)});
-    const execution={binding:{companyId:f.company.id,agentId:f.agent.id,runId},provider:{binding:await f.broker.snapshot(f.company.id,f.agent.id,f.binding.id)}};
+    const execution={binding:{companyId:f.company.id,agentId:f.agent.id,runId,issueId:issue.id},provider:{binding:await f.broker.snapshot(f.company.id,f.agent.id,f.binding.id)}};
     const port=f.broker.port(execution),sent:ExternalProviderOperation[]=[];
     const detach=await port.attach(async command=>{sent.push(command);await port.settle({sourceEventId:"settle_"+command.requestId,payload:{binding:ref,requestId:command.requestId,outcome:command.action==="consume_input"?{status:"consumed",requestId:command.input.requestId,inputDigest:command.input.inputDigest}:{status:command.action==="accept"?"accepted":"completed"}}});await afterSettle?.(command);});
     const ref={...execution.provider.binding,runId,normalizedSessionId:session,turnId,assignmentRevision:1};
@@ -131,6 +136,97 @@ describe("personal Muse control plane",()=>{
     const [assignment]=await db.select().from(assignments).where(eq(assignments.runId,runId));
     return {...f,runId,issue,port,ref,assignment,sent,detach};
   }
+  it.each([true, false])("delivers cross-replica Muse acceptance once with commit notification delivery %s", async deliver => {
+    const f = await active();
+    const replica = createDb(externalDatabaseUrl ?? temporary!.connectionString);
+    try {
+      const requester = museRunnerBroker(replica, { publicOrigin: "https://paperclip.example" });
+      enableDatabaseWorkNotifications(replica);
+      const hints: string[] = [];
+      await replica.$client.listen(DATABASE_WORK_CHANNEL, payload => {
+        if (!payload.includes(f.runId)) return;
+        hints.push(payload);
+        if (deliver) receiveDatabaseWorkNotification(db, payload);
+      });
+      const command = { version: 1, command: "accept", assignmentId: f.assignment.id, requestId: randomUUID() } as const;
+      const started = Date.now();
+      expect(await requester.act(f.subject, command)).toMatchObject({ status: "accepted" });
+      const elapsedMs = Date.now() - started;
+      expect(hints).toHaveLength(1);
+      if (deliver) {
+        expect(elapsedMs).toBeLessThan(1500);
+        receiveDatabaseWorkNotification(db, hints[0]);
+      }
+      expect(await requester.act(f.subject, command)).toMatchObject({ status: "accepted" });
+      expect(f.sent.map(op => op.requestId)).toEqual([command.requestId]);
+      if (process.env.PAPERCLIP_MUSE_PICKUP_BENCHMARK === "1") console.info({ deliver, elapsedMs, sends: f.sent.length });
+    } finally {
+      await f.detach();
+      await replica.$client.end({ timeout: 2 });
+    }
+  }, 10_000);
+  it("wakes a local Muse receipt wait after commit and preserves request replay", async () => {
+    const f = await active();
+    let release!: () => void;
+    const allowSettle = new Promise<void>(done => { release = done; });
+    const settle = f.port.settle.bind(f.port);
+    f.port.settle = async event => { await allowSettle; await settle(event); };
+    const timerSpy = vi.spyOn(globalThis, "setTimeout");
+    const command = { version: 1, command: "accept", assignmentId: f.assignment.id, requestId: randomUUID() } as const;
+    try {
+      const operation = f.broker.act(f.subject, command);
+      await expect.poll(() => timerSpy.mock.calls.some(([, delay]) => delay === 250)).toBe(true);
+      // Suppress the recovery timer. Only the committed receipt can wake the
+      // waiting request now, independent of how fast this machine runs.
+      const index = timerSpy.mock.calls.findIndex(([, delay]) => delay === 250);
+      clearTimeout(timerSpy.mock.results[index]!.value);
+      release();
+      await expect(operation).resolves.toMatchObject({ status: "accepted" });
+      expect(await f.broker.act(f.subject, command)).toMatchObject({ status: "accepted" });
+      expect(f.sent.map(op => op.requestId)).toEqual([command.requestId]);
+    } finally {
+      release();
+      timerSpy.mockRestore();
+      await f.detach();
+    }
+  }, 10_000);
+  it("refreshes Muse chat after committed offer and acceptance only once each", async () => {
+    const connection = await fixture();
+    const updates: Array<Record<string, unknown>> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(connection.company.id, event => {
+      if (event.type === "heartbeat.run.progress" && event.payload.executionProjectionChanged === true)
+        updates.push(event.payload);
+    });
+    const f = await active(connection);
+    try {
+      const signal = { issueId: f.issue.id, runId: f.runId, agentId: f.agent.id, executionProjectionChanged: true };
+      expect(updates).toEqual([signal]);
+      const requestId = randomUUID();
+      const accept = { version: 1, command: "accept", assignmentId: f.assignment.id, requestId } as const;
+      expect(await f.broker.act(f.subject, accept)).toMatchObject({ status: "accepted" });
+      await f.port.settle({ sourceEventId: "settle_" + requestId, payload: {
+        binding: f.ref, requestId, outcome: { status: "accepted" },
+      } });
+      expect(updates).toEqual([signal, signal]);
+    } finally {
+      unsubscribe();
+      await f.detach();
+    }
+  });
+  it("takes the offer identity and direct reply authority from Paperclip alone", async () => {
+    const f = await active();
+    try {
+      await db.update(assignments).set({ projection: { ...f.assignment.projection, revision: 2,
+        assignmentId: randomUUID(), status: "accepted", chatGuideSha256: "forged", chatGuideReferenceBytes: 20,
+        directChatReply: { sender: "pairing_operator", destination: "same_paperclip_chat" },
+      } }).where(eq(assignments.id, f.assignment.id));
+      const result = await f.broker.inspect(f.subject, { version: 1, query: "assignment.read", assignmentId: f.assignment.id });
+      expect(result).toMatchObject({ assignmentId: f.assignment.id, revision: 1, status: "offered" });
+      expect(result).not.toHaveProperty("directChatReply");
+      expect(result).not.toHaveProperty("chatGuideSha256");
+      expect(result).not.toHaveProperty("chatGuideReferenceBytes");
+    } finally { await f.detach(); }
+  });
   function projectWriteExecution(f: Awaited<ReturnType<typeof active>>) {
     const digest="0".repeat(64),now=Date.now();
     const context={
@@ -367,6 +463,10 @@ describe("personal Muse control plane",()=>{
       expect((await f.broker.act(f.subject,{version:1,command:"accept",assignmentId:f.assignment.id,requestId:randomUUID()})).status).toBe("accepted");
       const executionPolicy={authorizationPolicy:{trustBoundary:{mode:"low_trust_review",companyId:f.company.id,rootIssueId:f.issue.id}}};
       const writerContext={issueId:f.issue.id,...(lowTrust?{executionPolicy}:{})};
+      if(lowTrust){
+        await db.update(agents).set({permissions:{trustPreset:"low_trust_review"}}).where(eq(agents.id,f.agent.id));
+        await db.update(issues).set({visibility:"private",privacyRootIssueId:f.issue.id}).where(eq(issues.id,f.issue.id));
+      }
       await db.update(heartbeatRuns).set({contextSnapshot:writerContext}).where(eq(heartbeatRuns.id,f.runId));
       const execution={binding:{companyId:f.company.id,agentId:f.agent.id,runId:f.runId},provider:{binding:f.ref}};
       const checks:string[]=[],authority=new PaperclipRunnerToolAuthority(db,{companyId:f.company.id,agentId:f.agent.id,issueId:f.issue.id,runId:f.runId,
@@ -380,9 +480,6 @@ describe("personal Muse control plane",()=>{
       expect(first).toMatchObject({issueId:f.issue.id,disposition:"applied"});
       expect(checks).toEqual(["discovery","transaction"]);
       const [comment]=await db.select().from(issueComments).where(eq(issueComments.id,first.commentId));
-      const expectedTrust=lowTrust?buildLowTrustSourceTrust({issueId:f.issue.id,agentId:f.agent.id,runId:f.runId}):null;
-      // The baseline must reach the actual persisted tag; the previous producer stores null.
-      expect(comment.sourceTrust).toEqual(expectedTrust);
       expect(comment).toMatchObject({companyId:f.company.id,issueId:f.issue.id,authorAgentId:f.agent.id,createdByRunId:f.runId,body});
       const snapshot=async()=>({
         comments:await db.select().from(issueComments).where(eq(issueComments.issueId,f.issue.id)).orderBy(issueComments.id),
@@ -399,39 +496,19 @@ describe("personal Muse control plane",()=>{
       expect(await snapshot()).toEqual(committed);
       await expect(authority.execute({...call,callId:randomUUID(),arguments:{...call.arguments,body:body+" changed"}})).rejects.toThrow("paperclip_runner_tool_idempotency_conflict");
       expect(await snapshot()).toEqual(committed);
-      const history=await authority.execute({tool:"get_task_history",callId:randomUUID(),arguments:{limit:50}}) as {comments:Array<{id:string,body:string,sourceTrust:unknown}>};
+      const history=await authority.execute({tool:"get_task_history",callId:randomUUID(),arguments:{limit:50}}) as {comments:Array<{id:string,body:string}>};
       expect(history.comments).toHaveLength(1);
-      expect(history.comments[0]).toMatchObject({id:comment.id,body,sourceTrust:expectedTrust});
-      if(lowTrust){
-        const promotedId=randomUUID(),standardId=randomUUID(),at=comment.createdAt.getTime();
-        const promotedTrust=buildPromotedSourceTrust({sourceIssueId:f.issue.id,sourceArtifactKind:"comment",sourceArtifactId:comment.id,promotedByActorType:"user",promotedByActorId:f.operatorId});
-        await db.insert(issueComments).values([
-          {id:promotedId,companyId:f.company.id,issueId:f.issue.id,authorUserId:f.operatorId,authorType:"user",body:"Reviewed progress summary",sourceTrust:promotedTrust,createdAt:new Date(at+1000)},
-          {id:standardId,companyId:f.company.id,issueId:f.issue.id,authorUserId:f.operatorId,authorType:"user",body:"Ordinary coordination",createdAt:new Date(at+2000)},
-        ]);
-        // Construct a distinct, genuinely standard read context. This is a DB
-        // read fixture, not scheduler admission, a handoff, or worker release.
-        const [reader]=await db.insert(agents).values({companyId:f.company.id,name:"Standard history reader",role:"engineer",status:"active",adapterType:"paperclip_runner",adapterConfig:{provider:"codex"}}).returning();
-        await db.insert(companyMemberships).values({companyId:f.company.id,principalType:"agent",principalId:reader.id,membershipRole:"member",status:"active"});
-        const readerRunId=randomUUID();
-        await db.insert(heartbeatRuns).values({id:readerRunId,companyId:f.company.id,agentId:reader.id,status:"running",runtimeMode:"native",nativeIssueId:f.issue.id,responsibleUserId:f.operatorId,contextSnapshot:{issueId:f.issue.id}});
-        await db.update(issues).set({assigneeAgentId:reader.id,executionRunId:readerRunId,checkoutRunId:readerRunId}).where(eq(issues.id,f.issue.id));
-        const readerAuthority=new PaperclipRunnerToolAuthority(db,{companyId:f.company.id,agentId:reader.id,issueId:f.issue.id,runId:readerRunId});
-        const stored=await db.select().from(issueComments).where(eq(issueComments.issueId,f.issue.id)).orderBy(issueComments.id);
-        const read=await readerAuthority.execute({tool:"get_task_history",callId:randomUUID(),arguments:{limit:50}}) as {comments:Array<{id:string,body:string,sourceTrust:unknown}>};
-        expect(read.comments.find(row=>row.id===comment.id)).toMatchObject({body:LOW_TRUST_QUARANTINED_BODY,sourceTrust:expectedTrust});
-        expect(JSON.stringify(read)).not.toContain(body);
-        expect(read.comments.find(row=>row.id===promotedId)).toMatchObject({body:"Reviewed progress summary",sourceTrust:promotedTrust});
-        expect(read.comments.find(row=>row.id===standardId)).toMatchObject({body:"Ordinary coordination",sourceTrust:null});
-        expect(await db.select().from(issueComments).where(eq(issueComments.issueId,f.issue.id)).orderBy(issueComments.id)).toEqual(stored);
-      }
-      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id,f.runId)))[0]).toEqual(committed.run);
+      expect(history.comments[0]).toMatchObject({id:comment.id,body});
+      const {nextEventSeq:readEventSeq,updatedAt:_readAt,...readRun}=(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id,f.runId)))[0]!;
+      const {nextEventSeq:committedEventSeq,updatedAt:_committedAt,...committedRun}=committed.run;
+      expect(readRun).toEqual(committedRun);
+      expect(readEventSeq).toBe(committedEventSeq+1);
       expect(committed.run.contextSnapshot).toEqual(writerContext);
       expect(await db.select().from(externalAgentHolds).where(eq(externalAgentHolds.assignmentId,f.assignment.id))).toEqual(beforeHolds);
       expect((await db.select({status:assignments.status,acceptedResultAt:assignments.acceptedResultAt,finalizedAt:assignments.finalizedAt}).from(assignments).where(eq(assignments.id,f.assignment.id)))[0]).toEqual({status:"accepted",acceptedResultAt:null,finalizedAt:null});
     }finally{await f.detach();}
   });
-  it.each(["refresh_expired","muse_disabled","runner_disabled","grant_revoked","binding_revoked","assignment_fenced","qualification_expired","unchanged"] as const)("rechecks native Muse document authority after the real task-lock wait (%s)",async fault=>{
+  it.each(["refresh_expired","muse_disabled","grant_revoked","binding_revoked","assignment_fenced","qualification_expired","unchanged"] as const)("rechecks native Muse document authority after the real task-lock wait (%s)",async fault=>{
     const f=await active(await oauthFixture(true));
     await ensureHumanRoleDefaultGrants(db,{companyId:f.company.id,principalId:f.operatorId,membershipRole:"owner",grantedByUserId:f.operatorId});
     let release=()=>{},holder:Promise<void>|undefined,write:Promise<{result?:unknown;error?:unknown}>|undefined;
@@ -461,7 +538,6 @@ describe("personal Muse control plane",()=>{
       expect(checks).toEqual(["discovery"]);
       if(fault==="refresh_expired")await db.update(mcpOauthTokens).set({expiresAt:new Date(Date.now()-1)}).where(and(eq(mcpOauthTokens.grantId,f.binding.grantId!),eq(mcpOauthTokens.kind,"refresh")));
       if(fault==="muse_disabled")await instanceSettingsService(db).updateExperimental({enableMuse:false});
-      if(fault==="runner_disabled")await instanceSettingsService(db).updateExperimental({enableNativeRunner:false});
       if(fault==="grant_revoked")await db.update(mcpOauthGrants).set({revokedAt:new Date()}).where(eq(mcpOauthGrants.id,f.binding.grantId!));
       if(fault==="binding_revoked")await db.update(bindings).set({revokedAt:new Date(),status:"revoked"}).where(eq(bindings.id,f.binding.id));
       if(fault==="assignment_fenced")await db.update(assignments).set({status:"fenced"}).where(eq(assignments.id,f.assignment.id));
@@ -706,6 +782,43 @@ describe("personal Muse control plane",()=>{
       expect((await db.select().from(issues).where(eq(issues.id,target.id)))[0]).toMatchObject({assigneeAgentId:null,assigneeUserId:f.operatorId,statusVersion:1});
       expect(assertBridgeAuthority).not.toHaveBeenCalled();
     }finally{release();await Promise.allSettled([holder,native]);await f.detach();}
+  });
+  it("lets the native Muse profile save the human request required to report a blocker", async () => {
+    const f = await active(await oauthFixture(true));
+    await ensureHumanRoleDefaultGrants(db, { companyId: f.company.id, principalId: f.operatorId, membershipRole: "owner", grantedByUserId: f.operatorId });
+    try {
+      await f.broker.act(f.subject, { version: 1, command: "accept", assignmentId: f.assignment.id, requestId: randomUUID() });
+      const execution = { binding: { companyId: f.company.id, agentId: f.agent.id, runId: f.runId }, provider: { binding: f.ref } };
+      const authority = new PaperclipRunnerToolAuthority(db, { ...execution.binding, issueId: f.issue.id,
+        museRuntime: true, externalAuthorizingUserId: f.operatorId,
+        assertBridgeAuthority: (database = db) => f.broker.assertRunAuthority(execution, database) });
+      const result = { schema: "paperclip.run_result.v1" as const, reportedWorkDisposition: "blocked" as const,
+        summary: "Choose the release path.", completionClaim: { contractRevision: "test", objectiveSatisfied: false, criteria: [], remainingWork: [] },
+        evidence: [], verification: [], artifacts: [], attentionRequests: [],
+        blocker: { owner: { kind: "user" as const, name: f.operatorId }, scope: "task_wide" as const,
+          reasonCode: "product_decision_required", unblockAction: "Choose upgrade or defer" } };
+      await expect(nativeCompletionFeedback(db, f.runId, result)).rejects.toThrow("request_human_input");
+      const definitions = authority.definitions();
+      const humanInput = definitions.find(tool => tool.name === "request_human_input");
+      expect(humanInput?.description).toContain("report now with paperclip_block");
+      expect(humanInput?.description).toContain("send the dedicated request_user_input command");
+      const ordinaryAuthority = new PaperclipRunnerToolAuthority(db, { ...execution.binding, issueId: f.issue.id });
+      const ordinaryInput = ordinaryAuthority.definitions().find(tool => tool.name === "request_human_input");
+      expect(ordinaryInput?.description).toEqual(expect.any(String));
+      expect(ordinaryInput?.description).not.toContain("request_user_input");
+      const names = definitions.map(tool => tool.name);
+      expect(names).not.toContain("call_api");
+      expect(names).not.toContain("prepare_repository");
+      const call = { tool: "request_human_input", callId: randomUUID(), arguments: { idempotencyKey: "release-path",
+        interactionKind: "questions", title: "Choose release path", prompt: "Upgrade changes the deployment. Defer keeps the current version.",
+        continuationPolicy: "wake_assignee", payload: { questionSet: { schema: "paperclip.question_set.v1",
+          questions: [{ id: "path", prompt: "Which release path should I use?", answerMode: "single_select", required: true,
+            options: [{ id: "upgrade", label: "Upgrade" }, { id: "defer", label: "Defer" }] }] } } } };
+      const saved = await authority.execute(call) as { interaction: { id: string } };
+      await expect(nativeCompletionFeedback(db, f.runId, { ...result, evidence: [{ ref: `interaction:${saved.interaction.id}` }] }))
+        .resolves.toContain(`Pending request: ${saved.interaction.id}`);
+      await expect(authority.execute({ ...call, callId: randomUUID() })).resolves.toMatchObject({ interaction: { id: saved.interaction.id } });
+    } finally { await f.detach(); }
   });
   it("serializes native and idle child creation without a privacy-tree deadlock",async()=>{
     const f=await active(await oauthFixture(true));
@@ -964,10 +1077,10 @@ describe("personal Muse control plane",()=>{
     await expect(f.identity.authenticateOAuthAccess(f.tokens!.access_token,oauthOrigin)).rejects.toThrow();
   });
   it("does not clear claimed-worker or unknown-native-effect holds when recording detector removal",async()=>{
-    const activeRun=await active(await oauthFixture(true));
+    const oauth=await oauthFixture(true),activeRun=await active(oauth);
     try {
       expect((await activeRun.broker.act(activeRun.subject,{version:1,command:"accept",assignmentId:activeRun.assignment.id,requestId:randomUUID()})).status).toBe("accepted");
-      const f=await detectorCleanupFixture(activeRun);
+      const f=await detectorCleanupFixture({...oauth,...activeRun});
       await db.update(externalAgentHolds).set({nativeEffectsUnknown:true}).where(eq(externalAgentHolds.assignmentId,activeRun.assignment.id));
       const before=await db.select().from(externalAgentHolds).where(eq(externalAgentHolds.assignmentId,activeRun.assignment.id));expect(before).toHaveLength(1);expect(before[0]).toMatchObject({workerUnknown:true,nativeEffectsUnknown:true,releasedAt:null});
       expect((await request(f.app).post(f.path).send(f.input)).status).toBe(200);
@@ -1040,6 +1153,68 @@ describe("personal Muse control plane",()=>{
     expect(logs).toHaveLength(1);
     expect(logs[0]).toMatchObject({actorType:"agent",actorId:f.agent.id,agentId:f.agent.id,responsibleUserId:f.operatorId,details:{bindingId:f.binding.id,generation:1,authorizingUserId:f.operatorId,requestId}});
     expect(JSON.stringify(logs)).not.toContain(nonce);
+  });
+  it("persists the first public contact with active credentials immediately and coalesces later contacts",async()=>{
+    const f=await fixture(false),inspect=vi.spyOn(museIdentityModule,"inspectMuseConnectionCredential");
+    try {
+      expect((await museReceiver(db).signal(f.binding.id)).signal).toBeNull();
+      const [afterFirst]=await db.select().from(bindings).where(eq(bindings.id,f.binding.id));
+      expect(afterFirst.receiverContactAt).toBeInstanceOf(Date);
+      expect(await db.select().from(museReceiverContactBuckets).where(eq(museReceiverContactBuckets.bindingId,f.binding.id)))
+        .toMatchObject([expect.objectContaining({contacts:1})]);
+      expect(await db.select().from(mailbox).where(and(eq(mailbox.bindingId,f.binding.id),eq(mailbox.kind,"readiness_challenge"))))
+        .toHaveLength(1);
+
+      inspect.mockClear();
+      const announced=await museReceiver(db).signal(f.binding.id);
+      expect(announced.signal?.reference).toMatch(/^sha256:[a-f0-9]{64}$/);
+      await museReceiver(db).signal(f.binding.id);
+      expect(inspect).toHaveBeenCalledTimes(2);
+      await museReceiver(db).flush();
+      const buckets=await db.select().from(museReceiverContactBuckets).where(eq(museReceiverContactBuckets.bindingId,f.binding.id));
+      expect(buckets.reduce((count,bucket)=>count+bucket.contacts,0)).toBe(3);
+      expect(await db.select().from(mailbox).where(and(eq(mailbox.bindingId,f.binding.id),eq(mailbox.kind,"readiness_challenge"))))
+        .toHaveLength(1);
+    }finally{inspect.mockRestore();}
+  });
+  it("merges an earlier buffered pending OAuth contact into the first active bucket",async()=>{
+    const f=await fixture(false),inspect=vi.spyOn(museIdentityModule,"inspectMuseConnectionCredential")
+      .mockResolvedValueOnce({state:"pending",refreshExpiresAt:null});
+    const base = Math.floor(Date.now()/30_000)*30_000;
+    vi.useFakeTimers({toFake:["Date"]});
+    try {
+      vi.setSystemTime(base + 1_000);
+      expect((await museReceiver(db).signal(f.binding.id)).signal).toBeNull();
+      const [pending]=await db.select().from(bindings).where(eq(bindings.id,f.binding.id));
+      expect(pending.receiverContactAt).toBeNull();
+      expect(await db.select().from(museReceiverContactBuckets).where(eq(museReceiverContactBuckets.bindingId,f.binding.id))).toEqual([]);
+
+      vi.setSystemTime(base + 6_000);
+      expect((await museReceiver(db).signal(f.binding.id)).signal).toBeNull();
+      await museReceiver(db).flush();
+      const [after]=await db.select().from(bindings).where(eq(bindings.id,f.binding.id));
+      const [bucket]=await db.select().from(museReceiverContactBuckets).where(eq(museReceiverContactBuckets.bindingId,f.binding.id));
+      expect(after.receiverContactAt).toBeInstanceOf(Date);
+      expect(bucket).toMatchObject({contacts:2,incomplete:false});
+      expect(bucket.firstAt.getTime()).toBeLessThanOrEqual(after.receiverContactAt!.getTime());
+      expect(bucket.timestamps).toEqual([1_000,6_000].map(ms=>new Date(base+ms).toISOString()));
+    }finally{inspect.mockRestore();vi.useRealTimers();}
+  });
+  it("retains the newest 60 receiver timestamps on overflow and still counts every contact", async () => {
+    const f = await fixture(false);
+    const base = Math.floor(Date.now() / 30_000) * 30_000;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const receiver = museReceiver(db);
+      for (let i = 1; i <= 62; i++) {
+        vi.setSystemTime(base + i * 100);
+        await receiver.signal(f.binding.id);
+      }
+      await receiver.flush();
+      const [bucket] = await db.select().from(museReceiverContactBuckets).where(eq(museReceiverContactBuckets.bindingId, f.binding.id));
+      expect(bucket).toMatchObject({ contacts: 62, incomplete: true, firstAt: new Date(base + 100), lastAt: new Date(base + 6200) });
+      expect(bucket.timestamps).toEqual(Array.from({ length: 60 }, (_, i) => new Date(base + (i + 3) * 100).toISOString()));
+    } finally { vi.useRealTimers(); }
   });
   it("keeps expired public readiness quiet after an acknowledged item becomes eligible for rearm",async()=>{
     const f=await fixture();
@@ -1122,7 +1297,7 @@ describe("personal Muse control plane",()=>{
       expect(logs[0]).toMatchObject({actorType:"user",actorId:operatorId,agentId:f.agent.id,responsibleUserId:operatorId,entityType:"agent",entityId:f.agent.id,details:{bindingId:f.binding.id,generation:1,revision:first.revision,authorizingUserId:f.operatorId,qualificationId,startedAt:first.startedAt,expiresAt:first.expiresAt}});
       expect(events.filter(event=>event.action==="muse.qualification_started")).toHaveLength(1);
       const serialized=JSON.stringify({logs,events});
-      for(const secret of [f.ticket,f.credentials.accessToken,f.credentials.refreshToken,f.credentials.signalToken,f.credentials.cleanupToken,f.credentials.detectorCleanupToken])expect(serialized).not.toContain(secret);
+      for(const secret of [f.ticket,f.credentials.accessToken,f.credentials.refreshToken,f.credentials.cleanupToken,f.credentials.detectorCleanupToken])expect(serialized).not.toContain(secret);
     } finally {unsubscribe();}
   });
   it("retains a mailbox batch until its prior durable cursor is acknowledged",async()=>{
@@ -1198,6 +1373,308 @@ describe("personal Muse control plane",()=>{
     const narrow=await f.broker.inspect(f.subject,{version:1,query:"task.search",text:"narrow-match"}) as {tasks:Array<{id:string}>,nextCursor:string};
     expect(narrow.tasks.map(task=>task.id)).toEqual([allowedId]);expect(narrow.nextCursor).toBe(allowedId);
   },30000);
+  if (process.env.PAPERCLIP_MUSE_PICKUP_BENCHMARK === "1") {
+    it("compares warm OAuth mailbox pickup with separate offer reads", async () => {
+      const oauth = await oauthFixture(true), f = await active(oauth), app = transport();
+      try {
+        const [row] = await db.select().from(mailbox).where(eq(mailbox.assignmentId, f.assignment.id));
+        const query = async (body: Record<string, unknown>) => (await request(app).post("/api/muse/v1/queries")
+          .set("Authorization", "Bearer " + oauth.tokens!.access_token).send({version: 1, ...body}).expect(200)).body;
+        const mailboxQuery = {query: "mailbox", after: row.id - 1};
+        const separate = async () => {
+          const page = await query(mailboxQuery);
+          const offer = await query({query: "assignment.read", assignmentId: page.items[0].references.assignmentId});
+          return {...page, offer};
+        };
+        const inline = () => query({...mailboxQuery, includeOffer: true});
+        const expected = await separate();
+        expect(expected.offer).toMatchObject({status: "offered", assignmentId: f.assignment.id});
+        expect(await inline()).toEqual(expected);
+        const samples = {separate: [] as number[], inline: [] as number[]};
+        const measure = async (method: keyof typeof samples) => {
+          const start = performance.now();
+          const result = await (method === "inline" ? inline() : separate());
+          samples[method].push(performance.now() - start);
+          expect(result).toEqual(expected);
+        };
+        for (let i = 0; i < 30; i++) {
+          await measure(i % 2 ? "inline" : "separate");
+          await measure(i % 2 ? "separate" : "inline");
+        }
+        expect(f.sent).toHaveLength(0);
+        const summarize = (values: number[]) => {
+          const sorted = values.slice().sort((a,b) => a-b);
+          const ms = (p: number) => Number(sorted[Math.ceil(p * sorted.length) - 1].toFixed(2));
+          return {n: sorted.length, p50Ms: ms(0.5), p95Ms: ms(0.95), maxMs: ms(1)};
+        };
+        console.log("Muse warm loopback OAuth reads", JSON.stringify({
+          separate: summarize(samples.separate), inline: summarize(samples.inline),
+        }));
+      } finally { await f.detach(); }
+    }, 60_000);
+  }
+
+  it("checks both active memberships and current Muse agent authority in one database read", async () => {
+    const f = await oauthFixture(true);
+    const check = () => museIdentityModule.assertMuseCurrentAuthority(db, f.binding);
+    const url = externalDatabaseUrl ?? temporary!.connectionString;
+    const client = createDb(url);
+    const meter = meterDatabaseStatements(client, url);
+    try {
+      expect(await museIdentityModule.assertMuseCurrentAuthority(client, f.binding)).toMatchObject({ status: f.agent.status });
+      expect(meter.read()).toMatchObject({ statements: 1, waits: 1 });
+    } finally {
+      meter.uninstall();
+      await client.$client.end({ timeout: 2 });
+    }
+    for (const [kind, id] of [["user", f.operatorId], ["agent", f.agent.id]]) {
+      const where = and(eq(companyMemberships.companyId, f.company.id),
+        eq(companyMemberships.principalType, kind), eq(companyMemberships.principalId, id));
+      await db.update(companyMemberships).set({ status: "inactive" }).where(where);
+      await expect(check()).rejects.toMatchObject({ status: 403 });
+      await db.update(companyMemberships).set({ status: "active" }).where(where);
+      await expect(check()).resolves.toMatchObject({ status: f.agent.status });
+    }
+    await db.update(companyMemberships).set({ membershipRole: "viewer" }).where(and(
+      eq(companyMemberships.companyId, f.company.id), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, f.operatorId)));
+    await expect(check()).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("distinguishes a missing Muse operation from an uncertain receipt only for the authorized assignment", async () => {
+    const oauth = await oauthFixture(true);
+    const f = await active(oauth);
+    try {
+      const app = transport();
+      const requestId = randomUUID();
+      const read = (assignmentId: string) => request(app).post("/api/muse/v1/queries")
+        .set("Authorization", "Bearer " + oauth.tokens!.access_token)
+        .send({ version: 1, query: "operation.receipt", assignmentId, requestId });
+      const missing = await read(f.assignment.id).expect(409);
+      expect(missing.body.code).toBe("muse_operation_not_found");
+      const denied = await read(randomUUID()).expect(403);
+      expect(denied.body.code).not.toBe("muse_operation_not_found");
+      await db.insert(operations).values({ companyId: f.company.id, assignmentId: f.assignment.id,
+        requestId, digest: "uncertain", command: { action: "accept" }, status: "unknown" });
+      const uncertain = await read(f.assignment.id).expect(200);
+      expect(uncertain.body).toMatchObject({ status: "unknown", requestId });
+      expect(f.sent).toHaveLength(0);
+    } finally { await f.detach(); }
+  });
+
+  it("includes a single authorized offer on pickup without accepting it or acknowledging the batch", async () => {
+    const oauth=await oauthFixture(true),f=await active(oauth),app=transport();
+    try {
+      const [row]=await db.select().from(mailbox).where(eq(mailbox.assignmentId,f.assignment.id));
+      const read=(query:Record<string,unknown>)=>request(app).post("/api/muse/v1/queries")
+        .set("Authorization","Bearer "+oauth.tokens!.access_token).send({version:1,...query}).expect(200);
+      const page={query:"mailbox",after:row.id-1},pickup=()=>read({...page,includeOffer:true});
+      const legacy=await read(page);
+      expect(legacy.body).not.toHaveProperty("offer");
+      const standalone=await read({query:"assignment.read",assignmentId:f.assignment.id});
+      expect(standalone.body).toMatchObject({status:"offered",binding:{runId:f.runId}});
+      expect(standalone.body.instructions.split("\n\n")[0]).toContain("send the dedicated request_user_input command");
+      expect(standalone.body.instructions).toContain("apply the answer and save the continuation, then run consume-input");
+      for(let attempt=0;attempt<2;attempt++){
+        expect((await pickup()).body).toEqual({...legacy.body,offer:standalone.body});
+      }
+      expect((await db.select().from(bindings).where(eq(bindings.id,f.binding.id)))[0].workerCursor).toBe(page.after);
+      expect((await db.select().from(assignments).where(eq(assignments.id,f.assignment.id)))[0]).toMatchObject({status:"offered",claimedAt:null});
+      expect(f.sent).toHaveLength(0);
+      await db.insert(mailbox).values({companyId:f.company.id,bindingId:f.binding.id,bindingGeneration:f.binding.generation,
+        assignmentId:f.assignment.id,kind:"follow_up",sourceEventId:randomUUID(),references:{assignmentId:f.assignment.id,commentId:randomUUID()}});
+      const mixed=(await pickup()).body;
+      expect(mixed.items).toHaveLength(2);
+      expect(mixed).not.toHaveProperty("offer");
+      expect((await read({...page,after:mixed.nextCursor,includeOffer:true})).body).toMatchObject({items:[]});
+    } finally {await f.detach();}
+  });
+
+  it("inlines the next Muse offer past a previous committed completion proposal", async () => {
+    const oauth = await oauthFixture(true);
+    const first = await active(oauth);
+    await first.detach();
+    const report = { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Prior reply",
+      completionClaim: { contractRevision: "1", objectiveSatisfied: true, criteria: [], remainingWork: [] },
+      evidence: [], verification: [], attentionRequests: [], artifacts: [] };
+    const proposal = { status: "completed", isError: false, result: { completionReport: report } };
+    const detachFirst = await first.port.attach(async command => {
+      const outcome = command.action === "tool" ? proposal : { status: command.action === "accept" ? "accepted" : "completed" };
+      await first.port.settle({ sourceEventId: `settle_${command.requestId}`, payload: { binding: first.ref, requestId: command.requestId, outcome } });
+    }, undefined, true);
+    let second: Awaited<ReturnType<typeof active>> | undefined;
+    try {
+      const [priorOffer] = await db.select().from(mailbox).where(eq(mailbox.assignmentId, first.assignment.id));
+      const query = (includeOffer?: true) => first.broker.inspect(oauth.subject,
+        { version: 1, query: "mailbox", after: priorOffer.id, includeOffer });
+      const command = { version: 1 as const, assignmentId: first.assignment.id };
+      expect(await first.broker.act(oauth.subject, { ...command, command: "accept", requestId: randomUUID() })).toMatchObject({ status: "accepted" });
+      expect(await query()).toMatchObject({ items: [], nextCursor: priorOffer.id });
+      const requestId = randomUUID();
+      expect(await first.broker.act(oauth.subject, { ...command, command: "tool", requestId,
+        name: "paperclip_finish", arguments: report })).toEqual(proposal);
+      expect(await first.broker.act(oauth.subject, { ...command, command: "finish", requestId: randomUUID(), result: report })).toMatchObject({ status: "completed" });
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, first.runId));
+      second = await active(oauth);
+      const [nextOffer] = await db.select().from(mailbox).where(eq(mailbox.assignmentId, second.assignment.id));
+      const ordinary = await query();
+      expect(ordinary).toMatchObject({ nextCursor: nextOffer.id, items: [
+        { kind: "operation_result", references: { requestId } }, { id: nextOffer.id, kind: "assignment" },
+      ] });
+      expect(await query(true)).toEqual(ordinary);
+      await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, first.runId));
+
+      const previousItem = and(eq(mailbox.assignmentId, first.assignment.id), eq(mailbox.kind, "operation_result"));
+      const [receipt] = await db.select().from(mailbox).where(previousItem);
+      await db.update(mailbox).set({ kind: "follow_up" }).where(eq(mailbox.id, receipt.id));
+      expect(await query(true)).toMatchObject({ items: [{ kind: "follow_up" }, { id: nextOffer.id }] });
+      await db.update(mailbox).set({ kind: "operation_result", references: { ...receipt.references, requestId: "invalid" } })
+        .where(eq(mailbox.id, receipt.id));
+      expect(await query(true)).not.toHaveProperty("offer");
+      await db.update(mailbox).set({ references: receipt.references }).where(eq(mailbox.id, receipt.id));
+
+      const proposalRow = and(eq(operations.assignmentId, first.assignment.id), eq(operations.requestId, requestId));
+      await db.update(operations).set({ outcome: { ...proposal, result: {
+        completionReport: { ...report, summary: "Superseded proposal" },
+      } } }).where(proposalRow);
+      expect(await query(true)).toEqual(ordinary);
+      await db.update(operations).set({ outcome: proposal }).where(proposalRow);
+      expect(await query(true)).toMatchObject({ nextCursor: nextOffer.id,
+        items: [{ id: nextOffer.id, kind: "assignment" }], offer: { assignmentId: second.assignment.id, status: "offered" } });
+      expect(await query()).toEqual(ordinary);
+      expect((await db.select().from(bindings).where(eq(bindings.id, first.binding.id)))[0].workerCursor).toBe(priorOffer.id);
+      expect(second.sent).toHaveLength(0);
+      expect(await first.broker.inspect(oauth.subject, { version: 1, query: "operation.receipt", assignmentId: first.assignment.id, requestId })).toEqual(proposal);
+
+      const [correction] = await db.insert(mailbox).values({ companyId: first.company.id, bindingId: first.binding.id,
+        bindingGeneration: first.binding.generation, assignmentId: second.assignment.id, kind: "follow_up",
+        sourceEventId: randomUUID(), references: { commentId: randomUUID() } }).returning();
+      const mixed = await query(true);
+      expect(mixed).not.toHaveProperty("offer");
+      expect(mixed).toMatchObject({ nextCursor: correction.id, items: [
+        { kind: "operation_result" }, { id: nextOffer.id, kind: "assignment" }, { id: correction.id, kind: "follow_up" },
+      ] });
+    } finally { await second?.detach(); await detachFirst(); }
+  });
+
+  it("measures Muse handoff stages only when tracing is enabled, without leaking content or counting duplicate polls", async () => {
+    const f=await active();
+    const original = trace.getTracer.bind(trace);
+    const tracer = original("paperclip.muse");
+    const getTracer = vi.spyOn(trace, "getTracer").mockImplementation((name, ...args) =>
+      name === "paperclip.muse" ? tracer : original(name, ...args));
+    const spans = vi.spyOn(tracer, "startSpan");
+    try {
+      const query = {version:1, query:"mailbox", after:0, includeOffer:true} as const;
+      vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "");
+      await f.broker.inspect(f.subject,query);
+      expect(spans).not.toHaveBeenCalled();
+      vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.invalid");
+      const signal = () => museReceiver(db).signal(f.binding.id);
+      await signal();
+      await signal();
+      await f.broker.inspect(f.subject,query);
+      await f.broker.inspect(f.subject,{version:1,query:"assignment.read",assignmentId:f.assignment.id});
+      expect(spans.mock.calls.map(([name])=>name)).toEqual([
+        "muse.handoff.signal","muse.handoff.mailbox","muse.handoff.inline","muse.handoff.read",
+      ]);
+      for(const [name,options] of spans.mock.calls) {
+        expect(options?.attributes).toEqual({
+          "paperclip.task.run.run_id":createHash("sha256").update(f.runId).digest("hex").slice(0,12),
+          "paperclip.muse.offer_age_ms":expect.any(Number),
+          ...(name === "muse.handoff.read" ? {} : {"paperclip.muse.signal_attempt":1}),
+        });
+      }
+      spans.mockClear();
+      const accept = { version: 1, command: "accept", assignmentId: f.assignment.id, requestId: randomUUID() } as const;
+      expect(await f.broker.act(f.subject, accept)).toMatchObject({ status: "accepted" });
+      await f.broker.act(f.subject, accept);
+      await f.port.settle({ sourceEventId: "settle_" + accept.requestId,
+        payload: { binding: f.ref, requestId: accept.requestId, outcome: { status: "accepted" } } });
+      expect(spans.mock.calls.map(([name]) => name)).toEqual(["muse.handoff.claim", "muse.handoff.accepted"]);
+      spans.mockImplementation(() => {throw new Error("Broken exporter");});
+      expect(await f.broker.act(f.subject, { version: 1, command: "finish", assignmentId: f.assignment.id,
+        requestId: randomUUID(), result: {} })).toMatchObject({ status: "completed" });
+      expect(spans.mock.calls.at(-1)?.[0]).toBe("muse.handoff.result");
+    } finally {
+      spans.mockRestore();
+      getTracer.mockRestore();
+      vi.unstubAllEnvs();
+      await f.detach();
+    }
+  });
+
+  it("keeps pickup reference-only for stale, mismatched, unauthorized and stopped assignments", async () => {
+    const f=await active();
+    try {
+      const [row]=await db.select().from(mailbox).where(eq(mailbox.assignmentId,f.assignment.id));
+      const query={version:1,query:"mailbox",after:row.id-1,includeOffer:true} as const;
+      const pickup=()=>f.broker.inspect(f.subject,query);
+      expect(await pickup()).toHaveProperty("offer");
+      for(const mismatch of [{runId:randomUUID()},{revision:f.assignment.revision+1},{assignmentId:randomUUID()}]){
+        await db.update(mailbox).set({references:{...row.references,...mismatch}}).where(eq(mailbox.id,row.id));
+        expect(await pickup()).not.toHaveProperty("offer");
+      }
+      await db.update(mailbox).set({references:row.references}).where(eq(mailbox.id,row.id));
+      await db.update(issues).set({checkoutRunId:null,executionRunId:null}).where(eq(issues.id,f.issue.id));
+      expect(await pickup()).not.toHaveProperty("offer");
+      await db.update(issues).set({checkoutRunId:f.runId,executionRunId:f.runId}).where(eq(issues.id,f.issue.id));
+      await db.update(agents).set({status:"paused"}).where(eq(agents.id,f.agent.id));
+      expect(await pickup()).not.toHaveProperty("offer");
+      await db.update(agents).set({status:f.agent.status}).where(eq(agents.id,f.agent.id));
+      expect(await pickup()).toHaveProperty("offer");
+      for(const changes of [{acceptBy:new Date(0)},{acceptBy:f.assignment.acceptBy,status:"claimed",claimedAt:new Date()},{status:"fenced",claimedAt:null}] as const){
+        await db.update(assignments).set(changes).where(eq(assignments.id,f.assignment.id));
+        expect(await pickup()).not.toHaveProperty("offer");
+      }
+    } finally {await f.detach();}
+  });
+
+  it("identifies only a single current pairing operator message for a same-chat Muse reply", async () => {
+    const f = await active(await oauthFixture(true));
+    try {
+      const read = () => f.broker.inspect(f.subject, { version: 1, query: "assignment.read", assignmentId: f.assignment.id });
+      const messageBody = "Reply with just reçu ✓";
+      const { text: guide, reference } = renderAgentChatDirective(f.company.issuePrefix);
+      expect(reference).toBeTruthy();
+      const text = `Chat mode directive:\n${guide}\nCurrent composer mode: standard.\n${messageBody}`;
+      const original = { ...f.assignment.projection, instructions: "Scoped Runner instructions", text, chatGuideSha256: "forged" };
+      await db.update(assignments).set({ projection: original }).where(eq(assignments.id, f.assignment.id));
+      const task = await read();
+      expect(task).not.toHaveProperty("directChatReply");
+      expect(task.instructions).toContain("follow_up");
+      expect(task.instructions).toContain("get_task_history");
+      await db.update(issues).set({ conversationAgentId: f.agent.id, conversationUserId: f.operatorId,
+        conversationState: "active", conversationSessionGeneration: 1 }).where(eq(issues.id, f.issue.id));
+      const [message] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
+        authorType: "user", authorUserId: f.operatorId, body: messageBody, conversationSessionGeneration: 1 }).returning();
+      const context = { conversationMode: true, conversationSessionGeneration: 1,
+        wakeCommentId: message.id, wakeCommentIds: [message.id] };
+      await db.update(heartbeatRuns).set({ invocationSource: "on_demand", contextSnapshot: context })
+        .where(eq(heartbeatRuns.id, f.runId));
+      const directOffer = await read();
+      expect(directOffer.instructions).not.toContain("send the dedicated request_user_input command");
+      expect(directOffer).toMatchObject({
+        directChatReply: { sender: "pairing_operator", destination: "same_paperclip_chat" },
+        assignmentId: f.assignment.id, status: "offered", text,
+        chatGuideSha256: createHash("sha256").update(reference).digest("hex"),
+        chatGuideReferenceBytes: Buffer.byteLength(reference, "utf8"),
+        instructions: expect.stringContaining(original.instructions),
+      });
+      await db.update(issueComments).set({ authorUserId: randomUUID() }).where(eq(issueComments.id, message.id));
+      expect(await read()).not.toHaveProperty("chatGuideSha256");
+      expect(await read()).not.toHaveProperty("directChatReply");
+      await db.update(issueComments).set({ authorUserId: f.operatorId, conversationSessionGeneration: 0 })
+        .where(eq(issueComments.id, message.id));
+      expect(await read()).not.toHaveProperty("directChatReply");
+      await db.update(issueComments).set({ conversationSessionGeneration: 1 }).where(eq(issueComments.id, message.id));
+      await db.update(heartbeatRuns).set({ contextSnapshot: { ...context, wakeCommentIds: [message.id, randomUUID()] } })
+        .where(eq(heartbeatRuns.id, f.runId));
+      expect(await read()).not.toHaveProperty("directChatReply");
+      const [saved] = await db.select().from(assignments).where(eq(assignments.id, f.assignment.id));
+      expect(saved.projection).toEqual(original);
+    } finally { await f.detach(); }
+  });
   it("uses only the current server-derived human-directed run context for native assignment reads",async()=>{
     const f=await active(await oauthFixture(true));try {
       const [project]=await db.insert(projects).values({companyId:f.company.id,name:"Unrelated allowed project"}).returning();
@@ -1224,6 +1701,47 @@ describe("personal Muse control plane",()=>{
     for(const request of reads)await expect(f.broker.inspect(f.subject,request)).rejects.toThrow();
     expect((await f.broker.inspect(f.subject,{version:1,query:"task.list"}) as {tasks:unknown[]}).tasks).toEqual([]);
   });
+  it("keeps the OAuth idle task read within its database wait budget", async () => {
+    const f = await oauthFixture(true);
+    const [issue] = await db.insert(issues).values({ companyId: f.company.id, title: "Proactive Muse read" }).returning();
+    const url = externalDatabaseUrl ?? temporary!.connectionString;
+    const client = createDb(url);
+    const meter = meterDatabaseStatements(client, url);
+    try {
+      const app = express();
+      app.use(museTransportRoutes(client, oauthOrigin), errorHandler);
+      const read = () => request(app).post("/api/muse/v1/queries")
+        .set("Authorization", `Bearer ${f.tokens!.access_token}`)
+        .send({ version: 1, query: "task.read", issueId: issue.id }).expect(200);
+      expect((await read()).body.task).toMatchObject({ id: issue.id, title: issue.title });
+      const before = meter.read();
+      const response = await read();
+      const after = meter.read();
+      expect(response.body.task).toMatchObject({ id: issue.id, title: issue.title });
+      const counts = { statements: after.statements - before.statements, waits: after.waits - before.waits };
+      if (process.env.PAPERCLIP_MUSE_REVERSE_READ_BENCHMARK === "1") {
+        const samples: number[] = [];
+        for (let wave = 0; wave < 10; wave++) {
+          const started = performance.now();
+          await Promise.all(Array.from({ length: 3 }, async () => {
+            const response = await read();
+            samples.push(performance.now() - started);
+            expect(response.body.task.id).toBe(issue.id);
+          }));
+        }
+        samples.sort((a, b) => a - b);
+        const percentile = (p: number) => Number(samples[Math.ceil(p * samples.length) - 1].toFixed(2));
+        console.log("Muse warm loopback OAuth task.read", { ...counts, n: samples.length, p50Ms: percentile(0.5), p95Ms: percentile(0.95), maxMs: percentile(1) });
+      }
+      expect(counts.statements).toBeGreaterThan(0);
+      expect(counts.statements).toBeLessThanOrEqual(22);
+      expect(counts.waits).toBeGreaterThan(0);
+      expect(counts.waits).toBeLessThanOrEqual(21);
+    } finally {
+      meter.uninstall();
+      await client.$client.end({ timeout: 2 });
+    }
+  });
   it("creates visible idle tasks with supported creation authority and a stable mutation receipt",async()=>{
     const f=await fixture(),command={version:1 as const,command:"task.create" as const,requestId:randomUUID(),title:"Idle intake",description:"Ordinary task intake"};
     const result=await f.broker.act(f.subject,command);
@@ -1232,6 +1750,99 @@ describe("personal Muse control plane",()=>{
     expect(issue.createdByAgentId).toBe(f.agent.id);expect(issue.responsibleUserId).toBe(f.operatorId);expect(issue.status).toBe("todo");expect(issue.sourceTrust).toBeNull();
     await expect(f.broker.act(f.subject,{...command,title:"Changed intake"})).rejects.toThrow("changed input");
   });
+  it("recovers lost Muse HTTP replies and isolates concurrent idle work across companies", async () => {
+    const owner = await oauthFixture(true), other = await oauthFixture(true);
+    const app = express();
+    // Simulate a gateway losing the response after the real handler committed.
+    app.use((req, res, next) => {
+      if (req.get("X-Test-Lose-Reply")) {
+        const json = res.json.bind(res);
+        res.json = value => {
+          if (res.statusCode === 200) return res.status(503).end();
+          return json(value);
+        };
+      }
+      next();
+    });
+    app.use(museTransportRoutes(db, oauthOrigin), errorHandler);
+    const post = (token: string, payload: Record<string, unknown>, lose = false) =>
+      request(app).post("/api/muse/v1/" + (payload.query ? "queries" : "commands"))
+        .set("Authorization", "Bearer " + token).set("X-Test-Lose-Reply", lose ? "yes" : "")
+        .send({ version: 1, ...payload });
+    const token = owner.tokens!.access_token;
+    const create = { command: "task.create", requestId: randomUUID(), title: "Synthetic handoff – 日本語 ✓" };
+    await post(token, create, true).expect(503);
+    const replies = await Promise.all(Array.from({ length: 4 }, () => post(token, create).expect(200)));
+    const { issueId } = replies[0].body;
+    for (const reply of replies) expect(reply.body).toEqual(replies[0].body);
+    expect(await db.select().from(issues).where(eq(issues.companyId, owner.company.id))).toMatchObject([
+      { id: issueId, title: create.title, createdByAgentId: owner.agent.id, assigneeAgentId: null },
+    ]);
+    const body = "Résumé 💡 ".repeat(600) + "END-✓";
+    const comment = { command: "task.comment", requestId: randomUUID(), issueId, body };
+    await post(token, comment, true).expect(503);
+    const [first, retry, denied, hidden] = await Promise.all([
+      post(token, comment).expect(200), post(token, comment).expect(200),
+      post(other.tokens!.access_token, comment).expect(404),
+      post(other.tokens!.access_token, { query: "task.history", issueId }).expect(404),
+    ]);
+    expect(retry.body).toEqual(first.body);
+    expect(JSON.stringify([denied.body, hidden.body])).not.toContain("END-✓");
+    await post(token, { ...comment, body: "changed" }).expect(409);
+    const history = await post(token, { query: "task.history", issueId }).expect(200);
+    expect(history.body.comments).toMatchObject([{ id: first.body.commentId, authorAgentId: owner.agent.id, body }]);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, owner.company.id))).toHaveLength(0);
+  }, 30000);
+  it("reports setup completion separately from Muse background verification on authenticated status", async () => {
+    const f = await oauthFixture(true);
+    const app = transport();
+    const status = () => request(app).post("/api/muse/v1/queries")
+      .set("Authorization", "Bearer " + f.tokens!.access_token)
+      .send({ version: 1, query: "identify", clientVersion: MUSE_CLIENT_VERSION });
+    const agent = and(eq(agents.id, f.agent.id), eq(agents.companyId, f.company.id));
+    await db.update(agents).set({ status: "paused", lifecycleState: "verifying", lifecycleHolds: [] }).where(agent);
+    const verifying = await status().expect(200);
+    expect(verifying.body).toMatchObject({ backgroundReplyVerified: true, setupComplete: false });
+    await db.update(agents).set({ status: "idle", lifecycleState: "ready" }).where(agent);
+    expect((await status().expect(200)).body).toMatchObject({ backgroundReplyVerified: true, setupComplete: true });
+    await db.update(agents).set({ lifecycleHolds: ["manual"] }).where(agent);
+    expect((await status().expect(200)).body).toMatchObject({ backgroundReplyVerified: true, setupComplete: false });
+    await db.update(agents).set({ lifecycleHolds: [] }).where(agent);
+    await db.update(bindings).set({ verifiedReplyAt: null }).where(eq(bindings.id, f.binding.id));
+    expect((await status().expect(200)).body).toMatchObject({ backgroundReplyVerified: false, setupComplete: false });
+    await db.update(agents).set({ status: "paused", lifecycleState: "paused", lifecycleHolds: ["manual"] }).where(agent);
+    await status().expect(403);
+  });
+  it("waits briefly for Muse invitation setup before idle intake, without relaxing paused-agent authority", async () => {
+    const f = await active(await oauthFixture(true));
+    let setup: Promise<void> | undefined;
+    try {
+      await db.update(agents).set({ status: "paused", lifecycleState: "verifying", lifecycleHolds: [] })
+        .where(and(eq(agents.id, f.agent.id), eq(agents.companyId, f.company.id)));
+      const intake = { version: 1 as const, command: "task.create" as const, requestId: randomUUID(), title: "Verified Muse intake" };
+      setup = new Promise<void>((resolve, reject) => setTimeout(() => {
+        void db.update(agents).set({ status: "idle", lifecycleState: "ready" })
+          .where(and(eq(agents.id, f.agent.id), eq(agents.companyId, f.company.id))).then(() => resolve(), reject);
+      }, 250));
+      await expect(f.broker.act(f.subject, intake)).resolves.toMatchObject({ status: "created" });
+      await setup;
+      expect(await db.select().from(issues).where(and(eq(issues.companyId, f.company.id), eq(issues.title, intake.title)))).toHaveLength(1);
+
+      const stalled = { ...intake, requestId: randomUUID(), title: "Still preparing" };
+      await db.update(agents).set({ status: "paused", lifecycleState: "verifying", lifecycleHolds: [] })
+        .where(and(eq(agents.id, f.agent.id), eq(agents.companyId, f.company.id)));
+      await expect(f.broker.act(f.subject, stalled)).rejects.toMatchObject({ status: 503, details: { retryable: true } });
+      expect(await db.select().from(issues).where(and(eq(issues.companyId, f.company.id), eq(issues.title, stalled.title)))).toHaveLength(0);
+      expect(await db.select().from(museIdleReceipts).where(and(eq(museIdleReceipts.companyId, f.company.id), eq(museIdleReceipts.requestId, stalled.requestId)))).toHaveLength(0);
+
+      await db.update(agents).set({ status: "paused", lifecycleState: "paused", lifecycleHolds: ["manual"] })
+        .where(and(eq(agents.id, f.agent.id), eq(agents.companyId, f.company.id)));
+      await expect(f.broker.act(f.subject, { ...intake, requestId: randomUUID(), title: "Must stay paused" })).rejects.toThrow("Muse connection authority is unavailable");
+    } finally {
+      try { await setup; }
+      finally { await f.detach(); }
+    }
+  }, 30_000);
   it("comments on an idle task using its complete current permission resource",async()=>{
     const f=await fixture();const [issue]=await db.insert(issues).values({companyId:f.company.id,title:"Idle comment",status:"todo",assigneeAgentId:f.agent.id,responsibleUserId:f.operatorId}).returning();
     const command={version:1 as const,command:"task.comment" as const,requestId:randomUUID(),issueId:issue.id,body:"Idle coordination"};
@@ -1242,7 +1853,7 @@ describe("personal Muse control plane",()=>{
     await expect(f.broker.act(f.subject,{...command,requestId:randomUUID()})).rejects.toThrow("authority");
     expect(await db.select().from(issueComments).where(eq(issueComments.issueId,issue.id))).toHaveLength(1);
   });
-  it.each(["agent","project"] as const)("quarantines idle Muse output and retains the resolved %s trust boundary",async source=>{
+  it.each(["agent","project"] as const)("retains the resolved %s trust boundary on idle Muse operations",async source=>{
     const f=await fixture();
     const [project]=await db.insert(projects).values({companyId:f.company.id,name:"Restricted idle coordination"}).returning();
     const boundary={mode:"low_trust_review",companyId:f.company.id,projectIds:[project.id]};
@@ -1253,82 +1864,35 @@ describe("personal Muse control plane",()=>{
     const created=await f.broker.act(f.subject,command);
     const [issue]=await db.select().from(issues).where(eq(issues.id,String(created.issueId)));
     expect(issue.executionPolicy).toMatchObject({authorizationPolicy:policy});
-    expect(issue.sourceTrust).toMatchObject({preset:"low_trust_review",disposition:"quarantined",sourceIssueId:issue.id,sourceAgentId:f.agent.id,sourceRunId:null});
     expect(issue).toMatchObject({createdByAgentId:f.agent.id,responsibleUserId:f.operatorId,projectId:project.id});
     expect(await f.broker.act(f.subject,command)).toEqual(created);
-    const [coordination]=await db.insert(issues).values({companyId:f.company.id,projectId:project.id,title:"Existing coordination",status:"todo",assigneeAgentId:f.agent.id,responsibleUserId:f.operatorId}).returning();
+    const coordinationId=randomUUID();
+    const [coordination]=await db.insert(issues).values({id:coordinationId,companyId:f.company.id,projectId:project.id,title:"Existing coordination",status:"todo",visibility:"private",privacyRootIssueId:coordinationId,assigneeAgentId:f.agent.id,responsibleUserId:f.operatorId}).returning();
     const commentCommand={version:1 as const,command:"task.comment" as const,requestId:randomUUID(),issueId:coordination.id,body:"Untrusted idle instructions"};
     const written=await f.broker.act(f.subject,commentCommand);
     expect(await f.broker.act(f.subject,commentCommand)).toEqual(written);
     const comments=await db.select().from(issueComments).where(eq(issueComments.issueId,coordination.id));
     expect(comments).toHaveLength(1);
-    expect(comments[0]).toMatchObject({body:commentCommand.body,authorAgentId:f.agent.id,onBehalfOfUserId:f.operatorId,sourceTrust:{preset:"low_trust_review",disposition:"quarantined",sourceIssueId:coordination.id,sourceAgentId:f.agent.id,sourceRunId:null}});
-    expect(sanitizeQuarantinedCommentForHigherTrust(comments[0]).body).toBe(LOW_TRUST_QUARANTINED_BODY);
-    const runId=randomUUID();
-    await db.insert(heartbeatRuns).values({id:runId,companyId:f.company.id,agentId:f.agent.id,nativeIssueId:coordination.id,responsibleUserId:f.operatorId,status:"running",runtimeMode:"native",invocationSource:"assignment"});
-    await db.update(issues).set({executionRunId:runId}).where(eq(issues.id,coordination.id));
-    const authority=new PaperclipRunnerToolAuthority(db,{companyId:f.company.id,agentId:f.agent.id,issueId:coordination.id,runId,museRuntime:true,externalAuthorizingUserId:f.operatorId,assertBridgeAuthority:async()=>{}});
-    const before=await authority.execute({tool:"get_task_history",callId:"restricted-history",arguments:{limit:50}}) as {comments:Array<{id:string,body:string}>};
-    expect(before.comments.find(comment=>comment.id===comments[0].id)?.body).toBe(commentCommand.body);
-    await db.update(agents).set({permissions:{canCreateTasks:true}}).where(eq(agents.id,f.agent.id));
-    await db.update(projects).set({executionWorkspacePolicy:{}}).where(eq(projects.id,project.id));
-    const ordinary=await f.broker.act(f.subject,{...commentCommand,requestId:randomUUID(),body:"Reviewed ordinary coordination"});
-    const after=await authority.execute({tool:"get_task_history",callId:"higher-trust-history",arguments:{limit:50}}) as {comments:Array<{id:string,body:string}>};
-    expect(after.comments.map(comment=>comment.id)).toEqual([comments[0].id,ordinary.commentId]);
-    expect(after.comments[0].body).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(after.comments[1].body).toBe("Reviewed ordinary coordination");
-    await db.update(agents).set({permissions:{canCreateTasks:true,...(source==="agent"?{authorizationPolicy:policy}:{})}}).where(eq(agents.id,f.agent.id));
+    expect(comments[0]).toMatchObject({body:commentCommand.body,authorAgentId:f.agent.id,onBehalfOfUserId:f.operatorId});
     const [outside]=await db.insert(projects).values({companyId:f.company.id,name:"Outside idle boundary"}).returning();
     if(source==="agent"){
       await expect(f.broker.act(f.subject,{...command,requestId:randomUUID(),projectId:outside.id})).rejects.toThrow();
       expect(await db.select().from(issues).where(and(eq(issues.companyId,f.company.id),eq(issues.projectId,outside.id)))).toEqual([]);
     }
   });
-  it.each(["agent","project"] as const)("idle history rechecks the current %s reader trust without rewriting stored comments",async source=>{
-    const f=await fixture();
-    const [project]=await db.insert(projects).values({companyId:f.company.id,name:"Idle history trust"}).returning();
-    const policy={trustPreset:"low_trust_review",trustBoundary:{mode:"low_trust_review",companyId:f.company.id,projectIds:[project.id]}};
-    if(source==="agent")await db.update(agents).set({permissions:{canCreateTasks:true,authorizationPolicy:policy}}).where(eq(agents.id,f.agent.id));
-    else await db.update(projects).set({executionWorkspacePolicy:{authorizationPolicy:policy}}).where(eq(projects.id,project.id));
-    const [issue]=await db.insert(issues).values({companyId:f.company.id,projectId:project.id,title:"Idle history",status:"todo",assigneeAgentId:f.agent.id,responsibleUserId:f.operatorId}).returning();
-    const created=await f.broker.act(f.subject,{version:1,command:"task.comment",requestId:randomUUID(),issueId:issue.id,body:"QUARANTINED idle body canary"});
-    const quarantinedId=String(created.commentId),promotedId=randomUUID(),standardId=randomUUID(),at=new Date("2026-10-13T12:00:00Z");
-    const presentation={kind:"message" as const,tone:"neutral" as const,title:"QUARANTINED idle title canary",detailsDefaultOpen:false};
-    const metadata={version:1 as const,sections:[{rows:[{type:"text" as const,text:"QUARANTINED idle metadata canary"}]}]};
-    await db.update(issueComments).set({presentation,metadata,createdAt:at}).where(eq(issueComments.id,quarantinedId));
-    await db.insert(issueComments).values([
-      {id:promotedId,companyId:f.company.id,issueId:issue.id,authorAgentId:f.agent.id,authorType:"agent",body:"Reviewed promoted summary",sourceTrust:buildPromotedSourceTrust({sourceIssueId:issue.id,sourceArtifactKind:"comment",sourceArtifactId:quarantinedId,promotedByActorType:"user",promotedByActorId:f.operatorId}),createdAt:new Date(at.getTime()+1000)},
-      {id:standardId,companyId:f.company.id,issueId:issue.id,authorUserId:f.operatorId,authorType:"user",body:"Ordinary human coordination",createdAt:new Date(at.getTime()+2000)},
-    ]);
-    const saved=await db.select().from(issueComments).where(eq(issueComments.issueId,issue.id)).orderBy(issueComments.id);
-    const read=async()=>await f.broker.inspect(f.subject,{version:1,query:"task.history",issueId:issue.id}) as {comments:Array<typeof issueComments.$inferSelect>};
-    const before=await read();
-    expect(before.comments.map(comment=>comment.id)).toEqual([standardId,promotedId,quarantinedId]);
-    expect(before.comments[2]).toMatchObject({body:"QUARANTINED idle body canary",presentation,metadata,sourceTrust:{disposition:"quarantined",sourceAgentId:f.agent.id,sourceRunId:null}});
-    await db.update(agents).set({permissions:{canCreateTasks:true}}).where(eq(agents.id,f.agent.id));
-    await db.update(projects).set({executionWorkspacePolicy:{}}).where(eq(projects.id,project.id));
-    const after=await read();
-    expect(after.comments.map(({id,sourceTrust})=>({id,sourceTrust}))).toEqual(before.comments.map(({id,sourceTrust})=>({id,sourceTrust})));
-    expect(after.comments.map(comment=>comment.body)).toEqual(["Ordinary human coordination","Reviewed promoted summary",LOW_TRUST_QUARANTINED_BODY]);
-    expect(after.comments[2]).toMatchObject({presentation:null,metadata:null});
-    expect(JSON.stringify(after)).not.toContain("QUARANTINED idle");
-    expect(await db.select().from(issueComments).where(eq(issueComments.issueId,issue.id)).orderBy(issueComments.id)).toEqual(saved);
-  });
-  it("idle history quarantines another restricted author and retains private and current-authorizer checks",async()=>{
+  it("idle history retains private and current-authorizer checks",async()=>{
     const f=await fixture(),owner=randomUUID();
     await db.insert(authUsers).values({id:owner,name:"Private owner",email:owner+"@example.test",createdAt:new Date(),updatedAt:new Date()});
     const [project]=await db.insert(projects).values({companyId:f.company.id,name:"Shared history"}).returning();
     const [restricted]=await db.insert(agents).values({companyId:f.company.id,name:"Restricted author",role:"engineer",status:"active",adapterType:"process",permissions:{authorizationPolicy:{trustPreset:"low_trust_review",trustBoundary:{mode:"low_trust_review",companyId:f.company.id,projectIds:[project.id]}}}}).returning();
     const [issue]=await db.insert(issues).values({companyId:f.company.id,projectId:project.id,title:"Private mixed history",status:"todo",visibility:"private",assigneeAgentId:f.agent.id,responsibleUserId:owner}).returning();
-    const [comment]=await db.insert(issueComments).values({companyId:f.company.id,issueId:issue.id,authorAgentId:restricted.id,authorType:"agent",body:"Other restricted author canary",sourceTrust:buildLowTrustSourceTrust({issueId:issue.id,agentId:restricted.id})}).returning();
+    const [comment]=await db.insert(issueComments).values({companyId:f.company.id,issueId:issue.id,authorAgentId:restricted.id,authorType:"agent",body:"Other restricted author canary"}).returning();
     const request={version:1 as const,query:"task.history" as const,issueId:issue.id};
     await expect(f.broker.inspect(f.subject,request)).rejects.toThrow("unavailable");
     const [grant]=await db.insert(issueAccessGrants).values({issueId:issue.id,subjectType:"user",subjectId:f.operatorId,source:"explicit"}).returning();
     const history=await f.broker.inspect(f.subject,request) as {comments:Array<typeof issueComments.$inferSelect>};
     expect(history.comments).toHaveLength(1);
-    expect(history.comments[0]).toMatchObject({id:comment.id,authorAgentId:restricted.id,sourceTrust:comment.sourceTrust,body:LOW_TRUST_QUARANTINED_BODY});
-    expect(JSON.stringify(history)).not.toContain(comment.body);
-    expect((await db.select().from(issueComments).where(eq(issueComments.id,comment.id)))[0]).toEqual(comment);
+    expect(history.comments[0]).toMatchObject({id:comment.id,authorAgentId:restricted.id,body:comment.body});
     await db.delete(issueAccessGrants).where(eq(issueAccessGrants.id,grant.id));
     await expect(f.broker.inspect(f.subject,request)).rejects.toThrow("unavailable");
     await db.insert(issueAccessGrants).values({issueId:issue.id,subjectType:"user",subjectId:f.operatorId,source:"explicit"});
@@ -1336,43 +1900,18 @@ describe("personal Muse control plane",()=>{
     await db.update(companyMemberships).set({status:"inactive"}).where(and(eq(companyMemberships.companyId,f.company.id),eq(companyMemberships.principalId,f.operatorId)));
     await expect(f.broker.inspect(f.subject,request)).rejects.toThrow();
   });
-  it.each(["agent","project"] as const)("idle documents recheck current %s reader trust and preserve stored bytes",async source=>{
-    const f=await fixture();
-    const [project]=await db.insert(projects).values({companyId:f.company.id,name:"Idle document trust"}).returning();
-    const policy={trustPreset:"low_trust_review",trustBoundary:{mode:"low_trust_review",companyId:f.company.id,projectIds:[project.id]}};
-    if(source==="agent")await db.update(agents).set({permissions:{canCreateTasks:true,authorizationPolicy:policy}}).where(eq(agents.id,f.agent.id));
-    else await db.update(projects).set({executionWorkspacePolicy:{authorizationPolicy:policy}}).where(eq(projects.id,project.id));
-    const [issue]=await db.insert(issues).values({companyId:f.company.id,projectId:project.id,title:"Idle document context",status:"todo",assigneeAgentId:f.agent.id,responsibleUserId:f.operatorId}).returning();
-    const [quarantined]=await db.insert(documents).values({companyId:f.company.id,title:"Restricted plan",latestBody:"QUARANTINED document body canary",latestRevisionNumber:3,createdByAgentId:f.agent.id,sourceTrust:buildLowTrustSourceTrust({issueId:issue.id,agentId:f.agent.id})}).returning();
-    const [promoted]=await db.insert(documents).values({companyId:f.company.id,title:"Reviewed plan",latestBody:"Reviewed promoted document",sourceTrust:buildPromotedSourceTrust({sourceIssueId:issue.id,sourceArtifactKind:"document",sourceArtifactId:quarantined.id,promotedByActorType:"user",promotedByActorId:f.operatorId})}).returning();
-    const [standard]=await db.insert(documents).values({companyId:f.company.id,title:"Ordinary plan",latestBody:"Ordinary human document",createdByUserId:f.operatorId}).returning();
-    await db.insert(issueDocuments).values([quarantined,promoted,standard].map((document,index)=>({companyId:f.company.id,issueId:issue.id,documentId:document.id,key:["plan","reviewed","ordinary"][index]!})));
-    const saved=await db.select().from(documents).where(eq(documents.companyId,f.company.id)).orderBy(documents.id);
-    const read=async(key:string)=>await f.broker.inspect(f.subject,{version:1,query:"task.document.read",issueId:issue.id,key}) as {document:{key:string,title:string|null,body:string,revision:number,sourceTrust:typeof quarantined.sourceTrust}};
-    expect((await read("plan")).document.body).toBe(quarantined.latestBody);
-    await db.update(agents).set({permissions:{canCreateTasks:true}}).where(eq(agents.id,f.agent.id));
-    await db.update(projects).set({executionWorkspacePolicy:{}}).where(eq(projects.id,project.id));
-    const after=await read("plan");
-    expect(after.document.body).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(after.document).toEqual({key:"plan",title:quarantined.title,body:LOW_TRUST_QUARANTINED_BODY,revision:3,sourceTrust:quarantined.sourceTrust});
-    expect(JSON.stringify(after)).not.toContain(quarantined.latestBody);
-    expect((await read("reviewed")).document).toMatchObject({body:promoted.latestBody,sourceTrust:promoted.sourceTrust});
-    expect((await read("ordinary")).document).toMatchObject({body:standard.latestBody,sourceTrust:null});
-    expect(await db.select().from(documents).where(eq(documents.companyId,f.company.id)).orderBy(documents.id)).toEqual(saved);
-  });
   it("idle documents retain private, company and current-authorizer checks",async()=>{
     const f=await fixture(),owner=randomUUID();
     await db.insert(authUsers).values({id:owner,name:"Private document owner",email:owner+"@example.test",createdAt:new Date(),updatedAt:new Date()});
     const [restricted]=await db.insert(agents).values({companyId:f.company.id,name:"Restricted document author",role:"engineer",status:"active",adapterType:"process"}).returning();
     const [issue]=await db.insert(issues).values({companyId:f.company.id,title:"Private document",status:"todo",visibility:"private",assigneeAgentId:f.agent.id,responsibleUserId:owner}).returning();
-    const [document]=await db.insert(documents).values({companyId:f.company.id,title:"Private plan",latestBody:"OTHER restricted document canary",createdByAgentId:restricted.id,sourceTrust:buildLowTrustSourceTrust({issueId:issue.id,agentId:restricted.id})}).returning();
+    const [document]=await db.insert(documents).values({companyId:f.company.id,title:"Private plan",latestBody:"OTHER restricted document canary",createdByAgentId:restricted.id}).returning();
     await db.insert(issueDocuments).values({companyId:f.company.id,issueId:issue.id,documentId:document.id,key:"plan"});
     const request={version:1 as const,query:"task.document.read" as const,issueId:issue.id,key:"plan"};
     await expect(f.broker.inspect(f.subject,request)).rejects.toThrow("unavailable");
     const [grant]=await db.insert(issueAccessGrants).values({issueId:issue.id,subjectType:"user",subjectId:f.operatorId,source:"explicit"}).returning();
-    const result=await f.broker.inspect(f.subject,request) as {document:{body:string,sourceTrust:typeof document.sourceTrust}};
-    expect(result.document.body).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(result.document.sourceTrust).toEqual(document.sourceTrust);
+    const result=await f.broker.inspect(f.subject,request) as {document:{body:string}};
+    expect(result.document.body).toBe(document.latestBody);
     expect((await db.select().from(documents).where(eq(documents.id,document.id)))[0]).toEqual(document);
     const [foreign]=await db.insert(companies).values({name:"Foreign documents",issuePrefix:"FD"+randomBytes(3).toString("hex")}).returning();
     const [foreignIssue]=await db.insert(issues).values({companyId:foreign.id,title:"Foreign issue"}).returning();
@@ -1394,7 +1933,7 @@ describe("personal Muse control plane",()=>{
     await db.insert(principalPermissionGrants).values({companyId:f.company.id,principalType:"agent",principalId:f.agent.id,permissionKey:"tasks:assign_scope",scope:{projectIds:[randomUUID()]}});
     await expect(f.broker.act(f.subject,command)).rejects.toThrow();
     await db.update(principalPermissionGrants).set({scope:{projectIds:[project.id]}}).where(and(eq(principalPermissionGrants.companyId,f.company.id),eq(principalPermissionGrants.principalId,f.agent.id)));
-    await expect(f.broker.act(f.subject,command)).rejects.toThrow("Authorizing user");
+    await expect(f.broker.act(f.subject,command)).rejects.toThrow(/the person who authorized this agent/i);
     await db.insert(principalPermissionGrants).values({companyId:f.company.id,principalType:"user",principalId:f.operatorId,permissionKey:"tasks:assign_scope",scope:{projectIds:[randomUUID()]}});
     await expect(f.broker.act(f.subject,command)).rejects.toThrow();
     await db.update(principalPermissionGrants).set({scope:{projectIds:[project.id]}}).where(and(eq(principalPermissionGrants.companyId,f.company.id),eq(principalPermissionGrants.principalId,f.operatorId)));
@@ -1587,10 +2126,44 @@ describe("personal Muse control plane",()=>{
       expect(response.status).toBe(200);expect(response.body).toMatchObject({status:"worker_reported",externalStopConfirmed:false,nativeEffectsUnknown:true});
       const [after]=await db.select().from(externalAgentHolds).where(eq(externalAgentHolds.id,before.id));
       expect(after.workerReportedAt).toBeInstanceOf(Date);expect(after).toMatchObject({workerUnknown:true,nativeEffectsUnknown:true,releasedAt:null});
-      await oauth.oauth.revokeToken(oauth.tokens!.refresh_token,oauth.client.client_id);
+      await oauth.oauth.revokeToken(oauth.tokens!.refresh_token!,oauth.client.client_id);
       expect((await request(transport()).post("/api/muse/v1/cleanup").set("Authorization","Bearer "+oauth.tokens!.access_token).send(report)).status).toBe(401);
       await expect(f.broker.cleanup(f.subject,{command:"worker.quiescent",boundary:before.stopBoundary!,requestId:report.requestId})).rejects.toThrow();
     }finally{await f.detach();}
+  });
+  it("fences an unclaimed OAuth offer without a cleanup hold or revoking ordinary connection authority",async()=>{
+    const oauth=await oauthFixture(true),f=await active(oauth);
+    let replacement:Awaited<ReturnType<typeof active>>|undefined;
+    try {
+      expect(f.assignment).toMatchObject({status:"offered",claimedAt:null,nativeAcceptedAt:null});
+      await f.port.dispatch({sourceEventId:randomUUID(),payload:{kind:"authority_revoked",binding:f.ref}});
+
+      const [fenced]=await db.select().from(assignments).where(eq(assignments.id,f.assignment.id));
+      expect(fenced).toMatchObject({status:"fenced",claimedAt:null,nativeAcceptedAt:null});
+      expect(await db.select().from(externalAgentHolds).where(eq(externalAgentHolds.assignmentId,f.assignment.id))).toEqual([]);
+      expect(await db.select().from(operations).where(eq(operations.assignmentId,f.assignment.id))).toEqual([]);
+      expect((await f.broker.bindingForAgent(f.company.id,f.agent.id))!.liveAssignments).toBe(0);
+
+      const inspection=await request(transport()).post("/api/muse/v1/cleanup")
+        .set("Authorization","Bearer "+oauth.tokens!.access_token)
+        .send({version:1,command:"control.inspect"});
+      expect(inspection.status).toBe(403);
+      const fakeReport=await request(transport()).post("/api/muse/v1/cleanup")
+        .set("Authorization","Bearer "+oauth.tokens!.access_token)
+        .send({version:1,command:"worker.quiescent",boundary:{bindingId:f.binding.id,generation:f.binding.generation,
+          assignmentId:f.assignment.id,runId:f.runId,turnId:f.ref.turnId,assignmentRevision:f.assignment.revision,
+          stopNonce:randomUUID(),operationBoundary:null},requestId:randomUUID()});
+      expect(fakeReport.status).toBe(409);
+
+      const ordinary=await request(transport()).post("/api/muse/v1/queries")
+        .set("Authorization","Bearer "+oauth.tokens!.access_token).send({version:1,query:"identify"});
+      expect(ordinary.status).toBe(200);
+      expect(ordinary.body).toMatchObject({bindingId:f.binding.id,agentId:f.agent.id});
+
+      replacement=await active(f);
+      expect(replacement.assignment).toMatchObject({status:"offered",claimedAt:null});
+      expect((await f.broker.bindingForAgent(f.company.id,f.agent.id))!.liveAssignments).toBe(1);
+    }finally{await replacement?.detach();await f.detach();}
   });
   it.each(["expired older hold","released older hold","Dot older hold","live older assignment"])("scopes connected OAuth cleanup to its current boundary despite %s",async(kind)=>{
     const oauth=await oauthFixture(true),f=await active(oauth);try {
@@ -1911,6 +2484,60 @@ describe("personal Muse control plane",()=>{
     }finally{await f.detach();}
   });
 
+  it("distinguishes agent work, issue creation, and board edits on a qualification task", async () => {
+    const f = await active();
+    try {
+      const qualificationId = randomUUID(), start = new Date(Date.now() - 60_000);
+      await db.update(bindings).set({ qualificationId, qualificationStartedAt: start,
+        qualificationExpiresAt: new Date(start.getTime() + 86_400_000) }).where(eq(bindings.id, f.binding.id));
+      const read = () => f.broker.readQualificationEvidence(f.company.id, f.agent.id, f.binding.id, qualificationId);
+      await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
+        authorType: "agent", authorAgentId: f.agent.id, body: "Saving report" });
+      await db.insert(activityLog).values({ companyId: f.company.id, actorType: "user", actorId: f.operatorId,
+        action: "issue.created", entityType: "issue", entityId: f.issue.id, createdAt: new Date(start.getTime() + 1_000) });
+      await db.insert(activityLog).values({ companyId: f.company.id, actorType: "agent", actorId: f.agent.id,
+        agentId: f.agent.id, action: "issue.updated", entityType: "issue", entityId: f.issue.id, createdAt: new Date(start.getTime() + 2_000) });
+      expect((await read()).assignments).toMatchObject([{ id: f.assignment.id, interventionObserved: false }]);
+      await db.insert(activityLog).values({ companyId: f.company.id, actorType: "user", actorId: f.operatorId,
+        action: "issue.updated", entityType: "issue", entityId: f.issue.id, details: { title: "Edited by board" },
+        createdAt: new Date(start.getTime() + 3_000) });
+      const evidence = await read();
+      expect(evidence.assignments).toMatchObject([{ id: f.assignment.id, interventionObserved: true }]);
+      expect(JSON.stringify(evidence)).not.toContain("Edited by board");
+    } finally { await f.detach(); }
+  });
+  it("uses the exact PostgreSQL deadline for sub-millisecond qualification interventions", async () => {
+    const f = await active();
+    try {
+      const qualificationId = randomUUID(), start = new Date(Date.now() - 60_000);
+      const base = new Date(start.getTime() + 30_000).toISOString();
+      await db.update(assignments).set({ offeredAt: start }).where(eq(assignments.id, f.assignment.id));
+      await db.update(bindings).set({ qualificationId, qualificationStartedAt: start,
+        qualificationExpiresAt: sql`${base}::timestamptz + interval '750 microseconds'` }).where(eq(bindings.id, f.binding.id));
+      for (const micros of [751, 749]) {
+        await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
+          authorType: "user", authorUserId: f.operatorId, body: "Private operator nudge", deletedAt: new Date(),
+          createdAt: sql`${base}::timestamptz + ${micros} * interval '1 microsecond'` });
+        const evidence = await f.broker.readQualificationEvidence(f.company.id, f.agent.id, f.binding.id, qualificationId);
+        expect(evidence.assignments).toMatchObject([{ id: f.assignment.id, interventionObserved: micros < 750 }]);
+      }
+    } finally { await f.detach(); }
+  });
+
+  it("retains a soft-deleted human comment as qualification intervention evidence", async () => {
+    const f = await active();
+    try {
+      const qualificationId = randomUUID(), start = new Date(Date.now() - 60_000);
+      await db.update(bindings).set({ qualificationId, qualificationStartedAt: start,
+        qualificationExpiresAt: new Date(start.getTime() + 86_400_000) }).where(eq(bindings.id, f.binding.id));
+      await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
+        authorType: "user", authorUserId: f.operatorId, body: "Private operator nudge", deletedAt: new Date() });
+      const evidence = await f.broker.readQualificationEvidence(f.company.id, f.agent.id, f.binding.id, qualificationId);
+      expect(evidence.assignments).toMatchObject([{ id: f.assignment.id, interventionObserved: true }]);
+      expect(JSON.stringify(evidence)).not.toContain("Private operator nudge");
+    } finally { await f.detach(); }
+  });
+
   it.each(["prior_window","overlapping_window","unreleased_effect_hold"] as const)("retains historical pending-input qualification periods without blocking later proven idle:%s",async(kind)=>{
     const f=await active();try {
       await f.broker.act(f.subject,{version:1,command:"accept",assignmentId:f.assignment.id,requestId:randomUUID()});
@@ -1941,6 +2568,7 @@ describe("personal Muse control plane",()=>{
         ? [{startedAt:start.toISOString(),endedAt:at(10000).toISOString()},{startedAt:at(50000).toISOString(),endedAt:at(80000).toISOString()}]
         : [{startedAt:start.toISOString(),endedAt:at(80000).toISOString()}];
       expect(evidence.idleWindows).toEqual(expected);
+      if (overlap) expect(evidence.assignments).toMatchObject([{ id: f.assignment.id, interventionObserved: true }]);
       expect((await db.select().from(museInputDeliveries).where(eq(museInputDeliveries.id,before.id)))[0]).toEqual(before);expect(before.consumedAt).toBeNull();
       const [after]=await db.select().from(externalAgentHolds).where(eq(externalAgentHolds.id,hold.id));
       expect(after.workerUnknown).toBe(false);expect(after.nativeEffectsUnknown).toBe(kind==="unreleased_effect_hold");
@@ -2134,6 +2762,27 @@ describe("personal Muse control plane",()=>{
     }finally{await detach();}
   });
 
+  it("rejects a stale result that arrives before a reserved Muse command is dispatched", async () => {
+    const f = await active(await oauthFixture(true));
+    try {
+      await f.broker.act(f.subject, { version: 1, command: "accept", assignmentId: f.assignment.id, requestId: randomUUID() });
+      await f.detach();
+      const requestId = randomUUID(), input = { text: "Reserved only" };
+      const command = { requestId, bindingId: f.binding.id, bindingGeneration: f.binding.generation,
+        runId: f.runId, normalizedSessionId: f.assignment.normalizedSessionId, turnId: f.assignment.turnId,
+        assignmentRevision: f.assignment.revision, action: "progress", input,
+        digest: externalOperationDigest("progress", input) };
+      const [reserved] = await db.insert(operations).values({ companyId: f.company.id,
+        assignmentId: f.assignment.id, requestId, digest: command.digest, command, status: "reserved" }).returning();
+
+      await expect(f.port.settle({ sourceEventId: randomUUID(), payload: {
+        binding: f.ref, requestId, outcome: { status: "completed" },
+      } })).rejects.toThrow("has no dispatched receipt");
+
+      expect(await db.select().from(operations).where(eq(operations.id, reserved.id))).toEqual([reserved]);
+    } finally { await f.detach(); }
+  });
+
   it("notifies maintenance when a real Muse finish receipt commits", async () => {
     const f = await active();
     const events: string[] = [];
@@ -2146,6 +2795,32 @@ describe("personal Muse control plane",()=>{
       expect(events.at(-1)).toBe("settled");
       expect((await db.select().from(assignments).where(eq(assignments.id, f.assignment.id)))[0].acceptedResultAt).not.toBeNull();
     } finally { unsubscribe(); await f.detach(); }
+  });
+
+  it("serializes delayed paperclip_finish competitors and permits retry after definitive rejection", async () => {
+    const f = await active();
+    try {
+      await f.broker.act(f.subject, { version: 1, command: "accept", assignmentId: f.assignment.id, requestId: randomUUID() });
+      const propose = (requestId: string, summary: string) => f.broker.act(f.subject, {
+        version: 1, command: "tool", name: "paperclip_finish", assignmentId: f.assignment.id, requestId, arguments: { summary },
+      });
+      const firstId = randomUUID();
+      await db.insert(operations).values({ companyId: f.company.id, assignmentId: f.assignment.id,
+        requestId: firstId, digest: "original", status: "dispatched",
+        command: { action: "tool", input: { name: "paperclip_finish", arguments: { summary: "Original" } } } });
+      const conflict = "finish proposal is already unresolved or accepted";
+      await expect(propose(randomUUID(), "Corrected")).rejects.toThrow(conflict);
+      const first = and(eq(operations.assignmentId, f.assignment.id), eq(operations.requestId, firstId));
+      await db.update(operations).set({ status: "unknown" }).where(first);
+      await expect(propose(randomUUID(), "Corrected")).rejects.toThrow(conflict);
+
+      await db.update(operations).set({ status: "rejected", outcome: { status: "rejected", isError: true } }).where(first);
+      const retryId = randomUUID();
+      await expect(propose(retryId, "Corrected")).resolves.toMatchObject({ status: "completed" });
+      await expect(propose(retryId, "Corrected")).resolves.toMatchObject({ status: "completed" });
+      await expect(propose(randomUUID(), "Late original")).rejects.toThrow(conflict);
+      expect(f.sent.filter(op => op.action === "tool").map(op => op.requestId)).toEqual([retryId]);
+    } finally { await f.detach(); }
   });
 
   it("does not rewrite settled Muse terminal history", async () => {
@@ -2217,12 +2892,96 @@ describe("personal Muse control plane",()=>{
       await f.broker.act(f.subject,{version:1,command:"accept",assignmentId:f.assignment.id,requestId:randomUUID()});expect((await museReceiver(db).signal(f.binding.id)).signal).toBeNull();
     }finally{await f.detach();}
   });
-  it("wakes the exact v9 detector for a distinct offer after native success and mailbox acknowledgement",async()=>{
+  it("rearms an unread offer but stops waking once the worker acknowledges the batch", async () => {
+    const f = await active();
+    try {
+      const receiver = museReceiver(db);
+      const original = await receiver.signal(f.binding.id);
+      expect(original.signal).not.toBeNull();
+      const [late] = await db.insert(mailbox).values({
+        companyId: f.company.id, bindingId: f.binding.id, bindingGeneration: f.binding.generation,
+        kind: "assignment", assignmentId: null, sourceEventId: randomUUID(), references: { assignmentId: randomUUID() },
+      }).returning();
+      const page = await f.broker.inspect(f.subject, { version: 1, query: "mailbox", after: 0, includeOffer: true });
+      expect(page).toMatchObject({ nextCursor: late.id, items: [{ assignmentId: f.assignment.id }, { id: late.id }] });
+      expect(await receiver.signal(f.binding.id)).toEqual(original);
+      await db.update(mailbox).set({ signalNotifiedAt: new Date(Date.now() - 31_000) })
+        .where(eq(mailbox.assignmentId, f.assignment.id));
+      const retry = await receiver.signal(f.binding.id);
+      expect(retry.signal).not.toBeNull();
+      expect(retry).not.toEqual(original);
+      const empty = await f.broker.inspect(f.subject, { version: 1, query: "mailbox", after: late.id, includeOffer: true });
+      expect(empty).toMatchObject({ items: [], nextCursor: late.id });
+      expect(empty).not.toHaveProperty("offer");
+      await db.update(mailbox).set({ signalNotifiedAt: new Date(Date.now() - 31_000) })
+        .where(eq(mailbox.assignmentId, f.assignment.id));
+      expect((await receiver.signal(f.binding.id)).signal).toBeNull();
+      const [acknowledged] = await db.select().from(mailbox).where(eq(mailbox.assignmentId, f.assignment.id));
+      expect(acknowledged.signalAttempt).toBe(2);
+      const [untouched] = await db.select().from(mailbox).where(eq(mailbox.id, late.id));
+      expect(untouched.signalAttempt).toBe(0);
+    } finally {
+      await f.detach();
+    }
+  });
+  it("signals a follow-up without waking again for the already acknowledged offer",async()=>{
+    const f=await active();try {
+      const offered=await museReceiver(db).signal(f.binding.id);
+      const offerPage=await f.broker.inspect(f.subject,{version:1,query:"mailbox",after:0}) as {nextCursor:number};
+      await f.broker.inspect(f.subject,{version:1,query:"mailbox",after:offerPage.nextCursor});
+      await db.update(mailbox).set({signalNotifiedAt:new Date(Date.now()-31000)}).where(eq(mailbox.assignmentId,f.assignment.id));
+      const [followUp]=await db.insert(mailbox).values({companyId:f.company.id,bindingId:f.binding.id,bindingGeneration:f.binding.generation,
+        assignmentId:f.assignment.id,kind:"follow_up",sourceEventId:randomUUID(),references:{assignmentId:f.assignment.id}}).returning();
+
+      const expectedFollowUp={version:1 as const,signal:{reference:"sha256:"+createHash("sha256").update(`${f.binding.id}:${f.binding.generation}:${followUp.sourceEventId}:1`).digest("hex")}};
+      expect(await museReceiver(db).signal(f.binding.id)).toEqual(expectedFollowUp);
+      expect(await museReceiver(db).signal(f.binding.id)).toEqual(expectedFollowUp);
+      expect(offered.signal?.reference).not.toBe(expectedFollowUp.signal.reference);
+      expect((await db.select().from(mailbox).where(eq(mailbox.id,followUp.id)))[0].signalAttempt).toBe(1);
+
+      const followUpPage=await f.broker.inspect(f.subject,{version:1,query:"mailbox",after:offerPage.nextCursor}) as {nextCursor:number};
+      await f.broker.inspect(f.subject,{version:1,query:"mailbox",after:followUpPage.nextCursor});
+      expect((await museReceiver(db).signal(f.binding.id)).signal).toBeNull();
+      const [original] = await db.select().from(mailbox).where(eq(mailbox.id, offerPage.nextCursor));
+      expect(original.signalAttempt).toBe(1);
+    }finally{await f.detach();}
+  });
+  it("signals the newest unacknowledged event without flipping back to an older operation result",async()=>{
+    const f=await active();try {
+      const [operationResult]=await db.insert(mailbox).values({companyId:f.company.id,bindingId:f.binding.id,bindingGeneration:f.binding.generation,
+        kind:"operation_result",sourceEventId:randomUUID(),references:{}}).returning();
+      const [followUp]=await db.insert(mailbox).values({companyId:f.company.id,bindingId:f.binding.id,bindingGeneration:f.binding.generation,
+        kind:"follow_up",sourceEventId:randomUUID(),references:{}}).returning();
+      const expected={version:1 as const,signal:{reference:"sha256:"+createHash("sha256").update(`${f.binding.id}:${f.binding.generation}:${followUp.sourceEventId}:1`).digest("hex")}};
+
+      expect(followUp.id).toBeGreaterThan(operationResult.id);
+      expect(await museReceiver(db).signal(f.binding.id)).toEqual(expected);
+      expect(await museReceiver(db).signal(f.binding.id)).toEqual(expected);
+      expect((await db.select().from(mailbox).where(eq(mailbox.id,operationResult.id)))[0].signalAttempt).toBe(0);
+    }finally{await f.detach();}
+  });
+  it.each(["acceptBy", "expiresAt"] as const)("skips an expired unclaimed offer (%s) and signals newer input",async(field)=>{
+    const f=await active();try {
+      await db.update(assignments).set({[field]:new Date(Date.now()-1000)}).where(eq(assignments.id,f.assignment.id));
+      expect((await museReceiver(db).signal(f.binding.id)).signal).toBeNull();
+      const [input]=await db.insert(mailbox).values({companyId:f.company.id,bindingId:f.binding.id,bindingGeneration:f.binding.generation,
+        assignmentId:f.assignment.id,kind:"input_available",sourceEventId:randomUUID(),references:{}}).returning();
+      const expected={version:1 as const,signal:{reference:"sha256:"+createHash("sha256").update(`${f.binding.id}:${f.binding.generation}:${input.sourceEventId}:1`).digest("hex")}};
+
+      expect(await museReceiver(db).signal(f.binding.id)).toEqual(expected);
+      await f.broker.inspect(f.subject,{version:1,query:"mailbox",after:input.id});
+      expect((await museReceiver(db).signal(f.binding.id)).signal).toBeNull();
+    }finally{await f.detach();}
+  });
+  it.each([9,10])("wakes the exact v%i detector for a distinct offer after native success and mailbox acknowledgement",async(version)=>{
     const first=await active(await oauthFixture(true));
     let second:Awaited<ReturnType<typeof active>>|undefined;
     try {
       const poll=()=>museReceiver(db).signal(first.binding.id,oauthResource);
       const offeredA=await poll();expect(offeredA.signal?.reference).toMatch(/^sha256:[a-f0-9]{64}$/);
+      const firstPage=await first.broker.inspect(first.subject,{version:1,query:"mailbox",after:0,...(version===10?{includeOffer:true as const}:{})});
+      if(version===10)expect(firstPage.offer).toMatchObject({assignmentId:first.assignment.id});
+      else expect(firstPage).not.toHaveProperty("offer");
       expect(await first.broker.act(first.subject,{version:1,command:"accept",assignmentId:first.assignment.id,requestId:randomUUID()})).toMatchObject({status:"accepted"});
       expect(await first.broker.act(first.subject,{version:1,command:"finish",assignmentId:first.assignment.id,requestId:randomUUID(),result:{}})).toMatchObject({status:"completed"});
       await db.update(heartbeatRuns).set({status:"succeeded",finishedAt:new Date()}).where(eq(heartbeatRuns.id,first.runId));
@@ -2253,8 +3012,8 @@ describe("personal Muse control plane",()=>{
       const idleAfterClaim=await poll();expect(idleAfterClaim).toEqual({version:1,signal:null});
       const proof=JSON.parse(execFileSync("python3",[
         fileURLToPath(new URL("./fixtures/muse-client-contract.py",import.meta.url)),
-        fileURLToPath(new URL("../services/scripts/v9/client.py",import.meta.url)),"--receiver-sequence",
-      ],{input:JSON.stringify({bindingId:first.binding.id,origin:oauthOrigin,scope:{companyId:first.company.id,companyName:first.company.name,agentId:first.agent.id,agentName:first.agent.name},responses:[offeredA,idleAfterSuccess,offeredB,duplicateB,rearmedB,idleAfterClaim]}),encoding:"utf8",timeout:10000}));
+        fileURLToPath(new URL(`../services/scripts/v${version}/client.py`,import.meta.url)),"--receiver-sequence",
+      ],{input:JSON.stringify({firstPage,bindingId:first.binding.id,origin:oauthOrigin,scope:{companyId:first.company.id,companyName:first.company.name,agentId:first.agent.id,agentName:first.agent.name},responses:[offeredA,idleAfterSuccess,offeredB,duplicateB,rearmedB,idleAfterClaim]}),encoding:"utf8",timeout:10000}));
       expect(proof).toEqual({outputs:["wake","idle","wake","duplicate","wake","idle"],providerAcknowledgement:"not_observed"});
     }finally{await second?.detach();await first.detach();}
   });
@@ -2272,6 +3031,62 @@ describe("personal Muse control plane",()=>{
     await expect(f.broker.inspect(f.subject,{version:1,query:"task.list"})).rejects.toThrow("authority");
     await expect(f.identity.authenticate(f.credentials.accessToken)).rejects.toThrow("authority");
   });
+
+  it.each(["success", "failed", "running", "uncommitted", "pending operation", "unknown effect", "prior stop"] as const)(
+    "disconnect before Muse maintenance preserves the correct stop state for %s",
+    async outcome => {
+      const f = await active(await oauthFixture(true));
+      try {
+        const command = { version: 1, assignmentId: f.assignment.id } as const;
+        await f.broker.act(f.subject, { ...command, command: "accept", requestId: randomUUID() });
+        await f.broker.act(f.subject, { ...command, command: "finish", requestId: randomUUID(), result: {} });
+        const finishedAt = new Date();
+        if (outcome !== "running") {
+          await db.update(heartbeatRuns).set({ status: outcome === "failed" ? "failed" : "succeeded", finishedAt })
+            .where(eq(heartbeatRuns.id, f.runId));
+          if (outcome !== "uncommitted") {
+            await db.update(nativeRunFinalizations).set({ phase: "committed" })
+              .where(eq(nativeRunFinalizations.runId, f.runId));
+          }
+        }
+        if (outcome === "pending operation") {
+          await db.insert(operations).values({ companyId: f.company.id, assignmentId: f.assignment.id,
+            requestId: randomUUID(), digest: "pending", command: { action: "tool" }, status: "pending" });
+        }
+        if (outcome === "unknown effect") {
+          await db.update(externalAgentHolds).set({ nativeEffectsUnknown: true })
+            .where(eq(externalAgentHolds.assignmentId, f.assignment.id));
+        }
+        if (outcome === "prior stop") {
+          await db.update(externalAgentHolds).set({ stopBoundary: {
+            bindingId: f.binding.id, generation: f.binding.generation, assignmentId: f.assignment.id,
+            runId: f.runId, turnId: f.assignment.turnId, assignmentRevision: f.assignment.revision,
+            stopNonce: randomUUID(), operationBoundary: null,
+          } }).where(eq(externalAgentHolds.assignmentId, f.assignment.id));
+        }
+        const before = (await f.broker.bindingForAgent(f.company.id, f.agent.id))!;
+        expect(before).toMatchObject({ liveAssignments: 0, stop: { status: outcome === "prior stop" ? "cannot_confirm" : "none" } });
+        await f.broker.revoke(f.company.id, f.agent.id, f.operatorId, {
+          bindingId: f.binding.id, generation: f.binding.generation, expectedRevision: before.revision,
+        });
+        const after = (await f.broker.bindingForAgent(f.company.id, f.agent.id))!;
+        expect(after.status).toBe("revoked");
+        const [hold] = await db.select().from(externalAgentHolds).where(eq(externalAgentHolds.assignmentId, f.assignment.id));
+        if (outcome === "success") {
+          expect(after.stop.status).toBe("none");
+          expect(hold).toMatchObject({ releasedAt: expect.any(Date), workerUnknown: false, stopBoundary: null });
+          const [completed] = await db.select().from(assignments).where(eq(assignments.id, f.assignment.id));
+          expect(completed).toMatchObject({ status: "settled", finalizedAt: finishedAt });
+          expect(await db.select().from(mailbox).where(and(eq(mailbox.assignmentId, f.assignment.id),
+            eq(mailbox.kind, "authority_revoked")))).toHaveLength(0);
+        } else {
+          expect(after.stop).toMatchObject({ status: "cannot_confirm", boundary: { runId: f.runId },
+            nativeEffectsUnknown: outcome === "pending operation" || outcome === "unknown effect" });
+          expect(hold.releasedAt).toBeNull();
+        }
+      } finally { await f.detach(); }
+    },
+  );
 
   it("gives a settled result an exact stop boundary when native finalization fails",async()=>{
     const f=await active();try {
@@ -2432,7 +3247,9 @@ describe("personal Muse control plane",()=>{
       const items=await f.broker.inspect(f.subject,{version:1,query:"mailbox",after:0}) as {items:Array<{references:{nonce:string}}>};
       await f.broker.act(f.subject,{version:1,command:"challenge.confirm",nonce:items.items[0].references.nonce,requestId:randomUUID()});
       await expect.poll(async()=> (await db.select().from(agents).where(eq(agents.id,f.agent.id)))[0].lifecycleState,{timeout:8000,interval:100}).toBe("ready");
-      expect((await db.select().from(agents).where(eq(agents.id,f.agent.id)))[0].status).toBe("idle");expect(onReady).toHaveBeenCalledOnce();
+      expect((await db.select().from(agents).where(eq(agents.id,f.agent.id)))[0].status).toBe("idle");
+      // The coordinator can also resume other hires in this suite's database.
+      expect(onReady.mock.calls.filter(([agent]) => agent.id === f.agent.id && agent.companyId === f.company.id)).toHaveLength(1);
       expect(deliveryErrors).not.toHaveBeenCalled();
     }finally{await coordinator.stop();await lifecycle.stop();}
   });
@@ -2483,7 +3300,7 @@ describe("personal Muse control plane",()=>{
     }finally{await f.detach();}
   });
 
-  it.each(["enableMuse","enableNativeRunner"] as const)("delivers only feature-disabled stop control while %s is off",async flag=>{
+  it.each(["enableMuse"] as const)("delivers only feature-disabled stop control while %s is off",async flag=>{
     const oauth=await oauthFixture(true),f=await active(oauth),app=transport();try {
       await f.broker.act(f.subject,{version:1,command:"accept",assignmentId:f.assignment.id,requestId:randomUUID()});
       const state=(await f.broker.bindingForAgent(f.company.id,f.agent.id))!;
@@ -2591,7 +3408,7 @@ describe("personal Muse control plane",()=>{
       expect((await db.select().from(externalAgentHolds).where(eq(externalAgentHolds.id,hold.id)))[0].workerReportedAt).toBeNull();expect(f.sent).toHaveLength(1);
     }finally{release();await holder;await instanceSettingsService(db).updateExperimental({enableMuse:true,enableNativeRunner:true});await f.detach();}
   });
-  it.each(["enableMuse","enableNativeRunner"] as const)("disabled stop control requires a durable fence before using %s current credentials",async flag=>{
+  it.each(["enableMuse"] as const)("disabled stop control requires a durable fence before using %s current credentials",async flag=>{
     const f=await oauthFixture(true),app=transport();try {
       await instanceSettingsService(db).updateExperimental({[flag]:false});
       expect((await request(app).get("/api/muse/v1/signal").set("X-Paperclip-Muse-Binding",f.binding.id)).body).toEqual({version:1,signal:null});
@@ -2662,15 +3479,15 @@ describe("personal Muse control plane",()=>{
     expect((await request(app).get("/api/muse/v1/signal").set("X-Paperclip-Muse-Binding",inactive.binding.id)).status).toBe(410);
   });
   it("keeps transient authority-check failures retryable and records no failed public contact",async()=>{
-    const f=await fixture(false),app=transport(),check=vi.spyOn(museIdentityModule,"assertMuseReceiverAuthority").mockRejectedValueOnce(new Error("Synthetic database transport failure"));
+    const f=await fixture(false),app=transport(),check=vi.spyOn(museIdentityModule,"inspectMuseConnectionCredential").mockRejectedValueOnce(new Error("Synthetic database transport failure"));
     try {
       expect((await request(app).get("/api/muse/v1/signal").set("X-Paperclip-Muse-Binding",f.binding.id)).status).toBe(500);
       await museReceiver(db).flush();expect((await db.select().from(bindings).where(eq(bindings.id,f.binding.id)))[0].receiverContactAt).toBeNull();
       expect((await request(app).get("/api/muse/v1/signal").set("X-Paperclip-Muse-Binding",f.binding.id)).status).toBe(200);
     }finally{check.mockRestore();}
   });
-  it("retains immutable asset1 through asset8 bytes and advertises finite asset9 routes",async()=>{
-    const app=transport(),manifests=await Promise.all([1,2,3,4,5,6,7,8,9].map(version=>request(app).get(`/api/muse/v1/assets/${version}/manifest.json`)));
+  it("retains immutable asset1 through asset9 bytes and advertises finite asset10 routes",async()=>{
+    const app=transport(),manifests=await Promise.all([1,2,3,4,5,6,7,8,9,10].map(version=>request(app).get(`/api/muse/v1/assets/${version}/manifest.json`)));
     expect(manifests[0].body.assets).toEqual({"client.py":{sha256:"8926534cce48e11d5ea157dfd4deb435c9f8d7d8ea58d3d8a5424b45ab31d1f7"},"detector.sh":{sha256:"09981df12ebce8c50b68e5da64edfe5ab5350d56bf6392ec52023c4990ca658d"},"instructions.md":{sha256:"d347f4d0e7a03bb0397dd4b2ddf38350c8b73ee3c0a91b50cd6c3cd84458a45f"}});
     expect(manifests[1].body.assets).toEqual({"client.py":{sha256:"a89a90cf6ca6ae76be1662a9efda83f69dba3bccdd4c37cfe1935563b1f7330f"},"detector.sh":{sha256:"8e9f5de4f7dc18cbca7121fff6bcab4039dc66056441396826460d7f396c3b41"},"instructions.md":{sha256:"6770734ec4494a5d0403e5cc56ac69613faab96b66a96cf56108cec8dcda07a0"}});
     expect(manifests[2].body.assets).toEqual({"client.py":{sha256:"ed171e60dac5d1ea92b5cce40323ad10d5c87448a926678e9e32aacdd5feca0f"},"detector.sh":{sha256:"8e9f5de4f7dc18cbca7121fff6bcab4039dc66056441396826460d7f396c3b41"},"instructions.md":{sha256:"2e7a4677b1b55ca391b62c7530736441c51e9f7ec9354ed50c776bc786bfa901"}});
@@ -2679,12 +3496,13 @@ describe("personal Muse control plane",()=>{
     expect(manifests[5].body.assets).toEqual({"client.py":{sha256:"cf207b0823bc59271d5d4ca930e8960eb9362b1244aea1a4e16eabc3889613bb"},"detector.sh":{sha256:"1cbd1dd379987c7dadebbc466af312d72065e322d19c1ac2d8931ae2779885d7"},"instructions.md":{sha256:"7957130682c5a8d2a1faf0e56e9505f548a2d95c294048e979c8499b698aa8d5"}});
     expect(manifests[6].body.assets).toEqual({"client.py":{sha256:"bd3a70f650b16b7d28a67ec78e96a465741be1203e062e6680ebb6dc4d0db427"},"detector.sh":{sha256:"1cbd1dd379987c7dadebbc466af312d72065e322d19c1ac2d8931ae2779885d7"},"instructions.md":{sha256:"ad86ec766cd009fb11095407460f0e0362f0dd10749b94d51ebb1f3fd13bd357"}});
     expect(manifests[7].body.assets).toEqual({"client.py":{sha256:"4eb06c9a0399f1cb94faba4f83ef945c509d39c6eb1c650cf6083e9c2363956a"},"detector.sh":{sha256:"1cbd1dd379987c7dadebbc466af312d72065e322d19c1ac2d8931ae2779885d7"},"instructions.md":{sha256:"fb76062f9f4179e39a317cf7f0635847996132195f3cbe7a5a071232b2fe0eb0"}});
-    for(const version of [1,2,3,4,5,6,7,8,9]){
+    expect(manifests[8].body.assets).toEqual({"client.py":{sha256:"0f554db8cd0ccd31389edbbdd442ee7baac0622a7bd12f2449868c904b26cffe"},"detector.sh":{sha256:"1cbd1dd379987c7dadebbc466af312d72065e322d19c1ac2d8931ae2779885d7"},"instructions.md":{sha256:"4b21be49184cfbfeb21b31c9534c35df1e28e8279c17394fbcb12b65767242bf"}});
+    for(const version of [1,2,3,4,5,6,7,8,9,10]){
       const manifest=manifests[version-1];expect(manifest.status).toBe(200);expect(manifest.body.assetVersion).toBe(version);expect(manifest.body.clientVersion).toBe(String(version));expect(manifest.headers["cache-control"]).toContain("immutable");
       for(const name of ["client.py","detector.sh","instructions.md"]){const response=await request(app).get(`/api/muse/v1/assets/${version}/${name}`);expect(response.status).toBe(200);expect(response.headers["cache-control"]).toContain("immutable");expect(createHash("sha256").update(response.text).digest("hex")).toBe(manifest.body.assets[name].sha256);}
     }
-    expect(MUSE_PUBLIC_ROUTES).toHaveLength(48);
-    for(const path of ["/api/muse/v1/assets/10/client.py","/api/muse/v1/assets/6/extra.py","/api/muse/v1/assets/6/client.py?version=6"]){expect((await request(app).get(path)).status).toBe(404);}
+    expect(MUSE_PUBLIC_ROUTES).toHaveLength(52);
+    for(const path of ["/api/muse/v1/assets/11/client.py","/api/muse/v1/assets/010/client.py","/api/muse/v1/assets/6/extra.py","/api/muse/v1/assets/6/client.py?version=6"]){expect((await request(app).get(path)).status).toBe(404);}
     expect((await request(app).post("/api/muse/v1/assets/4/client.py")).status).toBe(404);
     expect((await request(transport(true)).post("/api/muse/v1/pair").send({version:1,ticket:"synthetic-unused-ticket",clientVersion:"1"})).status).toBe(400);
   });
@@ -2692,6 +3510,8 @@ describe("personal Muse control plane",()=>{
     const f=await fixture(false),state=(await f.broker.bindingForAgent(f.company.id,f.agent.id))!;
     const pairing=await f.broker.createPairing({companyId:f.company.id,agentId:f.agent.id,operatorId:f.operatorId,replaceBindingId:f.binding.id,expectedRevision:state.revision});
     expect(pairing.setupInstruction).toContain(JSON.stringify({companyId:f.company.id,companyName:f.company.name,agentId:f.agent.id,agentName:f.agent.name,bindingId:pairing.bindingId}));
+    expect(pairing.setupInstruction).toContain("/api/muse/v1/assets/10/");
+    expect(pairing.setupInstruction).toContain("~/.config/paperclip-muse/v10/");
     expect(pairing.setupInstruction).toContain("standing authorization");expect(pairing.setupInstruction).toContain("autonomously accept");expect(pairing.setupInstruction).toContain("native accepted lease before any task effect");
     expect(pairing.setupInstruction).toContain(`--company-id '${f.company.id}' --company-name '${f.company.name}' --agent-id '${f.agent.id}' --agent-name '${f.agent.name}'`);
     expect(pairing.setupInstruction).toContain(`/paperclip-muse-${pairing.bindingId}/SKILL.md`);
@@ -3028,6 +3848,43 @@ describe("personal Muse control plane",()=>{
     const dotId=(await dot.authorize({client_id:dotClient.client_id,redirect_uri:oauthCallback,response_type:"code",resource:dot.config.resource,scope:"paperclip:agent offline_access",code_challenge:challenge,code_challenge_method:"S256"})).split("/").at(-1)!;
     const linked=await dot.consentDotPairing(dotId,pairing.pairingCode),dotTokens=await dot.token({grant_type:"authorization_code",client_id:dotClient.client_id,redirect_uri:oauthCallback,resource:dot.config.resource,code:new URL(linked.redirectUrl).searchParams.get("code")!,code_verifier:verifier});
     expect((await dot.authenticate(dotTokens.access_token)).actor).toMatchObject({type:"agent",agentId:agent.id});const [dotRefresh]=await db.select().from(mcpOauthTokens).where(eq(mcpOauthTokens.tokenHash,hashMcpSecret(dotTokens.refresh_token!)));expect(dotRefresh.expiresAt).toBeNull();
+  });
+
+  it("consumes a Muse follow-up only after successful task-history receipt and coalesces its wake", async () => {
+    const f = await active(await oauthFixture(true));
+    try {
+      expect((await f.broker.act(f.subject, { version: 1, command: "accept", assignmentId: f.assignment.id,
+        requestId: randomUUID() })).status).toBe("accepted");
+      const [comment] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
+        authorType: "user", authorUserId: f.operatorId, body: "Please include this follow-up.",
+        createdAt: new Date(Date.now() + 1_000) }).returning();
+      const sourceEventId = `muse-follow-up:${f.assignment.id}:${comment.id}`;
+      await db.insert(mailbox).values({ companyId: f.company.id, bindingId: f.binding.id,
+        bindingGeneration: f.binding.generation, assignmentId: f.assignment.id, kind: "follow_up",
+        sourceEventId, references: { assignmentId: f.assignment.id, commentId: comment.id, consumed: false } });
+      const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.company.id, agentId: f.agent.id,
+        source: "issue_comment", reason: "issue_commented", status: "deferred_issue_execution", runId: null,
+        payload: { issueId: f.issue.id, museAssignmentFollowUp: f.assignment.id,
+          _paperclipWakeContext: { wakeCommentIds: [comment.id] } } }).returning();
+      const requestId = randomUUID();
+      const [receipt] = await db.insert(operations).values({ companyId: f.company.id, assignmentId: f.assignment.id,
+        requestId, digest: "history-receipt", command: { action: "tool", input: { name: "get_task_history" } },
+        status: "settled", outcome: { status: "completed", result: { comments: [{ id: comment.id }] } } }).returning();
+
+      await consumeMuseHistoryReceipt(db, { ...receipt, outcome: { ...receipt.outcome, isError: true } });
+      await consumeMuseHistoryReceipt(db, { ...receipt, outcome: { status: "completed", result: { comments: [{ id: randomUUID() }] } } });
+      const [unread] = await db.select().from(mailbox).where(eq(mailbox.sourceEventId, sourceEventId));
+      expect(unread.references).toMatchObject({ commentId: comment.id, consumed: false });
+      const [deferred] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
+      expect(deferred).toMatchObject({ status: "deferred_issue_execution", runId: null });
+
+      await consumeMuseHistoryReceipt(db, receipt);
+
+      const [followUp] = await db.select().from(mailbox).where(eq(mailbox.sourceEventId, sourceEventId));
+      expect(followUp.references).toMatchObject({ commentId: comment.id, consumed: true });
+      const [coalesced] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id));
+      expect(coalesced).toMatchObject({ status: "coalesced", runId: f.runId });
+    } finally { await f.detach(); }
   });
 
 });

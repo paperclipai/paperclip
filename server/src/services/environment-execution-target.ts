@@ -1,7 +1,11 @@
 import { environmentTaskOperationSchema } from "@paperclipai/plugin-sdk";
 import type { Db } from "@paperclipai/db";
-import type { Environment, EnvironmentLease } from "@paperclipai/shared";
+import type { Environment, EnvironmentLease, SandboxEnvironmentConfig } from "@paperclipai/shared";
 import { adapterSupportsRemoteManagedEnvironments } from "@paperclipai/shared";
+import {
+  resolveDefaultPaperclipRunnerIdleTimeoutMs,
+  resolvePaperclipRunnerIdleTimeoutMs,
+} from "@paperclipai/adapter-utils";
 import {
   adapterExecutionTargetToRemoteSpec,
   type AdapterExecutionTarget,
@@ -18,6 +22,21 @@ import {
 import { parseObject } from "../adapters/utils.js";
 import { getStartupTracer } from "../instrumentation.js";
 import { resolveEnvironmentDriverConfigForRuntime } from "./environment-config.js";
+
+/**
+ * Secret-free subset of a parsed sandbox environment config needed by
+ * `resolveEnvironmentExecutionTarget`. Callers that already validated and
+ * resolved the environment config during lease acquisition can pass this so
+ * target resolution skips a redundant DB + secret resolution round trip.
+ */
+export type PreResolvedSandboxTargetConfig = {
+  provider: SandboxEnvironmentConfig["provider"];
+  timeoutMs?: number | null;
+  runnerLifecycleMode?: SandboxEnvironmentConfig["runnerLifecycleMode"];
+  runnerIdleTimeoutMs?: SandboxEnvironmentConfig["runnerIdleTimeoutMs"];
+  reuseLease?: SandboxEnvironmentConfig["reuseLease"];
+  streamRunLogs?: SandboxEnvironmentConfig["streamRunLogs"];
+};
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
 import { getEnvironmentDriverTraits } from "./environment-driver-traits.js";
 
@@ -237,6 +256,11 @@ export async function resolveEnvironmentExecutionTarget(input: {
   leaseMetadata: Record<string, unknown> | null;
   lease?: EnvironmentLease | null;
   environmentRuntime?: EnvironmentRuntimeService | null;
+  /** Pre-verified result of `environmentRuntime.supportsTasks({ lease })` from the caller. */
+  supportsTasks?: boolean;
+  /** Secret-free sandbox target config already validated during lease acquisition. */
+  preResolvedSandboxConfig?: PreResolvedSandboxTargetConfig;
+  signal?: AbortSignal;
   // The startup tracer for the provider-exec span. Defaults to the endpoint-
   // gated server tracer, which is a no-op when tracing is off. Tests inject a
   // recording tracer.
@@ -259,7 +283,13 @@ export async function resolveEnvironmentExecutionTarget(input: {
     const lease = input.lease;
     const runtime = input.environmentRuntime;
     if (!lease || !runtime || lease.companyId !== input.companyId ||
-        lease.environmentId !== input.environment.id || !await runtime.supportsTasks({ lease })) {
+        lease.environmentId !== input.environment.id) {
+      throw new Error("Plugin environment does not provide native Runner task execution");
+    }
+    const tasksSupported = typeof input.supportsTasks === "boolean"
+      ? input.supportsTasks
+      : await runtime.supportsTasks({ lease });
+    if (!tasksSupported) {
       throw new Error("Plugin environment does not provide native Runner task execution");
     }
     // The Runner resolves its workspace locally; this is only a relative scope marker.
@@ -274,9 +304,12 @@ export async function resolveEnvironmentExecutionTarget(input: {
         concurrentSyncOperations: false, duplexCommandStream: false, runnerWebSocketIngress: true },
       sandboxLeaseAcquisition:acquisition,
       ...(lease.metadata?.runnerTaskProbe ? { runnerTaskProbe: lease.metadata.runnerTaskProbe as { runId: string; sessionId: string } } : {}),
-      runnerTask: async operation => {
+      runnerTask: async (operation, context) => {
         const result = await runtime.task({ companyId: input.companyId, leaseId: lease.id,
-          operation: environmentTaskOperationSchema.parse(operation) });
+          operation: environmentTaskOperationSchema.parse(operation),
+          ...(context?.executionContext ? { executionContext: context.executionContext } : {}),
+          ...(input.signal ? { ownershipSignal: input.signal } : {}),
+          ...(context?.expectedTaskId !== undefined ? { expectedTaskId: context.expectedTaskId } : {}) });
         if (result.kind === "description" && result.taskId !== acquisition.providerLeaseId) {
           acquisition.outcome = "replacement";
           acquisition.providerLeaseId = result.taskId;
@@ -295,12 +328,14 @@ export async function resolveEnvironmentExecutionTarget(input: {
       return null;
     }
 
-    const parsed = await resolveEnvironmentDriverConfigForRuntime(input.db, input.companyId, {
-      id: input.environment.id,
-      driver: input.environment.driver as "sandbox",
-      config: parseObject(input.environment.config),
-    });
-    if (parsed.driver !== "sandbox") {
+    const sandboxConfig: PreResolvedSandboxTargetConfig | null = input.preResolvedSandboxConfig
+      ? input.preResolvedSandboxConfig
+      : await resolveEnvironmentDriverConfigForRuntime(input.db, input.companyId, {
+          id: input.environment.id,
+          driver: input.environment.driver as "sandbox",
+          config: parseObject(input.environment.config),
+        }).then((parsed) => (parsed.driver === "sandbox" ? parsed.config : null));
+    if (!sandboxConfig) {
       return null;
     }
 
@@ -308,7 +343,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
       typeof input.leaseMetadata?.remoteCwd === "string" && input.leaseMetadata.remoteCwd.trim().length > 0
         ? input.leaseMetadata.remoteCwd.trim()
         : DEFAULT_SANDBOX_REMOTE_CWD;
-    const timeoutMs = "timeoutMs" in parsed.config ? parsed.config.timeoutMs : null;
+    const timeoutMs = "timeoutMs" in sandboxConfig ? (sandboxConfig.timeoutMs ?? null) : null;
     const shellCommand =
       input.leaseMetadata?.shellCommand === "bash" || input.leaseMetadata?.shellCommand === "sh"
         ? input.leaseMetadata.shellCommand
@@ -316,7 +351,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
 
     // The low-cardinality public provider family. A plugin-backed / operator-
     // defined key maps to `plugin`, so a raw unbounded key never rides a span.
-    const providerFamily = normalizeProviderFamily(parsed.config.provider);
+    const providerFamily = normalizeProviderFamily(sandboxConfig.provider);
     // The endpoint-gated startup tracer (no-op when tracing is off). Tests inject
     // a recording tracer.
     const tracer = input.tracer ?? getStartupTracer();
@@ -398,23 +433,24 @@ export async function resolveEnvironmentExecutionTarget(input: {
     return {
       kind: "remote",
       transport: "sandbox",
-      providerKey: parsed.config.provider,
+      providerKey: sandboxConfig.provider,
       shellCommand,
       remoteCwd,
       enableSandboxDuplexBridge,
       runnerLifecyclePolicy:
-        parsed.config.runnerLifecycleMode === "warm"
+        sandboxConfig.runnerLifecycleMode === "warm"
           ? {
               mode: "warm",
-              idleTimeoutMs:
-                typeof parsed.config.runnerIdleTimeoutMs === "number"
-                  ? parsed.config.runnerIdleTimeoutMs
-                  : 300_000,
+              idleTimeoutMs: resolvePaperclipRunnerIdleTimeoutMs(
+                sandboxConfig.runnerIdleTimeoutMs,
+                resolveDefaultPaperclipRunnerIdleTimeoutMs(),
+              ),
             }
-          : parsed.config.runnerLifecycleMode === "per_turn"
+          : sandboxConfig.runnerLifecycleMode === "per_turn"
             ? { mode: "per_turn", idleTimeoutMs: null }
             : null,
-      reusableLeaseConfigured: parsed.config.reuseLease === true,
+      ...(typeof sandboxConfig.runnerIdleTimeoutMs === "number" ? { runnerIdleTimeoutMs: sandboxConfig.runnerIdleTimeoutMs } : {}),
+      reusableLeaseConfigured: sandboxConfig.reuseLease === true,
       sandboxLeaseAcquisition: sandboxLeaseAcquisitionFromMetadata(
         input.lease?.metadata?.sandboxLeaseAcquisition,
         input.lease?.providerLeaseId,
@@ -441,7 +477,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
       // Run-log streaming defaults ON for sandbox environments so agent CLI
       // output reaches the UI mid-run; `streamRunLogs: false` is an explicit
       // opt-out back to batch-at-end delivery.
-      streamRunLogs: parsed.config.streamRunLogs !== false,
+      streamRunLogs: sandboxConfig.streamRunLogs !== false,
       // Interactive ACP output streaming is decided downstream from the effective
       // capability snapshot alone: the process session bridge streams only when
       // the provider keeps persistent process sessions and runs independent
@@ -629,17 +665,19 @@ export async function resolveEnvironmentExecutionTarget(input: {
               lease: input.lease,
             })
               ? {
-                  syncIn: (operations) =>
+                  syncIn: (operations, options) =>
                     input.environmentRuntime!.syncIn({
                       environment: input.environment as Environment,
                       lease: input.lease!,
                       operations,
+                      ...(options?.minimumTimeoutMs === undefined ? {} : { minimumTimeoutMs: options.minimumTimeoutMs }),
                     }),
-                  syncOut: (operations) =>
+                  syncOut: (operations, options) =>
                     input.environmentRuntime!.syncOut({
                       environment: input.environment as Environment,
                       lease: input.lease!,
                       operations,
+                      ...(options?.minimumTimeoutMs === undefined ? {} : { minimumTimeoutMs: options.minimumTimeoutMs }),
                     }),
                 }
               : {}),
@@ -684,14 +722,25 @@ export async function resolveEnvironmentExecutionTarget(input: {
     typeof input.leaseMetadata?.remoteCwd === "string" && input.leaseMetadata.remoteCwd.trim().length > 0
       ? input.leaseMetadata.remoteCwd.trim()
       : parsed.config.remoteWorkspacePath;
+  const lease = input.lease;
+  const saved = lease?.metadata;
+  const sshLeaseBinding = lease?.companyId === input.companyId && lease.environmentId === input.environment.id
+    && lease.id === input.leaseId && lease.provider === "ssh" && typeof lease.providerLeaseId === "string"
+    && saved?.driver === "ssh" && typeof saved.host === "string" && typeof saved.port === "number"
+    && typeof saved.username === "string" && typeof saved.remoteWorkspacePath === "string"
+    ? { providerLeaseId: lease.providerLeaseId, host: saved.host, port: saved.port,
+        username: saved.username, remoteWorkspacePath: saved.remoteWorkspacePath }
+    : undefined;
 
   return {
     kind: "remote",
     transport: "ssh",
     environmentId: input.environment.id ?? null,
     leaseId: input.leaseId ?? null,
+    ...(sshLeaseBinding ? { sshLeaseBinding } : {}),
     remoteCwd,
     spec: {
+      useHostAuth: parsed.config.useHostAuth !== false,
       host: parsed.config.host,
       port: parsed.config.port,
       username: parsed.config.username,
@@ -699,6 +748,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
       privateKey: parsed.config.privateKey,
       knownHosts: parsed.config.knownHosts,
       strictHostKeyChecking: parsed.config.strictHostKeyChecking,
+      ...(parsed.config.tailscaleSocket ? { tailscaleSocket: parsed.config.tailscaleSocket, tailscaleIdentity: parsed.config.tailscaleIdentity } : {}),
       remoteCwd,
     },
   };
@@ -707,5 +757,11 @@ export async function resolveEnvironmentExecutionTarget(input: {
 export async function resolveEnvironmentExecutionTransport(
   input: Parameters<typeof resolveEnvironmentExecutionTarget>[0],
 ): Promise<Record<string, unknown> | null> {
+  // `adapterExecutionTargetToRemoteSpec` only produces a remote spec for SSH
+  // targets. Non-SSH drivers always return null, so skip redundant sandbox
+  // config and secret resolution during lease acquisition.
+  if (input.environment.driver !== "ssh") {
+    return null;
+  }
   return adapterExecutionTargetToRemoteSpec(await resolveEnvironmentExecutionTarget(input)) as Record<string, unknown> | null;
 }

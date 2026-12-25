@@ -129,8 +129,9 @@ async onResourceLifecycle(event) {
 ```
 
 Core delivers events to ready plugins with a configuration row for that company,
-unless the plugin is disabled there. Each invocation has the event's company
-scope. The dispatcher wakes after the mutation's outer transaction settles,
+unless the plugin is disabled there. A workspace storage provider receives project
+events only for projects attached to it, plus events for deleted projects. Each
+invocation has the event's company scope. The dispatcher wakes after the mutation's outer transaction settles,
 on host startup, plugin activation/worker start, and company configuration or
 enablement changes. Successful worker `onConfigChanged` completion wakes delivery
 again, so a callback that deferred while configuration was still applying is
@@ -718,6 +719,17 @@ filesystem — there is no such capability. The browser still goes through the
 worker via `getData` / `performAction`, and the worker only exposes paths it
 chose to expose.
 
+### Reading project snapshots
+
+Workers with `projects.read`, `project.workspaces.read`, and
+`projects.instance-secrets` can call
+`ctx.projects.readSnapshots(projectIds, companyId, entityType)` to read up to
+64 distinct projects in one call. Each snapshot includes workspaces, the
+worker's authorized instance secrets, and its own company-scoped entity of the
+given type keyed by the project ID. A missing, archived, inaccessible, or
+changing project fails the whole request. Older hosts return `null` through
+the SDK. Keep instance secrets inside the trusted worker.
+
 ### When to keep worker-mediated project workspace browsing
 
 When the data lives inside an existing project workspace, keep the browsing
@@ -790,8 +802,12 @@ For image-supplied plugins and the persistent shell lifecycle, see
 
 Declare one `organizationSwitcher` slot with `ui.sidebar.register`. The host
 passes `PluginOrganizationSwitcherProps`: current company display data, collapsed
-and open state, navigation/logout callbacks, and an icon renderer. Use the host
-logout callback; authenticate remote account requests at their owning service.
+and open state, navigation/logout callbacks, and label and icon renderers.
+Use `renderTriggerLabel(name)` inside the trigger button’s shrinkable label
+to reveal overflowing names on hover or keyboard focus. Keep the full name in
+the button’s accessible label. Fall back to plain text on older hosts without
+the renderer. Use the host logout callback and authenticate remote account
+requests at their owning service.
 `currentCompany` describes the host-local company. A distribution plugin must
 resolve its external account/organization label itself; the host does not fetch
 that portfolio on the plugin's behalf.

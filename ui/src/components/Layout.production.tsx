@@ -1,9 +1,13 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useDesignSandbox } from "@/context/DesignSandboxContext";
-import { DesignSandboxSidebar } from "./DesignSandboxSidebar";
 import { BoardDialogs } from "./BoardDialogs";
+import { CloudTrialGate } from "./CloudTrialGate";
+import { AiProviderConnectHostDialog } from "./ai-connections/AiProviderConnectHostDialog";
 import { ChatSetupSidebarProvider } from "@/context/ChatSetupSidebarContext";
 import { PluginAppShellOverlays } from "./PluginAppShellOverlays";
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -24,11 +28,10 @@ import { Sidebar } from "./Sidebar.production";
 import { CompanySettingsSidebar } from "./CompanySettingsSidebar.production";
 import { CompanySettingsNav } from "./access/CompanySettingsNav";
 import { AppsSidebar } from "./AppsSidebar.production";
-import { AppDetailSidebar } from "./AppConnectionSidebar.production";
+import { appsRouteHasRail } from "../pages/apps/apps-rail";
 import { BreadcrumbBar } from "./BreadcrumbBar.production";
 import { PropertiesPanel } from "./PropertiesPanel";
-import { CommandPalette } from "./CommandPalette";
-import { KeyboardShortcutsCheatsheet } from "./KeyboardShortcutsCheatsheet";
+import { DeferredCommandPalette } from "./DeferredCommandPalette";
 import { ToastViewport } from "./ToastViewport";
 import { MobileBottomNav } from "./MobileBottomNav";
 import { WorktreeBanner } from "./WorktreeBanner";
@@ -46,7 +49,9 @@ import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { useCompanyPageMemory } from "../hooks/useCompanyPageMemory";
 import { useMobileNavVisibility } from "../hooks/useMobileNavVisibility";
 import { useMobileVisualViewport } from "../hooks/useMobileVisualViewport";
+import { useMobileDrawerFocusAndEscape } from "../hooks/useMobileDrawerFocusAndEscape";
 import { healthApi } from "../api/health";
+import { healthQueryRefetchInterval, healthQueryStaleTime } from "../lib/root-shell-query-defaults";
 import {
   resolveArchivedCompanyBounce,
   shouldSyncCompanySelectionFromRoute,
@@ -69,6 +74,17 @@ import {
   resolveRouteSidebarSlot,
   usePluginSlots,
 } from "../plugins/slots";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
+
+const DesignSandboxSidebar = lazy(() =>
+  import("./DesignSandboxSidebar").then((module) => ({ default: module.DesignSandboxSidebar })),
+);
+const KeyboardShortcutsCheatsheet = lazy(() =>
+  import("./KeyboardShortcutsCheatsheet").then((module) => ({ default: module.KeyboardShortcutsCheatsheet })),
+);
+const AppDetailSidebar = lazy(() =>
+  import("./AppConnectionSidebar.production").then((module) => ({ default: module.AppDetailSidebar })),
+);
 
 function getCompanyRouteSegment(
   pathname: string,
@@ -91,6 +107,8 @@ function getCompanyPathSegments(
 }
 
 const RESERVED_APP_SUBPATHS = new Set([
+  "plugin",
+  "category",
   "browse",
   "connections",
   "connect",
@@ -102,30 +120,13 @@ const RESERVED_APP_SUBPATHS = new Set([
   "app",
 ]);
 
-function isSkillsStoreRoute(
-  pathname: string,
-  companyPrefix: string | undefined,
-) {
-  const segments = pathname.split("/").filter(Boolean);
-  if (segments[0]?.toLowerCase() === "skills") return true;
-  if (!companyPrefix) return false;
-  return (
-    segments[0]?.toUpperCase() === companyPrefix.toUpperCase() &&
-    segments[1]?.toLowerCase() === "skills"
-  );
-}
-
 export function Layout() {
   const designSandbox = useDesignSandbox();
   const {
     sidebarOpen,
     setSidebarOpen,
     toggleSidebar,
-    collapsed,
-    peeking,
-    setPeeking,
     isMobile,
-    setForceCollapsed,
   } = useSidebar();
   const { openNewIssue, openOnboarding } = useDialogActions();
   const { togglePanelVisible } = usePanel();
@@ -158,28 +159,28 @@ export function Layout() {
   );
   const isToolsRoute = companyPathSegments[0]?.toLowerCase() === "tools";
   const isAppsRoute = companyPathSegments[0]?.toLowerCase() === "apps";
-  const appDetailConnectionId =
-    isAppsRoute &&
-    companyPathSegments[1] &&
-    !RESERVED_APP_SUBPATHS.has(companyPathSegments[1].toLowerCase())
-      ? companyPathSegments[1]
-      : null;
   const appDetailApplicationId =
     isAppsRoute &&
     companyPathSegments[1]?.toLowerCase() === "app" &&
     companyPathSegments[2]
       ? companyPathSegments[2]
       : null;
-  // The Skills Store renders its own secondary (category) sidebar, so the main
-  // app nav collapses to its rail throughout the Skills Store section (PAP-10879).
-  const isSkillsRoute = isSkillsStoreRoute(location.pathname, companyPrefix);
   const onboardingTriggered = useRef(false);
   const previousPathname = useRef<string | null>(null);
   const mainContentRef = useRef<HTMLElement | null>(null);
   const scrollMemory = useRef(new NavigationScrollMemory());
   const activeScrollKey = useRef<string>(location.key);
   const mobileNavVisible = useMobileNavVisibility(isMobile, location.pathname);
-  const mobileViewportRef = useMobileVisualViewport(isMobile);
+  const mobileViewportRef = useMobileVisualViewport(true);
+  const mobileDrawerRef = useRef<HTMLDivElement | null>(null);
+  useMobileDrawerFocusAndEscape({
+    isMobile,
+    sidebarOpen,
+    setSidebarOpen,
+    drawerRef: mobileDrawerRef,
+    shellRef: mobileViewportRef,
+    pathname: location.pathname,
+  });
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const matchedCompany = useMemo(() => {
     if (!companyPrefix) return null;
@@ -219,20 +220,16 @@ export function Layout() {
     }),
     [routeSidebarCompanyId, routeSidebarCompanyPrefix],
   );
-  // Takeover routes (company settings, plugin `routeSidebar`) no longer replace
-  // the app `<Sidebar/>`. Instead the host collapses it to its rail and renders
-  // the contextual sidebar in a second pane (PAP-10695). One resolver drives
-  // both desktop (SecondarySidebar) and mobile (off-canvas drawer).
   const secondarySidebar = isCompanySettingsRoute ? (
     <CompanySettingsSidebar />
-  ) : appDetailConnectionId ? (
-    <AppDetailSidebar kind="connection" connectionId={appDetailConnectionId} />
   ) : appDetailApplicationId ? (
-    <AppDetailSidebar
-      kind="application"
-      applicationId={appDetailApplicationId}
-    />
-  ) : isAppsRoute || isToolsRoute ? (
+    <Suspense fallback={null}>
+      <AppDetailSidebar
+        kind="application"
+        applicationId={appDetailApplicationId}
+      />
+    </Suspense>
+  ) : appsRouteHasRail(companyPathSegments, true) ? (
     <AppsSidebar />
   ) : routeSidebarSlot ? (
     <PluginSlotMount
@@ -246,25 +243,10 @@ export function Layout() {
   const { data: health } = useQuery({
     queryKey: queryKeys.health,
     queryFn: () => healthApi.get(),
-    retry: false,
-    refetchInterval: (query) => {
-      const data = query.state.data as
-        { devServer?: { enabled?: boolean } } | undefined;
-      return data?.devServer?.enabled ? 2000 : false;
-    },
+    staleTime: healthQueryStaleTime,
+    refetchInterval: healthQueryRefetchInterval,
     refetchIntervalInBackground: false,
   });
-
-  // A secondary sidebar always collapses the app sidebar to its rail (still
-  // peek-able) — a hard invariant that overrides the user pin while the route
-  // is active, but does NOT mutate the persisted preference. Clearing the force
-  // on cleanup restores the user's expanded/collapsed choice when navigating
-  // off the takeover route (PAP-10694).
-  const forceRailCollapsed = hasSecondarySidebar || isSkillsRoute;
-  useLayoutEffect(() => {
-    setForceCollapsed(forceRailCollapsed);
-    return () => setForceCollapsed(false);
-  }, [forceRailCollapsed, setForceCollapsed]);
 
   useEffect(() => {
     if (companiesLoading || onboardingTriggered.current) return;
@@ -364,102 +346,6 @@ export function Layout() {
     );
   }, []);
 
-  // Peek (hover flyout) triggers for the collapsed rail. Opening has a tiny
-  // delay so a pointer merely sweeping across the rail doesn't flash it open;
-  // closing is debounced to avoid flicker on the rail→overlay seam. Keyboard
-  // focus opens immediately so tabbing reaches the full nav. Context gates the
-  // effective `peeking` to desktop + collapsed + hover-capable pointers, so
-  // these handlers are inert otherwise.
-  const peekTimer = useRef<number | null>(null);
-  // Whether the pointer is currently over the peek panel. Used to keep the peek
-  // open across focus changes (e.g. navigation steals focus to <main>) as long as
-  // the user is still hovering — it should only close when they actually mouse off
-  // (PAP-10676).
-  const pointerInsidePanel = useRef(false);
-  // When the user explicitly collapses while the pointer is still over the panel,
-  // suppress re-peeking until the pointer actually leaves — otherwise the lingering
-  // hover immediately re-expands the rail and the collapse "doesn't take" until the
-  // mouse moves away (PAP-10676). Re-armed on the next genuine pointer-leave.
-  const suppressPeekRef = useRef(false);
-  const clearPeekTimer = useCallback(() => {
-    if (peekTimer.current !== null) {
-      window.clearTimeout(peekTimer.current);
-      peekTimer.current = null;
-    }
-  }, []);
-  const openPeek = useCallback(() => {
-    clearPeekTimer();
-    peekTimer.current = window.setTimeout(() => setPeeking(true), 50);
-  }, [clearPeekTimer, setPeeking]);
-  const openPeekImmediate = useCallback(() => {
-    clearPeekTimer();
-    setPeeking(true);
-  }, [clearPeekTimer, setPeeking]);
-  const closePeek = useCallback(() => {
-    clearPeekTimer();
-    peekTimer.current = window.setTimeout(() => setPeeking(false), 120);
-  }, [clearPeekTimer, setPeeking]);
-  // Tracked even while expanded so that, at the moment of collapse, we know
-  // whether the pointer is over the panel and should suppress the re-peek.
-  const handlePanelPointerEnter = useCallback(() => {
-    pointerInsidePanel.current = true;
-    if (collapsed && !suppressPeekRef.current) openPeek();
-  }, [collapsed, openPeek]);
-  const handlePanelPointerLeave = useCallback(() => {
-    pointerInsidePanel.current = false;
-    suppressPeekRef.current = false; // pointer left — re-arm peek for the next hover
-    closePeek();
-  }, [closePeek]);
-  const handlePanelFocus = useCallback(() => {
-    if (suppressPeekRef.current) return;
-    openPeekImmediate();
-  }, [openPeekImmediate]);
-  // Close on focus leaving the panel only when the pointer isn't hovering it.
-  // Clicking a rail/peek nav item moves focus to <main> on navigation; if the
-  // mouse is still over the flyout we keep it open until the pointer leaves.
-  const handlePanelBlur = useCallback(() => {
-    if (pointerInsidePanel.current) return;
-    closePeek();
-  }, [closePeek]);
-
-  // Tidy up any pending peek timer on unmount.
-  useEffect(() => clearPeekTimer, [clearPeekTimer]);
-
-  // An explicit collapse must be atomic: cancel any in-flight/active peek, and if
-  // the pointer is still over the panel suppress re-peeking until it leaves, so the
-  // rail doesn't immediately re-expand under the lingering hover (PAP-10676).
-  const wasCollapsed = useRef(collapsed);
-  useEffect(() => {
-    if (collapsed !== wasCollapsed.current) {
-      if (collapsed) {
-        clearPeekTimer();
-        setPeeking(false);
-        suppressPeekRef.current = pointerInsidePanel.current;
-      } else {
-        suppressPeekRef.current = false;
-      }
-      wasCollapsed.current = collapsed;
-    }
-  }, [collapsed, clearPeekTimer, setPeeking]);
-
-  // Intentionally do NOT close the peek on navigation: clicking a nav item means
-  // the pointer is still over the flyout, so it should stay open until the user
-  // actually mouses off (handled by onPanelMouseLeave) or blurs out / hits Escape
-  // (PAP-10676). Auto-closing here made the sidebar collapse on every page change.
-
-  // Escape closes an open peek without trapping the pointer.
-  useEffect(() => {
-    if (!peeking) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        clearPeekTimer();
-        setPeeking(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [peeking, clearPeekTimer, setPeeking]);
-
   useCompanyPageMemory();
 
   useKeyboardShortcuts({
@@ -471,48 +357,55 @@ export function Layout() {
     onGoToInbox: () => navigate("/inbox"),
   });
 
-  // Swipe gesture to open/close sidebar on mobile
+  // Swipe gesture to close sidebar on mobile.
+  // Left-edge swipe-right is intentionally not intercepted because mobile
+  // browsers use it for back navigation.
   useEffect(() => {
-    if (!isMobile) return;
+    if (!isMobile || !sidebarOpen) return;
 
-    const EDGE_ZONE = 30; // px from left edge to start open-swipe
     const MIN_DISTANCE = 50; // minimum horizontal swipe distance
     const MAX_VERTICAL = 75; // max vertical drift before we ignore
 
     let startX = 0;
     let startY = 0;
+    let tracking = false;
 
     const onTouchStart = (e: TouchEvent) => {
-      const t = e.touches[0]!;
+      const t = e.touches[0];
+      if (!t) return;
       startX = t.clientX;
       startY = t.clientY;
+      tracking = true;
     };
 
     const onTouchEnd = (e: TouchEvent) => {
-      const t = e.changedTouches[0]!;
+      if (!tracking) return;
+      tracking = false;
+      const t = e.changedTouches[0];
+      if (!t) return;
       const dx = t.clientX - startX;
       const dy = Math.abs(t.clientY - startY);
 
       if (dy > MAX_VERTICAL) return; // vertical scroll, ignore
 
-      // Swipe right from left edge → open
-      if (!sidebarOpen && startX < EDGE_ZONE && dx > MIN_DISTANCE) {
-        setSidebarOpen(true);
-        return;
-      }
-
       // Swipe left when open → close
-      if (sidebarOpen && dx < -MIN_DISTANCE) {
+      if (dx < -MIN_DISTANCE) {
         setSidebarOpen(false);
       }
     };
 
+    const onTouchCancel = () => {
+      tracking = false;
+    };
+
     document.addEventListener("touchstart", onTouchStart, { passive: true });
     document.addEventListener("touchend", onTouchEnd, { passive: true });
+    document.addEventListener("touchcancel", onTouchCancel, { passive: true });
 
     return () => {
       document.removeEventListener("touchstart", onTouchStart);
       document.removeEventListener("touchend", onTouchEnd);
+      document.removeEventListener("touchcancel", onTouchCancel);
     };
   }, [isMobile, sidebarOpen, setSidebarOpen]);
 
@@ -620,7 +513,8 @@ export function Layout() {
           {isMobile && sidebarOpen && (
             <button
               type="button"
-              className="fixed inset-0 z-40 bg-black/50"
+              data-slot="mobile-drawer-backdrop"
+              className={uiStyle("fixed inset-0 z-40 bg-black/50", "fixed inset-0 z-40 bg-scrim")}
               onClick={() => setSidebarOpen(false)}
               aria-label="Close sidebar"
             />
@@ -628,6 +522,9 @@ export function Layout() {
 
           {isMobile ? (
             <div
+              ref={mobileDrawerRef}
+              data-mobile-drawer="true"
+              inert={!sidebarOpen}
               className={cn(
                 "fixed inset-y-0 left-0 z-50 flex flex-col overflow-hidden pt-(--sz-safe-top) transition-transform duration-100 ease-out",
                 sidebarOpen ? "translate-x-0" : "-translate-x-full",
@@ -643,16 +540,10 @@ export function Layout() {
           ) : (
             <SidebarShell
               open={sidebarOpen}
-              collapsed={designSandbox ? false : collapsed}
-              peeking={designSandbox ? false : peeking}
               resizable
-              storageKey={designSandbox ? "paperclip.design-proposals.sandbox.sidebar-width" : undefined}
-              onPanelMouseEnter={handlePanelPointerEnter}
-              onPanelMouseLeave={handlePanelPointerLeave}
-              onPanelFocusCapture={collapsed ? handlePanelFocus : undefined}
-              onPanelBlurCapture={collapsed ? handlePanelBlur : undefined}
+              storageKey={designSandbox ? DEVICE_STORAGE_KEYS.designSandboxSidebarWidth : undefined}
             >
-              {designSandbox ? <DesignSandboxSidebar /> : <>
+              {designSandbox ? <Suspense fallback={null}><DesignSandboxSidebar /></Suspense> : <>
                 <div className="flex flex-1 min-h-0">
                   <Sidebar />
                 </div>
@@ -690,6 +581,7 @@ export function Layout() {
               <main
                 id="main-content"
                 ref={mainContentRef}
+                data-mobile-nav={isMobile ? (mobileNavVisible ? "visible" : "hidden") : undefined}
                 tabIndex={-1}
                 // Publish the pinned-composer bottom offset to descendants
                 // (PAP-495): while the auto-hiding mobile nav is on screen, raise
@@ -712,7 +604,7 @@ export function Layout() {
                     : undefined
                 }
                 className={cn(
-                  "flex-1 p-4 outline-none md:p-6",
+                  "flex-1 p-(--main-content-gutter) outline-none",
                   // Reserve the scrollbar gutter on desktop so pages whose height
                   // changes (e.g. switching skill-detail tabs) don't widen/shift
                   // when the vertical scrollbar appears or disappears (PAP-10907).
@@ -741,12 +633,19 @@ export function Layout() {
           </div>
         </div>
         {isMobile && <MobileBottomNav visible={mobileNavVisible} />}
-        <CommandPalette />
+        <DeferredCommandPalette />
         <BoardDialogs />
-        <KeyboardShortcutsCheatsheet
-          open={shortcutsOpen}
-          onOpenChange={setShortcutsOpen}
-        />
+        <CloudTrialGate />
+        <AiProviderConnectHostDialog />
+        {shortcutsOpen ? (
+          <Suspense fallback={null}>
+            <KeyboardShortcutsCheatsheet
+              open={shortcutsOpen}
+              onOpenChange={setShortcutsOpen}
+              coordinatorDecisions={false}
+            />
+          </Suspense>
+        ) : null}
         <ToastViewport />
         <PluginAppShellOverlays localTrusted={health?.deploymentMode === "local_trusted"} />
       </div>

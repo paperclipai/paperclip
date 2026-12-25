@@ -13,17 +13,57 @@ export function openCodeProxyToolNotification(input: {
     threadId: input.threadId, turnId: input.turnId, itemId: p.executionId,
     item: { id: p.executionId, type, tool: p.name, server: p.namespace,
       readOnlyHint: p.readOnly, status: p.status, durationMs: p.durationMs, exitCode: p.exitCode,
+      ...(typeof p.parentItemId === "string" && p.parentItemId ? { parentItemId: p.parentItemId } : {}),
       // This is the already bounded provider-visible result, not raw input or a private trace.
       output: typeof p.output === "string" ? p.output.slice(0, 16_384) : "",
     },
   } };
 }
 
+/** Forward bounded OpenCode subagent delegation snapshots through the Codex-facade protocol. */
+export function openCodeProxyDelegationNotification(input: {
+  eventType: string; threadId: string; turnId?: string; payload: Record<string, unknown>;
+}): { method: string; params: Record<string, unknown> } | null {
+  const phase = ({
+    "delegation.started": "started",
+    "delegation.updated": "updated",
+    "delegation.completed": "completed",
+  } as Record<string, string>)[input.eventType];
+  if (!phase) return null;
+  const p = input.payload;
+  if (!input.turnId || typeof p.delegationId !== "string" || !p.delegationId || p.schema !== "paperclip.delegation.v1")
+    throw new Error("OpenCode delegation omitted its bound identity");
+  const child = Array.isArray(p.children) ? record(p.children[0]) : null;
+  return {
+    method: `item/${phase}`,
+    params: {
+      threadId: input.threadId,
+      turnId: input.turnId,
+      itemId: p.delegationId,
+      item: {
+        id: p.delegationId,
+        type: "subAgentActivity",
+        agentThreadId: p.delegationId,
+        displayOnly: true,
+        kind: typeof p.status === "string" ? p.status : phase === "completed" ? "completed" : "running",
+        ...(typeof child?.role === "string" && child.role ? { agentPath: child.role } : {}),
+        ...(typeof child?.model === "string" && child.model ? { model: child.model } : {}),
+        ...(typeof child?.summary === "string" && child.summary ? { summary: child.summary } : {}),
+        ...(typeof child?.activitySummary === "string" && child.activitySummary ? { activitySummary: child.activitySummary } : {}),
+        ...(typeof child?.prompt === "string" && child.prompt ? { prompt: child.prompt } : {}),
+        ...(typeof child?.result === "string" && child.result ? { result: child.result } : {}),
+      },
+    },
+  };
+}
+
 export function shouldForwardOpenCodeProxyItem(input: {
+  eventType?: string;
   turnId?: string;
-  kind?: unknown;
+  payload: Record<string, unknown>;
 }): boolean {
-  return !(input.turnId === undefined && input.kind === "model");
+  if (input.eventType === "item.delta") return openCodeProxyAssistantText(input.payload) !== null;
+  return !(input.turnId === undefined && input.payload.kind === "model");
 }
 
 export function openCodeProxyAssistantText(
@@ -131,6 +171,26 @@ export function boundedOpenCodeTerminalError(value: unknown): unknown {
     ...(message ? { message } : {}),
     omitted: true,
     reason: "payload_limit",
+  };
+}
+
+export function openCodeProxyCompactionNotification(input: {
+  eventType: string;
+  threadId: string;
+  turnId?: string;
+  payload: Record<string, unknown>;
+}): { method: string; params: Record<string, unknown> } | null {
+  if (input.eventType !== "context.compacted") return null;
+  if (!input.turnId || input.payload.schema !== "paperclip.context.compacted.v1") return null;
+  return {
+    method: "thread/compacted",
+    params: {
+      threadId: input.threadId,
+      turnId: input.turnId,
+      ...(typeof input.payload.compactionId === "string" && input.payload.compactionId
+        ? { itemId: input.payload.compactionId, compactionId: input.payload.compactionId }
+        : {}),
+    },
   };
 }
 

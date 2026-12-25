@@ -2,7 +2,7 @@
  * @fileoverview Frontend API client for external adapter management.
  */
 
-import { api } from "./client";
+import { api, type RequestOptions } from "./client";
 
 /**
  * The safe scalar login fields the server projects for an adapter that declares
@@ -20,6 +20,7 @@ export interface AdapterCapabilities {
   supportsLocalAgentJwt: boolean;
   requiresMaterializedRuntimeSkills: boolean;
   supportsAcp: boolean;
+  needsNoManagedSandbox?: boolean;
   /** Present only when the adapter declares an interactive login capability. */
   login?: AdapterLoginProjection;
 }
@@ -37,11 +38,15 @@ export interface AdapterInfo {
   /** Exact operator-authorized candidates for the requested company and target. */
   candidateHarnesses?: Array<{ agent: "antigravity"; model: string }>;
   supportedRunners?: import("@paperclipai/shared").AgentRunner[];
+  supportedAdapters?: string[];
+  /** The only harnesses the requested plugin environment keeps warm; others run one turn at a time, whatever lifecycle is saved. */
+  warmAdapters?: string[];
   defaultRunner?: import("@paperclipai/shared").AgentRunner;
   type: string;
   label: string;
   source: "builtin" | "external";
   modelsCount: number;
+  modelCatalogRefreshable?: boolean;
   loaded: boolean;
   disabled: boolean;
   capabilities: AdapterCapabilities;
@@ -67,13 +72,13 @@ export interface AdapterInstallResult {
 
 export const adaptersApi = {
   /** List all registered adapters (built-in + external). */
-  list: (context?: { companyId: string; environmentId?: string | null }) => {
+  list: (context?: { companyId: string; environmentId?: string | null }, options?: RequestOptions) => {
     const query = new URLSearchParams();
     if (context) {
       query.set("companyId", context.companyId);
       if (context.environmentId) query.set("environmentId", context.environmentId);
     }
-    return api.get<AdapterInfo[]>(`/adapters${query.size ? `?${query}` : ""}`);
+    return api.get<AdapterInfo[]>(`/adapters${query.size ? `?${query}` : ""}`, options);
   },
 
   /** Install an external adapter from npm or a local path. */

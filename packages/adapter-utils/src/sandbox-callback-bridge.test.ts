@@ -1446,6 +1446,31 @@ describe("sandbox callback bridge", () => {
     ).resolves.toEqual([]);
   });
 
+  it("creates every staged copy of a private file without group or other access", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-private-sync-"));
+    cleanupDirs.push(rootDir);
+    const shimDir = path.join(rootDir, "shim");
+    const umaskLog = path.join(rootDir, "umask.log");
+    await mkdir(shimDir);
+    await writeFile(path.join(shimDir, "base64"),
+      `#!/bin/sh\numask > ${JSON.stringify(umaskLog)}\nPATH=${JSON.stringify(process.env.PATH ?? "")} exec base64 "$@"\n`, { mode: 0o700 });
+    const inner = createExecRunner();
+    const runner = {
+      execute: (input: Parameters<typeof inner.execute>[0]) =>
+        inner.execute({ ...input, env: { ...input.env, PATH: `${shimDir}:${process.env.PATH ?? ""}` } }),
+    };
+    const remoteDir = path.join(rootDir, "launchers");
+    const remotePath = path.posix.join(remoteDir, "broker.json");
+    const result = await syncRemoteTextFileWithHashSkip({
+      runner, remoteCwd: rootDir, remoteDir, remotePath, body: "{\"token\":\"fixture\"}\n",
+      label: "Private fixture", action: "sync private fixture",
+      lockDir: path.posix.join(remoteDir, ".broker.json.lock"), private: true, timeoutMs: 30_000,
+    });
+    expect(result.uploaded).toBe(true);
+    expect((await readFile(umaskLog, "utf8")).trim()).toMatch(/^0?077$/);
+    expect((await fs.stat(remotePath)).mode & 0o777).toBe(0o600);
+  });
+
   it("test_process_session_script_rewritten_on_hash_mismatch: a mismatched remote hash still rewrites the script", async () => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-hashskip-cold-"));
     cleanupDirs.push(rootDir);
@@ -1571,6 +1596,7 @@ describe("sandbox callback bridge", () => {
       { method: "GET", path: "/api/companies/co-1/approvals" },
       { method: "GET", path: "/api/companies/co-1/routines" },
       { method: "GET", path: "/api/companies/co-1/skills" },
+      { method: "GET", path: "/api/agents/me/mcp-skills/skill-1/files" },
       { method: "GET", path: "/api/companies/co-1/email/inboxes" },
       { method: "GET", path: "/api/companies/co-1/email/tasks/issue-1" },
       { method: "GET", path: "/api/companies/co-1/email/deliveries/send-1" },
@@ -1627,12 +1653,51 @@ describe("sandbox callback bridge", () => {
       { method: "POST", path: "/api/routines/r-1/triggers" },
       { method: "PATCH", path: "/api/routine-triggers/t-1" },
       { method: "DELETE", path: "/api/routine-triggers/t-1" },
+      { method: "GET", path: "/api/companies/co-1/record-databases" },
+      { method: "POST", path: "/api/companies/co-1/record-databases" },
+      { method: "POST", path: "/api/companies/co-1/record-databases/folders/rename" },
+      { method: "GET", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors" },
+      { method: "PATCH", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors" },
+      { method: "POST", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/columns" },
+      { method: "PATCH", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/columns/status" },
+      { method: "GET", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/views" },
+      { method: "POST", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/views" },
+      { method: "PATCH", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/views/view-1" },
+      { method: "DELETE", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/views/view-1" },
+      { method: "GET", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/permissions" },
+      { method: "PUT", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/permissions" },
+      { method: "GET", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/records" },
+      { method: "POST", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/records/query" },
+      { method: "POST", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/records" },
+      { method: "POST", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/records/upsert" },
+      { method: "GET", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors/records/langgraph" },
+      { method: "GET", path: "/api/companies/co-1/records/rec-1" },
+      { method: "PATCH", path: "/api/companies/co-1/records/rec-1" },
+      { method: "PUT", path: "/api/companies/co-1/records/rec-1/document" },
+      { method: "POST", path: "/api/companies/co-1/records/rec-1/relations" },
+      { method: "DELETE", path: "/api/companies/co-1/records/rec-1/relations" },
+      { method: "POST", path: "/api/companies/co-1/records/rec-1/issues" },
+      { method: "DELETE", path: "/api/companies/co-1/records/rec-1/issues/issue-1" },
+      { method: "POST", path: "/api/companies/co-1/records/rec-1/attachments" },
+      { method: "DELETE", path: "/api/companies/co-1/records/rec-1/attachments/asset-1" },
+      { method: "GET", path: "/api/issues/issue-1/records" },
     ];
     for (const request of allowed) {
       expect(authorizeSandboxCallbackBridgeRequestWithRoutes(request)).toBeNull();
     }
 
     const denied: Array<{ method: string; path: string }> = [
+      { method: "POST", path: "/api/companies/co-1/summary-slots/project/header" },
+      { method: "PATCH", path: "/api/companies/co-1/summary-slots/project/header" },
+      { method: "DELETE", path: "/api/companies/co-1/summary-slots/project/header" },
+      { method: "PUT", path: "/api/companies/co-1/summary-slots/project/header/revisions" },
+      { method: "POST", path: "/api/companies/co-1/summary-slots/project/header/generate" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots/project" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots/project/header/extra" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots/project/header/revisions/extra" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots/project/header/" },
+      { method: "GET", path: "/api/companies/co-1/summary-slots-extra/project/header" },
       { method: "POST", path: "/api/issues/issue-1/activity" },
       { method: "GET", path: "/api/issues/issue-1/activity/extra" },
       { method: "GET", path: "/api/companies/co-1/activity" },
@@ -1672,6 +1737,10 @@ describe("sandbox callback bridge", () => {
       { method: "POST", path: "/api/companies/co-1/logo" },
       { method: "GET", path: "/api/companies/co-1/secrets" },
       { method: "PATCH", path: "/api/secrets/secret-1" },
+      { method: "DELETE", path: "/api/companies/co-1/record-databases" },
+      { method: "DELETE", path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors" },
+      { method: "DELETE", path: "/api/companies/co-1/records/rec-1" },
+      { method: "POST", path: "/api/issues/issue-1/records" },
     ];
     for (const request of denied) {
       expect(authorizeSandboxCallbackBridgeRequestWithRoutes(request)).toBe(

@@ -1,4 +1,8 @@
+import { userDisplayName } from "../services/user-display-name.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
+import { assertSupportSessionMayMintCredentials } from "../services/cloud-support-session.js";
 import { notifyRetentionWork, writeJoinRequestChange } from "../services/retention-work-notifications.js";
+import { isPublicIpAddress, parseIpv4Address } from "../lib/ip-address.js";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 import {
   createHash,
@@ -17,11 +21,13 @@ import { fileURLToPath } from "node:url";
 import { Router } from "express";
 import type { NextFunction, Request, Response } from "express";
 import { and, desc, eq, gt, inArray, isNotNull, isNull, lte, ne } from "drizzle-orm";
+import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import {
   assets,
   agentApiKeys,
   authUsers,
+  boardApiKeys,
   companies,
   companyLogos,
   companyMemberships,
@@ -33,6 +39,7 @@ import {
 import {
   EXTERNAL_AGENT_TOOL_GUIDANCE,
   acceptInviteSchema,
+  clientScopesSchema,
   createCliAuthChallengeSchema,
   claimJoinRequestApiKeySchema,
   createBoardApiKeySchema,
@@ -59,6 +66,11 @@ import {
   badRequest,
   tooManyRequests
 } from "../errors.js";
+import {
+  actionMatchesScopePattern,
+  actionScopePatternCovers,
+  channelScopePatternCovers,
+} from "../services/headless-common.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import { runtimeCanonicalOrigin } from "../services/cloud-runtime-identity.js";
 
@@ -1177,33 +1189,21 @@ async function loadCompanyAccessSummary(
   req: Request,
   access: ReturnType<typeof accessService>,
   companyId: string,
+  opts?: { knownCanManageMembers?: boolean },
 ) {
   if (req.actor.type !== "board") {
-    return {
-      currentUserRole: null,
-      canManageMembers: false,
-      canInviteUsers: false,
-      canApproveJoinRequests: false,
-    };
+    return { currentUserRole: null, canManageMembers: false, canInviteUsers: false, canApproveJoinRequests: false };
   }
   if (isLocalImplicit(req)) {
-    return {
-      currentUserRole: "owner" as const,
-      canManageMembers: true,
-      canInviteUsers: true,
-      canApproveJoinRequests: true,
-    };
+    return { currentUserRole: "owner" as const, canManageMembers: true, canInviteUsers: true, canApproveJoinRequests: true };
   }
   const userId = req.actor.userId ?? null;
-  const membership =
-    userId ? await access.getMembership(companyId, "user", userId) : null;
-  const [canManageMembers, canInviteUsers, canApproveJoinRequests] =
-    await Promise.all([
-      access.canUser(companyId, userId, "users:manage_permissions"),
-      access.canUser(companyId, userId, "users:invite"),
-      access.canUser(companyId, userId, "joins:approve"),
-    ]);
-
+  const [membership, canManageMembers, canInviteUsers, canApproveJoinRequests] = await Promise.all([
+    userId ? access.getMembership(companyId, "user", userId) : null,
+    opts?.knownCanManageMembers ? true : access.canUser(companyId, userId, "users:manage_permissions"),
+    access.canUser(companyId, userId, "users:invite"),
+    access.canUser(companyId, userId, "joins:approve"),
+  ]);
   return {
     currentUserRole:
       membership?.status === "active" && membership.membershipRole
@@ -1215,10 +1215,19 @@ async function loadCompanyAccessSummary(
   };
 }
 
-async function loadCompanyMemberRecords(
+async function loadInstanceAdminUserIds(db: Db, userIds: string[]): Promise<Set<string>> {
+  if (userIds.length === 0) return new Set();
+  const rows = await db
+    .select({ userId: instanceUserRoles.userId })
+    .from(instanceUserRoles)
+    .where(and(inArray(instanceUserRoles.userId, userIds), eq(instanceUserRoles.role, "instance_admin")));
+  return new Set(rows.map((row) => row.userId));
+}
+
+async function loadCompanyMemberRecordsWithAdmins(
   db: Db,
   companyId: string,
-  options: { includeArchived?: boolean } = {},
+  options: { includeArchived?: boolean; includeInstanceAdmins?: boolean } = {},
 ) {
   const members = await db
     .select()
@@ -1233,7 +1242,7 @@ async function loadCompanyMemberRecords(
     .orderBy(desc(companyMemberships.updatedAt));
 
   const userIds = [...new Set(members.map((member) => member.principalId))];
-  const [userMap, grants] = await Promise.all([
+  const [userMap, grants, instanceAdminUserIds] = await Promise.all([
     loadUsersById(db, userIds),
     userIds.length > 0
       ? db
@@ -1247,6 +1256,7 @@ async function loadCompanyMemberRecords(
             ),
           )
       : Promise.resolve([]),
+    options.includeInstanceAdmins ? loadInstanceAdminUserIds(db, userIds) : Promise.resolve(undefined),
   ]);
 
   const grantsByPrincipalId = new Map<string, typeof grants>();
@@ -1256,15 +1266,22 @@ async function loadCompanyMemberRecords(
     grantsByPrincipalId.set(grant.principalId, existing);
   }
 
-  return members.map((member) => ({
-    ...member,
-    principalType: "user" as const,
-    membershipRole: member.membershipRole
-      ? normalizeHumanRole(member.membershipRole, "operator")
-      : null,
-    user: userMap.get(member.principalId) ?? null,
-    grants: grantsByPrincipalId.get(member.principalId) ?? [],
-  }));
+  return {
+    members: members.map((member) => ({
+      ...member,
+      principalType: "user" as const,
+      membershipRole: member.membershipRole
+        ? normalizeHumanRole(member.membershipRole, "operator")
+        : null,
+      user: userMap.get(member.principalId) ?? null,
+      grants: grantsByPrincipalId.get(member.principalId) ?? [],
+    })),
+    instanceAdminUserIds,
+  };
+}
+
+async function loadCompanyMemberRecords(db: Db, companyId: string, options: { includeArchived?: boolean } = {}) {
+  return (await loadCompanyMemberRecordsWithAdmins(db, companyId, options)).members;
 }
 
 type CompanyMemberRecord = Awaited<ReturnType<typeof loadCompanyMemberRecords>>[number];
@@ -1302,7 +1319,7 @@ async function getProtectedMemberReason(
   },
 ): Promise<string | null> {
   if (member.principalType !== "user") return "Only human company members can be removed.";
-  if (req.actor.type !== "board") return "Board access is required to remove members.";
+  if (req.actor.type !== "board") return "User access is required to remove members.";
   if (member.principalId === req.actor.userId) return "You cannot remove yourself.";
   const isTargetInstanceAdmin = opts?.instanceAdminUserIds
     ? opts.instanceAdminUserIds.has(member.principalId)
@@ -1315,11 +1332,11 @@ async function getProtectedMemberReason(
     ? normalizeHumanRole(member.membershipRole, "operator")
     : "operator";
   if (opts?.operation === "archive") {
-    if (targetRole === "owner") return "Board owners cannot be removed from company access.";
+    if (targetRole === "owner") return "Organization owners cannot be removed from company access.";
     if (targetRole === "admin") return "Company admins cannot be removed from company access.";
   }
 
-  const actorRole = opts?.actorRole ?? await resolveActorHumanRole(req, access, companyId);
+  const actorRole = opts && "actorRole" in opts ? opts.actorRole : await resolveActorHumanRole(req, access, companyId);
   if (!actorRole) return "Only active company members can remove users.";
   if (humanRoleRank[targetRole] >= humanRoleRank[actorRole]) {
     return "You can only remove users below your company role.";
@@ -1339,26 +1356,39 @@ async function assertCanManageCompanyMember(
   if (reason) throw forbidden(reason);
 }
 
+async function assertCanAssignHumanRole(
+  req: Request,
+  access: ReturnType<typeof accessService>,
+  companyId: string,
+  requestedRole: string | null | undefined,
+) {
+  if (!requestedRole) return;
+  if (req.actor.type !== "board") {
+    throw forbidden("User access is required to assign company roles");
+  }
+  const actorRole = await resolveActorHumanRole(req, access, companyId);
+  if (!actorRole) {
+    throw forbidden("Only active company members can assign company roles");
+  }
+  const targetRole = normalizeHumanRole(requestedRole, "operator");
+  if (humanRoleRank[targetRole] > humanRoleRank[actorRole]) {
+    throw forbidden("You cannot assign a company role higher than your own");
+  }
+}
+
 async function addCompanyMemberRemovalAccess(
   req: Request,
   db: Db,
   access: ReturnType<typeof accessService>,
   companyId: string,
   members: CompanyMemberRecord[],
+  opts?: { actorRole?: HumanCompanyMembershipRole | null; instanceAdminUserIds?: ReadonlySet<string> },
 ) {
-  const actorRole = await resolveActorHumanRole(req, access, companyId);
-  const userIds = [...new Set(members
-    .filter((member) => member.principalType === "user")
-    .map((member) => member.principalId))];
-  const instanceAdminUserIds = userIds.length > 0
-    ? new Set(
-      await db
-        .select({ userId: instanceUserRoles.userId })
-        .from(instanceUserRoles)
-        .where(and(inArray(instanceUserRoles.userId, userIds), eq(instanceUserRoles.role, "instance_admin")))
-        .then((rows) => rows.map((row) => row.userId)),
-    )
-    : new Set<string>();
+  const userIds = [...new Set(members.filter((m) => m.principalType === "user").map((m) => m.principalId))];
+  const [actorRole, instanceAdminUserIds] = await Promise.all([
+    opts && "actorRole" in opts ? opts.actorRole : resolveActorHumanRole(req, access, companyId),
+    opts?.instanceAdminUserIds ?? loadInstanceAdminUserIds(db, userIds),
+  ]);
   return Promise.all(
     members.map(async (member) => {
       const reason = await getProtectedMemberReason(req, access, companyId, member, {
@@ -1366,24 +1396,24 @@ async function addCompanyMemberRemovalAccess(
         instanceAdminUserIds,
         operation: "archive",
       });
-      return {
-        ...member,
-        removal: {
-          canArchive: !reason,
-          reason,
-        },
-      };
+      return { ...member, removal: { canArchive: !reason, reason } };
     }),
   );
 }
 
 async function loadCompanyUserDirectory(db: Db, companyId: string) {
-  const members = await db
+  // Read-only: replay when a pooled connection drops mid-query (ECONNRESET, CONNECTION_CLOSED).
+  const rows = await retryIdempotentDatabaseOperation(() => db
     .select({
       principalId: companyMemberships.principalId,
-      status: companyMemberships.status,
+      membershipRole: companyMemberships.membershipRole,
+      userId: authUsers.id,
+      userEmail: authUsers.email,
+      userName: authUsers.name,
+      userImage: authUsers.image,
     })
     .from(companyMemberships)
+    .leftJoin(authUsers, eq(companyMemberships.principalId, authUsers.id))
     .where(
       and(
         eq(companyMemberships.companyId, companyId),
@@ -1391,15 +1421,20 @@ async function loadCompanyUserDirectory(db: Db, companyId: string) {
         eq(companyMemberships.status, "active"),
       ),
     )
-    .orderBy(desc(companyMemberships.updatedAt));
+    .orderBy(desc(companyMemberships.updatedAt)));
 
-  const userIds = [...new Set(members.map((member) => member.principalId))];
-  const userMap = await loadUsersById(db, userIds);
-
-  return members.map((member) => ({
-    principalId: member.principalId,
+  return rows.map((row) => ({
+    principalId: row.principalId,
     status: "active" as const,
-    user: userMap.get(member.principalId) ?? null,
+    membershipRole: row.membershipRole,
+    user: row.userId
+      ? toUserProfile({
+        id: row.userId,
+        email: row.userEmail,
+        name: row.userName,
+        image: row.userImage,
+      })
+      : null,
   }));
 }
 
@@ -1773,7 +1808,7 @@ function buildInviteOnboardingManifest(
     ),
     onboarding: {
       instructions:
-        "Join as an external Paperclip agent, save your one-time claim secret, wait for board approval, then claim your Paperclip API key through the standard claim endpoint. Use requestType='agent', include your agentName and capabilities, and set adapterType plus agentDefaultsPayload for your runtime when applicable. Hermes Gateway agents must use adapterType='hermes_gateway', start a clean Hermes install with API_SERVER_ENABLED=true and a fresh API_SERVER_KEY, then run `hermes gateway run --replace --accept-hooks`. Put the Hermes gateway URL in agentDefaultsPayload.apiBaseUrl, put the exact API_SERVER_KEY value in agentDefaultsPayload.apiKey, and put the reachable Paperclip base URL in agentDefaultsPayload.paperclipApiUrl. If you use the default Hermes dashboard root or /chat URL on port 9119, Paperclip maps it to /api automatically. OpenClaw Gateway agents must use adapterType='openclaw_gateway', set agentDefaultsPayload.url to a ws:// or wss:// gateway endpoint, and include agentDefaultsPayload.headers.x-openclaw-token." + "\n\n" + EXTERNAL_AGENT_TOOL_GUIDANCE,
+        "Join as an external Paperclip agent, save your one-time claim secret, wait for approval, then claim your Paperclip API key through the standard claim endpoint. Use requestType='agent', include your agentName and capabilities, and set adapterType plus agentDefaultsPayload for your runtime when applicable. Hermes Gateway agents must use adapterType='hermes_gateway', start a clean Hermes install with API_SERVER_ENABLED=true and a fresh API_SERVER_KEY, then run `hermes gateway run --replace --accept-hooks`. Put the Hermes gateway URL in agentDefaultsPayload.apiBaseUrl, put the exact API_SERVER_KEY value in agentDefaultsPayload.apiKey, and put the reachable Paperclip base URL in agentDefaultsPayload.paperclipApiUrl. If you use the default Hermes dashboard root or /chat URL on port 9119, Paperclip maps it to /api automatically. OpenClaw Gateway agents must use adapterType='openclaw_gateway', set agentDefaultsPayload.url to a ws:// or wss:// gateway endpoint, and include agentDefaultsPayload.headers.x-openclaw-token." + "\n\n" + EXTERNAL_AGENT_TOOL_GUIDANCE,
       inviteMessage: extractInviteMessage(invite),
       recommendedAdapterType: null,
       requiredFields: {
@@ -1945,7 +1980,7 @@ export function buildInviteOnboardingTextDocument(
     - Set agentDefaultsPayload.paperclipApiUrl to the Paperclip base URL Hermes can reach.
     - Use hermes_local when Paperclip should start Hermes on the Paperclip host.
     - Use hermes_gateway when Paperclip should call an already-running Hermes API server.
-    - After board approval, claim the Paperclip API key once with the claim endpoint below and save it as PAPERCLIP_API_KEY. Store the parsed token field from the raw HTTP JSON response before printing or summarizing it; do not copy token values from chat, transcript, or tool-output previews. A token value containing literal ... or [redacted] is a masked display preview, not a valid key. Do not rotate or invent a Paperclip key manually.
+    - After approval, claim the Paperclip API key once with the claim endpoint below and save it as PAPERCLIP_API_KEY. Store the parsed token field from the raw HTTP JSON response before printing or summarizing it; do not copy token values from chat, transcript, or tool-output previews. A token value containing literal ... or [redacted] is a masked display preview, not a valid key. Do not rotate or invent a Paperclip key manually.
     - Hermes-originated Paperclip API usage means Hermes calls Paperclip with PAPERCLIP_API_URL and PAPERCLIP_API_KEY after approval/key claim. Do not confuse that with agentDefaultsPayload.apiBaseUrl, which points Paperclip to Hermes.
 
     Hermes Gateway payload example:
@@ -1974,8 +2009,8 @@ export function buildInviteOnboardingTextDocument(
     - one-time claimSecret
     - claimApiKeyPath
 
-    ## Step 2: Wait for board approval
-    The board approves the join request in Paperclip before key claim is allowed.
+    ## Step 2: Wait for approval
+    A user with approval access approves the join request in Paperclip before key claim is allowed.
 
     ## Step 3: Claim API key (one-time)
     ${
@@ -1992,7 +2027,7 @@ export function buildInviteOnboardingTextDocument(
     Important:
     - claim secrets expire
     - claim secrets are single-use
-    - claim fails before board approval
+    - claim fails before approval
 
     ## Step 4: Install Paperclip skill
     GET ${onboarding.skill.url}
@@ -2148,7 +2183,7 @@ function toUserProfile(
   return {
     id: user.id,
     email: user.email ?? null,
-    name: user.name ?? null,
+    name: userDisplayName(user.id, user.name ?? null),
     image: user.image ?? null,
   };
 }
@@ -2342,77 +2377,6 @@ type InviteResolutionNetwork = {
     timeoutMs: number
   ): Promise<InviteResolutionHeadResponse>;
 };
-
-function parseIpv4Address(address: string) {
-  const parts = address.split(".");
-  if (parts.length !== 4) return null;
-  const parsed = parts.map((part) => {
-    if (!/^\d+$/.test(part)) return NaN;
-    return Number(part);
-  });
-  if (parsed.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
-    return null;
-  }
-  return parsed as [number, number, number, number];
-}
-
-function isPrivateOrReservedIpv4(address: string) {
-  const octets = parseIpv4Address(address);
-  if (!octets) return true;
-  const [a, b, c] = octets;
-  if (a === 0) return true;
-  if (a === 10) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  if (a === 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 0 && c === 0) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 192 && b === 0 && c === 2) return true;
-  if (a === 192 && b === 88 && c === 99) return true;
-  if (a === 198 && (b === 18 || b === 19)) return true;
-  if (a === 198 && b === 51 && c === 100) return true;
-  if (a === 203 && b === 0 && c === 113) return true;
-  if (a >= 224) return true;
-  return false;
-}
-
-function parseMappedIpv4Hex(address: string) {
-  const match = address.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-  if (!match) return null;
-  const hi = Number.parseInt(match[1]!, 16);
-  const lo = Number.parseInt(match[2]!, 16);
-  if (!Number.isInteger(hi) || !Number.isInteger(lo)) return null;
-  return `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
-}
-
-function isPrivateOrReservedIpv6(address: string) {
-  const lower = address.toLowerCase();
-  if (lower.startsWith("::ffff:")) {
-    const mappedIpv4 = lower.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
-    if (mappedIpv4?.[1]) return isPrivateOrReservedIpv4(mappedIpv4[1]);
-    const mappedIpv4Hex = parseMappedIpv4Hex(lower);
-    if (mappedIpv4Hex) return isPrivateOrReservedIpv4(mappedIpv4Hex);
-    return true;
-  }
-  if (lower === "::" || lower === "::1") return true;
-  if (lower.startsWith("fc") || lower.startsWith("fd")) return true;
-  if (/^fe[89ab]/.test(lower)) return true;
-  if (lower.startsWith("ff")) return true;
-  if (lower === "100::" || lower.startsWith("100:")) return true;
-  if (lower.startsWith("2001:db8:") || lower === "2001:db8::") return true;
-  if (lower.startsWith("2001:2:") || lower === "2001:2::") return true;
-  if (lower.startsWith("2002:")) return true;
-  if (lower.startsWith("64:ff9b:")) return true;
-  return false;
-}
-
-function isPublicIpAddress(address: string) {
-  const ipVersion = isIP(address);
-  if (ipVersion === 4) return !isPrivateOrReservedIpv4(address);
-  if (ipVersion === 6) return !isPrivateOrReservedIpv6(address);
-  return false;
-}
 
 function hostnameForResolution(url: URL) {
   return url.hostname.replace(/^\[|\]$/g, "");
@@ -2706,6 +2670,9 @@ export function accessRoutes(
   async function assertInstanceAdmin(req: Request) {
     if (req.actor.type !== "board") throw unauthorized();
     if (isLocalImplicit(req)) return;
+    if (req.actor.ignoreInstanceAdmin || req.actor.isInstanceAdmin === false) {
+      throw forbidden("Instance admin required");
+    }
     const allowed = await access.isInstanceAdmin(req.actor.userId);
     if (!allowed) throw forbidden("Instance admin required");
   }
@@ -2714,10 +2681,10 @@ export function accessRoutes(
     const token = (req.params.token as string).trim();
     const code =
       typeof req.query.code === "string" ? req.query.code.trim() : undefined;
-    if (!token) throw notFound("Board claim challenge not found");
+    if (!token) throw notFound("Instance ownership claim not found");
     const challenge = inspectBoardClaimChallenge(token, code);
     if (challenge.status === "invalid")
-      throw notFound("Board claim challenge not found");
+      throw notFound("Instance ownership claim not found");
     res.json(challenge);
   });
 
@@ -2725,14 +2692,14 @@ export function accessRoutes(
     const token = (req.params.token as string).trim();
     const code =
       typeof req.body?.code === "string" ? req.body.code.trim() : undefined;
-    if (!token) throw notFound("Board claim challenge not found");
+    if (!token) throw notFound("Instance ownership claim not found");
     if (!code) throw badRequest("Claim code is required");
     if (
       req.actor.type !== "board" ||
       req.actor.source !== "session" ||
       !req.actor.userId
     ) {
-      throw unauthorized("Sign in before claiming board ownership");
+      throw unauthorized("Sign in before claiming instance ownership");
     }
 
     const claimed = await claimBoardOwnership(db, {
@@ -2742,10 +2709,10 @@ export function accessRoutes(
     });
 
     if (claimed.status === "invalid")
-      throw notFound("Board claim challenge not found");
+      throw notFound("Instance ownership claim not found");
     if (claimed.status === "expired")
       throw conflict(
-        "Board claim challenge expired. Restart server to generate a new one."
+        "Instance ownership claim expired. Restart server to generate a new one."
       );
     if (claimed.status === "claimed") {
       res.json({
@@ -2755,7 +2722,7 @@ export function accessRoutes(
       return;
     }
 
-    throw conflict("Board claim challenge is no longer available");
+    throw conflict("Instance ownership claim is no longer available");
   });
 
   router.post("/bootstrap/claim", async (req, res) => {
@@ -2783,17 +2750,39 @@ export function accessRoutes(
     res.json({ claimed: true, userId: claimed.userId });
   });
 
+  const createCliAuthChallengeBodySchema = createCliAuthChallengeSchema
+    .extend({
+      challengeKind: z.enum(["board", "agent_key"]).optional().default("board"),
+      agentName: z.string().trim().min(1).max(120).optional().nullable(),
+      agentRole: z.string().trim().min(1).max(60).optional().nullable(),
+    })
+    .superRefine((value, ctx) => {
+      if (value.challengeKind === "agent_key" && !value.agentName?.trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "agentName is required when challengeKind is 'agent_key'",
+          path: ["agentName"],
+        });
+      }
+    });
+
+  const createBoardApiKeyBodySchema = createBoardApiKeySchema.extend({
+    companyId: z.string().guid().optional().nullable(),
+    lockedProfile: z.string().trim().min(1).max(120).optional().nullable(),
+    scopes: clientScopesSchema.optional().nullable(),
+  });
+
   router.post(
     "/cli-auth/challenges",
     limitCliAuth(cliAuthCreateRateLimiter),
-    validate(createCliAuthChallengeSchema),
+    validate(createCliAuthChallengeBodySchema, { allowUnauthenticated: true }),
     async (req, res) => {
       const created = await boardAuth.createCliAuthChallenge(req.body);
       const approvalPath = buildCliAuthApprovalPath(
         created.challenge.id,
         created.challengeSecret,
       );
-      const baseUrl = requestBaseUrl(req);
+      const baseUrl = resolveBaseUrl(req, opts.authPublicBaseUrl);
       res.status(201).json({
         id: created.challenge.id,
         token: created.challengeSecret,
@@ -2838,6 +2827,43 @@ export function accessRoutes(
     });
   });
 
+  async function resolveCallingBoardKeyRestrictions(req: Request): Promise<{
+    companyId: string | null;
+    lockedProfile: string | null;
+    scopes: { channels?: string[]; actions?: string[] } | null;
+  }> {
+    let callingKey: {
+      companyId: string | null;
+      lockedProfile: string | null;
+      scopes: { channels?: string[]; actions?: string[] } | null;
+    } | null = null;
+    if (req.actor.source === "board_key" && req.actor.keyId) {
+      const [row] = await db
+        .select({
+          companyId: boardApiKeys.companyId,
+          lockedProfile: boardApiKeys.lockedProfile,
+          scopes: boardApiKeys.scopes,
+        })
+        .from(boardApiKeys)
+        .where(eq(boardApiKeys.id, req.actor.keyId));
+      callingKey = row ?? null;
+    }
+    return {
+      companyId: callingKey?.companyId ?? req.actor.keyCompanyId ?? null,
+      lockedProfile:
+        callingKey?.lockedProfile?.trim() || req.actor.keyLockedProfile?.trim() || null,
+      scopes: callingKey?.scopes ?? req.actor.keyScopes ?? null,
+    };
+  }
+
+  function hasBoardKeyRestrictions(restrictions: {
+    companyId: string | null;
+    lockedProfile: string | null;
+    scopes: { channels?: string[]; actions?: string[] } | null;
+  }): boolean {
+    return Boolean(restrictions.companyId || restrictions.lockedProfile || restrictions.scopes);
+  }
+
   router.post(
     "/cli-auth/challenges/:id/approve",
     validate(resolveCliAuthChallengeSchema),
@@ -2848,6 +2874,17 @@ export function accessRoutes(
         (!req.actor.userId && !isLocalImplicit(req))
       ) {
         throw unauthorized("Sign in before approving CLI access");
+      }
+      assertSupportSessionMayMintCredentials(req.actor);
+      if (
+        req.actor.source !== "session" &&
+        req.actor.source !== "cloud_tenant" &&
+        !isLocalImplicit(req)
+      ) {
+        throw forbidden(
+          "Board API keys cannot approve CLI authentication challenges; sign in via browser",
+          { code: "forbidden" },
+        );
       }
       if (!isUuidLike(id)) throw badRequest("Invalid CLI auth challenge ID");
 
@@ -2863,6 +2900,8 @@ export function accessRoutes(
         status: approved.status,
         userId,
         keyId: approved.challenge.boardApiKeyId ?? null,
+        agentId: approved.challenge.approvedAgentId ?? null,
+        companyId: approved.challenge.requestedCompanyId ?? null,
         expiresAt: approved.challenge.expiresAt.toISOString(),
       });
     },
@@ -2870,7 +2909,7 @@ export function accessRoutes(
 
   router.post(
     "/cli-auth/challenges/:id/cancel",
-    validate(resolveCliAuthChallengeSchema),
+    validate(resolveCliAuthChallengeSchema, { allowUnauthenticated: true }),
     async (req, res) => {
       const id = (req.params.id as string).trim();
       if (!isUuidLike(id)) throw badRequest("Invalid CLI auth challenge ID");
@@ -2884,15 +2923,61 @@ export function accessRoutes(
 
   router.get("/cli-auth/me", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
-      throw unauthorized("Board authentication required");
+      throw unauthorized("User authentication required");
     }
-    const accessSnapshot = await boardAuth.resolveBoardAccess(req.actor.userId);
+    const restrictions =
+      req.actor.source === "board_key" ? await resolveCallingBoardKeyRestrictions(req) : null;
+    const restrictedBoardKey = Boolean(restrictions && hasBoardKeyRestrictions(restrictions));
+    const effectiveAdminOverride =
+      restrictedBoardKey
+        ? false
+        : req.actor.source === "cloud_tenant"
+          ? req.actor.isInstanceAdmin === true
+          : undefined;
+    const accessSnapshot =
+      effectiveAdminOverride === undefined
+        ? await boardAuth.resolveBoardAccess(req.actor.userId)
+        : await boardAuth.resolveBoardAccess(req.actor.userId, db, {
+            isInstanceAdmin: effectiveAdminOverride,
+          });
+    let isInstanceAdmin =
+      effectiveAdminOverride ?? accessSnapshot.isInstanceAdmin;
+    let companyIds = accessSnapshot.companyIds;
+    let memberships = accessSnapshot.memberships;
+
+    if (restrictedBoardKey && restrictions) {
+      isInstanceAdmin = false;
+      const actorCompanyIds = req.actor.companyIds ?? [];
+      companyIds = restrictions.companyId
+        ? actorCompanyIds.filter((cid) => cid === restrictions.companyId)
+        : actorCompanyIds;
+      const hasChannelRestriction = Array.isArray(restrictions.scopes?.channels);
+      const allowedActions = restrictions.scopes?.actions;
+      memberships = (accessSnapshot.memberships ?? [])
+        .filter((m) => companyIds.includes(m.companyId))
+        .map((m) => {
+          if (!Array.isArray(m.permissionKeys)) return m;
+          if (hasChannelRestriction) {
+            return { ...m, permissionKeys: [] };
+          }
+          if (Array.isArray(allowedActions)) {
+            return {
+              ...m,
+              permissionKeys: m.permissionKeys.filter((key) =>
+                allowedActions.some((pattern) => actionMatchesScopePattern(key, pattern)),
+              ),
+            };
+          }
+          return m;
+        });
+    }
+
     res.json({
       user: accessSnapshot.user,
       userId: req.actor.userId,
-      isInstanceAdmin: accessSnapshot.isInstanceAdmin,
-      companyIds: accessSnapshot.companyIds,
-      memberships: accessSnapshot.memberships,
+      isInstanceAdmin,
+      companyIds,
+      memberships,
       source: req.actor.source ?? "none",
       keyId: req.actor.source === "board_key" ? req.actor.keyId ?? null : null,
     });
@@ -2900,7 +2985,15 @@ export function accessRoutes(
 
   router.get("/board-api-keys", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
-      throw unauthorized("Board authentication required");
+      throw unauthorized("User authentication required");
+    }
+    if (req.actor.source === "board_key") {
+      const restrictions = await resolveCallingBoardKeyRestrictions(req);
+      if (hasBoardKeyRestrictions(restrictions)) {
+        throw forbidden("Restricted board API keys cannot manage other board API keys", {
+          code: "scope_denied",
+        });
+      }
     }
     const keys = await boardAuth.listBoardApiKeys(req.actor.userId, {
       includeInactive: req.query.includeInactive === "true",
@@ -2910,24 +3003,122 @@ export function accessRoutes(
 
   router.post(
     "/board-api-keys",
-    validate(createBoardApiKeySchema),
+    validate(createBoardApiKeyBodySchema),
     async (req, res) => {
       if (req.actor.type !== "board" || !req.actor.userId) {
-        throw unauthorized("Board authentication required");
+        throw unauthorized("User authentication required");
       }
+      assertSupportSessionMayMintCredentials(req.actor);
 
-      if (req.body.requestedCompanyId) {
-        assertCompanyAccess(req, req.body.requestedCompanyId);
+      const targetCompanyId = req.body.companyId ?? req.body.requestedCompanyId ?? null;
+      if (targetCompanyId) {
+        assertCompanyAccess(req, targetCompanyId);
+      }
+      let nextCompanyId = req.body.companyId;
+      let nextLockedProfile = req.body.lockedProfile;
+      let nextScopes = req.body.scopes;
+      if (req.actor.source === "board_key") {
+        const {
+          companyId: effectiveCallerCompanyId,
+          lockedProfile: effectiveCallerLockedProfile,
+          scopes: effectiveCallerScopes,
+        } = await resolveCallingBoardKeyRestrictions(req);
+
+        if (effectiveCallerScopes?.actions) {
+          const allowed = effectiveCallerScopes.actions.some((pattern) =>
+            actionMatchesScopePattern("board_keys.create", pattern),
+          );
+          if (!allowed) {
+            throw forbidden("Caller scopes do not allow creating board API keys", {
+              code: "scope_denied",
+            });
+          }
+        }
+        if (effectiveCallerCompanyId) {
+          if (req.body.companyId === null || (targetCompanyId && effectiveCallerCompanyId !== targetCompanyId)) {
+            throw forbidden("Board API key is scoped to another company", {
+              code: "company_scope_denied",
+            });
+          }
+          nextCompanyId = effectiveCallerCompanyId;
+        }
+        if (effectiveCallerLockedProfile) {
+          if (req.body.lockedProfile === null) {
+            throw forbidden("Profile-locked board API key cannot mint an unlocked key", {
+              code: "profile_locked",
+            });
+          }
+          if (
+            req.body.lockedProfile !== undefined &&
+            req.body.lockedProfile.trim().toLowerCase() !==
+              effectiveCallerLockedProfile.toLowerCase()
+          ) {
+            throw forbidden(
+              `Board API key is locked to profile '${effectiveCallerLockedProfile}'`,
+              { code: "profile_locked" },
+            );
+          }
+          nextLockedProfile = effectiveCallerLockedProfile;
+        }
+        if (effectiveCallerScopes) {
+          if (req.body.scopes === null) {
+            throw forbidden("Scoped board API key cannot mint an unrestricted key", {
+              code: "scope_denied",
+            });
+          }
+          if (req.body.scopes === undefined) {
+            nextScopes = effectiveCallerScopes;
+          } else {
+            const requestedScopes = req.body.scopes;
+            if (effectiveCallerScopes.channels) {
+              if (!requestedScopes.channels) {
+                throw forbidden("Child key must retain caller channel restrictions", {
+                  code: "scope_denied",
+                });
+              }
+              const allCovered = requestedScopes.channels.every((ch: string) =>
+                effectiveCallerScopes.channels!.some((allowed) =>
+                  channelScopePatternCovers(allowed, ch),
+                ),
+              );
+              if (!allCovered) {
+                throw forbidden("Child key channels exceed caller key scopes", {
+                  code: "scope_denied",
+                });
+              }
+            }
+            if (effectiveCallerScopes.actions) {
+              if (!requestedScopes.actions) {
+                throw forbidden("Child key must retain caller action restrictions", {
+                  code: "scope_denied",
+                });
+              }
+              const allCovered = requestedScopes.actions.every((act: string) =>
+                effectiveCallerScopes.actions!.some((allowed) =>
+                  actionScopePatternCovers(allowed, act),
+                ),
+              );
+              if (!allCovered) {
+                throw forbidden("Child key actions exceed caller key scopes", {
+                  code: "scope_denied",
+                });
+              }
+            }
+          }
+        }
       }
 
       const key = await boardAuth.createNamedBoardApiKey({
         userId: req.actor.userId,
         name: req.body.name,
         expiresAt: req.body.expiresAt === undefined ? undefined : req.body.expiresAt,
+        ...(nextCompanyId !== undefined ? { companyId: nextCompanyId } : {}),
+        ...(nextLockedProfile !== undefined ? { lockedProfile: nextLockedProfile } : {}),
+        ...(nextScopes !== undefined ? { scopes: nextScopes } : {}),
       });
       const companyIds = await boardAuth.resolveBoardActivityCompanyIds({
         userId: req.actor.userId,
-        requestedCompanyId: req.body.requestedCompanyId ?? null,
+        requestedCompanyId: targetCompanyId,
         boardApiKeyId: key.id,
       });
       for (const companyId of companyIds) {
@@ -2941,7 +3132,9 @@ export function accessRoutes(
           details: {
             boardApiKeyId: key.id,
             name: key.name,
-            requestedCompanyId: req.body.requestedCompanyId ?? null,
+            companyId: key.companyId ?? null,
+            lockedProfile: key.lockedProfile ?? null,
+            requestedCompanyId: targetCompanyId,
             expiresAt: key.expiresAt?.toISOString() ?? null,
           },
         });
@@ -2953,23 +3146,31 @@ export function accessRoutes(
 
   router.delete("/board-api-keys/:keyId", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
-      throw unauthorized("Board authentication required");
+      throw unauthorized("User authentication required");
     }
     const keyId = (req.params.keyId as string).trim();
     if (!isUuidLike(keyId)) {
-      throw badRequest("Invalid board API key ID");
+      throw badRequest("Invalid user API key ID");
+    }
+    if (req.actor.source === "board_key") {
+      const restrictions = await resolveCallingBoardKeyRestrictions(req);
+      if (hasBoardKeyRestrictions(restrictions)) {
+        throw forbidden("Restricted board API keys cannot manage other board API keys", {
+          code: "scope_denied",
+        });
+      }
     }
     const key = await boardAuth.getBoardApiKeyForUser(keyId, req.actor.userId);
-    if (!key) throw notFound("Board API key not found");
+    if (!key) throw notFound("User API key not found");
     const revoked = await boardAuth.revokeBoardApiKey(key.id, { userId: req.actor.userId, revokedVia: "board_api_key_lifecycle" });
-    if (!revoked) throw notFound("Board API key not found");
+    if (!revoked) throw notFound("User API key not found");
 
     res.json({ ok: true, keyId: key.id });
   });
 
   router.post("/cli-auth/revoke-current", async (req, res) => {
     if (req.actor.type !== "board" || req.actor.source !== "board_key") {
-      throw badRequest("Current board API key context is required");
+      throw badRequest("Current user API key context is required");
     }
     const key = await boardAuth.assertCurrentBoardKey(
       req.actor.keyId,
@@ -3294,6 +3495,7 @@ export function accessRoutes(
     async (req, res) => {
       const companyId = req.params.companyId as string;
       await assertCompanyPermission(req, companyId, "users:invite");
+      assertSupportSessionMayMintCredentials(req.actor);
       const { token, created, normalizedAgentMessage } =
         await createCompanyInviteForCompany({
           req,
@@ -3350,6 +3552,7 @@ export function accessRoutes(
     async (req, res) => {
       const companyId = req.params.companyId as string;
       await assertCanGenerateOpenClawInvitePrompt(req, companyId);
+      assertSupportSessionMayMintCredentials(req.actor);
       const { token, created, normalizedAgentMessage } =
         await createCompanyInviteForCompany({
           req,
@@ -3461,11 +3664,26 @@ export function accessRoutes(
       throw notFound("Invite logo not found");
     }
     const object = await storage.getObject(companyId, logoAsset.objectKey);
-    const responseContentType =
+    const rawContentType = (
       logoAsset.contentType ||
       logoHead.contentType ||
       object.contentType ||
-      "application/octet-stream";
+      "application/octet-stream"
+    ).split(";")[0]!.trim().toLowerCase();
+    const safeInlineLogoTypes = new Set([
+      "image/png",
+      "image/jpeg",
+      "image/jpg",
+      "image/webp",
+      "image/gif",
+      "image/svg+xml",
+    ]);
+    const isSafeInlineLogo = safeInlineLogoTypes.has(rawContentType);
+    const responseContentType = isSafeInlineLogo ? rawContentType : "application/octet-stream";
+    res.attachment(logoAsset.originalFilename || "company-logo");
+    if (isSafeInlineLogo) {
+      res.setHeader("Content-Disposition", String(res.getHeader("Content-Disposition")).replace(/^attachment;/, "inline;"));
+    }
     res.setHeader("Content-Type", responseContentType);
     res.setHeader(
       "Content-Length",
@@ -3473,12 +3691,12 @@ export function accessRoutes(
     );
     res.setHeader("Cache-Control", "private, max-age=60");
     res.setHeader("X-Content-Type-Options", "nosniff");
-    if (responseContentType === "image/svg+xml") {
-      res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'");
-    }
-    const filename = logoAsset.originalFilename ?? "company-logo";
-    res.setHeader("Content-Disposition", `inline; filename=\"${filename.replaceAll("\"", "")}\"`);
-
+    res.setHeader(
+      "Content-Security-Policy",
+      responseContentType === "image/svg+xml"
+        ? "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'"
+        : "sandbox; default-src 'none'",
+    );
     object.stream.on("error", (err) => {
       next(err);
     });
@@ -3613,7 +3831,7 @@ export function accessRoutes(
 
   router.post(
     "/invites/:token/accept",
-    validate(acceptInviteSchema),
+    validate(acceptInviteSchema, { allowUnauthenticated: true }),
     async (req, res) => {
       const token = (req.params.token as string).trim();
       if (!token) throw notFound("Invite not found");
@@ -4171,6 +4389,7 @@ export function accessRoutes(
   router.post(
     "/companies/:companyId/join-requests/:requestId/approve",
     async (req, res) => {
+      assertSupportSessionMayMintCredentials(req.actor);
       const companyId = req.params.companyId as string;
       const requestId = req.params.requestId as string;
       await assertCompanyPermission(req, companyId, "joins:approve");
@@ -4369,8 +4588,9 @@ export function accessRoutes(
 
   router.post(
     "/join-requests/:requestId/claim-api-key",
-    validate(claimJoinRequestApiKeySchema),
+    validate(claimJoinRequestApiKeySchema, { allowUnauthenticated: true }),
     async (req, res) => {
+      assertSupportSessionMayMintCredentials(req.actor);
       const requestId = req.params.requestId as string;
       const presentedClaimSecretHash = hashToken(req.body.claimSecret);
       const joinRequest = await db
@@ -4454,12 +4674,13 @@ export function accessRoutes(
   router.get("/companies/:companyId/members", async (req, res) => {
     const companyId = req.params.companyId as string;
     await assertCompanyPermission(req, companyId, "users:manage_permissions");
-    const [members, currentAccess] = await Promise.all([
-      loadCompanyMemberRecords(db, companyId),
-      loadCompanyAccessSummary(req, access, companyId),
+    const [{ members, instanceAdminUserIds }, currentAccess] = await Promise.all([
+      loadCompanyMemberRecordsWithAdmins(db, companyId, { includeInstanceAdmins: true }),
+      loadCompanyAccessSummary(req, access, companyId, { knownCanManageMembers: true }),
     ]);
+    const actorRole = req.actor.type === "board" && req.actor.isInstanceAdmin ? "owner" : currentAccess.currentUserRole;
     res.json({
-      members: await addCompanyMemberRemovalAccess(req, db, access, companyId, members),
+      members: await addCompanyMemberRemovalAccess(req, db, access, companyId, members, { actorRole, instanceAdminUserIds }),
       access: currentAccess,
     });
   });
@@ -4481,6 +4702,7 @@ export function accessRoutes(
       const memberToUpdate = await access.getMemberById(companyId, memberId);
       if (!memberToUpdate) throw notFound("Member not found");
       await assertCanManageCompanyMember(req, access, companyId, memberToUpdate);
+      await assertCanAssignHumanRole(req, access, companyId, req.body.membershipRole);
 
       const updated = await access.updateMember(companyId, memberId, req.body);
       if (!updated) throw notFound("Member not found");
@@ -4516,6 +4738,7 @@ export function accessRoutes(
       const memberToUpdate = await access.getMemberById(companyId, memberId);
       if (!memberToUpdate) throw notFound("Member not found");
       await assertCanManageCompanyMember(req, access, companyId, memberToUpdate);
+      await assertCanAssignHumanRole(req, access, companyId, req.body.membershipRole);
 
       const updated = await access.updateMemberAndPermissions(
         companyId,

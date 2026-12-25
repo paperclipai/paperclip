@@ -5,16 +5,18 @@ import {
   nativeRunFinalizations,
   type Db,
 } from "@paperclipai/db";
-import { redactCurrentUserText, type CurrentUserRedactionOptions } from "../../log-redaction.js";
+import type { CurrentUserRedactionOptions } from "../../log-redaction.js";
 import type { RunLogHandle, RunLogReadOptions, RunLogStore } from "../run-log-store.js";
 import { instanceSettingsService } from "../instance-settings.js";
-import { compactRunLogChunk } from "../heartbeat/run-log.js";
+import {
+  canonicalNativeRunLogVerificationForms, redactCanonicalNativeRunLogChunk, withRetainedOutputSecrets,
+} from "../heartbeat/run-log.js";
 import { beginIdleTrackedWork } from "../task-admission.js";
 import { agentIdentityService } from "../agent-identity.js";
-import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { logger } from "../../middleware/logger.js";
-import { createNativeRunLogExporter, nativeRunLogSourceWhere } from "./native-run-log-export.js";
+import { createNativeRunLogExporter, nativeRunLogPrefixCursor, nativeRunLogSourceWhere } from "./native-run-log-export.js";
 
 interface Recovery {
   work: Promise<void>;
@@ -73,7 +75,7 @@ export async function readRecoverableRunLog(
         );
       },
     );
-  return store.read(handle, options);
+  return store.read(handle, { priority: "interactive", ...options });
 }
 
 export async function recoverSettledNativeRunLog(
@@ -121,14 +123,19 @@ export async function recoverSettledNativeRunLog(
     const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eligible());
     signal.throwIfAborted();
     if (!run) return;
-    const [redaction, identityRedactor, secrets] = await Promise.all([
+    const [redaction, identityRedactor, secrets, outputSecrets] = await Promise.all([
       getRedactionOptions(),
       agentIdentityService(db).createExistingLogRedactor(companyId, binding[2]!),
       createRunSecretRedactionRegistry(db).redactionValuesForRun(companyId, runId),
+      createRunOutputSecretStore(db).valuesForRun(companyId, runId),
     ]);
     for (const value of secrets)
       identityRedactor.values.push(...createAgentIdentityRedactor(value).values);
     identityRedactor.values.sort((left, right) => right.length - left.length);
+    const retained = outputSecrets.length ? createAgentIdentityRedactor(undefined, outputSecrets) : null;
+    const redactRecovered = retained
+      ? withRetainedOutputSecrets(identityRedactor.redact, retained.redact)
+      : identityRedactor.redact;
     const handle = await store.begin({
       companyId,
       agentId: binding[2]!,
@@ -148,37 +155,45 @@ export async function recoverSettledNativeRunLog(
     let lastSourceCursor = handle.initialSourceCursor ?? 0;
     const receipts: Promise<number>[] = [];
     let failure: unknown;
-    const exporter = createNativeRunLogExporter({
-      db,
-      companyId,
-      runId,
-      afterCursor: handle.initialSourceCursor ?? 0,
-      signal,
-      enqueue: async (sourceCursor, chunk) => {
-        const receipt = await store.enqueue!(handle, {
-          stream: "stdout",
-          ts: new Date().toISOString(),
-          seq: ++sequence,
-          sourceCursor,
-          chunk: compactRunLogChunk(
-            redactCurrentUserText(identityRedactor.chunk("stdout", chunk), redaction),
-          ),
-        });
-        receipts.push(
-          receipt.committed.catch((error) => {
-            failure ??= error;
-            return 0;
-          }),
-        );
-        lastSourceCursor = sourceCursor;
-      },
-      flush: async () => {
-        await store.flush!(handle);
-        await Promise.all(receipts.splice(0));
-        if (failure) throw failure;
-      },
-    });
     try {
+      lastSourceCursor = await nativeRunLogPrefixCursor({
+        db, companyId, runId, store, handle, signal,
+        redactChunks: (chunk) => canonicalNativeRunLogVerificationForms(chunk, {
+          redactIdentity: identityRedactor.redact, currentUser: redaction,
+          redactRetainedOutputSecrets: retained?.redact,
+        }),
+      });
+      const exporter = createNativeRunLogExporter({
+        db,
+        companyId,
+        runId,
+        afterCursor: lastSourceCursor,
+        signal,
+        enqueue: async (sourceCursor, chunk) => {
+          const receipt = await store.enqueue!(handle, {
+            stream: "stdout",
+            ts: new Date().toISOString(),
+            seq: ++sequence,
+            sourceCursor,
+            preservesSourceCoverage: true,
+            chunk: redactCanonicalNativeRunLogChunk(chunk, {
+              redactIdentity: redactRecovered, currentUser: redaction,
+            }),
+          });
+          receipts.push(
+            receipt.committed.catch((error) => {
+              failure ??= error;
+              return 0;
+            }),
+          );
+          lastSourceCursor = sourceCursor;
+        },
+        flush: async () => {
+          await store.flush!(handle);
+          await Promise.all(receipts.splice(0));
+          if (failure) throw failure;
+        },
+      });
       await exporter.recover();
     } catch (error) {
       failure ??= error;

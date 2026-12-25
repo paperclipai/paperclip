@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
-import os from "node:os";
+import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
 import { agents, companies, companyMemberships, companySkills, companySkillVersions, companySkillSources, projectSkillSources, projects, projectAccessMembers, createDb, instanceSettings, pluginConfig, plugins, resourceLifecycleEvents, type Db } from "@paperclipai/db";
@@ -9,6 +9,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { pluginAgentRuntimeState } from "../services/plugin-agent-runtime-state.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { invalidateInstanceSettingsCache } from "../services/instance-settings-cache.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describeDatabase = support.supported ? describe : describe.skip;
@@ -17,15 +18,16 @@ describeDatabase("skill runtime invalidation", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: Db;
   let home: string;
+  let cleanupHome: (() => void) | undefined;
   let companyId: string;
   let pluginId: string;
   let skillId: string;
   let key: string;
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("paperclip-runtime-skills-"); db = createDb(database.connectionString);
-    home = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-runtime-skills-home-"));
+    ({ home, cleanup: cleanupHome } = createIsolatedTestHome());
   }, 90_000);
-  afterAll(async () => { await database?.cleanup(); await fs.rm(home, { recursive: true, force: true }); });
+  afterAll(async () => { await database?.cleanup(); cleanupHome?.(); });
   afterEach(() => vi.unstubAllEnvs());
   beforeEach(async () => {
     vi.stubEnv("PAPERCLIP_HOME", home);
@@ -143,6 +145,7 @@ describeDatabase("skill runtime invalidation", () => {
   it("resolves immutable pinned and latest skill sources and removes unassigned skills", async () => {
     await instanceSettingsService(db).getExperimental();
     await db.update(instanceSettings).set({ experimental: { enableBetaSkills: true } });
+    invalidateInstanceSettingsCache();
     const first = await publish("first version", 1);
     const pinned = await agent([{ key, versionId: first.id }]);
     const latest = await agent();

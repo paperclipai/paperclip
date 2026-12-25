@@ -102,7 +102,7 @@ export async function regenerateCatalogOverview(input: { metadataFile: string; o
       descriptions.set(row.id, { query: row.query, expectedOutcome: row.expected_outcome });
     }
   }
-  if (catalogIds.size !== 244 || overview.rows.some(row => !catalogIds.has(row.scenarioId))) throw new Error("Catalog overview must match the frozen scenario IDs");
+  if (catalogIds.size !== 236 || overview.rows.some(row => !catalogIds.has(row.scenarioId))) throw new Error("Catalog overview must match the frozen scenario IDs");
   const dashboard = renderRunnerE2EDashboard({ title: "Chat feature catalog", generatedAt: overview.asOf, expected: [], catalog: [], entries: [], catalogOverview: overview, catalogOverviewDescriptions: descriptions });
   await mkdir(input.outputDirectory, { mode: 0o700 });
   await writeFile(path.join(input.outputDirectory, "index.html"), dashboard, { mode: 0o600, flag: "wx" });
@@ -216,6 +216,12 @@ export async function regenerateRunnerDashboard(input: {
       };
     }),
   );
+  const summary = await readFile(path.join(bundle, "summary.md"), "utf8").then(text => text.replace(
+    /^(Feedback across retained attempts:.*?); [0-9]+ distinct items awaiting review;/m, "$1;",
+  )).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
   const dashboard = renderRunnerE2EDashboard({
     title: normalized.presentation?.title ?? "E2E tests",
     generatedAt: normalized.generatedAt,
@@ -223,6 +229,8 @@ export async function regenerateRunnerDashboard(input: {
     catalog: runnerMatrix,
     entries,
     campaign,
+    summaryAvailable: summary !== undefined,
+    summaryText: summary,
     history,
     presentation: normalized.presentation,
   });
@@ -237,12 +245,6 @@ export async function regenerateRunnerDashboard(input: {
       evidenceErrors: normalized.results[index]?.evidenceErrors ?? [],
     })),
   };
-  const summary = await readFile(path.join(bundle, "summary.md"), "utf8").then(text => text.replace(
-    /^(Feedback across retained attempts:.*?); [0-9]+ distinct items awaiting review;/m, "$1;",
-  )).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return undefined;
-    throw error;
-  });
   const reviewStatus = /^(?:[0-9]+ distinct feedback items await review\.|Feedback reviewed by (?:human|agent) at ).*$/m;
   const refreshedSummary = summary === undefined ? undefined : reviewStatus.test(summary)
     ? summary.replace(reviewStatus, () => campaignFeedbackReviewText(campaign))

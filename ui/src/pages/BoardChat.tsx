@@ -1,35 +1,25 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { AgentAvatar } from "@/components/AgentAvatar";
-import {
-  useEffect,
-  useLayoutEffect,
-  useState,
-  useRef,
-  useCallback,
-  useMemo,
-} from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useDialogState } from "../context/DialogContext";
-import { agentsApi } from "../api/agents";
+import { companyAgentsQuery } from "../lib/company-agents-query";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { issuesApi } from "../api/issues";
 import { goalsApi } from "../api/goals";
 import { queryKeys } from "../lib/queryKeys";
 import { MarkdownBody } from "../components/MarkdownBody";
 import { Button } from "@/components/ui/button";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Activity, ArrowDown, History, MessageSquarePlus, X } from "lucide-react";
 import { ActivityFeed } from "../components/ActivityFeed";
 import { ChatComposer, type ChatComposerHandle } from "../components/ChatComposer";
-import {
-  AgentBubbleActionRow,
-  agentBubbleDateLabel,
-} from "../components/AgentBubbleActionRow";
+import { AgentBubbleActionRow, agentBubbleDateLabel } from "../components/AgentBubbleActionRow";
+import { QueryErrorState, useQueryView } from "../components/QueryView";
+import { resolveActiveBoardIssueId, resolveBoardChatPrimaryState, type StreamedBoardIssue } from "./board-chat-readiness";
 import { cn, formatDateTime } from "../lib/utils";
 import type { FeedbackVoteValue } from "@paperclipai/shared";
 import { Sheet, SheetContent, SheetTrigger } from "@/components/ui/sheet";
@@ -51,7 +41,7 @@ const BOARD_CHAT_MARKDOWN_CLASS =
   "max-w-full overflow-visible [&>*:first-child]:mt-0 [&>*:last-child]:mb-0 [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto";
 
 const boardChatBubbleShell =
-  "min-w-0 max-w-(--pct-85) break-words px-3 py-2 text-sm overflow-x-auto overflow-y-visible";
+  `min-w-0 max-w-(--pct-85) break-words ${uiStyle("px-3 py-2 text-sm", "px-3.5 py-2 text-copy")} overflow-x-auto overflow-y-visible`;
 
 /** First-letter(s) fallback for an agent with no icon. */
 function agentInitials(name: string): string {
@@ -74,7 +64,7 @@ function TypingBubble() {
       <div
         className={cn(
           boardChatBubbleShell,
-          "bg-card border border-border text-foreground [border-radius:14px_14px_14px_4px]",
+          `bg-card border border-border text-foreground ${uiStyle("[border-radius:14px_14px_14px_4px]", "rounded-2xl rounded-bl-tail")}`,
         )}
       >
         <span className="typing-dots" aria-label="typing">
@@ -88,7 +78,7 @@ function TypingBubble() {
 }
 
 export function BoardChat() {
-  const { selectedCompanyId, selectedCompany } = useCompany();
+  const { selectedCompanyId, selectedCompany, loading: companiesLoading } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
 
@@ -116,22 +106,13 @@ export function BoardChat() {
   const innerWidth = Math.max(0, containerWidth - SPLIT_DIVIDER_PX);
   const splitLowerPx = SPLIT_MIN_PANE_PX;
   const splitUpperPx = innerWidth - SPLIT_MIN_PANE_PX;
-  const minChatFraction =
-    innerWidth > 0 ? Math.min(1, SPLIT_MIN_PANE_PX / innerWidth) : 0;
-  const maxChatFraction =
-    innerWidth > 0 ? Math.max(0, 1 - SPLIT_MIN_PANE_PX / innerWidth) : 1;
-  const leftPaneWidth =
-    innerWidth > 0
-      ? splitUpperPx < splitLowerPx
-        ? Math.max(0, Math.round(innerWidth / 2))
-        : Math.round(
-            innerWidth *
-              Math.min(
-                maxChatFraction,
-                Math.max(minChatFraction, chatPaneFraction),
-              ),
-          )
-      : 0;
+  const minChatFraction = innerWidth > 0 ? Math.min(1, SPLIT_MIN_PANE_PX / innerWidth) : 0;
+  const maxChatFraction = innerWidth > 0 ? Math.max(0, 1 - SPLIT_MIN_PANE_PX / innerWidth) : 1;
+  const leftPaneWidth = innerWidth > 0
+    ? splitUpperPx < splitLowerPx
+      ? Math.max(0, Math.round(innerWidth / 2))
+      : Math.round(innerWidth * Math.min(maxChatFraction, Math.max(minChatFraction, chatPaneFraction)))
+    : 0;
 
   const handleSplitDragStart = useCallback(
     (e: React.MouseEvent) => {
@@ -176,7 +157,9 @@ export function BoardChat() {
   const [streamingText, setStreamingText] = useState("");
   const [statusText, setStatusText] = useState("");
   const [errorText, setErrorText] = useState("");
-  const [boardIssueId, setBoardIssueId] = useState<string | null>(null);
+  const [streamedBoardIssue, setStreamedBoardIssue] = useState<StreamedBoardIssue | null>(null);
+  const issuesFetchStartSeqRef = useRef(0);
+  const [completedIssuesFetchSeq, setCompletedIssuesFetchSeq] = useState(0);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [optimisticMessage, setOptimisticMessage] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -216,17 +199,17 @@ export function BoardChat() {
   const prevCompanyRef = useRef(selectedCompanyId);
   useEffect(() => {
     if (prevCompanyRef.current !== selectedCompanyId) {
-      if (boardIssueId) {
-        queryClient.removeQueries({ queryKey: queryKeys.issues.comments(boardIssueId) });
+      if (streamedBoardIssue) {
+        queryClient.removeQueries({ queryKey: queryKeys.issues.comments(streamedBoardIssue.issueId) });
       }
-      setBoardIssueId(null);
+      setStreamedBoardIssue(null);
       setStreamingText("");
       setStatusText("");
       setSending(false);
       setOptimisticMessage(null);
       prevCompanyRef.current = selectedCompanyId;
     }
-  }, [selectedCompanyId, boardIssueId, queryClient]);
+  }, [selectedCompanyId, streamedBoardIssue, queryClient]);
 
   // Load a saved composer draft (if any) whenever the active company
   // changes — runs on first mount too.
@@ -260,11 +243,9 @@ export function BoardChat() {
     } catch { /* sessionStorage unavailable */ }
   }, [input, selectedCompanyId]);
 
-  const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
-  });
+  const agentsQuery = useQuery({ ...companyAgentsQuery(selectedCompanyId ?? ""), enabled: !!selectedCompanyId });
+  const agents = agentsQuery.data;
+  const agentsView = useQueryView(agentsQuery);
 
   const ceoAgent = useMemo(
     () => agents?.find((a) => a.role === "ceo" && a.status !== "terminated"),
@@ -277,6 +258,7 @@ export function BoardChat() {
     queryKey: queryKeys.goals.list(selectedCompanyId!),
     queryFn: () => goalsApi.list(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: 60_000,
   });
 
   const missionText = useMemo(() => {
@@ -285,30 +267,32 @@ export function BoardChat() {
   }, [goals]);
 
   // Find or detect the board operations issue
-  const { data: issues } = useQuery({
-    queryKey: queryKeys.issues.list(selectedCompanyId!),
-    queryFn: () => issuesApi.list(selectedCompanyId!),
+  const issuesQuery = useQuery({
+    queryKey: queryKeys.issues.listIndex(selectedCompanyId!),
+    queryFn: async ({ signal }) => {
+      const seq = ++issuesFetchStartSeqRef.current;
+      const result = await issuesApi.listCompact(selectedCompanyId!, { projection: "index" }, { signal });
+      setCompletedIssuesFetchSeq((prev) => Math.max(prev, seq));
+      return result;
+    },
     enabled: !!selectedCompanyId,
   });
+  const issues = issuesQuery.data;
+  const issuesView = useQueryView(issuesQuery);
 
-  useEffect(() => {
-    if (!issues) {
-      setBoardIssueId(null);
-      return;
-    }
-    const boardIssue = issues.find(
-      (i) => i.title === "Board Operations" && i.status !== "done" && i.status !== "cancelled",
-    );
-    setBoardIssueId(boardIssue?.id ?? null);
-  }, [issues]);
-
-  // Fetch comments for the board issue
-  const { data: comments } = useQuery({
+  const matchingBoardIssueId = useMemo(
+    () => issues?.find((i) => (i.title === "Conference Room Operations" || i.title === "Board Operations") && i.status !== "done" && i.status !== "cancelled")?.id ?? null,
+    [issues],
+  );
+  const boardIssueId = resolveActiveBoardIssueId(selectedCompanyId, matchingBoardIssueId, streamedBoardIssue, completedIssuesFetchSeq);
+  const commentsQuery = useQuery({
     queryKey: queryKeys.issues.comments(boardIssueId ?? ""),
     queryFn: () => issuesApi.listComments(boardIssueId!),
     enabled: !!boardIssueId,
     refetchInterval: 3000,
   });
+  const comments = commentsQuery.data;
+  const commentsView = useQueryView(commentsQuery);
 
   const sortedComments = (comments ?? [])
     .slice()
@@ -337,11 +321,7 @@ export function BoardChat() {
   }, [feedbackVotes]);
 
   const handleCommentVote = useCallback(
-    async (
-      commentId: string,
-      vote: FeedbackVoteValue,
-      options?: { allowSharing?: boolean; reason?: string },
-    ) => {
+    async (commentId: string, vote: FeedbackVoteValue, options?: { allowSharing?: boolean; reason?: string }) => {
       if (!boardIssueId) return;
       await issuesApi.upsertFeedbackVote(boardIssueId, {
         targetType: "issue_comment",
@@ -350,9 +330,7 @@ export function BoardChat() {
         reason: options?.reason,
         allowSharing: options?.allowSharing,
       });
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.issues.feedbackVotes(boardIssueId),
-      });
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.feedbackVotes(boardIssueId) });
     },
     [boardIssueId, queryClient],
   );
@@ -391,6 +369,11 @@ export function BoardChat() {
   // visible at the moment the user arrives, even if agent/goal queries
   // take a beat to resolve.
   const canRenderWelcome = !!ceoAgent && !!selectedCompany;
+  const { ready: boardChatReady, primaryError: primaryErrorView } = resolveBoardChatPrimaryState(
+    selectedCompanyId, companiesLoading, boardIssueId, agentsView, issuesView, commentsView,
+    canRenderWelcome && !welcomeRevealed && !onboardingOpen && sortedComments.length === 0,
+  );
+  usePageContentReady(boardChatReady);
   useEffect(() => {
     if (!canRenderWelcome) return;
     if (welcomeRevealed) return;
@@ -560,7 +543,7 @@ export function BoardChat() {
         clearTimeout(fetchTimeout);
 
         if (!res.ok || !res.body) {
-          throw new Error("Board chat stream not available");
+          throw new Error("Conference Room stream not available");
         }
 
         setStatusText("Thinking...");
@@ -589,11 +572,11 @@ export function BoardChat() {
               } else if (event.type === "status" && event.text) {
                 setStatusText(event.text);
               } else if (event.type === "start" && event.issueId) {
-                setBoardIssueId(event.issueId);
+                setStreamedBoardIssue({ companyId: selectedCompanyId, issueId: event.issueId, createdAtFetchStartSeq: issuesFetchStartSeqRef.current });
               } else if (event.type === "error") {
                 setErrorText(
                   event.message ||
-                    "The board assistant couldn't respond. Please try again.",
+                    "The Conference Room assistant couldn't respond. Please try again.",
                 );
                 setStatusText("");
               } else if (event.type === "done") {
@@ -618,10 +601,10 @@ export function BoardChat() {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(boardIssueId) });
         }
       } catch (err) {
-        console.error("Board chat error:", err);
+        console.error("Conference Room error:", err);
         setStatusText("");
         setErrorText(
-          "The board assistant is unavailable right now. Please try again in a moment.",
+          "The Conference Room assistant is unavailable right now. Please try again in a moment.",
         );
       } finally {
         setSending(false);
@@ -647,7 +630,7 @@ export function BoardChat() {
         <div className="text-center max-w-sm">
           <h2 className="text-lg font-semibold">No organization selected</h2>
           <p className="text-sm text-muted-foreground mt-2">
-            Select an organization to start chatting with your board concierge.
+            Select an organization to start chatting with the Conference Room assistant.
           </p>
         </div>
       </div>
@@ -725,6 +708,9 @@ export function BoardChat() {
               {/* Typing bubble — shown unconditionally until the reveal
                    timer fires, so the animation is guaranteed to be
                    visible even while agent/goal data is still loading. */}
+              {primaryErrorView && (
+                <QueryErrorState size="inline" error={primaryErrorView.view.error} action={primaryErrorView.action} onRetry={primaryErrorView.view.retry} retrying={primaryErrorView.view.isFetching} />
+              )}
               {!welcomeRevealed && <TypingBubble />}
 
               {welcomeRevealed && ceoAgent && selectedCompany && (() => {
@@ -767,7 +753,7 @@ export function BoardChat() {
                       <div
                         className={cn(
                           boardChatBubbleShell,
-                          "bg-card border border-border text-foreground [border-radius:14px_14px_14px_4px]",
+                          `bg-card border border-border text-foreground ${uiStyle("[border-radius:14px_14px_14px_4px]", "rounded-2xl rounded-bl-tail")}`,
                         )}
                       >
                         <MarkdownBody className={BOARD_CHAT_MARKDOWN_CLASS}>{welcomeBody}</MarkdownBody>
@@ -803,7 +789,7 @@ export function BoardChat() {
                       <div
                         className={cn(
                           boardChatBubbleShell,
-                          "bg-blue-600 text-white [border-radius:14px_14px_4px_14px]",
+                          uiStyle("bg-blue-600 text-white [border-radius:14px_14px_4px_14px]", "bg-(--liveness-blue) text-white rounded-2xl rounded-br-tail"),
                         )}
                       >
                         {comment.body ?? ""}
@@ -817,14 +803,13 @@ export function BoardChat() {
                   ? agentMap.get(comment.authorAgentId) ?? null
                   : ceoAgent ?? null;
                 const agentName = agent?.name ?? "Assistant";
-                const agentIconValue = agent?.icon ?? null;
                 return (
                   <div key={comment.id} className="flex flex-col items-start">
                     <AgentBubbleHeader agent={agent ?? { id: comment.authorAgentId ?? undefined, name: agentName }} />
                     <div
                       className={cn(
                         boardChatBubbleShell,
-                        "bg-card border border-border text-foreground [border-radius:14px_14px_14px_4px]",
+                        `bg-card border border-border text-foreground ${uiStyle("[border-radius:14px_14px_14px_4px]", "rounded-2xl rounded-bl-tail")}`,
                       )}
                     >
                       <MarkdownBody className={BOARD_CHAT_MARKDOWN_CLASS}>
@@ -858,7 +843,7 @@ export function BoardChat() {
                   <div
                     className={cn(
                       boardChatBubbleShell,
-                      "bg-blue-600 text-white [border-radius:14px_14px_4px_14px]",
+                      uiStyle("bg-blue-600 text-white [border-radius:14px_14px_4px_14px]", "bg-(--liveness-blue) text-white rounded-2xl rounded-br-tail"),
                     )}
                   >
                     {optimisticMessage}
@@ -875,7 +860,7 @@ export function BoardChat() {
                   <div
                     className={cn(
                       boardChatBubbleShell,
-                      "bg-card border border-border text-foreground [border-radius:14px_14px_14px_4px]",
+                      `bg-card border border-border text-foreground ${uiStyle("[border-radius:14px_14px_14px_4px]", "rounded-2xl rounded-bl-tail")}`,
                     )}
                   >
                     <MarkdownBody className={BOARD_CHAT_MARKDOWN_CLASS}>{streamingText}</MarkdownBody>
@@ -910,7 +895,7 @@ export function BoardChat() {
                   <div
                     className={cn(
                       boardChatBubbleShell,
-                      "bg-destructive/10 border border-destructive/30 text-destructive [border-radius:14px_14px_14px_4px]",
+                      `bg-destructive/10 border border-destructive/30 text-destructive ${uiStyle("[border-radius:14px_14px_14px_4px]", "rounded-2xl rounded-bl-tail")}`,
                     )}
                   >
                     {errorText}
@@ -969,7 +954,7 @@ export function BoardChat() {
         <div
           role="separator"
           aria-orientation="vertical"
-          aria-label="Resize board chat and agent feed"
+          aria-label="Resize Conference Room chat and agent feed"
           className="group relative hidden w-3 shrink-0 cursor-col-resize bg-background md:flex"
           onMouseDown={handleSplitDragStart}
         >

@@ -42,7 +42,7 @@ import { context as otelContext, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { withRunExecutionTiming } from "../execution-preparation-timing.js";
-import { buildNativeRuntimeContext, resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
+import { buildNativeRuntimeContext, materializeAsset, resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
 
 const temporaryRoots: string[] = [];
 let previousPaperclipHome: string | undefined;
@@ -342,6 +342,19 @@ describe("buildNativeRuntimeContext", () => {
     expect(await readFile(corrupted, "utf8")).toContain("Use the checklist");
   });
 
+  it("pins live delivery and preserves guidance without listing effective tools", async () => {
+    serviceMocks.exportFiles.mockResolvedValue({ entryFile: "AGENTS.md", files: { "AGENTS.md": "Test\n" } });
+    const text = "Required guidance";
+    const context = await buildNativeRuntimeContext({
+      db: {} as Db, appTools: "live", runId: "run-1", runtimeSkillEntries: [],
+      agent: { id: "agent-1", companyId: "company-1", name: "Reviewer", adapterType: "paperclip_runner", adapterConfig: {} },
+      runtimeConfig: { paperclipConnectionInstructions: { text, digest: createHash("sha256").update(text).digest("hex") } },
+    });
+    expect(context.mcp).toMatchObject({ assignmentSetId: "paperclip.live-apps.v1", bindingId: null });
+    expect(context.connectionInstructions?.text).toBe(text);
+    expect(serviceMocks.getEffectiveToolAssignmentsForAgent).not.toHaveBeenCalled();
+  });
+
   it("does not materialize assigned skills or external MCP in preconfigured mode", async () => {
     serviceMocks.exportFiles.mockResolvedValue({ entryFile: "AGENTS.md", files: { "AGENTS.md": "Test\n" } });
     const context = await buildNativeRuntimeContext({ db: {} as Db,
@@ -503,4 +516,176 @@ it("keeps instructions, selected skills, and MCP concurrent and distinguishes co
     await provider.shutdown();
     vi.unstubAllEnvs();
   }
+});
+
+it("runs exportFiles and readCommittedForRuntime concurrently for managed instruction bundles", async () => {
+  let releaseExport!: () => void;
+  let releaseCommitted!: () => void;
+  const exportGate = new Promise<void>((resolve) => { releaseExport = resolve; });
+  const committedGate = new Promise<void>((resolve) => { releaseCommitted = resolve; });
+
+  serviceMocks.exportFiles.mockImplementation(async () => {
+    await exportGate;
+    return {
+      entryFile: "AGENTS.md",
+      files: { "AGENTS.md": "Disk projection\n", "notes.md": "Sibling\n" },
+    };
+  });
+  serviceMocks.readCommittedForRuntime.mockImplementation(async () => {
+    await committedGate;
+    return {
+      revision: { entryFile: "AGENTS.md" },
+      content: "Committed canonical\n",
+    };
+  });
+
+  const pending = buildNativeRuntimeContext({
+    db: {} as Db,
+    agent: {
+      id: "agent-1",
+      companyId: "company-1",
+      name: "Reviewer",
+      adapterType: "paperclip_runner",
+      adapterConfig: { instructionsBundleMode: "managed" },
+    },
+    runId: "run-parallel-instructions",
+    runtimeConfig: {},
+    runtimeSkillEntries: [],
+  });
+
+  await vi.waitFor(() => {
+    expect(serviceMocks.exportFiles).toHaveBeenCalledTimes(1);
+    expect(serviceMocks.readCommittedForRuntime).toHaveBeenCalledTimes(1);
+  });
+
+  releaseExport();
+  releaseCommitted();
+  const context = await pending;
+  expect(await readFile(path.join(context.instructions.bundle.rootPath, "AGENTS.md"), "utf8"))
+    .toBe("Committed canonical\n");
+  expect(await readFile(path.join(context.instructions.bundle.rootPath, "notes.md"), "utf8"))
+    .toBe("Sibling\n");
+});
+
+it("deduplicates concurrent cold skill materialization for the same source", async () => {
+  serviceMocks.exportFiles.mockResolvedValue({
+    entryFile: "AGENTS.md",
+    files: { "AGENTS.md": "Shared instructions\n" },
+  });
+  const source = path.join(temporaryRoots.at(-1)!, "shared-cold-skill");
+  await mkdir(source, { recursive: true });
+  await writeFile(path.join(source, "SKILL.md"), "# Shared skill\n");
+
+  const openSpy = vi.spyOn(fs, "open");
+  const baseInput = {
+    db: {} as Db,
+    agent: {
+      id: "agent-1",
+      companyId: "company-1",
+      name: "Reviewer",
+      adapterType: "paperclip_runner",
+      adapterConfig: {},
+    },
+    runtimeConfig: { paperclipSkillSync: { desiredSkills: ["company-1/shared"] } },
+    runtimeSkillEntries: [{ key: "company-1/shared", runtimeName: "shared", source, versionId: "v-1" }],
+  };
+
+  const results = await Promise.all([
+    buildNativeRuntimeContext({ ...baseInput, runId: "run-c1" }),
+    buildNativeRuntimeContext({ ...baseInput, runId: "run-c2" }),
+    buildNativeRuntimeContext({ ...baseInput, runId: "run-c3" }),
+    buildNativeRuntimeContext({ ...baseInput, runId: "run-c4" }),
+  ]);
+  const digests = new Set(results.map((result) => result.skills[0]!.bundle.digest));
+  expect(digests.size).toBe(1);
+  const sourceOpens = openSpy.mock.calls.filter(([file]) => String(file).startsWith(source));
+  expect(sourceOpens).toHaveLength(1);
+  openSpy.mockRestore();
+});
+
+it("materializes multi-file assets concurrently with bounded concurrency, read-only modes, and cleans up staging on failure", async () => {
+  const files = Array.from({ length: 24 }, (_, i) => ({
+    path: i === 0 ? "SKILL.md" : `sub-${i % 3}/nested/file-${String(i).padStart(2, "0")}.txt`,
+    content: Buffer.from(`asset-body-${i}\n`, "utf8"),
+    mode: i % 4 === 1 ? 0o755 : 0o644,
+  }));
+
+  let inFlight = 0;
+  let peakInFlight = 0;
+  const realWriteFile = fs.writeFile.bind(fs);
+  const writeSpy = vi.spyOn(fs, "writeFile").mockImplementation(async (target, data, options) => {
+    const targetPath = String(target);
+    if (targetPath.includes(".staging")) {
+      inFlight++;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      try {
+        return await realWriteFile(target, data, options);
+      } finally {
+        inFlight--;
+      }
+    }
+    return realWriteFile(target, data, options);
+  });
+
+  const bundle = await materializeAsset(files);
+  writeSpy.mockRestore();
+
+  expect(peakInFlight).toBeGreaterThan(1);
+  expect(peakInFlight).toBeLessThanOrEqual(16);
+  expect(bundle.fileCount).toBe(24);
+  expect((await stat(bundle.rootPath)).mode & 0o777).toBe(0o555);
+  expect((await stat(path.join(bundle.rootPath, "sub-1/nested"))).mode & 0o777).toBe(0o555);
+  expect((await stat(path.join(bundle.rootPath, "SKILL.md"))).mode & 0o777).toBe(0o444);
+  expect((await stat(path.join(bundle.rootPath, "sub-1/nested/file-01.txt"))).mode & 0o777).toBe(0o555);
+
+  const stagingParent = path.join(path.dirname(path.dirname(bundle.rootPath)), ".staging");
+  const failSpy = vi.spyOn(fs, "writeFile").mockRejectedValueOnce(new Error("simulated disk failure"));
+  await expect(
+    materializeAsset([{ path: "broken.txt", content: Buffer.from("boom"), mode: 0o644 }]),
+  ).rejects.toThrow("simulated disk failure");
+  failSpy.mockRestore();
+  expect(await readdir(stagingParent)).toEqual([]);
+});
+
+it("repairs cached instruction bundles when entry bytes change or a sibling file is deleted on disk", async () => {
+  serviceMocks.exportFiles.mockResolvedValue({
+    entryFile: "AGENTS.md",
+    files: {
+      "AGENTS.md": "# Primary instructions\n",
+      "NOTES.md": "# Sibling notes\n",
+    },
+  });
+  const input = {
+    db: {} as Db,
+    agent: { id: "agent-repair-test", companyId: "company-1", name: "RepairAgent", adapterConfig: {} },
+    runId: "instruction-cache-repair",
+    runtimeConfig: {},
+    runtimeSkillEntries: [],
+  };
+
+  const initial = await buildNativeRuntimeContext(input);
+  const rootPath = initial.instructions.bundle.rootPath;
+  const entryPath = path.join(rootPath, "AGENTS.md");
+  const siblingPath = path.join(rootPath, "NOTES.md");
+
+  // Tamper with cached entry file bytes: the instruction cache must detect and repair it.
+  await chmod(rootPath, 0o700);
+  await chmod(entryPath, 0o600);
+  await writeFile(entryPath, "# CORRUPTED ENTRY BYTES\n");
+  await chmod(entryPath, 0o444);
+  await chmod(rootPath, 0o555);
+
+  const repairedEntry = await buildNativeRuntimeContext(input);
+  expect(repairedEntry.instructions.bundle.digest).toBe(initial.instructions.bundle.digest);
+  expect(await readFile(entryPath, "utf8")).toBe("# Primary instructions\n");
+
+  // Delete a sibling file from the cached multi-file bundle: must detect and restore it.
+  await chmod(rootPath, 0o700);
+  await rm(siblingPath, { force: true });
+  await chmod(rootPath, 0o555);
+
+  const repairedSibling = await buildNativeRuntimeContext(input);
+  expect(repairedSibling.instructions.bundle.digest).toBe(initial.instructions.bundle.digest);
+  expect(await readFile(siblingPath, "utf8")).toBe("# Sibling notes\n");
 });

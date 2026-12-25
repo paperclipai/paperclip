@@ -5,7 +5,14 @@ import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.
 import { type DeliveryQueue } from "./delivery-work-notifications.js";
 import { EXECUTION_RECONCILIATION_INTERVAL_MS } from "./execution-control-deadline.js";
 import { obsoleteExecutionConversationHold, unresolvedExecutionDispositions } from "./execution-recovery-resolution.js";
-import { nativeReplacementPending } from "./native-runtime/native-safe-replacement.js";
+import { heldExecutionsAwaitingFreshContinuation, nextFreshContinuationCheckAt } from "./fresh-continuation-fallback.js";
+import { hasPendingNativeReplacements, nextNativeOwnershipProofDeadlineAt } from "./native-runtime/native-safe-replacement.js";
+import { nextAbandonedNativeOwnerReleaseAt } from "./native-runtime/native-failed-run-owner-release.js";
+import { hasPendingPauseResume } from "./issue-tree-resume.js";
+import { hasPendingBudgetResume } from "./budget-resume-continuation.js";
+import { continuationDeliveryDue } from "./recovery/continuation-delivery-attempt.js";
+import { nextNativeInterruptionCheckAt } from "./native-interruption-continuation.js";
+import { pendingAutoRetryDecisionCondition } from "./execution-status-delivery.js";
 
 export function registerExecutionControlWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
@@ -14,6 +21,7 @@ export function registerExecutionControlWork(
     run: () => Promise<unknown>;
     next: () => Promise<number | null>;
     onSettled?: () => void;
+    settleEmptyWhilePaused?: boolean;
   }>,
   canRun: () => boolean = () => true,
 ) {
@@ -22,6 +30,7 @@ export function registerExecutionControlWork(
     let reconciled = 0;
     let next: number | null = null;
     let earliestRunAt = 0;
+    let pausedGeneration = 0, pausedPending = true;
     const worker = coordinator.register(duty.queue, {
       retryMs: EXECUTION_RECONCILIATION_INTERVAL_MS,
       pausePassiveMaintenance: true,
@@ -40,7 +49,18 @@ export function registerExecutionControlWork(
         next = deadline === null ? null : Math.max(deadline, earliestRunAt);
         reconciled = generation;
       },
-      hasPending: async () => reconciled !== requested,
+      hasPending: async (runAllowed = true) => {
+        if (reconciled === requested) return false;
+        if (runAllowed || !duty.settleEmptyWhilePaused || !canRun() || reconciled === 0) return true;
+        if (pausedGeneration !== requested) {
+          const generation = requested;
+          const deadline = await duty.next();
+          if (generation !== requested) return true;
+          pausedGeneration = generation; pausedPending = deadline !== null; next = deadline;
+          if (!pausedPending) reconciled = generation;
+        }
+        return pausedPending;
+      },
       nextRunAt: () => next,
     });
     return { ...worker, wake: () => { requested += 1; worker.wake(); } };
@@ -58,42 +78,58 @@ export function executionControlSchedule(db: Db) {
   };
   return {
     async finalization() {
-      const [native, legacy] = await Promise.all([
+      const [native, legacy, abandonedOwner] = await Promise.all([
         db.select({ at: nativeRunFinalizations.controlDeadlineAt }).from(nativeRunFinalizations)
           .where(isNotNull(nativeRunFinalizations.controlDeadlineAt)).orderBy(asc(nativeRunFinalizations.controlDeadlineAt)).limit(1),
         db.select({ at: heartbeatRuns.executionControlDeadlineAt }).from(heartbeatRuns)
           .where(isNotNull(heartbeatRuns.executionControlDeadlineAt)).orderBy(asc(heartbeatRuns.executionControlDeadlineAt)).limit(1),
+        nextAbandonedNativeOwnerReleaseAt(db),
       ]);
-      return deadline([native[0]?.at, legacy[0]?.at]);
+      return deadline([native[0]?.at, legacy[0]?.at, abandonedOwner]);
     },
     async workspaceRecovery() {
       const at = await nextWorkspaceRecoveryAt(db);
       return at === null ? null : deadline([new Date(at)]);
     },
     async replacement() {
-      const rows = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-        .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
-        .where(nativeReplacementPending()).limit(1);
-      return rows.length ? retry() : null;
+      if (await hasPendingNativeReplacements(db)) return retry();
+      const at = await nextNativeOwnershipProofDeadlineAt(db);
+      return at === null ? null : deadline([new Date(at)]);
     },
     async continuation() {
-      const rows = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
-        eq(issueRecoveryActions.status, "resolved"),
+      const pending = and(
+        sql`${issueRecoveryActions.status} = 'resolved'`,
         sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
-      )).limit(1);
-      return rows.length ? retry() : null;
+      );
+      const rows = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+        .where(and(pending, continuationDeliveryDue(new Date()))).limit(1);
+      if (rows.length || await hasPendingPauseResume(db) || await hasPendingBudgetResume(db)) return retry();
+      const [waiting] = await db.select({ at: sql<string | null>`min((${issueRecoveryActions.evidence}->>'continuationDeliveryRetryAt')::timestamptz)` })
+        .from(issueRecoveryActions).where(pending);
+      return deadline([waiting?.at ? new Date(waiting.at) : null]);
     },
     async status() {
-      const rows = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-        .where(isNotNull(heartbeatRuns.executionStatusDeliveryId)).limit(1);
-      return rows.length ? retry() : null;
+      const [row] = await db.select({
+        hasReady: sql<boolean | null>`bool_or((${pendingAutoRetryDecisionCondition()}) is not true)`,
+        nextDueAt: sql<string | null>`min(${heartbeatRuns.updatedAt} + interval '60 seconds') filter (where (${pendingAutoRetryDecisionCondition()}) is true)`,
+      }).from(heartbeatRuns)
+        .where(isNotNull(heartbeatRuns.executionStatusDeliveryId));
+      if (row?.hasReady) return retry();
+      return deadline([row?.nextDueAt ? new Date(row.nextDueAt) : null]);
     },
     async disposition() {
-      const [conversation, execution] = await Promise.all([
+      const now = new Date();
+      const [conversation, execution, held] = await Promise.all([
         db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(obsoleteExecutionConversationHold()).limit(1),
         unresolvedExecutionDispositions(db, 1),
+        heldExecutionsAwaitingFreshContinuation(db, now, 1),
       ]);
-      return conversation.length || execution.length ? retry() : null;
+      if (conversation.length || execution.length || held.length) return retry();
+      const [nextCheck, nextInterruptionCheck] = await Promise.all([
+        nextFreshContinuationCheckAt(db, now),
+        nextNativeInterruptionCheckAt(db),
+      ]);
+      return deadline([nextCheck ? new Date(nextCheck) : null, nextInterruptionCheck ? new Date(nextInterruptionCheck) : null]);
     },
     async localLogin() {
       const rows = await db.select({ at: adapterAuthSessions.expiresAt }).from(adapterAuthSessions).where(and(

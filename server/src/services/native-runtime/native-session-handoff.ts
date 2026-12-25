@@ -1,9 +1,9 @@
 import { and, asc, desc, eq, isNull, lte, or, sql, type SQL } from "drizzle-orm";
 import { documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
-import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
-import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
+import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, withoutLegacyRunLines } from "../issue-continuation-summary.js";
 import { fastResponseHistoryBody } from "@paperclipai/shared";
+import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
 
 export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
 const ENTRY_MAX_CHARS = 4_000;
@@ -20,7 +20,7 @@ export function createNativeSessionHandoffLoader(input: Parameters<typeof buildN
 export function renderNativeSessionHandoff(input: {
   issueId: string; generation: number | null; entries: HandoffEntry[]; omittedEntriesAtLeast: number;
 }): string {
-  const entries: HandoffEntry[] = [];
+  const entries: ModelFacingObject[] = [];
   let omitted = input.omittedEntriesAtLeast;
   let truncated = omitted > 0;
   const render = () => [
@@ -33,9 +33,11 @@ export function renderNativeSessionHandoff(input: {
     const clipped = entry.body.length > ENTRY_MAX_CHARS;
     // Preserve both the start and latest direction in exceptionally long messages.
     const body = clipped ? `${entry.body.slice(0, 2_900)}\n[content omitted]\n${entry.body.slice(-900)}` : entry.body;
-    const bounded = { ...entry, body, truncated: entry.truncated === true || clipped };
-    entries.push(bounded);
-    truncated ||= bounded.truncated;
+    const { id, ...modelEntry } = modelFacingObject(entry);
+    const retrievable = entry.kind !== "run_summary" && entry.kind !== "agent_reply";
+    const entryTruncated = entry.truncated === true || clipped;
+    entries.push({ ...(retrievable ? { id } : {}), ...modelEntry, body, truncated: entryTruncated });
+    truncated ||= entryTruncated;
     // Leave space for the final omission count, including multi-byte Unicode.
     if (Buffer.byteLength(render(), "utf8") > NATIVE_HANDOFF_MAX_BYTES - 128) {
       entries.pop();
@@ -72,7 +74,7 @@ export async function buildNativeSessionHandoff(input: {
   const commentFields = {
     id: issueComments.id, body: excerpt(sql`${issueComments.body}`),
     truncated: sql<boolean>`length(${issueComments.body}) > ${ENTRY_MAX_CHARS}`,
-    authorAgentId: issueComments.authorAgentId, sourceTrust: issueComments.sourceTrust,
+    authorAgentId: issueComments.authorAgentId,
     createdAt: issueComments.createdAt, origin: issueComments.origin,
   };
   const commentScope = and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), isNull(issueComments.deletedAt),
@@ -103,7 +105,6 @@ export async function buildNativeSessionHandoff(input: {
       cutoff ? and(lte(issueThreadInteractions.createdAt, cutoff.createdAt), lte(issueThreadInteractions.resolvedAt, cutoff.createdAt)) : undefined,
     )).orderBy(desc(issueThreadInteractions.resolvedAt), desc(issueThreadInteractions.id)).limit(9),
     db.select({ id: sql<string>`${heartbeatRunEvents.id}::text`, runId: heartbeatRuns.id,
-      executionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionPolicy'`,
       body: excerpt(sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,text}'`),
       truncated: sql<boolean>`length(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,text}') > ${ENTRY_MAX_CHARS}`,
     }).from(heartbeatRunEvents).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, heartbeatRunEvents.runId), eq(heartbeatRuns.companyId, companyId)))
@@ -122,13 +123,12 @@ export async function buildNativeSessionHandoff(input: {
         then ${'Read this task\'s workflow instructions with read_document using key "workflow" before choosing the next phase.'}
         else ${excerpt(sql`${documents.latestBody}`)} end`,
       truncated: sql<boolean>`case when ${issueDocuments.key} = 'workflow' then false
-        else length(${documents.latestBody}) > ${ENTRY_MAX_CHARS} end`, sourceTrust: documents.sourceTrust,
+        else length(${documents.latestBody}) > ${ENTRY_MAX_CHARS} end`,
     }).from(issueDocuments).innerJoin(documents, and(eq(documents.id, issueDocuments.documentId), eq(documents.companyId, companyId)))
       .where(and(eq(issueDocuments.companyId, companyId), eq(issueDocuments.issueId, issueId), lte(documents.updatedAt, input.before), afterBoundary(issueDocuments.createdAt),
         cutoff ? lte(documents.updatedAt, cutoff.createdAt) : undefined))
       .orderBy(sql`case when ${issueDocuments.key} = 'plan' then 0 else 1 end`, desc(documents.updatedAt)).limit(4),
     db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status,
-      executionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionPolicy'`,
       body: excerpt(runSummaryBody),
       truncated: sql<boolean>`length(${runSummaryBody}) > ${ENTRY_MAX_CHARS}`,
     }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), runIssueScope,
@@ -138,34 +138,25 @@ export async function buildNativeSessionHandoff(input: {
     )).orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.id)).limit(3),
   ]);
   const entries: HandoffEntry[] = [];
-  // Historical output inherits its dispatch policy. Later agent/project/task
-  // edits cannot promote it. Invalid retained policy also stays quarantined.
-  const historicalTrust = (runId: string, executionPolicy: unknown) => {
-    const trust = resolveCoreTrustPreset({ companyId, run: { companyId, executionPolicy } });
-    return trust.kind === "standard" ? null : buildLowTrustSourceTrust({ issueId, agentId, runId });
-  };
   const addComment = (row: typeof recent[number], kind: string) => {
     if (entries.some(entry => entry.id === row.id)) return;
-    const safe = sanitizeQuarantinedCommentForHigherTrust(row);
-    entries.push({ ...safe, body: fastResponseHistoryBody(safe), kind,
-      author: row.origin === "fast_response" ? "paperclip_receipt" : row.authorAgentId ? "agent" : "user" });
+    entries.push({ ...row, body: fastResponseHistoryBody(row), kind,
+      author: row.origin === "fast_response" ? "paperclip_receipt" : row.authorAgentId === agentId ? "agent" : row.authorAgentId ? "other_agent" : "user" });
   };
   if (origin[0]) addComment(origin[0], "original_request");
   recent.slice(0, LIMIT).forEach(row => addComment(row, "message"));
   decisions.slice(0, 8).forEach(row => entries.push({ ...row, kind: "resolved_interaction", interactionKind: row.kind }));
   for (const row of replies.slice(0, 4)) {
-    const { executionPolicy, ...entry } = row;
-    const sourceTrust = historicalTrust(row.runId, executionPolicy);
-    entries.push({ ...sanitizeQuarantinedCommentForHigherTrust({ ...entry, sourceTrust }), kind: "agent_reply" });
+    entries.push({ ...row, kind: "agent_reply" });
   }
-  savedDocuments.slice(0, 3).forEach(row => entries.push({ ...redactQuarantinedBodyForHigherTrust(row), kind: "document",
+  savedDocuments.slice(0, 3).forEach(row => entries.push({
+    ...(row.key === ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY ? { ...row, body: withoutLegacyRunLines(row.body) } : row),
+    kind: "document",
     ...(row.key === "workflow" ? { readPath: `/api/issues/${issueId}/documents/workflow` } : {}),
   }));
   for (const row of runSummaries.slice(0, 2)) {
     if (!row.body) continue;
-    const { executionPolicy, ...entry } = row;
-    const sourceTrust = historicalTrust(row.id, executionPolicy);
-    entries.push({ ...sanitizeQuarantinedCommentForHigherTrust({ ...entry, sourceTrust }), kind: "run_summary" });
+    entries.push({ ...row, kind: "run_summary" });
   }
   if (!entries.length) return null;
   const omittedEntriesAtLeast = Number(recent.length > LIMIT) + Number(decisions.length > 8) + Number(replies.length > 4) + Number(savedDocuments.length > 3) + Number(runSummaries.length > 2);

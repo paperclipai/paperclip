@@ -3,6 +3,8 @@ use crate::local_runner::LocalRunnerError;
 use std::process::Command;
 
 const MARKER: &str = "PAPERCLIP_CONFIGURED_ENV_KEYS";
+/// Names (never values) of configured entries resolved from secrets.
+const SECRET_MARKER: &str = "PAPERCLIP_SECRET_ENV_KEYS";
 const RESERVED: &[&str] = &[
     "PAPERCLIP_OBSERVABILITY_CODEX_CONFIG",
     "PAPERCLIP_OBSERVABILITY_OPENCODE",
@@ -47,15 +49,21 @@ const RESERVED: &[&str] = &[
     "CURSOR_API_KEY",
     "CURSOR_AUTH_TOKEN",
     "ENV",
+    "GEMINI_API_KEY",
     "GH_ENTERPRISE_TOKEN",
     "GH_TOKEN",
     "GITHUB_ENTERPRISE_TOKEN",
     "GITHUB_TOKEN",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GENERATIVE_AI_API_KEY",
+    "GROK_API_KEY",
+    "GROQ_API_KEY",
     "HOME",
     "KIMI_API_KEY",
     "NODE_OPTIONS",
     "NODE_PATH",
     "OPENAI_API_KEY",
+    "OPENCODE_API_KEY",
     "OPENROUTER_API_KEY",
     "PAPERCLIP_ACPX_CREDENTIAL_BINDING",
     "PAPERCLIP_AGENT_ID",
@@ -64,6 +72,10 @@ const RESERVED: &[&str] = &[
     "PAPERCLIP_AGENT_PRIVATE_KEY",
     "PAPERCLIP_AGENT_PUBLIC_KEY",
     "PAPERCLIP_AI_PROVIDER_KEY",
+    "PAPERCLIP_AI_PROXY_BASE_URL",
+    "PAPERCLIP_AI_PROXY_TOKEN",
+    "PAPERCLIP_OPENROUTER_PROXY_URL",
+    "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
     "PAPERCLIP_API_BRIDGE_MODE",
     "PAPERCLIP_API_KEY",
     "PAPERCLIP_API_URL",
@@ -71,6 +83,7 @@ const RESERVED: &[&str] = &[
     "PAPERCLIP_APPROVAL_STATUS",
     "PAPERCLIP_COMPANY_ID",
     "PAPERCLIP_CONFIGURED_ENV_KEYS",
+    "PAPERCLIP_SECRET_ENV_KEYS",
     "PAPERCLIP_EXECUTION_MODE",
     "PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY",
     "PAPERCLIP_GITHUB_AUTH_MODE",
@@ -104,6 +117,7 @@ const RESERVED: &[&str] = &[
     "PAPERCLIP_RUNTIME_NOTIFICATION_CONTEXT",
     "PAPERCLIP_RUNTIME_NOTIFICATION_HELPER",
     "PAPERCLIP_TASK_ID",
+    "PAPERCLIP_TRUSTED_LAUNCH_ROOT",
     "PAPERCLIP_WAKE_COMMENT_ID",
     "PAPERCLIP_WAKE_PAYLOAD_JSON",
     "PAPERCLIP_WAKE_REASON",
@@ -125,6 +139,8 @@ const RESERVED: &[&str] = &[
     "RUBYLIB",
     "RUBYOPT",
     "SHELL",
+    "USER",
+    "LOGNAME",
     "USERPROFILE",
     "XAI_API_KEY",
 ];
@@ -144,6 +160,7 @@ fn eligible_key(key: &str) -> bool {
             "GIT_CONFIG_",
             "PAPERCLIP_RUNNER_",
             "PAPERCLIP_NATIVE_",
+            "PAPERCLIP_CURSOR_CLOUD_",
             "PAPERCLIP_GITHUB_",
             "PAPERCLIP_ACPX_",
             "PAPERCLIP_VERIFIED_",
@@ -183,11 +200,37 @@ pub(crate) fn apply_configured_environment(
         }
         values.push((name, value));
     }
+    // The secret-name marker travels with the projection it describes. Only
+    // names that this projection carries may cross.
+    let secret_names = match lookup(SECRET_MARKER) {
+        None => None,
+        Some(raw) => {
+            if raw.len() > 20_000 {
+                return Err(invalid());
+            }
+            let secret: Vec<String> = serde_json::from_str(&raw).map_err(|_| invalid())?;
+            if secret.len() > 128 || secret.iter().any(|name| !eligible_key(name)) {
+                return Err(invalid());
+            }
+            Some(
+                secret
+                    .into_iter()
+                    .filter(|name| names.contains(name))
+                    .collect::<Vec<_>>(),
+            )
+        }
+    };
     command.envs(values);
     command.env(
         MARKER,
         serde_json::to_string(&names).map_err(|_| invalid())?,
     );
+    if let Some(secret) = secret_names {
+        command.env(
+            SECRET_MARKER,
+            serde_json::to_string(&secret).map_err(|_| invalid())?,
+        );
+    }
     Ok(())
 }
 
@@ -202,15 +245,23 @@ mod tests {
             "not-json",
             "[1]",
             "[\"NODE_OPTIONS\"]",
+            "[\"USER\"]",
+            "[\"LOGNAME\"]",
             "[\"BASH_ENV\"]",
             "[\"ZDOTDIR\"]",
             "[\"GH_CONFIG_DIR\"]",
             "[\"PAPERCLIP_API_KEY\"]",
             "[\"PAPERCLIP_RUNNER_BOOTSTRAP_TICKET\"]",
+            "[\"PAPERCLIP_TRUSTED_LAUNCH_ROOT\"]",
             "[\"PAPERCLIP_RUNTIME_NOTIFICATION_CONTEXT\"]",
             "[\"PAPERCLIP_RUNTIME_NOTIFICATION_HELPER\"]",
             "[\"OPENAI_API_KEY\"]",
+            "[\"GOOGLE_API_KEY\"]",
+            "[\"GROK_API_KEY\"]",
             "[\"KIMI_API_KEY\"]",
+            "[\"PAPERCLIP_NATIVE_MCP_NAME\"]",
+            "[\"PAPERCLIP_NATIVE_MCP_URL\"]",
+            "[\"PAPERCLIP_NATIVE_MCP_TOKEN\"]",
             "[\"LD_PRELOAD\"]",
             "[\"bad=name\"]",
             "[\"CUSTOM\",\"CUSTOM\"]",
@@ -244,6 +295,45 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn secret_name_marker_crosses_only_with_its_projection() {
+        let source = BTreeMap::from([
+            (MARKER, "[\"CUSTOM\",\"PLAIN\"]".to_string()),
+            ("CUSTOM", "custom-secret-value".to_string()),
+            ("PLAIN", "plain".to_string()),
+            (SECRET_MARKER, "[\"CUSTOM\",\"NOT_CONFIGURED\"]".to_string()),
+        ]);
+        let mut command = Command::new("unused");
+        apply_configured_environment(&mut command, |key| source.get(key).cloned()).unwrap();
+        let envs: BTreeMap<_, _> = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            envs.get(SECRET_MARKER),
+            Some(&Some("[\"CUSTOM\"]".to_string()))
+        );
+        for raw in ["not-json", "[\"bad=name\"]", "[\"PAPERCLIP_API_KEY\"]"] {
+            let mut source = source.clone();
+            source.insert(SECRET_MARKER, raw.into());
+            let mut command = Command::new("unused");
+            assert!(
+                apply_configured_environment(&mut command, |key| source.get(key).cloned()).is_err()
+            );
+            assert_eq!(command.get_envs().count(), 0);
+        }
+        let mut legacy = source.clone();
+        legacy.remove(SECRET_MARKER);
+        let mut command = Command::new("unused");
+        apply_configured_environment(&mut command, |key| legacy.get(key).cloned()).unwrap();
+        assert!(command.get_envs().all(|(key, _)| key != SECRET_MARKER));
     }
 
     #[test]

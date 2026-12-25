@@ -186,8 +186,10 @@ export function skillFolderPathDisplayFallback(folderPath: string | null | undef
 
   const root = segments[0]?.toLowerCase();
   const labels = segments.map(humanizeFolderPathSegment);
-  if (root === "my") labels[0] = "My Skills";
-  else if (root === "projects") labels[0] = "Projects";
+  if (root === "my") {
+    labels[0] = "My Skills";
+    if (segments[1] === "local-board") labels[1] = "Local user";
+  } else if (root === "projects") labels[0] = "Projects";
   else if (root === "bundled") labels[0] = "Bundled";
   else labels.unshift("Organization");
   return labels.join(" / ");

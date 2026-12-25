@@ -4,12 +4,16 @@ import { buildSlackAppManifest, defaultSlackAppConfiguration } from "@paperclipa
 import { SlackAppDetails, SlackSetupAdvanced } from "./SlackAppDetails";
 import { SlackSetup } from "./slack/SlackSetup";
 import { isProvisionedSlackSetup, slackSetupState } from "./slack/setup-state";
+import { slackConversationUrl } from "./slack/conversation-url";
+import { useAccountIdentity } from "@/api/companies-query";
 import { defaultSlackAppName } from "./slack-app-name";
 import { GitHubChatSetup } from "./GitHubChatSetup";
 import { GitHubAgentTrustWarning } from "@/components/GitHubAgentTrustWarning";
 import { SetupWizardFooter } from "@/components/SetupWizard";
 import { ChatSetupNavigation } from "@/components/chat/ChatSetupNavigation";
 import { SlackIdentityStep } from "./SlackIdentityStep";
+import { TelegramSetup } from "./telegram/TelegramSetup";
+import { MicrosoftTeamsSetup } from "./microsoft-teams/MicrosoftTeamsSetup";
 import { PhotonConnectStep } from "./PhotonConnectStep";
 import { EmailEndpointSetup } from "./EmailEndpointSetup";
 import {
@@ -22,8 +26,9 @@ import {
   type SetStateAction,
 } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, CheckCircle2, Copy, CircleHelp, ExternalLink, Eye, EyeOff, Hammer, Loader2 } from "lucide-react";
-import { AgentAvatar } from "@/components/AgentAvatar";
+import { useQueryView } from "@/components/QueryView";
+import { AlertTriangle, CheckCircle2, Copy, CircleHelp, ExternalLink, Eye, EyeOff, Loader2 } from "lucide-react";
+import type { AvatarAgent } from "@/components/AgentAvatar";
 import { AgentCharacter } from "@/components/AgentCharacter";
 import { AgentSelect } from "@/components/AgentMultiSelect";
 import { Button } from "@/components/ui/button";
@@ -52,6 +57,9 @@ import {
   createGitHubPrivateKeyReadGuard,
   readGitHubPrivateKeyFile,
 } from "./github-private-key-file";
+import { describeError } from "@/api/errors";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 
 const providerNames: Record<ChatProvider, string> = {
   speko: "Speko",
@@ -108,73 +116,16 @@ export function isChatEndpointRepairing(
   );
 }
 
-export function ChatConnectionPurpose({ provider, onChat, onTools, slackLabels }: {
-  provider: ChatProvider;
-  onChat: () => void;
-  onTools: () => void;
-  slackLabels?: string[];
-}) {
-  const { setBreadcrumbs } = useBreadcrumbs();
-  useEffect(() => {
-    setBreadcrumbs([{ label: "Connectors", href: "/apps" }, { label: "Choose connection" }]);
-    return () => setBreadcrumbs([]);
-  }, [setBreadcrumbs]);
-  return (
-      <div className="max-w-2xl space-y-6">
-        <ChatSetupNavigation labels={provider === "slack" ? slackLabels ?? ["Choose agent", "Connect"] : undefined} step={0} availableStep={0} onSelect={onChat} />
-        <div>
-          <h1 className="text-xl font-bold">Choose how to connect</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            What should this {providerNames[provider]} connection do?
-          </p>
-        </div>
-        <div className="grid gap-3">
-          <button
-            type="button"
-            className="flex items-center gap-4 rounded-xl border border-border p-4 text-left hover:bg-accent/40"
-            onClick={onChat}
-          >
-            <AgentAvatar size={48} />
-            <span>
-              <span className="block text-sm font-semibold">
-                Chat with an agent
-              </span>
-              <span className="mt-1 block text-sm text-muted-foreground">
-                People in {providerNames[provider]} can start and continue
-                Paperclip tasks.
-              </span>
-            </span>
-          </button>
-          <button
-            type="button"
-            className="flex items-center gap-4 rounded-xl border border-border p-4 text-left hover:bg-accent/40"
-            onClick={onTools}
-          >
-            <span className="flex size-12 shrink-0 items-center justify-center text-muted-foreground" aria-hidden="true">
-              <Hammer className="size-8" />
-            </span>
-            <span>
-              <span className="block text-sm font-semibold">
-                Use this connection as an agent tool
-              </span>
-              <span className="mt-1 block text-sm text-muted-foreground">
-                Let agents use {providerNames[provider]} actions and data while
-                they work.
-              </span>
-            </span>
-          </button>
-        </div>
-      </div>
-  );
-}
-
 export function ChatEndpointSetup() {
   const [params] = useSearchParams();
   if (params.get("provider") === "github") return <GitHubChatSetup />;
+  if (params.get("provider") === "telegram") return <TelegramSetup />;
+  if (params.get("provider") === "microsoft-teams") return <MicrosoftTeamsSetup />;
   return params.get("provider") === "agentmail" ? <EmailEndpointSetup /> : <ChatSdkEndpointSetup />;
 }
 
 function ChatSdkEndpointSetup() {
+  const { userId, settled: identitySettled } = useAccountIdentity();
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -184,13 +135,9 @@ function ChatSdkEndpointSetup() {
   const provider = isProvider(params.get("provider"))
     ? (params.get("provider") as ChatProvider)
     : null;
-  const toolHref = params.get("toolHref") || "/apps";
   const preselectedAgent = params.get("agentId") ?? "";
   const resumeEndpointId = params.get("resume") ?? "";
   const reconnectRequested = params.get("reconnect") === "1";
-  const [purpose, setPurpose] = useState<"choice" | "chat">(
-    params.get("purpose") === "chat" ? "chat" : "choice",
-  );
   const [agentId, setAgentId] = useState(preselectedAgent);
   const [slackCredentialsReady, setSlackCredentialsReady] = useState(params.get("stage") === "credentials");
   const [viewedStep, setViewedStep] = useState<number | null>(null);
@@ -205,7 +152,7 @@ function ChatSdkEndpointSetup() {
 
   useEffect(() => {
     setBreadcrumbs([
-      { label: "Connectors", href: "/apps" },
+      { label: "Plugins", href: "/apps" },
       { label: "Connect chat" },
     ]);
     return () => setBreadcrumbs([]);
@@ -229,7 +176,6 @@ function ChatSdkEndpointSetup() {
       return resumeQuery.data;
     });
     setAgentId(resumeQuery.data.assignedAgentId);
-    setPurpose("chat");
   }, [resumeQuery.data]);
   const githubVerificationQuery = useQuery({
     queryKey: ["chat-endpoint-github-webhook-verification", endpoint?.id],
@@ -261,6 +207,7 @@ function ChatSdkEndpointSetup() {
     queryFn: () => instanceSettingsApi.getExperimental(),
     enabled: endpoint?.setup?.step === "test",
   });
+  const experimentalSettingsView = useQueryView(experimentalSettingsQuery);
   const activeAgents = useMemo(
     () =>
       (agentsQuery.data ?? []).filter((agent) =>
@@ -297,8 +244,8 @@ function ChatSdkEndpointSetup() {
     queryKey: ["slack-setup-options", selectedCompanyId],
     queryFn: () => chatEndpointsApi.slackSetupOptions(selectedCompanyId!),
     enabled: provider === "slack" && Boolean(selectedCompanyId),
-    retry: false,
-  });
+    });
+  const slackChoicesView = useQueryView(slackChoices);
   const createEndpoint = useMutation({
     mutationFn: ({ ownApp = false }: { ownApp?: boolean; exit?: boolean }) => {
       if (provider === "slack" && !slackChoices.data) throw new Error("Slack setup is still loading. Try again.");
@@ -322,7 +269,7 @@ function ChatSdkEndpointSetup() {
     onError: (error) =>
       pushToast({
         title: "Couldn't start setup",
-        body: error instanceof Error ? error.message : "Try again.",
+        body: describeError(error).body,
         tone: "error",
       }),
   });
@@ -452,7 +399,20 @@ function ChatSdkEndpointSetup() {
     onError: (error) =>
       pushToast({
         title: "Couldn't generate webhook secret",
-        body: error instanceof Error ? error.message : "Try again.",
+        body: describeError(error).body,
+        tone: "error",
+      }),
+  });
+  const finishSpekoWithoutTest = useMutation({
+    mutationFn: () => chatEndpointsApi.finishSlackSetup(endpoint!.id),
+    onSuccess: (next) => {
+      syncEndpointSnapshot(next);
+      if (next.status === "active") navigate(`/apps/chat/${next.id}/settings`);
+    },
+    onError: (error) =>
+      pushToast({
+        title: "Couldn't finish setup",
+        body: describeError(error).body,
         tone: "error",
       }),
   });
@@ -465,13 +425,17 @@ function ChatSdkEndpointSetup() {
     onError: (error) =>
       pushToast({
         title: provider === "slack" ? "Couldn't finish setup" : "Test not complete",
-        body:
-          error instanceof Error
-            ? error.message
-            : provider === "slack" ? "Try finishing setup again." : "Send the provider message, then try again.",
+        body: describeError(error).body,
         tone: "error",
       }),
   });
+  const finishSetup = () => {
+    if (provider === "slack" && endpoint?.setup?.step === "complete") {
+      navigate(`/apps/chat/${endpoint.id}/settings`);
+      return;
+    }
+    testConnection.mutate();
+  };
 
   const repairing = isChatEndpointRepairing(
     endpoint,
@@ -494,6 +458,7 @@ function ChatSdkEndpointSetup() {
       !endpoint.setup.webhookVerifiedAt && !setupAction.isPending),
     refetchInterval: 1_500,
   });
+  const slackVerificationView = useQueryView(slackVerificationQuery);
   useEffect(() => {
     const next = slackVerificationQuery.data;
     if (!next || !endpoint || next.id !== endpoint.id || setupAction.isPending ||
@@ -523,10 +488,6 @@ function ChatSdkEndpointSetup() {
         Select an organization to connect chat.
       </p>
     );
-
-  if (purpose === "choice" && provider !== "speko") {
-    return <ChatConnectionPurpose provider={provider} slackLabels={slackNavigation.labels} onChat={() => setPurpose("chat")} onTools={() => navigate(toolHref)} />;
-  }
 
   return (
     <div className={automaticSlackComplete && step === tryStep ? "mx-auto w-full max-w-2xl space-y-6" : "max-w-2xl space-y-6"}>
@@ -562,14 +523,14 @@ function ChatSdkEndpointSetup() {
               <SlackAppDetails value={slackDetails} readOnly={!slackDetailsEditable || agentStepBusy}
                 onChange={app => setSlackDraft({ agentId, app })}
                 onBlur={() => void persistSlackDetails().catch(() => {})} />
-              {saveSlackDetails.isError && <p role="alert" className="text-sm text-destructive">Couldn&apos;t save the Slack app details. Try again before continuing.</p>}
+              {saveSlackDetails.error && <p role="alert" className="text-sm text-destructive">Couldn&apos;t save the Slack app details. Try again before continuing.</p>}
               {slackChoices.data?.defaultMethod === "managed" && (!endpoint || endpoint.setup?.slackSetupMethod === "managed") && !endpoint?.setup?.slackRegistration && <Button
                 variant="link" className="h-auto p-0 text-muted-foreground"
                 disabled={agentStepBusy || !slackDetailsValidation.success}
                 onClick={() => useOwnSlackApp.mutate()}
               >Use your own app</Button>}
             </SlackSetupAdvanced>}
-            {isSlack && !endpoint && !slackChoices.data && (slackChoices.isError
+            {isSlack && !endpoint && !slackChoices.data && ((slackChoicesView.kind === "error")
               ? <div role="alert" className="text-sm text-destructive">Couldn&apos;t load Slack setup. <Button variant="link" disabled={slackChoices.isFetching} onClick={() => void slackChoices.refetch()}>Retry</Button></div>
               : <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />Loading Slack…</p>)}
             {provider === "github" && <GitHubAgentTrustWarning agent={selectedAgent} />}
@@ -604,7 +565,7 @@ function ChatSdkEndpointSetup() {
               slackStage={step === 1 ? "app" : step === 3 ? "finish" : "credentials"}
               onSlackCredentialsContinue={() => setViewedStep(3)}
               onSlackVerificationContinue={() => setViewedStep(4)}
-              slackVerificationError={slackVerificationQuery.isError}
+              slackVerificationError={slackVerificationView.kind === "error"}
               onSlackAppCreated={() => {
                 setSlackCredentialsReady(true);
                 setViewedStep(2);
@@ -614,6 +575,7 @@ function ChatSdkEndpointSetup() {
                 setParams(resumed, { replace: true });
               }}
               agentName={selectedAgent?.name ?? endpoint.assignedAgentName}
+              agent={selectedAgent}
               endpoint={endpoint}
               onEndpointSaved={syncEndpointSnapshot}
               credentials={credentials}
@@ -647,7 +609,10 @@ function ChatSdkEndpointSetup() {
             <h1 className="text-xl font-bold">Test your Speko voice connection</h1>
             <p className="text-sm text-muted-foreground">Ask the agent to do some work, add a spoken follow-up, and listen for its result. Accepted work stays in Paperclip when you end the call.</p>
             <NativeVoiceConversation companyId={endpoint.companyId} endpointId={endpoint.id} agentName={selectedAgent?.name ?? endpoint.assignedAgentName} />
-            <SetupWizardFooter onSaveExit={() => navigate("/apps")}><Button disabled={testConnection.isPending} onClick={() => testConnection.mutate()}>Verify test conversation</Button></SetupWizardFooter>
+            <SetupWizardFooter onSaveExit={() => navigate("/apps")}>
+              <Button variant="outline" disabled={testConnection.isPending || finishSpekoWithoutTest.isPending} onClick={() => finishSpekoWithoutTest.mutate()}>{finishSpekoWithoutTest.isPending ? "Finishing…" : "Skip test & finish"}</Button>
+              <Button disabled={testConnection.isPending || finishSpekoWithoutTest.isPending} onClick={() => testConnection.mutate()}>Verify test conversation</Button>
+            </SetupWizardFooter>
           </div>
         )}
         {endpoint && step === tryStep && provider !== "speko" && (!automaticSlack || automaticSlackComplete) && (
@@ -666,8 +631,9 @@ function ChatSdkEndpointSetup() {
                 <span>You can now talk to {selectedAgent?.name ?? endpoint.assignedAgentName} in Slack</span>
                 <img src="/brands/apps/slack.svg" alt="" aria-hidden="true" className="size-6" />
               </p>
+              <Button asChild variant="link"><a href={slackConversationUrl(endpoint, identitySettled ? userId : null)} target="_blank" rel="noopener noreferrer">Open Slack <ExternalLink className="size-4" /></a></Button>
             </div>
-            <Button disabled={testConnection.isPending} onClick={() => testConnection.mutate()}>
+            <Button disabled={testConnection.isPending} onClick={finishSetup}>
               {testConnection.isPending && <Loader2 className="size-4 animate-spin" />}Done
             </Button>
           </div> : <TryStep
@@ -680,9 +646,9 @@ function ChatSdkEndpointSetup() {
             photonAllocation={endpoint.photonAllocation}
             providerUrl={endpoint.setup?.slackAccount?.dmChannelId && endpoint.providerAccountId ? `https://app.slack.com/client/${encodeURIComponent(endpoint.providerAccountId)}/${encodeURIComponent(endpoint.setup.slackAccount.dmChannelId)}` : endpoint.setup?.providerUrl}
             guestIsolationState={
-              experimentalSettingsQuery.isPending
+              experimentalSettingsQuery.isPending || experimentalSettingsView.kind === "reconnecting"
                 ? "loading"
-                : experimentalSettingsQuery.isError
+                : experimentalSettingsView.kind === "error"
                   ? "unknown"
                   : experimentalSettingsQuery.data?.enableIsolatedWorkspaces ===
                       true
@@ -691,7 +657,7 @@ function ChatSdkEndpointSetup() {
             }
             pending={testConnection.isPending}
             onOpenAccess={() => navigate(`/apps/chat/${endpoint.id}/access`)}
-            onTest={() => testConnection.mutate()}
+            onTest={finishSetup}
             onSaveExit={() => navigate("/apps")}
           />
         )}
@@ -713,6 +679,7 @@ function ProviderConnectStep({
   slackVerificationError,
   onSlackAppCreated,
   agentName,
+  agent,
   endpoint,
   credentials,
   setCredentials,
@@ -733,6 +700,7 @@ function ProviderConnectStep({
   slackVerificationError: boolean;
   onSlackAppCreated: () => void;
   agentName: string;
+  agent?: AvatarAgent | null;
   endpoint: ChatEndpoint;
   credentials: Record<string, string>;
   setCredentials: Dispatch<SetStateAction<Record<string, string>>>;
@@ -749,6 +717,7 @@ function ProviderConnectStep({
     values?: Record<string, string>,
   ) => void;
 }) {
+  const { userId, settled: identitySettled } = useAccountIdentity();
   const { pushToast } = useToast();
   const navigate = useNavigate();
   const slackBotToken = (credentials.botToken ?? "").trim();
@@ -842,9 +811,7 @@ function ProviderConnectStep({
     } catch (error) {
       if (!privateKeyReadGuard.isCurrent(readRevision)) return;
       setPrivateKeyFileError(
-        error instanceof Error
-          ? error.message
-          : "Paperclip couldn't read that file. Choose the .pem file again or paste the private key.",
+        describeError(error).body,
       );
     } finally {
       if (privateKeyReadGuard.isCurrent(readRevision)) {
@@ -878,53 +845,6 @@ function ProviderConnectStep({
   }), null, 2);
   const slackCreateUrl = `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(slackManifest)}`;
   useEffect(() => setManifestCopied(false), [slackManifest]);
-  const teamsClientId =
-    credentials.clientId?.trim() || "<application-client-id>";
-  const teamsManifestSettings = JSON.stringify(
-    {
-      bots: [
-        {
-          botId: teamsClientId,
-          scopes: ["personal", "team", "groupChat"],
-          supportsFiles: true,
-          isNotificationOnly: false,
-          commandLists: [
-            {
-              scopes: ["personal", "groupChat"],
-              commands: [
-                {
-                  title: "/status",
-                  description: "Show the active Paperclip task status",
-                },
-                {
-                  title: "/new",
-                  description: "Start a new Paperclip task in this chat",
-                },
-                {
-                  title: "/close",
-                  description: "Close the active chat conversation",
-                },
-              ],
-            },
-          ],
-        },
-      ],
-      webApplicationInfo: {
-        id: teamsClientId,
-        resource: "https://paperclip.ing",
-      },
-      authorization: {
-        permissions: {
-          resourceSpecific: [
-            { name: "ChannelMessage.Read.Group", type: "Application" },
-            { name: "ChatMessage.Read.Chat", type: "Application" },
-          ],
-        },
-      },
-    },
-    null,
-    2,
-  );
   if (provider === "speko") return <SpekoProviderSetup onSaveExit={() => navigate("/apps")} agentName={agentName} credentials={credentials} onChange={setCredentials} onConnect={(values) => onAction(repairing ? "reconnect" : "configure", values)} callbackUrl={endpoint.setup?.webhookUrl} pending={pending} repairing={repairing} signingSecretConfigured={endpoint.setup?.webhookSecretConfigured} />;
   if (provider === "imessage-photon") return <PhotonConnectStep endpoint={endpoint} agentName={agentName} repairing={repairing} pending={pending} onAction={onAction} />;
   if (provider === "discord") {
@@ -1055,224 +975,6 @@ function ProviderConnectStep({
         >
           {pending && <Loader2 className="h-4 w-4 animate-spin" />}
           {repairing ? "Reconnect bot" : "Connect bot"}
-        </Button>
-      </div>
-    );
-  if (provider === "microsoft-teams")
-    return (
-      <div className="space-y-5">
-        <div>
-          <h1 className="text-xl font-bold">
-            Connect {agentName} to Microsoft Teams
-          </h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            {repairing
-              ? "Reconnect verifies this same Microsoft app, tenant, and bot identity. It does not upload or reinstall the Teams app. Leave fields blank to reuse saved credentials."
-              : "Use your own Microsoft app credentials for this bot."}
-          </p>
-        </div>
-        <p className="rounded-md border border-border bg-muted/40 p-3 text-sm text-muted-foreground">
-          This setup requires a Microsoft 365 work or school organization where
-          you can register an Entra app, create an Azure Bot, and upload or
-          install a Teams app. Personal or free Teams accounts at teams.live.com
-          cannot complete this setup. This release supports Microsoft 365
-          commercial cloud tenants only; GCC, GCC High, DoD, and Microsoft 365
-          operated by 21Vianet are not supported yet.
-        </p>
-        <ol className="list-decimal space-y-2 pl-5 text-sm">
-          <li>
-            In Microsoft Entra, create a single-tenant app registration. Copy
-            its Application (client) ID and Directory (tenant) ID, then create a
-            client secret and copy its value.
-          </li>
-          <li>
-            In Azure, create an Azure Bot. Choose Single Tenant, use that
-            Application ID, set its messaging endpoint to the Paperclip URL
-            below, and add the Microsoft Teams channel.
-          </li>
-          <li>
-            In Teams Developer Portal, create an app, add a bot with the same
-            Application ID, then apply the manifest settings shown below. The
-            block binds the Teams resource-specific consent permissions to that
-            Entra app; these are not Microsoft Graph permissions in Entra. These
-            permissions let the installed app receive every message in a team or
-            group chat without an @mention, so describe that access to
-            installers. Download the package and install it in the target team
-            or group chat.
-          </li>
-        </ol>
-        <div className="flex flex-wrap gap-2">
-          <Button asChild variant="outline">
-            <a
-              href="https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade"
-              target="_blank"
-              rel="noreferrer"
-            >
-              Open Microsoft Entra <ExternalLink />
-            </a>
-          </Button>
-          <Button asChild variant="outline">
-            <a
-              href="https://portal.azure.com/#create/Microsoft.AzureBot"
-              target="_blank"
-              rel="noreferrer"
-            >
-              Create Azure Bot <ExternalLink />
-            </a>
-          </Button>
-          <Button asChild variant="outline">
-            <a
-              href="https://dev.teams.microsoft.com/apps"
-              target="_blank"
-              rel="noreferrer"
-            >
-              Open Teams Developer Portal <ExternalLink />
-            </a>
-          </Button>
-        </div>
-        {endpointValue(
-          "Paperclip messaging endpoint",
-          endpoint.setup?.messagingEndpoint,
-        )}
-        {field("clientId", "Application / Client ID", "text")}
-        {field("tenantId", "Directory / Tenant ID", "text")}
-        {field("clientSecret", "Client secret value")}
-        <section className="space-y-3 rounded-lg border border-border p-4">
-          <div>
-            <h2 className="text-sm font-semibold">
-              Microsoft portal field map
-            </h2>
-            <p className="mt-1 text-sm text-muted-foreground">
-              Use these exact portal sections and reuse the same Application ID
-              in all three places.
-            </p>
-          </div>
-          <ol className="list-decimal space-y-3 pl-5 text-sm">
-            <li>
-              <strong>Microsoft Entra admin center · App registrations</strong>:
-              select <strong>New registration</strong>, choose{" "}
-              <strong>
-                Accounts in this organizational directory only (Single tenant)
-              </strong>
-              , then select <strong>Register</strong>. Copy{" "}
-              <strong>Application (client) ID</strong> and{" "}
-              <strong>Directory (tenant) ID</strong>. Under{" "}
-              <strong>Certificates &amp; secrets · Client secrets</strong>,
-              select <strong>New client secret</strong> and copy its{" "}
-              <strong>Value</strong>, not its Secret ID.
-            </li>
-            <li>
-              <strong>Azure · Create Azure Bot</strong>: set{" "}
-              <strong>Microsoft App ID</strong> to{" "}
-              <strong>Single Tenant</strong>, set <strong>Creation type</strong>{" "}
-              to <strong>Use existing app registration</strong>, and enter the
-              Application ID and Tenant ID above. After creation, open{" "}
-              <strong>Settings · Configuration</strong> and paste the Paperclip{" "}
-              <strong>Messaging endpoint</strong>; then open{" "}
-              <strong>Settings · Channels</strong> and enable{" "}
-              <strong>Microsoft Teams</strong>.
-            </li>
-            <li>
-              <strong>Teams Developer Portal · Apps</strong>: select{" "}
-              <strong>New app</strong>. Under{" "}
-              <strong>Configure · App features · Bot</strong>, add an existing
-              bot using the same Application ID; enable{" "}
-              <strong>Personal</strong>, <strong>Team</strong>, and{" "}
-              <strong>Group chat</strong> scopes plus file support. Under{" "}
-              <strong>Configure · Permissions</strong>, add the two RSC{" "}
-              <strong>Application</strong> permissions shown below. Complete the
-              required app details and icons, explain that the app can receive
-              every message in an installed team or group chat, then download
-              the app package.
-            </li>
-            <li>
-              <strong>Microsoft Teams · Apps · Manage your apps</strong>: select{" "}
-              <strong>Upload an app · Upload a custom app</strong>, choose the
-              downloaded package, and install it in each intended personal chat,
-              group chat, or team. One team install covers its standard
-              channels. Private and shared channels require a separate app
-              installation and are not supported by this release. If upload is
-              unavailable, a Teams administrator must enable or approve custom
-              apps.
-            </li>
-          </ol>
-        </section>
-        <label className="grid gap-2 text-sm font-medium">
-          Required Teams app manifest block
-          <Textarea
-            className="min-h-80 font-mono text-xs"
-            readOnly
-            value={teamsManifestSettings}
-          />
-        </label>
-        <div className="flex flex-wrap gap-2">
-          <Button
-            variant="outline"
-            disabled={!credentials.clientId?.trim()}
-            onClick={() => {
-              void copyTextToClipboard(teamsManifestSettings).then(
-                () => setManifestCopied(true),
-                reportCopyFailure,
-              );
-            }}
-          >
-            {manifestCopied
-              ? "Manifest settings copied"
-              : "Copy manifest settings"}
-          </Button>
-        </div>
-        <p className="text-sm text-muted-foreground">
-          Enter the Application / Client ID above before copying so the block
-          contains the real bot identity. This block contains the
-          Paperclip-specific fields to verify in Developer Portal or merge into
-          a complete Teams app manifest. It is not a complete app package;
-          Developer Portal supplies the remaining required metadata and packages
-          the manifest with your app icons.
-        </p>
-        <p className="text-sm text-muted-foreground">
-          Paperclip does not use Teams single sign-on in this release. The
-          copied <code>webApplicationInfo</code> entry only associates the RSC
-          permissions with the same Entra Application ID. Its nonempty resource
-          is an RSC placeholder; you do not need to register an Entra
-          Application ID URI or add delegated Microsoft Graph permissions.
-        </p>
-        <p className="text-sm text-muted-foreground">
-          The two application RSC permissions let the bot receive every message,
-          without an @mention, in each team or group chat where it is installed.
-          Paperclip retains and acts only on messages admitted by your Paperclip
-          reach and access rules. Make this provider access clear in the app
-          description shown to installers.
-        </p>
-        <p className="text-sm text-muted-foreground">
-          This release supports personal chats, group chats, and standard team
-          channels—not private channels. <code>supportsFiles: true</code>{" "}
-          enables native file receipt and consent-based sending in personal
-          chats; channel and group-chat files need a separate Microsoft Graph
-          connection and are not ingested here.
-        </p>
-        {!endpoint.setup?.messagingEndpoint && (
-          <p className="text-sm text-destructive">
-            Configure a public HTTPS URL for this Paperclip instance before
-            connecting Microsoft Teams.
-          </p>
-        )}
-        <Button
-          disabled={
-            (!repairing &&
-              (!credentials.clientId ||
-                !credentials.tenantId ||
-                !credentials.clientSecret)) ||
-            !endpoint.setup?.messagingEndpoint ||
-            pending
-          }
-          onClick={() =>
-            onAction(repairing ? "reconnect" : "configure", credentials)
-          }
-        >
-          {pending && <Loader2 className="h-4 w-4 animate-spin" />}
-          {repairing
-            ? "Reconnect Microsoft app"
-            : "Verify Microsoft credentials"}
         </Button>
       </div>
     );
@@ -1538,7 +1240,7 @@ function ProviderConnectStep({
           <h1 className="text-xl font-bold">{automaticSlack ? "Send a message to your agent" : "Verify Slack connection"}</h1>
           {!automaticSlack && <p className="mt-1 text-sm text-muted-foreground">Slack needs to confirm that it can reach your Paperclip instance.</p>}
         </div>
-        {automaticSlack ? <Button asChild variant="outline"><a href={endpoint.setup?.slackAccount?.dmChannelId && endpoint.providerAccountId ? `https://app.slack.com/client/${encodeURIComponent(endpoint.providerAccountId)}/${encodeURIComponent(endpoint.setup.slackAccount.dmChannelId)}` : endpoint.setup?.providerUrl ?? "https://app.slack.com"} target="_blank" rel="noopener noreferrer">Open Slack <ExternalLink className="size-4" /></a></Button> : slackRequestUrlInstructions}
+        {automaticSlack ? <Button asChild variant="outline"><a href={slackConversationUrl(endpoint, identitySettled ? userId : null)} target="_blank" rel="noopener noreferrer">Open Slack <ExternalLink className="size-4" /></a></Button> : slackRequestUrlInstructions}
         {endpoint.setup?.webhookVerifiedAt ? (
           <p role="status" className="flex items-center gap-2 text-sm">
             <CheckCircle2 className="size-4 text-(--status-task-done)" />
@@ -1607,7 +1309,7 @@ function ProviderConnectStep({
                   View Slack App Manifest
                 </Button>
               </DialogTrigger>
-              <DialogContent className="sm:max-w-2xl">
+              <DialogContent className={cn("sm:max-w-2xl", ANALYTICS_MASK_CLASS)}>
                 <DialogHeader>
                   <DialogTitle>Slack app manifest</DialogTitle>
                   <DialogDescription>
@@ -1668,6 +1370,7 @@ function ProviderConnectStep({
       </div>
       {automaticSlack && <SlackSetup
         key={endpoint.id}
+        agent={agent}
         autoStart={managedAutoStart}
         reconnect={repairing}
         endpoint={endpoint} stage={slackStage} disabled={!endpoint.setup?.webhookUrl || !endpoint.setup?.slackOAuthCallbackUri?.startsWith("https://") || !slackValidation.success}
@@ -1799,6 +1502,9 @@ function TryStep({
     enabled: provider !== "slack",
     refetchInterval: 1_500,
   });
+  const principalsView = useQueryView(principalsQuery);
+  const principalsLoaded = principalsView.kind === "ready" || principalsView.kind === "stale";
+  const principalsFailed = principalsView.kind === "error";
   const [numberCopied, setNumberCopied] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
   const identities = principalsQuery.data ?? [];
@@ -1813,15 +1519,15 @@ function TryStep({
         : provider === "microsoft-teams"
           ? "start a new channel post and mention the agent again"
           : "send a new root mention to the agent";
-  const identityGuidance = provider === "slack" ? null : provider === "imessage-photon" && principalsQuery.isSuccess && (identities.length === 0 || unlinkedIdentities.length > 0)
+  const identityGuidance = provider === "slack" ? null : provider === "imessage-photon" && principalsLoaded && (identities.length === 0 || unlinkedIdentities.length > 0)
     ? { tone: "info" as const, title: "Link your Messages identity", body: "Send one message to discover your phone number or Apple account address, then link that exact identity in Access. Send a fresh request after linking; earlier messages do not start work." }
-    : principalsQuery.isError
+    : principalsFailed
     ? {
         tone: "warning" as const,
         title: "Identity readiness could not be checked",
         body: `Review Access before expecting an agent reply. After linking the account you are testing, ${freshConversationInstruction}.`,
       }
-    : !principalsQuery.isSuccess || guestIsolationState === "loading"
+    : !principalsLoaded || guestIsolationState === "loading"
       ? null
       : identities.length === 0
         ? guestIsolationState === "disabled"
@@ -1908,8 +1614,8 @@ function TryStep({
           Complete this real conversation to finish setup.
         </p>}
       </div>
-      {provider !== "slack" && (!principalsQuery.isSuccess || guestIsolationState === "loading") &&
-      !principalsQuery.isError ? (
+      {provider !== "slack" && (!principalsLoaded || guestIsolationState === "loading") &&
+      !principalsFailed ? (
         <p role="status" className="text-sm text-muted-foreground">
           Checking identity and guest readiness…
         </p>

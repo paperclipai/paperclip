@@ -1,12 +1,12 @@
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { and, asc, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { chatConversations, chatEndpoints, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { latestHeartbeatRunIdByContextOrNativeSubquery } from "./heartbeat-run-issue-lookup.js";
 
-export type ExternalConversationSettlementScope = { companyId: string; issueId?: string };
+export type ExternalConversationSettlementScope = { companyId: string; issueId?: string; runId?: string };
 
 
 
@@ -18,12 +18,12 @@ async function readSettlement(db: Pick<Db, "select" | "execute">, companyId: str
     .from(chatConversations)
     .innerJoin(chatEndpoints, and(eq(chatEndpoints.id, chatConversations.endpointId), eq(chatEndpoints.companyId, chatConversations.companyId)))
     .where(and(eq(chatConversations.companyId, companyId), eq(chatConversations.issueId, issueId),
-      sql`(${chatEndpoints.provider} = 'slack' or (${chatEndpoints.provider} = 'speko' and exists
+      sql`(${chatEndpoints.provider} in ('slack', 'microsoft-teams') or (${chatEndpoints.provider} = 'speko' and exists
         (select 1 from issues owned where owned.id = ${chatConversations.issueId} and owned.company_id = ${chatConversations.companyId}
           and owned.origin_id = ${chatEndpoints.id}::text)))`, inArray(chatConversations.state, ["active", "waiting"]),
       inArray(chatEndpoints.status, ["active", "verifying"])))
     .orderBy(desc(chatConversations.createdAt)).limit(1);
-  const [binding] = await (lock ? bindingQuery.for("update", { of: chatEndpoints }) : bindingQuery);
+  const [binding] = await (lock ? bindingQuery.for("no key update", { of: chatEndpoints }) : bindingQuery);
   if (!binding || binding.conversation.state !== "active") return null;
   const issueQuery = db.select({ id: issues.id, title: issues.title, identifier: issues.identifier,
     originKind: issues.originKind, conversationAgentId: issues.conversationAgentId, hiddenAt: issues.hiddenAt,
@@ -43,8 +43,7 @@ async function readSettlement(db: Pick<Db, "select" | "execute">, companyId: str
     finishedAt: heartbeatRuns.finishedAt, scheduledRetryAt: heartbeatRuns.scheduledRetryAt, livenessState: heartbeatRuns.livenessState,
     runtimeMode: heartbeatRuns.runtimeMode, resultJson: heartbeatRuns.resultJson, contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, companyId),
-      sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId', ${heartbeatRuns.nativeIssueId}::text) = ${issueId}`))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+      sql`${heartbeatRuns.id} = (${latestHeartbeatRunIdByContextOrNativeSubquery(companyId, issueId)})`));
   if (!run || run.status !== "succeeded" || run.agentId !== issue.assigneeAgentId ||
     !run.finishedAt ||
     run.scheduledRetryAt || ["plan_only", "empty_response"].includes(run.livenessState ?? "")) return null;
@@ -84,7 +83,11 @@ async function readSettlement(db: Pick<Db, "select" | "execute">, companyId: str
       and (newer.created_at, newer.id) > (select original.created_at, original.id from issue_comments original
         where original.company_id = ${companyId} and original.id = ${wake.id}))
     and not exists (select 1 from heartbeat_runs r where r.company_id = ${companyId}
-      and coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId', r.native_issue_id::text) = ${issueId}
+      and coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId') = ${issueId}
+      and r.status in ('queued', 'running', 'scheduled_retry'))
+    and not exists (select 1 from heartbeat_runs r where r.company_id = ${companyId}
+      and r.native_issue_id is not null and r.native_issue_id = ${issueId}::uuid
+      and coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId') is null
       and r.status in ('queued', 'running', 'scheduled_retry'))
     and not exists (select 1 from agent_wakeup_requests w where w.company_id = ${companyId}
       and coalesce(w.payload->>'issueId', w.payload->>'taskId', w.payload->'_paperclipWakeContext'->>'issueId') = ${issueId}
@@ -136,7 +139,6 @@ export async function settleExternalConversation(db: Db, companyId: string, issu
     await notifyUnsafeWorkspaceExportRecovery(tx, { companyId, issueId });
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
-    await notifyStatusCardIssueChange(tx, companyId);
     await tx.update(issues).set({ status: "in_review", updatedAt: new Date() })
       .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)));
     activity = (await persistActivity(tx as unknown as Db, {

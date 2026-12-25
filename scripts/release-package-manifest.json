@@ -125,9 +125,14 @@
     "publishFromCi": true
   },
   {
+    "dir": "packages/plugins/sandbox-providers/azure-foundry",
+    "name": "@paperclipai/plugin-azure-foundry",
+    "publishFromCi": false
+  },
+  {
     "dir": "packages/plugins/sandbox-providers/boxd",
     "name": "@paperclipai/plugin-boxd",
-    "publishFromCi": false
+    "publishFromCi": true
   },
   {
     "dir": "packages/plugins/sandbox-providers/cloudflare",

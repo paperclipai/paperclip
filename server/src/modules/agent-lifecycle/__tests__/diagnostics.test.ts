@@ -1,3 +1,5 @@
+import { aiConnectionConfigurationFailure, aiConnectionCredentialNotSharedFailure } from "../../../services/ai-connection-configuration-failure.js";
+import { unprocessable } from "../../../errors.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import { createLifecycleWorker } from "../application/worker.js";
@@ -14,15 +16,28 @@ function fixture() {
   const store = { get: vi.fn(), claim: vi.fn().mockResolvedValue(agent), renew: vi.fn().mockResolvedValue(true),
     setRequiredPlugins: vi.fn().mockResolvedValue(true), completeHost: vi.fn().mockResolvedValue(true),
     completePlugin: vi.fn().mockResolvedValue(true), defer: vi.fn().mockResolvedValue(true),
+    clearVerificationPauseNotice: vi.fn().mockResolvedValue(true),
     change: vi.fn().mockResolvedValue({ ...agent, lifecycleState: "ready", lifecycleVersion: 4, lifecycleOperation: null }), pending: vi.fn().mockResolvedValue([agent.id]) } satisfies LifecycleStore;
   const driver = { requiredPluginIds: vi.fn().mockResolvedValue(["plugin"]), runHost: vi.fn().mockResolvedValue("complete"),
-    runPlugin: vi.fn().mockResolvedValue("complete"), onReady: vi.fn().mockResolvedValue(undefined) } satisfies LifecycleDriver;
+    runPlugin: vi.fn().mockResolvedValue("complete"), onReady: vi.fn().mockResolvedValue(undefined),
+    onVerificationPaused: vi.fn().mockResolvedValue(undefined) } satisfies LifecycleDriver;
   const report = vi.fn();
   return { store, driver, report, worker: createLifecycleWorker(store, driver, report) };
 }
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe("lifecycle readiness handoff", () => {
+  it("defers event-owned host verification without marking host or readiness complete", async () => {
+    const { store, driver, worker } = fixture();
+    driver.runHost.mockResolvedValue("waiting");
+    await worker.process(agent.id);
+    expect(store.defer).toHaveBeenCalledWith(agent, expect.any(String), null, expect.any(Date), { waitForSignal: true });
+    expect(store.completeHost).not.toHaveBeenCalled();
+    expect(store.change).not.toHaveBeenCalled();
+    expect(driver.onReady).not.toHaveBeenCalled();
+    await worker.stop();
+  });
+
   it("notifies the scheduler only after host, plugins, and readiness have committed", async () => {
     const { store, driver, worker } = fixture();
     let commit!: (ready: LifecycleAgent) => void;
@@ -64,14 +79,115 @@ describe("lifecycle readiness handoff", () => {
     expect(store.change).toHaveBeenCalledOnce();
     await worker.stop();
   });
+
+  it("notifies onVerificationPaused only after retryRequired commits", async () => {
+    const { store, driver, worker } = fixture();
+    const paused: LifecycleAgent = {
+      ...agent,
+      lifecycleError: "Execution configuration check failed. Authentication failed. Check the agent's AI connection or sign in to its execution tool, then retry. Automatic verification is paused. Update Configuration or choose Retry now.",
+      lifecycleOperation: { ...agent.lifecycleOperation!, retryRequired: true, verificationPauseNoticePending: true },
+    };
+    driver.runHost.mockRejectedValue(Object.assign(new Error("secret token"), { code: "harness_auth_failed" }));
+    store.get.mockResolvedValue(paused);
+    await worker.process(agent.id);
+    expect(store.defer).toHaveBeenCalledWith(agent, expect.any(String), expect.stringContaining("Authentication failed"), expect.any(Date), { retryRequired: true, verificationPauseNoticePending: true });
+    expect(driver.onVerificationPaused).toHaveBeenCalledExactlyOnceWith(paused);
+    expect(store.clearVerificationPauseNotice).toHaveBeenCalledExactlyOnceWith(paused);
+    expect(driver.onReady).not.toHaveBeenCalled();
+    await worker.stop();
+  });
+
+  it("does not notify onVerificationPaused on transient retries or when a concurrent repair cleared retryRequired", async () => {
+    const transient = fixture();
+    transient.driver.runHost.mockRejectedValue(Object.assign(new Error("timed out"), { code: "harness_probe_timed_out" }));
+    await transient.worker.process(agent.id);
+    expect(transient.driver.onVerificationPaused).not.toHaveBeenCalled();
+    await transient.worker.stop();
+
+    const repaired = fixture();
+    repaired.driver.runHost.mockRejectedValue(Object.assign(new Error("auth failed"), { code: "harness_auth_failed" }));
+    repaired.store.get.mockResolvedValue({ ...agent, lifecycleError: null, lifecycleOperation: { ...agent.lifecycleOperation! } });
+    await repaired.worker.process(agent.id);
+    expect(repaired.driver.onVerificationPaused).not.toHaveBeenCalled();
+    await repaired.worker.stop();
+  });
+
+  it("reports onVerificationPaused errors without clearing pending notice or replaying setup", async () => {
+    const { store, driver, report, worker } = fixture();
+    const paused: LifecycleAgent = {
+      ...agent,
+      lifecycleError: "Execution configuration check failed.",
+      lifecycleOperation: { ...agent.lifecycleOperation!, retryRequired: true, verificationPauseNoticePending: true },
+    };
+    const notifyError = new Error("comment write failed");
+    driver.runHost.mockRejectedValue(Object.assign(new Error("auth failed"), { code: "harness_auth_failed" }));
+    store.get.mockResolvedValue(paused);
+    driver.onVerificationPaused.mockRejectedValue(notifyError);
+    await worker.process(agent.id);
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ stage: "verification_paused", phase: "verifying", version: 3 }), notifyError);
+    expect(store.defer).toHaveBeenCalledOnce();
+    expect(store.clearVerificationPauseNotice).not.toHaveBeenCalled();
+    expect(driver.runHost).toHaveBeenCalledOnce();
+    await worker.stop();
+  });
+
+  it("retries pending paused-verification notices without rerunning host or plugin verification", async () => {
+    const { store, driver, worker } = fixture();
+    const pendingNoticeAgent: LifecycleAgent = {
+      ...agent,
+      lifecycleError: "Execution configuration check failed.",
+      lifecycleOperation: { ...agent.lifecycleOperation!, retryRequired: true, verificationPauseNoticePending: true },
+    };
+    store.claim.mockResolvedValueOnce(pendingNoticeAgent);
+    await worker.process(agent.id);
+    expect(driver.runHost).not.toHaveBeenCalled();
+    expect(driver.runPlugin).not.toHaveBeenCalled();
+    expect(driver.onVerificationPaused).toHaveBeenCalledExactlyOnceWith(pendingNoticeAgent);
+    expect(store.clearVerificationPauseNotice).toHaveBeenCalledExactlyOnceWith(pendingNoticeAgent, expect.any(String));
+    await worker.stop();
+  });
 });
 
 describe("lifecycle failure diagnostics", () => {
-  it.each(["harness_auth_failed", "harness_model_unavailable", "harness_command_unavailable", "harness_cwd_invalid", "harness_probe_unexpected_output"])("waits for repair only for a host verification failure: %s", code => {
+  it.each([
+    "ai_connection_required", "harness_auth_failed", "harness_permission_denied", "harness_quota_exhausted",
+    "harness_model_unavailable", "harness_command_unavailable", "harness_cwd_invalid", "harness_probe_unexpected_output",
+  ])("waits for repair only for a host verification failure: %s", code => {
     const error = { code };
     expect(lifecycleVerificationNeedsRetry({ stage: "host", phase: "verifying" }, error)).toBe(true);
     expect(lifecycleVerificationNeedsRetry({ stage: "plugin", phase: "verifying" }, error)).toBe(false);
     expect(lifecycleVerificationNeedsRetry({ stage: "host", phase: "cleaning_up" }, error)).toBe(false);
+  });
+
+  it.each([
+    ["harness_rate_limited", "temporarily rate limited"],
+    ["harness_provider_overloaded", "temporarily unavailable"],
+  ] as const)("keeps transient provider failures retryable with safe guidance: %s", (code, expected) => {
+    const context = { stage: "host" as const, phase: "verifying" as const };
+    const error = Object.assign(new Error("secret provider output"), { code });
+    expect(lifecycleVerificationNeedsRetry(context, error)).toBe(false);
+    const message = lifecycleFailureMessage(context, error);
+    expect(message).toContain(expected);
+    expect(message).toContain("retry automatically");
+    expect(message).not.toContain("Automatic verification is paused");
+    expect(message).not.toContain("secret provider output");
+  });
+
+  it.each([
+    "ai_connection_responsible_user_missing", "ai_connection_default_missing", "ai_connection_missing",
+    "ai_connection_incompatible", "ai_connection_unavailable", "ai_connection_credential_not_shared",
+  ] as const)("holds owned AI selection failures with safe guidance: %s", reason => {
+    const error = reason === "ai_connection_credential_not_shared" ? aiConnectionCredentialNotSharedFailure()
+      : aiConnectionConfigurationFailure(reason, "private provider detail", { connectionId: "private-id" });
+    const context = { stage: "host" as const, phase: "verifying" as const };
+    expect(lifecycleVerificationNeedsRetry(context, error)).toBe(true);
+    const message = lifecycleFailureMessage(context, error);
+    expect(message).toContain("Automatic verification is paused");
+    expect(message).not.toMatch(/private|retry automatically/);
+    expect(lifecycleVerificationNeedsRetry({ stage: "plugin", phase: "verifying" }, error)).toBe(false);
+    // Only the selector can establish this evidence; unrelated HTTP errors still retry.
+    expect(lifecycleVerificationNeedsRetry(context, unprocessable("same text", { code: reason }))).toBe(false);
+    expect(lifecycleVerificationNeedsRetry(context, { code: reason })).toBe(false);
   });
 
   it("allows two automatic retries of a generic failed test before waiting for repair", () => {
@@ -82,7 +198,10 @@ describe("lifecycle failure diagnostics", () => {
   });
 
   it.each([
+    ["host", "harness_permission_denied", "Execution configuration check failed. The agent's AI account does not have permission"],
+    ["host", "harness_quota_exhausted", "Execution configuration check failed. The agent's AI account has no usage remaining."],
     ["host", "harness_model_unavailable", "Execution configuration check failed. The selected model is unavailable."],
+    ["host", "ai_connection_required", "Execution configuration check failed. This agent's environment requires a managed AI connection and an isolated Runner home."],
     ["plugin", "required_plugin_unavailable", "Execution configuration check: required plugin step failed. A required plugin is unavailable."],
     ["select_plugins", "unknown private code", "Execution configuration check: finding required plugins failed. Paperclip could not complete this step."],
     ["transition", "40P01", "Execution configuration check: saving progress failed. Paperclip could not complete this step."],
@@ -95,7 +214,7 @@ describe("lifecycle failure diagnostics", () => {
     if (stage === "transition") store.change.mockRejectedValue(error);
     await worker.process(agent.id);
     expect(store.defer).toHaveBeenCalledWith(agent, expect.any(String), expect.stringContaining(expected), expect.any(Date),
-      ...(stage === "host" ? [{ retryRequired: true }] : []));
+      ...(stage === "host" ? [{ retryRequired: true, verificationPauseNoticePending: true }] : []));
     expect(JSON.stringify(store.defer.mock.calls)).not.toContain("secret provider output");
     expect(JSON.stringify(store.defer.mock.calls)).not.toContain("unknown private code");
     await worker.stop();
@@ -157,6 +276,10 @@ describe("lifecycle failure diagnostics", () => {
     [{ code: "required_plugin_unavailable" }, "required_plugin_unavailable"],
     [{ code: "harness_test_failed" }, "harness_test_failed"],
     [{ code: "harness_auth_failed" }, "harness_auth_failed"],
+    [{ code: "harness_permission_denied" }, "harness_permission_denied"],
+    [{ code: "harness_quota_exhausted" }, "harness_quota_exhausted"],
+    [{ code: "harness_rate_limited" }, "harness_rate_limited"],
+    [{ code: "harness_provider_overloaded" }, "harness_provider_overloaded"],
     [{ cause: { code: "40P01", message: "private query" } }, "40P01"],
     [{ code: "private credential value" }, "unclassified"],
   ])("logs known codes without provider error contents", (details, failureCode) => {

@@ -77,7 +77,7 @@ export function configureBundledProviderOverrides(installManifest, bundledDepend
       throw new Error(`Bundled ${agent} runtime has a conflicting producer override`);
     }
     const overrides = { [runtimePackage]: profile.agentRuntimeVersion,
-      ...(agent === "claude" ? { "@agentclientprotocol/sdk": "1.4.0", zod: "4.4.3" } : {}),
+      ...(agent === "claude" ? { "@agentclientprotocol/sdk": "1.4.0", zod: "4.6.7" } : {}),
     };
     result.overrides = { ...result.overrides, [npmSelector]: overrides };
     selected.push({ agent, ...profile });
@@ -417,8 +417,7 @@ export function prepareBundledPackage(sourceDir, destinationDir, { sourceRoot = 
       readFileSync(resolve(destinationDir, "node_modules/acpx/package.json"), "utf8"),
     );
     const expectedPatchMarker = {
-      "0.12.0": "onAgentStderr",
-      "0.13.1": "spawnEnvironment",
+      "0.22.0": "requestExtension",
     }[acpxPackage.version];
     const acpxRuntime = readFileSync(
       resolve(destinationDir, "node_modules/acpx/dist/runtime.js"),

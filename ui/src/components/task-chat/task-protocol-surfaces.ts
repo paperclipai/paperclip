@@ -37,7 +37,7 @@ const debugOnly = (surface: string, rationale: string): TaskProtocolSurfaceRegis
 });
 
 const providerEvents = [
-  "plan.updated",
+  "plan.updated", "plan.proposed",
   "tool.execution.started", "tool.execution.progressed", "tool.execution.completed",
   "research.started", "research.progressed", "research.completed",
   "delegation.started", "delegation.updated", "delegation.completed",
@@ -120,6 +120,7 @@ export const TASK_PROTOCOL_REQUEST_SURFACE_REGISTRY = Object.freeze({
   "issue_thread.request_confirmation": inline("interaction", "Task Page/Runner Protocol/Interactions", "Uses the production confirmation card."),
   "issue_thread.request_checkbox_confirmation": inline("interaction", "Task Page/Runner Protocol/Interactions", "Uses the production bounded checkbox card."),
   "issue_thread.request_item_verdicts": inline("interaction", "Task Page/Runner Protocol/Interactions", "Uses the production per-item verdict card."),
+  "issue_thread.request_decision_view": inline("interaction", "Tasks and conversations/Questions and approvals/Interactive Decision Views", "Uses the sandboxed interactive decision view card."),
   "issue_thread.ask_user_questions": inline("interaction", "Task Page/Runner Protocol/Interactions", "Uses the production typed question controls."),
   "issue_thread.suggest_tasks": inline("interaction", "Task Page/Runner Protocol/Interactions", "Uses the production task suggestion tree."),
 });

@@ -2,13 +2,15 @@ import type { ConnectionIntentInteraction } from "./issue.js";
 import type { ToolConnection } from "./tool-access.js";
 import type { AskUserQuestionsQuestion, PaperclipQuestionSetPayload } from "./issue.js";
 import type { RemoteMcpConnectorId } from "../remote-mcp-connectors.js";
+import type { AiAuthMethod, AiManagedConnectionSummary, AiProvider } from "../ai-connections.js";
+import type { AiProviderRouting } from "../ai-provider-routing.js";
 
 /** A saved setup's next human step. This is not an authorization grant. */
 export interface ConnectionRequiredUserAction {
-  kind: "authenticate" | "consent" | "enter_credentials" | "confirm_identity";
+  kind: "authenticate" | "consent" | "enter_credentials" | "confirm_identity" | "reveal_credential";
   userId: string;
   reason: string;
-  resource: { type: "connection" | "chat_endpoint" | "ai_login"; id: string; companyId: string };
+  resource: { type: "connection" | "chat_endpoint" | "ai_login" | "gateway_token"; id: string; companyId: string };
   setupPath: string;
   expiresAt?: string;
   continuation?: string;
@@ -19,6 +21,18 @@ export type ConnectionAvailabilityState =
   | "needs_user_action"
   | "available"
   | "unavailable";
+
+/** Safe, non-secret summary of an authorized saved AI connection surfaced by connections_search. */
+export interface ConnectionSearchSavedAiConnection {
+  connectionId: string;
+  grantId: string;
+  name: string;
+  provider: AiProvider;
+  method: AiAuthMethod;
+  ownership: "personal" | "shared";
+  status: Exclude<AiManagedConnectionSummary["status"], "revoked">;
+  routingKind: AiProviderRouting["kind"] | null;
+}
 
 export interface ConnectionSearchResultItem {
   service: string;
@@ -55,6 +69,8 @@ export interface ConnectionSearchResultItem {
   }>;
   state: ConnectionAvailabilityState;
   connectionId: string | null;
+  /** Authorized saved AI connections matching this AI provider entry (never includes secrets). */
+  savedConnections?: ConnectionSearchSavedAiConnection[];
 }
 
 export interface ConnectionsSearchResult {
@@ -99,6 +115,8 @@ export interface ConnectionIntentSetupOptions {
   service: ConnectionSearchResultItem;
   existingConnections: ConnectionIntentSetupConnection[];
   requestedAgentId: string;
+  /** True when the requesting agent or task runs under a low-trust policy and needs a dedicated per-agent connection. */
+  requestedAgentLowTrust?: boolean;
 }
 
 export interface CompleteConnectionIntentInput {

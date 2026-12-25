@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { rmSync, mkdirSync, writeFileSync, cpSync, readFileSync, existsSync, mkdtempSync } from "node:fs";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { applyPendingMigrations, closeRegisteredClients, companies, createDb, plugins } from "@paperclipai/db";
+import { activityLog, applyPendingMigrations, closeRegisteredClients, companies, createDb, plugins } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import type { PluginRecord } from "@paperclipai/shared";
 import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -32,7 +32,11 @@ describePostgres("bundled image registration in PostgreSQL", () => {
   let db: ReturnType<typeof createDb>;
   let peer: ReturnType<typeof createDb>;
   const roots: string[] = [];
-  const fixture = () => { const result = bundledImageFixture(); roots.push(result.root); return result; };
+  const fixture = (...args: Parameters<typeof bundledImageFixture>) => {
+    const result = bundledImageFixture(...args);
+    roots.push(result.root);
+    return result;
+  };
   beforeAll(async () => {
     if (externalDatabaseUrl) {
       await applyPendingMigrations(externalDatabaseUrl);
@@ -44,6 +48,7 @@ describePostgres("bundled image registration in PostgreSQL", () => {
     peer = createDb(database.connectionString);
   }, 90_000);
   afterEach(async () => {
+    await db.delete(activityLog);
     await db.delete(plugins);
     await db.delete(companies);
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -72,6 +77,55 @@ describePostgres("bundled image registration in PostgreSQL", () => {
     }, services);
   }
 
+  it("forwards catalog credentials only to the verified bundle with the declaration", async () => {
+    const manifestOverrides = {
+      capabilities: ["environment.drivers.register"],
+      environmentDrivers: [{
+        driverKey: "fixture-tasks",
+        kind: "environment_driver",
+        displayName: "Fixture tasks",
+        configSchema: { type: "object", additionalProperties: false },
+      }],
+    } satisfies Partial<ReturnType<typeof fixture>["manifest"]>;
+    const image = fixture(manifestOverrides, { workerCredentialEnv: ["TEST_PROVIDER_API_KEY"] });
+    const imageWithoutGrant = fixture(manifestOverrides);
+    const { services } = runtime();
+    const managed = loaderFor(image, db, services as unknown as PluginRuntimeServices);
+    const managedWithoutGrant = loaderFor(imageWithoutGrant, db, services as unknown as PluginRuntimeServices);
+    const unmanaged = pluginLoader(db, {}, services as unknown as PluginRuntimeServices);
+    await managed.installPlugin({ localPath: image.packageRoot });
+    const registry = pluginRegistryService(db);
+    const row = (await registry.getByKey(image.manifest.id))!;
+    await registry.updateStatus(row.id, { status: "ready" });
+
+    vi.stubEnv("TEST_PROVIDER_API_KEY", "fixture-provider-key");
+    vi.stubEnv("TEST_OTHER_API_KEY", "fixture-other-key");
+    try {
+      expect((await managed.loadSingle(row.id)).success).toBe(true);
+      const worker = services.workerManager.startWorker.mock.lastCall?.[1];
+      expect(worker).toMatchObject({
+        entrypointPath: path.join(image.packageRoot, "dist", "worker.js"),
+        env: { TEST_PROVIDER_API_KEY: "fixture-provider-key" },
+      });
+      expect(worker).not.toHaveProperty("env.TEST_OTHER_API_KEY");
+
+      expect((await managedWithoutGrant.loadSingle(row.id)).success).toBe(true);
+      const workerWithoutGrant = services.workerManager.startWorker.mock.lastCall?.[1];
+      expect(workerWithoutGrant).toMatchObject({ entrypointPath: path.join(imageWithoutGrant.packageRoot, "dist", "worker.js") });
+      expect(workerWithoutGrant).not.toHaveProperty("env.TEST_PROVIDER_API_KEY");
+
+      const copy = path.join(image.root, "operator-copy");
+      cpSync(image.packageRoot, copy, { recursive: true });
+      await registry.update(row.id, { packagePath: copy });
+      expect((await unmanaged.loadSingle(row.id)).success).toBe(true);
+      const unverifiedWorker = services.workerManager.startWorker.mock.lastCall?.[1];
+      expect(unverifiedWorker).toMatchObject({ entrypointPath: path.join(copy, "dist", "worker.js") });
+      expect(unverifiedWorker).not.toHaveProperty("env.TEST_PROVIDER_API_KEY");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("starts current-image workers after losing the old home and retains each company's config", async () => {
     const old = fixture();
     const first = fixture();
@@ -83,8 +137,8 @@ describePostgres("bundled image registration in PostgreSQL", () => {
     const [companyA, companyB, unconfigured] = await db.insert(companies).values([
       { name: "Company A", issuePrefix: "CFA" }, { name: "Company B", issuePrefix: "CFB" }, { name: "Unconfigured", issuePrefix: "CFC" },
     ]).returning();
-    await registry.upsertConfig(row.id, companyA!.id, { configJson: { token: "only-A" } });
-    await registry.upsertConfig(row.id, companyB!.id, { configJson: { token: "only-B" } });
+    await registry.upsertConfig(row.id, companyA!.id, { companyId: companyA!.id, configJson: { token: "only-A" } });
+    await registry.upsertConfig(row.id, companyB!.id, { companyId: companyB!.id, configJson: { token: "only-B" } });
     row = (await registry.getById(row.id))!;
     rmSync(old.root, { recursive: true });
     const original = { ...row };
@@ -283,5 +337,61 @@ describePostgres("bundled image registration in PostgreSQL", () => {
     const row = (await pluginRegistryService(db).getByKey(image.manifest.id))!;
     expect(row.packagePath).toBe(image.packageRoot);
     await expect(loader.installPlugin({ localPath: image.packageRoot })).rejects.toThrow(/already installed/);
+  });
+
+  it("keeps upgrade_pending plugins guarded against forged plugin.enabled activity rows after an operator disable", async () => {
+    const image = fixture();
+    await loaderFor(image).installPlugin({ localPath: image.packageRoot });
+    const registry = pluginRegistryService(db);
+    const row = (await registry.getByKey(image.manifest.id))!;
+    const [company] = await db.insert(companies).values({ name: "Audit Co", issuePrefix: "AUD" }).returning();
+
+    expect(await registry.wasOperatorDisabled(row.id)).toBe(false);
+
+    await db.insert(activityLog).values({
+      companyId: company!.id,
+      actorType: "plugin",
+      actorId: row.id,
+      action: "plugin.disabled",
+      entityType: "plugin",
+      entityId: row.id,
+      createdAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    expect(await registry.wasOperatorDisabled(row.id)).toBe(false);
+
+    await db.insert(activityLog).values({
+      companyId: company!.id,
+      actorType: "user",
+      actorId: "operator-1",
+      action: "plugin.disabled",
+      entityType: "plugin",
+      entityId: row.id,
+      createdAt: new Date("2026-01-01T00:01:00Z"),
+    });
+    expect(await registry.wasOperatorDisabled(row.id)).toBe(true);
+
+    await db.insert(activityLog).values({
+      companyId: company!.id,
+      actorType: "user",
+      actorId: "board-member-2",
+      action: "plugin.enabled",
+      entityType: "plugin",
+      entityId: row.id,
+      createdAt: new Date("2026-01-01T00:02:00Z"),
+    });
+    expect(await registry.wasOperatorDisabled(row.id)).toBe(true);
+
+    await db.update(plugins).set({ status: "upgrade_pending" }).where(eq(plugins.id, row.id));
+    await ensureBundledPlugins(
+      image.installs,
+      { registry, loader: loaderFor(image), lifecycle: { load: vi.fn() }, logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } },
+      {
+        reinstallUninstalled: true,
+        preservePackagePath: true,
+        autoApproveDistributionCapabilities: true,
+        recoverUpgradePendingDistributionPlugins: true,
+      },
+    );
+    expect((await registry.getById(row.id))?.status).toBe("upgrade_pending");
   });
 });

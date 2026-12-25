@@ -1,3 +1,5 @@
+import { withoutGoogleActivityDetailsForSupportSession } from "../services/cloud-support-session.js";
+import { issueDisplayStatusSql } from "../services/issue-display-status.js";
 import { Router } from "express";
 import { and, desc, eq, gte, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -18,6 +20,7 @@ import type {
 } from "@paperclipai/shared";
 import { notFound } from "../errors.js";
 import { visibleIssueCondition } from "../services/issue-visibility.js";
+import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
 import { assertCompanyAccess } from "./authz.js";
 
 type CompanyUserRow = {
@@ -347,6 +350,7 @@ export function userProfileRoutes(db: Db) {
           identifier: issues.identifier,
           title: issues.title,
           status: issues.status,
+          displayStatus: issueDisplayStatusSql(),
           priority: issues.priority,
           assigneeAgentId: issues.assigneeAgentId,
           assigneeUserId: issues.assigneeUserId,
@@ -370,6 +374,8 @@ export function userProfileRoutes(db: Db) {
           entityType: activityLog.entityType,
           entityId: activityLog.entityId,
           details: activityLog.details,
+          actorType: activityLog.actorType,
+          runId: activityLog.runId,
           createdAt: activityLog.createdAt,
         })
         .from(activityLog)
@@ -427,6 +433,19 @@ export function userProfileRoutes(db: Db) {
       joinedAt: row.createdAt,
     };
 
+    const withoutGoogleActivity = await withoutGoogleActivityDetailsForSupportSession(
+      db,
+      req.actor,
+      companyId,
+      recentActivity,
+    );
+    const filteredRecentActivity = await redactUnauthorizedRecordActivityRows(
+      db,
+      req.actor,
+      companyId,
+      withoutGoogleActivity,
+    );
+
     const payload: UserProfileResponse = {
       user,
       stats,
@@ -436,7 +455,8 @@ export function userProfileRoutes(db: Db) {
         status: issue.status as UserProfileResponse["recentIssues"][number]["status"],
         priority: issue.priority as UserProfileResponse["recentIssues"][number]["priority"],
       })),
-      recentActivity,
+      recentActivity: filteredRecentActivity
+        .map(({ runId: _runId, actorType: _actorType, ...entry }) => entry),
       topAgents: topAgents.map((entry) => ({
         ...entry,
         costCents: Number(entry.costCents),

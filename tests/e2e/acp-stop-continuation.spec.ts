@@ -20,8 +20,10 @@ for (const { unfinishedWrite, stopResponse, sendSavedQueue = false } of [
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-stop-browser-"));
     const company = await json(await request.post("/api/companies", { data: { name: `ACP Stop ${Date.now()}` } }));
     const originalSettings = await json(await request.get("/api/instance/settings/experimental"));
+    await page.route("**/api/instance/settings/experimental", route => route.fulfill({ json: {
+      ...originalSettings, enableClassicTaskInterface: false,
+    } }));
     try {
-      await json(await request.patch("/api/instance/settings/experimental", { data: { enableClassicTaskInterface: false } }));
       const owner = await json(await request.post(`/api/companies/${company.id}/agents`, { data: {
         name: "ACP Stop fixture", role: "engineer", adapterType: "claude_local", runner: "legacy",
         adapterConfig: { engine: "acp", cwd: root, stateDir: path.join(root, "state"),
@@ -41,13 +43,16 @@ for (const { unfinishedWrite, stopResponse, sendSavedQueue = false } of [
       expect(active).toBeTruthy();
       await page.goto(`/${company.issuePrefix}/issues/${issue.identifier}`);
       const editor = page.getByRole("textbox", { name: "editable markdown" });
-      await editor.fill("List my recent Drive files.");
+      await expect(editor).toHaveAttribute("contenteditable", "true");
+      const draft = "List my recent Drive files.";
+      await editor.fill(draft);
+      await expect(editor).toHaveText(draft);
       await page.getByRole("button", { name: "Send", exact: true }).click();
       await expect.poll(async () => JSON.stringify(await json(await request.get(`/api/issues/${issue.id}/queued-comments`))))
-        .toContain("List my recent Drive files.");
+        .toContain(draft);
 
       // Both actions stop the response; composer Stop must not create a task hold.
-      let stopped;
+      let stopped!: { status: string; resultJson?: { executionCancellation?: { state?: string } } | null };
       if (stopResponse) {
         await page.getByRole("button", { name: "Stop", exact: true }).click();
       } else {
@@ -58,7 +63,7 @@ for (const { unfinishedWrite, stopResponse, sendSavedQueue = false } of [
         return stopped.resultJson?.executionCancellation?.state;
       }, { timeout: 30_000 }).toBe("acknowledged");
       expect(stopped.status).toBe("cancelled");
-      expect(stopped.resultJson.executionCancellation.state).toBe("acknowledged");
+      expect(stopped.resultJson?.executionCancellation?.state).toBe("acknowledged");
       const writesAtStop = unfinishedWrite ? await readFile(path.join(root, "writes"), "utf8") : null;
       await page.reload();
       if (stopResponse) {
@@ -67,11 +72,12 @@ for (const { unfinishedWrite, stopResponse, sendSavedQueue = false } of [
         expect((await json(await request.get(`/api/issues/${issue.id}/tree-control/state`))).activePauseHold).toBeNull();
         await expect(page.getByRole("button", { name: "Resume task", exact: true })).toHaveCount(0);
         const saved = await json(await request.get(`/api/issues/${issue.id}/queued-comments`));
-        expect(JSON.stringify(saved.entries)).toContain("List my recent Drive files.");
+        expect(JSON.stringify(saved.entries)).toContain(draft);
         expect((await readFile(path.join(root, "prompts"), "utf8")).trim().split("\n")).toHaveLength(1);
         if (sendSavedQueue) {
           await page.getByRole("button", { name: "Send queued messages", exact: true }).click();
         } else {
+          await expect(editor).toHaveAttribute("contenteditable", "true");
           await editor.fill("Please continue with the saved request.");
           await page.getByRole("button", { name: "Send", exact: true }).click();
         }
@@ -83,7 +89,7 @@ for (const { unfinishedWrite, stopResponse, sendSavedQueue = false } of [
       expect(new Set(prompts.map(prompt => prompt.sessionId)).size).toBe(1);
       // Interrupt delivers immediately; after Stop, the new direction includes saved input.
       const continuationPrompts = prompts.slice(1);
-      expect(JSON.stringify(continuationPrompts)).toContain("List my recent Drive files.");
+      expect(JSON.stringify(continuationPrompts)).toContain(draft);
       expect(await readFile(path.join(root, "completed"), "utf8")).toBe("follow-up\n");
       const completedIssue = await json(await request.get(`/api/issues/${issue.id}`));
       expect(completedIssue.executionBlocker).toBeNull();
@@ -92,7 +98,6 @@ for (const { unfinishedWrite, stopResponse, sendSavedQueue = false } of [
       await expect(page.getByRole("dialog")).toHaveCount(0);
     } finally {
       await request.patch(`/api/companies/${company.id}`, { data: { status: "archived" } });
-      await request.patch("/api/instance/settings/experimental", { data: { enableClassicTaskInterface: originalSettings.enableClassicTaskInterface } });
       await rm(root, { recursive: true, force: true });
     }
   });

@@ -13,6 +13,7 @@ import {
 } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
 import { environments } from "./environments.js";
+import { teams } from "./teams.js";
 
 export const agents = pgTable(
   "agents",
@@ -31,12 +32,16 @@ export const agents = pgTable(
     lifecycleVersion: integer("lifecycle_version").notNull().default(0),
     lifecycleError: text("lifecycle_error"),
     lifecycleOperation: jsonb("lifecycle_operation").$type<AgentLifecycleOperation>(),
+    /** Digest of the effective configuration and runner image whose harness verification passed. */
+    harnessVerifiedDigest: text("harness_verified_digest"),
+    harnessVerifiedAt: timestamp("harness_verified_at", { withTimezone: true }),
     reportsTo: uuid("reports_to").references((): AnyPgColumn => agents.id),
     capabilities: text("capabilities"),
     adapterType: text("adapter_type").notNull().default("process"),
     adapterConfig: jsonb("adapter_config").$type<Record<string, unknown>>().notNull().default({}),
     runtimeConfig: jsonb("runtime_config").$type<Record<string, unknown>>().notNull().default({}),
     defaultEnvironmentId: uuid("default_environment_id").references(() => environments.id, { onDelete: "set null" }),
+    ownerTeamId: uuid("owner_team_id").references(() => teams.id, { onDelete: "set null" }),
     budgetMonthlyCents: integer("budget_monthly_cents").notNull().default(0),
     spendMonthUtc: text("spend_month_utc"),
     spentMonthlyCents: numeric("spent_monthly_cents", { precision: 24, scale: 7, mode: "number" }).notNull().default(0),
@@ -56,5 +61,8 @@ export const agents = pgTable(
     companyStatusIdx: index("agents_company_status_idx").on(table.companyId, table.status),
     companyReportsToIdx: index("agents_company_reports_to_idx").on(table.companyId, table.reportsTo),
     companyDefaultEnvironmentIdx: index("agents_company_default_environment_idx").on(table.companyId, table.defaultEnvironmentId),
+    companyOwnerTeamIdx: index("agents_company_owner_team_idx")
+      .on(table.companyId, table.ownerTeamId)
+      .concurrently(),
   }),
 );

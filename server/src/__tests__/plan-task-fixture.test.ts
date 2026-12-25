@@ -1,6 +1,6 @@
+import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
-import os from "node:os";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import express from "express";
 import request from "supertest";
@@ -24,13 +24,14 @@ if (!support.supported) console.warn(`Planning fixture API calibration skipped: 
 (support.supported ? describe : describe.skip)("planning fixture public API calibration (no providers)", () => {
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
+  let cleanupHome: (() => void) | undefined;
   let root: string;
   const savedHome = process.env.PAPERCLIP_HOME, savedInstance = process.env.PAPERCLIP_INSTANCE_ID;
   let api: Pick<RunnerApi, "get" | "post">;
   let app: express.Express;
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-plan-fixture-");
-    root = await mkdtemp(path.join(os.tmpdir(), "paperclip-plan-fixture-home-"));
+    ({ home: root, cleanup: cleanupHome } = createIsolatedTestHome());
     process.env.PAPERCLIP_HOME = root;
     process.env.PAPERCLIP_INSTANCE_ID = "default";
     db = createDb(tempDb.connectionString);
@@ -57,12 +58,13 @@ if (!support.supported) console.warn(`Planning fixture API calibration skipped: 
     if (savedHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = savedHome;
     if (savedInstance === undefined) delete process.env.PAPERCLIP_INSTANCE_ID; else process.env.PAPERCLIP_INSTANCE_ID = savedInstance;
     await tempDb?.cleanup();
-    if (root) await rm(root, { recursive: true, force: true });
+    cleanupHome?.();
   });
   it.each(PLAN_VARIANTS)("admits %s through real creation, readback and selection APIs", async variant => {
     const companyId = randomUUID(), agentId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Planning calibration", issuePrefix: `P${companyId.slice(0, 6)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Fixture Lead", role: "general", adapterType: "paperclip_runner", adapterConfig: {} });
+    await companySkillService(db).syncBundledSkills(companyId);
     const before = await api.get<any[]>(`/api/companies/${companyId}/skills`);
     const bundled = before.find(s => s.key === PLAN_SKILLS[0].key);
     expect(bundled).toBeDefined();
@@ -71,12 +73,13 @@ if (!support.supported) console.warn(`Planning fixture API calibration skipped: 
     expect(sources.every(s => s.key.startsWith(`company/${companyId}/eval-`))).toBe(true);
     const selected = await selectPlanSkills(api, companyId, agentId, sources);
     const invocations = planInvocations(sources, selected);
-    const contextSkills = [];
+    const contextSkills: Array<{ key: string; runtimeName: string; versionId: string; bundle: { rootPath: string } }> = [];
     await companySkillService(db).withRuntimeSkillEntries(companyId, {
-      onlyKeys: new Set(sources.filter(source => source.selected).map(source => source.key)), snapshotLatest: true,
+      onlyKeys: new Set(sources.filter(source => source.selected).map(source => source.key)),
     }, async entries => { for (const source of sources.filter(s => s.selected)) {
       const entry = (selected as any).entries.find((e: any) => e.key === source.key && e.desired);
       const delivered = entries.find(candidate => candidate.key === source.key)!;
+      expect(entry.runtimeName).toBe(delivered.runtimeName);
       const bytes = await readFile(path.join(delivered.source, "SKILL.md"));
       expect(planHash(bytes)).toBe(source.sha256);
       const mode = (await stat(path.join(delivered.source, "SKILL.md"))).mode & 0o555;
@@ -91,7 +94,7 @@ if (!support.supported) console.warn(`Planning fixture API calibration skipped: 
     expect(inputs).toHaveLength(variant === "disabled" ? 0 : 2);
     expect(inputs.map(i => i.name)).toEqual(invocations.map(i => i.name));
     const providerHome = path.join(root, "isolated-codex-home");
-    expect(resolveRunnerdCodexSkillInputs(inputs, context, providerHome)).toEqual(inputs.map(i => ({
+    expect(resolveRunnerdCodexSkillInputs(inputs.map(i => ({ ...i })), context, providerHome)).toEqual(inputs.map(i => ({
       ...i, path: path.join(providerHome, "skills", i.name, "SKILL.md"),
     })));
     await verifyPlanSelection(api, companyId, agentId, sources);

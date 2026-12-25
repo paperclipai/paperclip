@@ -4,6 +4,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Issue, LiveEvent } from "@paperclipai/shared";
 import { afterEach, beforeEach, expect, it, vi, type MockInstance } from "vitest";
+import { agentsApi } from "@/api/agents";
+import { environmentsApi } from "@/api/environments";
 import { api, ApiError } from "@/api/client";
 import { heartbeatsApi, type LiveRunForIssue } from "@/api/heartbeats";
 import { useTaskRunLiveUpdates } from "@/context/LiveUpdatesProvider";
@@ -84,6 +86,21 @@ it("offers manual access while idle without reading activation history or readin
   expect(get).not.toHaveBeenCalled();
 });
 
+it("suppresses side-panel autoOpen when the slot prefers inline chat embedding", async () => {
+  const inlineSlot = {
+    ...slot,
+    chatEmbed: {
+      availabilityPath: slot.taskSidePanel!.availabilityPath,
+      activation: slot.taskSidePanel!.activation!,
+      preferInline: true,
+    },
+  } as ResolvedPluginSlot;
+  plugin.slots = [inlineSlot];
+  await render();
+  expect(panels).toEqual([{ entityId: "agent", runId: "run", autoOpen: false, slot: inlineSlot }]);
+  expect(current).toEqual([]);
+});
+
 it("offers the assigned agent's view before activity and after run completion", async () => {
   history.mockResolvedValue([]);
   await render();
@@ -99,7 +116,7 @@ it("offers declared manual views without an activation mapping", async () => {
   plugin.slots = [manual];
   await render();
   expect(panels).toEqual([{ entityId: "agent", runId: "run", autoOpen: false, slot: manual }]);
-  expect(list).toHaveBeenCalledWith("task");
+  expect(list).toHaveBeenCalledWith("task", { signal: expect.any(AbortSignal) });
   expect(history).not.toHaveBeenCalled();
   expect(get).not.toHaveBeenCalled();
 });
@@ -120,7 +137,7 @@ it("has no manual agent view for an unassigned idle task", async () => {
 
 it("uses the running agent's authorized status and existing plugin slot", async () => {
   await render();
-  expect(list).toHaveBeenCalledWith("task");
+  expect(list).toHaveBeenCalledWith("task", { signal: expect.any(AbortSignal) });
   expect(get).toHaveBeenCalledWith("/plugins/example-plugin/api/agents/agent/view/availability?runId=run&issueId=task", { signal: expect.any(AbortSignal), cache: "no-store" });
   expect(current).toEqual([{ entityId: "agent", runId: "run", slot }]);
 });
@@ -318,7 +335,7 @@ it.each([500, 403])("bounds failed discovery reads for HTTP %s", async status =>
 it("does not automatically open a task view without a declared activity mapping", async () => {
   plugin.slots = [{ ...slot, taskSidePanel: { availabilityPath: slot.taskSidePanel!.availabilityPath } }];
   await render();
-  expect(list).toHaveBeenCalledWith("task"); expect(history).not.toHaveBeenCalled();
+  expect(list).toHaveBeenCalledWith("task", { signal: expect.any(AbortSignal) }); expect(history).not.toHaveBeenCalled();
   expect(get).not.toHaveBeenCalled(); expect(current).toEqual([]);
 });
 
@@ -471,4 +488,23 @@ it.each(["route", "installation"])("rechecks readiness after a same-version %s c
   expect(get).toHaveBeenCalledTimes(4); expect(current).toEqual([]);
   get.mockResolvedValue({ available: true }); await emit(event());
   expect(get).toHaveBeenCalledTimes(5); expect(current).toHaveLength(1);
+});
+
+it.each(["computer", "local"])("gates manual task views using the running agent's %s environment", async environmentId => {
+  const restricted = { ...slot, agentEnvironmentDriver: "tasks" };
+  plugin.slots = [restricted];
+  vi.spyOn(agentsApi, "get").mockResolvedValue({ id: "agent", companyId: "company", defaultEnvironmentId: environmentId } as Awaited<ReturnType<typeof agentsApi.get>>);
+  vi.spyOn(environmentsApi, "list").mockResolvedValue([{ id: "computer", name: "Computer", description: null, driver: "plugin", status: "active", config: {}, pluginDriver: { pluginKey: slot.pluginKey, driverKey: "tasks" }, envVars: {}, metadata: null, createdAt: new Date(0), updatedAt: new Date(0) }]);
+  await render();
+  expect(panels.map(panel => panel.slot)).toEqual(environmentId === "computer" ? [restricted] : []);
+  if (environmentId === "local") {
+    expect(history).not.toHaveBeenCalled(); expect(get).not.toHaveBeenCalled();
+  }
+});
+it("gates an idle task view using its assigned agent's environment", async () => {
+  const restricted = { ...slot, agentEnvironmentDriver: "tasks" };
+  plugin.slots = [restricted]; list.mockResolvedValue([]);
+  vi.spyOn(agentsApi, "get").mockResolvedValue({ id: "agent", companyId: "company", defaultEnvironmentId: "local" } as Awaited<ReturnType<typeof agentsApi.get>>);
+  vi.spyOn(environmentsApi, "list").mockResolvedValue([]);
+  await render(); expect(panels).toEqual([]);
 });

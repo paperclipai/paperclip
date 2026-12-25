@@ -1,8 +1,137 @@
+---
+name: Paperclip
+description: A compact workspace for following tasks, talking to agents and making decisions.
+colors:
+  foreground: "#21221f"
+  background: "#ffffff"
+  interactive: "oklch(54.6% 0.245 262.881)"
+  liveness-blue: "#2563eb"
+typography:
+  label: { fontSize: "0.8125rem", fontWeight: 545, lineHeight: 1.5 }
+  copy: { fontSize: "0.9375rem", lineHeight: 1.58 }
+  section: { fontSize: "1.4375rem", fontWeight: 615, lineHeight: 1.16, letterSpacing: "-0.04em" }
+rounded:
+  md: "0.5625rem"
+  nav: "0.5rem"
+  dialog: "1.25rem"
+components:
+  button-primary: { backgroundColor: "{colors.foreground}", textColor: "{colors.background}", rounded: "{rounded.md}", typography: "{typography.label}" }
+  button-outline: { backgroundColor: "{colors.background}", rounded: "{rounded.md}" }
+  button-destructive: { textColor: "{colors.background}", rounded: "{rounded.md}" }
+  button-secondary: { textColor: "{colors.foreground}", rounded: "{rounded.md}" }
+  button-ghost: { rounded: "{rounded.md}", typography: "{typography.label}" }
+  button-link: { rounded: "{rounded.md}", typography: "{typography.label}" }
+  input: { rounded: "{rounded.md}", height: "2.25rem" }
+  navigation-item: { rounded: "{rounded.nav}" }
+  viewer-message: { backgroundColor: "{colors.liveness-blue}", typography: "{typography.copy}" }
+---
+
 # Paperclip Design Principles
 
-**Status:** v0.3 — anchor document for design-language simplification. Governs structure, not brand. Brand values (color, type, iconography) are intentionally unspecified: they are being redesigned and will land as token values only. Nothing in `ui/` may hardcode them. Spacing/radius scales are likewise TBD pending the token audit (see Principle 3).
+## Overview
 
-Changes from v0.2: token layer location corrected to the repo's real source (`ui/src/index.css`); existing token tiers inventoried; snapshot-coverage scope bounded for Run 1; the issue→task copy rename moved out of the zero-visual-change run.
+**v0.4 · Paperclip blue**
+
+UI Refresh is the default, regardless of the previous experiment setting. Turn on **Settings → Experimental → Legacy UI** to use the previous appearance in this browser. The switch leaves your theme and workspace layout unchanged. Changing it reloads the page so startup colors, component variants and overlays use the same setting. Reload other open tabs to apply the change there.
+
+Keep shared visual overrides under `[data-ui-refresh]` in the token sheet. When the class list itself must change, use `uiStyle(production, refresh)`. Check the original appearance with Legacy UI on. Keep data, actions and permissions independent of the preference.
+
+Warm neutral rails frame a compact work area. Gray highlights show where the operator is working. Blue helps them follow live work and recognize their own messages. Primary actions use the strongest neutral contrast in either theme.
+
+The frontmatter and `.impeccable/design.json` describe the light defaults for design tools. Edit the production tokens in [index.css](ui/src/index.css) and its imports. Check both themes in the [Design Guide](ui/src/pages/DesignGuide.tsx). The Storybook proposals below describe scoped experiments.
+
+## Colors
+
+The account menu’s **Appearance** submenu offers Light mode, Dark mode and System. Check the saved preference even when System resolves to the same colors as a manual choice. System follows device changes and clears the browser’s theme override.
+
+Use `--background` for the work area, `--sidebar` for the rail and `--border` for shared edges. In dark mode the rail is deeper than the work area. Keep the current sidebar destination on a neutral `--sidebar-accent`.
+
+**Interaction highlights.** In both themes, use `--selected` with `--foreground` for the highlighted command, menu option, picker item, tab or row. This token follows the warm gray `--muted-highlight`. When hover and selection can coexist, use `--muted` for hover or keep a distinct selection marker. The current checklist step uses a stronger gray. Use `--selection` for text ranges and search matches so they remain visible inside highlighted rows. Reserve `--info-surface` for informational content.
+
+**The Ownership Rule.** Only the viewer's messages get a solid `--liveness-blue` bubble with white text. That blue stays fixed across themes. Use `--ring` for carets and focus rings. It follows `--foreground` in both themes. Place the composer focus ring directly over its border. In New task, show the ring only when the user tabs into the editor. Keep it above the project bar. Use `--info` for small blue text and links.
+
+Use [status-colors.ts](ui/src/lib/status-colors.ts) for labels, badges and glyphs. Pair color with text or a distinct shape.
+
+| Meaning | Examples | Role |
+| --- | --- | --- |
+| Quiet | Backlog, cancelled, idle | `--muted-foreground` |
+| Pending or paused | To do, paused, awaiting approval | `--warning` |
+| Live | In progress, running | `--interactive` glyph, `--info` label |
+| Review | In review | `--review` |
+| Success | Done, approved | `--success` |
+| Problem | Blocked, failed, rejected | `--destructive` |
+
+Task glyphs use saturated `--status-task-icon-*` colors. Pair them with `issueStatusText` for legible labels on tinted surfaces. Keep monitoring blue with its clock glyph.
+
+Priority is independent of status. From low to critical, use muted, amber, orange (`--priority-high`) and destructive red.
+
+With UI Refresh, use `brandChipBadge` for semantic chips and badges. The task icon supplies the tint and 1px border, and its companion label color keeps small text readable. Use neutral gray for metadata and blue for unread counts. Use `--interactive` for sidebar unread dots and question-mark icons on question cards. Use `count-badge` for single-digit circles and wider capsules.
+
+Use the matching surface token behind a tinted message. Errors pair `--destructive` with `--danger-surface`. A manual budget pause uses the pause icon and warning color. Reserve the red stop indicator for a hard limit. Follow the same roles in activity logs, transcript diffs, progress segments and board columns.
+
+## Typography
+
+Use Inter for reading and controls. Task titles in rows use 14px body type with semibold for unread work. Use `text-label font-label` for controls, `text-copy` for conversation text and `text-section font-semibold tracking-title` for page headings. Keep the page and drawer sizes in [detailTypography.ts](ui/src/lib/detailTypography.ts). In task rows, use Paper Mono at `--text-label` for the task ID alone. Use Inter for all other cells and chat timestamps. Keep task titles in Recents at regular weight and mark unread work with a dot.
+
+When adding a named type size or weight, register it in [the class merger](ui/src/lib/utils.ts) so a component can change its ink without losing its type scale.
+
+## Layout
+
+Build from the 4px spacing unit. Task rows keep an 8px gap and 16px horizontal padding in both compact (32px) and comfortable (44px) density. Preserve the mobile navigation and touch field rules below.
+
+In the refreshed sidebar, use the production uppercase group style for Recents and the task Properties section headings. Unselected navigation labels and navigation icons share the Connect apps foreground. Keep the selected label at full contrast and preserve status and avatar colors. Center a 24px agent portrait in the 16px navigation slot to match the visible size of a task icon. In dark mode, use a white switch thumb on gray and green tracks.
+
+Keep New task, Chat, Tasks and Inbox above one scroll region for pinned shortcuts, More and Recents in the Coordinator sidebar. Keep the account and Connect apps controls below it. When content scrolls behind Inbox, show a full-width divider using `--border` with six pixels of clearance from the navigation highlight. Fade the scrolling rows into the sidebar surface using the existing edge-fade width. At the top, hide the divider and top fade.
+
+Fit the company mark inside a rounded square. In mixed task header pairs, overlap the agent avatar on the right, above the user avatar. Use `--muted-foreground` for the animated page-loading paperclip in both themes.
+
+With UI Refresh on, Skills and Plugins share `CatalogTile`. Align the icon, title and corner action above a two-line description. Keep skill source and agent usage in a quiet footer.
+
+Keep each refreshed dashboard entry on one line. Reserve space for the assignee, task ID and time. Reveal truncated titles on hover or keyboard focus. Open added and removed task references from their count. Stack the lists when they cannot each fit at 28rem.
+
+Use the shared input and select components for forms. A native field with specialized sizing can pair `border` and `field-outline` for the same edge, placeholder, invalid and focus states. On touch screens, keep color swatches square inside larger tap targets and show the choice with a ring and pressed state.
+
+### List headers with UI Refresh
+
+Use the shared `data-canonical-toolbar` and `ToolbarSearch` components for list views. Keep scope and search together, then layout and filter controls. Place the neutral create action at the trailing edge. Use `--selected` and `--foreground` for the active layout and sort direction. Keep search muted at rest, with a neutral focus ring. Use the same field in split panes. Clearing a query with Escape or the clear button keeps the field focused.
+
+Use 36px controls for a fine pointer and 44px controls on small or touch screens. Allow search to resize before wrapping and keep DOM order on narrow panes. Separate the toolbar from column labels by 16px. Labels use the shared list heading size and weight, aligned with their data. Keep the 44px column header and horizontal scrolling for additional columns.
+
+Only one tooltip should be visible. Opening a task status hint dismisses the previous hint without moving keyboard focus. Preserve the link through pointer down and click. Touch taps go straight to the task.
+
+With UI Refresh enabled, keep pending questions and confirmations anchored above the composer over an invariant resting-height spacer while the conversation scrolls independently. Fold and unfold the card 1:1 with scroll distance across its expanded-minus-compact height so the bottom of the latest message is never covered by the card while scrolling up or down. Queued chat messages scroll with the conversation. The task queue and file summary move with the card. Keep the dock transparent between the rounded surfaces so the conversation shows through the gaps. Keep the manual controls available and snap cleanly with reduced motion.
+
+## Elevation & Depth
+
+Let rows share hairlines. Reserve `--shadow-segment` for the active segment, `--shadow-task-composer` for the composer and `--shadow-menu` for floating menus. Dialogs sit on a `--scrim` with `--shadow-dialog`.
+
+Give each inbox decision one raised surface. Apply `--shadow-decision` to the outer card only. In dark mode, `--decision-surface` is a step lighter than the page and a fine edge replaces the shadow. Use `--decision-inset` for supporting questions and documents. Selected answers use `--selected` and a filled marker.
+
+Task and chat composers keep the production 16px corner, padding and light shadow. The dark composer uses a borderless `--composer-surface` one step above decisions. Keep the send action neutral.
+
+## Shapes
+
+Keep task rows square. Use `rounded-nav` for navigation, `rounded-md` for fields and buttons, `rounded-lg` for decision cards and `rounded-dialog` for dialogs. The composer and message bubbles share the larger `2xl` radius. A small `rounded-br-tail` corner points to the viewer's side of the thread.
+
+## Components
+
+- **Buttons and fields.** Use the neutral `--primary` pair for the main action, `--primary-hover` on hover and the destructive pair for destructive actions. Shared buttons and inputs halve opacity when disabled. Invalid fields keep a destructive border and a readable error. Keep keyboard focus visible via `--ring`.
+- **Icons and identity.** Default Lucide strokes use `--icon-stroke`. Use `AgentAvatar` for the angled 3D character in the agent's saved palette. In UI Refresh, static portraits look up and to the right, including in mentions and the work timeline. Compact slots use a 48px portrait source because smaller renders can lose shading and rotation. Preserve uploaded images, muted palettes, poses and explicit camera choices. In the chat list, only the selected agent follows the page cursor. Use `AgentCharacter` for its built-in reduced-motion and visibility handling.
+- **Badges.** Use `Badge` for labels and totals. A numeric child, including a capped total like `99+`, gets the shared `count-badge` style. Use the same class for existing inline counters. Single digits fill a 20px circle. Wider totals expand into a capsule. Use `count-compact` for 16px overlays, `count-unread` for unread items and `count-filter` for active filters. Status counts inherit their column hue.
+
+## Do's and Don'ts
+
+### Do
+
+- **Do** check that hover, selection and keyboard focus remain distinguishable in both themes.
+
+### Don't
+
+- **Don't** infer message ownership from an author's display name or an agent's palette.
+
+### Version history
+
+v0.3 documented the production token layer, bounded snapshot coverage for Run 1 and moved the issue→task copy rename out of the zero-visual-change run.
 
 ## What this document is for
 
@@ -12,6 +141,10 @@ Agents and humans modifying `ui/` treat this file as the source of truth for des
 
 Paperclip is an operational control plane: org charts, tasks, heartbeat runs, budgets, approvals, audit logs. The user is an operator scanning state and making decisions. Every screen should answer, in order: *what is happening, does it need me, what do I do about it.* Density in service of scanning beats whitespace in service of aesthetics — but density comes from information, never from chrome.
 
+## Style scope
+
+Keep frequent changes close to the elements that need them. For example, rotating sidebar icons should leave an unrelated task thread alone regardless of its length. When layout must cross component boundaries, identify who owns the state and why each region depends on it. Use the [style cost review guide](rules/ui-style-cost.mdc) to check uncertain cases locally with the built stylesheet.
+
 ## The token layer (where visual values live)
 
 The single token source is **`ui/src/index.css`** (Tailwind v4; there is no tailwind config file — tokens are CSS custom properties consumed via `@theme`). Do NOT create a parallel token source such as `ui/src/tokens/` — that would produce two sources of truth. If index.css grows unwieldy, extracted values may live in a `tokens.css` **imported by index.css** so the pipeline still has one root.
@@ -20,7 +153,7 @@ Tailwind v4 gotcha: `@theme inline` bakes literal values at build time. Any toke
 
 Existing tiers already in index.css (~80+ tokens) — extraction maps to these on **exact value match** before minting anything new:
 
-1. **Semantic tier** — shadcn core set: `--background`, `--foreground`, `--card`, `--primary`, `--secondary`, `--muted`, `--accent`, `--destructive`, `--border`, `--input`, `--ring`, `--sidebar-*`, `--chart-1..5` (OKLCH, light/dark overrides).
+1. **Semantic tier** — shadcn core set including `--background`, `--foreground`, `--card`, `--primary`, `--secondary`, `--muted`, `--accent`, `--destructive`, `--border`, `--input`, `--ring`, `--sidebar-*`, `--chart-1..5` with light and dark overrides.
 2. **Brand tier** — agent gradients `--agent-1a/1b..10a/10b` (fixed hex) and status hues `--status-task-*` / `--status-agent-*` (WCAG-tuned; see inline comments).
 3. **Domain tier** — match-chip tokens `--chip-match-*`, annotation highlights `--paperclip-doc-annotation-highlight-*`, plus motion/typography tokens.
 
@@ -28,12 +161,13 @@ Existing tiers already in index.css (~80+ tokens) — extraction maps to these o
 
 1. **One way to say each thing.** One component per job. One Button, one Card, one Badge, one Table, one EmptyState. Variants are props, not new components. Before creating a component, prove no existing one covers the job.
 2. **Tokens are the only source of visual values.** All color, spacing, radius, type size/weight, shadow, and motion values come from the token layer. No hex, no raw px, no ad-hoc Tailwind arbitrary values (`p-[13px]`) in components. If a needed value doesn't exist, add a token — don't inline it. Tailwind palette classes (`bg-red-500`, `text-zinc-400`, etc.) ARE hardcoded values in spirit: they name a literal color, not a semantic role. They are in-scope debt scheduled for a dedicated future run (Run 4, cluster-by-cluster mapping to semantic tokens per doc/design/DECISION-SHEET.md B2) and are not currently gated by check-token-gates. Exception (doc/design/DECISION-SHEET.md B1 user ruling): first-party intentional one-off decoration on demo/UX-lab surfaces stays inline and allowlisted rather than minted as singleton tokens.
-3. **Spacing routes through tokens; the scale comes later.** During simplification, extract every spacing and radius value verbatim into tokens — do not normalize, round, or invent a scale. The final scale is a design decision made by a human after reviewing the token audit. Structural rules apply now: vertical rhythm within a container uses one gap value, not per-element margins, and siblings never carry both margin and gap.
+3. **Spacing routes through tokens.** Use the shared spacing and radius scales above. Preserve existing density when extracting a legacy value. Set one gap on the container and avoid adding margins between those same siblings.
 4. **Hierarchy through structure, not decoration.** Prefer position, size, and weight over borders, backgrounds, and dividers. Every border, divider, and background fill must justify itself; when in doubt, remove it. A screen should survive the removal of one visual layer.
 5. **Status is systematic.** States like running / paused / blocked / awaiting-approval / over-budget map to a single semantic status token set used identically everywhere (badge, row, chart, log). An operator learns the vocabulary once.
-6. **Machine values look machine-made.** IDs, costs, token counts, timestamps, and log output use the monospace token and consistent formatting helpers. Never format these ad hoc per screen.
+6. **Machine values look machine-made.** IDs, costs, token counts, diagnostic timestamps, and log output use the monospace token and consistent formatting helpers. Never format these ad hoc per screen.
 7. **Words are part of the system.** One name per concept across the entire UI — the canonical term is *task* (never *issue* or *ticket* in copy, labels, or empty states). Buttons name the action ("Approve hire," not "Submit"). Errors say what happened and what to do. Empty states say what to do first. **Note:** enforcing the task rename is a visible change and is explicitly OUT of the zero-visual-change extraction run; it happens in its own follow-up run.
 8. **Agent-modifiable by design.** The system must be changeable via instructions: single token source, lint rules that enforce it, and this document kept current. A correct change should be expressible as "edit tokens + run checks," not "visit 40 files."
+9. **Use links for destinations and buttons for actions.** When a control takes someone to a URL, render an anchor with a real `href`, even if it looks like a button. Use the app’s `Link` for internal routes and `<a href="…">` for external URLs. Preserve browser actions such as copying the link and opening it in a new tab. When a control performs an action without a navigation destination, such as saving a form or copying a code, render a `<button>`.
 
 ## Form and wizard footers
 
@@ -44,12 +178,21 @@ footer: do not render Save & exit in a separate parent block below it. Check thi
 alignment in every step and conditional state, not just the first screen.
 
 Completed Slack setup is a success view: show the full agent avatar, success message,
-and one centered Done action. Omit Save & exit after the connection has been
-confirmed. The shared footer rule applies to its unfinished setup steps.
+and one centered Done action. Retain an Open Slack link in the success message
+and on the completed connection page so automatic completion does not remove
+the way to use the bot. Omit Save & exit after the connection has been confirmed.
+The shared footer rule applies to its unfinished setup steps.
 
-The New task form opens immediately. Load its code with the board and fill
-agent and project choices in place as their requests finish. Keep text entered
-while those requests are pending.
+The New task form opens immediately. Warm its lazy chunk once the board settles
+after first paint (without blocking initial bundle parse) and fill agent and
+project choices in place as their requests finish. Keep text entered while those
+requests are pending.
+
+Submitting a new task closes and clears its composer immediately. Save the
+submitted text, settings, and files separately while the request runs in the
+background. A failed save reopens that draft with an actionable error. If the
+person has started another draft, keep that draft and offer recovery for the
+failed request. A background receipt must not clear or close a later draft.
 
 ## Mobile navigation and text fields
 
@@ -64,8 +207,16 @@ motion tokens. Keep page padding stable while the navigation moves, and honor
 reduced-motion preferences.
 
 Mobile task conversations size their shell to the visible viewport, with one
-message scroller and a normal flex footer for the composer. Navigation stays at
-the layout viewport bottom, behind the keyboard.
+full-height message scroller and constant bottom padding for the resting
+composer and navigation. Navigation stays at the layout viewport bottom, behind
+the keyboard.
+
+The message scroller drives both bars, measured from the latest message. The
+composer overlays the bottom of the thread above the navigation so reading back
+through the thread slides both bars away together on the compositor without
+resizing the scroller or shifting the reading position. Moving back toward the
+latest message, or reaching it, brings both back with zero layout jump. An open
+keyboard keeps the composer in flow above the keyboard.
 
 Cold task opens reveal the instruction and recent conversation independently of
 recovery, related metadata, and historical run activity. Saved document cards,
@@ -93,34 +244,118 @@ missing photos use the shared initials fallback. Match ownership by the stored
 author user ID and the authenticated viewer ID, never by display name or the bot
 that relayed a message from another channel.
 
+Images produced in a task turn appear as compact thumbnails in a wrapping grid.
+Keep the first image's row and each tile mounted as more results arrive. Documents,
+video, and authored messages retain their chronological positions and separate
+image batches. Open thumbnails in the existing gallery, with keyboard navigation
+and downloads. Images without an originating run stay separate. Generated native
+image preparation receipts are redundant with those tiles; identify them by the
+attachment-preparation marker and links to the image, author, and originating run,
+independent of receipt wording or image title. Older receipts use their exact
+historical preparation sentence as a fallback. Authored progress text stays visible.
+
 ## Contextual feedback
+
+The Coordinator inbox follows the Paper **A · Compact cards · All 15 types**
+reference. Cards have 20px padding, 12px spacing, a 16px semibold prompt, an inset
+context panel and actions at least 32px high (44px for coarse pointers). The
+header groups the action and requester on the left, and the recipient, time, and
+menu on the right. Use the same header type style for the recipient: “For you,”
+“For [name],” or “No owner yet.” Do not label a company notice as unassigned.
+On mobile, start with ownership, with time and the menu on the right. Put the
+action and requester together on the next row. Keep claim or assignment controls
+available and let them wrap if needed. Give the menu a 44px touch target.
+Keep the task status icon and link at the footer's left and the primary action at
+its far right. Keep 20px above, below, and to the right of the primary
+action, including on cards with nested forms. Decisions stay neutral; problem
+context uses the shared error icon and semantic destructive color. Opening an
+artifact highlights its
+card and uses the task-detail sidebar tabs. Render prompts with the canonical
+Markdown renderer, including reference images, lists, and links.
+
+Ask-user-question cards in the inbox, task thread, and composer use the same
+choice control for **Other** as for the listed answers, within their selection
+group. Selecting it reveals the custom-answer field. In single-select questions,
+it stays selected until another option is picked.
+
+The inbox title appears once in the header bar. Put one line of decision,
+problem, and update counts below the toolbar, directly above the cards. Later
+sections keep their labels without repeating counts or explanatory hints. Omit
+the requester avatar and line for the viewer's own requests, matched by user ID.
 
 Keep the runner turn's avatar, name, status header and current-activity slot
 in place from message submission through queued admission and native startup.
 Saving the human comment does not end startup feedback. Keep the identity mounted
 until its run appears or a newer execution outcome ends admission.
+An older intent resolving cannot acknowledge a follow-up. When Send reopens a
+completed task, retain startup feedback while the previous task status catches up.
 Use the sent message's selected recipient through reassignment. Choosing the
 recipient for a later draft must not change the response already starting.
 Runtime discovery must not replace the turn with a generic spinner or a
 "run started" receipt. Queued and running headers use the same spacing.
 
-A queued turn shows `Queued`, or `Waiting for maintenance` while the server holds
-admission. Reserve `Working` and `Thinking` for execution. A saved message that
-starts this queued turn stays in history, including when it reopens an older
-task. This placement is not a consumption receipt. Later follow-ups remain in
-the composer queue with their existing edit, order and discard controls.
+A queued turn shows the same `Working` header as a running turn, with a
+shimmering `Getting ready` activity line, starting at message submission. Keep
+specific server holds, such as `Waiting for maintenance`, agent setup, or another
+open task of the same routine, visible during admission. Admission normally starts a run within seconds,
+so this startup feedback lasts at most 30 seconds: a turn still queued after that
+with no named hold says `Waiting to start`, without spinner or shimmer.
+A queued turn's hold is named once, in the turn header; the turn body adds no
+second line for it. This also applies to `Taking longer than usual…` while
+the submitted message is still waiting for a run.
+Once the run is claimed and until its agent's turn starts, the
+current-activity slot names the run's startup stage. The claim continues
+`Getting ready` without a change, then the stage moves on to `Waking up`,
+`Preparing workspace`, `Restoring session`, `Connecting tools` or
+`Starting agent` (`Resuming session` when the provider resumed a saved
+session). The header keeps `Working`. A stage shimmers like `Thinking`, because
+work is in progress. Show a new stage only after it stays current for 300 ms, so
+a step too short to name never shows. Keep a shown stage for its reading time:
+50 ms per character, and at least 833 ms. When both times pass, show the
+latest stage; skip stages that came and went. When a task opens during startup,
+show its current stage at once: the stage can already be old, and `Thinking`
+would be wrong. The end of startup has no delay, but the last stage still stays
+for its reading time.
+`Thinking` begins when the agent's turn starts, and agent activity replaces it.
+A run that waits for one of its agent's concurrency slots is a hold too: show
+`Waiting for <agent> · N slots max · P of Q in line · Configure` (the shared
+`AgentQueueWait` component) with no spinner or elapsed timer, link Configure to the
+agent's run policy, and take the place in line from the server's dispatch order.
+Task rows show a quiet `Waiting` instead of the pulsing `Live`, and live counts
+count only started runs.
+This is presentation only; queue and execution authority stay unchanged. A saved
+message that starts this queued turn stays in history, including when it reopens an older
+task. This placement is not a consumption receipt. In Agent Chat, later follow-ups
+stay in the conversation as normal bubbles with a “Waiting for agent…” delivery
+status and their existing edit, order and discard controls. Automatic delivery
+does not require choosing Steer or Interrupt. Regular task threads keep later
+follow-ups in the compact composer queue.
+
+Queued messages render Markdown and show compact local attachment thumbnails.
+Keep paragraph boundaries and wrap thumbnails and controls within narrow rows.
+Omit inline images from the compact text preview. On
+submit, move the text and attachment previews out of the composer together.
+Retain upload receipts while saving so a rejected or uncertain send restores
+the draft without discarding files added for the next message.
 
 Stream the provider's final reply as the conversational answer. Completion-tool
 reports remain inspectable run data while work continues. Use their summary as
 an answer fallback only after the run ends and its final transcript fetch
-completes without a provider reply. Preserve the reply through persistence.
+completes without a provider reply. Once the reader sees a final reply, keep one
+copy visible as the active run clears and the saved comment and run history
+arrive. Either read can finish first.
 
 Task chat shows execution errors and waits only while they remain relevant.
+Exhausted attempts use a padded, rounded notice with a destructive-tinted background,
+an error icon, and foreground text. A wrapper adds top padding above the tinted
+surface. Automatic retry countdowns keep their quieter inline styling.
 Completing or cancelling a task hides its old execution notices. A newer attempt by
 the same agent or an explicit successor supersedes earlier run notices; an
 unresolved execution hold remains visible. Historical turns keep their responses,
 files, questions and inspectable activity without a Worked/Stopped status label.
-Run history retains the full diagnostic record. Session reset boundaries remain
+Run history retains the full diagnostic record; intermediate failed attempts that
+later succeeded on an automatic retry fold behind a calm disclosure under the
+succeeding run so diagnostics stay one click away. Session reset boundaries remain
 in the conversation. Time passing or a new human comment alone does not resolve
 an error. Stored notices need run or recovery provenance before they can be hidden;
 child-task relays and other unrelated system updates stay visible.
@@ -148,7 +383,7 @@ results in place; keep failures actionable inline. Notifications for other work
 remain useful. Repeated delivery of the same run outcome must refresh cached state
 without repeating its toast, including after reconnecting. A terminal outcome
 delivered more than five minutes after the run finished is historical and should
-refresh state silently. Expected cancellation is neutral gray, not an error. The composer's Stop action stops the current response and leaves the composer available for a new message. Pause work is a separate explicit task or subtree action. A paused task replaces the composer with an amber takeover. It says “Task is
+refresh state silently. Expected cancellation is neutral gray, not an error. Failed runs with an active automatic retry keep the agent idle and suppress failure toasts until automatic retries are exhausted or user action is required. A busy workspace is a transient system wait with no user action. Show it only as a quiet status in the composer strip and the Workspace property row, never as a pinned banner, conversation notice or toast. The composer's Stop action stops the current response and leaves the composer available for a new message. Pause work is a separate explicit task or subtree action. A paused task replaces the composer with an amber takeover. It says “Task is
 paused.” and “Resume this task to send a message.” with a “Resume task” action.
 Subtrees use “Subtree is paused.” and “Resume subtree.” The takeover cannot be
 dismissed, retains drafts, and hides message inputs until the pause is released.
@@ -157,12 +392,65 @@ Confirmations whose source work is still syncing show “Preparing approval…�
 disable acceptance until the server reports readiness. Refresh that state automatically;
 rejection and revision remain available. Live tool reviews keep their own approval flow.
 
+Confirmation and checkbox confirmation prompts use the shared Markdown renderer.
+Links, lists, emphasis, code and paragraph breaks remain readable in the task
+composer, classic cards and expanded receipts.
+Prompt images appear as references and diagrams as source text. Checkbox groups
+use the rendered prompt as their accessible label.
+
 Pending questions, confirmations, and other task-thread inputs appear in a separate
 card directly above the ordinary composer. The composer stays available for new
 messages while the card is open. Questions use their compact history entry as the
 reminder; dismissing one clears the composer and stays effective after reload for
 that person and task. Other inputs keep a pending indicator that can reopen them;
 resolving or skipping the input removes that indicator.
+
+A routine offer is not an input the agent waits on, so it stays in the
+conversation instead of above the composer. After an agent finishes a task that
+recurs, its offer appears directly after the completion message as a card from
+that agent: its name and avatar, its one-sentence offer, what would repeat and
+the cadence in plain words ("Every Monday at 9 AM"), with **No thanks** and
+**Make it a routine**. Accepting replaces the card with one line, "Routine set
+up:" and a link to the routine. Declining, a cancelled task, or a withdrawn
+offer leaves nothing in the conversation. Offers never appear in the inbox.
+
+A proposed bar is the same kind of card. On a responsibility's page, **Edit the
+bar** (or **Set the bar** when it has none) opens a conversation with an agent
+about how success is measured; **Edit by hand** stays beside it, and is the only
+action when no agent can hold the conversation. The conversation is a task,
+whose description links back to the responsibility. While it is open the page
+says so with a link into it. The agent's proposal appears in the conversation as
+a card from that agent, and also on the responsibility's page: the bar sentence,
+the kind of measure, what is measured, the bar itself ("At least 90%", "Yes",
+"Between 12 and 24 months"), the current reading when the agent counted one, and
+one line on how status is read ("On track at 90% or more; at risk from 68%"),
+with **Not right** and **Use this bar**. **Not right** asks what should change
+and sends it into the conversation, which carries on. Accepting leaves one line,
+"Bar set:" and the sentence; a declined or replaced proposal leaves one muted
+line. Proposed bars never appear in the inbox.
+
+The Dashboard's Outline v2 view carries an edit module for the same kind of
+conversation about the whole dashboard. An empty dashboard shows only the
+module: **Create your custom dashboard**, one line in the owner's words, one
+primary button naming the agent ("Start with Chief") and a quiet **Add an area
+yourself** (the only action, with a few words, when no agent can do it). A
+populated dashboard shows one quiet row below every area, **Edit your
+dashboard**, with a small **Versions** beside it, and nothing more until it is
+used. While the conversation is open the module says so with a link into it.
+Proposed changes appear in the module and in the conversation as one card,
+grouped by area: a new sentence plainly, a reworded one with the old sentence
+struck through above it, a move with where it came from, a removal struck
+through with "Let go" and the agent's reason. Any change can be dropped before
+**Apply changes**; dropping a new area drops what is filed under it, marked
+"Goes with" that area. After applying, one line says what changed with
+**Undo**. **Versions** lists when, who, the one-line summary and **Restore**,
+with no diff viewer. Applying and restoring never delete anything, and none of
+this appears in the inbox.
+
+Every view of a responsibility draws its metric through one helper and one
+meter. A volume or percentage fills toward its target, a range shows its bounds
+as a band with the reading as a marker on it, and a yes or no shows its answer
+with no bar.
 
 ## Proposed color foundation
 
@@ -172,10 +460,8 @@ Text & interaction. The palette comes from the [Paper Dark mode frame](https://a
 and the designer's usage rules. Dark mode retains these proposed values. Light mode inherits the existing
 production semantic palette from `:root`, including foreground, background,
 border, input, accent, status and ring colors. Proposal-only `--muted-alt`
-aliases production `--secondary`; the proposed light sidebar uses `--primary-sidebar-background`, the same
-border/background blend rendered by the production primary sidebar. Light
-navigation uses production foreground at 80% opacity and sidebar-accent for
-selected/hovered items, rather than the dark proposal’s muted mapping.
+aliases production `--secondary`. The light sidebar uses `--primary-sidebar-background`,
+production foreground and sidebar-accent for selected or hovered items.
 Storybook proposals follow the theme toolbar instead of locking dark mode. It remains
 proposed until visual approval.
 
@@ -194,8 +480,8 @@ components/stories. The token-reference story reads values from the active CSS.
 | `dark-color-muted-foreground` | `--muted-foreground` | Default text, secondary labels, metadata, read task titles |
 | `dark-color-border` | `--border` | Shared dividers, input outlines and card borders |
 
-Focus indicators use `--ring: var(--foreground)`, matching `dark-color-foreground`.
-A 1px bright edge and a 3px outer halo at 20% opacity give focus two levels of
+The dark proposal uses `--ring: var(--foreground)`, matching `dark-color-foreground`.
+A 2px bright edge and a 3px outer halo at 20% opacity give focus two levels of
 emphasis, using `--focus-ring-stroke-width`, `--focus-ring-halo-width`, and
 `--focus-ring-halo`. Inputs, buttons and the proposed custom focus indicators
 share this treatment. This additional reference also supplies sidebar focus. Resize controls
@@ -228,8 +514,8 @@ semantic tokens.
 
 Review **Design proposals → Foundations → Typography → Type specification**
 (`design-foundations-typography--type-specification`). The proposal and the
-opt-in design sandbox use Inter Variable for interface text and bundled Paper
-Mono for all monospace text, including IDs, code and run diagnostics.
+opt-in design sandbox use Inter Variable for interface text. All product
+monospace text uses bundled Paper Mono, including IDs, code and run diagnostics.
 
 **Conversation styles** (`design-foundations-typography--conversation-styles`)
 shows the same composition as the sandbox task detail page by mounting
@@ -396,13 +682,18 @@ Project, Parent Task, Tags, Worktree, Last updated**. The reusable
 width tokens and configurable column order. Review the complete composition in
 **Design proposals → Components → Task list → All columns**.
 
-- Created by is the recorded creator (human or agent); Assignee is the current
-  assignee. Both show names without avatars. Do not infer either from tree depth
-  or task status.
+- Created by is the recorded creator (human or agent) and shows a name. Assignee
+  shows the current agent's avatar or human's profile photo beside their name,
+  with the shared avatar fallback when an image is unavailable. Human photos load
+  only from Paperclip asset URLs; external profile URLs use initials. The avatar stays
+  visible while a long name reveals on hover or focus. Do not infer either
+  identity from tree depth or task status.
 - Task combines the status icon and title under one header and one Columns-menu
   choice. Sorting Task uses the title. Status sorting is unavailable for now.
 - Parent Task refers to the structural parent; it can show its ID and title.
-- Last updated comes from `updatedAt`. Worktree shows the linked Git worktree's
+- Last updated shows the task's latest activity (`lastActivityAt`, then
+  `lastExternalCommentAt`, then `updatedAt`), the same time the Updated filter
+  and Last updated sort use. Worktree shows the linked Git worktree's
   branch name. Unassigned tasks say “Unassigned”; other missing values use “—”.
 - Default visibility is Task, Task ID, and Last updated. The All columns specimen
   starts with all nine visible for review. Widths are provisional: preserve
@@ -434,21 +725,23 @@ width tokens and configurable column order. Review the complete composition in
   level. Task IDs and names use natural, case-insensitive ordering; timestamps use
   their raw value. Tags sort by their
   alphabetized names; missing values stay last in both directions. Equal values
-  retain their order. The initial collection uses Task ID ascending as its
-  default order, with no active header, direction arrow or persistent highlight.
-  A header becomes active only after the user sorts by it; the first click sorts
-  ascending.
+  retain their order. Task lists default to Last updated descending, with the
+  Last updated header active and its downward arrow visible. Parent tasks stay
+  before their descendants; roots and siblings use newest-first update order.
+  With nesting disabled, all tasks use that order in one flat list. Explicit
+  URL sorting and saved user sorting retain precedence over the default.
+  Subtask lists use the same default while keeping checklist controls available.
 - A horizontal ellipsis stays pinned to the right edge of the header, outside
   horizontal scrolling. Its “Columns” flyout lists all nine columns in their current order
   with checkmarks on the right. Toggling columns updates both header and rows
   immediately and keeps the flyout open. Keep at least one column visible; nesting
   controls remain available even when Task is hidden. Reset defaults shows only
   Task, Task ID, and Last updated and restores the default column order.
-  Reset also clears the active sort, direction arrow and persistent header highlight.
+  Reset also restores Last updated descending and its active header.
   Other columns remain available in the menu; hiding and re-enabling a column
   preserves its position until reset.
   Hiding the sorted column clears the explicit sort and restores the default
-  collection order without highlighting another header.
+  collection order. Last updated shows the active sort when that column is visible.
 - The refresh's compact flyout uses the shared DropdownMenu primitives. The
   Paper reference defines a 200px surface with an 8px radius, 12px content
   padding, 32px items separated by 4px, regular-weight muted labels and 14px
@@ -622,6 +915,27 @@ and full page consume the same `TaskList` collection.
   Sidebar links exercise the memory router; destination pages, creation API
   behavior, production preferences and production routes are outside this preview.
 
+Coordinator adopts the same four-option menu with Inbox as its initial and
+fallback view. Its last-used view is stored per user across organizations;
+explicit view URLs take precedence, and organization-filter links without a
+view open All tasks. Unread uses the server's viewer read state. Coordinator's
+Needs attention view retains its canonical pending-decision task feed.
+Status filters preserve Inbox and Unread. Unread loads accessible read ancestors
+as hierarchy context, without counting them as unread matches.
+Its sidebar groups Chat, Tasks and Needs you with space after New task and
+before More, and keeps global search beside the organization menu (below it
+in the collapsed rail).
+Recents appears only when it contains entries, without an empty state.
+Task entries require the viewer's own participation under the Mine inbox rule,
+regardless of inbox archive state. Automated provenance, account ownership and
+read-only visits do not establish participation. A qualifying task's title and
+status stay current, but clicking or passively visiting an existing entry and
+background updates do not promote it above newer user activity. A first passive
+visit seeds an unseen qualifying entry from its latest activity timestamp (or
+below existing history when unavailable) so newer items sort near the top
+without re-sorting on click. Readable subtasks remain contextual navigation under a
+qualifying parent.
+
 ### Reuse collection behavior as well as appearance
 
 `useTaskListCollection` in `ui/src/hooks/` is the shared presentation controller
@@ -677,7 +991,7 @@ Added/removed issue references remain in a detail block below that row rather
 than being dropped or clipped to fit. Narrow containers hide task ID first,
 then timestamp in the smallest layout, matching task summaries.
 
-Dashboard's Recent Activity opts in only while the design sandbox is on. The
+With UI Refresh off, Dashboard's Recent Activity opts in only while the design sandbox is on. The
 sandbox also provides the same single-initial avatar policy as Design proposals
 in Storybook, including account menus and other shared fallback avatars.
 Turning proposals off restores the original rows and avatar policy.
@@ -721,7 +1035,7 @@ column settings and collection state. Container queries hide Task ID below
 28rem and Last updated below 20rem while keeping status/title readable without
 horizontal scrolling. Existing row, spacing, type and divider tokens are reused.
 
-Dashboard's Recent Tasks opts into this composition only while the design
+With UI Refresh off, Dashboard's Recent Tasks opts into this composition only while the design
 sandbox is on. Data, ordering, limit and empty-state behavior stay with Dashboard;
 the ordinary presentation remains available with the toggle off.
 Agent overview's Recent Tasks uses the same summary in the sandbox, retaining
@@ -794,6 +1108,25 @@ status picker with its monospaced task ID, project and people. The title remains
 editable and the existing task-actions menu stays at the upper right. Typography
 and spacing use the shared tokens; toggling off restores the ordinary header.
 
+In the refreshed desktop Tasks view, the collection heading keeps its position
+and typography when it becomes the link back to the list. A fresh selection
+opens at the editable title. Message links and restored reading positions take
+precedence. The status picker precedes the editable title. Both scroll behind
+the fixed bar at full size. As the last line passes the divider, a separate
+status picker and compact title rise and fade in together beside Tasks.
+The ID and any Live badge switch to the right when their row reaches the bar.
+The compact title truncates to fit. Opening a task uses the slow pane reveal and returning
+to the list uses the base duration. Reduced motion skips both transitions
+and switches the title in place.
+
+Task breadcrumbs link the immediate parent before the current task. Other task
+titles display at most 48 Unicode code points, including an ellipsis; saved
+titles, hover text and accessible names retain the full title. The parent uses
+at most 40% of the breadcrumb row, and both titles truncate when space runs out.
+Parent breadcrumbs show only the task title, with no identifier, at every width.
+Mobile omits the collection link to preserve both titles and the current task
+identifier. Private parents show a noninteractive Private label without an identifier.
+
 The local task detail also offers a **Thread preview** selector. DES-1 opens a
 complete synthetic conversation matching the staging transcript layout; other
 tasks start with their saved thread. Synthetic runner events pass through
@@ -841,7 +1174,7 @@ paused. Agent execution is outside this visual sandbox.
 - Token layer is the single source (`ui/src/index.css`, per above) consumed via CSS variables / Tailwind theme — never values copied into components.
 - Lint/grep gates pass: zero hardcoded hex values, zero arbitrary spacing values, zero raw font-size declarations in `ui/src/components/**` and `ui/src/pages/**` outside the token layer and a documented allowlist (third-party overrides, intentional opt-outs commented inline).
 - `pnpm build`, `pnpm typecheck`, and `pnpm build-storybook` pass.
-- AGENTS.md links here and states the token-only rule.
+- AGENTS.md links here for the token-only rule.
 
 Aspirational (NOT gating this run): no duplicate components; every component has exactly one story covering its variants; all UI copy says "task".
 
@@ -859,8 +1192,11 @@ How-to guide for day-to-day UI changes: see `doc/design/CHANGING-THE-UI.md`.
 
 Mobile task panels fill the viewport within the safe area. Their top toolbar shows the current tab title, an open-tab count and selector, an add action, and an X to return to the feed. The selector lists tabs vertically with wrapping titles, an explicit current-tab check, and visible close controls. Each touch control uses the 44px size token. Desktop tabs keep their horizontal layout. Document links within the current task open through the router and retain the feed's reading position and query cache.
 
-The redesigned task thread (flag `enableTaskChatRedesign`) is the first surface to
-tokenize motion. Principles — reasoning only; values live in `ui/src/index.css`:
+Shared timing lives in [motion-tokens.css](ui/src/motion-tokens.css) and its
+importer [index.css](ui/src/index.css). Use the fast duration and standard
+easing for control feedback, the base duration for content and the slow duration
+for pane reveals. Theme switches skip transitions so text stays legible as the
+foreground and background swap.
 
 - **One home, and it is `:root`, not `@theme inline`.** `@theme inline` bakes literals
   at build time, so a value placed there cannot be moved at runtime. The dev tweak panel
@@ -876,9 +1212,6 @@ tokenize motion. Principles — reasoning only; values live in `ui/src/index.css
   the redesigned thread must reference these tokens; a check script rejects raw `ms` /
   `cubic-bezier` values outside `ui/src/index.css`. This discipline is what makes the
   tweak panel structurally possible.
-- **Values are placeholders.** The committed numbers are sensible starting points, tuned
-  live by a human and pasted back from the tweak panel's export — never treated as final
-  during the baseline build.
 - **Reduced motion is honored at the token layer.** A `prefers-reduced-motion: reduce`
   block collapses the duration/stagger tokens to zero, cascading to every scoped token,
   in addition to each animation's own component-level guard.
@@ -926,7 +1259,7 @@ Standard. Artifact type filters also support Compact for dense standalone uses. 
 patterns. Tabs contains only Playground, Standard and Compact. Playground
 compares the two sizes with local fixture state; narrow width remains a control.
 
-Accepted toolbar foundation for Design Proposals and the opt-in sandbox:
+Accepted toolbar foundation for all production inline collection and audit toolbars:
 
 - Use the shared `ToolbarSearch` and 44px control height, with one token-driven
   border, radius and horizontal padding across Tasks, Decisions, Skills and
@@ -952,6 +1285,38 @@ Further consolidation proposals, pending visual review:
   Keep panel-switching tab semantics separate from exclusive collection
   filters. Closable document tabs retain their additional behavior.
 
+### Collection empty states and roster selection
+
+Center the empty-state artwork, labels and actions together in the space below
+the page controls. The default artwork is the 200px square Paperclip mark in
+the muted surface color. Collections with dedicated illustrations use their
+own artwork in the same position. In Goals, Routines, Secrets and Inbox, center
+the group horizontally and place its midpoint 35% down the available space.
+On short screens, keep the full group and its action accessible.
+
+Projects uses the large artifact stack with a dark grey Paperclip mark on an off-white
+image front. The empty-state action is “Create project”. Artwork, message and
+primary action have 20px gaps (`gap-5`). Hovering or keyboard-focusing the action
+fans the artwork; hovering the empty-state graphic itself does not animate it. Single-type empty illustrations use only their icon, without lettering. Actual artifact hover behavior is unchanged. Artifacts uses that stack for
+Tasks and the corresponding single full-size artifact for each other type filter.
+
+Agent lists give chat and status their own vertically centered cells. Chat has a
+screen-reader-only column label and a MessageCircleCheck icon action. Hover and
+focus highlight the entire row; the identity link has no separate background.
+Bulk actions portal to a fixed card centered in the viewport, 48px above the
+bottom safe area, with the shared border and a soft shadow. The card retains its
+contents during the quintic rise/drop transition; reduced motion removes travel.
+Selection never inserts space above the roster.
+
+Agent Overview's Profile uses the bulk-edit avatar/name chips for reporting
+relationships. Within raised modules, their background uses the Skills chip
+surface so they remain distinct from the module. Agent chips have hover/focus
+states and link to the agent's overview. Reports to precedes Direct reports:
+No manager opens the manager picker; an assigned manager has a linked chip and
+an adjacent edit control. The picker disables self/descendant choices to prevent
+reporting loops. The editable heading sizes to its live text so the primary-agent
+crown stays beside the name throughout editing.
+
 ### Segmented controller comparison
 
 `Design proposals / Components / Segmented controllers` owns the segmented
@@ -965,7 +1330,13 @@ or certify backend behavior or keyboard accessibility.
 
 Agents and Connectors compose the same `ToolbarSearch`. Connectors also use canonical Standard filled tabs. `AgentsToolbar` is shared by the roster page and
 toolbar references; `ConnectorsToolbar` is shared by Browse and toolbar references. Keep search
-first, source selection next where present, and view/actions last. The agent roster uses a harness filter icon without a status selector.
+first, source selection next where present, and view/actions last. The agent roster filter icon opens model, status, harness and connection selectors.
+Each selector includes an All option. Selected filters intersect with name, role
+and title search. Clear filters resets metadata selectors and keeps the search.
+Filter choices use the same metadata as the roster cells, including harness defaults,
+local credentials, connection pools, and agents that still need setup. Filters stay
+active across list and org-chart views, retain matching nodes' ancestors, and preserve
+bulk selection. The count reports matching agents, without ancestor context.
 Connector source choices use radio semantics and preserve Browse's existing
 automatic search expansion; they do not switch separate content panels.
 Legacy agent status and built-in URLs redirect to the full roster at `/agents/all`.
@@ -999,3 +1370,67 @@ a visible Reload page action. Keep the character inline and embed the marked
 `offline-recovery` section from `ui/src/index.css` at build time so the page needs
 no network requests or cached assets. Preserve the supplied character palette
 through the offline tokens.
+
+### Agent overview and Identity editing
+
+Agent headers lead with the 24px agent name and crown on one line, followed by “harness • custom title.” The harness logo and label link to the agent’s Harness / Runtime subtab with hover and keyboard-focus feedback. The logo has a 4px gap before its label; Chat and New task share the default 40px button height. Header spacing is reduced by 4px at each vertical edge.
+The character renders in a 102px square (20% smaller than 128px, rounded to a whole pixel) with an 8px gap before the title, without CSS transform scaling. Reporting relationships live in Profile; its creation date shares the
+header metadata position with the Skills count. Empty Direct reports sections
+are hidden. The overview character tracks the page cursor, including paused
+agents, while respecting reduced-motion and custom-avatar fallbacks. The outlined Chat action shows its icon and label beside the primary New task action, which leads with a Paperclip icon. Recent tasks applies its raised surface to
+the table, leaving the section heading on the page background. When no tasks exist, three clearly labelled suggestions open the task composer with their text and the current agent preselected; clicking a suggestion does not create or run a task. Suggested rows use dashed dividers.
+
+Identity panels share 24px insets and gutters from the token layer. Advanced
+management contains the external-profile controls. Add file immediately opens an italic, subdued Untitled.md draft in the preview, with its filename focused. Filename edits update the selected list row live and save with the content; the fixed `.md` suffix stays subdued. Names accept letters, numbers, hyphens and underscores. The selected row keeps its muted highlight. The root file has a disabled trash control with “This file is required” help.
+Clicking file content enters editing without creating a dirty draft. The Identity
+save footer slides from the viewport bottom only for unsaved changes or a save
+in progress; undoing or discarding changes hides it. Successful saves swap the
+orange-dot unsaved label for a rising green-dot saved label, hold it for two
+seconds after arrival, then dismiss the footer. Copy feedback appears beside
+the edit action for five seconds and then fades. File rows use monospaced,
+single-line truncated names, 4px row spacing, a filled ROOT chip, and borderless
+size labels. Hover uses the shared menu-option radius and muted highlight fill
+with foreground text. The preview title uses 18px Paper Mono at medium (500) weight. Creation dates come from
+recorded new-file saves; existing files without creation metadata show their
+last modification date. Disclosure panels animate height and opacity and respect
+reduced motion.
+
+Agent roster rows reveal a muted MessagesSquare icon and “Chat” action on row
+hover, using the task-list inline action treatment. Keyboard focus also reveals
+the action; its reserved cell prevents layout movement. Its tooltip waits for
+Radix’s standard 700ms hover delay on each entry, without the instant-tooltip
+provider or warm-up shortcut; keyboard focus retains immediate accessible help.
+
+Task-list titles use the remaining row width before truncating. Empty recovery,
+external-status, and metadata slots do not reserve space. Archive reserves width only on the hovered or keyboard-focused row, with token-driven width and opacity transitions; populated details and
+trailing actions retain their existing layout.
+
+Org charts adapt team packing to the viewport using three fixed tiers: root leads with reports, all other leads with reports, and individual contributors. Leads use two portrait sizes; contributors keep a compact horizontal layout. Card tiers do not inflate to consume empty space. Small orgs (up to four agents) keep extra canvas padding and a 1× automatic zoom cap; Fit centers the result below the toolbar. Leadership cards use the badge treatment: a centered inset slot, name/role/status heading with a working star control, a large character centered in the remaining space, and a full-width divided footer. Tier 1 is 280×368px and tier 2 is 232×320px. Their characters fill the available area and follow the cursor; a dedicated eight-canvas pool bounds GPU work, and offscreen, reduced-motion, custom-avatar, and failed-render states retain static fallbacks. Other surfaces keep the single-hero animation budget. Main-lead names use 24px type, team-lead names use 19px, and their titles use 13px; card edge insets remain generous. Individual contributor names span the full card width; their characters sit at the bottom right, beside left-aligned role and model/effort details. Contributor details use 11px type with 14px leading, and each block wraps to at most two lines before truncating. The character sits 6px from the bottom and right inner edges, half the 12px text inset. Contributor cards request a fixed upward, slightly turned portrait from the existing avatar renderer, with high-resolution images for crisp zooming. Other avatar surfaces retain the default front view. Broad teams wrap into rows, while
+individual contributors reporting alongside leaders stay in their own column.
+Right-angle reporting lines use separate ports, horizontal tracks, and column lanes through the space between cards. The chart extends to the edges of the main collection area beneath a floating toolbar. Camera controls appear immediately before New Agent in chart view and fade in/out across view changes. Their space stays reserved in both views; no width or position transition accompanies the fade. Hidden controls are inert and removed from the accessibility tree. The main content keeps a stable scrollbar gutter in both views so toolbar alignment does not shift. Model labels
+omit provider prefixes; the harness icon provides that context with a 4px gap.
+Configured effort is subdued and sits below the model in leadership footers; contributor model/effort details remain inline with a shared two-line limit. Filtered-out cards and reporting lines with either endpoint filtered out fade to 12% opacity; all cards remain navigable.
+Unknown model or effort values leave no fallback text. Card geometry is
+defined in the CSS token layer and shared with hierarchy placement. Pan, zoom,
+and Fit remain available when a large organization needs closer inspection.
+
+Task layering and its toggle are temporarily hidden on product surfaces, including the demo URL. When enabled for exploration, the chart-specific Tasks toggle overlays currently running task titles and muted
+dashed links to the agents executing them. A shared task appears once with one
+link per working agent. Task data loads only while the layer is enabled and
+refreshes every 15 seconds; queued and completed runs are excluded. Task labels
+link to their task from a separate top rail. Dashed associations are an overlay masked around card faces; toggling the layer preserves every card position and the current camera. The top rail scrolls horizontally for larger task sets. Empty and failed
+loads are explicit. This layer shows execution associations, not inferred
+assignments from the reporting hierarchy.
+
+Agent collection filters sit beside the list/chart toggle and persist across
+views. The roster identity header carries the visible agent count; metadata
+columns follow Status, Harness, Default model, Connection. Harness labels are
+text only, and model text uses the same typography as harness labels.
+Chart filters and search preserve hierarchy placement: nonmatching cards dim
+but remain clickable and keyboard accessible.
+
+Below the mobile shell breakpoint (768px), agent header actions sit beneath the
+identity row, file management chips sit below filenames, runner upgrade actions
+sit below full-width copy, and runtime/trust panels stack. Task toolbar square
+controls occupy a second row. Connector Browse/Review links become top segments
+on their mobile collection surfaces; desktop navigation and layouts stay unchanged.

@@ -99,10 +99,17 @@ export const updateMemberPermissionsSchema = z.object({
       permissionKey: z.enum(PERMISSION_KEYS),
       scope: z.record(z.string(), z.unknown()).optional().nullable(),
     }),
-  ),
+  ).max(100),
 });
 
 export type UpdateMemberPermissions = z.infer<typeof updateMemberPermissionsSchema>;
+
+export const updateAgentPermissionGrantSchema = z.object({
+  permissionKey: z.enum(PERMISSION_KEYS),
+  enabled: z.boolean(),
+}).strict();
+
+export type UpdateAgentPermissionGrant = z.infer<typeof updateAgentPermissionGrantSchema>;
 
 const editableMembershipStatuses = ["pending", "active", "suspended"] as const;
 
@@ -198,15 +205,8 @@ export const authSessionSchema = z.object({
     userId: z.string().min(1),
   }),
   user: currentUserProfileSchema,
-  // The front-end Sentry DSN for the current instance, or `null` when the
-  // operator has set neither `SENTRY_DSN_FRONTEND` nor the legacy
-  // `SENTRY_DSN`. Required, not optional: a missing value must fail the
-  // response schema instead of silently disabling browser error
-  // monitoring. The browser reads this value to open its own Sentry gate —
-  // see `ui/src/lib/sentry.ts`.
-  sentryDsn: z.string().min(1).nullable(),
-  // Optional for browser/server version skew; null leaves the SDK default.
-  sentryEnvironment: z.string().nullable().optional(),
+  // Assigned onboarding experiment variant ("baseline", "free_inference_1", etc.).
+  onboardingVariant: z.string().min(1).optional(),
 });
 
 export type AuthSession = z.infer<typeof authSessionSchema>;

@@ -16,9 +16,6 @@ describe("Codex CI sandbox trust boundary", () => {
     ["everyday-workflows.runner-codex.daytona.build-revise", false],
     ["core-compatibility.legacy-codex.local.message-marker", false],
     ["core-compatibility.runner-acpx-codex.local.message-marker", true],
-    ["case-handoffs.runner-codex-subscription.local.same-task-roundtrip", true],
-    ["case-handoffs.runner-codex-subscription.local.receipt-smoke", true],
-    ["case-handoffs.runner-codex.local.receipt-smoke", true],
   ] as const)("qualifies the native local Codex sandbox for %s: %s", (id, expected) => {
     const execution = runnerMatrix.find((cell) => cell.id === id);
     expect(execution, id).toBeDefined();
@@ -99,11 +96,12 @@ describe("Codex CI sandbox trust boundary", () => {
 it("prepares the artifact oracle for exactly the stories that execute downloads", async () => {
   const workflow = await readFile(path.join(root, ".github/workflows/runner-full-stack-e2e.yml"), "utf8");
   const condition = workflow.match(/- name: Prepare pinned Python artifact oracle image\n\s+if: ([^\n]+)/)?.[1];
-  expect(condition).toContain("matrix.suiteId == 'everyday-workflows'");
+  expect(condition).not.toContain("matrix.suiteId");
   const cases = new Set([...condition!.matchAll(/matrix\.caseId == '([^']+)'/g)].map((match) => match[1]));
-  for (const cell of runnerMatrix.filter((cell) => cell.suite.id === "everyday-workflows")) {
+  for (const cell of runnerMatrix) {
     expect(cases.has(cell.task.id), cell.id).toBe(requiresEverydayArtifactOracle(cell.task.id));
   }
+  expect(runnerMatrix.some((cell) => cell.id === "daytona-restart-continuity.runner-codex.daytona.recover-controller")).toBe(true);
   expect(requiresEverydayArtifactOracle("agent-review-handoff")).toBe(true);
   expect(requiresEverydayArtifactOracle("create-skill-studio")).toBe(false);
 });
