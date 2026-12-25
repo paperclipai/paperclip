@@ -6,6 +6,7 @@ import { forbidden, notFound } from "../errors.js";
 import { accessService, instanceSettingsService, logActivity } from "../services/index.js";
 import { builtInAgentService } from "../services/built-in-agents.js";
 import { authorizationDeniedDetails } from "../services/authorization.js";
+import { assertNoReportingLineLimitOnBulkHire } from "../services/reporting-line-hiring.js";
 import { assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, getActorInfo } from "./authz.js";
 import type { BuiltInAgentState } from "../services/built-in-agents.js";
 
@@ -89,8 +90,8 @@ export function builtInAgentRoutes(db: Db) {
       action: "agents:create",
       resource: { type: "company", companyId },
     });
-    if (decision.allowed) return;
-    throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+    if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+    if (req.actor.type === "agent") await assertNoReportingLineLimitOnBulkHire(db, companyId, req.actor.agentId);
   }
 
   async function assertCanControlBuiltInRoutine(req: Request, companyId: string) {

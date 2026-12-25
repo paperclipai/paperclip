@@ -25,6 +25,7 @@ import { accessApi } from "../api/access";
 import { assetsApi } from "../api/assets";
 import { describeError } from "@/api/errors";
 import { queryKeys } from "../lib/queryKeys";
+import { currentBoardAccessQueryOptions } from "../lib/issuePrivacy";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { NativeSelect } from "@/components/ui/select";
@@ -108,11 +109,7 @@ export function CompanySettings() {
     }
   });
 
-  const boardAccess = useQuery({
-    queryKey: queryKeys.access.currentBoardAccess,
-    queryFn: accessApi.getCurrentBoardAccess,
-    enabled: !!selectedCompanyId,
-  });
+  const boardAccess = useQuery(currentBoardAccessQueryOptions({ enabled: !!selectedCompanyId }));
   const boardAuthority = boardAccess.data;
   const canManageReportingLineHiringPolicy = boardAuthority?.source === "local_implicit" || boardAuthority?.isInstanceAdmin ||
     boardAuthority?.memberships?.some(member => member.companyId === selectedCompanyId &&

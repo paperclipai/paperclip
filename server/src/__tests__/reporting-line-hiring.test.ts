@@ -7,8 +7,11 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { errorHandler } from "../middleware/error-handler.js";
 import { agentRoutes } from "../routes/agents.js";
 import { approvalRoutes } from "../routes/approvals.js";
+import { builtInAgentRoutes } from "../routes/built-in-agents.js";
+import { teamsCatalogRoutes } from "../routes/teams-catalog.js";
 import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { agentService } from "../services/agents.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { approvalService } from "../services/approvals.js";
 import { withPluginInteractionOrigin } from "../services/plugin-interaction-context.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -74,6 +77,8 @@ describePostgres("reporting-line hiring restrictions", () => {
       });
       app.use("/api", agentRoutes(db));
       app.use("/api", approvalRoutes(db));
+      app.use("/api", builtInAgentRoutes(db));
+      app.use("/api", teamsCatalogRoutes(db));
       app.use(errorHandler);
       return request(app);
     }
@@ -155,6 +160,22 @@ describePostgres("reporting-line hiring restrictions", () => {
     await expect(approvalService(db).approve(posing.body.id, "board"))
       .rejects.toThrow("Choose a manager within your reporting line");
   });
+  it.each([
+    ["installs a catalog team", "teams/catalog/product-engineering/install"],
+    ["creates a built-in agent", "built-in-agents/briefs/reconcile"],
+  ])("refuses an agent that %s while the limits are on", async (_action, route) => {
+    await instanceSettingsService(db).updateExperimental({ enableBuiltInAgents: true });
+    const limited = await fixture();
+    const before = await db.select().from(agents).where(eq(agents.companyId, limited.companyId));
+    const denied = await limited.agentRequest(limited.manager).post(`/api/companies/${limited.companyId}/${route}`).send({}).expect(403);
+    expect(denied.body.error).toContain("Ask a board member");
+    expect(await db.select().from(agents).where(eq(agents.companyId, limited.companyId))).toHaveLength(before.length);
+
+    const open = await fixture(null);
+    const allowed = await open.agentRequest(open.manager).post(`/api/companies/${open.companyId}/${route}`).send({});
+    expect(allowed.body.error ?? "").not.toContain("Ask a board member");
+  });
+
   it("applies the hiring agent's reporting line in a plugin interaction", async () => {
     const { companyId, lead } = await fixture();
     const lifecycle = createAgentLifecycle(db);

@@ -81,6 +81,12 @@ export async function reportingLineForHire(db: Db, companyId: string, hire: Pick
   return manager.id;
 }
 
+/** Team installs and built-in agents choose their own managers, so an agent under hiring limits can't start them. */
+export async function assertNoReportingLineLimitOnBulkHire(db: Db, companyId: string, actorId: string | null | undefined) {
+  if (!actorId || !(await enabledHiringPolicy(db, companyId))) return;
+  throw forbidden("This company limits which agents an agent can hire. Ask a board member to add this team or built-in agent.");
+}
+
 export async function assertReportingLineMove(
   db: Db, current: Report & Pick<AgentConfigurationRecord, "companyId">, managerId: string | null | undefined, actorId: string | null | undefined,
 ) {
