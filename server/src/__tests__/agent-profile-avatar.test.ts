@@ -48,7 +48,7 @@ function appFor(actor: Request["actor"]) {
   app.use(express.json({ limit: "2mb" }));
   app.use((req, _res, next) => { req.actor = actor; next(); });
   app.use("/api", agentProfileAvatarRoutes(db, storage), assetRoutes(db, storage));
-  app.use(((error, _req, res, _next) => res.status(error.status ?? 400).json({ error: error.message })) as ErrorRequestHandler);
+  app.use(((error, _req, res, _next) => res.status(error.status ?? 400).json({ error: error.message, ...(error.details ? { details: error.details } : {}) })) as ErrorRequestHandler);
   return app;
 }
 
@@ -102,6 +102,44 @@ it("requires an agent configuration grant for board avatar changes", async () =>
   await db.insert(principalPermissionGrants).values({ companyId: f.company.id, principalType: "user", principalId: userId, permissionKey: "agents:configure" });
   await request(app).put(path).send({ imageBase64 }).expect(200);
   await request(app).put(path).send({ imageBase64: null }).expect(200);
+});
+
+it("allows another same-company agent with agents:configure to upload and reset an avatar", async () => {
+  const target = await fixture();
+  const other = await fixture();
+  const [editor] = await db.insert(agents).values({ companyId: target.company.id, name: "Editor", status: "active", adapterType: "paperclip_runner", appearance: appearanceForPalette("deep-tide") }).returning();
+  await db.insert(companyMemberships).values([
+    { companyId: target.company.id, principalType: "agent", principalId: editor!.id, membershipRole: "member", status: "active" },
+    { companyId: other.company.id, principalType: "agent", principalId: other.agent.id, membershipRole: "member", status: "active" },
+  ]);
+  const path = `/api/companies/${target.company.id}/agents/${target.agent.id}/avatar`;
+  const app = appFor({ type: "agent", agentId: editor!.id, companyId: target.company.id });
+  const noGrant = await request(app).put(path).send({ imageBase64 }).expect(403);
+  expect(noGrant.body.details).toMatchObject({ reason: "deny_no_grant" });
+  await request(app).put(path).send({ imageBase64: null }).expect(403);
+  await db.insert(principalPermissionGrants).values({ companyId: target.company.id, principalType: "agent", principalId: editor!.id, permissionKey: "agents:suggest-changes" });
+  const suggestOnly = await request(app).put(path).send({ imageBase64 }).expect(403);
+  expect(suggestOnly.body.details).toMatchObject({ reason: "deny_missing_consent" });
+  await db.insert(principalPermissionGrants).values({ companyId: target.company.id, principalType: "agent", principalId: editor!.id, permissionKey: "agents:configure" });
+  for (const keyScope of [
+    { kind: "task_bridge" as const, parentIssueId: randomUUID() },
+    { kind: "skill_test" as const, issueId: randomUUID() },
+  ]) {
+    const scopedApp = appFor({ type: "agent", agentId: editor!.id, companyId: target.company.id, keyScope });
+    await request(scopedApp).put(path).send({ imageBase64 }).expect(403);
+    await request(scopedApp).put(path).send({ imageBase64: null }).expect(403);
+  }
+  await db.insert(principalPermissionGrants).values({ companyId: other.company.id, principalType: "agent", principalId: other.agent.id, permissionKey: "agents:configure" });
+  await request(appFor({ type: "agent", agentId: other.agent.id, companyId: other.company.id })).put(path).send({ imageBase64 }).expect(403);
+  expect(await db.select().from(assets).where(eq(assets.companyId, target.company.id))).toHaveLength(0);
+  expect((await agentService(db).getById(target.agent.id))?.appearance).toEqual(target.agent.appearance);
+  await request(app).put(path).send({ imageBase64 }).expect(200);
+  await request(app).put(path).send({ imageBase64: null }).expect(200);
+  const audit = (await db.select().from(activityLog).where(eq(activityLog.companyId, target.company.id))).filter(row => row.action === "agent.avatar_updated");
+  expect(audit).toHaveLength(2);
+  for (const row of audit) {
+    expect(row).toMatchObject({ actorType: "agent", actorId: editor!.id, agentId: editor!.id, entityId: target.agent.id });
+  }
 });
 
 it.each([
