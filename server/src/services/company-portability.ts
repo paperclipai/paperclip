@@ -79,9 +79,9 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { requireOpenCodeModelId } from "@paperclipai/adapter-opencode-local/server";
 import { findServerAdapter } from "../adapters/index.js";
-import { formatAttachmentSize, MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
+import { formatAttachmentSize, MAX_BUFFERED_ATTACHMENT_BYTES } from "../attachment-types.js";
 import { forbidden, notFound, unprocessable } from "../errors.js";
-import { ghFetch, gitHubApiBase, resolveRawGitHubUrl } from "./github-fetch.js";
+import { ghFetch, gitHubApiBase, readBoundedResponseBuffer, readBoundedResponseJson, readBoundedResponseText, resolveRawGitHubUrl } from "./github-fetch.js";
 import type { StorageService } from "../storage/types.js";
 import { accessService } from "./access.js";
 import { agentService } from "./agents.js";
@@ -1949,10 +1949,24 @@ function bufferToPortableBinaryFile(buffer: Buffer, contentType: string | null):
   };
 }
 
-async function streamToBuffer(stream: NodeJS.ReadableStream) {
+async function streamToBuffer(
+  stream: NodeJS.ReadableStream,
+  maxBytes = MAX_BUFFERED_ATTACHMENT_BYTES,
+) {
   const chunks: Buffer[] = [];
+  let totalBytes = 0;
   for await (const chunk of stream) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buf.length;
+    if (totalBytes > maxBytes) {
+      if ("destroy" in stream && typeof stream.destroy === "function") {
+        stream.destroy();
+      }
+      throw new Error(
+        `exceeds the portable export size limit of ${formatAttachmentSize(maxBytes)}`,
+      );
+    }
+    chunks.push(buf);
   }
   return Buffer.concat(chunks);
 }
@@ -2864,7 +2878,7 @@ async function fetchText(url: string) {
   if (!response.ok) {
     throw unprocessable(`Failed to fetch ${url}: ${response.status}`);
   }
-  return response.text();
+  return readBoundedResponseText(response);
 }
 
 async function fetchOptionalText(url: string) {
@@ -2873,7 +2887,7 @@ async function fetchOptionalText(url: string) {
   if (!response.ok) {
     throw unprocessable(`Failed to fetch ${url}: ${response.status}`);
   }
-  return response.text();
+  return readBoundedResponseText(response);
 }
 
 async function fetchBinary(url: string) {
@@ -2881,7 +2895,7 @@ async function fetchBinary(url: string) {
   if (!response.ok) {
     throw unprocessable(`Failed to fetch ${url}: ${response.status}`);
   }
-  return Buffer.from(await response.arrayBuffer());
+  return readBoundedResponseBuffer(response);
 }
 
 async function fetchJson<T>(url: string): Promise<T> {
@@ -2893,7 +2907,7 @@ async function fetchJson<T>(url: string): Promise<T> {
   if (!response.ok) {
     throw unprocessable(`Failed to fetch ${url}: ${response.status}`);
   }
-  return response.json() as Promise<T>;
+  return readBoundedResponseJson<T>(response);
 }
 
 function dedupeEnvInputs(values: CompanyPortabilityManifest["envInputs"]) {
@@ -3802,7 +3816,12 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const apiBase = gitHubApiBase(parsed.hostname);
     const tree = await fetchJson<{ tree?: Array<{ path: string; type: string }> }>(
       `${apiBase}/repos/${parsed.owner}/${parsed.repo}/git/trees/${ref}?recursive=1`,
-    ).catch(() => ({ tree: [] }));
+    ).catch((err) => {
+      if (err instanceof Error && /exceeds maximum allowed size/i.test(err.message)) {
+        throw err;
+      }
+      return { tree: [] };
+    });
     const basePrefix = parsed.basePath ? `${parsed.basePath.replace(/^\/+|\/+$/g, "")}/` : "";
     const candidatePaths = (tree.tree ?? [])
       .filter((entry) => entry.type === "blob")
@@ -3818,12 +3837,41 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           relative === ".paperclip.yml"
         );
       });
-    for (const repoPath of candidatePaths) {
+    const MAX_GITHUB_PORTABILITY_FILES = 200;
+    const MAX_GITHUB_PORTABILITY_TOTAL_BYTES = 25 * 1024 * 1024;
+    let totalFetchedFiles = 1;
+    let totalFetchedBytes = Buffer.byteLength(companyMarkdown, "utf8");
+    const assertPackageBudget = (additionalBytes: number) => {
+      totalFetchedFiles += 1;
+      if (totalFetchedFiles > MAX_GITHUB_PORTABILITY_FILES) {
+        throw unprocessable(
+          `GitHub company package contains too many files (maximum is ${MAX_GITHUB_PORTABILITY_FILES})`,
+        );
+      }
+      totalFetchedBytes += additionalBytes;
+      if (totalFetchedBytes > MAX_GITHUB_PORTABILITY_TOTAL_BYTES) {
+        throw unprocessable(
+          `GitHub company package exceeds maximum total size (${MAX_GITHUB_PORTABILITY_TOTAL_BYTES} bytes)`,
+        );
+      }
+    };
+    const remainingCandidatePaths = candidatePaths.filter((repoPath) => {
+      const relativePath = basePrefix ? repoPath.slice(basePrefix.length) : repoPath;
+      return files[relativePath] === undefined && files[normalizePortablePath(relativePath)] === undefined;
+    });
+    if (remainingCandidatePaths.length + totalFetchedFiles > MAX_GITHUB_PORTABILITY_FILES) {
+      throw unprocessable(
+        `GitHub company package contains too many files (${remainingCandidatePaths.length + totalFetchedFiles}; maximum is ${MAX_GITHUB_PORTABILITY_FILES})`,
+      );
+    }
+    for (const repoPath of remainingCandidatePaths) {
       const relativePath = basePrefix ? repoPath.slice(basePrefix.length) : repoPath;
       if (files[relativePath] !== undefined) continue;
-      files[normalizePortablePath(relativePath)] = await fetchText(
+      const content = await fetchText(
         resolveRawGitHubUrl(parsed.hostname, parsed.owner, parsed.repo, ref, repoPath),
       );
+      assertPackageBudget(Buffer.byteLength(content, "utf8"));
+      files[normalizePortablePath(relativePath)] = content;
     }
     const companyDoc = parseFrontmatterMarkdown(companyMarkdown);
     const includeEntries = readIncludeEntries(companyDoc.frontmatter);
@@ -3832,9 +3880,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       const relativePath = normalizePortablePath(includeEntry.path);
       if (files[relativePath] !== undefined) continue;
       if (!(repoPath.endsWith(".md") || repoPath.endsWith(".yaml") || repoPath.endsWith(".yml"))) continue;
-      files[relativePath] = await fetchText(
+      const content = await fetchText(
         resolveRawGitHubUrl(parsed.hostname, parsed.owner, parsed.repo, ref, repoPath),
       );
+      assertPackageBudget(Buffer.byteLength(content, "utf8"));
+      files[relativePath] = content;
     }
 
     const resolved = buildManifestFromPackageFiles(files);
@@ -3845,8 +3895,12 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         const binary = await fetchBinary(
           resolveRawGitHubUrl(parsed.hostname, parsed.owner, parsed.repo, ref, repoPath),
         );
+        assertPackageBudget(binary.byteLength);
         resolved.files[companyLogoPath] = bufferToPortableBinaryFile(binary, inferContentTypeFromPath(companyLogoPath));
       } catch (err) {
+        if (err instanceof Error && /too many files|exceeds maximum total size/i.test(err.message)) {
+          throw err;
+        }
         warnings.push(`Failed to fetch company logo ${companyLogoPath} from GitHub: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
@@ -4121,10 +4175,14 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           warnings.push(`Skipped company logo ${company.logoAssetId} because the asset record was not found.`);
         } else if (await isRunnerApiResponseAsset(db, logoAsset)) {
           warnings.push("Skipped private API response snapshot used as a company logo.");
+        } else if (logoAsset.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES) {
+          warnings.push(
+            `Skipped company logo ${company.logoAssetId} because it exceeds the portable export size limit of ${formatAttachmentSize(MAX_BUFFERED_ATTACHMENT_BYTES)}.`,
+          );
         } else {
           try {
             const object = await storage.getObject(company.id, logoAsset.objectKey);
-            const body = await streamToBuffer(object.stream);
+            const body = await streamToBuffer(object.stream, MAX_BUFFERED_ATTACHMENT_BYTES);
             companyLogoPath = `images/${COMPANY_LOGO_FILE_NAME}${resolveCompanyLogoExtension(logoAsset.contentType, logoAsset.originalFilename)}`;
             files[companyLogoPath] = bufferToPortableBinaryFile(body, logoAsset.contentType);
           } catch (err) {
@@ -4485,10 +4543,16 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         warnings.push(`Skipped ${attachmentRows.length} attachment${attachmentRows.length === 1 ? "" : "s"} on task ${taskSlug} because storage is unavailable.`);
       } else if (storage) {
         for (const attachment of attachmentRows) {
+          if (attachment.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES) {
+            warnings.push(
+              `Skipped attachment ${attachment.originalFilename ?? attachment.sha256} on task ${taskSlug} because it exceeds the portable export size limit of ${formatAttachmentSize(MAX_BUFFERED_ATTACHMENT_BYTES)}.`,
+            );
+            continue;
+          }
           let body: Buffer;
           try {
             const object = await storage.getObject(companyId, attachment.objectKey);
-            body = await streamToBuffer(object.stream);
+            body = await streamToBuffer(object.stream, MAX_BUFFERED_ATTACHMENT_BYTES);
           } catch (err) {
             warnings.push(`Skipped attachment ${attachment.originalFilename ?? attachment.sha256} on task ${taskSlug} because its stored object could not be read: ${err instanceof Error ? err.message : String(err)}`);
             continue;
@@ -4673,10 +4737,16 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           unownedEmbeddedAssetRefCount += 1;
           continue;
         }
+        if (asset.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES) {
+          warnings.push(
+            `Skipped embedded image asset ${asset.originalFilename ?? assetId} because it exceeds the portable export size limit of ${formatAttachmentSize(MAX_BUFFERED_ATTACHMENT_BYTES)}.`,
+          );
+          continue;
+        }
         let body: Buffer;
         try {
           const object = await storage.getObject(companyId, asset.objectKey);
-          body = await streamToBuffer(object.stream);
+          body = await streamToBuffer(object.stream, MAX_BUFFERED_ATTACHMENT_BYTES);
         } catch (err) {
           warnings.push(`Skipped embedded image asset ${asset.originalFilename ?? assetId} because its stored object could not be read: ${err instanceof Error ? err.message : String(err)}`);
           continue;
@@ -5345,16 +5415,16 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         for (const agent of runnerSelections) {
           const config = input.adapterOverrides?.[agent.slug]?.adapterConfig ?? agent.adapterConfig;
           if (config.provider === "muse") {
-            if (experimental.enableMuse !== true || experimental.enableNativeRunner !== true) throw unprocessable("Muse and Paperclip Runner must be enabled before importing a Muse agent.", {code:"paperclip_runner_muse_disabled"});
+            if (experimental.enableMuse !== true) throw unprocessable("Muse must be enabled before importing a Muse agent.", {code:"paperclip_runner_muse_disabled"});
           } else if (config.provider === "openai_dot") {
             if (experimental.enableOpenAiDot !== true) throw unprocessable(
               "OpenAI Dot is experimental and disabled on this instance.",
               { code: "paperclip_runner_dot_disabled" },
             );
-          } else if (config.provider !== "codex" && config.provider !== "opencode" && config.provider !== undefined && !["claude_local", "pi_local", "grok_local"].includes(agentHarnessType("paperclip_runner", config)) && experimental.enableNativeRunner !== true) {
-            throw unprocessable(
-              "Paperclip Runner is experimental and disabled on this instance.",
-              { code: "paperclip_runner_rollout_disabled" },
+          } else if (config.provider === "azure_foundry") {
+            if (experimental.enableAzureFoundry !== true) throw unprocessable(
+              "Azure Foundry is experimental and disabled on this instance.",
+              { code: "paperclip_runner_azure_foundry_disabled" },
             );
           }
         }
@@ -6337,8 +6407,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             if (sha256HexOfBytes(body) !== attachmentEntry.sha256) {
               throw unprocessable(`Attachment blob ${blobPath} does not match its declared sha256; the package is corrupted or was tampered with.`);
             }
-            if (body.length > MAX_ATTACHMENT_BYTES) {
-              warnings.push(`Task ${manifestIssue.slug} attachment ${attachmentLabel} was skipped because it exceeds this deployment's attachment size limit of ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)}.`);
+            if (body.length > MAX_BUFFERED_ATTACHMENT_BYTES) {
+              warnings.push(`Task ${manifestIssue.slug} attachment ${attachmentLabel} was skipped because it exceeds this deployment's attachment size limit of ${formatAttachmentSize(MAX_BUFFERED_ATTACHMENT_BYTES)}.`);
               continue;
             }
             let issueCommentId: string | null = null;

@@ -15,7 +15,7 @@ import { connectionGrants, companySecrets, toolConnections } from "@paperclipai/
 import type { ToolCredentialSecretRef } from "@paperclipai/shared";
 import { conflict, HttpError, unprocessable } from "../../../errors.js";
 import { secretService } from "../../secrets.js";
-import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../oauth-broker-types.js";
 import { LEGACY_OAUTH_BROKER_ID } from "../../oauth-broker-plugin.js";
 
 import { actorForSecret, type OAuthCredentialStore } from "./credential-store.js";

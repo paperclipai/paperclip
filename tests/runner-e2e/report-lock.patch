@@ -1,0 +1,27 @@
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 8d4553bd..424ec4f5 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -885,6 +885,12 @@ importers:
+         specifier: ^7.0.2
+         version: 7.0.2
+ 
++  packages/routines-catalog:
++    devDependencies:
++      '@types/node':
++        specifier: ^24.0.0
++        version: 24.13.3
++
+   packages/shared:
+     dependencies:
+       three:
+@@ -1188,6 +1194,9 @@ importers:
+       '@paperclipai/paperclip-runner':
+         specifier: workspace:*
+         version: link:../packages/paperclip-runner
++      '@paperclipai/routines-catalog':
++        specifier: workspace:*
++        version: link:../packages/routines-catalog
+       '@types/compression':
+         specifier: ^1.8.1
+         version: 1.8.1

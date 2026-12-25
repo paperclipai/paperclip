@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { agents, companies, completionContracts, createDb, environmentLeases, environments, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, plugins, sandboxCreationOperations } from "@paperclipai/db";
 import { isConfirmedStoppedUnavailablePluginCheckpoint, resolvePluginTaskResume } from "../services/environment-task-runtime.js";
 import type { PluginTaskResumeRefusal } from "../services/plugin-task-resume.js";
@@ -260,10 +261,21 @@ databaseSuite("environment task lease authority", () => {
     const priorIdentity = { runnerInstanceId: "runner", normalizedSessionId: "session", environmentLeaseId: oldLeaseId, runId: oldRunId };
     const authorize = () => resolvePluginTaskResume(db, { companyId, leaseId: nextLeaseId, priorIdentity });
     await expect(authorize()).resolves.toBe("old-task");
-    for (const field of ["runnerInstanceId", "environmentLeaseId", "normalizedSessionId", "runId"]) {
+    for (const field of ["runnerInstanceId", "environmentLeaseId", "normalizedSessionId"]) {
       await expect(resolvePluginTaskResume(db, { companyId, leaseId: nextLeaseId,
-        priorIdentity: { ...priorIdentity, [field]: randomUUID() } })).rejects.toThrow(refused("predecessor_candidate_missing"));
+        priorIdentity: { ...priorIdentity, [field]: randomUUID() } })).rejects.toThrow(refused("predecessor_candidate_missing_identity_mismatch"));
     }
+    await expect(resolvePluginTaskResume(db, { companyId, leaseId: nextLeaseId,
+      priorIdentity: { ...priorIdentity, runId: randomUUID() } })).rejects.toThrow(refused("predecessor_candidate_missing_no_prior_lease"));
+    await expect(resolvePluginTaskResume(db, { companyId, leaseId: nextLeaseId,
+      priorIdentity: { ...priorIdentity, runId: nextRunId } })).rejects.toThrow(refused("predecessor_candidate_missing_prior_run_is_next"));
+    const resumingLeaseId = randomUUID();
+    await db.insert(environmentLeases).values({ id: resumingLeaseId, companyId, environmentId, heartbeatRunId: oldRunId,
+      provider: prior.provider, providerLeaseId: "resuming-task", status: "released", leasePolicy: "ephemeral",
+      metadata: { ...pin, runnerTaskResumeFrom: "old-task" } });
+    await expect(authorize()).rejects.toThrow(refused("predecessor_candidate_missing_resumed_by_successor"));
+    await db.delete(environmentLeases).where(eq(environmentLeases.id, resumingLeaseId));
+    await expect(authorize()).resolves.toBe("old-task");
     await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, oldRunId));
     await expect(authorize()).rejects.toThrow(refused("predecessor_run_active"));
     await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, oldRunId));
@@ -309,8 +321,8 @@ databaseSuite("environment task lease authority", () => {
       operation: { kind: "ensure_ownership", operationId: portableTargetLeaseId, sourceTaskId: "old-task",
         sourceGeneration: "source-generation", targetGeneration: "target-generation", policy: "ordinary", identity: checkpointIdentity },
     } } }).where(eq(environmentLeases.id, oldLeaseId));
-    await expect(authorize()).rejects.toThrow(refused("predecessor_candidate_missing"));
-    await expect(resolvePluginTaskResume(db, { companyId, leaseId: nextLeaseId, priorIdentity, inspectCheckpoint: true })).rejects.toThrow(refused("predecessor_candidate_missing"));
+    await expect(authorize()).rejects.toThrow(refused("predecessor_candidate_missing_portable_successor"));
+    await expect(resolvePluginTaskResume(db, { companyId, leaseId: nextLeaseId, priorIdentity, inspectCheckpoint: true })).rejects.toThrow(refused("predecessor_candidate_missing_portable_successor"));
     await expect(runtime.task({ companyId, leaseId: nextLeaseId, operation: {
       kind: "read_state", identity: checkpointIdentity, resumeFrom: "old-task",
     } })).rejects.toThrow("not authorized");
@@ -319,7 +331,7 @@ databaseSuite("environment task lease authority", () => {
     } })).rejects.toThrow("not authorized");
     expect(call).not.toHaveBeenCalled();
     await db.update(environmentLeases).set({ metadata: { ...source.metadata, runnerTaskSessionRetained: false } }).where(eq(environmentLeases.id, oldLeaseId));
-    await expect(authorize()).rejects.toThrow(refused("predecessor_candidate_missing"));
+    await expect(authorize()).rejects.toThrow(refused("predecessor_candidate_missing_session_not_retained"));
     await expect(resolvePluginTaskResume(db, { companyId, leaseId: nextLeaseId, priorIdentity, inspectCheckpoint: true })).resolves.toBe("old-task");
     const inspect = () => runtime.task({ companyId, leaseId: nextLeaseId, operation: {
       kind: "read_state", identity: checkpointIdentity, resumeFrom: "old-task",
@@ -336,7 +348,7 @@ databaseSuite("environment task lease authority", () => {
     expect(unknownAvailability.pluginTaskCheckpointStatus).toEqual({ executionStopped: true });
     expect(isConfirmedStoppedUnavailablePluginCheckpoint(unknownAvailability)).toBe(false);
     sessionStateAvailable = false;
-    await expect(authorize()).rejects.toThrow(refused("predecessor_candidate_missing"));
+    await expect(authorize()).rejects.toThrow(refused("predecessor_candidate_missing_session_not_retained"));
     // Discovery cannot launch, and cannot bypass the original termination receipt.
     await expect(runtime.task({ companyId, leaseId: nextLeaseId, operation: {
       kind: "submit", preparedLaunchId: "fixture", projectIds: [], bootstrapTicket: "fixture", runner, resumeFrom: "old-task",
@@ -426,6 +438,105 @@ databaseSuite("environment task lease authority", () => {
       runnerTaskProjectAuthValidation: { configurationId: "fixture", provider: "openai", projectIds: [] } };
     return { companyId, agentId, environmentId, pin };
   }
+
+  it("confirms a retained source checkpoint unavailable only when the provider attests it after a refused read", async () => {
+    // A retained predecessor session is read directly. When the agent's computer moved, the provider can no longer
+    // read that session and refuses the read with a plain worker error; its status then attests the task stopped and
+    // left no session. That attestation, not the refusal, lets native recovery continue in a fresh session.
+    const { companyId, agentId, environmentId, pin } = await seedTaskPlugin("retained-checkpoint-moved");
+    const oldRunId = randomUUID(), nextRunId = randomUUID(), oldLeaseId = randomUUID(), nextLeaseId = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      { id: oldRunId, companyId, agentId, invocationSource: "manual", status: "succeeded" },
+      { id: nextRunId, companyId, agentId, invocationSource: "manual", status: "running" },
+    ]);
+    const prior = { id: oldLeaseId, companyId, environmentId, heartbeatRunId: oldRunId, provider: "plugin:fixture:tasks", providerLeaseId: "old-task" };
+    await db.insert(environmentLeases).values([
+      { ...prior, status: "released", leasePolicy: "ephemeral", cleanupStatus: "success", releasedAt: new Date(),
+        metadata: { ...pin, runnerTaskSessionRetained: true, runnerTaskIdentity: { runnerId: "runner", leaseId: oldLeaseId, runId: oldRunId,
+          sessionId: "session", turnId: "prior-turn", itemId: "prior-item" },
+        remoteExecutionTermination: remoteTerminationReceipt(prior, { providerLeaseId: "old-task", state: "stopped" }) } },
+      { id: nextLeaseId, companyId, environmentId, heartbeatRunId: nextRunId, provider: prior.provider, providerLeaseId: "new-task",
+        status: "active", leasePolicy: "ephemeral", metadata: pin },
+    ]);
+    const checkpointIdentity = { runnerInstanceId: "runner", normalizedSessionId: "session", environmentLeaseId: oldLeaseId,
+      runId: oldRunId, turnId: "prior-turn", itemId: "prior-item" };
+    let readState: "refuse" | "timeout" | "state" = "refuse";
+    let status: Record<string, unknown> | Error = { phase: "cancelled", executionStopped: true, sessionStateAvailable: false };
+    const operations: string[] = [];
+    const call = vi.fn(async (_id: string, _method: string, params: any) => {
+      operations.push(`${params.operation.kind}:${params.taskId}`);
+      if (params.operation.kind === "read_state") {
+        if (readState === "refuse") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Task preparation unavailable" });
+        if (readState === "timeout") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.TIMEOUT, message: "environmentTask timed out" });
+        return { kind: "state", taskId: params.taskId, state: { schema: "paperclip.runner.durable.state.v1", lifecycle: "suspended" } };
+      }
+      if (params.operation.kind === "status") {
+        if (status instanceof Error) throw status;
+        return { kind: "status", taskId: params.taskId, ...status };
+      }
+      return { kind: "accepted", taskId: params.taskId };
+    });
+    const workers = { getWorker: () => ({ supportedMethods: ["environmentTask"] }), call } as unknown as PluginWorkerManager;
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: workers });
+    const [retainedSource] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, oldLeaseId));
+    // Each case starts from the retained source; a stop the provider attests is recorded on it.
+    const inspect = async () => {
+      await db.update(environmentLeases).set({ metadata: retainedSource.metadata }).where(eq(environmentLeases.id, oldLeaseId));
+      return runtime.task({ companyId, leaseId: nextLeaseId, operation: {
+        kind: "read_state", identity: checkpointIdentity, resumeFrom: "old-task",
+      } }).catch(caught => caught);
+    };
+
+    const confirmed = await inspect();
+    expect(confirmed).toBeInstanceOf(Error);
+    expect(confirmed.message).toContain(refused("checkpoint_status_unconfirmed"));
+    expect(confirmed.pluginTaskCheckpointStatus).toEqual({ executionStopped: true, sessionStateAvailable: false });
+    expect(isConfirmedStoppedUnavailablePluginCheckpoint(confirmed)).toBe(true);
+    expect(operations).toEqual(["read_state:new-task", "status:old-task"]);
+
+    // Every answer short of an explicit stopped-and-unavailable attestation keeps the original refusal.
+    for (const answer of [
+      { phase: "completed", executionStopped: true, sessionStateAvailable: true },
+      { phase: "completed", executionStopped: true },
+      { phase: "running", executionStopped: false, sessionStateAvailable: false },
+      new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Computer was replaced" }),
+    ]) {
+      status = answer;
+      const kept = await inspect();
+      expect(kept).toBeInstanceOf(Error);
+      expect(kept.message).not.toContain("checkpoint_status_unconfirmed");
+      expect(kept.pluginTaskError).toMatchObject({ operation: "read_state", rpcErrorCode: "worker_error" });
+      expect(isConfirmedStoppedUnavailablePluginCheckpoint(kept)).toBe(false);
+    }
+
+    // An answer that leaves availability unknown must not clear the retained marker: once the refusal clears,
+    // the retry reads the retained session directly instead of demanding a fresh availability attestation.
+    status = { phase: "completed", executionStopped: true };
+    expect(isConfirmedStoppedUnavailablePluginCheckpoint(await inspect())).toBe(false);
+    const [afterUnknown] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, oldLeaseId));
+    expect(afterUnknown.metadata).toMatchObject({ runnerTaskSessionRetained: true });
+    readState = "state";
+    operations.length = 0;
+    await expect(runtime.task({ companyId, leaseId: nextLeaseId, operation: {
+      kind: "read_state", identity: checkpointIdentity, resumeFrom: "old-task",
+    } })).resolves.toMatchObject({ kind: "state" });
+    expect(operations).toEqual(["read_state:new-task"]);
+    readState = "refuse";
+
+    // A read whose outcome is unknown is not a refusal, so it never asks for an attestation.
+    status = { phase: "cancelled", executionStopped: true, sessionStateAvailable: false };
+    readState = "timeout";
+    operations.length = 0;
+    const timedOut = await inspect();
+    expect(isConfirmedStoppedUnavailablePluginCheckpoint(timedOut)).toBe(false);
+    expect(operations).toEqual(["read_state:new-task"]);
+
+    // A readable retained session needs no status round trip.
+    readState = "state";
+    operations.length = 0;
+    await expect(inspect()).resolves.toMatchObject({ kind: "state" });
+    expect(operations).toEqual(["read_state:new-task"]);
+  });
 
   it("records a per-turn task's stop receipt when it settles, before its held lease release", async () => {
     const { companyId, agentId, environmentId, pin } = await seedTaskPlugin("per-turn-stop");

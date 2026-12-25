@@ -42,6 +42,7 @@ import {
   createSandboxCallbackBridgeToken,
   DEFAULT_SANDBOX_CALLBACK_BRIDGE_MAX_BODY_BYTES,
   HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST,
+  parseCanonicalSandboxBridgePath,
   runSandboxBridgeControlCommand,
   SANDBOX_CALLBACK_BRIDGE_ENTRYPOINT,
   SANDBOX_CALLBACK_BRIDGE_HTTP2_MODE,
@@ -587,6 +588,30 @@ export function adapterExecutionTargetUsesPaperclipBridge(
   target: AdapterExecutionTarget | null | undefined,
 ): boolean {
   return target?.kind === "remote";
+}
+
+export function isRemoteSandboxExecutionTarget(
+  target: { kind?: string; transport?: string } | null | undefined,
+): boolean {
+  return target?.kind === "remote" && target.transport === "sandbox";
+}
+
+export function filterRuntimeMcpServersForExecutionTarget<
+  T extends { token?: string | null; connectionId?: string | null },
+>(
+  servers: readonly T[],
+  executionTarget: { kind?: string; transport?: string } | null | undefined,
+  authToken: string | null | undefined,
+): T[] {
+  if (!isRemoteSandboxExecutionTarget(executionTarget)) {
+    return [...servers];
+  }
+  const normalizedAuthToken = typeof authToken === "string" ? authToken.trim() : "";
+  return servers.filter((server) => {
+    if (server.connectionId === "paperclip-project-tools") return false;
+    if (normalizedAuthToken.length > 0 && server.token === normalizedAuthToken) return false;
+    return true;
+  });
 }
 
 export function describeAdapterExecutionTarget(
@@ -2027,7 +2052,15 @@ function buildBridgeResponseHeaders(response: Response): Record<string, string> 
 }
 
 function buildBridgeForwardUrl(baseUrl: string, request: { path: string; query: string }): URL {
-  const url = new URL(request.path, baseUrl);
+  const canonicalPath = parseCanonicalSandboxBridgePath(request.path);
+  if (!canonicalPath) {
+    throw new Error(`Invalid bridge forward path: ${request.path}`);
+  }
+  const base = new URL(baseUrl);
+  const url = new URL(canonicalPath, base);
+  if (url.origin !== base.origin) {
+    throw new Error(`Bridge forward path escapes base origin: ${request.path}`);
+  }
   const query = request.query.trim();
   url.search = query.startsWith("?") ? query.slice(1) : query;
   return url;

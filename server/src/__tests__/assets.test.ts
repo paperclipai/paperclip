@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import express from "express";
 import { Readable } from "node:stream";
 import request from "supertest";
-import { MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
 import type { StorageService } from "../storage/types.js";
 
 const { createAssetMock, getAssetByIdMock, logActivityMock } = vi.hoisted(() => ({
@@ -52,32 +51,24 @@ function createAsset() {
 
 type TestStorageService = StorageService & {
   __calls: {
-    putFileInputs: Array<{
-      companyId: string;
-      namespace: string;
-      originalFilename: string | null;
-      contentType: string;
-      body: Buffer;
-    }>;
+    putFileInputs: Array<Parameters<StorageService["putFile"]>[0]>;
   };
 };
 
 function createStorageService(contentType = "image/png"): TestStorageService {
   const calls: TestStorageService["__calls"] = { putFileInputs: [] };
-  const putFile: StorageService["putFile"] = async (input: {
-    companyId: string;
-    namespace: string;
-    originalFilename: string | null;
-    contentType: string;
-    body: Buffer;
-  }) => {
+  const putFile: StorageService["putFile"] = async (input) => {
     calls.putFileInputs.push(input);
+    const byteSize = "byteSize" in input ? input.byteSize : input.body.length;
+    if (!Buffer.isBuffer(input.body)) {
+      input.body.destroy();
+    }
     return {
       provider: "local_disk" as const,
       objectKey: `${input.namespace}/${input.originalFilename ?? "upload"}`,
       contentType: contentType || input.contentType,
-      byteSize: input.body.length,
-      sha256: "sha256-sample",
+      byteSize,
+      sha256: "sha256" in input ? input.sha256 : "sha256-sample",
       originalFilename: input.originalFilename,
     };
   };
@@ -175,7 +166,7 @@ describe("POST /api/companies/:companyId/assets/images", () => {
       namespace: "assets/goals",
       originalFilename: "logo.png",
       contentType: "image/png",
-      body: expect.any(Buffer),
+      body: expect.any(Readable),
     });
   });
 
@@ -263,19 +254,48 @@ describe("POST /api/companies/:companyId/assets/images", () => {
     expect(res.body.contentType).toBe("text/plain");
   });
 
-  it("names the limit in human units when a file exceeds the attachment cap", async () => {
-    const app = await createApp(createStorageService());
+  it("allows files larger than 10 MB under the default 1 GB limit", async () => {
+    const storage = createStorageService("image/png");
+    const app = await createApp(storage);
     createAssetMock.mockResolvedValue(createAsset());
 
-    const file = Buffer.alloc(MAX_ATTACHMENT_BYTES + 1, "a");
+    const file = Buffer.alloc(10 * 1024 * 1024 + 1, "a");
     const res = await requestApp(app, (baseUrl) =>
       request(baseUrl)
         .post("/api/companies/company-1/assets/images")
-        .attach("file", file, "too-large.png"),
+        .attach("file", file, "large.png"),
     );
 
-    expect(res.status).toBe(422);
-    expect(res.body.error).toBe("File is larger than the 10 MB limit");
+    expect(res.status).toBe(201);
+    expect(storage.__calls.putFileInputs).toHaveLength(1);
+  });
+
+  it("names the limit in human units when a file exceeds the attachment cap", async () => {
+    const previous = process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES;
+    process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES = String(64 * 1024);
+    try {
+      vi.resetModules();
+      registerModuleMocks();
+      const app = await createApp(createStorageService());
+      createAssetMock.mockResolvedValue(createAsset());
+
+      const file = Buffer.alloc(64 * 1024 + 1, "a");
+      const res = await requestApp(app, (baseUrl) =>
+        request(baseUrl)
+          .post("/api/companies/company-1/assets/images")
+          .attach("file", file, "too-large.png"),
+      );
+
+      expect(res.status).toBe(422);
+      expect(res.body.error).toBe("File is larger than the 64 KB limit");
+    } finally {
+      if (previous === undefined) {
+        delete process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES;
+      } else {
+        process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES = previous;
+      }
+      vi.resetModules();
+    }
   });
 });
 
@@ -313,7 +333,7 @@ describe("POST /api/companies/:companyId/logo", () => {
       namespace: "assets/companies",
       originalFilename: "logo.png",
       contentType: "image/png",
-      body: expect.any(Buffer),
+      body: expect.any(Readable),
     });
   });
 
@@ -368,18 +388,31 @@ describe("POST /api/companies/:companyId/logo", () => {
   });
 
   it("rejects logo files larger than the general attachment limit", async () => {
-    const app = await createApp(createStorageService());
-    createAssetMock.mockResolvedValue(createAsset());
+    const previous = process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES;
+    process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES = String(64 * 1024);
+    try {
+      vi.resetModules();
+      registerModuleMocks();
+      const app = await createApp(createStorageService());
+      createAssetMock.mockResolvedValue(createAsset());
 
-    const file = Buffer.alloc(MAX_ATTACHMENT_BYTES + 1, "a");
-    const res = await requestApp(app, (baseUrl) =>
-      request(baseUrl)
-        .post("/api/companies/company-1/logo")
-        .attach("file", file, "too-large.png"),
-    );
+      const file = Buffer.alloc(64 * 1024 + 1, "a");
+      const res = await requestApp(app, (baseUrl) =>
+        request(baseUrl)
+          .post("/api/companies/company-1/logo")
+          .attach("file", file, "too-large.png"),
+      );
 
-    expect(res.status).toBe(422);
-    expect(res.body.error).toBe("Image is larger than the 10 MB limit");
+      expect(res.status).toBe(422);
+      expect(res.body.error).toBe("Image is larger than the 64 KB limit");
+    } finally {
+      if (previous === undefined) {
+        delete process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES;
+      } else {
+        process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES = previous;
+      }
+      vi.resetModules();
+    }
   });
 
   it("rejects unsupported image types", async () => {

@@ -1,6 +1,7 @@
 export {
   createDb,
   DEFAULT_DATABASE_POOL_MAX,
+  DEFAULT_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS,
   databaseClientOptionsFromEnv,
   type DatabaseClientOptions,
   withDedicatedDbConnection,
@@ -9,6 +10,7 @@ export {
   DEFAULT_DEDICATED_CONNECTION_MAX,
   DEFAULT_DEDICATED_CONNECTION_WAIT_MS,
   dedicatedDbConnectionStats,
+  hasDirectDedicatedConnection,
   type DedicatedDbConnectionStats,
   type DedicatedDbConnectionOptions,
   preparedStatementStats,
@@ -27,6 +29,10 @@ export {
   closeFileStorageDb,
   healthDb,
   closeHealthDb,
+  runEventsDb,
+  closeRunEventsDb,
+  accountingDb,
+  closeAccountingDb,
   closeRegisteredClients,
   getPostgresDataDirectory,
   ensurePostgresDatabase,
@@ -79,4 +85,5 @@ export {
   type ProcessDatabasePoolBudget,
   type ProcessDatabasePoolBudgetSource,
 } from "./pool-budget.js";
-export { databaseStatementCount } from "./statement-count.js";
+export { databaseStatementCount, recordDatabaseStatement } from "./statement-count.js";
+export { drizzleOnPostgresClient } from "./drizzle-on-client.js";

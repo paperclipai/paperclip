@@ -20,22 +20,23 @@ import {
   chmodSync,
   closeSync,
   constants,
-  fchmodSync,
   fstatSync,
-  fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
   renameSync,
-  unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { dirname, resolve } from "node:path";
 import type { Duplex } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { withStagedPrivateWrite } from "./staged-private-write.js";
+import {
+  atomicPrivateWrite,
+  atomicPrivateWriteAsync,
+  syncParentDirectoryAsync,
+  withStagedPrivateWrite,
+} from "./staged-private-write.js";
 import { verifyPrivateRegularFile } from "./private-state-file.js";
 
 import { NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
@@ -220,6 +221,33 @@ export interface StagedRunAttachment {
   readonly commandId: string | null;
 }
 
+/**
+ * The launch requirements a provider descriptor need not carry: an ACPX descriptor has no approval, conversation or
+ * collaboration-instruction field. A fresh controller rebuilds a launch's requirements from the descriptor, so it keeps
+ * these with the configuration binding instead of guessing them; the environment's configuration ID covers them.
+ */
+export interface PreparedLaunchPolicy {
+  approvalPolicy: "never" | "on-request" | "untrusted";
+  readOnly: boolean;
+  preparedConversation: boolean;
+  includeCollaborationModeInstructions: boolean;
+}
+
+export interface PreparedLaunchConfigurationBinding {
+  identity: DurableRecoveryIdentity;
+  configurationId: string;
+  /** Absent in checkpoints written before the policy was kept. */
+  launchPolicy?: PreparedLaunchPolicy;
+}
+
+export function isPreparedLaunchPolicy(value: unknown): value is PreparedLaunchPolicy {
+  if (!isRecord(value)) return false;
+  return Object.keys(value).sort().join() === "approvalPolicy,includeCollaborationModeInstructions,preparedConversation,readOnly"
+    && (value.approvalPolicy === "never" || value.approvalPolicy === "on-request" || value.approvalPolicy === "untrusted")
+    && typeof value.readOnly === "boolean" && typeof value.preparedConversation === "boolean"
+    && typeof value.includeCollaborationModeInstructions === "boolean";
+}
+
 interface StoredCoreState {
   schema: typeof coreStateSchema | typeof legacyCoreStateSchema | typeof transitionCoreStateSchema | typeof stagedCoreStateSchema;
   stagedRunAttachment?: Omit<StagedRunAttachment, "runAttachTemplate"> & { runAttachTemplate?: Record<string, unknown> };
@@ -252,7 +280,7 @@ interface StoredCoreState {
    */
   runAttachTemplate?: Record<string, unknown> | null;
   /** Opaque environment configuration bindings; bounded across a warm handoff. */
-  preparedLaunchConfigurations?: Array<{ identity: DurableRecoveryIdentity; configurationId: string }>;
+  preparedLaunchConfigurations?: PreparedLaunchConfigurationBinding[];
   tickets: Record<string, BootstrapTicketRecord>;
   leases: Record<string, ConnectionLeaseRecord>;
   commands: DurableRecoveryCoreCommand[];
@@ -462,10 +490,24 @@ function isStreamingEvent(event: Pick<DurableRecoveryCommittedEvent, "eventType"
   return event.priority !== 0 && (event.eventType === "item.delta" || event.eventType === "usage.reported");
 }
 
-export function evictionCandidate(state: Pick<StoredCoreState, "committedEvents" | "commands" | "identity">): number {
+export interface EvictionCandidateContext {
+  readonly activeSemanticCommandIds?: ReadonlySet<string>;
+  readonly activeSemanticCallKeys?: ReadonlySet<string>;
+}
+
+export function evictionCandidate(
+  state: Pick<StoredCoreState, "committedEvents" | "commands" | "identity">,
+  context?: EvictionCandidateContext,
+): number {
   const latest = new Map<string, DurableRecoveryCommittedEvent>();
   for (const event of state.committedEvents) if (evictionAnchorEventTypes.has(event.eventType)) latest.set(event.eventType, event);
-  return state.committedEvents.findIndex(event => latest.get(event.eventType) !== event && !unsettledSemanticInput(event, state));
+  const expired = expiredSemanticCallMap(state.committedEvents, state.identity);
+  return state.committedEvents.findIndex(
+    event =>
+      latest.get(event.eventType) !== event &&
+      !unsettledSemanticInput(event, state, expired) &&
+      !isActiveExpiredSemanticAnchor(event, state, expired, context),
+  );
 }
 
 function checkpointChanges(records: ReadonlyMap<string, string>, runId: string, previous?: DurablePrpCheckpoint) {
@@ -1586,9 +1628,133 @@ function commandEvictionPlan(
   };
 }
 
+function expiredSemanticCallKey(callId: string, operationId: string): string {
+  return `${callId}\0${operationId}`;
+}
+
+function expiredCallsFromDiagnostic(
+  event: DurableRecoveryCommittedEvent,
+  identity: DurableRecoveryIdentity,
+): Array<{ callId: string; operationId: string }> {
+  if (event.eventType !== "harness.diagnostic") return [];
+  const envelope = event.envelope;
+  const header = envelope.payload;
+  if (!isRecord(header) || !isRecord(header.payload)) return [];
+  if (
+    (header.runId !== undefined && header.runId !== identity.runId) ||
+    (header.normalizedSessionId !== undefined && header.normalizedSessionId !== identity.normalizedSessionId)
+  ) {
+    return [];
+  }
+  const body = header.payload;
+  if (body.code !== "semantic_tool_result_expired" || !Array.isArray(body.calls)) return [];
+  const calls: Array<{ callId: string; operationId: string }> = [];
+  for (const entry of body.calls) {
+    if (isRecord(entry) && typeof entry.callId === "string" && typeof entry.operationId === "string") {
+      calls.push({ callId: entry.callId, operationId: entry.operationId });
+    }
+  }
+  return calls;
+}
+
+function expiredSemanticCallMap(
+  committedEvents: readonly DurableRecoveryCommittedEvent[],
+  identity: DurableRecoveryIdentity,
+): Map<string, number> {
+  const expired = new Map<string, number>();
+  for (const event of committedEvents) {
+    for (const call of expiredCallsFromDiagnostic(event, identity)) {
+      const key = expiredSemanticCallKey(call.callId, call.operationId);
+      const previous = expired.get(key) ?? -1;
+      if (event.sourceSeq > previous) expired.set(key, event.sourceSeq);
+    }
+  }
+  return expired;
+}
+
+function isActiveExpiredSemanticAnchor(
+  event: DurableRecoveryCommittedEvent,
+  state: Pick<StoredCoreState, "identity" | "commands" | "committedEvents">,
+  expiredCalls: ReadonlyMap<string, number>,
+  context?: EvictionCandidateContext,
+): boolean {
+  const expiredEntries = expiredCallsFromDiagnostic(event, state.identity);
+  if (expiredEntries.length === 0) return false;
+  const expiredKeys = new Set(expiredEntries.map((entry) => expiredSemanticCallKey(entry.callId, entry.operationId)));
+  if (
+    context?.activeSemanticCallKeys &&
+    expiredEntries.some((entry) =>
+      context.activeSemanticCallKeys!.has(expiredSemanticCallKey(entry.callId, entry.operationId)),
+    )
+  ) {
+    return true;
+  }
+  if (
+    context?.activeSemanticCommandIds &&
+    expiredEntries.some((entry) =>
+      context.activeSemanticCommandIds!.has(semanticToolCommandId(state.identity.runId, entry.callId)),
+    )
+  ) {
+    return true;
+  }
+  for (const candidate of state.committedEvents) {
+    if (candidate.sourceSeq >= event.sourceSeq) continue;
+    if (candidate.eventType !== "semantic_tool.input" && candidate.eventType !== "mcp_app.tool_input") continue;
+    const body = isRecord(candidate.envelope.payload) && isRecord(candidate.envelope.payload.payload)
+      ? candidate.envelope.payload.payload
+      : {};
+    const semantic = isRecord(body.semantic_tool) ? body.semantic_tool : {};
+    if (typeof semantic.callId === "string" && typeof semantic.operationId === "string") {
+      if (expiredKeys.has(expiredSemanticCallKey(semantic.callId, semantic.operationId))) return true;
+    }
+  }
+  return state.commands.some(
+    (command) =>
+      command.type === "semantic_tool.result" &&
+      command.status !== "completed" &&
+      typeof command.payload.callId === "string" &&
+      typeof command.payload.operationId === "string" &&
+      expiredKeys.has(expiredSemanticCallKey(command.payload.callId, command.payload.operationId)) &&
+      isExpiredSemanticCommand(command, state, expiredCalls),
+  );
+}
+
+function isExpiredSemanticCommand(
+  command: DurableRecoveryCoreCommand,
+  state: Pick<StoredCoreState, "identity" | "committedEvents">,
+  expiredCalls: ReadonlyMap<string, number>,
+): boolean {
+  if (command.type !== "semantic_tool.result" || command.status === "completed") return false;
+  const callId = command.payload.callId;
+  const operationId = command.payload.operationId;
+  if (typeof callId !== "string" || typeof operationId !== "string") return false;
+  const expiredSeq = expiredCalls.get(expiredSemanticCallKey(callId, operationId));
+  if (expiredSeq === undefined) return false;
+  try {
+    const expectedCorrelation = {
+      runId: state.identity.runId,
+      normalizedSessionId: state.identity.normalizedSessionId,
+      turnId: state.identity.turnId,
+      itemId: state.identity.itemId,
+    };
+    if (canonicalJson(command.payload.correlation) !== canonicalJson(expectedCorrelation)) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  const sourceEventId = command.payload.sourceEventId;
+  if (typeof sourceEventId === "string") {
+    const inputEvent = state.committedEvents.find((candidate) => candidate.sourceEventId === sourceEventId);
+    if (inputEvent && inputEvent.sourceSeq >= expiredSeq) return false;
+  }
+  return true;
+}
+
 function unsettledSemanticInput(
   event: DurableRecoveryCommittedEvent,
-  state: Pick<StoredCoreState, "identity" | "commands">,
+  state: Pick<StoredCoreState, "identity" | "commands"> & { committedEvents?: readonly DurableRecoveryCommittedEvent[] },
+  expiredCalls?: ReadonlyMap<string, number>,
 ): boolean {
   if (
     event.eventType !== "semantic_tool.input" &&
@@ -1615,6 +1781,9 @@ function unsettledSemanticInput(
       canonicalJson(correlation) !== canonicalJson(expectedCorrelation)
     )
       return true;
+    const expired = expiredCalls ?? expiredSemanticCallMap(state.committedEvents ?? [], state.identity);
+    const expiredSeq = expired.get(expiredSemanticCallKey(semantic.callId, semantic.operationId));
+    if (expiredSeq !== undefined && expiredSeq > event.sourceSeq) return false;
     const commandId = semanticToolCommandId(state.identity.runId, semantic.callId);
     const command = state.commands.find(
       (candidate) => candidate.commandId === commandId,
@@ -2024,7 +2193,8 @@ function isStoredCoreState(
     !Array.isArray(value.preparedLaunchConfigurations) || value.preparedLaunchConfigurations.length > 2 ||
     !value.preparedLaunchConfigurations.every(binding => isRecord(binding) && exactIdentity(binding.identity)
       && typeof binding.configurationId === "string" && binding.configurationId.trim().length > 0
-      && binding.configurationId.length <= 1024) ||
+      && binding.configurationId.length <= 1024
+      && (binding.launchPolicy === undefined || isPreparedLaunchPolicy(binding.launchPolicy))) ||
     new Set(value.preparedLaunchConfigurations.map(binding => canonicalJson(binding.identity))).size !== value.preparedLaunchConfigurations.length
   )) return false;
   if (
@@ -2476,58 +2646,7 @@ export function readPrivateFile(path: string): string | null {
   }
 }
 
-function syncParentDirectory(path: string): void {
-  if (process.platform === "win32") return;
-  const descriptor = openSync(
-    dirname(path),
-    constants.O_RDONLY |
-      (constants.O_DIRECTORY ?? 0) |
-      (constants.O_NOFOLLOW ?? 0),
-  );
-  try {
-    fsyncSync(descriptor);
-  } finally {
-    closeSync(descriptor);
-  }
-}
-
-export function atomicPrivateWrite(path: string, contents: string): void {
-  const temporary = resolve(
-    dirname(path),
-    `.${path.split(/[\\/]/).at(-1)}.${randomUUID()}.tmp`,
-  );
-  let descriptor: number | null = null;
-  let created = false;
-  try {
-    descriptor = openSync(
-      temporary,
-      constants.O_WRONLY |
-        constants.O_CREAT |
-        constants.O_EXCL |
-        (constants.O_NOFOLLOW ?? 0),
-      0o600,
-    );
-    created = true;
-    if (process.platform !== "win32") fchmodSync(descriptor, 0o600);
-    verifyPrivateRegularFile(fstatSync(descriptor), temporary);
-    writeFileSync(descriptor, contents, "utf8");
-    fsyncSync(descriptor);
-    closeSync(descriptor);
-    descriptor = null;
-    renameSync(temporary, path);
-    created = false;
-    syncParentDirectory(path);
-  } finally {
-    if (descriptor !== null) closeSync(descriptor);
-    if (created) {
-      try {
-        unlinkSync(temporary);
-      } catch (error) {
-        if (!isNodeError(error, "ENOENT")) throw error;
-      }
-    }
-  }
-}
+export { atomicPrivateWrite };
 
 class DurableCoreStore {
   readonly path: string;
@@ -2535,6 +2654,9 @@ class DurableCoreStore {
   #writeIndeterminate = false;
   #writeRevision = 0;
   #externallyPersisted = false;
+  #externalMarkerWritten = false;
+  #externalMarkerWrite: Promise<void> | null = null;
+  #activeRenamedSync: Promise<void> | null = null;
   #headerDirty = true;
   #commandsDirty = true;
   #eventsFullRebuild = true;
@@ -2547,6 +2669,7 @@ class DurableCoreStore {
     buildCandidate: (state: StoredCoreState) => { state: StoredCoreState; delta: StoreEventDelta } | null;
     isCurrentOwner: () => boolean;
     committed: boolean;
+    renamed: boolean;
   } | null = null;
 
   constructor(directory: string, identity: DurableRecoveryIdentity) {
@@ -2653,19 +2776,19 @@ class DurableCoreStore {
     return result;
   }
 
-  useExternalPersistence(): void {
-    this.assertWritable();
-    this.#pendingEvent = null;
-    ++this.#writeRevision;
-    try {
-      atomicPrivateWrite(this.path, JSON.stringify({
-        schema: externalCoreStateSchema,
-        identity: this.#state.identity,
-      }));
-    } catch (error) {
-      this.#writeIndeterminate = true;
-      throw error;
+  #absorbRenamedPendingIntoState(): void {
+    const pending = this.#pendingEvent;
+    if (!pending || pending.committed || !pending.renamed) return;
+    const built = pending.buildCandidate(this.#state);
+    if (built !== null) {
+      this.#state = built.state;
+      this.#syncCommittedEventIndex(built.state.committedEvents, built.delta);
+      this.#recordEventDelta(built.delta);
+      pending.committed = true;
     }
+  }
+
+  #activateExternalPersistenceState(): void {
     this.#state.checkpointEventPolicy = "control-v1";
     this.#externallyPersisted = true;
     this.#headerDirty = true;
@@ -2676,6 +2799,62 @@ class DurableCoreStore {
     this.onChange?.();
   }
 
+  enableExternalPersistenceDeferredMarker(): void {
+    this.assertWritable();
+    this.#absorbRenamedPendingIntoState();
+    this.#pendingEvent = null;
+    ++this.#writeRevision;
+    this.#activateExternalPersistenceState();
+  }
+
+  async ensureExternalMarkerWrittenAsync(): Promise<void> {
+    this.assertWritable();
+    if (this.#externalMarkerWritten) return;
+    if (this.#externalMarkerWrite === null) {
+      const payload = JSON.stringify({
+        schema: externalCoreStateSchema,
+        identity: this.#state.identity,
+      });
+      const write = atomicPrivateWriteAsync(this.path, payload)
+        .then(
+          () => {
+            this.#externalMarkerWritten = true;
+          },
+          (error) => {
+            this.#writeIndeterminate = true;
+            throw error;
+          },
+        )
+        .finally(() => {
+          if (this.#externalMarkerWrite === write) {
+            this.#externalMarkerWrite = null;
+          }
+        });
+      this.#externalMarkerWrite = write;
+    }
+    await this.#externalMarkerWrite;
+  }
+
+  useExternalPersistence(): void {
+    this.assertWritable();
+    this.#absorbRenamedPendingIntoState();
+    this.#pendingEvent = null;
+    ++this.#writeRevision;
+    if (!this.#externalMarkerWritten) {
+      try {
+        atomicPrivateWrite(this.path, JSON.stringify({
+          schema: externalCoreStateSchema,
+          identity: this.#state.identity,
+        }));
+        this.#externalMarkerWritten = true;
+      } catch (error) {
+        this.#writeIndeterminate = true;
+        throw error;
+      }
+    }
+    this.#activateExternalPersistenceState();
+  }
+
   save(options?: { eventsUnchanged?: boolean; commandsUnchanged?: boolean; headerUnchanged?: boolean }): void {
     this.assertWritable();
     ++this.#writeRevision;
@@ -2684,7 +2863,7 @@ class DurableCoreStore {
         this.#invalidateCommittedEventIndex();
       }
       const pending = this.#pendingEvent;
-      const withEvent = pending && !pending.committed && pending.isCurrentOwner()
+      const withEvent = pending && !pending.committed && (pending.renamed || pending.isCurrentOwner())
         ? pending.buildCandidate(this.#state) : null;
       const candidate = withEvent?.state ?? this.#state;
       if (!this.#externallyPersisted) {
@@ -2714,9 +2893,13 @@ class DurableCoreStore {
     isCurrentOwner: () => boolean,
     checkpointRequired: boolean,
   ): Promise<boolean> {
+    while (this.#activeRenamedSync !== null) {
+      await this.#activeRenamedSync.catch(() => undefined);
+    }
     if (!isCurrentOwner()) return false;
-    const pending = { buildCandidate, isCurrentOwner, committed: false };
+    const pending = { buildCandidate, isCurrentOwner, committed: false, renamed: false };
     this.#pendingEvent = pending;
+    let releaseRenamedSync: (() => void) | null = null;
     try {
       this.assertWritable();
       const revision = this.#writeRevision;
@@ -2733,23 +2916,34 @@ class DurableCoreStore {
       }
       await withStagedPrivateWrite(this.path, `${JSON.stringify(built.state)}\n`, (temporary) => {
         this.assertWritable();
-        if (pending.committed || !isCurrentOwner() || this.#writeRevision !== revision) return;
+        if (pending.committed || !isCurrentOwner() || this.#writeRevision !== revision || this.#externallyPersisted) return;
         renameSync(temporary, this.path);
-        syncParentDirectory(this.path);
-        this.#state = built.state;
-        this.#syncCommittedEventIndex(built.state.committedEvents, built.delta);
-        ++this.#writeRevision;
-        pending.committed = true;
-        this.#recordEventDelta(built.delta);
-        if (checkpointRequired) this.revision += 1;
-        this.onChange?.();
+        pending.renamed = true;
+        this.#activeRenamedSync = new Promise<void>((resolveSync) => {
+          releaseRenamedSync = resolveSync;
+        });
       });
+      if (!pending.renamed) return pending.committed;
+      await syncParentDirectoryAsync(this.path);
+      this.assertWritable();
+      if (pending.committed || this.#writeRevision !== revision || this.#externallyPersisted) return pending.committed;
+      this.#state = built.state;
+      this.#syncCommittedEventIndex(built.state.committedEvents, built.delta);
+      ++this.#writeRevision;
+      pending.committed = true;
+      this.#recordEventDelta(built.delta);
+      if (checkpointRequired) this.revision += 1;
+      this.onChange?.();
       return pending.committed;
     } catch (error) {
       this.#writeIndeterminate = true;
       throw error;
     } finally {
       if (this.#pendingEvent === pending) this.#pendingEvent = null;
+      if (releaseRenamedSync !== null) {
+        this.#activeRenamedSync = null;
+        (releaseRenamedSync as () => void)();
+      }
     }
   }
 
@@ -2762,32 +2956,42 @@ class DurableCoreStore {
 
   commit(candidate: StoredCoreState, checkpointRequired = true, eventDelta?: StoreEventDelta): void {
     this.assertWritable();
+    const pending = this.#pendingEvent;
+    const absorbed = pending && !pending.committed && pending.renamed
+      && canonicalJson(candidate.identity) === canonicalJson(this.#state.identity)
+      ? pending.buildCandidate(candidate)
+      : null;
+    const nextCandidate = absorbed?.state ?? candidate;
+    if (absorbed) pending!.committed = true;
     this.#pendingEvent = null;
     ++this.#writeRevision;
     const previous = this.#state;
-    candidate.checkpointEventPolicy ??= previous.checkpointEventPolicy;
+    nextCandidate.checkpointEventPolicy ??= previous.checkpointEventPolicy;
     try {
       if (!this.#externallyPersisted) {
-        atomicPrivateWrite(this.path, `${JSON.stringify(candidate)}\n`);
+        atomicPrivateWrite(this.path, `${JSON.stringify(nextCandidate)}\n`);
       }
-      this.#state = candidate;
-      this.#syncCommittedEventIndex(candidate.committedEvents, eventDelta);
+      this.#state = nextCandidate;
+      this.#syncCommittedEventIndex(nextCandidate.committedEvents, absorbed ? undefined : eventDelta);
       if (eventDelta !== undefined) {
         this.#recordEventDelta(eventDelta);
       } else {
-        if (candidate === previous || !sameHeaderMetadata(previous, candidate)) this.#headerDirty = true;
-        if (candidate === previous || candidate.commands !== previous.commands) this.#commandsDirty = true;
-        if (candidate === previous) {
+        if (nextCandidate === previous || !sameHeaderMetadata(previous, nextCandidate)) this.#headerDirty = true;
+        if (nextCandidate === previous || nextCandidate.commands !== previous.commands) this.#commandsDirty = true;
+        if (nextCandidate === previous) {
           this.#eventsFullRebuild = true;
           this.#eventDeltas = [];
-        } else if (candidate.committedEvents !== previous.committedEvents) {
-          const detected = detectEventArrayDelta(previous.committedEvents, candidate.committedEvents);
+        } else if (nextCandidate.committedEvents !== previous.committedEvents) {
+          const detected = detectEventArrayDelta(previous.committedEvents, nextCandidate.committedEvents);
           if (detected) this.#recordEventDelta(detected);
           else {
             this.#eventsFullRebuild = true;
             this.#eventDeltas = [];
           }
         }
+      }
+      if (absorbed) {
+        this.#recordEventDelta(absorbed.delta);
       }
       if (checkpointRequired) this.revision += 1;
       this.onChange?.();
@@ -3064,6 +3268,7 @@ export class DurablePrpControlPlane {
   #inboundFrameSettledAt = 0;
   #eventCommittedAt: number | null = null;
   #semanticResultPersistenceFailed = false;
+  #unresolvedSemanticFailures = new Map<string, { runId: string; callId: string; operationId: string; sourceSeq: number }>();
   #semanticResultFailures: Array<{
     callId: string;
     operationId: string;
@@ -3577,7 +3782,7 @@ export class DurablePrpControlPlane {
     if (this.#connections.size > 0 || this.#persistCheckpoint !== null) {
       throw new Error("runner_controller_persistence_already_active");
     }
-    this.#store.useExternalPersistence();
+    this.#store.enableExternalPersistenceDeferredMarker();
     this.#persistCheckpoint = persist;
     this.#publishedState = this.#capturePublishedState(this.#captureIncrementalCheckpoint());
     const core = this;
@@ -3610,6 +3815,7 @@ export class DurablePrpControlPlane {
         this.#checkpointPersistenceFailed ? undefined : this.#lastCheckpointSnapshot);
       try {
         await persist(checkpoint);
+        await this.#store.ensureExternalMarkerWrittenAsync();
         this.#lastCheckpointSnapshot = snapshot;
         this.#publishedState = published;
         this.#persistedRevision = revision;
@@ -3756,6 +3962,7 @@ export class DurablePrpControlPlane {
             turnId: identity.turnId, itemId: event.itemId ?? identity.itemId },
           inputDigest: canonicalDigest(semantic.input), result: outcome.result, isError: true,
         }, commandId, true);
+        this.#unresolvedSemanticFailures.delete(expiredSemanticCallKey(semantic.callId, semantic.operationId));
       } finally {
         this.#settlingOrphanedSourceInput = false;
       }
@@ -3789,9 +3996,21 @@ export class DurablePrpControlPlane {
         const outcome = await this.#recoverSemanticToolInput({ ...call, admission });
         if (this.#identity !== identity || this.#semanticCallbacksRetired || this.#retainsSourceInputs()) return;
         if (!outcome || this.#getCommand(commandId)) continue;
+        const expired = expiredSemanticCallMap(this.#store.state.committedEvents, identity);
+        const expiredSeq = expired.get(expiredSemanticCallKey(call.callId, call.operationId));
+        if (expiredSeq !== undefined && expiredSeq > saved.sourceSeq) continue;
         const { input, ...metadata } = call;
-        this.queueCommand("semantic_tool.result", { ...metadata, inputDigest: canonicalDigest(input),
-          result: outcome.result, isError: outcome.isError === true }, commandId, true);
+        try {
+          this.queueCommand("semantic_tool.result", { ...metadata, inputDigest: canonicalDigest(input),
+            result: outcome.result, isError: outcome.isError === true }, commandId, true);
+          this.#unresolvedSemanticFailures.delete(expiredSemanticCallKey(call.callId, call.operationId));
+        } catch (error) {
+          if (error instanceof CommandJournalLimitError) {
+            this.#recordSemanticFailure(identity.runId, call, "persist_result", error.code, saved.sourceSeq);
+            continue;
+          }
+          throw error;
+        }
         await this.flushCheckpoint();
       } finally {
         this.#pendingSemanticCalls.delete(commandId);
@@ -3899,26 +4118,103 @@ export class DurablePrpControlPlane {
     return Math.max(0, now - this.#runnerDisconnectedAt);
   }
 
+  #recordSemanticFailure(
+    runId: string,
+    call: { callId: string; operationId: string },
+    stage: "persist_result" | "dispatch",
+    code: string,
+    sourceSeq: number,
+  ): void {
+    this.#semanticResultPersistenceFailed = true;
+    const key = expiredSemanticCallKey(call.callId, call.operationId);
+    const previous = this.#unresolvedSemanticFailures.get(key);
+    this.#unresolvedSemanticFailures.set(key, {
+      runId,
+      callId: call.callId,
+      operationId: call.operationId,
+      sourceSeq: previous?.runId === runId ? Math.max(previous.sourceSeq, sourceSeq) : sourceSeq,
+    });
+    this.#semanticResultFailures.push({
+      callId: call.callId,
+      operationId: call.operationId,
+      stage,
+      code,
+    });
+    this.#semanticResultFailures = this.#semanticResultFailures.slice(-20);
+  }
+
+  #resetRunScopedSemanticTracking(): void {
+    this.#unresolvedSemanticFailures.clear();
+    this.#semanticResultPersistenceFailed = false;
+    this.#semanticResultFailures = [];
+    this.#pendingSemanticCalls.clear();
+    this.#liveDispatchedSemanticCalls.clear();
+  }
+
+  #evictionContext(stateIdentity: DurableRecoveryIdentity): EvictionCandidateContext | undefined {
+    if (stateIdentity.runId !== this.#identity.runId) return undefined;
+    const activeFailureKeys = new Set<string>();
+    for (const [key, failure] of this.#unresolvedSemanticFailures.entries()) {
+      if (failure.runId === stateIdentity.runId) activeFailureKeys.add(key);
+    }
+    if (this.#pendingSemanticCalls.size === 0 && activeFailureKeys.size === 0) {
+      return undefined;
+    }
+    return {
+      activeSemanticCommandIds: this.#pendingSemanticCalls,
+      activeSemanticCallKeys: activeFailureKeys,
+    };
+  }
+
   /** A reusable close requires every admitted callback's exact durable result. */
   semanticToolResultsSettled(): boolean {
+    const expired = expiredSemanticCallMap(
+      this.#store.state.committedEvents,
+      this.#store.state.identity,
+    );
+    const currentRunId = this.#store.state.identity.runId;
+    const hasUnexpiredPersistenceFailure = [...this.#unresolvedSemanticFailures.entries()].some(
+      ([key, failure]) => {
+        if (failure.runId !== currentRunId) return false;
+        const expiredSeq = expired.get(key);
+        return expiredSeq === undefined || expiredSeq <= failure.sourceSeq;
+      },
+    );
+    let expiredCommandIds: Set<string> | null = null;
+    const isExpiredPendingCommandId = (commandId: string): boolean => {
+      if (expired.size === 0) return false;
+      if (expiredCommandIds === null) {
+        expiredCommandIds = new Set();
+        for (const key of expired.keys()) {
+          const callId = key.slice(0, key.indexOf("\0"));
+          expiredCommandIds.add(semanticToolCommandId(this.#store.state.identity.runId, callId));
+        }
+      }
+      return expiredCommandIds.has(commandId);
+    };
     return (
-      !this.#semanticResultPersistenceFailed &&
-      this.#pendingSemanticCalls.size === 0 &&
+      !hasUnexpiredPersistenceFailure &&
+      [...this.#pendingSemanticCalls].every(isExpiredPendingCommandId) &&
       !this.#store.state.commands.some(
         (command) =>
           command.type === "semantic_tool.result" &&
-          command.status !== "completed",
+          command.status !== "completed" &&
+          !isExpiredSemanticCommand(command, this.#store.state, expired),
       ) &&
       !this.#store.state.committedEvents.some((event) =>
-        unsettledSemanticInput(event, this.#store.state),
+        unsettledSemanticInput(event, this.#store.state, expired),
       )
     );
   }
 
   /** Safe run-log evidence: identities and delivery state, never tool contents. */
   semanticToolSettlementDiagnostics(): Record<string, unknown> {
+    const expired = expiredSemanticCallMap(
+      this.#store.state.committedEvents,
+      this.#store.state.identity,
+    );
     const pending = this.#store.state.committedEvents.filter((event) =>
-      unsettledSemanticInput(event, this.#store.state),
+      unsettledSemanticInput(event, this.#store.state, expired),
     );
     return {
       persistenceFailed: this.#semanticResultPersistenceFailed,
@@ -3935,7 +4231,12 @@ export class DurablePrpControlPlane {
         };
       }),
       deliveries: this.#store.state.commands
-        .filter((command) => command.type === "semantic_tool.result" && command.status !== "completed")
+        .filter(
+          (command) =>
+            command.type === "semantic_tool.result" &&
+            command.status !== "completed" &&
+            !isExpiredSemanticCommand(command, this.#store.state, expired),
+        )
         .map((command) => ({
           commandId: command.commandId,
           callId: command.payload.callId,
@@ -4047,6 +4348,7 @@ export class DurablePrpControlPlane {
     });
     delete this.#store.state.compactedThroughControllerSeq;
     this.#identity = structuredClone(identity);
+    this.#resetRunScopedSemanticTracking();
     this.#store.save();
   }
 
@@ -4129,19 +4431,20 @@ export class DurablePrpControlPlane {
 
   replaceUnclaimedBootstrapAttachTemplate(
     runAttachTemplate: Record<string, unknown>,
-    preparedLaunchConfiguration?: { identity: DurableRecoveryIdentity; configurationId: string },
+    preparedLaunchConfiguration?: PreparedLaunchConfigurationBinding,
   ): void {
     this.#store.assertWritable();
     if (!isRecord(runAttachTemplate.provider)) {
       throw new Error("Durable PRP run attachment template is invalid.");
     }
     if (preparedLaunchConfiguration !== undefined) {
-      const { identity, configurationId } = preparedLaunchConfiguration;
+      const { identity, configurationId, launchPolicy } = preparedLaunchConfiguration;
       if (
         !exactIdentity(identity) ||
         typeof configurationId !== "string" ||
         !configurationId.trim() ||
-        configurationId.length > 1024
+        configurationId.length > 1024 ||
+        (launchPolicy !== undefined && !isPreparedLaunchPolicy(launchPolicy))
       ) {
         throw new Error("runner_prepared_launch_configuration_invalid");
       }
@@ -4162,7 +4465,9 @@ export class DurablePrpControlPlane {
     const existing = this.#store.state.runAttachTemplate;
     const configurationUnchanged =
       preparedLaunchConfiguration === undefined ||
-      this.preparedLaunchConfigurationId(preparedLaunchConfiguration.identity) === preparedLaunchConfiguration.configurationId;
+      (this.preparedLaunchConfigurationId(preparedLaunchConfiguration.identity) === preparedLaunchConfiguration.configurationId &&
+        canonicalJson(this.preparedLaunchPolicy(preparedLaunchConfiguration.identity) ?? null) ===
+          canonicalJson(preparedLaunchConfiguration.launchPolicy ?? null));
     if (
       existing !== undefined &&
       existing !== null &&
@@ -4185,6 +4490,8 @@ export class DurablePrpControlPlane {
         {
           identity: structuredClone(preparedLaunchConfiguration.identity),
           configurationId: preparedLaunchConfiguration.configurationId,
+          ...(preparedLaunchConfiguration.launchPolicy
+            ? { launchPolicy: structuredClone(preparedLaunchConfiguration.launchPolicy) } : {}),
         },
       ];
     }
@@ -4192,24 +4499,45 @@ export class DurablePrpControlPlane {
   }
 
   preparedLaunchConfigurationId(identity: DurableRecoveryIdentity): string | undefined {
+    return this.#preparedLaunchBinding(identity)?.configurationId;
+  }
+
+  /** The launch policy kept with an identity's configuration binding; absent for an older checkpoint. */
+  preparedLaunchPolicy(identity: DurableRecoveryIdentity): PreparedLaunchPolicy | undefined {
+    const policy = this.#preparedLaunchBinding(identity)?.launchPolicy;
+    return policy ? structuredClone(policy) : undefined;
+  }
+
+  #preparedLaunchBinding(identity: DurableRecoveryIdentity): PreparedLaunchConfigurationBinding | undefined {
     return this.#store.state.preparedLaunchConfigurations?.find(binding =>
-      canonicalJson(binding.identity) === canonicalJson(identity))?.configurationId;
+      canonicalJson(binding.identity) === canonicalJson(identity));
   }
 
   /** Called only after the environment has validated a prepared launch. */
-  persistPreparedLaunchConfiguration(identity: DurableRecoveryIdentity, configurationId: string): void {
+  persistPreparedLaunchConfiguration(identity: DurableRecoveryIdentity, configurationId: string, launchPolicy?: PreparedLaunchPolicy): void {
     this.#store.assertWritable();
-    if (!exactIdentity(identity) || typeof configurationId !== "string" || !configurationId.trim() || configurationId.length > 1024) {
+    if (!exactIdentity(identity) || typeof configurationId !== "string" || !configurationId.trim() || configurationId.length > 1024
+      || (launchPolicy !== undefined && !isPreparedLaunchPolicy(launchPolicy))) {
       throw new Error("runner_prepared_launch_configuration_invalid");
     }
-    const existing = this.preparedLaunchConfigurationId(identity);
+    const existing = this.#preparedLaunchBinding(identity);
     if (existing !== undefined) {
-      if (existing === configurationId) return;
-      throw new Error("runner_prepared_launch_configuration_changed");
+      if (existing.configurationId !== configurationId) throw new Error("runner_prepared_launch_configuration_changed");
+      if (launchPolicy === undefined || canonicalJson(existing.launchPolicy ?? null) === canonicalJson(launchPolicy)) return;
+      // One configuration ID covers one policy, so only a binding saved before the policy was kept gains it.
+      if (existing.launchPolicy !== undefined) throw new Error("runner_prepared_launch_configuration_changed");
+      // Replace the list: the checkpoint header is cached by its reference.
+      this.#store.state.preparedLaunchConfigurations = this.#store.state.preparedLaunchConfigurations!.map(binding =>
+        binding === existing ? { ...binding, launchPolicy: structuredClone(launchPolicy) } : binding);
+      this.#store.save();
+      return;
     }
     const current = this.#store.state.preparedLaunchConfigurations?.filter(binding =>
       canonicalJson(binding.identity) === canonicalJson(this.#identity)) ?? [];
-    this.#store.state.preparedLaunchConfigurations = [...current, { identity: structuredClone(identity), configurationId }];
+    this.#store.state.preparedLaunchConfigurations = [...current, {
+      identity: structuredClone(identity), configurationId,
+      ...(launchPolicy ? { launchPolicy: structuredClone(launchPolicy) } : {}),
+    }];
     this.#store.save();
   }
 
@@ -5536,6 +5864,7 @@ export class DurablePrpControlPlane {
         candidate.runAttachTemplate = structuredClone(runAttachTemplate);
         this.#store.commit(candidate);
         this.#identity = structuredClone(candidate.identity);
+        this.#resetRunScopedSemanticTracking();
         lease = this.#store.state.leases[lease.credentialId]!;
       }
     }
@@ -6154,7 +6483,10 @@ export class DurablePrpControlPlane {
     const eventToEvict =
       existing === undefined &&
       this.#store.state.committedEvents.length >= maxCommittedEventWindow
-        ? evictionCandidate(this.#store.state)
+        ? evictionCandidate(
+            this.#store.state,
+            this.#evictionContext(this.#store.state.identity),
+          )
         : null;
     if (eventToEvict === -1) {
       connection.close();
@@ -6209,7 +6541,7 @@ export class DurablePrpControlPlane {
       const committedEvents = [...state.committedEvents];
       let evicted: DurableRecoveryCommittedEvent | undefined;
       if (committedEvents.length >= maxCommittedEventWindow) {
-        const currentEviction = evictionCandidate(state);
+        const currentEviction = evictionCandidate(state, this.#evictionContext(state.identity));
         if (currentEviction < 0) return null;
         evicted = committedEvents.splice(currentEviction, 1)[0];
       }
@@ -6293,19 +6625,18 @@ export class DurablePrpControlPlane {
         const call = liveCall;
         const commandId = liveCommandId;
         const recordFailure = (stage: "persist_result" | "dispatch", error: unknown) => {
-          this.#semanticResultPersistenceFailed = true;
+          if (this.#semanticCallbacksRetired || this.#identity !== identity) return;
           // Keep diagnostics bounded and content-free. Exception messages can
           // contain tool bodies or credentials; retain only known error codes.
           const storageCode = error && typeof error === "object" && "code" in error ? error.code : null;
           const code = error instanceof CommandJournalLimitError ? error.code
             : typeof storageCode === "string" && ["ENOSPC", "EDQUOT", "EACCES", "EPERM", "EIO", "EROFS"].includes(storageCode)
               ? storageCode : stage === "dispatch" ? "dispatcher_rejected" : "result_persistence_failed";
-          this.#semanticResultFailures.push({ callId: call.callId, operationId: call.operationId, stage, code });
-          this.#semanticResultFailures = this.#semanticResultFailures.slice(-20);
+          this.#recordSemanticFailure(identity.runId, call, stage, code, sourceSeq);
           this.disconnectActiveRunner();
         };
         const queueResult = (result: unknown, isError: boolean): void => {
-          if (this.#semanticCallbacksRetired) return;
+          if (this.#semanticCallbacksRetired || this.#identity !== identity) return;
           try {
             // Retain the full input once in its canonical event. Copying a
             // large write into its result command can exceed the wire bound
@@ -6319,6 +6650,7 @@ export class DurablePrpControlPlane {
             );
             // Its journaled result settles it; recovery never asks again.
             this.#liveDispatchedSemanticCalls.delete(commandId);
+            this.#unresolvedSemanticFailures.delete(expiredSemanticCallKey(call.callId, call.operationId));
           } catch (error) {
             // A result that cannot fit the bounded durable journal cannot be
             // acknowledged as a usable tool response. Force a reconnect so
@@ -6347,7 +6679,9 @@ export class DurablePrpControlPlane {
             // rolled back. Do not fabricate a final failure or retry the write.
             recordFailure("dispatch", error);
           })
-          .finally(() => this.#pendingSemanticCalls.delete(commandId));
+          .finally(() => {
+            if (this.#identity === identity) this.#pendingSemanticCalls.delete(commandId);
+          });
       }
       this.#sendJson(connection,
         this.#controlEnvelope(
@@ -6389,6 +6723,8 @@ const runnerExplicitProviderEnvironmentKeys = [
   ...CLAUDE_ROUTING_ENV_KEYS,
   "PAPERCLIP_AI_PROVIDER_KEY",
   "PAPERCLIP_AI_PROVIDER_URL",
+  "PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW",
+  "PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT",
   "PAPERCLIP_AGENT_KEY_ID",
   "PAPERCLIP_AGENT_PUBLIC_KEY",
   "PAPERCLIP_AGENT_PRIVATE_KEY",
@@ -6417,10 +6753,20 @@ const runnerExplicitProviderEnvironmentKeys = [
   "AWS_CONTAINER_CREDENTIALS_FULL_URI",
   "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
   "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+  "AZURE_FOUNDRY_BEARER_TOKEN",
+  "AZURE_FOUNDRY_AUTH_MODE",
+  "AZURE_FOUNDRY_TOKEN_REFRESH_URL",
+  "AZURE_FOUNDRY_TOKEN_REFRESH_BEARER",
+  "AZURE_FOUNDRY_TOKEN_EXPIRES_AT_UNIX",
+  "PAPERCLIP_FOUNDRY_MCP_URL",
+  "PAPERCLIP_FOUNDRY_MCP_BEARER_TOKEN",
+  "PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT",
   "PAPERCLIP_OPENCODE_PERMISSION_MODE",
   "PAPERCLIP_OPENCODE_RUNTIME_DIR",
   "PAPERCLIP_RUNNER_HARNESS_STATE_DIR",
   "PAPERCLIP_OPENCODE_PERFORMANCE_DIAGNOSTICS",
+  "PAPERCLIP_AI_PROXY_BASE_URL",
+  "PAPERCLIP_AI_PROXY_TOKEN",
   "PAPERCLIP_OPENROUTER_PROXY_URL",
   "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
   "PAPERCLIP_CURSOR_CLOUD_CONFIG_PATH",

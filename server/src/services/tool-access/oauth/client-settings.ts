@@ -1,5 +1,5 @@
 import type { ActorInfo } from "../types.js";
-import { oauthConfig, isSmokeLabOAuthFixture } from "./metadata.js";
+import { oauthConfig } from "./metadata.js";
 import { connectionMethodForConnection } from "../connection-methods.js";
 import { stableHash } from "../../tool-catalog-hash.js";
 import { ASANA_CONNECTOR_SCOPES, BUFFER_CONNECTOR_SCOPES, DREAMDATA_CONNECTOR_SCOPES, LINKEDIN_CONNECTOR_SCOPES, isAsanaConnectorProfileId, isBufferConnectorProfileId, isDreamdataConnectorProfileId, isLinkedInConnectorProfileId, type AsanaConnectorProfileId, type BufferConnectorProfileId, type DreamdataConnectorProfileId, type LinkedInConnectorProfileId } from "@paperclipai/shared";
@@ -97,14 +97,6 @@ export function configuredOAuthClientForConnection(
   provider: string,
   tokenUrl: string | null | undefined,
 ) {
-  if (isSmokeLabOAuthFixture(connection) && provider === "smoke_lab") {
-    return {
-      clientIdEnv: "SMOKE_LAB_FIXED_CLIENT_ID",
-      clientSecretEnv: "SMOKE_LAB_FIXED_CLIENT_SECRET",
-      clientId: "paperclip-smoke-lab",
-      clientSecret: null,
-    };
-  }
   const configured = oauthClientConfig(provider);
   return instanceClientTokenUrlAllowed(connection, provider, tokenUrl)
     ? configured

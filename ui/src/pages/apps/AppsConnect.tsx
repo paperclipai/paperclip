@@ -14,12 +14,26 @@ import { toolConnectionsQuery } from "@/lib/tools-queries";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { ConnectionSetupFlow } from "@/features/connections/ConnectionSetupFlow";
-import { aiProviderSetupPreset, type ToolConnectionCredentialSource } from "@paperclipai/shared";
+import { aiProviderSetupPreset, getConnectableAppDefinition, normalizeCatalogAppSlug, type ToolConnectionCredentialSource } from "@paperclipai/shared";
+import { useConnectorAvailability } from "@/hooks/useConnectorAvailability";
 import { useCompany } from "@/context/CompanyContext";
 import { Link, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { consumeSkillSourceReturn, skillSourceReturnPath } from "@/lib/skill-source-connect-return";
 
 export { AccessStep, OAuthConnectStateScreen, type OAuthConnectPhase } from "@/features/connections/ConnectionSetupFlow";
+
+export function microsoftTeamsChatConnectHref(
+  source: string | null | undefined,
+  searchParams: URLSearchParams,
+): string | null {
+  if (normalizeCatalogAppSlug(source) !== "microsoft-teams-bot") return null;
+  const params = new URLSearchParams(searchParams);
+  params.delete("source");
+  params.delete("appKey");
+  params.set("provider", "microsoft-teams");
+  if (!params.has("purpose")) params.set("purpose", "chat");
+  return `/apps/chat/connect?${params.toString()}`;
+}
 
 /** Full-page host for the same setup used by inline connection requests. */
 export function AppsConnect({ byoOnly = false, credentialSource = "paperclip_vault" }: {
@@ -38,6 +52,8 @@ export function AppsConnect({ byoOnly = false, credentialSource = "paperclip_vau
   const loginView = useQueryView(login);
   const routedPreset = aiProviderSetupPreset(source);
   const preset = routedPreset?.provider === "google" ? undefined : routedPreset;
+  const requestedDefinition = getConnectableAppDefinition(source ?? "");
+  const connectorAvailability = useConnectorAvailability();
   const pluginProviderRequested = Boolean(source?.startsWith("ai-provider-"));
   const aiReconnectRequested = Boolean(reconnectId && (preset || pluginProviderRequested || ["openai", "anthropic", "xai", "antigravity"].includes(source ?? "")));
   const aiAccounts = useQuery(
@@ -69,14 +85,19 @@ export function AppsConnect({ byoOnly = false, credentialSource = "paperclip_vau
   }, [hasSavedComposio, toolkit, navigate]);
   const legacyCopilotLink = source === "github" && searchParams.get("method") === "copilot-token";
   const legacyAntigravityLink = source === "google" || source === "google-ai";
+  const teamsChatConnectHref = microsoftTeamsChatConnectHref(source, searchParams);
   useEffect(() => {
+    if (teamsChatConnectHref) {
+      navigate(teamsChatConnectHref, { replace: true });
+      return;
+    }
     if (!legacyCopilotLink && !legacyAntigravityLink) return;
     const params = new URLSearchParams(searchParams);
     params.delete("appKey");
     params.set("source", legacyCopilotLink ? "github-copilot" : "antigravity");
     navigate(`/apps/connect?${params.toString()}`, { replace: true });
-  }, [legacyCopilotLink, legacyAntigravityLink, searchParams, navigate]);
-  if (legacyCopilotLink || legacyAntigravityLink) return null;
+  }, [legacyCopilotLink, legacyAntigravityLink, teamsChatConnectHref, searchParams, navigate]);
+  if (legacyCopilotLink || legacyAntigravityLink || teamsChatConnectHref) return null;
   if (reuseComposio && selectedCompanyId && (saved.isPending || savedView.kind === "reconnecting" || hasSavedComposio)) return <p role="status" className="text-sm text-muted-foreground">Checking saved Composio accounts…</p>;
   if (reuseComposio && savedView.kind === "error") return <div className="space-y-3">
     <QueryErrorState error={saved.error} action="load your Composio accounts" onRetry={savedView.retry} retrying={savedView.isFetching} />
@@ -105,6 +126,16 @@ export function AppsConnect({ byoOnly = false, credentialSource = "paperclip_vau
       <p role="alert">{pluginProvider?.reason || "This AI provider plugin is currently unavailable."}</p>
       <Button asChild variant="ghost"><Link to="/apps">Back to Connectors</Link></Button>
     </div>;
+  }
+  if (!aiReconnect && requestedDefinition?.experimentalFeatureKey) {
+    if (!connectorAvailability.loaded) return <p role="status" className="p-6 text-sm text-muted-foreground">Loading connection settings…</p>;
+    if (connectorAvailability.failed) return <p role="alert" className="p-6 text-destructive text-sm">Could not load connector availability. Refresh to try again.</p>;
+    if (!connectorAvailability.enabled(requestedDefinition)) {
+      return <div className="space-y-3 p-6">
+        <p role="status" className="text-sm text-muted-foreground">{requestedDefinition.name} is not available on this instance.</p>
+        <Button asChild variant="ghost"><Link to="/apps">Back to Connectors</Link></Button>
+      </div>;
+    }
   }
   if (selectedCompanyId && (preset || pluginProvider || aiReconnect?.routing)) return (
     <AiProviderSetup

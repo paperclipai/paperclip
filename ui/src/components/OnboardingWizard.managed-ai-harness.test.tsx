@@ -59,7 +59,8 @@ vi.mock("../api/instanceSettings", () => ({
   },
 }));
 
-vi.mock("../api/companies-query", () => ({
+vi.mock("../api/companies-query", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/companies-query")>()),
   useCompanyListQuery: () => ({
     isSuccess: true,
     isFetching: false,
@@ -743,5 +744,238 @@ describe("OnboardingWizard managed AI harness", () => {
     expect(mockAgentsCreate).not.toHaveBeenCalled();
     expect(mockAgentsHire.mock.calls[0]?.[1]).not.toHaveProperty("setupAgentId");
     expect(findButton("Get started")).toBeDefined();
+  });
+
+  it("does not auto-assign starter inference when the company already has an existing agent", async () => {
+    mockAgentsList.mockResolvedValue([
+      {
+        id: "agent-existing-1",
+        companyId: "company-1",
+        name: "FirstAgent",
+        status: "idle",
+        pauseReason: null,
+      },
+    ]);
+    mockAiConnectionsList.mockResolvedValue({
+      currentUserId: "user-1",
+      canManageConnections: true,
+      connections: [
+        {
+          id: "conn-managed-1",
+          grantId: "grant-managed-1",
+          companyId: "company-1",
+          name: "Managed AI",
+          provider: "openai",
+          method: "api_key",
+          ownership: "shared",
+          isDefault: false,
+          status: "connected",
+          routing: { kind: "plugin", pluginKey: "acme.managed-ai", protocol: "chat", auth: "bearer", models: [] },
+        },
+      ],
+      pluginProviders: [
+        {
+          pluginKey: "acme.managed-ai",
+          slug: "managed-ai",
+          name: "Managed AI",
+          description: "Managed AI models",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+          managedHarness: {
+            baseHarness: "opencode_local",
+            label: "Managed AI",
+            hideFromPlugins: false,
+            hideModelSelector: true,
+            autoEnable: true,
+            hideFromProviderPicker: true,
+            onboardingAutoAssign: true,
+          },
+          managedConnection: {
+            connectionId: "conn-managed-1",
+            grantId: "grant-managed-1",
+            provider: "openai",
+            method: "api_key",
+          },
+          available: true,
+          defaultModel: "default",
+          models: [{ id: "default", label: "Managed Default" }],
+        },
+      ],
+    });
+
+    mountWizard();
+    await flushQueries();
+
+    const nameInput = document.querySelector<HTMLInputElement>("#onboarding-agent-name");
+    expect(nameInput).toBeTruthy();
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(nameInput, "SecondAgent");
+      nameInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flushQueries();
+
+    const nextButton = findButton("Continue") ?? findButton("Next");
+    expect(nextButton).toBeDefined();
+    await act(async () => {
+      nextButton!.click();
+    });
+    await flushQueries();
+
+    // Must land on Step 2 (Connect a model) instead of hiring on starter inference.
+    expect(mockAgentsHire).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain("Claude");
+    expect(document.body.textContent).not.toContain("Managed AI");
+  });
+
+  it("does not auto-assign starter inference while the company agents check is pending or fails", async () => {
+    let resolveAgents!: (value: unknown[]) => void;
+    mockAgentsList.mockImplementationOnce(
+      () =>
+        new Promise<unknown[]>((resolve) => {
+          resolveAgents = resolve;
+        }),
+    );
+    mockAiConnectionsList.mockResolvedValue({
+      currentUserId: "user-1",
+      canManageConnections: true,
+      connections: [
+        {
+          id: "conn-managed-1",
+          grantId: "grant-managed-1",
+          companyId: "company-1",
+          name: "Managed AI",
+          provider: "openai",
+          method: "api_key",
+          ownership: "shared",
+          isDefault: false,
+          status: "connected",
+          routing: { kind: "plugin", pluginKey: "acme.managed-ai", protocol: "chat", auth: "bearer", models: [] },
+        },
+      ],
+      pluginProviders: [
+        {
+          pluginKey: "acme.managed-ai",
+          slug: "managed-ai",
+          name: "Managed AI",
+          description: "Managed AI models",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+          managedHarness: {
+            baseHarness: "opencode_local",
+            label: "Managed AI",
+            hideFromPlugins: false,
+            hideModelSelector: true,
+            autoEnable: true,
+            hideFromProviderPicker: true,
+            onboardingAutoAssign: true,
+          },
+          managedConnection: {
+            connectionId: "conn-managed-1",
+            grantId: "grant-managed-1",
+            provider: "openai",
+            method: "api_key",
+          },
+          available: true,
+          defaultModel: "default",
+          models: [{ id: "default", label: "Managed Default" }],
+        },
+      ],
+    });
+
+    mountWizard();
+    await flushQueries();
+
+    const nameInput = document.querySelector<HTMLInputElement>("#onboarding-agent-name");
+    expect(nameInput).toBeTruthy();
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(nameInput, "EarlySecondAgent");
+      nameInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flushQueries();
+
+    // Click Next while agentsApi.list is still pending: must NOT immediately hire on starter inference.
+    const nextButton = findButton("Continue") ?? findButton("Next");
+    expect(nextButton).toBeDefined();
+    await act(async () => {
+      nextButton!.click();
+    });
+    expect(mockAgentsHire).not.toHaveBeenCalled();
+
+    // Resolve roster with an existing agent -> must proceed to manual Step 4 (Connect a model).
+    resolveAgents([
+      {
+        id: "agent-existing-1",
+        companyId: "company-1",
+        name: "FirstAgent",
+        status: "idle",
+        pauseReason: null,
+      },
+    ]);
+    await flushQueries();
+    await flushQueries();
+
+    expect(mockAgentsHire).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain("Claude");
+  });
+
+  it("falls back to manual Connect a model when loading company agents fails", async () => {
+    mockAgentsList.mockRejectedValue(new Error("Roster temporarily unavailable"));
+    mockAiConnectionsList.mockResolvedValue({
+      currentUserId: "user-1",
+      canManageConnections: true,
+      connections: [],
+      pluginProviders: [
+        {
+          pluginKey: "acme.managed-ai",
+          slug: "managed-ai",
+          name: "Managed AI",
+          description: "Managed AI models",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+          managedHarness: {
+            baseHarness: "opencode_local",
+            label: "Managed AI",
+            hideFromPlugins: false,
+            hideModelSelector: true,
+            autoEnable: true,
+            hideFromProviderPicker: true,
+            onboardingAutoAssign: true,
+          },
+          managedConnection: {
+            connectionId: "conn-managed-1",
+            grantId: "grant-managed-1",
+            provider: "openai",
+            method: "api_key",
+          },
+          available: true,
+          defaultModel: "default",
+          models: [{ id: "default", label: "Managed Default" }],
+        },
+      ],
+    });
+
+    mountWizard();
+    await flushQueries();
+
+    const nameInput = document.querySelector<HTMLInputElement>("#onboarding-agent-name");
+    expect(nameInput).toBeTruthy();
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(nameInput, "FallbackAgent");
+      nameInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flushQueries();
+
+    const nextButton = findButton("Continue") ?? findButton("Next");
+    expect(nextButton).toBeDefined();
+    await act(async () => {
+      nextButton!.click();
+    });
+    await flushQueries();
+
+    expect(mockAgentsHire).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain("Claude");
   });
 });

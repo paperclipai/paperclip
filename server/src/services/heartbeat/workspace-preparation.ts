@@ -600,7 +600,14 @@ async function prepareHeartbeatWorkspaceLocked(
       if (controllerOnly) {
         // This is private controller storage, never a provider filesystem.
         // External providers receive workspace.access=none and cwd=null.
-        const cwd = path.resolve(resolvePaperclipInstanceRoot(), "runtime", "paperclip-runner", providerApiPlacement ? "cursor-cloud-controllers" : (persistedNativeExecutionInput?.provider.kind ?? mergedConfig.provider) === "muse" ? "muse-controllers" : "dot-controllers", agent.companyId, ...(providerApiPlacement ? [agent.id, issueId ?? run.id] : [run.id]));
+        const controllerDir = providerApiPlacement?.provider === "azure_foundry"
+          ? "azure-foundry-controllers"
+          : providerApiPlacement
+            ? "cursor-cloud-controllers"
+            : (persistedNativeExecutionInput?.provider.kind ?? mergedConfig.provider) === "muse"
+              ? "muse-controllers"
+              : "dot-controllers";
+        const cwd = path.resolve(resolvePaperclipInstanceRoot(), "runtime", "paperclip-runner", controllerDir, agent.companyId, ...(providerApiPlacement ? [agent.id, issueId ?? run.id] : [run.id]));
         await fs.mkdir(cwd, { recursive: true, mode: 0o700 });
         return { cwd, source: "agent_home" as const, projectId: null, workspaceId: null, repoUrl: null, repoRef: null,
           workspaceHints: [], warnings: [], baseCwdFallback: false, materializationFailures: [], additionalWorkspaces: [], referencedProjectFailures: [] };
@@ -866,6 +873,7 @@ async function prepareHeartbeatWorkspaceLocked(
     issueId: issueId ?? null,
     heartbeatRunId: run.id,
     agentId: agent.id,
+    actingUserId: responsibleUserId ?? null,
     persistedExecutionWorkspace,
     ...(priorVerificationLease && persistedExecutionWorkspace && persistedExecutionWorkspace.id !== refusedWorkspaceId
       ? { replacementWorkspaceCreation: persistedExecutionWorkspace.id } : {}),
@@ -963,7 +971,7 @@ async function prepareHeartbeatWorkspaceLocked(
       if (workspaceAcquisition) await releaseVerificationLease(workspaceAcquisition.lease.id);
       throw new RetryWorkspaceRefused();
     }
-    await recordVerifiedRetryWorkspace(db, run, issueId!, retryCandidate);
+    await recordVerifiedRetryWorkspace(db, run, issueId!, retryCandidate, context);
     if (workspaceAcquisition && selectedEnvironmentForConfig) {
       const providerLeaseId = workspaceAcquisition.lease.providerLeaseId;
       const placement = await envOrchestrator.confirmWorkspaceTaskPlacement(workspaceAcquisition, {

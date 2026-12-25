@@ -50,6 +50,8 @@ import {
   RotateCw,
   Square,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   CircleHelp,
   Loader2,
@@ -104,17 +106,31 @@ export interface CommentReassignment {
   assigneeUserId: string | null;
 }
 
+export interface TaskChatComposerPendingItem {
+  id: string;
+  label: string;
+  /** Distinguishing excerpt rendered ahead of the shared label when batch items collide. */
+  detail?: string;
+  active: boolean;
+}
+
 export interface TaskChatComposerTakeover {
   /** The composer owns the deep link while the mobile timeline omits its duplicate. */
   anchoredInteractionId?: string;
   id: string;
   label: string;
   pendingCount: number;
+  /** 0-based index of the active item in the pending batch, when applicable. */
+  pendingIndex?: number;
+  /** Compact queue items for jumping directly between pending approvals. */
+  pendingItems?: TaskChatComposerPendingItem[];
   content: ReactNode;
   /** Hides the takeover without resolving it; the pending indicator can reopen it. */
   onDismiss: () => void;
   onSkip: () => Promise<void> | void;
+  onShowPrevious?: () => void;
   onShowNext?: () => void;
+  onSelectPending?: (id: string) => void;
   /** Places Skip inside a structured question form's action row. */
   inlineSkip?: boolean;
   hideLabel?: boolean;
@@ -391,6 +407,7 @@ function ComposerEditor({ draft, value, companyId, assigneeAgentId, prewarmEnabl
   useAgentPrewarm({
     agentId: assigneeAgentId,
     companyId,
+    issueId: props.currentIssueId ?? null,
     mentionedSkillKeys,
     source: "composer",
     enabled: prewarmEnabled,
@@ -478,7 +495,17 @@ export function TaskChatComposer({
   const [localRunSettings, setLocalRunSettings] = useState<ComposerRunSettings | null>(null);
   const runSettings = creation ? creation.runSettings : localRunSettings;
   const setRunSettings = creation ? creation.onRunSettingsChange : setLocalRunSettings;
-  useEffect(() => setLocalRunSettings(null), [draftKey, currentAssigneeValue]);
+  const previousRunSettingsScope = useRef({ draftKey, currentAssigneeValue });
+  useEffect(() => {
+    if (
+      previousRunSettingsScope.current.draftKey === draftKey
+      && previousRunSettingsScope.current.currentAssigneeValue === currentAssigneeValue
+    ) {
+      return;
+    }
+    previousRunSettingsScope.current = { draftKey, currentAssigneeValue };
+    setLocalRunSettings(null);
+  }, [draftKey, currentAssigneeValue]);
   const [actionError, setActionError] = useState<string | null>(null);
   const attachmentDescriptionId = useId();
   const [attachments, setAttachmentState] = useState<ComposerAttachment[]>(
@@ -1479,7 +1506,7 @@ export function TaskChatComposer({
             scrubbedCompact && "cursor-pointer hover:border-foreground/25",
             onWelcomeChoicesRevealed && (revealChoices ? "tc-onboarding-choices" : "invisible"),
             mobile ? "flex flex-col overflow-hidden" : "overflow-y-auto scrollbar-auto-hide",
-            mobile ? "max-h-(--tc-mobile-interaction-card-max-h) overscroll-y-contain" : "max-h-(--tc-interaction-card-max-h)",
+            mobile ? "max-h-(--tc-mobile-interaction-card-max-h) overscroll-y-contain" : "max-h-(--tc-interaction-card-max-h) overscroll-y-contain",
           )}
           ref={takeoverElement}
           inert={Boolean(onWelcomeChoicesRevealed) && !revealChoices}
@@ -1514,6 +1541,13 @@ export function TaskChatComposer({
                   <strong className="block truncate text-sm font-medium text-foreground">
                     {takeover.label}
                   </strong>
+                ) : takeover.pendingCount > 1 && typeof takeover.pendingIndex === "number" && takeover.pendingIndex >= 0 ? (
+                  <span
+                    className="block truncate text-xs font-medium tabular-nums text-muted-foreground"
+                    data-testid="task-chat-composer-takeover-progress"
+                  >
+                    {takeover.pendingIndex + 1} of {takeover.pendingCount}
+                  </span>
                 ) : null
               ) : null}
               <div
@@ -1524,9 +1558,43 @@ export function TaskChatComposer({
             </div>
             <div className="ml-auto flex shrink-0 items-center gap-1" onClick={scrubbedCompact ? (event) => event.stopPropagation() : undefined}>
               {takeover.pendingCount > 1 && !mobileSummary ? (
-                <Button type="button" size="sm" variant="ghost" className="h-7 px-2" onClick={takeover.onShowNext}>
-                  {takeover.pendingCount} pending
-                </Button>
+                <div className="flex shrink-0 items-center gap-0.5" data-testid="task-chat-composer-takeover-batch-nav">
+                  {(!takeover.hideLabel || takeoverCompact) && typeof takeover.pendingIndex === "number" && takeover.pendingIndex >= 0 ? (
+                    <span
+                      className="px-1 text-xs font-medium tabular-nums text-muted-foreground"
+                      data-testid="task-chat-composer-takeover-progress"
+                    >
+                      {takeover.pendingIndex + 1} of {takeover.pendingCount}
+                    </span>
+                  ) : null}
+                  {takeover.onShowPrevious ? (
+                    <Button
+                      type="button"
+                      size="icon-xs"
+                      variant="ghost"
+                      className="text-muted-foreground hover:text-foreground"
+                      aria-label="Previous pending input"
+                      onClick={takeover.onShowPrevious}
+                    >
+                      <ChevronLeft aria-hidden />
+                    </Button>
+                  ) : null}
+                  <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground" onClick={takeover.onShowNext}>
+                    {takeover.pendingCount} pending
+                  </Button>
+                  {takeover.onShowNext ? (
+                    <Button
+                      type="button"
+                      size="icon-xs"
+                      variant="ghost"
+                      className="text-muted-foreground hover:text-foreground"
+                      aria-label="Next pending input"
+                      onClick={takeover.onShowNext}
+                    >
+                      <ChevronRight aria-hidden />
+                    </Button>
+                  ) : null}
+                </div>
               ) : null}
               <div ref={setTakeoverControlsSlot} className={cn("flex shrink-0 items-center", takeoverCompact && "hidden")} data-testid="task-chat-composer-takeover-controls-slot" />
               {mobile ? (
@@ -1550,6 +1618,45 @@ export function TaskChatComposer({
               </Button>
             </div>
           </div>
+          {takeover.pendingItems && takeover.pendingItems.length > 1 && !takeoverCompact && !mobileSummary ? (
+            <div
+              role="navigation"
+              aria-label="Pending queue"
+              data-testid="task-chat-composer-pending-queue"
+              className="mb-3 flex shrink-0 items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-auto-hide"
+            >
+              {takeover.pendingItems.map((item, idx) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  title={item.detail ? `${item.detail} (${item.label})` : item.label}
+                  aria-current={item.active ? "step" : undefined}
+                  onClick={() => takeover.onSelectPending?.(item.id)}
+                  className={cn(
+                    "inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-1 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    item.detail ? "max-w-64" : "max-w-44",
+                    item.active
+                      ? "border-border bg-selected font-medium text-foreground"
+                      : "border-transparent bg-muted/60 text-muted-foreground hover:bg-muted hover:text-foreground",
+                  )}
+                >
+                  <span className="shrink-0 tabular-nums opacity-75">{idx + 1}.</span>
+                  {item.detail ? (
+                    <>
+                      <span data-testid="pending-queue-item-detail" className="min-w-0 flex-1 truncate">
+                        {item.detail}
+                      </span>
+                      <span className="max-w-24 shrink-0 truncate opacity-70">
+                        · {item.label}
+                      </span>
+                    </>
+                  ) : (
+                    <span className="truncate">{item.label}</span>
+                  )}
+                </button>
+              ))}
+            </div>
+          ) : null}
           <div ref={takeoverBodyRef} id={takeoverBodyId} className={cn(
             !mobile && takeover.hideLabel && takeover.pendingCount === 1 ? "pr-8" : "pr-1",
             mobile && "min-h-0 overflow-y-auto overscroll-y-contain pb-1",

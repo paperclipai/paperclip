@@ -29,6 +29,7 @@ export function registerTaskDrainExpiryWork(
   const worker = coordinator.register(DELIVERY_QUEUES.taskDrainExpiry, {
     retryMs: 1000,
     runDuringDrain: true,
+    bypassConcurrencyLimit: true,
     run: async () => { readTaskDrain(new Date()); },
     hasPending: async () => false,
     nextRunAt: () => taskDrainState?.expiresAt?.getTime() ?? null,

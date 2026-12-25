@@ -18,8 +18,9 @@ const cloudEvents = vi.hoisted(() => [] as Array<{ event: string; properties: un
 
 vi.mock("../telemetry.js", () => ({
   getTelemetryClient: () => mockTelemetryClient,
-  trackCloudPostHogEvent: (event: string, properties?: unknown, context?: unknown) => {
+  emitServerTelemetryPluginEvent: (event: string, properties?: unknown, context?: unknown) => {
     cloudEvents.push({ event, properties, context });
+    return Promise.resolve("accepted" as const);
   },
 }));
 

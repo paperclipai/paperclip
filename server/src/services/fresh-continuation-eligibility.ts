@@ -143,11 +143,21 @@ export async function runsAwaitingSystemContinuation(db: Db, companyId: string, 
 
 /** Held reconciliation records of a task's latest unfinished run (joined to its task). */
 export function heldExecutionWhere(options: { includeActive?: boolean } = {}) {
+  const noNewerRunFor = (issueMatch: SQL) => sql`not exists (select 1 from ${heartbeatRuns} newer
+    where newer.company_id = source.company_id and newer.id <> source.id
+      and ${issueMatch}
+      and not ${endedBeforeStartingWorkSql("newer")}
+      and (newer.status in ('queued', 'running', 'scheduled_retry') or (newer.created_at, newer.id) > (source.created_at, source.id)))`;
   return and(
       inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]),
       sql`${issueRecoveryActions.evidence}->'executionReconciliation' is null`,
       sql`${issueRecoveryActions.evidence}->'freshContinuation' is null`,
       sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId') is not null`,
+      // Explicit predicate matching issue_recovery_actions_held_fresh_continuation_idx
+      // so PostgreSQL always proves partial-index eligibility before joining issues.
+      sql`(${issueRecoveryActions.status} in ('active', 'escalated')
+        or ${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'
+        or ${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence'))`,
       or(
         sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
         and(sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
@@ -161,15 +171,16 @@ export function heldExecutionWhere(options: { includeActive?: boolean } = {}) {
       isNull(issueRecoveryActions.ownerUserId),
       sql`${issues.status} not in ('done', 'cancelled')`,
       sql`${issues.assigneeAgentId} is not null`,
-      // Only the task's latest run, unfinished and still its assignee's: other
+      // Only the task's latest run, unfinished and still its assignee's: split
+      // the cross-column OR into separate NOT EXISTS arms so each hits its own
+      // (company_id, issue_id / native_issue_id / context_snapshot->>'issueId') index.
       sql`exists (select 1 from ${heartbeatRuns} source where source.company_id = ${issueRecoveryActions.companyId}
         and source.id = ${sourceRunKey(heldRunIdSql())}
         and source.status in ('failed', 'timed_out', 'interrupted', 'cancelled') and source.finished_at is not null
         and source.agent_id = ${issues.assigneeAgentId}
-        and not exists (select 1 from ${heartbeatRuns} newer where newer.company_id = source.company_id and newer.id <> source.id
-          and (newer.native_issue_id = ${issues.id} or newer.issue_id = ${issues.id} or newer.context_snapshot->>'issueId' = ${issues.id}::text)
-          and not ${endedBeforeStartingWorkSql("newer")}
-          and (newer.status in ('queued', 'running', 'scheduled_retry') or (newer.created_at, newer.id) > (source.created_at, source.id))))`,
+        and ${noNewerRunFor(sql`newer.native_issue_id = ${issues.id}`)}
+        and ${noNewerRunFor(sql`newer.issue_id = ${issues.id}`)}
+        and ${noNewerRunFor(sql`newer.context_snapshot->>'issueId' = ${issues.id}::text`)})`,
   )!;
 }
 
