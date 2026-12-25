@@ -235,9 +235,9 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
   const {
     agentsQuery,
     orgTreeQuery,
+    environmentsQuery,
     builtInAgentsEnabled,
     builtInAgents,
-    environmentsEnabled,
     environments,
     environmentCapabilities,
     instanceDefaultEnvironmentId,
@@ -261,7 +261,15 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
   const rosterFilters = useAgentRosterFilters(selectedCompanyId, agents);
   const agentsView = useQueryView(agentsQuery);
   const orgTreeView = useQueryView(orgTreeQuery);
-  useAgentsPageReadiness({ selectedCompanyId, requestedTab, effectiveView, agentsView, orgTreeView });
+  const environmentsView = useQueryView(environmentsQuery);
+  useAgentsPageReadiness({
+    selectedCompanyId,
+    requestedTab,
+    effectiveView,
+    agentsView,
+    orgTreeView,
+    environmentsView,
+  });
 
   // Map agentId -> first live run + live run count
   const liveRunByAgent = useMemo(() => {
@@ -322,9 +330,16 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
     return <EmptyState icon={Bot} message="Select an organization to view agents." />;
   }
 
+  const environmentsLoading = environments === undefined && environmentsQuery.isLoading;
   // Keep a loaded list on screen through a failed refetch; only a real
   // failure, or an outage before the first load, replaces the page.
-  if (isLoading || agentsView.kind === "reconnecting") {
+  // Also wait for initial environments so single-env and multi-env rows paint
+  // with their final height instead of collapsing or expanding after reveal.
+  if (
+    isLoading ||
+    agentsView.kind === "reconnecting" ||
+    (agentsView.kind !== "error" && environmentsLoading)
+  ) {
     return <PageSkeleton variant="list" />;
   }
   if (agentsView.kind === "error") {
@@ -339,8 +354,8 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
     );
   }
 
-  const environmentDataLoading = environmentsEnabled && environments === undefined;
-  const showEnvironmentColumn = environmentsEnabled && (environments === undefined || environments.length > 1);
+  const environmentDataLoading = environments === undefined;
+  const showEnvironmentColumn = (environments?.length ?? 0) > 1;
   const resolveRenderedEnvironment = (agentId: string) => (
     environmentDataLoading
       ? loadingEnvironmentDescriptor

@@ -426,3 +426,124 @@ export function formatRemoteRunnerRecoveryLabel(diagnostic: RemoteRunnerRecovery
     `${diagnostic.runnerRecoverableFailure ? `:${diagnostic.runnerRecoverableFailure}` : ""}`
   );
 }
+
+export type PluginRunnerExitedStateRead = "read" | "not_retained" | "not_state" | "identity_mismatch" | "read_failed";
+
+export interface StoppedPluginTaskStatusSummary {
+  phase: string;
+  exitCode?: number;
+  sessionStateAvailable?: boolean;
+}
+
+export function formatStoppedPluginTaskStatus(
+  status: StoppedPluginTaskStatusSummary,
+  durableState: PluginRunnerExitedStateRead,
+): string {
+  return [
+    "== plugin task status",
+    `phase=${status.phase}`,
+    `exitCode=${status.exitCode ?? "unreported"}`,
+    `sessionStateAvailable=${status.sessionStateAvailable ?? "unreported"}`,
+    `durableState=${durableState}`,
+  ].join("\n");
+}
+
+export const DEFAULT_STOPPED_PLUGIN_TASK_DIAGNOSTIC_TIMEOUT_MS = 1_500;
+
+export async function readStoppedPluginTaskDiagnostics(input: {
+  status: StoppedPluginTaskStatusSummary;
+  readState: () => Promise<unknown>;
+  parseStateResult: (raw: unknown) => { kind: "state"; state: Record<string, unknown> } | { kind: string } | null;
+  matchesIdentity: (state: Record<string, unknown>) => boolean;
+  redact: (text: string) => string;
+  timeoutMs?: number;
+}): Promise<{
+  durableState: PluginRunnerExitedStateRead;
+  readStateRecord?: Record<string, unknown>;
+  exitedDiagnostics: Partial<RemoteRunnerRecoveryDiagnostic>;
+}> {
+  const cleanCompletedExit =
+    input.status.phase === "completed" &&
+    (input.status.exitCode === undefined || input.status.exitCode === 0);
+  if (input.status.sessionStateAvailable !== true && cleanCompletedExit) {
+    return { durableState: "not_retained", exitedDiagnostics: {} };
+  }
+  const timeoutMs = input.timeoutMs ?? DEFAULT_STOPPED_PLUGIN_TASK_DIAGNOSTIC_TIMEOUT_MS;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const raw = await (timeoutMs > 0
+      ? Promise.race([
+          input.readState(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("read_state_timeout")), timeoutMs);
+            timer.unref?.();
+          }),
+        ])
+      : input.readState());
+    const parsed = input.parseStateResult(raw);
+    if (!parsed || parsed.kind !== "state") {
+      return {
+        durableState: input.status.sessionStateAvailable === true ? "not_state" : "not_retained",
+        exitedDiagnostics: {},
+      };
+    }
+    const stateRecord = (parsed as { kind: "state"; state: Record<string, unknown> }).state;
+    if (!input.matchesIdentity(stateRecord)) {
+      return { durableState: "identity_mismatch", exitedDiagnostics: {} };
+    }
+    return {
+      durableState: "read",
+      readStateRecord: stateRecord,
+      exitedDiagnostics: {
+        ...describeExitedRemoteRunner(stateRecord),
+        ...describeExitedRemoteRunnerReason(stateRecord, input.redact),
+      },
+    };
+  } catch {
+    return {
+      durableState: input.status.sessionStateAvailable === true ? "read_failed" : "not_retained",
+      exitedDiagnostics: {},
+    };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export function formatStoppedPluginTaskCompletionDiagnostic(input: {
+  status: StoppedPluginTaskStatusSummary;
+  exitedDiagnostics: Partial<RemoteRunnerRecoveryDiagnostic>;
+  durableState: PluginRunnerExitedStateRead;
+  redact: (text: string) => string;
+}): string {
+  const parts = [
+    `plugin task phase=${input.status.phase}`,
+    `exitCode=${typeof input.status.exitCode === "number" ? String(input.status.exitCode) : "unreported"}`,
+    `sessionStateAvailable=${typeof input.status.sessionStateAvailable === "boolean" ? String(input.status.sessionStateAvailable) : "unknown"}`,
+  ];
+  if (input.durableState !== "not_retained" && input.durableState !== "read") {
+    parts.push(`durableState=${input.durableState}`);
+  }
+  if (input.exitedDiagnostics.runnerLifecycle) parts.push(`lifecycle=${input.exitedDiagnostics.runnerLifecycle}`);
+  if (input.exitedDiagnostics.runnerRecoverableFailure) parts.push(`recoverableFailure=${input.exitedDiagnostics.runnerRecoverableFailure}`);
+  if (input.exitedDiagnostics.runnerDiagnostics?.length) {
+    parts.push(`diagnostics=${input.exitedDiagnostics.runnerDiagnostics.join(" | ")}`);
+  }
+  return input.redact(parts.join(" ")).slice(-1_000);
+}
+
+export async function readStoppedPluginTaskCompletionDiagnostic(
+  input: Omit<Parameters<typeof readStoppedPluginTaskDiagnostics>[0], "timeoutMs"> & {
+    timeoutMs?: number;
+  },
+): Promise<string> {
+  const { durableState, exitedDiagnostics } = await readStoppedPluginTaskDiagnostics({
+    ...input,
+    timeoutMs: input.timeoutMs ?? 1_500,
+  });
+  return formatStoppedPluginTaskCompletionDiagnostic({
+    status: input.status,
+    exitedDiagnostics,
+    durableState,
+    redact: input.redact,
+  });
+}

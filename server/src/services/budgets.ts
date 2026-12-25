@@ -3,7 +3,6 @@ import { notifyMuseContactVerification } from "../modules/external-agents/index.
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { notifyApprovalWork } from "./approval-work-notifications.js";
 import { notifyAttentionRetentionWork, notifyCompanyRetentionWork } from "./retention-work-notifications.js";
@@ -26,6 +25,8 @@ import {
   heartbeatRuns,
   issues,
   projects,
+  teamMembers,
+  teams,
 } from "@paperclipai/db";
 import type {
   BudgetIncident,
@@ -45,7 +46,7 @@ import type {
 import { HttpError, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { withAccountingReadSnapshot, withAccountingTransaction, withOperationAccountingTransaction } from "./accounting-transaction.js";
-import { logActivity, type LogActivityInput, type ActivityPublication } from "./activity-log.js";
+import { logActivity, publishActivity, type LogActivityInput, type ActivityPublication } from "./activity-log.js";
 import { budgetWindow, computeObservedSpend, computeObservedSpends, rollingWindowDurationMs, type ObservedSpend } from "./budget-exposure.js";
 import { ensureCostSpendReadCacheHooks } from "./cost-spend-read-cache.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
@@ -108,11 +109,19 @@ type OverviewScopeProject = {
   pausedAt: string | null;
 };
 
+type OverviewScopeTeam = {
+  companyId: string;
+  name: string;
+  archivedAt: string | null;
+  hasOpenHardIncident?: boolean;
+};
+
 type OverviewPolicyResultRow = {
   policy: OverviewPolicyPayload;
   company: OverviewScopeCompany | null;
   agent: OverviewScopeAgent | null;
   project: OverviewScopeProject | null;
+  team: OverviewScopeTeam | null;
   ledgerCents: string;
   unpricedEventCount: number;
   liveObservedCents: string;
@@ -152,6 +161,7 @@ type OverviewIncidentResultRow = {
   company: OverviewScopeCompany | null;
   agent: OverviewScopeAgent | null;
   project: OverviewScopeProject | null;
+  team: OverviewScopeTeam | null;
 };
 
 function overviewNumericCentsSql(value: SQL, usd = false) {
@@ -260,6 +270,9 @@ export const projectScopeFields = {
   companyId: projects.companyId, name: projects.name,
   pauseReason: projects.pauseReason, pausedAt: projects.pausedAt,
 };
+export const teamScopeFields = {
+  companyId: teams.companyId, name: teams.name, archivedAt: teams.archivedAt,
+};
 
 function companyScopeRecord(row: Pick<typeof companies.$inferSelect, Exclude<keyof typeof companyScopeFields, "companyId">> & { companyId: string }): ScopeRecord {
   return {
@@ -291,6 +304,19 @@ function projectScopeRecord(row: Pick<typeof projects.$inferSelect, keyof typeof
   };
 }
 
+function teamScopeRecord(
+  row: Pick<typeof teams.$inferSelect, keyof typeof teamScopeFields>,
+  hasOpenHardIncident = false,
+): ScopeRecord {
+  return {
+    companyId: row.companyId,
+    name: row.name,
+    paused: hasOpenHardIncident,
+    pauseReason: hasOpenHardIncident ? "budget" : null,
+    budgetHeld: hasOpenHardIncident,
+  };
+}
+
 async function findScopeRecord(db: Db, scopeType: BudgetScopeType, scopeId: string): Promise<ScopeRecord | undefined> {
   if (scopeType === "company") {
     const [row] = await db.select(companyScopeFields).from(companies).where(eq(companies.id, scopeId));
@@ -299,6 +325,24 @@ async function findScopeRecord(db: Db, scopeType: BudgetScopeType, scopeId: stri
   if (scopeType === "agent") {
     const [row] = await db.select(agentScopeFields).from(agents).where(eq(agents.id, scopeId));
     return row && agentScopeRecord(row);
+  }
+  if (scopeType === "team") {
+    const [row] = await db.select(teamScopeFields).from(teams).where(and(eq(teams.id, scopeId), isNull(teams.archivedAt)));
+    if (!row) return undefined;
+    const [openHard] = await db
+      .select({ id: budgetIncidents.id })
+      .from(budgetIncidents)
+      .where(
+        and(
+          eq(budgetIncidents.companyId, row.companyId),
+          eq(budgetIncidents.scopeType, "team"),
+          eq(budgetIncidents.scopeId, scopeId),
+          eq(budgetIncidents.thresholdType, "hard"),
+          eq(budgetIncidents.status, "open"),
+        ),
+      )
+      .limit(1);
+    return teamScopeRecord(row, Boolean(openHard));
   }
   const [row] = await db.select(projectScopeFields).from(projects).where(eq(projects.id, scopeId));
   return row && projectScopeRecord(row);
@@ -312,6 +356,7 @@ async function resolveScopeRecord(db: Db, scopeType: BudgetScopeType, scopeId: s
 
 function missingBudgetScope(scopeType: BudgetScopeType) {
   if (scopeType === "company") return notFound("Company not found");
+  if (scopeType === "team") return notFound("Team not found");
   return notFound(scopeType === "agent" ? "Agent not found" : "Project not found");
 }
 
@@ -320,27 +365,102 @@ function summaryScopeRecord(companyId: string, scopeType: BudgetScopeType, scope
     if (scope.companyId !== companyId) throw notFound("Budget scope not found");
     return scope;
   }
-  if (scopeType !== "agent" && scopeType !== "project") throw missingBudgetScope(scopeType);
-  return { companyId, name: scopeType === "agent" ? "Deleted agent" : "Deleted project",
-    paused: false, pauseReason: null, budgetHeld: false };
+  if (scopeType !== "agent" && scopeType !== "project" && scopeType !== "team") throw missingBudgetScope(scopeType);
+  return {
+    companyId,
+    name: scopeType === "agent" ? "Deleted agent" : scopeType === "team" ? "Deleted team" : "Deleted project",
+    paused: false,
+    pauseReason: null,
+    budgetHeld: false,
+  };
 }
 
 async function resolveSummaryScopeRecord(db: Db, companyId: string, scopeType: BudgetScopeType, scopeId: string): Promise<ScopeRecord> {
   return summaryScopeRecord(companyId, scopeType, await findScopeRecord(db, scopeType, scopeId));
 }
 
-const joinedScopeFields = { company: companyScopeFields, agent: agentScopeFields, project: projectScopeFields };
+const joinedScopeFields = { company: companyScopeFields, agent: agentScopeFields, project: projectScopeFields, team: teamScopeFields };
 
 function joinedSummaryScope(row: { companyId: string; scopeType: string }, joined: {
   company: Parameters<typeof companyScopeRecord>[0] | null;
   agent: Parameters<typeof agentScopeRecord>[0] | null;
   project: Parameters<typeof projectScopeRecord>[0] | null;
+  team?: (Parameters<typeof teamScopeRecord>[0] & { hasOpenHardIncident?: boolean }) | null;
 }): ScopeRecord {
   const scope = joined.company ? companyScopeRecord(joined.company)
     : joined.agent ? agentScopeRecord(joined.agent)
     : joined.project ? projectScopeRecord(joined.project)
+    : joined.team ? teamScopeRecord(joined.team, Boolean(joined.team.hasOpenHardIncident))
     : undefined;
   return summaryScopeRecord(row.companyId, row.scopeType as BudgetScopeType, scope);
+}
+
+/** Resolve active team IDs that govern an agent and/or project in a company. */
+async function resolveActiveTeamIdsForRun(
+  db: Db,
+  companyId: string,
+  agentId: string | null,
+  projectId: string | null,
+): Promise<string[]> {
+  const teamIds = new Set<string>();
+  const queries: Array<Promise<void>> = [];
+  if (agentId) {
+    queries.push(
+      db
+        .select({ teamId: teamMembers.teamId })
+        .from(teamMembers)
+        .innerJoin(teams, and(eq(teams.id, teamMembers.teamId), eq(teams.companyId, teamMembers.companyId)))
+        .where(
+          and(
+            eq(teamMembers.companyId, companyId),
+            eq(teamMembers.subjectType, "agent"),
+            eq(teamMembers.subjectId, agentId),
+            isNull(teams.archivedAt),
+          ),
+        )
+        .then((rows) => {
+          for (const r of rows) teamIds.add(r.teamId);
+        }),
+    );
+    queries.push(
+      db
+        .select({ ownerTeamId: agents.ownerTeamId })
+        .from(agents)
+        .innerJoin(teams, and(eq(teams.id, agents.ownerTeamId), eq(teams.companyId, agents.companyId)))
+        .where(
+          and(
+            eq(agents.companyId, companyId),
+            eq(agents.id, agentId),
+            isNull(teams.archivedAt),
+          ),
+        )
+        .limit(1)
+        .then((rows) => {
+          if (rows[0]?.ownerTeamId) teamIds.add(rows[0].ownerTeamId);
+        }),
+    );
+  }
+  if (projectId) {
+    queries.push(
+      db
+        .select({ ownerTeamId: projects.ownerTeamId })
+        .from(projects)
+        .innerJoin(teams, and(eq(teams.id, projects.ownerTeamId), eq(teams.companyId, projects.companyId)))
+        .where(
+          and(
+            eq(projects.companyId, companyId),
+            eq(projects.id, projectId),
+            isNull(teams.archivedAt),
+          ),
+        )
+        .limit(1)
+        .then((rows) => {
+          if (rows[0]?.ownerTeamId) teamIds.add(rows[0].ownerTeamId);
+        }),
+    );
+  }
+  if (queries.length > 0) await Promise.all(queries);
+  return [...teamIds];
 }
 
 /** The display name of a budget scope, as budget incidents show it. */
@@ -350,11 +470,17 @@ export async function budgetScopeName(db: Db, scopeType: BudgetScopeType, scopeI
 }
 
 /** Filter in PostgreSQL so one run never loads unrelated agents' policies. */
-export function budgetPoliciesForRun(companyId: string, agentId: string | null, projectId: string | null) {
+export function budgetPoliciesForRun(
+  companyId: string,
+  agentId: string | null,
+  projectId: string | null,
+  teamIds: readonly string[] = [],
+) {
   return or(
     and(eq(budgetPolicies.scopeType, "company"), eq(budgetPolicies.scopeId, companyId)),
     agentId ? and(eq(budgetPolicies.scopeType, "agent"), eq(budgetPolicies.scopeId, agentId)) : undefined,
     projectId ? and(eq(budgetPolicies.scopeType, "project"), eq(budgetPolicies.scopeId, projectId)) : undefined,
+    teamIds.length > 0 ? and(eq(budgetPolicies.scopeType, "team"), inArray(budgetPolicies.scopeId, [...teamIds])) : undefined,
   );
 }
 
@@ -387,22 +513,49 @@ function admissionScopeRecord(db: Db, companyId: string, scope: { scopeType: Bud
 }
 
 async function readAdmissionScopes(db: Db, companyId: string, agentId: string | null, context?: AdmissionContext) {
-  const scopes: Array<{ scopeType: BudgetScopeType; scopeId: string }> = [
-    { scopeType: "company", scopeId: companyId }, ...(agentId ? [{ scopeType: "agent" as const, scopeId: agentId }] : []),
+  const baseScopes: Array<{ scopeType: BudgetScopeType; scopeId: string }> = [
+    { scopeType: "company", scopeId: companyId },
+    ...(agentId ? [{ scopeType: "agent" as const, scopeId: agentId }] : []),
     ...(context?.projectId ? [{ scopeType: "project" as const, scopeId: context.projectId }] : []),
   ];
-  const [records, policies] = await Promise.all([
-    Promise.all(scopes.map(scope => admissionScopeRecord(db, companyId, scope, context?.retainedScopeRows))),
-    db.select().from(budgetPolicies).where(and(eq(budgetPolicies.companyId, companyId),
-      budgetPoliciesForRun(companyId, agentId, context?.projectId ?? null))),
+  const [baseRecords, candidatePolicies] = await Promise.all([
+    Promise.all(baseScopes.map(scope => admissionScopeRecord(db, companyId, scope, context?.retainedScopeRows))),
+    db.select().from(budgetPolicies).where(and(
+      eq(budgetPolicies.companyId, companyId),
+      or(
+        budgetPoliciesForRun(companyId, agentId, context?.projectId ?? null, []),
+        eq(budgetPolicies.scopeType, "team"),
+      ),
+    )),
   ]);
+  const hasTeamPolicies = candidatePolicies.some((policy) => policy.scopeType === "team");
+  let teamIds: string[] = [];
+  let teamRecords: ScopeRecord[] = [];
+  if (hasTeamPolicies) {
+    teamIds = await resolveActiveTeamIdsForRun(db, companyId, agentId, context?.projectId ?? null);
+    if (teamIds.length > 0) {
+      teamRecords = await Promise.all(
+        teamIds.map((teamId) => admissionScopeRecord(db, companyId, { scopeType: "team", scopeId: teamId }, context?.retainedScopeRows)),
+      );
+    }
+  }
+  const teamIdSet = new Set(teamIds);
+  const policies = candidatePolicies.filter(
+    (policy) => policy.scopeType !== "team" || teamIdSet.has(policy.scopeId),
+  );
+  const scopes: Array<{ scopeType: BudgetScopeType; scopeId: string }> = [
+    baseScopes[0]!,
+    ...teamIds.map((teamId) => ({ scopeType: "team" as const, scopeId: teamId })),
+    ...baseScopes.slice(1),
+  ];
+  const records = [baseRecords[0]!, ...teamRecords, ...baseRecords.slice(1)];
   if (records.some(scope => scope.companyId !== companyId)) throw notFound("Budget scope not found");
   return { scopes, records, policies };
 }
 
 function scopePauseBlock(scopeType: BudgetScopeType, scopeId: string, scope: ScopeRecord, hasPolicies: boolean) {
   const cause: InvocationBlockCause = scopeType === "company" && scope.paused ? "company_paused" : "budget_exhausted";
-  if (scopeType !== "agent" && scope.paused && scope.pauseReason !== "budget") {
+  if (scopeType !== "agent" && scopeType !== "team" && scope.paused && scope.pauseReason !== "budget") {
     return { scopeType, scopeId, scopeName: scope.name, cause, reason: `${scopeType === "company" ? "Company" : "Project"} is paused and cannot start new work.` };
   }
   if (scope.paused && scope.pauseReason === "budget" && !hasPolicies) {
@@ -466,6 +619,42 @@ export function loadActiveHardStopBudgetPoliciesForReservation(
           limit 1
         )`,
       ),
+      and(
+        eq(budgetPolicies.scopeType, "team"),
+        sql`exists (
+          select 1 from ${teams} t
+          where t.id = ${budgetPolicies.scopeId}
+            and t.company_id = ${input.companyId}
+            and t.archived_at is null
+            and (
+              exists (
+                select 1 from ${teamMembers} tm
+                where tm.company_id = ${input.companyId}
+                  and tm.team_id = t.id
+                  and tm.subject_type = 'agent'
+                  and tm.subject_id = ${input.agentId}
+              )
+              or exists (
+                select 1 from ${agents} a
+                where a.company_id = ${input.companyId}
+                  and a.id = ${input.agentId}
+                  and a.owner_team_id = t.id
+              )
+              or exists (
+                select 1 from ${budgetReservations} br
+                inner join ${projects} p
+                  on p.id = br.project_id
+                  and p.company_id = ${input.companyId}
+                where br.id = ${input.reservationId}
+                  and br.company_id = ${input.companyId}
+                  and br.run_id = ${input.runId}
+                  and br.agent_id = ${input.agentId}
+                  and br.state = 'held'
+                  and p.owner_team_id = t.id
+              )
+            )
+        )`,
+      ),
     ),
   ));
 }
@@ -479,10 +668,12 @@ export async function recheckAdmittedRunBudgetReadOnly(db: Db, input: {
   admittedRecovery?: boolean;
 }): Promise<string | null> {
   return withBudgetSpan("budget.admission.evaluate", async () => {
-    const policiesQuery = () =>
-      db.select().from(budgetPolicies).where(and(eq(budgetPolicies.companyId, input.companyId),
+    const policiesQuery = async () => {
+      const teamIds = await resolveActiveTeamIdsForRun(db, input.companyId, input.agentId, input.projectId);
+      return db.select().from(budgetPolicies).where(and(eq(budgetPolicies.companyId, input.companyId),
         eq(budgetPolicies.isActive, true), eq(budgetPolicies.hardStopEnabled, true), eq(budgetPolicies.metric, "billed_cents"),
-        sql`${budgetPolicies.amount} > 0`, budgetPoliciesForRun(input.companyId, input.agentId, input.projectId)));
+        sql`${budgetPolicies.amount} > 0`, budgetPoliciesForRun(input.companyId, input.agentId, input.projectId, teamIds)));
+    };
     let reservationAmountCents = input.reservationAmountCents;
     let policies: PolicyRow[];
     if (reservationAmountCents !== undefined) {
@@ -567,6 +758,313 @@ async function markApprovalStatus(
     .where(eq(approvals.id, approvalId));
 }
 
+async function filterAgentsClearOfHardStops(
+  database: Db,
+  companyId: string,
+  agentIds: readonly string[],
+  now: Date,
+): Promise<string[]> {
+  const uniqueAgentIds = [...new Set(agentIds.filter(Boolean))];
+  if (uniqueAgentIds.length === 0) return [];
+
+  const [companyPolicies, agentPolicies, membershipRows, ownedAgentRows] = await Promise.all([
+    database
+      .select()
+      .from(budgetPolicies)
+      .where(
+        and(
+          eq(budgetPolicies.companyId, companyId),
+          eq(budgetPolicies.scopeType, "company"),
+          eq(budgetPolicies.scopeId, companyId),
+          eq(budgetPolicies.isActive, true),
+          eq(budgetPolicies.hardStopEnabled, true),
+        ),
+      ),
+    database
+      .select()
+      .from(budgetPolicies)
+      .where(
+        and(
+          eq(budgetPolicies.companyId, companyId),
+          eq(budgetPolicies.scopeType, "agent"),
+          inArray(budgetPolicies.scopeId, uniqueAgentIds),
+          eq(budgetPolicies.isActive, true),
+          eq(budgetPolicies.hardStopEnabled, true),
+        ),
+      ),
+    database
+      .select({
+        agentId: teamMembers.subjectId,
+        teamId: teamMembers.teamId,
+      })
+      .from(teamMembers)
+      .innerJoin(
+        teams,
+        and(eq(teams.id, teamMembers.teamId), eq(teams.companyId, teamMembers.companyId)),
+      )
+      .where(
+        and(
+          eq(teamMembers.companyId, companyId),
+          eq(teamMembers.subjectType, "agent"),
+          inArray(teamMembers.subjectId, uniqueAgentIds),
+          isNull(teams.archivedAt),
+        ),
+      ),
+    database
+      .select({
+        id: agents.id,
+        ownerTeamId: agents.ownerTeamId,
+      })
+      .from(agents)
+      .innerJoin(
+        teams,
+        and(eq(teams.id, agents.ownerTeamId), eq(teams.companyId, agents.companyId)),
+      )
+      .where(
+        and(
+          eq(agents.companyId, companyId),
+          inArray(agents.id, uniqueAgentIds),
+          isNull(teams.archivedAt),
+        ),
+      ),
+  ]);
+
+  const teamsByAgent = new Map<string, Set<string>>();
+  const allTeamIds = new Set<string>();
+  for (const row of membershipRows) {
+    let set = teamsByAgent.get(row.agentId);
+    if (!set) {
+      set = new Set();
+      teamsByAgent.set(row.agentId, set);
+    }
+    set.add(row.teamId);
+    allTeamIds.add(row.teamId);
+  }
+  for (const row of ownedAgentRows) {
+    if (!row.ownerTeamId) continue;
+    let set = teamsByAgent.get(row.id);
+    if (!set) {
+      set = new Set();
+      teamsByAgent.set(row.id, set);
+    }
+    set.add(row.ownerTeamId);
+    allTeamIds.add(row.ownerTeamId);
+  }
+
+  const teamPolicies = allTeamIds.size > 0
+    ? await database
+        .select()
+        .from(budgetPolicies)
+        .where(
+          and(
+            eq(budgetPolicies.companyId, companyId),
+            eq(budgetPolicies.scopeType, "team"),
+            inArray(budgetPolicies.scopeId, [...allTeamIds]),
+            eq(budgetPolicies.isActive, true),
+            eq(budgetPolicies.hardStopEnabled, true),
+          ),
+        )
+    : [];
+
+  const allPolicies = [...companyPolicies, ...agentPolicies, ...teamPolicies];
+  if (allPolicies.length === 0) return uniqueAgentIds;
+
+  const observations = await computeObservedSpends(database, allPolicies, now);
+  let companyBlocked = false;
+  const blockedAgentIds = new Set<string>();
+  const blockedTeamIds = new Set<string>();
+
+  for (let i = 0; i < allPolicies.length; i += 1) {
+    const candidate = allPolicies[i]!;
+    if (!hardStopReached(candidate, observations[i])) continue;
+    if (candidate.scopeType === "company") {
+      companyBlocked = true;
+      break;
+    }
+    if (candidate.scopeType === "agent") {
+      blockedAgentIds.add(candidate.scopeId);
+    } else if (candidate.scopeType === "team") {
+      blockedTeamIds.add(candidate.scopeId);
+    }
+  }
+
+  if (companyBlocked) return [];
+  return uniqueAgentIds.filter((agentId) => {
+    if (blockedAgentIds.has(agentId)) return false;
+    const agentTeams = teamsByAgent.get(agentId);
+    if (agentTeams) {
+      for (const teamId of agentTeams) {
+        if (blockedTeamIds.has(teamId)) return false;
+      }
+    }
+    return true;
+  });
+}
+
+async function filterProjectsClearOfHardStops(
+  database: Db,
+  companyId: string,
+  projectIds: readonly string[],
+  now: Date,
+): Promise<string[]> {
+  const uniqueProjectIds = [...new Set(projectIds.filter(Boolean))];
+  if (uniqueProjectIds.length === 0) return [];
+
+  const [companyPolicies, projectPolicies, projectRows] = await Promise.all([
+    database
+      .select()
+      .from(budgetPolicies)
+      .where(
+        and(
+          eq(budgetPolicies.companyId, companyId),
+          eq(budgetPolicies.scopeType, "company"),
+          eq(budgetPolicies.scopeId, companyId),
+          eq(budgetPolicies.isActive, true),
+          eq(budgetPolicies.hardStopEnabled, true),
+        ),
+      ),
+    database
+      .select()
+      .from(budgetPolicies)
+      .where(
+        and(
+          eq(budgetPolicies.companyId, companyId),
+          eq(budgetPolicies.scopeType, "project"),
+          inArray(budgetPolicies.scopeId, uniqueProjectIds),
+          eq(budgetPolicies.isActive, true),
+          eq(budgetPolicies.hardStopEnabled, true),
+        ),
+      ),
+    database
+      .select({ id: projects.id, ownerTeamId: projects.ownerTeamId })
+      .from(projects)
+      .innerJoin(
+        teams,
+        and(eq(teams.id, projects.ownerTeamId), eq(teams.companyId, projects.companyId)),
+      )
+      .where(
+        and(
+          eq(projects.companyId, companyId),
+          inArray(projects.id, uniqueProjectIds),
+          isNull(teams.archivedAt),
+        ),
+      ),
+  ]);
+
+  const ownerTeamByProject = new Map<string, string>();
+  const ownerTeamIds = new Set<string>();
+  for (const row of projectRows) {
+    if (!row.ownerTeamId) continue;
+    ownerTeamByProject.set(row.id, row.ownerTeamId);
+    ownerTeamIds.add(row.ownerTeamId);
+  }
+
+  const teamPolicies = ownerTeamIds.size > 0
+    ? await database
+        .select()
+        .from(budgetPolicies)
+        .where(
+          and(
+            eq(budgetPolicies.companyId, companyId),
+            eq(budgetPolicies.scopeType, "team"),
+            inArray(budgetPolicies.scopeId, [...ownerTeamIds]),
+            eq(budgetPolicies.isActive, true),
+            eq(budgetPolicies.hardStopEnabled, true),
+          ),
+        )
+    : [];
+
+  const allPolicies = [...companyPolicies, ...projectPolicies, ...teamPolicies];
+  if (allPolicies.length === 0) return uniqueProjectIds;
+
+  const observations = await computeObservedSpends(database, allPolicies, now);
+  let companyBlocked = false;
+  const blockedProjectIds = new Set<string>();
+  const blockedTeamIds = new Set<string>();
+
+  for (let i = 0; i < allPolicies.length; i += 1) {
+    const candidate = allPolicies[i]!;
+    if (!hardStopReached(candidate, observations[i])) continue;
+    if (candidate.scopeType === "company") {
+      companyBlocked = true;
+      break;
+    }
+    if (candidate.scopeType === "project") {
+      blockedProjectIds.add(candidate.scopeId);
+    } else if (candidate.scopeType === "team") {
+      blockedTeamIds.add(candidate.scopeId);
+    }
+  }
+
+  if (companyBlocked) return [];
+  return uniqueProjectIds.filter((projectId) => {
+    if (blockedProjectIds.has(projectId)) return false;
+    const ownerTeamId = ownerTeamByProject.get(projectId);
+    if (ownerTeamId && blockedTeamIds.has(ownerTeamId)) return false;
+    return true;
+  });
+}
+
+/**
+ * Reconciles budget holds for agents whose team membership or team ownership
+ * changed (e.g., removed from a budget-paused team or team archived). Clears a
+ * stale `budget` hold only when no remaining applicable company, agent, or
+ * active team policy is currently hard-stopped.
+ */
+export async function reconcileAgentsBudgetHolds(
+  db: Db,
+  companyId: string,
+  agentIds: readonly string[],
+): Promise<void> {
+  const uniqueAgentIds = [...new Set(agentIds.filter(Boolean))];
+  if (uniqueAgentIds.length === 0) return;
+
+  const now = new Date();
+  const publications: ActivityPublication[] = [];
+  await db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as Db;
+    const clearAgentIds = await filterAgentsClearOfHardStops(tx, companyId, uniqueAgentIds, now);
+    if (clearAgentIds.length === 0) return;
+    const { applyAgentBudgetHoldInTransaction } = await import("./agent-lifecycle.js");
+    for (const agentId of clearAgentIds) {
+      await applyAgentBudgetHoldInTransaction(tx, companyId, agentId, false, publications);
+    }
+  });
+  for (const publication of publications) {
+    publishActivity(publication);
+  }
+}
+
+export async function reconcileProjectsBudgetHolds(
+  db: Db,
+  companyId: string,
+  projectIds: readonly string[],
+): Promise<void> {
+  const uniqueProjectIds = [...new Set(projectIds.filter(Boolean))];
+  if (uniqueProjectIds.length === 0) return;
+
+  const now = new Date();
+  await db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as Db;
+    const clearProjectIds = await filterProjectsClearOfHardStops(tx, companyId, uniqueProjectIds, now);
+    if (clearProjectIds.length === 0) return;
+    await tx
+      .update(projects)
+      .set({
+        pausedAt: null,
+        pauseReason: null,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(projects.companyId, companyId),
+          inArray(projects.id, clearProjectIds),
+          eq(projects.pauseReason, "budget"),
+        ),
+      );
+  });
+}
+
 /** Owner transactions read eligibility or append work. Only the fenced worker
  * and explicit policy edits evaluate and publish aggregate transitions. */
 export function budgetServiceInTransaction(db: Db, publications: ActivityPublication[] = [],
@@ -600,12 +1098,71 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       return;
     }
 
+    if (policy.scopeType === "team") {
+      const [memberAgents, ownedAgents, ownedProjects] = await Promise.all([
+        db
+          .select({ subjectId: teamMembers.subjectId })
+          .from(teamMembers)
+          .where(
+            and(
+              eq(teamMembers.companyId, policy.companyId),
+              eq(teamMembers.teamId, policy.scopeId),
+              eq(teamMembers.subjectType, "agent"),
+            ),
+          ),
+        db
+          .select({ id: agents.id })
+          .from(agents)
+          .where(and(eq(agents.companyId, policy.companyId), eq(agents.ownerTeamId, policy.scopeId))),
+        db
+          .select({ id: projects.id })
+          .from(projects)
+          .where(
+            and(
+              eq(projects.companyId, policy.companyId),
+              eq(projects.ownerTeamId, policy.scopeId),
+              isNull(projects.pausedAt),
+            ),
+          ),
+      ]);
+      const teamAgentIds = new Set<string>([
+        ...memberAgents.map((r) => r.subjectId),
+        ...ownedAgents.map((r) => r.id),
+      ]);
+      if (teamAgentIds.size > 0 || ownedProjects.length > 0) {
+        await notifyRunDispatch(db, { companyId: policy.companyId });
+        await notifyDeferredExecutionEligibility(db, { companyId: policy.companyId });
+      }
+      if (teamAgentIds.size > 0) {
+        const { applyAgentBudgetHoldInTransaction } = await import("./agent-lifecycle.js");
+        for (const agentId of teamAgentIds) {
+          await applyAgentBudgetHoldInTransaction(db, policy.companyId, agentId, true, publications);
+        }
+      }
+      if (ownedProjects.length > 0) {
+        await db
+          .update(projects)
+          .set({
+            pauseReason: "budget",
+            pausedAt: now,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(projects.companyId, policy.companyId),
+              inArray(projects.id, ownedProjects.map((p) => p.id)),
+              isNull(projects.pausedAt),
+            ),
+          );
+      }
+      return;
+    }
+
     const scope = await resolveScopeRecord(db, "company", policy.scopeId);
     if (scope.paused) return;
     await notifyRunDispatch(db, { companyId: policy.companyId });
     await notifyDeferredExecutionEligibility(db, { companyId: policy.companyId });
     await notifyCompanyRetentionWork(db, policy.companyId);
-    await notifyStatusCardIssueChange(db, policy.companyId);
     await notifyExternalObjectRefresh(db, policy.companyId);
     await notifyDeliveryWork(db, DELIVERY_QUEUES.agentTimers);
     await notifyDeliveryWork(db, DELIVERY_QUEUES.routineSchedules);
@@ -647,12 +1204,16 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
     // Lifting a budget pause is a hold-release event for deferred work intents.
     await promoteDeferredWorkIntents(db, { companyId: policy.companyId, trigger: "pause_lifted" });
     if (policy.scopeType === "agent") {
+      const clearAgentIds = await filterAgentsClearOfHardStops(db, policy.companyId, [policy.scopeId], now);
+      if (clearAgentIds.length === 0) return;
       const { applyAgentBudgetHoldInTransaction } = await import("./agent-lifecycle.js");
       await applyAgentBudgetHoldInTransaction(db, policy.companyId, policy.scopeId, false, publications);
       return;
     }
 
     if (policy.scopeType === "project") {
+      const clearProjectIds = await filterProjectsClearOfHardStops(db, policy.companyId, [policy.scopeId], now);
+      if (clearProjectIds.length === 0) return;
       await notifyRunDispatch(db, { companyId: policy.companyId, everyTask: true });
       await notifyDeferredExecutionEligibility(db, { companyId: policy.companyId });
       await db
@@ -666,6 +1227,70 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       return;
     }
 
+    if (policy.scopeType === "team") {
+      const [memberAgents, ownedAgents, ownedProjects] = await Promise.all([
+        db
+          .select({ subjectId: teamMembers.subjectId })
+          .from(teamMembers)
+          .where(
+            and(
+              eq(teamMembers.companyId, policy.companyId),
+              eq(teamMembers.teamId, policy.scopeId),
+              eq(teamMembers.subjectType, "agent"),
+            ),
+          ),
+        db
+          .select({ id: agents.id })
+          .from(agents)
+          .where(and(eq(agents.companyId, policy.companyId), eq(agents.ownerTeamId, policy.scopeId))),
+        db
+          .select({ id: projects.id })
+          .from(projects)
+          .where(
+            and(
+              eq(projects.companyId, policy.companyId),
+              eq(projects.ownerTeamId, policy.scopeId),
+              eq(projects.pauseReason, "budget"),
+            ),
+          ),
+      ]);
+      const teamAgentIds = [...new Set<string>([
+        ...memberAgents.map((r) => r.subjectId),
+        ...ownedAgents.map((r) => r.id),
+      ])];
+      const [clearAgentIds, clearProjectIds] = await Promise.all([
+        filterAgentsClearOfHardStops(db, policy.companyId, teamAgentIds, now),
+        filterProjectsClearOfHardStops(db, policy.companyId, ownedProjects.map((p) => p.id), now),
+      ]);
+      if (clearAgentIds.length > 0 || clearProjectIds.length > 0) {
+        await notifyRunDispatch(db, { companyId: policy.companyId, everyTask: true });
+        await notifyDeferredExecutionEligibility(db, { companyId: policy.companyId });
+      }
+      if (clearAgentIds.length > 0) {
+        const { applyAgentBudgetHoldInTransaction } = await import("./agent-lifecycle.js");
+        for (const agentId of clearAgentIds) {
+          await applyAgentBudgetHoldInTransaction(db, policy.companyId, agentId, false, publications);
+        }
+      }
+      if (clearProjectIds.length > 0) {
+        await db
+          .update(projects)
+          .set({
+            pauseReason: null,
+            pausedAt: null,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(projects.companyId, policy.companyId),
+              inArray(projects.id, clearProjectIds),
+              eq(projects.pauseReason, "budget"),
+            ),
+          );
+      }
+      return;
+    }
+
     await notifyDeliveryWork(db, DELIVERY_QUEUES.skillSourceSync);
     const scope = await resolveScopeRecord(db, "company", policy.scopeId);
     if (scope.pauseReason !== "budget") return;
@@ -673,7 +1298,6 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
     await notifyRunDispatch(db, { companyId: policy.companyId, everyTask: true });
     await notifyDeferredExecutionEligibility(db, { companyId: policy.companyId });
     await notifyCompanyRetentionWork(db, policy.companyId);
-    await notifyStatusCardIssueChange(db, policy.companyId);
     await notifyExternalObjectRefresh(db, policy.companyId);
     await notifyDeliveryWork(db, DELIVERY_QUEUES.agentTimers);
     await notifyDeliveryWork(db, DELIVERY_QUEUES.routineSchedules);
@@ -911,6 +1535,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       .leftJoin(companies, and(eq(budgetIncidents.scopeType, "company"), eq(budgetIncidents.scopeId, companies.id)))
       .leftJoin(agents, and(eq(budgetIncidents.scopeType, "agent"), eq(budgetIncidents.scopeId, agents.id)))
       .leftJoin(projects, and(eq(budgetIncidents.scopeType, "project"), eq(budgetIncidents.scopeId, projects.id)))
+      .leftJoin(teams, and(eq(budgetIncidents.scopeType, "team"), eq(budgetIncidents.scopeId, teams.id)))
       .where(and(eq(budgetIncidents.companyId, companyId), eq(budgetIncidents.status, "open")))
       .orderBy(desc(budgetIncidents.createdAt));
     return rows.map(row => buildIncident(row.incident, joinedSummaryScope(row.incident, row), row.approvalStatus));
@@ -924,7 +1549,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       eq(budgetPolicies.companyId, companyId), eq(budgetPolicies.scopeType, scopeType), eq(budgetPolicies.scopeId, scopeId),
     ));
     const observations = prepared?.observations ?? await computeObservedSpends(db, policies, now);
-    const title = scopeType === "company" ? "Company" : scopeType === "agent" ? "Agent" : "Project";
+    const title = scopeType === "company" ? "Company" : scopeType === "agent" ? "Agent" : scopeType === "team" ? "Team" : "Project";
     const cause: InvocationBlockCause = scopeType === "company" && scope.paused ? "company_paused" : "budget_exhausted";
     for (const [index, policy] of policies.entries()) {
       const observed = observations[index];
@@ -939,7 +1564,9 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         }
         return { scopeType, scopeId, scopeName: scope.name, cause, reason: scopeType === "project"
           ? "Project cannot start work because its budget hard-stop is still exceeded."
-          : `${title} is paused because its budget hard-stop was reached.` };
+          : scopeType === "team"
+            ? "Team cannot start work because its budget hard-stop is still exceeded."
+            : `${title} is paused because its budget hard-stop was reached.` };
       }
       // A closed UTC window, inactive policy, or budget raise releases only
       // budget-owned pauses. Manual pauses remain operator decisions.
@@ -1015,6 +1642,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
 
   async function evaluateAffectedScopes(companyId: string, agentId: string | null, projectId: string | null,
     prepared?: { policies: PolicyRow[]; observations: ObservedSpend[] }) {
+    const teamIds = prepared ? [] : await resolveActiveTeamIdsForRun(db, companyId, agentId, projectId);
     const candidatePolicies = prepared?.policies ?? await db
       .select()
       .from(budgetPolicies)
@@ -1022,7 +1650,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         and(
           eq(budgetPolicies.companyId, companyId),
           eq(budgetPolicies.isActive, true),
-          budgetPoliciesForRun(companyId, agentId, projectId),
+          budgetPoliciesForRun(companyId, agentId, projectId, teamIds),
         ),
       );
 
@@ -1082,11 +1710,12 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       for (const [enforcedIndex, policy] of enforcedPolicies.entries()) {
         if (policy.scopeType !== scopeType || policy.scopeId !== scopeId) continue;
         const observed = enforcedObservations[enforcedIndex];
-        const title = scopeType === "company" ? "Company" : scopeType === "agent" ? "Agent" : "Project";
+        const title = scopeType === "company" ? "Company" : scopeType === "agent" ? "Agent" : scopeType === "team" ? "Team" : "Project";
         if (hardStopReached(policy, observed)) return admission({ scopeType, scopeId, scopeName: scope.name, cause,
           reason: unpricedUsageBlocks(policy, observed) ? `${title} cannot start work because recorded usage has no reliable price.`
             : scopeType === "project" ? "Project cannot start work because its budget hard-stop is still exceeded."
-              : `${title} is paused because its budget hard-stop was reached.` });
+              : scopeType === "team" ? "Team cannot start work because its budget hard-stop is still exceeded."
+                : `${title} is paused because its budget hard-stop was reached.` });
       }
     }
     return admission(null);
@@ -1464,11 +2093,15 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
             p.company_id AS p_company_id,
             p.name AS p_name,
             p.pause_reason AS p_pause_reason,
-            p.paused_at AS p_paused_at
+            p.paused_at AS p_paused_at,
+            t.company_id AS t_company_id,
+            t.name AS t_name,
+            t.archived_at AS t_archived_at
           FROM ${budgetPolicies} AS bp
           LEFT JOIN ${companies} AS c ON bp.scope_type = 'company' AND bp.scope_id = c.id
           LEFT JOIN ${agents} AS a ON bp.scope_type = 'agent' AND bp.scope_id = a.id
           LEFT JOIN ${projects} AS p ON bp.scope_type = 'project' AND bp.scope_id = p.id
+          LEFT JOIN ${teams} AS t ON bp.scope_type = 'team' AND bp.scope_id = t.id
           WHERE bp.company_id = ${companyId}
             ${scopeRecordFilter(sql`bp`)}
         ),
@@ -2036,6 +2669,11 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
                 'pauseReason', bp.p_pause_reason,
                 'pausedAt', bp.p_paused_at
               ) ELSE null END,
+              'team', CASE WHEN bp.t_company_id IS NOT NULL THEN json_build_object(
+                'companyId', bp.t_company_id,
+                'name', bp.t_name,
+                'archivedAt', bp.t_archived_at
+              ) ELSE null END,
               'ledgerCents', coalesce(lt.total, '0'),
               'unpricedEventCount', CASE WHEN bp.metric = 'billed_cents' THEN (
                 CASE bp.window_kind
@@ -2139,6 +2777,11 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
                 'name', p.name,
                 'pauseReason', p.pause_reason,
                 'pausedAt', p.paused_at
+              ) ELSE null END,
+              'team', CASE WHEN t.id IS NOT NULL THEN json_build_object(
+                'companyId', t.company_id,
+                'name', t.name,
+                'archivedAt', t.archived_at
               ) ELSE null END
             ) AS payload
           FROM ${budgetIncidents} AS bi
@@ -2146,6 +2789,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
           LEFT JOIN ${companies} AS c ON bi.scope_type = 'company' AND bi.scope_id = c.id
           LEFT JOIN ${agents} AS a ON bi.scope_type = 'agent' AND bi.scope_id = a.id
           LEFT JOIN ${projects} AS p ON bi.scope_type = 'project' AND bi.scope_id = p.id
+          LEFT JOIN ${teams} AS t ON bi.scope_type = 'team' AND bi.scope_id = t.id
           WHERE bi.company_id = ${companyId}
             AND bi.status = 'open'
             ${scopeRecordFilter(sql`bi`)}
@@ -2163,6 +2807,24 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       const row = queryRows[0];
       if (!row?.company_exists) throw notFound("Company not found");
 
+      const openHardTeamIds = new Set(
+        (row.incidents ?? [])
+          .filter((item) => item.incident.scopeType === "team" && item.incident.thresholdType === "hard")
+          .map((item) => item.incident.scopeId),
+      );
+      const teamPolicyItems = (row.policies ?? []).filter((item) => item.policy.scopeType === "team");
+      const teamObservedByPolicyId = new Map<string, ObservedSpend>();
+      if (teamPolicyItems.length > 0) {
+        const teamObservations = await computeObservedSpends(
+          db,
+          teamPolicyItems.map((item) => item.policy),
+          now,
+        );
+        for (let i = 0; i < teamPolicyItems.length; i += 1) {
+          teamObservedByPolicyId.set(teamPolicyItems[i]!.policy.id, teamObservations[i]!);
+        }
+      }
+
       const policies = (row.policies ?? []).map((item) => {
         const policy = item.policy;
         const scope = joinedSummaryScope(policy, {
@@ -2173,7 +2835,19 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
           project: item.project
             ? { ...item.project, pausedAt: item.project.pausedAt ? new Date(item.project.pausedAt) : null }
             : null,
+          team: item.team
+            ? {
+                companyId: item.team.companyId,
+                name: item.team.name,
+                archivedAt: item.team.archivedAt ? new Date(item.team.archivedAt) : null,
+                hasOpenHardIncident: openHardTeamIds.has(policy.scopeId),
+              }
+            : null,
         });
+        const teamObserved = teamObservedByPolicyId.get(policy.id);
+        if (teamObserved) {
+          return buildPolicySummary(policy, scope, teamObserved);
+        }
         const win = budgetWindow(policy.windowKind, now);
         let observed: ObservedSpend;
         if (policy.metric === "attempted_runs") {
@@ -2254,6 +2928,14 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
           project: item.project
             ? { ...item.project, pausedAt: item.project.pausedAt ? new Date(item.project.pausedAt) : null }
             : null,
+          team: item.team
+            ? {
+                companyId: item.team.companyId,
+                name: item.team.name,
+                archivedAt: item.team.archivedAt ? new Date(item.team.archivedAt) : null,
+                hasOpenHardIncident: openHardTeamIds.has(incidentRow.scopeId),
+              }
+            : null,
         });
         return buildIncident(incidentRow, scope, item.approvalStatus ?? null);
       });
@@ -2280,6 +2962,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
 
     recordRunAttempt: async (companyId: string, input: RunAttemptRecordInput) => {
       const attemptTime = input.attemptedAt ?? now;
+      const teamIds = await resolveActiveTeamIdsForRun(db, companyId, input.agentId, input.projectId ?? null);
       // Fast-path: skip advisory lock & attempt persistence when no active
       // attempted_runs cap applies to this scope so companies without run caps
       // incur zero serialization overhead or unbounded table growth.
@@ -2292,7 +2975,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
             eq(budgetPolicies.isActive, true),
             eq(budgetPolicies.metric, "attempted_runs"),
             sql`${budgetPolicies.amount} > 0`,
-            budgetPoliciesForRun(companyId, input.agentId, input.projectId ?? null),
+            budgetPoliciesForRun(companyId, input.agentId, input.projectId ?? null, teamIds),
           ),
         )
         .limit(1);
@@ -2312,7 +2995,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
             eq(budgetPolicies.isActive, true),
             eq(budgetPolicies.metric, "attempted_runs"),
             sql`${budgetPolicies.amount} > 0`,
-            budgetPoliciesForRun(companyId, input.agentId, input.projectId ?? null),
+            budgetPoliciesForRun(companyId, input.agentId, input.projectId ?? null, teamIds),
           ),
         );
 
@@ -2352,7 +3035,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
               },
             });
             const scope = await resolveSummaryScopeRecord(db, companyId, policy.scopeType as BudgetScopeType, policy.scopeId);
-            const title = policy.scopeType === "company" ? "Company" : policy.scopeType === "agent" ? "Agent" : "Project";
+            const title = policy.scopeType === "company" ? "Company" : policy.scopeType === "agent" ? "Agent" : policy.scopeType === "team" ? "Team" : "Project";
             return {
               allowed: false as const,
               block: {
@@ -2402,6 +3085,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       }
       // Fast-path companies without an active attempted-run cap so pre-lease
       // failures do not accumulate unbounded rows in budget_run_attempts.
+      const teamIds = await resolveActiveTeamIdsForRun(db, companyId, input.agentId, input.projectId ?? null);
       const candidatePolicies = await db
         .select({ id: budgetPolicies.id })
         .from(budgetPolicies)
@@ -2411,7 +3095,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
             eq(budgetPolicies.isActive, true),
             eq(budgetPolicies.metric, "attempted_runs"),
             sql`${budgetPolicies.amount} > 0`,
-            budgetPoliciesForRun(companyId, input.agentId, input.projectId ?? null),
+            budgetPoliciesForRun(companyId, input.agentId, input.projectId ?? null, teamIds),
           ),
         )
         .limit(1);
@@ -2649,7 +3333,7 @@ async function fenceBudgetPolicies(tx: Db, companyId: string, extra?: { scopeTyp
   // are only for aggregate publication, never receipt or settlement commits.
   const scopes = [...policies, ...(extra ? [extra] : [])];
   try {
-    for (const [table, scopeType] of [[companies, "company"], [agents, "agent"], [projects, "project"]] as const) {
+    for (const [table, scopeType] of [[companies, "company"], [agents, "agent"], [projects, "project"], [teams, "team"]] as const) {
       const ids = [...new Set(scopes.filter(scope => scope.scopeType === scopeType).map(scope => scope.scopeId))].sort();
       if (ids.length) await tx.select({ id: table.id }).from(table).where(inArray(table.id, ids))
         .orderBy(table.id).for("no key update", { noWait: true });
@@ -2685,10 +3369,40 @@ export async function flushBudgetEvaluationWorkPage(db: Db, options: { companyId
         const inputs = await tx.select().from(budgetEvaluationWork).where(eq(budgetEvaluationWork.companyId, companyId))
           .orderBy(budgetEvaluationWork.createdAt, budgetEvaluationWork.id).limit(500);
         if (!inputs.length) return 0;
-        const agents = new Set(inputs.map(input => input.agentId));
-        const projects = new Set(inputs.map(input => input.projectId));
+        const inputAgents = new Set(inputs.map(input => input.agentId).filter((id): id is string => Boolean(id)));
+        const inputProjects = new Set(inputs.map(input => input.projectId).filter((id): id is string => Boolean(id)));
+        const inputTeams = new Set<string>();
+        if (inputAgents.size > 0) {
+          const [memberRows, ownedAgentRows] = await Promise.all([
+            tx
+              .select({ teamId: teamMembers.teamId })
+              .from(teamMembers)
+              .where(
+                and(
+                  eq(teamMembers.companyId, companyId),
+                  eq(teamMembers.subjectType, "agent"),
+                  inArray(teamMembers.subjectId, [...inputAgents]),
+                ),
+              ),
+            tx
+              .select({ ownerTeamId: agents.ownerTeamId })
+              .from(agents)
+              .where(and(eq(agents.companyId, companyId), inArray(agents.id, [...inputAgents]))),
+          ]);
+          for (const r of memberRows) inputTeams.add(r.teamId);
+          for (const r of ownedAgentRows) if (r.ownerTeamId) inputTeams.add(r.ownerTeamId);
+        }
+        if (inputProjects.size > 0) {
+          const ownedProjectRows = await tx
+            .select({ ownerTeamId: projects.ownerTeamId })
+            .from(projects)
+            .where(and(eq(projects.companyId, companyId), inArray(projects.id, [...inputProjects])));
+          for (const r of ownedProjectRows) if (r.ownerTeamId) inputTeams.add(r.ownerTeamId);
+        }
         const policies = (await fenceBudgetPolicies(tx, companyId)).filter(policy => policy.scopeType === "company"
-          || (policy.scopeType === "agent" ? agents : projects).has(policy.scopeId));
+          || (policy.scopeType === "agent" && inputAgents.has(policy.scopeId))
+          || (policy.scopeType === "project" && inputProjects.has(policy.scopeId))
+          || (policy.scopeType === "team" && (inputTeams.has(policy.scopeId) || inputs.some(i => !i.agentId && !i.projectId))));
         const existing: PolicyRow[] = [];
         const scopes = new Map<string, ScopeRecord>();
         for (const policy of policies) {
@@ -2731,6 +3445,7 @@ const budgetOwnedScope = or(
   and(eq(budgetPolicies.scopeType, "company"), sql`exists (select 1 from ${companies} where ${companies.id} = ${budgetPolicies.scopeId} and ${companies.pauseReason} = 'budget')`),
   and(eq(budgetPolicies.scopeType, "agent"), sql`exists (select 1 from ${agents} where ${agents.id} = ${budgetPolicies.scopeId} and ${agents.lifecycleHolds} @> '["budget"]'::jsonb)`),
   and(eq(budgetPolicies.scopeType, "project"), sql`exists (select 1 from ${projects} where ${projects.id} = ${budgetPolicies.scopeId} and ${projects.pauseReason} = 'budget')`),
+  and(eq(budgetPolicies.scopeType, "team"), sql`exists (select 1 from ${budgetIncidents} where ${budgetIncidents.policyId} = ${budgetPolicies.id} and ${budgetIncidents.thresholdType} = 'hard' and ${budgetIncidents.status} = 'open')`),
 )!;
 
 const openIncidentScope = sql`exists (select 1 from ${budgetIncidents}

@@ -1,6 +1,5 @@
 import { RESPONSIBILITIES_OFF_GUIDANCE } from "./responsibilities-disabled.js";
 import { isContextCompactionRun } from "./context-compaction.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
@@ -27,7 +26,6 @@ import {
 } from "@paperclipai/db";
 
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
-import { sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
 import { createHeartbeatTimerPolicy, parseHeartbeatPolicy } from "./heartbeat/timer-policy.js";
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
@@ -112,7 +110,7 @@ When the person asks what is in their inbox or what needs their attention, read 
 
 A person's own display name and avatar belong to their account, and only they can change them in their profile settings at /<prefix>/company/settings/instance/profile. Agent credentials cannot edit a person's profile, and renaming an agent, a member record or the company does not change it. When the person asks to change their own name or avatar, link that page instead of attempting the change.
 
-Some developer labs, including the task-chat interaction lab at /<prefix>/dev/task-chat-lab, are registered only in a development build of the UI. A production or hosted instance has no task-chat lab page and no setting turns one on, so do not probe its bundle or try to open the lab with a browser. Tell the person the task-chat lab is development-only and that they can open it by running pnpm dev in their own Paperclip checkout and visiting /<prefix>/dev/task-chat-lab on that dev server. Other lab pages, such as the design guide and the ux-lab pages, are registered in every build, so link those normally. When the person asks to see how a Paperclip component or chat state looks, link its existing reference page instead of creating a real card, request or record and instead of drawing a mock: the design guide at /<prefix>/design-guide shows the standard components, including the pending question card above the composer with its answer, dismiss and reopen states; /ux-lab/responsible-user-denial shows the denial states, such as an action or tool request that is denied and the recovery the person is offered; /ux-lab/bootstrap-setup and /ux-lab/cross-issue-collaboration show setup and cross-task collaboration. The ux-lab pages take no company prefix. Say that these pages render synthetic presentation fixtures, not proof that the live flow works.
+Some developer labs are registered only in a development build of the UI, and historical dev routes such as /<prefix>/dev/task-chat-lab have been retired. A production or hosted instance has no task-chat lab or ux-lab pages and no setting turns them on, so do not probe their bundles or try to open them with a browser. Tell the person that /<prefix>/dev/task-chat-lab is not available in production builds (and only development-gated labs can be opened by running pnpm dev in their own Paperclip checkout). The design guide at /<prefix>/design-guide is registered in every build, so link it normally. When the person asks to see how a Paperclip component or chat state looks, link its existing reference page instead of creating a real card, request or record and instead of drawing a mock: the design guide at /<prefix>/design-guide shows the standard components, including the pending question card above the composer with its answer, dismiss and reopen states; in a development checkout, /ux-lab/responsible-user-denial shows the denial states, such as an action or tool request that is denied and the recovery the person is offered, and takes no company prefix. Say that these pages render synthetic presentation fixtures, not proof that the live flow works.
 
 Ready-made teams are installable packages in Paperclip's teams catalog, not agents already in this company. When the person asks whether a ready-made team exists, or refers to one, list the catalog with GET /api/teams/catalog and choose by its descriptions and roles, since teams are not named after every kind of project. When you recommend a team, name its roles (agentSlugs), every required skill (requiredSkills, by its ref) and every configuration input (envInputs), and say that a catalog listing does not mean the team's accounts are configured. The catalog is the only source of ready-made teams: do not look for others in package registries, repositories or the web. A team chosen earlier in this chat may be recorded in its task context (get_task_context). POST /api/companies/{companyId}/teams/catalog/{catalogId}/preview shows what an install would add and creates no resources. Installing needs a user or an agent with permission to create agents. The web app has no teams catalog page, so do not link one: name the team and its id, and when you cannot install, tell the person that a user can run paperclipai teams install <team id> --company-id <companyId>. After an install, link the installed agents and projects at their own pages.`;
 const AGENT_CHAT_DIRECTIVE_TAIL = `
@@ -146,8 +144,6 @@ export function renderAgentChatDirective(companyPrefix?: string | null): {
 export const RESPONSIBILITIES_CHAT_DIRECTIVE = `This instance has areas and responsibilities enabled. A person's responsibilities are saved Paperclip records, grouped under areas, each with a bar (how success is measured) and the projects, tasks and routines filed under it; they are listed at /<prefix>/responsibilities. When the person mentions what they are responsible for or asks to map, sort or check work against their responsibilities or areas, read them first with list_responsibilities: it defaults to this person and also lists company work filed under no responsibility. Open one with get_responsibility, and check where a project, task or routine is filed with find_responsibilities_for. Do not ask the person what their responsibilities are or where they are written down before reading them; ask only when the list is empty. When they ask you to add, rename, move, file or let go of something, do it for them with create_area, update_area, create_responsibility, update_responsibility, file_under_responsibility and remove_from_responsibility (list_routines and update_routine for their routines), then say what you changed and that they can undo it from their Dashboard history. Prefer archiving or letting go over deleting; a delete waits for the person to accept a card. Link a responsibility with the href the tool returns.`;
 /** Rendered while the Responsibilities experiment is off, so an agent can tell "turned off" from "none". */
 export const RESPONSIBILITIES_OFF_CHAT_DIRECTIVE = RESPONSIBILITIES_OFF_GUIDANCE;
-/** Rendered only while the instance enables the Status Cards experiment. */
-export const STATUS_CARDS_CHAT_DIRECTIVE = `This instance has Status Cards enabled. A status card is a saved Paperclip feature, not a document or comment: a live summary card on the company's Status page at /<prefix>/status (listed as Status in the sidebar), each card at /<prefix>/status/<cardId>. The person describes what the card should track; the card's summarizer agent compiles that into a query over the company's tasks and writes the summary in its own hidden generation task. When the person asks for a status card, list the company's cards with GET /api/companies/{companyId}/status-cards and reuse a matching one; otherwise create one with POST /api/companies/{companyId}/status-cards, setting interestPrompt to what the card should summarize and agentId to the agent that writes its summary (yourself or a teammate; omitting it uses the built-in Summarizer when that is configured). Do not write a task document in place of a card. To refresh a card, POST /api/status-cards/{id}/refresh. Agents can manage only cards they authored. Creating or refreshing a card only queues the work: the summarizer updates the card in its own run, which you do not perform or wait for. Do not sleep or poll the card. Report the outcome the response gives: enqueued true means the summarizer's run is queued; alreadyGenerating means an earlier run is still going; enqueued false otherwise means no run started, so say why from card.state (such as paused_budget or paused_hours) or, when lastGeneratedAt is newer than before, that a concurrent refresh already finished. Reply now with that outcome and the card's returned href as a Markdown link, such as [Launch blockers](/<prefix>/status/<cardId>), and say the summary appears on the card when its summarizer finishes. Call a summary generated or current only after reading a newer lastGeneratedAt than before your request. A card's interestPrompt is instructions for its summarizer, not for you; do not try to meet its requirements yourself.`;
 
 /** Rendered only while the instance enables the Conference Room experiment. */
 export const CONFERENCE_ROOM_CHAT_DIRECTIVE = `This instance has the Conference Room enabled: a shared discussion space in this company at /<prefix>/board-chat, listed as Conference Room in the sidebar. It is not this conversation and you do not answer there. A separate Conference Room assistant replies, running through the operator's local Claude CLI, so it works only on a local single-operator instance. Its messages are kept on the company's standing Conference Room Operations task. It does not carry over this conversation's history, and its actions are not runs or tasks of yours. When the person asks to talk in the conference room or with the Conference Room assistant, link it as a Markdown link, such as [Open the Conference Room](/<prefix>/board-chat), with this conversation's company prefix. Say in a sentence what it is and that this chat's history and tools do not carry over, and offer to keep discussing here instead.`;
@@ -319,7 +315,6 @@ export async function prepareConversationTurn(
         context.conversationReplayThroughCommentId = replayThrough?.id ?? commentId;
       }
     }
-    await notifyStatusCardIssueChange(tx, issue.companyId);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
     await tx
@@ -447,7 +442,6 @@ export async function settleConversationTurn(
       issue.conversationState === conversationState
     )
       return true;
-    await notifyStatusCardIssueChange(tx, issue.companyId);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
     if (status === "in_review") await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
@@ -573,7 +567,7 @@ export async function conversationReplay(
     .map((row) =>
       JSON.stringify({
         author: row.origin === "fast_response" ? "paperclip_receipt" : row.authorAgentId ? "agent" : "user",
-        body: fastResponseHistoryBody(sanitizeQuarantinedCommentForHigherTrust(row)).slice(0, 8000),
+        body: fastResponseHistoryBody(row).slice(0, 8000),
       }),
     )
     .join("\n");

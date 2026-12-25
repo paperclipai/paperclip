@@ -276,44 +276,6 @@ export const queryKeys = {
   builtInAgents: {
     list: (companyId: string) => ["built-in-agents", companyId] as const,
   },
-  summarySlots: {
-    detail: (
-      companyId: string,
-      scopeKind: string,
-      slotKey: string,
-      scopeId?: string | null,
-    ) =>
-      [
-        "summary-slots",
-        companyId,
-        scopeKind,
-        slotKey,
-        scopeId ?? null,
-      ] as const,
-    revisions: (
-      companyId: string,
-      scopeKind: string,
-      slotKey: string,
-      scopeId?: string | null,
-    ) =>
-      [
-        "summary-slots",
-        companyId,
-        scopeKind,
-        slotKey,
-        scopeId ?? null,
-        "revisions",
-      ] as const,
-  },
-  statusCards: {
-    list: (companyId: string, archived: boolean) =>
-      ["status-cards", companyId, archived ? "archived" : "active"] as const,
-    detail: (id: string) => ["status-cards", "detail", id] as const,
-    updates: (id: string) => ["status-cards", "detail", id, "updates"] as const,
-    summaryRevisions: (id: string) =>
-      ["status-cards", "detail", id, "summary-revisions"] as const,
-    dryRun: (id: string) => ["status-cards", "detail", id, "dry-run"] as const,
-  },
   records: {
     all: (companyId: string) => ["records", companyId] as const,
     databases: (
@@ -547,6 +509,25 @@ export const queryKeys = {
       status: "open" | "resolved" | "all" = "all",
     ) => ["routines", "document-annotations", routineId, key, status] as const,
   },
+  routineTemplates: {
+    all: ["routine-templates"] as const,
+    company: (companyId: string) => ["routine-templates", companyId] as const,
+    list: (
+      companyId: string,
+      filters: { q?: string; category?: string; connection?: string; role?: string } = {},
+    ) =>
+      [
+        "routine-templates",
+        companyId,
+        "list",
+        filters.q ?? "",
+        filters.category ?? "__all__",
+        filters.connection ?? "__all__",
+        filters.role ?? "__all__",
+      ] as const,
+    detail: (companyId: string, ref: string) =>
+      ["routine-templates", companyId, "detail", ref] as const,
+  },
   folders: {
     list: (companyId: string, kind: string) =>
       ["folders", companyId, kind] as const,
@@ -711,6 +692,8 @@ export const queryKeys = {
       ["sidebar-preferences", "company-order", userId] as const,
     projectOrder: (companyId: string, userId: string) =>
       ["sidebar-preferences", "project-order", companyId, userId] as const,
+    pinnedNavigation: (companyId: string, userId: string) =>
+      ["sidebar-preferences", "pinned-navigation", companyId, userId] as const,
   },
   recentTasks: {
     all: (companyId: string) => ["recent-tasks", companyId] as const,
@@ -873,6 +856,21 @@ export const queryKeys = {
     all: (companyId: string | null | undefined) => ["ai-connections", companyId] as const,
     forAgent: (companyId: string | null | undefined, agentId: string) =>
       ["ai-connections", companyId, agentId] as const,
+  },
+  teams: {
+    all: (companyId: string) => ["teams", companyId] as const,
+    list: (companyId: string, opts?: { includeArchived?: boolean; breakGlass?: boolean }) =>
+      [
+        "teams",
+        companyId,
+        "list",
+        opts?.includeArchived ? "archived" : "active",
+        opts?.breakGlass ? "break-glass" : "normal",
+      ] as const,
+    detail: (companyId: string, teamId: string, opts?: { breakGlass?: boolean }) =>
+      ["teams", companyId, "detail", teamId, opts?.breakGlass ? "break-glass" : "normal"] as const,
+    forPrincipal: (companyId: string, subjectType: "user" | "agent", subjectId: string) =>
+      ["teams", companyId, "principal", subjectType, subjectId] as const,
   },
 };
 

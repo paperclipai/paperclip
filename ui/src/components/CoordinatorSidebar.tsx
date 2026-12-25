@@ -158,7 +158,7 @@ function SidebarNavigationScrollRegion({
 export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
   const unreadChatCount = chats.data?.filter(chat => chat.isUnreadForMe).length ?? 0;
-  const pinnedNavigation = usePinnedNavigation(userId);
+  const pinnedNavigation = usePinnedNavigation(companyId, userId);
   const pinnedTaskIds = useMemo(() => {
     if (!companyId || !session.isSuccess) return [];
     const prefix = taskPinKey(companyId, "");
@@ -325,7 +325,10 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
             </FlyoutContent>
           </Flyout>}
         </div>
-        {pinnedNavigation.error && <p role="alert" className="px-4 py-2 text-xs text-destructive">{pinnedNavigation.error}</p>}
+        {pinnedNavigation.error && <div role="alert" className="flex items-center gap-2 px-4 py-2 text-xs text-destructive">
+          <span>{pinnedNavigation.error}</span>
+          {pinnedNavigation.retry && <Button type="button" variant="link" size="sm" className="h-auto p-0 text-xs" onClick={pinnedNavigation.retry}>Try again</Button>}
+        </div>}
         {session.isSuccess && recents.length > 0 && <div className="design-sidebar-recents"><SidebarSection label="Recents" collapsible={{ open: recentsOpen, onOpenChange: setRecentsOpen }}>
           <div className="design-sidebar-recent-content" role="region" aria-label="Recents">
           {recents.map(item => item.kind === "task"

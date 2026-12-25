@@ -1,7 +1,6 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { errorCodes, isTransientError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";
-import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
@@ -112,7 +111,6 @@ import {
 import { IssueFiltersPopover } from "../components/IssueFiltersPopover";
 import { InboxArchiveButton, IssueRow } from "../components/IssueRow";
 import { SwipeToArchive } from "../components/SwipeToArchive";
-import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { useInboxTouchedIssues } from "../hooks/useInboxTouchedIssues";
 import { useInboxMineIssues } from "../hooks/useInboxMineIssues";
 import { TaskListPagination } from "../components/TaskListPagination";
@@ -120,7 +118,6 @@ import { TaskListPagination } from "../components/TaskListPagination";
 const BlockedInboxView = lazy(() =>
   import("../components/BlockedInboxView").then((module) => ({ default: module.BlockedInboxView })),
 );
-const LegacyInbox = lazy(() => import("./LegacyInbox").then((module) => ({ default: module.Inbox })));
 
 import { StatusIcon } from "../components/StatusIcon";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
@@ -859,15 +856,7 @@ export interface InboxSurfaceProps {
 }
 
 export function Inbox(props: InboxSurfaceProps = {}) {
-  const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
-  const coordinator = useCoordinatorPresentation();
-  return streamlinedUiEnabled || coordinator ? (
-    <StreamlinedInbox {...props} />
-  ) : (
-    <Suspense fallback={<PageSkeleton variant="inbox" />}>
-      <LegacyInbox />
-    </Suspense>
-  );
+  return <StreamlinedInbox {...props} />;
 }
 
 function StreamlinedInbox({

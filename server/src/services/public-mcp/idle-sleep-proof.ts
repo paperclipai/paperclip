@@ -55,14 +55,14 @@ export async function readIdleMcpSleepProof(tx: Pick<Db, "select">, owner: objec
   const clientMirrorInstanceId = typeof services?.clientMirrorInstanceId === "function"
     ? services.clientMirrorInstanceId()
     : services?.clientMirrorInstanceId;
-  const frontDoor = await readIdleMcpClientMirror(tx,{budget:context.budget,enabled:true,origin:services?.config?.origin,instanceId:clientMirrorInstanceId,managedStackId:getCloudRuntimeIdentity()?.stackId,authorizationOrigin:services?.config?.authorizationOrigin,dotEnabled:feature.enableOpenAiDot,unsupportedProfiles:feature.enableGrokBot&&feature.enableNativeRunner});
+  const frontDoor = await readIdleMcpClientMirror(tx,{budget:context.budget,enabled:true,origin:services?.config?.origin,instanceId:clientMirrorInstanceId,managedStackId:getCloudRuntimeIdentity()?.stackId,authorizationOrigin:services?.config?.authorizationOrigin,dotEnabled:feature.enableOpenAiDot,unsupportedProfiles:feature.enableGrokBot});
   reportFrontDoorHold(frontDoor);
   const ingress = await readIdleMcpWakeProof(tx, { ...context,
     brokerOwner: owner,
     clientMirror:frontDoor.receipt,
     personalResource: services?.config?.resource ?? "", dotResource: services?.config ? services.config.origin + "/mcp/runner" : "",
     discovery: services?.config ? { origin: services.config.origin, authorizationOrigin: services.config.authorizationOrigin ?? services.config.origin,
-      profiles: ["personal-mcp", ...(feature.enableOpenAiDot || feature.enableGrokBot && feature.enableNativeRunner ? ["dot-mcp" as const] : [])] } : undefined,
+      profiles: ["personal-mcp", ...(feature.enableOpenAiDot || feature.enableGrokBot ? ["dot-mcp" as const] : [])] } : undefined,
     personalEnabled: true, dotEnabled: feature.enableOpenAiDot });
   const absent = { revision: "absent", reconciled: false };
   const personal = services?.personal?.reconciliationSnapshot() ?? absent, dot = services?.dot?.reconciliationSnapshot() ?? absent;
@@ -72,7 +72,7 @@ export async function readIdleMcpSleepProof(tx: Pick<Db, "select">, owner: objec
     inspectDestination: row => (row.bindingId ? dotDestination : personalDestination)?.(row) ?? Promise.resolve(false) });
   const retries = await readIdleMcpEventSchedule(tx, { now: context.now, coveredGrantIds: ingress.grantIds, personal, dot, budget: context.budget });
   const deviceStatus=await readIdleMcpDeviceStatus(tx,{enabled:true,receipt:frontDoor.receipt,budget:context.budget});
-  const legacyDevices=await readIdleMcpDeviceCutover(tx,context);
+  const legacyDevices=await readIdleMcpDeviceCutover(tx,{...context,brokerOwner:owner,instanceId:clientMirrorInstanceId});
   const transfers = await readIdleMcpTransferSchedule(tx, context);
   const handoffs = await readIdleMcpAuthorizationHandoffs(tx, context);
   const schedule = { blocked: frontDoor.blocked || deviceStatus.blocked || legacyDevices.blocked || retries.blocked || transfers.blocked || handoffs.blocked, state: [frontDoor.state,deviceStatus.state,legacyDevices.state,retries.state,transfers.state,handoffs.state], deadlines: [...legacyDevices.deadlines,...retries.deadlines,...transfers.deadlines,...handoffs.deadlines] };

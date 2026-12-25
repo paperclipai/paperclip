@@ -138,6 +138,8 @@ import {
 import { PropertyPicker } from "./property-picker";
 import { PropertyChip, PropertyRow, PropertySection } from "./primitives";
 import { IssueContextUsageRow } from "./context-usage-row";
+import { IssuePrivacySection } from "./IssuePrivacySection";
+import type { ShareSheetImplicitPrincipal } from "../IssueShareSheet";
 import {
   buildWorkspaceSelectionUpdate,
   currentWorkspaceSelection,
@@ -796,6 +798,35 @@ export function IssueProperties({
     () => buildCompanyUserProfileMap(companyMembers?.users),
     [companyMembers?.users],
   );
+  const privacyImplicitPrincipals = useMemo<ShareSheetImplicitPrincipal[]>(() => {
+    const list: ShareSheetImplicitPrincipal[] = [];
+    const seen = new Set<string>();
+    const pushUser = (userId: string | null | undefined, roleLabel: string) => {
+      if (!userId || seen.has(`user:${userId}`)) return;
+      seen.add(`user:${userId}`);
+      const profile = userProfileMap.get(userId);
+      list.push({
+        id: `user:${userId}`,
+        displayName: profile?.label ?? userId.slice(0, 5),
+        roleLabel,
+        avatarUrl: profile?.image ?? null,
+      });
+    };
+    const pushAgent = (agentId: string | null | undefined, roleLabel: string) => {
+      if (!agentId || seen.has(`agent:${agentId}`)) return;
+      seen.add(`agent:${agentId}`);
+      const agent = (agents ?? []).find((candidate) => candidate.id === agentId);
+      list.push({
+        id: `agent:${agentId}`,
+        displayName: agent?.name ?? agentId.slice(0, 8),
+        roleLabel,
+      });
+    };
+    pushUser(issue.responsibleUserId, "Owner");
+    pushAgent(issue.assigneeAgentId, "Assignee");
+    pushUser(issue.assigneeUserId, "Assignee");
+    return list;
+  }, [agents, issue.assigneeAgentId, issue.assigneeUserId, issue.responsibleUserId, userProfileMap]);
   const otherUserOptions = useMemo(
     () => buildCompanyUserInlineOptions(companyMembers?.users, { excludeUserIds: [currentUserId, issue.createdByUserId] }),
     [companyMembers?.users, currentUserId, issue.createdByUserId],
@@ -2424,6 +2455,15 @@ export function IssueProperties({
 
         <IssueChannelRow issue={issue} />
       </PropertySection>
+
+      <IssuePrivacySection
+        issue={issue}
+        companyId={companyId}
+        currentUserId={currentUserId}
+        implicitPrincipals={privacyImplicitPrincipals}
+        streamlined={streamlinedPropertiesEnabled}
+        isPanelSurfaceVisible={isPanelSurfaceVisible}
+      />
 
       <PropertySection title="Relationships" streamlined={streamlinedPropertiesEnabled}>
         <PropertyPicker

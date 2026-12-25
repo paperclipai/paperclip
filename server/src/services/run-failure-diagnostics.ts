@@ -68,6 +68,18 @@ export interface RunFailureReportOptions {
   projectAuthCheckRetry?: "pending" | "scheduled" | "not_scheduled";
   pluginTaskCleanupRetry?: "pending" | "scheduled" | "not_scheduled";
   /**
+   * The bounded retry decision for a transient pre-dispatch environment
+   * provider failure (`environment_provider_unavailable`), with the same
+   * `pending` handshake.
+   */
+  environmentProviderRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The bounded retry decision for a retryable pre-dispatch remote workspace
+   * restore failure (`remote_workspace_restore_failed`), with the same
+   * `pending` handshake.
+   */
+  remoteWorkspaceRestoreRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
    * The `runner_revision_wait` decision for a typed `runner_revision_mismatch`
    * (the remote Runner host is still updating), from setup or a pre-turn native
    * failure, with the same `pending` handshake.
@@ -242,9 +254,77 @@ export function redactRunFailureSecretValues<T>(input: T, values: readonly strin
       pattern: `(?<![\\p{L}\\p{N}_])${escape(value)}(?![\\p{L}\\p{N}_])` })),
   ].sort((a, b) => b.value.length - a.value.length);
   if (alternatives.length === 0) return input;
-  const pattern = new RegExp(alternatives.map((entry) => entry.pattern).join("|"), "gu");
+  const MAX_CHUNK_PATTERNS = 40;
+  const MAX_CHUNK_CHARS = 12_000;
+  const MAX_SINGLE_REGEX_CHARS = 4_096;
+  const literalFallbacks: string[] = [];
+  const regexChunks: RegExp[] = [];
+  let currentPatterns: string[] = [];
+  let currentChars = 0;
+  const flushChunk = () => {
+    if (currentPatterns.length === 0) return;
+    regexChunks.push(new RegExp(currentPatterns.join("|"), "gu"));
+    currentPatterns = [];
+    currentChars = 0;
+  };
+  for (const entry of alternatives) {
+    if (entry.pattern.length > MAX_SINGLE_REGEX_CHARS) {
+      literalFallbacks.push(entry.value);
+      continue;
+    }
+    if (
+      currentPatterns.length >= MAX_CHUNK_PATTERNS ||
+      (currentPatterns.length > 0 && currentChars + entry.pattern.length + 1 > MAX_CHUNK_CHARS)
+    ) {
+      flushChunk();
+    }
+    currentPatterns.push(entry.pattern);
+    currentChars += entry.pattern.length + 1;
+  }
+  flushChunk();
+  const redactString = (value: string): string => {
+    const spans: Array<[number, number]> = [];
+    for (const pattern of regexChunks) {
+      pattern.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = pattern.exec(value)) !== null) {
+        if (match[0].length === 0) {
+          pattern.lastIndex += 1;
+          continue;
+        }
+        spans.push([match.index, match.index + match[0].length]);
+      }
+    }
+    for (const literal of literalFallbacks) {
+      let fromIndex = 0;
+      while (fromIndex <= value.length - literal.length) {
+        const idx = value.indexOf(literal, fromIndex);
+        if (idx === -1) break;
+        spans.push([idx, idx + literal.length]);
+        fromIndex = idx + literal.length;
+      }
+    }
+    if (spans.length === 0) return value;
+    spans.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+    let out = "";
+    let cursor = 0;
+    let [curStart, curEnd] = spans[0]!;
+    for (let i = 1; i < spans.length; i += 1) {
+      const [nextStart, nextEnd] = spans[i]!;
+      if (nextStart < curEnd) {
+        if (nextEnd > curEnd) curEnd = nextEnd;
+      } else {
+        out += value.slice(cursor, curStart) + REDACTED_EVENT_VALUE;
+        cursor = curEnd;
+        curStart = nextStart;
+        curEnd = nextEnd;
+      }
+    }
+    out += value.slice(cursor, curStart) + REDACTED_EVENT_VALUE + value.slice(curEnd);
+    return out;
+  };
   const redact = (value: unknown): unknown => {
-    if (typeof value === "string") return value.replace(pattern, () => REDACTED_EVENT_VALUE);
+    if (typeof value === "string") return redactString(value);
     if (Array.isArray(value)) return value.map(redact);
     if (value && typeof value === "object") {
       return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, redact(entry)]));

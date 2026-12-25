@@ -188,7 +188,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
 
     const text = document.body.textContent ?? "";
     expect(text).toContain("Muse is managed by your hosting operator. Contact support to request access.");
-    expect(text).not.toContain("Enable Muse and Paperclip Runner in experimental settings");
+    expect(text).not.toContain("Enable Muse in experimental settings");
   });
 
   it("keeps self-hosted experimental settings guidance for Muse when toggles are not hidden", async () => {
@@ -204,76 +204,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     });
 
     const text = document.body.textContent ?? "";
-    expect(text).toContain("Enable Muse and Paperclip Runner in experimental settings to connect your personal Muse.");
-  });
-
-  it.each([
-    { label: "hidden", hiddenSettings: ["instance.experimental.enableNativeRunner"], managedKeys: {} },
-    { label: "managed", hiddenSettings: [], managedKeys: { enableNativeRunner: { managed: true } } },
-  ])("shows operator-managed copy for Grok Bot when Paperclip Runner is disabled and $label", async ({ hiddenSettings, managedKeys }) => {
-    await renderDialog({
-      experimental: {
-        enableOpenAiDot: true,
-        enableGrokBot: true,
-        enableNativeRunner: false,
-        managedKeys,
-      },
-      hiddenSettings,
-    });
-
-    const text = document.body.textContent ?? "";
-    expect(text).toContain("Contact your hosting operator to enable Paperclip Runner.");
-    expect(text).not.toContain("Grok Bot is managed by your hosting operator.");
-    expect(text).not.toContain("Enable Paperclip Runner in Settings → Experimental.");
-  });
-
-  it("keeps self-hosted experimental settings guidance for Grok Bot when only enableNativeRunner is disabled and visible", async () => {
-    await renderDialog({
-      experimental: {
-        enableOpenAiDot: true,
-        enableGrokBot: true,
-        enableNativeRunner: false,
-      },
-      hiddenSettings: [],
-    });
-
-    const text = document.body.textContent ?? "";
-    expect(text).toContain("Enable Paperclip Runner in Settings → Experimental.");
-    expect(text).not.toContain("Grok Bot is managed by your hosting operator.");
-  });
-
-  it("shows operator-managed copy for Muse when only enableNativeRunner is disabled and hidden", async () => {
-    await renderDialog({
-      experimental: {
-        enableOpenAiDot: true,
-        enableGrokBot: true,
-        enableMuse: true,
-        enableNativeRunner: false,
-      },
-      hiddenSettings: ["instance.experimental.enableNativeRunner"],
-      initialPreset: "muse",
-    });
-
-    const text = document.body.textContent ?? "";
-    expect(text).toContain("Muse is managed by your hosting operator. Contact support to request access.");
-    expect(text).not.toContain("Enable Muse and Paperclip Runner in experimental settings");
-  });
-
-  it("keeps self-hosted experimental settings guidance for Muse when only enableNativeRunner is disabled and visible", async () => {
-    await renderDialog({
-      experimental: {
-        enableOpenAiDot: true,
-        enableGrokBot: true,
-        enableMuse: true,
-        enableNativeRunner: false,
-      },
-      hiddenSettings: [],
-      initialPreset: "muse",
-    });
-
-    const text = document.body.textContent ?? "";
-    expect(text).toContain("Enable Muse and Paperclip Runner in experimental settings to connect your personal Muse.");
-    expect(text).not.toContain("Muse is managed by your hosting operator.");
+    expect(text).toContain("Enable Muse in experimental settings to connect your personal Muse.");
   });
 
   it("distinguishes successful Muse connection checks from acceptance of an assignment", () => {

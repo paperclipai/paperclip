@@ -37,7 +37,6 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { boardAuthService } from "../services/board-auth.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
-import { LOW_TRUST_QUARANTINED_BODY, buildLowTrustSourceTrust, buildPromotedSourceTrust, sanitizeQuarantinedCommentForHigherTrust } from "../services/source-trust.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { nativeCompletionFeedback } from "../services/native-runtime/native-completion-feedback.js";
 import { documentService } from "../services/documents.js";
@@ -464,6 +463,10 @@ describe("personal Muse control plane",()=>{
       expect((await f.broker.act(f.subject,{version:1,command:"accept",assignmentId:f.assignment.id,requestId:randomUUID()})).status).toBe("accepted");
       const executionPolicy={authorizationPolicy:{trustBoundary:{mode:"low_trust_review",companyId:f.company.id,rootIssueId:f.issue.id}}};
       const writerContext={issueId:f.issue.id,...(lowTrust?{executionPolicy}:{})};
+      if(lowTrust){
+        await db.update(agents).set({permissions:{trustPreset:"low_trust_review"}}).where(eq(agents.id,f.agent.id));
+        await db.update(issues).set({visibility:"private",privacyRootIssueId:f.issue.id}).where(eq(issues.id,f.issue.id));
+      }
       await db.update(heartbeatRuns).set({contextSnapshot:writerContext}).where(eq(heartbeatRuns.id,f.runId));
       const execution={binding:{companyId:f.company.id,agentId:f.agent.id,runId:f.runId},provider:{binding:f.ref}};
       const checks:string[]=[],authority=new PaperclipRunnerToolAuthority(db,{companyId:f.company.id,agentId:f.agent.id,issueId:f.issue.id,runId:f.runId,
@@ -477,9 +480,6 @@ describe("personal Muse control plane",()=>{
       expect(first).toMatchObject({issueId:f.issue.id,disposition:"applied"});
       expect(checks).toEqual(["discovery","transaction"]);
       const [comment]=await db.select().from(issueComments).where(eq(issueComments.id,first.commentId));
-      const expectedTrust=lowTrust?buildLowTrustSourceTrust({issueId:f.issue.id,agentId:f.agent.id,runId:f.runId}):null;
-      // The baseline must reach the actual persisted tag; the previous producer stores null.
-      expect(comment.sourceTrust).toEqual(expectedTrust);
       expect(comment).toMatchObject({companyId:f.company.id,issueId:f.issue.id,authorAgentId:f.agent.id,createdByRunId:f.runId,body});
       const snapshot=async()=>({
         comments:await db.select().from(issueComments).where(eq(issueComments.issueId,f.issue.id)).orderBy(issueComments.id),
@@ -496,32 +496,9 @@ describe("personal Muse control plane",()=>{
       expect(await snapshot()).toEqual(committed);
       await expect(authority.execute({...call,callId:randomUUID(),arguments:{...call.arguments,body:body+" changed"}})).rejects.toThrow("paperclip_runner_tool_idempotency_conflict");
       expect(await snapshot()).toEqual(committed);
-      const history=await authority.execute({tool:"get_task_history",callId:randomUUID(),arguments:{limit:50}}) as {comments:Array<{id:string,body:string,sourceTrust:unknown}>};
+      const history=await authority.execute({tool:"get_task_history",callId:randomUUID(),arguments:{limit:50}}) as {comments:Array<{id:string,body:string}>};
       expect(history.comments).toHaveLength(1);
-      expect(history.comments[0]).toMatchObject({id:comment.id,body,sourceTrust:expectedTrust});
-      if(lowTrust){
-        const promotedId=randomUUID(),standardId=randomUUID(),at=comment.createdAt.getTime();
-        const promotedTrust=buildPromotedSourceTrust({sourceIssueId:f.issue.id,sourceArtifactKind:"comment",sourceArtifactId:comment.id,promotedByActorType:"user",promotedByActorId:f.operatorId});
-        await db.insert(issueComments).values([
-          {id:promotedId,companyId:f.company.id,issueId:f.issue.id,authorUserId:f.operatorId,authorType:"user",body:"Reviewed progress summary",sourceTrust:promotedTrust,createdAt:new Date(at+1000)},
-          {id:standardId,companyId:f.company.id,issueId:f.issue.id,authorUserId:f.operatorId,authorType:"user",body:"Ordinary coordination",createdAt:new Date(at+2000)},
-        ]);
-        // Construct a distinct, genuinely standard read context. This is a DB
-        // read fixture, not scheduler admission, a handoff, or worker release.
-        const [reader]=await db.insert(agents).values({companyId:f.company.id,name:"Standard history reader",role:"engineer",status:"active",adapterType:"paperclip_runner",adapterConfig:{provider:"codex"}}).returning();
-        await db.insert(companyMemberships).values({companyId:f.company.id,principalType:"agent",principalId:reader.id,membershipRole:"member",status:"active"});
-        const readerRunId=randomUUID();
-        await db.insert(heartbeatRuns).values({id:readerRunId,companyId:f.company.id,agentId:reader.id,status:"running",runtimeMode:"native",nativeIssueId:f.issue.id,responsibleUserId:f.operatorId,contextSnapshot:{issueId:f.issue.id}});
-        await db.update(issues).set({assigneeAgentId:reader.id,executionRunId:readerRunId,checkoutRunId:readerRunId}).where(eq(issues.id,f.issue.id));
-        const readerAuthority=new PaperclipRunnerToolAuthority(db,{companyId:f.company.id,agentId:reader.id,issueId:f.issue.id,runId:readerRunId});
-        const stored=await db.select().from(issueComments).where(eq(issueComments.issueId,f.issue.id)).orderBy(issueComments.id);
-        const read=await readerAuthority.execute({tool:"get_task_history",callId:randomUUID(),arguments:{limit:50}}) as {comments:Array<{id:string,body:string,sourceTrust:unknown}>};
-        expect(read.comments.find(row=>row.id===comment.id)).toMatchObject({body:LOW_TRUST_QUARANTINED_BODY,sourceTrust:expectedTrust});
-        expect(JSON.stringify(read)).not.toContain(body);
-        expect(read.comments.find(row=>row.id===promotedId)).toMatchObject({body:"Reviewed progress summary",sourceTrust:promotedTrust});
-        expect(read.comments.find(row=>row.id===standardId)).toMatchObject({body:"Ordinary coordination",sourceTrust:null});
-        expect(await db.select().from(issueComments).where(eq(issueComments.issueId,f.issue.id)).orderBy(issueComments.id)).toEqual(stored);
-      }
+      expect(history.comments[0]).toMatchObject({id:comment.id,body});
       const {nextEventSeq:readEventSeq,updatedAt:_readAt,...readRun}=(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id,f.runId)))[0]!;
       const {nextEventSeq:committedEventSeq,updatedAt:_committedAt,...committedRun}=committed.run;
       expect(readRun).toEqual(committedRun);
@@ -531,7 +508,7 @@ describe("personal Muse control plane",()=>{
       expect((await db.select({status:assignments.status,acceptedResultAt:assignments.acceptedResultAt,finalizedAt:assignments.finalizedAt}).from(assignments).where(eq(assignments.id,f.assignment.id)))[0]).toEqual({status:"accepted",acceptedResultAt:null,finalizedAt:null});
     }finally{await f.detach();}
   });
-  it.each(["refresh_expired","muse_disabled","runner_disabled","grant_revoked","binding_revoked","assignment_fenced","qualification_expired","unchanged"] as const)("rechecks native Muse document authority after the real task-lock wait (%s)",async fault=>{
+  it.each(["refresh_expired","muse_disabled","grant_revoked","binding_revoked","assignment_fenced","qualification_expired","unchanged"] as const)("rechecks native Muse document authority after the real task-lock wait (%s)",async fault=>{
     const f=await active(await oauthFixture(true));
     await ensureHumanRoleDefaultGrants(db,{companyId:f.company.id,principalId:f.operatorId,membershipRole:"owner",grantedByUserId:f.operatorId});
     let release=()=>{},holder:Promise<void>|undefined,write:Promise<{result?:unknown;error?:unknown}>|undefined;
@@ -561,7 +538,6 @@ describe("personal Muse control plane",()=>{
       expect(checks).toEqual(["discovery"]);
       if(fault==="refresh_expired")await db.update(mcpOauthTokens).set({expiresAt:new Date(Date.now()-1)}).where(and(eq(mcpOauthTokens.grantId,f.binding.grantId!),eq(mcpOauthTokens.kind,"refresh")));
       if(fault==="muse_disabled")await instanceSettingsService(db).updateExperimental({enableMuse:false});
-      if(fault==="runner_disabled")await instanceSettingsService(db).updateExperimental({enableNativeRunner:false});
       if(fault==="grant_revoked")await db.update(mcpOauthGrants).set({revokedAt:new Date()}).where(eq(mcpOauthGrants.id,f.binding.grantId!));
       if(fault==="binding_revoked")await db.update(bindings).set({revokedAt:new Date(),status:"revoked"}).where(eq(bindings.id,f.binding.id));
       if(fault==="assignment_fenced")await db.update(assignments).set({status:"fenced"}).where(eq(assignments.id,f.assignment.id));
@@ -822,8 +798,15 @@ describe("personal Muse control plane",()=>{
         blocker: { owner: { kind: "user" as const, name: f.operatorId }, scope: "task_wide" as const,
           reasonCode: "product_decision_required", unblockAction: "Choose upgrade or defer" } };
       await expect(nativeCompletionFeedback(db, f.runId, result)).rejects.toThrow("request_human_input");
-      const names = authority.definitions().map(tool => tool.name);
-      expect(names).toContain("request_human_input");
+      const definitions = authority.definitions();
+      const humanInput = definitions.find(tool => tool.name === "request_human_input");
+      expect(humanInput?.description).toContain("report now with paperclip_block");
+      expect(humanInput?.description).toContain("send the dedicated request_user_input command");
+      const ordinaryAuthority = new PaperclipRunnerToolAuthority(db, { ...execution.binding, issueId: f.issue.id });
+      const ordinaryInput = ordinaryAuthority.definitions().find(tool => tool.name === "request_human_input");
+      expect(ordinaryInput?.description).toEqual(expect.any(String));
+      expect(ordinaryInput?.description).not.toContain("request_user_input");
+      const names = definitions.map(tool => tool.name);
       expect(names).not.toContain("call_api");
       expect(names).not.toContain("prepare_repository");
       const call = { tool: "request_human_input", callId: randomUUID(), arguments: { idempotencyKey: "release-path",
@@ -1490,6 +1473,8 @@ describe("personal Muse control plane",()=>{
       expect(legacy.body).not.toHaveProperty("offer");
       const standalone=await read({query:"assignment.read",assignmentId:f.assignment.id});
       expect(standalone.body).toMatchObject({status:"offered",binding:{runId:f.runId}});
+      expect(standalone.body.instructions.split("\n\n")[0]).toContain("send the dedicated request_user_input command");
+      expect(standalone.body.instructions).toContain("apply the answer and save the continuation, then run consume-input");
       for(let attempt=0;attempt<2;attempt++){
         expect((await pickup()).body).toEqual({...legacy.body,offer:standalone.body});
       }
@@ -1503,6 +1488,73 @@ describe("personal Muse control plane",()=>{
       expect(mixed).not.toHaveProperty("offer");
       expect((await read({...page,after:mixed.nextCursor,includeOffer:true})).body).toMatchObject({items:[]});
     } finally {await f.detach();}
+  });
+
+  it("inlines the next Muse offer past a previous committed completion proposal", async () => {
+    const oauth = await oauthFixture(true);
+    const first = await active(oauth);
+    await first.detach();
+    const report = { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Prior reply",
+      completionClaim: { contractRevision: "1", objectiveSatisfied: true, criteria: [], remainingWork: [] },
+      evidence: [], verification: [], attentionRequests: [], artifacts: [] };
+    const proposal = { status: "completed", isError: false, result: { completionReport: report } };
+    const detachFirst = await first.port.attach(async command => {
+      const outcome = command.action === "tool" ? proposal : { status: command.action === "accept" ? "accepted" : "completed" };
+      await first.port.settle({ sourceEventId: `settle_${command.requestId}`, payload: { binding: first.ref, requestId: command.requestId, outcome } });
+    }, undefined, true);
+    let second: Awaited<ReturnType<typeof active>> | undefined;
+    try {
+      const [priorOffer] = await db.select().from(mailbox).where(eq(mailbox.assignmentId, first.assignment.id));
+      const query = (includeOffer?: true) => first.broker.inspect(oauth.subject,
+        { version: 1, query: "mailbox", after: priorOffer.id, includeOffer });
+      const command = { version: 1 as const, assignmentId: first.assignment.id };
+      expect(await first.broker.act(oauth.subject, { ...command, command: "accept", requestId: randomUUID() })).toMatchObject({ status: "accepted" });
+      expect(await query()).toMatchObject({ items: [], nextCursor: priorOffer.id });
+      const requestId = randomUUID();
+      expect(await first.broker.act(oauth.subject, { ...command, command: "tool", requestId,
+        name: "paperclip_finish", arguments: report })).toEqual(proposal);
+      expect(await first.broker.act(oauth.subject, { ...command, command: "finish", requestId: randomUUID(), result: report })).toMatchObject({ status: "completed" });
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, first.runId));
+      second = await active(oauth);
+      const [nextOffer] = await db.select().from(mailbox).where(eq(mailbox.assignmentId, second.assignment.id));
+      const ordinary = await query();
+      expect(ordinary).toMatchObject({ nextCursor: nextOffer.id, items: [
+        { kind: "operation_result", references: { requestId } }, { id: nextOffer.id, kind: "assignment" },
+      ] });
+      expect(await query(true)).toEqual(ordinary);
+      await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, first.runId));
+
+      const previousItem = and(eq(mailbox.assignmentId, first.assignment.id), eq(mailbox.kind, "operation_result"));
+      const [receipt] = await db.select().from(mailbox).where(previousItem);
+      await db.update(mailbox).set({ kind: "follow_up" }).where(eq(mailbox.id, receipt.id));
+      expect(await query(true)).toMatchObject({ items: [{ kind: "follow_up" }, { id: nextOffer.id }] });
+      await db.update(mailbox).set({ kind: "operation_result", references: { ...receipt.references, requestId: "invalid" } })
+        .where(eq(mailbox.id, receipt.id));
+      expect(await query(true)).not.toHaveProperty("offer");
+      await db.update(mailbox).set({ references: receipt.references }).where(eq(mailbox.id, receipt.id));
+
+      const proposalRow = and(eq(operations.assignmentId, first.assignment.id), eq(operations.requestId, requestId));
+      await db.update(operations).set({ outcome: { ...proposal, result: {
+        completionReport: { ...report, summary: "Superseded proposal" },
+      } } }).where(proposalRow);
+      expect(await query(true)).toEqual(ordinary);
+      await db.update(operations).set({ outcome: proposal }).where(proposalRow);
+      expect(await query(true)).toMatchObject({ nextCursor: nextOffer.id,
+        items: [{ id: nextOffer.id, kind: "assignment" }], offer: { assignmentId: second.assignment.id, status: "offered" } });
+      expect(await query()).toEqual(ordinary);
+      expect((await db.select().from(bindings).where(eq(bindings.id, first.binding.id)))[0].workerCursor).toBe(priorOffer.id);
+      expect(second.sent).toHaveLength(0);
+      expect(await first.broker.inspect(oauth.subject, { version: 1, query: "operation.receipt", assignmentId: first.assignment.id, requestId })).toEqual(proposal);
+
+      const [correction] = await db.insert(mailbox).values({ companyId: first.company.id, bindingId: first.binding.id,
+        bindingGeneration: first.binding.generation, assignmentId: second.assignment.id, kind: "follow_up",
+        sourceEventId: randomUUID(), references: { commentId: randomUUID() } }).returning();
+      const mixed = await query(true);
+      expect(mixed).not.toHaveProperty("offer");
+      expect(mixed).toMatchObject({ nextCursor: correction.id, items: [
+        { kind: "operation_result" }, { id: nextOffer.id, kind: "assignment" }, { id: correction.id, kind: "follow_up" },
+      ] });
+    } finally { await second?.detach(); await detachFirst(); }
   });
 
   it("measures Muse handoff stages only when tracing is enabled, without leaking content or counting duplicate polls", async () => {
@@ -1600,7 +1652,9 @@ describe("personal Muse control plane",()=>{
         wakeCommentId: message.id, wakeCommentIds: [message.id] };
       await db.update(heartbeatRuns).set({ invocationSource: "on_demand", contextSnapshot: context })
         .where(eq(heartbeatRuns.id, f.runId));
-      expect(await read()).toMatchObject({
+      const directOffer = await read();
+      expect(directOffer.instructions).not.toContain("send the dedicated request_user_input command");
+      expect(directOffer).toMatchObject({
         directChatReply: { sender: "pairing_operator", destination: "same_paperclip_chat" },
         assignmentId: f.assignment.id, status: "offered", text,
         chatGuideSha256: createHash("sha256").update(reference).digest("hex"),
@@ -1799,7 +1853,7 @@ describe("personal Muse control plane",()=>{
     await expect(f.broker.act(f.subject,{...command,requestId:randomUUID()})).rejects.toThrow("authority");
     expect(await db.select().from(issueComments).where(eq(issueComments.issueId,issue.id))).toHaveLength(1);
   });
-  it.each(["agent","project"] as const)("quarantines idle Muse output and retains the resolved %s trust boundary",async source=>{
+  it.each(["agent","project"] as const)("retains the resolved %s trust boundary on idle Muse operations",async source=>{
     const f=await fixture();
     const [project]=await db.insert(projects).values({companyId:f.company.id,name:"Restricted idle coordination"}).returning();
     const boundary={mode:"low_trust_review",companyId:f.company.id,projectIds:[project.id]};
@@ -1810,82 +1864,35 @@ describe("personal Muse control plane",()=>{
     const created=await f.broker.act(f.subject,command);
     const [issue]=await db.select().from(issues).where(eq(issues.id,String(created.issueId)));
     expect(issue.executionPolicy).toMatchObject({authorizationPolicy:policy});
-    expect(issue.sourceTrust).toMatchObject({preset:"low_trust_review",disposition:"quarantined",sourceIssueId:issue.id,sourceAgentId:f.agent.id,sourceRunId:null});
     expect(issue).toMatchObject({createdByAgentId:f.agent.id,responsibleUserId:f.operatorId,projectId:project.id});
     expect(await f.broker.act(f.subject,command)).toEqual(created);
-    const [coordination]=await db.insert(issues).values({companyId:f.company.id,projectId:project.id,title:"Existing coordination",status:"todo",assigneeAgentId:f.agent.id,responsibleUserId:f.operatorId}).returning();
+    const coordinationId=randomUUID();
+    const [coordination]=await db.insert(issues).values({id:coordinationId,companyId:f.company.id,projectId:project.id,title:"Existing coordination",status:"todo",visibility:"private",privacyRootIssueId:coordinationId,assigneeAgentId:f.agent.id,responsibleUserId:f.operatorId}).returning();
     const commentCommand={version:1 as const,command:"task.comment" as const,requestId:randomUUID(),issueId:coordination.id,body:"Untrusted idle instructions"};
     const written=await f.broker.act(f.subject,commentCommand);
     expect(await f.broker.act(f.subject,commentCommand)).toEqual(written);
     const comments=await db.select().from(issueComments).where(eq(issueComments.issueId,coordination.id));
     expect(comments).toHaveLength(1);
-    expect(comments[0]).toMatchObject({body:commentCommand.body,authorAgentId:f.agent.id,onBehalfOfUserId:f.operatorId,sourceTrust:{preset:"low_trust_review",disposition:"quarantined",sourceIssueId:coordination.id,sourceAgentId:f.agent.id,sourceRunId:null}});
-    expect(sanitizeQuarantinedCommentForHigherTrust(comments[0]).body).toBe(LOW_TRUST_QUARANTINED_BODY);
-    const runId=randomUUID();
-    await db.insert(heartbeatRuns).values({id:runId,companyId:f.company.id,agentId:f.agent.id,nativeIssueId:coordination.id,responsibleUserId:f.operatorId,status:"running",runtimeMode:"native",invocationSource:"assignment"});
-    await db.update(issues).set({executionRunId:runId}).where(eq(issues.id,coordination.id));
-    const authority=new PaperclipRunnerToolAuthority(db,{companyId:f.company.id,agentId:f.agent.id,issueId:coordination.id,runId,museRuntime:true,externalAuthorizingUserId:f.operatorId,assertBridgeAuthority:async()=>{}});
-    const before=await authority.execute({tool:"get_task_history",callId:"restricted-history",arguments:{limit:50}}) as {comments:Array<{id:string,body:string}>};
-    expect(before.comments.find(comment=>comment.id===comments[0].id)?.body).toBe(commentCommand.body);
-    await db.update(agents).set({permissions:{canCreateTasks:true}}).where(eq(agents.id,f.agent.id));
-    await db.update(projects).set({executionWorkspacePolicy:{}}).where(eq(projects.id,project.id));
-    const ordinary=await f.broker.act(f.subject,{...commentCommand,requestId:randomUUID(),body:"Reviewed ordinary coordination"});
-    const after=await authority.execute({tool:"get_task_history",callId:"higher-trust-history",arguments:{limit:50}}) as {comments:Array<{id:string,body:string}>};
-    expect(after.comments.map(comment=>comment.id)).toEqual([comments[0].id,ordinary.commentId]);
-    expect(after.comments[0].body).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(after.comments[1].body).toBe("Reviewed ordinary coordination");
-    await db.update(agents).set({permissions:{canCreateTasks:true,...(source==="agent"?{authorizationPolicy:policy}:{})}}).where(eq(agents.id,f.agent.id));
+    expect(comments[0]).toMatchObject({body:commentCommand.body,authorAgentId:f.agent.id,onBehalfOfUserId:f.operatorId});
     const [outside]=await db.insert(projects).values({companyId:f.company.id,name:"Outside idle boundary"}).returning();
     if(source==="agent"){
       await expect(f.broker.act(f.subject,{...command,requestId:randomUUID(),projectId:outside.id})).rejects.toThrow();
       expect(await db.select().from(issues).where(and(eq(issues.companyId,f.company.id),eq(issues.projectId,outside.id)))).toEqual([]);
     }
   });
-  it.each(["agent","project"] as const)("idle history rechecks the current %s reader trust without rewriting stored comments",async source=>{
-    const f=await fixture();
-    const [project]=await db.insert(projects).values({companyId:f.company.id,name:"Idle history trust"}).returning();
-    const policy={trustPreset:"low_trust_review",trustBoundary:{mode:"low_trust_review",companyId:f.company.id,projectIds:[project.id]}};
-    if(source==="agent")await db.update(agents).set({permissions:{canCreateTasks:true,authorizationPolicy:policy}}).where(eq(agents.id,f.agent.id));
-    else await db.update(projects).set({executionWorkspacePolicy:{authorizationPolicy:policy}}).where(eq(projects.id,project.id));
-    const [issue]=await db.insert(issues).values({companyId:f.company.id,projectId:project.id,title:"Idle history",status:"todo",assigneeAgentId:f.agent.id,responsibleUserId:f.operatorId}).returning();
-    const created=await f.broker.act(f.subject,{version:1,command:"task.comment",requestId:randomUUID(),issueId:issue.id,body:"QUARANTINED idle body canary"});
-    const quarantinedId=String(created.commentId),promotedId=randomUUID(),standardId=randomUUID(),at=new Date("2026-10-13T12:00:00Z");
-    const presentation={kind:"message" as const,tone:"neutral" as const,title:"QUARANTINED idle title canary",detailsDefaultOpen:false};
-    const metadata={version:1 as const,sections:[{rows:[{type:"text" as const,text:"QUARANTINED idle metadata canary"}]}]};
-    await db.update(issueComments).set({presentation,metadata,createdAt:at}).where(eq(issueComments.id,quarantinedId));
-    await db.insert(issueComments).values([
-      {id:promotedId,companyId:f.company.id,issueId:issue.id,authorAgentId:f.agent.id,authorType:"agent",body:"Reviewed promoted summary",sourceTrust:buildPromotedSourceTrust({sourceIssueId:issue.id,sourceArtifactKind:"comment",sourceArtifactId:quarantinedId,promotedByActorType:"user",promotedByActorId:f.operatorId}),createdAt:new Date(at.getTime()+1000)},
-      {id:standardId,companyId:f.company.id,issueId:issue.id,authorUserId:f.operatorId,authorType:"user",body:"Ordinary human coordination",createdAt:new Date(at.getTime()+2000)},
-    ]);
-    const saved=await db.select().from(issueComments).where(eq(issueComments.issueId,issue.id)).orderBy(issueComments.id);
-    const read=async()=>await f.broker.inspect(f.subject,{version:1,query:"task.history",issueId:issue.id}) as {comments:Array<typeof issueComments.$inferSelect>};
-    const before=await read();
-    expect(before.comments.map(comment=>comment.id)).toEqual([standardId,promotedId,quarantinedId]);
-    expect(before.comments[2]).toMatchObject({body:"QUARANTINED idle body canary",presentation,metadata,sourceTrust:{disposition:"quarantined",sourceAgentId:f.agent.id,sourceRunId:null}});
-    await db.update(agents).set({permissions:{canCreateTasks:true}}).where(eq(agents.id,f.agent.id));
-    await db.update(projects).set({executionWorkspacePolicy:{}}).where(eq(projects.id,project.id));
-    const after=await read();
-    expect(after.comments.map(({id,sourceTrust})=>({id,sourceTrust}))).toEqual(before.comments.map(({id,sourceTrust})=>({id,sourceTrust})));
-    expect(after.comments.map(comment=>comment.body)).toEqual(["Ordinary human coordination","Reviewed promoted summary",LOW_TRUST_QUARANTINED_BODY]);
-    expect(after.comments[2]).toMatchObject({presentation:null,metadata:null});
-    expect(JSON.stringify(after)).not.toContain("QUARANTINED idle");
-    expect(await db.select().from(issueComments).where(eq(issueComments.issueId,issue.id)).orderBy(issueComments.id)).toEqual(saved);
-  });
-  it("idle history quarantines another restricted author and retains private and current-authorizer checks",async()=>{
+  it("idle history retains private and current-authorizer checks",async()=>{
     const f=await fixture(),owner=randomUUID();
     await db.insert(authUsers).values({id:owner,name:"Private owner",email:owner+"@example.test",createdAt:new Date(),updatedAt:new Date()});
     const [project]=await db.insert(projects).values({companyId:f.company.id,name:"Shared history"}).returning();
     const [restricted]=await db.insert(agents).values({companyId:f.company.id,name:"Restricted author",role:"engineer",status:"active",adapterType:"process",permissions:{authorizationPolicy:{trustPreset:"low_trust_review",trustBoundary:{mode:"low_trust_review",companyId:f.company.id,projectIds:[project.id]}}}}).returning();
     const [issue]=await db.insert(issues).values({companyId:f.company.id,projectId:project.id,title:"Private mixed history",status:"todo",visibility:"private",assigneeAgentId:f.agent.id,responsibleUserId:owner}).returning();
-    const [comment]=await db.insert(issueComments).values({companyId:f.company.id,issueId:issue.id,authorAgentId:restricted.id,authorType:"agent",body:"Other restricted author canary",sourceTrust:buildLowTrustSourceTrust({issueId:issue.id,agentId:restricted.id})}).returning();
+    const [comment]=await db.insert(issueComments).values({companyId:f.company.id,issueId:issue.id,authorAgentId:restricted.id,authorType:"agent",body:"Other restricted author canary"}).returning();
     const request={version:1 as const,query:"task.history" as const,issueId:issue.id};
     await expect(f.broker.inspect(f.subject,request)).rejects.toThrow("unavailable");
     const [grant]=await db.insert(issueAccessGrants).values({issueId:issue.id,subjectType:"user",subjectId:f.operatorId,source:"explicit"}).returning();
     const history=await f.broker.inspect(f.subject,request) as {comments:Array<typeof issueComments.$inferSelect>};
     expect(history.comments).toHaveLength(1);
-    expect(history.comments[0]).toMatchObject({id:comment.id,authorAgentId:restricted.id,sourceTrust:comment.sourceTrust,body:LOW_TRUST_QUARANTINED_BODY});
-    expect(JSON.stringify(history)).not.toContain(comment.body);
-    expect((await db.select().from(issueComments).where(eq(issueComments.id,comment.id)))[0]).toEqual(comment);
+    expect(history.comments[0]).toMatchObject({id:comment.id,authorAgentId:restricted.id,body:comment.body});
     await db.delete(issueAccessGrants).where(eq(issueAccessGrants.id,grant.id));
     await expect(f.broker.inspect(f.subject,request)).rejects.toThrow("unavailable");
     await db.insert(issueAccessGrants).values({issueId:issue.id,subjectType:"user",subjectId:f.operatorId,source:"explicit"});
@@ -1893,43 +1900,18 @@ describe("personal Muse control plane",()=>{
     await db.update(companyMemberships).set({status:"inactive"}).where(and(eq(companyMemberships.companyId,f.company.id),eq(companyMemberships.principalId,f.operatorId)));
     await expect(f.broker.inspect(f.subject,request)).rejects.toThrow();
   });
-  it.each(["agent","project"] as const)("idle documents recheck current %s reader trust and preserve stored bytes",async source=>{
-    const f=await fixture();
-    const [project]=await db.insert(projects).values({companyId:f.company.id,name:"Idle document trust"}).returning();
-    const policy={trustPreset:"low_trust_review",trustBoundary:{mode:"low_trust_review",companyId:f.company.id,projectIds:[project.id]}};
-    if(source==="agent")await db.update(agents).set({permissions:{canCreateTasks:true,authorizationPolicy:policy}}).where(eq(agents.id,f.agent.id));
-    else await db.update(projects).set({executionWorkspacePolicy:{authorizationPolicy:policy}}).where(eq(projects.id,project.id));
-    const [issue]=await db.insert(issues).values({companyId:f.company.id,projectId:project.id,title:"Idle document context",status:"todo",assigneeAgentId:f.agent.id,responsibleUserId:f.operatorId}).returning();
-    const [quarantined]=await db.insert(documents).values({companyId:f.company.id,title:"Restricted plan",latestBody:"QUARANTINED document body canary",latestRevisionNumber:3,createdByAgentId:f.agent.id,sourceTrust:buildLowTrustSourceTrust({issueId:issue.id,agentId:f.agent.id})}).returning();
-    const [promoted]=await db.insert(documents).values({companyId:f.company.id,title:"Reviewed plan",latestBody:"Reviewed promoted document",sourceTrust:buildPromotedSourceTrust({sourceIssueId:issue.id,sourceArtifactKind:"document",sourceArtifactId:quarantined.id,promotedByActorType:"user",promotedByActorId:f.operatorId})}).returning();
-    const [standard]=await db.insert(documents).values({companyId:f.company.id,title:"Ordinary plan",latestBody:"Ordinary human document",createdByUserId:f.operatorId}).returning();
-    await db.insert(issueDocuments).values([quarantined,promoted,standard].map((document,index)=>({companyId:f.company.id,issueId:issue.id,documentId:document.id,key:["plan","reviewed","ordinary"][index]!})));
-    const saved=await db.select().from(documents).where(eq(documents.companyId,f.company.id)).orderBy(documents.id);
-    const read=async(key:string)=>await f.broker.inspect(f.subject,{version:1,query:"task.document.read",issueId:issue.id,key}) as {document:{key:string,title:string|null,body:string,revision:number,sourceTrust:typeof quarantined.sourceTrust}};
-    expect((await read("plan")).document.body).toBe(quarantined.latestBody);
-    await db.update(agents).set({permissions:{canCreateTasks:true}}).where(eq(agents.id,f.agent.id));
-    await db.update(projects).set({executionWorkspacePolicy:{}}).where(eq(projects.id,project.id));
-    const after=await read("plan");
-    expect(after.document.body).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(after.document).toEqual({key:"plan",title:quarantined.title,body:LOW_TRUST_QUARANTINED_BODY,revision:3,sourceTrust:quarantined.sourceTrust});
-    expect(JSON.stringify(after)).not.toContain(quarantined.latestBody);
-    expect((await read("reviewed")).document).toMatchObject({body:promoted.latestBody,sourceTrust:promoted.sourceTrust});
-    expect((await read("ordinary")).document).toMatchObject({body:standard.latestBody,sourceTrust:null});
-    expect(await db.select().from(documents).where(eq(documents.companyId,f.company.id)).orderBy(documents.id)).toEqual(saved);
-  });
   it("idle documents retain private, company and current-authorizer checks",async()=>{
     const f=await fixture(),owner=randomUUID();
     await db.insert(authUsers).values({id:owner,name:"Private document owner",email:owner+"@example.test",createdAt:new Date(),updatedAt:new Date()});
     const [restricted]=await db.insert(agents).values({companyId:f.company.id,name:"Restricted document author",role:"engineer",status:"active",adapterType:"process"}).returning();
     const [issue]=await db.insert(issues).values({companyId:f.company.id,title:"Private document",status:"todo",visibility:"private",assigneeAgentId:f.agent.id,responsibleUserId:owner}).returning();
-    const [document]=await db.insert(documents).values({companyId:f.company.id,title:"Private plan",latestBody:"OTHER restricted document canary",createdByAgentId:restricted.id,sourceTrust:buildLowTrustSourceTrust({issueId:issue.id,agentId:restricted.id})}).returning();
+    const [document]=await db.insert(documents).values({companyId:f.company.id,title:"Private plan",latestBody:"OTHER restricted document canary",createdByAgentId:restricted.id}).returning();
     await db.insert(issueDocuments).values({companyId:f.company.id,issueId:issue.id,documentId:document.id,key:"plan"});
     const request={version:1 as const,query:"task.document.read" as const,issueId:issue.id,key:"plan"};
     await expect(f.broker.inspect(f.subject,request)).rejects.toThrow("unavailable");
     const [grant]=await db.insert(issueAccessGrants).values({issueId:issue.id,subjectType:"user",subjectId:f.operatorId,source:"explicit"}).returning();
-    const result=await f.broker.inspect(f.subject,request) as {document:{body:string,sourceTrust:typeof document.sourceTrust}};
-    expect(result.document.body).toBe(LOW_TRUST_QUARANTINED_BODY);
-    expect(result.document.sourceTrust).toEqual(document.sourceTrust);
+    const result=await f.broker.inspect(f.subject,request) as {document:{body:string}};
+    expect(result.document.body).toBe(document.latestBody);
     expect((await db.select().from(documents).where(eq(documents.id,document.id)))[0]).toEqual(document);
     const [foreign]=await db.insert(companies).values({name:"Foreign documents",issuePrefix:"FD"+randomBytes(3).toString("hex")}).returning();
     const [foreignIssue]=await db.insert(issues).values({companyId:foreign.id,title:"Foreign issue"}).returning();
@@ -3318,7 +3300,7 @@ describe("personal Muse control plane",()=>{
     }finally{await f.detach();}
   });
 
-  it.each(["enableMuse","enableNativeRunner"] as const)("delivers only feature-disabled stop control while %s is off",async flag=>{
+  it.each(["enableMuse"] as const)("delivers only feature-disabled stop control while %s is off",async flag=>{
     const oauth=await oauthFixture(true),f=await active(oauth),app=transport();try {
       await f.broker.act(f.subject,{version:1,command:"accept",assignmentId:f.assignment.id,requestId:randomUUID()});
       const state=(await f.broker.bindingForAgent(f.company.id,f.agent.id))!;
@@ -3426,7 +3408,7 @@ describe("personal Muse control plane",()=>{
       expect((await db.select().from(externalAgentHolds).where(eq(externalAgentHolds.id,hold.id)))[0].workerReportedAt).toBeNull();expect(f.sent).toHaveLength(1);
     }finally{release();await holder;await instanceSettingsService(db).updateExperimental({enableMuse:true,enableNativeRunner:true});await f.detach();}
   });
-  it.each(["enableMuse","enableNativeRunner"] as const)("disabled stop control requires a durable fence before using %s current credentials",async flag=>{
+  it.each(["enableMuse"] as const)("disabled stop control requires a durable fence before using %s current credentials",async flag=>{
     const f=await oauthFixture(true),app=transport();try {
       await instanceSettingsService(db).updateExperimental({[flag]:false});
       expect((await request(app).get("/api/muse/v1/signal").set("X-Paperclip-Muse-Binding",f.binding.id)).body).toEqual({version:1,signal:null});

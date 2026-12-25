@@ -290,8 +290,7 @@ and attribute values are always masked.
     so tool calls and results, command output, run prompts, interaction cards,
     pending action previews, email cards and every connected-account surface
     stay customer content and always mask.
-  - `ReplayWorkContentVisibility`
-    (`ui/src/lib/analytics/replay-work-content.tsx`) sets
+  - The analytics plugin (`plugin-analytics`) sets
     `data-replay-work-content="visible"` on `<html>` only when the company's
     tool connections and chat endpoints both hold a confirmed answer and none
     of them, in any status, is Google (Gmail, Drive, Calendar, Docs and the

@@ -1,5 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { RequestHandler, Response } from "express";
+import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import type { AnyPgColumn } from "drizzle-orm/pg-core";
+import type { Db } from "@paperclipai/db";
+import { teamMembers, teams } from "@paperclipai/db";
 
 export const AUTHORIZATION_READ_MAX_AGE_MS = 2_000;
 
@@ -217,4 +221,134 @@ export function readOncePerRequest<T>(key: string, read: () => Promise<T>): Prom
     if (scope.entries.get(key) === entry) scope.entries.delete(key);
   });
   return entry.value as Promise<T>;
+}
+
+/**
+ * Request-scoped active team IDs for a user or agent in a company.
+ * Intentionally never cached across requests so membership removal revokes
+ * team-private access immediately on the next request.
+ */
+export function getActorTeamIds(
+  db: Pick<Db, "select">,
+  companyId: string,
+  subjectType: "user" | "agent",
+  subjectId: string,
+): Promise<string[]> {
+  return readOncePerRequest(
+    `actor-teams:${companyId}:${subjectType}:${subjectId}`,
+    async () => {
+      const rows = await db
+        .select({ teamId: teamMembers.teamId })
+        .from(teamMembers)
+        .innerJoin(
+          teams,
+          and(eq(teams.id, teamMembers.teamId), eq(teams.companyId, teamMembers.companyId)),
+        )
+        .where(
+          and(
+            eq(teamMembers.companyId, companyId),
+            eq(teamMembers.subjectType, subjectType),
+            eq(teamMembers.subjectId, subjectId),
+            isNull(teams.archivedAt),
+          ),
+        );
+      return rows.map((row) => row.teamId);
+    },
+  );
+}
+
+/**
+ * Sargable EXISTS predicate checking whether a principal belongs to an active
+ * (non-archived) team. Targets `team_members_subject_lookup_idx`
+ * `(company_id, subject_type, subject_id, team_id)`.
+ */
+export function actorHasTeamMembershipSql(input: {
+  companyIdColumn: SQL | AnyPgColumn;
+  teamIdColumn: SQL | AnyPgColumn;
+  subjectType: "user" | "agent";
+  subjectId: string;
+}): SQL<boolean> {
+  return sql<boolean>`exists (
+    select 1
+    from ${teamMembers} tm
+    inner join ${teams} t
+      on t.id = tm.team_id
+      and t.company_id = tm.company_id
+    where tm.company_id = ${input.companyIdColumn}
+      and tm.subject_type = ${input.subjectType}
+      and tm.subject_id = ${input.subjectId}
+      and tm.team_id = ${input.teamIdColumn}
+      and t.archived_at is null
+  )`;
+}
+
+export function resolveActorResponsibleUserIds(actor: {
+  type?: string;
+  onBehalfOfUserId?: string | null;
+  authorizingUserId?: string | null;
+}): string[] {
+  if (actor.type !== "agent") return [];
+  return [
+    ...new Set(
+      [actor.onBehalfOfUserId, actor.authorizingUserId].filter(
+        (id): id is string => typeof id === "string" && id.length > 0,
+      ),
+    ),
+  ];
+}
+
+/**
+ * Returns active team IDs shared by the actor and (for agent requests acting
+ * on behalf of a person) every responsible/authorizing user. Prevents a
+ * confused-deputy agent from reading or mutating team resources its
+ * responsible user cannot access.
+ */
+export async function getEffectiveActorTeamIds(
+  db: Pick<Db, "select">,
+  companyId: string,
+  actor: {
+    type?: string;
+    userId?: string | null;
+    agentId?: string | null;
+    onBehalfOfUserId?: string | null;
+    authorizingUserId?: string | null;
+  },
+): Promise<string[]> {
+  if (actor.type === "board" && actor.userId) {
+    return getActorTeamIds(db, companyId, "user", actor.userId);
+  }
+  if (actor.type === "agent" && actor.agentId) {
+    const responsibleUserIds = resolveActorResponsibleUserIds(actor);
+    const [agentTeams, ...userTeamLists] = await Promise.all([
+      getActorTeamIds(db, companyId, "agent", actor.agentId),
+      ...responsibleUserIds.map((uid) => getActorTeamIds(db, companyId, "user", uid)),
+    ]);
+    if (userTeamLists.length === 0) return agentTeams;
+    return agentTeams.filter((teamId) => userTeamLists.every((uTeams) => uTeams.includes(teamId)));
+  }
+  return [];
+}
+
+/**
+ * Converts a text expression to uuid when it matches canonical UUID syntax,
+ * returning null otherwise so indexed uuid columns never need `::text` casts.
+ */
+export function safeUuidTextSql(expr: SQL): SQL {
+  return sql`case when (${expr}) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${expr})::uuid else null end`;
+}
+
+/**
+ * Convenience predicate for matching a team_id column against pre-fetched
+ * request-scoped team IDs from `getActorTeamIds`.
+ */
+export function safeTeamUuidSql(expr: SQL): SQL {
+  return sql`(case when octet_length(${expr}) = 36 and (${expr} collate "C") like '________-____-____-____-____________' and translate(lower(${expr}), '0123456789abcdef', '') = '----' then (${expr})::uuid else null end)`;
+}
+
+export function actorInTeamIdsSql(
+  teamIdColumn: AnyPgColumn,
+  teamIds: readonly string[],
+): SQL<boolean> {
+  if (teamIds.length === 0) return sql<boolean>`false`;
+  return inArray(teamIdColumn, [...teamIds]) as SQL<boolean>;
 }

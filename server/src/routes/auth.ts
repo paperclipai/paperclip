@@ -18,7 +18,7 @@ import { loadBoardBootstrap } from "../services/board-bootstrap.js";
 import {
   setResolvedCloudTrialInferenceEnabled,
   setResolvedOnboardingVariant,
-} from "../services/cloud-posthog-cohort.js";
+} from "../services/cloud-onboarding-state.js";
 import { getDefaultCloudTrialInferenceController } from "../services/cloud-trial-inference.js";
 import { publishCacheInvalidation } from "../services/cache-invalidation-bus.js";
 
@@ -70,7 +70,9 @@ export function authRoutes(db: Db) {
       loadCurrentUserProfile(db, req.actor.userId),
       bootstrap,
       getDefaultCloudTrialInferenceController()
-        .resolveOnboardingConfig(db)
+        .resolveOnboardingConfig(db, {
+          ...(req.actor.companyIds?.[0] ? { companyId: req.actor.companyIds[0] } : {}),
+        })
         .catch(() => null),
     ]);
     const cloudTrialInferenceEnabled =

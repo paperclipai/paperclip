@@ -189,7 +189,7 @@ describe("GET /health", () => {
   });
 
   it("reveals staging experiments while retaining other Cloud settings restrictions", async () => {
-    const env = {
+    const env: Record<string, string | undefined> = {
       PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token",
       PAPERCLIP_PRIMARY_HOST: "team.paperclip.app",
       PAPERCLIP_HIDDEN_SETTINGS: "instance.plugins,instance.experimental,instance.experimental.*",
@@ -198,14 +198,22 @@ describe("GET /health", () => {
     const production = await request(app).get("/health");
     expect(production.body.hiddenSettings).toContain("instance.experimental");
     expect(production.body.hiddenSettings).toContain("instance.experimental.enableChatConnectors");
+    expect(production.body.hiddenSettings).toContain("instance.experimental.enableMicrosoftTeamsBot");
 
     env.PAPERCLIP_PRIMARY_HOST = "team.staging.paperclip.app";
     const staging = await request(app).get("/health");
     expect(staging.body.hiddenSettings).toContain("instance.plugins");
     expect(staging.body.hiddenSettings).toContain("instance.experimental.enableManagedSandboxOnly");
     expect(staging.body.hiddenSettings).toContain("instance.experimental.enableOwnerInstanceAdmin");
+    expect(staging.body.hiddenSettings).toContain("instance.experimental.enableMicrosoftTeamsBot");
     expect(staging.body.hiddenSettings).not.toContain("instance.experimental");
     expect(staging.body.hiddenSettings).not.toContain("instance.experimental.enableChatConnectors");
+
+    env.PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS = "enableMicrosoftTeamsBot";
+    const configuredStaging = await request(app).get("/health");
+    expect(configuredStaging.body.hiddenSettings).not.toContain("instance.experimental");
+    expect(configuredStaging.body.hiddenSettings).not.toContain("instance.experimental.enableMicrosoftTeamsBot");
+    delete env.PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS;
 
     env.PAPERCLIP_PRIMARY_HOST = "team.paperclip.app";
     expect((await request(app).get("/health")).body.hiddenSettings).toEqual(production.body.hiddenSettings);
@@ -217,14 +225,14 @@ describe("GET /health", () => {
     const first = await request(app).get("/health");
     expect(first.status).toBe(200);
     expect(first.body.hiddenSettings).toContain("instance.plugins");
-    expect(first.body.hiddenSettings).toContain("instance.experimental.enableMemoryConnectors");
+    expect(first.body.hiddenSettings).toContain("instance.experimental.enablePaperclipNotebook");
     expect(first.body.hiddenSettings).not.toContain("instance.experimental.enableEnvironments");
     expect(first.body.hiddenSettings.some((key: string) => key.includes("*") || key.startsWith("!"))).toBe(false);
 
-    env.PAPERCLIP_HIDDEN_SETTINGS = "instance.experimental.*,!instance.experimental.enableMemoryConnectors";
+    env.PAPERCLIP_HIDDEN_SETTINGS = "instance.experimental.*,!instance.experimental.enablePaperclipNotebook";
     const second = await request(app).get("/health");
     expect(second.body.hiddenSettings).toContain("instance.experimental.enableEnvironments");
-    expect(second.body.hiddenSettings).not.toContain("instance.experimental.enableMemoryConnectors");
+    expect(second.body.hiddenSettings).not.toContain("instance.experimental.enablePaperclipNotebook");
   });
 
   it("returns 200 when the database probe succeeds", async () => {

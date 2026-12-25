@@ -245,7 +245,7 @@ it("classifies live and unavailable source reads by their redacted saved receipt
 });
 
 
-import type { StatusCard } from "../../../packages/shared/src/validators/status-card.js";
+import type { StatusCard } from "./status-card-types.js";
 import { updateIssueSchema } from "../../../packages/shared/src/validators/issue.js";
 import { selectedStatusCardReference, refreshedBlockerTaskInput } from "./integrator-status-cards.js";
 it("delivers only actual selected card and saved generation/source context, not live answers or actions", () => {

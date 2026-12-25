@@ -1,4 +1,5 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES } from "../attachment-types.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { projectGitAuthorizationService } from "./project-git-authorization.js";
 import { createLiveEventDelivery } from "../realtime/live-event-delivery.js";
@@ -103,6 +104,7 @@ import {
   normalizeProviderFamily,
   SANDBOX_STARTUP_SPAN_ATTRS,
 } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
+import type { PluginSpanCatalog } from "./distribution-plugin-catalog.js";
 import { recordProviderPluginSpan, type ParsedTraceparent } from "../instrumentation.js";
 
 // ---------------------------------------------------------------------------
@@ -481,7 +483,11 @@ const KNOWN_PROVIDER_SPAN_NAMES: ReadonlySet<string> = new Set([
  * these spans today, so the segment is the literal `daytona`. When a second
  * provider emits provider spans, derive the segment from the normalized
  * `provider` family attribute on the span instead of this literal. */
-function clampProviderSpanName(raw: unknown): string {
+function clampProviderSpanName(raw: unknown, catalog?: PluginSpanCatalog): string {
+  if (catalog && typeof raw === "string" && raw.startsWith("plugin.ext.")) {
+    const suffix = raw.slice("plugin.ext.".length);
+    if (catalog.names.has(suffix)) return `plugin.ext.${catalog.namespace}.${suffix}`;
+  }
   const name = typeof raw === "string" && KNOWN_PROVIDER_SPAN_NAMES.has(raw) ? raw : "other";
   return name.startsWith("plugin.") ? name : `sandbox.daytona.${name}`;
 }
@@ -532,6 +538,7 @@ const PROVIDER_STARTUP_STATES: ReadonlySet<string> = new Set([
  */
 export function clampProviderSpanAttributes(
   raw: Record<string, unknown> | undefined,
+  catalog?: PluginSpanCatalog,
 ): Record<string, string | number | boolean> {
   const clamped: Record<string, string | number | boolean> = {};
   if (!raw) return clamped;
@@ -542,7 +549,7 @@ export function clampProviderSpanAttributes(
       continue;
     }
     if (key === "plugin.operation") {
-      if (typeof value === "string" && ["request", "queue.wait", "launch.wait", "mount.refresh", "guest.setup", "process.execute", "script.workspace", "script.git", "script.settings", "script.publication", "cleanup", "process.start", "hello", "checkpoint.load"].includes(value)) clamped[key] = value;
+      if (typeof value === "string" && (catalog?.operations.has(value) || ["request", "queue.wait", "launch.wait", "mount.refresh", "guest.setup", "process.execute", "script.workspace", "script.git", "script.settings", "script.publication", "cleanup", "process.start", "hello", "checkpoint.load"].includes(value))) clamped[key] = value;
       continue;
     }
     if (key === "plugin.reused") { if (typeof value === "boolean") clamped[key] = value; continue; }
@@ -658,6 +665,7 @@ export function recordWorkerProviderSpan(
     relationship?: unknown;
   },
   context: WorkerHostCallContext | undefined,
+  catalog?: PluginSpanCatalog,
 ): void {
   const parent = parseTraceparent(context?.traceparent);
   if (!parent) return; // reject a missing or malformed traceparent
@@ -675,10 +683,10 @@ export function recordWorkerProviderSpan(
     if (enclosing && (!times || (!linked && times.startTimeMs < enclosing.startTimeMs) || times.endTimeMs > enclosing.endTimeMs)) return;
     const status = clampSpanStatus(params.status);
     const childParent = recordProviderPluginSpan({
-      name: clampProviderSpanName(params.name),
+      name: clampProviderSpanName(params.name, catalog),
       parent,
       ...(linked ? { linked: true } : {}),
-      attributes: clampProviderSpanAttributes(params.attributes),
+      attributes: clampProviderSpanAttributes(params.attributes, catalog),
       ...(status ? { status } : {}),
       ...(times ? { startTimeMs: times.startTimeMs, endTimeMs: times.endTimeMs } : {}),
     });
@@ -697,6 +705,7 @@ export function buildHostServices(
   eventBus: PluginEventBus,
   notifyWorker?: (method: string, params: unknown) => void,
   options: {
+    spanCatalog?: PluginSpanCatalog;
     pluginWorkerManager?: PluginWorkerManager;
     manifest?: import("@paperclipai/shared").PaperclipPluginManifestV1;
     heartbeatRuntimeEnv?: Record<string, string | undefined>;
@@ -1850,7 +1859,7 @@ export function buildHostServices(
         // host-side, and record the span through the real tracer. The capability
         // gate in `createHostClientHandlers` already rejected an ungranted
         // plugin before this runs.
-        recordWorkerProviderSpan(params, context);
+        recordWorkerProviderSpan(params, context, options.spanCatalog);
       },
     },
 
@@ -2834,8 +2843,13 @@ export function buildHostServices(
         // plugin: gate on the parent issue's visibility, same null response.
         if (!(await pluginCanReadIssue(await issues.getById(attachment.issueId)))) return null;
 
-        const maxBytes = typeof params.maxBytes === "number" && params.maxBytes > 0 ? params.maxBytes : null;
-        if (maxBytes !== null && attachment.byteSize > maxBytes) {
+        const requestedMaxBytes =
+          typeof params.maxBytes === "number" && params.maxBytes > 0 ? params.maxBytes : null;
+        const maxBytes =
+          requestedMaxBytes !== null
+            ? Math.min(requestedMaxBytes, MAX_BUFFERED_ATTACHMENT_BYTES)
+            : MAX_BUFFERED_ATTACHMENT_BYTES;
+        if (attachment.byteSize > maxBytes) {
           throw new Error(
             `attachment ${attachment.id} is ${attachment.byteSize} bytes, over the ${maxBytes}-byte cap`,
           );
@@ -2849,7 +2863,7 @@ export function buildHostServices(
           total += buf.length;
           // Defense in depth: enforce the cap during streaming too, so a
           // metadata/object size mismatch can never exceed the requested cap.
-          if (maxBytes !== null && total > maxBytes) {
+          if (total > maxBytes) {
             object.stream.destroy();
             throw new Error(`attachment ${attachment.id} exceeded the ${maxBytes}-byte cap while reading`);
           }

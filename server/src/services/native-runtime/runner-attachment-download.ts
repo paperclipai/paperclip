@@ -3,7 +3,11 @@ import { Router } from "express";
 import { and, eq, isNull } from "drizzle-orm";
 import { assets, heartbeatRuns, issueAttachments, type Db } from "@paperclipai/db";
 import { z } from "zod";
-import { MAX_ATTACHMENT_BYTES } from "../../attachment-types.js";
+import {
+  isVideoAttachmentContentType,
+  MAX_ATTACHMENT_BYTES,
+  MAX_VIDEO_ATTACHMENT_BYTES,
+} from "../../attachment-types.js";
 import type { StorageService } from "../../storage/types.js";
 import { authorizeHistoricalRunnerAttachment } from "./chat-attachment-read.js";
 import type { ChatReuseBinding } from "./chat-attachment-reuse.js";
@@ -15,6 +19,7 @@ import {
 
 export const RUNNER_ATTACHMENT_DOWNLOAD_PATH = "/api/runtime/runner/attachment";
 const maxBytes = Math.min(MAX_ATTACHMENT_BYTES, 10 * 1024 * 1024);
+const maxVideoBytes = Math.min(MAX_VIDEO_ATTACHMENT_BYTES, 100 * 1024 * 1024);
 const ttlMs = 30_000;
 const claimsSchema = z.object({
   companyId: z.uuid(), issueId: z.uuid(), runId: z.uuid(), agentId: z.uuid(),
@@ -23,10 +28,12 @@ const claimsSchema = z.object({
   kind: z.enum(["wake", "history"]),
   turnId: z.string().min(1).max(160),
   contentType: z.string().min(1).max(128),
-  byteSize: z.number().int().min(0).max(maxBytes),
+  byteSize: z.number().int().min(0).max(maxVideoBytes),
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
   expiresAt: z.number().int(),
-}).strict().refine((claims) => claims.kind === "wake" || claims.sourceCommentId !== null);
+}).strict()
+  .refine((claims) => claims.kind === "wake" || claims.sourceCommentId !== null)
+  .refine((claims) => claims.byteSize <= (isVideoAttachmentContentType(claims.contentType) ? maxVideoBytes : maxBytes));
 
 function signingSecret(env: NodeJS.ProcessEnv) {
   return env.PAPERCLIP_AGENT_JWT_SECRET?.trim() || env.BETTER_AUTH_SECRET?.trim();
@@ -126,6 +133,61 @@ export function runnerAttachmentDownloadRoutes(db: Db, storage: StorageService, 
       if (!source || source.contentType !== claims.contentType || source.byteSize !== claims.byteSize
         || source.sha256.toLowerCase() !== claims.sha256) {
         res.status(404).end();
+        return;
+      }
+      if (isVideoAttachmentContentType(claims.contentType) && claims.byteSize > maxBytes) {
+        if (Date.now() >= claims.expiresAt) {
+          res.status(404).end();
+          return;
+        }
+        const disconnectController = new AbortController();
+        const onClose = () => disconnectController.abort();
+        res.once("close", onClose);
+        const object = await storage.getObject(claims.companyId, source.objectKey, {
+          signal: AbortSignal.any([disconnectController.signal, AbortSignal.timeout(120_000)]),
+        });
+        res.set("Content-Type", "application/octet-stream");
+        res.set("Content-Length", String(claims.byteSize));
+        res.set("X-Content-Type-Options", "nosniff");
+        let sent = 0;
+        try {
+          for await (const chunk of object.stream) {
+            if (res.destroyed || res.writableEnded || disconnectController.signal.aborted) {
+              return;
+            }
+            const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            sent += buffer.length;
+            if (sent > claims.byteSize) {
+              object.stream.destroy();
+              res.destroy();
+              return;
+            }
+            if (!res.write(buffer)) {
+              await new Promise<void>((resolve) => {
+                const done = () => {
+                  res.off("drain", done);
+                  res.off("close", done);
+                  res.off("error", done);
+                  resolve();
+                };
+                res.once("drain", done);
+                res.once("close", done);
+                res.once("error", done);
+              });
+              if (res.destroyed || res.writableEnded || disconnectController.signal.aborted) {
+                return;
+              }
+            }
+          }
+          if (sent !== claims.byteSize) {
+            res.destroy();
+            return;
+          }
+          res.end();
+        } finally {
+          res.off("close", onClose);
+          object.stream.destroy();
+        }
         return;
       }
       const body = await readBoundedStorageObject({

@@ -10,7 +10,7 @@ import {
   getDefaultCloudTrialInferenceController,
   type CloudTrialInferenceController,
 } from "../services/cloud-trial-inference.js";
-import { trackCloudPostHogEvent, trackCloudTrialExposure } from "../telemetry.js";
+import { emitServerTelemetryPluginEvent, trackCloudTrialExposure } from "../telemetry.js";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 
 /**
@@ -83,7 +83,7 @@ export function cloudInferenceRoutes(
           err instanceof HttpError
             ? `http_${err.status}`
             : "unexpected_error";
-        trackCloudPostHogEvent(
+        void emitServerTelemetryPluginEvent(
           "cloud_trial.migration_failed",
           {
             provider: req.body?.provider ?? "unknown",
@@ -109,7 +109,7 @@ export function cloudInferenceRoutes(
         | { event: "onboarding_exposure"; surface: "onboarding_wizard" | "onboarding_seed" }
         | { event: "modal_shown"; trialAgentCount: number; gateReason?: "exhausted" | "work_requires_model" };
       if (body.event === "onboarding_exposure") {
-        const effective = await controller.resolveOnboardingConfig(db);
+        const effective = await controller.resolveOnboardingConfig(db, { companyId });
         trackCloudTrialExposure({
           surface: body.surface,
           userId: actor.actorId,
@@ -118,7 +118,7 @@ export function cloudInferenceRoutes(
           onboardingVariantOverride: effective.onboardingVariant,
         });
       } else if (body.event === "modal_shown") {
-        trackCloudPostHogEvent(
+        void emitServerTelemetryPluginEvent(
           "cloud_trial.modal_shown",
           {
             trial_agent_count: body.trialAgentCount,

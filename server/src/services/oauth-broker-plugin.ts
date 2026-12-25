@@ -8,6 +8,7 @@ import {
   type OAuthBrokerStartAuthorizationResult,
   type OAuthBrokerStartMcpOAuthRelaySessionResult,
 } from "@paperclipai/plugin-sdk";
+import { logger } from "../middleware/logger.js";
 import { type ManagedConfigEnv } from "./managed-config.js";
 import { managedPluginEnabledCompanies } from "./managed-plugin-worker-env.js";
 import {
@@ -21,17 +22,14 @@ import {
   type NormalizedBrokerStatus,
 } from "./oauth-broker-plugin-validation.js";
 import {
+  LEGACY_OAUTH_BROKER_ID,
   PAPERCLIP_CLOUD_GRANT_REVOCATION_OUTCOMES,
   PaperclipCloudConnectorError,
-  createPaperclipCloudConnector,
-  paperclipCloudConnectorCapabilitiesFromEnv,
-  paperclipCloudConnectorConfigFromEnv,
-  paperclipCloudMcpOAuthRelayFromEnv,
   type PaperclipCloudConnector,
   type PaperclipCloudConnectorProfileId,
   type PaperclipCloudGrantRevocationOutcome,
   type SealedConnectorCredentials,
-} from "./paperclip-cloud-connector.js";
+} from "./oauth-broker-types.js";
 import type {
   PaperclipCloudMcpOAuthRelayClient,
   PaperclipCloudMcpOAuthRelayConfig,
@@ -40,11 +38,13 @@ import type {
 } from "./paperclip-cloud-mcp-oauth-relay.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
+import { secretService } from "./secrets.js";
+import { revokeGoogleAccessForRemovedInstanceDetailed } from "./tool-access/connections/google-pending-revocation.js";
 
 const DEFAULT_BROKER_RPC_TIMEOUT_MS = 15_000;
 const STATUS_RPC_TIMEOUT_MS = 10_000;
 
-export const LEGACY_OAUTH_BROKER_ID = "legacy";
+export { LEGACY_OAUTH_BROKER_ID };
 export const PLUGIN_OAUTH_BROKER_ID_PREFIX = "plugin:";
 
 export function pluginOAuthBrokerId(pluginKey: string): string {
@@ -89,16 +89,10 @@ export interface ResolveOAuthBrokerOptions {
    */
   pinnedBrokerId?: string | null;
   pluginWorkerManager?: PluginWorkerManager;
+  /** Optional explicit fallback connector seam (used in unit tests). */
   legacyConnector?: PaperclipCloudConnector | null;
-  /**
-   * Lazy loader for the legacy HTTP connector. Invoked only when no OAuth
-   * broker plugin is selected, when pinned to `"legacy"`, or when a non-OAuth
-   * legacy method is called on a plugin adapter, so broken/incomplete legacy
-   * env settings never block a healthy plugin.
-   */
+  /** Optional lazy fallback connector seam (used in unit tests). */
   getLegacyConnector?: () => PaperclipCloudConnector | null;
-  /** When true, do not fall back to reading env vars for legacy connector. */
-  skipEnvLegacyFallback?: boolean;
   env?: ManagedConfigEnv;
   now?: () => number;
 }
@@ -106,10 +100,144 @@ export interface ResolveOAuthBrokerOptions {
 interface AuthorizedBrokerPlugin {
   id: string;
   pluginKey: string;
+  managed: boolean;
   initialStatus: NormalizedBrokerStatus | null;
 }
 
-async function isPluginAuthorizedForCompany(
+interface ConfirmedRemovalState {
+  /** Monotonic generation incremented whenever the broker is observed active. */
+  generation: number;
+  /** The generation whose confirmed-removal cleanup finished cleanly, or null. */
+  completedGeneration: number | null;
+  /** Currently running cleanup task and the generation it was started for. */
+  inFlight: { generation: number; promise: Promise<void> } | null;
+}
+
+const confirmedRemovalStates = new WeakMap<Db, Map<string, ConfirmedRemovalState>>();
+
+function confirmedRemovalScopeKey(pluginKey: string, companyId?: string): string {
+  const brokerId = pluginOAuthBrokerId(pluginKey);
+  return `${brokerId}:${companyId ?? "*"}`;
+}
+
+function getConfirmedRemovalState(db: Db, scopeKey: string): ConfirmedRemovalState {
+  let byScope = confirmedRemovalStates.get(db);
+  if (!byScope) {
+    byScope = new Map();
+    confirmedRemovalStates.set(db, byScope);
+  }
+  let state = byScope.get(scopeKey);
+  if (!state) {
+    state = { generation: 0, completedGeneration: null, inFlight: null };
+    byScope.set(scopeKey, state);
+  }
+  return state;
+}
+
+async function handleBrokerStatusObservation(
+  db: Db,
+  input: {
+    pluginKey: string;
+    companyId?: string;
+    managed: boolean;
+    status: NormalizedBrokerStatus;
+  },
+): Promise<void> {
+  const { pluginKey, companyId, managed, status } = input;
+  const scopeKey = confirmedRemovalScopeKey(pluginKey, companyId);
+
+  if (status.status === "active") {
+    const state = getConfirmedRemovalState(db, scopeKey);
+    state.generation += 1;
+    state.completedGeneration = null;
+    return;
+  }
+  if (status.status !== "removed" || !status.confirmed) {
+    return;
+  }
+  if (typeof db.transaction !== "function") {
+    return;
+  }
+  if (!managed && !companyId) {
+    return;
+  }
+
+  const state = getConfirmedRemovalState(db, scopeKey);
+  const observedGeneration = state.generation;
+
+  while (true) {
+    if (state.generation !== observedGeneration) {
+      // A newer "active" observation superseded this removal observation.
+      return;
+    }
+    if (state.completedGeneration === observedGeneration) {
+      return;
+    }
+    const existing = state.inFlight;
+    if (existing) {
+      await existing.promise;
+      if (existing.generation === observedGeneration) {
+        return;
+      }
+      continue;
+    }
+    break;
+  }
+
+  const brokerId = pluginOAuthBrokerId(pluginKey);
+  const scope = {
+    ...(companyId ? { companyId } : {}),
+    brokerIds: managed
+      ? ([brokerId, LEGACY_OAUTH_BROKER_ID] as const)
+      : ([brokerId] as const),
+  };
+
+  const entry = {
+    generation: observedGeneration,
+    promise: Promise.resolve(),
+  };
+  state.inFlight = entry;
+  const work = (async () => {
+    try {
+      const result = await revokeGoogleAccessForRemovedInstanceDetailed(
+        db,
+        (secretId, expectedVersion) => secretService(db).remove(secretId, { expectedVersion }),
+        scope,
+      );
+      if (result.failedSecretDeletions > 0) {
+        logger.warn(
+          {
+            pluginKey,
+            ...(companyId ? { companyId } : {}),
+            failedSecretDeletions: result.failedSecretDeletions,
+          },
+          "Some Google refresh token secrets could not be deleted after OAuth broker plugin confirmed removal; will retry",
+        );
+        return;
+      }
+      if (state.generation === observedGeneration) {
+        state.completedGeneration = observedGeneration;
+      }
+    } catch (error) {
+      logger.warn(
+        {
+          pluginKey,
+          ...(companyId ? { companyId } : {}),
+          errorName: error instanceof Error ? error.name : typeof error,
+        },
+        "Could not queue ending Google access after OAuth broker plugin confirmed instance removal",
+      );
+    } finally {
+      if (state.inFlight === entry) {
+        state.inFlight = null;
+      }
+    }
+  })();
+  entry.promise = work;
+  await work;
+}
+
+async function authorizePluginForCompany(
   db: Db,
   plugin: {
     id: string;
@@ -118,10 +246,12 @@ async function isPluginAuthorizedForCompany(
   },
   companyId: string | undefined,
   env: ManagedConfigEnv,
-): Promise<boolean> {
+): Promise<{ authorized: boolean; managed: boolean }> {
   const capabilities = plugin.manifestJson?.capabilities;
-  if (!Array.isArray(capabilities) || !capabilities.includes("oauth.broker.provide")) return false;
-  if (!companyId) return false;
+  if (!Array.isArray(capabilities) || !capabilities.includes("oauth.broker.provide")) {
+    return { authorized: false, managed: false };
+  }
+  if (!companyId) return { authorized: false, managed: false };
 
   const [companySetting] = await db
     .select({ enabled: pluginCompanySettings.enabled })
@@ -134,16 +264,18 @@ async function isPluginAuthorizedForCompany(
     )
     .limit(1);
   if (companySetting && companySetting.enabled === false) {
-    return false;
+    return { authorized: false, managed: false };
   }
 
-  if (isAuthorizedByManagedConfig(plugin.pluginKey, companyId, env)) return true;
+  if (isAuthorizedByManagedConfig(plugin.pluginKey, companyId, env)) {
+    return { authorized: true, managed: true };
+  }
   const [configRow] = await db
     .select({ id: pluginConfig.id })
     .from(pluginConfig)
     .where(and(eq(pluginConfig.pluginId, plugin.id), eq(pluginConfig.companyId, companyId)))
     .limit(1);
-  return Boolean(configRow);
+  return { authorized: Boolean(configRow), managed: false };
 }
 
 function workerSupportsBrokerStatus(workerManager: PluginWorkerManager, pluginId: string): boolean {
@@ -173,17 +305,17 @@ async function findAuthorizedOAuthBrokerPlugin(
     .orderBy(asc(plugins.installOrder), asc(plugins.installedAt), asc(plugins.id));
 
   for (const plugin of readyPlugins) {
-    if (!(await isPluginAuthorizedForCompany(db, plugin, companyId, env))) continue;
+    const auth = await authorizePluginForCompany(db, plugin, companyId, env);
+    if (!auth.authorized) continue;
 
     if (!workerManager.isRunning(plugin.id)) {
       // Do not silently skip a stopped/restarting authorized broker plugin and
-      // switch callers to another plugin or the legacy connector.
-      return { id: plugin.id, pluginKey: plugin.pluginKey, initialStatus: null };
+      // switch callers to another plugin.
+      return { id: plugin.id, pluginKey: plugin.pluginKey, managed: auth.managed, initialStatus: null };
     }
     if (!workerSupportsBrokerStatus(workerManager, plugin.id)) continue;
 
-    // Probe broker status so a bundled plugin that has not yet been provisioned
-    // with worker env credentials falls back cleanly to the legacy connector.
+    // Probe broker status so an unconfigured bundled plugin is skipped cleanly.
     try {
       const rawStatus = await workerManager.call(
         plugin.id,
@@ -192,15 +324,21 @@ async function findAuthorizedOAuthBrokerPlugin(
         STATUS_RPC_TIMEOUT_MS,
       );
       const status = normalizeStatusResult(rawStatus);
+      await handleBrokerStatusObservation(db, {
+        pluginKey: plugin.pluginKey,
+        companyId,
+        managed: auth.managed,
+        status,
+      });
       if (!status.configured) continue;
-      return { id: plugin.id, pluginKey: plugin.pluginKey, initialStatus: status };
+      return { id: plugin.id, pluginKey: plugin.pluginKey, managed: auth.managed, initialStatus: status };
     } catch (error) {
       if (error instanceof JsonRpcCallError && error.code === PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED) {
         continue;
       }
       // Configured/authorized plugin failed transiently at runtime; surface its
       // availability through the adapter rather than silently switching brokers.
-      return { id: plugin.id, pluginKey: plugin.pluginKey, initialStatus: null };
+      return { id: plugin.id, pluginKey: plugin.pluginKey, managed: auth.managed, initialStatus: null };
     }
   }
 
@@ -231,7 +369,8 @@ async function resolvePinnedPluginBroker(
     .orderBy(asc(plugins.installOrder), asc(plugins.installedAt), asc(plugins.id));
 
   const plugin = readyPlugins.find((candidate) => candidate.pluginKey === pluginKey);
-  if (!plugin || !(await isPluginAuthorizedForCompany(db, plugin, companyId, env))) {
+  const auth = plugin ? await authorizePluginForCompany(db, plugin, companyId, env) : { authorized: false, managed: false };
+  if (!plugin || !auth.authorized) {
     throw new PaperclipCloudConnectorError(
       `Pinned OAuth broker plugin "${pluginKey}" is unavailable`,
       "CONNECTOR_UNAVAILABLE",
@@ -251,13 +390,19 @@ async function resolvePinnedPluginBroker(
       STATUS_RPC_TIMEOUT_MS,
     );
     const status = normalizeStatusResult(rawStatus);
+    await handleBrokerStatusObservation(db, {
+      pluginKey: plugin.pluginKey,
+      companyId,
+      managed: auth.managed,
+      status,
+    });
     if (!status.configured) {
       throw new PaperclipCloudConnectorError(
         `Pinned OAuth broker plugin "${pluginKey}" is not configured`,
         "CONNECTOR_UNAVAILABLE",
       );
     }
-    return { id: plugin.id, pluginKey: plugin.pluginKey, initialStatus: status };
+    return { id: plugin.id, pluginKey: plugin.pluginKey, managed: auth.managed, initialStatus: status };
   } catch (error) {
     if (error instanceof PaperclipCloudConnectorError) throw error;
     if (error instanceof JsonRpcCallError && error.code === PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED) {
@@ -266,20 +411,20 @@ async function resolvePinnedPluginBroker(
         "CONNECTOR_UNAVAILABLE",
       );
     }
-    return { id: plugin.id, pluginKey: plugin.pluginKey, initialStatus: null };
+    return { id: plugin.id, pluginKey: plugin.pluginKey, managed: auth.managed, initialStatus: null };
   }
 }
 
 function createPluginOAuthBrokerAdapter(input: {
+  db: Db;
   pluginId: string;
   pluginKey: string;
+  managed: boolean;
   companyId?: string;
   workerManager: PluginWorkerManager;
   initialStatus: NormalizedBrokerStatus | null;
-  getLegacyConnector: () => PaperclipCloudConnector | null;
-  explicitLegacyConnector?: PaperclipCloudConnector | null;
 }): PaperclipCloudConnector {
-  const { pluginId, pluginKey, companyId, workerManager, getLegacyConnector, explicitLegacyConnector } = input;
+  const { db, pluginId, pluginKey, managed, companyId, workerManager } = input;
   let lastStatus: NormalizedBrokerStatus | null = input.initialStatus;
 
   async function callWorker<M extends Parameters<PluginWorkerManager["call"]>[1]>(
@@ -295,13 +440,20 @@ function createPluginOAuthBrokerAdapter(input: {
 
   async function readLiveStatus(targetCompanyId?: string): Promise<NormalizedBrokerStatus> {
     try {
+      const effectiveCompanyId = targetCompanyId ?? companyId;
       const raw = await callWorker(
         "getOAuthBrokerStatus",
-        (targetCompanyId ?? companyId) ? { companyId: targetCompanyId ?? companyId } : {},
+        effectiveCompanyId ? { companyId: effectiveCompanyId } : {},
         STATUS_RPC_TIMEOUT_MS,
       );
       const normalized = normalizeStatusResult(raw);
       lastStatus = normalized;
+      await handleBrokerStatusObservation(db, {
+        pluginKey,
+        companyId: effectiveCompanyId,
+        managed,
+        status: normalized,
+      });
       return normalized;
     } catch (error) {
       throw mapWorkerRpcError(error);
@@ -314,25 +466,6 @@ function createPluginOAuthBrokerAdapter(input: {
       throw new PaperclipCloudConnectorError("OAuth broker plugin is not configured", "CONNECTOR_UNAVAILABLE");
     }
     return status;
-  }
-
-  function getSafeLegacyConnector(): PaperclipCloudConnector | null {
-    try {
-      return getLegacyConnector();
-    } catch {
-      return null;
-    }
-  }
-
-  function requireLegacy(methodName: string): PaperclipCloudConnector {
-    const legacy = getSafeLegacyConnector();
-    if (!legacy) {
-      throw new PaperclipCloudConnectorError(
-        `Paperclip Cloud connector operation "${methodName}" is not configured`,
-        "CONNECTOR_UNAVAILABLE",
-      );
-    }
-    return legacy;
   }
 
   const mcpOAuthRelay: PaperclipCloudMcpOAuthRelayClient = {
@@ -395,9 +528,7 @@ function createPluginOAuthBrokerAdapter(input: {
     brokerId: pluginOAuthBrokerId(pluginKey),
     ...(lastStatus?.instanceIdentity
       ? { instanceIdentity: () => lastStatus!.instanceIdentity! }
-      : explicitLegacyConnector?.instanceIdentity
-        ? { instanceIdentity: () => explicitLegacyConnector.instanceIdentity!() }
-        : {}),
+      : {}),
     async readCapabilities(): Promise<{ profiles: PaperclipCloudConnectorProfileId[]; confirmed: boolean }> {
       try {
         const status = await readLiveStatus();
@@ -549,44 +680,29 @@ function createPluginOAuthBrokerAdapter(input: {
         throw mapWorkerRpcError(error);
       }
     },
-    // Non-OAuth methods delegate to the legacy connector until Streams D3/D4 migrate them.
-    syncMcpClientMirror: (serialized) => requireLegacy("syncMcpClientMirror").syncMcpClientMirror(serialized),
-    syncMcpRevocationIndex: (values) => requireLegacy("syncMcpRevocationIndex").syncMcpRevocationIndex(values),
-    dotSubscriptionAuthority: (values) => requireLegacy("dotSubscriptionAuthority").dotSubscriptionAuthority(values),
-    eventWakeVersion: () => getSafeLegacyConnector()?.eventWakeVersion() ?? null,
-    slackEventsAvailable: () => requireLegacy("slackEventsAvailable").slackEventsAvailable(),
-    slackEventEnrollment: (values) => requireLegacy("slackEventEnrollment").slackEventEnrollment(values),
-    githubAppsAvailable: () => requireLegacy("githubAppsAvailable").githubAppsAvailable(),
-    githubApp: (values) => requireLegacy("githubApp").githubApp(values),
-    claimGitHubApp: (values) => requireLegacy("claimGitHubApp").claimGitHubApp(values),
-    // Never forward plugin-minted GitHub access tokens to the legacy connector's
-    // webhook-binding endpoint. Webhook broker RPCs are added in Stream D3.
+    // Never forward plugin-minted GitHub access tokens to a legacy webhook-binding
+    // endpoint. Webhook broker RPCs run through `webhooks.broker.provide`.
     setWebhookBinding: async () => {
       throw new PaperclipCloudConnectorError(
         "OAuth broker plugin does not support legacy webhook binding",
         "CONNECTOR_UNAVAILABLE",
       );
     },
-    leaseEvents: (values) => requireLegacy("leaseEvents").leaseEvents(values),
-    acknowledgeEventsWithReceipts: (values) => requireLegacy("acknowledgeEventsWithReceipts").acknowledgeEventsWithReceipts(values),
-    acknowledgeEvents: (values) => requireLegacy("acknowledgeEvents").acknowledgeEvents(values),
   };
 }
 
-function legacyConnectorFromEnv(options: ResolveOAuthBrokerOptions): PaperclipCloudConnector | null {
+function explicitFallbackConnector(options: ResolveOAuthBrokerOptions): PaperclipCloudConnector | null {
   if (options.legacyConnector !== undefined) return options.legacyConnector;
   if (options.getLegacyConnector) return options.getLegacyConnector();
-  if (options.skipEnvLegacyFallback) return null;
-  const config = paperclipCloudConnectorConfigFromEnv(options.env as NodeJS.ProcessEnv | undefined);
-  return config ? createPaperclipCloudConnector({ config, now: options.now }) : null;
+  return null;
 }
 
-function createLazyLegacyConnectorGetter(options: ResolveOAuthBrokerOptions): () => PaperclipCloudConnector | null {
+function createLazyFallbackConnectorGetter(options: ResolveOAuthBrokerOptions): () => PaperclipCloudConnector | null {
   let resolved = false;
   let cached: PaperclipCloudConnector | null = null;
   return () => {
     if (resolved) return cached;
-    cached = legacyConnectorFromEnv(options);
+    cached = explicitFallbackConnector(options);
     resolved = true;
     return cached;
   };
@@ -596,9 +712,8 @@ function createLazyLegacyConnectorGetter(options: ResolveOAuthBrokerOptions): ()
  * Resolves the active OAuth broker connector for a company:
  * - When `pinnedBrokerId` is set, resolves ONLY that originating broker and
  *   throws `CONNECTOR_UNAVAILABLE` if it is stopped/disabled/missing.
- * - Otherwise prefers an authorized `oauth.broker.provide` plugin and falls
- *   back to the legacy `paperclip-cloud-connector` HTTP client only when no
- *   authorized plugin is installed/configured.
+ * - Otherwise selects an authorized `oauth.broker.provide` plugin (or returns
+ *   `null` when no authorized plugin is installed/configured).
  */
 export async function resolveOAuthBrokerConnector(
   db: Db,
@@ -606,7 +721,7 @@ export async function resolveOAuthBrokerConnector(
 ): Promise<PaperclipCloudConnector | null> {
   const env = options.env ?? process.env;
   const workerManager = options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
-  const getLegacyConnector = createLazyLegacyConnectorGetter(options);
+  const getLegacyConnector = createLazyFallbackConnectorGetter(options);
 
   if (options.pinnedBrokerId) {
     const pinned = parsePinnedOAuthBrokerId(options.pinnedBrokerId);
@@ -628,13 +743,13 @@ export async function resolveOAuthBrokerConnector(
       env,
     );
     return createPluginOAuthBrokerAdapter({
+      db,
       pluginId: authorized.id,
       pluginKey: authorized.pluginKey,
+      managed: authorized.managed,
       companyId: options.companyId,
       workerManager: workerManager!,
       initialStatus: authorized.initialStatus,
-      getLegacyConnector,
-      explicitLegacyConnector: options.legacyConnector,
     });
   }
 
@@ -642,13 +757,13 @@ export async function resolveOAuthBrokerConnector(
     const authorized = await findAuthorizedOAuthBrokerPlugin(db, workerManager, options.companyId, env);
     if (authorized) {
       return createPluginOAuthBrokerAdapter({
+        db,
         pluginId: authorized.id,
         pluginKey: authorized.pluginKey,
+        managed: authorized.managed,
         companyId: options.companyId,
         workerManager,
         initialStatus: authorized.initialStatus,
-        getLegacyConnector,
-        explicitLegacyConnector: options.legacyConnector,
       });
     }
   }
@@ -662,8 +777,7 @@ export interface ResolvedOAuthBrokerAvailability {
 
 /**
  * Resolves advertised OAuth broker profiles and their broker source for a
- * company: uses an authorized `oauth.broker.provide` plugin when active,
- * falling back to the legacy env capability reader otherwise.
+ * company using an authorized `oauth.broker.provide` plugin when active.
  */
 export async function resolveOAuthBrokerAvailability(
   db: Db,
@@ -692,17 +806,12 @@ export async function resolveOAuthBrokerAvailability(
       };
     }
   }
-  const profiles = await paperclipCloudConnectorCapabilitiesFromEnv(env as NodeJS.ProcessEnv);
-  return {
-    profiles,
-    source: profiles.length > 0 ? "legacy" : "none",
-  };
+  return { profiles: [], source: "none" };
 }
 
 /**
- * Resolves advertised OAuth broker profiles for a company: uses an authorized
- * `oauth.broker.provide` plugin when active, falling back to the legacy env
- * capability reader otherwise.
+ * Resolves advertised OAuth broker profiles for a company using an authorized
+ * `oauth.broker.provide` plugin when active.
  */
 export async function resolveOAuthBrokerCapabilities(
   db: Db,
@@ -714,9 +823,8 @@ export async function resolveOAuthBrokerCapabilities(
 }
 
 /**
- * Resolves MCP OAuth callback relay configuration for a company: uses an
- * authorized `oauth.broker.provide` plugin when active, falling back to the
- * legacy env relay reader otherwise.
+ * Resolves MCP OAuth callback relay configuration for a company using an
+ * authorized `oauth.broker.provide` plugin when active.
  */
 export async function resolveOAuthBrokerMcpRelayConfig(
   db: Db,
@@ -735,5 +843,5 @@ export async function resolveOAuthBrokerMcpRelayConfig(
       return authorized.initialStatus?.mcpOAuthRelay ?? null;
     }
   }
-  return paperclipCloudMcpOAuthRelayFromEnv(env as NodeJS.ProcessEnv);
+  return null;
 }

@@ -54,8 +54,8 @@ const ALLOWED_FOUNDRY_HOST_SUFFIXES: &[&str] = &[
 
 // Conservative blended token estimate (USD per 1M tokens) when the remote
 // black-box agent reports token counts without a currency line item.
-const ESTIMATED_INPUT_USD_PER_MTOK: f64 = 3.0;
-const ESTIMATED_OUTPUT_USD_PER_MTOK: f64 = 15.0;
+pub(super) const ESTIMATED_INPUT_USD_PER_MTOK: f64 = 3.0;
+pub(super) const ESTIMATED_OUTPUT_USD_PER_MTOK: f64 = 15.0;
 
 pub(super) struct SensitiveCredential(String);
 
@@ -105,50 +105,7 @@ pub(super) struct FoundryDynamicAuth {
     pub(super) refresh_client: Option<Client>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum FoundrySessionRef {
-    Pending(String),
-    Conversation(String),
-    Response(String),
-    A2aContext(String),
-}
-
-impl FoundrySessionRef {
-    fn parse(raw: &str) -> Self {
-        if let Some(id) = raw.strip_prefix("conv:") {
-            if !id.is_empty() {
-                return Self::Conversation(id.to_owned());
-            }
-        }
-        if let Some(id) = raw.strip_prefix("resp:") {
-            if !id.is_empty() {
-                return Self::Response(id.to_owned());
-            }
-        }
-        if let Some(id) = raw.strip_prefix("a2a:") {
-            if !id.is_empty() {
-                return Self::A2aContext(id.to_owned());
-            }
-        }
-        if let Some(id) = raw.strip_prefix("pending:") {
-            if !id.is_empty() {
-                return Self::Pending(id.to_owned());
-            }
-        }
-        Self::Pending(raw.to_owned())
-    }
-
-    fn as_wire_identity(&self) -> String {
-        match self {
-            Self::Pending(id) => format!("pending:{id}"),
-            Self::Conversation(id) => format!("conv:{id}"),
-            Self::Response(id) => format!("resp:{id}"),
-            Self::A2aContext(id) => format!("a2a:{id}"),
-        }
-    }
-}
-
-pub(super) enum WorkerEvent {
+enum WorkerEvent {
     Delta {
         turn_id: String,
         item_id: String,
@@ -168,164 +125,6 @@ pub(super) enum WorkerEvent {
         message: String,
         retryable: bool,
     },
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct UsageTotals {
-    input_tokens: u64,
-    output_tokens: u64,
-    cache_read_input_tokens: u64,
-    cache_write_input_tokens: u64,
-    request_count: u64,
-    measured_request_count: u64,
-    has_unmeasured_turns: bool,
-    measured_cost_usd: f64,
-}
-
-impl UsageTotals {
-    fn from_snapshot(snapshot: Option<&Value>) -> Result<Self, LocalRunnerError> {
-        let Some(snapshot) = snapshot else {
-            return Ok(Self {
-                input_tokens: 0,
-                output_tokens: 0,
-                cache_read_input_tokens: 0,
-                cache_write_input_tokens: 0,
-                request_count: 0,
-                measured_request_count: 0,
-                has_unmeasured_turns: false,
-                measured_cost_usd: 0.0,
-            });
-        };
-        let object = snapshot.as_object().ok_or_else(|| {
-            LocalRunnerError::invalid("Azure Foundry durable usage snapshot must be an object")
-        })?;
-        let read_u64 = |key: &str| {
-            object.get(key).and_then(Value::as_u64).ok_or_else(|| {
-                LocalRunnerError::invalid(format!(
-                    "Azure Foundry durable usage snapshot has invalid {key}"
-                ))
-            })
-        };
-        let request_count = read_u64("requestCount")?;
-        let (measured_cost_usd, cost_was_null) = match object.get("estimatedCostUsd") {
-            Some(Value::Null) => {
-                let fallback = match object.get("measuredCostUsd") {
-                    Some(val) => val
-                        .as_f64()
-                        .filter(|value| value.is_finite() && *value >= 0.0)
-                        .ok_or_else(|| {
-                            LocalRunnerError::invalid(
-                                "Azure Foundry durable usage snapshot has invalid measuredCostUsd",
-                            )
-                        })?,
-                    None => 0.0,
-                };
-                (fallback, true)
-            }
-            Some(val) => {
-                let num = val
-                    .as_f64()
-                    .filter(|value| value.is_finite() && *value >= 0.0)
-                    .ok_or_else(|| {
-                        LocalRunnerError::invalid(
-                            "Azure Foundry durable usage snapshot has invalid estimatedCostUsd",
-                        )
-                    })?;
-                (num, false)
-            }
-            None => {
-                return Err(LocalRunnerError::invalid(
-                    "Azure Foundry durable usage snapshot has invalid estimatedCostUsd",
-                ));
-            }
-        };
-        let measured_request_count = match object.get("measuredRequestCount") {
-            Some(val) => val
-                .as_u64()
-                .filter(|count| *count <= request_count)
-                .ok_or_else(|| {
-                    LocalRunnerError::invalid(
-                        "Azure Foundry durable usage snapshot has invalid measuredRequestCount",
-                    )
-                })?,
-            None => {
-                if cost_was_null {
-                    0
-                } else {
-                    request_count
-                }
-            }
-        };
-        let lower_bound_flag = object
-            .get("tokenCountsLowerBound")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let has_unmeasured_turns = object
-            .get("hasUnmeasuredTurns")
-            .and_then(Value::as_bool)
-            .unwrap_or(cost_was_null || lower_bound_flag || measured_request_count < request_count);
-        Ok(Self {
-            input_tokens: read_u64("inputTokens")?,
-            output_tokens: read_u64("outputTokens")?,
-            cache_read_input_tokens: read_u64("cacheReadInputTokens")?,
-            cache_write_input_tokens: read_u64("cacheWriteInputTokens")?,
-            request_count,
-            measured_request_count,
-            has_unmeasured_turns,
-            measured_cost_usd,
-        })
-    }
-
-    fn record_turn(&mut self, usage: Option<(u64, u64, u64)>) {
-        self.request_count = self.request_count.saturating_add(1);
-        if let Some((input_tokens, output_tokens, cache_read_tokens)) = usage {
-            self.input_tokens = self.input_tokens.saturating_add(input_tokens);
-            self.output_tokens = self.output_tokens.saturating_add(output_tokens);
-            self.cache_read_input_tokens = self
-                .cache_read_input_tokens
-                .saturating_add(cache_read_tokens);
-            self.measured_request_count = self.measured_request_count.saturating_add(1);
-            let turn_cost = (input_tokens as f64 / 1_000_000.0) * ESTIMATED_INPUT_USD_PER_MTOK
-                + (output_tokens as f64 / 1_000_000.0) * ESTIMATED_OUTPUT_USD_PER_MTOK;
-            self.measured_cost_usd = (self.measured_cost_usd + turn_cost).max(0.0);
-        } else {
-            self.has_unmeasured_turns = true;
-        }
-    }
-
-    fn is_unmeasured(&self) -> bool {
-        self.has_unmeasured_turns || (self.request_count > 0 && self.measured_request_count == 0)
-    }
-
-    fn as_value(&self) -> Value {
-        if self.is_unmeasured() {
-            json!({
-                "inputTokens": self.input_tokens,
-                "outputTokens": self.output_tokens,
-                "cacheReadInputTokens": self.cache_read_input_tokens,
-                "cacheWriteInputTokens": self.cache_write_input_tokens,
-                "requestCount": self.request_count,
-                "measuredRequestCount": self.measured_request_count,
-                "hasUnmeasuredTurns": true,
-                "measuredCostUsd": self.measured_cost_usd,
-                "estimatedCostUsd": Value::Null,
-                "tokenCountsLowerBound": true,
-                "costSource": "paperclip_estimate",
-            })
-        } else {
-            json!({
-                "inputTokens": self.input_tokens,
-                "outputTokens": self.output_tokens,
-                "cacheReadInputTokens": self.cache_read_input_tokens,
-                "cacheWriteInputTokens": self.cache_write_input_tokens,
-                "requestCount": self.request_count,
-                "measuredRequestCount": self.measured_request_count,
-                "hasUnmeasuredTurns": false,
-                "estimatedCostUsd": self.measured_cost_usd,
-                "costSource": "paperclip_estimate",
-            })
-        }
-    }
 }
 
 pub(crate) fn is_valid_foundry_project_endpoint(raw: &str, allow_loopback: bool) -> bool {
@@ -396,11 +195,29 @@ pub(crate) fn is_public_https_mcp_url(raw: &str) -> bool {
     ) && !lower.ends_with(".local")
 }
 
+pub(crate) fn loopback_foundry_endpoint_allowed_with_env(
+    node_env: Option<&str>,
+    flag: Option<&str>,
+) -> bool {
+    if node_env.is_some_and(|val| val.trim().eq_ignore_ascii_case("production")) {
+        return false;
+    }
+    flag.is_some_and(|value| {
+        let trimmed = value.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    })
+}
+
 pub(crate) fn loopback_foundry_endpoint_allowed() -> bool {
-    cfg!(test)
-        || std::env::var("PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT")
-            .ok()
-            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+    if !cfg!(test) {
+        return loopback_foundry_endpoint_allowed_with_env(
+            std::env::var("NODE_ENV").ok().as_deref(),
+            std::env::var("PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT")
+                .ok()
+                .as_deref(),
+        );
+    }
+    true
 }
 
 pub(super) fn percent_encode_path_segment(value: &str) -> String {
@@ -415,7 +232,11 @@ pub(super) fn percent_encode_path_segment(value: &str) -> String {
     encoded
 }
 
+mod prompt_input;
+mod session;
 mod turns;
+use self::prompt_input::*;
+use self::session::*;
 use self::turns::*;
 
 pub struct AzureFoundryProvider {
@@ -425,6 +246,9 @@ pub struct AzureFoundryProvider {
     mcp: Option<TransientMcpBinding>,
     session_ref: FoundrySessionRef,
     session_identity_wire: String,
+    durable_cursor_wire: Option<String>,
+    has_remote_turn_history: bool,
+    identity_policy: FoundryIdentityPolicy,
     usage: UsageTotals,
     max_estimated_session_cost_usd: f64,
     read_idle_timeout: Duration,
@@ -439,6 +263,15 @@ impl AzureFoundryProvider {
     pub fn start(
         config: &AzureFoundryProviderConfig,
         resume_session_id: Option<&str>,
+        resume_usage: Option<&Value>,
+    ) -> Result<Self, LocalRunnerError> {
+        Self::start_durable(config, resume_session_id, None, resume_usage)
+    }
+
+    pub fn start_durable(
+        config: &AzureFoundryProviderConfig,
+        resume_session_id: Option<&str>,
+        resume_event_cursor: Option<&str>,
         resume_usage: Option<&Value>,
     ) -> Result<Self, LocalRunnerError> {
         let allow_loopback = loopback_foundry_endpoint_allowed();
@@ -498,79 +331,41 @@ impl AzureFoundryProvider {
             _ => None,
         };
 
-        Self::start_with_credentials_and_refresh(
+        Self::start_with_options(
             config,
+            AzureFoundryStartOptions {
+                credential,
+                auth_mode,
+                expires_at_unix,
+                token_refresh,
+                mcp,
+                resume_session_id,
+                resume_event_cursor,
+                identity_policy: FoundryIdentityPolicy::DurableImmutable,
+                resume_usage,
+                allow_loopback,
+                read_idle_timeout: DEFAULT_READ_IDLE_TIMEOUT,
+            },
+        )
+    }
+
+    fn start_with_options(
+        config: &AzureFoundryProviderConfig,
+        options: AzureFoundryStartOptions<'_>,
+    ) -> Result<Self, LocalRunnerError> {
+        let AzureFoundryStartOptions {
             credential,
             auth_mode,
             expires_at_unix,
             token_refresh,
             mcp,
             resume_session_id,
-            resume_usage,
-            allow_loopback,
-            DEFAULT_READ_IDLE_TIMEOUT,
-        )
-    }
-
-    fn start_with_credentials(
-        config: &AzureFoundryProviderConfig,
-        credential: SensitiveCredential,
-        auth_mode: FoundryAuthMode,
-        mcp: Option<TransientMcpBinding>,
-        resume_session_id: Option<&str>,
-        resume_usage: Option<&Value>,
-        allow_loopback: bool,
-    ) -> Result<Self, LocalRunnerError> {
-        Self::start_with_credentials_and_timeout(
-            config,
-            credential,
-            auth_mode,
-            mcp,
-            resume_session_id,
-            resume_usage,
-            allow_loopback,
-            DEFAULT_READ_IDLE_TIMEOUT,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn start_with_credentials_and_timeout(
-        config: &AzureFoundryProviderConfig,
-        credential: SensitiveCredential,
-        auth_mode: FoundryAuthMode,
-        mcp: Option<TransientMcpBinding>,
-        resume_session_id: Option<&str>,
-        resume_usage: Option<&Value>,
-        allow_loopback: bool,
-        read_idle_timeout: Duration,
-    ) -> Result<Self, LocalRunnerError> {
-        Self::start_with_credentials_and_refresh(
-            config,
-            credential,
-            auth_mode,
-            None,
-            None,
-            mcp,
-            resume_session_id,
+            resume_event_cursor,
+            identity_policy,
             resume_usage,
             allow_loopback,
             read_idle_timeout,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn start_with_credentials_and_refresh(
-        config: &AzureFoundryProviderConfig,
-        credential: SensitiveCredential,
-        auth_mode: FoundryAuthMode,
-        expires_at_unix: Option<u64>,
-        token_refresh: Option<TransientTokenRefreshBinding>,
-        mcp: Option<TransientMcpBinding>,
-        resume_session_id: Option<&str>,
-        resume_usage: Option<&Value>,
-        allow_loopback: bool,
-        read_idle_timeout: Duration,
-    ) -> Result<Self, LocalRunnerError> {
+        } = options;
         if !is_valid_foundry_project_endpoint(&config.project_endpoint, allow_loopback) {
             return Err(LocalRunnerError::invalid(
                 "Azure Foundry projectEndpoint is invalid or not an admitted Azure Foundry origin",
@@ -609,31 +404,32 @@ impl AzureFoundryProvider {
             refresh_client,
         }));
 
-        let session_ref = match resume_session_id {
-            Some(existing) if !existing.trim().is_empty() => FoundrySessionRef::parse(existing),
-            _ => {
-                if config.protocol == "responses" {
-                    create_foundry_conversation(
-                        &client,
-                        &auth_state,
-                        &config.project_endpoint,
-                        DEFAULT_CONVERSATION_CREATE_TIMEOUT.min(read_idle_timeout),
-                    )
-                    .unwrap_or_else(|| FoundrySessionRef::Pending(Uuid::new_v4().to_string()))
-                } else {
-                    FoundrySessionRef::Pending(Uuid::new_v4().to_string())
-                }
-            }
-        };
-        let session_identity_wire = session_ref.as_wire_identity();
+        let bootstrap = bootstrap_foundry_session(
+            config,
+            &client,
+            &auth_state,
+            resume_session_id,
+            resume_event_cursor,
+            identity_policy,
+            read_idle_timeout,
+        );
         let usage = UsageTotals::from_snapshot(resume_usage)?;
+        let has_remote_turn_history = has_completed_remote_turns(
+            &bootstrap.session_ref,
+            bootstrap.durable_cursor_wire.as_deref(),
+            resume_usage,
+            &usage,
+        );
         Ok(Self {
             config: config.clone(),
             client,
             auth_state,
             mcp,
-            session_ref,
-            session_identity_wire,
+            session_ref: bootstrap.session_ref,
+            session_identity_wire: bootstrap.session_identity_wire,
+            durable_cursor_wire: bootstrap.durable_cursor_wire,
+            has_remote_turn_history,
+            identity_policy,
             usage,
             max_estimated_session_cost_usd: config.max_estimated_session_cost_usd,
             read_idle_timeout,
@@ -683,6 +479,10 @@ impl Provider for AzureFoundryProvider {
         Some(&self.session_identity_wire)
     }
 
+    fn durable_event_cursor(&self) -> Option<&str> {
+        self.durable_cursor_wire.as_deref()
+    }
+
     fn model_request_count(&self) -> Option<u64> {
         Some(self.usage.request_count)
     }
@@ -729,6 +529,7 @@ impl Provider for AzureFoundryProvider {
         let auth_state = Arc::clone(&self.auth_state);
         let config = self.config.clone();
         let session_ref = self.session_ref.clone();
+        let has_remote_turn_history = self.has_remote_turn_history;
         let mcp = self.mcp.clone();
         let msg = message.to_owned();
         let turn = turn_id.to_owned();
@@ -761,6 +562,7 @@ impl Provider for AzureFoundryProvider {
                                 &auth_state,
                                 &config,
                                 &session_ref,
+                                has_remote_turn_history,
                                 &msg,
                                 &turn,
                                 &item,
@@ -777,6 +579,7 @@ impl Provider for AzureFoundryProvider {
                                 &auth_state,
                                 &config,
                                 &session_ref,
+                                has_remote_turn_history,
                                 &msg,
                                 &turn,
                                 &item,
@@ -892,8 +695,15 @@ impl Provider for AzureFoundryProvider {
                 interrupted,
             } => {
                 if let Some(updated) = new_session_ref {
-                    self.session_identity_wire = updated.as_wire_identity();
+                    let wire = updated.as_wire_identity();
+                    self.durable_cursor_wire = Some(wire.clone());
+                    if self.identity_policy == FoundryIdentityPolicy::DirectWire {
+                        self.session_identity_wire = wire;
+                    }
                     self.session_ref = updated;
+                }
+                if !interrupted {
+                    self.has_remote_turn_history = true;
                 }
                 self.usage.record_turn(usage);
                 self.active_turn_id = None;
@@ -906,6 +716,7 @@ impl Provider for AzureFoundryProvider {
                         "item": {
                             "id": item_id,
                             "type": "agentMessage",
+                            "phase": if interrupted { "commentary" } else { "final_answer" },
                             "text": text,
                             "authoritative": true,
                         },

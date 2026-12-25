@@ -13,7 +13,13 @@ import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceE
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
 import { mergeWindowComments, useIssueHistoryWindow } from "../hooks/useIssueHistoryWindow";
-import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
+import type {
+  AcceptRoutineTemplateOfferInput,
+  DeclineRoutineTemplateOfferInput,
+  IssueQueuedCommentQueue,
+  RecommendRoutineTemplateInteraction,
+} from "@paperclipai/shared";
+import type { RoutineTemplateOfferAcceptedSummary } from "@/components/routines/RoutineTemplateOfferCard";
 import { useTaskRunLiveUpdates } from "../context/LiveUpdatesProvider";
 import { liveRunRefetchInterval } from "../lib/live-runs-cache";
 import { useTaskRetry } from "../hooks/useTaskRetry";
@@ -27,7 +33,7 @@ import { GROK_BOT_APPROVAL_GUIDANCE } from "@/components/GrokBotWorkSummary";
 import { WorkspaceBaseRefRecoveryProvider } from "../components/WorkspaceBaseRefRecovery";
 import { WorkspaceRetryControl } from "../components/WorkspaceRetryButton";
 import { isLockedIssueStub, LockedIssueChip } from "@/components/LockedIssueChip";
-import { canManageIssuePrivacy } from "../lib/issuePrivacy";
+import { canManageIssuePrivacy, currentBoardAccessQueryOptions } from "../lib/issuePrivacy";
 import { TextAttachmentContext } from "../context/TextAttachmentContext";
 import { TaskRecordPanelContext } from "../context/TaskRecordPanelContext";
 import { TaskPanelPeekContext, type TaskPanelPeek, type TaskPanelPeekTarget } from "../context/TaskPanelPeekContext";
@@ -67,7 +73,7 @@ const LazyEmailTaskActivity = lazy(() =>
   })),
 );
 import { TaskChatScrollNavigation, taskChatScrollEntry } from "@/components/task-chat/scroll-navigation";
-import { CloudTrialBlockedBanner } from "@/components/CloudTrialBlockedBanner";
+import { TrialBlockedBannerSlot } from "@/components/TrialBlockedBannerSlot";
 import { useCloudTrialStatus } from "@/hooks/useCloudTrialStatus";
 import { requestCloudTrialConnectModal } from "@/lib/cloud-trial-gate";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
@@ -1535,6 +1541,17 @@ type IssueDetailChatTabProps = {
     interaction: RequestDecisionViewInteraction,
     decision: { value: unknown; summary: string },
   ) => Promise<void>;
+  onAcceptRoutineTemplateOffer: (
+    interaction: RecommendRoutineTemplateInteraction,
+    body: AcceptRoutineTemplateOfferInput,
+  ) => Promise<RoutineTemplateOfferAcceptedSummary | void>;
+  onDeclineRoutineTemplateOffer: (
+    interaction: RecommendRoutineTemplateInteraction,
+    body?: DeclineRoutineTemplateOfferInput,
+  ) => Promise<void>;
+  onUndoDeclineRoutineTemplateOffer: (
+    interaction: RecommendRoutineTemplateInteraction,
+  ) => Promise<void>;
   assigneeUserId: string | null;
   onResumeFromBacklog?: () => Promise<void> | void;
   resumeFromBacklogPending?: boolean;
@@ -1545,8 +1562,6 @@ type IssueDetailChatTabProps = {
   externalReferences?: MarkdownExternalReferenceMap;
   emailThreadEnabled?: boolean;
 };
-
-const DesignSandboxTaskThread = lazy(() => import("../components/design-sandbox/DesignSandboxTaskThread"));
 
 const IssueDetailChatTab = memo(function IssueDetailChatTab({
   executionBlocked,
@@ -1657,6 +1672,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   onDismissInteraction,
   onSubmitInteractionVerdicts,
   onSubmitInteractionDecision,
+  onAcceptRoutineTemplateOffer,
+  onDeclineRoutineTemplateOffer,
+  onUndoDeclineRoutineTemplateOffer,
   assigneeUserId,
   onResumeFromBacklog,
   resumeFromBacklogPending,
@@ -1693,7 +1711,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const ThreadComponent = classicTaskInterfaceEnabled
     ? LazyIssueChatThread
     : TaskChatThread;
-  const designSandbox = useDesignSandbox();
   const queryClient = useQueryClient();
   const issueQueryRef = queryIssueId ?? issueId;
   const scrollLocation = useLocation();
@@ -3099,6 +3116,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             onDismissInteraction={onDismissInteraction}
             onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
             onSubmitInteractionDecision={onSubmitInteractionDecision}
+            onAcceptRoutineTemplateOffer={onAcceptRoutineTemplateOffer}
+            onDeclineRoutineTemplateOffer={onDeclineRoutineTemplateOffer}
+            onUndoDeclineRoutineTemplateOffer={onUndoDeclineRoutineTemplateOffer}
             issueWorkMode={issueWorkMode}
             onWorkModeChange={onWorkModeChange}
             stopPending={grokWork ? stopGrokWork.isPending : stopResponsePending}
@@ -3136,20 +3156,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     </div>
   );
 
-  return import.meta.env.DEV && designSandbox && !classicTaskInterfaceEnabled && !conversationMode ? (
-    <Suspense fallback={savedThread}>
-      <DesignSandboxTaskThread
-        previewMode="playback"
-        key={issueId}
-        header={threadHeader}
-        agentName={agentMap.get(issueAssigneeAgentId ?? "")?.name ?? "Preview agent"}
-        agent={agentMap.get(issueAssigneeAgentId ?? "")}
-        defaultConversation={issueQueryRef === "DES-1" || issueQueryRef === "DES-7"}
-      >
-        {savedThread}
-      </DesignSandboxTaskThread>
-    </Suspense>
-  ) : savedThread;
+  return savedThread;
 });
 
 type IssueDetailActivityTabProps = {
@@ -4285,11 +4292,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     // Opening a task seeds it but never moves an existing row to the top.
     recordRecentTask(loadedIssue, currentUserId);
   }, [canTrackRecents, loadedIssue, currentUserId, postPaintReady]);
-  const { data: boardAccess } = useQuery({
-    queryKey: queryKeys.access.currentBoardAccess,
-    queryFn: () => accessApi.getCurrentBoardAccess(),
-    enabled: !!session?.user?.id,
-  });
+  const { data: boardAccess } = useQuery(
+    currentBoardAccessQueryOptions({ enabled: !!session?.user?.id }),
+  );
   const canManageTreeControl = Boolean(
     selectedCompanyId && boardAccess?.companyIds?.includes(selectedCompanyId),
   );
@@ -6118,6 +6123,60 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
   });
 
+  const acceptRoutineTemplateOffer = useMutation({
+    mutationFn: ({
+      interaction,
+      body,
+    }: {
+      interaction: RecommendRoutineTemplateInteraction;
+      body: AcceptRoutineTemplateOfferInput;
+    }) => issuesApi.acceptRoutineTemplateOffer(interaction.issueId, interaction.id, body),
+    onSuccess: async (response) => {
+      upsertInteractionInCache(response.interaction);
+      const companyId = response.interaction.companyId || resolvedCompanyId;
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["issues", "interactions"] }),
+        ...(companyId
+          ? [
+              queryClient.invalidateQueries({ queryKey: queryKeys.routines.list(companyId) }),
+              queryClient.invalidateQueries({
+                queryKey: queryKeys.routineTemplates.company(companyId),
+              }),
+            ]
+          : []),
+      ]);
+      invalidateIssueDetail();
+    },
+  });
+
+  const declineRoutineTemplateOffer = useMutation({
+    mutationFn: ({
+      interaction,
+      body,
+    }: {
+      interaction: RecommendRoutineTemplateInteraction;
+      body?: DeclineRoutineTemplateOfferInput;
+    }) => issuesApi.declineRoutineTemplateOffer(interaction.issueId, interaction.id, body),
+    onSuccess: async (updated) => {
+      upsertInteractionInCache(updated);
+      await queryClient.invalidateQueries({ queryKey: ["issues", "interactions"] });
+      invalidateIssueDetail();
+    },
+  });
+
+  const undoDeclineRoutineTemplateOffer = useMutation({
+    mutationFn: ({
+      interaction,
+    }: {
+      interaction: RecommendRoutineTemplateInteraction;
+    }) => issuesApi.undoDeclineRoutineTemplateOffer(interaction.issueId, interaction.id),
+    onSuccess: async (updated) => {
+      upsertInteractionInCache(updated);
+      await queryClient.invalidateQueries({ queryKey: ["issues", "interactions"] });
+      invalidateIssueDetail();
+    },
+  });
+
   const cancelInteraction = useMutation({
     mutationFn: ({
       interaction,
@@ -7887,6 +7946,53 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       await submitInteractionDecision.mutateAsync({ interaction, decision });
     },
     [submitInteractionDecision],
+  );
+  const handleAcceptRoutineTemplateOffer = useCallback(
+    async (
+      interaction: RecommendRoutineTemplateInteraction,
+      body: AcceptRoutineTemplateOfferInput,
+    ): Promise<RoutineTemplateOfferAcceptedSummary | void> => {
+      const response = await acceptRoutineTemplateOffer.mutateAsync({ interaction, body });
+      const installed = response.installed;
+      const routine = installed?.routine ?? response.routine;
+      const routineId = routine?.id ?? response.interaction.result?.routineId;
+      if (!routineId) return undefined;
+      const isPaused =
+        installed?.startPaused ??
+        response.startPaused ??
+        response.interaction.result?.startPaused ??
+        routine?.status === "paused";
+      return {
+        routineId,
+        routineTitle:
+          routine?.title ??
+          response.interaction.result?.routineTitle ??
+          body.title ??
+          interaction.payload.recommendedTitle,
+        cadenceLabel:
+          installed?.cadenceLabel ??
+          response.cadenceLabel ??
+          response.interaction.result?.cadenceLabel ??
+          interaction.payload.cadenceLabel,
+        status: isPaused ? "paused" : "active",
+      };
+    },
+    [acceptRoutineTemplateOffer],
+  );
+  const handleDeclineRoutineTemplateOffer = useCallback(
+    async (
+      interaction: RecommendRoutineTemplateInteraction,
+      body?: DeclineRoutineTemplateOfferInput,
+    ) => {
+      await declineRoutineTemplateOffer.mutateAsync({ interaction, body });
+    },
+    [declineRoutineTemplateOffer],
+  );
+  const handleUndoDeclineRoutineTemplateOffer = useCallback(
+    async (interaction: RecommendRoutineTemplateInteraction) => {
+      await undoDeclineRoutineTemplateOffer.mutateAsync({ interaction });
+    },
+    [undoDeclineRoutineTemplateOffer],
   );
   const canResumeFromBacklog =
     issue?.status === "backlog" &&
@@ -9668,8 +9774,13 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                           />
                         </Suspense>
                       ) : null}
-                      {cloudTrial.llmBlocked ? (
-                        <CloudTrialBlockedBanner
+                      {cloudTrial.llmBlocked && (issue?.companyId ?? selectedCompanyId) ? (
+                        <TrialBlockedBannerSlot
+                          companyId={issue?.companyId ?? selectedCompanyId ?? ""}
+                          companyPrefix={
+                            companies.find((c) => c.id === (issue?.companyId ?? selectedCompanyId))
+                              ?.issuePrefix ?? null
+                          }
                           gateReason={cloudTrial.gateReason}
                           heldIssues={cloudTrial.heldIssues}
                           canMigrate={cloudTrial.status?.canMigrate !== false}
@@ -9715,7 +9826,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   mentions={mentionOptions}
                   conversationMode={!!issue.conversationAgentId}
                   secondaryQueriesReady={isConversationMode ? secondaryQueriesReady : true}
-                  onboardingAnalyticsUserId={conversation && session && (session.browserAnalytics || productAnalyticsActive) && issue.originKind === "onboarding_chat"
+                  onboardingAnalyticsUserId={conversation && session && productAnalyticsActive && issue.originKind === "onboarding_chat"
                     && issue.conversationUserId === session.session.userId ? session.session.userId : undefined}
                   composerPause={activePauseHold ? {
                     scope: activePauseHold.isRoot && childIssues.length === 0 ? "leaf" : "subtree",
@@ -9806,6 +9917,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   onDismissInteraction={async interaction => { await dismissInteraction.mutateAsync(interaction); }}
                   onSubmitInteractionVerdicts={handleSubmitInteractionVerdicts}
                   onSubmitInteractionDecision={handleSubmitInteractionDecision}
+                  onAcceptRoutineTemplateOffer={handleAcceptRoutineTemplateOffer}
+                  onDeclineRoutineTemplateOffer={handleDeclineRoutineTemplateOffer}
+                  onUndoDeclineRoutineTemplateOffer={handleUndoDeclineRoutineTemplateOffer}
                   assigneeUserId={issue.assigneeUserId ?? null}
                   onResumeFromBacklog={
                     canResumeFromBacklog ? handleResumeFromBacklog : undefined

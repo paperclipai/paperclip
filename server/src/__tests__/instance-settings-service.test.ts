@@ -15,13 +15,13 @@ describe("instance settings service", () => {
     const enabled = applyExperimentalSettingsPatch({}, { enableLegacyComposerSubmit: true });
     const saved = JSON.parse(JSON.stringify(enabled));
     expect(normalizeExperimentalSettings(saved).enableLegacyComposerSubmit).toBe(true);
-    expect(applyExperimentalSettingsPatch(saved, { enableDecisions: true }).enableLegacyComposerSubmit).toBe(true);
+    expect(applyExperimentalSettingsPatch(saved, { enableGoalsSidebarLink: true }).enableLegacyComposerSubmit).toBe(true);
     expect(applyExperimentalSettingsPatch(saved, { enableLegacyComposerSubmit: false }).enableLegacyComposerSubmit).toBe(false);
   });
   it("keeps Agent Chat on for new and existing people, ignoring stored and managed off values", () => {
     expect(instanceExperimentalSettingsSchema.parse({}).enableAgentChat).toBe(true);
     expect(INSTANCE_FEATURE_CATALOG.enableAgentChat).toMatchObject({ cloudDefault: true, selfHostedDefault: true });
-    for (const stored of [undefined, null, {}, { enableAgentChat: false }, { enableAgentChat: false, enableDecisions: "invalid" }]) {
+    for (const stored of [undefined, null, {}, { enableAgentChat: false }, { enableAgentChat: false, enableGoalsSidebarLink: "invalid" }]) {
       expect(normalizeExperimentalSettings(stored).enableAgentChat).toBe(true);
     }
     expect(applyExperimentalSettingsPatch({}, { enableAgentChat: false }).enableAgentChat).toBe(true);
@@ -42,9 +42,29 @@ describe("instance settings service", () => {
     }
     const disabled = applyExperimentalSettingsPatch({}, { remoteWorkspaceStorageEnabled: false });
     expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(disabled))).remoteWorkspaceStorageEnabled).toBe(false);
-    expect(normalizeExperimentalSettings({ remoteWorkspaceStorageEnabled: false, enableDecisions: "invalid" }).remoteWorkspaceStorageEnabled).toBe(false);
-    expect(applyExperimentalSettingsPatch(disabled, { enableStatusCards: true }).remoteWorkspaceStorageEnabled).toBe(false);
+    expect(normalizeExperimentalSettings({ remoteWorkspaceStorageEnabled: false, enableGoalsSidebarLink: "invalid" }).remoteWorkspaceStorageEnabled).toBe(false);
+    expect(applyExperimentalSettingsPatch(disabled, { enableRecords: true }).remoteWorkspaceStorageEnabled).toBe(false);
     expect(applyExperimentalSettingsPatch(disabled, { remoteWorkspaceStorageEnabled: true }).remoteWorkspaceStorageEnabled).toBe(true);
+  });
+
+  it("forces retired enableStatusCards key to false and strips removed deprecated keys", () => {
+    const normalized = normalizeExperimentalSettings({
+      enableStatusCards: true,
+      enableSummaries: true,
+      enableDecisions: true,
+      enableGitHubReviewBots: false,
+      enableMemoryConnectors: false,
+      enableDreamdataConnector: false,
+    });
+    expect(normalized.enableStatusCards).toBe(false);
+    for (const removed of ["enableSummaries", "enableDecisions", "enableGitHubReviewBots", "enableMemoryConnectors", "enableDreamdataConnector"]) {
+      expect(normalized).not.toHaveProperty(removed);
+    }
+    expect(
+      applyExperimentalSettingsPatch({}, { enableStatusCards: true }),
+    ).toMatchObject({
+      enableStatusCards: false,
+    });
   });
 
   it.each([
@@ -67,12 +87,12 @@ describe("instance settings service", () => {
   it("keeps Notebook off for legacy or invalid settings and round-trips explicit operator choices", () => {
     for (const stored of [undefined, null, {}, { enableApps: true },
       { enablePaperclipNotebook: "true" }, { enablePaperclipNotebook: 1 },
-      { enablePaperclipNotebook: true, enableDecisions: "invalid" }]) {
+      { enablePaperclipNotebook: true, enableGoalsSidebarLink: "invalid" }]) {
       expect(normalizeExperimentalSettings(stored).enablePaperclipNotebook).toBe(false);
     }
     const enabled = applyExperimentalSettingsPatch({}, { enablePaperclipNotebook: true });
     const restored = normalizeExperimentalSettings(JSON.parse(JSON.stringify(enabled)));
-    expect(restored).toMatchObject({ enablePaperclipNotebook: true, enableMemoryConnectors: true });
+    expect(restored).toMatchObject({ enablePaperclipNotebook: true });
     const disabled = applyExperimentalSettingsPatch(restored, { enablePaperclipNotebook: false });
     expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(disabled))).enablePaperclipNotebook).toBe(false);
   });
@@ -93,34 +113,19 @@ describe("instance settings service", () => {
     const disabled = applyExperimentalSettingsPatch(enabled, { enableChatConnectors: false });
     expect(disabled).toMatchObject({ enableApps: true, enableChatConnectors: false });
   });
-  it("always enables GitHub review bots and ignores stored or patched off values", () => {
-    for (const stored of [undefined, null, {}, { enableChatConnectors: false }, { enableGitHubReviewBots: false }]) {
-      expect(normalizeExperimentalSettings(stored).enableGitHubReviewBots).toBe(true);
+  it("always enables Paperclip Runner and ignores stored or patched off values", () => {
+    for (const stored of [undefined, null, {}, { enableNativeRunner: false }, { enableNativeRunner: "invalid" }]) {
+      expect(normalizeExperimentalSettings(stored).enableNativeRunner).toBe(true);
     }
-    const saved = applyExperimentalSettingsPatch({}, { enableGitHubReviewBots: false });
-    expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(saved)))).toMatchObject({
-      enableChatConnectors: false,
-      enableGitHubReviewBots: true,
-    });
+    const saved = applyExperimentalSettingsPatch({}, { enableNativeRunner: false });
+    expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(saved))).enableNativeRunner).toBe(true);
   });
-  it("always enables Dreamdata and memory connectors and ignores stored or patched off values", () => {
-    for (const stored of [
-      undefined,
-      null,
-      {},
-      { enableDreamdataConnector: false, enableMemoryConnectors: false },
-      { enableDreamdataConnector: "invalid", enableMemoryConnectors: "invalid" },
-    ]) {
-      expect(normalizeExperimentalSettings(stored)).toMatchObject({
-        enableDreamdataConnector: true,
-        enableMemoryConnectors: true,
-      });
+  it("always normalizes deprecated enableEnvironments to true regardless of stored values", () => {
+    for (const stored of [{}, { enableEnvironments: false }, { enableEnvironments: "nope" }]) {
+      expect(normalizeExperimentalSettings(stored).enableEnvironments).toBe(true);
     }
-    const saved = applyExperimentalSettingsPatch({}, { enableDreamdataConnector: false, enableMemoryConnectors: false });
-    expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(saved)))).toMatchObject({
-      enableDreamdataConnector: true,
-      enableMemoryConnectors: true,
-    });
+    const saved = applyExperimentalSettingsPatch({}, { enableEnvironments: false });
+    expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(saved))).enableEnvironments).toBe(true);
   });
   it("ignores retired experimental flags without resetting current settings", () => {
     expect(normalizeExperimentalSettings({
@@ -141,9 +146,10 @@ describe("instance settings service", () => {
       enableNewestFirstIssueThread: true,
       enablePipelines: true,
       enableCases: true,
+      enableSmokeLab: true,
     })).toEqual({
       enableEnvironments: true,
-      enableNativeRunner: false,
+      enableNativeRunner: true,
       remoteWorkspaceStorageEnabled: true,
       enableAiConnectionRouters: false,
       enableManagedSandboxOnly: false,
@@ -161,11 +167,9 @@ describe("instance settings service", () => {
       enableCombinedInboxTasks: false,
       enableArtifactsV1: true,
       enableChatConnectors: false,
-      enableGitHubReviewBots: true,
-      enableMemoryConnectors: true,
+      enableMicrosoftTeamsBot: false,
       enablePaperclipNotebook: false,
       enableGoogleWorkspaceConnector: false,
-      enableDreamdataConnector: true,
       enableGoogleWorkspaceSelfManagedConnector: true,
       enableAwsConnector: true,
       enableAzureFoundry: false,
@@ -173,17 +177,14 @@ describe("instance settings service", () => {
       enableClassicTaskInterface: false,
       enableLegacyComposerSubmit: false,
       enableExternalObjects: true,
-      enableSmokeLab: false,
       enableCloudTrialInference: false,
       enableIssuePlanDecompositions: true,
       enableExperimentalFileViewer: true,
       enableBuiltInAgents: true,
       enableBetaSkills: false,
-      enableSummaries: false,
       enableStatusCards: false,
       enableResponsibilities: false,
       enableRecords: false,
-      enableDecisions: false,
       enableFastResponses: true,
       enableDecisionPrioritization: false,
       enableGoalsSidebarLink: true,
@@ -201,24 +202,26 @@ describe("instance settings service", () => {
       enableWorktreeRunExecution: false,
       enableInteractiveDecisionViews: true,
       enableCodeMode: false,
+      enableTeams: false,
+      enableInstallableRoutines: false,
       worktreeRunExecutionActivatedAt: null,
       worktreeRunExecutionActivationInstanceId: null,
     });
   });
 
-  it("defaults streamlined UI on without inheriting the retired navigation preference", () => {
+  it("keeps streamlined UI on for empty, legacy, and explicitly disabled stored settings", () => {
     expect(normalizeExperimentalSettings(undefined).enableStreamlinedUi).toBe(true);
     expect(normalizeExperimentalSettings({}).enableStreamlinedUi).toBe(true);
     expect(
       normalizeExperimentalSettings({ enableStreamlinedLeftNavigation: false }).enableStreamlinedUi,
     ).toBe(true);
-    expect(normalizeExperimentalSettings({ enableStreamlinedUi: false }).enableStreamlinedUi).toBe(false);
+    expect(normalizeExperimentalSettings({ enableStreamlinedUi: false }).enableStreamlinedUi).toBe(true);
   });
 
   it("keeps Apps on for empty, legacy, and explicitly disabled stored settings", () => {
     expect(normalizeExperimentalSettings(undefined).enableApps).toBe(true);
     expect(normalizeExperimentalSettings({}).enableApps).toBe(true);
-    expect(normalizeExperimentalSettings({ enableDecisions: true }).enableApps).toBe(true);
+    expect(normalizeExperimentalSettings({ enableGoalsSidebarLink: true }).enableApps).toBe(true);
     expect(normalizeExperimentalSettings({ enableApps: false }).enableApps).toBe(true);
   });
 
@@ -274,14 +277,6 @@ describe("instance settings service", () => {
     ).toBe(true);
   });
 
-  it("defaults enableSmokeLab to false for empty and legacy stored settings", () => {
-    expect(normalizeExperimentalSettings(undefined).enableSmokeLab).toBe(false);
-    expect(normalizeExperimentalSettings({}).enableSmokeLab).toBe(false);
-    expect(
-      normalizeExperimentalSettings({ enableExternalObjects: true }).enableSmokeLab,
-    ).toBe(false);
-  });
-
   it("defaults enableServerInfoDebugView to false for empty and legacy stored settings", () => {
     expect(normalizeExperimentalSettings(undefined).enableServerInfoDebugView).toBe(false);
     expect(normalizeExperimentalSettings({}).enableServerInfoDebugView).toBe(false);
@@ -307,9 +302,7 @@ describe("instance settings service", () => {
     ).toBe(false);
   });
 
-  it("keeps enableDecisions off and promoted features on across stored and managed values", () => {
-    expect(normalizeExperimentalSettings(undefined).enableDecisions).toBe(false);
-    expect(normalizeExperimentalSettings({ enableDecisions: true }).enableDecisions).toBe(false);
+  it("keeps promoted features on across stored and managed values", () => {
     for (const key of ["enableExternalObjects", "enableFastResponses", "enableInteractiveDecisionViews"] as const) {
       expect(instanceExperimentalSettingsSchema.parse({})[key]).toBe(true);
       expect(INSTANCE_FEATURE_CATALOG[key]).toMatchObject({ cloudDefault: true, selfHostedDefault: true });
@@ -594,6 +587,29 @@ describe("instance settings service", () => {
     expect(normalizeExperimentalSettings({ enableCodeMode: true }).enableCodeMode).toBe(true);
     expect(normalizeExperimentalSettings({ enableCodeMode: false }).enableCodeMode).toBe(false);
     expect(normalizeExperimentalSettings({ unknownLegacyKey: 123 }).enableCodeMode).toBe(false);
+  });
+
+  it("keeps enableMicrosoftTeamsBot disabled by default on self-hosted and Cloud even when enableChatConnectors defaults on", () => {
+    expect(normalizeExperimentalSettings(undefined).enableMicrosoftTeamsBot).toBe(false);
+    expect(normalizeExperimentalSettings({ enableChatConnectors: true }).enableMicrosoftTeamsBot).toBe(false);
+    expect(normalizeExperimentalSettings({ enableMicrosoftTeamsBot: true }).enableMicrosoftTeamsBot).toBe(true);
+    expect(normalizeExperimentalSettings({ unknownLegacyKey: 123 }).enableMicrosoftTeamsBot).toBe(false);
+
+    const cloudConfig: ManagedInstanceConfig = {
+      v: 1,
+      mode: "cloud",
+      catalogVersion: "test",
+      plugins: { autoInstall: [] },
+      environments: [],
+      pluginEnvironments: [],
+      features: {},
+    };
+    const cloudResolved = applyManagedExperimentalOverlay(
+      applyCloudCatalogDefaults(normalizeExperimentalSettings({}), {}, cloudConfig),
+      cloudConfig,
+    );
+    expect(cloudResolved.experimental.enableChatConnectors).toBe(true);
+    expect(cloudResolved.experimental.enableMicrosoftTeamsBot).toBe(false);
   });
 
 });

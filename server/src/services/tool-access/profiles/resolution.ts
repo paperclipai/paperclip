@@ -1,10 +1,11 @@
 import { and, asc, eq, inArray, isNull, or, sql, type AnyColumn, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, toolCatalogEntries, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { agents, teamMembers, teams, toolCatalogEntries, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { ToolCatalogEntry, ToolConnection, ToolProfileEffectiveConnectionsView, ToolProfileEffectiveSummary, ToolProfileEffectiveSummaryView, ToolProfileWithDetails } from "@paperclipai/shared";
 import { effectiveToolProfileBindings, profileIdsInBindingOrder } from "../../tool-profile-binding-precedence.js";
 import { permissionsImplyLowTrust } from "../../../lib/agent-permissions.js";
 import { readCachedToolProfileEntriesByProfileIds } from "../../tool-access-read-cache.js";
+import { getActorTeamIds, safeTeamUuidSql } from "../../authorization-read-scope.js";
 import { isConnectionBlockedForAgent, isProfileBindingAllowedForTrust, readConnectionAccessBoundaries } from "../connection-access-boundary.js";
 import { buildProfileDetails, createCatalogById, profileCatalogColumns, profileCatalogMatcher, profileEffectiveConnectionsCatalogColumns, profileEffectiveSummaryCatalogColumns, profileSummaryEntryColumns, projectEffectiveToolProfileConnections, projectEffectiveToolProfileSummary, toProfileBinding, toProfileEntry, toSummaryCatalogEntry, type EffectiveConnectionSummary, type ProfileCatalogEntry, type ProfileEntryMatch, type ProfileCatalogMatch } from "./projection.js";
 type ProfileAssignmentDependencies = {
@@ -109,15 +110,31 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     agentId: string,
     installedConnections: ToolConnection[],
     lowTrust: boolean,
+    agentTeamIds: readonly string[] = [],
   ): ToolConnection[] {
     if (!lowTrust) return installedConnections;
+    const teamIdSet = new Set(agentTeamIds);
     return installedConnections.flatMap((connection) => {
       const directInstalls = connection.installs?.filter(
-        (install) => install.targetType === "agent" && install.targetId === agentId,
+        (install) =>
+          (install.targetType === "agent" && install.targetId === agentId)
+          || (install.targetType === "team" && teamIdSet.has(install.targetId)),
       );
       if (!directInstalls || directInstalls.length === 0) return [];
       return [{ ...connection, installs: directInstalls }];
     });
+  }
+
+  function teamProfileBindingSql(agentId: string): SQL {
+    return sql`(${toolProfileBindings.targetType} = 'team' and exists (
+      select 1 from ${teamMembers} tm
+      join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+      where tm.company_id = ${toolProfileBindings.companyId}
+        and tm.team_id = ${safeTeamUuidSql(sql`${toolProfileBindings.targetId}`)}
+        and tm.subject_type = 'agent'
+        and tm.subject_id = ${agentId}
+        and t.archived_at is null
+    ))`;
   }
 
   async function readEffectiveProfileState(
@@ -137,6 +154,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
         .where(and(eq(toolProfileBindings.companyId, companyId), or(
           and(eq(toolProfileBindings.targetType, "company"), eq(toolProfileBindings.targetId, companyId)),
           and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, agentId)),
+          teamProfileBindingSql(agentId),
         )))
         .orderBy(
           asc(toolProfileBindings.priority),
@@ -251,9 +269,17 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     installedConnectionsPromise.catch(() => undefined);
     try {
       const state = await readEffectiveProfileState(companyId, agentId, options);
-      const filteredInstalledConnectionsPromise = installedConnectionsPromise.then((connections) =>
-        filterInstalledConnectionsForTrust(agentId, connections, state.lowTrust),
-      );
+      const filteredInstalledConnectionsPromise = installedConnectionsPromise.then(async (connections) => {
+        const hasTeamInstall =
+          state.lowTrust &&
+          connections.some((connection) =>
+            connection.installs?.some((install) => install.targetType === "team"),
+          );
+        const agentTeamIds = hasTeamInstall
+          ? await getActorTeamIds(db, companyId, "agent", agentId)
+          : [];
+        return filterInstalledConnectionsForTrust(agentId, connections, state.lowTrust, agentTeamIds);
+      });
       filteredInstalledConnectionsPromise.catch(() => undefined);
       return { ...state, installedConnectionsPromise: filteredInstalledConnectionsPromise };
     } catch (error) {
@@ -368,9 +394,14 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
       installedConnections,
     };
   }
-  async function getConnectionAssignmentsForAgent(companyId: string, agentId: string, connectionIds: string[]) {
+  async function getConnectionAssignmentsForAgent(
+    companyId: string,
+    agentId: string,
+    connectionIds: string[],
+    options?: { lowTrust?: boolean },
+  ) {
     const { activeProfiles, lowTrust, installedConnectionsPromise } =
-      await loadEffectiveProfileStateWithInstalled(companyId, agentId);
+      await loadEffectiveProfileStateWithInstalled(companyId, agentId, options);
     if (activeProfiles.length === 0 || connectionIds.length === 0) {
       return { allowedConnectionIds: [], installedConnections: await installedConnectionsPromise };
     }
@@ -476,6 +507,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
           .where(and(eq(toolProfileBindings.companyId, companyId), or(
             and(eq(toolProfileBindings.targetType, "company"), eq(toolProfileBindings.targetId, companyId)),
             and(eq(toolProfileBindings.targetType, "agent"), eq(toolProfileBindings.targetId, agentId)),
+            teamProfileBindingSql(agentId),
           )))
           .orderBy(
             asc(toolProfileBindings.priority),

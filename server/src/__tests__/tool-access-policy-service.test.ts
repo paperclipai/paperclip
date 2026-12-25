@@ -102,7 +102,14 @@ async function createIssue(db: ReturnType<typeof createDb>, companyId: string, t
   }).returning().then((rows) => rows[0]!);
 }
 
-async function createTool(db: ReturnType<typeof createDb>, companyId: string) {
+async function createTool(
+  db: ReturnType<typeof createDb>,
+  companyId: string,
+  options?: {
+    toolName?: string;
+    riskLevel?: "low" | "medium" | "high" | "critical" | "read" | "write" | "destructive";
+  },
+) {
   const application = await db.insert(toolApplications).values({
     companyId,
     applicationKey: `fixture-${randomUUID()}`,
@@ -120,13 +127,14 @@ async function createTool(db: ReturnType<typeof createDb>, companyId: string) {
     enabled: true,
     config: { url: "https://example.invalid/mcp" },
   }).returning().then((rows) => rows[0]!);
+  const toolName = options?.toolName ?? "send_email";
   const catalogEntry = await db.insert(toolCatalogEntries).values({
     companyId,
     applicationId: application.id,
     connectionId: connection.id,
-    name: "send_email",
-    toolName: "send_email",
-    riskLevel: "write",
+    name: toolName,
+    toolName,
+    riskLevel: options?.riskLevel ?? "write",
     versionHash: randomUUID(),
     schemaHash: randomUUID(),
   }).returning().then((rows) => rows[0]!);
@@ -2645,7 +2653,9 @@ describeEmbeddedPostgres("tool access policy service", () => {
       },
     });
     const orgTool = await createTool(db, company.id);
-    const explicitTool = await createTool(db, company.id);
+    const explicitTool = await createTool(db, company.id, { toolName: "pull_request_read", riskLevel: "read" });
+    const explicitWriteTool = await createTool(db, company.id, { toolName: "update_pull_request", riskLevel: "write" });
+    const explicitDestructiveTool = await createTool(db, company.id, { toolName: "actions_run_trigger", riskLevel: "destructive" });
     const legacyTool = await createTool(db, company.id);
 
     // Give the low-trust agent an unscoped tools:use grant (matching default agent grants)
@@ -2676,12 +2686,49 @@ describeEmbeddedPostgres("tool access policy service", () => {
       access: "all_agents",
     });
 
-    // Install explicitTool specifically for the low-trust agent.
+    // Install explicitTool (read), explicitWriteTool (write), and explicitDestructiveTool (destructive)
+    // specifically for the low-trust agent, with all tools enabled (askFirstCatalogEntryIds: []).
     await accessSvc.finishGalleryAppConnection(company.id, explicitTool.connection.id, {
       enabledCatalogEntryIds: [explicitTool.catalogEntry.id],
       askFirstCatalogEntryIds: [],
       access: { agentIds: [lowTrustAgent.id] },
     });
+    await accessSvc.finishGalleryAppConnection(company.id, explicitWriteTool.connection.id, {
+      enabledCatalogEntryIds: [explicitWriteTool.catalogEntry.id],
+      askFirstCatalogEntryIds: [],
+      access: { agentIds: [lowTrustAgent.id] },
+    });
+    await accessSvc.finishGalleryAppConnection(company.id, explicitDestructiveTool.connection.id, {
+      enabledCatalogEntryIds: [explicitDestructiveTool.catalogEntry.id],
+      askFirstCatalogEntryIds: [],
+      access: { agentIds: [lowTrustAgent.id] },
+    });
+    // Also add a company-wide trust_rule for orgTool and explicit allow policy for explicitWriteTool
+    // to verify neither bypasses low-trust containment.
+    await db.insert(toolPolicies).values([
+      {
+        companyId: company.id,
+        name: "Org trust rule",
+        policyType: "trust_rule",
+        enabled: true,
+        priority: 50,
+        selectors: { connectionId: orgTool.connection.id, catalogEntryId: orgTool.catalogEntry.id },
+        config: {
+          trustRule: {
+            catalogVersionHash: orgTool.catalogEntry.versionHash,
+            schemaHash: orgTool.catalogEntry.schemaHash,
+          },
+        },
+      },
+      {
+        companyId: company.id,
+        name: "Explicit write allow",
+        policyType: "allow",
+        enabled: true,
+        priority: 80,
+        selectors: { connectionId: explicitWriteTool.connection.id, catalogEntryId: explicitWriteTool.catalogEntry.id },
+      },
+    ]);
 
     // Company-wide default profile with defaultAction: "allow" covering legacyTool (no installs).
     const [companyAllowProfile] = await db.insert(toolProfiles).values({
@@ -2709,17 +2756,26 @@ describeEmbeddedPostgres("tool access policy service", () => {
     })).toMatchObject({ allowed: true, decision: "allow" });
 
     // 2. Low-trust agent does NOT get company-wide orgTool or legacyTool in assignments or connections view,
-    //    but DOES get explicitTool.
+    //    but DOES get explicitly installed connections.
     const lowTrustAssignments = await accessSvc.getEffectiveToolAssignmentsForAgent(company.id, lowTrustAgent.id);
-    expect(lowTrustAssignments.installedConnections.map((c) => c.id)).toEqual([explicitTool.connection.id]);
-    expect(lowTrustAssignments.allowedTools.map((t) => t.id)).toEqual([explicitTool.catalogEntry.id]);
+    expect(new Set(lowTrustAssignments.installedConnections.map((c) => c.id))).toEqual(
+      new Set([explicitTool.connection.id, explicitWriteTool.connection.id, explicitDestructiveTool.connection.id]),
+    );
+    expect(new Set(lowTrustAssignments.allowedTools.map((t) => t.id))).toEqual(
+      new Set([explicitTool.catalogEntry.id, explicitWriteTool.catalogEntry.id, explicitDestructiveTool.catalogEntry.id]),
+    );
 
     const lowTrustConnectionsView = await accessSvc.getEffectiveProfilesForAgent(company.id, lowTrustAgent.id, { view: "connections" });
-    expect(lowTrustConnectionsView.installedConnections.map((c) => c.id)).toEqual([explicitTool.connection.id]);
-    expect(lowTrustConnectionsView.allowedConnectionIds).toEqual([explicitTool.connection.id]);
+    expect(new Set(lowTrustConnectionsView.installedConnections.map((c) => c.id))).toEqual(
+      new Set([explicitTool.connection.id, explicitWriteTool.connection.id, explicitDestructiveTool.connection.id]),
+    );
+    expect(new Set(lowTrustConnectionsView.allowedConnectionIds)).toEqual(
+      new Set([explicitTool.connection.id, explicitWriteTool.connection.id, explicitDestructiveTool.connection.id]),
+    );
 
-    // 3. Policy evaluation denies orgTool and legacyTool for low-trust agent (both uncached and cached),
-    //    while allowing explicitTool.
+    // 3. Policy evaluation denies orgTool (even with trust_rule) and legacyTool for low-trust agent,
+    //    allows explicitly installed read-only explicitTool, and requires human approval for
+    //    explicitly installed write and destructive tools even when allow_profile / allow_policy match.
     const cache = new Map();
     await policySvc.prefetchEvaluationContext({
       companyId: company.id,
@@ -2728,7 +2784,13 @@ describeEmbeddedPostgres("tool access policy service", () => {
       routineId: null,
       issueId: null,
       gatewayId: null,
-      boundaryConnectionIds: [orgTool.connection.id, explicitTool.connection.id, legacyTool.connection.id],
+      boundaryConnectionIds: [
+        orgTool.connection.id,
+        explicitTool.connection.id,
+        explicitWriteTool.connection.id,
+        explicitDestructiveTool.connection.id,
+        legacyTool.connection.id,
+      ],
     }, cache);
 
     for (const opts of [{}, { cache }]) {
@@ -2760,6 +2822,26 @@ describeEmbeddedPostgres("tool access policy service", () => {
         allowed: true,
         decision: "allow",
         reasonCode: "allow_profile",
+      });
+
+      expect(await policySvc.decide({
+        companyId: company.id,
+        actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+        request: { connectionId: explicitWriteTool.connection.id, catalogEntryId: explicitWriteTool.catalogEntry.id, toolName: explicitWriteTool.catalogEntry.toolName },
+      }, opts)).toMatchObject({
+        allowed: false,
+        decision: "require_approval",
+        reasonCode: "requires_approval_policy",
+      });
+
+      expect(await policySvc.decide({
+        companyId: company.id,
+        actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+        request: { connectionId: explicitDestructiveTool.connection.id, catalogEntryId: explicitDestructiveTool.catalogEntry.id, toolName: explicitDestructiveTool.catalogEntry.toolName },
+      }, opts)).toMatchObject({
+        allowed: false,
+        decision: "require_approval",
+        reasonCode: "requires_approval_policy",
       });
     }
 

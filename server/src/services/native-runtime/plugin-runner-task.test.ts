@@ -611,6 +611,99 @@ describe("plugin native Runner ownership", () => {
       await registration.release().catch(() => undefined);
     }
   });
+
+  it.each([
+    { sessionStateAvailable: false, readStateAvailable: true, identityMismatch: false },
+    { sessionStateAvailable: false, readStateAvailable: false, identityMismatch: false },
+    { sessionStateAvailable: false, readStateAvailable: true, identityMismatch: true },
+    { sessionStateAvailable: true, readStateAvailable: true, identityMismatch: false },
+    { sessionStateAvailable: true, readStateAvailable: true, identityMismatch: true },
+  ] as const)(
+    "captures bounded status and redacted durable state diagnostics in completion stderr on unexpected post-auth stop (sessionStateAvailable=$sessionStateAvailable, readStateAvailable=$readStateAvailable, identityMismatch=$identityMismatch)",
+    async ({ sessionStateAvailable, readStateAvailable, identityMismatch }) => {
+      const actualOutbound = await vi.importActual<typeof import("../../realtime/runner-prp-outbound.js")>("../../realtime/runner-prp-outbound.js");
+      const { task } = provider();
+      const perform = task.getMockImplementation()!;
+      let crashed = false;
+      task.mockImplementation(async operation => {
+        if (operation.kind === "status" && crashed) {
+          return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable };
+        }
+        if (operation.kind === "read_state" && crashed) {
+          if (!readStateAvailable) {
+            throw new Error("session state unavailable");
+          }
+          return {
+            kind: "state",
+            taskId: "task",
+            state: {
+              schema: "paperclip.runner.durable.state.v1",
+              ...launchSpec().nativeRunner!.identity,
+              ...(identityMismatch ? { runId: "foreign-run-id" } : {}),
+              lifecycle: sessionStateAvailable ? "failed" : "ready",
+              recoverableFailure: identityMismatch ? "foreign_failure" : "transport_reconnect_grace_exceeded",
+              diagnostics: [identityMismatch ? "foreign-diagnostic" : "runner stopped after an error: Authorization: Bearer secret-token-value"],
+              outbox: [],
+            },
+          };
+        }
+        return perform(operation);
+      });
+      const createdSockets: FakeSocket[] = [];
+      sockets.create = () => {
+        const socket = new FakeSocket();
+        createdSockets.push(socket);
+        queueMicrotask(() => {
+          if (socket.readyState !== WebSocket.CONNECTING) return;
+          socket.readyState = WebSocket.OPEN;
+          socket.emit("open");
+        });
+        return socket;
+      };
+      let allowAuth = true;
+      const authority = {
+        connectionLeaseFailure: null,
+        attachWireConnection: vi.fn(() => {
+          const authenticated = allowAuth;
+          return { isAuthenticated: () => authenticated };
+        }),
+      };
+      ingress.connect.mockReset().mockImplementation((options: any) => actualOutbound.connectRunnerPrpIngress(options));
+      const owner = createPluginRunnerTaskOwner({ taskId: "task", projectAuthCheckVersion: 1, task, projectIds: [], harness: "antigravity", pollMs: 1 });
+      await prepare(owner, launchRequirements("antigravity"));
+      const registration = await owner.registration(authority as never, "run");
+      void registration.failure.catch(() => undefined);
+      try {
+        const handle = owner.launcher(launchSpec());
+        registration.activate();
+        await registration.ready();
+        crashed = true;
+        allowAuth = false;
+        createdSockets[0]!.terminate();
+        const result = await handle.completion;
+        expect(result.code).toBe(1);
+        expect(result.stderr).toContain("phase=failed");
+        expect(result.stderr).toContain("exitCode=1");
+        expect(result.stderr).toContain(`sessionStateAvailable=${sessionStateAvailable}`);
+        if (identityMismatch) {
+          expect(result.stderr).toContain("durableState=identity_mismatch");
+          expect(result.stderr).not.toContain("foreign_failure");
+          expect(result.stderr).not.toContain("foreign-diagnostic");
+        } else if (readStateAvailable) {
+          expect(result.stderr).toContain(`lifecycle=${sessionStateAvailable ? "failed" : "ready"}`);
+          expect(result.stderr).toContain("transport_reconnect_grace_exceeded");
+          expect(result.stderr).toContain("runner stopped after an error:");
+          expect(result.stderr).not.toContain("secret-token-value");
+        } else {
+          expect(result.stderr).not.toContain("durableState=read_failed");
+          expect(result.stderr).not.toContain("runner stopped after an error:");
+        }
+      } finally {
+        sockets.create = null;
+        await registration.release().catch(() => undefined);
+      }
+    },
+  );
   it("sends Stop only once when an aborted execution context is later checkpointed", async () => {
     const context = new NativeExecutionContext({ binding: { companyId: "company", agentId: "agent", runId: "run" } } as never, 1_000);
     const { task } = provider();
@@ -1711,10 +1804,47 @@ describe("verifyPluginRunnerTaskReattachment", () => {
     expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state"]);
   });
 
-  it("throws structured process_not_running without reading state when sessionStateAvailable is false", async () => {
+  it("captures redacted runner-state.json diagnostics on reattachment when sessionStateAvailable is false after a mid-turn exit", async () => {
+    const task = vi.fn(async (operation: any): Promise<unknown> => {
+      if (operation.kind === "status") {
+        return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: false };
+      }
+      if (operation.kind === "read_state") {
+        return {
+          kind: "state",
+          taskId: "task",
+          state: {
+            schema: "paperclip.runner.durable.state.v1",
+            ...requirements.identity,
+            lifecycle: "ready",
+            diagnostics: ["runner stopped after an error: Codex provider failed: Authorization: Bearer top-secret"],
+            outbox: [],
+          },
+        };
+      }
+      throw new Error(`unexpected operation: ${operation.kind}`);
+    });
+
+    const caught = await verifyPluginRunnerTaskReattachment(task, requirements.identity).catch(error => error);
+    expect(caught).toBeInstanceOf(RemoteRunnerRecoveryError);
+    expect(readRemoteRunnerRecoveryError(caught)).toEqual({
+      stage: "process_verification",
+      reason: "process_not_running",
+      runnerLifecycle: "ready",
+      runnerSettled: true,
+      runnerDiagnostics: ["runner stopped after an error: Codex provider failed: Authorization: ***REDACTED***"],
+      runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=1\nsessionStateAvailable=false\ndurableState=read",
+    });
+    expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state"]);
+  });
+
+  it("throws structured process_not_running with durableState=not_retained when sessionStateAvailable is false and read_state is unavailable", async () => {
     const task = vi.fn(async (operation: any): Promise<unknown> => {
       if (operation.kind === "status") {
         return { kind: "status", taskId: "task", phase: "failed", executionStopped: true, sessionStateAvailable: false };
+      }
+      if (operation.kind === "read_state") {
+        throw new Error("session state unavailable");
       }
       throw new Error(`unexpected operation: ${operation.kind}`);
     });
@@ -1726,13 +1856,44 @@ describe("verifyPluginRunnerTaskReattachment", () => {
       reason: "process_not_running",
       runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=unreported\nsessionStateAvailable=false\ndurableState=not_retained",
     });
-    expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status"]);
+    expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state"]);
+  });
+
+  it("bounds stalled read_state diagnostics on reattachment with the short 1500ms timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const task = vi.fn(async (operation: any): Promise<unknown> => {
+        if (operation.kind === "status") {
+          return { kind: "status", taskId: "task", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: false };
+        }
+        if (operation.kind === "read_state") {
+          return new Promise(() => {});
+        }
+        throw new Error(`unexpected operation: ${operation.kind}`);
+      });
+
+      const pending = verifyPluginRunnerTaskReattachment(task, requirements.identity).catch(error => error);
+      await vi.advanceTimersByTimeAsync(1_500);
+      const caught = await pending;
+      expect(caught).toBeInstanceOf(RemoteRunnerRecoveryError);
+      expect(readRemoteRunnerRecoveryError(caught)).toEqual({
+        stage: "process_verification",
+        reason: "process_not_running",
+        runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=1\nsessionStateAvailable=false\ndurableState=not_retained",
+      });
+      expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("records the provider's exit code when a Runner killed mid-turn left no saved state", async () => {
     const task = vi.fn(async (operation: any): Promise<unknown> => {
       if (operation.kind === "status") {
         return { kind: "status", taskId: "task", phase: "failed", exitCode: 137, executionStopped: true };
+      }
+      if (operation.kind === "read_state") {
+        throw new Error("session state unavailable");
       }
       throw new Error(`unexpected operation: ${operation.kind}`);
     });
@@ -1743,7 +1904,7 @@ describe("verifyPluginRunnerTaskReattachment", () => {
       reason: "process_not_running",
       runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=137\nsessionStateAvailable=unreported\ndurableState=not_retained",
     });
-    expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status"]);
+    expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state"]);
   });
 
   it("still throws process_not_running when best-effort read_state fails or mismatches identity", async () => {
@@ -2624,6 +2785,90 @@ describe("sendStopOnce retry behavior", () => {
       timerDelays.onDelay = null;
       timerDelays.capture = null;
     }
+  });
+
+  it("routes stop, status, and complete through a same-task retirement transport while preserving predecessor credentials and state reads", async () => {
+    const { task: predecessorTask } = provider();
+    const predecessorPerform = predecessorTask.getMockImplementation()!;
+    predecessorTask.mockImplementation(async operation => {
+      if (operation.kind === "stop") throw retryableStopError();
+      if (operation.kind === "credentials") {
+        return { kind: "credentials", taskId: "task", credential: { type: "auth-file", provider: "codex", content: "{\"rotated\":true}" } };
+      }
+      return predecessorPerform(operation);
+    });
+    let successorStopped = false;
+    const successorTask = vi.fn(async (rawOperation: unknown, options?: { expectedTaskId?: string }) => {
+      const operation = rawOperation as { kind: string };
+      expect(options).toEqual({ expectedTaskId: "task" });
+      if (operation.kind === "stop") {
+        successorStopped = true;
+        return { kind: "accepted", taskId: "task" };
+      }
+      if (operation.kind === "status") {
+        return { kind: "status", taskId: "task", phase: successorStopped ? "completed" : "running", exitCode: 0, executionStopped: successorStopped, sessionStateAvailable: true };
+      }
+      if (operation.kind === "complete") {
+        return { kind: "accepted", taskId: "task" };
+      }
+      throw new Error(`Unexpected successor retirement operation: ${operation.kind}`);
+    });
+    const onCredentials = vi.fn(async () => undefined);
+    const onSessionRetained = vi.fn(async () => undefined);
+    ingress.connect.mockReturnValue({ ready: Promise.resolve(), close: async () => {} });
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectAuthCheckVersion: 1,
+      task: predecessorTask,
+      projectIds: [],
+      harness: "codex",
+      warmTaskVersion: 1,
+      accountIdentity: "account",
+      onCredentials,
+      onSessionRetained,
+      pollMs: 1,
+    });
+    await prepare(owner);
+    const registration = await owner.registration({} as never, "run");
+    const spec = launchSpec();
+    spec.nativeRunner!.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 300_000 };
+    const handle = owner.launcher(spec);
+    registration.activate();
+    await registration.ready();
+    await registration.release();
+
+    await owner.withSameTaskRetirementTransport({ taskId: "task", task: successorTask }, async () => {
+      await registration.checkpoint("settled");
+    });
+    await handle.completion;
+
+    expect(owner.isRetired()).toBe(true);
+    expect(successorTask.mock.calls.map(([op]) => (op as { kind: string }).kind)).toEqual(["stop", "status", "complete"]);
+    expect(predecessorTask.mock.calls.filter(([op]) => op.kind === "stop")).toHaveLength(0);
+    expect(predecessorTask.mock.calls.filter(([op]) => op.kind === "complete")).toHaveLength(0);
+    expect(predecessorTask.mock.calls.filter(([op]) => op.kind === "credentials")).toHaveLength(1);
+    expect(predecessorTask.mock.calls.filter(([op]) => op.kind === "read_state")).toHaveLength(1);
+    expect(onCredentials).toHaveBeenCalledWith({ type: "auth-file", provider: "codex", content: "{\"rotated\":true}" });
+    expect(onSessionRetained).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses to substitute a retirement transport whose taskId does not match the owner's taskId", async () => {
+    const { task: predecessorTask } = provider();
+    const successorTask = vi.fn(async () => ({ kind: "accepted", taskId: "other-task" }));
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task-1",
+      projectAuthCheckVersion: 1,
+      task: predecessorTask,
+      projectIds: [],
+      harness: "codex",
+      warmTaskVersion: 1,
+      pollMs: 1,
+    });
+
+    await expect(
+      owner.withSameTaskRetirementTransport({ taskId: "task-2", task: successorTask }, async () => "unreachable"),
+    ).rejects.toThrow("Plugin Runner physical task mismatch");
+    expect(successorTask).not.toHaveBeenCalled();
   });
 });
 
