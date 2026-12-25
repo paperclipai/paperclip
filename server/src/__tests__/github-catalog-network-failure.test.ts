@@ -6,8 +6,11 @@ import {
   toolConnections,
   type Db,
 } from "@paperclipai/db";
-import { unprocessable } from "../errors.js";
-import { RepositoryCatalogUnavailableError } from "../services/repository-catalog-unavailable-error.js";
+import { HttpError, unprocessable } from "../errors.js";
+import {
+  RepositoryCatalogUnavailableError,
+  findRepositoryCatalogUnavailableError,
+} from "../services/repository-catalog-unavailable-error.js";
 
 const credentialAccessMocks = vi.hoisted(() => ({
   resolveCredentialHeaders: vi.fn(),
@@ -304,5 +307,24 @@ describe("GitHub catalog network failures", () => {
       "GitHub repository catalog lookup failed",
     );
     expect(JSON.stringify(loggerMocks.warn.mock.calls)).not.toContain("ghu_supersecret");
+  });
+
+  it("rejects invalid authorization headers in loadGitHubTokenRepositories without wrapping or leaking secrets", async () => {
+    const { loadGitHubTokenRepositories: loadRealGitHubTokenRepositories } =
+      await vi.importActual<typeof import("../services/tool-access/github-access-discovery.js")>(
+        "../services/tool-access/github-access-discovery.js",
+      );
+    const request = vi.fn<typeof fetch>();
+    const thrown = await loadRealGitHubTokenRepositories(
+      { authorization: "Bearer ghp_secret\r\nX-Injected: 1" },
+      request,
+    ).catch((err) => err);
+
+    expect(request).not.toHaveBeenCalled();
+    expect(thrown).toBeInstanceOf(HttpError);
+    expect(thrown.status).toBe(422);
+    expect(findRepositoryCatalogUnavailableError(thrown)).toBeNull();
+    expect(thrown.cause).toBeUndefined();
+    expect(String(thrown.message)).not.toContain("ghp_secret");
   });
 });

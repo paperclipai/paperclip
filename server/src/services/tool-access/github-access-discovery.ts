@@ -57,18 +57,26 @@ export async function loadGitHubTokenRepositories(
     ownerType?: "personal" | "organization";
     private?: boolean;
   }> = [];
+  const requestHeaders = {
+    ...headers,
+    accept: "application/vnd.github+json",
+    "user-agent": "Paperclip",
+    "x-github-api-version": "2022-11-28",
+  };
+  try {
+    new Headers(requestHeaders);
+  } catch {
+    throw unprocessable(
+      "Could not load GitHub repositories. Reconnect GitHub and try again.",
+    );
+  }
   for (let page = 1; ; page += 1) {
     let response: Response;
     try {
       response = await request(
         `https://api.github.com/user/repos?per_page=100&page=${page}`,
         {
-          headers: {
-            ...headers,
-            accept: "application/vnd.github+json",
-            "user-agent": "Paperclip",
-            "x-github-api-version": "2022-11-28",
-          },
+          headers: requestHeaders,
           signal: AbortSignal.timeout(15_000),
         },
       );
@@ -147,6 +155,20 @@ export async function loadGitHubGrantMetadata(
 }> {
   let resolvedAppSlug = appSlug;
   const accessRefreshStartedAt = new Date().toISOString();
+  const requestHeaders = {
+    accept: "application/vnd.github+json",
+    authorization: `Bearer ${accessToken}`,
+    "user-agent": "Paperclip",
+    "x-github-api-version": "2022-11-28",
+  };
+  try {
+    new Headers(requestHeaders);
+  } catch {
+    throw unprocessable(
+      "GitHub could not verify this account's installation access",
+      { code: "oauth_reauthorization_required" },
+    );
+  }
   const github = async (
     path: string,
     signal?: AbortSignal,
@@ -155,12 +177,7 @@ export async function loadGitHubGrantMetadata(
     let response: Response;
     try {
       response = await request(`https://api.github.com${path}`, {
-        headers: {
-          accept: "application/vnd.github+json",
-          authorization: `Bearer ${accessToken}`,
-          "user-agent": "Paperclip",
-          "x-github-api-version": "2022-11-28",
-        },
+        headers: requestHeaders,
         signal: signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal,
       });
     } catch (error) {
