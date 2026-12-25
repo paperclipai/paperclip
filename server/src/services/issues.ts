@@ -236,6 +236,8 @@ import {
   normalizeLabelNameToKvKey,
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { getActorTeamIds } from "./authorization-read-scope.js";
+import { isAgentPositivelyLowTrust, teamContainsStandardTrustAgents } from "./low-trust-privacy.js";
 import { isForeignKeyViolation, isUniqueViolation } from "../db-errors.js";
 import { logger } from "../middleware/logger.js";
 import { parseObject } from "../adapters/utils.js";
@@ -13022,6 +13024,24 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
             source: "explicit",
             grantedByAgentId: issueData.createdByAgentId,
           }).onConflictDoNothing();
+          // Auto-grant a low-trust agent's single active team on newly created private tasks
+          // when the team has zero standard-trust agents so human reviewers and peer low-trust
+          // teammates immediately see the task (even in open projects).
+          if (await isAgentPositivelyLowTrust(tx, companyId, issueData.createdByAgentId)) {
+            const activeTeamIds = await getActorTeamIds(tx, companyId, "agent", issueData.createdByAgentId);
+            if (activeTeamIds.length === 1) {
+              const teamId = activeTeamIds[0]!;
+              if (!(await teamContainsStandardTrustAgents(tx, companyId, [teamId]))) {
+                await tx.insert(issueAccessGrants).values({
+                  issueId: issue.id,
+                  subjectType: "team",
+                  subjectId: teamId,
+                  source: "team",
+                  grantedByAgentId: issueData.createdByAgentId,
+                }).onConflictDoNothing();
+              }
+            }
+          }
         }
         await ensureAssignmentIssueAccessGrant(tx, issue, null, {
           agentId: issueData.createdByAgentId ?? null,

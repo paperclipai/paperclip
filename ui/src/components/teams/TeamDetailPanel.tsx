@@ -26,6 +26,7 @@ import {
   type SearchableSelectGroup,
 } from "@/components/SearchableSelect";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -202,6 +203,21 @@ export function TeamDetailPanel({
     ];
   }, [activeMemberKeys, addableCandidates]);
 
+  const humanCount = members.filter((m) => m.principalType === "user").length;
+  const agentCount = members.filter((m) => m.principalType === "agent").length;
+  const lowTrustAgentCount = members.filter(
+    (m) => m.principalType === "agent" && m.trustLevel === "low_trust_review",
+  ).length;
+  const standardTrustAgentCount = agentCount - lowTrustAgentCount;
+  const teamTrustPosture =
+    standardTrustAgentCount === 0 && lowTrustAgentCount === 0
+      ? "empty"
+      : standardTrustAgentCount > 0 && lowTrustAgentCount > 0
+        ? "mixed"
+        : lowTrustAgentCount > 0
+          ? "low_trust"
+          : "standard";
+
   const selectedCandidate = useMemo(
     () =>
       addableCandidates.find(
@@ -210,12 +226,42 @@ export function TeamDetailPanel({
     [addableCandidates, selection],
   );
 
+  const selectedIsLowTrustAgent =
+    selectedCandidate?.principalType === "agent" &&
+    selectedCandidate.trustLevel === "low_trust_review";
+
+  useEffect(() => {
+    if (selectedIsLowTrustAgent && inviteRole === "lead") {
+      setInviteRole("member");
+    }
+  }, [selectedIsLowTrustAgent, inviteRole]);
+
+  const mixedTrustConflictMessage = useMemo(() => {
+    if (!selectedCandidate || selectedCandidate.principalType !== "agent") return null;
+    if (selectedCandidate.trustLevel === "low_trust_review" && standardTrustAgentCount > 0) {
+      return "Low-trust agents can't join a team with standard-trust agents. Create a separate team for low-trust agents.";
+    }
+    if (selectedCandidate.trustLevel !== "low_trust_review" && lowTrustAgentCount > 0) {
+      return "Standard-trust agents can't join a team with low-trust agents. Share reviewed tasks with them instead.";
+    }
+    return null;
+  }, [selectedCandidate, standardTrustAgentCount, lowTrustAgentCount]);
+
   const hasSingleTeamConflict = Boolean(
     selectedCandidate?.singleTeamOnly && selectedCandidate.existingTeamNames.length > 0,
   );
+  const hasMixedTrustConflict = Boolean(mixedTrustConflictMessage);
 
   const handleAddInline = async () => {
-    if (membersReadOnly || !selectedCandidate || hasSingleTeamConflict || isAddingMember) return;
+    if (
+      membersReadOnly ||
+      !selectedCandidate ||
+      hasSingleTeamConflict ||
+      hasMixedTrustConflict ||
+      isAddingMember
+    ) {
+      return;
+    }
     setMemberError(null);
     setIsAddingMember(true);
     try {
@@ -319,8 +365,6 @@ export function TeamDetailPanel({
     [team.sharedResources, visibleResourceCount],
   );
 
-  const humanCount = members.filter((m) => m.principalType === "user").length;
-  const agentCount = members.filter((m) => m.principalType === "agent").length;
   const budgetPercent =
     team.monthlyBudgetCents && team.monthlyBudgetCents > 0
       ? Math.min(100, Math.round(((team.spentMonthlyCents ?? 0) / team.monthlyBudgetCents) * 100))
@@ -343,7 +387,26 @@ export function TeamDetailPanel({
       <div className="flex items-center gap-3">
         <TeamBadge size="md" />
         <div className="min-w-0">
-          <h1 className="truncate text-lg font-semibold text-foreground">{name}</h1>
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="truncate text-lg font-semibold text-foreground">{name}</h1>
+            {teamTrustPosture === "low_trust" ? (
+              <Badge
+                variant="outline"
+                data-testid="team-low-trust-badge"
+                className="border-warning/30 bg-warning-surface text-[11px] text-warning"
+              >
+                Low-trust
+              </Badge>
+            ) : teamTrustPosture === "mixed" ? (
+              <Badge
+                variant="outline"
+                data-testid="team-mixed-trust-badge"
+                className="border-destructive/40 bg-destructive/10 text-[11px] text-destructive"
+              >
+                Mixed trust
+              </Badge>
+            ) : null}
+          </div>
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
             <span className="inline-flex items-center gap-1">
               {defaultVisibility === "team_private" ? (
@@ -409,17 +472,19 @@ export function TeamDetailPanel({
                 />
                 <NativeSelect
                   aria-label="Member role"
-                  value={inviteRole}
+                  value={selectedIsLowTrustAgent ? "member" : inviteRole}
                   onChange={(e) => setInviteRole(e.target.value as TeamMemberRole)}
                   className="h-9 w-auto shrink-0 py-1 text-base whitespace-nowrap md:text-xs"
                 >
                   <option value="member">Member</option>
-                  <option value="lead">Lead</option>
+                  <option value="lead" disabled={selectedIsLowTrustAgent}>
+                    Lead
+                  </option>
                 </NativeSelect>
                 <Button
                   type="button"
                   size="sm"
-                  disabled={!selection || hasSingleTeamConflict || isAddingMember}
+                  disabled={!selection || hasSingleTeamConflict || hasMixedTrustConflict || isAddingMember}
                   onClick={() => void handleAddInline()}
                 >
                   <UserPlus className="size-3.5" aria-hidden="true" />
@@ -430,6 +495,17 @@ export function TeamDetailPanel({
               {memberError && (
                 <div role="alert" className="text-xs text-destructive">
                   {memberError}
+                </div>
+              )}
+
+              {mixedTrustConflictMessage && (
+                <div
+                  role="alert"
+                  data-testid="team-mixed-trust-conflict"
+                  className="flex items-start gap-2 rounded-md border border-warning/30 bg-warning-surface px-3 py-2 text-xs text-foreground"
+                >
+                  <ShieldAlert className="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden="true" />
+                  <span>{mixedTrustConflictMessage}</span>
                 </div>
               )}
 
@@ -500,7 +576,15 @@ export function TeamDetailPanel({
                         className="h-7 w-auto shrink-0 py-0.5 text-base whitespace-nowrap md:text-xs"
                       >
                         <option value="member">Member</option>
-                        <option value="lead">Lead</option>
+                        <option
+                          value="lead"
+                          disabled={
+                            member.principalType === "agent" &&
+                            member.trustLevel === "low_trust_review"
+                          }
+                        >
+                          Lead
+                        </option>
                       </NativeSelect>
                       <Button
                         type="button"

@@ -20,6 +20,7 @@ import {
   autoUnassignLowTrustAssignees,
   findPrivateSubtreeIssueIdsForProjects,
   isAgentPositivelyLowTrust,
+  teamContainsStandardTrustAgents,
 } from "../services/low-trust-privacy.js";
 import {
   addProjectAccessMemberSchema,
@@ -731,6 +732,10 @@ export function projectRoutes(db: Db) {
       ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), body.env, "env") : [];
     const ownerTeamChanged =
       body.ownerTeamId !== undefined && body.ownerTeamId !== (existing.ownerTeamId ?? null);
+    const nextVisibility = body.visibility ?? existing.visibility;
+    const becomingOpen = existing.visibility === "private" && nextVisibility === "open";
+    const settingOwnerTeamOnPrivateProject =
+      ownerTeamChanged && nextVisibility === "private" && typeof body.ownerTeamId === "string" && body.ownerTeamId.length > 0;
     const updateOpts =
       req.actor.type === "agent" || ownerTeamChanged
         ? {
@@ -738,15 +743,47 @@ export function projectRoutes(db: Db) {
             ...(ownerTeamChanged ? { actor: req.actor } : {}),
           }
         : undefined;
-    const project = body.env === undefined
+    const actor = getActorInfo(req);
+    const needsTransaction = body.env !== undefined || becomingOpen || settingOwnerTeamOnPrivateProject;
+    const project = !needsTransaction
       ? (updateOpts ? await svc.update(id, body, updateOpts) : await svc.update(id, body))
       : await db.transaction(async (tx) => {
         const updated = updateOpts
           ? await projectService(tx as unknown as Db).update(id, body, updateOpts)
           : await projectService(tx as unknown as Db).update(id, body);
-        if (updated) await secretsSvc.syncEnvBindingsForTarget?.(
+        if (updated && body.env !== undefined) await secretsSvc.syncEnvBindingsForTarget?.(
           updated.companyId, { targetType: "project", targetId: updated.id }, updated.env, { db: tx },
         );
+        if (updated && (becomingOpen || settingOwnerTeamOnPrivateProject)) {
+          const shouldAutoUnassign =
+            becomingOpen ||
+            (settingOwnerTeamOnPrivateProject &&
+              (await teamContainsStandardTrustAgents(tx, updated.companyId, [body.ownerTeamId as string])));
+          if (shouldAutoUnassign) {
+            const affectedIssueIds = await findPrivateSubtreeIssueIdsForProjects(
+              tx,
+              updated.companyId,
+              [updated.id],
+            );
+            if (affectedIssueIds.length > 0) {
+              await autoUnassignLowTrustAssignees(
+                tx,
+                updated.companyId,
+                affectedIssueIds,
+                {
+                  actorType: actor.actorType,
+                  actorId: actor.actorId,
+                  agentId: actor.agentId,
+                  runId: actor.runId,
+                  agentApiKeyId: actor.agentApiKeyId,
+                  reason: becomingOpen
+                    ? "project_visibility_opened"
+                    : "project_owner_team_standard_agents",
+                },
+              );
+            }
+          }
+        }
         return updated;
       });
     if (!project) {
@@ -754,7 +791,6 @@ export function projectRoutes(db: Db) {
       return;
     }
 
-    const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: project.companyId,
       actorType: actor.actorType,
@@ -823,10 +859,6 @@ export function projectRoutes(db: Db) {
       });
     }
     const actor = getActorInfo(req);
-    const addingStandardTrustAgentToPrivateProject =
-      project.visibility === "private" &&
-      subjectType === "agent" &&
-      !(await isAgentPositivelyLowTrust(db, project.companyId, subjectId));
     await db.transaction(async (tx) => {
       await ensureProjectAccessMember(tx as unknown as Db, {
         companyId: project.companyId,
@@ -834,7 +866,11 @@ export function projectRoutes(db: Db) {
         subjectType,
         subjectId,
       });
-      if (addingStandardTrustAgentToPrivateProject) {
+      const addingStandardTrustToPrivateProject =
+        project.visibility === "private" &&
+        ((subjectType === "agent" && !(await isAgentPositivelyLowTrust(tx, project.companyId, subjectId))) ||
+          (subjectType === "team" && (await teamContainsStandardTrustAgents(tx, project.companyId, [subjectId]))));
+      if (addingStandardTrustToPrivateProject) {
         const affectedIssueIds = await findPrivateSubtreeIssueIdsForProjects(
           tx,
           project.companyId,
@@ -851,7 +887,10 @@ export function projectRoutes(db: Db) {
               agentId: actor.agentId,
               runId: actor.runId,
               agentApiKeyId: actor.agentApiKeyId,
-              reason: "project_access_member_added",
+              reason:
+                subjectType === "team"
+                  ? "project_access_team_standard_agents"
+                  : "project_access_member_added",
             },
           );
         }

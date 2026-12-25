@@ -1,4 +1,5 @@
 import { canActorReadIssuePrivacy } from "./authorization.js";
+import { getActorTeamIds } from "./authorization-read-scope.js";
 import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { readAiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
@@ -587,6 +588,20 @@ function createConnectionIntentService(db: Db) {
     if (dedicated.length > 0) {
       const active = dedicated.filter(({ grant }) => grant.status === "active");
       return active.length === 1 ? usable(active[0]!.connection) : null;
+    }
+
+    const hasTeamGrants = grantsByConnection.some(({ grants }) =>
+      grants.some((grant) => grant.kind === "team" && Boolean(grant.subjectTeamId)),
+    );
+    if (hasTeamGrants) {
+      const agentTeamIds = new Set(await getActorTeamIds(db, input.companyId, "agent", input.agentId));
+      const teamGrants = grantsByConnection.flatMap(({ connection, grants }) => grants
+        .filter((grant) => grant.kind === "team" && Boolean(grant.subjectTeamId) && agentTeamIds.has(grant.subjectTeamId!))
+        .map((grant) => ({ connection, grant })));
+      if (teamGrants.length > 0) {
+        const active = teamGrants.filter(({ grant }) => grant.status === "active");
+        return active.length === 1 ? usable(active[0]!.connection) : null;
+      }
     }
 
     const personal = grantsByConnection.flatMap(({ connection, grants }) => grants
@@ -1963,10 +1978,17 @@ function createConnectionIntentService(db: Db) {
         grant.kind === "organization" && grant.status === "active"
       );
       const dedicatedGrant = grants.find((grant) => grant.kind === "agent" && grant.status === "active" && grant.subjectAgentId === payload.requestingAgentId);
-      if (!personalGrant && !organizationGrant && !dedicatedGrant) {
+      const hasTeamGrantCandidate = grants.some((grant) => grant.kind === "team" && grant.status === "active" && Boolean(grant.subjectTeamId));
+      const teamGrant = hasTeamGrantCandidate
+        ? await (async () => {
+            const agentTeamIds = new Set(await getActorTeamIds(tx as unknown as Db, loaded.issue.companyId, "agent", payload.requestingAgentId));
+            return grants.find((grant) => grant.kind === "team" && grant.status === "active" && Boolean(grant.subjectTeamId) && agentTeamIds.has(grant.subjectTeamId!));
+          })()
+        : undefined;
+      if (!personalGrant && !organizationGrant && !dedicatedGrant && !teamGrant) {
         throw conflict("This connection has no usable identity grant");
       }
-      if (!personalGrant && !dedicatedGrant && !options.canManageOrganizationGrant) {
+      if (!personalGrant && !dedicatedGrant && !teamGrant && !options.canManageOrganizationGrant) {
         throw forbidden("Sharing a company connection requires connection-management authority");
       }
 

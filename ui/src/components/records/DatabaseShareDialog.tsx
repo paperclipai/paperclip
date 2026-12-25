@@ -399,6 +399,9 @@ export function DatabaseShareDialog({
   const selectedAgent = selection.startsWith("agent:")
     ? agentsById.get(selection.slice("agent:".length)) ?? null
     : null;
+  const selectedTeam = selection.startsWith("team:")
+    ? teamsById.get(selection.slice("team:".length)) ?? null
+    : null;
   const selectedRoleId = selection.startsWith("role:")
     ? selection.slice("role:".length)
     : null;
@@ -412,6 +415,7 @@ export function DatabaseShareDialog({
   const lowTrustWriteLockWarning = permissionsQuery.data?.lowTrustWriteLockWarning;
   const selectedGrantsStandardTrustRead = Boolean(
     (selectedAgent && getTrustPreset(selectedAgent.permissions) === "standard") ||
+      (selectedTeam && (selectedTeam.standardTrustAgentCount ?? 0) > 0) ||
       (selectedRoleId !== null && isNonHumanRoleId(selectedRoleId)),
   );
   const showAddLowTrustWriteLockWarning = Boolean(

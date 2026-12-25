@@ -18,6 +18,12 @@ import {
   type ChannelView,
 } from "@paperclipai/shared";
 import { badRequest, forbidden, notFound, unprocessable } from "../errors.js";
+import {
+  autoUnassignLowTrustAssignees,
+  findPrivateSubtreeIssueIdsForChannels,
+  isAgentPositivelyLowTrust,
+  teamContainsStandardTrustAgents,
+} from "./low-trust-privacy.js";
 import { teamService } from "./teams.js";
 import { logger } from "../middleware/logger.js";
 import {
@@ -333,6 +339,22 @@ export async function updateChannel(
       .where(eq(channels.id, existing.id))
       .returning();
 
+    if (
+      updated &&
+      updated.visibility === "private" &&
+      input.ownerTeamId &&
+      input.ownerTeamId !== (existing.ownerTeamId ?? null) &&
+      (await teamContainsStandardTrustAgents(tx, companyId, [input.ownerTeamId]))
+    ) {
+      const affectedIssueIds = await findPrivateSubtreeIssueIdsForChannels(tx, companyId, [updated.id]);
+      if (affectedIssueIds.length > 0) {
+        await autoUnassignLowTrustAssignees(tx, companyId, affectedIssueIds, {
+          ...activityActorFields(actor),
+          reason: "channel_owner_team_standard_agents",
+        });
+      }
+    }
+
     await logActivity(
       tx as unknown as Db,
       {
@@ -607,6 +629,24 @@ export async function addChannelMember(
           )
           .limit(1)
       )[0]!;
+
+    if (ch.visibility === "private") {
+      const addingStandardTrustToPrivateChannel =
+        (target.subjectType === "agent" && !(await isAgentPositivelyLowTrust(tx, companyId, target.subjectId))) ||
+        (target.subjectType === "team" && (await teamContainsStandardTrustAgents(tx, companyId, [target.subjectId])));
+      if (addingStandardTrustToPrivateChannel) {
+        const affectedIssueIds = await findPrivateSubtreeIssueIdsForChannels(tx, companyId, [ch.id]);
+        if (affectedIssueIds.length > 0) {
+          await autoUnassignLowTrustAssignees(tx, companyId, affectedIssueIds, {
+            ...activityActorFields(actor),
+            reason:
+              target.subjectType === "team"
+                ? "channel_member_standard_team"
+                : "channel_member_standard_agent",
+          });
+        }
+      }
+    }
 
     await logActivity(
       tx as unknown as Db,
