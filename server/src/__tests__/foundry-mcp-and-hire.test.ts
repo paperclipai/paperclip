@@ -1556,6 +1556,8 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
         name: "Foundry Triage",
         role: "general",
         status: "idle",
+        lifecycleState: "ready",
+        reportsTo: null,
         adapterType: "paperclip_runner",
         adapterConfig: {
           provider: "azure_foundry",
