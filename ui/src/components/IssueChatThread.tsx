@@ -222,7 +222,6 @@ import {
 import type {
   IssueCommentMetadata,
   IssueCommentPresentation,
-  SourceTrustMetadata,
 } from "@paperclipai/shared";
 import {
   describeToolInput,
@@ -282,7 +281,6 @@ import {
   type RecoveryReissueRequest,
   type RecoveryResolveOutcome,
 } from "./IssueRecoveryActionCard";
-import { SourceTrustBadge } from "./SourceTrustBadge";
 import { CommentAttributionChip } from "./CommentAttributionChip";
 import {
   ActorProfileIdentity,
@@ -291,6 +289,12 @@ import {
 } from "./CommentStructuredMeta";
 import { StandaloneSchemaBlockList } from "./SchemaBlockCard";
 import type { SchemaBlock } from "@paperclipai/shared";
+import type {
+  AcceptRoutineTemplateOfferInput,
+  DeclineRoutineTemplateOfferInput,
+  RecommendRoutineTemplateInteraction,
+} from "@paperclipai/shared";
+import type { RoutineTemplateOfferAcceptedSummary } from "./routines/RoutineTemplateOfferCard";
 import { resolveCommentAttribution } from "../lib/comment-attribution";
 import { safeExternalHttpUrl } from "../lib/safe-url";
 
@@ -353,6 +357,17 @@ interface IssueChatMessageContext {
   onSubmitInteractionDecision?: (
     interaction: RequestDecisionViewInteraction,
     decision: { value: unknown; summary: string },
+  ) => Promise<void> | void;
+  onAcceptRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
+    body: AcceptRoutineTemplateOfferInput,
+  ) => Promise<RoutineTemplateOfferAcceptedSummary | void> | void;
+  onDeclineRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
+    body?: DeclineRoutineTemplateOfferInput,
+  ) => Promise<void> | void;
+  onUndoDeclineRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
   ) => Promise<void> | void;
   onUploadImage?: (file: File) => Promise<string>;
   issueStatus?: string;
@@ -768,6 +783,17 @@ interface IssueChatThreadProps {
   onSubmitInteractionDecision?: (
     interaction: RequestDecisionViewInteraction,
     decision: { value: unknown; summary: string },
+  ) => Promise<void> | void;
+  onAcceptRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
+    body: AcceptRoutineTemplateOfferInput,
+  ) => Promise<RoutineTemplateOfferAcceptedSummary | void> | void;
+  onDeclineRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
+    body?: DeclineRoutineTemplateOfferInput,
+  ) => Promise<void> | void;
+  onUndoDeclineRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
   ) => Promise<void> | void;
   composerRef?: Ref<IssueChatComposerHandle>;
   /** Optional node rendered inline directly above the sticky composer dock (e.g. the monitor strip). */
@@ -2026,9 +2052,6 @@ function IssueChatUserMessage({
     : null;
   const queued =
     custom.queueState === "queued" || custom.clientStatus === "queued";
-  const sourceTrust = isSourceTrustMetadata(custom.sourceTrust)
-    ? custom.sourceTrust
-    : null;
   const followUpRequested = custom.followUpRequested === true;
   const sentFromIMessage = isIssueCommentMetadata(custom.commentMetadata) &&
     custom.commentMetadata.sourceChannel === "imessage-photon";
@@ -2102,7 +2125,6 @@ function IssueChatUserMessage({
             {resolvedAuthorName}
           </span>
         )}
-        <SourceTrustBadge sourceTrust={sourceTrust} artifactLabel="comment" />
         {followUpRequested ? (
           <Badge
             variant="outline"
@@ -2366,9 +2388,6 @@ function IssueChatAssistantMessage({
   const commentSchemaBlocks = Array.isArray(custom.schemaBlocks)
     ? (custom.schemaBlocks as SchemaBlock[])
     : null;
-  const sourceTrust = isSourceTrustMetadata(custom.sourceTrust)
-    ? custom.sourceTrust
-    : null;
   const attribution = resolveCommentAttribution({
     authorAgentId,
     onBehalfOfUserId:
@@ -2605,10 +2624,6 @@ function IssueChatAssistantMessage({
                 userName={attribution.userName}
               />
             ) : null}
-            <SourceTrustBadge
-              sourceTrust={sourceTrust}
-              artifactLabel="comment"
-            />
             {followUpRequested ? (
               <Badge
                 variant="outline"
@@ -2676,10 +2691,6 @@ function IssueChatAssistantMessage({
               <span className="text-sm font-medium text-foreground">
                 {authorName}
               </span>
-              <SourceTrustBadge
-                sourceTrust={sourceTrust}
-                artifactLabel="comment"
-              />
               <span className="text-xs text-muted-foreground/60">
                 {chainOfThoughtLabel?.toLowerCase()}
               </span>
@@ -2701,10 +2712,6 @@ function IssueChatAssistantMessage({
               <span className="text-sm font-medium text-foreground">
                 {authorName}
               </span>
-              <SourceTrustBadge
-                sourceTrust={sourceTrust}
-                artifactLabel="comment"
-              />
               {followUpRequested ? (
                 <Badge
                   variant="outline"
@@ -3152,15 +3159,6 @@ function isIssueCommentMetadata(value: unknown): value is IssueCommentMetadata {
   if (!value || typeof value !== "object") return false;
   const v = value as Record<string, unknown>;
   return v.version === 1 && Array.isArray(v.sections);
-}
-
-function isSourceTrustMetadata(value: unknown): value is SourceTrustMetadata {
-  if (!value || typeof value !== "object") return false;
-  const v = value as Record<string, unknown>;
-  return (
-    v.preset === "low_trust_review" &&
-    (v.disposition === "quarantined" || v.disposition === "promoted")
-  );
 }
 
 function issueStatusIsTerminalDisposition(issueStatus: string | undefined) {
@@ -3767,6 +3765,9 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
     onCancelInteraction,
     onSubmitInteractionVerdicts,
     onSubmitInteractionDecision,
+    onAcceptRoutineTemplateOffer,
+    onDeclineRoutineTemplateOffer,
+    onUndoDeclineRoutineTemplateOffer,
     onUploadImage,
     externalReferences,
   } = useContext(IssueChatCtx);
@@ -3836,6 +3837,9 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
             onCancelInteraction={onCancelInteraction}
             onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
             onSubmitInteractionDecision={onSubmitInteractionDecision}
+            onAcceptRoutineTemplateOffer={onAcceptRoutineTemplateOffer}
+            onDeclineRoutineTemplateOffer={onDeclineRoutineTemplateOffer}
+            onUndoDeclineRoutineTemplateOffer={onUndoDeclineRoutineTemplateOffer}
             onUploadImage={onUploadImage}
             externalReferences={externalReferences}
           />
@@ -5932,6 +5936,9 @@ export function IssueChatThread({
   onCancelInteraction,
   onSubmitInteractionVerdicts,
   onSubmitInteractionDecision,
+  onAcceptRoutineTemplateOffer,
+  onDeclineRoutineTemplateOffer,
+  onUndoDeclineRoutineTemplateOffer,
   composerRef,
   composerAccessory,
   issueWorkMode,
@@ -6613,6 +6620,15 @@ export function IssueChatThread({
   const stableOnSubmitInteractionDecision = useStableEvent(
     onSubmitInteractionDecision,
   );
+  const stableOnAcceptRoutineTemplateOffer = useStableEvent(
+    onAcceptRoutineTemplateOffer,
+  );
+  const stableOnDeclineRoutineTemplateOffer = useStableEvent(
+    onDeclineRoutineTemplateOffer,
+  );
+  const stableOnUndoDeclineRoutineTemplateOffer = useStableEvent(
+    onUndoDeclineRoutineTemplateOffer,
+  );
   const stableOnUploadImage = useStableEvent(imageUploadHandler);
 
   const chatCtx = useMemo<IssueChatMessageContext>(
@@ -6639,6 +6655,9 @@ export function IssueChatThread({
       onCancelInteraction: stableOnCancelInteraction,
       onSubmitInteractionVerdicts: stableOnSubmitInteractionVerdicts,
       onSubmitInteractionDecision: stableOnSubmitInteractionDecision,
+      onAcceptRoutineTemplateOffer: stableOnAcceptRoutineTemplateOffer,
+      onDeclineRoutineTemplateOffer: stableOnDeclineRoutineTemplateOffer,
+      onUndoDeclineRoutineTemplateOffer: stableOnUndoDeclineRoutineTemplateOffer,
       onUploadImage: stableOnUploadImage,
       issueStatus,
       issueAssigneeAgentId,

@@ -1185,6 +1185,39 @@ it("requires the external checkpoint instead of accepting a stale local controll
   }
 });
 
+it("keeps a prepared launch's policy with its configuration binding through checkpoint restore", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-checkpoint-launch-policy-"));
+  const options = { stateDirectory: resolve(root, "control-plane"), identity, expectedRunnerVersion, expectedRunnerDigest };
+  const policy = { approvalPolicy: "never", readOnly: false, preparedConversation: true, includeCollaborationModeInstructions: true } as const;
+  const first = new DurablePrpControlPlane(options);
+  let checkpoint!: DurablePrpCheckpoint;
+  first.setCheckpointPersistence(async saved => { checkpoint = saved; });
+  let restored: DurablePrpControlPlane | undefined;
+  try {
+    expect(() => first.persistPreparedLaunchConfiguration(identity, "configuration",
+      { ...policy, approvalPolicy: "always" } as never)).toThrow("runner_prepared_launch_configuration_invalid");
+    // A binding saved before the policy was kept has none, and gains it from the same configuration.
+    first.persistPreparedLaunchConfiguration(identity, "configuration");
+    expect(first.preparedLaunchPolicy(identity)).toBeUndefined();
+    first.persistPreparedLaunchConfiguration(identity, "configuration", policy);
+    expect(first.preparedLaunchPolicy(identity)).toEqual(policy);
+    expect(() => first.persistPreparedLaunchConfiguration(identity, "configuration", { ...policy, preparedConversation: false }))
+      .toThrow("runner_prepared_launch_configuration_changed");
+    await first.flushCheckpoint();
+    await first.stop();
+    rmSync(options.stateDirectory, { recursive: true });
+    decodeDurablePrpCheckpoint(new Map(checkpoint.records)).restoreSessionDirectory(root);
+    restored = new DurablePrpControlPlane(options);
+    expect(restored.preparedLaunchConfigurationId(identity)).toBe("configuration");
+    expect(restored.preparedLaunchPolicy(identity)).toEqual(policy);
+    expect(restored.preparedLaunchPolicy({ ...identity, runId: "unrelated" })).toBeUndefined();
+  } finally {
+    await first.stop();
+    await restored?.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("restores authentication and commands from opaque checkpoint records", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-checkpoint-codec-"));
   const options = { stateDirectory: resolve(root, "control-plane"), identity, expectedRunnerVersion, expectedRunnerDigest };
@@ -7630,6 +7663,411 @@ describe("host-tool callback orphaned by a server restart", () => {
     } finally {
       unsubscribe();
       client?.socket.destroy();
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("records persistence failure instead of throwing when recovered semantic tool result exceeds command journal limit", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-recover-result-limit-"));
+    const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest };
+    const first = new DurablePrpControlPlane({
+      ...options,
+      onSemanticToolInput: async () => new Promise(() => undefined),
+    });
+    let leaseToken: string;
+    try {
+      await first.start();
+      const client = (await authenticate(first, first.issueBootstrapTicket()))!;
+      leaseToken = client.leaseToken!;
+      sendSecure(client, semanticInputEvent());
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+      client.socket.destroy();
+    } finally {
+      await first.stop();
+      await first.drainPendingConnectionProcessing();
+      first.retireSemanticToolCallbacks();
+    }
+
+    const recovered = new DurablePrpControlPlane({
+      ...options,
+      recoverSemanticToolInput: async () => ({ result: { privateContent: "x".repeat(600_000) } }),
+    });
+    try {
+      await recovered.start();
+      const runner = (await authenticate(recovered, leaseToken, identity, expectedRunnerDigest, undefined, false, 1, 1))!;
+      await expect(recovered.recoverPendingSemanticInputs()).resolves.toBeUndefined();
+      expect(recovered.semanticToolSettlementDiagnostics()).toMatchObject({
+        persistenceFailed: true,
+        failures: [{ callId: "call-1", operationId: "get_task_context", stage: "persist_result", code: "command_payload_too_large" }],
+      });
+      expect(recovered.semanticToolResultsSettled()).toBe(false);
+      runner.socket.destroy();
+    } finally {
+      await recovered.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("treats runner-expired semantic tool calls (semantic_tool_result_expired) as settled, including late callbacks", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-expired-semantic-tool-"));
+    let finishLate!: (value: { result: unknown }) => void;
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root,
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+      onSemanticToolInput: () => new Promise<{ result: unknown }>((resolveCall) => { finishLate = resolveCall; }),
+    });
+    try {
+      await core.start();
+      const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+      sendSecure(client, semanticInputEvent(1));
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+      expect(core.semanticToolResultsSettled()).toBe(false);
+
+      // Simulate runnerd expiring the closed-turn pending call on turn.start / run.attach.
+      const base = semanticInputEvent(2);
+      const basePayload = base.payload as Record<string, unknown>;
+      const expiredDiagnostic = {
+        ...base,
+        payload: {
+          ...basePayload,
+          sourceEventId: "evt_expired_1",
+          eventType: "harness.diagnostic",
+          payload: {
+            provider: "codex",
+            code: "semantic_tool_result_expired",
+            severity: "warning",
+            calls: [{ callId: "call-1", operationId: "get_task_context" }],
+          },
+        },
+      };
+      sendSecure(client, expiredDiagnostic);
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+
+      // Late callback finishes after runner already expired the call: must not wedge settlement.
+      finishLate({ result: { ok: true } });
+      await vi.waitFor(() => expect(core.semanticToolResultsSettled()).toBe(true), { timeout: 2_000 });
+      client.socket.destroy();
+    } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("retains semantic_tool_result_expired evidence across full event-window eviction while an expired callback remains pending", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-expired-window-eviction-"));
+    let finishLate!: (value: { result: unknown }) => void;
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root,
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+      onSemanticToolInput: () => new Promise<{ result: unknown }>((resolveCall) => { finishLate = resolveCall; }),
+    });
+    try {
+      await core.start();
+      const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+      sendSecure(client, semanticInputEvent(1));
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+      expect(core.semanticToolResultsSettled()).toBe(false);
+
+      const base = semanticInputEvent(2);
+      const basePayload = base.payload as Record<string, unknown>;
+      sendSecure(client, {
+        ...base,
+        payload: {
+          ...basePayload,
+          sourceEventId: "evt_expired_window_1",
+          eventType: "harness.diagnostic",
+          payload: {
+            provider: "codex",
+            code: "semantic_tool_result_expired",
+            severity: "warning",
+            calls: [{ callId: "call-1", operationId: "get_task_context" }],
+          },
+        },
+      });
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+      expect(core.semanticToolResultsSettled()).toBe(true);
+
+      // Fill past the 4,096-event window while the expired callback is still running.
+      const fillerEvents = Array.from({ length: 4094 }, (_, index) => {
+        const sourceSeq = index + 3;
+        const deltaBase = semanticInputEvent(sourceSeq);
+        const deltaPayload = deltaBase.payload as Record<string, unknown>;
+        const envelope = {
+          ...deltaBase,
+          payload: {
+            ...deltaPayload,
+            sourceEventId: `evt_filler_${sourceSeq}`,
+            eventType: "harness.diagnostic",
+            payload: {},
+          },
+        };
+        return {
+          sourceSeq,
+          sourceEventId: `evt_filler_${sourceSeq}`,
+          eventType: "harness.diagnostic",
+          priority: 0 as const,
+          envelope,
+          deliveryCount: 1,
+          logicalEffectCount: 1 as const,
+        };
+      });
+      core.store.state.committedEvents.push(...fillerEvents);
+      core.store.state.ackedSourceSeq = 4096;
+
+      for (const nextSeq of [4097, 4098]) {
+        const nextBase = semanticInputEvent(nextSeq);
+        const nextPayload = nextBase.payload as Record<string, unknown>;
+        sendSecure(client, {
+          ...nextBase,
+          payload: {
+            ...nextPayload,
+            sourceEventId: `evt_after_window_${nextSeq}`,
+            eventType: "harness.diagnostic",
+            payload: {},
+          },
+        });
+        expect((await receiveSecure(client))!.kind).toBe("ack");
+      }
+
+      expect(core.store.state.committedEvents).toHaveLength(4096);
+      expect(core.store.state.committedEvents.some((event) => event.sourceSeq === 1)).toBe(false);
+      // Even after the input event is evicted, the expiry diagnostic must stay so the still-pending callback remains settled.
+      expect(core.semanticToolResultsSettled()).toBe(true);
+
+      finishLate({ result: { ok: true } });
+      await vi.waitFor(() => expect(core.semanticToolResultsSettled()).toBe(true), { timeout: 2_000 });
+      client.socket.destroy();
+    } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not permanently block settlement after >20 recovery failures once all failed calls expire, while still blocking unexpired failures", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-expired-failure-history-"));
+    const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest };
+    const first = new DurablePrpControlPlane({
+      ...options,
+      onSemanticToolInput: async () => new Promise(() => undefined),
+    });
+    let leaseToken: string;
+    try {
+      await first.start();
+      const client = (await authenticate(first, first.issueBootstrapTicket()))!;
+      leaseToken = client.leaseToken!;
+      sendSecure(client, semanticInputEvent(1));
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+      client.socket.destroy();
+    } finally {
+      await first.stop();
+      await first.drainPendingConnectionProcessing();
+      first.retireSemanticToolCallbacks();
+    }
+
+    const recovered = new DurablePrpControlPlane({
+      ...options,
+      recoverSemanticToolInput: async () => ({ result: { privateContent: "x".repeat(600_000) } }),
+    });
+    try {
+      await recovered.start();
+      const runner = (await authenticate(recovered, leaseToken, identity, expectedRunnerDigest, undefined, false, 1, 1))!;
+      // Trigger 21 persistence failures on the same oversized recovered result.
+      for (let attempt = 0; attempt < 21; attempt += 1) {
+        await recovered.recoverPendingSemanticInputs();
+      }
+      expect(recovered.semanticToolResultsSettled()).toBe(false);
+
+      // Runner now expires call-1 on turn.start/run.attach: settlement must unblock despite >20 failure history entries.
+      const base = semanticInputEvent(2);
+      const basePayload = base.payload as Record<string, unknown>;
+      sendSecure(runner, {
+        ...base,
+        payload: {
+          ...basePayload,
+          sourceEventId: "evt_expired_after_failures",
+          eventType: "harness.diagnostic",
+          payload: {
+            provider: "codex",
+            code: "semantic_tool_result_expired",
+            severity: "warning",
+            calls: [{ callId: "call-1", operationId: "get_task_context" }],
+          },
+        },
+      });
+      expect((await receiveSecure(runner))!.kind).toBe("ack");
+      expect(recovered.semanticToolResultsSettled()).toBe(true);
+      runner.socket.destroy();
+    } finally {
+      await recovered.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("clears an unresolved persistence failure once recovery subsequently queues semantic_tool.result, while preserving unexpired failures beyond 20 history entries", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-recovered-failure-clears-"));
+    const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest };
+    const first = new DurablePrpControlPlane({
+      ...options,
+      onSemanticToolInput: async () => new Promise(() => undefined),
+    });
+    let leaseToken: string;
+    try {
+      await first.start();
+      const client = (await authenticate(first, first.issueBootstrapTicket()))!;
+      leaseToken = client.leaseToken!;
+      const evt1 = semanticInputEvent(1);
+      sendSecure(client, evt1);
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+      const evt2 = semanticInputEvent(2);
+      ((evt2.payload as Record<string, unknown>).payload as Record<string, unknown> & { semantic_tool: Record<string, unknown> }).semantic_tool.callId = "call-2";
+      sendSecure(client, evt2);
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+      client.socket.destroy();
+    } finally {
+      await first.stop();
+      await first.drainPendingConnectionProcessing();
+      first.retireSemanticToolCallbacks();
+    }
+
+    let call2Attempts = 0;
+    const recovered = new DurablePrpControlPlane({
+      ...options,
+      recoverSemanticToolInput: async (call) => {
+        if (call.callId === "call-1") return { result: { privateContent: "x".repeat(600_000) } };
+        call2Attempts += 1;
+        if (call2Attempts === 1) return { result: { privateContent: "y".repeat(600_000) } };
+        return { result: { ok: true } };
+      },
+    });
+    try {
+      await recovered.start();
+      const runner = (await authenticate(recovered, leaseToken, identity, expectedRunnerDigest, undefined, false, 2, 1))!;
+      for (let attempt = 0; attempt < 22; attempt += 1) {
+        await recovered.recoverPendingSemanticInputs();
+      }
+      // Complete call-2's queued semantic_tool.result command.
+      const cmdFrame = await receiveSecure(runner);
+      expect(cmdFrame?.kind).toBe("command");
+      const cmd = cmdFrame!.payload as { commandId: string; controllerSeq: number; type: string };
+      sendSecure(runner, {
+        protocol: "paperclip.runner",
+        version: 1,
+        kind: "command_result",
+        payload: {
+          commandId: cmd.commandId,
+          controllerSeq: cmd.controllerSeq,
+          commandType: cmd.type,
+          status: "completed",
+          result: { status: "delivered", callId: "call-2" },
+        },
+      });
+      await vi.waitFor(() => expect(recovered.store.state.commands[0]?.status).toBe("completed"), { timeout: 2_000 });
+
+      // call-1 never succeeded or expired, so settlement MUST stay false.
+      expect(recovered.semanticToolResultsSettled()).toBe(false);
+
+      // Now expire call-1: call-2's earlier failure was cleared by recovery and call-1 expired, so settlement must succeed.
+      const base = semanticInputEvent(3);
+      const basePayload = base.payload as Record<string, unknown>;
+      sendSecure(runner, {
+        ...base,
+        payload: {
+          ...basePayload,
+          sourceEventId: "evt_expired_call_1",
+          eventType: "harness.diagnostic",
+          payload: {
+            provider: "codex",
+            code: "semantic_tool_result_expired",
+            severity: "warning",
+            calls: [{ callId: "call-1", operationId: "get_task_context" }],
+          },
+        },
+      });
+      expect((await receiveSecure(runner))!.kind).toBe("ack");
+      expect(recovered.semanticToolResultsSettled()).toBe(true);
+      runner.socket.destroy();
+    } finally {
+      await recovered.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("clears run-scoped failures on run replacement and prevents old callbacks from blocking the new run", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-run-scoped-failures-"));
+    let rejectCall1!: (error: Error) => void;
+    let rejectCall2!: (error: Error) => void;
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root,
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+      onSemanticToolInput: (call) =>
+        new Promise<{ result: unknown }>((_resolve, reject) => {
+          if (call.callId === "call-1") rejectCall1 = reject;
+          else rejectCall2 = reject;
+        }),
+    });
+    try {
+      await core.start();
+      const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+      const leaseToken = client.leaseToken!;
+      sendSecure(client, semanticInputEvent(1));
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+
+      const evt2 = semanticInputEvent(2);
+      ((evt2.payload as Record<string, unknown>).payload as Record<string, unknown> & { semantic_tool: Record<string, unknown> }).semantic_tool.callId = "call-2";
+      sendSecure(client, evt2);
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+
+      // Fail call-2 before expiry (records an unresolved failure and disconnects client).
+      rejectCall2(new Error("boom"));
+      await vi.waitFor(() => expect(core.semanticToolSettlementDiagnostics()).toMatchObject({
+        persistenceFailed: true,
+        failures: [{ callId: "call-2", stage: "dispatch" }],
+      }), { timeout: 2_000 });
+      client.socket.destroy();
+
+      // Reconnect and expire both call-1 (still in-flight) and call-2 (failed).
+      const reconnected = (await authenticate(core, leaseToken, identity, expectedRunnerDigest, undefined, false, 2, 1))!;
+      const base = semanticInputEvent(3);
+      const basePayload = base.payload as Record<string, unknown>;
+      sendSecure(reconnected, {
+        ...base,
+        payload: {
+          ...basePayload,
+          sourceEventId: "evt_expire_both",
+          eventType: "harness.diagnostic",
+          payload: {
+            provider: "codex",
+            code: "semantic_tool_result_expired",
+            severity: "warning",
+            calls: [
+              { callId: "call-1", operationId: "get_task_context" },
+              { callId: "call-2", operationId: "get_task_context" },
+            ],
+          },
+        },
+      });
+      expect((await receiveSecure(reconnected))!.kind).toBe("ack");
+      expect(core.semanticToolResultsSettled()).toBe(true);
+      reconnected.socket.destroy();
+
+      // Replace the run (wipes committedEvents just like warm activation / rotation).
+      core.rotateRunIdentity({ ...identity, runId: "run_replacement_2" });
+      expect(core.semanticToolResultsSettled()).toBe(true);
+
+      // Old call-1 callback rejects after replacement: must not re-add a failure or block the new run.
+      rejectCall1(new Error("late old callback failure"));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(core.semanticToolResultsSettled()).toBe(true);
+      expect(core.store.state.commands).toHaveLength(0);
+    } finally {
       await core.stop();
       rmSync(root, { recursive: true, force: true });
     }

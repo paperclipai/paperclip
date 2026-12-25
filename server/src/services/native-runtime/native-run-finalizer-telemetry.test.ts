@@ -43,11 +43,11 @@ vi.mock("../muse-runner-broker.js", async importOriginal => ({
 }));
 
 const mockCaptureRunFailure = vi.hoisted(() => vi.fn());
-vi.mock("../../sentry.ts", async () => {
-  const actual = await vi.importActual<typeof import("../../sentry.ts")>("../../sentry.ts");
+vi.mock("../../error-reporter.js", async () => {
+  const actual = await vi.importActual<typeof import("../../error-reporter.js")>("../../error-reporter.js");
   return {
     ...actual,
-    captureRunFailure: mockCaptureRunFailure,
+    reportServerRunFailure: mockCaptureRunFailure,
   };
 });
 

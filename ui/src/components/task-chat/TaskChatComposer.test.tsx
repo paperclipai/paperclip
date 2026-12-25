@@ -22,6 +22,7 @@ import { instanceSettingsApi } from "@/api/instanceSettings";
 import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { DRAFT_DEBOUNCE_MS } from "../../lib/composer-draft";
+import { clearCachedComposerModels } from "../../lib/composer-model-cache";
 import { getRecentAssigneeSelectionIds, trackRecentAssignee, trackRecentAssigneeUser } from "../../lib/recent-assignees";
 import {
   loadDraftAttachments,
@@ -1095,7 +1096,7 @@ beforeEach(() => {
 
     const composer = container.querySelector(
       '[data-testid="task-chat-composer-input"]',
-    )?.parentElement;
+    )?.closest(".paperclip-task-chat-composer");
 
     expect(composer?.className).toContain("p-(--sz-18px)");
     expect(composer?.className).not.toContain("p-2");
@@ -1152,9 +1153,7 @@ beforeEach(() => {
   it("scopes the wrapping placeholder override to the task-chat composer", () => {
     render(<TaskChatComposer onAdd={vi.fn()} workMode="standard" />);
 
-    expect(container.querySelector("[data-testid='task-chat-composer-input']")?.parentElement?.classList).toContain(
-      "paperclip-task-chat-composer",
-    );
+    expect(container.querySelector("[data-testid='task-chat-composer-input']")?.closest(".paperclip-task-chat-composer")).not.toBeNull();
   });
 
   it("uses a compact mobile editor that can grow with the message", () => {
@@ -1292,6 +1291,68 @@ beforeEach(() => {
     pressKey("Enter");
     await flushAsync();
     expect(onAdd).toHaveBeenCalledTimes(2);
+  });
+
+  it("lets Return insert a newline instead of submitting in the mobile task composer", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+    client.setQueryData(queryKeys.instance.experimentalSettings, { enableLegacyComposerSubmit: false });
+    const onAdd = vi.fn().mockResolvedValue(undefined);
+    render(
+      <QueryClientProvider client={client}>
+        <TaskChatComposer mobile onAdd={onAdd} workMode="standard" />
+      </QueryClientProvider>,
+    );
+
+    typeText("line one");
+    const enterEvent = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    act(() => {
+      editable().dispatchEvent(enterEvent);
+    });
+    await flushAsync();
+
+    expect(enterEvent.defaultPrevented).toBe(false);
+    expect(onAdd).not.toHaveBeenCalled();
+    expect(editable().textContent).toBe("line one");
+
+    act(() => {
+      sendButton().click();
+    });
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets Return insert a newline instead of submitting in the mobile new-task composer", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+    client.setQueryData(queryKeys.instance.experimentalSettings, { enableLegacyComposerSubmit: false });
+    const creation = {
+      value: "Create this task",
+      onChange: vi.fn(),
+      onSubmit: vi.fn().mockResolvedValue(undefined),
+      submitLabel: "Create task",
+      onSelectFiles: vi.fn(),
+      runSettings: null,
+      onRunSettingsChange: vi.fn(),
+    };
+    render(
+      <QueryClientProvider client={client}>
+        <TaskChatComposer mobile creation={creation} workMode="standard" />
+      </QueryClientProvider>,
+    );
+
+    const enterEvent = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    act(() => {
+      editable().dispatchEvent(enterEvent);
+    });
+    await flushAsync();
+
+    expect(enterEvent.defaultPrevented).toBe(false);
+    expect(creation.onSubmit).not.toHaveBeenCalled();
+
+    act(() => {
+      sendButton().click();
+    });
+    await flushAsync();
+    expect(creation.onSubmit).toHaveBeenCalledExactlyOnceWith(creation.value, "standard", null);
   });
 
   it("reflects an externally updated task mode after mounting", async () => {
@@ -3062,6 +3123,7 @@ beforeEach(() => {
     const resetCatalog = () => {
       render(<></>);
       client.clear();
+      clearCachedComposerModels("task-company");
       client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     };
     const waitForEffort = () => vi.waitFor(async () => {

@@ -21,7 +21,7 @@ import { credentialDestinations } from "../services/connection-credential-destin
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { getCloudRuntimeIdentity } from "../services/cloud-runtime-identity.js";
 import { paperclipGoogleSignInAvailable } from "../services/google-sign-in-availability.js";
-import { appWithPaperclipCloudConnectorAvailability } from "../services/paperclip-cloud-connector.js";
+import { appWithPaperclipCloudConnectorAvailability } from "../services/oauth-broker-types.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { createOAuthAuthorizationStart } from "../services/tool-access/oauth/authorization-start.js";
 import { createOAuthGrantRefresh } from "../services/tool-access/oauth/grant-refresh.js";
@@ -126,7 +126,6 @@ describe("independent OAuth broker Google profiles and legacy grant pinning", ()
     const connector = await resolveOAuthBrokerConnector(db, {
       companyId: COMPANY_A,
       pluginWorkerManager: manager,
-      skipEnvLegacyFallback: true,
       env: {},
     });
     expect(connector?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
@@ -191,8 +190,7 @@ describe("independent OAuth broker Google profiles and legacy grant pinning", ()
         pinnedBrokerId,
         pluginWorkerManager: manager,
         legacyConnector: null,
-        skipEnvLegacyFallback: true,
-        env: {},
+          env: {},
       });
 
     // Confirm unpinned resolution DOES select the active plugin.
@@ -439,8 +437,7 @@ describe("independent OAuth broker Google profiles and legacy grant pinning", ()
             companyId,
             pinnedBrokerId,
             pluginWorkerManager: manager,
-            skipEnvLegacyFallback: true,
-            env: {},
+                  env: {},
           }),
         vercelConnect: null,
         ensureOAuthClient: vi.fn() as never,
@@ -498,8 +495,7 @@ describe("independent OAuth broker Google profiles and legacy grant pinning", ()
             companyId,
             pinnedBrokerId,
             pluginWorkerManager: manager,
-            skipEnvLegacyFallback: true,
-            env: {},
+                  env: {},
           }),
         vercelConnect: null,
         ensureOAuthClient: vi.fn() as never,

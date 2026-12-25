@@ -55,6 +55,7 @@ import {
   ChevronUp,
   CircleHelp,
   Loader2,
+  UserRound,
   X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -90,6 +91,7 @@ import { parseRunnerGoalCommand, parseSwarmCommand, planSubmission, swarmRunSett
 import type { ActionCommandOption } from "@/context/EditorAutocompleteContext";
 import { TaskChatComposerTakeoverActionsContext } from "./TaskChatComposerTakeoverContext";
 import { useTakeoverScrollScrub } from "./useTakeoverScrollScrub";
+import { useCompactComposerFlip } from "./useCompactComposerFlip";
 
 import { TaskChatPausedTakeover, type TaskComposerPause } from "./TaskChatPausedTakeover";
 import { ComposerImageAttachments, type ComposerImageAttachment } from "./ComposerImageAttachments";
@@ -202,6 +204,7 @@ interface TaskChatComposerProps {
   issueStatus?: string;
   /** Mobile document-flow host: 16px editor text so iOS doesn't zoom on focus. */
   mobile?: boolean;
+  compactWhenEmpty?: boolean;
   /** Storage key used to restore, persist, and clear this task's text draft. */
   draftKey?: string;
   /** When set, the main composer temporarily edits this queued message. */
@@ -241,6 +244,7 @@ function AssigneeIdentityAvatar({
   agentMap,
   userProfileMap,
   placement,
+  size = 16,
 }: {
   assigneeValue: string;
   label: string;
@@ -250,6 +254,7 @@ function AssigneeIdentityAvatar({
     | null
     | undefined;
   placement: "trigger" | "option";
+  size?: 16 | 24;
 }) {
   if (assigneeValue.startsWith("agent:")) {
     const agentId = assigneeValue.slice("agent:".length);
@@ -263,7 +268,7 @@ function AssigneeIdentityAvatar({
           placement === "option" ? assigneeValue : undefined
         }
       >
-        <AgentAvatar agent={agentMap?.get(agentId) ?? { id: agentId }} size={16} />
+        <AgentAvatar agent={agentMap?.get(agentId) ?? { id: agentId }} size={size} />
       </span>
     );
   }
@@ -274,7 +279,7 @@ function AssigneeIdentityAvatar({
     const resolvedLabel = profile?.label ?? label;
     return (
       <Avatar
-        size="xs"
+        size={size >= 24 ? "sm" : "xs"}
         className="shrink-0"
         data-assignee-identity={assigneeValue}
         data-assignee-trigger-avatar={
@@ -445,6 +450,7 @@ export function TaskChatComposer({
   onPendingAssigneeChange,
   issueStatus,
   mobile = false,
+  compactWhenEmpty = false,
   draftKey,
   queuedEdit = null,
   onSaveQueuedEdit,
@@ -458,7 +464,7 @@ export function TaskChatComposer({
   onRunnerGoalReassign,
 }: TaskChatComposerProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
-  const submitKey = useComposerSubmitKey();
+  const submitKey = useComposerSubmitKey({ mobile });
   const stopControl = useComposerStop(onStop, stopPending, confirmedStoppedRunIds);
   const [draft] = useState(() => createReplyDraft(draftKey ? loadDraft(draftKey) : ""));
   const replyKind = useSyncExternalStore(draft.subscribe, draft.controls, draft.controls);
@@ -495,7 +501,17 @@ export function TaskChatComposer({
   const [localRunSettings, setLocalRunSettings] = useState<ComposerRunSettings | null>(null);
   const runSettings = creation ? creation.runSettings : localRunSettings;
   const setRunSettings = creation ? creation.onRunSettingsChange : setLocalRunSettings;
-  useEffect(() => setLocalRunSettings(null), [draftKey, currentAssigneeValue]);
+  const previousRunSettingsScope = useRef({ draftKey, currentAssigneeValue });
+  useEffect(() => {
+    if (
+      previousRunSettingsScope.current.draftKey === draftKey
+      && previousRunSettingsScope.current.currentAssigneeValue === currentAssigneeValue
+    ) {
+      return;
+    }
+    previousRunSettingsScope.current = { draftKey, currentAssigneeValue };
+    setLocalRunSettings(null);
+  }, [draftKey, currentAssigneeValue]);
   const [actionError, setActionError] = useState<string | null>(null);
   const attachmentDescriptionId = useId();
   const [attachments, setAttachmentState] = useState<ComposerAttachment[]>(
@@ -1036,6 +1052,54 @@ export function TaskChatComposer({
   }, [queuedEdit, takeoverVisible]);
 
   const canResetPausedConversation = conversationMode && !queuedEdit && kind === "reset" && attachments.length === 0;
+  const [compactExpanded, setCompactExpanded] = useState(false);
+  const openOverlayCountRef = useRef(0);
+  const handleOverlayOpenChange = (open: boolean) => {
+    openOverlayCountRef.current = Math.max(0, openOverlayCountRef.current + (open ? 1 : -1));
+  };
+  useEffect(() => {
+    setCompactExpanded(false);
+  }, [draftKey]);
+  const surfaceRef = useRef<HTMLDivElement | null>(null);
+  const inputWrapRef = useRef<HTMLDivElement | null>(null);
+  const addSlotRef = useRef<HTMLDivElement | null>(null);
+  const rightSlotRef = useRef<HTMLDivElement | null>(null);
+  const sendButtonRef = useRef<HTMLButtonElement | null>(null);
+  const canBeCompact = Boolean(
+    compactWhenEmpty &&
+    !creation &&
+    !conversationMode &&
+    !queuedEdit &&
+    !hasDraftContent &&
+    pendingMode === "standard" &&
+    !uncertainSubmission &&
+    !actionError &&
+    !stopControl.error &&
+    !pendingTakeover &&
+    !(takeover && !takeoverVisible) &&
+    !(disabled && disabledReason),
+  );
+  const isCompact = canBeCompact && !compactExpanded;
+  const { captureSnapshot: captureCompactFlip } = useCompactComposerFlip({
+    isCompact,
+    reducedMotion,
+    surfaceRef,
+    inputRef: inputWrapRef,
+    addRef: addSlotRef,
+    rightRef: rightSlotRef,
+    sendRef: sendButtonRef,
+  });
+  function expandCompactComposer(focusEditor = false) {
+    if (!isCompact) return;
+    captureCompactFlip();
+    setCompactExpanded(true);
+    if (focusEditor) requestAnimationFrame(() => editorRef.current?.focus());
+  }
+  function collapseCompactComposer() {
+    if (!compactExpanded || !canBeCompact || openOverlayCountRef.current > 0) return;
+    captureCompactFlip();
+    setCompactExpanded(false);
+  }
 
   async function submit() {
     if (disabled || (pause && !canResetPausedConversation)) return;
@@ -1307,6 +1371,13 @@ export function TaskChatComposer({
         updatePendingAssignee(null);
       }
       setRunSettings(null);
+      if (
+        !bodyRef.current.trim() &&
+        !inputWrapRef.current?.contains(document.activeElement)
+      ) {
+        captureCompactFlip();
+        setCompactExpanded(false);
+      }
     } catch (error) {
       if (mountedTaskKey.current !== draftKey) return;
       const nextDraft = bodyRef.current;
@@ -1683,9 +1754,24 @@ export function TaskChatComposer({
         </TaskChatComposerBar>
       ) : null}
       <div
+        ref={surfaceRef}
         data-editor-autocomplete-anchor=""
-        className={taskChatComposerSurfaceClasses(mobile, streamlined)}
+        data-composer-compact={isCompact ? "true" : undefined}
+        className={taskChatComposerSurfaceClasses(mobile, streamlined, isCompact)}
+        onBlurCapture={(e) => {
+          const nextTarget = e.relatedTarget as Node | null;
+          if (nextTarget && surfaceRef.current?.contains(nextTarget)) return;
+          collapseCompactComposer();
+        }}
         onKeyDownCapture={(e) => {
+        if (e.key === "Escape" && compactExpanded && canBeCompact && openOverlayCountRef.current === 0) {
+          e.preventDefault();
+          collapseCompactComposer();
+          if (document.activeElement instanceof HTMLElement && surfaceRef.current?.contains(document.activeElement)) {
+            document.activeElement.blur();
+          }
+          return;
+        }
         // Capture mode shortcuts on the wrapper so they work while the rich
         // editor is focused and win over Lexical/browser bindings. Match the
         // period by key and code because hardware keyboards on iOS can omit
@@ -1752,7 +1838,18 @@ export function TaskChatComposer({
               if (image) retryUpload(image);
             }}
           />
-          <div data-testid="task-chat-composer-input" className="min-h-(--sz-48px)">
+          <div className={cn(isCompact && "flex items-center gap-2")}>
+          <div
+            ref={inputWrapRef}
+            data-testid="task-chat-composer-input"
+            className={isCompact ? "order-2 flex min-h-8 min-w-0 flex-1 cursor-text items-center" : "min-h-(--sz-48px)"}
+            onClick={() => {
+              if (isCompact) expandCompactComposer(true);
+            }}
+            onFocusCapture={() => {
+              if (isCompact) expandCompactComposer(false);
+            }}
+          >
             <ComposerEditor
               draft={draft}
               companyId={companyId}
@@ -1765,7 +1862,9 @@ export function TaskChatComposer({
               placeholder={
                 disabled
                   ? (disabledReason ?? "Composer disabled")
-                  : effectivePlaceholder
+                  : isCompact
+                    ? "Send a message"
+                    : effectivePlaceholder
               }
               readOnly={disabled || !!uncertainSubmission || Boolean(creation && (submitting || creation.readOnly))}
               mentions={mentions}
@@ -1776,11 +1875,15 @@ export function TaskChatComposer({
               submitKey={submitKey}
               fileDropTarget="parent"
               bordered={false}
-              className={cn(disabled && "opacity-60")}
+              className={cn(isCompact && "w-full", disabled && "opacity-60")}
               contentClassName={
-                mobile
-                  ? "max-h-(--tc-composer-editor-max-height) min-h-(--sz-48px) overflow-y-auto px-1 py-1 text-base scrollbar-auto-hide"
-                  : "max-h-(--sz-28dvh) min-h-(--sz-48px) overflow-y-auto px-1 py-1 text-sm scrollbar-auto-hide"
+                isCompact
+                  ? mobile
+                    ? "h-8 max-h-8 min-h-8 overflow-hidden px-1 py-0 text-base leading-8 scrollbar-auto-hide"
+                    : "h-8 max-h-8 min-h-8 overflow-hidden px-1 py-0 text-sm leading-8 scrollbar-auto-hide"
+                  : mobile
+                    ? "max-h-(--tc-composer-editor-max-height) min-h-(--sz-48px) overflow-y-auto px-1 py-1 text-base scrollbar-auto-hide"
+                    : "max-h-(--sz-28dvh) min-h-(--sz-48px) overflow-y-auto px-1 py-1 text-sm scrollbar-auto-hide"
               }
             />
           </div>
@@ -1893,10 +1996,10 @@ export function TaskChatComposer({
           {creation?.details}
 
           <div
-            className={cn("mt-2 flex items-center gap-x-2 gap-y-3", mobile && !queuedEdit ? "flex-nowrap" : "flex-wrap")}
+            className={isCompact ? "contents" : cn("mt-2 flex items-center gap-x-2 gap-y-3", mobile && !queuedEdit ? "flex-nowrap" : "flex-wrap")}
             data-testid="task-chat-composer-actions"
           >
-            <div className="flex min-w-0 max-w-full items-center gap-2">
+            <div ref={addSlotRef} className={isCompact ? "order-1 flex shrink-0 items-center" : "flex min-w-0 max-w-full items-center gap-2"}>
             {canAcceptFiles ? (
               <input ref={fileInputRef} type="file" className="hidden" multiple onChange={handleFileInputChange} />
             ) : null}
@@ -1912,6 +2015,7 @@ export function TaskChatComposer({
               mobile={mobile}
               triggerTestId="task-chat-composer-add"
               menuTestId="task-chat-composer-add-menu"
+              onOpenChange={handleOverlayOpenChange}
             />
             {creation?.privacy?.private ? <ComposerPrivacyChip inherited={creation.privacy.inherited} onRemove={() => creation.privacy!.onChange(false)} disabled={disabled} /> : null}
             {queuedEdit ? (
@@ -1926,7 +2030,7 @@ export function TaskChatComposer({
             )}
             </div>
 
-            <div className={cn("ml-auto flex min-w-0 max-w-full items-center gap-2", mobile && !queuedEdit && "flex-1 justify-end")}>
+            <div ref={rightSlotRef} className={isCompact ? "order-3 flex shrink-0 items-center gap-1.5" : cn("ml-auto flex min-w-0 max-w-full items-center gap-2", mobile && !queuedEdit && "flex-1 justify-end")}>
 
             {(showAssignee || showConversationModel) && !queuedEdit && companyId && modelAgents ? (
               <ComposerRunSettingsPicker
@@ -1941,6 +2045,8 @@ export function TaskChatComposer({
                 onSettingsChange={setRunSettings}
                 onAssigneeChange={updatePendingAssignee}
                 allowAssigneeChange={showAssignee && !conversationMode}
+                compactAvatarOnly={isCompact}
+                onOpenChange={handleOverlayOpenChange}
                 renderAssigneeIdentity={(value, label, placement) => (
                   <AssigneeIdentityAvatar
                     assigneeValue={value}
@@ -1948,6 +2054,7 @@ export function TaskChatComposer({
                     agentMap={agentMap}
                     userProfileMap={userProfileMap}
                     placement={placement}
+                    size={isCompact && placement === "trigger" ? 24 : 16}
                   />
                 )}
                 disabled={disabled}
@@ -1968,8 +2075,24 @@ export function TaskChatComposer({
                 }}
                 disabled={disabled}
                 triggerTestId="task-chat-composer-assignee"
-                className="h-8 gap-1.5 border-0 bg-transparent px-2.5 text-xs shadow-none hover:bg-accent focus-visible:bg-accent focus-visible:ring-0"
+                className={isCompact
+                  ? "size-8 justify-center rounded-full border-0 bg-transparent p-0 shadow-none hover:bg-accent focus-visible:bg-accent focus-visible:ring-0"
+                  : "h-8 gap-1.5 border-0 bg-transparent px-2.5 text-xs shadow-none hover:bg-accent focus-visible:bg-accent focus-visible:ring-0"}
                 renderTriggerValue={(option) => {
+                  if (isCompact) {
+                    return option?.id ? (
+                      <AssigneeIdentityAvatar
+                        assigneeValue={option.id}
+                        label={assigneeLabel}
+                        agentMap={agentMap}
+                        userProfileMap={userProfileMap}
+                        placement="trigger"
+                        size={24}
+                      />
+                    ) : (
+                      <UserRound className="size-4 text-muted-foreground" aria-hidden />
+                    );
+                  }
                   return (
                     <>
                       <AssigneeIdentityAvatar
@@ -2023,7 +2146,9 @@ export function TaskChatComposer({
                 testId="task-chat-composer-stop"
               />
             ) : null}
+            {(!isCompact || showStop) ? (
             <button
+              ref={sendButtonRef}
               type="button"
               onClick={() => void (showStop ? stopControl.stop() : submit())}
               disabled={
@@ -2084,7 +2209,9 @@ export function TaskChatComposer({
                 <ArrowUp className="h-4 w-4" aria-hidden />
               )}
             </button>
+            ) : null}
             </div>
+          </div>
           </div>
           {stopControl.error ? (
             <p role="alert" className="text-xs text-destructive">

@@ -73,11 +73,10 @@ export class CapabilitySemanticDispatcher {
     readonly options: CapabilitySemanticDispatcherOptions = {},
   ) {
     const ajv = new Ajv2020({ allErrors: true, strict: false });
-    const enableDecisionViews = options.scenario?.enableInteractiveDecisionViews === true;
     for (const descriptor of CAPABILITY_SEMANTIC_TOOL_CATALOG) {
       const effectiveDescriptor =
         descriptor.operationId === "request_human_input"
-          ? withInteractiveDecisionViewRequestHumanInput(descriptor, enableDecisionViews)
+          ? withInteractiveDecisionViewRequestHumanInput(descriptor, true)
           : descriptor;
       this.#validators.set(descriptor.operationId, ajv.compile(effectiveDescriptor.inputSchema));
     }
@@ -85,7 +84,6 @@ export class CapabilitySemanticDispatcher {
 
   listTools(runId: string): readonly CapabilitySemanticToolDefinition[] {
     const policyContext = this.#policyContext(runId);
-    const enableDecisionViews = policyContext.scenario.enableInteractiveDecisionViews === true;
     const definitions: CapabilitySemanticToolDefinition[] = [];
     for (const descriptor of CAPABILITY_SEMANTIC_TOOL_CATALOG) {
       const decision = decideCapabilitySemanticAuthorization(
@@ -97,7 +95,7 @@ export class CapabilitySemanticDispatcher {
       if (decision.allowed) {
         const effectiveDescriptor =
           descriptor.operationId === "request_human_input"
-            ? withInteractiveDecisionViewRequestHumanInput(descriptor, enableDecisionViews)
+            ? withInteractiveDecisionViewRequestHumanInput(descriptor, true)
             : descriptor;
         definitions.push(toDefinition(effectiveDescriptor));
       }
@@ -226,6 +224,9 @@ export class CapabilitySemanticDispatcher {
             "file_under_responsibility" as const,
             "remove_from_responsibility" as const,
             "update_routine" as const,
+            "search_routine_templates" as const,
+            "get_routine_template" as const,
+            "recommend_routine_template" as const,
             "update_skill_details" as const,
             "list_record_databases" as const,
             "get_record_database" as const,

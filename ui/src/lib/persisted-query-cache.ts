@@ -259,6 +259,9 @@ export function persistedQueryScope(key: readonly unknown[], data: unknown, user
   if (root === "workspace-preferences" && second === userId && key.length === 2 && object(data)?.userId === userId) return null;
   if (root === "sidebar-preferences" && second === "company-order" && third === userId && key.length === 3) return null;
   if (root === "plugins" && second === "ui-contributions" && key.length === 2) return null;
+  if (root === "sidebar-preferences" && second === "pinned-navigation" && key.length === 4 && key[3] === userId) {
+    return typeof third === "string" && companyIds.includes(third) ? third : undefined;
+  }
   if (root === "issues" && second === "detail" && (key.length === 3 || (key.length === 4 && key[3] === "core"))) {
     const companyId = object(data)?.companyId;
     return typeof companyId === "string" && companyIds.includes(companyId) ? companyId : undefined;
@@ -469,7 +472,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     let data = queryDisplayData(query.queryKey, query.state.data, deniedIssues);
     if (hashKey(query.queryKey) === hashKey(queryKeys.auth.session)) {
       const user = object(object(data)?.user)!;
-      data = { session: { userId }, user: { id: userId, name: user.name, email: user.email, image: user.image }, sentryDsn: null };
+      data = { session: { userId }, user: { id: userId, name: user.name, email: user.email, image: user.image } };
     } else if (Array.isArray(object(data)?.pages)) {
       const value = object(data)!;
       data = { ...value, pages: (value.pages as unknown[]).slice(0, 1), pageParams: (value.pageParams as unknown[] | undefined)?.slice(0, 1) };

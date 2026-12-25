@@ -2,15 +2,31 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { type BudgetServiceHooks } from "./budgets.js";
 
-import { and, desc, eq, gte, inArray, isNotNull, lt, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gte, isNotNull, isNull, lt, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, agentConfigRevisions, agentApiKeys, costEvents, heartbeatRuns } from "@paperclipai/db";
-import { getAgentWorkEligibility, isUuidLike, normalizeAgentApiKeyScope, normalizeAgentUrlKey, type AgentApiKeyScope } from "@paperclipai/shared";
+import { agents, agentConfigRevisions, agentApiKeys, costEvents, heartbeatRuns, teamMembers, teams } from "@paperclipai/db";
+import {
+  getAgentWorkEligibility,
+  isUuidLike,
+  LOW_TRUST_REVIEW_PRESET,
+  normalizeAgentApiKeyScope,
+  normalizeAgentUrlKey,
+  type AgentApiKeyScope,
+} from "@paperclipai/shared";
 
 import { conflict, notFound, unprocessable } from "../errors.js";
+import { inUuidArray } from "../database-id-filter.js";
 
 import { preserveAgentInteractionPermissions } from "../lib/agent-interaction-permissions.js";
 import { normalizeAgentPermissions } from "../lib/agent-permissions.js";
+import { logActivitiesBatch } from "./activity-log.js";
+import {
+  areAgentsPositivelyLowTrust,
+  autoUnassignLowTrustAssignees,
+  findPrivateSubtreeIssueIdsForAgentExposure,
+  findPrivateSubtreeIssueIdsForTeamExposure,
+} from "./low-trust-privacy.js";
+import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 
 import {
   agentRecordQueries,
@@ -104,6 +120,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
             ? agents.runtimeConfig
             : sql<Record<string, unknown>>`case when ${agents.status} = 'terminated' then '{}'::jsonb else ${agents.runtimeConfig} end`,
           defaultEnvironmentId: agents.defaultEnvironmentId,
+          ownerTeamId: agents.ownerTeamId,
           budgetMonthlyCents: agents.budgetMonthlyCents,
           spendMonthUtc: agents.spendMonthUtc,
           spentMonthlyCents: sql<number>`coalesce(${monthlySpend.monthlySpentCents}, 0)::double precision`,
@@ -161,16 +178,182 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         if (!current) return null;
         if (current.status === "pending_approval") throw conflict("Pending approval agent permissions cannot be changed before approval");
         const protectedPermissions = preserveAgentInteractionPermissions(current.permissions, permissions);
+        const nextPermissions = normalizeAgentPermissions(
+          { ...current.permissions, ...protectedPermissions },
+          { role: current.role },
+        );
+        const wasLowTrust =
+          resolveCoreTrustPreset({
+            companyId: current.companyId,
+            agent: { companyId: current.companyId, permissions: current.permissions },
+          }).sourcePresets.agent === LOW_TRUST_REVIEW_PRESET ||
+          resolveCoreTrustPreset({
+            companyId: current.companyId,
+            agent: { companyId: current.companyId, permissions: current.permissions },
+          }).kind === "low_trust_review";
+        const trustResolution = resolveCoreTrustPreset({
+          companyId: current.companyId,
+          agent: { companyId: current.companyId, permissions: nextPermissions },
+        });
+        const willBeLowTrust =
+          trustResolution.kind === "low_trust_review" ||
+          trustResolution.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET;
+
+        let activeTeamIds: string[] = [];
+        if (willBeLowTrust || wasLowTrust) {
+          const activeTeams = await tx
+            .select({ teamId: teamMembers.teamId, role: teamMembers.role })
+            .from(teamMembers)
+            .innerJoin(
+              teams,
+              and(eq(teams.id, teamMembers.teamId), eq(teams.companyId, teamMembers.companyId)),
+            )
+            .where(
+              and(
+                eq(teamMembers.companyId, current.companyId),
+                eq(teamMembers.subjectType, "agent"),
+                eq(teamMembers.subjectId, current.id),
+                isNull(teams.archivedAt),
+              ),
+            );
+          activeTeamIds = [...new Set(activeTeams.map((row) => row.teamId))].sort();
+          if (activeTeamIds.length > 0) {
+            await tx
+              .select({ id: teams.id })
+              .from(teams)
+              .where(and(eq(teams.companyId, current.companyId), inUuidArray(teams.id, activeTeamIds)))
+              .for("update");
+          }
+
+          if (willBeLowTrust) {
+            if (activeTeamIds.length > 1) {
+              throw conflict(
+                "Agents with the low_trust_review trust preset can belong to at most one active team",
+                {
+                  code: "low_trust_agent_single_team_limit",
+                  agentId: current.id,
+                  activeTeamCount: activeTeamIds.length,
+                },
+              );
+            }
+            if (activeTeamIds.length === 1) {
+              const peerMembers = await tx
+                .select({ subjectId: teamMembers.subjectId })
+                .from(teamMembers)
+                .where(
+                  and(
+                    eq(teamMembers.companyId, current.companyId),
+                    eq(teamMembers.teamId, activeTeamIds[0]!),
+                    eq(teamMembers.subjectType, "agent"),
+                    ne(teamMembers.subjectId, current.id),
+                  ),
+                );
+              if (peerMembers.length > 0) {
+                const peerIds = [...new Set(peerMembers.map((row) => row.subjectId))];
+                const lowTrustMap = await areAgentsPositivelyLowTrust(tx, current.companyId, peerIds);
+                if (peerIds.some((peerId) => !lowTrustMap.get(peerId))) {
+                  throw conflict(
+                    "Remove this agent from its team before switching to low-trust review, because the team includes standard-trust agents.",
+                    {
+                      code: "low_trust_team_mixed_trust_conflict",
+                      agentId: current.id,
+                      teamId: activeTeamIds[0]!,
+                    },
+                  );
+                }
+              }
+            }
+            // Automatically demote low-trust agent from lead -> member on any team membership.
+            const leadMemberships = await tx
+              .update(teamMembers)
+              .set({ role: "member" })
+              .where(
+                and(
+                  eq(teamMembers.companyId, current.companyId),
+                  eq(teamMembers.subjectType, "agent"),
+                  eq(teamMembers.subjectId, current.id),
+                  eq(teamMembers.role, "lead"),
+                ),
+              )
+              .returning({ id: teamMembers.id, teamId: teamMembers.teamId });
+            if (leadMemberships.length > 0) {
+              await logActivitiesBatch(
+                tx as unknown as Db,
+                leadMemberships.map((row) => ({
+                  companyId: current.companyId,
+                  actorType: options?.actorAgentId ? "agent" : "user",
+                  actorId: options?.actorAgentId ?? "board",
+                  agentId: options?.actorAgentId ?? null,
+                  action: "team_member.low_trust_lead_demoted",
+                  entityType: "team",
+                  entityId: row.teamId,
+                  details: {
+                    teamId: row.teamId,
+                    memberId: row.id,
+                    agentId: current.id,
+                    previousRole: "lead",
+                    role: "member",
+                  },
+                })),
+              );
+            }
+          } else if (wasLowTrust && !willBeLowTrust && activeTeamIds.length > 0) {
+            const peerMembers = await tx
+              .select({ subjectId: teamMembers.subjectId, teamId: teamMembers.teamId })
+              .from(teamMembers)
+              .where(
+                and(
+                  eq(teamMembers.companyId, current.companyId),
+                  inUuidArray(teamMembers.teamId, activeTeamIds),
+                  eq(teamMembers.subjectType, "agent"),
+                  ne(teamMembers.subjectId, current.id),
+                ),
+              );
+            if (peerMembers.length > 0) {
+              const peerIds = [...new Set(peerMembers.map((row) => row.subjectId))];
+              const lowTrustMap = await areAgentsPositivelyLowTrust(tx, current.companyId, peerIds);
+              if (peerIds.some((peerId) => lowTrustMap.get(peerId) === true)) {
+                throw conflict(
+                  "Remove this agent from its team before upgrading to standard trust, because the team includes low-trust agents.",
+                  {
+                    code: "low_trust_team_mixed_trust_conflict",
+                    agentId: current.id,
+                    teamIds: activeTeamIds,
+                  },
+                );
+              }
+            }
+          }
+        }
         await notifyAttentionRetentionWork(tx, { companyId: current.companyId });
-        return tx
-        .update(agents)
-        .set({
-          permissions: normalizeAgentPermissions({ ...current.permissions, ...protectedPermissions }, { role: current.role }),
-          updatedAt: new Date(),
-        })
-        .where(eq(agents.id, id))
-        .returning()
-        .then((rows) => rows[0] ?? null);
+        const saved = await tx
+          .update(agents)
+          .set({
+            permissions: nextPermissions,
+            updatedAt: new Date(),
+          })
+          .where(eq(agents.id, id))
+          .returning()
+          .then((rows) => rows[0] ?? null);
+
+        if (saved && wasLowTrust && !willBeLowTrust) {
+          const [directIssues, ...teamIssueLists] = await Promise.all([
+            findPrivateSubtreeIssueIdsForAgentExposure(tx, current.companyId, current.id),
+            ...activeTeamIds.map((tId) =>
+              findPrivateSubtreeIssueIdsForTeamExposure(tx, current.companyId, tId),
+            ),
+          ]);
+          const affectedIssueIds = [...new Set([...directIssues, ...teamIssueLists.flat()])];
+          if (affectedIssueIds.length > 0) {
+            await autoUnassignLowTrustAssignees(tx, current.companyId, affectedIssueIds, {
+              actorType: options?.actorAgentId ? "agent" : "user",
+              actorId: options?.actorAgentId ?? "board",
+              agentId: options?.actorAgentId ?? null,
+              reason: "agent_upgraded_to_standard_trust",
+            });
+          }
+        }
+        return saved;
       });
 
       return updated ? getById(updated.id) : null;

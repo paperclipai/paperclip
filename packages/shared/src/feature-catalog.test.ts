@@ -44,10 +44,35 @@ describe("INSTANCE_FEATURE_CATALOG", () => {
     });
     expect(buildFeatureCatalogArtifact("2026.1020.0").features.enableCodeMode).toEqual({ tier: "managed" });
   });
+  it("keeps Teams a managed rollout disabled by default on Cloud and self-hosted instances", () => {
+    expect(INSTANCE_FEATURE_CATALOG.enableTeams).toMatchObject({
+      tier: "managed",
+      cloudDefault: false,
+      selfHostedDefault: false,
+    });
+    expect(buildFeatureCatalogArtifact("2026.1020.0").features.enableTeams).toEqual({ tier: "managed" });
+  });
   it("enables chat connectors by default on Cloud while keeping self-hosted opt-in", () => {
     expect(INSTANCE_FEATURE_CATALOG.enableChatConnectors).toMatchObject({
       tier: "managed", cloudDefault: true, selfHostedDefault: false,
     });
+  });
+  it("keeps Microsoft Teams Bot a managed rollout disabled by default on Cloud and self-hosted instances", async () => {
+    expect(INSTANCE_FEATURE_CATALOG.enableMicrosoftTeamsBot).toMatchObject({
+      tier: "managed",
+      cloudDefault: false,
+      selfHostedDefault: false,
+    });
+    expect(buildFeatureCatalogArtifact("2026.1020.0").features.enableMicrosoftTeamsBot).toEqual({
+      tier: "managed",
+    });
+    const { getConnectableAppDefinition } = await import("./app-definitions.js");
+    const { isConnectorFeatureEnabled } = await import("./connector-availability.js");
+    const teamsBot = getConnectableAppDefinition("microsoft-teams-bot");
+    expect(teamsBot?.experimentalFeatureKey).toBe("enableMicrosoftTeamsBot");
+    expect(isConnectorFeatureEnabled(teamsBot, instanceExperimentalSettingsSchema.parse({}))).toBe(false);
+    expect(isConnectorFeatureEnabled(teamsBot, { enableChatConnectors: true })).toBe(false);
+    expect(isConnectorFeatureEnabled(teamsBot, { enableChatConnectors: false, enableMicrosoftTeamsBot: true })).toBe(true);
   });
   it("keeps Decision Prioritization a managed rollout disabled by default on Cloud and self-hosted instances", () => {
     expect(INSTANCE_FEATURE_CATALOG.enableDecisionPrioritization).toMatchObject({

@@ -758,6 +758,7 @@ type PluginSlotErrorBoundaryProps = {
   slot: ResolvedPluginSlot;
   fallback?: ReactNode;
   className?: string;
+  onError?: (error: unknown) => void;
   children: ReactNode;
 };
 
@@ -780,6 +781,7 @@ class PluginSlotErrorBoundary extends Component<PluginSlotErrorBoundaryProps, Pl
       error,
       info: info.componentStack,
     });
+    this.props.onError?.(error);
   }
 
   override render() {
@@ -806,6 +808,8 @@ type PluginSlotMountProps = {
   fallback?: ReactNode;
   /** Restrict mounting to React components (e.g., slots whose props include React render helpers). */
   reactOnly?: boolean;
+  /** Optional callback invoked when the slot's error boundary catches a render crash. */
+  onError?: (error: unknown) => void;
 };
 
 /**
@@ -846,6 +850,7 @@ export function PluginSlotMount({
   componentProps,
   fallback,
   reactOnly = false,
+  onError,
 }: PluginSlotMountProps) {
   usePluginRegistrySubscription();
   const [, forceRerender] = useState(0);
@@ -881,7 +886,7 @@ export function PluginSlotMount({
   if (component.kind === "react") {
     const node = createElement(component.component, { ...componentProps, slot, context });
     return (
-      <PluginSlotErrorBoundary key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`} slot={slot} className={className} fallback={fallback}>
+      <PluginSlotErrorBoundary key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`} slot={slot} className={className} fallback={fallback} onError={onError}>
         <PluginBridgeScope pluginId={slot.pluginId} context={context}>
           {className ? <div className={className}>{node}</div> : node}
         </PluginBridgeScope>
@@ -899,6 +904,7 @@ export function PluginSlotMount({
       slot={slot}
       className={className}
       fallback={fallback}
+      onError={onError}
     >
       <PluginWebComponentMount
         tagName={component.tagName}

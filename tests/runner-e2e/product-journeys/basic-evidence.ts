@@ -7,8 +7,10 @@ export function questionEvidencePasses(input: {
 }) {
   const { issue, runs } = input;
   const run = runs[0];
-  const provider = run?.runnerProfileJson?.nativeExecutionInput?.provider;
-  return issue.companyId === input.companyId && issue.workMode === "ask" && issue.status === "done"
+  const execution = run?.runnerProfileJson?.nativeExecutionInput;
+  const provider = execution?.provider;
+  return issue.companyId === input.companyId && execution?.task?.workMode === "ask"
+    && issue.workMode === "standard" && issue.status === "done"
     && issue.assigneeAgentId === input.agentId && runs.length === 1
     && run?.companyId === input.companyId && run.agentId === input.agentId && run.issueId === issue.id
     && run.status === "succeeded" && run.runtimeMode === input.runtimeMode

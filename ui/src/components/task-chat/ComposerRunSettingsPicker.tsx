@@ -1,7 +1,7 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowLeft, Check, ChevronDown, Plus, RotateCcw, Search, X, Zap } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, Plus, RotateCcw, Search, UserRound, X, Zap } from "lucide-react";
 import { aiRuntimeConnectionBindingSchema, type Agent, type IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
 import { agentDisplayAdapterType, getAdapterLabel } from "@/adapters/adapter-display-registry";
 import { agentsApi, type AdapterModel } from "@/api/agents";
@@ -9,6 +9,7 @@ import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { queryKeys } from "@/lib/queryKeys";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, nativeTaskModelCatalogOptions } from "@/lib/native-model-catalog";
+import { captureComposerModelCacheOwner, composerModelCacheScope, readCachedComposerModels, writeCachedComposerModels } from "@/lib/composer-model-cache";
 import { cn } from "@/lib/utils";
 import { useMobileEntityPickerViewportStyle } from "@/hooks/useMobileEntityPickerViewportStyle";
 import { confirmTaskEffortModel, getLastComposerEffort, readRecentTaskRunSettings, rememberComposerEffort, rememberTaskRunSettings } from "@/lib/recent-composer-effort";
@@ -48,6 +49,8 @@ interface Props {
   initialView?: "settings" | "agents" | "models";
   initialModelSearch?: string;
   initialAssigneeSearch?: string;
+  compactAvatarOnly?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }
 
 const PICKER_HARNESS_LABEL_OVERRIDES: Record<string, string> = {
@@ -98,6 +101,7 @@ export function ComposerRunSettingsPicker({
   companyId, assigneeValue, currentAssigneeValue, options, agents, overrides,
   settings, rememberTaskSettings = false, onSettingsChange, onAssigneeChange, allowAssigneeChange = true, disabled = false, mobile: mobileProp, triggerRef, modelOptionsOverride, renderAssigneeIdentity,
   initialOpen = false, initialView = "settings", initialModelSearch = "", initialAssigneeSearch = "",
+  compactAvatarOnly = false, onOpenChange: onOpenChangeProp,
 }: Props) {
   const [open, setOpen] = useState(initialOpen);
   const [requestedView, setView] = useState<"settings" | "agents" | "models">(initialView);
@@ -139,26 +143,47 @@ export function ComposerRunSettingsPicker({
     () => preferenceScope && !hasTaskOverrides ? readRecentTaskRunSettings(preferenceScope) : undefined,
     [preferenceScope, hasTaskOverrides, settings],
   );
-  const nativeCatalogScope = JSON.stringify(nativeCatalog ?? null);
-  const requestNativeModels = Boolean(nativeCatalog && open && view !== "agents" && !modelOptionsOverride);
-  const { data: fetchedModels = [], isPending: modelsPending, refetch: refreshModels } = useQuery({
+  const modelCacheScope = agent && modelSupported
+    ? composerModelCacheScope({
+      adapterType: agent.adapterType,
+      environmentId: agent.defaultEnvironmentId ?? null,
+      provider,
+      poolId,
+      nativeCatalog,
+      acpxAgent,
+    })
+    : null;
+  const cachedModels = useMemo(
+    () => (modelCacheScope && !modelOptionsOverride ? readCachedComposerModels(companyId, modelCacheScope) : undefined),
+    [companyId, modelCacheScope, modelOptionsOverride],
+  );
+  const requestModelsOnOpen = Boolean(agent && modelSupported && open && view !== "agents" && !modelOptionsOverride);
+  const requestNativeModels = Boolean(nativeCatalog && requestModelsOnOpen);
+  const { data: fetchedModels = [], isPending: modelsPending, isFetching: modelsFetching, refetch: refreshModels } = useQuery({
     queryKey: agent && modelSupported
       ? [...queryKeys.agents.adapterModels(companyId, agent.adapterType, agent.defaultEnvironmentId ?? null, provider), poolId ?? null, nativeCatalog ?? null, acpxAgent ?? null]
       : ["agents", "composer-models", "none"],
-    queryFn: () => agentsApi.adapterModels(companyId, agent!.adapterType, {
-      environmentId: agent!.defaultEnvironmentId ?? null, provider, poolId, acpxAgent, ...nativeCatalog,
-    }),
+    queryFn: async () => {
+      const ownerAtStart = captureComposerModelCacheOwner();
+      const result = await agentsApi.adapterModels(companyId, agent!.adapterType, {
+        environmentId: agent!.defaultEnvironmentId ?? null, provider, poolId, acpxAgent, ...nativeCatalog,
+      });
+      if (modelCacheScope) writeCachedComposerModels(companyId, modelCacheScope, result, ownerAtStart);
+      return result;
+    },
     ...(nativeCatalog ? ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS : {}),
+    ...(cachedModels ? { initialData: cachedModels, initialDataUpdatedAt: 0 } : {}),
     enabled: Boolean(agent && modelSupported && !modelOptionsOverride && (!nativeCatalog || requestNativeModels)),
   });
   useEffect(() => {
-    if (requestNativeModels) void refreshModels();
-  }, [requestNativeModels, nativeCatalogScope, companyId, agent?.defaultEnvironmentId, refreshModels]);
+    if (requestModelsOnOpen) void refreshModels({ cancelRefetch: false });
+  }, [requestModelsOnOpen, modelCacheScope, companyId, refreshModels]);
   // The server resolves instance-declared models first and otherwise returns the
   // adapter's curated catalog. Do not replace a declared Codex list locally.
   const models: readonly (AdapterModel & { detail?: string })[] = modelOptionsOverride
     ?? fetchedModels;
   const catalogPending = modelsPending && !modelOptionsOverride;
+  const catalogLoading = (modelsPending || modelsFetching) && !modelOptionsOverride;
   const base = assigneeValue === currentAssigneeValue
     ? readComposerRunSettings(overrides, agent?.adapterType)
     : DEFAULT_COMPOSER_RUN_SETTINGS;
@@ -194,11 +219,11 @@ export function ComposerRunSettingsPicker({
       confirmTaskEffortModel(preferenceScope, remembered, model);
     }
     const next = { model: selected.model, effort: restoredEffort, fast: selected.fast };
-    pendingEffort.current = preferenceScope && catalogPending && preferredEffort && !restoredEffort
+    pendingEffort.current = preferenceScope && catalogLoading && preferredEffort && !restoredEffort
       ? { scope: preferenceScope, settings: next }
       : null;
     onSettingsChange(next);
-  }, [settings, modelSupported, hasTaskOverrides, base.effort, rememberedModel, restoredEffort, catalogPending, preferredEffort, preferenceScope, remembered, model, selected.model, selected.fast, onSettingsChange]);
+  }, [settings, modelSupported, hasTaskOverrides, base.effort, rememberedModel, restoredEffort, catalogLoading, preferredEffort, preferenceScope, remembered, model, selected.model, selected.fast, onSettingsChange]);
   const changed = Boolean(selected.model || selected.effort || selected.fast);
   const assigneeOptions = useMemo(() => {
     if (!open || view !== "agents") return [];
@@ -242,15 +267,18 @@ export function ComposerRunSettingsPicker({
     setModelSearch("");
   }, [agentId]);
 
+  const onOpenChange = (next: boolean) => {
+    setOpen(next);
+    onOpenChangeProp?.(next);
+    if (!next) { setView("settings"); setModelSearch(""); setAssigneeSearch(""); }
+  };
   const chooseAssignee = (value: string) => {
     if (value) trackRecentAssigneeSelection(value, companyId);
     if (value !== assigneeValue) {
       onAssigneeChange(value);
       onSettingsChange(null);
     }
-    setOpen(false);
-    setView("settings");
-    setAssigneeSearch("");
+    onOpenChange(false);
   };
   const saveSelection = (next: ComposerRunSettings, effortModel: string, effortPreference = next.effort) => {
     if (preferenceScope) rememberTaskRunSettings(preferenceScope, next.model, effortPreference, effortModel);
@@ -261,7 +289,7 @@ export function ComposerRunSettingsPicker({
     const nextChoices = composerEfforts(agent, effortModel, knownEffortModels);
     const preferred = selected.effort ?? preferredEffort;
     const next = { model: value, effort: preferred && nextChoices.includes(preferred) ? preferred : null, fast: false };
-    if (preferenceScope && catalogPending && preferred && !nextChoices.length) {
+    if (preferenceScope && catalogLoading && preferred && !nextChoices.length) {
       const validatedEffortModel = choices.includes(preferred) ? model : remembered?.effortModel ?? "";
       pendingEffort.current = { scope: preferenceScope, settings: next };
       saveSelection(next, validatedEffortModel, preferred);
@@ -277,19 +305,44 @@ export function ComposerRunSettingsPicker({
   };
   const closeButton = mobile ? <DialogClose asChild><button type="button" aria-label="Close picker" className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-accent"><X className="size-4" /></button></DialogClose> : null;
   const Trigger = mobile ? DialogTrigger : PopoverTrigger;
-  const modelTrigger = <button ref={allowAssigneeChange ? undefined : triggerRef} type="button" disabled={disabled} aria-label="Select model and effort" aria-haspopup="dialog" aria-expanded={open && view !== "agents"} onClick={() => { setView("settings"); if (allowAssigneeChange) setOpen(true); }}
+  const modelTrigger = <button ref={allowAssigneeChange ? undefined : triggerRef} type="button" disabled={disabled} aria-label="Select model and effort" aria-haspopup="dialog" aria-expanded={open && view !== "agents"} onClick={() => { setView("settings"); if (allowAssigneeChange) onOpenChange(true); }}
     className="flex h-8 min-w-0 max-w-full items-center gap-1.5 rounded-full px-2.5 text-muted-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50">
     <span data-testid="task-chat-composer-model-label" className="min-w-0 truncate text-foreground/70">{open ? "Select model" : modelName || "Default"}</span>
     {!open && effort ? <span className="hidden shrink-0 sm:inline">{effortLabel}</span> : null}
     <ChevronDown className="size-3 shrink-0" aria-hidden />
   </button>;
   const AssigneeHeader = allowAssigneeChange ? "button" : "div";
-  const triggers = <div data-testid="task-chat-composer-selection" className="flex min-w-0 max-w-full items-center rounded-full bg-muted text-xs font-medium">
+  const assigneeDisplayLabel = assigneeValue
+    ? options.find((item) => item.id === assigneeValue)?.label ?? agent?.name ?? "Unassigned"
+    : NO_ASSIGNEE_OPTION.label;
+  const compactAvatarTrigger = allowAssigneeChange ? (
+    <Trigger asChild>
+      <button
+        ref={triggerRef}
+        type="button"
+        disabled={disabled}
+        aria-label={`Select assignee (${assigneeDisplayLabel})`}
+        title={assigneeDisplayLabel}
+        data-testid="task-chat-composer-assignee"
+        onClick={() => { setView("agents"); setHighlightedAssignee(0); }}
+        className="flex size-8 shrink-0 items-center justify-center rounded-full hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+      >
+        {renderAssigneeIdentity?.(assigneeValue, agent?.name ?? "Unassigned", "trigger") ?? (
+          <UserRound className="size-4 text-muted-foreground" aria-hidden />
+        )}
+      </button>
+    </Trigger>
+  ) : null;
+  const triggers = compactAvatarOnly ? (
+    <div data-testid="task-chat-composer-selection" className="flex shrink-0 items-center">
+      {compactAvatarTrigger}
+    </div>
+  ) : <div data-testid="task-chat-composer-selection" className="flex min-w-0 max-w-full items-center rounded-full bg-muted text-xs font-medium">
     {allowAssigneeChange ? <Trigger asChild><button ref={triggerRef} type="button" disabled={disabled} aria-label="Select assignee" data-testid="task-chat-composer-assignee"
       onClick={() => { setView("agents"); setHighlightedAssignee(0); }}
       className="flex h-8 min-w-0 max-w-full items-center gap-1.5 rounded-full px-2.5 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50">
       {renderAssigneeIdentity?.(assigneeValue, agent?.name ?? "Unassigned", "trigger")}
-      <span data-testid="task-chat-composer-assignee-label" className="min-w-0 truncate">{assigneeValue ? options.find((item) => item.id === assigneeValue)?.label ?? "Unassigned" : NO_ASSIGNEE_OPTION.label}</span>
+      <span data-testid="task-chat-composer-assignee-label" className="min-w-0 truncate">{assigneeDisplayLabel}</span>
       {!modelSupported ? <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden /> : null}
     </button></Trigger> : null}
     {modelSupported ? <>
@@ -350,7 +403,6 @@ export function ComposerRunSettingsPicker({
     <p className="px-2.5 pb-1 pt-2 text-xs text-muted-foreground">{provider === "openrouter" ? "Custom IDs: openrouter/provider/model. Provider access is checked when the run starts." : "Custom model IDs can be pasted here. Provider access is checked when the run starts."}</p>
   </div>;
 
-  const onOpenChange = (next: boolean) => { setOpen(next); if (!next) { setView("settings"); setModelSearch(""); setAssigneeSearch(""); } };
   // The desktop portal needs its own scroll lock inside the new-task dialog.
   return mobile ? <Dialog open={open} onOpenChange={onOpenChange}>{triggers}<DialogContent aria-describedby={undefined} showCloseButton={false} style={mobileViewportStyle} className="composer-mobile-dialog gap-0 overflow-hidden p-0" data-testid="composer-mobile-dialog"><DialogTitle className="sr-only">{view === "agents" ? "Select assignee" : modelSupported ? "Select model and effort" : "Agent run settings"}</DialogTitle><AnimatedBody>{body}</AnimatedBody></DialogContent></Dialog>
     : <Popover modal open={open} onOpenChange={onOpenChange}><PopoverAnchor asChild>{triggers}</PopoverAnchor><PopoverContent side="top" align="end" sideOffset={8} className="w-80 max-w-full p-0 shadow-sm" data-testid="composer-model-popover"><AnimatedBody>{body}</AnimatedBody></PopoverContent></Popover>;

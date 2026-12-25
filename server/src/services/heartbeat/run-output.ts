@@ -5,11 +5,11 @@ import { PgDialect } from "drizzle-orm/pg-core";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { AdapterInvocationMeta, AdapterRuntimeEvent } from "../../adapters/index.js";
 import { redactCurrentUserText, type CurrentUserRedactionOptions } from "../../log-redaction.js";
-import type { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
+import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { touchHeartbeatRunRuntimeStatus } from "../heartbeat-run-runtime-status.js";
 import { publishLiveEvent } from "../live-events.js";
 import { isRunLogStoreType, type RunLogHandle, type RunLogStore } from "../run-log-store.js";
-import { appendExcerpt, canonicalNativeRunLogRedactionForms, compactRunLogChunk, redactCanonicalNativeRunLogChunk } from "./run-log.js";
+import { appendExcerpt, canonicalNativeRunLogVerificationForms, compactRunLogChunk, redactCanonicalNativeRunLogChunk } from "./run-log.js";
 import { createNativeRunLogExporter, nativeRunLogPrefixCursor } from "../native-runtime/native-run-log-export.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import {
@@ -37,6 +37,7 @@ export interface HeartbeatRunOutputInput {
   getCurrentUserRedactionOptions: () => Promise<CurrentUserRedactionOptions>;
   assertWriterAuthority?: () => Promise<void>;
   runtimeLogSecretValues?: readonly string[];
+  retainedOutputSecretValues?: () => Promise<readonly string[]>;
   deferNativeLogRecovery?: boolean;
   signal?: AbortSignal;
 }
@@ -225,6 +226,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         payload: { reason: "object_log_persistence_failed" },
       }).catch(() => undefined);
     };
+    let redactRetainedOutputSecrets: (<T>(value: T) => T) | undefined;
     const appendIdentityRedactedLog = async (
       stream: "stdout" | "stderr",
       chunk: string,
@@ -234,7 +236,8 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       const sourceCursor = source?.sourceCursor;
       const sanitizedChunk = source?.kind === "canonical_native"
         ? redactCanonicalNativeRunLogChunk(chunk, {
-            redactIdentity: identityRedactor.redact,
+            redactIdentity: (value) => identityRedactor.redact(
+              redactRetainedOutputSecrets ? redactRetainedOutputSecrets(value) : value),
             currentUser: currentUserRedactionOptions,
           })
         : compactRunLogChunk(redactCurrentUserText(chunk, currentUserRedactionOptions));
@@ -333,12 +336,16 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         for (const value of new Set(input.runtimeLogSecretValues))
           await registry.register(run.companyId, runId, value);
       }
+      const retainedSecrets = await input.retainedOutputSecretValues?.() ?? [];
+      const retained = retainedSecrets.length ? createAgentIdentityRedactor(undefined, retainedSecrets) : null;
+      redactRetainedOutputSecrets = retained?.redact;
       const afterCursor = await nativeRunLogPrefixCursor({
         db, companyId: run.companyId, runId, store: runLogStore, handle: handle!,
         // Verify the two supported historical username-masking settings. Keep
         // the full private-data projection here; compaction is proved separately.
-        redactChunks: (chunk) => canonicalNativeRunLogRedactionForms(chunk, {
+        redactChunks: (chunk) => canonicalNativeRunLogVerificationForms(chunk, {
           redactIdentity: identityRedactor.redact, currentUser: currentUserRedactionOptions,
+          redactRetainedOutputSecrets: retained?.redact,
         }),
       });
       return createNativeRunLogExporter({

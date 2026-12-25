@@ -1,7 +1,9 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { createRemoteAttachmentStager } from "./remote-attachment-staging.js";
@@ -91,6 +93,27 @@ describe.skipIf(process.platform !== "linux")("remote attachment Linux workspace
     expect(await readFile(join(root, first.workspaceRelativePath))).toEqual(Buffer.alloc(0));
     expect(await readFile(join(root, second.workspaceRelativePath), "utf8")).toBe("second turn");
     await second.cleanup();
+  });
+
+  it("streams video attachments larger than 10 MB in bounded chunks and clears them after the turn", async () => {
+    const stager = createRemoteAttachmentStager(root, { execute });
+    const elevenMb = 11 * 1024 * 1024;
+    const video = Buffer.alloc(elevenMb, 0x42);
+    video[0] = 0x01;
+    video[elevenMb - 1] = 0xfe;
+    const sha256 = createHash("sha256").update(video).digest("hex");
+    const staged = await stager.stageStream!({
+      stream: Readable.from([video.subarray(0, 5 * 1024 * 1024), video.subarray(5 * 1024 * 1024)]),
+      byteSize: elevenMb,
+      sha256,
+      contentType: "video/quicktime",
+    });
+    expect(staged.workspaceRelativePath).toMatch(/^\.paperclip-inbound\/remote-[0-9a-f-]+\/content\.mov$/);
+    const written = await readFile(join(root, staged.workspaceRelativePath));
+    expect(written.length).toBe(elevenMb);
+    expect(createHash("sha256").update(written).digest("hex")).toBe(sha256);
+    await staged.cleanup();
+    expect(await readFile(join(root, staged.workspaceRelativePath))).toEqual(Buffer.alloc(0));
   });
 
   it("refuses a symlinked inbound directory without touching its target", async () => {

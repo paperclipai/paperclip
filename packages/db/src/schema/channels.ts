@@ -13,6 +13,7 @@ import {
 import { agents } from "./agents.js";
 import { companies } from "./companies.js";
 import { projects } from "./projects.js";
+import { teams } from "./teams.js";
 
 export const channels = pgTable(
   "channels",
@@ -27,6 +28,9 @@ export const channels = pgTable(
       .$type<ChannelVisibility>()
       .notNull()
       .default("open"),
+    ownerTeamId: uuid("owner_team_id").references(() => teams.id, {
+      onDelete: "set null",
+    }),
     defaultProjectId: uuid("default_project_id").references(() => projects.id, {
       onDelete: "set null",
     }),
@@ -67,6 +71,9 @@ export const channels = pgTable(
       table.companyId,
       table.lastActivityAt,
     ),
+    companyOwnerTeamIdx: index("channels_company_owner_team_idx")
+      .on(table.companyId, table.ownerTeamId)
+      .concurrently(),
   }),
 );
 
@@ -89,7 +96,7 @@ export const channelAccessMembers = pgTable(
   (table) => ({
     subjectTypeCheck: check(
       "channel_access_members_subject_type_check",
-      sql`${table.subjectType} in ('user', 'agent')`,
+      sql`${table.subjectType} in ('user', 'agent', 'team')`,
     ),
     channelSubjectUq: uniqueIndex("channel_access_members_channel_subject_uq").on(
       table.channelId,

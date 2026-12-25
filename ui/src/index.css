@@ -631,11 +631,8 @@
   --tc-status-notice-warning-border: color-mix(in oklch, var(--status-task-todo) 40%, transparent);
   --tc-status-notice-warning-bg: color-mix(in oklch, var(--status-task-todo) 8%, transparent);
 
-  /* Agent-comment comparison fill used by TaskChatLab. The chosen production
-     treatment sits directly on the page surface; this token keeps the darker
-     card available as an explicit lab alternative. */
+  /* Agent-comment surface fill used by task-chat description bubbles. */
   --bubble-agent: oklch(0.97 0 0);
-  --bubble-agent-card-padding-inline: 0.875rem;
 
   /* Redesigned thread viewport bound: lets the thread own its scroll (auto-
      follow + pinned composer) inside the page flow. The issue header lives
@@ -1299,7 +1296,7 @@ html[data-fixed-task-viewport] #root {
 }
 
 .paperclip-app-shell[data-mobile="true"][data-layout-chat] #main-content {
-  padding-bottom: var(--tc-composer-visible-nav-offset);
+  padding-bottom: 0;
 }
 
 .paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] #main-content {
@@ -1311,35 +1308,49 @@ html[data-fixed-task-viewport] #root {
   bottom: 0;
 }
 
-.paperclip-app-shell[data-mobile="true"][data-keyboard-open="true"][data-layout-chat] #main-content {
-  padding-bottom: 0;
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"])[data-layout-chat] .task-chat-loading-shell {
+  padding-bottom: var(--tc-composer-visible-nav-offset);
 }
 
-/* Reading away from the latest message tucks the composer away with
-   the auto-hiding bottom nav so the thread takes the full height; heading back
-   toward the latest message brings both back. The shell clips the dock as it
-   slides below the main column. Typing (keyboard open) never collapses it. */
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"])[data-layout-chat] #main-content {
-  transition: padding-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
+/* Mobile task chat keeps the scroller full-height with invariant bottom
+   padding so showing or hiding the composer and bottom nav never resizes the
+   main pane or jumps the reading position. Both bars move on the compositor
+   via transform. Typing (keyboard open) keeps the composer in normal flex flow
+   above the keyboard. */
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-thread"] {
+  position: relative;
 }
 
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-composer-dock"] {
+  position: absolute;
+  inset-inline: 0;
+  bottom: calc(var(--mobile-nav-height) + var(--sz-safe-bottom));
+  z-index: 20;
+  padding-bottom: calc(var(--spacing) * 2.5);
+  transform: translateY(0);
+  will-change: transform;
   transition:
-    margin-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo)),
+    transform var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo)),
     visibility 0s;
 }
 
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"])[data-layout-chat] #main-content[data-mobile-nav="hidden"] {
-  padding-bottom: 0;
-}
-
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-composer-dock"] {
-  margin-bottom: calc(-1 * var(--task-composer-dock-height, 0px));
+  transform: translateY(calc(100% + var(--mobile-nav-height) + var(--sz-safe-bottom)));
   visibility: hidden;
   pointer-events: none;
   transition:
-    margin-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit)) var(--mobile-nav-motion-ease, var(--motion-ease-standard)),
+    transform var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit)) var(--mobile-nav-motion-ease, var(--motion-ease-standard)),
     visibility 0s linear var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit));
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-scroller"] > .paperclip-mobile-thread,
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-task-chat-empty-scroller] {
+  padding-bottom: calc(var(--task-composer-dock-height, 0px) + var(--mobile-nav-height) + var(--sz-safe-bottom) + var(--spacing) * 3);
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-scroller"] ~ button {
+  bottom: calc(var(--task-composer-dock-height, 0px) + var(--mobile-nav-height) + var(--sz-safe-bottom) + var(--spacing) * 3);
+  transition: bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
 }
 
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-scroller"] ~ button {
@@ -1396,18 +1407,22 @@ html[data-fixed-task-viewport] #root {
   bottom: calc(var(--task-composer-dock-height, 0px) + var(--spacing) * 3);
 }
 
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"])[data-layout-scrub] #main-content[data-mobile-nav="hidden"] {
-  padding-bottom: var(--tc-composer-visible-nav-offset);
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] [data-testid="task-chat-scroller"] > .paperclip-mobile-thread {
+  padding-bottom: calc(var(--task-takeover-resting-dock-height, var(--task-composer-dock-height, 0px)) + var(--mobile-nav-height) + var(--sz-safe-bottom) + var(--tc-takeover-thread-gap, calc(var(--spacing) * 4)));
 }
 
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] > [data-testid="task-chat-composer-dock"] {
-  margin-bottom: 0;
+  transform: translateY(0);
   visibility: visible;
   pointer-events: none;
 }
 
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] > [data-testid="task-chat-composer-dock"] > * {
   pointer-events: auto;
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] [data-testid="task-chat-scroller"] ~ button {
+  bottom: calc(var(--task-composer-dock-height, 0px) + var(--mobile-nav-height) + var(--sz-safe-bottom) + var(--spacing) * 3);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1903,42 +1918,6 @@ html[data-fixed-task-viewport] #root {
 .tc-cursor { animation: tc-cursor-blink var(--motion-streaming-cursor-blink) step-end infinite; }
 .tc-enter-plan-entry { animation: tc-fade-rise var(--motion-plan-check) var(--motion-ease-out-expo) both; }
 
-/* ────────────────────────────────────────────────────────────────────────
-   Agent-bubble treatment explorations (PAP-501). Scoped to the TaskChatLab
-   stage via [data-bubble-variant]; the live thread never sets that attribute,
-   so these overrides remain lab-only comparisons. Feedback: the former
-   dark-mode agent card (oklch 0.24) read too light against the near-black page
-   for the bulk of the text. The production treatment now sits directly on
-   the page background; the card alternatives remain available for comparison.
-   ──────────────────────────────────────────────────────────────────────── */
-
-/* Former production treatment, retained as a direct before/after comparison
-   for the darker default. */
-[data-bubble-variant="former"] { --bubble-agent: oklch(0.955 0 0); }
-.dark [data-bubble-variant="former"] { --bubble-agent: oklch(0.24 0 0); }
-
-/* B · Hairline flush — near-page fill + a 1px hairline for gentle definition
-   without any brightness lift. */
-[data-bubble-variant="hairline"] { --bubble-agent: var(--background); }
-[data-bubble-variant="hairline"] [data-testid="task-chat-agent-bubble"] {
-  border: 1px solid var(--border);
-}
-.dark [data-bubble-variant="hairline"] { --bubble-agent: oklch(0.17 0 0); }
-.dark [data-bubble-variant="hairline"] [data-testid="task-chat-agent-bubble"] {
-  border-color: oklch(1 0 0 / 8%);
-}
-
-/* Card variants restore the shared card geometry that production no longer
-   applies to agent prose. */
-[data-bubble-variant="former"] [data-testid="task-chat-agent-bubble"],
-[data-bubble-variant="darker"] [data-testid="task-chat-agent-bubble"],
-[data-bubble-variant="hairline"] [data-testid="task-chat-agent-bubble"] {
-  background: var(--bubble-agent);
-  border-radius: var(--radius-2xl);
-  padding-left: var(--bubble-agent-card-padding-inline);
-  padding-right: var(--bubble-agent-card-padding-inline);
-  max-width: var(--pct-85);
-}
 /* Live-line viewport (PAP-361): exactly one line-height tall, clipping the
    wrapped interstitial block. On wrap, the inner block translates up whole
    line-heights (set inline as translateY(-(n−1)·1lh)) so the completed line
@@ -2701,6 +2680,35 @@ html[data-fixed-task-viewport] #root {
   white-space: normal;
 }
 
+.paperclip-task-chat-composer[data-composer-compact="true"] .paperclip-mdxeditor .mdxeditor-root-contenteditable {
+  height: 2rem;
+  min-height: 2rem;
+  line-height: 2rem;
+}
+
+.paperclip-task-chat-composer[data-composer-compact="true"] .paperclip-mdxeditor [class*="_placeholder_"] {
+  display: flex;
+  align-items: center;
+  top: 0;
+  height: 2rem;
+  min-height: 2rem;
+  padding-top: 0;
+  padding-bottom: 0;
+  line-height: 1.25;
+  transform: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.paperclip-task-chat-composer[data-composer-compact="true"] .paperclip-mdxeditor [class*="_placeholder_"] > p {
+  margin: 0;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .paperclip-mdxeditor-content {
   font-size: inherit;
   line-height: inherit;
@@ -3394,17 +3402,23 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
 }
 
 /* Inline issue references in markdown: no pill chrome, just a status icon
-   beside the link label — keeps the pair from splitting across lines. */
+   beside the link label. Allow long labels to wrap inside narrow mobile and
+   task containers while the leading icon stays attached to the first token. */
 .paperclip-markdown-issue-ref {
   display: inline;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* External object URL decorations follow the same pattern: the host renders
-   the icon prefix, the link text is left untouched (Postel's Law). */
+   the icon prefix, the link text is left untouched (Postel's Law) and wraps
+   naturally inside narrow containers. */
 .paperclip-markdown-external-ref {
   display: inline;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* Optional link enrichment uses the same semantic status vocabulary in each theme. */
@@ -4046,8 +4060,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --sz-calc-37: min(100%,22rem); /* Extracted from ui/src/pages/IssueDetail.tsx (w-[min(100%,22rem)]). */
   --sz-85dvh: 85dvh; /* Extracted from ui/src/pages/IssueDetail.tsx (max-h-[85dvh]). */
   --sz-calc-38: calc(100dvh - 9rem); /* Extracted from ui/src/pages/OrgChart.tsx (h-[calc(100dvh-9rem)]). */
-  --sz-720px: 720px; /* Extracted from ui/src/pages/RunTranscriptUxLab.tsx (max-h-[720px]). */
-  --sz-460px: 460px; /* Extracted from ui/src/pages/RunTranscriptUxLab.tsx (max-h-[460px]). */
   --sz-960px: 960px; /* Extracted from ui/src/pages/Search.tsx (max-w-[960px]). */
   --sz-70px: 70px; /* Extracted from ui/src/pages/Secrets.tsx (min-h-[70px]). */
   --sz-calc-41: min(520px,calc(100vw - 2rem)); /* Extracted from ui/src/pages/Secrets.tsx (w-[min(520px,calc(100vw-2rem))]). */
@@ -4060,7 +4072,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --rad-14: 14px; /* Extracted from ui/src/pages/CompanySettings.tsx (rounded-[14px]). */
   --rad-28: 28px; /* Extracted from ui/src/pages/InviteUxLab.tsx (rounded-[28px]). */
   --rad-24: 24px; /* Extracted from ui/src/pages/InviteUxLab.tsx (rounded-[24px]). */
-  --rad-32: 32px; /* Extracted from ui/src/pages/InviteUxLab.tsx (rounded-[32px]). */
   --pct-90: 90%; /* Extracted from ui/src/components/DocumentDiffModal.tsx (max-w-[90%]). */
   --pct-80: 80%; /* TaskChatThread composer width (PAP-498 follow-up). */
   --pct-50: 50%; /* Extracted from ui/src/components/ImageGalleryModal.tsx (max-w-[50%]). */
@@ -4260,9 +4271,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
    * allow ui/src/components/ui/alert-dialog.tsx — same tw-animate-css dead-class situation as dialog.tsx (zoom-out-[0.97], zoom-in-[0.97])
    * allow ui/src/components/ProjectWorkspaceSummaryCard.tsx — min-[420px]: is a Tailwind arbitrary BREAKPOINT variant (responsive container-query-style prefix), not a value applied to a property; the variant position cannot reference a CSS custom property, so it cannot be tokenized without changing Tailwind's own variant syntax
    * allow ui/src/components/FileTree.tsx — max-[480px]: arbitrary breakpoint variant (x2), same reasoning as min-[420px] above
-   * allow ui/src/pages/RunTranscriptUxLab.tsx — first-party intentional one-off decoration (demo/UX-lab page): hero/card gradients + shadows reverted from singleton tokens per DECISION-SHEET.md B1 user ruling
-   * allow ui/src/pages/IssueChatUxLab.tsx — first-party intentional one-off decoration (demo/UX-lab page): hero/card gradients + shadows reverted from singleton tokens per DECISION-SHEET.md B1 user ruling
-   * allow ui/src/pages/SystemNoticeUxLab.tsx — first-party intentional one-off decoration (demo/UX-lab page): hero/card gradients + shadows reverted from singleton tokens per DECISION-SHEET.md B1 user ruling
 
    Test-fixture hex-literal policy (Batch 4, resolving TOKEN-AUDIT.md section
    8 item 10 "Needs human decision" for these specific sites): the following
@@ -5767,6 +5775,61 @@ html[data-design-proposal] .design-navigation-group-label {
 .design-sidebar-recent-content { display: flex; flex-shrink: 0; flex-direction: column; gap: var(--design-sidebar-item-gap); }
 .design-sidebar-recent-list:focus-visible { outline: var(--design-page-focus-width) solid var(--ring); outline-offset: calc(-1 * var(--design-page-focus-width)); }
 .design-sidebar-recent-list .design-sidebar-item { flex-shrink: 0; }
+.coordinator-sidebar .design-sidebar-navigation { gap: 0; padding-inline: 0; }
+.coordinator-sidebar .design-sidebar-fixed-primary {
+  padding-inline: var(--design-sidebar-inset);
+  padding-block-end: calc(var(--spacing) * 1.5);
+}
+.coordinator-sidebar .design-sidebar-scroll-frame {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex: 1;
+  min-height: var(--design-sidebar-item-height);
+  min-width: 0;
+}
+.design-sidebar-scroll-viewport {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: var(--task-list-edge-fade-width);
+}
+.design-sidebar-scroll-viewport:focus-visible {
+  outline: var(--design-page-focus-width) solid var(--ring);
+  outline-offset: calc(-1 * var(--design-page-focus-width));
+}
+.design-sidebar-scroll-content {
+  display: flex;
+  flex-direction: column;
+  gap: var(--design-page-toolbar-gap);
+  min-width: 0;
+  padding-inline: var(--design-sidebar-inset);
+}
+.coordinator-sidebar .design-sidebar-recents { flex: none; }
+.design-sidebar-scroll-frame::before,
+.design-sidebar-scroll-frame::after {
+  position: absolute;
+  inset-inline: 0;
+  z-index: var(--z-20);
+  pointer-events: none;
+}
+.design-sidebar-scroll-frame[data-overflow-top="true"]::before {
+  content: "";
+  inset-block-start: 0;
+  height: var(--task-list-edge-fade-width);
+  border-block-start: var(--task-row-rule-width) solid var(--border);
+  background: linear-gradient(to bottom, var(--design-sidebar-surface), transparent);
+}
+.design-sidebar-scroll-frame[data-overflow-bottom="true"]::after {
+  content: "";
+  inset-block-end: 0;
+  height: var(--task-list-edge-fade-width);
+  background: linear-gradient(to top, var(--design-sidebar-surface), transparent);
+}
+
 .design-sidebar-account { flex-shrink: 0; }
 .design-sidebar-account [aria-label="Open account menu"] { font-size: var(--design-sidebar-label-size); line-height: var(--design-sidebar-label-leading); color: var(--foreground); }
 .design-sidebar-account [data-slot="avatar-fallback"] { background: var(--muted-highlight); color: var(--muted-foreground); }

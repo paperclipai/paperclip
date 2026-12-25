@@ -43,7 +43,7 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
-async function openSourceEditor() {
+async function renderPromptsTab() {
   const bundle = makeBundle("AGENTS.md", ["AGENTS.md", "docs/notes.md"]);
   instructionsBundleMock.mockResolvedValue(bundle);
   instructionsFileMock.mockImplementation(async (_id: string, filePath: string) =>
@@ -73,7 +73,10 @@ async function openSourceEditor() {
       </QueryClientProvider>,
     );
   });
+}
 
+async function openSourceEditor() {
+  await renderPromptsTab();
   await waitForCondition(() => {
     expect(container!.querySelector('button[aria-label="Edit source for AGENTS.md"]')).toBeTruthy();
   });
@@ -94,6 +97,31 @@ function typeEachCharacter(editor: HTMLTextAreaElement, from: string, to: string
   }
 }
 
+async function openMarkdownEditor() {
+  await renderPromptsTab();
+  await waitForCondition(() => {
+    expect(container!.querySelector('[aria-label="Edit AGENTS.md contents"]')).toBeTruthy();
+  });
+  await act(async () => {
+    container!.querySelector<HTMLElement>('[aria-label="Edit AGENTS.md contents"]')!.click();
+  });
+  await waitForCondition(() => {
+    expect(container!.querySelector('textarea[aria-label="Mock markdown editor"]')).toBeTruthy();
+  });
+  return container!.querySelector<HTMLTextAreaElement>('textarea[aria-label="Mock markdown editor"]')!;
+}
+
+function captureWindowErrors() {
+  globalWithAct.IS_REACT_ACT_ENVIRONMENT = false;
+  const reported: unknown[] = [];
+  onWindowError = (event: ErrorEvent) => {
+    reported.push(event.error);
+    event.preventDefault();
+  };
+  window.addEventListener("error", onWindowError);
+  return reported;
+}
+
 function docsFolderRow() {
   return container!.querySelector<HTMLElement>('[data-file-tree-path="docs"]');
 }
@@ -102,13 +130,7 @@ describe("PromptsTab source editor typing", () => {
   it("accepts a long burst of keystrokes without exceeding React's update depth", async () => {
     const editor = await openSourceEditor();
 
-    globalWithAct.IS_REACT_ACT_ENVIRONMENT = false;
-    const reported: unknown[] = [];
-    onWindowError = (event: ErrorEvent) => {
-      reported.push(event.error);
-      event.preventDefault();
-    };
-    window.addEventListener("error", onWindowError);
+    const reported = captureWindowErrors();
     const typed = "# Agents\n".padEnd(120, "x");
     typeEachCharacter(editor, "# Agents\n", typed);
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -129,4 +151,21 @@ describe("PromptsTab source editor typing", () => {
     expect(editor.value).toBe("# Agents\nmore");
     expect(docsFolderRow()?.getAttribute("aria-expanded")).toBe("false");
   });
+});
+
+describe("PromptsTab markdown editor typing", () => {
+  it("accepts a long burst of markdown editor changes without exceeding React's update depth", async () => {
+    const editor = await openMarkdownEditor();
+    await act(async () => {
+      editor.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true }));
+    });
+
+    const reported = captureWindowErrors();
+    const typed = "# Agents\n".padEnd(120, "x");
+    typeEachCharacter(editor, "# Agents\n", typed);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(reported.map(String)).toEqual([]);
+    expect(container!.querySelector<HTMLTextAreaElement>('textarea[aria-label="Mock markdown editor"]')?.value).toBe(typed);
+  }, 20_000);
 });

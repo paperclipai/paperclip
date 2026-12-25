@@ -1,6 +1,5 @@
-import { eq } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { issues } from "@paperclipai/db";
 import { adapterSupportsRemoteManagedEnvironments } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import type { TrustPresetResolution } from "./trust-preset-resolver.js";
@@ -17,29 +16,80 @@ export function isLowTrustRuntimeManagementAllowed(resolution: TrustPresetResolu
 }
 
 async function issueIdIsDescendantOf(db: Db, issueId: string, rootIssueId: string, companyId: string) {
-  let cursor: string | null = issueId;
-  // Keep the runtime preflight aligned with authorization while bounding DB work.
-  for (let depth = 0; cursor && depth < LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH; depth += 1) {
-    if (cursor === rootIssueId) return true;
-    const row: { id: string; companyId: string; parentId: string | null } | null = await db
-      .select({ id: issues.id, companyId: issues.companyId, parentId: issues.parentId })
-      .from(issues)
-      .where(eq(issues.id, cursor))
-      .then((rows) => rows[0] ?? null);
-    if (!row || row.companyId !== companyId) return false;
-    cursor = row.parentId;
-  }
-  return false;
+  if (issueId === rootIssueId) return true;
+  // One bounded query keeps this aligned with authorization's ancestry check
+  // and avoids per-parent round trips while a caller holds the task lock.
+  const rows = await db.execute(sql`
+    WITH RECURSIVE ancestors(id, parent_id, depth) AS (
+      SELECT id, parent_id, 0
+      FROM issues
+      WHERE company_id = ${companyId}
+        AND id = ${issueId}
+      UNION ALL
+      SELECT parent.id, parent.parent_id, ancestors.depth + 1
+      FROM issues parent
+      JOIN ancestors ON parent.id = ancestors.parent_id
+      WHERE parent.company_id = ${companyId}
+        AND ancestors.depth < ${LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH - 1}
+    )
+    SELECT EXISTS(SELECT 1 FROM ancestors WHERE id = ${rootIssueId}) AS is_descendant
+  `);
+  const first = Array.isArray(rows) ? rows[0] : null;
+  return Boolean(first && typeof first === "object" && (first as Record<string, unknown>).is_descendant === true);
 }
 
-async function workspaceIssueWithinLowTrustBoundary(input: {
+async function issueIdIsPrivateDescendantOfAny(
+  db: Db,
+  issueId: string,
+  ancestorIds: readonly string[],
+  companyId: string,
+) {
+  const uniqueAncestorIds = [...new Set(ancestorIds.filter((id) => id && id !== issueId))];
+  if (uniqueAncestorIds.length === 0) return false;
+  const rows = await db.execute(sql`
+    WITH RECURSIVE ancestors(id, parent_id, privacy_parent_issue_id, depth) AS (
+      SELECT id, parent_id, privacy_parent_issue_id, 0
+      FROM issues
+      WHERE company_id = ${companyId}
+        AND id = ${issueId}
+        AND (visibility = 'private' OR privacy_root_issue_id IS NOT NULL)
+      UNION ALL
+      SELECT parent.id, parent.parent_id, parent.privacy_parent_issue_id, ancestors.depth + 1
+      FROM issues parent
+      JOIN ancestors
+        ON parent.id = COALESCE(ancestors.privacy_parent_issue_id, ancestors.parent_id)
+      WHERE parent.company_id = ${companyId}
+        AND (parent.visibility = 'private' OR parent.privacy_root_issue_id IS NOT NULL)
+        AND ancestors.depth < ${LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH - 1}
+    )
+    SELECT EXISTS(
+      SELECT 1 FROM ancestors
+      WHERE id = ANY(${sql.param(uniqueAncestorIds)}::uuid[])
+    ) AS is_descendant
+  `);
+  const first = Array.isArray(rows) ? rows[0] : null;
+  return Boolean(first && typeof first === "object" && (first as Record<string, unknown>).is_descendant === true);
+}
+
+/** Whether the boundary itself covers the task, without any human-directed exception. */
+export async function issueWithinResolvedLowTrustBoundary(input: {
   db?: Db;
   boundary: Extract<TrustPresetResolution, { kind: "low_trust_review" }>["boundary"];
   issue: { companyId: string; id?: string | null; projectId?: string | null };
 }) {
   if (isIssueWithinLowTrustBoundary(input.boundary, input.issue)) return true;
-  if (!input.db || !input.issue.id || !input.boundary.rootIssueId) return false;
-  return issueIdIsDescendantOf(input.db, input.issue.id, input.boundary.rootIssueId, input.boundary.companyId);
+  if (!input.db || !input.issue.id) return false;
+  if (input.boundary.rootIssueId) {
+    if (await issueIdIsDescendantOf(input.db, input.issue.id, input.boundary.rootIssueId, input.boundary.companyId)) {
+      return true;
+    }
+  }
+  if (input.boundary.issueIds?.length) {
+    if (await issueIdIsPrivateDescendantOfAny(input.db, input.issue.id, input.boundary.issueIds, input.boundary.companyId)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function isLowTrustIsolatedEnvironmentDriver(
@@ -105,7 +155,7 @@ export async function assertLowTrustWorkspaceIsolation(input: {
     !input.issue ||
     !(input.resolution.humanDirectedIssueId && input.issue.companyId === input.resolution.boundary.companyId &&
       input.issue.id === input.resolution.humanDirectedIssueId) &&
-    !(await workspaceIssueWithinLowTrustBoundary({
+    !(await issueWithinResolvedLowTrustBoundary({
       db: input.db,
       boundary: input.resolution.boundary,
       issue: input.issue,

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -84,6 +85,8 @@ test("qualification persists sample identity before dispatch and retries a lost 
     const third = await run("check"); assert.equal(third.code, 0, third.stderr);
     const creates = requests.filter(item => item.method === "POST" && item.path.endsWith("/issues"));
     assert.equal(creates.length, 2); assert.equal(creates[0].body.idempotencyKey, creates[1].body.idempotencyKey);
+    assert.match(creates[0].body.description, /MUSE-0-[a-f0-9]{12}/);
+    assert.equal(creates[0].body.description, creates[1].body.description);
     const state = JSON.parse(await readFile(statePath, "utf8")); assert.equal(state.samples[0].issueId, issueId);
   });
 });
@@ -104,7 +107,7 @@ async function seedFailedSample(context) {
   const state = JSON.parse(await readFile(context.statePath, "utf8"));
   const queued = Date.parse(state.startedAt) + 1000;
   const assignment = { id: assignmentId, issueId, runId, status: "fenced", offeredAt: new Date(queued + 1000).toISOString(),
-    claimedAt: null, nativeAcceptedAt: null, acceptedResultAt: null, finalizedAt: null };
+    claimedAt: null, nativeAcceptedAt: null, acceptedResultAt: null, finalizedAt: null, interventionObserved: false };
   const run = { id: runId, companyId, agentId, nativeIssueId: issueId, status: "failed", runtimeMode: "native",
     finishedAt: new Date(queued + 600_000).toISOString(), errorCode: "native_provider_terminal_failed" };
   state.samples.push({ slot: 0, issueId, queuedAt: new Date(queued).toISOString(), unattended: true, attempts: 1 });
@@ -112,6 +115,47 @@ async function seedFailedSample(context) {
   context.issues.set("muse-qualification:" + state.qualificationId + ":0", { id: issueId, createdAt: state.samples[0].queuedAt });
   await writeFile(context.statePath, JSON.stringify(state), { mode: 0o600 });
   return { state, assignment, run };
+}
+test("server assignments absent from retained samples reject the report", async () => {
+  await fixture(async context => {
+    assert.equal((await context.run("start")).code, 0);
+    const state = JSON.parse(await readFile(context.statePath, "utf8"));
+    state.samples = Array.from({ length: 20 }, (_, slot) => ({ slot, issueId: `40000000-0000-4000-8000-${String(slot + 1).padStart(12, "0")}`,
+      assignmentId: `50000000-0000-4000-8000-${String(slot + 1).padStart(12, "0")}`, runId: `60000000-0000-4000-8000-${String(slot + 1).padStart(12, "0")}`,
+      queuedAt: new Date(Date.parse(state.startedAt) + slot * HOUR).toISOString(), unattended: true, attempts: 1 }));
+    await writeFile(context.statePath, JSON.stringify(state), { mode: 0o600 });
+    context.model.assignments = Array.from({ length: 21 }, (_, slot) => ({ id: `50000000-0000-4000-8000-${String(slot + 1).padStart(12, "0")}`,
+      issueId: `40000000-0000-4000-8000-${String(slot + 1).padStart(12, "0")}`, runId: `60000000-0000-4000-8000-${String(slot + 1).padStart(12, "0")}`,
+      status: "fenced", offeredAt: new Date(Date.parse(state.startedAt) + slot * HOUR + 1000).toISOString(), interventionObserved: false }));
+    const report = JSON.parse((await context.run("report")).stdout);
+    assert.ok(report.reasons.includes("server_assignment_set_mismatch"));
+  });
+});
+test("an unrelated server assignment rejects the report without discarding cleanup evidence", async () => {
+  await fixture(async context => {
+    assert.equal((await context.run("start")).code, 0);
+    const state = JSON.parse(await readFile(context.statePath, "utf8"));
+    state.samples.push({ slot: 0, issueId, assignmentId, runId, queuedAt: state.startedAt, unattended: true, attempts: 1 });
+    await writeFile(context.statePath, JSON.stringify(state), { mode: 0o600 });
+    context.model.assignments = [{ id: "50000000-0000-4000-8000-000000000009", issueId: "40000000-0000-4000-8000-000000000009",
+      runId: "60000000-0000-4000-8000-000000000009", status: "fenced", offeredAt: state.startedAt, interventionObserved: false }];
+    context.model.connection.binding.cleanup = { detectorRemovalRequested: true, detectorRemoved: true };
+    const report = JSON.parse((await context.run("report")).stdout);
+    assert.ok(report.reasons.includes("server_assignment_set_mismatch"));
+    assert.equal(report.detectorRemovalRequested, true);
+    assert.equal(report.detectorRemovalReported, true);
+  });
+});
+for (const interventionObserved of [true, undefined]) {
+  test(`an assignment with intervention evidence ${interventionObserved === undefined ? "missing" : "observed"} rejects qualification`, async () => {
+    await fixture(async context => {
+      await seedFailedSample(context);
+      if (interventionObserved === undefined) delete context.model.assignments[0].interventionObserved;
+      else context.model.assignments[0].interventionObserved = interventionObserved;
+      const report = JSON.parse((await context.run("report")).stdout);
+      assert.ok(report.reasons.includes(interventionObserved === true ? "intervened_samples" : "intervention_evidence_incomplete"));
+    });
+  });
 }
 test("terminal unclaimed native failure preserves the failed slot and permits only the distinct current hour", async () => {
   await fixture(async context => {
@@ -261,27 +305,36 @@ test("retaining one failed slot still fails the unchanged grader after twenty la
   const start = Date.UTC(2099, 0, 1), expiry = start + 24 * HOUR, iso = value => new Date(value).toISOString();
   const samples = Array.from({ length: 24 }, (_, slot) => slot).filter(slot => slot < 6 || slot >= 9).map(slot => {
     const queued = start + slot * HOUR;
-    return { slot, queuedAt: iso(queued), offeredAt: iso(queued + 1000), claimedAt: iso(queued + 2000),
+    const suffix = String(slot + 1).padStart(12, "0");
+    return { slot, issueId: `40000000-0000-4000-8000-${suffix}`, assignmentId: `50000000-0000-4000-8000-${suffix}`,
+      runId: `60000000-0000-4000-8000-${suffix}`, queuedAt: iso(queued), offeredAt: iso(queued + 1000), claimedAt: iso(queued + 2000),
       nativeAcceptedAt: iso(queued + 3000), acceptedResultAt: iso(queued + 9000), finalizedAt: iso(queued + 10000),
-      nativeSucceeded: true, unattended: true, attempts: 1, documentSha256: "c".repeat(64) };
+      nativeSucceeded: true, documentMarkerVerified: true, unattended: true, attempts: 1, documentSha256: "c".repeat(64) };
   });
+  const assignments = samples.map(sample => ({ id: sample.assignmentId, issueId: sample.issueId, runId: sample.runId, status: "settled",
+    offeredAt: sample.offeredAt, claimedAt: sample.claimedAt, nativeAcceptedAt: sample.nativeAcceptedAt,
+    acceptedResultAt: sample.acceptedResultAt, finalizedAt: sample.finalizedAt, interventionObserved: false }));
   const evidence = { qualification: { startedAt: iso(start), expiresAt: iso(expiry), requestedPollIntervalMs: 5000, deadlineEnforcedAt: iso(expiry + 1000) },
     provenance: { coreRevision: "a".repeat(40), runnerRevision: "b".repeat(40), protocolVersion: 1, mode: "live", profile: "muse-personal", environment: "local" },
-    samples, cadence: { from: iso(start), to: iso(expiry), observedIntervals: 17279, withinSevenSeconds: 17279,
+    samples, assignments, cadence: { from: iso(start), to: iso(expiry), observedIntervals: 17279, withinSevenSeconds: 17279,
       missingIntervals: 0, maxUnobservedGapMs: 0, complete: true },
     idleWindows: [{ from: iso(start + 6 * HOUR), to: iso(start + 9 * HOUR), coverageComplete: true, healthy: true,
       activeAssignments: 0, unconsumedInputs: 0 }],
     cleanup: { authorityRevoked: true, detectorRemovalRequested: true, detectorRemoved: true, detectorEvidenceSource: "authenticated_worker_report", detectorEvidenceRecordedAt: iso(expiry + 1000), detectorObservationAt: iso(expiry + 1000), workerStopUnconfirmed: false, nativeEffectsUnknown: false }, interventions: [] };
   assert.equal(qualificationReport(evidence, expiry + 2000).qualificationPassed, true);
-  samples[0] = { slot: 0, queuedAt: samples[0].queuedAt, offeredAt: samples[0].offeredAt,
+  samples[0] = { slot: 0, issueId: samples[0].issueId, assignmentId: samples[0].assignmentId, runId: samples[0].runId,
+    queuedAt: samples[0].queuedAt, offeredAt: samples[0].offeredAt,
     nativeSucceeded: false, verdict: "terminal_failure", terminalFailureAt: iso(start + 600_000), unattended: true, attempts: 1 };
+  assignments[0] = { id: samples[0].assignmentId, issueId: samples[0].issueId, runId: samples[0].runId, status: "settled",
+    offeredAt: samples[0].offeredAt, claimedAt: undefined, nativeAcceptedAt: undefined, acceptedResultAt: undefined,
+    finalizedAt: undefined, interventionObserved: false };
   const report = qualificationReport(evidence, expiry + 2000);
   assert.equal(report.successfulNativeTasks, 20); assert.equal(report.samples.length, 21);
   assert.equal(report.samples[0].nativeSucceeded, false); assert.equal(report.qualificationPassed, false);
   assert.ok(report.reasons.includes("insufficient_unattended_native_document_samples"));
 });
 
-test("a normally finalized native document sample remains successful and permits the current hour", async () => {
+for (const matches of [true, false]) test("finalized native report with " + (matches ? "the correct" : "another") + " sample marker", async () => {
   await fixture(async context => {
     const prior = await seedFailedSample(context), offered = Date.parse(prior.assignment.offeredAt);
     Object.assign(context.model.assignments[0], { status: "settled", claimedAt: new Date(offered + 1000).toISOString(),
@@ -289,9 +342,21 @@ test("a normally finalized native document sample remains successful and permits
       finalizedAt: new Date(offered + 4000).toISOString() });
     context.model.run.status = "succeeded"; context.model.run.finishedAt = context.model.assignments[0].finalizedAt;
     context.model.issueStatus = "done";
+    const marker = createHash("sha256").update(prior.state.qualificationId + ":0").digest("hex").slice(0, 12);
+    context.model.document = "Synthetic sample report MUSE-" + (matches ? "0" : "1") + "-" + marker;
     const result = await context.run("check"); assert.equal(result.code, 0, result.stderr);
     const state = JSON.parse(await readFile(context.statePath, "utf8"));
     assert.deepEqual(state.samples.map(sample => sample.slot), [0, 5]);
+    if (!matches) {
+      assert.equal(state.samples[0].documentMarkerVerified, false);
+      assert.equal(state.samples[0].verdict, "terminal_failure");
+      assert.equal(JSON.parse(result.stdout).successfulNativeTasks, 0);
+      context.model.document = "Later correction MUSE-0-" + marker;
+      const retry = await context.run("check"); assert.equal(retry.code, 0, retry.stderr);
+      assert.equal(JSON.parse(retry.stdout).successfulNativeTasks, 0);
+      return;
+    }
+    assert.equal(state.samples[0].documentMarkerVerified, true);
     assert.equal(state.samples[0].nativeSucceeded, true); assert.equal(state.samples[0].verdict, "succeeded");
     assert.match(state.samples[0].documentSha256, /^[a-f0-9]{64}$/); assert.equal(state.samples[0].terminalFailureAt, undefined);
     assert.equal(JSON.parse(result.stdout).successfulNativeTasks, 1);

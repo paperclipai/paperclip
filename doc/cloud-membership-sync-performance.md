@@ -22,21 +22,15 @@ newest-membership-first ordering. A missing slug performs two queries, with no
 membership paging. The fallback still scans company candidates; it does not
 add an expression index or claim constant database CPU at every company size.
 
-## Reproduce the local comparison
+## Historical benchmark summary
 
-From the repository root, use a disposable PostgreSQL 17 container:
-
-```sh
-pnpm --filter @paperclipai/server exec tsx ../scripts/benchmark-cloud-membership-sync.ts \
-  --baseline-ref=db70c5acd92f50fa37fb4f0dea3da0e7685089a2 --docker-postgres=17 \
-  > /tmp/cloud-membership-sync.json
-```
-
-The harness imports the actual resolvers, applies normal migrations, seeds
-synthetic data and removes its container. It does not use `DATABASE_URL`.
-Two warmup pairs precede five alternating measured pairs. Each pair uses a
+The original one-off comparison harness (`scripts/benchmark-cloud-membership-sync.ts`,
+since removed from Core) imported the actual resolvers against a disposable
+PostgreSQL 17 container, applied normal migrations, seeded synthetic data and
+removed its container without using `DATABASE_URL`.
+Two warmup pairs preceded five alternating measured pairs. Each pair used a
 fresh synchronization scope and 20 simultaneous requests for one unchanged
-user. Row triggers count updates, including updates that preserve values.
+user. Row triggers counted updates, including updates that preserved values.
 
 PostgreSQL 17.11 measured a median 51.07 ms before and 25.71 ms after. The ranges
 were 47.21–63.25 ms and 24.17–29.32 ms. Membership statements fell from 20 to one,

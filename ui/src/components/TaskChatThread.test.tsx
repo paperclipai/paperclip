@@ -1300,7 +1300,7 @@ beforeEach(() => {
     expect(container.textContent).toContain("Thread message 1");
   });
 
-  it("does not delay the first reveal for an older run outside the loaded comment window", () => {
+  it("does not delay the first reveal for an older run outside the loaded comment window", async () => {
     renderThread({
       issueId: "issue-1",
       comments: createLongThreadComments(),
@@ -1314,6 +1314,7 @@ beforeEach(() => {
         finishedAt: "2026-08-01T12:01:00.000Z",
       }],
     });
+    await settleThreadLayout();
     expect(container.querySelector('[aria-busy="false"]')).not.toBeNull();
   });
 
@@ -1628,6 +1629,10 @@ function grokRunnerAgent(id: string): Agent {
     permissions: { canCreateAgents: false }, lastHeartbeatAt: null, metadata: null,
     createdAt: new Date(), updatedAt: new Date(),
   };
+}
+
+function museRunnerAgent(id: string): Agent {
+  return { ...grokRunnerAgent(id), name: "Muse", urlKey: "my-muse", adapterConfig: { provider: "muse" } };
 }
 
 function nativePlanRun(id: string): NonNullable<ComponentProps<typeof TaskChatThread>["activeRun"]> {
@@ -2121,6 +2126,46 @@ describe("TaskChatThread runtime transcript selection", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("offers Muse connection links for queued personal chats and delayed pickup", async () => {
+    const run = nativeRunningRun();
+    const muse = museRunnerAgent(run.agentId);
+    const props = { comments: [], onAdd: async () => {}, issueStatus: "in_progress", conversationMode: true,
+      agentMap: new Map([[muse.id, muse]]) };
+    const connectionLink = () => container.querySelector<HTMLAnchorElement>('a[href="/agents/my-muse/runtime"]');
+    const reviewLink = () => container.querySelector<HTMLAnchorElement>('a[href="https://muse.ai"]');
+    vi.useFakeTimers();
+    try {
+      renderThread({ ...props, activeRun: { ...run, status: "queued", startedAt: null,
+        createdAt: new Date(Date.now() - QUEUED_START_GRACE_MS - 1).toISOString() } });
+      expect(container.textContent).toContain("Paperclip queued your message. No need to resend it.");
+      expect(connectionLink()?.textContent).toBe("View Muse connection");
+      expect(reviewLink()).toBeNull();
+
+      const execution: ExecutionProjection = { phase: "waiting_for_provider", label: "Waiting for Muse", cause: null,
+        canStop: true, lastConfirmedActivityAt: new Date(Date.now() - QUEUED_START_GRACE_MS + 1_000).toISOString(),
+        retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null, nextAction: null,
+        permittedActions: [], predecessorRunId: null, successorRunId: null };
+      renderThread({ ...props, conversationMode: false, activeRun: { ...run, execution } });
+      expect(connectionLink()).toBeNull();
+      expect(reviewLink()).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_100); });
+      expect(container.textContent).not.toContain("Paperclip queued your message");
+      expect(connectionLink()?.textContent).toBe("View Muse connection");
+      expect(reviewLink()?.rel).toContain("noreferrer");
+      expect(container.textContent).toContain("Muse has not accepted this assignment yet. Check Muse’s main chat for a request or safety notice.");
+      renderThread({ ...props, activeRun: { ...run, execution } });
+      expect(reviewLink()?.textContent).toBe("Muse’s main chat");
+      renderThread({ ...props, activeRun: { ...run, execution: { ...execution, phase: "working", label: "Working" } } });
+      expect(reviewLink()).toBeNull();
+      expect(connectionLink()).toBeNull();
+      renderThread({ ...props, activeRun: { ...run, execution }, agentMap: new Map([[muse.id, {
+        ...muse, runtimeConfig: { aiConnection: { mode: "router", connectionId: "00000000-0000-4000-8000-000000000001" } },
+      }]]) });
+      expect(connectionLink()).toBeNull();
+      expect(reviewLink()).toBeNull();
+    } finally { vi.useRealTimers(); }
   });
 
   it.each(["echo", "different answer", "yielded wait"] as const)("keeps a saved Grok comment visible with %s", (mode) => {

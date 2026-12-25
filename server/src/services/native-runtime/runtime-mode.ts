@@ -131,7 +131,7 @@ export function resolveNativeRuntimeMode(input: {
   } else if (runnerProfile.provider === "openai_dot") {
     if (input.dotEnabled !== true) throw ineligible("paperclip_runner_dot_disabled", "Enable OpenAI Dot in experimental settings before assigning new work.");
   } else if (runnerProfile.provider === "grok_bot" && (input.grokEnabled !== true || !input.enabled)) {
-    throw ineligible("paperclip_runner_grok_disabled", "Enable Grok Bot and Paperclip Runner before assigning new work.");
+    throw ineligible("paperclip_runner_grok_disabled", "Enable Grok Bot before assigning new work.");
   } else if (runnerProfile.provider !== "codex" && runnerProfile.provider !== "opencode" && runnerProfile.provider !== "azure_foundry"
     && !(runnerProfile.provider === "acpx"
       && (["claude", "copilot", "pi", "grok", "antigravity"].includes(runnerProfile.acpxAgent ?? "")))
