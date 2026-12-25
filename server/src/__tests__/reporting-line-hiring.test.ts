@@ -137,6 +137,24 @@ describePostgres("reporting-line hiring restrictions", () => {
     expect(report?.lifecycleState).not.toBe("pending_approval");
   });
 
+  it("checks an approved request against the requesting agent's own reporting line", async () => {
+    const f = await fixture(limits, true);
+    const ask = (payload: Record<string, unknown>, extra = {}) => f.agentRequest(f.manager)
+      .post(`/api/companies/${f.companyId}/approvals`)
+      .send({ type: "hire_agent", payload: { name: "Generic request", adapterType: "process", ...payload }, ...extra })
+      .expect(201);
+    const outside = await ask({ reportsTo: f.peer });
+    await expect(approvalService(db).approve(outside.body.id, "board"))
+      .rejects.toThrow("Choose a manager within your reporting line");
+    const root = await ask({ reportsTo: null });
+    await expect(approvalService(db).approve(root.body.id, "board"))
+      .rejects.toThrow("Choose a manager within your reporting line");
+    // Naming the other manager as the requester changes nothing.
+    const posing = await ask({ reportsTo: f.peer }, { requestedByAgentId: f.peer });
+    expect(posing.body.requestedByAgentId).toBe(f.manager);
+    await expect(approvalService(db).approve(posing.body.id, "board"))
+      .rejects.toThrow("Choose a manager within your reporting line");
+  });
   it("applies the hiring agent's reporting line in a plugin interaction", async () => {
     const { companyId, lead } = await fixture();
     const lifecycle = createAgentLifecycle(db);
