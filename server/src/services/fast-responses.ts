@@ -333,10 +333,13 @@ export async function supersedeFastResponse(
 }
 
 /** Called only at an authenticated, accepted human-turn boundary, on its transaction. Never throws. */
-function isFastResponseConfigOperatorManaged(
+function isCloudManagedFastResponseRuntime(
   env: CloudInstanceEnv = process.env,
 ): boolean {
-  return hidesCompanySection(getHiddenSettings(env), "company.connections.fastResponses");
+  return (
+    isCloudManagedInstance(env) &&
+    hidesCompanySection(getHiddenSettings(env), "company.connections.fastResponses")
+  );
 }
 
 export async function enqueueFastResponse(
@@ -354,13 +357,13 @@ export async function enqueueFastResponse(
     const pluginWorkerManager =
       options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(tx);
     const run = async (dbTx: Db) => {
-      const operatorManaged = isFastResponseConfigOperatorManaged(env);
+      const cloudManagedRuntime = isCloudManagedFastResponseRuntime(env);
       const hasPluginProvider = pluginWorkerManager
         ? await aiProviderPluginService(dbTx, pluginWorkerManager, { env }).hasFastResponseRuntimeProvider(
             source.companyId,
           )
         : false;
-      if (operatorManaged) {
+      if (cloudManagedRuntime) {
         if (!hasPluginProvider) return;
         if (source.sponsored && (source.responsibleUserId || !source.endpointId)) return;
       } else {
@@ -475,8 +478,8 @@ export async function fastResponseSourceCurrent(
   request: Request,
   env: CloudInstanceEnv = process.env,
 ) {
-  const operatorManaged = isFastResponseConfigOperatorManaged(env);
-  if (operatorManaged) {
+  const cloudManagedRuntime = isCloudManagedFastResponseRuntime(env);
+  if (cloudManagedRuntime) {
     if (request.connectionId || request.grantId) return false;
   }
   if (!request.issueId || request.expiresAt.getTime() <= Date.now())
@@ -630,7 +633,7 @@ export function fastResponseService(
   }
   async function settings(companyId: string): Promise<FastResponseSettings> {
     let savedPluginDefaultAllowSponsored: boolean | null = null;
-    if (isFastResponseConfigOperatorManaged(env)) {
+    if (isCloudManagedFastResponseRuntime(env)) {
       const hasPlugin = await hasPluginFastResponseProvider(db, companyId);
       return {
         companyId,
@@ -640,7 +643,7 @@ export function fastResponseService(
         provider: null,
         model: null,
         allowSponsored: true,
-        ...(isCloudManagedInstance(env) ? { managedByCloud: true } : {}),
+        managedByCloud: true,
         ...(hasPlugin ? { usingPluginDefault: true } : {}),
       };
     } else {
@@ -805,13 +808,13 @@ export function fastResponseService(
       signal?: AbortSignal;
     } = {},
   ) {
-    const operatorManaged = isFastResponseConfigOperatorManaged(env);
+    const cloudManagedRuntime = isCloudManagedFastResponseRuntime(env);
     let config: typeof companyFastResponses.$inferSelect | undefined;
     let usingPluginRuntime = false;
     let usingCloudTrial = false;
     let cloudTrialModel: string | null = null;
     const requestedPluginKey = pluginKeyFromFastResponseProvider(request.provider);
-    if (operatorManaged) {
+    if (cloudManagedRuntime) {
       if (request.connectionId || request.grantId) {
         throw forbidden("configuration_changed");
       }
@@ -993,7 +996,7 @@ export function fastResponseService(
     if (usingPluginRuntime) {
       return {
         mode: "plugin_runtime" as const,
-        operatorManaged,
+        cloudManagedRuntime,
         model: request.model ?? null,
         provider: request.provider ?? null,
         issue,
@@ -1387,7 +1390,7 @@ export function fastResponseService(
               return globalThis.fetch(url, { ...init, headers });
             };
           }
-        } else if (selected.operatorManaged) {
+        } else if (selected.cloudManagedRuntime) {
           await skip(request, "plugin_fast_response_unavailable");
           return { status: "unavailable", reason: "plugin_fast_response_unavailable" };
         } else {
@@ -1531,7 +1534,7 @@ export function fastResponseService(
         } else if (selected.mode === "plugin_runtime") {
           if (
             current.mode !== "plugin_runtime" ||
-            current.operatorManaged !== selected.operatorManaged ||
+            current.cloudManagedRuntime !== selected.cloudManagedRuntime ||
             !pluginRuntime ||
             !(await hasPluginFastResponseProvider(tx, request.companyId, pluginRuntime.pluginKey))
           )

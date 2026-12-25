@@ -3619,4 +3619,166 @@ describe("fast response accepted turns", () => {
       await db.delete(plugins).where(eq(plugins.id, pluginId));
     }
   });
+
+  it("keeps honoring saved self-hosted shared connection and enable flag when PAPERCLIP_HIDDEN_SETTINGS hides company.connections.fastResponses (with and without a plugin)", async () => {
+    const f = await fixture();
+    const selfHostedHiddenEnv = {
+      PAPERCLIP_HIDDEN_SETTINGS: "company.connections.fastResponses",
+    };
+
+    // 1. Self-hosted + hidden + NO plugin: saved shared connection keeps working at runtime
+    const providerNoPlugin = vi.fn().mockResolvedValue(structuredClone(outcome));
+    const serviceNoPlugin = fastResponseService(db, {
+      provider: providerNoPlugin,
+      env: selfHostedHiddenEnv,
+    });
+    expect(await serviceNoPlugin.settings(f.companyId)).toMatchObject({
+      companyId: f.companyId,
+      enabled: true,
+      connectionId: f.config.connectionId,
+      grantId: f.config.grantId,
+      model: "openai/gpt-oss-120b",
+    });
+    const noPluginSourceKey = `self-hosted-hidden-no-plugin:${randomUUID()}`;
+    await db.transaction((tx) =>
+      enqueueFastResponse(
+        tx as unknown as typeof db,
+        { ...f.source, sourceKey: noPluginSourceKey, acceptedAt: new Date() },
+        { env: selfHostedHiddenEnv },
+      ),
+    );
+    const [noPluginReq] = await db
+      .select()
+      .from(fastResponseRequests)
+      .where(eq(fastResponseRequests.sourceKey, noPluginSourceKey));
+    expect(noPluginReq).toBeTruthy();
+    const noPluginResult = await serviceNoPlugin.process(noPluginReq!);
+    expect(noPluginResult.status).toBe("succeeded");
+    expect(providerNoPlugin).toHaveBeenCalledTimes(1);
+    expect(providerNoPlugin.mock.calls[0]![0]).toMatchObject({
+      model: "openai/gpt-oss-120b",
+      credential: "fixture-key",
+    });
+
+    // 2. Self-hosted + hidden + WITH an active plugin: saved shared connection and saved disable flag remain honored (not replaced by plugin runtime)
+    const pluginId = randomUUID();
+    const pluginKey = `paperclip.self-hosted-hidden-fr-${randomUUID().slice(0, 8)}`;
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: pluginKey,
+      version: "0.1.0",
+      status: "ready",
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "0.1.0",
+        displayName: "Fixture Self-Hosted AI Plugin",
+        description: "Fixture plugin for self-hosted hidden fast-response test",
+        author: "Tests",
+        categories: ["connector"],
+        capabilities: ["ai.providers.provide", "http.outbound"],
+        aiProvider: {
+          name: "Plugin AI",
+          description: "Plugin AI",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+        },
+        entrypoints: { worker: "worker.js" },
+      },
+    });
+    await db.insert(pluginConfig).values({
+      pluginId,
+      companyId: f.companyId,
+      configJson: {},
+    });
+    const mockWorkerManager = {
+      isRunning: vi.fn((id: string) => id === pluginId),
+      getWorker: vi.fn((id: string) =>
+        id === pluginId ? { supportedMethods: ["resolveFastResponseRuntime"] } : undefined,
+      ),
+      call: vi.fn(async (_id: string, method: string) => {
+        if (method === "resolveFastResponseRuntime") {
+          return {
+            baseUrl: "https://plugin.example.test/v1",
+            apiKey: "plugin-runtime-key",
+            model: "plugin-fast-model",
+            sponsored: false,
+            expiresAt: "2099-01-01T00:00:00.000Z",
+          };
+        }
+        throw new Error(`Unexpected method: ${method}`);
+      }),
+    } as unknown as PluginWorkerManager;
+
+    try {
+      const providerWithPlugin = vi.fn().mockResolvedValue(structuredClone(outcome));
+      const serviceWithPlugin = fastResponseService(db, {
+        provider: providerWithPlugin,
+        pluginWorkerManager: mockWorkerManager,
+        env: selfHostedHiddenEnv,
+      });
+
+      // Saved shared connection wins over plugin runtime
+      expect(await serviceWithPlugin.settings(f.companyId)).toMatchObject({
+        companyId: f.companyId,
+        enabled: true,
+        connectionId: f.config.connectionId,
+        grantId: f.config.grantId,
+        model: "openai/gpt-oss-120b",
+      });
+      const withPluginSourceKey = `self-hosted-hidden-with-plugin:${randomUUID()}`;
+      await db.transaction((tx) =>
+        enqueueFastResponse(
+          tx as unknown as typeof db,
+          { ...f.source, sourceKey: withPluginSourceKey, acceptedAt: new Date() },
+          { env: selfHostedHiddenEnv, pluginWorkerManager: mockWorkerManager },
+        ),
+      );
+      const [withPluginReq] = await db
+        .select()
+        .from(fastResponseRequests)
+        .where(eq(fastResponseRequests.sourceKey, withPluginSourceKey));
+      expect(withPluginReq).toBeTruthy();
+      const withPluginResult = await serviceWithPlugin.process(withPluginReq!);
+      expect(withPluginResult.status).toBe("succeeded");
+      expect(providerWithPlugin).toHaveBeenCalledTimes(1);
+      expect(providerWithPlugin.mock.calls[0]![0]).toMatchObject({
+        model: "openai/gpt-oss-120b",
+        credential: "fixture-key",
+      });
+
+      // Saved disable flag also stays honored even with an active plugin
+      await db
+        .update(companyFastResponses)
+        .set({ enabled: false, connectionId: null, grantId: null, model: null })
+        .where(eq(companyFastResponses.companyId, f.companyId));
+      expect(await serviceWithPlugin.settings(f.companyId)).toMatchObject({
+        companyId: f.companyId,
+        enabled: false,
+        connectionId: null,
+      });
+      expect(await serviceWithPlugin.availability(f.companyId, "alice")).toEqual({
+        available: false,
+        reason: "disabled",
+      });
+      const disabledSourceKey = `self-hosted-hidden-disabled:${randomUUID()}`;
+      await db.transaction((tx) =>
+        enqueueFastResponse(
+          tx as unknown as typeof db,
+          { ...f.source, sourceKey: disabledSourceKey, acceptedAt: new Date() },
+          { env: selfHostedHiddenEnv, pluginWorkerManager: mockWorkerManager },
+        ),
+      );
+      expect(
+        await db
+          .select()
+          .from(fastResponseRequests)
+          .where(eq(fastResponseRequests.sourceKey, disabledSourceKey)),
+      ).toHaveLength(0);
+    } finally {
+      await db.delete(pluginConfig).where(eq(pluginConfig.pluginId, pluginId));
+      await db.delete(plugins).where(eq(plugins.id, pluginId));
+    }
+  });
 });
