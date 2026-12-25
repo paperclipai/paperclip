@@ -6354,7 +6354,8 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     imported: ImportedSkill[],
     database: DbOrTransaction = db,
     options: { includeFolderPath?: boolean; snapshots?: Map<string, CompanySkillVersionFileInventoryEntry[]>;
-      bases?: Map<string, CompanySkill>; publication?: SkillContentPublication; creatingCompany?: boolean } = {},
+      bases?: Map<string, CompanySkill>; publication?: SkillContentPublication; creatingCompany?: boolean;
+      keyConflictRetried?: boolean } = {},
   ): Promise<CompanySkill[]> {
     const out: CompanySkill[] = [];
     const bundledFolders = new Map<string, Awaited<ReturnType<typeof folderSvc.ensureBundledCategory>>>();
@@ -6495,14 +6496,16 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         : await publish(database, existing).then(({ skill }) => toCompanySkill(skill), (error) => {
           // A concurrent import of another directory can claim the company key
           // between the read above and this insert. Yield it the same way.
-          if (!existing && fallbackKey && skill.key !== fallbackKey
+          // Retry once: a row this actor cannot see keeps the key taken, and
+          // the lookup above would miss it on every attempt.
+          if (!existing && fallbackKey && skill.key !== fallbackKey && !options.keyConflictRetried
             && error instanceof HttpError && error.status === 409) return null;
           throw error;
         });
       if (!saved) {
         // Lost the race: re-run against the row that won. Another directory
         // sends this import to its hashed key; the same directory updates it.
-        out.push(...await upsertImportedSkills(companyId, [importedSkill], database, options));
+        out.push(...await upsertImportedSkills(companyId, [importedSkill], database, { ...options, keyConflictRetried: true }));
         continue;
       }
       out.push(saved);

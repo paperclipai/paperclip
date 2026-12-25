@@ -244,4 +244,67 @@ describeEmbeddedPostgres("company skill import key namespace", () => {
     expect(loserRows).toHaveLength(1);
     expect(loserRows[0]?.key).not.toBe(companyKey);
   }, 30_000);
+
+  it("retries a key conflict once and then reports it", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Hidden Co",
+      issuePrefix: `H${companyId.replaceAll("-", "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    const managedRoot = path.join(paperclipHome!, "instances", "default", "skills", companyId);
+    const rivalDir = await writeSkill(path.join(managedRoot, "hidden-a"), "hidden-slug");
+    const importDir = await writeSkill(path.join(managedRoot, "hidden-b"), "hidden-slug");
+    const companyKey = `company/${companyId}/hidden-slug`;
+
+    // A row the importer cannot see: the key lookup misses it, the create
+    // under the slug lock finds it. Removing it after each failed attempt
+    // keeps the lookup blind on every retry.
+    const originalTransaction = db.transaction.bind(db);
+    const slugLock = `${companyId}:hidden-slug`;
+    let conflicts = 0;
+    const transactionSpy = vi.spyOn(db, "transaction").mockImplementation(((
+      run: (tx: typeof db) => Promise<unknown>,
+      config?: never,
+    ) => {
+      let injected = false;
+      return originalTransaction(async (tx) => {
+        const originalExecute = tx.execute.bind(tx);
+        (tx as { execute: unknown }).execute = async (query: { queryChunks?: unknown[] }) => {
+          const result = await originalExecute(query as never);
+          if (!injected && conflicts < 5 && query.queryChunks?.includes(slugLock)) {
+            injected = true;
+            conflicts += 1;
+            await db.insert(companySkills).values({
+              companyId,
+              key: companyKey,
+              slug: "hidden-slug",
+              name: "hidden-slug",
+              markdown: "# hidden-slug\n",
+              sourceType: "local_path",
+              sourceLocator: rivalDir,
+              trustLevel: "markdown_only",
+              compatibility: "compatible",
+              fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+              metadata: { sourceKind: "local_path" },
+            });
+          }
+          return result;
+        };
+        return run(tx as never);
+      }, config).finally(async () => {
+        if (injected) await db.delete(companySkills).where(eq(companySkills.key, companyKey));
+      });
+    }) as never);
+
+    try {
+      await expect(companySkillService(db).importFromSource(companyId, importDir)).rejects.toMatchObject({ status: 409 });
+    } finally {
+      transactionSpy.mockRestore();
+    }
+    expect(conflicts).toBe(2);
+    expect(await db.select().from(companySkills).where(eq(companySkills.sourceLocator, importDir))).toHaveLength(0);
+  }, 30_000);
 });
