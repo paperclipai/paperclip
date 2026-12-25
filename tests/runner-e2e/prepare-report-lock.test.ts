@@ -61,8 +61,16 @@ async function checkFrozenWorkspace(
       }
     }
     if (reviewed.importers) {
-      for (const [importerKey, sections] of Object.entries(reviewed.importers)) {
+      const workspaceImporterKeys = new Set(Object.keys(reviewed.importers));
+      for (const file of files) {
+        if (!file.endsWith('package.json')) continue;
+        const dir = path.dirname(file);
+        const importerKey = dir === '.' ? '.' : dir.split(path.sep).join('/');
+        workspaceImporterKeys.add(importerKey);
+      }
+      for (const importerKey of workspaceImporterKeys) {
         if (importerKey === 'ui') continue;
+        const sections = reviewed.importers[importerKey];
         const pkgPath = path.join(root, importerKey === '.' ? 'package.json' : path.join(importerKey, 'package.json'));
         let pkg: Record<string, unknown>;
         try {

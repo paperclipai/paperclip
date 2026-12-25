@@ -32,10 +32,9 @@ import {
   ANALYTICS_NO_CAPTURE_CLASS,
   ANALYTICS_WORK_CONTENT_CLASS,
   REPLAY_WORK_CONTENT_ATTRIBUTE,
-  maskReplayText,
   workContentClassForCompany,
 } from "./privacy";
-import { isBlockedFromReplay, recordedTextOf as recordedTextOfWith, replayLeaks, stars } from "./replay-recording.test-utils";
+import { isBlockedFromReplay, recordedTextOf as recordedTextOfWith, replayLeaks, simulateReplayTextMask, stars } from "./replay-recording.test-utils";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
@@ -44,7 +43,7 @@ const UI_SRC = join(import.meta.dirname, "../..");
 function recordedText(node: Text): string {
   const parent = node.parentElement;
   const masked = parent?.closest(ANALYTICS_MASK_TEXT_SELECTOR) != null;
-  return masked ? maskReplayText(node.data, parent) : node.data;
+  return masked ? simulateReplayTextMask(node.data, parent) : node.data;
 }
 
 const recordedTextOf = (html: string, text: string) => recordedTextOfWith(html, text, recordedText);

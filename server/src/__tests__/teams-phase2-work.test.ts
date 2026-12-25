@@ -49,7 +49,6 @@ import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compa
 import { projectService } from "../services/projects.js";
 import { recordsService } from "../services/records.js";
 import { resolveRecordServiceActorFromAuthorizationActor } from "../services/records/common.js";
-import { buildLowTrustSourceTrust, buildPromotedSourceTrust } from "../services/source-trust.js";
 import { teamService } from "../services/teams.js";
 import {
   loadTeamDerivedLowTrustBoundary,
@@ -359,7 +358,6 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
         status: "todo",
         visibility: "private",
         createdByAgentId: lowAgentA.id,
-        sourceTrust: buildLowTrustSourceTrust({ agentId: lowAgentA.id }),
       })
       .returning();
     const [podIssue2] = await db
@@ -449,49 +447,10 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
       })).allowed,
     ).toBe(false);
 
-    // Mixed Team Rule (Locked Decision #2): standard-trust agent in SAME team is quarantined from unpromoted output
-    const stdReadQuarantined = await authz.decide({
-      actor: stdTeamActor,
-      action: "issue:read",
-      resource: { type: "issue", companyId: company.id, issueId: quarantinedIssue!.id },
-    });
-    expect(stdReadQuarantined.allowed).toBe(false);
-    expect(stdReadQuarantined.reason).toBe("deny_low_trust_quarantined");
-
-    // Standard-trust agent in same team does NOT see quarantined issue in SQL read pushdown
-    const stdIssueRows = await db
-      .select({ id: issues.id })
-      .from(issues)
-      .where(and(eq(issues.companyId, company.id), await issueReadSqlCondition(db, stdTeamActor)));
-    expect(stdIssueRows.map((r) => r.id)).not.toContain(quarantinedIssue!.id);
-    expect(stdIssueRows.map((r) => r.id)).toContain(podIssue2!.id);
-
-    // Human in same team CAN inspect the quarantined issue and promote it
+    // Human in same team CAN inspect the private team issue
     expect(
       (await authz.decide({
         actor: teamHumanActor,
-        action: "issue:read",
-        resource: { type: "issue", companyId: company.id, issueId: quarantinedIssue!.id },
-      })).allowed,
-    ).toBe(true);
-
-    // Promote the issue -> now stdAgentInTeam CAN read it!
-    await db
-      .update(issues)
-      .set({
-        sourceTrust: buildPromotedSourceTrust({
-          sourceIssueId: quarantinedIssue!.id,
-          sourceArtifactKind: "issue",
-          sourceArtifactId: quarantinedIssue!.id,
-          promotedByActorType: "user",
-          promotedByActorId: teamHumanId,
-        }),
-      })
-      .where(eq(issues.id, quarantinedIssue!.id));
-
-    expect(
-      (await authz.decide({
-        actor: stdTeamActor,
         action: "issue:read",
         resource: { type: "issue", companyId: company.id, issueId: quarantinedIssue!.id },
       })).allowed,
@@ -567,7 +526,7 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
       recSvc.getDatabase(company.id, orgOpenDb.id, {}, lowRecActorA),
     ).rejects.toThrow(/Permission denied/i);
 
-    // Re-adding stdAgentInTeam: standard-trust agent in SAME team sees quarantined record redacted
+    // Re-adding stdAgentInTeam grants read access to teamDb and immediately re-engages the low-trust write lock
     await teamsSvc.addTeamMember(
       company.id,
       podTeam.id,
@@ -580,7 +539,15 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
       company.id,
     );
     const fetchedByStd = await recSvc.getRecordByDatabaseRef(company.id, teamDb.id, createdRec.id, stdRecActor);
-    expect(fetchedByStd.title).toContain("Quarantined low-trust output");
+    expect(fetchedByStd.title).toBe("Suspicious diff in PR #42");
+    await expect(
+      recSvc.createRecord(
+        company.id,
+        teamDb.id,
+        { title: "Blocked again after standard agent rejoined", properties: {} },
+        lowRecActorA,
+      ),
+    ).rejects.toThrow(/standard-trust agents/i);
   });
 
   it("returns 404 to non-members (including company admins without breakGlass), leaks zero records in SQL queries, and audits breakGlass", async () => {

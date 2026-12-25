@@ -2,7 +2,11 @@ import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { brandChipBadge } from "@/lib/status-colors";
 import { ProjectGitAuthorizationRequestCard } from "./ProjectGitAuthorizationRequestCard";
 import { Children, createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { Agent } from "@paperclipai/shared";
+import type {
+  AcceptRoutineTemplateOfferInput,
+  Agent,
+  DeclineRoutineTemplateOfferInput,
+} from "@paperclipai/shared";
 import { AlertTriangle, ArrowUpRight, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Clock, ExternalLink, FileText, GitBranch, ImagePlus, KeyRound, Loader2, Lock, MessageSquareQuote, MinusCircle, ShieldAlert, ThumbsUp, TriangleAlert, Wrench, X, XCircle } from "lucide-react";
 import { Link } from "@/lib/router";
 import { appTabHref } from "@/pages/apps/app-tabs";
@@ -23,6 +27,7 @@ import {
   type AskUserQuestionsAnswer,
   type AskUserQuestionsInteraction,
   type IssueThreadInteraction,
+  type RecommendRoutineTemplateInteraction,
   type RequestCheckboxConfirmationInteraction,
   type RequestConfirmationInteraction,
   type RequestConfirmationTarget,
@@ -39,6 +44,8 @@ import {
 import { safeNavigableUrl } from "../lib/safe-url";
 import { cn, formatDateTime, formatShortDate } from "../lib/utils";
 import { InteractionPreparationNotice } from "./InteractionPreparationNotice";
+import { ConnectedRoutineTemplateOfferCard } from "./routines/ConnectedRoutineTemplateOfferCard";
+import type { RoutineTemplateOfferAcceptedSummary } from "./routines/RoutineTemplateOfferCard";
 import { InteractionAudienceLine } from "./InteractionAudienceLine";
 import { MarkdownBody, type MarkdownExternalReferenceMap } from "./MarkdownBody";
 import { ImageGalleryModal, type GalleryMediaItem } from "./ImageGalleryModal";
@@ -179,6 +186,17 @@ interface IssueThreadInteractionCardProps {
   onSubmitInteractionDecision?: (
     interaction: RequestDecisionViewInteraction,
     decision: { value: unknown; summary: string },
+  ) => Promise<void> | void;
+  onAcceptRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
+    body: AcceptRoutineTemplateOfferInput,
+  ) => Promise<RoutineTemplateOfferAcceptedSummary | void> | void;
+  onDeclineRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
+    body?: DeclineRoutineTemplateOfferInput,
+  ) => Promise<void> | void;
+  onUndoDeclineRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
   ) => Promise<void> | void;
   onUploadImage?: (file: File) => Promise<string>;
   externalReferences?: MarkdownExternalReferenceMap;
@@ -4454,6 +4472,9 @@ export function IssueThreadInteractionCard({
   shareReviseDraft = false,
   onSubmitInteractionVerdicts,
   onSubmitInteractionDecision,
+  onAcceptRoutineTemplateOffer,
+  onDeclineRoutineTemplateOffer,
+  onUndoDeclineRoutineTemplateOffer,
   onUploadImage,
   externalReferences,
 }: IssueThreadInteractionCardProps) {
@@ -4585,6 +4606,16 @@ export function IssueThreadInteractionCard({
   }
   if (interaction.kind === "suggest_routine") {
     return <RoutineSuggestionCard interaction={interaction} />;
+  }
+  if (interaction.kind === "recommend_routine_template") {
+    return (
+      <ConnectedRoutineTemplateOfferCard
+        interaction={interaction}
+        onAcceptRoutineTemplateOffer={onAcceptRoutineTemplateOffer}
+        onDeclineRoutineTemplateOffer={onDeclineRoutineTemplateOffer}
+        onUndoDeclineRoutineTemplateOffer={onUndoDeclineRoutineTemplateOffer}
+      />
+    );
   }
   if (interaction.kind === "propose_responsibility_bar") {
     return <BarProposalCard interaction={interaction} />;

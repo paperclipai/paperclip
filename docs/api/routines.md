@@ -386,3 +386,87 @@ To test a live webhook again, send `PATCH /api/routine-triggers/{id}` with `{ "s
 Trigger cards support removal with Undo. `PATCH` with `{ "archived": true }` excludes a trigger from routine detail and scheduling, and rejects its webhook deliveries. Setting `archived` back to `false` restores the same URL and credentials. `DELETE` remains the permanent deletion API.
 
 The webhook wizard and saved trigger editor warn about localhost, private-network addresses, Tailscale hostnames, and HTTP URLs without blocking setup. HTTPS does not imply public access: Tailscale Serve is private, while Funnel can expose the same hostname publicly. These warnings inspect the URL only; they do not resolve DNS or test internet reachability. Use [the HTTPS setup guide](https://docs.paperclip.ing/reference/deploy/https/) to configure public access when the sender is outside your network.
+
+## Routine Templates and Offers (Experimental)
+
+All routine template catalog and offer endpoints are gated behind the instance experimental feature flag `enableInstallableRoutines` (default `false`). When disabled, every endpoint below returns `404 Not Found`.
+
+### List Routine Templates
+
+```
+GET /api/companies/{companyId}/routine-templates
+```
+
+Returns bundled routine templates enriched with company context: connection readiness (`connected` / `missing`), suggested agent, and `installedRoutines` / `alreadyInstalled`. Installed copies are filtered through the same caller visibility and agent trust rules as `GET /api/companies/{companyId}/routines`, so private routines and routines inside private projects are never revealed to callers who cannot access them.
+
+Optional query parameters:
+
+| Parameter | Description |
+|-----------|-------------|
+| `q` | Case-insensitive substring search across name, tagline, slug, key, category, role, tags, and connections |
+| `category` | Filter by category (`chief-of-staff`, `engineering`, `quality-ops`, `support`, `community`) |
+| `connection` | Filter by required or optional connection key (e.g. `github`, `sentry`, `discord`, `plain`) |
+| `role` | Filter by `recommendedRole` |
+
+### Get Routine Template
+
+```
+GET /api/companies/{companyId}/routine-templates/{ref}
+```
+
+Resolves a bundled routine template by slug (e.g. `hourly-pr-followup`) or URL-encoded canonical key (e.g. `paperclipai%2Froutines%2Fhourly-pr-followup`). Returns full template details including unrendered `instructions`, `rawMarkdown`, `sampleOutput`, `defaultPolicies`, `setupFields` enriched with connection-derived `autoFillValue`, connection readiness, suggested agent, and caller-visible `installedRoutines`. Returns `404 Not Found` for unknown template references.
+
+### Install Routine Template
+
+```
+POST /api/companies/{companyId}/routine-templates/{ref}/install
+```
+
+Installs a bundled template as a normal, editable company routine with `originKind: "catalog_template"` and `originId` set to the template's canonical key.
+
+- **Permissions**: Board users require `tasks:assign`; standard-trust agents require routine mutation permission (and `low_trust_review` / `denied` agents receive `403 Forbidden`).
+- **Body**: Optional `{ title, assigneeAgentId, projectId, schedule, timezone, setupValues, instructions, startPaused }`.
+  - `schedule` supports `frequency` (`hourly`, `daily`, `weekdays`, `weekly`, `monthly`), `hour` (`0-23`), `minute` (`0-59`), `intervalHours` (must evenly divide 24: `1, 2, 3, 4, 6, 8, 12, 24`), `dayOfWeek` (required for `weekly`), and `dayOfMonth` (`1-28`, required for `monthly`).
+  - Missing required `setupFields` (when no explicit `instructions` override is provided) return `422 Unprocessable Entity` (`routine_template_missing_setup_fields`).
+  - When `startPaused: true`, the created routine has `status: "paused"` while its schedule trigger is created with `enabled: true` so enabling the routine later immediately activates scheduled runs.
+- **Response (`201 Created`)**: `{ routine: { id, title, status, originKind, originId }, triggerId, cadenceLabel, timezone, startPaused }`.
+
+### Recommend Routine Template on an Issue (Offer)
+
+```
+POST /api/issues/{issueId}/routine-template-offers
+```
+
+Creates a pending `recommend_routine_template` issue-thread interaction card on a readable, non-cancelled issue. Unlike task-scoped confirmation cards, pending routine template offers remain open when the issue finishes (`done`).
+
+- **Permissions**: Readable issue access; agents require routine mutation permission. Returns `404` for unreadable or cross-company issues and `409` (`routine_template_offer_issue_cancelled`) for cancelled issues.
+- **Body**: `{ templateRef, reason, title?, assigneeAgentId?, projectId?, schedule?, timezone?, setupValues?, customizedInstructions?, idempotencyKey? }`.
+  - When `customizedInstructions` is omitted, the offer payload stores both rendered `instructions` (for the initial `setupValues`) and unrendered `instructionTemplate` so clients can re-render previews live as setup fields change. When `customizedInstructions` is supplied, `instructionTemplate` is `null` and `customized` is `true`.
+- **Idempotency**: Reuses an existing `recommend_routine_template` interaction with the same `idempotencyKey` on the issue (returns `409 interaction_idempotency_conflict` if the key belongs to another interaction kind) or an existing pending offer for the same `templateKey` on the issue. Returns `201 Created` when newly created and `200 OK` when reusing an existing offer.
+
+### Accept Routine Template Offer
+
+```
+POST /api/issues/{issueId}/routine-template-offers/{interactionId}/accept
+```
+
+Board-only (`tasks:assign` required; agents receive `403 Forbidden`). Accepts a pending offer with optional inline customization overrides (`installRoutineTemplateSchema` body).
+
+- **Atomicity & idempotency**: Row locking, routine + schedule trigger installation, and writing `result.routineId` on the interaction happen in a single database transaction. Validation failures roll back cleanly leaving the offer `pending`. Concurrent or repeated accepts return `200 OK` with the already-installed routine without creating duplicates; retrying a legacy stranded claim adopts any existing non-archived routine rather than installing a second copy.
+- **Response (`200 OK`)**: `{ interaction, routine, triggerId, cadenceLabel, timezone, startPaused }`.
+
+### Decline Routine Template Offer
+
+```
+POST /api/issues/{issueId}/routine-template-offers/{interactionId}/decline
+```
+
+Board-only (agents receive `403 Forbidden`). Body: `{ reason? }`. Transitions a pending offer to `rejected` with `{ version: 1, outcome: "declined", decision: "declined", reason? }` and returns `200 OK` with the updated interaction.
+
+### Undo Declined Routine Template Offer
+
+```
+POST /api/issues/{issueId}/routine-template-offers/{interactionId}/undo-decline
+```
+
+Board-only (agents receive `403 Forbidden`). Reopens a `rejected` offer back to `pending` (clearing `result` and resolution metadata) and returns `200 OK` with the updated interaction. Returns `409` (`interaction_cannot_undo_decline`) if the offer is already accepted or otherwise not declined.

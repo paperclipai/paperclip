@@ -72,6 +72,7 @@ import {
   startVoiceSessionSchema, voiceCallbackPreferenceSchema, voicePhoneConfigurationSchema, voiceInboundDecisionSchema, VOICE_SESSION_STATES,
   slackToolCallSchema,
   slackSearchConfigSchema,
+  microsoftTeamsToolCallSchema,
   // Agent
   submitAgentCommentarySchema,
   sendChatMessageSchema,
@@ -196,6 +197,7 @@ import {
   adjustCostSchema,
   // Sidebar
   upsertSidebarOrderPreferenceSchema,
+  upsertSidebarPinnedNavigationSchema,
   recordRecentTaskSchema,
   importRecentTasksSchema,
   // Announcements
@@ -1676,6 +1678,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   // keep the generated security contract equally restrictive.
   "GET /api/slack/search/callback",
   "GET /api/companies/{companyId}/slack/endpoints/{endpointId}/capabilities",
+  "GET /api/companies/{companyId}/microsoft-teams/endpoints/{endpointId}/capabilities",
   "GET /api/companies/{companyId}/slack/endpoints/{endpointId}/search",
   "PUT /api/companies/{companyId}/slack/endpoints/{endpointId}/search",
   "POST /api/companies/{companyId}/slack/endpoints/{endpointId}/search/connect",
@@ -1745,7 +1748,6 @@ const CREATED_OPERATIONS = new Set([
   "POST /api/routines/{id}/description/annotations",
   "POST /api/routines/{id}/description/annotations/{threadId}/comments",
   "POST /api/issues/{id}/work-products",
-  "POST /api/issues/{id}/low-trust/promotions",
   "POST /api/issues/{id}/approvals",
   "POST /api/companies/{companyId}/issues",
   "POST /api/issues/{id}/children",
@@ -1827,7 +1829,7 @@ function resolveOperationAuthLevel(
   if (key === "GET /api/agents/me/mcp-skills/{skillId}/files") return "agent_heartbeat";
   // Agents may read their own commentary, or all of it with commentary:view; the routes enforce that.
   if (method.toUpperCase() === "GET" && path.startsWith("/api/companies/{companyId}/agent-commentary")) return "authenticated";
-  if (key === "POST /api/mcp/project-tools" || key === "POST /api/companies/{companyId}/slack/tasks/{issueId}/tools") return "agent_run";
+  if (key === "POST /api/mcp/project-tools" || key === "POST /api/companies/{companyId}/slack/tasks/{issueId}/tools" || key === "POST /api/companies/{companyId}/microsoft-teams/tasks/{issueId}/tools") return "agent_run";
   if (RUNTIME_TOOLS_OPERATIONS.has(key)) return "runtime_tools";
   if (INSTANCE_ADMIN_OPERATIONS.has(key)) return "instance_admin";
   if (
@@ -2192,6 +2194,18 @@ const cloudTrialInferenceStatusSchema = z.object({
   spentUsdCents: z.number().int(),
   remainingUsdCents: z.number().int(),
   defaultModel: z.string(),
+  migrationTargetModels: z
+    .array(
+      z.object({
+        provider: z.string(),
+        model: z.string(),
+        adapterType: z.string().optional(),
+        runnerProvider: z.string().optional(),
+        acpxAgent: z.string().optional(),
+        label: z.string().optional(),
+      }),
+    )
+    .optional(),
   canMigrate: z.boolean(),
   trialAgentIds: z.array(z.string().uuid()),
   trialAgents: z.array(
@@ -2655,6 +2669,17 @@ registry.registerPath({ method: "get", path: "/api/slack/search/callback", tags:
   request: { query: z.object({ state: z.string(), code: z.string() }) },
   responses: { 302: { description: "Redirect to connector Access" }, 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
+
+for (const [method, path, summary, body] of [
+  ["get", "/api/companies/{companyId}/microsoft-teams/endpoints/{endpointId}/capabilities", "Inspect Microsoft Teams bot capabilities and Resource-Specific Consent permissions", undefined],
+  ["post", "/api/companies/{companyId}/microsoft-teams/tasks/{issueId}/tools", "Execute a task-bound Microsoft Teams bot tool", microsoftTeamsToolCallSchema],
+] as const) {
+  registry.registerPath({ method, path, tags: ["chat-channels"], summary,
+    description: "Experimental Microsoft Teams task tools. Current company, endpoint, linked Entra requester, task/run authority and action permissions are revalidated on every call. Bot credentials remain server-side.",
+    request: { params: z.object(Object.fromEntries([...path.matchAll(/\{([^}]+)\}/g)].map(match => [match[1], z.string().uuid()]))), ...(body ? { body: jsonBody(body) } : {}) },
+    responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+  });
+}
 
 // ─── Chat Channels ─────────────────────────────────────────────────────────
 
@@ -7741,6 +7766,27 @@ registry.registerPath({
 
 registry.registerPath({
   method: "get",
+  path: "/api/companies/{companyId}/sidebar-preferences/me/pins",
+  tags: ["sidebar"],
+  summary: "Get your ordered sidebar pins for a company (pins is null until first saved)",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/sidebar-preferences/me/pins",
+  tags: ["sidebar"],
+  summary: "Replace your ordered sidebar pins for a company",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    body: jsonBody(upsertSidebarPinnedNavigationSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "get",
   path: "/api/companies/{companyId}/recent-tasks/me",
   tags: ["sidebar"],
   summary: "List your sidebar Recents for a company, newest first",
@@ -12234,32 +12280,6 @@ registerCurrentRoute({
     400: r.badRequest,
     401: r.unauthorized,
     404: r.notFound,
-  },
-});
-
-registerCurrentRoute({
-  method: "post",
-  path: "/api/issues/{id}/low-trust/promotions",
-  tags: ["issues"],
-  summary: "Promote quarantined low-trust output",
-  body: z.object({
-    sourceArtifactKind: z.enum([
-      "comment",
-      "document",
-      "work_product",
-      "issue",
-    ]),
-    sourceArtifactId: z.string().guid(),
-    title: z.string().trim().min(1).max(200),
-    summary: z.string().trim().min(1).max(8_000),
-  }),
-  responses: {
-    201: r.ok(),
-    400: r.badRequest,
-    401: r.unauthorized,
-    403: r.forbidden,
-    404: r.notFound,
-    422: r.unprocessable,
   },
 });
 

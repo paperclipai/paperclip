@@ -674,6 +674,56 @@ describe("with @sentry/node mocked", () => {
   });
 });
 
+describe("a Sentry client that another loader already started", () => {
+  function mockSentryPackageWithClient(enabled: boolean) {
+    const init = vi.fn();
+    const captureException = vi.fn(() => "event-id");
+    const close = vi.fn(async () => true);
+    vi.doMock("@sentry/node", () => ({
+      getClient: () => ({ on: vi.fn(), getTransport: () => ({}), getOptions: () => ({ enabled }) }),
+      init,
+      captureException,
+      close,
+      httpIntegration: (options: object) => ({ name: "Http", ...options }),
+      onUnhandledRejectionIntegration: (options: object) => ({ name: "OnUnhandledRejection", ...options }),
+    }));
+    vi.doMock("../peer-version-check.js", () => ({
+      checkExactPeerVersions: () => ({ ok: true }),
+    }));
+    return { init, captureException, close };
+  }
+
+  it("does not start a second client, does not report through it, and does not close it", async () => {
+    process.env[BACKEND_DSN_ENV] = "https://public@o0.ingest.sentry.io/1";
+    const mocks = mockSentryPackageWithClient(true);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const { sentryReady, captureException, shutdownSentry } = await importFreshSentry();
+    await sentryReady;
+
+    expect(mocks.init).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]![0])).toContain("already running in this process");
+    expect(String(warn.mock.calls[0]![0])).not.toContain("o0.ingest.sentry.io");
+
+    captureException(new Error("boom"));
+    expect(mocks.captureException).not.toHaveBeenCalled();
+
+    await shutdownSentry();
+    expect(mocks.close).not.toHaveBeenCalled();
+  });
+
+  it("still starts its own client when the earlier client was closed", async () => {
+    process.env[BACKEND_DSN_ENV] = "https://public@o0.ingest.sentry.io/1";
+    const mocks = mockSentryPackageWithClient(false);
+
+    const { sentryReady } = await importFreshSentry();
+    await sentryReady;
+
+    expect(mocks.init).toHaveBeenCalledTimes(1);
+  });
+});
+
 /**
  * Proves the one-project result: the server and the browser both resolve
  * their Sentry client from the same `SENTRY_DSN` value, so both send events
