@@ -1,14 +1,14 @@
 import { useMemo } from "react";
 import type { ThreadPreviewSnapshot } from "./task-thread-fixtures";
-import { MarkdownWordStreaming } from "../MarkdownWordStreaming";
-import { TaskChatThreadView } from "../task-chat/TaskChatThreadView";
-import { TaskChatLiveTail } from "../task-chat/TaskChatLiveTail";
-import { TaskChatLiveRunPill, toolCountSummaryFromEntries } from "../task-chat/TaskChatLiveRunPill";
-import { TaskChatProtocolCard } from "../task-chat/TaskChatProtocolCard";
-import { TaskChatTurnHandoff } from "../task-chat/TaskChatTurnHandoff";
-import { TaskChatShimmerScope } from "../task-chat/TaskChatShimmer";
-import { TaskChatBubbleActions } from "../task-chat/TaskChatBubbleActions";
-import type { TaskChatItem, TaskChatMessageItem, TaskChatRuntimeRequestItem } from "../task-chat/task-chat-model";
+import { MarkdownWordStreaming } from "@/components/MarkdownWordStreaming";
+import { TaskChatThreadView } from "@/components/task-chat/TaskChatThreadView";
+import { TaskChatLiveTail } from "@/components/task-chat/TaskChatLiveTail";
+import { TaskChatLiveRunPill, toolCountSummaryFromEntries } from "@/components/task-chat/TaskChatLiveRunPill";
+import { TaskChatProtocolCard } from "@/components/task-chat/TaskChatProtocolCard";
+import { TaskChatTurnHandoff } from "@/components/task-chat/TaskChatTurnHandoff";
+import { TaskChatShimmerScope } from "@/components/task-chat/TaskChatShimmer";
+import { TaskChatBubbleActions } from "@/components/task-chat/TaskChatBubbleActions";
+import type { TaskChatItem, TaskChatMessageItem, TaskChatRuntimeRequestItem } from "@/components/task-chat/task-chat-model";
 
 /** Streaming and durable replies share one render key and the same bubble.
  * Only the activity region folds; the response moves with normal document flow. */
