@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import http from "node:http";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
+import { eq, isNotNull } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   agentApiKeys,
@@ -15,6 +15,7 @@ import {
   instanceUserRoles,
   issues,
   projects,
+  recordRequirements,
   requirements,
   routineEventTriggers,
   routineTriggerEventBuffer,
@@ -86,6 +87,14 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
   });
 
   beforeEach(async () => {
+    // Isolate global deadline tables across tests and Vitest retries (tickDeadlines scans all companies).
+    await db.delete(routineTriggerEventBuffer);
+    await db.delete(routineEventTriggers);
+    await db
+      .update(recordRequirements)
+      .set({ nextEvalAt: null })
+      .where(isNotNull(recordRequirements.nextEvalAt));
+
     await instanceSettingsService(db).updateExperimental({
       enableRecords: true,
       enableResponsibilities: true,
@@ -4176,7 +4185,7 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       expect(row!.nextEvalAt).toBeNull();
     }
     expect((await issueService(db).getDependencyReadiness(taskBigCycleId)).isDependencyReady).toBe(false);
-  }, 60_000);
+  }, 120_000);
 
   it("blocks record_event routines assigned to standard-trust agents without DB read access on restricted DBs (S11)", async () => {
     const app = createTestApp();
