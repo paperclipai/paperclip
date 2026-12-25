@@ -15,13 +15,13 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "../../__tests__/helpers/embedded-postgres.js";
-import { createSentryRunLinkResolver } from "../sentry-run-links.js";
+import { createServerErrorRunLinkResolver } from "../error-run-links.js";
 
 const testDatabaseUrl = process.env.PAPERCLIP_TEST_DATABASE_URL;
 const support = testDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
 
 it.skipIf(!support.supported)("resolves saved task links and rejects foreign company, agent, and task identities", async () => {
-  const tempDb = testDatabaseUrl ? null : await startEmbeddedPostgresTestDatabase("paperclip-sentry-links-");
+  const tempDb = testDatabaseUrl ? null : await startEmbeddedPostgresTestDatabase("paperclip-error-links-");
   const databaseUrl = testDatabaseUrl ?? tempDb!.connectionString;
   const db = createDb(databaseUrl);
   const companyIds: string[] = [];
@@ -40,7 +40,7 @@ it.skipIf(!support.supported)("resolves saved task links and rejects foreign com
     const [run] = await db.insert(heartbeatRuns).values({
       companyId, agentId, invocationSource: "assignment", status: "failed", issueId: task!.id,
     }).returning();
-    const resolve = createSentryRunLinkResolver(db);
+    const resolve = createServerErrorRunLinkResolver(db);
     expect(await resolve({ runId: run!.id, companyId, agentId })).toMatchObject({
       companyId, agentId, companyPrefix, taskId: task!.id, taskIdentifier,
     });

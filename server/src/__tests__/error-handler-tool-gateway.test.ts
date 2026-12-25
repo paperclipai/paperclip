@@ -11,7 +11,7 @@ const trackErrorHandlerCrashMock = vi.hoisted(() => vi.fn());
 vi.mock("../services/responsible-user-denial-run-outcomes.js", () => ({
   recordResponsibleUserDenialOnActiveRun: vi.fn().mockResolvedValue(null),
 }));
-vi.mock("../sentry.js", () => ({ captureException: captureExceptionMock }));
+vi.mock("../error-reporter.js", () => ({ reportServerError: captureExceptionMock }));
 vi.mock("../telemetry.js", () => ({ getTelemetryClient: () => ({}) }));
 vi.mock("@paperclipai/shared/telemetry", () => ({
   trackErrorHandlerCrash: trackErrorHandlerCrashMock,

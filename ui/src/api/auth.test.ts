@@ -13,7 +13,7 @@ afterEach(() => {
 describe("authApi.getSession", () => {
   it("keeps a valid session when optional bootstrap is malformed or belongs to another account", async () => {
     const session = { session: { id: "session", userId: "one" },
-      user: { id: "one", email: "one@example.com", name: "One", image: null }, sentryDsn: null };
+      user: { id: "one", email: "one@example.com", name: "One", image: null } };
     const fetchMock = vi.fn().mockResolvedValue(Response.json({ ...session, boardBootstrap: {
       userId: "two", companies: [], boardAccess: { userId: "two", isInstanceAdmin: true, companyIds: ["foreign"] },
     } }));
@@ -25,7 +25,7 @@ describe("authApi.getSession", () => {
 
   it("retains a same-account bootstrap alongside the ordinary session", async () => {
     const session = { session: { id: "session", userId: "one" },
-      user: { id: "one", email: "one@example.com", name: "One", image: null }, sentryDsn: null };
+      user: { id: "one", email: "one@example.com", name: "One", image: null } };
     const boardBootstrap = { userId: "one", companies: [], boardAccess: { userId: "one", isInstanceAdmin: false, companyIds: [] } };
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ ...session, boardBootstrap })));
     expect(await authApi.getSession()).toEqual({ ...session, boardBootstrap });
