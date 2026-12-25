@@ -207,6 +207,43 @@ describe("startTranslationDomGuard", () => {
     expect(container.textContent).toBe("end");
   });
 
+  it("removes a non-<font> replacement when React removes the text it replaced on an unmarked page", () => {
+    stop = startTranslationDomGuard();
+    act(() => root.render(<Status done={false} />));
+    const paragraph = container.querySelector("p")!;
+    const replacement = document.createTextNode("En curso");
+    paragraph.replaceChild(replacement, firstTextNode(paragraph));
+    expect(() => act(() => root.render(<Status done />))).not.toThrow();
+    expect(replacement.isConnected).toBe(false);
+    expect(paragraph.textContent).toBe("end");
+    act(() => root.render(<Status done={false} />));
+    expect(paragraph.textContent).toBe("Runningend");
+  });
+
+  it("finishes React's removal of text that already left the DOM on an unmarked page", () => {
+    stop = startTranslationDomGuard();
+    act(() => root.render(<Status done={false} />));
+    const paragraph = container.querySelector("p")!;
+    firstTextNode(paragraph).remove();
+    expect(() => act(() => root.render(<Status done />))).not.toThrow();
+    expect(paragraph.textContent).toBe("end");
+    act(() => root.render(<Status done={false} />));
+    expect(paragraph.textContent).toBe("Runningend");
+  });
+
+  it("removes React text that another element moved inside the parent on an unmarked page", () => {
+    stop = startTranslationDomGuard();
+    act(() => root.render(<Status done={false} />));
+    const paragraph = container.querySelector("p")!;
+    const text = firstTextNode(paragraph);
+    const span = document.createElement("span");
+    paragraph.replaceChild(span, text);
+    span.appendChild(text);
+    expect(() => act(() => root.render(<Status done />))).not.toThrow();
+    expect(text.parentNode).toBeNull();
+    expect(paragraph.textContent).toBe("end");
+  });
+
   it("keeps the native errors on an unmarked page when no translation wrapper moved the node", () => {
     stop = startTranslationDomGuard();
     const parent = document.body.appendChild(document.createElement("div"));
