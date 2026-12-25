@@ -56,22 +56,6 @@ export function BreadcrumbBar() {
 
   const globalToolbarSlots = <GlobalToolbar context={globalToolbarSlotContext} />;
 
-  if (isMobile && mobileToolbar) {
-    return (
-      <div className="border-b border-border px-2 h-12 shrink-0 flex items-center">
-        {mobileToolbar}
-      </div>
-    );
-  }
-
-  if (breadcrumbs.length === 0) {
-    return (
-      <div className="border-b border-border px-4 md:px-6 h-12 shrink-0 flex items-center justify-end">
-        {globalToolbarSlots}
-      </div>
-    );
-  }
-
   const menuButton = isMobile && (
     <Button
       variant="ghost"
@@ -83,6 +67,23 @@ export function BreadcrumbBar() {
       <Menu className="h-5 w-5" />
     </Button>
   );
+
+  if (isMobile && mobileToolbar) {
+    return (
+      <div className="border-b border-border px-2 h-12 shrink-0 flex items-center">
+        {menuButton}
+        <div className="flex min-w-0 flex-1 items-center">{mobileToolbar}</div>
+      </div>
+    );
+  }
+
+  if (breadcrumbs.length === 0) {
+    return (
+      <div className="border-b border-border px-4 md:px-6 h-12 shrink-0 flex items-center justify-end">
+        {globalToolbarSlots}
+      </div>
+    );
+  }
 
   // Single breadcrumb = page title (uppercase)
   if (breadcrumbs.length === 1) {
