@@ -21,12 +21,14 @@ import {
   type RecordPermissionAction,
 } from "@paperclipai/shared";
 import {
+  computeHasStandardTrustReadersByDatabaseId,
   evaluateEffectivePermissions,
   mapDatabaseRow,
   mapViewRow,
   type DbOrTx,
   type RecordServiceActor,
 } from "./common.js";
+import { isLowTrustRecordActor } from "./trust-policy.js";
 import { enrichColumnRows } from "./columns.js";
 
 async function assembleDatabaseSummariesInTx(
@@ -44,8 +46,13 @@ async function assembleDatabaseSummariesInTx(
 ): Promise<RecordDatabase[]> {
   if (dbRows.length === 0) return [];
 
+  const targetDbById = new Map(opts?.preloadedTargetDbById);
+  for (const dbRow of dbRows) {
+    targetDbById.set(dbRow.id, { path: dbRow.path, name: dbRow.name });
+  }
+
   const enrichedCols = await enrichColumnRows(tx, companyId, activeColRows, {
-    targetDbById: opts?.preloadedTargetDbById,
+    targetDbById,
     columnKeyById: opts?.preloadedColumnKeyById,
   });
 
@@ -150,12 +157,55 @@ function buildEligibleDatabaseConditions(
     ...(includeArchived ? [] : [isNull(recordDatabases.archivedAt)]),
   ];
 
+  const actorTeamIds = actor?.actorTeamIds ?? [];
   const isCompanyWidePrivilegedUser =
     !actor ||
     (actor.actorType === "user" &&
-      (Boolean(actor.isLocalImplicit) ||
-        Boolean(actor.isInstanceAdmin) ||
-        actor.membershipRole === "owner"));
+      (Boolean(actor.isLocalImplicit) || Boolean(actor.isInstanceAdmin)));
+
+  if (isLowTrustRecordActor(actor)) {
+    if (!actor?.agentId || actor.trustDeniedDetail) {
+      conditions.push(sql`false`);
+      return conditions;
+    }
+    const lowTrustOr = [
+      exists(
+        db
+          .select({ id: recordDatabasePermissions.id })
+          .from(recordDatabasePermissions)
+          .where(
+            and(
+              eq(recordDatabasePermissions.companyId, companyId),
+              eq(recordDatabasePermissions.databaseId, recordDatabases.id),
+              eq(recordDatabasePermissions.principalType, "agent"),
+              eq(recordDatabasePermissions.principalId, actor.agentId),
+              eq(recordDatabasePermissions.canRead, true),
+            ),
+          ),
+      ),
+    ];
+    if (actorTeamIds.length > 0) {
+      lowTrustOr.push(inArray(recordDatabases.ownerTeamId, [...actorTeamIds]));
+      lowTrustOr.push(
+        exists(
+          db
+            .select({ id: recordDatabasePermissions.id })
+            .from(recordDatabasePermissions)
+            .where(
+              and(
+                eq(recordDatabasePermissions.companyId, companyId),
+                eq(recordDatabasePermissions.databaseId, recordDatabases.id),
+                eq(recordDatabasePermissions.principalType, "team"),
+                inArray(recordDatabasePermissions.principalId, [...actorTeamIds]),
+                eq(recordDatabasePermissions.canRead, true),
+              ),
+            ),
+        ),
+      );
+    }
+    conditions.push(or(...lowTrustOr)!);
+    return conditions;
+  }
 
   if (!isCompanyWidePrivilegedUser) {
     const restrictedReadableGrant = exists(
@@ -173,8 +223,12 @@ function buildEligibleDatabaseConditions(
     const eligibleOr = [
       eq(recordDatabases.accessMode, "company_open"),
       restrictedReadableGrant,
+      ...(actorTeamIds.length > 0 ? [inArray(recordDatabases.ownerTeamId, [...actorTeamIds])] : []),
       ...(actor.actorType === "user" && actor.userId
         ? [eq(recordDatabases.createdByUserId, actor.userId)]
+        : []),
+      ...(actor.actorType === "user" && actor.membershipRole === "owner"
+        ? [isNull(recordDatabases.ownerTeamId)]
         : []),
     ];
     conditions.push(or(...eligibleOr)!);
@@ -289,6 +343,23 @@ export async function listDatabases(
         return eff.read;
       })
     : allRows;
+
+  if (actor && isLowTrustRecordActor(actor) && readableRows.length > 0) {
+    const hasStdReadersByDbId = await computeHasStandardTrustReadersByDatabaseId(
+      db,
+      companyId,
+      readableRows,
+      permByDbId,
+    );
+    for (const dbRow of readableRows) {
+      effectivePermsByDbId.set(
+        dbRow.id,
+        evaluateEffectivePermissions(actor, dbRow, permByDbId.get(dbRow.id) ?? [], {
+          hasStandardTrustReaders: hasStdReadersByDbId.get(dbRow.id) ?? true,
+        }),
+      );
+    }
+  }
 
   const prefixFilteredRows = query.prefix
     ? readableRows.filter((dbRow) => matchesRecordDatabasePrefix(dbRow.path, query.prefix!))

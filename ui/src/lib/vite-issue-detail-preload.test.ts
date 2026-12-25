@@ -4,7 +4,9 @@ import { preloadIssueDetail } from "./vite-issue-detail-preload";
 import {
   EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL,
   EARLY_CHAT_BOOTSTRAP_GLOBAL,
+  EARLY_HEALTH_BOOTSTRAP_GLOBAL,
   EARLY_MINE_BOOTSTRAP_GLOBAL,
+  EARLY_SESSION_BOOTSTRAP_GLOBAL,
   TASK_COLLECTION_PAINTED_EVENT,
 } from "./issue-detail-preload-events";
 import {
@@ -157,6 +159,13 @@ it.each([
   ["/ACME/issues", "?status=todo", STREAMLINED_MINE_STORAGE],
   ["/ACME/issues", "", {
     [TASKS_BARE_ROUTE_CONTEXT_KEY]: JSON.stringify({ userId: "user-1", mode: "coordinator" }),
+    "paperclip.selectedCompanyId": "comp-1",
+  }],
+  ["/ACME/issues", "", {
+    [TASKS_BARE_ROUTE_CONTEXT_KEY]: JSON.stringify({ userId: "user-1", mode: "streamlined" }),
+  }],
+  ["/ACME/issues", "", {
+    [TASKS_BARE_ROUTE_CONTEXT_KEY]: JSON.stringify({ userId: "user-1", mode: "coordinator" }),
     "paperclip:task-list-view:v1:coordinator:user-1": "inbox",
   }],
 ])("starts the early Mine snapshot fetch on bare %s%s when active workspace stored view resolves to Mine", (pathname, search, storageEntries) => {
@@ -204,6 +213,10 @@ it.each([
   ["/ACME/issues", "?participantAgentId=agent-1", STREAMLINED_MINE_STORAGE],
   ["/ACME/issues", "?originKind=routine_execution", STREAMLINED_MINE_STORAGE],
   ["/ACME/issues", "?q=latency", STREAMLINED_MINE_STORAGE],
+  ["/ACME/issues", "?updated=7d", STREAMLINED_MINE_STORAGE],
+  ["/ACME/issues", "?updatedFrom=2026-01-01", STREAMLINED_MINE_STORAGE],
+  ["/ACME/issues", "?updatedTo=2026-01-31", STREAMLINED_MINE_STORAGE],
+  ["/ACME/issues", "?updated=7d", COORDINATOR_MINE_STORAGE],
   ["/ACME/inbox/unread", "", STREAMLINED_MINE_STORAGE],
   ["/ACME/issues/ACME-1", "", STREAMLINED_MINE_STORAGE],
   ["/issues", "", STREAMLINED_MINE_STORAGE],
@@ -281,6 +294,30 @@ it("preloads the AgentChat chunk alongside IssueDetail on a hard load of /chats/
   expect(run("/PAP/issues/PAP-1")).toEqual(["/assets/issue-detail-fixture.js", "/assets/shared.js"]);
 });
 
+it.each(["/ACME/chats/helper", "/ACME/issues/ACME-1", "/ACME/issues", "/ACME/inbox/mine"])(
+  "starts early /api/health and /api/auth/get-session fetches on a hard load of %s",
+  (pathname) => {
+    const page = bootstrap(pathname);
+    expect(page.fetches).toContainEqual([
+      "/api/health",
+      { credentials: "include", headers: { Accept: "application/json" }, cache: "no-store" },
+    ]);
+    expect(page.fetches).toContainEqual([
+      "/api/auth/get-session",
+      { credentials: "include", headers: { Accept: "application/json" }, cache: "no-store" },
+    ]);
+    expect(page.win[EARLY_HEALTH_BOOTSTRAP_GLOBAL]).toMatchObject({ startedAt: expect.any(Number) });
+    expect(page.win[EARLY_SESSION_BOOTSTRAP_GLOBAL]).toMatchObject({ startedAt: expect.any(Number) });
+  },
+);
+
+it("does not start early shell health/session fetches on /auth", () => {
+  const page = bootstrap("/auth");
+  expect(page.fetches.filter(([url]) => url === "/api/health" || url === "/api/auth/get-session")).toEqual([]);
+  expect(page.win[EARLY_HEALTH_BOOTSTRAP_GLOBAL]).toBeUndefined();
+  expect(page.win[EARLY_SESSION_BOOTSTRAP_GLOBAL]).toBeUndefined();
+});
+
 it("preloads the Issues and Inbox collection chunks on hard loads without preloading task detail", () => {
   const hook = preloadIssueDetail().transformIndexHtml;
   if (typeof hook !== "function") throw new Error("Missing HTML transform");
@@ -307,4 +344,109 @@ it("preloads the Issues and Inbox collection chunks on hard loads without preloa
   expect(run("/PAP/tasks")).toEqual(["/assets/issues-fixture.js", "/assets/inbox-fixture.js", "/assets/shared.js"]);
   expect(run("/PAP/inbox/mine")).toEqual(["/assets/inbox-fixture.js", "/assets/shared.js"]);
   expect(run("/PAP/issues/PAP-1")).toEqual(["/assets/issue-detail-fixture.js", "/assets/shared.js"]);
+});
+
+it("excludes lazy-only editor chunks (MarkdownEditor, CodeMirror, Lexical) and their transitive deps from head modulepreload", () => {
+  const hook = preloadIssueDetail().transformIndexHtml;
+  if (typeof hook !== "function") throw new Error("Missing HTML transform");
+  const tags = hook.call({} as never, "", {
+    bundle: {
+      detail: {
+        type: "chunk",
+        fileName: "assets/issue-detail-fixture.js",
+        moduleIds: ["/app/src/pages/IssueDetail.tsx"],
+        imports: ["assets/shared.js", "assets/MarkdownEditor-abc123.js", "assets/lexical-vendor-def456.js"],
+      },
+      chat: {
+        type: "chunk",
+        fileName: "assets/agent-chat-fixture.js",
+        moduleIds: ["/app/src/pages/AgentChat.tsx"],
+        imports: ["assets/issue-detail-fixture.js", "assets/CodeMirror-ghi789.js", "assets/editor-dep-chunk.js"],
+      },
+      shared: { type: "chunk", fileName: "assets/shared.js", moduleIds: [], imports: [] },
+      markdownEditor: {
+        type: "chunk",
+        fileName: "assets/MarkdownEditor-abc123.js",
+        moduleIds: ["/app/src/components/MarkdownEditor.tsx"],
+        imports: ["assets/editor-transitive-only.js"],
+      },
+      editorTransitiveOnly: {
+        type: "chunk",
+        fileName: "assets/editor-transitive-only.js",
+        moduleIds: [],
+        imports: [],
+      },
+      codeMirror: {
+        type: "chunk",
+        fileName: "assets/CodeMirror-ghi789.js",
+        moduleIds: ["/app/node_modules/@codemirror/view/dist/index.js"],
+        imports: [],
+      },
+      lexicalVendor: {
+        type: "chunk",
+        fileName: "assets/lexical-vendor-def456.js",
+        moduleIds: ["/app/node_modules/@lexical/rich-text/index.mjs"],
+        imports: [],
+      },
+      editorDepChunk: {
+        type: "chunk",
+        fileName: "assets/editor-dep-chunk.js",
+        moduleIds: ["/app/node_modules/@mdxeditor/editor/dist/index.js"],
+        imports: [],
+      },
+    },
+  } as never) as { tag: string; children: string }[];
+  const run = (pathname: string) => {
+    const links: { rel: string; href: string; crossOrigin: string }[] = [];
+    runInNewContext(tags[0].children, {
+      URLSearchParams,
+      location: { pathname, origin: "https://board.example" },
+      fetch: () => Promise.resolve({ ok: true, headers: { get: () => "" }, json: () => Promise.resolve(null), arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) }),
+      window: { addEventListener: () => {} },
+      document: { createElement: () => ({}), head: { appendChild: (link: typeof links[number]) => links.push(link) }, addEventListener: () => {} },
+    });
+    return links.map((link) => link.href);
+  };
+  expect(run("/ACME/chats/helper")).toEqual([
+    "/assets/agent-chat-fixture.js",
+    "/assets/issue-detail-fixture.js",
+    "/assets/shared.js",
+  ]);
+  expect(run("/ACME/issues/ACME-1")).toEqual([
+    "/assets/issue-detail-fixture.js",
+    "/assets/shared.js",
+  ]);
+});
+
+it("preserves 401 and 403 HTTP status markers on early agent-chat bootstrap responses while turning other non-ok statuses into null", async () => {
+  const hook = preloadIssueDetail().transformIndexHtml;
+  if (typeof hook !== "function") throw new Error("Missing HTML transform");
+  const tags = hook.call({} as never, "", {
+    bundle: {
+      detail: { type: "chunk", fileName: "assets/issue-detail-fixture.js", moduleIds: ["/app/src/pages/IssueDetail.tsx"], imports: [] },
+      chat: { type: "chunk", fileName: "assets/agent-chat-fixture.js", moduleIds: ["/app/src/pages/AgentChat.tsx"], imports: [] },
+    },
+  } as never) as { tag: string; children: string }[];
+
+  const runBootstrapStatus = async (status: number) => {
+    const win: Record<string, unknown> = { addEventListener: () => {} };
+    runInNewContext(tags[0].children, {
+      URLSearchParams,
+      location: { pathname: "/ACME/chats/builder", origin: "https://board.example" },
+      fetch: (url: string) => {
+        if (url.includes("/chats/builder/bootstrap")) {
+          return Promise.resolve({ ok: false, status, headers: { get: () => "" }, json: () => Promise.resolve({ error: "denied" }) });
+        }
+        return Promise.resolve({ ok: true, status: 200, headers: { get: () => "" }, json: () => Promise.resolve(null), arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) });
+      },
+      window: win,
+      document: { createElement: () => ({}), head: { appendChild: () => {} }, addEventListener: () => {} },
+    });
+    const early = win[EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL] as { promise: Promise<unknown> } | undefined;
+    return early?.promise;
+  };
+
+  await expect(runBootstrapStatus(401)).resolves.toEqual({ __earlyBootstrapHttpStatus: 401 });
+  await expect(runBootstrapStatus(403)).resolves.toEqual({ __earlyBootstrapHttpStatus: 403 });
+  await expect(runBootstrapStatus(500)).resolves.toBeNull();
 });

@@ -16,6 +16,7 @@ import {
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { nonIdleSlackIssueCondition } from "./slack-conversation-state.js";
 import { activeWakeupRequestStatusCondition } from "./successful-run-handoff-state.js";
+import { reviewCoverageInteractionCondition } from "./issue-question-context.js";
 
 export type ReviewAttentionDb = Pick<Db, "select" | "selectDistinct">;
 
@@ -214,7 +215,7 @@ export async function excludeIdleSlackReviewIssues(
           and ${chatConversations.issueId} is not null
           and ${chatConversations.issueId} = any(${sql.param(candidateIds)}::uuid[])
           and ${chatConversations.state} = 'waiting'
-          and ${chatEndpoints.provider} IN ('slack', 'speko')
+          and ${chatEndpoints.provider} IN ('slack', 'speko', 'microsoft-teams')
           and ${chatEndpoints.status} IN ('active', 'verifying')
       )
       select ${issues.id} as "id"
@@ -1084,6 +1085,7 @@ export async function loadConsolidatedReviewAttentionFacts(
             where ${issueThreadInteractions.companyId} = ${companyId}
               and ${issueThreadInteractions.status} = 'pending'
               and ${issueThreadInteractions.issueId} = any(${sql.param(uuidTargetReviewIds)}::uuid[])
+              and ${reviewCoverageInteractionCondition()}
           ) t
         )`
     : emptyJson;

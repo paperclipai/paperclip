@@ -1,3 +1,4 @@
+import { hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { CONNECTION_SECRET_KEY_PREFIX, lockConnectionAddress, assertCredentialDestination, assertSecretsIssuedForAddress, credentialDestinations, destinationsAfterReconnect, destinationsAfterSettingsChange } from "./connection-credential-destination.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { trackIdleWork } from "./task-admission.js";
@@ -31,6 +32,7 @@ import {
 } from "./tool-access/connections/permissions-view.js";
 import { isOAuthEndpointRejection } from "./tool-access/catalog/failures.js";
 import { createCatalogDefaultAccess, toPolicy } from "./tool-access/catalog/default-access.js";
+import { assertAgentFinishDoesNotRelaxPolicies } from "./tool-access/agent-policy-relaxation-guard.js";
 import { createToolCatalogDiscovery } from "./tool-access/catalog/discovery.js";
 import { createConnectionHealth } from "./tool-access/catalog/health.js";
 import { getToolConnectionReviewCounts } from "./tool-access/catalog/review-counts.js";
@@ -159,6 +161,11 @@ import type { ConfigureRailwaySsh, RailwaySshSetup } from "@paperclipai/shared";
 import { generateRailwaySshKey, RAILWAY_SSH_SECRET_PATH, validateRailwayKnownHosts } from "./railway-ssh.js";
 import { isRailwayConnection } from "./railway.js";
 import { toolAccessPolicyService } from "./tool-access-policy.js";
+import {
+  ensureToolAccessReadCacheHooks,
+  readCachedCompanyToolApplications,
+  readCachedToolApplicationById,
+} from "./tool-access-read-cache.js";
 
 import { googleChatToolDescription } from "./google-chat-tool-policy.js";
 import { gmailArchiveToolDescription } from "./gmail-archive-tool-policy.js";
@@ -167,7 +174,9 @@ import { googleWorkspaceCatalogToolTitle } from "./google-workspace-rest-dispatc
 import { createToolRuntimeSupervisor } from "./tool-runtime-supervisor.js";
 
 import { paperclipGoogleSignInAvailable } from "./google-sign-in-availability.js";
-import { appWithPaperclipCloudConnectorAvailability, paperclipCloudConnectorCapabilitiesFromEnv, paperclipCloudMcpOAuthRelayFromEnv, createPaperclipCloudConnector, isPaperclipCloudConnectorStrategy, paperclipCloudConnectorConfigFromEnv, type PaperclipCloudConnector, type PaperclipCloudMcpOAuthRelayConfig } from "./paperclip-cloud-connector.js";
+import { appWithPaperclipCloudConnectorAvailability, isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type PaperclipCloudConnector, type PaperclipCloudMcpOAuthRelayConfig } from "./oauth-broker-types.js";
+import { resolveOAuthBrokerAvailability, resolveOAuthBrokerConnector, resolveOAuthBrokerMcpRelayConfig } from "./oauth-broker-plugin.js";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { createVercelConnectClient, deriveVercelConnectSubject, vercelConnectIntegrationStatus, type VercelConnectClient } from "./vercel-connect.js";
 
 type ToolAccessServiceOptions = {
@@ -187,6 +196,8 @@ type ToolAccessServiceOptions = {
   composioAppToolkits?: readonly string[];
   /** Test seam for the centrally registered Gmail OAuth broker. */
   paperclipCloudConnector?: PaperclipCloudConnector | null;
+  /** Plugin worker manager used to resolve authorized `oauth.broker.provide` plugins. */
+  pluginWorkerManager?: PluginWorkerManager;
   /** Test seam for Vercel Connect without live vendor traffic. */
   vercelConnectClient?: VercelConnectClient | null;
   /** Test seam for the AWS calls behind minted AWS MCP credentials. */
@@ -938,6 +949,7 @@ export function toolAccessService(
   db: Db,
   options: ToolAccessServiceOptions = {},
 ) {
+  ensureToolAccessReadCacheHooks(db);
   const secrets = secretService(db);
   const remoteHttp = createToolRemoteHttp(options);
   const { allowPrivateRemoteEndpoints, assertRemoteHttpUrlAllowed, fetchRemoteHttpUrl, assertRemoteEndpointAllowed, assertRemoteConnectionEndpointsAllowed, requestRemoteHttpEndpoint } = remoteHttp;
@@ -967,30 +979,47 @@ export function toolAccessService(
   const profileDetails = profileService.getProfile;
   const profileResolver = createToolProfileResolver(db, { assertOptionalAgent, resolveInstalledConnectionsForAgent, toCatalogEntry });
   const connectorWasProvided = options.paperclipCloudConnector !== undefined;
-  let cachedCloudConnector = options.paperclipCloudConnector ?? null;
-  const currentCloudConnector = (): PaperclipCloudConnector | null => {
-    if (cachedCloudConnector || connectorWasProvided)
-      return cachedCloudConnector;
-    const config = paperclipCloudConnectorConfigFromEnv();
-    cachedCloudConnector = config
-      ? createPaperclipCloudConnector({ config, now: () => now().getTime() })
-      : null;
-    return cachedCloudConnector;
+  const providedCloudConnector = options.paperclipCloudConnector ?? null;
+  const currentCloudConnector = (
+    companyId?: string,
+    pinnedBrokerId?: string,
+  ): PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null> => {
+    if (connectorWasProvided) {
+      if (pinnedBrokerId && providedCloudConnector?.brokerId && providedCloudConnector.brokerId !== pinnedBrokerId) {
+        throw new PaperclipCloudConnectorError("Pinned OAuth broker is unavailable", "CONNECTOR_UNAVAILABLE");
+      }
+      return providedCloudConnector;
+    }
+    return resolveOAuthBrokerConnector(db, {
+      companyId,
+      pinnedBrokerId,
+      pluginWorkerManager: options.pluginWorkerManager,
+      now: () => now().getTime(),
+    });
   };
-  async function appForConnectionSetup(app: AppDefinition): Promise<AppDefinition> {
+  async function appForConnectionSetup(app: AppDefinition, companyId?: string): Promise<AppDefinition> {
     if (!app.methods.some((method) => isPaperclipCloudConnectorStrategy(method.oauthStrategy))) {
       return app;
     }
-    const profiles = connectorWasProvided
-      ? (await currentCloudConnector()?.getCapabilities() ?? [])
-      : await paperclipCloudConnectorCapabilitiesFromEnv();
-    return appWithPaperclipCloudConnectorAvailability(app, profiles, paperclipGoogleSignInAvailable());
+    const availability = await resolveOAuthBrokerAvailability(db, {
+      companyId,
+      pluginWorkerManager: options.pluginWorkerManager,
+      ...(connectorWasProvided ? { explicitConnector: providedCloudConnector } : {}),
+    });
+    const isPluginBroker = availability.source === "plugin";
+    return appWithPaperclipCloudConnectorAvailability(
+      app,
+      availability.profiles,
+      isPluginBroker || paperclipGoogleSignInAvailable(),
+      { brokerManagedProfiles: isPluginBroker },
+    );
   }
-  async function currentMcpOAuthRelay(): Promise<PaperclipCloudMcpOAuthRelayConfig | null> {
-    if (connectorWasProvided) {
-      return (await currentCloudConnector()?.mcpOAuthRelay?.getConfig()) ?? null;
-    }
-    return await paperclipCloudMcpOAuthRelayFromEnv();
+  async function currentMcpOAuthRelay(companyId: string): Promise<PaperclipCloudMcpOAuthRelayConfig | null> {
+    return await resolveOAuthBrokerMcpRelayConfig(db, {
+      companyId,
+      pluginWorkerManager: options.pluginWorkerManager,
+      ...(connectorWasProvided ? { explicitConnector: providedCloudConnector } : {}),
+    });
   }
   const vercelConnect =
     options.vercelConnectClient === undefined
@@ -1131,22 +1160,27 @@ export function toolAccessService(
     );
   }
 
-  function assertLocalStdioCanBeEnabled(
+  async function assertLocalStdioCanBeEnabled(
     transport: ToolConnectionTransport,
     enabled: boolean,
     config: Record<string, unknown> = {},
   ) {
     if (config.templateId === "paperclip.cognee-cloud") return;
-    if (
-      transport === "local_stdio" &&
-      enabled &&
-      options.deploymentMode === "authenticated" &&
-      options.deploymentExposure === "public" &&
-      !trustedRuntimeHost()
-    ) {
-      throw unprocessable(
-        "Local stdio MCP connections cannot be enabled in authenticated public deployments without a trusted runtime host",
-      );
+    if (transport === "local_stdio" && enabled) {
+      if (await hostProcessesRestricted()) {
+        throw unprocessable(
+          "Local stdio MCP connections are not allowed when host processes are restricted",
+        );
+      }
+      if (
+        options.deploymentMode === "authenticated" &&
+        options.deploymentExposure === "public" &&
+        !trustedRuntimeHost()
+      ) {
+        throw unprocessable(
+          "Local stdio MCP connections cannot be enabled in authenticated public deployments without a trusted runtime host",
+        );
+      }
     }
   }
 
@@ -1208,13 +1242,14 @@ export function toolAccessService(
     companyId: string,
     agentId: string | null | undefined,
     label: string,
-  ) {
-    if (!agentId) return;
+  ): Promise<{ id: string; permissions: unknown } | undefined> {
+    if (!agentId) return undefined;
     const [row] = await db
-      .select({ id: agents.id })
+      .select({ id: agents.id, permissions: agents.permissions })
       .from(agents)
       .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
     if (!row) throw unprocessable(`${label} must belong to the same company`);
+    return row;
   }
 
   async function assertOptionalPlugin(pluginId: string | null | undefined) {
@@ -2022,7 +2057,7 @@ export function toolAccessService(
     if (input.galleryKey && !definition)
       throw notFound("Tool app gallery entry not found");
 
-    const galleryEntry = definition ? await appForConnectionSetup(definition) : null;
+    const galleryEntry = definition ? await appForConnectionSetup(definition, companyId) : null;
 
     let existingApplication: typeof toolApplications.$inferSelect | null = null;
     let requestedResumeConnection: typeof toolConnections.$inferSelect | null =
@@ -2318,6 +2353,25 @@ export function toolAccessService(
       !(input.applicationId && retainedConnection.credentialPolicy === "per_user")
     ) {
       retainedConnection = undefined;
+    }
+    if (!requestedResumeConnection && retainedConnection && method) {
+      const retainedMethodKey =
+        typeof asRecord(retainedConnection.config).connectionMethodKey === "string"
+          ? String(asRecord(retainedConnection.config).connectionMethodKey)
+          : null;
+      const retainedPolicyGrantKind: ConnectionGrantKind =
+        retainedConnection.credentialPolicy === "per_user"
+          ? "user"
+          : retainedConnection.credentialPolicy === "per_agent"
+            ? "agent"
+            : "organization";
+      if (
+        retainedConnection.authKind !== method.auth ||
+        (retainedMethodKey !== null && retainedMethodKey !== method.key) ||
+        (method.grantKinds && !method.grantKinds.includes(retainedPolicyGrantKind))
+      ) {
+        retainedConnection = undefined;
+      }
     }
     let applicationName = existingApplication?.name ?? requestedName;
     let name = retainedConnection?.name ?? requestedName;
@@ -2740,7 +2794,7 @@ export function toolAccessService(
           manualClientRedirectUri = retainedOAuth!.clientRedirectUri;
         }
       } else if (!galleryEntry) {
-        const relay = await currentMcpOAuthRelay();
+        const relay = await currentMcpOAuthRelay(companyId);
         if (relay) {
           manualClientRedirectUri = relay.callbackUrl;
         }
@@ -2778,7 +2832,7 @@ export function toolAccessService(
     if (transport === "mcp_remote")
       await assertRemoteConnectionEndpointsAllowed(config);
     if (transport === "local_stdio") await stdioTemplateId(companyId, config);
-    assertLocalStdioCanBeEnabled(transport, false);
+    await assertLocalStdioCanBeEnabled(transport, false);
 
     const credentialValues = input.credentialValues ?? {};
     // A curated method declares its auth kind. A pasted URL declares one only
@@ -2968,7 +3022,7 @@ export function toolAccessService(
       // ever sent to the token endpoint — so it gets a secret ref with no
       // credential ref, keeping it out of `projectedConnectionHeaders`.
       if (input.oauthClient?.clientSecret) {
-        const secret = await secrets.create(
+        const secret = await secrets.createSystemSecret(
           companyId,
           {
             name: `${name} OAuth client secret ${randomUUID().slice(0, 8)}`,
@@ -2977,6 +3031,7 @@ export function toolAccessService(
             value: input.oauthClient.clientSecret,
             description: `OAuth client secret for ${name}.`,
           },
+          "connection_oauth",
           actorForSecret(actor),
         );
         createdSecretIds.push(secret.id);
@@ -3069,10 +3124,17 @@ export function toolAccessService(
         }
       }
 
-      await assertSecretRefs(companyId, [
-        ...credentialRefs,
-        ...credentialSecretRefs,
-      ]);
+      await assertSecretRefs(
+        companyId,
+        [...credentialRefs, ...credentialSecretRefs],
+        {
+          actor,
+          existingSecretIds: [
+            ...createdSecretIds,
+            ...retainedCredentialSecretRefs.map((ref) => ref.secretId),
+          ],
+        },
+      );
       // An explicit reconnect revives the archived connection it names, and a
       // resumed draft keeps its row. Everything else inserts a fresh row.
       // A personal credential never becomes the connection's shared secret: the
@@ -3805,6 +3867,11 @@ export function toolAccessService(
     await assertConnectorConnectionSetupEnabled(connection);
     if (connection.status === "archived")
       throw conflict("Archived app connections cannot be finished");
+    await assertLocalStdioCanBeEnabled(
+      connection.transport,
+      true,
+      asRecord(connection.config),
+    );
     const preservesCustomMcpAccess =
       connection.config.mcpPreserveAccess === true
       && connection.transport === "mcp_remote"
@@ -3980,6 +4047,22 @@ export function toolAccessService(
       );
       const priorEntries = existingProfile ? await tx.select().from(toolProfileEntries)
         .where(and(eq(toolProfileEntries.companyId, companyId), eq(toolProfileEntries.profileId, existingProfile.id))) : [];
+      if (sourceAgentId) {
+        await assertAgentFinishDoesNotRelaxPolicies(tx, {
+          companyId,
+          connectionId: connection.id,
+          hasExistingProfile: Boolean(existingProfile),
+          preserveExistingAccess: Boolean(input.preserveExistingAccess),
+          priorProfile: existingProfile ?? null,
+          requestedEnabledCatalogEntryIds: entries
+            .map((entry) => entry.catalogEntryId)
+            .filter((entryId): entryId is string => typeof entryId === "string"),
+          requestedAskFirstCatalogEntryIds: askFirstRows
+            .filter(isCatalogEntryOffered)
+            .map((entry) => entry.id),
+          priorEntries,
+        });
+      }
       let profileId: string;
       if (existingProfile) {
         if (input.preserveExistingAccess) {
@@ -4092,7 +4175,7 @@ export function toolAccessService(
       // Agent access is also the credential admission boundary. Save its
       // installation and permission targets together for every tool connector.
       if (connection.connectionPurpose === "tool") {
-        const desired = new Map(bindingInputs.flatMap((binding) => binding.targetType === "company" || binding.targetType === "agent"
+        const desired = new Map(bindingInputs.flatMap((binding) => binding.targetType === "company" || binding.targetType === "agent" || binding.targetType === "team"
           ? [[`${binding.targetType}:${binding.targetId}`, { targetType: binding.targetType, targetId: binding.targetId }] as const] : []));
         const removed = input.preserveExistingAccess ? [] : existingInstalls.filter((install) => !desired.has(`${install.targetType}:${install.targetId}`));
         const added = [...desired.values()].filter((binding) => !existingInstalls.some((install) => install.targetType === binding.targetType && install.targetId === binding.targetId));
@@ -5011,6 +5094,7 @@ export function toolAccessService(
       actor?: ActorInfo,
     ): Promise<ToolStdioCommandTemplate> => {
       await actor?.managementContext?.reauthorize();
+      await assertLocalStdioCanBeEnabled("local_stdio", true);
       if (builtInStdioTemplate(input.templateId)) {
         throw conflict(
           "A built-in stdio template already uses this templateId",
@@ -5181,7 +5265,7 @@ export function toolAccessService(
       const definition = findExample(exampleId);
       const blocker = localStdioInstallBlocker();
       if (blocker) throw unprocessable(blocker);
-      assertLocalStdioCanBeEnabled("local_stdio", true);
+      await assertLocalStdioCanBeEnabled("local_stdio", true);
       await stdioTemplateId(companyId, { templateId: definition.templateId });
       const before = await exampleRows(companyId, definition);
       const application = await upsertExampleApplication(
@@ -5339,11 +5423,7 @@ export function toolAccessService(
     },
 
     listApplications: async (companyId: string): Promise<ToolApplication[]> => {
-      const rows = await db
-        .select()
-        .from(toolApplications)
-        .where(eq(toolApplications.companyId, companyId))
-        .orderBy(desc(toolApplications.updatedAt));
+      const rows = await readCachedCompanyToolApplications(db, companyId);
       // A disabled plugin's connectors leave the Connectors page; their rows
       // stay so re-enabling restores them unchanged.
       const pluginApps = await pluginAppCatalogFor(db, rows);
@@ -5384,14 +5464,10 @@ export function toolAccessService(
       applicationId: string,
       companyId?: string,
     ): Promise<ToolApplication> => {
-      const where = companyId
-        ? and(
-            eq(toolApplications.id, applicationId),
-            eq(toolApplications.companyId, companyId),
-          )
-        : eq(toolApplications.id, applicationId);
-      const [row] = await db.select().from(toolApplications).where(where);
-      if (!row) throw notFound("Tool application not found");
+      const row = await readCachedToolApplicationById(db, applicationId);
+      if (!row || (companyId && row.companyId !== companyId)) {
+        throw notFound("Tool application not found");
+      }
       return toApplication(row);
     },
 
@@ -5607,6 +5683,7 @@ export function toolAccessService(
       companyId: string,
       input: CreateToolConnection,
       actor?: ActorInfo,
+      internalOptions?: { trustedSecretIds?: Iterable<string> },
     ): Promise<ToolConnection> => {
       await actor?.managementContext?.reauthorize();
       let applicationId = input.applicationId;
@@ -5627,15 +5704,26 @@ export function toolAccessService(
       // Validate company-scoped references before touching a caller-supplied
       // network endpoint. Besides failing fast, this keeps cross-company
       // authorization errors from being masked by DNS or SSRF validation.
-      await assertSecretRefs(companyId, [
+      const allSecretRefs = [
         ...(input.credentialRefs ?? []),
         ...(input.credentialSecretRefs ?? []),
-      ]);
-      await assertSecretsIssuedForAddress(db, companyId, { config }, [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])]);
+      ];
+      await assertSecretRefs(companyId, allSecretRefs, {
+        actor,
+        existingSecretIds: internalOptions?.trustedSecretIds,
+        stage: "company_only",
+      });
+      await assertSecretsIssuedForAddress(db, companyId, { config }, allSecretRefs);
+      await assertSecretRefs(companyId, allSecretRefs, {
+        actor,
+        existingSecretIds: internalOptions?.trustedSecretIds,
+        stage: "caller_only",
+        allowExistingToolConnectionReuse: true,
+      });
       if (transport === "mcp_remote")
         await assertRemoteConnectionEndpointsAllowed(config);
       if (transport === "local_stdio") await stdioTemplateId(companyId, config);
-      assertLocalStdioCanBeEnabled(transport, input.enabled ?? false, config);
+      await assertLocalStdioCanBeEnabled(transport, input.enabled ?? false, config);
       await assertGoogleSheetsSpreadsheetOwnership(companyId, config);
       if (applicationId) {
         const app = await assertApplication(companyId, applicationId);
@@ -5769,7 +5857,7 @@ export function toolAccessService(
         await assertRemoteConnectionEndpointsAllowed(config);
       if (existing.transport === "local_stdio")
         await stdioTemplateId(existing.companyId, config);
-      assertLocalStdioCanBeEnabled(
+      await assertLocalStdioCanBeEnabled(
         existing.transport,
         input.enabled ?? existing.enabled,
         config,
@@ -5777,33 +5865,52 @@ export function toolAccessService(
       await assertGoogleSheetsSpreadsheetOwnership(existing.companyId, config, {
         excludeConnectionId: existing.id,
       });
-      await assertSecretRefs(existing.companyId, [
+      const nextSecretRefs = [
         ...(input.credentialRefs ?? existing.credentialRefs),
         ...(input.credentialSecretRefs ?? existing.credentialSecretRefs),
-      ]);
+      ];
+      const existingSecretIds = [
+        ...existing.credentialRefs.map((ref) => ref.secretId),
+        ...existing.credentialSecretRefs.map((ref) => ref.secretId),
+      ];
+      await assertSecretRefs(existing.companyId, nextSecretRefs, {
+        managementContext,
+        existingSecretIds,
+        stage: "company_only",
+      });
       await managementContext?.reauthorize();
       const transportConfig = isGoogleSheetsConnectionConfig(config) ? config : (input.transportConfig ?? config);
-      const write = async (database: Db) => database
-        .update(toolConnections)
-        .set({
-          credentialDestinations: await destinationsAfterSettingsChange(database, connectionId, { config, transportConfig }, {
-            supplied: [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])],
-            kept: [...(input.credentialRefs ? [] : existing.credentialRefs), ...(input.credentialSecretRefs ? [] : existing.credentialSecretRefs)],
-          }),
-          name: input.name ?? existing.name,
-          status: input.status ?? existing.status,
-          enabled: input.enabled ?? existing.enabled,
-          ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
-          config,
-          transportConfig,
-          credentialRefs: input.credentialRefs ?? existing.credentialRefs,
-          credentialSecretRefs:
-            input.credentialSecretRefs ?? existing.credentialSecretRefs,
-          credentialPolicy: input.credentialPolicy ?? existing.credentialPolicy,
-          updatedAt: new Date(),
-        })
-        .where(eq(toolConnections.id, connectionId))
-        .returning();
+      const write = async (database: Db) => {
+        const nextDestinations = await destinationsAfterSettingsChange(database, connectionId, { config, transportConfig }, {
+          supplied: [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])],
+          kept: [...(input.credentialRefs ? [] : existing.credentialRefs), ...(input.credentialSecretRefs ? [] : existing.credentialSecretRefs)],
+        });
+        await assertSecretRefs(existing.companyId, nextSecretRefs, {
+          managementContext,
+          existingSecretIds,
+          stage: "caller_only",
+          allowExistingToolConnectionReuse: true,
+          db: database,
+        });
+        return database
+          .update(toolConnections)
+          .set({
+            credentialDestinations: nextDestinations,
+            name: input.name ?? existing.name,
+            status: input.status ?? existing.status,
+            enabled: input.enabled ?? existing.enabled,
+            ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
+            config,
+            transportConfig,
+            credentialRefs: input.credentialRefs ?? existing.credentialRefs,
+            credentialSecretRefs:
+              input.credentialSecretRefs ?? existing.credentialSecretRefs,
+            credentialPolicy: input.credentialPolicy ?? existing.credentialPolicy,
+            updatedAt: new Date(),
+          })
+          .where(eq(toolConnections.id, connectionId))
+          .returning();
+      };
       const [row] = existing.transport === "chat_sdk"
         ? await db.transaction(async tx => {
             await notifyChatEndpointWork(tx, existing.id, existing.companyId);

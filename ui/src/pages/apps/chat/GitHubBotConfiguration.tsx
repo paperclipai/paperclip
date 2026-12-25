@@ -43,7 +43,7 @@ import {
 import { GitHubSettingsDisclosure } from "./GitHubSettingsDisclosure";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { MarkdownEditor } from "@/components/MarkdownEditor";
+import { LazyMarkdownEditor as MarkdownEditor } from "@/components/LazyMarkdownEditor";
 import { Label } from "@/components/ui/label";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { Link } from "@/lib/router";

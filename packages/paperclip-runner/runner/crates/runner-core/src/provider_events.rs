@@ -939,7 +939,9 @@ fn provider_performance_spans(params: &Value) -> Vec<Value> {
             | "provider.tools.resolve" | "provider.model.resolve" | "provider.model.stream"
             | "provider.workspace.snapshot.track" | "provider.workspace.snapshot.patch" | "provider.workspace.snapshot.diff"
             | "provider.workspace.git.discover" | "provider.workspace.git.default_branch"
-            | "provider.dependencies.install" | "provider.plugins.initialize") { return None; }
+            | "provider.dependencies.install" | "provider.plugins.initialize"
+            | "opencode.prepare_state" | "opencode.prepare_runtime"
+            | "opencode.spawn_and_health" | "opencode.mcp_and_session") { return None; }
         let start = span.get("startedAtMs")?.as_f64()?;
         let end = span.get("endedAtMs")?.as_f64()?;
         if !start.is_finite() || !end.is_finite() || start < 0.0 || end < start || end - start > 86_400_000.0 { return None; }
@@ -1738,23 +1740,36 @@ pub fn normalize_codex_notification_with_subagents(
                 );
             }
         }
-        "thread/compacted" => push(
-            &mut events,
-            "context.compacted",
-            EventPriority::P1,
-            json!({
-                "schema": "paperclip.context.compacted.v1",
-                // One thread compacts many times; its turn names each compaction.
-                "compactionId": stable_id(
-                    &format!("{}:{}", string(params.get("threadId")), string(params.get("turnId"))),
-                    "codex-compaction",
-                ),
-                "reason": "provider",
-                "preTokens": Value::Null,
-                "postTokens": Value::Null,
-                "sameSession": true,
-            }),
-        ),
+        "thread/compacted" => {
+            let explicit_id = string(params.get("itemId").or_else(|| params.get("compactionId")));
+            let fallback_id = format!(
+                "{}:{}",
+                string(params.get("threadId")),
+                string(params.get("turnId"))
+            );
+            push(
+                &mut events,
+                "context.compacted",
+                EventPriority::P1,
+                json!({
+                    "schema": "paperclip.context.compacted.v1",
+                    // Preserve a provider-supplied compaction identity when present;
+                    // otherwise fall back to thread+turn for Codex notifications.
+                    "compactionId": stable_id(
+                        if explicit_id.is_empty() {
+                            &fallback_id
+                        } else {
+                            explicit_id
+                        },
+                        "codex-compaction",
+                    ),
+                    "reason": "provider",
+                    "preTokens": Value::Null,
+                    "postTokens": Value::Null,
+                    "sameSession": true,
+                }),
+            );
+        }
         "turn/started" => push(
             &mut events,
             "turn.started",
@@ -3328,6 +3343,17 @@ mod tests {
             ]})
         )
         .is_empty());
+        let startup = normalize_codex_notification(
+            "paperclip/providerPerformance",
+            &json!({"spans":[
+                {"name":"opencode.prepare_state","startedAtMs":100,"endedAtMs":120,"outcome":"ok"},
+                {"name":"opencode.prepare_runtime","startedAtMs":120,"endedAtMs":220,"outcome":"ok"},
+                {"name":"opencode.spawn_and_health","startedAtMs":220,"endedAtMs":820,"outcome":"ok"},
+                {"name":"opencode.mcp_and_session","startedAtMs":820,"endedAtMs":900,"outcome":"ok"}
+            ]}),
+        );
+        assert_eq!(startup.len(), 1);
+        assert_eq!(startup[0].payload["spans"].as_array().unwrap().len(), 4);
     }
 
     #[test]

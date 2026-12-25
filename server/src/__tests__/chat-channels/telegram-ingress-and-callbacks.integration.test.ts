@@ -1395,6 +1395,7 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
       { provider: "telegram", assignedAgentId: fixture.replacementAgentId },
       "owner-user",
     );
+    await telegram.service.update(telegramEndpoint.id, { allowUnlinkedPeople: true }, "owner-user");
     await telegram.service.configure(
       telegramEndpoint.id,
       {
@@ -1610,6 +1611,7 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
       { provider: "telegram", assignedAgentId: fixture.assignedAgentId },
       "owner-user",
     );
+    await service.update(endpoint.id, { allowUnlinkedPeople: true }, "owner-user");
     await service.configure(
       endpoint.id,
       {
@@ -1736,6 +1738,7 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
       { provider: "telegram", assignedAgentId: fixture.assignedAgentId },
       "owner-user",
     );
+    await service.update(endpoint.id, { allowUnlinkedPeople: true }, "owner-user");
     await service.configure(
       endpoint.id,
       {

@@ -39,12 +39,7 @@ import {
   requestGitHubAppWebhookRedelivery,
 } from "./chat-github-webhook-config.js";
 import { githubChatManagementService } from "./chat-github-management.js";
-import {
-  createPaperclipCloudConnector,
-  paperclipCloudConnectorConfigFromEnv,
-  type PaperclipCloudConnector,
-} from "./paperclip-cloud-connector.js";
-import { paperclipCloudConnectorEnrollmentStatus } from "./paperclip-cloud-connector-enrollment.js";
+import { resolveCompanyWebhookBrokerConnector, type WebhookBrokerConnector } from "./webhook-broker-plugin.js";
 import { pollGitHubBotCloudSetupEvents } from "./chat-github-cloud-ingress.js";
 
 /** Loopback aliases are equivalent locally, but Cloud requires the approved exact origin. */
@@ -80,7 +75,7 @@ export function githubChatWizardService(
   options: {
     origin: () => string | null;
     fetch?: typeof fetch;
-    connector?: () => PaperclipCloudConnector | null;
+    connector?: () => Pick<WebhookBrokerConnector, "githubAppsAvailable" | "githubApp" | "claimGitHubApp"> | null;
     startDirect: (
       endpointId: string,
       userId: string,
@@ -131,14 +126,16 @@ export function githubChatWizardService(
 ) {
   const fetchImpl = options.fetch ?? fetch;
   const management = githubChatManagementService(db, fetchImpl);
-  const connector =
-    options.connector ??
-    (() => {
-      const config = paperclipCloudConnectorConfigFromEnv();
-      return config
-        ? createPaperclipCloudConnector({ config, request: fetchImpl })
-        : null;
+  async function resolveConnector(
+    companyId: string,
+  ): Promise<Pick<WebhookBrokerConnector, "githubAppsAvailable" | "githubApp" | "claimGitHubApp"> | null> {
+    if (options.connector) return options.connector();
+    return resolveCompanyWebhookBrokerConnector(db, companyId, {
+      channel: "github-app",
+      method: "runChannelBrokerOperation",
+      requireOperatorTrusted: true,
     });
+  }
   const pending = new Map<string, Promise<GitHubAppWizardState>>();
   async function endpoint(id: string, userId: string): Promise<Endpoint> {
     const [bot] = await db
@@ -209,11 +206,7 @@ export function githubChatWizardService(
     return `${options.origin()}/${company!.prefix}/apps/chat/connect?provider=github&purpose=chat&resume=${bot.id}`;
   }
   function origin() {
-    const enrollment = paperclipCloudConnectorEnrollmentStatus();
-    const value = githubWizardBrowserOrigin(
-      options.origin(),
-      enrollment.status === "active" ? enrollment.origins : [],
-    );
+    const value = githubWizardBrowserOrigin(options.origin(), []);
     if (!value)
       throw badRequest(
         "Configure this instance's browser address before connecting GitHub",
@@ -267,7 +260,7 @@ export function githubChatWizardService(
       !(await options.resources(id)).length
     )
       await setup(bot, { initialRepositoryImportPending: true });
-    const cloud = connector();
+    const cloud = await resolveConnector(bot.companyId);
     if (!cloud) {
       if (origin().startsWith("https://"))
         return {
@@ -428,7 +421,7 @@ export function githubChatWizardService(
     claimId: string,
     managementContext?: ConnectionManagementContext,
   ) {
-    const cloud = connector();
+    const cloud = await resolveConnector(session.companyId);
     if (!cloud || !session.handoff)
       throw conflict("Restore Paperclip Cloud enrollment");
     const material = await cloud.claimGitHubApp({
@@ -528,7 +521,7 @@ export function githubChatWizardService(
   async function restartRegistration(id: string, userId: string, registrationId: string, managementContext?: ConnectionManagementContext) {
     await managementContext?.reauthorize();
     const bot = await endpoint(id, userId);
-    const cloud = connector();
+    const cloud = await resolveConnector(bot.companyId);
     if (!cloud) throw conflict("Restore Paperclip Cloud enrollment before continuing");
     const trustedOrigin = origin();
     const created = await db.transaction(async (tx) => {
@@ -611,7 +604,7 @@ export function githubChatWizardService(
     await managementContext?.reauthorize();
     const bot = await endpoint(id, userId),
       session = await registration(bot),
-      cloud = connector();
+      cloud = await resolveConnector(bot.companyId);
     if (!session?.handoff?.cloudId) return;
     if (session.userId !== userId)
       throw forbidden("The configuring member must recover this registration");
@@ -731,7 +724,7 @@ export function githubChatWizardService(
         message: "Reconnect this App from connection settings.",
       };
     const session = await registration(bot),
-      cloud = connector();
+      cloud = await resolveConnector(bot.companyId);
     if (session?.handoff?.cloudId) {
       if (session.userId !== userId)
         throw forbidden(
@@ -1243,7 +1236,7 @@ export function githubChatWizardService(
       .where(eq(chatGitHubRegistrations.id, session.id));
     const challenge = createHash("sha256").update(verifier).digest("base64url");
     if (session.handoff?.cloudId) {
-      const cloud = connector();
+      const cloud = await resolveConnector(bot.companyId);
       if (!cloud) throw conflict("Restore Paperclip Cloud enrollment");
       const result = await cloud.githubApp({
         subject: userId,
@@ -1448,7 +1441,7 @@ export function githubChatWizardService(
     if (!session?.handoff || !claimId)
       throw forbidden("GitHub return did not match this instance");
     const managementContext = await authorizeBrowserReturn(session, actor, session.handoff.identityStateHash === hash(state));
-    const cloud = connector();
+    const cloud = await resolveConnector(session.companyId);
     if (!cloud) throw conflict("Restore Paperclip Cloud enrollment");
     const opened = await cloud.claimGitHubApp({
       subject: session.userId,
@@ -1476,7 +1469,7 @@ export function githubChatWizardService(
       throw forbidden("GitHub return state did not match");
     const bot = await endpoint(session.endpointId, session.userId);
     if (session.trustedOrigin !== origin()) {
-      const cloud = connector();
+      const cloud = await resolveConnector(session.companyId);
       if (!cloud) throw forbidden("GitHub return did not match this instance");
       const current = await cloud.githubApp({
         subject: session.userId,

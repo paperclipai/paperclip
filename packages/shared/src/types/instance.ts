@@ -40,11 +40,9 @@ export interface InstanceGeneralSettings {
 }
 
 export interface InstanceExperimentalSettings {
+  /** @deprecated Compatibility key only. Environments are always enabled. */
   enableEnvironments: boolean;
-  /**
-   * Exposes the experimental Paperclip Runner adapter for new selections.
-   * Existing native runs ignore later flag changes so they remain recoverable.
-   */
+  /** @deprecated Compatibility key only. Paperclip Runner is always enabled. */
   enableNativeRunner: boolean;
   enableAiConnectionRouters: boolean;
   /**
@@ -63,38 +61,32 @@ export interface InstanceExperimentalSettings {
    */
   enableIsolatedWorkspacesByDefault: boolean;
   enableStreamlinedLeftNavigation: boolean;
-  /**
-   * Use the streamlined shell, navigation, and contextual-sidebar experience.
-   * Missing legacy values default on; the retired left-navigation preference
-   * remains separate so an old opt-out cannot disable the broader UI.
-   */
+  /** @deprecated Compatibility key only. Streamlined UI is always enabled. */
   enableStreamlinedUi: boolean;
   /** @deprecated Compatibility key only. Apps is always enabled. */
   enableApps: boolean;
   /** Exposes chat connector setup and Board surfaces; existing delivery continues when hidden. */
   enableChatConnectors: boolean;
-  /** @deprecated Compatibility key only. GitHub review bots are always enabled. */
-  enableGitHubReviewBots: boolean;
+  /** Exposes Microsoft Teams Bot setup and Board surfaces independently of other chat connectors; existing delivery continues when hidden. */
+  enableMicrosoftTeamsBot: boolean;
   /** @deprecated Compatibility key only. Assistant connections (MCP) are always enabled. */
   enablePublicMcp: boolean;
   /** Enable the standalone Dot choice and dedicated agent MCP connection independently of the general Runner rollout. */
   enableOpenAiDot: boolean;
-  /** Enable experimental Grok Bot agents; requires MCP and the managed/native Runner. */
+  /** Allow Grok Bot agents on this instance. Requires Paperclip Runner. */
   enableGrokBot: boolean;
   enableMuse: boolean;
   /** @deprecated Compatibility key only. MCP aggregators are always enabled. */
   enableMcpAggregators: boolean;
-  /** Show experimental memory connection setup. Existing connections remain usable. */
-  enableMemoryConnectors: boolean;
   enablePaperclipNotebook: boolean;
   /** Show and allow the built-in Google Workspace connector while its Google verification is pending. */
   enableGoogleWorkspaceConnector: boolean;
-  /** Show and allow the built-in Dreamdata MCP connector while Dreamdata OAuth allowlist approval is pending. */
-  enableDreamdataConnector: boolean;
   /** Show and allow the self-managed Google Workspace Paperclip Closed Beta connector. */
   enableGoogleWorkspaceSelfManagedConnector: boolean;
   /** Show and allow the AWS connector (minted per-connection AWS credentials). */
   enableAwsConnector: boolean;
+  /** Show and allow Microsoft Foundry project connections, hired custom Foundry agents, and Azure Foundry Hosted Agents / BYO AKS environments. */
+  enableAzureFoundry: boolean;
   enableAgentChat: boolean;
   /** Reorganized left nav, Inbox-as-Tasks-views, and the chat agent rail + task cards. */
   enableCombinedInboxTasks: boolean;
@@ -106,19 +98,22 @@ export interface InstanceExperimentalSettings {
   enableLegacyComposerSubmit: boolean;
   enableIssuePlanDecompositions: boolean;
   enableExperimentalFileViewer: boolean;
+  /** @deprecated Compatibility key only. External objects are always enabled. */
   enableExternalObjects: boolean;
-  enableSmokeLab: boolean;
   enableBuiltInAgents: boolean;
   enableBetaSkills: boolean;
-  enableSummaries: boolean;
+  /** @deprecated Compatibility key only. Status Cards have been removed. */
   enableStatusCards: boolean;
   /** Areas of responsibility: per-user areas with the projects, tasks and routines under them. */
   enableResponsibilities: boolean;
   /** Structured company Record Databases, views, bidirectional relations, and row-backed documents. */
   enableRecords: boolean;
-  enableDecisions: boolean;
-  /** Show company connection settings and allow contextual fast-response acknowledgements. */
+  /** Browse and install ready-made routine templates in the Routines Directory and let agents recommend them inline. */
+  enableInstallableRoutines: boolean;
+  /** @deprecated Compatibility key only. Fast responses are always enabled. */
   enableFastResponses: boolean;
+  /** Personalized /decisions prioritization using a daily learned textual profile and the Decision Model. */
+  enableDecisionPrioritization: boolean;
   enableGoalsSidebarLink: boolean;
   enableServerInfoDebugView: boolean;
   /** Shows internal Paperclip maintainer tools and observability links. */
@@ -130,13 +125,6 @@ export interface InstanceExperimentalSettings {
    * behavior change outside interaction wording.
    */
   enableSimplifiedEnglishInteractions: boolean;
-  /**
-   * When the user's first onboarding request is a single task, the chief of
-   * staff proposes with a short plan document and a checkbox card instead of a
-   * one-card confirmation. Read once, when the onboarding first task is created;
-   * flipping it later does not change an existing first task.
-   */
-  enableFirstTaskPlanProposal: boolean;
   /**
    * Experimental Paperclip Cloud onboarding starter inference: provides a
    * Cloud-funded $1 OpenRouter allowance (defaulting to OpenCode / Luna) via
@@ -174,8 +162,8 @@ export interface InstanceExperimentalSettings {
    */
   enableAntigravitySwarm: boolean;
   /**
-   * @deprecated Compatibility-only. Provider WebSocket ingress now follows
-   * enableNativeRunner and this value has no runtime effect.
+   * @deprecated Compatibility-only. Provider WebSocket ingress is always
+   * enabled with Paperclip Runner and this value has no runtime effect.
    */
   enableRunnerPreviewIngress: boolean;
   /**
@@ -185,11 +173,7 @@ export interface InstanceExperimentalSettings {
    * runs actually execute inside the preview. Ignored outside a worktree.
    */
   enableWorktreeRunExecution: boolean;
-  /**
-   * Allow agents to attach sandboxed interactive HTML/JS review and decision
-   * surfaces (`request_decision_view`) to task decisions. Agents only receive
-   * the decision view tool when enabled.
-   */
+  /** @deprecated Compatibility key only. Interactive decision views are always enabled. */
   enableInteractiveDecisionViews: boolean;
   /**
    * Expose the sandboxed `run_paperclip_script` tool (Code Mode) to Paperclip
@@ -197,6 +181,12 @@ export interface InstanceExperimentalSettings {
    * calls, filter payloads, and reduce results in a single JavaScript step.
    */
   enableCodeMode: boolean;
+  /**
+   * Show the experimental Teams management UI (/company/settings/teams) and
+   * unified Person, Agent, or Team sharing controls across private resources.
+   * Core Teams APIs and security boundary enforcement remain active when hidden.
+   */
+  enableTeams: boolean;
   /**
    * Server-managed cutoff recorded when worktree run execution is enabled in
    * this instance. Client PATCH payloads must not control this value.

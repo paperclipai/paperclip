@@ -11,9 +11,9 @@ import { NATIVE_WORKSPACE_OWNER_UNVERIFIED, NATIVE_WORKSPACE_OWNER_WAIT_NEXT_ACT
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { executionWorkspaces, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, workspaceOperations, withDedicatedDbConnection, type Db } from "@paperclipai/db";
+import { executionWorkspaces, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, workspaceOperations, type Db } from "@paperclipai/db";
 import { currentNativeWorkspaceRecoveryResult } from "./native-workspace-recovery-binding.js";
-import { withWorkspaceLockKeepalive } from "./native-workspace-lock-keepalive.js";
+import { tryAcquireAdvisoryLockOnHandle, withSingleAdvisoryLock } from "../session-advisory-lock.js";
 import { liveNativeFinalizationReserved } from "./live-native-finalization.js";
 import {
   currentNativeControllerIdentity,
@@ -30,9 +30,7 @@ export function nativeWorkspaceFinalizationLockKey(companyId: string, runId: str
   return `native-workspace-finalization:${companyId}:${runId}`;
 }
 export async function tryLockNativeWorkspaceFinalization(tx: Db, input: { companyId: string; runId: string }): Promise<boolean> {
-  const [lock] = await tx.execute(sql`select pg_try_advisory_xact_lock(hashtextextended(
-    ${nativeWorkspaceFinalizationLockKey(input.companyId, input.runId)}, 0)) as acquired`) as unknown as Array<{ acquired: boolean }>;
-  return lock.acquired;
+  return tryAcquireAdvisoryLockOnHandle(tx, nativeWorkspaceFinalizationLockKey(input.companyId, input.runId));
 }
 
 const activeOwnerTokens = new Set<string>();
@@ -146,15 +144,18 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
   let actionPromise: Promise<T> | undefined;
   const finishAcquisition = beginRunPhase("execution.workspace_ownership_wait");
   try {
-    return await withDedicatedDbConnection(input.db, (dedicated) => dedicated.transaction(async (lock) => {
-      const rows = await lock.execute(sql`select pg_try_advisory_xact_lock(hashtextextended(${nativeWorkspaceFinalizationLockKey(input.companyId, input.runId)}, 0)) as acquired,
-        (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`);
-      if (rows[0]?.acquired !== true) return {
-        acquired: false,
-        reason: !input.retainedRepairActionId && activeRunOwners.get(runKey)?.db === input.db ? "owner_active" : "busy",
-      } as const;
-      return withWorkspaceLockKeepalive(lock as unknown as Db, Number(rows[0].idle_timeout_ms), async () => {
-        // Reads and durable progress use the ordinary pool, not the lock transaction.
+    return await withSingleAdvisoryLock(
+      input.db,
+      runKey,
+      {
+        tryOnly: true,
+        onBusy: () => ({
+          acquired: false as const,
+          reason: !input.retainedRepairActionId && activeRunOwners.get(runKey)?.db === input.db ? "owner_active" as const : "busy" as const,
+        }),
+      },
+      async ({ assertHeld: assertLockHeld }) => {
+        // Reads and durable progress use the ordinary pool, not the lock connection.
         const [run] = await input.db.select({ profile: heartbeatRuns.runnerProfileJson,
           issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
           agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(claimScope).limit(1);
@@ -327,8 +328,8 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
           token: owner.token,
           assertHeld: async () => {
             try {
-              // A failed transaction is never transparently reconnected by the DB client.
-              await lock.execute(sql`select 1`);
+              // Verify the physical lock session and advisory lock are still held.
+              if (!await assertLockHeld()) throw new Error("lock_session_lost");
               const [current] = await input.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(owned).limit(1);
               if (!current) throw new Error("owner_replaced");
               if (automaticResultId) {
@@ -355,8 +356,8 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
         const value = await actionPromise;
         await ownership.assertHeld();
         return { acquired: true, value } as const;
-      });
-    }));
+      },
+    );
   } catch (error) {
     finishAcquisition(true);
     throw error;

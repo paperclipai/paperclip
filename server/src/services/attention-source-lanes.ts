@@ -5,8 +5,6 @@ import {
   agents,
   approvals,
   budgetIncidents,
-  decisionBundles,
-  decisions,
   invites,
   issueApprovals,
   issueRecoveryActions,
@@ -19,6 +17,7 @@ import { inUuidArray } from "../database-id-filter.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { listAttentionExhaustedRuns } from "./attention-exhausted-runs.js";
+import { loadDecisionLane } from "./attention-decision-lane.js";
 import {
   issueSummaryMap,
   loadBlockedAttentionRootsFast,
@@ -45,7 +44,11 @@ import {
   filterSuspectReviews,
 } from "./attention-summary-enrichment.js";
 import { budgetService } from "./budgets.js";
-import { activeIssueInteractionCondition, deferrableInteractionCondition } from "./issue-question-context.js";
+import {
+  activeIssueInteractionCondition,
+  deferrableInteractionCondition,
+  reviewCoverageInteractionCondition,
+} from "./issue-question-context.js";
 import { loadSharedAttentionLivenessFacts, type InteractionFact } from "./issue-review-attention-queries.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import { listActiveChatEndpoints, listExternalReviewWaits, type ExternalWaitActiveEndpointRow } from "./native-runtime/external-review-wait.js";
@@ -53,6 +56,7 @@ import { BLOCKER_ATTENTION_MAX_NODES, issueService, preloadBlockerAttentionGraph
 
 const EXCLUDED_FEED_INTERACTION_KINDS: ReadonlySet<string> = new Set([
   "suggest_routine",
+  "recommend_routine_template",
   "propose_responsibility_bar",
   "propose_automation",
   "propose_dashboard_changes",
@@ -92,7 +96,7 @@ function jsonbTruthy(expr: SQL) {
 function changeHashExpr(
   summaryOnly: boolean,
   dismissals: ReadonlyMap<string, unknown>,
-  idColumn: typeof approvals.id | typeof issueThreadInteractions.id | typeof decisions.id,
+  idColumn: typeof approvals.id | typeof issueThreadInteractions.id,
   keyPrefix: string,
   hashSql: SQL<string>,
 ) {
@@ -104,6 +108,7 @@ function changeHashExpr(
 
 export type AttentionSourceLaneOptions = {
   readDb: Db;
+  cacheDb?: Db;
   companyId: string;
   readCondition: SQL<boolean>;
   dismissals: ReadonlyMap<string, unknown>;
@@ -213,6 +218,7 @@ export async function loadInteractionLane(
         createdAt: issueThreadInteractions.createdAt,
         updatedAt: issueThreadInteractions.updatedAt,
         active: sql<boolean>`coalesce(${activeIssueInteractionCondition()}, false)`,
+        reviewCovering: sql<boolean>`coalesce(${reviewCoverageInteractionCondition()}, false)`,
         required: sql<boolean>`coalesce(not (${deferrableInteractionCondition()}), true)`,
         isDashboardIssue: sql<boolean>`exists (select 1 from ${issues} dashboard_issue where dashboard_issue.id = ${issueThreadInteractions.issueId} and dashboard_issue.origin_kind = ${RESPONSIBILITY_DASHBOARD_ORIGIN_KIND})`,
       })
@@ -232,7 +238,9 @@ export async function loadInteractionLane(
       (row.kind === "request_confirmation" || row.active) &&
       !row.isDashboardIssue,
   );
-  const pendingInteractionFacts: InteractionFact[] = rows.map((row) => ({
+  const pendingInteractionFacts: InteractionFact[] = rows
+    .filter((row) => row.reviewCovering)
+    .map((row) => ({
     id: row.id,
     companyId,
     issueId: row.issueId,
@@ -406,50 +414,6 @@ async function loadBlockedGraphLane(
     issuesSvc.listBlockerAttention(companyId, orderedRoots, readDb, { preloaded, disableRecursiveFastPath: true }),
   );
   return { blockedIssues: orderedRoots as BlockedAttentionIssue[], countedBlockerAttention, usedFastBlockedOrder: false };
-}
-
-async function loadDecisionLane(options: AttentionSourceLaneOptions) {
-  const { readDb, companyId, summaryOnly, dismissals, includeAllSources, all, openDecisionLimit, timing } = options;
-  if (!includeAllSources) {
-    return { openDecisions: [], bundleRows: [] as Array<{ id: string; title: string }> };
-  }
-  return timing.time("lane_decisions", async () => {
-    const openDecisionQuery = readDb
-      .select({
-        id: decisions.id,
-        bundleId: decisions.bundleId,
-        originAgentId: decisions.originAgentId,
-        ruleKey: decisions.ruleKey,
-        title: decisions.title,
-        changeContent: changeHashExpr(
-          summaryOnly,
-          dismissals,
-          decisions.id,
-          "attention:decision:",
-          sql<string>`md5(jsonb_build_object('title', ${decisions.title}, 'body', ${decisions.body}, 'options', ${decisions.options})::text)`,
-        ),
-        body: summaryOnly ? sql<string>`''` : decisions.body,
-        status: decisions.status,
-        expiresAt: decisions.expiresAt,
-        originIssueId: decisions.originIssueId,
-        createdAt: decisions.createdAt,
-        updatedAt: decisions.updatedAt,
-      })
-      .from(decisions)
-      .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open")))
-      .orderBy(desc(decisions.updatedAt), desc(decisions.id));
-    const openDecisions = await (all ? openDecisionQuery : openDecisionQuery.limit(openDecisionLimit));
-    const bundleIds = !summaryOnly
-      ? [...new Set(openDecisions.map((decision) => decision.bundleId).filter((value): value is string => Boolean(value)))]
-      : [];
-    const bundleRows = bundleIds.length > 0
-      ? await readDb
-          .select({ id: decisionBundles.id, title: decisionBundles.title })
-          .from(decisionBundles)
-          .where(and(eq(decisionBundles.companyId, companyId), inArray(decisionBundles.id, bundleIds)))
-      : [];
-    return { openDecisions, bundleRows };
-  });
 }
 
 function loadJoinLane(options: AttentionSourceLaneOptions) {

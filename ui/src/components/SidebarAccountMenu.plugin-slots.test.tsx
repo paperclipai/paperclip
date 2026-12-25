@@ -5,8 +5,10 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { queryKeys } from "@/lib/queryKeys";
+import { _resetPluginModuleLoader, registerPluginReactComponent } from "@/plugins/slots";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { SidebarAccountMenu } from "./SidebarAccountMenu";
+import { SidebarAccountMenu as ProductionSidebarAccountMenu } from "./SidebarAccountMenu.production";
 
 const mockUsePluginSlots = vi.hoisted(() => vi.fn());
 
@@ -35,10 +37,6 @@ vi.mock("@/hooks/useSignOut", () => ({
   useSignOut: () => ({ mutate: vi.fn(), isPending: false }),
 }));
 
-vi.mock("@/hooks/useStagingCommit", () => ({
-  useStagingCommit: () => null,
-}));
-
 vi.mock("@/context/SidebarContext", () => ({
   useSidebar: () => ({ isMobile: false, setSidebarOpen: vi.fn() }),
 }));
@@ -64,27 +62,42 @@ vi.mock("./SidebarServerInfo", () => ({
   SidebarServerInfo: () => null,
 }));
 
-vi.mock("@/plugins/slots", () => ({
-  usePluginSlots: mockUsePluginSlots,
-  PluginSlotMount: ({ slot }: { slot: { id: string; displayName: string } }) => (
-    <div data-testid={`plugin-slot-${slot.id}`}>{slot.displayName}</div>
-  ),
-}));
+vi.mock("@/plugins/slots", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/plugins/slots")>();
+  return {
+    ...actual,
+    usePluginSlots: mockUsePluginSlots,
+  };
+});
 
 describe("SidebarAccountMenu plugin slots", () => {
   let container: HTMLDivElement;
 
   beforeEach(() => {
     (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    mockUsePluginSlots.mockReset();
+    _resetPluginModuleLoader();
     container = document.createElement("div");
     document.body.appendChild(container);
   });
 
   afterEach(() => {
+    _resetPluginModuleLoader();
     container.remove();
+    vi.restoreAllMocks();
   });
 
   it("renders sidebarFooterAction and sidebarAccountMenuAction plugin slots", async () => {
+    registerPluginReactComponent(
+      "paperclip-cloud.plugin-support",
+      "SlackFeedbackButton",
+      ({ slot }) => <div data-testid={`plugin-slot-${slot.id}`}>{slot.displayName}</div>,
+    );
+    registerPluginReactComponent(
+      "paperclip-cloud.plugin-account",
+      "AccountMenuInviteAction",
+      ({ slot }) => <div data-testid={`plugin-slot-${slot.id}`}>{slot.displayName}</div>,
+    );
     mockUsePluginSlots.mockImplementation(({ slotTypes }: { slotTypes: string[] }) => {
       if (slotTypes.includes("sidebarFooterAction")) {
         return {
@@ -145,8 +158,168 @@ describe("SidebarAccountMenu plugin slots", () => {
     });
 
     expect(container.querySelector('[data-testid="plugin-slot-slack-feedback"]')?.textContent).toBe("Slack feedback (plugin)");
-    expect(document.body.querySelector('[data-testid="plugin-slot-account-invite"]')?.textContent).toBe("Invite (plugin)");
+    const accountAction = document.body.querySelector('[data-testid="plugin-slot-account-invite"]');
+    expect(accountAction?.textContent).toBe("Invite (plugin)");
+    expect(accountAction?.nextElementSibling?.getAttribute("href")).toBe("/company/settings");
 
     await act(async () => root.unmount());
+  });
+
+  it("renders sidebarAccountMenuHeaderMeta with menuOpen in both menu variants", async () => {
+    registerPluginReactComponent(
+      "paperclip-cloud.plugin-observability",
+      "StagingCommitMeta",
+      ({
+        slot,
+        sidebarAccountMenuHeaderMeta,
+      }: {
+        slot: { id: string; displayName: string };
+        sidebarAccountMenuHeaderMeta?: { menuOpen?: boolean };
+      }) => (
+        <div
+          data-testid={`plugin-slot-${slot.id}`}
+          data-menu-open={String(Boolean(sidebarAccountMenuHeaderMeta?.menuOpen))}
+        >
+          {slot.displayName}
+        </div>
+      ),
+    );
+    mockUsePluginSlots.mockImplementation(({ slotTypes }: { slotTypes: string[] }) => {
+      if (slotTypes.includes("sidebarAccountMenuHeaderMeta")) {
+        return {
+          slots: [{
+            id: "staging-commit-meta",
+            type: "sidebarAccountMenuHeaderMeta",
+            displayName: "Staging Commit",
+            exportName: "StagingCommitMeta",
+            pluginId: "plugin-observability",
+            pluginKey: "paperclip-cloud.plugin-observability",
+            pluginDisplayName: "Paperclip Cloud Observability",
+            pluginVersion: "0.1.6",
+          }],
+          isLoading: false,
+          errorMessage: null,
+          error: null,
+          retry: vi.fn(),
+        };
+      }
+      return { slots: [], isLoading: false, errorMessage: null, error: null, retry: vi.fn() };
+    });
+
+    for (const MenuComponent of [SidebarAccountMenu, ProductionSidebarAccountMenu]) {
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      client.setQueryData(queryKeys.health, {
+        status: "ok",
+        cloud: { stackSlug: "acme", cloudBaseUrl: "https://app.paperclip.ing" },
+      });
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <TooltipProvider>
+              <MenuComponent deploymentMode="authenticated" open />
+            </TooltipProvider>
+          </QueryClientProvider>,
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const slotNode = document.body.querySelector('[data-testid="plugin-slot-staging-commit-meta"]');
+      expect(slotNode?.textContent).toBe("Staging Commit");
+      expect(slotNode?.getAttribute("data-menu-open")).toBe("true");
+      expect(slotNode?.parentElement?.className).toContain("pointer-events-auto");
+      expect(document.body.querySelector('a[href*="github.com/paperclipai/paperclip/commit/"]')).toBeNull();
+
+      await act(async () => root.unmount());
+    }
+  });
+
+  it("renders no header metadata when no sidebarAccountMenuHeaderMeta slot is registered or when it throws", async () => {
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    for (const scenario of ["empty", "throws"] as const) {
+      _resetPluginModuleLoader();
+      consoleErrorSpy.mockClear();
+      if (scenario === "throws") {
+        registerPluginReactComponent(
+          "paperclip-cloud.plugin-observability",
+          "StagingCommitMeta",
+          () => {
+            throw new Error("header metadata render failed");
+          },
+        );
+        mockUsePluginSlots.mockImplementation(({ slotTypes }: { slotTypes: string[] }) => {
+          if (slotTypes.includes("sidebarAccountMenuHeaderMeta")) {
+            return {
+              slots: [{
+                id: "staging-commit-meta",
+                type: "sidebarAccountMenuHeaderMeta",
+                displayName: "Staging Commit",
+                exportName: "StagingCommitMeta",
+                pluginId: "plugin-observability",
+                pluginKey: "paperclip-cloud.plugin-observability",
+                pluginDisplayName: "Paperclip Cloud Observability",
+                pluginVersion: "0.1.6",
+              }],
+              isLoading: false,
+              errorMessage: null,
+              error: null,
+              retry: vi.fn(),
+            };
+          }
+          return { slots: [], isLoading: false, errorMessage: null, error: null, retry: vi.fn() };
+        });
+      } else {
+        mockUsePluginSlots.mockReturnValue({
+          slots: [],
+          isLoading: false,
+          errorMessage: null,
+          error: null,
+          retry: vi.fn(),
+        });
+      }
+
+      for (const MenuComponent of [SidebarAccountMenu, ProductionSidebarAccountMenu]) {
+        consoleErrorSpy.mockClear();
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        client.setQueryData(queryKeys.health, {
+          status: "ok",
+          cloud: { stackSlug: "acme", cloudBaseUrl: "https://app.paperclip.ing" },
+        });
+        const root = createRoot(container);
+        await act(async () => {
+          root.render(
+            <QueryClientProvider client={client}>
+              <TooltipProvider>
+                <MenuComponent deploymentMode="authenticated" open />
+              </TooltipProvider>
+            </QueryClientProvider>,
+          );
+        });
+        await act(async () => {
+          await Promise.resolve();
+        });
+
+        expect(document.body.querySelector('[data-testid="plugin-slot-staging-commit-meta"]')).toBeNull();
+        expect(document.body.textContent).not.toContain("failed to render");
+        expect(document.body.textContent).not.toContain("Paperclip Cloud Observability");
+        expect(document.body.querySelector(".text-destructive")).toBeNull();
+        expect(document.body.querySelector('a[href*="github.com/paperclipai/paperclip/commit/"]')).toBeNull();
+        expect(document.body.textContent).toContain("Ada Lovelace");
+        if (scenario === "throws") {
+          expect(consoleErrorSpy).toHaveBeenCalledWith(
+            "Plugin slot render failed",
+            expect.objectContaining({
+              pluginKey: "paperclip-cloud.plugin-observability",
+              slotId: "staging-commit-meta",
+            }),
+          );
+        }
+
+        await act(async () => root.unmount());
+      }
+    }
   });
 });

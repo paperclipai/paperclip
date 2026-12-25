@@ -2572,7 +2572,9 @@
       "chat-scenarios/developer-labs.yaml",
       "../../ui/src/App.tsx",
       "../../ui/src/pages/DesignGuide.tsx",
-      "../../ui/src/pages/ResponsibleUserDenialUxLab.tsx"
+      "../../ui/src/pages/ResponsibleUserDenialUxLab.tsx",
+      "chat-catalog-domains/privileged-dev-ui.ts",
+      "../../ui/vite.config.ts"
     ],
     "oracleVersion": "paperclip.chat-catalog.privileged.v1",
     "coverageGaps": [],
@@ -2590,6 +2592,9 @@
       "chat-catalog-domains/turn-response-card.ts",
       "chat-catalog-domains/privileged-performance.ts",
       "chat-scenarios/developer-labs.yaml",
+      "chat-catalog-domains/privileged-dev-ui.ts",
+      "../../ui/vite.config.ts",
+      "../../ui/src/App.tsx",
       "../../ui/src/pages/IssueChatLongThreadPerf.tsx",
       "../../ui/src/fixtures/issueChatLongThreadFixture.ts"
     ],

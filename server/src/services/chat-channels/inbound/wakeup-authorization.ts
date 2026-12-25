@@ -6,12 +6,15 @@ import { telegramDeliveryHasZeroMessageId } from "../telegram/messages.js";
 import { fastResponseTurnQueued } from "../../fast-responses.js";
 import { fastResponseRequests } from "@paperclipai/db";
 import { canActorReadIssuePrivacy } from "../../authorization.js";
-import { and, eq } from "drizzle-orm";
+import { resolveCoreTrustPreset } from "../../trust-preset-resolver.js";
+import { and, eq, sql } from "drizzle-orm";
+import { preparedStatement, preparedStatements, supportsPreparedStatements } from "../../prepared-statements.js";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, agents, chatActions, chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, chatMessageLinks, issueComments, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, channels, chatActions, chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, chatMessageLinks, issueComments, issues, projects } from "@paperclipai/db";
 import { forbidden } from "../../../errors.js";
 import { resolveGitHubWakeAuthority, isGitHubAutomaticDelivery } from "../github/wake-authority.js";
 import { assertSlackWakeMention } from "../slack/wake-authority.js";
+import { assertTeamsWakeMention } from "../microsoft-teams/wake-authority.js";
 import { githubTaskRetryRuntimeFence, githubTaskRetryDestinationMatches, createGitHubTaskRetryBatchAuthority, type TaskRetryWakeAuthority } from "../github/task-retry-authorization.js";
 import type { createChatInboundAuthority } from "./authorization.js";
 import type { createChatMessageLifecycle } from "./lifecycle.js";
@@ -19,6 +22,84 @@ type WakeAuthorityOptions = {
   runtimeCallbackEndpoint: Parameters<typeof createChatMessageLifecycle>[1]["runtimeCallbackEndpoint"];
   lockCurrentPrincipalAuthorization: ReturnType<typeof createChatInboundAuthority>["lockCurrentPrincipalAuthorization"];
 };
+
+const authorizeIssueLockStatements = preparedStatements<"update" | "update_nowait", any, DbOrTransaction>((tx, shape) =>
+  tx
+    .select()
+    .from(issues)
+    .where(and(eq(issues.companyId, sql.placeholder("companyId")), eq(issues.id, sql.placeholder("issueId"))))
+    .for("update", shape === "update_nowait" ? { noWait: true } : undefined)
+    .limit(1)
+    .prepare(`chat_inbound_authorize_issue_${shape}`),
+);
+
+const authorizeEndpointShareStatement = preparedStatement<any, DbOrTransaction>((tx) =>
+  tx
+    .select()
+    .from(chatEndpoints)
+    .where(and(eq(chatEndpoints.companyId, sql.placeholder("companyId")), eq(chatEndpoints.id, sql.placeholder("endpointId"))))
+    .for("share", { noWait: true })
+    .limit(1)
+    .prepare("chat_inbound_authorize_endpoint_share"),
+);
+
+const authorizeDeliveryStatement = preparedStatement<any, DbOrTransaction>((tx) =>
+  tx
+    .select()
+    .from(chatDeliveries)
+    .where(and(eq(chatDeliveries.companyId, sql.placeholder("companyId")), eq(chatDeliveries.id, sql.placeholder("deliveryId"))))
+    .limit(1)
+    .prepare("chat_inbound_authorize_delivery"),
+);
+
+const authorizeConversationLockStatement = preparedStatement<any, DbOrTransaction>((tx) =>
+  tx
+    .select()
+    .from(chatConversations)
+    .where(and(eq(chatConversations.companyId, sql.placeholder("companyId")), eq(chatConversations.id, sql.placeholder("conversationId"))))
+    .for("update")
+    .limit(1)
+    .prepare("chat_inbound_authorize_conversation_lock"),
+);
+
+const authorizeResourceLockStatement = preparedStatement<any, DbOrTransaction>((tx) =>
+  tx
+    .select()
+    .from(chatEndpointResources)
+    .where(and(eq(chatEndpointResources.endpointId, sql.placeholder("endpointId")), eq(chatEndpointResources.id, sql.placeholder("resourceId"))))
+    .for("update")
+    .limit(1)
+    .prepare("chat_inbound_authorize_resource_lock"),
+);
+
+const authorizeSourceCommentStatement = preparedStatement<any, DbOrTransaction>((tx) =>
+  tx
+    .select({
+      authorUserId: issueComments.authorUserId,
+      deletedAt: issueComments.deletedAt,
+    })
+    .from(chatMessageLinks)
+    .innerJoin(
+      issueComments,
+      and(
+        eq(issueComments.id, chatMessageLinks.commentId),
+        eq(issueComments.companyId, sql.placeholder("companyId")),
+        eq(issueComments.issueId, sql.placeholder("issueId")),
+      ),
+    )
+    .where(
+      and(
+        eq(chatMessageLinks.companyId, sql.placeholder("companyId")),
+        eq(chatMessageLinks.endpointId, sql.placeholder("endpointId")),
+        eq(chatMessageLinks.conversationId, sql.placeholder("conversationId")),
+        eq(chatMessageLinks.deliveryId, sql.placeholder("deliveryId")),
+        eq(chatMessageLinks.commentId, sql.placeholder("commentId")),
+        sql`${chatMessageLinks.direction} = 'inbound'`,
+      ),
+    )
+    .limit(1)
+    .prepare("chat_inbound_authorize_source_comment"),
+);
 export function inboundWakeScope(action: typeof chatActions.$inferSelect) {
   return JSON.stringify([
     action.companyId,
@@ -60,18 +141,23 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
       typeof payload.requestedByActorId !== "string"
     )
       throw deny("source_shape");
-    const issue = await tx
-      .select()
-      .from(issues)
-      .where(
-        and(
-          eq(issues.companyId, action.companyId),
-          eq(issues.id, payload.issueId),
-        ),
-      )
-      .for("update", notice ? { noWait: true } : undefined)
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
+    const usePrepared = supportsPreparedStatements(tx);
+    const issue: typeof issues.$inferSelect | null = usePrepared
+      ? await authorizeIssueLockStatements(tx, notice ? "update_nowait" : "update")
+          .execute({ companyId: action.companyId, issueId: payload.issueId })
+          .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null)
+      : await tx
+          .select()
+          .from(issues)
+          .where(
+            and(
+              eq(issues.companyId, action.companyId),
+              eq(issues.id, payload.issueId),
+            ),
+          )
+          .for("update", notice ? { noWait: true } : undefined)
+          .limit(1)
+          .then((rows) => rows[0] ?? null);
     if (
       !issue ||
       issue.assigneeAgentId !== payload.agentId ||
@@ -83,41 +169,49 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
     // order behind an ingress transaction which owns the endpoint first.
     // FOR SHARE still serializes against endpoint mutations (pause/resume/revoke)
     // without blocking concurrent inbound admissions or wakeups on the same endpoint.
-    const endpoint = await tx
-      .select()
-      .from(chatEndpoints)
-      .where(
-        and(
-          eq(chatEndpoints.companyId, action.companyId),
-          eq(chatEndpoints.id, action.endpointId),
-        ),
-      )
-      .for("share", { noWait: true })
-      .limit(1)
-      .then((rows) => rows[0] ?? null)
-      .catch(error => {
-        if (notice?.onEndpointContention) {
-          let cause: unknown = error;
-          for (let depth = 0; depth < 4 && cause && typeof cause === "object"; depth += 1) {
-            if ("code" in cause && cause.code === "55P03") notice.onEndpointContention();
-            cause = "cause" in cause ? cause.cause : undefined;
-          }
+    const endpoint: typeof chatEndpoints.$inferSelect | null = await (usePrepared
+      ? authorizeEndpointShareStatement(tx)
+          .execute({ companyId: action.companyId, endpointId: action.endpointId })
+          .then((rows: Array<typeof chatEndpoints.$inferSelect>) => rows[0] ?? null)
+      : tx
+          .select()
+          .from(chatEndpoints)
+          .where(
+            and(
+              eq(chatEndpoints.companyId, action.companyId),
+              eq(chatEndpoints.id, action.endpointId),
+            ),
+          )
+          .for("share", { noWait: true })
+          .limit(1)
+          .then((rows) => rows[0] ?? null)
+    ).catch((error: unknown) => {
+      if (notice?.onEndpointContention) {
+        let cause: unknown = error;
+        for (let depth = 0; depth < 4 && cause && typeof cause === "object"; depth += 1) {
+          if ("code" in cause && cause.code === "55P03") notice.onEndpointContention();
+          cause = "cause" in cause ? cause.cause : undefined;
         }
-        throw error;
-      });
+      }
+      throw error;
+    });
     if (!endpoint || endpoint.assignedAgentId !== payload.agentId)
       throw deny("delivery_binding");
-    const delivery = await tx
-      .select()
-      .from(chatDeliveries)
-      .where(
-        and(
-          eq(chatDeliveries.companyId, action.companyId),
-          eq(chatDeliveries.id, action.deliveryId),
-        ),
-      )
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
+    const delivery: typeof chatDeliveries.$inferSelect | null = usePrepared
+      ? await authorizeDeliveryStatement(tx)
+          .execute({ companyId: action.companyId, deliveryId: action.deliveryId })
+          .then((rows: Array<typeof chatDeliveries.$inferSelect>) => rows[0] ?? null)
+      : await tx
+          .select()
+          .from(chatDeliveries)
+          .where(
+            and(
+              eq(chatDeliveries.companyId, action.companyId),
+              eq(chatDeliveries.id, action.deliveryId),
+            ),
+          )
+          .limit(1)
+          .then((rows) => rows[0] ?? null);
     const fence = delivery ? lifecycleRuntimeFence(delivery) : null;
     const currentFence = delivery && notice?.taskRetry
       ? await githubTaskRetryRuntimeFence(tx, endpoint, action, delivery, notice.taskRetry) : fence;
@@ -140,18 +234,22 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
       ))
     )
       throw deny("runtime_fence");
-    const conversation = await tx
-      .select()
-      .from(chatConversations)
-      .where(
-        and(
-          eq(chatConversations.companyId, action.companyId),
-          eq(chatConversations.id, action.conversationId),
-        ),
-      )
-      .for("update")
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
+    const conversation: typeof chatConversations.$inferSelect | null = usePrepared
+      ? await authorizeConversationLockStatement(tx)
+          .execute({ companyId: action.companyId, conversationId: action.conversationId })
+          .then((rows: Array<typeof chatConversations.$inferSelect>) => rows[0] ?? null)
+      : await tx
+          .select()
+          .from(chatConversations)
+          .where(
+            and(
+              eq(chatConversations.companyId, action.companyId),
+              eq(chatConversations.id, action.conversationId),
+            ),
+          )
+          .for("update")
+          .limit(1)
+          .then((rows) => rows[0] ?? null);
     if (
       !conversation ||
       conversation.endpointId !== endpoint.id ||
@@ -160,19 +258,23 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
       !["active", "waiting"].includes(conversation.state)
     )
       throw deny("conversation_binding");
-    const resource = conversation.resourceId
-      ? await tx
-        .select()
-        .from(chatEndpointResources)
-        .where(
-          and(
-            eq(chatEndpointResources.endpointId, endpoint.id),
-            eq(chatEndpointResources.id, conversation.resourceId),
-          ),
-        )
-        .for("update")
-        .limit(1)
-        .then((rows) => rows[0] ?? null)
+    const resource: typeof chatEndpointResources.$inferSelect | null = conversation.resourceId
+      ? usePrepared
+        ? await authorizeResourceLockStatement(tx)
+            .execute({ endpointId: endpoint.id, resourceId: conversation.resourceId })
+            .then((rows: Array<typeof chatEndpointResources.$inferSelect>) => rows[0] ?? null)
+        : await tx
+          .select()
+          .from(chatEndpointResources)
+          .where(
+            and(
+              eq(chatEndpointResources.endpointId, endpoint.id),
+              eq(chatEndpointResources.id, conversation.resourceId),
+            ),
+          )
+          .for("update")
+          .limit(1)
+          .then((rows) => rows[0] ?? null)
       : null;
     const authorization = await lockCurrentPrincipalAuthorization(
       tx,
@@ -185,7 +287,36 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
       if (automatic.kind === "denied") throw deny("automatic_policy");
       if (automatic.kind === "allowed") authorization.userId = automatic.userId;
     }
-    if (!(await canActorReadIssuePrivacy(tx, authorization.userId
+    let isSelfContainedChatTask =
+      issue.originKind === "chat_channel" &&
+      (issue.originId === endpoint.id || Boolean(issue.originId?.startsWith(`${endpoint.id}:`))) &&
+      issue.visibility === "private" &&
+      issue.privacyParentIssueId === null &&
+      resolveCoreTrustPreset({ companyId: issue.companyId, issue }).kind === "low_trust_review";
+    if (isSelfContainedChatTask && (issue.projectId || issue.channelId)) {
+      const [projectRow, channelRow] = await Promise.all([
+        issue.projectId
+          ? tx
+              .select({ visibility: projects.visibility })
+              .from(projects)
+              .where(and(eq(projects.id, issue.projectId), eq(projects.companyId, issue.companyId)))
+              .limit(1)
+              .then((rows) => rows[0] ?? null)
+          : Promise.resolve(null),
+        issue.channelId
+          ? tx
+              .select({ visibility: channels.visibility })
+              .from(channels)
+              .where(and(eq(channels.id, issue.channelId), eq(channels.companyId, issue.companyId)))
+              .limit(1)
+              .then((rows) => rows[0] ?? null)
+          : Promise.resolve(null),
+      ]);
+      if (projectRow?.visibility === "private" || channelRow?.visibility === "private") {
+        isSelfContainedChatTask = false;
+      }
+    }
+    if (!isSelfContainedChatTask && !(await canActorReadIssuePrivacy(tx, authorization.userId
       ? { type: "board", userId: authorization.userId }
       : { type: "none" }, issue))) throw deny("task_privacy");
     const expectedUserId =
@@ -202,32 +333,43 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
         payload.requestedByActorId !== action.principalId)
     )
       throw deny("principal_access");
-    const source = await tx
-      .select({
-        authorUserId: issueComments.authorUserId,
-        deletedAt: issueComments.deletedAt,
-      })
-      .from(chatMessageLinks)
-      .innerJoin(
-        issueComments,
-        and(
-          eq(issueComments.id, chatMessageLinks.commentId),
-          eq(issueComments.companyId, action.companyId),
-          eq(issueComments.issueId, issue.id),
-        ),
-      )
-      .where(
-        and(
-          eq(chatMessageLinks.companyId, action.companyId),
-          eq(chatMessageLinks.endpointId, endpoint.id),
-          eq(chatMessageLinks.conversationId, conversation.id),
-          eq(chatMessageLinks.deliveryId, delivery.id),
-          eq(chatMessageLinks.commentId, payload.commentId),
-          eq(chatMessageLinks.direction, "inbound"),
-        ),
-      )
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
+    const source: { authorUserId: string | null; deletedAt: Date | null } | null = usePrepared
+      ? await authorizeSourceCommentStatement(tx)
+          .execute({
+            companyId: action.companyId,
+            issueId: issue.id,
+            endpointId: endpoint.id,
+            conversationId: conversation.id,
+            deliveryId: delivery.id,
+            commentId: payload.commentId,
+          })
+          .then((rows: Array<{ authorUserId: string | null; deletedAt: Date | null }>) => rows[0] ?? null)
+      : await tx
+          .select({
+            authorUserId: issueComments.authorUserId,
+            deletedAt: issueComments.deletedAt,
+          })
+          .from(chatMessageLinks)
+          .innerJoin(
+            issueComments,
+            and(
+              eq(issueComments.id, chatMessageLinks.commentId),
+              eq(issueComments.companyId, action.companyId),
+              eq(issueComments.issueId, issue.id),
+            ),
+          )
+          .where(
+            and(
+              eq(chatMessageLinks.companyId, action.companyId),
+              eq(chatMessageLinks.endpointId, endpoint.id),
+              eq(chatMessageLinks.conversationId, conversation.id),
+              eq(chatMessageLinks.deliveryId, delivery.id),
+              eq(chatMessageLinks.commentId, payload.commentId),
+              eq(chatMessageLinks.direction, "inbound"),
+            ),
+          )
+          .limit(1)
+          .then((rows) => rows[0] ?? null);
     if (
       !source ||
       (source.deletedAt && !notice?.terminal) ||
@@ -246,6 +388,7 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
   ) {
     const current = await authorizeInboundWakeup(tx, action);
     if (current.endpoint.provider === "slack") assertSlackWakeMention(current.endpoint, current.conversation, current.delivery);
+    if (current.endpoint.provider === "microsoft-teams") assertTeamsWakeMention(current.endpoint, current.conversation, current.delivery);
     return current;
   }
 

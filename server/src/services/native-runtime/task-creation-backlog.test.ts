@@ -821,12 +821,25 @@ describe("runner backlog task creation", () => {
       },
     });
 
+    const [lowTrustPeerAgent] = await db.insert(agents).values({
+      companyId: f.companyId,
+      name: "Low-trust Computer Peer",
+      role: "general",
+      status: "active",
+      adapterType: "paperclip_runner",
+      defaultEnvironmentId: f.computerEnv.id,
+      permissions: { trustPreset: "low_trust_review" },
+    }).returning();
+    const seededLowTrustCoreTaskId = randomUUID();
     const [seededLowTrustCoreTask] = await db.insert(issues).values({
+      id: seededLowTrustCoreTaskId,
       companyId: f.companyId,
       projectId: f.coreProjectId,
       projectWorkspaceId: f.coreWorkspaceId,
       title: "Low-trust Core repo task",
       status: "todo",
+      visibility: "private",
+      privacyRootIssueId: seededLowTrustCoreTaskId,
       assigneeAgentId: f.pluginAgent.id,
       createdByUserId: "user-1",
       executionPolicy: {
@@ -835,7 +848,7 @@ describe("runner backlog task creation", () => {
           trustBoundary: {
             mode: "low_trust_review",
             projectIds: [f.coreProjectId],
-            allowedAgentIds: [f.pluginAgent.id, f.pluginPeerAgent.id],
+            allowedAgentIds: [f.pluginAgent.id, lowTrustPeerAgent!.id],
           },
         },
       },
@@ -845,7 +858,7 @@ describe("runner backlog task creation", () => {
       .patch(`/api/issues/${seededLowTrustCoreTask!.id}`)
       .set("X-Paperclip-Run-Id", f.pluginRunId)
       .send({
-        assigneeAgentId: f.pluginPeerAgent.id,
+        assigneeAgentId: lowTrustPeerAgent!.id,
         executionWorkspaceSettings: {
           mode: "isolated_workspace",
           environmentId: f.sandboxEnv.id,

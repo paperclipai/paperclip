@@ -1,5 +1,8 @@
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
+import { PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE } from "../execution-workspace-policy.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
+import { HttpError } from "../../errors.js";
+import { assertLowTrustTaskWriteAllowed } from "../low-trust-privacy.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { settleReattachRun } from "./run-admission.js";
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
@@ -29,7 +32,10 @@ import {
 import {
   DETACHED_PROCESS_ERROR_CODE,
 } from "./recovery.js";
-import { isHeartbeatRunTerminalStatus } from "./terminal-status.js";
+import {
+  isHeartbeatRunRuntimeStatusActive,
+  isHeartbeatRunTerminalStatus,
+} from "./terminal-status.js";
 import { normalizeAgentNameKey } from "./retries.js";
 import {
   type RunSessionOutcome,
@@ -294,6 +300,7 @@ export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   ...TRUST_PRESET_DENY_REASONS,
   "chat_failed_run_retry_not_authorized",
   CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
+  PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
   // A requested /swarm that cannot run waits for the user (send /swarm again or Retry).
   ANTIGRAVITY_SWARM_UNAVAILABLE,
 ]);
@@ -326,13 +333,7 @@ interface MaxTurnContinuationPolicy {
   delayMs: number;
 }
 
-export { isHeartbeatRunTerminalStatus };
-
-export function isHeartbeatRunRuntimeStatusActive(
-  status: string | null | undefined,
-): boolean {
-  return status === "queued" || status === "running";
-}
+export { isHeartbeatRunRuntimeStatusActive, isHeartbeatRunTerminalStatus };
 
 type HeartbeatRunRuntimeStatusRunLike = {
   id: string;
@@ -1668,10 +1669,39 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       .limit(1)
       .then((rows) => rows[0] ?? null);
     if (existing) return;
-    await issuesSvc.addComment(input.issueId, input.comment, {
-      agentId: input.run.agentId,
-      runId: input.run.id,
-    });
+    try {
+      await issuesSvc.addComment(
+        input.issueId,
+        input.comment,
+        {
+          agentId: input.run.agentId,
+          runId: input.run.id,
+        },
+        {
+          beforeLockedWrite: async (tx) => {
+            await assertLowTrustTaskWriteAllowed(
+              tx,
+              input.run.companyId,
+              { id: input.issueId, companyId: input.run.companyId },
+              { type: "agent", agentId: input.run.agentId, runId: input.run.id },
+            );
+          },
+        },
+      );
+    } catch (err) {
+      if (
+        err instanceof HttpError &&
+        err.status === 403 &&
+        (err.details as { code?: string } | undefined)?.code === "low_trust_mixed_trust_write_blocked"
+      ) {
+        logger.warn(
+          { issueId: input.issueId, runId: input.run.id, agentId: input.run.agentId },
+          "suppressed low-trust liveness exhaustion comment on shared or open task",
+        );
+        return;
+      }
+      throw err;
+    }
   }
 
   async function handleRunLivenessContinuation(

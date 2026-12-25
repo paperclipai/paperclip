@@ -2,7 +2,11 @@ import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { brandChipBadge } from "@/lib/status-colors";
 import { ProjectGitAuthorizationRequestCard } from "./ProjectGitAuthorizationRequestCard";
 import { Children, createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { Agent } from "@paperclipai/shared";
+import type {
+  AcceptRoutineTemplateOfferInput,
+  Agent,
+  DeclineRoutineTemplateOfferInput,
+} from "@paperclipai/shared";
 import { AlertTriangle, ArrowUpRight, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Clock, ExternalLink, FileText, GitBranch, ImagePlus, KeyRound, Loader2, Lock, MessageSquareQuote, MinusCircle, ShieldAlert, ThumbsUp, TriangleAlert, Wrench, X, XCircle } from "lucide-react";
 import { Link } from "@/lib/router";
 import { appTabHref } from "@/pages/apps/app-tabs";
@@ -23,6 +27,7 @@ import {
   type AskUserQuestionsAnswer,
   type AskUserQuestionsInteraction,
   type IssueThreadInteraction,
+  type RecommendRoutineTemplateInteraction,
   type RequestCheckboxConfirmationInteraction,
   type RequestConfirmationInteraction,
   type RequestConfirmationTarget,
@@ -39,6 +44,8 @@ import {
 import { safeNavigableUrl } from "../lib/safe-url";
 import { cn, formatDateTime, formatShortDate } from "../lib/utils";
 import { InteractionPreparationNotice } from "./InteractionPreparationNotice";
+import { ConnectedRoutineTemplateOfferCard } from "./routines/ConnectedRoutineTemplateOfferCard";
+import type { RoutineTemplateOfferAcceptedSummary } from "./routines/RoutineTemplateOfferCard";
 import { InteractionAudienceLine } from "./InteractionAudienceLine";
 import { MarkdownBody, type MarkdownExternalReferenceMap } from "./MarkdownBody";
 import { ImageGalleryModal, type GalleryMediaItem } from "./ImageGalleryModal";
@@ -74,9 +81,14 @@ import { CoordinatorTaskCommitment } from "./coordinator/CoordinatorTaskCommitme
 import { DecisionCardFooter } from "./DecisionCardFooter";
 import { DecisionViewCard } from "./decision-view/DecisionViewCard";
 import { ToolActionAuditHashCopy } from "./ToolActionAuditHashCopy";
+import { formatBoundedJsonText } from "@/lib/transcriptPresentation";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "./coordinator/NeedsYouCardKit";
 import { claimReviseDraftWork, clearReviseDraft, releaseReviseDraftWork, reviseDraftKey, useReviseDraft, type ReviseDraftWork } from "@/lib/revise-draft-store";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import {
+  SuggestedTaskDetailDialog,
+  findSuggestedTaskTreeNode,
+} from "./SuggestedTaskDetailDialog";
 
 const OTHER_ANSWER_ID = "__paperclip_other__";
 
@@ -174,6 +186,17 @@ interface IssueThreadInteractionCardProps {
   onSubmitInteractionDecision?: (
     interaction: RequestDecisionViewInteraction,
     decision: { value: unknown; summary: string },
+  ) => Promise<void> | void;
+  onAcceptRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
+    body: AcceptRoutineTemplateOfferInput,
+  ) => Promise<RoutineTemplateOfferAcceptedSummary | void> | void;
+  onDeclineRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
+    body?: DeclineRoutineTemplateOfferInput,
+  ) => Promise<void> | void;
+  onUndoDeclineRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
   ) => Promise<void> | void;
   onUploadImage?: (file: File) => Promise<string>;
   externalReferences?: MarkdownExternalReferenceMap;
@@ -676,6 +699,7 @@ function TaskTreeNode({
   skippedClientKeys,
   showSelection,
   onToggleSelection,
+  onInspect,
 }: {
   node: SuggestedTaskTreeNode;
   createdByClientKey: ReadonlyMap<string, SuggestTasksResultCreatedTask>;
@@ -687,6 +711,7 @@ function TaskTreeNode({
   skippedClientKeys?: ReadonlySet<string>;
   showSelection?: boolean;
   onToggleSelection?: (node: SuggestedTaskTreeNode, checked: boolean) => void;
+  onInspect?: (node: SuggestedTaskTreeNode) => void;
 }) {
   const visibleChildren = node.children.filter((child) => !child.task.hiddenInPreview);
   const hiddenChildCount = node.children
@@ -731,7 +756,11 @@ function TaskTreeNode({
                   className="mt-0.5"
                 />
               ) : null}
-              <div className="min-w-0 flex-1">
+              <button
+                type="button"
+                onClick={() => onInspect?.(node)}
+                className="min-w-0 flex-1 cursor-pointer rounded-xs text-left transition-colors hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
                 <div className="flex min-w-0 items-center gap-1.5">
                   {/* PAP-411: priority UI hidden behind SHOW_TASK_PRIORITY_UI. */}
                   {SHOW_TASK_PRIORITY_UI && node.task.priority ? (
@@ -754,7 +783,7 @@ function TaskTreeNode({
                     {node.task.description}
                   </p>
                 ) : null}
-              </div>
+              </button>
             </div>
           </div>
 
@@ -817,6 +846,7 @@ function TaskTreeNode({
               skippedClientKeys={skippedClientKeys}
               showSelection={showSelection}
               onToggleSelection={onToggleSelection}
+              onInspect={onInspect}
             />
           ))}
         </>
@@ -832,6 +862,7 @@ function SuggestTasksCard({
   agentMap,
   currentUserId,
   userLabelMap,
+  externalReferences,
   onAcceptInteraction,
   onRejectInteraction,
 }: {
@@ -841,6 +872,7 @@ function SuggestTasksCard({
   agentMap?: Map<string, Agent>;
   currentUserId?: string | null;
   userLabelMap?: ReadonlyMap<string, string> | null;
+  externalReferences?: MarkdownExternalReferenceMap;
   onAcceptInteraction?: (
     interaction: SuggestTasksInteraction,
     selectedClientKeys?: string[],
@@ -852,6 +884,9 @@ function SuggestTasksCard({
 }) {
   const [rejecting, setRejecting] = useState(false);
   const [working, setWorking] = useState<"accept" | "reject" | null>(null);
+  const [inspectedClientKey, setInspectedClientKey] = useState<string | null>(
+    null,
+  );
   const [rejectReason, setRejectReason] = useState(
     interaction.result?.rejectionReason ?? "",
   );
@@ -864,12 +899,13 @@ function SuggestTasksCard({
     }
   }, [interaction.result?.rejectionReason, interaction.status]);
 
-  const roots = useMemo(
-    () =>
-      buildSuggestedTaskTree(interaction.payload.tasks).filter(
-        (node) => !node.task.hiddenInPreview,
-      ),
+  const allRoots = useMemo(
+    () => buildSuggestedTaskTree(interaction.payload.tasks),
     [interaction.payload.tasks],
+  );
+  const roots = useMemo(
+    () => allRoots.filter((node) => !node.task.hiddenInPreview),
+    [allRoots],
   );
   const createdByClientKey = useMemo(
     () => createdTaskMap(interaction.result?.createdTasks),
@@ -895,6 +931,34 @@ function SuggestTasksCard({
   const taskByClientKey = useMemo(
     () => new Map(interaction.payload.tasks.map((task) => [task.clientKey, task] as const)),
     [interaction.payload.tasks],
+  );
+  const inspectedNode = useMemo(
+    () => findSuggestedTaskTreeNode(allRoots, inspectedClientKey),
+    [allRoots, inspectedClientKey],
+  );
+  const inspectedParentTitle = inspectedNode?.task.parentClientKey
+    ? (taskByClientKey.get(inspectedNode.task.parentClientKey)?.title ?? null)
+    : null;
+  const detailDialog = (
+    <SuggestedTaskDetailDialog
+      node={inspectedNode}
+      parentTitle={inspectedParentTitle}
+      onOpenChange={(open) => {
+        if (!open) setInspectedClientKey(null);
+      }}
+      onInspectNode={(target) => setInspectedClientKey(target.task.clientKey)}
+      selected={
+        inspectedNode ? selectedClientKeys.has(inspectedNode.task.clientKey) : false
+      }
+      onToggleSelection={
+        interaction.status === "pending" ? handleToggleSelection : undefined
+      }
+      selectionDisabled={working !== null}
+      agentMap={agentMap}
+      currentUserId={currentUserId}
+      userLabelMap={userLabelMap}
+      externalReferences={externalReferences}
+    />
   );
   const selectedCount = selectedClientKeys.size;
   const [actionError, setActionError] = useState<string | null>(null);
@@ -982,10 +1046,14 @@ function SuggestTasksCard({
                     aria-label={`Include ${task.title}`}
                     className="mt-0.5"
                   />
-                  <span className="flex min-w-0 flex-col gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setInspectedClientKey(task.clientKey)}
+                    className="-mx-1.5 -my-0.5 flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 rounded-sm px-1.5 py-0.5 text-left transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
                     <span className="text-(length:--text-compact) font-medium leading-5 text-foreground">{task.title}</span>
                     {meta ? <span className="text-xs leading-4.5 text-muted-foreground">{meta}</span> : null}
-                  </span>
+                  </button>
                 </div>
               );
             })}
@@ -996,6 +1064,7 @@ function SuggestTasksCard({
             {ownersShown ? " · Creates tasks with the owners shown" : ""}
           </NeedsYouPanelNote>
         </DecisionPanel>
+        {detailDialog}
         <DecisionCardFooter leading={footerSlot}>
           <Button size="sm" variant="ghost" disabled={!onRejectInteraction || working !== null} onClick={() => void handleReject()}>
             {working === "reject" ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />Declining…</> : "Decline all"}
@@ -1031,9 +1100,11 @@ function SuggestTasksCard({
             skippedClientKeys={skippedClientKeys}
             showSelection={interaction.status === "pending"}
             onToggleSelection={handleToggleSelection}
+            onInspect={(target) => setInspectedClientKey(target.task.clientKey)}
           />
         ))}
       </div>
+      {detailDialog}
 
       {interaction.status === "accepted" ? (
         <div className={uiStyle("rounded-sm border border-emerald-500/60 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-900 dark:text-emerald-100", "rounded-sm border border-success/40 bg-success-surface px-4 py-3 text-sm text-success")}>
@@ -2097,12 +2168,16 @@ function RequestToolActionCard({
   const [actionError, setActionError] = useState<string | null>(null);
   const resolutionErrorMessage = useResolutionErrorMessage();
   const isPending = state === "pending";
-  const variant = payload.risk === "destructive" ? "destructive" : "cta";
+  const isDestructive = payload.risk === "destructive";
+  const canRememberAction = !isDestructive && Boolean(payload.rememberActionScope);
+  const variant = isDestructive ? "destructive" : "cta";
   // This server projection is already redacted and bounded by the interaction schema.
   const inspectableArguments = typeof payload.argumentsSummaryJson === "string"
     && payload.argumentsSummaryJson.length <= 20_000 && payload.argumentsSummaryJson.trim().length > 0
     && typeof payload.argumentsHash === "string" && payload.argumentsHash.length <= 255
-    && payload.argumentsHash.trim().length > 0;
+    && payload.argumentsHash.trim().length > 0
+    ? payload.argumentsSummaryJson
+    : null;
 
 
   useEffect(() => {
@@ -2137,10 +2212,17 @@ function RequestToolActionCard({
           <CompactDecisionNote note={compactDecisionNote(interaction, [ask, payload.previewMarkdown])} />
           <DecisionPanel>
             <NeedsYouPanelRow icon={<Lock />} title={appName ? `${appName} · ${payload.toolDisplayName}` : payload.toolDisplayName} meta={previewIsLine ? preview.replace(/[*_`]/g, "") : toolArgumentsLine(payload.argumentsSummaryJson)} />
-            {preview && !previewIsLine ? <DecisionPanelMarkdown markdown={preview} lead={false} externalReferences={externalReferences} /> : null}
+            {preview && !previewIsLine ? (
+              <div
+                data-testid="tool-action-preview"
+                className="max-h-(--tc-tool-action-preview-max-h) overflow-auto overscroll-y-contain border-t border-border/60 pt-2 text-sm text-foreground"
+              >
+                <MarkdownBody className="paperclip-markdown-on-accent" externalReferences={externalReferences}>{preview}</MarkdownBody>
+              </div>
+            ) : null}
             {isPending ? inspectableArguments ? <details>
               <summary className="cursor-pointer text-xs font-medium text-muted-foreground">Arguments</summary>
-              <pre className={cn("mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-foreground", ANALYTICS_MASK_CLASS)}>{payload.argumentsSummaryJson}</pre>
+              <pre className={cn("mt-2 max-h-72 overflow-auto overscroll-y-contain whitespace-pre-wrap break-words font-mono text-xs text-foreground", ANALYTICS_MASK_CLASS)}>{formatBoundedJsonText(inspectableArguments)}</pre>
               <ToolActionAuditHashCopy hash={payload.argumentsHash} />
             </details> : <p className="text-xs text-muted-foreground">Request arguments are unavailable.</p> : null}
             {isPending ? (
@@ -2156,13 +2238,13 @@ function RequestToolActionCard({
               {working === "reject" ? "Denying…" : "Deny"}
             </Button>
             <div className="inline-flex" role="group" aria-label="Approve request">
-              <Button size="sm" variant={payload.risk === "destructive" ? "destructive" : "default"} className={payload.rememberActionScope ? "rounded-r-none" : undefined} disabled={!onAcceptInteraction || working !== null} onClick={() => void decide("accept")}>
+              <Button size="sm" variant={isDestructive ? "destructive" : "default"} className={canRememberAction ? "rounded-r-none" : undefined} disabled={!onAcceptInteraction || working !== null} onClick={() => void decide("accept")}>
                 {working === "accept" || working === "always" ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />{working === "always" ? "Saving…" : "Allowing…"}</> : "Allow once"}
               </Button>
-              {payload.rememberActionScope ? (
+              {canRememberAction ? (
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
-                    <Button size="icon-sm" variant={payload.risk === "destructive" ? "destructive" : "default"} className="rounded-l-none border-l border-background/30" aria-label="Approval options" disabled={!onAcceptInteraction || working !== null}>
+                    <Button size="icon-sm" variant={isDestructive ? "destructive" : "default"} className="rounded-l-none border-l border-background/30" aria-label="Approval options" disabled={!onAcceptInteraction || working !== null}>
                       <ChevronDown className="h-4 w-4" />
                     </Button>
                   </DropdownMenuTrigger>
@@ -2187,8 +2269,10 @@ function RequestToolActionCard({
         <span role="img" aria-label={payload.appDisplayName || payload.toolDisplayName}>
           <AppLogo name={payload.appDisplayName || payload.toolDisplayName} size={36} />
         </span>
-        <div className="min-w-0 flex-1 space-y-1 text-sm">
-          <MarkdownBody externalReferences={externalReferences}>{payload.previewMarkdown || payload.toolDisplayName}</MarkdownBody>
+        <div className="min-w-0 flex-1 space-y-2 text-sm">
+          <div data-testid="tool-action-preview" className="max-h-(--tc-tool-action-preview-max-h) overflow-auto overscroll-y-contain">
+            <MarkdownBody externalReferences={externalReferences}>{payload.previewMarkdown || payload.toolDisplayName}</MarkdownBody>
+          </div>
           {!isPending ? <ToolActionResolution state={state} interaction={interaction} /> : null}
         </div>
       </div>
@@ -2197,8 +2281,8 @@ function RequestToolActionCard({
           <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
             Arguments
           </summary>
-          <pre className={cn("mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-foreground", ANALYTICS_MASK_CLASS)}>
-            {payload.argumentsSummaryJson}
+          <pre className={cn("mt-2 max-h-72 overflow-auto overscroll-y-contain whitespace-pre-wrap break-words font-mono text-xs text-foreground", ANALYTICS_MASK_CLASS)}>
+            {formatBoundedJsonText(inspectableArguments)}
           </pre>
           <ToolActionAuditHashCopy hash={payload.argumentsHash} />
         </details>
@@ -2210,10 +2294,10 @@ function RequestToolActionCard({
             {working === "reject" ? "Declining…" : "Decline"}
           </Button>
           <div className="inline-flex" role="group" aria-label="Approve request">
-            <Button size="sm" variant={variant} className={payload.rememberActionScope ? "rounded-r-none" : undefined} disabled={!onAcceptInteraction || working !== null} onClick={() => void decide("accept")}>
+            <Button size="sm" variant={variant} className={canRememberAction ? "rounded-r-none" : undefined} aria-description={isDestructive ? "Destructive action — runs once immediately when approved." : undefined} disabled={!onAcceptInteraction || working !== null} onClick={() => void decide("accept")}>
               {working === "accept" || working === "always" ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />{working === "always" ? "Saving…" : "Approving…"}</> : "Approve & run"}
             </Button>
-            {payload.rememberActionScope ? (
+            {canRememberAction ? (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <Button size="icon-sm" variant={variant} className="rounded-l-none border-l border-background/30" aria-label="Approval options" disabled={!onAcceptInteraction || working !== null}>
@@ -2231,7 +2315,9 @@ function RequestToolActionCard({
           </div>
         </DecisionCardFooter>
       ) : <DecisionCardFooter leading={footerSlot} className="mt-3" />}
-      <InteractionActionError message={actionError} />
+      <div className={actionError ? "mt-2.5" : undefined}>
+        <InteractionActionError message={actionError} />
+      </div>
     </div>
   );
 }
@@ -4386,6 +4472,9 @@ export function IssueThreadInteractionCard({
   shareReviseDraft = false,
   onSubmitInteractionVerdicts,
   onSubmitInteractionDecision,
+  onAcceptRoutineTemplateOffer,
+  onDeclineRoutineTemplateOffer,
+  onUndoDeclineRoutineTemplateOffer,
   onUploadImage,
   externalReferences,
 }: IssueThreadInteractionCardProps) {
@@ -4509,13 +4598,24 @@ export function IssueThreadInteractionCard({
         <div className={cn("p-4 space-y-3", ANALYTICS_MASK_CLASS)}>
           {interaction.status === "pending" ? <InteractionAudienceLine audience={audience} /> : null}
           <SuggestTasksCard interaction={interaction} agentMap={agentMap} currentUserId={currentUserId}
-            userLabelMap={userLabelMap} onAcceptInteraction={onAcceptInteraction} onRejectInteraction={onRejectInteraction} />
+            userLabelMap={userLabelMap} externalReferences={externalReferences}
+            onAcceptInteraction={onAcceptInteraction} onRejectInteraction={onRejectInteraction} />
         </div>
       </CoordinatorTaskCommitment>
     </InteractionAudienceContext.Provider>;
   }
   if (interaction.kind === "suggest_routine") {
     return <RoutineSuggestionCard interaction={interaction} />;
+  }
+  if (interaction.kind === "recommend_routine_template") {
+    return (
+      <ConnectedRoutineTemplateOfferCard
+        interaction={interaction}
+        onAcceptRoutineTemplateOffer={onAcceptRoutineTemplateOffer}
+        onDeclineRoutineTemplateOffer={onDeclineRoutineTemplateOffer}
+        onUndoDeclineRoutineTemplateOffer={onUndoDeclineRoutineTemplateOffer}
+      />
+    );
   }
   if (interaction.kind === "propose_responsibility_bar") {
     return <BarProposalCard interaction={interaction} />;
@@ -4704,6 +4804,7 @@ export function IssueThreadInteractionCard({
               agentMap={agentMap}
               currentUserId={currentUserId}
               userLabelMap={userLabelMap}
+              externalReferences={externalReferences}
               onAcceptInteraction={onAcceptInteraction}
               onRejectInteraction={onRejectInteraction}
             />

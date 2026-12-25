@@ -11,9 +11,13 @@ import { Link, Navigate, useNavigate, useSearchParams } from "@/lib/router";
 import { Plus, Repeat } from "lucide-react";
 import { routinesApi } from "../api/routines";
 import { foldersApi } from "../api/folders";
-import { accessApi } from "../api/access";
-import { issuesApi } from "../api/issues";
-import { heartbeatsApi } from "../api/heartbeats";
+import {
+  routineFoldersQueryOptions,
+  routineListQueryOptions,
+  routineLiveRunsQueryOptions,
+  routineRecentRunsQueryOptions,
+  routineUserDirectoryQueryOptions,
+} from "../components/routine-page/routine-query-options";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useToastActions } from "../context/ToastContext";
@@ -60,6 +64,9 @@ import {
 } from "../components/folders/FolderControls";
 import { useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
 import { useRecordRoutineRunInRecents } from "@/hooks/useRecordRoutineRunInRecents";
+import { experimentalSettingsQueryOptions } from "./records/records-queries";
+import { RoutinesViewSwitch } from "../components/routines/RoutinesViewSwitch";
+import { ConnectedRoutineTemplateStarterShelf } from "../components/routines/RoutineTemplateStarterShelf";
 
 type RoutinesTab = "routines" | "runs";
 
@@ -230,6 +237,8 @@ export function Routines() {
   const [runDialogRoutine, setRunDialogRoutine] = useState<RoutineListItem | null>(null);
   const [composerOpen, setComposerOpen] = useState(false);
   const [createFolderId, setCreateFolderId] = useState<string | null>(null);
+  const [starterInspectorCompanyId, setStarterInspectorCompanyId] = useState<string | null>(null);
+  const starterInspectorOpen = Boolean(selectedCompanyId && starterInspectorCompanyId === selectedCompanyId);
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
   const legacyRunsRequested = searchParams.get("tab") === "runs";
   const activeTab: RoutinesTab = !streamlinedUiEnabled && legacyRunsRequested ? "runs" : "routines";
@@ -253,28 +262,24 @@ export function Routines() {
     }, 200);
     return () => window.clearTimeout(timer);
   }, [trimmedQuery]);
+  const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions());
+  const enableInstallableRoutines = experimentalSettings?.enableInstallableRoutines === true;
   const routinesQuery = useQuery({
-    queryKey: [...queryKeys.routines.list(selectedCompanyId!), "list"],
-    queryFn: () => routinesApi.list(selectedCompanyId!, { view: "list" }),
+    ...routineListQueryOptions(selectedCompanyId!, { view: "list" }),
     enabled: !!selectedCompanyId,
   });
   const searchRoutinesQuery = useQuery({
-    queryKey: [...queryKeys.routines.list(selectedCompanyId!), "list", "search", debouncedQuery],
-    queryFn: () => routinesApi.list(selectedCompanyId!, { view: "list", q: debouncedQuery }),
+    ...routineListQueryOptions(selectedCompanyId!, { view: "list", q: debouncedQuery }),
     enabled: !!selectedCompanyId && debouncedQuery.length > 0,
-    staleTime: 15_000,
   });
   const searchRoutinesView = useQueryView(searchRoutinesQuery);
   const { data: routines, isLoading } = routinesQuery;
   const routinesView = useQueryView(routinesQuery);
   const foldersQuery = useQuery({
-    queryKey: queryKeys.folders.list(selectedCompanyId!, "routine"),
-    queryFn: ({ signal }) => foldersApi.list(selectedCompanyId!, "routine", { signal, timeoutMs: 15_000 }),
+    ...routineFoldersQueryOptions(selectedCompanyId!, { timeoutMs: 15_000 }),
     // Keep first reveal bounded by the request deadline; the page offers Retry.
     retry: retryTransientOnly(0),
     enabled: !!selectedCompanyId,
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
   });
   const { data: routineFolders, isLoading: foldersLoading } = foldersQuery;
   const foldersView = useQueryView(foldersQuery);
@@ -287,19 +292,14 @@ export function Routines() {
     enabled: !!selectedCompanyId,
   });
   const companyMembersQuery = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId!),
-    queryFn: ({ signal }) => accessApi.listUserDirectory(selectedCompanyId!, { signal }),
+    ...routineUserDirectoryQueryOptions(selectedCompanyId!),
     enabled: !!selectedCompanyId,
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
   });
   const { data: companyMembers } = companyMembersQuery;
   const companyMembersView = useQueryView(companyMembersQuery);
   const recentRunsQuery = useQuery({
-    queryKey: [...queryKeys.issues.list(selectedCompanyId!), "routine-executions"],
-    queryFn: ({ signal }) => issuesApi.list(selectedCompanyId!, { originKind: "routine_execution" }, { signal }),
+    ...routineRecentRunsQueryOptions(selectedCompanyId!),
     enabled: !!selectedCompanyId && !streamlinedUiEnabled && activeTab === "runs",
-    staleTime: 30_000,
   });
   const { data: routineExecutionIssues, isLoading: recentRunsLoading } = recentRunsQuery;
   const recentRunsView = useQueryView(recentRunsQuery);
@@ -331,8 +331,7 @@ export function Routines() {
     leaderOnly: true,
   });
   const { data: liveRuns, dataUpdatedAt: liveRunsUpdatedAt } = useQuery({
-    queryKey: liveRunsQueryKey,
-    queryFn: () => heartbeatsApi.liveRunsForCompany(selectedCompanyId!),
+    ...routineLiveRunsQueryOptions(selectedCompanyId!),
     enabled: sharedLiveRuns.enabled,
     refetchInterval: sharedLiveRuns.refetchInterval,
   });
@@ -648,8 +647,13 @@ export function Routines() {
 
   const emptyList = sortedRoutines.length === 0;
   return (
-    <div className={cn("min-w-0 max-w-full space-y-6", emptyList && "empty-state-page")}>
+    <div className={cn("min-w-0 max-w-full space-y-6", emptyList && !enableInstallableRoutines && "empty-state-page")}>
       <h1 className="sr-only">Routines</h1>
+      {enableInstallableRoutines ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <RoutinesViewSwitch activeView="mine" myRoutinesCount={routines?.length} />
+        </div>
+      ) : null}
       <RoutinesToolbar
         query={query} onQueryChange={query => updateRoutineView({ query })}
         sortField={routineViewState.sortField} sortDir={routineViewState.sortDir} groupBy={routineViewState.groupBy}
@@ -754,8 +758,21 @@ export function Routines() {
               onCreateFolder={() => openCreateFolder()}
             />
           ) : null}
-          {visibleRoutines.length === 0 && !routineViewState.statuses.length ? (
-            <EmptyState placement="upper" message="No active routines." action="New routine" onAction={openCreateRoutine} />
+          {(visibleRoutines.length === 0 && !routineViewState.statuses.length) || (enableInstallableRoutines && starterInspectorOpen) ? (
+            enableInstallableRoutines ? (
+              <ConnectedRoutineTemplateStarterShelf
+                key={selectedCompanyId}
+                companyId={selectedCompanyId}
+                agents={(agents ?? []).filter((agent) => agent.status !== "terminated")}
+                projects={projects ?? []}
+                onCreateCustomRoutine={openCreateRoutine}
+                onInspectorOpenChange={(open) =>
+                  setStarterInspectorCompanyId(open ? selectedCompanyId : null)
+                }
+              />
+            ) : (
+              <EmptyState placement="upper" message="No active routines." action="New routine" onAction={openCreateRoutine} />
+            )
           ) : sortedRoutines.length === 0 ? (
             <EmptyState placement="upper"
               message={query.trim() ? "No routines match your search." : routineFilterKeys.some(key => routineViewState[key].length) || folderSelection === "all" ? "No routines match this view." : "This folder is empty."}

@@ -282,8 +282,10 @@ describe("Layout mobile drawer & contextual navigation", () => {
     });
   }
 
-  it("renders inline mobile tabs on Agent Detail, opens drawer to global Workspace nav, and layers drawer backdrop above hidden MobileBottomNav", () => {
-    renderAt("/PAP/agents/codexcoder/overview");
+  it("renders inline mobile tabs on Agent Detail, opens drawer to global Workspace nav, and layers drawer backdrop above hidden MobileBottomNav", async () => {
+    await act(async () => {
+      renderAt("/PAP/agents/codexcoder/overview");
+    });
 
     expect(container.querySelector('[data-testid="agent-contextual-mobile-nav"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="global-workspace-sidebar"]')).not.toBeNull();
@@ -293,7 +295,7 @@ describe("Layout mobile drawer & contextual navigation", () => {
     const buttons = Array.from(switcher!.querySelectorAll("button"));
     expect(buttons.map((b) => b.textContent)).toEqual(["Workspace", "Agent"]);
 
-    flushSync(() => {
+    await act(async () => {
       buttons[1]!.click();
     });
     expect(container.querySelector('[data-testid="agent-contextual-sidebar"]')).not.toBeNull();
@@ -332,8 +334,10 @@ describe("Layout mobile drawer & contextual navigation", () => {
     expect(container.querySelector('[data-testid="global-workspace-sidebar"]')).not.toBeNull();
   });
 
-  it("opens the mobile drawer to the contextual setup sidebar on /apps/chat/connect where no inline bar is rendered", () => {
-    renderAt("/PAP/apps/chat/connect?provider=slack");
+  it("opens the mobile drawer to the contextual setup sidebar on /apps/chat/connect where no inline bar is rendered", async () => {
+    await act(async () => {
+      renderAt("/PAP/apps/chat/connect?provider=slack");
+    });
 
     expect(container.querySelector('[data-testid="apps-mobile-nav"]')).toBeNull();
     expect(container.querySelector('[data-testid="apps-sidebar"]')).not.toBeNull();
@@ -422,6 +426,69 @@ describe("Layout mobile drawer & contextual navigation", () => {
     expect(mockSidebarState.sidebarOpen).toBe(false);
     expect(document.activeElement).toBe(menuButton);
   });
+
+  it.each([
+    ["Layout", Layout],
+    ["ProductionLayout", ProductionLayout],
+  ] as const)(
+    "does not open the mobile sidebar on a left-edge swipe right in %s, while preserving swipe-left to close",
+    (_label, LayoutComponent) => {
+      const dispatchTouch = (type: "touchstart" | "touchend" | "touchcancel", x: number, y: number) => {
+        const event = new Event(type, { bubbles: true, cancelable: true }) as unknown as TouchEvent;
+        const point = [{ clientX: x, clientY: y }];
+        Object.defineProperty(event, "touches", { value: type === "touchstart" ? point : [] });
+        Object.defineProperty(event, "changedTouches", { value: point });
+        document.dispatchEvent(event);
+      };
+
+      const renderLayout = () => {
+        const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        queryClient.setQueryData(queryKeys.health, { status: "ok", deploymentMode: "local_trusted" });
+        if (!root) root = createRoot(container);
+        flushSync(() => {
+          root!.render(
+            <QueryClientProvider client={queryClient}>
+              <MemoryRouter initialEntries={["/PAP/tasks"]}>
+                <Routes>
+                  <Route path="/:companyPrefix" element={<LayoutComponent />}>
+                    <Route path="tasks" element={<div>Task Page</div>} />
+                  </Route>
+                </Routes>
+              </MemoryRouter>
+            </QueryClientProvider>,
+          );
+        });
+      };
+
+      // Closed sidebar: left-edge swipe right (browser back gesture) must NOT open the sidebar.
+      mockSidebarState.sidebarOpen = false;
+      mockSidebarState.isMobile = true;
+      renderLayout();
+
+      dispatchTouch("touchstart", 10, 200);
+      dispatchTouch("touchend", 140, 205);
+      expect(mockSidebarState.setSidebarOpen).not.toHaveBeenCalled();
+
+      // Open sidebar: vertical swipe does not close it.
+      mockSidebarState.sidebarOpen = true;
+      renderLayout();
+
+      dispatchTouch("touchstart", 200, 100);
+      dispatchTouch("touchend", 120, 220);
+      expect(mockSidebarState.setSidebarOpen).not.toHaveBeenCalled();
+
+      // Open sidebar: cancelled touch does not close it.
+      dispatchTouch("touchstart", 200, 200);
+      dispatchTouch("touchcancel", 150, 200);
+      dispatchTouch("touchend", 120, 205);
+      expect(mockSidebarState.setSidebarOpen).not.toHaveBeenCalled();
+
+      // Open sidebar: horizontal swipe left closes it.
+      dispatchTouch("touchstart", 200, 200);
+      dispatchTouch("touchend", 120, 205);
+      expect(mockSidebarState.setSidebarOpen).toHaveBeenCalledWith(false);
+    },
+  );
 
   it.each([
     ["Layout", Layout, "/PAP/agents/codexcoder/overview", "agents/:agentId/:tab"],
@@ -525,7 +592,7 @@ describe("Layout mobile drawer & contextual navigation", () => {
 
     // Switch mobile drawer to contextual pane -> Sidebar stays mounted, hidden + inert + aria-hidden
     const buttons = Array.from(container.querySelectorAll('[data-slot="mobile-drawer-switcher"] button')) as HTMLButtonElement[];
-    flushSync(() => {
+    await act(async () => {
       buttons[1]!.click();
     });
     expect(container.querySelector('[data-testid="agent-contextual-sidebar"]')).not.toBeNull();

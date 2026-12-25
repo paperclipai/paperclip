@@ -134,6 +134,37 @@ describe("PaperclipRunnerToolAuthority assigned-tool gateway error boundary", ()
     }
   });
 
+  it("surfaces approval_required details.instructions in error.message so runner bridges and Code Mode preserve batch queueing guidance", async () => {
+    const instructions =
+      "A human approval card was posted on task ATE-1. Do not retry this call now. If you have additional independent actions ready to propose that also require approval, call them now in this same turn so all approval cards are queued together for the user to review in one batch (with zero agent turns in between).";
+    const executeTool = vi.fn().mockRejectedValueOnce(
+      new ToolGatewayHttpError(409, "Tool action requires approval", "approval_required", {
+        invocationId: "inv-1",
+        actionRequestId: "req-1",
+        interactionId: "int-1",
+        issueId,
+        tool: toolNameForMock(),
+        argumentsHash: "hash-1",
+        instructions,
+      }),
+    );
+    function toolNameForMock() {
+      return "github-bot.5e7ee923-e557-4ca4-8c89-ecfe51406679:read_pull_request";
+    }
+    const { authority, toolName, cleanup } = await buildAuthority(executeTool);
+    try {
+      await expect(
+        authority.execute({ tool: toolName, callId: "call-approval-guidance", arguments: {} }),
+      ).rejects.toMatchObject({
+        status: 409,
+        reasonCode: "approval_required",
+        message: `approval_required: Tool action requires approval. ${instructions}`,
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
   it("normalizes single-token 4xx reasonCode for ACPX and preserves the original error stack", async () => {
     const singleToken = new ToolGatewayHttpError(403, "Forbidden by policy", "forbidden");
     const originalStack = singleToken.stack;

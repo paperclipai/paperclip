@@ -1,6 +1,6 @@
 import type { Request, Response, Router } from "express";
 import { and, eq, inArray, isNull } from "drizzle-orm";
-import { issues, type Db } from "@paperclipai/db";
+import { agents, heartbeatRuns, issues, projects, type Db } from "@paperclipai/db";
 import { issueDocumentBatchQuerySchema } from "@paperclipai/shared";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { documentService, ISSUE_DOCUMENT_BATCH_MAX_BYTES } from "../services/documents.js";

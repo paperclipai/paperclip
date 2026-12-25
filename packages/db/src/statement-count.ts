@@ -8,6 +8,10 @@ export const statementCountingLogger: Logger = {
   },
 };
 
+export function recordDatabaseStatement(count = 1): void {
+  statements += count;
+}
+
 export function databaseStatementCount(): number {
   return statements;
 }

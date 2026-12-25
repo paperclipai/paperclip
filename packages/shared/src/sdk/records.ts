@@ -1,3 +1,7 @@
+import {
+  isRecordIdFilterField,
+  matchesRecordIdFilterClause,
+} from "../records-schema.js";
 import type {
   CompanyRecord,
   CompanyRecordDetail,
@@ -464,6 +468,10 @@ export function matchesMemoryRecordClause(
 ): boolean {
   const { field, operator, value } = clause;
   const col = dbCols.find((c) => c.key === field || c.id === field);
+
+  if (isRecordIdFilterField(field, dbCols)) {
+    return matchesRecordIdFilterClause(rec.id, clause);
+  }
 
   let actual: unknown;
   if (field === "title") actual = rec.title;

@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { connectPostgres as postgres } from "./postgres-connection.js";
-import { resolveProcessDatabasePoolMax } from "./pool-budget.js";
+import { resolveProcessDatabasePoolBudget, resolveProcessDatabasePoolMax } from "./pool-budget.js";
 import { installDatabaseWorkSignals } from "./work-signals.js";
 import { installDatabaseResponseCapture } from "./response-capture.js";
 import { createPreparedQueryState, installPreparedQueries, preparedQueryStats, type PreparedQueryState, type PreparedQueryStats } from "./prepared-queries.js";
@@ -147,7 +147,10 @@ export type MigrationState =
 
 export interface DatabaseClientOptions {
   prepare?: boolean;
-  /** postgres.js `max` — connection pool size (driver default: 10). */
+  /**
+   * postgres.js `max` — connection pool size (`createDb` single-process default: 25;
+   * standalone `connectPostgres` and multi-process mode without a cap keep driver default: 10).
+   */
   maxConnections?: number;
   /** postgres.js `idle_timeout` in seconds (driver default: disabled). */
   idleTimeoutSeconds?: number;
@@ -175,13 +178,28 @@ export interface DatabaseClientOptions {
   applicationName?: string;
   /**
    * Connection-level `statement_timeout` in milliseconds, sent as a startup
-   * parameter (no extra round trip). For dedicated single-purpose pools only.
+   * parameter (no extra round trip). `0` disables the timeout.
    */
   statementTimeoutMs?: number;
+  /**
+   * Connection-level `idle_in_transaction_session_timeout` in milliseconds,
+   * sent as a startup parameter so abandoned transactions cannot hold locks or
+   * pin pool connections indefinitely. `0` disables the timeout.
+   */
+  idleInTransactionSessionTimeoutMs?: number;
   dedicatedConnectionMax?: number;
   dedicatedConnectionWaitMs?: number;
+  directConnectionUrl?: string;
 }
 
+/**
+ * Default primary connection pool size unless `DATABASE_POOL_MAX` overrides it.
+ * postgres.js defaults to 10, which saturates under 10–12 concurrent active runs
+ * (each issuing parallel preparation waves, transactions, and event writes) and
+ * causes head-of-line pipelining delays on `/api/health` and startup queries.
+ * Idle connections still reap after `DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS`.
+ */
+export const DEFAULT_DATABASE_POOL_MAX = 25;
 /**
  * Idle pooled connections close after this many seconds unless
  * `DATABASE_IDLE_TIMEOUT_SECONDS` says otherwise. The driver default keeps an
@@ -202,6 +220,12 @@ export const DEFAULT_DATABASE_APPLICATION_NAME = "paperclip";
  * answer a retransmitted SYN.
  */
 export const DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS = 2_000;
+/**
+ * Default PostgreSQL `idle_in_transaction_session_timeout` in milliseconds so
+ * stalled or abandoned transactions release locks and pool slots automatically.
+ * Set `DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS=0` to disable.
+ */
+export const DEFAULT_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS = 60_000;
 
 function envBoolean(env: NodeJS.ProcessEnv, name: string): boolean | undefined {
   const value = env[name]?.trim().toLowerCase();
@@ -260,6 +284,15 @@ export function databaseClientOptionsFromEnv(env: NodeJS.ProcessEnv = process.en
   if (maxLifetimeSeconds !== undefined) options.maxLifetimeSeconds = maxLifetimeSeconds;
   const applicationName = envNonEmptyString(env, "DATABASE_APPLICATION_NAME");
   if (applicationName !== undefined) options.applicationName = applicationName;
+  const statementTimeoutMs = envNonNegativeInteger(env, "DATABASE_STATEMENT_TIMEOUT_MS");
+  if (statementTimeoutMs !== undefined) options.statementTimeoutMs = statementTimeoutMs;
+  const idleInTransactionSessionTimeoutMs = envNonNegativeInteger(
+    env,
+    "DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS",
+  );
+  if (idleInTransactionSessionTimeoutMs !== undefined) {
+    options.idleInTransactionSessionTimeoutMs = idleInTransactionSessionTimeoutMs;
+  }
   const dedicatedConnectionMax = envPositiveInteger(env, "DATABASE_DEDICATED_CONNECTION_MAX");
   if (dedicatedConnectionMax !== undefined) options.dedicatedConnectionMax = dedicatedConnectionMax;
   const dedicatedConnectionWaitMs = envPositiveInteger(env, "DATABASE_DEDICATED_CONNECTION_WAIT_MS");
@@ -268,19 +301,33 @@ export function databaseClientOptionsFromEnv(env: NodeJS.ProcessEnv = process.en
 }
 
 /**
- * Fills in Paperclip's defaults for the options the caller left unset: idle
- * connections are reaped after `DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS`, each
- * address of the database host gets `DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS`,
- * and the pool identifies itself as `DEFAULT_DATABASE_APPLICATION_NAME`.
- * Everything else stays at the driver default. An explicit value (including
- * `idleTimeoutSeconds: 0`) always wins over the default.
+ * Fills in Paperclip's defaults for the options the caller left unset: the
+ * primary pool defaults to `DEFAULT_DATABASE_POOL_MAX` connections so
+ * concurrent runs do not starve each other or `/api/health` behind postgres.js's
+ * 10-connection driver default, idle connections are reaped after
+ * `DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS`, each address of the database host
+ * gets `DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS`, idle transactions are
+ * bounded by `DEFAULT_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS`, and the
+ * pool identifies itself as `DEFAULT_DATABASE_APPLICATION_NAME`. Everything else
+ * stays at the driver default. An explicit value (including `0`) always wins
+ * over the default.
  */
-export function resolveDatabaseClientOptions(options: DatabaseClientOptions): DatabaseClientOptions {
+export function resolveDatabaseClientOptions(
+  options: DatabaseClientOptions,
+  env: NodeJS.ProcessEnv = process.env,
+): DatabaseClientOptions {
+  const defaultMaxConnections = resolveProcessDatabasePoolBudget(env).multiProcess
+    ? undefined
+    : DEFAULT_DATABASE_POOL_MAX;
+  const maxConnections = options.maxConnections ?? defaultMaxConnections;
   return {
     ...options,
+    ...(maxConnections !== undefined ? { maxConnections } : {}),
     idleTimeoutSeconds: options.idleTimeoutSeconds ?? DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
     connectAttemptTimeoutMs: options.connectAttemptTimeoutMs ?? DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
     applicationName: options.applicationName ?? DEFAULT_DATABASE_APPLICATION_NAME,
+    idleInTransactionSessionTimeoutMs:
+      options.idleInTransactionSessionTimeoutMs ?? DEFAULT_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS,
   };
 }
 
@@ -298,6 +345,9 @@ export function postgresJsOptions(options: DatabaseClientOptions): Record<string
   const connection: Record<string, string> = {};
   if (options.applicationName !== undefined) connection.application_name = options.applicationName;
   if (options.statementTimeoutMs !== undefined) connection.statement_timeout = String(options.statementTimeoutMs);
+  if (options.idleInTransactionSessionTimeoutMs !== undefined) {
+    connection.idle_in_transaction_session_timeout = String(options.idleInTransactionSessionTimeoutMs);
+  }
   if (Object.keys(connection).length) driverOptions.connection = connection;
   return driverOptions;
 }
@@ -314,6 +364,7 @@ export const DEFAULT_DEDICATED_CONNECTION_WAIT_MS = 30_000;
 type DedicatedConnectionWaiter = { grant(): void; timer: ReturnType<typeof setTimeout> };
 type DedicatedConnectionSet = {
   create(): Db;
+  isDirect: boolean;
   idle: Db[];
   ended: WeakSet<Db>;
   closed: boolean;
@@ -331,9 +382,28 @@ const heldDedicatedConnections = new AsyncLocalStorage<readonly DedicatedConnect
 type OpenTransaction = { active: boolean; afterCommit: Array<() => void> };
 const openTransactions = new AsyncLocalStorage<OpenTransaction>();
 
-function dedicatedConnectionSet(create: DedicatedConnectionSet["create"], resolved: DatabaseClientOptions): DedicatedConnectionSet {
+function parseNonPooledPostgresUrl(candidateUrl: string | undefined): string | null {
+  const trimmed = candidateUrl?.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") return null;
+  const host = parsed.searchParams.get("host") || parsed.hostname;
+  if (!host || /pooler|pgbouncer/i.test(host)) return null;
+  return parsed.href;
+}
+
+function dedicatedConnectionSet(
+  create: DedicatedConnectionSet["create"],
+  resolved: DatabaseClientOptions,
+  isDirect: boolean,
+): DedicatedConnectionSet {
   const limit = resolved.dedicatedConnectionMax ?? DEFAULT_DEDICATED_CONNECTION_MAX;
-  return { create, idle: [], ended: new WeakSet(), closed: false, limit, inUse: 0, waiters: [],
+  return { create, isDirect, idle: [], ended: new WeakSet(), closed: false, limit, inUse: 0, waiters: [],
     waitMs: resolved.dedicatedConnectionWaitMs ?? DEFAULT_DEDICATED_CONNECTION_WAIT_MS,
     stats: { limit, inUse: 0, peakInUse: 0, waiting: 0, queued: 0, overLimit: 0, nestedOverLimit: 0 } };
 }
@@ -423,22 +493,45 @@ function bufferSavepointCallbacks(tx: unknown) {
   };
 }
 
+const TRANSACTION_START_REPLAY_CODES = new Set(["EPIPE", "ECONNRESET", "CONNECTION_CLOSED"]);
+const TRANSACTION_START_ATTEMPTS = 3;
+
+function isLostConnectionBeforeTransactionStart(error: unknown): boolean {
+  for (let current: unknown = error; current instanceof Error; current = current.cause) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && TRANSACTION_START_REPLAY_CODES.has(code)) return true;
+  }
+  return false;
+}
+
 function markOpenTransactions(db: Db) {
   const transaction = db.transaction.bind(db) as (...args: unknown[]) => Promise<unknown>;
-  db.transaction = ((fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) =>
-    runInOpenTransaction(transaction, fn, rest, (open) => {
-      for (const callback of open.afterCommit) runAfterCommitCallback(callback);
-    })) as Db["transaction"];
+  db.transaction = (async (fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) => {
+    for (let attempt = 1; ; attempt += 1) {
+      let started = false;
+      try {
+        return await runInOpenTransaction(transaction, (tx) => {
+          started = true;
+          return fn(tx);
+        }, rest, (open) => {
+          for (const callback of open.afterCommit) runAfterCommitCallback(callback);
+        });
+      } catch (error) {
+        if (started || attempt >= TRANSACTION_START_ATTEMPTS || !isLostConnectionBeforeTransactionStart(error)) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 50 * attempt));
+      }
+    }
+  }) as Db["transaction"];
 }
 
 export const DRIVER_DEFAULT_POOL_MAX_CONNECTIONS = 10;
 export const PRIVATE_POOL_MAX_CONNECTIONS = {
-  liveness: 2, legacyControllerLease: 1, controllerInstanceLease: 1, checkpoint: 3, fileStorage: 2,
+  liveness: 2, legacyControllerLease: 1, controllerInstanceLease: 1, checkpoint: 3, fileStorage: 2, health: 2, runEvents: 4, accounting: 3,
 } as const;
 export const DATABASE_LISTENER_CONNECTIONS = 2;
 
 export function databaseConnectionBudget(options: DatabaseClientOptions = {}) {
-  const main = options.maxConnections ?? DRIVER_DEFAULT_POOL_MAX_CONNECTIONS;
+  const main = options.maxConnections ?? DEFAULT_DATABASE_POOL_MAX;
   const privatePools = Object.values(PRIVATE_POOL_MAX_CONNECTIONS).reduce((sum, value) => sum + value, 0);
   const dedicatedLimit = options.dedicatedConnectionMax ?? DEFAULT_DEDICATED_CONNECTION_MAX;
   const dedicated = 2 * dedicatedLimit + DEDICATED_CONNECTION_IDLE_MAX;
@@ -456,6 +549,10 @@ export function preparedStatementStats(db: Db): PreparedQueryStats | null {
 export function dedicatedDbConnectionStats(db: Db): DedicatedDbConnectionStats | null {
   const set = dedicatedConnectionSets.get(db);
   return set ? { ...set.stats } : null;
+}
+
+export function hasDirectDedicatedConnection(db: Db): boolean {
+  return dedicatedConnectionSets.get(db)?.isDirect === true;
 }
 
 function trackClientEnd(client: Db, onEnd: (timeoutSeconds: number | undefined) => Promise<void> | void): void {
@@ -535,42 +632,53 @@ export async function withDedicatedDbConnection<T>(db: Db, action: (dedicated: D
 // a short liveness write can wait behind an unrelated slow statement with no
 // client-side bound. Liveness writes (controller-lease renewal) get a small
 // private pool, created on first use and shared for the owner's lifetime.
-const livenessDbFactories = new WeakMap<object, () => Db>();
-const livenessDbs = new WeakMap<object, Db>();
+type LazyPrivatePool = {
+  register(owner: Db, create: () => Db): void;
+  get(db: Db): Db;
+  close(db: Db, timeoutSeconds: number): Promise<void>;
+};
 
-/** The private liveness pool for a `createDb` client; other clients (test
- * doubles, transactions) are returned unchanged. */
-export function livenessDb(db: Db): Db {
-  const existing = livenessDbs.get(db);
-  if (existing) return existing;
-  const factory = livenessDbFactories.get(db);
-  if (!factory) return db;
-  const created = factory();
-  livenessDbs.set(db, created);
-  return created;
+function createLazyPrivatePool(options?: { closedError?: string; selfMap?: boolean }): LazyPrivatePool {
+  const factories = new WeakMap<object, () => Db>();
+  const pools = new WeakMap<object, Db>();
+  const closed = options?.closedError ? new WeakSet<object>() : undefined;
+  return {
+    register(owner, create) {
+      factories.set(owner, create);
+    },
+    get(db) {
+      const existing = pools.get(db);
+      if (existing) return existing;
+      const factory = factories.get(db);
+      if (!factory) return db;
+      if (closed?.has(db)) throw new Error(options!.closedError);
+      const created = factory();
+      pools.set(db, created);
+      if (options?.selfMap) pools.set(created, created);
+      return created;
+    },
+    async close(db, timeoutSeconds) {
+      closed?.add(db);
+      await pools.get(db)?.$client.end({ timeout: timeoutSeconds });
+    },
+  };
 }
 
-const controllerLeaseDbFactories = new WeakMap<object, () => Db>();
-const controllerLeaseDbs = new WeakMap<object, Db>();
+const livenessPool = createLazyPrivatePool();
+
+export function livenessDb(db: Db): Db {
+  return livenessPool.get(db);
+}
+
+const controllerLeasePool = createLazyPrivatePool();
 
 export function controllerLeaseDb(db: Db): Db {
-  const existing = controllerLeaseDbs.get(db);
-  if (existing) return existing;
-  const factory = controllerLeaseDbFactories.get(db);
-  if (!factory) return db;
-  const created = factory();
-  controllerLeaseDbs.set(db, created);
-  return created;
+  return controllerLeasePool.get(db);
 }
 
 const controllerInstanceLeaseDbFactories = new WeakMap<object, (statementTimeoutMs: number | null) => Db>();
 const controllerInstanceLeaseDbs = new WeakMap<object, Db>();
 
-/** One private connection for the server's controller-instance lease, so its
- * renewal never waits behind request or worker traffic on the main pool.
- * `statementTimeoutMs` (first call wins) is a connection-level
- * `statement_timeout`: the server cancels a slow renewal, so it never holds the
- * single connection that the next renewal needs, at no extra round trip. */
 export function controllerInstanceLeaseDb(db: Db, options: { statementTimeoutMs?: number | null } = {}): Db {
   const existing = controllerInstanceLeaseDbs.get(db);
   if (existing) return existing;
@@ -581,8 +689,6 @@ export function controllerInstanceLeaseDb(db: Db, options: { statementTimeoutMs?
   return created;
 }
 
-/** Replaces the lease connection with one that sends no `statement_timeout`
- * startup parameter, for a connection pooler that refuses it. */
 export function controllerInstanceLeaseDbWithoutStatementTimeout(db: Db): Db {
   const factory = controllerInstanceLeaseDbFactories.get(db);
   if (!factory) return db;
@@ -593,62 +699,67 @@ export function controllerInstanceLeaseDbWithoutStatementTimeout(db: Db): Db {
   return created;
 }
 
-/** Ends the liveness pool if one was created. The ended pool stays cached, so
- * a late renewal fails like a query on the ended primary pool. */
 export async function closeLivenessDb(db: Db, timeoutSeconds: number): Promise<void> {
-  await Promise.all([livenessDbs.get(db)?.$client.end({ timeout: timeoutSeconds }),
-    controllerLeaseDbs.get(db)?.$client.end({ timeout: timeoutSeconds }),
+  await Promise.all([livenessPool.close(db, timeoutSeconds),
+    controllerLeasePool.close(db, timeoutSeconds),
     controllerInstanceLeaseDbs.get(db)?.$client.end({ timeout: timeoutSeconds })]);
 }
 
-// Control checkpoints must not occupy the request or lease-renewal pools
-// during an aligned burst. Share at most three lazy connections per owner.
-const checkpointDbFactories = new WeakMap<object, () => Db>();
-const checkpointDbs = new WeakMap<object, Db>();
-const closedCheckpointOwners = new WeakSet<object>();
+const checkpointPool = createLazyPrivatePool({ closedError: "checkpoint_pool_closed" });
 
-/** The bounded controller checkpoint pool; transactions and test doubles keep
- * their existing database when they have no owning client factory. */
 export function checkpointDb(db: Db): Db {
-  const existing = checkpointDbs.get(db);
-  if (existing) return existing;
-  const factory = checkpointDbFactories.get(db);
-  if (!factory) return db;
-  if (closedCheckpointOwners.has(db)) throw new Error("checkpoint_pool_closed");
-  const created = factory();
-  checkpointDbs.set(db, created);
-  return created;
+  return checkpointPool.get(db);
 }
 
-/** Fence lazy creation immediately, and keep any ended pool cached. */
 export async function closeCheckpointDb(db: Db, timeoutSeconds: number): Promise<void> {
-  closedCheckpointOwners.add(db);
-  await checkpointDbs.get(db)?.$client.end({ timeout: timeoutSeconds });
+  await checkpointPool.close(db, timeoutSeconds);
 }
 
-// Managed file publication holds an agent lock while transferring bytes. A
-// stalled object store must not consume request or controller-renewal capacity.
-const fileStorageDbFactories = new WeakMap<object, () => Db>();
-const fileStorageDbs = new WeakMap<object, Db>();
-const closedFileStorageOwners = new WeakSet<object>();
+const fileStoragePool = createLazyPrivatePool({ closedError: "file_storage_pool_closed", selfMap: true });
+
 export function fileStorageDb(db: Db): Db {
-  const existing = fileStorageDbs.get(db);
-  if (existing) return existing;
-  const factory = fileStorageDbFactories.get(db);
-  if (!factory) return db; // Preserve the caller's transaction/savepoint.
-  if (closedFileStorageOwners.has(db)) throw new Error("file_storage_pool_closed");
-  const created = factory();
-  fileStorageDbs.set(db, created);
-  fileStorageDbs.set(created, created);
-  return created;
+  return fileStoragePool.get(db);
 }
+
 export async function closeFileStorageDb(db: Db, timeoutSeconds: number): Promise<void> {
-  closedFileStorageOwners.add(db);
-  await fileStorageDbs.get(db)?.$client.end({ timeout: timeoutSeconds });
+  await fileStoragePool.close(db, timeoutSeconds);
+}
+
+const healthPool = createLazyPrivatePool();
+
+export function healthDb(db: Db): Db {
+  return healthPool.get(db);
+}
+
+export async function closeHealthDb(db: Db, timeoutSeconds: number): Promise<void> {
+  await healthPool.close(db, timeoutSeconds);
+}
+
+const runEventsPool = createLazyPrivatePool({ closedError: "run_events_pool_closed", selfMap: true });
+
+export function runEventsDb(db: Db): Db {
+  return runEventsPool.get(db);
+}
+
+export async function closeRunEventsDb(db: Db, timeoutSeconds: number): Promise<void> {
+  await runEventsPool.close(db, timeoutSeconds);
+}
+
+const accountingPool = createLazyPrivatePool({ closedError: "accounting_pool_closed", selfMap: true });
+
+export function accountingDb(db: Db): Db {
+  return accountingPool.get(db);
+}
+
+export async function closeAccountingDb(db: Db, timeoutSeconds: number): Promise<void> {
+  await accountingPool.close(db, timeoutSeconds);
 }
 
 export function createDb(url: string, options?: DatabaseClientOptions) {
-  const resolved = resolveDatabaseClientOptions(options ?? databaseClientOptionsFromEnv());
+  const envOptions = databaseClientOptionsFromEnv();
+  const resolved = resolveDatabaseClientOptions(
+    options ? { ...envOptions, ...options } : envOptions,
+  );
   return createDbClient(url, resolved);
 }
 
@@ -675,31 +786,42 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
   } else if (ownerSet) {
     dedicatedConnectionSets.set(db, ownerSet);
   } else {
-    const set: DedicatedConnectionSet = dedicatedConnectionSet(() => createDbClient(url, {
-      ...resolved, maxConnections: 1, applicationName: "paperclip-workspace-finalization-lock",
-    }, db, set), resolved);
+    const validDirectUrl = parseNonPooledPostgresUrl(resolved.directConnectionUrl);
+    const dedicatedUrl = validDirectUrl ?? url;
+    const set: DedicatedConnectionSet = dedicatedConnectionSet(() => createDbClient(dedicatedUrl, {
+      ...resolved,
+      maxConnections: 1,
+      applicationName: "paperclip-workspace-finalization-lock",
+      // Dedicated lock transactions legitimately stay idle in transaction across
+      // long external steps (such as restore-point uploads), so disable the
+      // pooled idle-in-transaction cutoff on these connections.
+      idleInTransactionSessionTimeoutMs: 0,
+    }, db, set), resolved, validDirectUrl !== null);
     dedicatedConnectionSets.set(db, set);
-    trackClientEnd(db, timeoutSeconds => closeDedicatedDbConnections(db, timeoutSeconds ?? 1));
+    trackClientEnd(db, timeoutSeconds => Promise.all([
+      closeDedicatedDbConnections(db, timeoutSeconds ?? 1),
+      closeLivenessDb(db, timeoutSeconds ?? 1),
+      closeHealthDb(db, timeoutSeconds ?? 1),
+      closeRunEventsDb(db, timeoutSeconds ?? 1),
+      closeAccountingDb(db, timeoutSeconds ?? 1),
+    ]).then(() => undefined));
   }
   ownedDatabaseListenerFactories.set(db, () => createDbClient(url, {
     ...resolved, maxConnections: 1,
   }, db));
-  livenessDbFactories.set(db, () => createDbClient(url, {
-    ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.liveness, applicationName: "paperclip-controller-lease",
-  }, db));
-  controllerLeaseDbFactories.set(db, () => createDbClient(url, {
-    ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.legacyControllerLease, applicationName: "paperclip-legacy-controller-lease",
-  }, db));
+  const registerPool = (pool: LazyPrivatePool, maxConnections: number, applicationName: string) =>
+    pool.register(db, () => createDbClient(url, { ...resolved, maxConnections, applicationName }, db));
+  registerPool(livenessPool, PRIVATE_POOL_MAX_CONNECTIONS.liveness, "paperclip-controller-lease");
+  registerPool(controllerLeasePool, PRIVATE_POOL_MAX_CONNECTIONS.legacyControllerLease, "paperclip-legacy-controller-lease");
   controllerInstanceLeaseDbFactories.set(db, statementTimeoutMs => createDbClient(url, {
     ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.controllerInstanceLease, applicationName: "paperclip-controller-instance-lease",
     ...(statementTimeoutMs !== null ? { statementTimeoutMs } : {}),
   }, db));
-  checkpointDbFactories.set(db, () => createDbClient(url, {
-    ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.checkpoint, applicationName: "paperclip-runner-checkpoint",
-  }, db));
-  fileStorageDbFactories.set(db, () => createDbClient(url, {
-    ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.fileStorage, applicationName: "paperclip-file-storage",
-  }, db));
+  registerPool(checkpointPool, PRIVATE_POOL_MAX_CONNECTIONS.checkpoint, "paperclip-runner-checkpoint");
+  registerPool(fileStoragePool, PRIVATE_POOL_MAX_CONNECTIONS.fileStorage, "paperclip-file-storage");
+  registerPool(healthPool, PRIVATE_POOL_MAX_CONNECTIONS.health, "paperclip-health");
+  registerPool(runEventsPool, PRIVATE_POOL_MAX_CONNECTIONS.runEvents, "paperclip-run-events");
+  registerPool(accountingPool, PRIVATE_POOL_MAX_CONNECTIONS.accounting, "paperclip-accounting");
   return db;
 }
 
@@ -1022,6 +1144,16 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0561_funny_guardsmen.sql",
   "0563_happy_wolfsbane.sql",
   "0564_jazzy_spacker_dave.sql",
+  "0566_low_mentallo.sql",
+  "0567_minor_nebula.sql",
+  "0568_heavy_morlun.sql",
+  "0569_thankful_roxanne_simpson.sql",
+  "0573_narrow_jasper_sitwell.sql",
+  "0574_busy_stephen_strange.sql",
+  "0575_tan_loners.sql",
+  "0576_messy_celestials.sql",
+  "0577_material_living_tribunal.sql",
+  "0581_round_northstar.sql",
 ]);
 
 async function applyPendingMigrationsManually(
@@ -1142,6 +1274,11 @@ async function applyPendingMigrationsManually(
   }
 }
 
+const PUBLISHED_MIGRATION_HASHES = new Map<string, readonly string[]>([
+  ["0355_agent_tool_definition_hooks.sql", ["7ac76adac0220da522c78e51da20490aeb0f90512b4370a05af9f8dd0f75eda6"]],
+  ["0582_quarantined_artifacts_issues_to_private.sql", ["67ba7b7f55c2075bf6892e37633c6abc7004e31df6c1b5956a4998dd36d5b42c"]],
+]);
+
 async function mapHashesToMigrationFiles(migrationFiles: string[]): Promise<Map<string, string>> {
   const mapped = new Map<string, string>();
 
@@ -1150,8 +1287,8 @@ async function mapHashesToMigrationFiles(migrationFiles: string[]): Promise<Map<
       const content = await readMigrationFileContent(migrationFile);
       const hash = createHash("sha256").update(content).digest("hex");
       mapped.set(hash, migrationFile);
-      if (migrationFile === "0355_agent_tool_definition_hooks.sql") {
-        mapped.set("7ac76adac0220da522c78e51da20490aeb0f90512b4370a05af9f8dd0f75eda6", migrationFile);
+      for (const legacyHash of PUBLISHED_MIGRATION_HASHES.get(migrationFile) ?? []) {
+        mapped.set(legacyHash, migrationFile);
       }
     }),
   );

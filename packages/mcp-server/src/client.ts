@@ -25,6 +25,7 @@ export class PaperclipApiError extends Error {
 export interface JsonRequestOptions {
   body?: unknown;
   includeRunId?: boolean;
+  signal?: AbortSignal;
 }
 
 function isWriteMethod(method: string): boolean {
@@ -46,6 +47,47 @@ async function parseResponseBody(response: Response): Promise<unknown> {
   } catch {
     return text;
   }
+}
+
+export function resolveSafePaperclipApiUrl(apiUrl: string, rawPath: string): URL {
+  if (!rawPath.startsWith("/")) {
+    throw new Error("path must start with / and be relative to /api, and must not contain '..'");
+  }
+  const queryIndex = rawPath.indexOf("?");
+  const rawPathname = queryIndex === -1 ? rawPath : rawPath.slice(0, queryIndex);
+  if (
+    rawPathname.startsWith("//") ||
+    /^\/%2f/i.test(rawPathname) ||
+    rawPathname.includes("://") ||
+    rawPathname.includes("\\") ||
+    /%5c/i.test(rawPathname) ||
+    rawPath.includes("#") ||
+    /[\x00-\x1f\x7f]/.test(rawPath) ||
+    /%00/i.test(rawPath)
+  ) {
+    throw new Error(`Invalid API path: ${rawPath}`);
+  }
+  for (const segment of rawPathname.split("/")) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      throw new Error(`Invalid percent-encoding in API path: ${rawPath}`);
+    }
+    if (decoded.includes("\\")) {
+      throw new Error(`Invalid API path: ${rawPath}`);
+    }
+    if (decoded.split("/").some((part) => part === "." || part === "..")) {
+      throw new Error("path must start with / and be relative to /api, and must not contain '..'");
+    }
+  }
+  const normalizedBase = apiUrl.endsWith("/") ? apiUrl : `${apiUrl}/`;
+  const baseUrl = new URL(normalizedBase);
+  const resolved = new URL(rawPath.slice(1), baseUrl);
+  if (resolved.origin !== baseUrl.origin || !resolved.pathname.startsWith(baseUrl.pathname)) {
+    throw new Error(`API path escapes configured base URL: ${rawPath}`);
+  }
+  return resolved;
 }
 
 export class PaperclipApiClient {
@@ -76,11 +118,7 @@ export class PaperclipApiClient {
   }
 
   async requestJson<T>(method: string, path: string, options: JsonRequestOptions = {}): Promise<T> {
-    if (!path.startsWith("/")) {
-      throw new Error(`API path must start with "/": ${path}`);
-    }
-
-    const url = new URL(path.slice(1), `${this.config.apiUrl}/`);
+    const url = resolveSafePaperclipApiUrl(this.config.apiUrl, path);
     const headers: Record<string, string> = {
       Authorization: `Bearer ${this.config.apiKey}`,
       Accept: "application/json",
@@ -96,6 +134,7 @@ export class PaperclipApiClient {
       method,
       headers,
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      signal: options.signal,
     });
     const parsedBody = await parseResponseBody(response);
 

@@ -532,6 +532,21 @@ A failed Sentry import or a failed init never stops the server and never
 breaks the browser app. Both runtimes fall through to a single diagnostic
 log line and keep running with no error monitoring.
 
+### A Sentry client started before the server
+
+A preload (`node --require` or `node --import`) can start a Sentry client
+before the server loads. If that loader registers a reporter on
+`Symbol.for("paperclip.serverErrorReporter")`, the server sends its own
+reports to that reporter and does not import `@sentry/node`.
+
+If the loader starts a client but registers no reporter, the server finds
+the running client and does not start a second one. It logs one diagnostic,
+and its own error reports are not sent. The running client still captures
+uncaught exceptions with its own settings. Two clients in one process are
+not supported: when a CommonJS client and an ESM client both run, each
+wraps the HTTP server's `emit` again on every request, and the server
+eventually fails with `RangeError: Maximum call stack size exceeded`.
+
 ### Default capture set
 
 The lists below name every event and every context field this feature
@@ -682,3 +697,24 @@ Two controls belong to the operator. This feature ships neither one.
    events from the operator's network, not from the server's network, so
    an internal-only host name fails silently for the browser even when it
    works for the server.
+
+### Task execution attempts
+
+When an operator enables OTLP, the root `task.execution_attempt` span has three
+independent attributes. They default to `unknown`, including on early failures.
+
+* `paperclip.task.run.input_class` is `first` for the earliest recorded task run
+  and `follow_up` for later admissions. The lookup uses the company and task
+  across trace windows, including failed runs. A direct retry uses its source.
+  Missing or tied history, coalesced wakes, deeper retry chains, continuations
+  and wakes without a user or agent origin stay unknown. The lookup runs in
+  parallel and is best effort. It assumes the database retains task history.
+* `paperclip.task.run.attempt_class` separates `original`, `retry` and
+  `recovery`. Group by this attribute before comparing input latency.
+* `paperclip.task.run.worktree_state` is `created`, `reused`, `recovery` or
+  `none` after a task provider confirms the effective workspace and the Runner
+  starts. Different confirmed answers yield `conflict`. Missing provider
+  support or a launch without a confirmed submission stays unknown.
+
+Only these bounded values reach the attempt. No task, workspace, branch,
+actor, or path is included. The fields have no effect on admission or scoring.
