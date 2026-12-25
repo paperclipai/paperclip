@@ -165,10 +165,9 @@ const explicitOpenApiOperationCoverageExclusions = new Set([
   // documented in doc/muse-personal-agent.md and the shared protocol contract.
   // Board connection/qualification management remains in this OpenAPI document.
   ...MUSE_PUBLIC_ROUTES.map(route => `${route.method} ${route.path}`),
-  // Inspection uses its own versioned Cloud-permit/managed-run protocol,
-  // documented in CUSTOMER-SUCCESS-INSPECTION.md and the shared contract.
+  // Inspection uses an operator-trusted `inspection.authority.provide` plugin
+  // protocol, documented in CUSTOMER-SUCCESS-INSPECTION.md and the shared contract.
   // Ordinary board sessions and agent API keys cannot invoke these endpoints.
-  "GET /api/customer-success/v1/run-authority",
   "POST /api/customer-success/v1/read",
   "POST /api/customer-success/v1/read-v2",
   "POST /api/customer-success/v1/read-v3",

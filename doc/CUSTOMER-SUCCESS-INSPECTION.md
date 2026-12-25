@@ -1,46 +1,33 @@
-# Cloud customer-success inspection support
+# Operator customer-success inspection support
 
-Paperclip exposes `/api/customer-success/v1/run-authority`, `/run-liveness`,
-`/read`, `/read-v2` and `/read-v3` for the coordinated Cloud inspection broker. This foundation supports one registered
-Paperclip agent; bot creation, scheduling, scoring and reporting are separate.
+Paperclip exposes `/api/customer-success/v1/run-liveness`, `/read`, `/read-v2`,
+and `/read-v3` for read-only operator inspection. Authorization is delegated
+strictly to an operator-trusted plugin declaring the
+`"inspection.authority.provide"` capability (`server/src/services/inspection-authority-plugin.ts`).
+Core owns query parsing, read-only repeatable-read database execution, secret
+redaction, company-scope enforcement, and 2 MiB response bounds.
 
-The authority endpoint is disabled unless
-`PAPERCLIP_CUSTOMER_SUCCESS_AUTHORITY_ENABLED=true`. It accepts only a strict,
-current instance/company-derived managed-run JWT. It requires the authenticated
-agent's existing provisioned Ed25519 identity and an active running heartbeat;
-paused, cancelled/stopped, finished and unsupported-runtime agents are rejected.
-No identity GET provisions keys. Normal API JWT compatibility remains unchanged;
-legacy signatures are rejected specifically at this authority boundary.
+When no operator-trusted `"inspection.authority.provide"` plugin is installed
+or enabled, all inspection and run-liveness endpoints fail closed (`403`). When
+an installed operator-trusted authority plugin is degraded (in `"error"`,
+`"installed"`, or `"upgrade_pending"` state, or with a stopped worker), the
+endpoints fail closed with `503`. Per-company opt-outs via
+`pluginCompanySettings.enabled = false` or managed `enabledCompanies` scope
+restrictions are enforced fail-closed (`403`) on both company-scoped and
+stack-wide queries.
 
-The run liveness check (`POST /run-liveness`) is also disabled unless
-`PAPERCLIP_CUSTOMER_SUCCESS_AUTHORITY_ENABLED=true`. It lets Cloud ask, with its
-own inspection key rather than an agent credential, whether one run of one agent
-in one company is live. It refuses cookies and `Authorization` headers and
-accepts only an Ed25519 JWS in the inspection header, verified against
-`PAPERCLIP_CUSTOMER_SUCCESS_INSPECTION_JWKS`, with type
-`paperclip-inspection-liveness+jwt`, audience
-`paperclip-customer-success-liveness/v1`, this stack as subject and a window of
-at most sixty seconds. The canonical JSON body `{agentId, companyId, runId}` must
-equal the signed claims. The answer is `{version: 1, companyId, agentId, runId,
-active}`, using the same run rules as the authority endpoint (one shared
-predicate) but without requiring a provisioned identity key. It runs in a
-read-only transaction and creates no actor, session, activity or key.
+The run liveness check (`POST /run-liveness`) delegates authorization to the
+authority plugin's `authorizeInspectionLiveness` RPC, refuses cookies and
+`Authorization` headers, validates the canonical `{agentId, companyId, runId}`
+body, and answers `{version: 1, companyId, agentId, runId, active}` inside a
+read-only transaction without creating any actor, session, activity, or key.
 
-Tenant reads are disabled unless
-`PAPERCLIP_CUSTOMER_SUCCESS_INSPECTION_ENABLED=true`. Configure the public-only
-`PAPERCLIP_CUSTOMER_SUCCESS_INSPECTION_JWKS` and the stable HTTPS
-`PAPERCLIP_CUSTOMER_SUCCESS_CLOUD_ORIGIN`. Cloud provision/roll delivers the trust
-configuration. The persisted runtime stack identity is authoritative; an explicit
-`PAPERCLIP_CLOUD_STACK_ID` is usable on operator-configured qualification stacks.
-Cloud's dedicated inspection key is distinct from the inspecting agent's key.
-
-The tenant verifies a maximum-sixty-second, audience/type-bound Ed25519 permit
-with exact stack, query, grant, registered key/agent/run, request and binding
-version. It calls Cloud's permit-consumption endpoint before reading, so replay
-fencing and every inspection record live in Cloud. Cloud remains responsible for
-stack eligibility, seven days from creation/pooled claim, human older-stack
-approval, active source-run checks, limits, revocation and audits. The source run
-bearer is never forwarded to tenants.
+Tenant reads (`POST /read`, `/read-v2`, `/read-v3`) delegate permit
+verification and replay fencing to the authority plugin's
+`authorizeInspectionRead` RPC (and optional response formatting to
+`formatInspectionResponse`), refusing cookies and `Authorization` headers.
+The HTTP logger suppresses request/response headers and payloads across the
+entire `/api/customer-success/*` namespace.
 
 The namespace terminates before actor middleware. It never creates users,
 memberships, sessions, run-identity snapshots, activity records or read receipts.
@@ -111,18 +98,12 @@ human login/Slack alerts are unchanged.
 Focused verification:
 
 ```sh
-pnpm exec vitest run server/src/__tests__/customer-success.test.ts \
-  server/src/__tests__/agent-auth-jwt.test.ts server/src/__tests__/agent-identity.test.ts
-# Coordinated qualification, with the sibling Cloud build:
-PAPERCLIP_INSPECTION_CLOUD_DIST=/absolute/path/paperclip-cloud/dist \
-  pnpm exec vitest run server/src/__tests__/customer-success-cloud.test.ts
+pnpm exec vitest run \
+  server/src/__tests__/customer-success.test.ts \
+  server/src/__tests__/customer-success-plugin-authority.test.ts \
+  server/src/__tests__/customer-success-run-liveness.test.ts \
+  server/src/__tests__/customer-success-run-search.test.ts \
+  server/src/services/inspection-authority-plugin.test.ts \
+  server/src/__tests__/http-log-header-redaction.test.ts \
+  server/src/__tests__/agent-auth-jwt.test.ts
 ```
-
-The coordinated test uses two disposable local PostgreSQL databases, a real
-managed process with the existing identity/env injection, a PostgreSQL-backed
-Cloud broker, HTTP permit consumption, the existing wake controller with a local
-provider, and bounded binary file reads. It tests durable replay fencing and
-never touches a customer. Cloud's operations document covers enrollment,
-capability grants, exclusions, approval/expiry/revocation, audit retention and
-rollback. During rollback, disable Cloud policy first, disable tenant inspection,
-and preserve identity material and Cloud audit history.
