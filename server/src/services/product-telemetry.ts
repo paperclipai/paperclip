@@ -19,7 +19,7 @@ import {
   type TelemetryClient,
 } from "@paperclipai/shared/telemetry";
 import { logger } from "../middleware/logger.js";
-import { getTelemetryClient, trackCloudPostHogEvent } from "../telemetry.js";
+import { emitServerTelemetryPluginEvent, getTelemetryClient } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
 
 export type TelemetryActorKind = "user" | "agent" | "system";
@@ -37,8 +37,8 @@ function emitAfterCommit(
   personSources: TelemetryPersonSources,
   event: string,
   emit: (client: TelemetryClient) => void,
-  // Cloud-only: the PostHog direct sender adds it as `task_id`. It is not a
-  // contract dimension, so the self-hosted collector payload never carries it.
+  // Server-side plugin telemetry context (`task_id`). Not a collector contract
+  // dimension, so the open-source collector payload never carries it.
   taskId?: string,
 ): void {
   const person = resolveTelemetryPerson(personSources);
@@ -73,8 +73,8 @@ type ChatTurnStore = Pick<Db, "select">;
  * count. Agent, run, and system writes, other people's writes, and cancelled
  * or skipped question cards never count.
  *
- * It goes through the Cloud direct PostHog path only, so it does nothing on
- * self-hosted installs and with `PAPERCLIP_POSTHOG_DIRECT=0`. The properties
+ * It goes through server-side telemetry plugin subscribers only, so it does
+ * nothing on installs without an active telemetry plugin. The properties
  * hold no free text: only the chat surface and the agent id that
  * `agent.task_run` also carries.
  */
@@ -130,7 +130,7 @@ export async function emitChatStartedIfFirstOwnerTurn(
   const context = { userId: person.userId, companyId: chat.companyId };
   afterTransactionCommit(() => {
     try {
-      trackCloudPostHogEvent(CHAT_STARTED_EVENT, properties, context);
+      void emitServerTelemetryPluginEvent(CHAT_STARTED_EVENT, properties, context);
     } catch (err) {
       logger.warn({ err, event: CHAT_STARTED_EVENT }, "failed to emit product telemetry");
     }

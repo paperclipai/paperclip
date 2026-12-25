@@ -1,14 +1,17 @@
-import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { createHash, randomUUID } from "node:crypto";
+import { and, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
-import { companies, companySkills, companySkillSources, documents, issueDocuments, issues } from "@paperclipai/db";
+import { activityLog, companies, companySkills, companySkillSources, documents, heartbeatRuns, issueDocuments, issues, projectSkillSources } from "@paperclipai/db";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
 import { documentService } from "../documents.js";
+import { createArtifactInstaller, createPluginArtifactInstaller } from "./artifact-transfer.js";
+import { SemanticToolOutcomeUnknownError } from "../../vendor/paperclip-runner/index.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
 // The authority binds the run with one joined heartbeat_runs/issues/agents read.
 const RUN_BIND = /from "heartbeat_runs" inner join "issues"/;
+const isAuthorityBind = (query: string) => RUN_BIND.test(query) && !/ for update/.test(query);
 
 describe("runner tool query budget", () => {
   let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
@@ -34,7 +37,7 @@ describe("runner tool query budget", () => {
       const result = await authority.execute({ tool, callId: randomUUID(), arguments: args }) as any;
       return { result, queries: [...queries] };
     };
-    return { f, execute };
+    return { f, authority, execute };
   }
 
   it("binds once and classifies skill visibility in one read for assigned skills", async () => {
@@ -65,6 +68,148 @@ describe("runner tool query budget", () => {
     const denied = await authority.execute({ tool: "read_assigned_skill", callId: randomUUID(), arguments: { skill: "fixture/hidden" } });
     expect(denied).toMatchObject({ outcome: "failed", code: "runner_skill_not_assigned" });
     expect(queries.filter(query => RUN_BIND.test(query))).toHaveLength(1);
+  });
+
+  it("searches skills with one source read per visibility check", async () => {
+    const { f, execute } = await measuredAuthority();
+    const [boundSource] = await server.db.insert(companySkillSources).values({ companyId: f.companyId, repositoryUrl: "https://example.invalid/b",
+      fullName: "fixture/bound", trackingRef: "main", accessScope: "projects" }).returning();
+    await server.db.insert(projectSkillSources).values({ companyId: f.companyId, projectId: f.projectId, sourceId: boundSource.id,
+      repositoryUrl: "https://example.invalid/b", trackingRef: "main", active: true, status: "ready" });
+    const [hiddenSource] = await server.db.insert(companySkillSources).values({ companyId: f.companyId, repositoryUrl: "https://example.invalid/h",
+      fullName: "fixture/hidden", trackingRef: "main", accessScope: "projects" }).returning();
+    await server.db.insert(companySkills).values([
+      { companyId: f.companyId, key: "fixture/open-helper", slug: "open-helper", name: "Open helper", markdown: "# Open" },
+      { companyId: f.companyId, key: "fixture/bound-helper", slug: "bound-helper", name: "Bound helper", markdown: "# Bound", accessSourceId: boundSource.id },
+      { companyId: f.companyId, key: "fixture/hidden-helper", slug: "hidden-helper", name: "Hidden helper", markdown: "# Hidden", accessSourceId: hiddenSource.id },
+    ]);
+    const { result, queries } = await execute("search_skills", { query: "helper" });
+    expect(result.skills.map((skill: { key: string }) => skill.key).sort()).toEqual(["fixture/bound-helper", "fixture/open-helper"]);
+    // Visibility is checked before and after the read. Each check reads the
+    // sources with their bound projects in one query.
+    expect(queries.filter(query => isAuthorityBind(query))).toHaveLength(2);
+    expect(queries.filter(query => /^select .* from "company_skills"/s.test(query))).toHaveLength(2);
+    expect(queries.filter(query => /^select .* from "company_skill_sources"/s.test(query))).toHaveLength(2);
+    expect(queries.filter(query => /^select .* from "project_skill_sources" where/s.test(query))).toHaveLength(0);
+  });
+
+  it("downloads an artifact with four authority checks and two host commands", async () => {
+    const phases: string[] = [];
+    const runner = { execute: async (input: { args?: string[] }) => {
+      phases.push(JSON.parse(input.args!.at(-1)!).phase);
+      return { exitCode: 0, signal: null, stdout: "ok", stderr: "", timedOut: false, pid: null, startedAt: null };
+    } };
+    const { f, execute } = await measuredAuthority({ executionTargetKind: "remote", workspaceRoot: "/remote/workspace",
+      installRemoteArtifact: createArtifactInstaller("/remote/workspace", runner) });
+    const bytes = Buffer.from("API escape hatch fixture\n");
+    const { result, queries } = await execute("download_artifact", { artifactId: f.artifactId, destination: "sample-copy.txt",
+      byteSize: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
+    expect(result).toMatchObject({ outcome: "completed", artifactId: f.artifactId });
+    expect(phases).toEqual(["prepare", "commit"]);
+    // Before the storage read, after it, and after each host command.
+    const binds = queries.flatMap((query, index) => isAuthorityBind(query) ? [index] : []);
+    expect(binds).toHaveLength(4);
+    // The check the installer reuses follows the "started" audit insert, so
+    // no wait separates it from the installer's first host write.
+    const startedAudit = queries.findIndex(query => /^insert into "activity_log"/.test(query));
+    expect(startedAudit).toBeGreaterThan(binds[0]!);
+    expect(startedAudit).toBeLessThan(binds[1]!);
+  });
+
+  it("records a refused download and runs no host command when authority ends during the storage read", async () => {
+    const phases: string[] = [];
+    const runner = { execute: async (input: { args?: string[] }) => {
+      phases.push(JSON.parse(input.args!.at(-1)!).phase);
+      return { exitCode: 0, signal: null, stdout: "ok", stderr: "", timedOut: false, pid: null, startedAt: null };
+    } };
+    const f = await server.fixture({ connectionScenario: "fresh" });
+    // The run is cancelled while storage returns the artifact.
+    const storage = Object.create(f.storage) as typeof f.storage;
+    storage.getObject = async (...args: Parameters<typeof f.storage.getObject>) => {
+      await server.db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, f.runId));
+      return f.storage.getObject(...args);
+    };
+    const authority = new PaperclipRunnerToolAuthority(server.db, { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+      runId: f.runId, apiUrl: f.apiUrl, storage, apiToolsEnabled: true, executionTargetKind: "remote", workspaceRoot: "/remote/workspace",
+      installRemoteArtifact: createArtifactInstaller("/remote/workspace", runner) });
+    const bytes = Buffer.from("API escape hatch fixture\n");
+    await expect(authority.execute({ tool: "download_artifact", callId: randomUUID(), arguments: { artifactId: f.artifactId,
+      destination: "sample-copy.txt", byteSize: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") } })).rejects.toThrow();
+    expect(phases).toEqual([]);
+    const audits = await server.db.select({ details: activityLog.details }).from(activityLog)
+      .where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "runner.artifact_install")));
+    expect(audits.map(row => (row.details as { outcome?: string }).outcome).sort()).toEqual(["refused", "started"]);
+  });
+
+  it("settles unconfirmed plugin download_artifact failures as ordinary errors instead of leaving MCP calls unsettled", async () => {
+    const { f, authority } = await measuredAuthority({
+      executionTargetKind: "remote",
+      workspaceRoot: "/remote/workspace",
+      installRemoteArtifact: createPluginArtifactInstaller(async () => {
+        throw new Error("plugin rejected hidden path");
+      }),
+    });
+    const bytes = Buffer.from("API escape hatch fixture\n");
+    const error = await authority.execute({
+      tool: "download_artifact",
+      callId: randomUUID(),
+      arguments: {
+        artifactId: f.artifactId,
+        destination: ".standup-tmp/mine.json",
+        byteSize: bytes.length,
+        sha256: createHash("sha256").update(bytes).digest("hex"),
+      },
+    }).catch(err => err);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(SemanticToolOutcomeUnknownError);
+    expect((error as { code?: unknown }).code).not.toBe("semantic_tool_outcome_unknown");
+    expect((error as Error).message).toContain("artifact_install_unconfirmed");
+    expect((error as Error).message).toContain("hidden directory");
+    const audits = await server.db.select({ details: activityLog.details }).from(activityLog)
+      .where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "runner.artifact_install")));
+    expect(audits.map(row => (row.details as { outcome?: string }).outcome).sort()).toEqual(["started", "unconfirmed"]);
+  });
+
+  it("settles unconfirmed commit failures and missing plugin destinations without SemanticToolOutcomeUnknownError", async () => {
+    const bytes = Buffer.from("API escape hatch fixture\n");
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+
+    const missingRun = await measuredAuthority({
+      executionTargetKind: "remote",
+      workspaceRoot: "/remote/workspace",
+      installRemoteArtifact: createPluginArtifactInstaller(async () => "missing"),
+    });
+    const missingErr = await missingRun.authority.execute({
+      tool: "download_artifact",
+      callId: randomUUID(),
+      arguments: { artifactId: missingRun.f.artifactId, destination: "missing-dir/mine.json", byteSize: bytes.length, sha256 },
+    }).catch(err => err);
+    expect(missingErr).toBeInstanceOf(Error);
+    expect(missingErr).not.toBeInstanceOf(SemanticToolOutcomeUnknownError);
+    expect((missingErr as Error).message).toBe("artifact_install_missing");
+
+    const commitFailRunner = {
+      execute: async (input: { args?: string[] }) => {
+        const phase = JSON.parse(input.args!.at(-1)!).phase;
+        if (phase === "commit") throw new Error("transport lost after commit");
+        return { exitCode: 0, signal: null, stdout: "ok", stderr: "", timedOut: false, pid: null, startedAt: null };
+      },
+    };
+    const commitRun = await measuredAuthority({
+      executionTargetKind: "remote",
+      workspaceRoot: "/remote/workspace",
+      installRemoteArtifact: createArtifactInstaller("/remote/workspace", commitFailRunner),
+    });
+    const commitErr = await commitRun.authority.execute({
+      tool: "download_artifact",
+      callId: randomUUID(),
+      arguments: { artifactId: commitRun.f.artifactId, destination: "visible/mine.json", byteSize: bytes.length, sha256 },
+    }).catch(err => err);
+    expect(commitErr).toBeInstanceOf(Error);
+    expect(commitErr).not.toBeInstanceOf(SemanticToolOutcomeUnknownError);
+    expect((commitErr as { code?: unknown }).code).not.toBe("semantic_tool_outcome_unknown");
+    expect((commitErr as Error).message).toContain("artifact_install_unconfirmed");
+    expect((commitErr as Error).message).not.toContain("hidden directory");
   });
 
   it("binds once for get_identity", async () => {
@@ -108,7 +253,7 @@ describe("runner tool query budget", () => {
     expect(result).toMatchObject({ result: [true, true, "notes"] });
     // The script's own bind plus one per nested call; the stop-state checks
     // before each nested call read only the run's status and the task's mode.
-    const stopState = (query: string) => /^select "heartbeat_runs"\."status", "heartbeat_runs"\."runtime_mode", "heartbeat_runs"\."result_json", "issues"\."work_mode"/.test(query);
+    const stopState = (query: string) => /^select "heartbeat_runs"\."status", "heartbeat_runs"\."runtime_mode", .*?"heartbeat_runs"\."result_json".*?, "issues"\."work_mode"/s.test(query);
     expect(queries.filter(query => RUN_BIND.test(query) && !stopState(query))).toHaveLength(4);
     expect(queries.filter(stopState).length).toBeGreaterThanOrEqual(3);
   });
@@ -132,13 +277,29 @@ describe("runner tool query budget", () => {
     }
   }, 30_000);
 
-  it("does not re-bind a read API call before its pre-dispatch authority check", async () => {
+  it("binds a read API call once before dispatch and once after the response", async () => {
     const { f, execute } = await measuredAuthority();
     const { result, queries } = await execute("call_api", { operationId: "GET /api/issues/{id}", pathParams: { id: f.blockerId } });
     expect(result).toMatchObject({ ok: true, status: 200 });
-    // Dispatch bind, pre-dispatch recheck, and the response-capture rechecks.
-    // The removed binds were back-to-back repeats with no I/O between them.
-    expect(queries.filter(query => RUN_BIND.test(query)).length).toBeLessThanOrEqual(4);
+    expect(queries.filter(query => isAuthorityBind(query))).toHaveLength(2);
+
+    const document = await execute("read_task_document", { taskId: f.issueId, key: "notes" });
+    expect(document.result).toMatchObject({ ok: true, status: 200, data: { key: "notes" } });
+    expect(document.queries.filter(query => isAuthorityBind(query))).toHaveLength(2);
+  });
+
+  it("does not re-bind a saved API read before its immediately granted capture slot", async () => {
+    const { f, execute } = await measuredAuthority();
+    const { result, queries } = await execute("save_api_response", { operationId: "GET /api/issues/{id}", pathParams: { id: f.blockerId } });
+    expect(result).toMatchObject({ ok: true, status: 200, artifact: { artifactId: expect.any(String) } });
+    expect(queries.filter(query => isAuthorityBind(query))).toHaveLength(2);
+  });
+
+  it("binds a task comment before its receipt, before dispatch, and after the response", async () => {
+    const { f, execute } = await measuredAuthority();
+    const { result, queries } = await execute("comment_on_task", { taskId: f.blockerId, body: "Budget fixture comment." });
+    expect(result).toMatchObject({ ok: true, status: 201 });
+    expect(queries.filter(query => isAuthorityBind(query))).toHaveLength(3);
   });
 
   it("scopes active-task document reads to the run's company", async () => {

@@ -34,8 +34,19 @@ vi.mock("@/hooks/useCloudInstance", () => ({
   useCloudInstance: () => null,
 }));
 
+const mockUseTeamsEnabled = vi.fn(() => ({
+  enabled: false,
+  loaded: true,
+  error: null,
+  retry: vi.fn(),
+}));
+
 vi.mock("@/hooks/useHiddenSettings", () => ({
   useHiddenSettings: () => ({ hidden: new Set<string>(), loaded: true }),
+}));
+
+vi.mock("@/hooks/useTeamsEnabled", () => ({
+  useTeamsEnabled: () => mockUseTeamsEnabled(),
 }));
 
 vi.mock("@/plugins/slots", () => ({
@@ -48,7 +59,7 @@ vi.mock("@/api/plugins", () => ({
   },
 }));
 
-describe("CompanySettingsSidebar joins-scoped badge query", () => {
+describe("CompanySettingsSidebar", () => {
   let container: HTMLDivElement;
   let root: Root | null = null;
 
@@ -56,6 +67,12 @@ describe("CompanySettingsSidebar joins-scoped badge query", () => {
     container = document.createElement("div");
     document.body.appendChild(container);
     vi.restoreAllMocks();
+    mockUseTeamsEnabled.mockReturnValue({
+      enabled: false,
+      loaded: true,
+      error: null,
+      retry: vi.fn(),
+    });
   });
 
   afterEach(async () => {
@@ -66,6 +83,27 @@ describe("CompanySettingsSidebar joins-scoped badge query", () => {
       root = null;
     }
     container.remove();
+  });
+
+  it.each([
+    ["Back to app", CompanySettingsSidebar],
+    ["Acme", ProductionCompanySettingsSidebar],
+  ] as const)("links %s to the current company's chat", async (label, SidebarComponent) => {
+    vi.spyOn(api, "get").mockResolvedValue({ joinRequests: 0 });
+    const client = new QueryClient();
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/company/settings/instance/experimental"]}>
+            <SidebarComponent />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    const back = Array.from(container.querySelectorAll("a")).find(link => link.textContent?.trim() === label);
+    expect(back?.getAttribute("href")).toBe("/ACME/chats");
   });
 
   it.each([

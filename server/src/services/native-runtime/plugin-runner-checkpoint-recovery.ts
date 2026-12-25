@@ -1,5 +1,11 @@
 import { inspectReconcilableSuspendReceiptState, type DurableRecoveryIdentity } from "../../vendor/paperclip-runner/index.js";
-import { isSettledRemoteWarmControlState, unsettledControllerCommands } from "./remote-warm-session-recovery.js";
+import {
+  isIndeterminateControllerCommand,
+  isSettledRemoteWarmControlState,
+  isTrailingRecoveryProbeDrainCommand,
+  isUnsettledRecoveryProbeDrainCommand,
+  unsettledControllerCommands,
+} from "./remote-warm-session-recovery.js";
 
 const IDENTITY_FIELDS = ["runId", "normalizedSessionId", "runnerInstanceId", "environmentLeaseId", "turnId", "itemId"] as const;
 
@@ -15,23 +21,29 @@ type PendingSuspend = Record<string, unknown> & { commandId: string; controllerS
 
 export function pendingPluginRunnerSuspend(control: Record<string, unknown>, identity: Record<string, unknown>): PendingSuspend | null {
   if (!Array.isArray(control.commands) || control.warmTransition != null || control.stagedRunAttachment != null) return null;
-  const commands = control.commands.map(record);
+  const allCommands = control.commands.map(record);
+  const trailingProbeSet = new Set(
+    allCommands.filter((_, index) => isTrailingRecoveryProbeDrainCommand(allCommands, index)),
+  );
+  const commands = allCommands.filter((command) => !trailingProbeSet.has(command));
   const pending = unsettledControllerCommands(commands);
   const suspend = pending[0];
   if (pending.length !== 1 || !suspend || suspend.type !== "runner.suspend"
-    || (suspend.status !== "pending" && suspend.status !== "indeterminate")
+    || (suspend.status !== "pending" && !isIndeterminateControllerCommand(suspend))
     || (suspend.status === "pending" && suspend.result != null)
     || typeof suspend.commandId !== "string" || !suspend.commandId
     || !Number.isSafeInteger(suspend.controllerSeq) || Number(suspend.controllerSeq) <= 0) return null;
   const ids = new Set<string>(), sequences = new Set<number>();
-  for (const command of commands) {
+  for (const command of allCommands) {
     if (typeof command.commandId !== "string" || !command.commandId || ids.has(command.commandId)
       || !Number.isSafeInteger(command.controllerSeq) || Number(command.controllerSeq) <= 0
-      || sequences.has(Number(command.controllerSeq)) || Number(command.controllerSeq) > Number(suspend.controllerSeq)) return null;
+      || sequences.has(Number(command.controllerSeq))) return null;
+    if (!trailingProbeSet.has(command) && Number(command.controllerSeq) > Number(suspend.controllerSeq)) return null;
+    if (trailingProbeSet.has(command) && Number(command.controllerSeq) <= Number(suspend.controllerSeq)) return null;
     ids.add(command.commandId);
     sequences.add(Number(command.controllerSeq));
   }
-  return isSettledRemoteWarmControlState({ ...control, commands: commands.filter(command => command !== suspend) }, identity)
+  return isSettledRemoteWarmControlState({ ...control, commands: allCommands.filter(command => command !== suspend) }, identity)
     ? suspend as PendingSuspend : null;
 }
 
@@ -46,8 +58,12 @@ export function inspectPluginRunnerCheckpointSettlement(control: Record<string, 
   identity: Record<string, unknown>, runnerState: Record<string, unknown>): PluginRunnerCheckpointSettlement {
   if (!completeIdentity(identity)) return "not_settled";
   const inspection = inspectReconcilableSuspendReceiptState({ runnerState, controlPlaneState: control,
-    expectedIdentity: identity });
+    expectedIdentity: identity, allowTrailingRecoveryProbes: true });
   if (!inspection.ok) return inspection.reason === "identity_mismatch" ? "identity_mismatch" : "not_settled";
+  if (inspection.kind === "fence"
+    && !inspection.trailingCommands.every((command) => isUnsettledRecoveryProbeDrainCommand(record(command)))) {
+    return "not_settled";
+  }
   if (isSettledRemoteWarmControlState(control, identity)) return "settled";
   const suspend = pendingPluginRunnerSuspend(control, identity);
   if (!suspend || runnerState.lastControllerCommandSeq !== suspend.controllerSeq) return "not_settled";

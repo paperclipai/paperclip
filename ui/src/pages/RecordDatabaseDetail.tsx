@@ -4,6 +4,7 @@ import { Database, Kanban, Lock } from "lucide-react";
 import {
   deriveRecordDatabaseFolders,
   flattenRecordDatabaseFolders,
+  isRecordIdFilterField,
   type CompanyRecord,
   type CreateRecordViewDto,
   type RecordFilterClause,
@@ -32,6 +33,7 @@ import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { useLocation, useNavigate, useSearchParams } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { DatabaseShareDialog } from "@/components/records/DatabaseShareDialog";
+import { ExportDatabaseDialog } from "@/components/records/ExportDatabaseDialog";
 import { RecordBoardView } from "@/components/records/RecordBoardView";
 import {
   AddViewDialog,
@@ -48,11 +50,14 @@ import { RecordViewSettingsPopover } from "@/components/records/RecordViewSettin
 import {
   RECORD_URL_FILTER_OVERRIDE_PARAM,
   RECORD_URL_FILTER_PARAM,
+  RECORD_URL_ID_PARAM,
+  RECORD_URL_IDS_PARAM,
   buildRecordBreadcrumbs,
   getRecordRelationItems,
   isRecordUuidLike,
   mergeRecordFilterClauses,
   normalizeRecordViewSettings,
+  normalizeUrlRecordIds,
   parseRecordFiltersFromSearchParams,
   persistLastRecordDatabaseView,
   readLastRecordDatabaseView,
@@ -103,6 +108,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
 
   const [editDatabaseOpen, setEditDatabaseOpen] = useState(false);
   const [shareDatabaseOpen, setShareDatabaseOpen] = useState(false);
+  const [exportDatabaseOpen, setExportDatabaseOpen] = useState(false);
   const [addViewOpen, setAddViewOpen] = useState(false);
   const [mutationError, setMutationError] = useState<string | null>(null);
 
@@ -310,7 +316,28 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         (prev) => {
           const next = new URLSearchParams(prev);
           next.delete(RECORD_URL_FILTER_PARAM);
+          next.delete(RECORD_URL_IDS_PARAM);
+          next.delete(RECORD_URL_ID_PARAM);
+          let wroteIdsParam = false;
           for (const clause of nextUrlFilters) {
+            if (
+              !wroteIdsParam &&
+              isRecordIdFilterField(clause.field, activeColumns) &&
+              (clause.operator === "eq" || clause.operator === "in")
+            ) {
+              const ids = normalizeUrlRecordIds(
+                Array.isArray(clause.value)
+                  ? clause.value.map((v) => String(v))
+                  : clause.value !== undefined && clause.value !== null
+                    ? [String(clause.value)]
+                    : [],
+              );
+              if (ids.length > 0) {
+                next.set(RECORD_URL_IDS_PARAM, ids.join(","));
+                wroteIdsParam = true;
+                continue;
+              }
+            }
             next.append(
               RECORD_URL_FILTER_PARAM,
               serializeRecordFilterClause(clause),
@@ -326,7 +353,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         { replace },
       );
     },
-    [setSearchParams],
+    [activeColumns, setSearchParams],
   );
 
   const sorts = useMemo(
@@ -449,6 +476,14 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     }
     return out;
   }, [recordsQuery.data?.pages]);
+
+  const recordLabels = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const rec of combinedRecords) {
+      if (rec.id && rec.title) map.set(rec.id, rec.title);
+    }
+    return map;
+  }, [combinedRecords]);
 
   const routeFilterValueLabels = (
     location.state as { filterValueLabels?: Record<string, string> } | null
@@ -1003,8 +1038,17 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       : deriveRecordDatabaseFolders(allKnownDatabases),
   );
 
+  const isBoardLayout = currentLayout === "board";
+
   return (
-    <div className={cn("space-y-2.5 pb-16 md:pb-8", ANALYTICS_WORK_CONTENT_CLASS)}>
+    <div
+      className={cn(
+        isBoardLayout
+          ? "flex min-h-(--sz-calc-38) flex-col gap-2.5 md:min-h-full"
+          : "space-y-2.5 pb-16 md:pb-8",
+        ANALYTICS_WORK_CONTENT_CLASS,
+      )}
+    >
       {effectiveViewSettings.showDatabaseTitle ? (
         <div className="space-y-1">
           <h1 className="inline-flex items-center gap-2 text-2xl font-semibold tracking-tight text-foreground">
@@ -1121,6 +1165,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
             onUpdateSettings={handleUpdateViewSettings}
             onOpenFilters={() => setFilterPopoverOpen(true)}
             onOpenSorts={() => setSortPopoverOpen(true)}
+            onOpenExport={() => setExportDatabaseOpen(true)}
             onOpenShare={
               isPrivateDatabase || canManageSchema
                 ? () => setShareDatabaseOpen(true)
@@ -1150,6 +1195,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         userLabels={userLabels}
         agentLabels={agentLabels}
         relationLabels={relationFilterLabels}
+        recordLabels={recordLabels}
       />
 
       {!isViewReady || !isQueryViewSettled(recordsQueryView.kind) ? (
@@ -1280,6 +1326,23 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         database={database}
         open={shareDatabaseOpen}
         onOpenChange={setShareDatabaseOpen}
+      />
+
+      <ExportDatabaseDialog
+        companyId={selectedCompanyId!}
+        database={database}
+        open={exportDatabaseOpen}
+        onOpenChange={setExportDatabaseOpen}
+        viewContext={{
+          viewName:
+            activeSavedView?.name ??
+            (currentLayout === "board" ? "Board" : "Default view"),
+          search: debouncedSearch,
+          filters,
+          sorts,
+          visibleColumnIds: visibleColumns.map((col) => col.id),
+          totalColumnCount: activeColumns.length,
+        }}
       />
 
       <RecordDetailDrawer

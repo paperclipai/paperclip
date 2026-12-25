@@ -34,6 +34,7 @@ import {
   adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
+  filterRuntimeMcpServersForExecutionTarget,
   prepareAdapterExecutionTargetRuntime,
   adapterExecutionTargetDuplexObservabilityRecorder,
   adapterExecutionTargetEnablesSandboxDuplexBridge,
@@ -210,7 +211,7 @@ function resolveCodexBillingType(env: Record<string, string>): "api" | "subscrip
 
 function resolveCodexBiller(env: Record<string, string>, billingType: "api" | "subscription"): string {
   const openAiCompatibleBiller = inferOpenAiCompatibleBiller(env, "openai");
-  if (openAiCompatibleBiller === "openrouter") return "openrouter";
+  if (openAiCompatibleBiller === "openrouter" || openAiCompatibleBiller === "boundless") return openAiCompatibleBiller;
   return billingType === "subscription" ? "chatgpt" : openAiCompatibleBiller ?? "openai";
 }
 
@@ -830,7 +831,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       await onLog("stdout", `[paperclip] ${note}\n`);
     }
     const paperclipBaseEnv = buildPaperclipEnv(agent, ctx.agentIdentity);
-    const runtimeMcpGateways = (ctx.runtimeMcp?.getServers() ?? []).map((server) => ({
+    const runtimeMcpGateways = filterRuntimeMcpServersForExecutionTarget(
+      ctx.runtimeMcp?.getServers() ?? [],
+      executionTarget,
+      ctx.authToken,
+    ).map((server) => ({
       name: server.name,
       endpointPath: server.url,
       bearerToken: server.token,

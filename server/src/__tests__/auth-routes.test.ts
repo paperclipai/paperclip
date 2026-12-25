@@ -96,8 +96,6 @@ describe("auth routes", () => {
       user: baseUser,
       sentryDsn: null,
       sentryEnvironment: null,
-      browserTracing: null,
-      browserAnalytics: null,
       onboardingVariant: "baseline",
     });
   });
@@ -111,45 +109,18 @@ describe("auth routes", () => {
     expect(res.body.session.userId).toBe(actorId);
   });
 
-  it("sends browserAnalytics only on Cloud with a PostHog token and the browser switch", async () => {
+  it("omits retired browserAnalytics and browserTracing fields after private plugin migration", async () => {
     const actor = { type: "board", userId: "user-1", source: "session" } as Express.Request["actor"];
     vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "tenant-token");
     vi.stubEnv("PAPERCLIP_CLOUD_STACK_ID", "stack-1");
     vi.stubEnv("PAPERCLIP_POSTHOG_PROJECT_TOKEN", "phc_test");
-    vi.stubEnv("PAPERCLIP_POSTHOG_BROWSER_ENABLED", undefined);
-    vi.stubEnv("PAPERCLIP_POSTHOG_REPLAY_WORK_CONTENT_ENABLED", undefined);
-
-    const off = await request(createApp(actor, baseUser)).get("/api/auth/get-session");
-    expect(off.status).toBe(200);
-    expect(off.body.browserAnalytics).toBeNull();
-
     vi.stubEnv("PAPERCLIP_POSTHOG_BROWSER_ENABLED", "1");
     vi.stubEnv("PAPERCLIP_POSTHOG_ENVIRONMENT", "staging");
-    const on = await request(createApp(actor, baseUser)).get("/api/auth/get-session");
-    expect(on.status).toBe(200);
-    expect(on.body.browserAnalytics).toEqual({
-      token: "phc_test",
-      apiHost: "/_ph",
-      uiHost: "https://us.posthog.com",
-      environment: "staging",
-      stackId: "stack-1",
-      replayEnabled: true,
-      replayWorkContentEnabled: false,
-      consentRequired: false,
-      cloudTrialInferenceEnabled: false,
-      onboardingVariant: "baseline",
-    });
 
-    vi.stubEnv("PAPERCLIP_POSTHOG_REPLAY_WORK_CONTENT_ENABLED", "1");
-    const workContentOn = await request(createApp(actor, baseUser)).get("/api/auth/get-session");
-    expect(workContentOn.status).toBe(200);
-    expect(workContentOn.body.browserAnalytics.replayWorkContentEnabled).toBe(true);
-
-    vi.stubEnv("PAPERCLIP_POSTHOG_COUNTRY_HEADER", "cf-ipcountry");
-    const eu = await request(createApp(actor, baseUser)).get("/api/auth/get-session").set("CF-IPCountry", "FR");
-    expect(eu.body.browserAnalytics.consentRequired).toBe(false);
-    const us = await request(createApp(actor, baseUser)).get("/api/auth/get-session").set("CF-IPCountry", "US");
-    expect(us.body.browserAnalytics.consentRequired).toBe(false);
+    const res = await request(createApp(actor, baseUser)).get("/api/auth/get-session");
+    expect(res.status).toBe(200);
+    expect(res.body.browserAnalytics).toBeUndefined();
+    expect(res.body.browserTracing).toBeUndefined();
   });
 
   it("preserves the session when optional navigation bootstrap cannot load", async () => {

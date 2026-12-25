@@ -12,6 +12,7 @@ import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
 import { classifyPluginTaskCredentialWritebackError, registerPluginTaskCredentialHandoff, syncPluginTaskCredentialHandoff } from "../services/plugin-task-credential-writeback.js";
 import { settleDispatchedEnvironmentTask } from "../services/environment-task-runtime.js";
+import { PluginRunnerTaskCleanupPendingError } from "../services/plugin-runner-task-cleanup-pending-error.js";
 import { secretService } from "../services/secrets.js";
 import { retainGoogleCredentialCleanup } from "../services/retained-google-credential-cleanup.js";
 import { unprocessable } from "../errors.js";
@@ -257,6 +258,8 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
     f.exportCredential(snapshot);
     const failed = await f.settle().catch((error: Error) => error);
     expect(failed).toBeInstanceOf(Error);
+    expect(failed).not.toBeInstanceOf(PluginRunnerTaskCleanupPendingError);
+    expect((failed as Error & { code?: unknown }).code).toBe("plugin_runner_task_cleanup_failed");
     expect(leaked(String(failed))).toEqual([]);
     expect(await f.credential()).toBe(signIn("fixture-original", { project_id: "fixture-project" }));
     const saved = await f.lease();
@@ -273,7 +276,7 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
     const f = await fixture(undefined, true);
     f.failExport(true);
     const failed = await f.settle().catch((error: Error) => error);
-    expect(failed).toBeInstanceOf(Error);
+    expect(failed).toBeInstanceOf(PluginRunnerTaskCleanupPendingError);
     expect(leaked(String(failed))).toEqual([]);
     const pending = await f.lease();
     expect(pending.metadata?.runnerTaskExecutionStopped).toBe(true);
@@ -379,6 +382,42 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
       expect(recovered.metadata?.runnerTaskCleanupDiagnostic).toBeUndefined();
     } finally {
       resolveRetired();
+    }
+  });
+
+  it("settles unchanged, missing, or stale-binding plugin task leases even while an unrelated local Google cleanup is pending", async () => {
+    for (const mode of ["unchanged", "no_credentials", "binding_changed"] as const) {
+      const f = await fixture(undefined, true);
+      if (mode === "no_credentials") {
+        f.exportCredential(null);
+      } else if (mode === "unchanged") {
+        f.exportCredential({
+          type: "auth-file",
+          provider: "antigravity",
+          content: signIn("fixture-original", { project_id: "fixture-project" }),
+        });
+      } else if (mode === "binding_changed") {
+        await secretService(db).rotate(f.managed.credentialWriteback!.secretId, {
+          value: signIn("fixture-rotated-elsewhere", { project_id: "fixture-project" }),
+          preserveAiSessionEpoch: true,
+        }, { userId: f.owner });
+      }
+      let resolveRetired!: () => void;
+      const retired = new Promise<void>(resolve => { resolveRetired = resolve; });
+      retainGoogleCredentialCleanup({
+        scope: { companyId: f.companyId, accountKey: f.managed.credentialWriteback!.grantId },
+        retired,
+        cleanup: async () => {},
+      });
+      try {
+        expect(await f.settle()).toBe("completed");
+        const settled = await f.lease();
+        expect(settled.metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "complete", outcome: mode });
+        expect(settled.metadata?.runnerTaskCleanupDiagnostic).toBeUndefined();
+      } finally {
+        resolveRetired();
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
     }
   });
 

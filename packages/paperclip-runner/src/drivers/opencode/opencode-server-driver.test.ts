@@ -18,6 +18,8 @@ import { execFile, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { promisify } from "node:util";
 import { getCACertificates } from "node:tls";
+import { createOpenCodeCompanyObservability } from "./company-observability.js";
+import { OpenCodeFailedToolResult } from "./stopped-tool-result.js";
 import { basename, dirname, join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -30,6 +32,10 @@ import {
   type NativeRuntimeContextSnapshot,
 } from "../../contracts/runtime-context.js";
 import { createCodexTaskEnvelope } from "../../contracts/codex.js";
+import {
+  PROVIDER_PERFORMANCE_DIAGNOSTIC,
+  parseProviderPerformanceSpans,
+} from "../../contracts/provider-performance.js";
 import { openCodeProxyCompletionFeedback } from "../../cli/opencode-proxy-input.js";
 import { PRP_BLOCKER_ALREADY_REPORTED_MESSAGE, PRP_RESULT_ALREADY_ACCEPTED_MESSAGE } from "../../contracts/completion-result.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironmentProjection } from "../../configured-environment.js";
@@ -250,6 +256,8 @@ describe("OpenCodeServerDriver", () => {
     if (!address || typeof address === "string") throw new Error("collector did not bind");
     const root = await mkdtemp(join(tmpdir(), "paperclip-argument-diagnostics-")); roots.push(root);
     const calls: unknown[] = [];
+    const failure = { type: "inputText", text: "run_tool_unavailable" };
+    let returnFailure = false;
     const driver = new OpenCodeServerDriver({ model: "openrouter/test-model", command: fixture, runtimeDirectory: root,
       environment: { PATH: process.env.PATH, PAPERCLIP_OBSERVABILITY_OPENCODE: "1",
         OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: `http://127.0.0.1:${address.port}/v1/traces`,
@@ -259,6 +267,7 @@ describe("OpenCodeServerDriver", () => {
       dynamicToolHandler: async call => {
         calls.push(call.arguments);
         if (typeof (call.arguments as { name?: unknown }).name !== "string") throw new Error("name must be a string");
+        if (returnFailure) return new OpenCodeFailedToolResult(failure);
         return { receipt: "benign-receipt" };
       },
     });
@@ -266,6 +275,7 @@ describe("OpenCodeServerDriver", () => {
     try {
       session = await driver.openSession({ runId: "first", normalizedSessionId: "diagnostics", workingDirectory: root });
       for (const runId of ["first", "second"]) {
+        returnFailure = runId === "second";
         if (runId === "second") session.attachRun!({ runId });
         await session.startTurn({ message: { role: "user", text: JSON.stringify({ message: "argument-diagnostics", completionContract: createCodexTaskEnvelope({ objective: "argument-diagnostics" }).completionContract }) } });
         const events = await collectTurnEvents(session.events());
@@ -274,7 +284,13 @@ describe("OpenCodeServerDriver", () => {
         const receipts = JSON.parse(await readFile(join(root, "fake-diagnostic-receipts.json"), "utf8"));
         expect(receipts[0].result.isError).toBe(true);
         expect(receipts[1].result.isError).toBe(true);
-        expect(receipts[2].result.content[0].text).toContain("benign-receipt");
+        if (returnFailure) {
+          expect(receipts[2].result.content[0].text).toBe(JSON.stringify(failure));
+          expect(events).toContainEqual(expect.objectContaining({
+            eventType: "item.completed",
+            payload: expect.objectContaining({ item: expect.objectContaining({ result: failure, is_error: true }) }),
+          }));
+        } else expect(receipts[2].result.content[0].text).toContain("benign-receipt");
       }
       await session.close({ reason: "test" }); session = undefined;
       expect(calls).toHaveLength(4);
@@ -290,7 +306,7 @@ describe("OpenCodeServerDriver", () => {
         expect(attrs(native[0])).not.toHaveProperty("braintrust.input");
         expect(attrs(tools[0])["paperclip.tool.source"]).toBe("dispatch");
 
-        expect(tools.map((span: any) => span.status.code)).toEqual([2, 2, 1]);
+        expect(tools.map((span: any) => span.status.code)).toEqual([2, 2, index === 0 ? 1 : 2]);
         expect(attrs(tools[0])["paperclip.run.id"]).toBe(index === 0 ? "first" : "second");
         if (capture === "1") {
           expect(JSON.parse(attrs(tools[0])["braintrust.input"])).toMatchObject({ argumentType: "array", fields: {} });
@@ -2258,7 +2274,9 @@ describe("OpenCodeServerDriver", () => {
       join(tmpdir(), "paperclip-opencode-multi-turn-workspace-"),
     );
     roots.push(root, workspace);
+    const completionFeedback = vi.fn(async () => "Accepted.");
     const driver = new OpenCodeServerDriver({
+      completionFeedback,
       model: "openrouter/deepseek/deepseek-v4-flash-0731",
       runtimeDirectory: root,
       command: fixture,
@@ -2310,6 +2328,7 @@ describe("OpenCodeServerDriver", () => {
       secondTurnEvents.some((event) => event.eventType === "harness.diagnostic"),
     ).toBe(false);
 
+    expect(completionFeedback).toHaveBeenCalledTimes(2);
     await session.close({ reason: "test" });
   });
 
@@ -3538,12 +3557,13 @@ describe("OpenCodeServerDriver", () => {
     await session.close({ reason: "test" });
   });
 
-  it("tells a provider that a turn's accepted done result is final when it reports again", async () => {
+  it.each([1, 2])("keeps the accepted done result final after recovery in turn %i", async (turnNumber) => {
     await chmod(fixture, 0o755);
     const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-finish-finish-"));
     const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-workspace-"));
     roots.push(root, workspace);
-    const driver = new OpenCodeServerDriver({ model: "openrouter/deepseek/deepseek-v4-flash-0731", runtimeDirectory: root, command: fixture, environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "fixture-key" } });
+    const completionFeedback = vi.fn(async () => "Accepted. Await review.");
+    const driver = new OpenCodeServerDriver({ completionFeedback, model: "openrouter/deepseek/deepseek-v4-flash-0731", runtimeDirectory: root, command: fixture, environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "fixture-key" } });
     const session = await driver.openSession({ runId: "finish-then-finish", normalizedSessionId: "finish-then-finish", workingDirectory: workspace });
     await session.startTurn({ message: { role: "user", text: "finish-after-finish" } });
     const events = await collectTurnEvents(session.events());
@@ -3556,13 +3576,51 @@ describe("OpenCodeServerDriver", () => {
     expect(evidence).toBeDefined();
     const calls = JSON.parse(await readFile(join(root, evidence!), "utf8"));
     expect(calls.first.result.isError).not.toBe(true);
+    expect(completionFeedback).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(calls.first.result.content[0].text)).toMatchObject({
+      accepted: true, feedback: "Accepted. Await review.", nextAction: expect.stringContaining("without further tool calls"),
+    });
+    expect(calls.repeated.result.content).toEqual(calls.first.result.content);
     expect(calls.repeated.result.isError).not.toBe(true);
     for (const rejected of [calls.rejected, calls.rejectedBlock]) {
       expect(rejected).toMatchObject({ result: { isError: true, content: [{ text: expect.stringContaining(PRP_RESULT_ALREADY_ACCEPTED_MESSAGE) }] } });
       expect(rejected.result.content[0].text).toContain("Do not call paperclip_finish or paperclip_block again in this turn");
       expect(rejected.result.content[0].text).toContain("end the turn");
     }
-    await session.close({ reason: "test" });
+    let activeTurnId = results[0].turnId!;
+    if (turnNumber === 2) {
+      const later = await session.startTurn({ message: { role: "user", text: "finish" } });
+      await collectTurnEvents(session.events());
+      activeTurnId = later.turnId;
+      expect(completionFeedback).toHaveBeenCalledTimes(2);
+    }
+    const snapshot = await session.snapshot();
+    await session.close({ reason: "simulate reconnect" });
+
+    expect(JSON.stringify(snapshot)).not.toContain("Accepted. Await review.");
+    // Recreate the interval after acceptance but before the terminal event.
+    const recovery = await driver.recoverSession({
+      ...snapshot, activeTurnId, terminalTurns: snapshot.terminalTurns?.filter(turn => turn.turnId !== activeTurnId),
+    });
+    const restored = recovery.session!;
+    try {
+      const config = JSON.parse(await readFile(join(root, "finish-then-finish/config/opencode/opencode.json"), "utf8"));
+      const { url, headers } = config.mcp.paperclip;
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+        body: JSON.stringify({
+          jsonrpc: "2.0", id: 101, method: "tools/call",
+          params: { name: "paperclip_finish", arguments: snapshot.semanticResult!.result },
+        }),
+      });
+      expect(await response.json()).toMatchObject({
+        result: { isError: true, content: [{ text: PRP_RESULT_ALREADY_ACCEPTED_MESSAGE }] },
+      });
+      expect(completionFeedback).toHaveBeenCalledTimes(turnNumber);
+    } finally {
+      await restored.close({ reason: "test" });
+    }
   });
 
   it.each(["monitor", "response_wake"] as const)("resolves an omitted %s through the real OpenCode MCP boundary only from current server state", async kind => {
@@ -3619,7 +3677,7 @@ describe("OpenCodeServerDriver", () => {
     });
     const session = await driver.openSession({ runId: "assigned-name", normalizedSessionId: "assigned-name", workingDirectory: workspace });
     try {
-      await session.startTurn({ message: { role: "user", text: "Discover assigned tools." } });
+      await session.startTurn({ message: { role: "user", text: "Discover assigned tools via model registry." } });
       const events = await collectTurnEvents(session.events());
       expect(calls).toEqual([operation]);
       expect(events.some(event => event.eventType === "item.completed" && (event.payload as { item?: { is_error?: boolean } }).item?.is_error)).toBe(false);
@@ -3831,6 +3889,17 @@ describe("OpenCodeServerDriver", () => {
       channel: "final",
       providerPhase: "final_answer",
     });
+    await session.startTurn({ message: { role: "user", text: "finish" } });
+    const followUp = await collectTurnEvents(session.events());
+    const followUpReplies = followUp.filter(
+      (event) =>
+        event.eventType === "item.completed" &&
+        event.payload.kind === "agentMessage" &&
+        event.payload.channel === "final",
+    );
+    expect(followUpReplies.map((event) => event.payload.text)).toEqual([
+      "done [guide](guide.md)",
+    ]);
     await session.close({ reason: "test" });
   });
 
@@ -3879,6 +3948,56 @@ describe("OpenCodeServerDriver", () => {
       ),
     ).toBe(true);
     await session.close({ reason: "test" });
+  });
+
+  it.each([
+    ["final-after-tool-commentary I keep narrating tool calls. Emit the tool call now.", "Fake provider completed the task."],
+    ["I keep narrating tool calls. Emit the tool call now.", "Fake provider completed the task."],
+    ["That call didn't return a visible result. Let me call again?", "Fake provider completed the task."],
+    ["Wait I placed it after `</parameter>`? The assistant message includes only tool call?", "Fake provider completed the task."],
+    ["Reject `Emit the tool call now.` in tool calls.", "Reject `Emit the tool call now.` in tool calls."],
+    ["Changes requested. The retry loop can repeat a tool call.", "Changes requested. The retry loop can repeat a tool call."],
+  ])("settles review text after completion: %s", async (reply, expected) => {
+    await chmod(fixture, 0o755);
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-driver-"));
+    const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-workspace-"));
+    roots.push(root, workspace);
+    const driver = new OpenCodeServerDriver({
+      model: "openrouter/controlled-model",
+      runtimeDirectory: root,
+      command: fixture,
+      environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "fixture-key" },
+    });
+    const session = await driver.openSession({
+      runId: "run-review", normalizedSessionId: "review", workingDirectory: workspace,
+    });
+    try {
+      await session.startTurn({ message: { role: "user", text: `review-reply:${reply}` } });
+      const events = await collectTurnEvents(session.events());
+      expect(events.filter(event => event.eventType === "run.result.proposed")).toHaveLength(1);
+      const final = events.filter(event => event.eventType === "item.completed" && event.payload.channel === "final");
+      expect(final.map(event => event.payload)).toMatchObject([{ text: expected, item: { text: expected } }]);
+      const exports: string[] = [];
+      const observer = createOpenCodeCompanyObservability({
+        model: "openrouter/controlled-model",
+        environment: {
+          PAPERCLIP_OBSERVABILITY_OPENCODE: "1",
+          OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "https://collector.example/v1/traces",
+          OTEL_LOG_ASSISTANT_RESPONSES: "1",
+        },
+        sensitiveValues: [],
+        fetch: async (_url, init) => {
+          exports.push(String(init?.body));
+          return new Response("{}");
+        },
+        onDiagnostic: () => {},
+      });
+      for (const event of events) observer!.observe(event);
+      await observer!.close();
+      expect(exports.join("")).toContain(JSON.stringify({ key: "braintrust.output", value: { stringValue: expected } }));
+    } finally {
+      await session.close({ reason: "test" });
+    }
   });
 
   it("uses provider structure rather than prose length to select a post-tool answer", async () => {
@@ -4310,7 +4429,10 @@ describe("OpenCodeServerDriver", () => {
       const observed = await events;
       expect(observed.at(-1)?.eventType).toBe("turn.completed");
       const diagnostics = observed.filter(event => event.eventType === "harness.diagnostic");
-      expect(diagnostics.map(event => event.payload.code)).toEqual(["opencode_sse_event_compacted"]);
+      expect(diagnostics.map(event => event.payload.code)).toEqual([
+        PROVIDER_PERFORMANCE_DIAGNOSTIC,
+        "opencode_sse_event_compacted",
+      ]);
       const tool = observed.find(event => event.eventType === "tool.execution.completed" && event.payload.executionId === "prt_oversized");
       expect(tool?.payload).toMatchObject({
         name: "bash",
@@ -4357,6 +4479,117 @@ describe("OpenCodeServerDriver", () => {
       expect(observed.find(event => event.eventType === "provider.notice.recorded")?.payload.summary).toBe("Provider is busy.");
       expect(JSON.stringify(failure)).not.toContain("private-body");
     } finally { await session.close({ reason: "test complete" }); }
+  });
+
+  it("classifies OpenCode ContextOverflowError as context_window_exhausted", async () => {
+    await chmod(fixture, 0o755);
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-overflow-"));
+    const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-overflow-workspace-"));
+    roots.push(root, workspace);
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    let streamOpened!: () => void;
+    const opened = new Promise<void>(resolve => { streamOpened = resolve; });
+    const driver = new OpenCodeServerDriver({
+      model: "paperclip/boundless/deepseek-v4.1-flash-1214-abliterated",
+      runtimeDirectory: root,
+      command: fixture,
+      environment: {
+        PATH: process.env.PATH,
+        PAPERCLIP_AI_PROVIDER_URL: "https://api.inference.boundless.network/v1",
+        PAPERCLIP_AI_PROVIDER_KEY: "fixture-key",
+        PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW: "1048576",
+        PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT: "65536",
+      },
+      fetch: async (input, init) => String(input).endsWith("/event")
+        ? new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; streamOpened(); } }), { headers: { "Content-Type": "text/event-stream" } })
+        : fetch(input, init),
+    });
+    const session = await driver.openSession({ runId: "overflow-run", normalizedSessionId: "overflow-session", workingDirectory: workspace });
+    try {
+      const sessionDirs = await readdir(root);
+      const config = JSON.parse(
+        await readFile(join(root, sessionDirs[0]!, "config", "opencode", "opencode.json"), "utf8"),
+      ) as { provider: { paperclip: { models: Record<string, { limit?: { context: number; output: number } }> } } };
+      expect(config.provider.paperclip.models["boundless/deepseek-v4.1-flash-1214-abliterated"]?.limit).toEqual({
+        context: 1048576,
+        output: 65536,
+      });
+
+      const events = collectTurnEvents(session.events());
+      await session.startTurn({ message: { role: "user", text: "continue analysis" } });
+      await opened;
+      const overflowMessage = "That request is too large for this model. Reduce the input or requested output and try again.";
+      stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({
+        type: "session.error",
+        properties: {
+          sessionID: session.ids().providerSessionId,
+          error: {
+            name: "ContextOverflowError",
+            data: {
+              message: overflowMessage,
+              responseBody: JSON.stringify({
+                error: {
+                  message: overflowMessage,
+                  type: "invalid_request_error",
+                  param: null,
+                  code: "context_length_exceeded",
+                },
+              }),
+            },
+          },
+        },
+      })}\n\n`));
+      const observed = await events;
+      const failure = observed.find(event => event.eventType === "turn.failed");
+      expect(failure?.payload.error).toMatchObject({
+        code: "context_window_exhausted",
+        providerFailure: {
+          provider: "paperclip",
+          category: "invalid_request",
+          providerCode: "context_length_exceeded",
+          message: overflowMessage,
+        },
+      });
+      const notice = observed.find(event => event.eventType === "provider.notice.recorded");
+      expect(notice?.payload).toMatchObject({
+        category: "context_window_exhausted",
+        scope: "session",
+        recoverable: false,
+        summary: overflowMessage,
+      });
+    } finally {
+      await session.close({ reason: "test complete" });
+    }
+
+    const fallbackRoot = await mkdtemp(join(tmpdir(), "paperclip-opencode-fallback-limit-"));
+    roots.push(fallbackRoot);
+    const fallbackDriver = new OpenCodeServerDriver({
+      model: "paperclip/custom/my-model",
+      runtimeDirectory: fallbackRoot,
+      command: fixture,
+      environment: {
+        PATH: process.env.PATH,
+        PAPERCLIP_AI_PROVIDER_URL: "https://gateway.example/v1",
+        PAPERCLIP_AI_PROVIDER_KEY: "fixture-key",
+      },
+    });
+    const fallbackSession = await fallbackDriver.openSession({
+      runId: "fallback-limit-run",
+      normalizedSessionId: "fallback-limit-session",
+      workingDirectory: workspace,
+    });
+    try {
+      const dirs = await readdir(fallbackRoot);
+      const fallbackConfig = JSON.parse(
+        await readFile(join(fallbackRoot, dirs[0]!, "config", "opencode", "opencode.json"), "utf8"),
+      ) as { provider: { paperclip: { models: Record<string, { limit?: { context: number; output: number } }> } } };
+      expect(fallbackConfig.provider.paperclip.models["custom/my-model"]?.limit).toEqual({
+        context: 128000,
+        output: 0,
+      });
+    } finally {
+      await fallbackSession.close({ reason: "test complete" });
+    }
   });
 
   it("fails the running turn with the exit cause when OpenCode stops mid-turn", async () => {
@@ -4505,6 +4738,22 @@ describe("OpenCodeServerDriver", () => {
     expect(spawns.length).toBeLessThanOrEqual(3);
     expect(commandLifecycle).toEqual(
       [...Array.from({ length: spawns.length - 1 }, () => ["before", "after", "exit"]).flat(), "before", "after"],
+    );
+    let startupSpans: Array<{ name: string; outcome: string }> = [];
+    for await (const event of session.events()) {
+      if (
+        event.eventType === "harness.diagnostic" &&
+        event.payload.code === PROVIDER_PERFORMANCE_DIAGNOSTIC
+      ) {
+        startupSpans = parseProviderPerformanceSpans(event.payload, Date.now());
+        break;
+      }
+    }
+    expect(startupSpans).toContainEqual(
+      expect.objectContaining({ name: "opencode.mcp_and_session", outcome: "failed" }),
+    );
+    expect(startupSpans).toContainEqual(
+      expect.objectContaining({ name: "opencode.mcp_and_session", outcome: "ok" }),
     );
     await session.close({ reason: "test" });
     expect(commandLifecycle).toEqual(
@@ -5273,5 +5522,362 @@ describe("OpenCodeServerDriver", () => {
     } finally {
       await session.close({ reason: "test complete" });
     }
+  });
+
+  it("emits content-free opencode startup performance spans on open and recover", async () => {
+    await chmod(fixture, 0o755);
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-startup-spans-"));
+    const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-startup-spans-ws-"));
+    roots.push(root, workspace);
+    const driver = new OpenCodeServerDriver({
+      model: "opencode/big-pickle",
+      runtimeDirectory: root,
+      command: fixture,
+      environment: { PATH: process.env.PATH },
+    });
+    const expectedPhases = [
+      "opencode.prepare_state",
+      "opencode.prepare_runtime",
+      "opencode.spawn_and_health",
+      "opencode.mcp_and_session",
+    ];
+    const readStartupDiagnostic = async (
+      events: AsyncIterable<PrpEvent>,
+    ): Promise<PrpEvent> => {
+      for await (const event of events) {
+        if (
+          event.eventType === "harness.diagnostic" &&
+          event.payload.code === PROVIDER_PERFORMANCE_DIAGNOSTIC
+        ) {
+          return event;
+        }
+      }
+      throw new Error("missing startup performance diagnostic");
+    };
+    const opened = await driver.openSession({
+      runId: "startup-spans-open",
+      normalizedSessionId: "startup-spans-session",
+      workingDirectory: workspace,
+    });
+    let snapshot;
+    try {
+      const diagnostic = await readStartupDiagnostic(opened.events());
+      const parsed = parseProviderPerformanceSpans(diagnostic.payload, Date.now());
+      expect(parsed.map((span) => span.name)).toEqual(expectedPhases);
+      for (const span of parsed) {
+        expect(span.outcome).toBe("ok");
+        expect(span.endedAtMs).toBeGreaterThanOrEqual(span.startedAtMs);
+      }
+      snapshot = await opened.snapshot();
+    } finally {
+      await opened.close({ reason: "test open complete" });
+    }
+
+    const recovered = await driver.recoverSession(snapshot);
+    expect(recovered.recovered).toBe(true);
+    const restoredSession = recovered.session!;
+    try {
+      const diagnostic = await readStartupDiagnostic(restoredSession.events());
+      const parsed = parseProviderPerformanceSpans(diagnostic.payload, Date.now());
+      expect(parsed.map((span) => span.name)).toEqual(expectedPhases);
+      for (const span of parsed) {
+        expect(span.outcome).toBe("ok");
+        expect(span.endedAtMs).toBeGreaterThanOrEqual(span.startedAtMs);
+      }
+    } finally {
+      await restoredSession.close({ reason: "test recover complete" });
+    }
+  });
+
+  it("cleans up isolated home when parallel runtime preparation fails", async () => {
+    await chmod(fixture, 0o755);
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-wave-cleanup-"));
+    const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-wave-cleanup-ws-"));
+    roots.push(root, workspace);
+    const missingSkillRoot = join(root, "does-not-exist-skill");
+    const driver = new OpenCodeServerDriver({
+      model: "openrouter/deepseek/deepseek-v4-flash-0731",
+      runtimeDirectory: root,
+      command: fixture,
+      environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "fixture-key" },
+      runtimeContext: runtimeContext(missingSkillRoot, workspace),
+    });
+    await expect(
+      driver.openSession({
+        runId: "wave-cleanup-fail",
+        normalizedSessionId: "wave-cleanup-session",
+        workingDirectory: workspace,
+      }),
+    ).rejects.toThrow();
+
+    const sessionDirs = await readdir(root);
+    for (const dir of sessionDirs) {
+      const homesDir = join(root, dir, "isolated-homes");
+      const remaining = await readdir(homesDir).catch(() => []);
+      expect(remaining).toEqual([]);
+    }
+  });
+
+  it("disables unused headless subsystems in opencode.json and environment while keeping skills enabled", async () => {
+    await chmod(fixture, 0o755);
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-headless-flags-"));
+    const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-headless-flags-ws-"));
+    roots.push(root, workspace);
+    const driver = new OpenCodeServerDriver({
+      model: "opencode/big-pickle",
+      runtimeDirectory: root,
+      command: fixture,
+      environment: { PATH: process.env.PATH },
+    });
+    const session = await driver.openSession({
+      runId: "headless-flags",
+      normalizedSessionId: "headless-flags-session",
+      workingDirectory: workspace,
+    });
+    try {
+      const sessionDirs = await readdir(root);
+      const sessionDir = sessionDirs[0]!;
+      const config = JSON.parse(
+        await readFile(join(root, sessionDir, "config", "opencode", "opencode.json"), "utf8"),
+      ) as Record<string, unknown>;
+      expect(config.lsp).toBe(false);
+      expect(config.snapshot).toBe(false);
+      expect(config.autoupdate).toBe(false);
+      expect(config.share).toBe("disabled");
+      const childEnv = JSON.parse(
+        await readFile(join(root, sessionDir, "data", "fake-environment.json"), "utf8"),
+      ) as { keys: string[] };
+      expect(childEnv.keys).toEqual(expect.arrayContaining([
+        "OPENCODE_DISABLE_EMBEDDED_WEB_UI",
+        "OPENCODE_DISABLE_LSP_DOWNLOAD",
+        "OPENCODE_DISABLE_AUTOUPDATE",
+        "OPENCODE_DISABLE_SHARE",
+        "OPENCODE_DISABLE_TERMINAL_TITLE",
+        "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT",
+        "OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER",
+        "OPENCODE_PURE",
+      ]));
+      for (const disallowed of [
+        "OPENCODE_DISABLE_PRUNE",
+        "OPENCODE_DISABLE_CLAUDE_CODE",
+        "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS",
+        "OPENCODE_DISABLE_EXTERNAL_SKILLS",
+      ]) {
+        expect(childEnv.keys).not.toContain(disallowed);
+      }
+    } finally {
+      await session.close({ reason: "test complete" });
+    }
+
+    const custodyDriver = new OpenCodeServerDriver({
+      model: "opencode/big-pickle",
+      runtimeDirectory: root,
+      command: fixture,
+      environment: {
+        PATH: process.env.PATH,
+        ...configuredEnvironmentProjection(
+          { CUSTODY_SECRET: "secret-value-for-output-custody" },
+          ["CUSTODY_SECRET"],
+        ),
+      },
+    });
+    const custodySession = await custodyDriver.openSession({
+      runId: "headless-flags-custody",
+      normalizedSessionId: "headless-flags-custody-session",
+      workingDirectory: workspace,
+    });
+    try {
+      const custodyEnv = JSON.parse(
+        await readFile(join(root, "headless-flags-custody-session", "data", "fake-environment.json"), "utf8"),
+      ) as { keys: string[] };
+      expect(custodyEnv.keys).not.toContain("OPENCODE_PURE");
+    } finally {
+      await custodySession.close({ reason: "test custody complete" });
+    }
+  });
+
+  it("discovers assigned skills in the pinned OpenCode release with headless flags enabled", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-real-headless-skills-"));
+    const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-real-headless-ws-"));
+    const skillRoot = join(root, "skill-bundle");
+    const instructionRoot = join(root, "instruction-bundle");
+    roots.push(root, workspace);
+    await mkdir(skillRoot, { recursive: true });
+    await mkdir(instructionRoot, { recursive: true });
+    await writeFile(
+      join(skillRoot, "SKILL.md"),
+      "---\nname: assigned\ndescription: Assigned skill verified under headless flags\n---\nUse this skill.\n",
+      "utf8",
+    );
+    await writeFile(join(instructionRoot, "AGENTS.md"), "# Instructions\n", "utf8");
+    let serverOrigin = "";
+    let authHeader = "";
+    const driver = new OpenCodeServerDriver({
+      model: "openrouter/deepseek/deepseek-v4-flash-0731",
+      runtimeDirectory: root,
+      command: resolvePinnedOpenCodeCommand(),
+      environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "fixture-key" },
+      runtimeContext: runtimeContext(skillRoot, instructionRoot),
+      fetch: async (input, init) => {
+        const url = String(input);
+        if (!serverOrigin && url.endsWith("/global/health")) {
+          serverOrigin = new URL(url).origin;
+          const headers = init?.headers as Record<string, string> | undefined;
+          authHeader = headers?.Authorization ?? "";
+        }
+        return fetch(input, init);
+      },
+    });
+    const session = await driver.openSession({
+      runId: "real-headless-skills",
+      normalizedSessionId: "real-headless-skills-session",
+      workingDirectory: workspace,
+    });
+    try {
+      expect(serverOrigin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+      const response = await fetch(`${serverOrigin}/skill`, {
+        headers: { Authorization: authHeader },
+      });
+      expect(response.ok).toBe(true);
+      const skills = (await response.json()) as Array<{ name?: string }>;
+      expect(skills.some((skill) => skill.name === "assigned")).toBe(true);
+    } finally {
+      await session.close({ reason: "test complete" });
+    }
+  }, 30_000);
+
+  it("wakes waitForHealth once on stdout listening banner (before or during wait), backs off on retries, and keeps draining stdout", async () => {
+    const { PassThrough } = await import("node:stream");
+    const makeFakeChild = () => {
+      const emitter = new EventEmitter();
+      const stdout = new PassThrough();
+      return Object.assign(emitter, {
+        stdout,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+      });
+    };
+
+    const childBefore = makeFakeChild();
+    const waitBefore = openCodeServerDriverInternals.createOpenCodeListeningWake(childBefore);
+    childBefore.stdout.write("opencode server listening on http://127.0.0.1:4321\n");
+    const t0 = Date.now();
+    await waitBefore(250);
+    expect(Date.now() - t0).toBeLessThan(100);
+    const t1 = Date.now();
+    await waitBefore(30);
+    expect(Date.now() - t1).toBeGreaterThanOrEqual(20);
+
+    const childDuring = makeFakeChild();
+    const waitDuring = openCodeServerDriverInternals.createOpenCodeListeningWake(childDuring);
+    const t2 = Date.now();
+    const pending = waitDuring(400);
+    setTimeout(() => {
+      childDuring.stdout.write("opencode server ");
+      childDuring.stdout.write("listening on http://127.0.0.1:4322\n");
+    }, 20);
+    await pending;
+    expect(Date.now() - t2).toBeLessThan(200);
+    const t3 = Date.now();
+    await waitDuring(30);
+    expect(Date.now() - t3).toBeGreaterThanOrEqual(20);
+
+    const drained = new Promise<void>((resolveDrain) => {
+      childDuring.stdout.once("end", resolveDrain);
+    });
+    for (let i = 0; i < 64; i += 1) {
+      childDuring.stdout.write("x".repeat(4096));
+    }
+    childDuring.stdout.end();
+    await drained;
+  });
+
+  it("aborts a wedged pre-banner health probe on stdout listening banner or child exit", async () => {
+    const { PassThrough } = await import("node:stream");
+    const makeFakeChild = () => {
+      const emitter = new EventEmitter();
+      const stdout = new PassThrough();
+      return Object.assign(emitter, {
+        stdout,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+      });
+    };
+
+    const childBanner = makeFakeChild();
+    const wakeBanner = openCodeServerDriverInternals.createOpenCodeListeningWake(childBanner);
+    let attempts = 0;
+    let firstAborted = false;
+    let secondSignalAborted: boolean | null = null;
+    const bannerFetcher: typeof globalThis.fetch = async (_input, init) => {
+      attempts += 1;
+      if (attempts === 1) {
+        return await new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          const onAbort = () => {
+            firstAborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          };
+          if (signal?.aborted) {
+            onAbort();
+            return;
+          }
+          signal?.addEventListener("abort", onAbort, { once: true });
+          setTimeout(() => {
+            childBanner.stdout.write("opencode server listening on http://127.0.0.1:4323\n");
+          }, 20);
+        });
+      }
+      secondSignalAborted = init?.signal?.aborted ?? false;
+      return new Response(JSON.stringify({ healthy: true, version: "1.18.34" }), { status: 200 });
+    };
+
+    const t0 = Date.now();
+    const health = await openCodeServerDriverInternals.waitForHealth(
+      "http://127.0.0.1:4323",
+      "Basic test",
+      bannerFetcher,
+      childBanner,
+      () => "",
+      null,
+      wakeBanner,
+    );
+    expect(Date.now() - t0).toBeLessThan(300);
+    expect(firstAborted).toBe(true);
+    expect(attempts).toBe(2);
+    expect(secondSignalAborted).toBe(false);
+    expect(health).toEqual({ healthy: true, version: "1.18.34" });
+
+    const childExit = makeFakeChild();
+    const wakeExit = openCodeServerDriverInternals.createOpenCodeListeningWake(childExit);
+    let exitAborted = false;
+    const exitFetcher: typeof globalThis.fetch = async (_input, init) =>
+      await new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        const onAbort = () => {
+          exitAborted = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        setTimeout(() => {
+          childExit.exitCode = 1;
+          childExit.emit("exit");
+        }, 20);
+      });
+
+    const t1 = Date.now();
+    await expect(
+      openCodeServerDriverInternals.waitForHealth(
+        "http://127.0.0.1:4324",
+        "Basic test",
+        exitFetcher,
+        childExit,
+        () => "boom",
+        null,
+        wakeExit,
+      ),
+    ).rejects.toThrow("provider_process_exited");
+    expect(Date.now() - t1).toBeLessThan(300);
+    expect(exitAborted).toBe(true);
   });
 });

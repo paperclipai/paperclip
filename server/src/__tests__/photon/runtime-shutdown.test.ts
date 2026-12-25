@@ -146,3 +146,54 @@ it("sender close receipt failure keeps the actual normal SDK Runtime retired unt
     expect(registry.hasUnsettledLifecycle()).toBe(false);
   } finally { allowReply = true; try { await registry.shutdown(); } finally { vi.restoreAllMocks(); } }
 });
+
+it("shutdown while initialize awaits onPhotonIntakePlacement prevents starting an unclosed PhotonReceiver", async () => {
+  vi.spyOn(PhotonChatAdapter.prototype, "initialize").mockResolvedValue(undefined);
+  const start = vi.spyOn(PhotonReceiver.prototype, "start").mockImplementation(() => undefined);
+  const registry = createChatSdkRuntime();
+  let enteredPlacement!: () => void;
+  const placementEntered = new Promise<void>((resolve) => { enteredPlacement = resolve; });
+  let releasePlacement!: (value: { kind: "local" }) => void;
+  const placementPromise = new Promise<{ kind: "local" }>((resolve) => { releasePlacement = resolve; });
+  const runtime = await registry.replaceEndpoint({
+    companyId: "company",
+    endpointId: "placement-shutdown-race",
+    logger: "silent",
+    persistence: memoryPersistence(),
+    providerConfig: {
+      provider: "imessage-photon",
+      userName: "Agent",
+      intakeAfter: 0,
+      credentials: {
+        allocation: "dedicated",
+        projectId: "project",
+        projectSecret: "controlled-project-secret",
+        lineId: "line",
+        phoneNumber: "+15555550100",
+      },
+    },
+    callbacks: {
+      onMessage: async () => {},
+      onPhotonEvent: async () => {},
+      onPhotonAssertOwned: async () => {},
+      onPhotonCheckpoint: async () => {},
+      onPhotonFailure: async () => {},
+      onPhotonIntakePlacement: async () => {
+        enteredPlacement();
+        return await placementPromise;
+      },
+    },
+  });
+  try {
+    const initializing = runtime.initialize();
+    await placementEntered;
+    const shuttingDown = registry.shutdown();
+    releasePlacement({ kind: "local" });
+    await expect(initializing).rejects.toThrow("retired");
+    await shuttingDown;
+    expect(start).not.toHaveBeenCalled();
+  } finally {
+    releasePlacement({ kind: "local" });
+    try { await registry.shutdown(); } finally { vi.restoreAllMocks(); }
+  }
+});

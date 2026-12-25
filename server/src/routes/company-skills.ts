@@ -1,7 +1,6 @@
 import { assertNotSupportSession } from "../services/cloud-support-session.js";
 import { logger } from "../middleware/logger.js";
-import { managedSkillContent } from "../services/managed-skill-content.js";
-import type { SkillContentPublication } from "../services/managed-skill-content.js";
+import { skillPublisher, type SkillContentPublication } from "../modules/skills/index.js";
 import { projectSkillSetupIdentity } from "../services/project-skill-source-bindings.js";
 import { adoptProjectSkillRepository, projectSkillRepositories, skillSourceSyncService } from "../services/skill-source-sync.js";
 import { skillAccessRequestContext, skillAccessService } from "../services/skill-access.js";
@@ -15,11 +14,10 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { once } from "node:events";
 import type { SkillSourceDiscoveryEvent, SkillSourceUpdateDiff } from "@paperclipai/shared";
 import { createHash } from "node:crypto";
-import { promises as fs } from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
-import { activityLog, companySkills, companySkillMutationReceipts } from "@paperclipai/db";
+import { and, asc, eq, sql } from "drizzle-orm";
+import { z } from "zod";
+import { activityLog, companySkills, companySkillMutationReceipts, companySkillSources } from "@paperclipai/db";
+import { getActorTeamIds } from "../services/authorization-read-scope.js";
 import { persistActivity, publishActivity } from "../services/activity-log.js";
 import { projectToolContext } from "../services/project-tool-context.js";
 import { Router, type Request } from "express";
@@ -60,9 +58,8 @@ import {
   logActivity,
 } from "../services/index.js";
 import {
-  isGitRepoSkillImportSource,
-  measureCompanySkillListRefresh,
   parseSkillImportSourceInput,
+  resolveSkillImportPolicyResource,
 } from "../services/company-skills.js";
 import {
   formatSkillDescriptionPreview,
@@ -75,6 +72,7 @@ import {
 } from "../services/skills-catalog.js";
 import { badRequest, conflict, forbidden, unauthorized, notFound, HttpError } from "../errors.js";
 import { assertAuthenticated, assertCompanyAccess, getActorInfo } from "./authz.js";
+import { isStandardTrustRequest } from "./agent-person-authz.js";
 import { getTelemetryClient } from "../telemetry.js";
 import {
   emitSkillCatalogInstalled,
@@ -99,6 +97,11 @@ import {
   type SkillPolicyDecision,
   type SkillPolicyEvaluationResource,
 } from "@paperclipai/shared";
+
+const skillSourceCreateRouteSchema = skillSourceCreateSchema.extend({
+  accessScope: z.enum(["company", "projects", "teams"]).optional(),
+  teamIds: z.array(z.string().uuid()).max(500).optional(),
+});
 
 type SkillTelemetryInput = {
   key: string;
@@ -126,122 +129,6 @@ type SkillPolicyResourceInput =
   | SkillPolicyEvaluationResource
   | Promise<SkillPolicyEvaluationResource>
   | (() => SkillPolicyEvaluationResource | Promise<SkillPolicyEvaluationResource>);
-
-const bundledAutocompleteSkillKeysCache = new Map<string, string[]>();
-const bundledAutocompleteSkillKeysInFlight = new Map<string, Promise<string[]>>();
-export const BUNDLED_AUTOCOMPLETE_REFRESH_COOLDOWN_MS = 5 * 60_000;
-const bundledAutocompleteRefreshCooldowns = new WeakMap<
-  object,
-  Map<string, { missingKeys: Set<string>; attemptedAt: number }>
->();
-
-export function findMissingVersionedBundledKeys(
-  rows: ReadonlyArray<{ key: string; currentVersionId: string | null }>,
-  expectedBundledKeys: readonly string[],
-): string[] {
-  if (expectedBundledKeys.length === 0) return [];
-  const versionedKeys = new Set(
-    rows.filter((row) => Boolean(row.currentVersionId)).map((row) => row.key),
-  );
-  return expectedBundledKeys.filter((key) => !versionedKeys.has(key));
-}
-
-export function isBundledRefreshCooledDown(
-  db: object,
-  companyId: string,
-  missingKeys: readonly string[],
-  nowMs: number,
-): boolean {
-  const companyMap = bundledAutocompleteRefreshCooldowns.get(db);
-  const entry = companyMap?.get(companyId);
-  if (!entry) return false;
-  if (nowMs - entry.attemptedAt >= BUNDLED_AUTOCOMPLETE_REFRESH_COOLDOWN_MS) {
-    companyMap?.delete(companyId);
-    return false;
-  }
-  return missingKeys.every((key) => entry.missingKeys.has(key));
-}
-
-export function recordBundledRefreshCooldown(
-  db: object,
-  companyId: string,
-  remainingMissingKeys: readonly string[],
-  nowMs: number,
-): void {
-  let companyMap = bundledAutocompleteRefreshCooldowns.get(db);
-  if (remainingMissingKeys.length === 0) {
-    companyMap?.delete(companyId);
-    return;
-  }
-  if (!companyMap) {
-    companyMap = new Map();
-    bundledAutocompleteRefreshCooldowns.set(db, companyMap);
-  }
-  companyMap.set(companyId, {
-    missingKeys: new Set(remainingMissingKeys),
-    attemptedAt: nowMs,
-  });
-}
-
-async function readExpectedBundledSkillKeys(): Promise<string[]> {
-  const cacheKey = process.cwd();
-  const cached = bundledAutocompleteSkillKeysCache.get(cacheKey);
-  if (cached) return cached;
-  const inFlight = bundledAutocompleteSkillKeysInFlight.get(cacheKey);
-  if (inFlight) return inFlight;
-
-  const promise = (async () => {
-    const moduleDir = path.dirname(fileURLToPath(import.meta.url));
-    const roots = [
-      path.resolve(moduleDir, "../../skills"),
-      path.resolve(process.cwd(), "skills"),
-      path.resolve(moduleDir, "../../../skills"),
-    ];
-    let hadTransientError = false;
-    for (const root of roots) {
-      let entries;
-      try {
-        entries = await fs.readdir(root, { withFileTypes: true });
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException | null)?.code;
-        if (code !== "ENOENT" && code !== "ENOTDIR") hadTransientError = true;
-        continue;
-      }
-      const keys: string[] = [];
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        try {
-          await fs.access(path.join(root, entry.name, "SKILL.md"));
-          keys.push(`paperclipai/paperclip/${entry.name.toLowerCase()}`);
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException | null)?.code;
-          if (code !== "ENOENT" && code !== "ENOTDIR") hadTransientError = true;
-        }
-      }
-      if (keys.length > 0) {
-        keys.push("paperclipai/paperclip/first-task");
-        if (!hadTransientError) {
-          bundledAutocompleteSkillKeysCache.set(cacheKey, keys);
-        }
-        return keys;
-      }
-    }
-    const fallback = ["paperclipai/paperclip/first-task"];
-    if (!hadTransientError) {
-      bundledAutocompleteSkillKeysCache.set(cacheKey, fallback);
-    }
-    return fallback;
-  })();
-
-  bundledAutocompleteSkillKeysInFlight.set(cacheKey, promise);
-  try {
-    return await promise;
-  } finally {
-    if (bundledAutocompleteSkillKeysInFlight.get(cacheKey) === promise) {
-      bundledAutocompleteSkillKeysInFlight.delete(cacheKey);
-    }
-  }
-}
 
 export const SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS = 120;
 export const SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS = 360;
@@ -353,7 +240,10 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
 
   async function skillPolicyPrincipal(req: Request, companyId: string, database: Db = db): Promise<SkillPolicyPrincipal> {
     if (req.actor.type === "agent" && req.actor.agentId) {
-      return companySkillPolicyService(database).resolveAgentPrincipal(companyId, req.actor.agentId);
+      return companySkillPolicyService(database).resolveAgentPrincipal(companyId, req.actor.agentId, {
+        onBehalfOfUserId: req.actor.onBehalfOfUserId ?? null,
+        authorizingUserId: req.actor.authorizingUserId ?? null,
+      });
     }
     if (req.actor.type === "board") {
       return { type: "board", id: req.actor.userId ?? "board", role: "board" };
@@ -381,14 +271,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
   }
 
   function skillImportPolicyResource(source: string): SkillPolicyEvaluationResource {
-    const parsed = parseSkillImportSourceInput(source);
-    const resolvedSource = parsed.resolvedSource;
-    return {
-      sourceType: normalizeSkillPolicySourceType(
-        isGitRepoSkillImportSource(resolvedSource) ? "git" : /^https?:\/\//i.test(resolvedSource) ? "external_package" : "workspace",
-      ),
-      sourceLocator: normalizeSkillPolicySourceLocator(resolvedSource),
-    };
+    return resolveSkillImportPolicyResource(source);
   }
 
   async function assertCanMutateCompanySkills(
@@ -535,7 +418,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       publications.forEach(publishActivity);
       return result;
     } finally {
-      svc.invalidateInventoryFreshness?.(companyId);
+      svc.invalidateRequestCache?.(companyId);
     }
   }
 
@@ -629,7 +512,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     const companyId = req.params.companyId as string;
     res.json(await sourceOperation(req, companyId, context => sourceSvc.preview(req.body, context)));
   });
-  router.post("/companies/:companyId/skill-sources", validate(skillSourceCreateSchema), async (req, res) => {
+  router.post("/companies/:companyId/skill-sources", validate(skillSourceCreateRouteSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     const created = await sourceOperation(req, companyId, context => sourceSvc.create(companyId, req.body, context));
     emitSkillSourceAction({ companyId, actor: getActorInfo(req), action: "source_connected", skillCount: created.imported?.length ?? created.source?.entries?.length });
@@ -713,6 +596,10 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     privateJsonEtag({ cacheControl: "private, no-cache", weak: true }),
     async (req, res) => {
       const start = performance.now();
+      const sendList = (items: unknown[]) => {
+        res.setHeader("Server-Timing", `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}`);
+        res.json(items);
+      };
       const companyId = req.params.companyId as string;
       assertCompanyAccess(req, companyId);
       const rawView = req.query.view;
@@ -723,84 +610,27 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       if (view === "autocomplete") {
         const skillAccess = skillAccessService(db, req.actor);
         if (!skillAccess.canReadCompany(companyId)) {
-          res.setHeader(
-            "Server-Timing",
-            `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=0.0`,
-          );
-          res.json([]);
+          sendList([]);
           return;
         }
-        const [visibilityCondition, expectedBundledKeys] = await Promise.all([
-          skillAccess.condition(companyId),
-          readExpectedBundledSkillKeys(),
-        ]);
-        const loadAutocompleteSkills = () =>
-          db
+        const visibilityCondition = await skillAccess.condition(companyId);
+        const rows = await db
             .select({
               id: companySkills.id,
               key: companySkills.key,
               name: companySkills.name,
               slug: companySkills.slug,
               description: sql<string | null>`left(${companySkills.description}, ${SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS + 1})`,
-              currentVersionId: companySkills.currentVersionId,
             })
             .from(companySkills)
             .where(and(eq(companySkills.companyId, companyId), visibilityCondition))
             .orderBy(asc(companySkills.name), asc(companySkills.key));
-        let rows = await loadAutocompleteSkills();
-        let refreshDurationMs = 0;
-        const missingFromVisible = findMissingVersionedBundledKeys(rows, expectedBundledKeys);
-        if (missingFromVisible.length > 0) {
-          const loadCompanyBundledKeys = () =>
-            db
-              .select({
-                key: companySkills.key,
-                currentVersionId: companySkills.currentVersionId,
-              })
-              .from(companySkills)
-              .where(
-                and(
-                  eq(companySkills.companyId, companyId),
-                  inArray(companySkills.key, expectedBundledKeys),
-                ),
-              );
-          const unfilteredBundledRows = await loadCompanyBundledKeys();
-          const missingFromCompany = findMissingVersionedBundledKeys(
-            unfilteredBundledRows,
-            expectedBundledKeys,
-          );
-          if (
-            missingFromCompany.length > 0
-            && !isBundledRefreshCooledDown(db, companyId, missingFromCompany, Date.now())
-          ) {
-            const refreshStart = performance.now();
-            await svc.refreshInventory(companyId);
-            refreshDurationMs = performance.now() - refreshStart;
-            rows = await loadAutocompleteSkills();
-            const remainingVisibleMissing = findMissingVersionedBundledKeys(
-              rows,
-              expectedBundledKeys,
-            );
-            const remainingCompanyMissing =
-              remainingVisibleMissing.length === 0
-                ? []
-                : findMissingVersionedBundledKeys(
-                    await loadCompanyBundledKeys(),
-                    expectedBundledKeys,
-                  );
-            recordBundledRefreshCooldown(db, companyId, remainingCompanyMissing, Date.now());
-          }
-        }
         const descriptionsById = await resolveSkillDescriptionPreviews(db, companyId, rows, {
           maxChars: SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS,
           sqlPrefixChars: SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS,
           boundedPrefix: true,
         });
-        res.setHeader(
-          "Server-Timing",
-          `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=${refreshDurationMs.toFixed(1)}`,
-        );
-        res.json(
+        sendList(
           rows.map(({ id, key, name, slug }) => ({
             id,
             key,
@@ -830,11 +660,28 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         folderId: firstQueryString(req.query.folderId),
         includeSubtree: optionalQueryBoolean(req.query.includeSubtree),
       });
-      const { result, refreshDurationMs } = await measureCompanySkillListRefresh(() =>
-        view === "list"
-          ? svc.list(companyId, parsedQuery, { slim: true })
-          : svc.list(companyId, parsedQuery),
-      );
+      const [standardTrust, rawResult] = parsedQuery.folderId
+        ? await (async () => {
+            const isStandard = await isStandardTrustRequest(db, req, companyId);
+            if (!isStandard) return [false, null] as const;
+            const rows = view === "list"
+              ? await svc.list(companyId, parsedQuery, { slim: true })
+              : await svc.list(companyId, parsedQuery);
+            return [true, rows] as const;
+          })()
+        : await Promise.all([
+            isStandardTrustRequest(db, req, companyId),
+            view === "list"
+              ? svc.list(companyId, parsedQuery, { slim: true })
+              : svc.list(companyId, parsedQuery),
+          ]);
+      if (rawResult === null) {
+        sendList([]);
+        return;
+      }
+      const result = standardTrust
+        ? rawResult
+        : rawResult.map((skill) => ({ ...skill, folderId: null, folderPath: null }));
       if (parsedQuery.q || (parsedQuery.categories?.length ?? 0) > 0 || parsedQuery.folderId || parsedQuery.scope) {
         emitSkillSearched({
           companyId,
@@ -845,11 +692,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           resultCount: result.length,
         });
       }
-      res.setHeader(
-        "Server-Timing",
-        `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=${refreshDurationMs.toFixed(1)}`,
-      );
-      res.json(result);
+      sendList(result);
     },
   );
 
@@ -863,12 +706,15 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     const companyId = req.params.companyId as string;
     const skillId = req.params.skillId as string;
     assertCompanyAccess(req, companyId);
-    const result = await svc.detail(companyId, skillId, skillActor(req));
+    const [result, standardTrust] = await Promise.all([
+      svc.detail(companyId, skillId, skillActor(req)),
+      isStandardTrustRequest(db, req, companyId),
+    ]);
     if (!result) {
       res.status(404).json({ error: "Skill not found" });
       return;
     }
-    res.json(result);
+    res.json(standardTrust ? result : { ...result, folderId: null, folderPath: null });
   });
 
   router.get("/companies/:companyId/skills/:skillId/fork-precheck", async (req, res) => {
@@ -1120,13 +966,26 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       const skill = await svc.getById(companyId, skillId);
       let skillProjectId: string | undefined;
       if (skill?.accessSourceId) {
-        const bindings = await skillAccessService(db).projectIds(companyId, skill.accessSourceId);
-        const testActor: AuthorizationActor = { type: "agent", agentId: req.body.agentId, companyId, source: "agent_key",
-          onBehalfOfUserId: req.actor.source === "local_implicit" ? null : req.actor.userId ?? req.actor.onBehalfOfUserId };
-        for (const binding of bindings) {
-          if ((await access.decide({ actor: testActor, action: "project:read", resource: { type: "project", companyId, projectId: binding.projectId } })).allowed) { skillProjectId = binding.projectId; break; }
+        const [accessSource] = await db
+          .select({ accessScope: companySkillSources.accessScope })
+          .from(companySkillSources)
+          .where(and(eq(companySkillSources.companyId, companyId), eq(companySkillSources.id, skill.accessSourceId)))
+          .limit(1);
+        if (accessSource?.accessScope === "teams") {
+          const teamBindings = await skillAccessService(db).teamIds(companyId, skill.accessSourceId);
+          const agentTeamIds = new Set(await getActorTeamIds(db, companyId, "agent", req.body.agentId));
+          if (!teamBindings.some((binding) => agentTeamIds.has(binding.teamId))) {
+            throw forbidden("Choose an agent with access to this skill's team.");
+          }
+        } else if (accessSource?.accessScope === "projects") {
+          const bindings = await skillAccessService(db).projectIds(companyId, skill.accessSourceId);
+          const testActor: AuthorizationActor = { type: "agent", agentId: req.body.agentId, companyId, source: "agent_key",
+            onBehalfOfUserId: req.actor.source === "local_implicit" ? null : req.actor.userId ?? req.actor.onBehalfOfUserId };
+          for (const binding of bindings) {
+            if ((await access.decide({ actor: testActor, action: "project:read", resource: { type: "project", companyId, projectId: binding.projectId } })).allowed) { skillProjectId = binding.projectId; break; }
+          }
+          if (!skillProjectId) throw forbidden("Choose an agent with access to this skill's project.");
         }
-        if (!skillProjectId) throw forbidden("Choose an agent with access to this skill's project.");
       }
       const result = await svc.createTestRun(companyId, skillId, req.body, skillActor(req), {
         createHarnessIssue: async (harnessIssue) => {
@@ -1654,7 +1513,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           if (!await companySkillService(database).getById(companyId, receipt.skillId)) {
             throw conflict("Previously created skill is no longer available");
           }
-          const { files } = await managedSkillContent(database).read(companyId, receipt.skillId, receipt.versionId);
+          const { files } = await skillPublisher(database).read(companyId, receipt.skillId, receipt.versionId);
           return { ...receipt.response, markdown: files.find(file => file.path === "SKILL.md")!.content };
         }
         const [prior] = await database.select().from(activityLog).where(and(
@@ -1953,7 +1812,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       const source = String(req.body.source ?? "");
       await assertCanMutateCompanySkills(req, companyId, "skills.import", () => skillImportPolicyResource(source));
       const parsed = parseSkillImportSourceInput(source);
-      const managedGitHub = !parsed.originalSkillsShUrl && /^https:\/\/github\.com\//.test(parsed.resolvedSource);
+      const managedGitHub = /^https:\/\/github\.com\//.test(parsed.resolvedSource);
       const result = managedGitHub
         ? await sourceOperation(req, companyId, context => sourceSvc.importFromUrl(companyId, source, context))
         : await svc.importFromSource(companyId, source);
@@ -2192,7 +2051,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       const managed = await sourceSvc.sourceForSkill(companyId, skillId);
       if (managed) {
         if (managed.entries.find(entry => entry.skillId === skillId)?.selection !== "selected") throw conflict("This skill is no longer selected. Manage its source to resume syncing.");
-        const result = await sourceOperation(req, companyId, context => sourceSvc.refresh(companyId, managed.id, context));
+        const result = await sourceOperation(req, companyId, context => sourceSync.refreshSource(companyId, managed.id, context));
         const entry = result.source.entries.find(entry => entry.skillId === skillId);
         if (entry?.error || !entry?.present) throw conflict(entry?.error ?? "This skill was removed from its source. Its installed copy was kept.");
         const updatedSkill = await svc.getById(companyId, skillId);

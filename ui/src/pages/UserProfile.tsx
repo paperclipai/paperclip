@@ -15,6 +15,7 @@ import { Button } from "../components/ui/button";
 import { EmptyState } from "../components/EmptyState";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { IssueStatusBadge } from "../components/StatusBadge";
+import { UserProfileTeamsRow } from "../components/teams/PrincipalTeamMemberships";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
 import { useHiddenSettings } from "../hooks/useHiddenSettings";
@@ -302,6 +303,9 @@ export function UserProfile() {
               {data.user.email ? <span aria-hidden>·</span> : null}
               <span>{metaParts.join(" · ")}</span>
             </div>
+            {selectedCompanyId && data.user.id ? (
+              <UserProfileTeamsRow companyId={selectedCompanyId} userId={data.user.id} />
+            ) : null}
           </div>
           {canEditProfile ? (
             <Button asChild variant="outline" size="sm">

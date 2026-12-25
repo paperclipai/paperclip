@@ -29,6 +29,7 @@ import {
   type ReactNode,
   type ComponentType,
 } from "react";
+import { ensurePluginBridge } from "./bridge-loader";
 import * as ReactModule from "react";
 import { useQuery } from "@tanstack/react-query";
 import type {
@@ -115,6 +116,8 @@ type UsePluginSlotsResult = {
   /** True while nothing has loaded yet, including while reconnecting after an outage. */
   isLoading: boolean;
   isDiscoveryLoading: boolean;
+  /** True when the discovery request itself failed (including exhausted transient/429 failures). */
+  hasDiscoveryFailure: boolean;
   isSlotLoading: (pluginIdOrKey?: string | null) => boolean;
   /**
    * Readable copy for a non-transient failure (`describeError`), or null. A
@@ -423,6 +426,7 @@ function rewriteBareSpecifiers(source: string): string {
  * @returns The module's exports
  */
 async function importPluginModule(url: string, pluginKey: string): Promise<Record<string, unknown>> {
+  await ensurePluginBridge();
   // Check if the bridge registry is available. If not, fall back to direct
   // import (which will fail on bare specifiers but won't crash the loader).
   if (!globalThis.__paperclipPluginBridge__) {
@@ -670,9 +674,10 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
   const slotTypesKey = useMemo(() => [...filters.slotTypes].sort().join("|"), [filters.slotTypes]);
 
   const slots = useMemo(() => {
+    if (!queryEnabled) return [];
     const allowedTypes = new Set(slotTypesKey.split("|").filter(Boolean) as PluginUiSlotType[]);
     const rows: ResolvedPluginSlot[] = [];
-    for (const contribution of data ?? []) {
+    for (const contribution of Array.isArray(data) ? data : []) {
       if (
         filters.pluginRef
         && contribution.pluginId !== filters.pluginRef
@@ -706,13 +711,14 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
       return a.displayName.localeCompare(b.displayName);
     });
     return rows;
-  }, [data, filters.chatEmbed, filters.entityType, filters.pluginRef, filters.taskSidePanel, slotTypesKey]);
+  }, [data, filters.chatEmbed, filters.entityType, filters.pluginRef, filters.taskSidePanel, queryEnabled, slotTypesKey]);
 
   // A replacement surface must not disappear while an unrelated plugin loads.
   const contributions = useMemo(() => {
+    if (!queryEnabled) return undefined;
     const pluginIds = new Set(slots.map(slot => slot.pluginId));
-    return data?.filter(contribution => pluginIds.has(contribution.pluginId));
-  }, [data, slots]);
+    return Array.isArray(data) ? data.filter(contribution => pluginIds.has(contribution.pluginId)) : undefined;
+  }, [data, queryEnabled, slots]);
   usePluginModuleLoader(contributions);
   const modulesLoaded = contributions ? aggregateLoadState(contributions) === "loaded" : true;
   // Plugin chrome never shows red for a transient failure, even one that
@@ -720,6 +726,7 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
   // loaded the outlets stay collapsed, and the next mount or focus refetches.
   const transientFailure = viewKind === "error" && isTransientError(error);
   const reportedError = viewKind === "error" && !transientFailure ? error : null;
+  const hasDiscoveryFailure = queryEnabled && viewKind === "error";
   const isDiscoveryLoading = queryEnabled && (isQueryLoading || viewKind === "reconnecting" || transientFailure);
   const isLoading = isDiscoveryLoading || (queryEnabled && !modulesLoaded);
   const isSlotLoading = useCallback(
@@ -739,6 +746,7 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
     slots,
     isLoading,
     isDiscoveryLoading,
+    hasDiscoveryFailure,
     isSlotLoading,
     errorMessage: reportedError ? describeError(reportedError).body : null,
     error: reportedError,
@@ -750,6 +758,7 @@ type PluginSlotErrorBoundaryProps = {
   slot: ResolvedPluginSlot;
   fallback?: ReactNode;
   className?: string;
+  onError?: (error: unknown) => void;
   children: ReactNode;
 };
 
@@ -772,6 +781,7 @@ class PluginSlotErrorBoundary extends Component<PluginSlotErrorBoundaryProps, Pl
       error,
       info: info.componentStack,
     });
+    this.props.onError?.(error);
   }
 
   override render() {
@@ -798,6 +808,8 @@ type PluginSlotMountProps = {
   fallback?: ReactNode;
   /** Restrict mounting to React components (e.g., slots whose props include React render helpers). */
   reactOnly?: boolean;
+  /** Optional callback invoked when the slot's error boundary catches a render crash. */
+  onError?: (error: unknown) => void;
 };
 
 /**
@@ -838,6 +850,7 @@ export function PluginSlotMount({
   componentProps,
   fallback,
   reactOnly = false,
+  onError,
 }: PluginSlotMountProps) {
   usePluginRegistrySubscription();
   const [, forceRerender] = useState(0);
@@ -873,7 +886,7 @@ export function PluginSlotMount({
   if (component.kind === "react") {
     const node = createElement(component.component, { ...componentProps, slot, context });
     return (
-      <PluginSlotErrorBoundary key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`} slot={slot} className={className} fallback={fallback}>
+      <PluginSlotErrorBoundary key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`} slot={slot} className={className} fallback={fallback} onError={onError}>
         <PluginBridgeScope pluginId={slot.pluginId} context={context}>
           {className ? <div className={className}>{node}</div> : node}
         </PluginBridgeScope>
@@ -891,6 +904,7 @@ export function PluginSlotMount({
       slot={slot}
       className={className}
       fallback={fallback}
+      onError={onError}
     >
       <PluginWebComponentMount
         tagName={component.tagName}

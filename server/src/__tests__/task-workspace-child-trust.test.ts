@@ -53,7 +53,13 @@ const support = await getEmbeddedPostgresTestSupport();
   });
   it("allows a parent run to patch an authorized child's existing workspace settings", async () => {
     const f = await fixture();
-    const child = await issueService(db).create(f.companyId, { ...f.input, status: "backlog", responsibleUserId: f.userId });
+    const child = await issueService(db).create(f.companyId, {
+      ...f.input,
+      visibility: "private",
+      status: "backlog",
+      responsibleUserId: f.userId,
+      actorResponsibleUserId: f.userId,
+    });
     // Bind the child as an older release did, so the patch path still sees a bound workspace.
     await db.update(issues).set({ executionWorkspaceId: f.workspace.id, executionWorkspacePreference: "reuse_existing" })
       .where(eq(issues.id, child.id));

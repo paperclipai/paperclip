@@ -19,7 +19,7 @@ its existing implementation is broken.
 | Slack | [October 24, 2026 baseline](#slack-october-24-2026) | All eleven core experiences observed in real Slack against a local candidate; limited scope below. Later changes require affected-case remeasurement. |
 | GitHub | Not yet indexed | Audit all applicable question paths, including comment replies and authenticated handoffs; no qualification claim here. |
 | Discord | Not yet indexed | Audit all applicable question paths; no qualification claim here. |
-| Microsoft Teams | Not yet indexed | Audit all applicable question paths; no qualification claim here. |
+| Microsoft Teams | [December 23, 2026 qualification](#microsoft-teams-december-23-2026) | All eleven core experiences (Q01–Q11) implemented via Adaptive Card v1.4 controls and `task/fetch` / `task/submit` dialogs, verified deterministically against embedded PostgreSQL and pinned `@chat-adapter/teams@4.39.0`; live Microsoft 365 tenant UI gallery capture pending live tenant verification. |
 | Telegram | [December 10, 2026 baseline](#telegram-december-10-2026) | All eleven core experiences (Q01–Q11), 5-step setup wizard, `/connect` self-service linking, long-polling transport, server restart recovery, and removal cleanup observed live in Telegram Desktop against a local candidate; limited scope below. |
 | Speko | Not yet indexed | Establish applicable conversational paths and equivalents for controls; no qualification claim here. |
 | AgentMail | Not yet indexed | Include email reply and authenticated handoff behavior; no qualification claim here. |
@@ -172,6 +172,54 @@ correlated with persisted Paperclip DB records.
 `getWebhookInfo.url` was `""`, confirmed zero bot-token leaks across server logs
 and API responses, stopped the isolated dev server, and deleted temporary local
 credentials and embedded DB files.
+
+## Microsoft Teams: December 23, 2026
+
+**Scope:** deterministic protocol, wire-envelope, and embedded-PostgreSQL
+qualification across all eleven Q01–Q11 experiences against pinned
+`@chat-adapter/teams@4.39.0` (`server/src/services/chat-channels/microsoft-teams/{cards,question-forms}.test.ts`,
+`server/src/__tests__/chat-channels/teams-interactions-and-cards.integration.test.ts`).
+Exercises Adaptive Card v1.4 serialization, `< 24.5 KB` (`24,576`-byte, under
+Teams Bot Connector's ~28 KB limit) oversized fallback, `Input.ChoiceSet`
+single- and comma-separated multi-select value extraction across both
+`adaptiveCard/action` invoke and `Action.Submit` message envelopes, `task/fetch`
+/ `task/submit` dialog open and submission, draft-preserving `{ action: "update", modal }`
+validation and denial updates (replacing `@chat-adapter/teams`'s broken
+`{ action: "errors" }` card so `pcff:` field IDs never leak and inputs/submit
+remain usable), `conversation.externalThreadId` route-persistence fallback on
+retry submits when `relatedThread` is absent, `#23924` `FOR SHARE` authorization
+lock ordering, duplicate callback collapse, single idempotent continuation
+wakeup, and in-place card settlement.
+
+**Qualification boundary:** the functional status below records deterministic
+embedded-PostgreSQL and pinned-adapter wire verification. Experience grades stay
+`Not run` until unanswered, answering/validation, and settled states are
+visually captured and inspected in a live Microsoft 365 tenant client.
+
+| ID | Path implemented for Microsoft Teams | Deterministic functional status | Good / best feasible | Scope notes |
+| --- | --- | --- | --- | --- |
+| Q01 | **Respond** `task/fetch` dialog with multiline `Input.Text` (plus mixed multi-question dialogs) | Pass (deterministic) | Not run (pending live M365 capture) | Prompt, summary, description, help text, and `initialText` shown; saved answer triggers one continuation and settles card in place. |
+| Q02 | Direct `Action.Submit` choice buttons (`<= 5` options) | Pass (deterministic) | Not run (pending live M365 capture) | Duplicate title stripped; option descriptions and `(recommended)` visible; opaque `pcq:` token resolves once and settles card in place. |
+| Q03 | Inline compact `Input.ChoiceSet` (`isMultiSelect: false`, `> 5` to `100` options) + **Submit answer** | Pass (deterministic) | Not run (pending live M365 capture) | Avoids unnecessary modal; empty submit sends targeted selection notice without consuming tokens; valid choice resolves and settles in place. |
+| Q04 | Inline `Input.ChoiceSet` (`isMultiSelect: true`, `expanded` `<= 10` / `compact` `> 10`) + **Submit answer** | Pass (deterministic) | Not run (pending live M365 capture) | Comma-separated opaque tokens extracted; required empty submit sends targeted notice keeping card active; valid selection saves all `optionIds`. |
+| Q05 | Direct choice buttons (`<= 5`) or inline `Input.ChoiceSet` (`> 5`) + **Other…** `task/fetch` dialog (`associatedInputs: "none"`) | Pass (deterministic) | Not run (pending live M365 capture) | Supports both `question_set.v1` `customAnswer.enabled` and legacy `allowOther: true`; both listed-option click and custom text dialog verified. |
+| Q06 | `task/fetch` text dialog with `{ action: "update", modal }` validation (`minLength`/`maxLength`, `number`/`integer`, regex `pattern`) | Pass (deterministic) | Not run (pending live M365 capture) | Invalid submit rebuilds dialog via `task: { type: "continue" }` preserving user draft, field error, and `callbackId` with zero `pcff:` leakage; 2nd submit with `relatedThread: undefined` persists route and resolves. |
+| Q07 | Positive **Accept** / destructive **Reject** `Action.Submit` buttons; governed confirmations hand off via **Review in Paperclip** `Action.OpenUrl` | Pass (deterministic) | Not run (pending live M365 capture) | Ordinary binary confirmations resolve in 1 click; `toolAction`, `rejectRequiresReason`, and `issue_document` stay on authenticated Paperclip review and settle in place when resolved. |
+| Q08 | Inline expanded `Input.ChoiceSet` (`isMultiSelect: true`, pre-populated `value`) + **Save checks** / **Reject** | Pass (deterministic) | Not run (pending live M365 capture) | `defaultSelectedOptionIds` pre-checked; `minSelected`/`maxSelected` violation sends targeted bounds notice without consuming card; settled card lists saved checks. |
+| Q09 | **Review decisions** `task/fetch` dialog (`<= 12` items) with per-item expanded `RadioSelect` + conditional required reason `Input.Text` | Pass (deterministic) | Not run (pending live M365 capture) | Missing required reason rebuilds dialog preserving all selected verdicts and typed reasons; atomic `submitItemVerdicts`, replay collapse, and `> 12` / `target` / `attachmentId` board handoff verified. |
+| Q10 | Single proposal (**Create task** / **Dismiss** / **Revise in Paperclip**) and multi-proposal (`Input.ChoiceSet` + **Create selected** / **Dismiss** / **Revise in Paperclip**) | Pass (deterministic) | Not run (pending live M365 capture) | Empty **Create selected** sends targeted notice; accepted selection creates child issue(s) and settles card in place with `Created: IDENT-N — Title` and sanitized public board URL. |
+| Q11 | Passive **Review connection** `Action.OpenUrl` + native **Not now** `Action.Submit` | Pass (deterministic) | Not run (pending live M365 capture) | Link click is pure navigation (never grants access or triggers callback denial); **Not now** declines via `connectionIntentService.decline` with zero grant and settles to `Declined: <Service>. No access was granted.`. |
+
+**Remaining scope:**
+- **Live Microsoft 365 tenant gallery:** capture and inspect unanswered,
+  answering/validation-error, and settled Adaptive Cards and task-module dialogs
+  in a real Teams desktop/web tenant conversation (1:1 DM, group chat, and
+  standard channel thread) once tenant app sideloading credentials are attached,
+  then update the experience grade column from `Not run`.
+- **Oversized card boundary (`> 24.5 KB`):** prompts or option sets whose
+  serialized Adaptive Card exceeds `24,576` bytes degrade deterministically to a
+  bounded excerpt, explicit notice, and sanitized **Open in Paperclip**
+  `Action.OpenUrl` without inserting orphaned `chat_actions` tokens.
 
 ## iMessage Photon: December 12, 2026
 

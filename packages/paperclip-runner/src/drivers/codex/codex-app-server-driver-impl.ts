@@ -20,7 +20,7 @@ import type {
   PersistedHarnessTurnTerminal,
 } from "../../contracts/harness-driver.js";
 import { NativeSessionProtocolIntegrityError, isNativeProviderRecoveryDeadlineError, nativeRestartInterruptedTurnId } from "../../contracts/native-session-backend.js";
-import { HarnessReconciliationError, isRunnerResumeStateUnavailable, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_STATE_INCOMPATIBLE, runnerRecoveryFailureClass, withRecoveryCause } from "../../contracts/harness-driver.js";
+import { HarnessReconciliationError, causeChainMatches, isRunnerResumeStateUnavailable, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_STATE_INCOMPATIBLE, runnerRecoveryFailureClass, withRecoveryCause } from "../../contracts/harness-driver.js";
 import {
   CODEX_CODEX_PROTOCOL_VERSION,
   CODEX_SKILLLESS_BASE_INSTRUCTIONS,
@@ -298,6 +298,9 @@ export class CodexAppServerDriver implements HarnessDriver {
         reconciliation: this.#caps.reconciliation,
         usage: this.#caps.usage,
         dynamicTools: this.#caps.dynamicTools,
+        ...(this.#options.driverIdentity?.toolCatalog && {
+          toolCatalog: structuredClone(this.#options.driverIdentity.toolCatalog),
+        }),
         toolRefreshOnResume: this.#caps.resume && this.#caps.dynamicTools && this.#caps.toolRefreshOnResume,
         runtimeRequestResolution: this.#caps.runtimeRequestResolution,
         runtimeRequestHandoff: this.#caps.runtimeRequestResolution,
@@ -631,6 +634,7 @@ export class CodexAppServerDriver implements HarnessDriver {
         return {
           recovered: false,
           reason: "provider resumed with a different tagged session identity",
+          failureClass: PROVIDER_STATE_INCOMPATIBLE,
         };
       }
       const checkpointedActiveTurnId = snapshot.activeTurnId ?? null;
@@ -861,7 +865,7 @@ export class CodexAppServerDriver implements HarnessDriver {
         recoveredActiveTurnId !== null ||
         reconcileUncheckpointedDispositionTurn
       ) {
-        await cancellation.wait(session.reconcile?.() ?? Promise.resolve({}));
+        await cancellation.wait(session.reconcile({ signal: options.signal }));
       }
       return {
         recovered: true,
@@ -882,7 +886,17 @@ export class CodexAppServerDriver implements HarnessDriver {
       const classified = runnerRecoveryFailureClass(error);
       const resumeStateUnavailable = !classified && isRunnerResumeStateUnavailable(error)
         && !persistedSessionInFlight(snapshot);
-      const failureClass = classified ?? (resumeStateUnavailable ? PROVIDER_STATE_INCOMPATIBLE : undefined);
+      const adoptedIdentityMismatch = !classified && causeChainMatches(
+        error,
+        (current) =>
+          current instanceof Error &&
+          /\bnative_adopted_provider_identity_mismatch\b/.test(current.message),
+      );
+      const failureClass =
+        classified ??
+        (resumeStateUnavailable || adoptedIdentityMismatch
+          ? PROVIDER_STATE_INCOMPATIBLE
+          : undefined);
       return withRecoveryCause({
         recovered: false,
         reason: redactCodexDiagnostic(String(error)),

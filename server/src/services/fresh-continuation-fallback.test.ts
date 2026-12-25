@@ -15,7 +15,7 @@ import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./ex
 import { PENDING_CONTINUATION_BOUND_MS } from "./recovery-continuation-pacing.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
 import {
-  FRESH_CONTINUATIONS_PER_HOUR, FRESH_CONTINUATION_SCHEMA, PERSON_OWNED_FAILURE_CODES, continueHeldExecutions, ensureFreshContinuation,
+  FRESH_CONTINUATIONS_PER_HOUR, FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES, FRESH_CONTINUATION_SCHEMA, PERSON_OWNED_FAILURE_CODES, continueHeldExecutions, ensureFreshContinuation,
   rearmLimitReachedFreshContinuationChecks, resetBacklogContinuationPacingForTests,
   continueFreshInTransaction, expediteFreshContinuationChecks, freshContinuationNote, heldExecutionsAwaitingFreshContinuation, runsAwaitingSystemContinuation, nextFreshContinuationCheckAt, recordFreshContinuationCheck, FRESH_CONTINUATION_PENDING_BOUND_MS, FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS,
 } from "./fresh-continuation-fallback.js";
@@ -1744,8 +1744,8 @@ suite("fresh-continuation fallback", () => {
 
   it.each([
     { reason: "storage_pending", retryable: true, error: "Project storage is still being prepared; retry the same workspace shortly" },
-    { reason: "credential_unavailable", retryable: false, error: "Workspace storage provider cannot use the project's Git credential; reconnect it before retrying" },
-  ])("keeps writer_ended isolation for non-binding workspaceProviderFailure ($reason)", async ({ reason, retryable, error }) => {
+    { reason: "context_changed", retryable: true, error: "Workspace storage changed during the operation; retry the same workspace" },
+  ])("keeps writer_ended isolation for non-binding retryable workspaceProviderFailure ($reason)", async ({ reason, retryable, error }) => {
     const f = await unfinishedRun({ runtime: "legacy", errorCode: "setup_failed", error });
     const [workspace] = await db.insert(executionWorkspaces).values({ companyId, sourceIssueId: f.issueId, mode: "isolated",
       strategyType: "git_worktree", name: "Reusable task workspace", providerType: "local_fs", cwd: "/tmp/reusable-workspace" }).returning();
@@ -1756,6 +1756,24 @@ suite("fresh-continuation fallback", () => {
 
     const decided = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
     expect(decided).toMatchObject({ kind: "continued", isolation: "writer_ended", delivery: "recorded" });
+    expect(await issue(f.issueId)).toMatchObject({ executionWorkspaceId: workspace!.id, workspaceBindingRevision: 1 });
+  }, 60_000);
+
+  it("treats non-binding non-retryable workspaceProviderFailure (credential_unavailable) as person_owned even under legacy setup_failed", async () => {
+    const f = await unfinishedRun({
+      runtime: "legacy",
+      errorCode: "setup_failed",
+      error: "Workspace storage provider cannot use the project's Git credential; reconnect it before retrying",
+    });
+    const [workspace] = await db.insert(executionWorkspaces).values({ companyId, sourceIssueId: f.issueId, mode: "isolated",
+      strategyType: "git_worktree", name: "Reusable task workspace", providerType: "local_fs", cwd: "/tmp/reusable-workspace" }).returning();
+    await db.update(issues).set({ executionWorkspaceId: workspace!.id, workspaceBindingRevision: 1 }).where(eq(issues.id, f.issueId));
+    await db.update(heartbeatRuns).set({
+      resultJson: { workspaceProviderFailure: { kind: "provider", reason: "credential_unavailable", retryable: false } },
+    }).where(eq(heartbeatRuns.id, f.runId));
+
+    const decided = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+    expect(decided).toMatchObject({ kind: "person_owned" });
     expect(await issue(f.issueId)).toMatchObject({ executionWorkspaceId: workspace!.id, workspaceBindingRevision: 1 });
   }, 60_000);
 
@@ -1955,14 +1973,19 @@ suite("fresh-continuation fallback", () => {
   }, 60_000);
 
   it.each([
-    { errorCode: "runner_revision_mismatch", retryReason: "runner_revision_wait" },
-    { errorCode: "workspace_runtime_updating", retryReason: "runtime_update_wait" },
-    { errorCode: "storage_unavailable", retryReason: "storage_unavailable_wait" },
-  ])("does not override exhausted $errorCode bounded wait retries with fresh continuation", async ({ errorCode, retryReason }) => {
+    { errorCode: "runner_revision_mismatch", retryReason: "runner_revision_wait", wakeReason: "runner_revision_retry", attempt: 10 },
+    { errorCode: "workspace_runtime_updating", retryReason: "runtime_update_wait", wakeReason: "runtime_update_retry", attempt: 30 },
+    { errorCode: "storage_unavailable", retryReason: "storage_unavailable_wait", wakeReason: "storage_unavailable_retry", attempt: 10 },
+    { errorCode: "workspace_storage_pending", retryReason: "transient_failure", wakeReason: "transient_failure_retry", attempt: 2 },
+    { errorCode: "workspace_storage_incomplete", retryReason: "transient_failure", wakeReason: "transient_failure_retry", attempt: 2 },
+    { errorCode: "workspace_runtime_unavailable", retryReason: "transient_failure", wakeReason: "transient_failure_retry", attempt: 2 },
+  ])("does not override exhausted $errorCode bounded wait retries with fresh continuation", async ({ errorCode, retryReason, wakeReason, attempt }) => {
     const f = await unfinishedRun({
       runtime: "native",
       errorCode,
-      error: "Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying",
+      error: errorCode === "workspace_storage_pending"
+        ? "Project storage is still being prepared; retry the same workspace shortly"
+        : "Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying",
       hold: "settled_blocked",
     });
     const priorRunId = randomUUID();
@@ -1981,14 +2004,29 @@ suite("fresh-continuation fallback", () => {
       finishedAt: new Date(Date.now() - 14 * 60_000),
       createdAt: new Date(Date.now() - 16 * 60_000),
       responsibleUserId: userId,
-      contextSnapshot: { issueId: f.issueId, wakeReason: "runner_revision_retry" },
+      contextSnapshot: { issueId: f.issueId, wakeReason },
       nativePhase: "terminal_failure",
     });
     await db.update(heartbeatRuns).set({
       retryOfRunId: priorRunId,
       scheduledRetryReason: retryReason,
-      scheduledRetryAttempt: 10,
-      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      scheduledRetryAttempt: attempt,
+      contextSnapshot: {
+        issueId: f.issueId,
+        wakeReason,
+        retryReason,
+        executionRetryAccounting: { version: 1, failureRetries: retryReason === "transient_failure" ? attempt : 0, maxTurnContinuations: 0 },
+      },
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        ...(errorCode === "workspace_storage_pending"
+          ? { workspaceProviderFailure: { kind: "provider", reason: "storage_pending", retryable: true } }
+          : errorCode === "workspace_storage_incomplete"
+            ? { workspaceProviderFailure: { kind: "provider", reason: "remote_incomplete", retryable: true } }
+            : errorCode === "workspace_runtime_unavailable"
+              ? { workspaceProviderFailure: { kind: "provider", reason: "runtime_unavailable", retryable: true } }
+              : {}),
+      },
     }).where(eq(heartbeatRuns.id, f.runId));
 
     const now = new Date();
@@ -2362,6 +2400,111 @@ suite("fresh-continuation fallback", () => {
       .toEqual({ kind: "person_owned", reason: "fresh_continuation_limit_reached" });
   }, 60_000);
 
+  // paperclip.staging, PAPERCLIP-BACKEND-13: a plugin environment whose Runner
+  // operation failed the same way on every run (PAP-7791, ~1150 Sentry events;
+  // the 12-22 ACPX profile skew burned 7 runs per task in minutes). A fresh
+  // session cannot fix a failure that repeats identically, so the fallback stops
+  // after FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES instead of the general cap.
+  async function seedPriorContinuationOf(issueId: string, input: { minutesAgo: number; errorCode: string; error: string }) {
+    const now = Date.now();
+    const sourceRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId, invocationSource: "automation", issueId,
+      nativeIssueId: issueId, runtimeMode: "native", status: "failed", errorCode: input.errorCode, error: input.error,
+      createdAt: new Date(now - (input.minutesAgo + 2) * 60_000), startedAt: new Date(now - (input.minutesAgo + 2) * 60_000),
+      finishedAt: new Date(now - input.minutesAgo * 60_000), contextSnapshot: { issueId }, nativePhase: "terminal_failure" });
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "resolved",
+      outcome: "restored", ownerType: "system", cause: "fresh_continuation", fingerprint: `fresh-continuation:${sourceRunId}`,
+      nextAction: "continued", evidence: { runId: sourceRunId, continuationDelivery: "delivered", freshContinuation: {
+        schema: FRESH_CONTINUATION_SCHEMA, sourceRunId, failureCode: input.errorCode,
+        recordedAt: new Date(now - (input.minutesAgo - 1) * 60_000).toISOString() } } });
+  }
+  const pluginFailure = (runId: string) =>
+    `Plugin-provided Runner execution operation unavailable (operation=describe, run ${runId}, attempt 2)`;
+
+  it("stops fresh continuations once the task failed the same way on consecutive runs", async () => {
+    const now = new Date();
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(f.issueId, { minutesAgo: 40, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(f.issueId, { minutesAgo: 20, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    expect(FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES).toBe(3);
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused", now }))
+      .toEqual({ kind: "person_owned", reason: "fresh_continuation_limit_reached" });
+
+    // The task is left blocked for a person, with no automatic recheck.
+    await settleUnrecoverableExecutions(db, now);
+    expect(await issue(f.issueId)).toMatchObject({ status: "blocked" });
+    expect(await successors(f.runId)).toHaveLength(0);
+    expect(await nextFreshContinuationCheckAt(db, now)).toBeNull();
+    expect(await continueHeldExecutions(db, new Date(now.getTime() + 2 * 60 * 60_000))).toMatchObject({ continued: 0 });
+  }, 60_000);
+
+  it("still stops when an automatic continuation between the identical failures was refused before starting work", async () => {
+    // The execution gate cancelled one continuation before it started work.
+    // Its refusal error is not a failure of the task, so it must not reset the
+    // identical-failure count (the successor check skips such runs too).
+    const now = new Date();
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(f.issueId, { minutesAgo: 40, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: f.issueId,
+      nativeIssueId: f.issueId, runtimeMode: "native", status: "cancelled", errorCode: "execution_reconciliation_required",
+      error: "Execution reconciliation required before this run can start", contextSnapshot: { issueId: f.issueId },
+      createdAt: new Date(now.getTime() - 30 * 60_000), startedAt: null, finishedAt: new Date(now.getTime() - 30 * 60_000) });
+    await seedPriorContinuationOf(f.issueId, { minutesAgo: 20, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused", now }))
+      .toEqual({ kind: "person_owned", reason: "fresh_continuation_limit_reached" });
+  }, 60_000);
+
+  it("keeps continuing while consecutive failures differ, or before the identical-failure bound", async () => {
+    const now = new Date();
+    // Fewer identical failures than the bound.
+    const early = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(early.issueId, { minutesAgo: 20, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    expect(await ensureFreshContinuation(db, { companyId, runId: early.runId, trigger: "recovery_refused", now }))
+      .toMatchObject({ kind: "continued" });
+
+    // Same error code, different failure text (independent transient failures).
+    const mixed = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(mixed.issueId, { minutesAgo: 40, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(mixed.issueId, { minutesAgo: 20, errorCode: "native_session_interrupted",
+      error: "runner_ingress_unavailable: PRP command session.open timed out" });
+    expect(await ensureFreshContinuation(db, { companyId, runId: mixed.runId, trigger: "recovery_refused", now }))
+      .toMatchObject({ kind: "continued" });
+
+    // Long failure texts that share their start but differ after 240 characters.
+    const longPrefix = `${"Runner execution failed while preparing the plugin environment. ".repeat(5)}cause: `;
+    const long = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: `${longPrefix}disk full` });
+    await seedPriorContinuationOf(long.issueId, { minutesAgo: 40, errorCode: "native_session_interrupted", error: `${longPrefix}disk full` });
+    await seedPriorContinuationOf(long.issueId, { minutesAgo: 20, errorCode: "native_session_interrupted", error: `${longPrefix}DNS lookup failed` });
+    expect(await ensureFreshContinuation(db, { companyId, runId: long.runId, trigger: "recovery_refused", now }))
+      .toMatchObject({ kind: "continued" });
+
+    // Identical failures before a person's comment no longer count.
+    const reset = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(reset.issueId, { minutesAgo: 40, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(reset.issueId, { minutesAgo: 20, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await db.insert(issueComments).values({ companyId, issueId: reset.issueId, authorType: "user", authorUserId: userId,
+      body: "The plugin environment is fixed now", createdAt: new Date(now.getTime() - 5 * 60_000), updatedAt: new Date(now.getTime() - 5 * 60_000) });
+    expect(await ensureFreshContinuation(db, { companyId, runId: reset.runId, trigger: "recovery_refused", now }))
+      .toMatchObject({ kind: "continued" });
+  }, 60_000);
+
+  it("keeps continuing when a run between the identical failures failed differently", async () => {
+    // Fail X (continued), the fresh run fails Y and its automatic retry fails X
+    // (continued), then X again: the continuation source runs all match, but
+    // consecutive runs of the task did not fail the same way.
+    const now = new Date();
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(f.issueId, { minutesAgo: 40, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: f.issueId,
+      nativeIssueId: f.issueId, runtimeMode: "native", status: "failed", errorCode: "native_session_interrupted",
+      error: "runner_ingress_unavailable: PRP command session.open timed out", contextSnapshot: { issueId: f.issueId },
+      createdAt: new Date(now.getTime() - 34 * 60_000), startedAt: new Date(now.getTime() - 34 * 60_000),
+      finishedAt: new Date(now.getTime() - 33 * 60_000), nativePhase: "terminal_failure" });
+    await seedPriorContinuationOf(f.issueId, { minutesAgo: 20, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused", now }))
+      .toMatchObject({ kind: "continued" });
+  }, 60_000);
+
   it("resets the consecutive fresh-continuation cap after real progress (succeeded run, human comment, or human retry)", async () => {
     const now = new Date();
     const seedEightPrior = async (issueId: string) => {
@@ -2570,5 +2713,94 @@ suite("fresh-continuation fallback", () => {
     ));
     expect(activeLimitHolds).toHaveLength(0);
     expect(failedRun!.id).toBeTruthy();
+  }, 60_000);
+
+  it("settles a non-terminal native finalization without an accepted result when fresh continuation supersedes the run", async () => {
+    const now = new Date();
+    const f = await unfinishedRun({ runtime: "native", errorCode: "adapter_failed" });
+    const expiredLeaseAt = new Date(now.getTime() - 25 * 60_000);
+    const finishedAt = new Date(now.getTime() - 30 * 60_000);
+    await db.update(heartbeatRuns).set({
+      nativePhase: "observed",
+      finishedAt,
+      executionControlDeadlineAt: expiredLeaseAt,
+    }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(nativeRunFinalizations).set({
+      phase: "observed",
+      recoveryState: "resuming_session",
+      leaseOwner: "default:resume:stale",
+      leaseExpiresAt: expiredLeaseAt,
+      controlDeadlineAt: expiredLeaseAt,
+      failureCode: null,
+      failureDetail: null,
+      updatedAt: expiredLeaseAt,
+    }).where(eq(nativeRunFinalizations.runId, f.runId));
+
+    const result = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery", now });
+    expect(result).toMatchObject({ kind: "continued" });
+
+    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId));
+    expect(coordinator).toMatchObject({
+      phase: "terminal_failure",
+      recoveryState: "blocked",
+      leaseOwner: null,
+      leaseExpiresAt: null,
+      nextAttemptAt: null,
+      controlDeadlineAt: null,
+      failureCode: "adapter_failed",
+      failureDetail: expect.objectContaining({ replacementDenied: "fresh_continuation" }),
+    });
+
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect(run).toMatchObject({
+      nativePhase: "terminal_failure",
+      executionControlDeadlineAt: null,
+    });
+  }, 60_000);
+
+  it("does not treat a leftover fresh_continuation-superseded native finalization as active native recovery in assignedWorkSweep", async () => {
+    const now = new Date();
+    const [issue] = await db.insert(issues).values({
+      companyId,
+      title: "Superseded native finalization sweep",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+      updatedAt: new Date(now.getTime() - 20 * 60_000),
+    }).returning();
+    const [failedRun] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId,
+      invocationSource: "automation",
+      issueId: issue!.id,
+      nativeIssueId: issue!.id,
+      runtimeMode: "native",
+      status: "failed",
+      nativePhase: "observed",
+      errorCode: "adapter_failed",
+      createdAt: new Date(now.getTime() - 30 * 60_000),
+      startedAt: new Date(now.getTime() - 30 * 60_000),
+      finishedAt: new Date(now.getTime() - 25 * 60_000),
+      contextSnapshot: { issueId: issue!.id },
+    }).returning();
+    await db.insert(nativeRunFinalizations).values({
+      runId: failedRun!.id,
+      companyId,
+      issueId: issue!.id,
+      phase: "observed",
+      attempt: 1,
+      recoveryState: "resuming_session",
+      leaseOwner: "default:resume:stale",
+      leaseExpiresAt: new Date(now.getTime() - 20 * 60_000),
+      failureDetail: { replacementDenied: "fresh_continuation" },
+    });
+
+    const enqueueWakeup = vi.fn().mockResolvedValue({ id: randomUUID() });
+    const sweep = assignedWorkSweep(db, { enqueueWakeup });
+    const check = await sweep.checkIssue({ companyId, issueId: issue!.id });
+    expect(check).toMatchObject({
+      verdict: { kind: "violation", reason: "retry_offered" },
+      outcome: "repaired",
+    });
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
   }, 60_000);
 });

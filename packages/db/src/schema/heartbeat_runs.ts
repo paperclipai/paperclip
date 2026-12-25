@@ -381,9 +381,23 @@ export const heartbeatRuns = pgTable(
       .on(table.companyId, table.agentId)
       .where(sql`${table.costAccountingPending} = true`)
       .concurrently(),
+    companyLateReceiptPendingIdx: index("heartbeat_runs_company_late_receipt_pending_idx")
+      .on(table.companyId, table.agentId)
+      .where(sql`(${table.usageJson}->>'accountingLateReceiptPending') = 'true'`)
+      .concurrently(),
     companyRetryOfActiveIdx: index("heartbeat_runs_company_retry_of_active_idx")
       .on(table.companyId, table.retryOfRunId)
       .where(sql`${table.status} IN ('scheduled_retry', 'queued') AND ${table.retryOfRunId} IS NOT NULL`)
+      .concurrently(),
+    companyRevisionWaitRetryOfIdx: index("heartbeat_runs_company_revision_wait_retry_of_idx")
+      .on(
+        table.companyId,
+        table.retryOfRunId,
+        table.agentId,
+        table.createdAt.desc().nullsFirst(),
+        table.id.desc().nullsFirst(),
+      )
+      .where(sql`${table.scheduledRetryReason} = 'runner_revision_wait' AND ${table.retryOfRunId} IS NOT NULL`)
       .concurrently(),
     companyLiveRecoveryActionIdx: index("heartbeat_runs_company_live_recovery_action_idx")
       .on(table.companyId, sql`(${table.contextSnapshot} ->> 'recoveryActionId')`)
@@ -413,6 +427,52 @@ export const heartbeatRuns = pgTable(
         table.id,
         table.responsibleUserId,
       )
+      .concurrently(),
+    // Partial indexes for run-secret-redaction lookups so prepareRedactorForIssues
+    // and valuesForIssue only touch runs that actually have registered secrets,
+    // avoiding TOAST detoasts of context_snapshot on normal runs.
+    companyCtxIssueSecretRedactionsIdx: index("heartbeat_runs_company_ctx_issue_secret_redactions_idx")
+      .on(table.companyId, sql`(${table.contextSnapshot} ->> 'issueId')`)
+      .where(
+        sql`CASE WHEN jsonb_typeof(${table.contextSnapshot} -> 'paperclipSecretRedactions') = 'array' THEN jsonb_array_length(${table.contextSnapshot} -> 'paperclipSecretRedactions') > 0 ELSE false END`,
+      )
+      .concurrently(),
+    companyLegacyIssueSecretRedactionsIdx: index("heartbeat_runs_company_legacy_issue_secret_redactions_idx")
+      .on(table.companyId, sql`(${table.contextSnapshot} -> 'paperclipIssue' ->> 'id')`)
+      .where(
+        sql`CASE WHEN jsonb_typeof(${table.contextSnapshot} -> 'paperclipSecretRedactions') = 'array' THEN jsonb_array_length(${table.contextSnapshot} -> 'paperclipSecretRedactions') > 0 ELSE false END`,
+      )
+      .concurrently(),
+    // Unscoped partial index for `scheduled_retry` ownership reconciliation and
+    // native finalization candidate scans (disjoint from queued/running indexes).
+    scheduledRetryIdIdx: index("heartbeat_runs_scheduled_retry_id_idx")
+      .on(table.id)
+      .where(sql`${table.status} = 'scheduled_retry'`)
+      .concurrently(),
+    // Ownership reconciliation: `legacy_interrupted_preparation_hold` settling kind.
+    legacyInterruptedPrepIdx: index("heartbeat_runs_legacy_interrupted_prep_idx")
+      .on(table.id)
+      .where(sql`${table.status} IN ('interrupted', 'failed') AND ${table.runtimeMode} = 'legacy' AND ${table.runtimeModeResolvedAt} IS NULL AND ${table.executionStage} = 'preparing'`)
+      .concurrently(),
+    // Ownership reconciliation: `native_completed_turn_cleanup_hold` settling kind.
+    completedTurnCleanupQuarantinedIdx: index("heartbeat_runs_completed_turn_cleanup_quarantined_idx")
+      .on(table.id, table.companyId)
+      .where(sql`${table.runtimeMode} = 'native' AND ${table.status} = 'failed' AND ${table.errorCode} = 'native_session_cleanup_quarantined'`)
+      .concurrently(),
+    // Ownership invariant I3 (`checkAdmissionIndependence`) keyset scan on runs.
+    admissionRefusalUpdatedIdx: index("heartbeat_runs_admission_refusal_updated_idx")
+      .on(table.updatedAt, table.id)
+      .where(sql`${table.status} IN ('cancelled', 'failed') AND (${table.error} IS NOT NULL OR (${table.resultJson}->>'admissionBlockReason') IS NOT NULL)`)
+      .concurrently(),
+    // Native finalization reconciler candidate scans: recent committed runs and
+    // terminal-status anomalies (disjoint from queued/running/scheduled_retry indexes).
+    nativeFinishedAtIdx: index("heartbeat_runs_native_finished_at_idx")
+      .on(table.finishedAt, table.id)
+      .where(sql`${table.runtimeMode} = 'native' AND ${table.finishedAt} IS NOT NULL`)
+      .concurrently(),
+    nativeNonSettledTerminalIdx: index("heartbeat_runs_native_non_settled_terminal_idx")
+      .on(table.id)
+      .where(sql`${table.runtimeMode} = 'native' AND ${table.status} NOT IN ('queued', 'running', 'scheduled_retry') AND (${table.finishedAt} IS NULL OR ${table.status} NOT IN ('succeeded', 'failed', 'cancelled', 'timed_out'))`)
       .concurrently(),
   }),
 );

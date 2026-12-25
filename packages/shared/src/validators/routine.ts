@@ -64,6 +64,8 @@ export const routineVariableSchema = z.object({
 
 export const createRoutineSchema = z.object({
   projectId: z.string().guid().optional().nullable(),
+  ownerTeamId: z.string().guid().optional().nullable(),
+  visibility: z.enum(["open", "private"]).optional(),
   folderId: z.string().guid().optional().nullable(),
   goalId: z.string().guid().optional().nullable(),
   parentIssueId: z.string().guid().optional().nullable(),

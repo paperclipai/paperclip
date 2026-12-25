@@ -7,6 +7,7 @@ import {
   buildUiContentSecurityPolicy,
   inlineScriptHashes,
   injectUiCspNonceMeta,
+  parseUiCspConnectOrigins,
   parseUiCspExtraSources,
   resolveUiCspMode,
 } from "../ui-content-security-policy.js";
@@ -81,99 +82,14 @@ describe("board UI Content-Security-Policy", () => {
     ]);
   });
 
-  it.each([
-    [
-      "Honeycomb HTTPS on a cloud-managed instance",
-      {
-        ...CLOUD_ENV,
-        PAPERCLIP_BROWSER_TRACES_ENDPOINT: "https://api.honeycomb.io",
-        PAPERCLIP_BROWSER_TRACES_INGEST_KEY: HONEYCOMB_INGEST_KEY,
-      },
-      "https://api.honeycomb.io",
-    ],
-    [
-      "a custom HTTPS OTLP collector",
-      {
-        PAPERCLIP_MANAGED_CONFIG: "{}",
-        PAPERCLIP_BROWSER_TRACES_ENDPOINT: "https://collector.example.com:4318/otlp",
-      },
-      "https://collector.example.com:4318",
-    ],
-    [
-      "a loopback HTTP OTLP collector",
-      {
-        ...CLOUD_ENV,
-        PAPERCLIP_BROWSER_TRACES_ENDPOINT: "http://127.0.0.1:4318",
-      },
-      "http://127.0.0.1:4318",
-    ],
-  ])("admits %s in connect-src on shell responses", async (_label, env, expectedOrigin) => {
-    const response = await request(shellApp(env)).get("/");
+  it("does not automatically widen connect-src from retired PAPERCLIP_BROWSER_TRACES_* env vars", async () => {
+    const response = await request(shellApp({
+      ...CLOUD_ENV,
+      PAPERCLIP_BROWSER_TRACES_ENDPOINT: "https://api.honeycomb.io",
+      PAPERCLIP_BROWSER_TRACES_INGEST_KEY: HONEYCOMB_INGEST_KEY,
+    })).get("/");
     const policy = directives(response.headers["content-security-policy"] as string);
-    expect(policy.get("connect-src")).toEqual([
-      "'self'",
-      "wss:",
-      "https://registry.npmjs.org",
-      expectedOrigin,
-    ]);
-  });
-
-  it.each([
-    [
-      "a self-hosted instance even with endpoint and ingest key set",
-      {
-        PAPERCLIP_BROWSER_TRACES_ENDPOINT: "https://api.honeycomb.io",
-        PAPERCLIP_BROWSER_TRACES_INGEST_KEY: HONEYCOMB_INGEST_KEY,
-      },
-    ],
-    [
-      "sampleRate=0",
-      {
-        ...CLOUD_ENV,
-        PAPERCLIP_BROWSER_TRACES_ENDPOINT: "https://api.honeycomb.io",
-        PAPERCLIP_BROWSER_TRACES_INGEST_KEY: HONEYCOMB_INGEST_KEY,
-        PAPERCLIP_BROWSER_TRACES_SAMPLE_RATE: "0",
-      },
-    ],
-    [
-      "Honeycomb without an ingest key",
-      {
-        ...CLOUD_ENV,
-        PAPERCLIP_BROWSER_TRACES_ENDPOINT: "https://api.honeycomb.io",
-      },
-    ],
-    [
-      "a non-ingest Honeycomb configuration key",
-      {
-        ...CLOUD_ENV,
-        PAPERCLIP_BROWSER_TRACES_ENDPOINT: "https://api.honeycomb.io",
-        PAPERCLIP_BROWSER_TRACES_INGEST_KEY: "51GYc2configkey00000000",
-      },
-    ],
-    [
-      "a non-loopback plain HTTP collector",
-      {
-        ...CLOUD_ENV,
-        PAPERCLIP_BROWSER_TRACES_ENDPOINT: "http://collector.example.com:4318",
-      },
-    ],
-    [
-      "a malformed endpoint URL",
-      {
-        ...CLOUD_ENV,
-        PAPERCLIP_BROWSER_TRACES_ENDPOINT: "not a url",
-      },
-    ],
-  ])("does not widen connect-src or spam warnings for %s", async (_label, env) => {
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      const response = await request(shellApp(env)).get("/");
-      const policy = directives(response.headers["content-security-policy"] as string);
-      expect(policy.get("connect-src")).toEqual(["'self'", "wss:", "https://registry.npmjs.org"]);
-      expect(warnSpy).not.toHaveBeenCalled();
-    } finally {
-      warnSpy.mockRestore();
-    }
+    expect(policy.get("connect-src")).toEqual(["'self'", "wss:", "https://registry.npmjs.org"]);
   });
 
   it("accepts operator sources for known directives only", () => {
@@ -219,5 +135,82 @@ describe("board UI Content-Security-Policy", () => {
     const off = await request(shellApp({ PAPERCLIP_UI_CSP_MODE: "off" })).get("/");
     expect(off.headers["content-security-policy"]).toBeUndefined();
     expect(off.text).toBe(SHELL);
+  });
+
+  it("parses valid http(s) connect-src origins and rejects invalid origins safely", () => {
+    const invalid: string[] = [];
+    const parsed = parseUiCspConnectOrigins(
+      "https://o1.ingest.example.io, http://localhost:4318/ https://o1.ingest.example.io * https: javascript:alert(1) ftp://files.example.com 'unsafe-inline' https://user:secret@o2.ingest.example.io https://api.example.com/v1/traces https://api.example.com?token=secret https://api.example.com#hash https://a.example;script-src not-a-url",
+      (entry) => invalid.push(entry),
+    );
+    expect(parsed).toEqual(["https://o1.ingest.example.io", "http://localhost:4318"]);
+    expect(invalid).toEqual([
+      "*",
+      "https:",
+      "javascript:alert(1)",
+      "ftp://files.example.com",
+      "'unsafe-inline'",
+      "https://user:secret@o2.ingest.example.io",
+      "https://api.example.com/v1/traces",
+      "https://api.example.com?token=secret",
+      "https://api.example.com#hash",
+      "https://a.example;script-src",
+      "not-a-url",
+    ]);
+  });
+
+  it("adds configured PAPERCLIP_UI_CSP_CONNECT_ORIGINS without Sentry DSN parsing and keeps Sentry fallback intact", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const genericOnly = await request(shellApp({
+        PAPERCLIP_UI_CSP_CONNECT_ORIGINS: "https://telemetry.example.com, https://user:secret-key@bad.example.com https://ingest.example.io/",
+      })).get("/");
+      const genericPolicy = directives(genericOnly.headers["content-security-policy"] as string);
+      expect(genericPolicy.get("connect-src")).toEqual([
+        "'self'",
+        "wss:",
+        "https://registry.npmjs.org",
+        "https://telemetry.example.com",
+        "https://ingest.example.io",
+      ]);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("secret-key");
+
+      const combined = await request(shellApp({
+        PAPERCLIP_UI_CSP_CONNECT_ORIGINS: "https://o1.ingest.example.io https://telemetry.example.com",
+        SENTRY_DSN_FRONTEND: "https://public@o1.ingest.example.io/42",
+        PAPERCLIP_UI_CSP_EXTRA_SOURCES: "connect-src https://extra.example.com",
+      })).get("/");
+      const combinedPolicy = directives(combined.headers["content-security-policy"] as string);
+      expect(combinedPolicy.get("connect-src")).toEqual([
+        "'self'",
+        "wss:",
+        "https://registry.npmjs.org",
+        "https://o1.ingest.example.io",
+        "https://telemetry.example.com",
+        "https://extra.example.com",
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("drops invalid connectOrigins passed directly to buildUiContentSecurityPolicy", () => {
+    const policy = directives(buildUiContentSecurityPolicy(SHELL, {
+      nonce: "n",
+      connectOrigins: [
+        "https://valid.example.com",
+        "javascript:alert(1)",
+        "*",
+        "https://user@bad.example.com",
+        "https://path.example.com/extra",
+      ],
+    }));
+    expect(policy.get("connect-src")).toEqual([
+      "'self'",
+      "wss:",
+      "https://registry.npmjs.org",
+      "https://valid.example.com",
+    ]);
   });
 });

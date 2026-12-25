@@ -1,49 +1,27 @@
 diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
-index eadce44c..33175269 100644
+index 8d4553bd..424ec4f5 100644
 --- a/pnpm-lock.yaml
 +++ b/pnpm-lock.yaml
-@@ -39,7 +39,7 @@ overrides:
+@@ -885,6 +885,12 @@ importers:
+         specifier: ^7.0.2
+         version: 7.0.2
  
- patchedDependencies:
-   '@agentclientprotocol/claude-agent-acp@0.73.0':
--    hash: 26k5shcixfgt3mqvkz7z2olknm
-+    hash: ecat3bzliui2ri6vzqslwnv7sq
-     path: patches/@agentclientprotocol__claude-agent-acp@0.73.0.patch
-   '@agentclientprotocol/codex-acp@1.6.2':
-     hash: bvbb42pki4fievxllq5kgmahxa
-@@ -218,7 +218,7 @@ importers:
++  packages/routines-catalog:
++    devDependencies:
++      '@types/node':
++        specifier: ^24.0.0
++        version: 24.13.3
++
+   packages/shared:
      dependencies:
-       '@agentclientprotocol/claude-agent-acp':
-         specifier: ^0.73.0
--        version: 0.73.0(patch_hash=26k5shcixfgt3mqvkz7z2olknm)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
-+        version: 0.73.0(patch_hash=ecat3bzliui2ri6vzqslwnv7sq)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
-       '@anthropic-ai/sdk':
-         specifier: 0.129.0
-         version: 0.129.0(zod@4.6.7)
-@@ -543,7 +543,7 @@ importers:
-     dependencies:
-       '@agentclientprotocol/claude-agent-acp':
-         specifier: 0.73.0
--        version: 0.73.0(patch_hash=26k5shcixfgt3mqvkz7z2olknm)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
-+        version: 0.73.0(patch_hash=ecat3bzliui2ri6vzqslwnv7sq)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
-       '@agentclientprotocol/codex-acp':
-         specifier: 1.6.2
-         version: 1.6.2(patch_hash=bvbb42pki4fievxllq5kgmahxa)
-@@ -936,7 +936,7 @@ importers:
-         version: 0.5.0
-       '@agentclientprotocol/claude-agent-acp':
-         specifier: 0.73.0
--        version: 0.73.0(patch_hash=26k5shcixfgt3mqvkz7z2olknm)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
-+        version: 0.73.0(patch_hash=ecat3bzliui2ri6vzqslwnv7sq)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
-       '@agentclientprotocol/codex-acp':
-         specifier: 1.6.2
-         version: 1.6.2(patch_hash=bvbb42pki4fievxllq5kgmahxa)
-@@ -9670,7 +9670,7 @@ snapshots:
- 
-   '@adobe/css-tools@4.5.0': {}
- 
--  '@agentclientprotocol/claude-agent-acp@0.73.0(patch_hash=26k5shcixfgt3mqvkz7z2olknm)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))':
-+  '@agentclientprotocol/claude-agent-acp@0.73.0(patch_hash=ecat3bzliui2ri6vzqslwnv7sq)(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))':
-     dependencies:
-       '@agentclientprotocol/sdk': 1.4.0(zod@4.6.7)
-       '@anthropic-ai/claude-agent-sdk': 0.3.328(@anthropic-ai/sdk@0.129.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(zod@4.6.7)
+       three:
+@@ -1188,6 +1194,9 @@ importers:
+       '@paperclipai/paperclip-runner':
+         specifier: workspace:*
+         version: link:../packages/paperclip-runner
++      '@paperclipai/routines-catalog':
++        specifier: workspace:*
++        version: link:../packages/routines-catalog
+       '@types/compression':
+         specifier: ^1.8.1
+         version: 1.8.1

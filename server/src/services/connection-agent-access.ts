@@ -15,7 +15,7 @@ export async function grantConnectionAgentTools(db: Db, input: {
   userId: string;
   tools: AccessTools;
   interactionId?: string;
-  context?: { issueId: string; projectId: string | null };
+  context?: { issueId: string; projectId: string | null; heartbeatRunId?: string | null };
 }) {
   const { connection, agentId, userId, tools, interactionId, context } = input;
   const catalog = await db.select().from(toolCatalogEntries).where(and(
@@ -34,6 +34,9 @@ export async function grantConnectionAgentTools(db: Db, input: {
       request: { connectionId: connection.id, catalogEntryId: tool.id, toolName: tool.toolName, arguments: {} },
     });
     if (decision.decision === "deny" && decision.reasonCode !== "deny_default") {
+      if (decision.reasonCode === "deny_connection_not_installed") {
+        throw conflict("This connection is not installed for this agent. Assign a dedicated connection explicitly to this agent before granting tool access.");
+      }
       throw conflict("An existing policy blocks this tool. Review the connection's permissions before granting access.");
     }
   }
@@ -56,7 +59,7 @@ export async function grantConnectionAgentTools(db: Db, input: {
     if (tool.permission === "ask_first") {
       const name = `connection-intent:${agentId}:${tool.catalogEntryId}`;
       await db.insert(toolPolicies).values({ companyId: connection.companyId, name, policyType: "require_approval", priority: 0,
-        selectors: { connectionId: connection.id, catalogEntryId: tool.catalogEntryId },
+        selectors: { agentId, connectionId: connection.id, catalogEntryId: tool.catalogEntryId },
         conditions: { actor: { agentId: agentId } },
         config: { source: "connection_intent", connectionId: connection.id, agentId: agentId },
         createdByUserId: userId,

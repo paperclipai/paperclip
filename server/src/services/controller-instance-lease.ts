@@ -11,7 +11,8 @@ import {
   resolveControllerPeerMetadata,
   type ControllerPeerMetadata,
 } from "./peer-ipc.js";
-import { setControllerLeaseQuiesce, subscribeIdleWorkSettled } from "./task-admission.js";
+import { preparedStatement, supportsPreparedStatements } from "./prepared-statements.js";
+import { idleWorkSnapshot, setControllerLeaseQuiesce, subscribeIdleWorkSettled } from "./task-admission.js";
 
 export const CONTROLLER_LEASE_TTL_MS = 90_000;
 export const CONTROLLER_LEASE_RENEW_MS = 30_000;
@@ -98,8 +99,19 @@ type LeaseState = {
   stampSeq: number;
   /** Wall time of the oldest stamp no renewal has yet seen a held record for. */
   unobservedStampSince: number | null;
+  /** Another tracked unit of work overlapped the last renewal, so its settle invalidates the holding check at once. */
+  sawOtherWorkDuringTick: boolean;
+  /** True while running inside the coordinator worker wrapper (which holds one active tracked token for this run). */
+  coordinatorRunActive: boolean;
+  /** Worker handle registered with the coordinator, compared against settle owner identity to absorb self-settles. */
+  workerHandle: object | null;
+  /** End-of-tick generation recorded when only the coordinator run token remained active. */
+  ownRunEndGeneration: number | null;
+  /** Bounded settle-recheck deadline when a non-self settle fell inside the 5 s rate-limit window. */
+  settleRecheckAt: number | null;
   unsubscribe: () => void;
   wake: () => void;
+  reschedule: () => void;
 };
 
 let state: LeaseState | null = null;
@@ -122,11 +134,13 @@ function holdsStampedWorkSql(bootId: string) {
       or (status = 'pending_cleanup' and metadata->>'pendingCleanupInFlight' = 'true'
         and metadata->'pendingCleanupController'->>'bootId' = ${bootId}))
     or exists (select 1 from sandbox_creation_operations where state = 'pending' and metadata->'creationController'->>'bootId' = ${bootId})
-    or exists (select 1 from workspace_operations where status in ('running', 'pending') and metadata->'finalizeOwner'->>'bootId' = ${bootId})
-    or exists (select 1 from workspace_operations where status = 'running' and metadata->'commandOwner'->>'bootId' = ${bootId})
-    or exists (select 1 from workspace_operations, jsonb_each(case when jsonb_typeof(metadata#>'{saveWork,owners}') = 'object'
-        then metadata#>'{saveWork,owners}' else '{}'::jsonb end) as save_owner(invocation_id, stamp)
-      where status in ('running', 'pending') and phase = 'remote_workspace_snapshot' and save_owner.stamp->>'bootId' = ${bootId})
+    or exists (select 1 from workspace_operations where status in ('running', 'pending') and (
+      metadata->'finalizeOwner'->>'bootId' = ${bootId}
+      or (status = 'running' and metadata->'commandOwner'->>'bootId' = ${bootId})
+      or (phase = 'remote_workspace_snapshot' and exists (
+        select 1 from jsonb_each(case when jsonb_typeof(metadata#>'{saveWork,owners}') = 'object'
+          then metadata#>'{saveWork,owners}' else '{}'::jsonb end) as save_owner(invocation_id, stamp)
+        where save_owner.stamp->>'bootId' = ${bootId}))))
     or exists (select 1 from agents where lifecycle_operation->'leaseHolder'->>'bootId' = ${bootId})
     or exists (select 1 from native_run_finalizations where lease_owner is not null
       and lease_holder->>'token' = lease_owner and lease_holder->>'bootId' = ${bootId})
@@ -224,7 +238,9 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
   const current: LeaseState = {
     onLost: options.onLost ?? exitOnLostLease, now: options.now ?? (() => performance.now()),
     renew: options.renew ?? renewInDatabase(db, options.peerMetadata), lastStampAt: Number.NEGATIVE_INFINITY, failingSince: null,
-    active: false, epoch: null, stopped: false, unsubscribe: () => {}, wake: () => {},
+    active: false, epoch: null, stopped: false,
+    sawOtherWorkDuringTick: false, coordinatorRunActive: false, workerHandle: null, ownRunEndGeneration: null, settleRecheckAt: null,
+    unsubscribe: () => {}, wake: () => {}, reschedule: () => {},
     lastStampWallAt: Number.NEGATIVE_INFINITY, lastTickAt: Number.NEGATIVE_INFINITY, stampSeq: 0,
     unobservedStampSince: null,
   };
@@ -232,11 +248,18 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
   const worker = coordinator.register(DELIVERY_QUEUES.controllerInstanceLease, {
     retryMs: effectiveRetryMs(),
     runDuringDrain: true,
-    run: () => tickControllerInstanceLease(),
+    bypassConcurrencyLimit: true,
+    run: async () => {
+      current.coordinatorRunActive = true;
+      try { await tickControllerInstanceLease(); }
+      finally { current.coordinatorRunActive = false; }
+    },
     hasPending: async () => false,
     nextRunAt: () => nextLeaseDeadline(current),
   });
+  current.workerHandle = worker;
   current.wake = worker.wake;
+  current.reschedule = worker.reschedule;
   const unsubscribeStamp = onControllerStamp(() => {
     const wasActive = current.active;
     current.lastStampAt = current.now();
@@ -249,12 +272,37 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
   });
   // When the server's work settles, check holdings now rather than one renewal later,
   // so an idle server issues no statement after its last work.
-  // The rate limit also absorbs the settle of this worker's own run.
-  const unsubscribeSettle = subscribeIdleWorkSettled(() => {
+  // Absorb our own run's settle, wake immediately when concurrent work settles, and
+  // clamp non-self settles within the rate-limit window to at most effectiveSettleRecheckMinMs().
+  const unsubscribeSettle = subscribeIdleWorkSettled((settlingOwner, settlingGeneration) => {
     // All tracked work finished: any ownership write it made has committed or rolled back,
     // so the holdings query is authoritative from here on.
     current.unobservedStampSince = null;
-    if (current.active && !current.stopped && Date.now() - current.lastTickAt >= effectiveSettleRecheckMinMs()) worker.wake();
+    current.lastStampWallAt = Number.NEGATIVE_INFINITY;
+    const expectedOwnGen = current.ownRunEndGeneration;
+    current.ownRunEndGeneration = null;
+    if (!current.active || current.stopped || current.failingSince !== null) return;
+    if (current.sawOtherWorkDuringTick) {
+      current.sawOtherWorkDuringTick = false;
+      current.settleRecheckAt = null;
+      worker.wake();
+      return;
+    }
+    if (
+      current.workerHandle !== null
+      && settlingOwner === current.workerHandle
+      && expectedOwnGen !== null
+      && settlingGeneration === expectedOwnGen + 1
+    ) {
+      return;
+    }
+    if (Date.now() - current.lastTickAt >= effectiveSettleRecheckMinMs()) {
+      current.settleRecheckAt = null;
+      worker.wake();
+      return;
+    }
+    current.settleRecheckAt = current.lastTickAt + effectiveSettleRecheckMinMs();
+    current.reschedule();
   });
   current.unsubscribe = () => { unsubscribeStamp(); unsubscribeSettle(); };
   return {
@@ -272,13 +320,20 @@ function nextLeaseDeadline(current: LeaseState): number | null {
     const remainingMs = Math.max(0, effectiveControllerLeaseSelfFenceMs() - (current.now() - current.failingSince));
     return Date.now() + Math.min(effectiveRetryMs(), remainingMs);
   }
-  return current.active ? Date.now() + effectiveControllerLeaseRenewMs() : null;
+  if (!current.active) return null;
+  const renewAt = Date.now() + effectiveControllerLeaseRenewMs();
+  return current.settleRecheckAt !== null ? Math.min(renewAt, current.settleRecheckAt) : renewAt;
 }
 
 /** Renew while holding work; quiesce on failure; stop only if the failure outlasts the self-fence window with work held. */
 export async function tickControllerInstanceLease(): Promise<void> {
   const current = state;
   if (!current || current.stopped || (!current.active && current.failingSince === null)) return;
+  const ownActive = current.coordinatorRunActive ? 1 : 0;
+  const startSnapshot = idleWorkSnapshot();
+  current.sawOtherWorkDuringTick = false;
+  current.ownRunEndGeneration = null;
+  current.settleRecheckAt = null;
   const attemptStartedAt = current.now();
   const stampSeqAtStart = current.stampSeq;
   current.lastTickAt = Date.now();
@@ -308,6 +363,18 @@ export async function tickControllerInstanceLease(): Promise<void> {
       current.unobservedStampSince = null;
     }
     if (result === "idle" && stampedDuringAttempt) current.wake();
+    else if (current.active) {
+      const endSnapshot = idleWorkSnapshot();
+      const otherWorkDuringTick = startSnapshot.active > ownActive
+        || endSnapshot.active > ownActive
+        || endSnapshot.generation !== startSnapshot.generation;
+      if (otherWorkDuringTick) {
+        if (endSnapshot.active === 0) current.wake();
+        else current.sawOtherWorkDuringTick = true;
+      } else if (current.coordinatorRunActive && endSnapshot.active === ownActive) {
+        current.ownRunEndGeneration = endSnapshot.generation;
+      }
+    }
     setControllerLeaseQuiesce(false);
     return;
   }
@@ -318,6 +385,11 @@ export async function tickControllerInstanceLease(): Promise<void> {
   if (current.now() - current.failingSince >= effectiveControllerLeaseSelfFenceMs() && (current.active || stampedRecently)) {
     current.stopped = true;
     current.onLost("lease_lost");
+    return;
+  }
+  const endSnapshot = idleWorkSnapshot();
+  if (current.coordinatorRunActive && endSnapshot.active === ownActive && endSnapshot.generation === startSnapshot.generation) {
+    current.ownRunEndGeneration = endSnapshot.generation;
   }
 }
 
@@ -332,6 +404,50 @@ export async function stopControllerInstanceLease(db: Db | null = registeredDb):
     .catch(error => logger.warn({ err: error }, "controller instance stop record failed"));
 }
 
+const MAX_TERMINAL_BOOT_CACHE_ENTRIES = 1024;
+let terminalBootCacheGeneration = 0;
+const terminalBootStatesByDb = new WeakMap<Db, { generation: number; entries: Map<string, "stopped" | "fenced"> }>();
+
+function getCachedTerminalBootState(db: Db, bootId: string): "stopped" | "fenced" | null {
+  const bucket = terminalBootStatesByDb.get(db);
+  if (!bucket || bucket.generation !== terminalBootCacheGeneration) return null;
+  const cached = bucket.entries.get(bootId);
+  if (!cached) return null;
+  // Refresh LRU order
+  bucket.entries.delete(bootId);
+  bucket.entries.set(bootId, cached);
+  return cached;
+}
+
+function recordTerminalBootState(db: Db, bootId: string, terminal: "stopped" | "fenced"): void {
+  let bucket = terminalBootStatesByDb.get(db);
+  if (!bucket || bucket.generation !== terminalBootCacheGeneration) {
+    bucket = { generation: terminalBootCacheGeneration, entries: new Map() };
+    terminalBootStatesByDb.set(db, bucket);
+  }
+  if (bucket.entries.has(bootId)) {
+    bucket.entries.delete(bootId);
+  } else if (bucket.entries.size >= MAX_TERMINAL_BOOT_CACHE_ENTRIES) {
+    const oldestKey = bucket.entries.keys().next().value;
+    if (oldestKey !== undefined) bucket.entries.delete(oldestKey);
+  }
+  bucket.entries.set(bootId, terminal);
+}
+
+const proveControllerInstanceSelectStatement = preparedStatement((db: Db) =>
+  db.select({
+    fenced: sql<boolean>`${controllerInstances.fencedAt} is not null`,
+    stopped: sql<boolean>`${controllerInstances.stoppedAt} is not null`,
+    live: sql<boolean>`${controllerInstances.leaseExpiresAt} > now()`,
+    pastGrace: sql<boolean>`greatest(${controllerInstances.leaseExpiresAt},
+      (${sql.placeholder("touchedAtIso")})::timestamptz + (${sql.placeholder("leaseTtlInterval")})::interval)
+      < now() - (${sql.placeholder("fenceGraceInterval")})::interval`,
+  })
+    .from(controllerInstances)
+    .where(eq(controllerInstances.bootId, sql.placeholder("bootId")))
+    .prepare("controller_instance_prove_select"),
+);
+
 /**
  * The lease state of another boot, for a record it last wrote at `touchedAt`. The boot's last
  * sign of life is the later of its lease expiry and that write plus the TTL (a boot that resumed
@@ -341,19 +457,39 @@ export async function stopControllerInstanceLease(db: Db | null = registeredDb):
  */
 export async function proveControllerInstance(db: Db, bootId: string, touchedAt: Date | null,
   options: { readOnly?: boolean } = {}): Promise<ControllerInstanceState | null> {
+  // Stopped and fenced are monotonic terminal states for a boot id: once
+  // observed, a boot can never become live again, so skip repeat DB round-trips.
+  const cachedTerminal = getCachedTerminalBootState(db, bootId);
+  if (cachedTerminal) return cachedTerminal;
   const leaseTtlMs = effectiveControllerLeaseTtlMs();
   const fenceGraceMs = effectiveControllerLeaseFenceGraceMs();
-  const [row] = await db.select({
-    fenced: sql<boolean>`${controllerInstances.fencedAt} is not null`,
-    stopped: sql<boolean>`${controllerInstances.stoppedAt} is not null`,
-    live: sql<boolean>`${controllerInstances.leaseExpiresAt} > now()`,
-    pastGrace: sql<boolean>`greatest(${controllerInstances.leaseExpiresAt},
-      ${touchedAt?.toISOString() ?? null}::timestamptz + ${`${leaseTtlMs} milliseconds`}::interval)
-      < now() - ${`${fenceGraceMs} milliseconds`}::interval`,
-  }).from(controllerInstances).where(eq(controllerInstances.bootId, bootId));
+  const touchedAtIso = touchedAt?.toISOString() ?? null;
+  const leaseTtlInterval = `${leaseTtlMs} milliseconds`;
+  const fenceGraceInterval = `${fenceGraceMs} milliseconds`;
+  const [row] = supportsPreparedStatements(db)
+    ? await proveControllerInstanceSelectStatement(db).execute({
+        bootId,
+        touchedAtIso,
+        leaseTtlInterval,
+        fenceGraceInterval,
+      })
+    : await db.select({
+        fenced: sql<boolean>`${controllerInstances.fencedAt} is not null`,
+        stopped: sql<boolean>`${controllerInstances.stoppedAt} is not null`,
+        live: sql<boolean>`${controllerInstances.leaseExpiresAt} > now()`,
+        pastGrace: sql<boolean>`greatest(${controllerInstances.leaseExpiresAt},
+          ${touchedAtIso}::timestamptz + ${leaseTtlInterval}::interval)
+          < now() - ${fenceGraceInterval}::interval`,
+      }).from(controllerInstances).where(eq(controllerInstances.bootId, bootId));
   if (!row) return null;
-  if (row.stopped) return "stopped";
-  if (row.fenced) return "fenced";
+  if (row.stopped) {
+    recordTerminalBootState(db, bootId, "stopped");
+    return "stopped";
+  }
+  if (row.fenced) {
+    recordTerminalBootState(db, bootId, "fenced");
+    return "fenced";
+  }
   if (row.live) return "live";
   if (!touchedAt) return "expired";
   if (!row.pastGrace) return "grace";
@@ -369,10 +505,17 @@ export async function proveControllerInstance(db: Db, bootId: string, touchedAt:
         < now() - ${`${fenceGraceMs} milliseconds`}::interval`,
       sql`${controllerInstances.epoch} < ${epoch}`))
     .returning({ bootId: controllerInstances.bootId });
-  if (fenced) return "fenced";
+  if (fenced) {
+    recordTerminalBootState(db, bootId, "fenced");
+    return "fenced";
+  }
   const [after] = await db.select({ fenced: sql<boolean>`${controllerInstances.fencedAt} is not null` })
     .from(controllerInstances).where(eq(controllerInstances.bootId, bootId));
-  return after?.fenced ? "fenced" : "expired";
+  if (after?.fenced) {
+    recordTerminalBootState(db, bootId, "fenced");
+    return "fenced";
+  }
+  return "expired";
 }
 
 /** This boot's epoch, creating its row on first need (one statement). Null when the lease is off or unreachable. */
@@ -399,5 +542,6 @@ export function resetControllerInstanceLeaseForTests(): void {
   state?.unsubscribe();
   state = null;
   registeredDb = null;
+  terminalBootCacheGeneration += 1;
   setControllerLeaseQuiesce(false);
 }

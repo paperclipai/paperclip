@@ -113,7 +113,14 @@ describe("Capability semantic catalog and authorization", () => {
   it("publishes a stable narrow catalog without credentials or control-plane-owned tools", () => {
     const names = CAPABILITY_SEMANTIC_TOOL_CATALOG.map((tool) => tool.operationId);
     expect(new Set(names).size).toBe(names.length);
-    expect(names).toHaveLength(77);
+    expect(names).toHaveLength(80);
+    expect(names).toEqual(
+      expect.arrayContaining([
+        "search_routine_templates",
+        "get_routine_template",
+        "recommend_routine_template",
+      ]),
+    );
     expect(names).toEqual(
       expect.arrayContaining([
         "upsert_requirement",
@@ -509,5 +516,44 @@ describe("Capability semantic catalog and authorization", () => {
         { schema: "finding", version: 1, data: { severity: "low", title: "Dispatch finding" } },
       ],
     });
+  });
+
+  it("always exposes and validates request_human_input interactionKind=decision_view", async () => {
+    const adapter = await running();
+    const enabledDispatcher = new CapabilitySemanticDispatcher(adapter);
+    const enabledTool = enabledDispatcher.listTools(OPEN.identity.runId).find((tool) => tool.name === "request_human_input")!;
+    const enabledEnum = (enabledTool.inputSchema.properties?.interactionKind as { enum?: string[] } | undefined)?.enum ?? [];
+    expect(enabledEnum).toContain("decision_view");
+    expect(enabledTool.description).toContain("decision_view");
+
+    const missingHtml = await enabledDispatcher.dispatch({
+      runId: OPEN.identity.runId,
+      callId: "dv-missing-html",
+      operationId: "request_human_input",
+      input: {
+        idempotencyKey: "dv-missing-html",
+        interactionKind: "decision_view",
+        title: "Review replies",
+        prompt: "Review drafted customer replies",
+        continuationPolicy: "wake_assignee",
+        payload: {},
+      },
+    });
+    expect(missingHtml).toMatchObject({ ok: false, denial: { code: "input_invalid" } });
+
+    const allowed = await enabledDispatcher.dispatch({
+      runId: OPEN.identity.runId,
+      callId: "dv-allowed",
+      operationId: "request_human_input",
+      input: {
+        idempotencyKey: "dv-allowed",
+        interactionKind: "decision_view",
+        title: "Review replies",
+        prompt: "Review drafted customer replies",
+        continuationPolicy: "wake_assignee",
+        payload: { html: "<div>Replies</div>", submitLabel: "Approve all" },
+      },
+    });
+    expect(allowed).toMatchObject({ ok: true, result: { disposition: "applied" } });
   });
 });

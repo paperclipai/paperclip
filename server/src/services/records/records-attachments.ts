@@ -370,6 +370,8 @@ export async function attachUploadedAssetToRecord(params: {
   const newlySatisfiedIds: string[] = [];
   const res = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
+    const prelim = await findRecordWithDatabaseByIdOrThrow(tx, companyId, recordId);
+    await assertDatabasePermission(tx, prelim.databaseRow, actor, "update");
     const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
       tx,
       companyId,
@@ -377,7 +379,6 @@ export async function attachUploadedAssetToRecord(params: {
       { forUpdate: true },
     );
     const permissionRows = await loadDatabasePermissionRows(tx, companyId, databaseRow.id);
-    await assertDatabasePermission(tx, databaseRow, actor, "update", permissionRows);
 
     const activeColumns = await loadActiveColumnsForDatabase(
       tx,
@@ -692,6 +693,8 @@ export async function removeAttachmentFromRecord(params: {
   const newlySatisfiedIds: string[] = [];
   const res = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
+    const prelim = await findRecordWithDatabaseByIdOrThrow(tx, companyId, recordId);
+    await assertDatabasePermission(tx, prelim.databaseRow, actor, "update");
     const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
       tx,
       companyId,
@@ -699,7 +702,6 @@ export async function removeAttachmentFromRecord(params: {
       { forUpdate: true },
     );
     const permissionRows = await loadDatabasePermissionRows(tx, companyId, databaseRow.id);
-    await assertDatabasePermission(tx, databaseRow, actor, "update", permissionRows);
 
     const activeColumns = await loadActiveColumnsForDatabase(
       tx,

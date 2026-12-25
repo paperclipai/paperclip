@@ -113,6 +113,8 @@ export function PluginManager() {
   const pluginsQuery = useQuery({
     queryKey: queryKeys.plugins.all,
     queryFn: () => pluginsApi.list(),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const { data: plugins, isLoading } = pluginsQuery;
   const pluginsView = useQueryView(pluginsQuery);
@@ -120,6 +122,8 @@ export function PluginManager() {
   const bundledQuery = useQuery({
     queryKey: queryKeys.plugins.examples,
     queryFn: () => pluginsApi.listBundled(),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const bundledView = useQueryView(bundledQuery);
   usePageContentReady(
@@ -195,7 +199,11 @@ export function PluginManager() {
     [installedPlugins]
   );
 
-  if (isLoading || pluginsView.kind === "reconnecting") {
+  if (
+    isLoading ||
+    pluginsView.kind === "reconnecting" ||
+    (pluginsView.kind !== "error" && (bundledQuery.isLoading || bundledView.kind === "reconnecting"))
+  ) {
     return <div className="p-4 text-sm text-muted-foreground">Loading plugins...</div>;
   }
   if (pluginsView.kind === "error") {

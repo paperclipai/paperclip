@@ -71,16 +71,19 @@
 // `instrumentation.ts`.
 
 import os from "node:os";
-import type { HeartbeatRunStatus } from "@paperclipai/shared";
 import { AdapterStopTimeoutError } from "./services/adapter-stop-timeout.js";
-import { CloudPortfolioError } from "./services/cloud-portfolio-error.js";
 import { SecretSensitiveRequestError } from "./middleware/secret-sensitive-request-error.js";
 import { storageFailureDiagnosticsFor } from "./storage/failure-diagnostics.js";
 import { oauthProviderFailureDiagnosticsFor } from "./services/tool-access/oauth/provider-failure-diagnostics.js";
 import { directoryMergeLockTimeoutDiagnosticsFor } from "@paperclipai/adapter-utils/directory-merge-lock-diagnostics";
-import type { RunFailureDiagnostics } from "./services/run-failure-diagnostics.js";
 import { readBuildCommit } from "./build-commit.js";
 import { checkExactPeerVersions } from "./peer-version-check.js";
+import {
+  getRegisteredServerErrorReporter,
+  guardExternalReporterResult,
+  type ServerRunFailureEvent,
+  type ServerTaskInterruptionFailureEvent,
+} from "./error-reporter.js";
 import { resolveSentryDsns } from "./sentry-dsn.js";
 import { readRunFailureReportingMode } from "./sentry-run-failure-policy.js";
 import { addSentryRunLinks, type SentryRunReference } from "./sentry-links.js";
@@ -88,7 +91,10 @@ import { addDynamicImportProvenance, type ProvenanceHint } from "./sentry-dynami
 import { redactSensitiveText } from "./redaction.js";
 import { redactCredentialQueryParameters, stripSecretBearingUrlParts } from "./credential-names.js";
 
-const { backend: dsn, legacyFallbackUsed } = resolveSentryDsns();
+const externalReporterAtLoad = getRegisteredServerErrorReporter();
+const { backend: dsn, legacyFallbackUsed } = externalReporterAtLoad
+  ? { backend: null, legacyFallbackUsed: false }
+  : resolveSentryDsns();
 
 if (legacyFallbackUsed) {
   // eslint-disable-next-line no-console
@@ -123,7 +129,14 @@ let shutdownPromise: Promise<void> | null = null;
  * until ready — but `index.ts` awaits it at startup so the first real error
  * has a live client.
  */
-export const sentryReady: Promise<void> = dsn ? bootstrapSentry(dsn) : Promise.resolve();
+export const sentryReady: Promise<void> = externalReporterAtLoad
+  ? Promise.resolve(externalReporterAtLoad.ready).catch((err) => {
+      // eslint-disable-next-line no-console
+      console.warn("[paperclip] External error reporter ready promise rejected; continuing.", err);
+    })
+  : dsn
+    ? bootstrapSentry(dsn)
+    : Promise.resolve();
 
 /**
  * Report an error to Sentry. A no-op before the gate opens, when the gate
@@ -131,6 +144,17 @@ export const sentryReady: Promise<void> = dsn ? bootstrapSentry(dsn) : Promise.r
  * failed. Never throws — observability must not change control flow.
  */
 export function captureException(error: unknown, reference?: SentryRunReference): void {
+  const external = getRegisteredServerErrorReporter();
+  if (external) {
+    try {
+      const result: unknown = external.captureException(error, reference);
+      guardExternalReporterResult(result, "captureException");
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error("[paperclip] External error reporter captureException failed", err);
+    }
+    return;
+  }
   if (!sentryHandle) return;
   try {
     const tags = reference ? {
@@ -148,14 +172,6 @@ export function captureException(error: unknown, reference?: SentryRunReference)
       sentryHandle.captureException(exception, {
         tags: { ...tags, error_code: "adapter_stop_unconfirmed" },
         contexts: { adapter_stop: { ...error.diagnostics } },
-        fingerprint: ["{{ default }}"],
-      });
-    } else if (error instanceof CloudPortfolioError) {
-      const exception = new Error(error.message);
-      exception.stack = error.stack;
-      sentryHandle.captureException(exception, {
-        tags: { ...tags, error_code: "cloud_portfolio_failure" },
-        contexts: { cloud_portfolio: { ...CloudPortfolioError.diagnosticsFor(error) } },
         fingerprint: ["{{ default }}"],
       });
     } else if (error instanceof SecretSensitiveRequestError) {
@@ -223,29 +239,7 @@ export type RunFailureStatus = "failed" | "timed_out" | "cancelled";
  * The diagnostic values `captureRunFailure` sends with a terminal-failure
  * event. `errorCode` is `null` when the run holds no error code.
  */
-export interface RunFailureEvent {
-  taskId: string | null;
-  companyId?: string;
-  agentId?: string;
-  /** The `heartbeat_runs` row id. */
-  runId: string;
-  /** The redacted error message. */
-  errorMessage: string;
-  /** The run's error code, or `null` when the run holds none. */
-  errorCode: string | null;
-  /** The agent's adapter type, or `"unknown"` when the agent row is absent. */
-  agentAdapter: string;
-  /** The run status that triggered this report. */
-  runStatus: HeartbeatRunStatus;
-  failureSource?: "task_interruption";
-  /** A task-state event's observed run error code. It is a tag, not a fingerprint part. */
-  runErrorCode?: string | null;
-  /** Bounded, redacted diagnostics selected by the run failure reporter. */
-  diagnostics?: RunFailureDiagnostics;
-  /** Recorded process exit evidence, when available. Validated before capture. */
-  exitCode?: number | null;
-  signal?: string | null;
-}
+export type RunFailureEvent = ServerRunFailureEvent;
 
 function normalizeRunExitCode(value: unknown): number | null {
   // Match the persisted PostgreSQL integer. Do not coerce adapter-supplied text.
@@ -273,6 +267,20 @@ function normalizeRunSignal(value: unknown): string | null {
  *
  */
 export function captureRunFailure(event: RunFailureEvent): boolean {
+  if (readRunFailureReportingMode() === "off") return false;
+  const external = getRegisteredServerErrorReporter();
+  if (external) {
+    if (!external.captureRunFailure) return false;
+    try {
+      const result: unknown = external.captureRunFailure(event);
+      if (guardExternalReporterResult(result, "captureRunFailure")) return false;
+      return Boolean(result);
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error("[paperclip] External error reporter captureRunFailure failed", err);
+      return false;
+    }
+  }
   return captureRunFailureEvent(event) !== null;
 }
 
@@ -285,8 +293,13 @@ function captureRunFailureEvent(event: RunFailureEvent): string | null {
     // A withScope mutation can then persist into unrelated later captures.
     // Pass these fields on this event only; do not mutate the ambient scope.
     const diagnostics = event.diagnostics;
+    // An error that opts in with `groupsUncodedCause` names the failure when the
+    // deepest cause has no code at all; that cause stays in the exception chain.
+    const deepestException = diagnostics?.exceptions.at(-1);
+    const coveringCode = deepestException && deepestException.code === undefined
+      ? diagnostics?.exceptions.findLast(entry => entry.groupsUncodedCause)?.code : undefined;
     const rootCodeCandidate = diagnostics?.execution.originalFailureCode ??
-      diagnostics?.exceptions.at(-1)?.code;
+      deepestException?.code ?? coveringCode;
     const rootErrorCode = typeof rootCodeCandidate === "string" && /^[a-zA-Z][a-zA-Z0-9_]{1,99}$/.test(rootCodeCandidate)
       ? rootCodeCandidate : undefined;
     const runErrorCode = typeof event.runErrorCode === "string" && /^[a-zA-Z][a-zA-Z0-9_]{1,99}$/.test(event.runErrorCode)
@@ -404,10 +417,17 @@ const pendingTaskInterruptionEvents = new Map<string, string>();
 
 function forgetPendingTaskInterruption(key: string) {
   const pending = pendingTaskInterruptions.get(key);
-  if (pending && pendingTaskInterruptionEvents.get(pending.eventId) === key) {
+  if (pending && pending.eventId && pendingTaskInterruptionEvents.get(pending.eventId) === key) {
     pendingTaskInterruptionEvents.delete(pending.eventId);
   }
   pendingTaskInterruptions.delete(key);
+}
+
+function recordReportedTaskInterruption(key: string) {
+  reportedTaskInterruptions.add(key);
+  if (reportedTaskInterruptions.size > MAX_REPORTED_TASK_INTERRUPTIONS) {
+    reportedTaskInterruptions.delete(reportedTaskInterruptions.values().next().value!);
+  }
 }
 
 function confirmTaskInterruptionDelivery(eventId: string | undefined, statusCode: number | undefined) {
@@ -415,20 +435,45 @@ function confirmTaskInterruptionDelivery(eventId: string | undefined, statusCode
   const key = pendingTaskInterruptionEvents.get(eventId);
   if (!key) return;
   forgetPendingTaskInterruption(key);
-  reportedTaskInterruptions.add(key);
-  if (reportedTaskInterruptions.size > MAX_REPORTED_TASK_INTERRUPTIONS) {
-    reportedTaskInterruptions.delete(reportedTaskInterruptions.values().next().value!);
-  }
+  recordReportedTaskInterruption(key);
 }
 
-export function captureTaskInterruptionFailure(event: Pick<RunFailureEvent,
-  "companyId" | "agentId" | "taskId" | "runId" | "runStatus" | "agentAdapter" | "runErrorCode"> & { intentId: string | null }): void {
+export function captureTaskInterruptionFailure(event: ServerTaskInterruptionFailureEvent): void {
+  if (readRunFailureReportingMode() === "off") return;
   const key = JSON.stringify([event.companyId, event.taskId, event.runId, event.intentId]);
   if (reportedTaskInterruptions.has(key)) return;
   const now = Date.now();
   if ((pendingTaskInterruptions.get(key)?.retryAt ?? 0) > now) return;
   for (const [pendingKey, pending] of pendingTaskInterruptions) {
     if (pending.retryAt <= now) forgetPendingTaskInterruption(pendingKey);
+  }
+  const external = getRegisteredServerErrorReporter();
+  if (external) {
+    if (!external.captureTaskInterruptionFailure) return;
+    let eventId: string | null = null;
+    try {
+      const result: unknown = external.captureTaskInterruptionFailure(event);
+      if (
+        !guardExternalReporterResult(result, "captureTaskInterruptionFailure") &&
+        typeof result === "string" &&
+        result.length > 0
+      ) {
+        eventId = result;
+      }
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error("[paperclip] External error reporter captureTaskInterruptionFailure failed", err);
+    }
+    if (eventId) {
+      forgetPendingTaskInterruption(key);
+      recordReportedTaskInterruption(key);
+    } else {
+      pendingTaskInterruptions.set(key, { eventId: "", retryAt: now + TASK_INTERRUPTION_DELIVERY_RETRY_MS });
+      if (pendingTaskInterruptions.size > MAX_REPORTED_TASK_INTERRUPTIONS) {
+        forgetPendingTaskInterruption(pendingTaskInterruptions.keys().next().value!);
+      }
+    }
+    return;
   }
   const eventId = captureRunFailureEvent({
     companyId: event.companyId,
@@ -458,6 +503,15 @@ export function captureTaskInterruptionFailure(event: Pick<RunFailureEvent,
 export function shutdownSentry(): Promise<void> {
   shutdownPromise ??= (async () => {
     await sentryReady;
+    const external = getRegisteredServerErrorReporter();
+    if (external?.flush) {
+      try {
+        await external.flush(5_000);
+      } catch (err) {
+        // eslint-disable-next-line no-console
+        console.error("[paperclip] External error reporter flush failed", err);
+      }
+    }
     if (!sentryHandle) return;
     try {
       // Awaiting matters: the client flushes buffered events to Sentry
@@ -606,6 +660,19 @@ async function bootstrapSentry(dsn: string): Promise<void> {
     // installed unless the operator actually opts in.
     // @ts-ignore optional peer dep
     const Sentry = await import("@sentry/node");
+
+    const runningClient = Sentry.getClient?.();
+    if (runningClient?.getTransport?.() && runningClient.getOptions?.().enabled !== false) {
+      // eslint-disable-next-line no-console
+      console.warn(
+        "[paperclip] The backend Sentry DSN is set, but a Sentry client is " +
+          "already running in this process. The server does not start a " +
+          "second client. To receive the server's own error reports, the " +
+          "loader that started the client must register a reporter on " +
+          'Symbol.for("paperclip.serverErrorReporter").',
+      );
+      return;
+    }
 
     Sentry.init(buildSentryInitOptions(dsn, Sentry));
 

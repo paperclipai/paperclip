@@ -143,7 +143,8 @@ export type CapabilityThreadInteractionPayload =
       rejectLabel: string;
     }
   | { kind: "suggest_tasks"; tasks: CapabilityThreadProposedTask[]; acceptLabel: string }
-  | { kind: "item_verdicts"; items: CapabilityThreadVerdictItem[]; submitLabel: string };
+  | { kind: "item_verdicts"; items: CapabilityThreadVerdictItem[]; submitLabel: string }
+  | { kind: "decision_view"; submitLabel: string };
 
 export interface CapabilityThreadInteractionCard {
   interactionId: string;

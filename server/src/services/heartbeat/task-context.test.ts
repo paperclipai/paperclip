@@ -10,6 +10,7 @@ import * as continuationSummaryModule from "../issue-continuation-summary.js";
 import * as taskPlanContextModule from "../task-plan-context.js";
 import { prepareHeartbeatTaskContext } from "./task-context.js";
 import { ConfigurationIncompleteFailure } from "./run-preparation.js";
+import { REDACTED_EVENT_VALUE } from "../../redaction.js";
 
 function makeIssueContext(overrides: Record<string, unknown> = {}) {
   const id = (overrides.id as string | undefined) ?? randomUUID();
@@ -64,6 +65,8 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
     const issueContext = makeIssueContext({
       conversationAgentId: agentId,
       parentId: null,
+      originKind: "manual",
+      title: "Chat redaction sk-live-secret-token-1234",
     });
 
     let enteredCount = 0;
@@ -137,10 +140,12 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
       const context: Record<string, unknown> = {
         issueId: issueContext.id,
         commentId,
+        source: "issue.comment",
+        conversationMode: true,
       };
       await prepareHeartbeatTaskContext({} as Db, {
         run: { id: runId },
-        agent: { id: agentId, companyId, adapterType: "paperclip_runner" },
+        agent: { id: agentId, companyId, adapterType: "paperclip_runner", adapterConfig: { provider: "grok_bot" } },
         task: {
           issueRef: issueContext as never,
           issueContext: issueContext as never,
@@ -160,6 +165,8 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
       expect(enteredCount).toBe(3);
       expect(getAncestors).not.toHaveBeenCalled();
       expect(String(context.paperclipTaskMarkdown ?? "")).not.toContain("sk-live-secret-token-1234");
+      expect(context.paperclipGrokChatOfferMarkdown).toContain(`Chat redaction ${REDACTED_EVENT_VALUE}`);
+      expect(context.paperclipGrokChatOfferMarkdown).not.toContain("sk-live-secret-token-1234");
       expect(String((context.paperclipWakeComment as { body?: string } | undefined)?.body ?? "")).not.toContain(
         "sk-live-secret-token-1234",
       );

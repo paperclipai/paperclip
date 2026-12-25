@@ -422,9 +422,9 @@ The shared Plan story additionally retains draft and revised task screenshots pr
 retained only after tenant setup; authentication pages are excluded. Browser state, login codes, raw
 errors, credentials, request headers, and auth screenshots are excluded. All
 Cloud evidence is private; the public history publisher rejects these bundles.
-After the product region appears, element capture has up to five seconds per
-attempt within the campaign deadline. On a capture timeout, the browser checks
-the product region again and retries once if time remains. If capture still
+After the product region appears, the first capture has up to five seconds.
+On timeout, the browser checks the product region again and retries once for
+up to 15 seconds. Both attempts respect the campaign deadline. If capture still
 times out, the journey reports `product_screenshot_timeout`.
 The private provider uses conditional S3 identity/stack leases and intent/receipt
 ownership manifests. An expired lease permits cleanup recovery, not reuse.
@@ -520,15 +520,14 @@ The task-history read returns to the routine page's History field; the separate
 output attribution, duplicate-run and pause-window checks remain independent.
 
 A credential-free control renders the production form, entity pickers and
-routine page in Chromium. It resolves React from the UI workspace, as required
+routine page and lazy Markdown editor in Chromium. It verifies that fenced instructions survive the save unchanged. It resolves React from the UI workspace, as required
 by an isolated pnpm install. It checks exact owner/project selection, refusal of a
 missing agent or project, and one Resume/Pause mutation for the owned trigger. Its unrelated
 editor/display boundaries are stubbed: AgentAvatar, Identity initials, style
-joining, router Link, MarkdownBody, RunButton, TaskSummaryList, MarkdownEditor,
+joining, router Link, MarkdownBody, RunButton, TaskSummaryList,
 RoutineVariablesEditor, EnvironmentVariablesEditor, and ScheduleEditor (including
 its schedule-description formatter). The stub map is next to the browser fixture.
-The real Markdown serialization, task-history content and schedule-expression
-editor are outside this control's scope. It is not full-stack or QA qualification:
+This control excludes task history and the schedule expression editor. Run the full journey for QA qualification.
 
 ```sh
 node --import ./cli/node_modules/tsx/dist/loader.mjs tests/runner-e2e/product-journeys/routine-schedule-ui.browser.mjs
@@ -642,6 +641,8 @@ The shared Skill Studio edit story reports a closed `skill_studio_<step>_failed`
 code when a browser or saved-file read step fails. The code identifies opening
 the card, reading its preview, opening Studio, loading or editing the file,
 saving, saved-content verification, reload, returning to the task, or reopening
-the card. Raw browser errors, URLs and skill contents are excluded. Both classic
+the card, clicking it, loading the preview, or reading the exact saved marker.
+The return checks share up to 30 seconds within the journey deadline.
+Raw browser errors, URLs and skill contents are excluded. Both classic
 and Cloud callers use this helper. These codes locate a failed step; they do
 not establish a product cause or change the failed grade.

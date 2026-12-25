@@ -88,6 +88,22 @@ describe("semantic action catalog", () => {
     }
   });
 
+  it("shows a labeled task creation example that both native tool contracts accept", () => {
+    const ajv = new Ajv2020({ allErrors: true, allowUnionTypes: true, strict: true });
+    const example: Record<string, unknown> = createTaskAction.examples.call.input;
+    expect(example.kvLabels).toEqual([expect.objectContaining({
+      key: expect.any(String),
+      value: expect.any(String),
+    })]);
+    for (const schema of [createTaskAction.live.descriptor.inputSchema, paperclipSemanticAction("create_task")!.inputSchema]) {
+      expect(schema.properties?.kvLabels?.description).toContain(JSON.stringify(example.kvLabels));
+      const validate = ajv.compile(schema);
+      expect(validate(example), JSON.stringify(validate.errors)).toBe(true);
+      expect(validate({ ...example, kvLabels: { stage: "verify" } })).toBe(false);
+      expect(validate({ title: "Unlabeled task", idempotencyKey: "unlabeled-task" })).toBe(true);
+    }
+  });
+
   it("accepts project handoff receipts and preserves ordinary child task receipts", () => {
     const ajv = new Ajv2020({ allErrors: true, allowUnionTypes: true, strict: true });
     const validate = ajv.compile(createTaskAction.live.descriptor.outputSchema);
@@ -108,7 +124,10 @@ describe("semantic action catalog", () => {
       (action) => action.operationId,
     );
 
-    expect(operationIds).toHaveLength(65);
+    expect(operationIds).toHaveLength(68);
+    expect(operationIds).toContain("search_routine_templates");
+    expect(operationIds).toContain("get_routine_template");
+    expect(operationIds).toContain("recommend_routine_template");
     expect(operationIds).toContain("set_task_monitor");
     expect(operationIds).toContain("send_chat_message");
     expect(new Set(operationIds).size).toBe(operationIds.length);

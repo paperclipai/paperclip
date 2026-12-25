@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { Loader2, Plus } from "lucide-react";
 import {
-  MarkdownEditor,
+  LazyMarkdownEditor,
   type MarkdownEditorRef,
   type MentionOption,
-} from "@/components/MarkdownEditor";
+} from "@/components/LazyMarkdownEditor";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
@@ -53,14 +53,38 @@ export function TaskChatRichInput({
   const editorRef = useRef<MarkdownEditorRef>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const uploadCountRef = useRef(0);
+  const latestValueRef = useRef(value);
+  latestValueRef.current = value;
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  // Defer mounting MarkdownEditor for untouched empty fields without autoFocus.
+  // Non-empty saved drafts mount eagerly so rich markdown renders and clicks
+  // land at the exact caret position instead of jumping to rootEnd.
+  const shouldLazyMount = !autoFocus && value.length === 0;
+  const [editorMounted, setEditorMounted] = useState(() => !shouldLazyMount);
+  const [focusOnMount, setFocusOnMount] = useState(false);
 
   useEffect(() => {
-    if (!autoFocus) return;
-    const frame = requestAnimationFrame(() => editorRef.current?.focus());
+    if (!shouldLazyMount && !editorMounted) {
+      setEditorMounted(true);
+    }
+  }, [editorMounted, shouldLazyMount]);
+
+  useEffect(() => {
+    if (!editorMounted) return;
+    if (!autoFocus && !focusOnMount) return;
+    const frame = requestAnimationFrame(() => {
+      editorRef.current?.focus();
+      setFocusOnMount(false);
+    });
     return () => cancelAnimationFrame(frame);
-  }, [autoFocus]);
+  }, [autoFocus, editorMounted, focusOnMount]);
+
+  function activateEditor() {
+    if (disabled) return;
+    setFocusOnMount(true);
+    setEditorMounted(true);
+  }
 
   function updateUploading(next: boolean) {
     setUploading(next);
@@ -92,10 +116,44 @@ export function TaskChatRichInput({
     try {
       const url = await uploadImage(file);
       const alt = (file.name || "image").replace(/[[\]]/g, "\\$&");
-      editorRef.current?.insertMarkdown(`\n\n![${alt}](${url})\n\n`);
+      const markdown = `\n\n![${alt}](${url})\n\n`;
+      if (editorRef.current) {
+        editorRef.current.insertMarkdown(markdown);
+      } else {
+        const nextValue = `${latestValueRef.current}${markdown}`;
+        latestValueRef.current = nextValue;
+        onChange(nextValue);
+        setFocusOnMount(true);
+        setEditorMounted(true);
+      }
     } catch {
       // uploadImage owns the visible error state.
     }
+  }
+
+  function handlePlaceholderDragOver(event: React.DragEvent<HTMLTextAreaElement>) {
+    if (!imageUploadHandler || disabled) return;
+    const items = event.dataTransfer?.items;
+    const hasImage = items
+      ? Array.from(items).some((item) => item.kind === "file" && item.type.startsWith("image/"))
+      : Array.from(event.dataTransfer?.files ?? []).some((file) => file.type.startsWith("image/"));
+    if (hasImage) {
+      event.preventDefault();
+    }
+  }
+
+  function handlePlaceholderDrop(event: React.DragEvent<HTMLTextAreaElement>) {
+    if (!imageUploadHandler || disabled) return;
+    const imageFiles = Array.from(event.dataTransfer?.files ?? []).filter((file) =>
+      file.type.startsWith("image/"),
+    );
+    if (imageFiles.length === 0) return;
+    event.preventDefault();
+    void (async () => {
+      for (const file of imageFiles) {
+        await chooseImage(file);
+      }
+    })();
   }
 
   if (plainText) {
@@ -109,6 +167,7 @@ export function TaskChatRichInput({
         }
       }} />;
   }
+  const contentHeightClass = questionAnswer ? "min-h-(--sz-48px)" : "min-h-(--sz-72px)";
   return (
     <div
       className={cn(
@@ -119,23 +178,56 @@ export function TaskChatRichInput({
       aria-labelledby={ariaLabelledBy}
       data-testid={testId}
       data-question-answer={questionAnswer || undefined}
+      onClick={(event) => {
+        if (editorMounted || disabled) return;
+        const target = event.target;
+        if (target instanceof Element && target.closest("button, input")) return;
+        activateEditor();
+      }}
     >
-      <MarkdownEditor
-        ref={editorRef}
-        value={value}
-        onChange={onChange}
-        placeholder={placeholder}
-        imagePreviewHandler={imagePreviewHandler}
-        imageUploadHandler={imageUploadHandler ? uploadImage : undefined}
-        mentions={mentions}
-        readOnly={disabled}
-        onSubmit={onSubmit}
-        bordered={false}
-        contentClassName={cn(
-          "max-h-(--sz-28dvh) overflow-y-auto px-0 py-0 text-sm scrollbar-auto-hide",
-          questionAnswer ? "min-h-(--sz-48px)" : "min-h-(--sz-72px)",
-        )}
-      />
+      {editorMounted ? (
+        <LazyMarkdownEditor
+          ref={editorRef}
+          value={value}
+          onChange={onChange}
+          placeholder={placeholder}
+          imagePreviewHandler={imagePreviewHandler}
+          imageUploadHandler={imageUploadHandler ? uploadImage : undefined}
+          mentions={mentions}
+          readOnly={disabled}
+          onSubmit={onSubmit}
+          bordered={false}
+          contentClassName={cn(
+            "max-h-(--sz-28dvh) overflow-y-auto px-0 py-0 text-sm scrollbar-auto-hide",
+            contentHeightClass,
+          )}
+        />
+      ) : (
+        <textarea
+          aria-labelledby={ariaLabelledBy}
+          value={value}
+          disabled={disabled}
+          placeholder={placeholder}
+          rows={2}
+          className={cn(
+            "block w-full resize-none border-0 bg-transparent px-0 py-0 text-sm text-foreground placeholder:text-muted-foreground outline-none max-h-(--sz-28dvh) overflow-y-auto scrollbar-auto-hide disabled:cursor-not-allowed disabled:opacity-50",
+            contentHeightClass,
+          )}
+          onFocus={() => activateEditor()}
+          onChange={(event) => {
+            onChange(event.target.value);
+            activateEditor();
+          }}
+          onDragOver={handlePlaceholderDragOver}
+          onDrop={handlePlaceholderDrop}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              onSubmit?.();
+            }
+          }}
+        />
+      )}
       {imageUploadHandler && (questionAnswer || showImageAttachControls) ? (
         <div className={cn("flex", questionAnswer ? "mt-2" : "mt-1")}>
           <input

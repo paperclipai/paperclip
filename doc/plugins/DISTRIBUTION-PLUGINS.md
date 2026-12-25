@@ -181,11 +181,15 @@ new activation guard.
 ## Persistent application UI
 
 The `appShellOverlay` slot requires `ui.action.register`. It receives the usual
-`PluginWidgetProps` context. It mounts once in both application shells and
-survives route navigation. It is disposed when the account or selected company
-changes, during onboarding, and on sign-out. It is not mounted on login pages.
-Local-trusted mode has no login requirement: its sessionless board may mount
-overlays, but transitions to or from an account still dispose the prior state.
+`PluginWidgetProps` context. By default (`mountScope: "shell"`), it mounts once
+in both application shells, survives route navigation, and is disposed when the
+account or selected company changes, during onboarding, and on sign-out. Slots
+that declare `mountScope: "session"` (for headless runtimes such as analytics or
+observability) mount once at the signed-in app root, stay mounted across
+onboarding and company switches, and are disposed only on account change or
+sign-out. Neither scope is mounted on login pages. Local-trusted mode has no
+login requirement: its sessionless board may mount overlays, but transitions to
+or from an account still dispose the prior state.
 
 The host positions contributions above the mobile navigation and stacks them
 at the bottom right. Each plugin owns its launcher, panel, keyboard handling,
@@ -202,3 +206,27 @@ The service worker's offline cache accepts only same-origin, hashed build assets
 under `/assets/`. It does not store or replay application HTML, extension routes
 or API data. This policy remains in effect after worker restarts and does not read
 the arbitrary-response caches created by older workers.
+
+## Optional span catalog
+
+An image operator can review and ship this field under `paperclipPlugin`
+in the plugin's package.json before computing the bundle digest.
+
+```json
+"spanCatalog": { "names": ["cache.read"], "operations": ["lookup"] }
+```
+
+For the distribution key `widget`, a worker sends `plugin.ext.cache.read`
+and the host exports `plugin.ext.widget.cache.read`. The worker can also
+set `plugin.operation` to `lookup` on an existing span. Both lists are
+required and may be empty. Each accepts up to 32 distinct entries of up
+to 64 ASCII characters. Use lowercase letters, digits and hyphens in each
+dot-separated segment. Start each segment with a letter. The unique
+distribution key must be one such segment of at most 64 characters.
+
+Use fixed terms only. Exclude identifiers, secrets and customer data.
+Only the matching plugin and version can use the verified declaration.
+Invalid or missing declarations leave the existing filters in place.
+Unknown names still become `sandbox.daytona.other`. The host drops
+unknown operations. Custom names confer no linked timing privileges.
+Remove the field and rebuild the image to withdraw the declaration.

@@ -75,9 +75,7 @@ const FIXED = [
   "server/src/services/sandbox-cache-reclaim.ts",
   "server/src/services/server-git.ts",
   "server/src/services/skill-source-git-snapshot.ts",
-  "server/src/services/smoke-lab.ts",
   "server/src/services/systemd-notify.ts",
-  "server/src/services/workspace-compaction.ts",
   "server/src/services/workspace-instance-cleanup.ts",
   "server/src/version.ts",
 ];

@@ -710,7 +710,7 @@ function compileValidators(
   const schemaCacheKeys = new Map<string, string>();
   const requiredSet = new Set(required);
   for (const tool of [...offered, ...required]) {
-    const admission = admitToolInputSchema(tool.inputSchema, { omitSchema: true });
+    const admission = admitToolInputSchema(tool.inputSchema, { omitSchema: true, lazyCompile: true });
     if (admission.ok) {
       if (!RESERVED_TOOL_NAMES.has(tool.name)) {
         tool.inputSchema = admission.schema;

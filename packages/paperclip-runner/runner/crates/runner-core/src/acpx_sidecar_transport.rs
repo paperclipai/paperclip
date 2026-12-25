@@ -360,6 +360,7 @@ impl AcpxSidecarTransport {
                 "AWS_DEFAULT_REGION",
                 "AWS_EC2_METADATA_DISABLED",
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+                "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT",
                 "ANTHROPIC_MODEL",
                 "ANTHROPIC_DEFAULT_OPUS_MODEL",
                 "ANTHROPIC_DEFAULT_SONNET_MODEL",
@@ -1028,6 +1029,10 @@ impl AcpxSidecarTransport {
                 Some(error)
             }
         }
+    }
+
+    pub(crate) fn is_usable(&mut self) -> bool {
+        !self.poisoned && self.exited_error("session check").is_none()
     }
 
     fn closed_error(&mut self, stage: &str) -> LocalRunnerError {
