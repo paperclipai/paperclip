@@ -11,6 +11,7 @@ import {
   issues,
 } from "@paperclipai/db";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
+import { sql } from "drizzle-orm";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -187,6 +188,90 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
       body: saved.document.body,
       latestRevisionId: saved.document.latestRevisionId,
     });
+  });
+
+  async function waitForLockWaiter() {
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      const rows = await db.execute<{ waiting: number }>(sql`
+        select count(*)::int as waiting from pg_stat_activity
+        where datname = current_database() and wait_event_type = 'Lock'`);
+      if (Number(rows[0]?.waiting ?? 0) > 0) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error("second writer never waited for the first writer's lock");
+  }
+
+  /**
+   * Starts an agent document update whose transaction holds the issue row lock
+   * until `release()` is called, so a second writer can read the same revision
+   * head and then wait behind it — the interleaving behind PAPERCLIP-BACKEND-CZ.
+   */
+  async function startHeldAgentUpdate(input: { issueId: string; agentId: string; baseRevisionId: string; body: string }) {
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let markLocked!: () => void;
+    const locked = new Promise<void>((resolve) => { markLocked = resolve; });
+    const write = svc.upsertIssueDocument({
+      issueId: input.issueId, key: "plan", title: "Plan", format: "markdown", body: input.body,
+      baseRevisionId: input.baseRevisionId, createdByAgentId: input.agentId,
+      beforeLockedWrite: async (tx) => {
+        await tx.execute(sql`select id from issues where id = ${input.issueId} for update`);
+        markLocked();
+        await released;
+      },
+    });
+    await locked;
+    return { write, release };
+  }
+
+  async function createAgent(companyId: string) {
+    const agentId = randomUUID();
+    await db.insert(agents).values({ id: agentId, companyId, name: "Concurrent writer", role: "engineer", adapterType: "process" });
+    return agentId;
+  }
+
+  it("returns a 409 instead of a duplicate revision when two writers update from the same base revision", async () => {
+    const { issueId, companyId } = await createIssueWithDocuments();
+    const agentId = await createAgent(companyId);
+    const base = (await svc.getIssueDocumentByKey(issueId, "plan"))!;
+
+    const first = await startHeldAgentUpdate({ issueId, agentId, baseRevisionId: base.latestRevisionId!, body: "# First writer" });
+    const second = svc.upsertIssueDocument({
+      issueId, key: "plan", title: "Plan", format: "markdown", body: "# Second writer",
+      baseRevisionId: base.latestRevisionId, createdByAgentId: agentId,
+    });
+    await waitForLockWaiter();
+    first.release();
+
+    const [firstResult, secondResult] = await Promise.allSettled([first.write, second]);
+    expect(firstResult).toMatchObject({ status: "fulfilled", value: { document: { latestRevisionNumber: 2 } } });
+    expect(secondResult).toMatchObject({
+      status: "rejected",
+      reason: { status: 409, message: "Document was updated by someone else" },
+    });
+    expect(await svc.getIssueDocumentByKey(issueId, "plan")).toMatchObject({ body: "# First writer", latestRevisionNumber: 2 });
+    expect((await svc.listIssueDocumentRevisions(issueId, "plan")).map((revision) => revision.revisionNumber)).toEqual([2, 1]);
+  });
+
+  it("numbers a restore after a concurrent update instead of colliding with its revision", async () => {
+    const { issueId, companyId } = await createIssueWithDocuments();
+    const agentId = await createAgent(companyId);
+    const original = (await svc.getIssueDocumentByKey(issueId, "plan"))!;
+    const second = await svc.upsertIssueDocument({
+      issueId, key: "plan", title: "Plan", format: "markdown", body: "# Second plan", baseRevisionId: original.latestRevisionId,
+    });
+
+    const update = await startHeldAgentUpdate({
+      issueId, agentId, baseRevisionId: second.document.latestRevisionId!, body: "# Third plan",
+    });
+    const restore = svc.restoreIssueDocumentRevision({ issueId, key: "plan", revisionId: original.latestRevisionId!, createdByAgentId: agentId });
+    await waitForLockWaiter();
+    update.release();
+
+    const [updateResult, restoreResult] = await Promise.allSettled([update.write, restore]);
+    expect(updateResult).toMatchObject({ status: "fulfilled", value: { document: { latestRevisionNumber: 3 } } });
+    expect(restoreResult).toMatchObject({ status: "fulfilled", value: { document: { body: "# Plan", latestRevisionNumber: 4 } } });
+    expect(await svc.getIssueDocumentByKey(issueId, "plan")).toMatchObject({ body: "# Plan", latestRevisionNumber: 4 });
   });
 
   it("returns the saved document from update and restore exactly as a fresh read returns it", async () => {
