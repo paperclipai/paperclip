@@ -88,6 +88,26 @@ export type {
   TrialInferenceOnAgentsMigratedParams,
   TrialInferenceAckResult,
 } from "./trial-inference.js";
+import type {
+  InspectionAuthorityAuditContext,
+  InspectionAuthorizeReadParams,
+  InspectionAuthorizeReadResult,
+  InspectionLivenessTarget,
+  InspectionAuthorizeLivenessParams,
+  InspectionAuthorizeLivenessResult,
+  InspectionFormatResponseParams,
+  InspectionFormatResponseResult,
+} from "./inspection-authority.js";
+export type {
+  InspectionAuthorityAuditContext,
+  InspectionAuthorizeReadParams,
+  InspectionAuthorizeReadResult,
+  InspectionLivenessTarget,
+  InspectionAuthorizeLivenessParams,
+  InspectionAuthorizeLivenessResult,
+  InspectionFormatResponseParams,
+  InspectionFormatResponseResult,
+} from "./inspection-authority.js";
 /**
  * JSON-RPC 2.0 message types and protocol helpers for the host ↔ worker IPC
  * channel.
@@ -1941,6 +1961,21 @@ export interface HostToWorkerMethods {
     params: TrialInferenceOnAgentsMigratedParams,
     result: TrialInferenceAckResult,
   ];
+  /** Authorize an incoming read-only inspection query via an operator-trusted `inspection.authority.provide` plugin. Sensitive: never log. */
+  authorizeInspectionRead: [
+    params: InspectionAuthorizeReadParams,
+    result: InspectionAuthorizeReadResult,
+  ];
+  /** Authorize an incoming run-liveness query via an operator-trusted `inspection.authority.provide` plugin. Sensitive: never log. */
+  authorizeInspectionLiveness: [
+    params: InspectionAuthorizeLivenessParams,
+    result: InspectionAuthorizeLivenessResult,
+  ];
+  /** Optionally format an already-redacted, bounded read-only inspection response via an operator-trusted `inspection.authority.provide` plugin. */
+  formatInspectionResponse: [
+    params: InspectionFormatResponseParams,
+    result: InspectionFormatResponseResult | null,
+  ];
   /** Evaluate a team management or access-grant policy hook via a `teams.policy.provide` plugin. */
   "teams.policy.evaluate": [
     params: Record<string, unknown>,
@@ -2030,6 +2065,9 @@ const optionalWorkerMethods = [
   "resolveTrialInferenceCredentials",
   "markTrialInferenceExhausted",
   "notifyTrialAgentsMigrated",
+  "authorizeInspectionRead",
+  "authorizeInspectionLiveness",
+  "formatInspectionResponse",
   "teams.policy.evaluate",
 ] as const;
 
