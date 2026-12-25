@@ -16,6 +16,8 @@ import {
   getPaperclipScriptWorkerPoolStats,
   parseAuthenticatedScriptFrame,
   releasePaperclipScriptWorker,
+  runPaperclipScriptSchema,
+  scriptDefinitionWithTools,
   shutdownPaperclipScriptWorkers,
 } from "./run-paperclip-script.js";
 
@@ -141,6 +143,19 @@ describe("run_paperclip_script sandbox runtime", () => {
     } finally {
       server.close();
     }
+  }, SANDBOX_TEST_TIMEOUT_MS);
+
+  it("runs the advertised list example with object args", async () => {
+    const { description, inputSchema } = scriptDefinitionWithTools(baseTools());
+    expect(inputSchema.properties.args.type).toBe("object");
+    expect(runPaperclipScriptSchema.safeParse({ code: "return args", args: ["a"] }).success).toBe(false);
+    expect(runPaperclipScriptSchema.safeParse({ code: "return 1" }).success).toBe(true);
+
+    const example = description.match(/`({[^`]*"args"[^`]*})`/)?.[1];
+    expect(example).toBeDefined();
+    const input = runPaperclipScriptSchema.parse(JSON.parse(example!));
+    const envelope = await executePaperclipScript({ tools: [], input, dispatchToolCall: vi.fn() });
+    expect(envelope.result).toEqual(["a", "b"]);
   }, SANDBOX_TEST_TIMEOUT_MS);
 
   it("runs the advertised JSON example with structured, text and missing fields", async () => {
