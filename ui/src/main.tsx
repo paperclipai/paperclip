@@ -33,7 +33,7 @@ import { getOrCreatePaperclipReactRoot } from "./lib/react-root";
 import { startServiceWorkerUpdates } from "./lib/service-worker-updates";
 import { connectivity } from "./lib/connectivity";
 import { bindConnectivity, createAppQueryClient } from "./lib/query-client";
-import { reportQueryException } from "./lib/browser-error-reporter";
+import { reportQueryException, startBrowserPageDiagnostics } from "./lib/browser-error-reporter";
 import { startPersistedQueryCache } from "./lib/persisted-query-cache";
 import { startBrowserDataOwnerGuard } from "./lib/account-browser-data";
 import { adoptHardLoadChatBootstrap } from "./lib/issue-chat-bootstrap";
@@ -62,6 +62,8 @@ startPerfMeasureReaper();
 startChunkLoadRecovery();
 
 startTranslationDomGuard();
+
+startBrowserPageDiagnostics();
 
 // The global mutation error toast is raised from the MutationCache, outside
 // React; the bridge below hands it the ToastProvider's pushToast.

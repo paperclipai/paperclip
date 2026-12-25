@@ -7,6 +7,7 @@
 import {
   buildBrowserErrorContext,
   buildQueryErrorContext,
+  startPageDiagnostics,
   type BrowserErrorDetails,
 } from "./browser-error-context";
 
@@ -48,6 +49,20 @@ export function dispatchBrowserErrorEvent(error: unknown, context?: BrowserError
     return event.defaultPrevented;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Start vendor-neutral page lifecycle diagnostics (visibility, freeze/resume,
+ * pagehide/pageshow) independently of any error-monitoring plugin so boundary
+ * reports retain transition history. Safe no-op outside a browser; never throws.
+ */
+export function startBrowserPageDiagnostics(): void {
+  if (typeof window === "undefined" || typeof document === "undefined") return;
+  try {
+    startPageDiagnostics();
+  } catch {
+    // Diagnostics must never break app startup.
   }
 }
 

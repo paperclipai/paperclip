@@ -103,6 +103,7 @@ import { controllerInstanceLeaseEnabled, registerControllerInstanceDb, registerC
 import { registerPeerEndpoint, resolveControllerInternalUrl } from "./services/peer-ipc.js";
 import { registerPeerRunControlHandler } from "./services/heartbeat/run-control.js";
 import {
+  serverErrorReporterReady,
   waitForServerErrorReporterReady,
   shutdownServerErrorReporter,
   reportServerError,
@@ -427,9 +428,13 @@ async function startServerWithDatabaseTeardown(
 
   // Tracing must be active (or have failed and logged) before the first DB
   // connection or the HTTP server exists — see instrumentation.ts.
+  // `serverErrorReporterReady` already attached a rejection handler at module
+  // load time so an early preload failure cannot crash startup while tracing
+  // is still initializing.
   await instrumentationReady;
   // External error monitoring (when registered via preload) must be ready
   // before the first request can fail — see error-reporter.ts.
+  await serverErrorReporterReady;
   await waitForServerErrorReporterReady();
   const startupConfig = isCloudManagedInstance() ? loadCloudBootstrapConfig() : loadConfig();
   initializeCloudBootstrapDiagnostics();

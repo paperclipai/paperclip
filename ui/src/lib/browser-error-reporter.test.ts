@@ -7,10 +7,13 @@ import {
   reportBrowserError,
   reportBrowserException,
   reportQueryException,
+  startBrowserPageDiagnostics,
   type BrowserErrorEventDetail,
 } from "./browser-error-reporter";
+import { __resetPageDiagnostics } from "./browser-error-context";
 
 afterEach(() => {
+  __resetPageDiagnostics();
   vi.restoreAllMocks();
 });
 
@@ -120,6 +123,31 @@ describe("sanitized browser error reporters", () => {
       reportBrowserException(error);
 
       expect(received).toEqual([{ error }]);
+    } finally {
+      window.removeEventListener(BROWSER_ERROR_EVENT, listener);
+    }
+  });
+
+  it("includes recorded page lifecycle transition history after startBrowserPageDiagnostics()", () => {
+    startBrowserPageDiagnostics();
+    const received: BrowserErrorEventDetail[] = [];
+    const listener = (event: Event) => {
+      received.push((event as CustomEvent<BrowserErrorEventDetail>).detail);
+    };
+    window.addEventListener(BROWSER_ERROR_EVENT, listener);
+    try {
+      document.dispatchEvent(new Event("freeze"));
+      window.dispatchEvent(new Event("pagehide"));
+
+      const error = new Error("boundary crash after pagehide");
+      reportBrowserException(error, { boundary: "route" });
+
+      expect(received).toHaveLength(1);
+      expect(received[0]?.context?.contexts?.page_lifecycle).toMatchObject({
+        pagehide_seen: true,
+        last_transition: "pagehide",
+        since_transition: expect.any(String),
+      });
     } finally {
       window.removeEventListener(BROWSER_ERROR_EVENT, listener);
     }

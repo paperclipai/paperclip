@@ -321,4 +321,49 @@ describe("external server error reporter delegation", () => {
     reportTaskInterruptionFailure({ ...event, intentId: "intent-2" });
     expect(captureTaskInterruptionFailure).toHaveBeenCalledTimes(3);
   });
+
+  it("observes a preloaded reporter's ready rejection at module load time while tracing startup is held", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      let rejectReady!: (err: Error) => void;
+      const ready = new Promise<void>((_resolve, reject) => {
+        rejectReady = reject;
+      });
+      (globalThis as Record<symbol, unknown>)[Symbol.for("paperclip.serverErrorReporter")] = {
+        ready,
+        captureException: vi.fn(),
+      } satisfies ServerErrorReporter;
+
+      // Simulate `server/src/index.ts` importing `error-reporter.ts` while
+      // `instrumentationReady` is still pending before `waitForServerErrorReporterReady()` is awaited.
+      vi.resetModules();
+      const fresh = await import("../error-reporter.js");
+
+      let resolveTracing!: () => void;
+      const heldTracingStartup = new Promise<void>((resolve) => {
+        resolveTracing = resolve;
+      });
+
+      // Reject preload readiness while tracing startup is still held across a macrotask.
+      rejectReady(new Error("preload ready failed during OTel init"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(unhandled).toEqual([]);
+      expect(warn).toHaveBeenCalledTimes(1);
+
+      // Once tracing finishes, awaiting both ready guards resolves without re-warning or throwing.
+      resolveTracing();
+      await heldTracingStartup;
+      await expect(fresh.serverErrorReporterReady).resolves.toBeUndefined();
+      await expect(fresh.waitForServerErrorReporterReady()).resolves.toBeUndefined();
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });

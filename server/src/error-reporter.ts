@@ -91,11 +91,25 @@ const reportedTaskInterruptions = new Set<string>();
 const pendingTaskInterruptions = new Map<string, number>();
 
 let shutdownPromise: Promise<void> | null = null;
+let observedReady: { ready: Promise<void>; settled: Promise<void> } | null = null;
 
 function resetInternalReporterState(): void {
   shutdownPromise = null;
+  observedReady = null;
   reportedTaskInterruptions.clear();
   pendingTaskInterruptions.clear();
+}
+
+function observeReporterReady(reporter: ServerErrorReporter | null): Promise<void> {
+  const ready = reporter?.ready;
+  if (!ready) return Promise.resolve();
+  if (observedReady?.ready === ready) return observedReady.settled;
+  const settled = Promise.resolve(ready).catch((err) => {
+    // eslint-disable-next-line no-console
+    console.warn("[paperclip] External error reporter ready promise rejected; continuing.", err);
+  });
+  observedReady = { ready, settled };
+  return settled;
 }
 
 export function readRunFailureReportingMode(env: NodeJS.ProcessEnv = process.env): RunFailureReportingMode {
@@ -110,6 +124,7 @@ export function registerServerErrorReporter(reporter: ServerErrorReporter | null
     return;
   }
   globalRegistry[SERVER_ERROR_REPORTER_SYMBOL] = reporter;
+  void observeReporterReady(reporter);
 }
 
 export function getRegisteredServerErrorReporter(): ServerErrorReporter | null {
@@ -146,18 +161,21 @@ export function guardExternalReporterResult(result: unknown, operation: string):
 }
 
 /**
+ * Observe any preload-registered reporter's `ready` promise at module load
+ * time so a rejection that occurs while other startup work (such as OTel
+ * tracing bootstrap) is still pending never surfaces as an unhandled
+ * rejection.
+ */
+export const serverErrorReporterReady: Promise<void> = observeReporterReady(
+  getRegisteredServerErrorReporter(),
+);
+
+/**
  * Await the registered external error reporter's `ready` promise, if present.
  * Never rejects — startup continues if an external reporter fails to initialize.
  */
-export async function waitForServerErrorReporterReady(): Promise<void> {
-  const external = getRegisteredServerErrorReporter();
-  if (!external?.ready) return;
-  try {
-    await external.ready;
-  } catch (err) {
-    // eslint-disable-next-line no-console
-    console.warn("[paperclip] External error reporter ready promise rejected; continuing.", err);
-  }
+export function waitForServerErrorReporterReady(): Promise<void> {
+  return observeReporterReady(getRegisteredServerErrorReporter());
 }
 
 /**
