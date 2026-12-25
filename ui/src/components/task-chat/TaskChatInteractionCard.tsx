@@ -3,6 +3,7 @@ import { onboardingWelcomeQuestionPayload, type IssueDocument } from "@paperclip
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
 import { RoutineSuggestionCard } from "@/components/RoutineSuggestionCard";
+import { ConnectedRoutineTemplateOfferCard } from "@/components/routines/ConnectedRoutineTemplateOfferCard";
 import { BarProposalCard } from "@/components/responsibilities/BarProposalCard";
 import { AutomationProposalCard } from "@/components/responsibilities/AutomationProposalCard";
 import { DashboardChangesCard } from "@/components/responsibilities/DashboardChangesCard";
@@ -68,6 +69,16 @@ export function TaskChatInteractionCard({
   // it never takes over the composer.
   if (interaction.kind === "suggest_routine") {
     return presentation === "timeline" ? <RoutineSuggestionCard interaction={interaction} /> : null;
+  }
+  if (interaction.kind === "recommend_routine_template") {
+    return presentation === "timeline" ? (
+      <ConnectedRoutineTemplateOfferCard
+        interaction={interaction}
+        onAcceptRoutineTemplateOffer={cardProps.onAcceptRoutineTemplateOffer}
+        onDeclineRoutineTemplateOffer={cardProps.onDeclineRoutineTemplateOffer}
+        onUndoDeclineRoutineTemplateOffer={cardProps.onUndoDeclineRoutineTemplateOffer}
+      />
+    ) : null;
   }
   // So does a proposed bar: it sits in the conversation where it was made.
   if (interaction.kind === "propose_responsibility_bar") {

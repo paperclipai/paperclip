@@ -25,15 +25,16 @@ vi.mock("../telemetry.js", () => ({
               .slice(0, 16),
         }
       : null,
-  trackCloudPostHogEvent: (
+  emitServerTelemetryPluginEvent: (
     event: string,
     properties?: Record<string, unknown>,
     context?: { userId?: string | null; companyId?: string | null },
   ) => {
     if (shouldThrow.value) {
-      throw new Error("simulated PostHog failure");
+      throw new Error("simulated telemetry failure");
     }
     cloudEvents.push({ event, properties, context });
+    return Promise.resolve("accepted" as const);
   },
 }));
 

@@ -181,7 +181,7 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   expect(JSON.stringify(humanInput!.inputSchema)).not.toContain('"allOf"');
   expect(JSON.stringify(finish!.inputSchema)).not.toContain('"if"');
 
-  // Full live capability catalog (all 77 tools including request_human_input's full questionSet) must also stay under budget.
+  // Full live capability catalog (all 80 tools including request_human_input's full questionSet) must also stay under budget.
   const { CAPABILITY_SEMANTIC_TOOL_CATALOG } = await import("../semantic-tools/catalog.js");
   const liveBridge = await startRunnerToolBridge({
     preserveToolNames: true,
@@ -197,7 +197,7 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   bridges.push(liveBridge);
   const liveListed = (await rpc(liveBridge, { id: 1, method: "tools/list" })).result.tools!;
   const liveTotalBytes = liveListed.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool), "utf8"), 0);
-  expect(liveTotalBytes).toBeLessThan(36_500);
+  expect(liveTotalBytes).toBeLessThan(38_500);
   const liveHumanInput = liveListed.find(tool => tool.name === "request_human_input")!;
   expect(Buffer.byteLength(JSON.stringify(liveHumanInput), "utf8")).toBeLessThan(2_500);
   expect(((liveHumanInput.inputSchema.properties as Record<string, { properties?: Record<string, unknown> }>).payload?.properties)).not.toHaveProperty("questions");

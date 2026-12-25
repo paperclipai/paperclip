@@ -225,14 +225,14 @@ describe("GET /health", () => {
     const first = await request(app).get("/health");
     expect(first.status).toBe(200);
     expect(first.body.hiddenSettings).toContain("instance.plugins");
-    expect(first.body.hiddenSettings).toContain("instance.experimental.enableMemoryConnectors");
+    expect(first.body.hiddenSettings).toContain("instance.experimental.enablePaperclipNotebook");
     expect(first.body.hiddenSettings).not.toContain("instance.experimental.enableEnvironments");
     expect(first.body.hiddenSettings.some((key: string) => key.includes("*") || key.startsWith("!"))).toBe(false);
 
-    env.PAPERCLIP_HIDDEN_SETTINGS = "instance.experimental.*,!instance.experimental.enableMemoryConnectors";
+    env.PAPERCLIP_HIDDEN_SETTINGS = "instance.experimental.*,!instance.experimental.enablePaperclipNotebook";
     const second = await request(app).get("/health");
     expect(second.body.hiddenSettings).toContain("instance.experimental.enableEnvironments");
-    expect(second.body.hiddenSettings).not.toContain("instance.experimental.enableMemoryConnectors");
+    expect(second.body.hiddenSettings).not.toContain("instance.experimental.enablePaperclipNotebook");
   });
 
   it("returns 200 when the database probe succeeds", async () => {

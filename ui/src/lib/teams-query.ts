@@ -45,6 +45,20 @@ export function teamDetailQueryOptions(
   });
 }
 
+export function principalTeamsQueryOptions(
+  companyId: string,
+  subjectType: "user" | "agent",
+  subjectId: string,
+) {
+  return queryOptions({
+    queryKey: queryKeys.teams.forPrincipal(companyId, subjectType, subjectId),
+    queryFn: ({ signal }) =>
+      teamsApi.list(companyId, { subjectType, subjectId, signal }),
+    staleTime: TEAMS_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
+  });
+}
+
 /** Whether the board user has company owner/admin authority (mirrors server `isCompanyAdmin`). */
 export function isCompanyAdminAccess(
   access: CurrentBoardAccess | undefined,

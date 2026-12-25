@@ -6,7 +6,7 @@ const mockTrackCloudPostHogEvent = vi.hoisted(() => vi.fn());
 
 vi.mock("../telemetry.js", () => ({
   getTelemetryClient: vi.fn(() => null),
-  trackCloudPostHogEvent: mockTrackCloudPostHogEvent,
+  emitServerTelemetryPluginEvent: mockTrackCloudPostHogEvent,
 }));
 
 import {
@@ -19,7 +19,7 @@ const COMPANY_ID = "11111111-1111-4111-8111-111111111111";
 describe("connection error telemetry (server)", () => {
   beforeEach(() => {
     mockTrackCloudPostHogEvent.mockReset();
-    mockTrackCloudPostHogEvent.mockResolvedValue(true);
+    mockTrackCloudPostHogEvent.mockResolvedValue("accepted");
   });
 
   describe("sanitizeTelemetryConnectorKey", () => {
