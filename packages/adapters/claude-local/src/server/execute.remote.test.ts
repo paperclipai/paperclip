@@ -643,12 +643,12 @@ describe("claude remote execution", () => {
     const savedSessionId = "12345678-1234-4abc-9def-123456789012";
     const managedRemoteWorkspace = "/remote/workspace/.paperclip-runtime/runs/run-skill-listing/workspace";
 
-    async function runOnce(sessionParams: Record<string, unknown> | null) {
+    async function skillListingContext(sessionParams: Record<string, unknown> | null): Promise<Parameters<typeof execute>[0]> {
       const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-skill-listing-"));
       cleanupDirs.push(rootDir);
       const workspaceDir = path.join(rootDir, "workspace");
       await mkdir(workspaceDir, { recursive: true });
-      const result = await execute({
+      return {
         runId: "run-skill-listing",
         agent: { id: "agent-1", companyId: "company-1", name: "Claude Coder", adapterType: "claude_local", adapterConfig: {} },
         runtime: {
@@ -674,7 +674,11 @@ describe("claude remote execution", () => {
           },
         },
         onLog: async () => {},
-      });
+      };
+    }
+
+    async function runOnce(sessionParams: Record<string, unknown> | null) {
+      const result = await execute(await skillListingContext(sessionParams));
       const call = runChildProcess.mock.calls.find(call => !call[2].includes("--version")) as unknown as
         [string, string, string[], { env: Record<string, string> }];
       return { result, args: call[2], env: call[3].env };
@@ -702,6 +706,17 @@ describe("claude remote execution", () => {
       const { args, env } = await runOnce({ skillListingInSystemPrompt: saved.skillListingInSystemPrompt });
       expect(args).toContain("--resume");
       expect(env.SLASH_COMMAND_TOOL_CHAR_BUDGET).toBe("1");
+    });
+
+    it("does not start Claude when the run is stopped during the probe", async () => {
+      const { SkillListingProbeStopped } = await import("./skill-listing-probe.js");
+      probeClaudeSkillListing.mockRejectedValueOnce(new SkillListingProbeStopped({
+        exitCode: null, signal: "SIGTERM", timedOut: false, stdout: "", stderr: "", pid: null, startedAt: new Date().toISOString(),
+      }));
+      const result = await execute(await skillListingContext(null));
+      expect(runChildProcess.mock.calls.filter(call => !call[2].includes("--version"))).toEqual([]);
+      expect(result.signal).toBe("SIGTERM");
+      expect(result.timedOut).toBe(false);
     });
 
     it("starts as before when the probe finds no listing", async () => {

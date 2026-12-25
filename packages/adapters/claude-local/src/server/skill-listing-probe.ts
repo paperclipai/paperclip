@@ -5,6 +5,7 @@ import {
   type AdapterExecutionTarget,
 } from "@paperclipai/adapter-utils/execution-target";
 import type { LocalProcessSandboxOptions } from "@paperclipai/adapter-utils/local-process-sandbox";
+import type { RunProcessResult } from "@paperclipai/adapter-utils/server-utils";
 
 /**
  * Claude Code sends its skill listing after the wake prompt, so every fresh
@@ -122,6 +123,18 @@ export function renderSkillListingSection(listing: string): string {
   ].join("\n");
 }
 
+/**
+ * The run was stopped while the probe ran: Stop kills whatever process the
+ * run has registered, and during the probe that is the probe. The caller must
+ * not start Claude; `proc` is the stopped probe's result.
+ */
+export class SkillListingProbeStopped extends Error {
+  constructor(readonly proc: RunProcessResult) {
+    super("Run stopped during the skill listing probe");
+    this.name = "SkillListingProbeStopped";
+  }
+}
+
 export async function probeClaudeSkillListing(input: {
   runId: string;
   target: AdapterExecutionTarget | null | undefined;
@@ -151,25 +164,32 @@ export async function probeClaudeSkillListing(input: {
         }
       : null,
   };
-  let completed = false;
+  // A probe stopped by its timeout, an error or the user never reached its own rm.
+  const cleanUp = () =>
+    runAdapterExecutionTargetShellCommand(
+      input.runId,
+      input.target,
+      buildSkillListingProbeCleanupScript(sessionId),
+      { ...shellOptions, timeoutSec: CLEANUP_TIMEOUT_SEC },
+    ).catch(() => undefined);
+  let result: RunProcessResult;
   try {
-    const result = await runAdapterExecutionTargetShellCommand(input.runId, input.target, script, {
+    result = await runAdapterExecutionTargetShellCommand(input.runId, input.target, script, {
       ...shellOptions,
       timeoutSec: input.timeoutSec ?? PROBE_TIMEOUT_SEC,
     });
-    completed = !result.timedOut;
-    return completed ? parseSkillListingProbeOutput(result.stdout) : null;
   } catch {
+    await cleanUp();
     return null;
-  } finally {
-    // A probe stopped by its timeout (or an error) never reached its own rm.
-    if (!completed) {
-      await runAdapterExecutionTargetShellCommand(
-        input.runId,
-        input.target,
-        buildSkillListingProbeCleanupScript(sessionId),
-        { ...shellOptions, timeoutSec: CLEANUP_TIMEOUT_SEC },
-      ).catch(() => undefined);
-    }
   }
+  if (result.timedOut) {
+    await cleanUp();
+    return null;
+  }
+  // The script always exits on its own; a signal means the run was stopped.
+  if (result.signal) {
+    await cleanUp();
+    throw new SkillListingProbeStopped(result);
+  }
+  return parseSkillListingProbeOutput(result.stdout);
 }

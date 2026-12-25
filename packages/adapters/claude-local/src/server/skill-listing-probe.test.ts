@@ -2,7 +2,9 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { runningProcesses } from "@paperclipai/adapter-utils/server-utils";
 import {
+  SkillListingProbeStopped,
   buildSkillListingProbeScript,
   canProbeSkillListing,
   parseSkillListingProbeOutput,
@@ -79,6 +81,36 @@ describe("skill listing probe", () => {
     });
     expect(found).toBeNull();
     expect(await readdir(path.join(configDir, "projects", "-work"))).toEqual([]);
+  }, 20_000);
+
+  it("reports a probe stopped by the user apart from a missing listing, and deletes its session files", async () => {
+    const { root, fakeClaude, configDir } = await fakeClaudeRoot([
+      'while [ "$#" -gt 0 ]; do [ "$1" = "--session-id" ] && sid="$2"; shift; done',
+      'mkdir -p "$CLAUDE_CONFIG_DIR/projects/-work/$sid"',
+      `printf '%s\\n' '${attachmentLine}' > "$CLAUDE_CONFIG_DIR/projects/-work/$sid.jsonl"`,
+      "sleep 30",
+    ]);
+    const probe = probeClaudeSkillListing({
+      runId: "probe-stop",
+      target: null,
+      command: fakeClaude,
+      args: [],
+      cwd: root,
+      executionCwd: root,
+      env: { PATH: process.env.PATH ?? "", HOME: root, CLAUDE_CONFIG_DIR: configDir },
+    });
+    const sessionDir = path.join(configDir, "projects", "-work");
+    while (!(await readdir(sessionDir).catch(() => [])).some((name) => name.endsWith(".jsonl"))) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    // What Stop does: kill the process registered under the run.
+    const running = runningProcesses.get("probe-stop")!;
+    process.kill(running.processGroupId ? -running.processGroupId : running.child.pid!, "SIGTERM");
+
+    const error = await probe.then(() => null, (caught: unknown) => caught);
+    expect(error).toBeInstanceOf(SkillListingProbeStopped);
+    expect((error as SkillListingProbeStopped).proc.timedOut).toBe(false);
+    expect(await readdir(sessionDir)).toEqual([]);
   }, 20_000);
 
   it("does not start Claude when the shell inherits a provider switch the config never named", async () => {
