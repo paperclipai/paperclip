@@ -59,6 +59,10 @@
 // `mode: "strict"`: Sentry still captures the event, then exits the process,
 // so the existing crash-and-restart behavior stays.
 //
+// When another loader already started a Sentry client in this process, the
+// bootstrap leaves that client in place and starts no second one. See the
+// check in `bootstrapSentry` and `doc/observability.md`.
+//
 // `beforeSend` adds run navigation links, then bounded provenance for the
 // dynamic-import-callback error — see `sentry-dynamic-import-provenance.ts`.
 //
@@ -660,6 +664,30 @@ async function bootstrapSentry(dsn: string): Promise<void> {
     // installed unless the operator actually opts in.
     // @ts-ignore optional peer dep
     const Sentry = await import("@sentry/node");
+
+    // Another loader may already have started a client in this process, for
+    // example a `--require` or `--import` preload that does not register the
+    // error-reporter hook. Copies of one SDK version share a global carrier,
+    // so this check also sees a client that the CommonJS build started. A
+    // second `init` would subscribe a second copy of the Http integration
+    // to the server request channel. Each copy then wraps `server.emit`
+    // again on every request, and the emit chain grows until the stack
+    // overflows. Leave that client in place and do not report through a
+    // client this module did not configure. The test is the same one the
+    // SDK's `isEnabled()` makes: a client with a transport that `close()`
+    // has not disabled.
+    const runningClient = Sentry.getClient?.();
+    if (runningClient?.getTransport?.() && runningClient.getOptions?.().enabled !== false) {
+      // eslint-disable-next-line no-console
+      console.warn(
+        "[paperclip] The backend Sentry DSN is set, but a Sentry client is " +
+          "already running in this process. The server does not start a " +
+          "second client. To receive the server's own error reports, the " +
+          "loader that started the client must register a reporter on " +
+          'Symbol.for("paperclip.serverErrorReporter").',
+      );
+      return;
+    }
 
     Sentry.init(buildSentryInitOptions(dsn, Sentry));
 
