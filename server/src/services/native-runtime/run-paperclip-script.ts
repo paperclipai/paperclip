@@ -62,7 +62,7 @@ export const SCRIPT_DENIED_TOOLS: ReadonlySet<string> = new Set([
 
 const SCRIPT_TOOL_NAME = /^[A-Za-z0-9_.-]{1,256}$/;
 
-export function scriptDefinitionWithTools(tools: readonly Record<string, unknown>[]) {
+export function scriptDefinitionWithTools(tools: readonly Record<string, unknown>[], includeNames = true) {
   const names = tools.map(tool => String(tool.name))
     .filter(name => SCRIPT_TOOL_NAME.test(name) && !isScriptDeniedTool(name));
   return {
@@ -71,7 +71,7 @@ export function scriptDefinitionWithTools(tools: readonly Record<string, unknown
       + (names.includes("call_api")
         ? " For JSON GETs use `const { data, pagination } = await paperclip.getApiJson({operationId, pathParams, query})`. It reads one complete response from a stable snapshot. Follow pagination.hasMore for further list pages. Never parse a partial responseText window. Use Promise.allSettled to keep successes and retry only incomplete reads in smaller batches within tool limits."
         : "")
-      + ` Script tools at launch: ${names.join(", ")}.`,
+      + (includeNames ? ` Script tools at launch: ${names.join(", ")}.` : ""),
   };
 }
 
