@@ -7,7 +7,7 @@ export const STALE_RUN_MAX_AGE_MS = 4 * 60 * 60 * 1000;
 
 export type StaleRunWatchdogDeps = {
   db: Db;
-  cancelRun: (runId: string, reason: string, options: { errorCode: string }) => Promise<unknown>;
+  cancelRun: (runId: string, reason: string, options: { errorCode: string; expectedStatus?: "running" | "scheduled_retry" }) => Promise<unknown>;
   scheduleRetry: (runId: string) => Promise<{ outcome: string }>;
   postDiscord?: (embed: { title: string; description: string; color: number }) => Promise<void>;
   now?: () => Date;
