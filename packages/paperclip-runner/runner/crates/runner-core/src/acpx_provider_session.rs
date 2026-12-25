@@ -500,6 +500,14 @@ impl AcpxProviderSession {
         self.runtime_retired
     }
 
+    pub(crate) fn can_continue(&mut self) -> bool {
+        !self.closed
+            && self.failure.is_none()
+            && !self.transport_terminated
+            && !self.runtime_retired
+            && self.transport.is_usable()
+    }
+
     pub fn process_id(&self) -> u32 {
         self.transport.process_id()
     }

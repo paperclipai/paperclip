@@ -49,6 +49,9 @@ export const SANDBOX_STARTUP_SPAN_ATTR_PREFIX = "paperclip.sandbox.startup.";
 
 export const EXECUTION_PREPARATION_SPAN_ATTRS = {
   runId: "paperclip.task.run.run_id",
+  attemptClass: "paperclip.task.run.attempt_class",
+  inputClass: "paperclip.task.run.input_class",
+  worktreeState: "paperclip.task.run.worktree_state",
   fileCount: "paperclip.execution.fileCount",
   bytes: "paperclip.execution.bytes",
   catalogEntryCount: "paperclip.execution.catalogEntryCount",

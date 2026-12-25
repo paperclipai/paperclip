@@ -748,31 +748,6 @@ export function emitServerTelemetryPluginEvent(
 }
 
 /**
- * Emits a server-side product/onboarding telemetry event to active telemetry
- * plugin subscribers (never sent through the open-source collector). Resolves
- * to `true` when delivered to an active telemetry plugin subscriber (or timed
- * out after dispatch) and `false` when no subscriber accepted it. Never rejects
- * or throws to callers.
- */
-export function trackCloudPostHogEvent(
-  event: string,
-  properties?: Record<string, unknown>,
-  contextOverride?: {
-    userId?: string | null;
-    companyId?: string | null;
-    sessionId?: string | null;
-    windowId?: string | null;
-  },
-  options?: {
-    occurredAt?: string;
-  },
-): Promise<boolean> {
-  return emitServerTelemetryPluginEvent(event, properties, contextOverride, options).then(
-    (outcome) => outcome === "accepted" || outcome === "timed_out",
-  );
-}
-
-/**
  * Emits a `$feature_flag_called` exposure event once per actor per process via
  * active telemetry plugin subscribers when a Cloud user enters onboarding (both
  * treatment and control), establishing an exact denominator for experiment

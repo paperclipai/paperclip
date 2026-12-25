@@ -885,6 +885,7 @@ export type {
   RequestDecisionViewInteraction,
   ConnectionIntentInteraction,
   SuggestRoutineInteraction,
+  RecommendRoutineTemplateInteraction,
   ProposeResponsibilityBarInteraction,
   ProposeAutomationInteraction,
   ProposeDashboardChangesInteraction,
@@ -1088,7 +1089,7 @@ export type {
   UserProfileWindowStats,
 } from "./user-profile.js";
 export type { SidebarBadges } from "./sidebar-badges.js";
-export type { SidebarOrderPreference } from "./sidebar-preferences.js";
+export type { SidebarOrderPreference, SidebarPinnedNavigationPreference } from "./sidebar-preferences.js";
 export { RECENT_TASKS_MAX_ENTRIES, type RecentTaskList, type RecentTaskRecord } from "./recent-tasks.js";
 export type {
   ResourceMembershipResourceType,
@@ -1250,3 +1251,4 @@ export {
   CONNECTION_GRANT_MEMBER_SUBJECT_TYPES,
 } from "./tool-access.js";
 export * from "./records.js";
+export * from "./routine-templates.js";

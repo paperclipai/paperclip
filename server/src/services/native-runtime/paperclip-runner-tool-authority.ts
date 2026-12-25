@@ -85,6 +85,7 @@ import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunner
 import { assertAssignableAgent } from "../agent-assignability.js";
 import { approvalReadSqlCondition, canActorReadApproval, authorizationService, authorizationServiceWithRetainedRows, issueReadPrivacySelection, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
+import { issueWithinResolvedLowTrustBoundary } from "../low-trust-runtime-containment.js";
 import { normalizeIssueExecutionPolicy, redactIssueMonitorExternalRef } from "../issue-execution-policy.js";
 import { handoffPlanContext } from "./handoff-plan-context.js";
 import { callCreateSkillTool, callUpdateSkillDetailsTool, callUpdateSkillTool } from "../skill-tools.js";
@@ -94,7 +95,9 @@ import {
   callCoordinationTool,
   callRoutineTool,
   COORDINATION_TOOL_NAMES,
+  isRoutineTemplateTool,
   ROUTINE_TOOL_NAMES,
+  routineTemplateToolsDisabledError,
 } from "../routine-tools.js";
 import { callRecordTool, RECORD_TOOL_NAMES } from "../record-tools.js";
 import { isConnectorTool, isReadOnlyConnectorTool, executeConnectorTool, type ConnectorAssignment } from "../connector-runtime.js";
@@ -171,7 +174,7 @@ import {
   type RemoteWorkspaceFileReader,
   type StagedNativeRunnerFileUpload,
 } from "./native-runner-file-handoff.js";
-import { MAX_ATTACHMENT_BYTES, MAX_RECORD_ATTACHMENT_BYTES } from "../../attachment-types.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES, MAX_RECORD_ATTACHMENT_BYTES } from "../../attachment-types.js";
 import { recordUploadSpoolLimiter } from "../record-upload-spool-limiter.js";
 import type { StreamedWorkspaceFile } from "./remote-deliverable-file.js";
 import {
@@ -364,6 +367,8 @@ type Binding = {
   workMode?: "standard" | "planning" | "ask" | "skill_test";
   /** Instance `enableResponsibilities`, pinned when the turn opens; the routes still enforce it. */
   responsibilitiesEnabled?: boolean;
+  /** Instance `enableInstallableRoutines`, pinned when the turn opens; execution and routes also enforce it. */
+  installableRoutinesEnabled?: boolean;
   /** Instance `enableCodeMode`, pinned when the turn opens. */
   codeModeEnabled?: boolean;
   /** Instance `enableInteractiveDecisionViews`, pinned when the turn opens. */
@@ -694,6 +699,7 @@ export class PaperclipRunnerToolAuthority {
         (descriptor) =>
           IMPLEMENTED_OPERATIONS.has(descriptor.operationId) &&
           (!isResponsibilityTool(descriptor.operationId) || this.binding.responsibilitiesEnabled === true) &&
+          (!isRoutineTemplateTool(descriptor.operationId) || this.binding.installableRoutinesEnabled === true) &&
           (!this.binding.firstPartyOnly || !EXTERNAL_WORKSPACE_OPERATIONS.has(descriptor.operationId)) &&
           (runnerApiToolsEnabled(
             this.binding.companyId,
@@ -730,7 +736,7 @@ export class PaperclipRunnerToolAuthority {
                     byteSize: {
                       ...(descriptor.inputSchema.properties?.byteSize ?? {}),
                       minimum: 1,
-                      maximum: MAX_ATTACHMENT_BYTES,
+                      maximum: MAX_BUFFERED_ATTACHMENT_BYTES,
                     },
                     contentRef: {
                       ...(descriptor.inputSchema.properties?.contentRef ?? {}),
@@ -1332,7 +1338,30 @@ export class PaperclipRunnerToolAuthority {
         const token = this.#apiToken(context);
         if (!apiUrl || !token) throw new Error("Routine tool authentication is unavailable");
         return callRoutineTool({ name: call.tool, arguments: input, apiUrl, token,
-          companyId: this.binding.companyId, companyPrefix: context.companyPrefix });
+          companyId: this.binding.companyId, issueId: this.binding.issueId, runId: this.binding.runId,
+          companyPrefix: context.companyPrefix });
+      }
+      case "search_routine_templates":
+      case "get_routine_template":
+      case "recommend_routine_template": {
+        // Hidden tools stay refused when called by name; also re-check the live instance flag.
+        if (this.binding.installableRoutinesEnabled !== true) throw routineTemplateToolsDisabledError();
+        if ((await instanceSettingsService(this.db).getExperimental()).enableInstallableRoutines !== true) {
+          throw routineTemplateToolsDisabledError();
+        }
+        const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
+        const token = this.#apiToken(context);
+        if (!apiUrl || !token) throw new Error("Routine template tool authentication is unavailable");
+        return callRoutineTool({
+          name: call.tool,
+          arguments: input,
+          apiUrl,
+          token,
+          companyId: this.binding.companyId,
+          issueId: this.binding.issueId,
+          runId: this.binding.runId,
+          companyPrefix: context.companyPrefix,
+        });
       }
       case "list_record_databases":
       case "get_record_database":
@@ -4025,8 +4054,12 @@ export class PaperclipRunnerToolAuthority {
       const taskTrust = resolveCoreTrustPreset(taskSources);
       const runTrust = resolveCoreTrustPreset({ ...taskSources,
         run: { companyId: this.binding.companyId, executionPolicy: context.run.contextSnapshot?.executionPolicy } });
+      // The woken run carries no human request, so only a task the boundary
+      // itself covers may schedule a wake. A human-directed exception would
+      // fail setup. Clearing schedules no wake, so it keeps the ownership check.
       const wakeKeepsTrust = taskTrust.kind === "low_trust_review" && runTrust.kind === "low_trust_review"
-        && canonicalJson(taskTrust.boundary) === canonicalJson(runTrust.boundary);
+        && canonicalJson(taskTrust.boundary) === canonicalJson(runTrust.boundary)
+        && (!input.monitor || await issueWithinResolvedLowTrustBoundary({ db: tx, boundary: taskTrust.boundary, issue: target }));
       await assertCanManageIssueMonitor(access, { actor }, target.companyId, target.assigneeAgentId, true,
         wakeKeepsTrust ? { monitor: input.monitor, existing: normalizeIssueExecutionPolicy(target.executionPolicy)?.monitor ?? null } : undefined);
       if (target.assigneeAgentId !== this.binding.agentId || target.assigneeUserId ||

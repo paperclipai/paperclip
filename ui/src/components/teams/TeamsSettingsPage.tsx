@@ -4,6 +4,7 @@ import { EmptyState } from "@/components/EmptyState";
 import { ToolbarSearch } from "@/components/ToolbarSearch";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { TeamBadge } from "./TeamBadge";
 import type { TeamPlanEnforcement, TeamSummary } from "./types";
@@ -13,6 +14,7 @@ export interface TeamsSettingsPageProps {
   canCreateTeam: boolean;
   planEnforcement?: TeamPlanEnforcement;
   selectedTeamId?: string | null;
+  getTeamHref?: (team: TeamSummary) => string;
   onSelectTeam?: (team: TeamSummary) => void;
   onCreateTeam?: () => void;
   onUpgradePlan?: () => void;
@@ -37,6 +39,7 @@ export function TeamsSettingsPage({
   canCreateTeam,
   planEnforcement = { status: "active" },
   selectedTeamId = null,
+  getTeamHref,
   onSelectTeam,
   onCreateTeam,
   onUpgradePlan,
@@ -128,17 +131,12 @@ export function TeamsSettingsPage({
               <div className="divide-y divide-border/60 rounded-lg border border-border bg-card">
                 {visibleTeams.map((team) => {
                   const isSelected = selectedTeamId === team.id;
-
-                  return (
-                    <button
-                      key={team.id}
-                      type="button"
-                      onClick={() => onSelectTeam?.(team)}
-                      className={cn(
-                        "flex w-full items-center justify-between gap-4 px-4 py-3 text-left transition-colors first:rounded-t-lg last:rounded-b-lg",
-                        isSelected ? "bg-selected" : "hover:bg-muted/50",
-                      )}
-                    >
+                  const rowClassName = cn(
+                    "flex w-full items-center justify-between gap-4 px-4 py-3 text-left transition-colors first:rounded-t-lg last:rounded-b-lg",
+                    isSelected ? "bg-selected" : "hover:bg-muted/50",
+                  );
+                  const rowContent = (
+                    <>
                       <div className="flex min-w-0 items-center gap-2.5">
                         <TeamBadge size="sm" />
                         <span className="truncate text-sm font-medium text-foreground">
@@ -161,6 +159,31 @@ export function TeamsSettingsPage({
                         <span>{formatMemberSummary(team.humanCount, team.agentCount)}</span>
                         <ChevronRight className="size-4" aria-hidden="true" />
                       </div>
+                    </>
+                  );
+
+                  const href = getTeamHref?.(team);
+                  if (href) {
+                    return (
+                      <Link
+                        key={team.id}
+                        to={href}
+                        onClick={() => onSelectTeam?.(team)}
+                        className={rowClassName}
+                      >
+                        {rowContent}
+                      </Link>
+                    );
+                  }
+
+                  return (
+                    <button
+                      key={team.id}
+                      type="button"
+                      onClick={() => onSelectTeam?.(team)}
+                      className={rowClassName}
+                    >
+                      {rowContent}
                     </button>
                   );
                 })}

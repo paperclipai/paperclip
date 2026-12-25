@@ -16,6 +16,9 @@ import { updateSkillAction } from "./update-skill.js";
 import { createProjectAction } from "./create-project.js";
 import { listProjectRepositoriesAction } from "./list-project-repositories.js";
 import { updateRoutineAction } from "./update-routine.js";
+import { searchRoutineTemplatesAction } from "./search-routine-templates.js";
+import { getRoutineTemplateAction } from "./get-routine-template.js";
+import { recommendRoutineTemplateAction } from "./recommend-routine-template.js";
 import { updateSkillDetailsAction } from "./update-skill-details.js";
 import {
   createAreaAction, createCoordinatedTasksAction, createResponsibilityAction, deleteAreaAction, deleteResponsibilityAction,
@@ -104,6 +107,9 @@ export const PAPERCLIP_PROTOCOL_ACTIONS = deepFreezeProtocolAction([
   fileUnderResponsibilityAction,
   removeFromResponsibilityAction,
   updateRoutineAction,
+  searchRoutineTemplatesAction,
+  getRoutineTemplateAction,
+  recommendRoutineTemplateAction,
   updateSkillDetailsAction,
   listRecordDatabasesAction,
   getRecordDatabaseAction,

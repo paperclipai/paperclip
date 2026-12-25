@@ -34,8 +34,19 @@ vi.mock("@/hooks/useCloudInstance", () => ({
   useCloudInstance: () => null,
 }));
 
+const mockUseTeamsEnabled = vi.fn(() => ({
+  enabled: false,
+  loaded: true,
+  error: null,
+  retry: vi.fn(),
+}));
+
 vi.mock("@/hooks/useHiddenSettings", () => ({
   useHiddenSettings: () => ({ hidden: new Set<string>(), loaded: true }),
+}));
+
+vi.mock("@/hooks/useTeamsEnabled", () => ({
+  useTeamsEnabled: () => mockUseTeamsEnabled(),
 }));
 
 vi.mock("@/plugins/slots", () => ({
@@ -56,6 +67,12 @@ describe("CompanySettingsSidebar", () => {
     container = document.createElement("div");
     document.body.appendChild(container);
     vi.restoreAllMocks();
+    mockUseTeamsEnabled.mockReturnValue({
+      enabled: false,
+      loaded: true,
+      error: null,
+      retry: vi.fn(),
+    });
   });
 
   afterEach(async () => {

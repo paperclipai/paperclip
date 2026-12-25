@@ -17,7 +17,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { and, desc, eq, gt, gte, isNotNull, isNull, ne, sql } from "drizzle-orm";
-import { MAX_ATTACHMENT_BYTES } from "../../attachment-types.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES } from "../../attachment-types.js";
 import { getStorageService } from "../../storage/index.js";
 import { normalizeMicrosoftTeamsCredentialIds } from "../chat-teams-credentials.js";
 import {
@@ -96,7 +96,7 @@ async function loadVerifiedAttachmentBytes(
   expectedSha256: string,
   expectedByteSize: number,
 ): Promise<Buffer> {
-  const maxBytes = Math.min(MAX_ATTACHMENT_BYTES, 20 * 1024 * 1024);
+  const maxBytes = Math.min(MAX_BUFFERED_ATTACHMENT_BYTES, 20 * 1024 * 1024);
   if (expectedByteSize <= 0 || expectedByteSize > maxBytes) {
     throw new Error("Teams upload attachment exceeds size bounds");
   }

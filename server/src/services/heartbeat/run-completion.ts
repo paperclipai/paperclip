@@ -21,6 +21,10 @@ import { releaseUnchangedFallbackWorkspace } from "./predecessor-retirement-fall
 import { type NativeRestartRecoveryClaim } from "../native-runtime/native-restart-recovery.js";
 import { hasProvenNoNativeProviderWork, settleUnclaimedNativeCoordinatorRow } from "../native-runtime/unclaimed-coordinator.js";
 import { isRemoteRecoveryLeaseMismatchError, NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "../native-runtime/remote-recovery-lease-mismatch.js";
+import {
+  NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH,
+  NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED,
+} from "../continuation-cause.js";
 import { isSandboxProviderDiskFullError, NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
 import {
   classifyNativeAttachmentStagingRefusal,
@@ -185,6 +189,40 @@ function classifyPreExecutionNativePlatformErrorCode(
     if (Array.isArray(value.errors)) {
       for (const item of value.errors.slice(0, 3)) {
         const branch = classifyPreExecutionNativePlatformErrorCode(item, depth + 1);
+        if (branch) return branch;
+      }
+    }
+  }
+  return null;
+}
+
+const PLUGIN_RECOVERY_SETUP_CODES = [
+  NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH,
+  NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED,
+] as const;
+
+type PluginRecoverySetupCode = (typeof PLUGIN_RECOVERY_SETUP_CODES)[number];
+
+/** Match same-run plugin recovery refusals by explicit error code or bare/prefixed message. */
+function classifyPluginRecoverySetupErrorCode(error: unknown, depth = 0): PluginRecoverySetupCode | null {
+  if (!error || depth > 4) return null;
+  if (typeof error === "object") {
+    const code = (error as { code?: unknown }).code;
+    for (const candidate of PLUGIN_RECOVERY_SETUP_CODES) {
+      if (code === candidate) return candidate;
+    }
+  }
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  for (const candidate of PLUGIN_RECOVERY_SETUP_CODES) {
+    if (message === candidate || message.startsWith(`${candidate}: `)) return candidate;
+  }
+  if (typeof error === "object") {
+    const value = error as { cause?: unknown; errors?: unknown };
+    const nested = classifyPluginRecoverySetupErrorCode(value.cause, depth + 1);
+    if (nested) return nested;
+    if (Array.isArray(value.errors)) {
+      for (const item of value.errors.slice(0, 3)) {
+        const branch = classifyPluginRecoverySetupErrorCode(item, depth + 1);
         if (branch) return branch;
       }
     }
@@ -2402,9 +2440,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // stays with its creation record and the cleanup reconciler.
     const environmentProviderUnavailable = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null ? findEnvironmentProviderUnavailableError(outerErr) : null;
+    const pluginRecoverySetupErrorCode = classifyPluginRecoverySetupErrorCode(outerErr);
     const restoreIsNonRetryable = Boolean(remoteWorkspaceRestoreFailure && !remoteWorkspaceRestoreFailure.retryable);
     const transientEnvironmentRpcUnavailable = !providerDispatchStarted && !environmentProviderUnavailable
       && !restoreIsNonRetryable
+      && !pluginRecoverySetupErrorCode
       && !(outerErr instanceof EnvironmentRunError && outerErr.code === "lease_acquire_failed")
       ? findTransientEnvironmentRpcUnavailableError(outerErr)
       : null;
@@ -2458,6 +2498,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       remoteWorkspacePreparationTimeout?.code ??
       reusableSandboxResumeFailure?.code ??
       (restoreIsNonRetryable ? remoteWorkspaceRestoreFailure?.code : null) ??
+      pluginRecoverySetupErrorCode ??
       resolvedEnvironmentProviderUnavailable?.code ??
       remoteWorkspaceRestoreFailure?.code ??
       pluginWorkerUnavailableFailure?.code ??
