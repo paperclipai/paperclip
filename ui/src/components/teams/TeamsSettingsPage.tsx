@@ -148,11 +148,22 @@ export function TeamsSettingsPage({
                             aria-label="Private"
                           />
                         )}
-                        {team.isLowTrustPod && (
-                          <Badge variant="outline" className="text-[11px] text-warning border-warning/30 bg-warning-surface">
+                        {team.agentTrustPosture === "mixed" ? (
+                          <Badge
+                            variant="outline"
+                            className="border-destructive/40 bg-destructive/10 text-xs text-destructive"
+                          >
+                            Mixed trust
+                          </Badge>
+                        ) : (team.agentTrustPosture === "low_trust" ||
+                            (!team.agentTrustPosture && team.isLowTrustPod)) ? (
+                          <Badge
+                            variant="outline"
+                            className="border-warning/30 bg-warning-surface text-xs text-warning"
+                          >
                             Low-trust
                           </Badge>
-                        )}
+                        ) : null}
                       </div>
 
                       <div className="flex shrink-0 items-center gap-3 text-xs text-muted-foreground">
