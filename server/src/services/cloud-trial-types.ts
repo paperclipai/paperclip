@@ -9,6 +9,7 @@ import {
 } from "@paperclipai/shared";
 import { HttpError } from "../errors.js";
 import type { CloudInstanceEnv } from "./cloud-instance.js";
+import type { RemoteHttpEndpointLookup } from "./remote-http-endpoint-guard.js";
 
 export function readJsonRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -80,6 +81,8 @@ export function isCloudTrialGateError(
 export interface CloudTrialStateOptions {
   env?: CloudInstanceEnv;
   fetchImpl?: typeof fetch;
+  lookup?: RemoteHttpEndpointLookup;
+  allowLoopback?: boolean;
   now?: () => number;
 }
 
@@ -94,6 +97,9 @@ export interface CloudTrialStateOptions {
 export function createCloudTrialState(opts: CloudTrialStateOptions = {}) {
   const env = opts.env ?? process.env;
   const fetchImpl = opts.fetchImpl ?? fetch;
+  const customFetchImpl = opts.fetchImpl && opts.fetchImpl !== fetch ? opts.fetchImpl : undefined;
+  const lookup = opts.lookup;
+  const allowLoopback = opts.allowLoopback;
   const now = opts.now ?? Date.now;
 
   const heldIssuesByCompany = new Map<string, Map<string, CloudTrialHeldIssueSummary>>();
@@ -162,6 +168,9 @@ export function createCloudTrialState(opts: CloudTrialStateOptions = {}) {
   return {
     env,
     fetchImpl,
+    customFetchImpl,
+    lookup,
+    allowLoopback,
     now,
     configuredDefaultModel,
     configuredFastResponseModel,

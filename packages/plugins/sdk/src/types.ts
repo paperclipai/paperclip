@@ -2486,6 +2486,7 @@ export type {
 } from "./oauth-broker.js";
 
 export type {
+  TrialMigrationModelOption,
   TrialInferenceGetStatusParams,
   TrialInferenceStatusResult,
   TrialInferenceResolveCredentialsParams,

@@ -69,6 +69,7 @@ export type {
 } from "./mcp-broker.js";
 export { mcpBrokerErrorData } from "./mcp-broker.js";
 import type {
+  TrialMigrationModelOption,
   TrialInferenceGetStatusParams,
   TrialInferenceStatusResult,
   TrialInferenceResolveCredentialsParams,
@@ -78,6 +79,7 @@ import type {
   TrialInferenceAckResult,
 } from "./trial-inference.js";
 export type {
+  TrialMigrationModelOption,
   TrialInferenceGetStatusParams,
   TrialInferenceStatusResult,
   TrialInferenceResolveCredentialsParams,
