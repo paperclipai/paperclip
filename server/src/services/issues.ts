@@ -146,6 +146,7 @@ import {
   sql,
   type SQL,
 } from "drizzle-orm";
+import { inTextArray } from "../database-id-filter.js";
 import { unionAll } from "drizzle-orm/pg-core";
 import { inUuidArray } from "../database-id-filter.js";
 import type { Db } from "@paperclipai/db";
@@ -9027,7 +9028,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           eq(activityLog.companyId, companyId),
           eq(activityLog.entityType, "issue"),
           eq(activityLog.entityId, issueId),
-          inArray(sql`${activityLog.details} ->> 'commentId'`, commentIds),
+          inTextArray(sql`${activityLog.details} ->> 'commentId'`, commentIds),
           sql`${activityLog.details} ->> 'bodySnippet' IS NOT NULL`,
         ),
       )
