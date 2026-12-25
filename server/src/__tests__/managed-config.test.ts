@@ -247,14 +247,31 @@ describe("parseManagedConfigEnv", () => {
     );
   });
 
-  it.each([true, false])("ignores retired Pipelines, Cases, and Smoke Lab flags (%s) from older Cloud catalogs", (enabled) => {
+  it.each([true, false])("ignores retired Pipelines, Cases, Smoke Lab, and removed compatibility flags (%s) from older Cloud catalogs", (enabled) => {
     const config = parseManagedConfigEnv(envWith(validDoc({
-      features: { enablePipelines: enabled, enableCases: enabled, enableSmokeLab: enabled, enableStatusCards: true },
+      features: {
+        enablePipelines: enabled,
+        enableCases: enabled,
+        enableSmokeLab: enabled,
+        enableGitHubReviewBots: enabled,
+        enableMemoryConnectors: enabled,
+        enableDreamdataConnector: enabled,
+        enableSummaries: enabled,
+        enableStatusCards: true,
+      },
     })));
     expect(config?.features).toEqual({ enableStatusCards: true });
-    expect(managedFeatureKeySet().has("enablePipelines")).toBe(false);
-    expect(managedFeatureKeySet().has("enableCases")).toBe(false);
-    expect(managedFeatureKeySet().has("enableSmokeLab")).toBe(false);
+    for (const retiredKey of [
+      "enablePipelines",
+      "enableCases",
+      "enableSmokeLab",
+      "enableGitHubReviewBots",
+      "enableMemoryConnectors",
+      "enableDreamdataConnector",
+      "enableSummaries",
+    ]) {
+      expect(managedFeatureKeySet().has(retiredKey)).toBe(false);
+    }
   });
 
   it("throws on an unknown feature key", () => {
@@ -281,7 +298,7 @@ describe("parseManagedConfigEnv", () => {
       /"features" key "enableStreamlinedLeftNavigation" has tier "preference".*only tier "managed" keys/,
     );
     expect(() =>
-      parseManagedConfigEnv(envWith(validDoc({ features: { enableDecisions: false } }))),
+      parseManagedConfigEnv(envWith(validDoc({ features: { enableGoalsSidebarLink: false } }))),
     ).toThrow(/has tier "preference"/);
   });
 

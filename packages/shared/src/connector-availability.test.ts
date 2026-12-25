@@ -47,7 +47,7 @@ describe("connector availability", () => {
     const dreamdata = getConnectableAppDefinition("dreamdata")!;
     expect(dreamdata.experimentalFeatureKey).toBeUndefined();
     expect(isConnectorFeatureEnabled(dreamdata, instanceExperimentalSettingsSchema.parse({}))).toBe(true);
-    expect(isConnectorFeatureEnabled(dreamdata, { enableDreamdataConnector: false })).toBe(true);
+    expect(isConnectorFeatureEnabled(dreamdata, {})).toBe(true);
   });
 
   it("centralizes chat provider experimental gating so Microsoft Teams Bot never piggybacks on enableChatConnectors", () => {
@@ -105,7 +105,6 @@ describe("native connectors that need a customer-created OAuth app", () => {
     expect(nativeConnectorYieldsToAggregators(customOAuthOnly, {}, { overrides: { "custom-oauth-only": "native" } })).toBe(false);
     const githubBot = getConnectableAppDefinition("github-code-review-bot")!;
     expect(nativeConnectorRequiresCustomerOAuthApp(githubBot, {})).toBe(false);
-    expect(nativeConnectorRequiresCustomerOAuthApp(githubBot, { enableGitHubReviewBots: false })).toBe(false);
     const teamsBot = getConnectableAppDefinition("microsoft-teams-bot")!;
     expect(teamsBot.experimentalFeatureKey).toBe("enableMicrosoftTeamsBot");
     expect(isConnectorFeatureEnabled(teamsBot, { enableChatConnectors: true })).toBe(false);

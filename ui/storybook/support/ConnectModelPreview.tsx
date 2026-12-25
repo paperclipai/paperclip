@@ -1,20 +1,20 @@
-import { AgentCharacter } from "../AgentCharacter";
+import { AgentCharacter } from "@/components/AgentCharacter";
 import { useState } from "react";
 import { MotionConfig } from "motion/react";
 
-import { Checkbox } from "../ui/checkbox";
-import { AgentPreview } from "./AgentPreview";
-import { CredentialModeLink } from "./CredentialModeLink";
-import { FooterNav } from "./FooterNav";
+import { Checkbox } from "@/components/ui/checkbox";
+import { AgentPreview } from "@/components/onboarding/AgentPreview";
+import { CredentialModeLink } from "@/components/onboarding/CredentialModeLink";
+import { FooterNav } from "@/components/onboarding/FooterNav";
 import {
   ModelSourceTiles,
   type CredentialMode,
   type ModelSource,
-} from "./ModelSourceTiles";
-import { OnboardingHeading } from "./OnboardingPrimitives";
-import { PillGuy } from "./PillGuy";
-import { SleepingZs } from "./SleepingZs";
-import { Stepper } from "./Stepper";
+} from "@/components/onboarding/ModelSourceTiles";
+import { OnboardingHeading } from "@/components/onboarding/OnboardingPrimitives";
+import { PillGuy } from "@/components/onboarding/PillGuy";
+import { SleepingZs } from "@/components/onboarding/SleepingZs";
+import { Stepper } from "@/components/onboarding/Stepper";
 
 /**
  * A prototype of the connect step, from the PCLP-Onboarding file (nodes
@@ -27,11 +27,7 @@ import { Stepper } from "./Stepper";
  * at it, pick one, and flip the whole row between subscription and API
  * credentials — so it can be judged before any of that machinery is moved.
  *
- * It lives in `components/` rather than beside a story because two surfaces
- * render it: the Storybook stories, and the standalone
- * `connect-model-preview.html` entry that gets deployed for review. A copy in
- * each would have drifted the moment one was tweaked.
- *
+ * Storybook-only support module for `onboarding-connect-model.stories.tsx`.
  * Nothing here reaches a backend, and it needs none of the app's providers —
  * every piece it composes is presentational.
  */

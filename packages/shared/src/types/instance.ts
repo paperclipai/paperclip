@@ -69,8 +69,6 @@ export interface InstanceExperimentalSettings {
   enableChatConnectors: boolean;
   /** Exposes Microsoft Teams Bot setup and Board surfaces independently of other chat connectors; existing delivery continues when hidden. */
   enableMicrosoftTeamsBot: boolean;
-  /** @deprecated Compatibility key only. GitHub review bots are always enabled. */
-  enableGitHubReviewBots: boolean;
   /** @deprecated Compatibility key only. Assistant connections (MCP) are always enabled. */
   enablePublicMcp: boolean;
   /** Enable the standalone Dot choice and dedicated agent MCP connection independently of the general Runner rollout. */
@@ -80,13 +78,9 @@ export interface InstanceExperimentalSettings {
   enableMuse: boolean;
   /** @deprecated Compatibility key only. MCP aggregators are always enabled. */
   enableMcpAggregators: boolean;
-  /** @deprecated Compatibility key only. Memory connectors are always enabled. */
-  enableMemoryConnectors: boolean;
   enablePaperclipNotebook: boolean;
   /** Show and allow the built-in Google Workspace connector while its Google verification is pending. */
   enableGoogleWorkspaceConnector: boolean;
-  /** @deprecated Compatibility key only. The Dreamdata connector is always enabled. */
-  enableDreamdataConnector: boolean;
   /** Show and allow the self-managed Google Workspace Paperclip Closed Beta connector. */
   enableGoogleWorkspaceSelfManagedConnector: boolean;
   /** Show and allow the AWS connector (minted per-connection AWS credentials). */
@@ -108,8 +102,6 @@ export interface InstanceExperimentalSettings {
   enableExternalObjects: boolean;
   enableBuiltInAgents: boolean;
   enableBetaSkills: boolean;
-  /** @deprecated Compatibility key only. Summaries have been removed. */
-  enableSummaries: boolean;
   /** @deprecated Compatibility key only. Status Cards have been removed. */
   enableStatusCards: boolean;
   /** Areas of responsibility: per-user areas with the projects, tasks and routines under them. */
@@ -118,8 +110,6 @@ export interface InstanceExperimentalSettings {
   enableRecords: boolean;
   /** Browse and install ready-made routine templates in the Routines Directory and let agents recommend them inline. */
   enableInstallableRoutines: boolean;
-  /** @deprecated Compatibility key only. The Decisions sidebar link is retired; /decisions remains reachable directly. */
-  enableDecisions: boolean;
   /** @deprecated Compatibility key only. Fast responses are always enabled. */
   enableFastResponses: boolean;
   /** Personalized /decisions prioritization using a daily learned textual profile and the Decision Model. */

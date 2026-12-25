@@ -1,5 +1,5 @@
-import { attachSettledTurns, buildTurnSummary, settledRunChildren, transcriptToTaskChatItems } from "../task-chat/transcript-adapter";
-import type { TaskChatItem, TaskChatMessageItem, TaskChatTurnItem } from "../task-chat/task-chat-model";
+import { attachSettledTurns, buildTurnSummary, settledRunChildren, transcriptToTaskChatItems } from "@/components/task-chat/transcript-adapter";
+import type { TaskChatItem, TaskChatMessageItem, TaskChatTurnItem } from "@/components/task-chat/task-chat-model";
 
 /** Same history primitives as the production controller: the posted reply owns
  * its text and the settled transcript lives in the Activity footer. */
