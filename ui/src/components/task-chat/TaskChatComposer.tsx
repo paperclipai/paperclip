@@ -1204,7 +1204,8 @@ export function TaskChatComposer({
       ? submittedBody
       : [trimmed, refLines].filter(Boolean).join("\n\n");
     const hasReassignment =
-      showAssignee && assigneeValue !== currentAssigneeValue;
+      showAssignee && assigneeValue !== currentAssigneeValue
+      && (assigneeValue !== "" || pendingAssignee !== null);
     const reassignment = hasReassignment
       ? parseAssigneeValue(assigneeValue)
       : undefined;

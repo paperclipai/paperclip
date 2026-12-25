@@ -3,7 +3,7 @@
 import { act, StrictMode, useState, type ComponentProps, type ReactElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { loadMarkdownEditor } from "@/components/LazyMarkdownEditor";
 import {
   buildAgentMentionHref,
@@ -2643,6 +2643,36 @@ beforeEach(() => {
     await flushAsync();
     flushSync(() => root!.render(view("agent:a1")));
     expect(trigger().textContent).toContain("Me");
+  });
+
+  const unassigned = { assigneeAgentId: null, assigneeUserId: null };
+  it.each([
+    { picker: "simple", pick: false, expected: undefined },
+    { picker: "simple", pick: true, expected: unassigned },
+    { picker: "run settings", pick: false, expected: undefined },
+    { picker: "run settings", pick: true, expected: unassigned },
+  ])("unassigns a human task only after an explicit choice ($picker picker, picked=$pick)", async ({ picker, pick, expected }) => {
+    const onAdd = vi.fn().mockResolvedValue(undefined);
+    const props: ComponentProps<typeof TaskChatComposer> = { onAdd, workMode: "standard", enableReassign: true,
+      currentAssigneeValue: "user:u1", suggestedAssigneeValue: "",
+      reassignOptions: [{ id: "agent:a1", label: "Alpha" }, { id: "user:u1", label: "Me" }],
+      ...(picker === "run settings" ? { companyId: "company-1", modelAgents: new Map<string, Agent>() } : {}) };
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    render(<QueryClientProvider client={new QueryClient()}><TaskChatComposer {...props} /></QueryClientProvider>);
+    if (pick) {
+      flushSync(() => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-assignee"]')!.click());
+      await flushAsync();
+      const choices = picker === "simple" ? "button" : '[aria-label="Assignees"] [role="option"]';
+      const none = [...document.querySelectorAll<HTMLButtonElement>(choices)].find((button) => button.textContent?.trim() === "No assignee")!;
+      flushSync(() => none.click());
+      await flushAsync();
+    }
+    typeText("Approved");
+    pressKey("Enter", { metaKey: true });
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledOnce();
+    expect(onAdd.mock.calls[0]?.[2]).toEqual(expected);
   });
 
   it.each(["reply", "creation"])("keeps recent assignees first on a large roster in %s mode", async (mode) => {
