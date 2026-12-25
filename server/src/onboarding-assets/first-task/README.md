@@ -6,7 +6,7 @@ thread is visible. It creates no task or project; see
 These assets remain for existing onboarding tasks and explicit legacy fixtures.
 
 Everything the very first agent is told during onboarding lives here as plain
-markdown so the board can edit the wording without touching TypeScript. The
+markdown so users can edit the wording without touching TypeScript. The
 server loads these files (see `server/src/services/onboarding-first-task-assets.ts`
 and `server/src/services/onboarding-greeting.ts`) when it creates a new
 organization's first task and when it hires the first agent. The first agent
@@ -19,8 +19,8 @@ inventory and agent skill assignment flow.
 | --- | --- | --- |
 | `greeting.md` | C | The deterministic greeting the server posts as the agent on the first task, before anything runs. No LLM. |
 | `opening-question.json` | C | The deterministic `ask_user_questions` card the server posts as the agent right after the greeting: "Interview me and propose a plan and an agent team to execute it." or "I have a task in mind" (free text). The option ids `interview` and `task` are fixed because the `first-task` skill refers to them; the `task` option must keep `freeText: true`. No LLM. |
-| `brief.md` | A | The first task's hidden description: a short `/first-task` invocation and the `{{proposalMode}}` selected at creation. |
-| `skills/first-task/SKILL.md` | A (workflow) | The full first-task policy: opening-answer handling, interview, proposals, approval, and execution. Includes both single-task proposal modes. |
+| `brief.md` | A | The first task's hidden description: a short `/first-task` invocation. |
+| `skills/first-task/SKILL.md` | A (workflow) | The full first-task policy: opening-answer handling, interview, proposals, approval, and execution. |
 | `chief-of-staff/AGENTS.md` | B | The chief-of-staff persona seeded over the first agent's entry instruction file at hire time. |
 | `README.md` | — | This file. |
 
@@ -53,25 +53,12 @@ decide how an internal task continues.
   the historical behaviour. Used in `greeting.md` and `chief-of-staff/AGENTS.md`.
 - `{{organizationName}}` → the organization (company) name. Used in
   `chief-of-staff/AGENTS.md`.
-- `{{proposalMode}}` (in `brief.md` only) → `confirmation` or `plan`, chosen by
-  the `enableFirstTaskPlanProposal` toggle. The skill contains the policy for
-  both modes; no policy text is expanded into the task description.
-
-## The toggle
-
-`enableFirstTaskPlanProposal` (Settings → Experimental, tier `preference`,
-default **off** on cloud and self-hosted). Title: "First task: propose with a
-plan document". When on, the first task's invocation selects `plan` mode for
-the single-task path so the chief of staff writes a short plan document and a
-checkbox card instead of a one-card confirmation. The create route reads the
-toggle **once**, when the first task is created; flipping it later does not
-change an existing first task.
 
 ## Skill assignment and invocation
 
 The company skill service imports `skills/first-task/SKILL.md` with canonical
 key `paperclipai/paperclip/first-task` and runtime name `first-task`. The agent
-create and hire routes add it alongside the five core skills for board-created
+create and hire routes add it alongside the five core skills for user-created
 `onboardingFirstAgent` agents on skills-capable adapters, including Codex and
 Claude. Ordinary CEOs and other agents do not receive it automatically.
 
@@ -99,4 +86,4 @@ opening card, and initial no-wake behavior are unchanged.
 3. **Skill text follows normal bundled-skill refresh.** Agents assigned the
    unpinned `first-task` skill receive its current bundled contents through the
    company inventory. Its policy can therefore update independently of the
-   saved invocation; the proposal mode remains the one stored on the task.
+   saved invocation.

@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { authApi } from "@/api/auth";
 import { queryKeys } from "@/lib/queryKeys";
+import { usePluginSlots } from "@/plugins/slots";
 import { initBrowserErrorMonitoring, teardownBrowserErrorMonitoring } from "@/lib/sentry";
 
 /**
@@ -23,8 +24,20 @@ export function SentryGate() {
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
   });
+  const overlaySlotsResult = usePluginSlots({
+    slotTypes: ["appShellOverlay"],
+  });
+  const hasDiscoveryError = Boolean(
+    overlaySlotsResult?.errorMessage || overlaySlotsResult?.hasDiscoveryFailure,
+  );
+  const slotsPending =
+    !hasDiscoveryError &&
+    (overlaySlotsResult?.isDiscoveryLoading ?? overlaySlotsResult?.isLoading) === true;
+  const handledByPlugin =
+    !hasDiscoveryError &&
+    (overlaySlotsResult?.slots ?? []).some((slot) => slot.id === "cloud-observability");
 
-  const dsn = session?.sentryDsn;
+  const dsn = slotsPending || handledByPlugin ? null : session?.sentryDsn;
   const environment = session?.sentryEnvironment ?? undefined;
 
   useEffect(() => {

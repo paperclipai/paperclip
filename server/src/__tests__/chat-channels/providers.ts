@@ -9,8 +9,7 @@ import { agents, createDb } from "@paperclipai/db";
 import { type ChatProvider } from "@paperclipai/shared";
 import type { Attachment, Author, Message, Thread } from "chat";
 import { errorHandler } from "../../middleware/index.js";
-import { createChatWebhookDiagnostics, type ChatWebhookDiagnosticEvent } from "../../services/chat-webhook-diagnostics.js";
-import { chatChannelRoutes, chatWebhookRoutes } from "../../routes/chat-channels.js";
+import { chatChannelRoutes } from "../../routes/chat-channels.js";
 import { type ChatChannelService } from "../../services/chat-channels.js";
 import type { CreateChatSdkEndpointRuntimeOptions, ChatSdkEndpointRuntime, ChatSdkProvider } from "../../services/chat-sdk-runtime.js";
 import type { TelegramDraftControl } from "../../services/chat-telegram-draft-stop.js";
@@ -99,6 +98,7 @@ export class FakeEndpointRuntime {
   private nextPostId = 0;
   postError: Error | null = null;
   editError: Error | null = null;
+  editHook: (() => Promise<void>) | undefined;
   postHook: (() => Promise<void>) | undefined;
   webhookHook: ((request: Request) => Promise<void>) | undefined;
   webhookRequest: Request | null = null;
@@ -299,6 +299,7 @@ export class FakeEndpointRuntime {
           editedMessage: unknown,
         ) => {
           this.editAttempts.push({ threadId: editedThreadId, messageId });
+          await this.editHook?.();
           if (this.editError) throw this.editError;
           if (this.postError) throw this.postError;
           const text =
@@ -642,7 +643,10 @@ export function fakeSlackFetch(botId = `U-BOT-${randomUUID()}`) {
     if (url === "https://slack.com/api/users.info") {
       return Promise.resolve(Response.json({ ok: true, user: { id: args.get("user"), team_id: "T-PAPERCLIP" } }));
     }
-    if (url === "https://slack.com/api/agents.sessions.setStatus") {
+    if (
+      url === "https://slack.com/api/agents.sessions.setStatus" ||
+      url === "https://slack.com/api/assistant.threads.setStatus"
+    ) {
       return Promise.resolve(Response.json({ ok: true }));
     }
     throw new Error(`Unexpected provider request: ${url}`);
@@ -735,15 +739,6 @@ export function chatSdkProvider(provider: ChatProvider): ChatSdkProvider {
   return provider;
 }
 
-export function wizardStoreApp(service: ChatChannelService) {
-  return (
-    endpointId: string,
-    userId: string,
-    credentials: Record<string, string>,
-    managementContext?: Parameters<ChatChannelService["storeGitHubApp"]>[4],
-  ) => service.storeGitHubApp(endpointId, userId, credentials, "manifest", managementContext);
-}
-
 export function makeThread(input: {
   channelId: string;
   id: string;
@@ -786,6 +781,7 @@ export function makeThread(input: {
 export function makeMessage(input: {
   attachments?: Attachment[];
   id: string;
+  threadId?: string;
   raw?: unknown;
   text: string;
   mentioned?: boolean;
@@ -794,6 +790,7 @@ export function makeMessage(input: {
 }) {
   return {
     id: input.id,
+    ...(input.threadId ? { threadId: input.threadId } : {}),
     raw: input.raw,
     text: input.text,
     isMention: input.mentioned ?? false,
@@ -840,18 +837,6 @@ export function routesApp(
       service,
     }),
   );
-  app.use(errorHandler);
-  return app;
-}
-
-export function webhookApp(
-  service: ChatChannelService,
-  diagnostics?: (event: ChatWebhookDiagnosticEvent) => void,
-) {
-  const app = express();
-  if (diagnostics) app.use(createChatWebhookDiagnostics({ emit: diagnostics }));
-  app.use(express.raw({ type: "*/*" }));
-  app.use(chatWebhookRoutes(service));
   app.use(errorHandler);
   return app;
 }

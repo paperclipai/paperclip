@@ -1,7 +1,7 @@
 import type { Db, chatEndpoints } from "@paperclipai/db";
 import { chatEndpoints as endpoints } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
-import type { SealedConnectorEvents } from "./paperclip-cloud-connector.js";
+import type { SealedConnectorEvents } from "./oauth-broker-types.js";
 
 type Event = SealedConnectorEvents["events"][number];
 type Endpoint = typeof chatEndpoints.$inferSelect;
@@ -29,6 +29,7 @@ export function registerGitHubBotCloudIngress(db: Db, handler: Handler) {
 export async function dispatchGitHubBotCloudEvent(
   db: Db,
   event: Event,
+  options?: { expectedCompanyId?: string; isCompanyAllowed?: (companyId: string) => boolean },
 ): Promise<boolean> {
   const value = event.payload.githubApp;
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -63,6 +64,15 @@ export async function dispatchGitHubBotCloudEvent(
       ),
     )
     .limit(1);
+  if (
+    endpoint
+    && (
+      (options?.expectedCompanyId && endpoint.companyId !== options.expectedCompanyId)
+      || (options?.isCompanyAllowed && !options.isCompanyAllowed(endpoint.companyId))
+    )
+  ) {
+    throw new Error("Cross-company GitHub bot event rejected");
+  }
   if (
     !endpoint ||
     ["archived", "paused"].includes(endpoint.status) ||

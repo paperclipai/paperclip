@@ -89,11 +89,13 @@ function localAdminActor() {
 
 describe("instance settings routes", () => {
   const routeModules = hoistModuleGraph(registerModuleMocks, async () => {
+    // Use dynamic import() rather than vi.importActual() so middleware and routes
+    // share the same module instances (and WeakMap/replay-fence state) in Vitest.
     const [{ errorHandler }, { instanceSettingsRoutes }, { cloudControlMiddleware }, controlIdentity] = await Promise.all([
-      vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
-      vi.importActual<typeof import("../routes/instance-settings.js")>("../routes/instance-settings.js"),
-      vi.importActual<typeof import("../middleware/cloud-control.js")>("../middleware/cloud-control.js"),
-      vi.importActual<typeof import("../services/cloud-runtime-identity.js")>("../services/cloud-runtime-identity.js"),
+      import("../middleware/index.js"),
+      import("../routes/instance-settings.js"),
+      import("../middleware/cloud-control.js"),
+      import("../services/cloud-runtime-identity.js"),
     ]);
     return { errorHandler, instanceSettingsRoutes, cloudControlMiddleware, controlIdentity };
   });
@@ -807,16 +809,35 @@ describe("instance settings routes", () => {
     });
 
     it("rejects a write that changes a hidden experimental toggle", async () => {
-      process.env.PAPERCLIP_HIDDEN_SETTINGS = "instance.experimental.enableEnvironments";
+      process.env.PAPERCLIP_HIDDEN_SETTINGS = "instance.experimental.enableChatConnectors";
       const app = await createApp(adminActor);
 
       const res = await request(app)
         .patch("/api/instance/settings/experimental")
-        .send({ enableEnvironments: true });
+        .send({ enableChatConnectors: true });
 
       expect(res.status).toBe(403);
       expect(res.body.details).toMatchObject({ code: "settings_operator_managed" });
       expect(mockInstanceSettingsService.updateExperimental).not.toHaveBeenCalled();
+    });
+
+    it("ignores retired always-on enableNativeRunner and enableEnvironments writes even when experimental settings are hidden", async () => {
+      process.env.PAPERCLIP_HIDDEN_SETTINGS = "instance.experimental";
+      mockInstanceSettingsService.getExperimental.mockResolvedValue({
+        enableEnvironments: true,
+        enableNativeRunner: true,
+      });
+      const app = await createApp(adminActor);
+
+      const res = await request(app)
+        .patch("/api/instance/settings/experimental")
+        .send({ enableNativeRunner: false, enableEnvironments: false });
+
+      expect(res.status).toBe(200);
+      expect(mockInstanceSettingsService.updateExperimental).toHaveBeenCalledWith({
+        enableNativeRunner: false,
+        enableEnvironments: false,
+      });
     });
 
     it("enforces a wildcard allowlist at the API and preserves hidden values", async () => {
@@ -826,7 +847,7 @@ describe("instance settings routes", () => {
 
       const rejected = await request(app)
         .patch("/api/instance/settings/experimental")
-        .send({ enableEnvironments: true, enableIsolatedWorkspaces: true });
+        .send({ enableBuiltInAgents: true, enableIsolatedWorkspaces: true });
       expect(rejected.status).toBe(403);
       expect(rejected.body.details).toMatchObject({ code: "settings_operator_managed" });
       expect(mockInstanceSettingsService.updateExperimental).not.toHaveBeenCalled();
@@ -834,20 +855,20 @@ describe("instance settings routes", () => {
       // Existing full-form clients may echo hidden values without changing them.
       const allowed = await request(app)
         .patch("/api/instance/settings/experimental")
-        .send({ enableEnvironments: false, enableIsolatedWorkspaces: true });
+        .send({ enableBuiltInAgents: false, enableIsolatedWorkspaces: true });
       expect(allowed.status).toBe(200);
       expect(mockInstanceSettingsService.updateExperimental).toHaveBeenCalledWith({
-        enableEnvironments: false, enableIsolatedWorkspaces: true,
+        enableBuiltInAgents: false, enableIsolatedWorkspaces: true,
       });
     });
 
     it("does not let an allowlist exception bypass an explicit API restriction", async () => {
       process.env.PAPERCLIP_HIDDEN_SETTINGS =
-        "instance.experimental.*,!instance.experimental.enableEnvironments,instance.experimental.enableEnvironments";
+        "instance.experimental.*,!instance.experimental.enableBuiltInAgents,instance.experimental.enableBuiltInAgents";
       const app = await createApp(adminActor);
       const res = await request(app)
         .patch("/api/instance/settings/experimental")
-        .send({ enableEnvironments: true });
+        .send({ enableBuiltInAgents: true });
       expect(res.status).toBe(403);
       expect(res.body.details).toMatchObject({ code: "settings_operator_managed" });
       expect(mockInstanceSettingsService.updateExperimental).not.toHaveBeenCalled();
@@ -855,7 +876,7 @@ describe("instance settings routes", () => {
 
     it("allows writes to non-hidden experimental toggles while others are hidden", async () => {
       process.env.PAPERCLIP_HIDDEN_SETTINGS =
-        "instance.experimental.enableEnvironments,instance.experimental.enableServerInfoDebugView";
+        "instance.experimental.enableBuiltInAgents,instance.experimental.enableServerInfoDebugView";
       const app = await createApp(adminActor);
 
       const res = await request(app)

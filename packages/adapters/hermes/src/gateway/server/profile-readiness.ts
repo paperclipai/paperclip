@@ -1,5 +1,6 @@
 import type { AdapterEnvironmentCheck } from "@paperclipai/adapter-utils";
 import { parseObject } from "@paperclipai/adapter-utils/server-utils";
+import { GatewayAddressRefusedError, type GatewayFetch } from "./network.js";
 
 const NAMED_PROFILE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
@@ -16,7 +17,7 @@ function failure(code: string, message: string): AdapterEnvironmentCheck {
   return { level: "error", code: `hermes_gateway_${code}`, message };
 }
 
-export async function testNamedProfile(baseUrl: URL, apiKey: string): Promise<AdapterEnvironmentCheck> {
+export async function testNamedProfile(request: GatewayFetch, baseUrl: URL, apiKey: string): Promise<AdapterEnvironmentCheck> {
   const url = `${baseUrl.toString().replace(/\/+$/, "")}/health/detailed`;
   const options = {
     redirect: "error" as const,
@@ -24,7 +25,7 @@ export async function testNamedProfile(baseUrl: URL, apiKey: string): Promise<Ad
   };
 
   try {
-    const anonymous = await fetch(url, options);
+    const anonymous = await request(url, options);
     await anonymous.body?.cancel();
     if (anonymous.status === 404) {
       return failure("profile_not_served", "Hermes Gateway does not serve the expected named profile.");
@@ -33,7 +34,7 @@ export async function testNamedProfile(baseUrl: URL, apiKey: string): Promise<Ad
       return failure("profile_auth_unverified", "The named Hermes profile did not require authentication.");
     }
 
-    const response = await fetch(url, {
+    const response = await request(url, {
       ...options,
       headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
     });
@@ -58,7 +59,8 @@ export async function testNamedProfile(baseUrl: URL, apiKey: string): Promise<Ad
     }
 
     return { level: "info", code: "hermes_gateway_profile_ready", message: "The named Hermes profile authenticated and is ready." };
-  } catch {
+  } catch (error) {
+    if (error instanceof GatewayAddressRefusedError) return failure("address_not_allowed", error.message);
     return failure("profile_probe_failed", "Could not verify the named Hermes profile readiness response.");
   }
 }

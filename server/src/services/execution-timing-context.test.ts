@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { getStartupTraceContext, getStartupTracer } from "../instrumentation.js";
 import { prepareVerifiedRemoteProviderPack } from "./native-runtime/remote-provider-pack.js";
 import { createNativeRunTrace } from "./native-runtime/native-run-trace.js";
-import { beginRunPhase, createRunPreparationTiming, getRunExecutionTraceContext, measureRunPhase, measureToolDiscovery, withRunExecutionTiming } from "./execution-preparation-timing.js";
+import { recordRunHistory, recordRunWorktree, beginRunPhase, createRunPreparationTiming, getRunExecutionTraceContext, measureRunPhase, measureToolDiscovery, withRunExecutionTiming } from "./execution-preparation-timing.js";
 import { createToolDiscoveryScheduler } from "./tool-discovery-scheduler.js";
 
 let exporter: InMemorySpanExporter;
@@ -173,7 +173,9 @@ it("caps repeated detail spans and ends failed scopes without content or excepti
   const spans = exporter.getFinishedSpans();
   expect(spans.filter(span => span.name === "workspace.readers.identity")).toHaveLength(16);
   expect(spans.filter(span => span.name === "workspace.transaction.entry")).toHaveLength(16);
-  for (const span of spans) expect(Object.keys(span.attributes)).toEqual(["paperclip.task.run.run_id"]);
+  for (const span of spans) expect(Object.keys(span.attributes)).toEqual(span.name === "task.execution_attempt"
+      ? ["paperclip.task.run.run_id", "paperclip.task.run.attempt_class", "paperclip.task.run.input_class", "paperclip.task.run.worktree_state"]
+      : ["paperclip.task.run.run_id"]);
   expect(spans.filter(span => span.status.code === 2).map(span => span.name).sort()).toEqual(["task.execution_attempt", "workspace.readers.trust"]);
   expect(JSON.stringify(spans.map(span => ({ attributes: span.attributes, events: span.events, status: span.status })))).not.toContain(failure.message);
   expect(getRunExecutionTraceContext("bounded")).toBeUndefined();
@@ -258,4 +260,34 @@ it("does not attach native children to an ambient run when native context constr
   const child = spans.find(span => span.name === "agent.turn")!;
   expect(child.parentSpanContext).toBeUndefined();
   expect(child.spanContext().traceId).not.toBe(ambient.spanContext().traceId);
+});
+
+it("isolates attempt attributes across nested runs and retains evidence on error", async () => {
+  await expect(withRunExecutionTiming("outer", async () => {
+    recordRunHistory("outer", "retry", async () => "first");
+    await withRunExecutionTiming("inner", async () => {
+      recordRunHistory("inner", "original", async () => { throw Error("unavailable"); });
+      recordRunWorktree("outer", "none");
+      recordRunWorktree("inner", "created");
+      recordRunWorktree("inner", "reused");
+    });
+    await measureRunPhase("execution.plugin_submit", () => recordRunWorktree("outer", "recovery"));
+    throw Error("later failure");
+  })).rejects.toThrow("later failure");
+  const [inner, child, outer] = exporter.getFinishedSpans();
+  expect(inner.attributes["paperclip.task.run.input_class"]).toBe("unknown");
+  expect(inner.attributes["paperclip.task.run.worktree_state"]).toBe("conflict");
+  expect(child.attributes["paperclip.task.run.worktree_state"]).toBeUndefined();
+  expect(outer.attributes).toMatchObject({
+    "paperclip.task.run.input_class": "first",
+    "paperclip.task.run.attempt_class": "retry",
+    "paperclip.task.run.worktree_state": "recovery",
+  });
+});
+
+it("skips history reads without an endpoint", async () => {
+  vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "");
+  const read = vi.fn(async () => "first" as const);
+  await withRunExecutionTiming("off", () => recordRunHistory("off", "original", read));
+  expect(read).not.toHaveBeenCalled();
 });

@@ -38,6 +38,17 @@ describe("Hermes Gateway named profile readiness", () => {
     }));
   });
 
+  it("sends every request through the guarded network and reports a refused address", async () => {
+    const direct = vi.fn();
+    vi.stubGlobal("fetch", direct);
+    const refusal = new Error("Address refused");
+    const network = { fetch: vi.fn().mockRejectedValue(refusal), isAddressRefusal: (error: unknown) => error === refusal };
+    const result = await testEnvironment({ companyId: "fixture-company", adapterType: "hermes_gateway", config }, network);
+    expect(result.checks).toContainEqual(expect.objectContaining({ code: "hermes_gateway_address_not_allowed", message: "Address refused" }));
+    expect(network.fetch).toHaveBeenCalledTimes(1);
+    expect(direct).not.toHaveBeenCalled();
+  });
+
   it.each([
     [404, "hermes_gateway_profile_not_served"],
     [200, "hermes_gateway_profile_auth_unverified"],

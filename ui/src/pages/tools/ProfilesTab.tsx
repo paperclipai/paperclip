@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { useMemo, useState } from "react";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -15,7 +16,6 @@ import type {
   ToolRiskLevel,
 } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
-import { routinesApi } from "@/api/routines";
 import {
   toolsApi,
   type CreateToolProfileInput,
@@ -24,6 +24,13 @@ import {
   type UpdateToolProfileInput,
 } from "@/api/tools";
 import { queryKeys } from "@/lib/queryKeys";
+import {
+  companyRoutinesQuery,
+  toolApplicationsQuery,
+  toolCatalogQuery,
+  toolConnectionsQuery,
+  toolProfilesQuery,
+} from "@/lib/tools-queries";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -315,18 +322,9 @@ function useLookupData(companyId: string) {
   const projects = useQuery({
     ...companyProjectsQuery(companyId, { includeArchived: true }),
   });
-  const routines = useQuery({
-    queryKey: queryKeys.routines.list(companyId),
-    queryFn: () => routinesApi.list(companyId),
-  });
-  const applications = useQuery({
-    queryKey: queryKeys.tools.applications(companyId),
-    queryFn: () => toolsApi.listApplications(companyId),
-  });
-  const connections = useQuery({
-    queryKey: queryKeys.tools.connections(companyId),
-    queryFn: () => toolsApi.listConnections(companyId),
-  });
+  const routines = useQuery(companyRoutinesQuery(companyId));
+  const applications = useQuery(toolApplicationsQuery(companyId));
+  const connections = useQuery(toolConnectionsQuery(companyId));
 
   const maps = useMemo(() => ({
     agentsById: new Map((agents.data ?? []).map((agent) => [agent.id, agent.name])),
@@ -555,7 +553,7 @@ function SourceBadge({ source }: { source: AllowSource }) {
     return <Badge variant="outline">default allow</Badge>;
   }
   return (
-    <Badge variant="outline" className="gap-1 border-amber-500/50 text-amber-700 dark:text-amber-400">
+    <Badge variant="outline" className={uiStyle("gap-1 border-amber-500/50 text-amber-700 dark:text-amber-400", "gap-1 border-warning/30 text-warning")}>
       <AlertTriangle className="h-3 w-3" />
       <span className="font-mono text-(length:--text-micro)">pattern {source.label}</span>
     </Badge>
@@ -585,9 +583,10 @@ function AllowList({ rows, catalogLoading }: { rows: AllowListRow[]; catalogLoad
             : "No tools resolved for this profile. Add an include selector or refresh the tool catalog."}
         </div>
       ) : (
-        <Card>
-          <CardContent className="px-0 py-0">
-            <table className="w-full text-sm">
+        <Card className="min-w-0 max-w-full">
+          <CardContent className="min-w-0 px-0 py-0">
+            <div className="max-w-full overflow-x-auto">
+              <table className="w-full text-sm">
               <thead>
                 <tr className="border-b border-border text-left text-xs text-muted-foreground">
                   <th className="px-3 py-2.5 font-medium">Tool</th>
@@ -627,12 +626,13 @@ function AllowList({ rows, catalogLoading }: { rows: AllowListRow[]; catalogLoad
                 ))}
               </tbody>
             </table>
+            </div>
           </CardContent>
         </Card>
       )}
       {patternCount > 0 ? (
         <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
-          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-500" />
+          <AlertTriangle className={uiStyle("mt-0.5 h-3 w-3 shrink-0 text-amber-500", "mt-0.5 h-3 w-3 shrink-0 text-warning")} />
           Tools marked <span className="font-medium">pattern</span> were pulled in by a wildcard, application,
           connection, or risk selector rather than named explicitly — review them when the catalog changes.
         </p>
@@ -672,10 +672,7 @@ export function ProfilesTab({ companyId }: { companyId: string }) {
   const [priority, setPriority] = useState("100");
 
   const lookups = useLookupData(companyId);
-  const profiles = useQuery({
-    queryKey: queryKeys.tools.profiles(companyId),
-    queryFn: () => toolsApi.listProfiles(companyId),
-  });
+  const profiles = useQuery(toolProfilesQuery(companyId));
   const profilesView = useQueryView(profiles);
 
   const connectionList = lookups.connections.data?.connections ?? [];
@@ -683,11 +680,7 @@ export function ProfilesTab({ companyId }: { companyId: string }) {
   // endpoint). It powers allow-list resolution: concrete tool + capabilities +
   // risk + which selector pulled it in.
   const catalogQueries = useQueries({
-    queries: connectionList.map((c) => ({
-      queryKey: queryKeys.tools.catalog(c.id),
-      queryFn: () => toolsApi.listCatalog(c.id),
-      staleTime: 60_000,
-    })),
+    queries: connectionList.map((c) => toolCatalogQuery(c.id)),
   });
   const catalog = useMemo(
     () => catalogQueries.flatMap((q) => q.data?.catalog ?? []),

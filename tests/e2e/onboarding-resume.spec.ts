@@ -184,7 +184,7 @@ test.describe("Onboarding wizard", () => {
     await expect(
       page.getByRole("heading", { name: "What is the name of your organization?" }),
     ).toBeVisible({ timeout: 15_000 });
-    await page.getByPlaceholder("e.g. Northwind Labs").fill(`${COMPANY_NAME}-reload`);
+    await page.getByRole("textbox", { name: "Name", exact: true }).fill(`${COMPANY_NAME}-reload`);
     await page.getByRole("button", { name: /^Continue/ }).click();
 
     await page.waitForSelector("#onboarding-agent-name", { timeout: 30_000 });
@@ -195,12 +195,12 @@ test.describe("Onboarding wizard", () => {
     await source.waitFor({ timeout: 30_000 });
     await source.click();
 
-    const cardInstruction = page.getByText("then come back and enter authorization code");
-    const authorizationLink = page.getByRole("link", { name: /^Sign in to / });
+    const cardInstruction = page.getByText("Return to this window and enter the authorization code.");
+    const signInButton = page.getByRole("link", { name: "Sign in", exact: true });
 
     await expect(cardInstruction).toBeVisible({ timeout: 30_000 });
-    await expect(authorizationLink).toBeVisible({ timeout: 15_000 });
-    await expect(authorizationLink).toHaveAttribute("href", AUTHORIZATION_URL);
+    await expect(signInButton).toBeVisible({ timeout: 15_000 });
+    await expect(signInButton).toBeEnabled();
     expect(startCalls).toBe(1);
 
     const companiesRes = await page.request.get("/api/companies");
@@ -218,7 +218,6 @@ test.describe("Onboarding wizard", () => {
       adapterType: "claude_local",
       runner: "auto",
       credentialMode: "subscription",
-      credentialModeChoice: null,
       createdCompanyId: company.id,
       createdCompanyPrefix: company.issuePrefix,
       createdAgentId: null,
@@ -236,10 +235,10 @@ test.describe("Onboarding wizard", () => {
     const assertResumedLogin = async () => {
       await expect(page.getByRole("heading", { name: "Connect a model", exact: true })).toBeVisible({ timeout: 15_000 });
       await expect(page.getByTestId("onboarding-wizard").getByText("Ada", { exact: true })).toBeVisible();
-      await expect(page.getByRole("radio", { name: "Claude Subscription", exact: true })).toBeChecked();
+      await expect(page.getByRole("radio", { name: "Claude", exact: true })).toBeChecked();
       await expect(cardInstruction).toBeVisible({ timeout: 15_000 });
-      await expect(authorizationLink).toBeVisible({ timeout: 15_000 });
-      await expect(authorizationLink).toHaveAttribute("href", AUTHORIZATION_URL);
+      await expect(signInButton).toBeVisible({ timeout: 15_000 });
+      await expect(signInButton).toBeEnabled();
       await expect.poll(readDraft).toMatchObject(resumedSelection);
       expect(startCalls, "reopening must resume the session without a second source choice").toBe(1);
       expect(hireCalls, "a pending login must not hire an agent").toBe(0);
@@ -253,10 +252,20 @@ test.describe("Onboarding wizard", () => {
     await expect.poll(() => resumedCompanyIds.length, { timeout: 15_000 }).toBeGreaterThan(beforeReopenReads);
     await assertResumedLogin();
 
+    const codeField = page.getByRole("textbox", { name: "Authorization code", exact: true });
+    await page.context().route(AUTHORIZATION_URL, route => route.fulfill({ contentType: "text/html", body: "<title>Test provider</title>" }));
+    const newTab = page.context().waitForEvent("page");
+    await signInButton.click();
+    const provider = await newTab;
+    await provider.bringToFront();
+    await page.bringToFront();
+    await expect(codeField).toBeEditable();
+    await provider.close();
     const beforeReloadReads = resumedCompanyIds.length;
     await page.reload();
     await expect.poll(() => resumedCompanyIds.length, { timeout: 15_000 }).toBeGreaterThan(beforeReloadReads);
     await assertResumedLogin();
+    await expect(codeField).toBeEditable();
 
     expect(pageErrors, pageErrors.join("\n")).toHaveLength(0);
   });
@@ -313,7 +322,7 @@ test.describe("Onboarding wizard", () => {
     await expect(
       page.getByRole("heading", { name: "What is the name of your organization?" }),
     ).toBeVisible({ timeout: 15_000 });
-    await page.getByPlaceholder("e.g. Northwind Labs").fill(`${COMPANY_NAME}-probe-gate`);
+    await page.getByRole("textbox", { name: "Name", exact: true }).fill(`${COMPANY_NAME}-probe-gate`);
     await page.getByRole("button", { name: /^Continue/ }).click();
 
     await page.waitForSelector("#onboarding-agent-name", { timeout: 30_000 });
@@ -355,8 +364,8 @@ test.describe("Onboarding wizard", () => {
     await expect(page.getByText("How should Echo 2 work?", { exact: true })).toBeVisible();
     await page.locator("label").filter({ has: page.locator('input[name="new-agent-adapter"][value="copilot_runtime"]') }).click();
     await page.getByRole("button", { name: "Configure agent", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "Configure your agent", exact: true })).toBeVisible();
-    expect(new URL(page.url()).searchParams.get("setupAgentId")).toBe(duplicate!.id);
+    await expect(page).toHaveURL(/\/agents\/[^/]+\/runtime$/);
+    await expect(page.getByRole("button", { name: "Finish setup", exact: true }).first()).toBeVisible();
     const saved = await (await page.request.get(`/api/agents/${duplicate!.id}?companyId=${company.id}`)).json();
     expect(saved).toMatchObject({ id: duplicate!.id, name: "Echo 2", pauseReason: "setup", adapterConfig: { provider: "acpx", acpxAgent: "copilot" } });
     expect(saved.runtimeConfig.aiConnection).toBeUndefined();

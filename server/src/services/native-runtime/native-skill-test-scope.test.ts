@@ -25,13 +25,14 @@ describe("native Studio test authorization", () => {
     await server.db.update(heartbeatRuns).set({ contextSnapshot: {
       issueId: fixture.issueId, paperclipAgentJwtScope: { kind: "skill_test", issueId: fixture.issueId },
     } }).where(eq(heartbeatRuns.id, fixture.runId));
-    const authority = new PaperclipRunnerToolAuthority(server.db, { ...fixture, workMode });
+    const authority = new PaperclipRunnerToolAuthority(server.db, { ...fixture, workMode, codeModeEnabled: true });
     const call = (tool: string, args: unknown = {}) => ({ tool, callId: randomUUID(), arguments: args });
     const before = await fixture.snapshot();
     const wakes = await server.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, fixture.companyId));
     const create = call("create_task", { title: "Must not escape Studio", idempotencyKey: "denied-create", assigneeActorId: fixture.agentId });
     for (const denied of [create, call("search_tasks"), call("list_agents"), call("list_people"), call("list_approvals"),
-      call("get_agent", { actorId: fixture.agentId }), call("connection_request", { service: "notion" })]) {
+      call("get_agent", { actorId: fixture.agentId }), call("connection_request", { service: "notion" }),
+      call("run_paperclip_script", { code: "return 1;", readOnly: true })]) {
       await expect(authority.execute(denied)).rejects.toMatchObject({ status: 403 });
       await expect(authority.recover(denied)).rejects.toMatchObject({ status: 403 });
     }
@@ -40,6 +41,16 @@ describe("native Studio test authorization", () => {
     const context = await authority.execute(call("get_task_context"));
     expect(context).toMatchObject({ activeTask: { id: fixture.issueId }, childTasks: [], childReviewOutcomes: [] });
     expect(JSON.stringify(context)).not.toContain(fixture.blockerId);
+    const [original] = await server.db.select({ description: issues.description }).from(issues).where(eq(issues.id, fixture.issueId));
+    await server.db.update(issues).set({ description: "skill-test-content".repeat(40_000) }).where(eq(issues.id, fixture.issueId));
+    const oversized = await authority.execute(call("get_task_context"));
+    expect(oversized).toMatchObject({ code: "paperclip_runner_task_context_too_large",
+      readWith: [{ tool: "get_task_context", arguments: { view: "full", offset: 0 } }] });
+    expect(Buffer.byteLength(JSON.stringify(oversized))).toBeLessThan(500_000);
+    const page = await authority.execute(call("get_task_context", { view: "full" }));
+    expect(page).toMatchObject({ jsonText: expect.any(String), nextOffset: expect.any(Number) });
+    expect(JSON.stringify(page)).not.toContain(fixture.blockerId);
+    await server.db.update(issues).set({ description: original.description }).where(eq(issues.id, fixture.issueId));
     const write = call("write_document", { key: "proof", title: "Studio evidence", body: "Executed the delivered skill", idempotencyKey: "own-proof" });
     const receipt = await authority.execute(write);
     expect(await authority.recover(write)).toEqual({ result: receipt });
@@ -53,6 +64,7 @@ describe("native Studio test authorization", () => {
       expect(names).not.toContain("create_task");
       expect(names).not.toContain("list_agents");
       expect(names).not.toContain("connection_request");
+      expect(names).not.toContain("run_paperclip_script");
     }
   });
 

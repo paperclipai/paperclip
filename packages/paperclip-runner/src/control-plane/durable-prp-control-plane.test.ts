@@ -24,6 +24,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { configuredEnvironmentProjection } from "../configured-environment.js";
 import { NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
+import { canonicalNativeRuntimeContextDigest, type NativeRuntimeContextSnapshot } from "../contracts/runtime-context.js";
 import { authorizedToolSetForProvider, createCapabilityRunnerdCodexTransport, createCapabilityRunnerdProviderEnvironment, runnerCodexDynamicToolsFit, waitForRunnerCommand } from "../live/runnerd-codex-transport.js";
 import { providerTurnStartBefore } from "../live/provider-turn-tool-order.js";
 import { ACPX_CREDENTIAL_BINDING_ENV, createAcpxSidecarHostEnvironment } from "../drivers/acpx/environment.js";
@@ -35,6 +36,7 @@ import {
   captureLegacyDurablePrpCheckpoint,
   inspectDurablePrpCheckpointHeader,
   inspectUnauthenticatedBootstrapCheckpoint,
+  inspectUnauthenticatedContinuationCheckpoint,
   inspectUnclaimedBootstrapCheckpoint,
   inspectUnclaimedBootstrapState,
   inspectStagedRunAttachment,
@@ -51,7 +53,13 @@ import {
   waitForProcess,
   type RunnerProcessLaunchSpec,
 } from "./durable-prp-control-plane.js";
-import { dispatchToolCallback, recoverToolCallback, TOOL_CALLBACK_INTERRUPTED_CODE } from "./orphaned-tool-callback.js";
+import {
+  dispatchToolCallback,
+  recoverToolCallback,
+  TOOL_CALLBACK_INTERRUPTED_CODE,
+  toolCallbackOwnedByThisProcess,
+  toolCallbackRunningInThisProcess,
+} from "./orphaned-tool-callback.js";
 import type { DurableRecoveryIdentity } from "./prp-transport-types.js";
 
 type WritableCoreStore = DurablePrpControlPlaneStore & {
@@ -93,6 +101,487 @@ it("admits only source maintenance while the authenticated owner differs", async
     expect(core.queueCommand("turn.stop").type).toBe("turn.stop");
     expect(() => core.enableSemanticInputDispatch(identity)).toThrow("source_attachment_pending");
   } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+});
+
+function fillAndRetireCommandJournal(core: DurablePrpControlPlane): void {
+  for (let index = 0; index < 500; index += 1) {
+    core.queueCommand("semantic_tool.result", { callId: `call-${index}`, result: { ok: true }, isError: false },
+      `command_tool_full_${index}`);
+  }
+  expect(() => core.queueCommand("turn.start", { text: "more work" })).toThrow("command_journal_full");
+  expect(() => core.queueCommand("session.snapshot")).toThrow("command_journal_full");
+  for (const type of ["turn.stop", "runner.drain", "runner.suspend", "session.close"]) {
+    expect(core.queueCommand(type, {}, `command_retire_${type.replace(".", "_")}`).type).toBe(type);
+  }
+}
+
+it("keeps room to retire a session whose work filled the command journal", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-full-journal-retirement-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  let reopened: DurablePrpControlPlane | undefined;
+  try {
+    fillAndRetireCommandJournal(core);
+    expect(core.store.state.commands).toHaveLength(504);
+    await core.stop();
+    reopened = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    expect(reopened.store.state.commands).toHaveLength(504);
+    expect(reopened.queueCommand("runner.suspend", {}, "command_retire_again").type).toBe("runner.suspend");
+  } finally {
+    await reopened?.stop();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("bounds the retirement reserve and leaves the journal unchanged when it is full", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-full-journal-reserve-bound-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  try {
+    fillAndRetireCommandJournal(core);
+    for (let index = 504; index < 563; index += 1) {
+      core.queueCommand("runner.suspend", {}, `command_retire_suspend_${index}`);
+    }
+    expect(core.store.state.commands).toHaveLength(563);
+    expect(core.queueCommand("session.close", {}, "command_retire_last").controllerSeq).toBe(564);
+    expect(core.store.state.commands).toHaveLength(564);
+    const before = JSON.stringify(core.store.state.commands);
+    expect(() => core.queueCommand("runner.suspend", {}, "command_retire_overflow")).toThrow("command_journal_full");
+    expect(() => core.queueCommand("session.snapshot")).toThrow("command_journal_full");
+    expect(JSON.stringify(core.store.state.commands)).toBe(before);
+  } finally {
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("allows terminal completion semantic_tool.result commands in a bounded slice of the retirement reserve", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-full-journal-terminal-tool-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  try {
+    for (let index = 0; index < 500; index += 1) {
+      core.queueCommand("semantic_tool.result", { callId: `call-${index}`, operationId: "call_api", result: { ok: true }, isError: false },
+        `command_tool_full_${index}`);
+    }
+    expect(() => core.queueCommand("semantic_tool.result", {
+      callId: "call-overflow", operationId: "call_api", result: { ok: true }, isError: false,
+    }, "command_tool_overflow")).toThrow("command_journal_full");
+    // Queue retirement commands first (500..516) to verify terminal completion
+    // tool results still receive their 16-slot allowance regardless of ordering.
+    for (let index = 0; index < 16; index += 1) {
+      core.queueCommand("turn.stop", {}, `command_retire_first_${index}`);
+    }
+    expect(core.queueCommand("semantic_tool.result", {
+      callId: "call-finish-1", operationId: "paperclip_finish", result: { accepted: true }, isError: false,
+    }, "command_finish_1").controllerSeq).toBe(517);
+    expect(core.queueCommand("semantic_tool.result", {
+      callId: "call-block-1", operationId: "paperclip_block", result: { accepted: true }, isError: false,
+    }, "command_block_1").controllerSeq).toBe(518);
+    for (let index = 2; index < 16; index += 1) {
+      core.queueCommand("semantic_tool.result", {
+        callId: `call-finish-${index}`, operationId: "paperclip_finish", result: { accepted: true }, isError: false,
+      }, `command_finish_${index}`);
+    }
+    expect(() => core.queueCommand("semantic_tool.result", {
+      callId: "call-finish-overflow", operationId: "paperclip_finish", result: { accepted: true }, isError: false,
+    }, "command_finish_overflow")).toThrow("command_journal_full");
+    // Retirement commands still have room after the terminal tool reserve is exhausted.
+    expect(core.queueCommand("runner.suspend", {}, "command_retire_suspend").type).toBe("runner.suspend");
+    expect(core.queueCommand("session.close", {}, "command_retire_close").type).toBe("session.close");
+  } finally {
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+it("checkpoints a retired session whose work filled the command journal", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-full-journal-checkpoint-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  let checkpoint!: DurablePrpCheckpoint;
+  core.setCheckpointPersistence(async value => { checkpoint = value; });
+  try {
+    fillAndRetireCommandJournal(core);
+    await core.flushCheckpoint();
+    expect(core.store.state.commands).toHaveLength(504);
+    const restored = decodeDurablePrpCheckpoint(checkpoint.records);
+    expect([...restored.records.keys()].filter(key => key.startsWith("command:"))).toHaveLength(504);
+  } finally {
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function writePreviousReleaseUncompactedState(
+  stateDirectory: string,
+  commands: Array<{ type: string; commandId: string; payload?: Record<string, unknown>; status?: "completed" | "failed" | "indeterminate" }>,
+  options?: { committedEvents?: Array<Record<string, unknown>>; ackedSourceSeq?: number },
+): void {
+  const now = new Date().toISOString();
+  const builtCommands = commands.map((entry, index) => {
+    const controllerSeq = index + 1;
+    const status = entry.status ?? "completed";
+    return {
+      schema: "paperclip.prp.command.v1",
+      commandId: entry.commandId,
+      controllerSeq,
+      type: entry.type,
+      issuedAt: now,
+      payload: entry.payload ?? {},
+      status,
+      result: {
+        commandId: entry.commandId,
+        commandType: entry.type,
+        controllerSeq,
+        status,
+        result: { ok: status === "completed" },
+      },
+    };
+  });
+  const commandDeliveryCounts = Object.fromEntries(
+    builtCommands.map(command => [command.commandId, 1]),
+  );
+  // Previous-release v2 control-plane-state.json shape (no compactedThroughControllerSeq field).
+  const state = {
+    schema: "paperclip.runner.durable.control-plane-state.v2",
+    identity,
+    tickets: {},
+    leases: {},
+    commands: builtCommands,
+    committedEvents: options?.committedEvents ?? [],
+    ackedSourceSeq: options?.ackedSourceSeq ?? 0,
+    connectionCount: 1,
+    commandDeliveryCounts,
+    replayDeliveries: 0,
+    duplicateCommandResults: 0,
+    freshBootstraps: 1,
+    malformedFrames: 0,
+    lastLeaseId: null,
+    lastLeaseExpiresAt: null,
+  };
+  const filePath = resolve(stateDirectory, "control-plane-state.json");
+  chmodSync(stateDirectory, 0o700);
+  writeFileSync(filePath, `${JSON.stringify(state)}\n`, { mode: 0o600 });
+  chmodSync(filePath, 0o600);
+}
+
+it("upgrades previous-release uncompacted state past 500 commands, preserves cleanup anchors, and reconnects an active Runner across mid-run restart", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-compact-command-journal-"));
+  const checkpointRoot = mkdtempSync(resolve(tmpdir(), "runner-compact-command-journal-ckpt-"));
+  const restoredRoot = mkdtempSync(resolve(tmpdir(), "runner-compact-command-journal-restored-"));
+  const initialCommands = [
+    { type: "run.prepare", commandId: "cmd_prepare", payload: { completionContractId: "contract-1" } },
+    { type: "session.open", commandId: "cmd_open" },
+    { type: "turn.start", commandId: "cmd_turn_1", payload: { text: "initial turn" } },
+    ...Array.from({ length: 497 }, (_, index) => ({
+      type: "semantic_tool.result",
+      commandId: `cmd_tool_${index + 1}`,
+      payload: { callId: `call-${index + 1}`, result: { ok: true }, isError: false },
+    })),
+  ];
+  writePreviousReleaseUncompactedState(root, initialCommands);
+  writePreviousReleaseUncompactedState(checkpointRoot, initialCommands);
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  const ckptCore = new DurablePrpControlPlane({ stateDirectory: checkpointRoot, identity, expectedRunnerVersion, expectedRunnerDigest });
+  let reopened: DurablePrpControlPlane | undefined;
+  let fromCheckpoint: DurablePrpControlPlane | undefined;
+  let client: AuthenticatedClient | null = null;
+  let reconnected: AuthenticatedClient | null = null;
+  const checkpoints: DurablePrpCheckpoint[] = [];
+  try {
+    ckptCore.setCheckpointPersistence(async value => { checkpoints.push(value); });
+    await ckptCore.flushCheckpoint();
+    expect(core.store.state.commands).toHaveLength(500);
+
+    // Connect an active Runner on the upgraded controller before crossing the 500-command boundary.
+    await core.start();
+    client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    const leaseToken = client.leaseToken!;
+    expect(leaseToken).toBeTruthy();
+
+    // Queuing more work must compact the oldest evictable settled commands instead of throwing command_journal_full.
+    const next1 = core.queueCommand("semantic_tool.result", { callId: "call-498", result: { ok: true }, isError: false }, "cmd_tool_498");
+    const next2 = core.queueCommand("session.snapshot", {}, "cmd_snapshot_502");
+    expect(next1.controllerSeq).toBe(501);
+    expect(next2.controllerSeq).toBe(502);
+    expect(core.store.state.commands).toHaveLength(500);
+    // Both run.prepare (retained cleanup evidence) and latest completed turn.start anchors must stay in the journal.
+    expect(core.store.state.commands.some(command => command.commandId === "cmd_prepare")).toBe(true);
+    expect(core.store.state.commands.some(command => command.commandId === "cmd_turn_1")).toBe(true);
+    // Oldest non-anchor settled commands (session.open at seq 2 and cmd_tool_1 at seq 4) were compacted.
+    expect(core.store.state.commands.some(command => command.commandId === "cmd_open")).toBe(false);
+    expect(core.store.state.commands.some(command => command.commandId === "cmd_tool_1")).toBe(false);
+    expect(core.store.state.commandDeliveryCounts["cmd_open"]).toBeUndefined();
+    expect(core.store.state.commandDeliveryCounts["cmd_tool_1"]).toBeUndefined();
+
+    // Mid-run restart while compacted-journal commands 501 and 502 are pending: reconnect the active Runner using its lease.
+    client.socket.destroy();
+    client = null;
+    await core.stop();
+    reopened = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    expect(reopened.store.state.commands).toHaveLength(500);
+    await reopened.start();
+    reconnected = (await authenticate(reopened, leaseToken))!;
+    expect(reconnected.welcome.payload).toMatchObject({
+      pendingCommands: [
+        expect.objectContaining({ commandId: "cmd_tool_498", controllerSeq: 501 }),
+        expect.objectContaining({ commandId: "cmd_snapshot_502", controllerSeq: 502 }),
+      ],
+    });
+    const next3 = reopened.queueCommand("session.snapshot", {}, "cmd_snapshot_503");
+    expect(next3.controllerSeq).toBe(503);
+    expect(reopened.store.state.commands).toHaveLength(500);
+
+    // Checkpoint round-trip: evicted commands appear in removedRecords and restored checkpoint opens cleanly.
+    ckptCore.queueCommand("semantic_tool.result", { callId: "call-498", result: { ok: true }, isError: false }, "cmd_tool_498");
+    ckptCore.queueCommand("session.snapshot", {}, "cmd_snapshot_502");
+    await ckptCore.flushCheckpoint();
+    const latest = checkpoints.at(-1)!;
+    expect(latest.removedRecords).toEqual(expect.arrayContaining(["command:2", "command:4"]));
+    const decoded = decodeDurablePrpCheckpoint(latest.records);
+    expect([...decoded.records.keys()].filter(key => key.startsWith("command:"))).toHaveLength(500);
+
+    decoded.restoreSessionDirectory(restoredRoot);
+    fromCheckpoint = new DurablePrpControlPlane({
+      stateDirectory: resolve(restoredRoot, "control-plane"),
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+    });
+    expect(fromCheckpoint.store.state.commands).toHaveLength(500);
+    expect(fromCheckpoint.store.state.commands.at(-1)?.controllerSeq).toBe(502);
+    expect(fromCheckpoint.store.state.commands.some(command => command.commandId === "cmd_prepare")).toBe(true);
+  } finally {
+    reconnected?.socket.destroy();
+    client?.socket.destroy();
+    await fromCheckpoint?.stop();
+    await reopened?.stop();
+    await ckptCore.stop();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+    rmSync(checkpointRoot, { recursive: true, force: true });
+    rmSync(restoredRoot, { recursive: true, force: true });
+  }
+});
+
+it("evicts paired settled semantic_tool.input events, does not repeat compacted inputs during recovery, and keeps unsettled ones", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-compact-semantic-pair-"));
+  const unsettledCallId = "call-unsettled-1";
+  const settledCallId = "call-paired-1";
+  const settledCommandId = `command_tool_${createHash("sha256").update(`${identity.runId}\0${settledCallId}`).digest("hex").slice(0, 32)}`;
+  const correlation = {
+    runId: identity.runId,
+    normalizedSessionId: identity.normalizedSessionId,
+    turnId: identity.turnId,
+    itemId: identity.itemId,
+  };
+  const input = { query: "test" };
+  const inputDigest = createHash("sha256").update(JSON.stringify(input)).digest("hex");
+  const unsettledEventId = `${identity.runnerInstanceId}:${identity.runId}:1`;
+  const settledEventId = `${identity.runnerInstanceId}:${identity.runId}:2`;
+  const makeInputEvent = (sourceSeq: number, sourceEventId: string, callId: string) => ({
+    sourceSeq,
+    sourceEventId,
+    eventType: "semantic_tool.input",
+    priority: 0,
+    envelope: {
+      payload: {
+        runId: identity.runId,
+        normalizedSessionId: identity.normalizedSessionId,
+        sourceEventId,
+        eventType: "semantic_tool.input",
+        itemId: identity.itemId,
+        payload: {
+          semantic_tool: {
+            callId,
+            operationId: "search_api",
+            input,
+            correlation,
+          },
+        },
+      },
+    },
+    deliveryCount: 1,
+    logicalEffectCount: 1,
+  });
+  writePreviousReleaseUncompactedState(
+    root,
+    [
+      {
+        type: "semantic_tool.result",
+        commandId: settledCommandId,
+        payload: {
+          callId: settledCallId,
+          operationId: "search_api",
+          sourceEventId: settledEventId,
+          sourceEventType: "semantic_tool.input",
+          correlation,
+          inputDigest,
+          result: { ok: true },
+          isError: false,
+        },
+      },
+      {
+        type: "semantic_tool.result",
+        commandId: "cmd_failed_tool",
+        status: "failed",
+        payload: { callId: "call-failed", result: { ok: false }, isError: true },
+      },
+      ...Array.from({ length: 498 }, (_, index) => ({
+        type: "semantic_tool.result",
+        commandId: `cmd_fill_${index + 1}`,
+        payload: { callId: `call-fill-${index + 1}`, result: { ok: true }, isError: false },
+      })),
+    ],
+    {
+      // Place the unsettled input BEFORE the settled input so recovering the unsettled input
+      // queues seq 501 and compacts the later settled input during the same recovery pass.
+      committedEvents: [
+        makeInputEvent(1, unsettledEventId, unsettledCallId),
+        makeInputEvent(2, settledEventId, settledCallId),
+      ],
+      ackedSourceSeq: 2,
+    },
+  );
+  const recoveredCallIds: string[] = [];
+  const core = new DurablePrpControlPlane({
+    stateDirectory: root,
+    identity,
+    expectedRunnerVersion,
+    expectedRunnerDigest,
+    recoverSemanticToolInput: async (call) => {
+      recoveredCallIds.push(call.callId);
+      return { result: { ok: true }, isError: false };
+    },
+  });
+  try {
+    await core.recoverPendingSemanticInputs();
+    expect(recoveredCallIds).toEqual([unsettledCallId]);
+    // Compacting seq 1 evicted both settledCommandId and its paired settledEventId.
+    expect(core.store.state.commands.some(command => command.commandId === settledCommandId)).toBe(false);
+    expect(core.store.state.committedEvents.some(event => event.sourceEventId === settledEventId)).toBe(false);
+    // The failed semantic_tool.result must NOT be evicted even when another command is queued.
+    const next2 = core.queueCommand("session.snapshot", {}, "cmd_after_failed");
+    expect(next2.controllerSeq).toBe(502);
+    expect(core.store.state.commands.some(command => command.commandId === "cmd_failed_tool")).toBe(true);
+    expect(core.semanticToolResultsSettled()).toBe(false);
+  } finally {
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("settles every orphaned source tool input even when settling compacts a full command journal", async () => {
+  // Queuing the first interrupted result compacts the oldest settled command and
+  // its paired input event. That splice must not make the next orphan skip.
+  const root = mkdtempSync(resolve(tmpdir(), "runner-orphan-source-full-journal-"));
+  const correlation = { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId, turnId: identity.turnId, itemId: identity.itemId };
+  const toolCommandId = (callId: string) => `command_tool_${createHash("sha256").update(`${identity.runId}\0${callId}`).digest("hex").slice(0, 32)}`;
+  const eventId = (sourceSeq: number) => `${identity.runnerInstanceId}:${identity.runId}:${sourceSeq}`;
+  const event = (sourceSeq: number, eventType: string, payload: Record<string, unknown>) => ({
+    sourceSeq, sourceEventId: eventId(sourceSeq), eventType, priority: 0, deliveryCount: 1, logicalEffectCount: 1,
+    envelope: { payload: { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId,
+      sourceEventId: eventId(sourceSeq), eventType, itemId: identity.itemId, payload } },
+  });
+  const input = (sourceSeq: number, callId: string) =>
+    event(sourceSeq, "semantic_tool.input", { semantic_tool: { callId, operationId: "search_api", input: { query: callId }, correlation } });
+  writePreviousReleaseUncompactedState(
+    root,
+    [
+      { type: "semantic_tool.result", commandId: toolCommandId("call-answered"), payload: { callId: "call-answered", operationId: "search_api",
+        sourceEventId: eventId(1), sourceEventType: "semantic_tool.input", correlation, input: { query: "call-answered" }, result: { ok: true }, isError: false } },
+      ...Array.from({ length: 499 }, (_, index) => ({ type: "session.snapshot", commandId: `cmd_fill_${index + 1}` })),
+    ],
+    {
+      committedEvents: [input(1, "call-answered"), input(2, "call-orphan-1"), input(3, "call-orphan-2"),
+        event(4, "turn.completed", {})],
+      ackedSourceSeq: 4,
+    },
+  );
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,
+    authorityRunId: "00000000-0000-4000-8000-000000000002" });
+  try {
+    expect(core.semanticToolResultsSettled()).toBe(false);
+    const queued = await core.settleOrphanedSourceToolInputs();
+    expect(queued).toEqual([toolCommandId("call-orphan-1"), toolCommandId("call-orphan-2")]);
+    // The first result compacted the answered call and its input.
+    expect(core.store.state.committedEvents.some(saved => saved.sourceEventId === eventId(1))).toBe(false);
+    expect(core.store.state.commands).toHaveLength(500);
+    for (const commandId of queued) {
+      expect(core.getCommand(commandId)).toMatchObject({ type: "semantic_tool.result", payload: { isError: true } });
+      expect(JSON.stringify(core.getCommand(commandId)?.payload.result)).toContain(TOOL_CALLBACK_INTERRUPTED_CODE);
+    }
+  } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+});
+
+it("resets command compaction state when rotating run identity", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-compact-rotate-"));
+  writePreviousReleaseUncompactedState(
+    root,
+    Array.from({ length: 500 }, (_, index) => ({
+      type: "session.snapshot",
+      commandId: `cmd_snap_${index + 1}`,
+    })),
+  );
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  let client: AuthenticatedClient | null = null;
+  try {
+    await core.start();
+    client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    const compacted = core.queueCommand("session.snapshot", {}, "cmd_snap_501", true);
+    expect(compacted.controllerSeq).toBe(501);
+    expect(await receiveSecure(client)).toMatchObject({ kind: "command", payload: { commandId: "cmd_snap_501", controllerSeq: 501 } });
+    sendSecure(client, {
+      protocol: "paperclip.runner",
+      version: 1,
+      kind: "command_result",
+      payload: {
+        commandId: "cmd_snap_501",
+        commandType: "session.snapshot",
+        controllerSeq: 501,
+        status: "completed",
+        result: { ok: true },
+      },
+    });
+    await vi.waitFor(() => expect(core.commandOutcome("cmd_snap_501")?.status).toBe("completed"));
+
+    core.rotateRunIdentity({ ...identity, runId: "run_rotated_after_compaction" });
+    const fresh = core.queueCommand("session.snapshot", {}, "cmd_fresh_1");
+    expect(fresh.controllerSeq).toBe(1);
+    expect(core.store.state.commands).toHaveLength(1);
+  } finally {
+    client?.socket.destroy();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("renumbers remaining pending commands monotonically when withdrawing terminal commands after compaction", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-compact-withdraw-"));
+  writePreviousReleaseUncompactedState(
+    root,
+    Array.from({ length: 500 }, (_, index) => ({
+      type: "session.snapshot",
+      commandId: `cmd_snap_${index + 1}`,
+    })),
+  );
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  let reopened: DurablePrpControlPlane | undefined;
+  try {
+    // Queue a terminal command followed by a pending non-terminal command past the 500 limit.
+    const suspend = core.queueCommand("runner.suspend", {}, "cmd_suspend_501");
+    const followUp = core.queueCommand("session.snapshot", {}, "cmd_snap_502");
+    expect(suspend.controllerSeq).toBe(501);
+    expect(followUp.controllerSeq).toBe(502);
+    expect(core.withdrawUndeliveredTerminalCommands()).toEqual(["runner.suspend"]);
+    expect(core.getCommand("cmd_snap_502")?.controllerSeq).toBe(501);
+    expect(core.store.state.commands.at(-1)?.controllerSeq).toBe(501);
+    await core.stop();
+    reopened = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    expect(reopened.getCommand("cmd_snap_502")?.controllerSeq).toBe(501);
+  } finally {
+    await reopened?.stop();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 it("keeps already-dispatching target work independent of predecessor completion", async () => {
@@ -200,6 +689,93 @@ it("proves a launched bootstrap never authenticated after its credentials were i
     core.queueCommand("turn.start", { prompt: "queued but never delivered" });
     await core.flushCheckpoint();
     expect(inspectUnauthenticatedBootstrapCheckpoint(checkpoint.records, identity)).toBe(true);
+  } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+});
+
+it("proves a rotated continuation checkpoint never authenticated before connection", async () => {
+  for (const withAttachCommand of [false, true]) {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-unauthenticated-continuation-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    let checkpoint!: DurablePrpCheckpoint;
+    core.setCheckpointPersistence(async value => { checkpoint = value; });
+    try {
+      const template = { provider: { provider: "codex", command: "fixture" }, authorizedTools: {} };
+      if (withAttachCommand) {
+        core.persistRunAttachTemplate(template);
+        core.queueCommand("run.attach", template);
+      }
+      core.issueBootstrapTicket(60_000);
+      await core.flushCheckpoint();
+      expect(inspectUnauthenticatedBootstrapCheckpoint(checkpoint.records, identity)).toBe(false);
+      expect(inspectUnauthenticatedContinuationCheckpoint(checkpoint.records, identity)).toBe(true);
+      expect(inspectUnauthenticatedContinuationCheckpoint(checkpoint.records, { ...identity, runId: "foreign" })).toBe(false);
+      for (const mutate of [
+        (header: { state: Record<string, unknown> }) => { header.state.connectionCount = 1; },
+        (header: { state: Record<string, unknown> }) => { header.state.lastLeaseId = "lease"; },
+        (header: { state: Record<string, unknown> }) => {
+          const tickets = header.state.tickets as Record<string, Record<string, unknown>>;
+          for (const ticket of Object.values(tickets)) ticket.usedAt = "2026-01-01T00:00:00.000Z";
+        },
+        (header: { state: Record<string, unknown> }) => {
+          if (header.state.bootstrapHistory) (header.state.bootstrapHistory as Record<string, unknown>).adopted = true;
+        },
+      ]) {
+        const changed = new Map(checkpoint.records), header = JSON.parse(changed.get("header")!);
+        mutate(header); changed.set("header", JSON.stringify(header));
+        expect(inspectUnauthenticatedContinuationCheckpoint(changed, identity)).toBe(false);
+      }
+      core.queueCommand("turn.start", { prompt: "disallowed in continuation pre-auth check" });
+      await core.flushCheckpoint();
+      expect(inspectUnauthenticatedContinuationCheckpoint(checkpoint.records, identity)).toBe(false);
+    } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  }
+});
+
+it("admits replacement-bootstrap [run.prepare, session.open] continuation checkpoints only while unauthenticated", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-unauthenticated-replacement-cont-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  let checkpoint!: DurablePrpCheckpoint;
+  core.setCheckpointPersistence(async value => { checkpoint = value; });
+  try {
+    const template = { provider: { provider: "codex", command: "fixture" }, authorizedTools: {} };
+    core.persistRunAttachTemplate(template);
+    core.queueCommand("run.prepare", template);
+    core.queueCommand("session.open", { reuse: "same_session" });
+    core.issueBootstrapTicket(60_000);
+    await core.flushCheckpoint();
+    expect(inspectUnauthenticatedContinuationCheckpoint(checkpoint.records, identity)).toBe(true);
+    expect(inspectUnauthenticatedContinuationCheckpoint(checkpoint.records, { ...identity, runId: "foreign" })).toBe(false);
+    for (const mutate of [
+      (header: { state: Record<string, unknown> }, _changed: Map<string, string>) => { header.state.connectionCount = 1; },
+      (header: { state: Record<string, unknown> }, _changed: Map<string, string>) => { header.state.lastLeaseId = "lease"; },
+      (_header: { state: Record<string, unknown> }, changed: Map<string, string>) => {
+        const raw = changed.get("command:1");
+        if (raw) {
+          const cmd = JSON.parse(raw) as Record<string, unknown>;
+          cmd.status = "completed";
+          changed.set("command:1", JSON.stringify(cmd));
+        }
+      },
+      (header: { state: Record<string, unknown> }, _changed: Map<string, string>) => {
+        header.state.commandDeliveryCounts = { cmd_1: 1 };
+      },
+      (header: { state: Record<string, unknown> }, _changed: Map<string, string>) => {
+        const tickets = header.state.tickets as Record<string, Record<string, unknown>>;
+        for (const ticket of Object.values(tickets)) ticket.usedAt = "2026-01-01T00:00:00.000Z";
+      },
+      (header: { state: Record<string, unknown> }, _changed: Map<string, string>) => {
+        if (header.state.bootstrapHistory) (header.state.bootstrapHistory as Record<string, unknown>).adopted = true;
+      },
+    ]) {
+      const changed = new Map(checkpoint.records);
+      const header = JSON.parse(changed.get("header")!);
+      mutate(header, changed);
+      changed.set("header", JSON.stringify(header));
+      expect(inspectUnauthenticatedContinuationCheckpoint(changed, identity)).toBe(false);
+    }
+    core.queueCommand("turn.start", { prompt: "disallowed in replacement continuation pre-auth check" });
+    await core.flushCheckpoint();
+    expect(inspectUnauthenticatedContinuationCheckpoint(checkpoint.records, identity)).toBe(false);
   } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -342,6 +918,71 @@ it("recovers only the matching run's admitted instructions from a valid checkpoi
     const corrupted = structuredClone(core.store.state);
     corrupted.stagedRunAttachment = { ...corrupted.stagedRunAttachment!, templateDigest: `sha256:${"f".repeat(64)}` };
     expect(inspectRetainedRunInstructions(corrupted, targetExpected)).toBeNull();
+  } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+});
+
+it("recovers retained instructions across an authorized MCP-only tool refresh while failing closed on non-MCP changes", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-retained-instructions-mcp-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  const promptText = "Follow Paperclip instructions.";
+  const promptDigest = createHash("sha256").update(promptText).digest("hex");
+  const buildContext = (
+    mcpDigest: string,
+    instructionsBundleDigest = "a".repeat(64),
+  ): NativeRuntimeContextSnapshot => {
+    const base: Omit<NativeRuntimeContextSnapshot, "aggregateDigest"> = {
+      prompt: { revision: "paperclip-execution.v8", text: promptText, digest: promptDigest },
+      instructions: {
+        entryPath: "AGENTS.md",
+        bundle: {
+          schema: "paperclip.runtime-asset.v1",
+          rootPath: "/remote/context/instructions",
+          digest: instructionsBundleDigest,
+          manifestDigest: "b".repeat(64),
+          fileCount: 1,
+          totalBytes: 128,
+        },
+      },
+      skills: [],
+      mcp: { assignmentSetId: `sha256:${mcpDigest}`, digest: mcpDigest, bindingId: `native-mcp:${identity.runId}` },
+    };
+    return { ...base, aggregateDigest: canonicalNativeRuntimeContextDigest(base) };
+  };
+  const priorContext = buildContext("1".repeat(64));
+  const refreshedContext = buildContext("2".repeat(64));
+  const changedInstructionsContext = buildContext("2".repeat(64), "c".repeat(64));
+  const template = { provider: { instructions: "Exact admitted instructions.\n", runtimeContext: priorContext } };
+  try {
+    core.persistRunAttachTemplate(template);
+    // Without tool-refresh MCP allowance, a different aggregateDigest still fails closed.
+    expect(inspectRetainedRunInstructions(core.store.state, {
+      runId: identity.runId,
+      normalizedSessionId: identity.normalizedSessionId,
+      runtimeContextDigest: refreshedContext.aggregateDigest,
+    })).toBeNull();
+    // With an authorized MCP-only refresh, retained instructions are recovered.
+    expect(inspectRetainedRunInstructions(core.store.state, {
+      runId: identity.runId,
+      normalizedSessionId: identity.normalizedSessionId,
+      runtimeContextDigest: refreshedContext.aggregateDigest,
+      runtimeContextMcp: refreshedContext.mcp,
+    })).toBe(template.provider.instructions);
+    // Any non-MCP change (e.g. instructions bundle digest) still fails closed.
+    expect(inspectRetainedRunInstructions(core.store.state, {
+      runId: identity.runId,
+      normalizedSessionId: identity.normalizedSessionId,
+      runtimeContextDigest: changedInstructionsContext.aggregateDigest,
+      runtimeContextMcp: changedInstructionsContext.mcp,
+    })).toBeNull();
+    // A tampered/malformed stored runtimeContext still fails closed.
+    const tampered = structuredClone(core.store.state);
+    (tampered.runAttachTemplate as { provider: { runtimeContext: { aggregateDigest: string } } }).provider.runtimeContext.aggregateDigest = "f".repeat(64);
+    expect(inspectRetainedRunInstructions(tampered, {
+      runId: identity.runId,
+      normalizedSessionId: identity.normalizedSessionId,
+      runtimeContextDigest: refreshedContext.aggregateDigest,
+      runtimeContextMcp: refreshedContext.mcp,
+    })).toBeNull();
   } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -540,6 +1181,39 @@ it("requires the external checkpoint instead of accepting a stale local controll
     expect(() => new DurablePrpControlPlane(options)).toThrow(/external checkpoint/i);
   } finally {
     await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("keeps a prepared launch's policy with its configuration binding through checkpoint restore", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-checkpoint-launch-policy-"));
+  const options = { stateDirectory: resolve(root, "control-plane"), identity, expectedRunnerVersion, expectedRunnerDigest };
+  const policy = { approvalPolicy: "never", readOnly: false, preparedConversation: true, includeCollaborationModeInstructions: true } as const;
+  const first = new DurablePrpControlPlane(options);
+  let checkpoint!: DurablePrpCheckpoint;
+  first.setCheckpointPersistence(async saved => { checkpoint = saved; });
+  let restored: DurablePrpControlPlane | undefined;
+  try {
+    expect(() => first.persistPreparedLaunchConfiguration(identity, "configuration",
+      { ...policy, approvalPolicy: "always" } as never)).toThrow("runner_prepared_launch_configuration_invalid");
+    // A binding saved before the policy was kept has none, and gains it from the same configuration.
+    first.persistPreparedLaunchConfiguration(identity, "configuration");
+    expect(first.preparedLaunchPolicy(identity)).toBeUndefined();
+    first.persistPreparedLaunchConfiguration(identity, "configuration", policy);
+    expect(first.preparedLaunchPolicy(identity)).toEqual(policy);
+    expect(() => first.persistPreparedLaunchConfiguration(identity, "configuration", { ...policy, preparedConversation: false }))
+      .toThrow("runner_prepared_launch_configuration_changed");
+    await first.flushCheckpoint();
+    await first.stop();
+    rmSync(options.stateDirectory, { recursive: true });
+    decodeDurablePrpCheckpoint(new Map(checkpoint.records)).restoreSessionDirectory(root);
+    restored = new DurablePrpControlPlane(options);
+    expect(restored.preparedLaunchConfigurationId(identity)).toBe("configuration");
+    expect(restored.preparedLaunchPolicy(identity)).toEqual(policy);
+    expect(restored.preparedLaunchPolicy({ ...identity, runId: "unrelated" })).toBeUndefined();
+  } finally {
+    await first.stop();
+    await restored?.stop();
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -1857,6 +2531,149 @@ it("fails closed when checkpoint storage keeps failing before a reconnect authen
 });
 
 it.each([
+  { code: "native_runner_checkpoint_owner_lost" },
+  { code: "native_runner_checkpoint_retired" },
+])("closes the connection without escalating $code into runner_event_commit_stalled", async ({ code }) => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-checkpoint-owner-lost-"));
+  const onProtocolIntegrityError = vi.fn();
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity,
+    expectedRunnerVersion, expectedRunnerDigest, onCommittedEvent: vi.fn(async () => undefined), onProtocolIntegrityError });
+  let checkpointOwned = true;
+  core.setCheckpointPersistence(async () => {
+    if (!checkpointOwned) throw Object.assign(new Error(code), { code });
+  });
+  const now = vi.spyOn(Date, "now");
+  let clock = 1_000_000;
+  now.mockImplementation(() => clock);
+  try {
+    await core.start();
+    const tickets = Array.from({ length: 25 }, () => core.issueBootstrapTicket(60_000));
+    await core.flushCheckpoint();
+    checkpointOwned = false;
+    for (const ticket of tickets) {
+      const client = await authenticate(core, ticket);
+      await vi.waitFor(() => expect(core.activeRunnerConnectionCount()).toBe(0));
+      client?.socket.destroy();
+      clock += 2_400;
+    }
+    expect(onProtocolIntegrityError).not.toHaveBeenCalled();
+  } finally {
+    now.mockRestore();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it.each([
+  { code: "native_runner_checkpoint_owner_lost" as const },
+  { code: "native_runner_checkpoint_retired" as const },
+])("closes the connection without counting $code toward event commit stall during post-commit event flush", async ({ code }) => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-event-checkpoint-owner-lost-"));
+  const onProtocolIntegrityError = vi.fn();
+  const commits = vi.fn(async () => undefined);
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity,
+    expectedRunnerVersion, expectedRunnerDigest, onCommittedEvent: commits, onProtocolIntegrityError });
+  let mode: "ok" | "ownership_lost" | "storage_error" = "ok";
+  let ownershipLostHits = 0;
+  core.setCheckpointPersistence(async () => {
+    if (mode === "ownership_lost") {
+      ownershipLostHits += 1;
+      throw Object.assign(new Error(code), { code });
+    }
+    if (mode === "storage_error") {
+      throw Object.assign(new Error("connect refused"), { code: "ECONNREFUSED" });
+    }
+  });
+  const envelope = semanticInputEvent(1);
+  const event = envelope.payload as Record<string, unknown>;
+  event.sourceEventId = `event-flush-${code}-1`;
+  event.eventType = "auth.credentials.updated";
+  event.payload = { schema: "paperclip.auth.credentials.updated.v1", provider: "codex",
+    bindingId: "harness-auth", revision: 1, detection: "credential_store" };
+  const now = vi.spyOn(Date, "now");
+  let clock = 1_000_000;
+  now.mockImplementation(() => clock);
+  try {
+    await core.start();
+    const tickets = Array.from({ length: 21 }, () => core.issueBootstrapTicket(60_000));
+    await core.flushCheckpoint();
+
+    // Authenticate cleanly, then fail the post-commit event checkpoint flush with ownership loss.
+    const firstClient = (await authenticate(core, tickets[0]!))!;
+    expect(firstClient).not.toBeNull();
+    mode = "ownership_lost";
+    sendSecure(firstClient, envelope);
+    await vi.waitFor(() => expect(ownershipLostHits).toBe(1));
+    await vi.waitFor(() => expect(core.activeRunnerConnectionCount()).toBe(0));
+    firstClient.socket.destroy();
+    expect(onProtocolIntegrityError).not.toHaveBeenCalled();
+
+    // 19 subsequent storage errors across >45s must not trip the 20-failure threshold,
+    // proving the post-commit event flush ownership loss was not counted toward stall.
+    mode = "storage_error";
+    for (let attempt = 1; attempt <= 19; attempt += 1) {
+      clock += 2_600;
+      const client = await authenticate(core, tickets[attempt]!);
+      await vi.waitFor(() => expect(core.activeRunnerConnectionCount()).toBe(0));
+      client?.socket.destroy();
+    }
+    expect(onProtocolIntegrityError).not.toHaveBeenCalled();
+
+    // The 20th storage error trips the stall threshold with its bounded cause.
+    clock += 2_600;
+    const finalClient = await authenticate(core, tickets[20]!);
+    finalClient?.socket.destroy();
+    await vi.waitFor(() => expect(onProtocolIntegrityError).toHaveBeenCalledOnce());
+    expect(onProtocolIntegrityError.mock.calls[0]![0]).toMatchObject({
+      reason: "runner_event_commit_stalled",
+      detail: "checkpoint_flush_failed:ECONNREFUSED at source seq 2",
+    });
+  } finally {
+    now.mockRestore();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("still fails closed with bounded cause code on repeated native_runner_checkpoint_binding_mismatch", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-checkpoint-binding-mismatch-"));
+  const onProtocolIntegrityError = vi.fn();
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity,
+    expectedRunnerVersion, expectedRunnerDigest, onCommittedEvent: vi.fn(async () => undefined), onProtocolIntegrityError });
+  let mismatch = false;
+  core.setCheckpointPersistence(async () => {
+    if (mismatch) {
+      throw Object.assign(new Error("native_runner_checkpoint_binding_mismatch"), {
+        code: "native_runner_checkpoint_binding_mismatch",
+      });
+    }
+  });
+  const now = vi.spyOn(Date, "now");
+  let clock = 1_000_000;
+  now.mockImplementation(() => clock);
+  try {
+    await core.start();
+    const tickets = Array.from({ length: 20 }, () => core.issueBootstrapTicket(60_000));
+    await core.flushCheckpoint();
+    mismatch = true;
+    for (const ticket of tickets) {
+      const client = await authenticate(core, ticket);
+      client?.socket.destroy();
+      clock += 3_000;
+      if (onProtocolIntegrityError.mock.calls.length > 0) break;
+    }
+    expect(onProtocolIntegrityError).toHaveBeenCalledOnce();
+    const failure = onProtocolIntegrityError.mock.calls[0]![0] as Error & { reason: string; detail: string };
+    expect(failure.reason).toBe("runner_event_commit_stalled");
+    expect(failure.detail).toBe("checkpoint_flush_failed:native_runner_checkpoint_binding_mismatch at source seq 1");
+  } finally {
+    now.mockRestore();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it.each([
   { label: "an out-of-order event", seq: 5, failCommit: false, stepMs: 3_000, failsClosed: true,
     detail: "event_sequence_mismatch at source seq 5" },
   { label: "20 failures inside 45 s", seq: 1, failCommit: true, stepMs: 1_000, failsClosed: false, detail: null },
@@ -2510,6 +3327,95 @@ it("persists the initial warm attachment seed idempotently and rejects replaceme
   }
 });
 
+it("replaces an unclaimed bootstrap template and run.prepare payload while failing closed once claimed or ticketed", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-unclaimed-replace-"));
+  const initialTemplate = {
+    provider: { kind: "codex", command: "codex-attempt-1" },
+    authorizedTools: {},
+  };
+  const updatedTemplate = {
+    provider: { kind: "codex", command: "codex-attempt-2" },
+    authorizedTools: {},
+  };
+  const checkpoints: DurablePrpCheckpoint[] = [];
+  const core = new DurablePrpControlPlane({
+    stateDirectory: root,
+    identity,
+    expectedRunnerVersion,
+    expectedRunnerDigest,
+  });
+  core.setCheckpointPersistence(async (snapshot) => {
+    checkpoints.push(snapshot);
+  });
+  try {
+    core.persistRunAttachTemplate(initialTemplate);
+    core.persistPreparedLaunchConfiguration(identity, "config-1");
+    const prepareCmd = core.queueCommand("run.prepare", initialTemplate);
+    const openCmd = core.queueCommand("session.open", { reuse: "same_session" });
+    await core.flushCheckpoint();
+    const initialProof = core.unclaimedBootstrapCheckpoint();
+    expect(initialProof).not.toBeNull();
+
+    expect(() => core.persistRunAttachTemplate(updatedTemplate)).toThrow("Durable PRP run attachment template conflicts.");
+    expect(() =>
+      core.replaceUnclaimedBootstrapAttachTemplate({
+        provider: { kind: "codex", command: "codex-oversized" },
+        authorizedTools: {
+          schema: "paperclip.runner.authorized-tools.v1",
+          schemaVersion: 1,
+          catalogDigest: "sha256:oversized",
+          operations: [{ padding: "x".repeat(600_000) }],
+        },
+      }, { identity, configurationId: "config-oversized" }),
+    ).toThrow("command_payload_too_large");
+    expect(core.preparedLaunchConfigurationId(identity)).toBe("config-1");
+
+    core.replaceUnclaimedBootstrapAttachTemplate(updatedTemplate, { identity, configurationId: "config-2" });
+    expect(core.preparedLaunchConfigurationId(identity)).toBe("config-2");
+
+    await core.flushCheckpoint();
+    expect(core.store.state.runAttachTemplate).toEqual(updatedTemplate);
+    expect(core.store.state.commands[0]).toMatchObject({
+      commandId: prepareCmd.commandId,
+      type: "run.prepare",
+      payload: updatedTemplate,
+    });
+    expect(core.store.state.commands[1]?.commandId).toBe(openCmd.commandId);
+    const delta = checkpoints.at(-1)!;
+    expect(delta.changedRecords.has("run-attach-template")).toBe(true);
+    expect(delta.changedRecords.has("command:1")).toBe(true);
+    expect(JSON.parse(delta.records.get("run-attach-template")!)).toEqual(updatedTemplate);
+    expect(JSON.parse(delta.records.get("command:1")!).payload).toEqual(updatedTemplate);
+    const updatedProof = core.unclaimedBootstrapCheckpoint();
+    expect(updatedProof).not.toBeNull();
+    expect(updatedProof!.fingerprint).not.toBe(initialProof!.fingerprint);
+    expect(inspectUnclaimedBootstrapCheckpoint(delta.records, identity)).toEqual(updatedProof);
+
+    const ticket = core.issueBootstrapTicket(60_000);
+    expect(core.unclaimedBootstrapCheckpoint()).toBeNull();
+    expect(() => core.replaceUnclaimedBootstrapAttachTemplate(initialTemplate, { identity, configurationId: "config-3" })).toThrow(
+      "Durable PRP run attachment template conflicts.",
+    );
+    expect(() => core.persistPreparedLaunchConfiguration(identity, "config-3")).toThrow(
+      "runner_prepared_launch_configuration_changed",
+    );
+    expect(core.preparedLaunchConfigurationId(identity)).toBe("config-2");
+
+    await core.start();
+    const client = (await authenticate(core, ticket))!;
+    try {
+      expect(() => core.replaceUnclaimedBootstrapAttachTemplate(initialTemplate)).toThrow(
+        "Durable PRP run attachment template conflicts.",
+      );
+    } finally {
+      client.socket.destroy();
+    }
+  } finally {
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("persists a connection-free warm attachment seed when rotating run identity", () => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-attachment-seed-test-"));
   const nextIdentity: DurableRecoveryIdentity = {
@@ -2777,6 +3683,7 @@ it("preserves an explicit OpenCode permission mode at the runner spawn boundary"
       PAPERCLIP_OPENCODE_RUNTIME_DIR: "/runner/opencode",
       PAPERCLIP_NATIVE_MCP_STDIO: "[]",
       PAPERCLIP_NATIVE_MCP_PROXY: "/runner/paperclip-runnerd",
+      PAPERCLIP_ACPX_AUTH_JSON_FILE: "/host/auth.json",
       DATABASE_URL: "must-not-reach-runnerd",
       PAPERCLIP_API_KEY: "must-not-reach-runnerd",
       NODE_OPTIONS: "--require=/untrusted/bootstrap.cjs",
@@ -2814,6 +3721,7 @@ it("preserves an explicit OpenCode permission mode at the runner spawn boundary"
     PAPERCLIP_OPENCODE_RUNTIME_DIR: "/runner/opencode",
     PAPERCLIP_NATIVE_MCP_STDIO: "[]",
     PAPERCLIP_NATIVE_MCP_PROXY: "/runner/paperclip-runnerd",
+    PAPERCLIP_ACPX_AUTH_JSON_FILE: "/host/auth.json",
   });
   expect(launches[0]!.environment.DATABASE_URL).toBeUndefined();
   expect(launches[0]!.environment.PAPERCLIP_API_KEY).toBeUndefined();
@@ -2853,6 +3761,47 @@ it.each([undefined, {}, {
     expect(launches).toHaveLength(1);
     for (const name of names) expect(launches[0]!.environment[name]).toBe(environment?.[name]);
     expect(launches[0]!.environment.PAPERCLIP_CURSOR_CLOUD_UNRELATED).toBeUndefined();
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it.each([undefined, {}, {
+  AZURE_FOUNDRY_BEARER_TOKEN: "explicit-foundry-bearer",
+  AZURE_FOUNDRY_AUTH_MODE: "entra_service_principal",
+  AZURE_FOUNDRY_TOKEN_REFRESH_URL: "https://relay.example.test/api/mcp/foundry-runs/11111111-1111-4111-8111-111111111111",
+  AZURE_FOUNDRY_TOKEN_REFRESH_BEARER: "explicit-foundry-refresh-token",
+  AZURE_FOUNDRY_TOKEN_EXPIRES_AT_UNIX: "1800000000",
+  PAPERCLIP_FOUNDRY_MCP_URL: "https://relay.example.test/api/mcp/foundry-runs/token-1",
+  PAPERCLIP_FOUNDRY_MCP_BEARER_TOKEN: "explicit-foundry-mcp-token",
+  PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT: "1",
+  AZURE_FOUNDRY_UNRELATED_SECRET: "must-not-cross",
+}])("forwards only explicitly supplied Azure Foundry launch bindings at the runner boundary (%j)", (environment: NodeJS.ProcessEnv | undefined) => {
+  const names = [
+    "AZURE_FOUNDRY_BEARER_TOKEN",
+    "AZURE_FOUNDRY_AUTH_MODE",
+    "AZURE_FOUNDRY_TOKEN_REFRESH_URL",
+    "AZURE_FOUNDRY_TOKEN_REFRESH_BEARER",
+    "AZURE_FOUNDRY_TOKEN_EXPIRES_AT_UNIX",
+    "PAPERCLIP_FOUNDRY_MCP_URL",
+    "PAPERCLIP_FOUNDRY_MCP_BEARER_TOKEN",
+    "PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT",
+  ] as const;
+  for (const name of names) vi.stubEnv(name, "ambient-must-not-cross");
+  const launches: RunnerProcessLaunchSpec[] = [];
+  try {
+    spawnRunner({
+      connection: { mode: "connect", connectUrl: "ws://127.0.0.1:43127" },
+      stateDirectory: "/tmp/paperclip-runner-test", identity, ticket: "bootstrap-ticket",
+      maxOutboxBytes: 256 * 1024, p0ReserveBytes: 64 * 1024,
+      runnerVersion: expectedRunnerVersion, runnerDigest: expectedRunnerDigest, environment,
+      processLauncher: spec => {
+        launches.push(spec);
+        return { child: { pid: 42, exitCode: null, signalCode: null, kill: () => true },
+          completion: Promise.resolve({ code: 0, signal: null, stdout: "", stderr: "" }) };
+      },
+    });
+    expect(launches).toHaveLength(1);
+    for (const name of names) expect(launches[0]!.environment[name]).toBe(environment?.[name]);
+    expect(launches[0]!.environment.AZURE_FOUNDRY_UNRELATED_SECRET).toBeUndefined();
   } finally { vi.unstubAllEnvs(); }
 });
 
@@ -3631,7 +4580,7 @@ function rawSemanticInputDigest(input: unknown): string {
     .update(durableRecoveryInternals.canonicalJson(input)).digest("hex")}`;
 }
 
-function semanticInputEvent(sourceSeq = 1, input: Record<string, unknown> = {}): Record<string, unknown> {
+function semanticInputEvent(sourceSeq = 1, input: Record<string, unknown> = {}, digest?: string): Record<string, unknown> {
   return {
     protocol: "paperclip.runner",
     version: 1,
@@ -3671,7 +4620,7 @@ function semanticInputEvent(sourceSeq = 1, input: Record<string, unknown> = {}):
           },
           idempotencyKey: null,
           content: {
-            digest: rawSemanticInputDigest(input),
+            digest: digest ?? rawSemanticInputDigest(input),
             redactionDisposition: "digest_only",
             references: [],
           },
@@ -4218,6 +5167,108 @@ describe("DurablePrpControlPlane", () => {
     },
   );
 
+  it.each(["semantic_tool.input", "mcp_app.tool_input"] as const)(
+    "accepts and replays valid semantic inputs over 10,000 JSON nodes within the wire size bound: %s",
+    async (eventType) => {
+      const root = mkdtempSync(resolve(tmpdir(), "paperclip-prp-large-input-"));
+      const onProtocolIntegrityError = vi.fn();
+      const onSemanticToolInput = vi.fn(async () => ({ result: { ok: true } }));
+      const core = new DurablePrpControlPlane({
+        stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,
+        onProtocolIntegrityError, onSemanticToolInput,
+      });
+      // Model a run_paperclip_script batch with 1,500 rows (13,504 JSON nodes, ~110 KB < 480 KiB).
+      const input = {
+        args: {
+          rows: Array.from({ length: 1_500 }, (_, index) => [
+            `issue-${index}`,
+            `TASK-${10_000 + index}`,
+            "user-1",
+            "chat_channel",
+            "origin-1",
+            null,
+            "done",
+            "2026-12-19T08:00:00.000Z",
+          ]),
+        },
+        code: "return args.rows.length;",
+        readOnly: true,
+        timeoutMs: 60_000,
+      };
+      const digest = `sha256:${createHash("sha256")
+        .update(durableRecoveryInternals.controllerJson(input)).digest("hex")}`;
+      try {
+        await core.start();
+        const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+        const event = semanticInputEvent(1, input, digest);
+        (event.payload as any).eventType = eventType;
+        const semantic = (event.payload as any).payload.semantic_tool;
+        semantic.operationId = "run_paperclip_script";
+        sendSecure(client, event);
+        const firstFrame = await receiveSecure(client);
+        expect(onProtocolIntegrityError).not.toHaveBeenCalled();
+        expect(firstFrame).not.toBeNull();
+        const frames = [firstFrame, await receiveSecure(client)];
+        expect(frames).toContainEqual(expect.objectContaining({
+          kind: "ack", payload: expect.objectContaining({ ackedSourceSeq: 1 }),
+        }));
+        const command = frames.find((frame) => frame?.kind === "command")!.payload as any;
+        expect(command.payload.inputDigest).toBe(digest.slice("sha256:".length));
+        expect(onSemanticToolInput).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ input }));
+        expect(core.store.state.committedEvents).toHaveLength(1);
+        expect(onProtocolIntegrityError).not.toHaveBeenCalled();
+
+        // Replaying the same large input on reconnect must also succeed cleanly.
+        client.socket.destroy();
+        const replay = (await authenticate(core, client.leaseToken!))!;
+        sendSecure(replay, event);
+        await expect(receiveSecure(replay)).resolves.toMatchObject({
+          kind: "ack", payload: expect.objectContaining({ ackedSourceSeq: 1 }),
+        });
+        expect(onSemanticToolInput).toHaveBeenCalledTimes(1);
+        expect(onProtocolIntegrityError).not.toHaveBeenCalled();
+        replay.socket.destroy();
+      } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+    },
+  );
+
+  it("accepts and replays valid semantic inputs nested up to canonical depth 64", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-prp-deep-replay-"));
+    const onProtocolIntegrityError = vi.fn();
+    const onSemanticToolInput = vi.fn(async () => ({ result: { ok: true } }));
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest,
+      onProtocolIntegrityError, onSemanticToolInput,
+    });
+    let nested: Record<string, unknown> = {};
+    for (let depth = 0; depth < 64; depth += 1) nested = { child: nested };
+    const digest = `sha256:${createHash("sha256")
+      .update(durableRecoveryInternals.controllerJson(nested)).digest("hex")}`;
+    try {
+      await core.start();
+      const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+      const event = semanticInputEvent(1, nested, digest);
+      sendSecure(client, event);
+      const frames = [await receiveSecure(client), await receiveSecure(client)];
+      expect(frames).toContainEqual(expect.objectContaining({
+        kind: "ack", payload: expect.objectContaining({ ackedSourceSeq: 1 }),
+      }));
+      expect(onSemanticToolInput).toHaveBeenCalledTimes(1);
+      expect(onProtocolIntegrityError).not.toHaveBeenCalled();
+
+      client.socket.destroy();
+      const replay = (await authenticate(core, client.leaseToken!))!;
+      sendSecure(replay, event);
+      const replayAck = await receiveSecure(replay);
+      expect(replayAck).toMatchObject({
+        kind: "ack", payload: expect.objectContaining({ ackedSourceSeq: 1 }),
+      });
+      expect(onSemanticToolInput).toHaveBeenCalledTimes(1);
+      expect(onProtocolIntegrityError).not.toHaveBeenCalled();
+      replay.socket.destroy();
+    } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
+  });
+
   it.each([
     "redacted_digest", "protected_field_tampering", "forged_digest",
     "over_node_limit", "over_depth_limit",
@@ -4247,7 +5298,7 @@ describe("DurablePrpControlPlane", () => {
           // Redacted receipt hashes intentionally cannot prove byte integrity.
           expect(digestPaperclipSemanticContent(semantic.input)).toBe(redactedDigest);
         }
-        if (fault === "over_node_limit") semantic.input = { values: Array(10_001).fill(0) };
+        if (fault === "over_node_limit") semantic.input = { values: Array(250_001).fill(0) };
         if (fault === "over_depth_limit") {
           let nested: unknown = {};
           for (let depth = 0; depth < 65; depth += 1) nested = { child: nested };
@@ -6370,8 +7421,10 @@ describe("host-tool callback orphaned by a server restart", () => {
       expect(replacement.semanticToolResultsSettled()).toBe(false);
       // Once that owner finishes, its retired journal cannot record the
       // result, so the next recovery pass settles the callback.
+      expect(toolCallbackRunningInThisProcess(identity.runId, callId)).toBe(true);
       finish({ result: "late" });
       await running;
+      expect(toolCallbackRunningInThisProcess(identity.runId, callId)).toBe(false);
       await replacement.recoverPendingSemanticInputs();
       expect(await settle(replacement, runner)).toMatchObject({ callId,
         result: { error: { code: TOOL_CALLBACK_INTERRUPTED_CODE } } });
@@ -6396,11 +7449,624 @@ describe("host-tool callback orphaned by a server restart", () => {
       sendSecure(client, semanticInputEvent());
       expect((await receiveSecure(client))!.kind).toBe("ack");
       await vi.waitFor(() => expect(core.semanticToolSettlementDiagnostics()).toMatchObject({ failures: [expect.anything()] }));
+      expect(toolCallbackRunningInThisProcess(identity.runId, "call-1")).toBe(false);
+      expect(toolCallbackOwnedByThisProcess(identity.runId, "call-1")).toBe(true);
       await core.recoverPendingSemanticInputs();
       expect(recover).toHaveBeenCalledWith(expect.objectContaining({ callId: "call-1", admission: "this_controller" }));
       expect(core.store.state.commands).toEqual([]);
       expect(core.semanticToolResultsSettled()).toBe(false);
       client.socket.destroy();
+    } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reuses an unexecuted cleanup turn.stop, trims trailing probes, and recovers interrupted ready cleanup stops", async () => {
+    const setupCore = (suffix: string) => {
+      const root = mkdtempSync(resolve(tmpdir(), `runner-cleanup-stop-${suffix}-`));
+      const core = new DurablePrpControlPlane({
+        stateDirectory: root,
+        identity,
+        expectedRunnerVersion,
+        expectedRunnerDigest,
+      });
+      const store = core.store as WritableCoreStore;
+      const candidate = structuredClone(store.state);
+      const suspendCommand = {
+        schema: "paperclip.prp.command.v3" as const,
+        commandId: "cmd-suspend-1",
+        controllerSeq: 1,
+        type: "runner.suspend",
+        payload: {},
+        status: "completed" as const,
+        issuedAt: "2026-12-12T10:00:00.000Z",
+        result: { commandId: "cmd-suspend-1", controllerSeq: 1, commandType: "runner.suspend", status: "completed", result: {} },
+      };
+      candidate.commands = [suspendCommand];
+      store.commit(candidate);
+      return { root, core, store };
+    };
+
+    const baseRunnerState = (overrides: Record<string, unknown> = {}) => ({
+      schema: "paperclip.runner.durable.state.v1",
+      ...identity,
+      lifecycle: "suspended",
+      lastControllerCommandSeq: 1,
+      outbox: [],
+      pendingTerminalDelivery: null,
+      pendingProviderCleanup: {
+        commandId: "cmd-suspend-1",
+        controllerSeq: 1,
+        commandType: "runner.suspend",
+        lifecycle: "suspended",
+      },
+      processedCommands: {
+        "cmd-suspend-1": { commandId: "cmd-suspend-1", controllerSeq: 1, commandType: "runner.suspend", status: "completed" },
+      },
+      ...overrides,
+    });
+
+    // 1. Reuses an unexecuted pending turn.stop at seq+1 while dropping trailing probes past it.
+    {
+      const { root, core } = setupCore("reuse");
+      try {
+        const reused = core.queueCommand("turn.stop", {}, "cmd-existing-stop");
+        core.queueCommand("session.open", {}, "cmd-trailing-open");
+        const chosen = core.prepareTurnStopForProviderCleanup(baseRunnerState());
+        expect(chosen).toBe(reused.commandId);
+        expect(core.store.state.commands.map(c => c.commandId)).toEqual(["cmd-suspend-1", "cmd-existing-stop"]);
+      } finally {
+        await core.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // 2. Recovers ready-before-begin_command (reuses turn.stop at seq 2) and ready-after-begin_command (queues new turn.stop at seq 3).
+    {
+      const { root, core } = setupCore("ready-crash");
+      try {
+        const firstStop = core.queueCommand("turn.stop", {}, "cmd-stop-1");
+        core.queueCommand("session.open", {}, "cmd-open-1");
+
+        // Crash before begin_command: lifecycle="ready", cursor still at 1.
+        const reused = core.prepareTurnStopForProviderCleanup(baseRunnerState({ lifecycle: "ready", lastControllerCommandSeq: 1 }));
+        expect(reused).toBe(firstStop.commandId);
+        expect(core.store.state.commands.map(c => c.commandId)).toEqual(["cmd-suspend-1", "cmd-stop-1"]);
+
+        // Re-queue session.open, then simulate crash after begin_command for cmd-stop-1 (cursor at 2, pending in processedCommands).
+        core.queueCommand("session.open", {}, "cmd-open-2");
+        const nextStopId = core.prepareTurnStopForProviderCleanup(baseRunnerState({
+          lifecycle: "ready",
+          lastControllerCommandSeq: 2,
+          processedCommands: {
+            "cmd-suspend-1": { commandId: "cmd-suspend-1", controllerSeq: 1, commandType: "runner.suspend", status: "completed" },
+            "cmd-stop-1": { commandId: "cmd-stop-1", controllerSeq: 2, commandType: "turn.stop", status: "pending" },
+          },
+        }));
+        expect(nextStopId).not.toBe(firstStop.commandId);
+        expect(core.store.state.commands.map(c => ({ id: c.commandId, type: c.type, seq: c.controllerSeq }))).toEqual([
+          { id: "cmd-suspend-1", type: "runner.suspend", seq: 1 },
+          { id: "cmd-stop-1", type: "turn.stop", seq: 2 },
+          { id: nextStopId, type: "turn.stop", seq: 3 },
+        ]);
+      } finally {
+        await core.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // 3. Rejects interrupted non-stop commands and unsafe trailing commands.
+    {
+      const { root, core } = setupCore("reject");
+      try {
+        core.queueCommand("session.open", {}, "cmd-open-interrupted");
+        expect(() => core.prepareTurnStopForProviderCleanup(baseRunnerState({
+          lifecycle: "ready",
+          lastControllerCommandSeq: 2,
+          processedCommands: {
+            "cmd-suspend-1": { commandId: "cmd-suspend-1", controllerSeq: 1, commandType: "runner.suspend", status: "completed" },
+            "cmd-open-interrupted": { commandId: "cmd-open-interrupted", controllerSeq: 2, commandType: "session.open", status: "pending" },
+          },
+        }))).toThrow();
+      } finally {
+        await core.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("defers checkpoint flush on quiesceForWarmAttach session.snapshot results and coalesces them into the next command write", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-quiesce-snapshot-defer-"));
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root,
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+    });
+    const persisted: DurablePrpCheckpoint[] = [];
+    core.setCheckpointPersistence(async checkpoint => {
+      persisted.push(checkpoint);
+    });
+    let stateChanges = 0;
+    const unsubscribe = core.onReadableStateChange(() => {
+      stateChanges += 1;
+    });
+    let client: AuthenticatedClient | null = null;
+    try {
+      await core.start();
+      client = (await authenticate(core, core.issueBootstrapTicket()))!;
+      const baselineFlushes = persisted.length;
+
+      const probe1 = core.queueCommand("session.snapshot", { quiesceForWarmAttach: true }, "cmd_quiesce_1", true);
+      expect(await receiveSecure(client)).toMatchObject({ kind: "command", payload: { commandId: "cmd_quiesce_1" } });
+      expect(persisted.length).toBe(baselineFlushes + 1);
+
+      const changesBeforeResult = stateChanges;
+      sendSecure(client, {
+        protocol: "paperclip.runner",
+        version: 1,
+        kind: "command_result",
+        payload: {
+          commandId: probe1.commandId,
+          commandType: "session.snapshot",
+          controllerSeq: probe1.controllerSeq,
+          status: "completed",
+          result: { warmAttachReady: true, warmAttachBlockers: [] },
+        },
+      });
+      await vi.waitFor(() => expect(core.getCommand(probe1.commandId)?.status).toBe("completed"));
+      expect(stateChanges).toBeGreaterThan(changesBeforeResult);
+      expect(persisted.length).toBe(baselineFlushes + 1);
+
+      const probe2 = core.queueCommand("session.snapshot", { quiesceForWarmAttach: true }, "cmd_quiesce_2", true);
+      expect(await receiveSecure(client)).toMatchObject({ kind: "command", payload: { commandId: "cmd_quiesce_2" } });
+      expect(persisted.length).toBe(baselineFlushes + 2);
+      const coalesced = decodeDurablePrpCheckpoint(persisted.at(-1)!.records);
+      const savedProbe1 = JSON.parse(coalesced.records.get(`command:${probe1.controllerSeq}`) ?? "{}") as { status?: string };
+      const savedProbe2 = JSON.parse(coalesced.records.get(`command:${probe2.controllerSeq}`) ?? "{}") as { status?: string };
+      expect(savedProbe1.status).toBe("completed");
+      expect(savedProbe2.status).toBe("pending");
+
+      sendSecure(client, {
+        protocol: "paperclip.runner",
+        version: 1,
+        kind: "command_result",
+        payload: {
+          commandId: probe2.commandId,
+          commandType: "session.snapshot",
+          controllerSeq: probe2.controllerSeq,
+          status: "completed",
+          result: { warmAttachReady: true, warmAttachBlockers: [] },
+        },
+      });
+      await vi.waitFor(() => expect(core.getCommand(probe2.commandId)?.status).toBe("completed"));
+      expect(persisted.length).toBe(baselineFlushes + 2);
+
+      const openCmd = core.queueCommand("session.open", {}, "cmd_open_flush", true);
+      expect(await receiveSecure(client)).toMatchObject({ kind: "command", payload: { commandId: "cmd_open_flush" } });
+      expect(persisted.length).toBe(baselineFlushes + 3);
+      sendSecure(client, {
+        protocol: "paperclip.runner",
+        version: 1,
+        kind: "command_result",
+        payload: {
+          commandId: openCmd.commandId,
+          commandType: "session.open",
+          controllerSeq: openCmd.controllerSeq,
+          status: "completed",
+          result: { ok: true },
+        },
+      });
+      await vi.waitFor(() => expect(persisted.length).toBe(baselineFlushes + 4));
+      expect(core.getCommand(openCmd.commandId)?.status).toBe("completed");
+    } finally {
+      unsubscribe();
+      client?.socket.destroy();
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("records persistence failure instead of throwing when recovered semantic tool result exceeds command journal limit", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-recover-result-limit-"));
+    const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest };
+    const first = new DurablePrpControlPlane({
+      ...options,
+      onSemanticToolInput: async () => new Promise(() => undefined),
+    });
+    let leaseToken: string;
+    try {
+      await first.start();
+      const client = (await authenticate(first, first.issueBootstrapTicket()))!;
+      leaseToken = client.leaseToken!;
+      sendSecure(client, semanticInputEvent());
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+      client.socket.destroy();
+    } finally {
+      await first.stop();
+      await first.drainPendingConnectionProcessing();
+      first.retireSemanticToolCallbacks();
+    }
+
+    const recovered = new DurablePrpControlPlane({
+      ...options,
+      recoverSemanticToolInput: async () => ({ result: { privateContent: "x".repeat(600_000) } }),
+    });
+    try {
+      await recovered.start();
+      const runner = (await authenticate(recovered, leaseToken, identity, expectedRunnerDigest, undefined, false, 1, 1))!;
+      await expect(recovered.recoverPendingSemanticInputs()).resolves.toBeUndefined();
+      expect(recovered.semanticToolSettlementDiagnostics()).toMatchObject({
+        persistenceFailed: true,
+        failures: [{ callId: "call-1", operationId: "get_task_context", stage: "persist_result", code: "command_payload_too_large" }],
+      });
+      expect(recovered.semanticToolResultsSettled()).toBe(false);
+      runner.socket.destroy();
+    } finally {
+      await recovered.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("treats runner-expired semantic tool calls (semantic_tool_result_expired) as settled, including late callbacks", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-expired-semantic-tool-"));
+    let finishLate!: (value: { result: unknown }) => void;
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root,
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+      onSemanticToolInput: () => new Promise<{ result: unknown }>((resolveCall) => { finishLate = resolveCall; }),
+    });
+    try {
+      await core.start();
+      const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+      sendSecure(client, semanticInputEvent(1));
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+      expect(core.semanticToolResultsSettled()).toBe(false);
+
+      // Simulate runnerd expiring the closed-turn pending call on turn.start / run.attach.
+      const base = semanticInputEvent(2);
+      const basePayload = base.payload as Record<string, unknown>;
+      const expiredDiagnostic = {
+        ...base,
+        payload: {
+          ...basePayload,
+          sourceEventId: "evt_expired_1",
+          eventType: "harness.diagnostic",
+          payload: {
+            provider: "codex",
+            code: "semantic_tool_result_expired",
+            severity: "warning",
+            calls: [{ callId: "call-1", operationId: "get_task_context" }],
+          },
+        },
+      };
+      sendSecure(client, expiredDiagnostic);
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+
+      // Late callback finishes after runner already expired the call: must not wedge settlement.
+      finishLate({ result: { ok: true } });
+      await vi.waitFor(() => expect(core.semanticToolResultsSettled()).toBe(true), { timeout: 2_000 });
+      client.socket.destroy();
+    } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("retains semantic_tool_result_expired evidence across full event-window eviction while an expired callback remains pending", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-expired-window-eviction-"));
+    let finishLate!: (value: { result: unknown }) => void;
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root,
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+      onSemanticToolInput: () => new Promise<{ result: unknown }>((resolveCall) => { finishLate = resolveCall; }),
+    });
+    try {
+      await core.start();
+      const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+      sendSecure(client, semanticInputEvent(1));
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+      expect(core.semanticToolResultsSettled()).toBe(false);
+
+      const base = semanticInputEvent(2);
+      const basePayload = base.payload as Record<string, unknown>;
+      sendSecure(client, {
+        ...base,
+        payload: {
+          ...basePayload,
+          sourceEventId: "evt_expired_window_1",
+          eventType: "harness.diagnostic",
+          payload: {
+            provider: "codex",
+            code: "semantic_tool_result_expired",
+            severity: "warning",
+            calls: [{ callId: "call-1", operationId: "get_task_context" }],
+          },
+        },
+      });
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+      expect(core.semanticToolResultsSettled()).toBe(true);
+
+      // Fill past the 4,096-event window while the expired callback is still running.
+      const fillerEvents = Array.from({ length: 4094 }, (_, index) => {
+        const sourceSeq = index + 3;
+        const deltaBase = semanticInputEvent(sourceSeq);
+        const deltaPayload = deltaBase.payload as Record<string, unknown>;
+        const envelope = {
+          ...deltaBase,
+          payload: {
+            ...deltaPayload,
+            sourceEventId: `evt_filler_${sourceSeq}`,
+            eventType: "harness.diagnostic",
+            payload: {},
+          },
+        };
+        return {
+          sourceSeq,
+          sourceEventId: `evt_filler_${sourceSeq}`,
+          eventType: "harness.diagnostic",
+          priority: 0 as const,
+          envelope,
+          deliveryCount: 1,
+          logicalEffectCount: 1 as const,
+        };
+      });
+      core.store.state.committedEvents.push(...fillerEvents);
+      core.store.state.ackedSourceSeq = 4096;
+
+      for (const nextSeq of [4097, 4098]) {
+        const nextBase = semanticInputEvent(nextSeq);
+        const nextPayload = nextBase.payload as Record<string, unknown>;
+        sendSecure(client, {
+          ...nextBase,
+          payload: {
+            ...nextPayload,
+            sourceEventId: `evt_after_window_${nextSeq}`,
+            eventType: "harness.diagnostic",
+            payload: {},
+          },
+        });
+        expect((await receiveSecure(client))!.kind).toBe("ack");
+      }
+
+      expect(core.store.state.committedEvents).toHaveLength(4096);
+      expect(core.store.state.committedEvents.some((event) => event.sourceSeq === 1)).toBe(false);
+      // Even after the input event is evicted, the expiry diagnostic must stay so the still-pending callback remains settled.
+      expect(core.semanticToolResultsSettled()).toBe(true);
+
+      finishLate({ result: { ok: true } });
+      await vi.waitFor(() => expect(core.semanticToolResultsSettled()).toBe(true), { timeout: 2_000 });
+      client.socket.destroy();
+    } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not permanently block settlement after >20 recovery failures once all failed calls expire, while still blocking unexpired failures", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-expired-failure-history-"));
+    const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest };
+    const first = new DurablePrpControlPlane({
+      ...options,
+      onSemanticToolInput: async () => new Promise(() => undefined),
+    });
+    let leaseToken: string;
+    try {
+      await first.start();
+      const client = (await authenticate(first, first.issueBootstrapTicket()))!;
+      leaseToken = client.leaseToken!;
+      sendSecure(client, semanticInputEvent(1));
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+      client.socket.destroy();
+    } finally {
+      await first.stop();
+      await first.drainPendingConnectionProcessing();
+      first.retireSemanticToolCallbacks();
+    }
+
+    const recovered = new DurablePrpControlPlane({
+      ...options,
+      recoverSemanticToolInput: async () => ({ result: { privateContent: "x".repeat(600_000) } }),
+    });
+    try {
+      await recovered.start();
+      const runner = (await authenticate(recovered, leaseToken, identity, expectedRunnerDigest, undefined, false, 1, 1))!;
+      // Trigger 21 persistence failures on the same oversized recovered result.
+      for (let attempt = 0; attempt < 21; attempt += 1) {
+        await recovered.recoverPendingSemanticInputs();
+      }
+      expect(recovered.semanticToolResultsSettled()).toBe(false);
+
+      // Runner now expires call-1 on turn.start/run.attach: settlement must unblock despite >20 failure history entries.
+      const base = semanticInputEvent(2);
+      const basePayload = base.payload as Record<string, unknown>;
+      sendSecure(runner, {
+        ...base,
+        payload: {
+          ...basePayload,
+          sourceEventId: "evt_expired_after_failures",
+          eventType: "harness.diagnostic",
+          payload: {
+            provider: "codex",
+            code: "semantic_tool_result_expired",
+            severity: "warning",
+            calls: [{ callId: "call-1", operationId: "get_task_context" }],
+          },
+        },
+      });
+      expect((await receiveSecure(runner))!.kind).toBe("ack");
+      expect(recovered.semanticToolResultsSettled()).toBe(true);
+      runner.socket.destroy();
+    } finally {
+      await recovered.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("clears an unresolved persistence failure once recovery subsequently queues semantic_tool.result, while preserving unexpired failures beyond 20 history entries", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-recovered-failure-clears-"));
+    const options = { stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest };
+    const first = new DurablePrpControlPlane({
+      ...options,
+      onSemanticToolInput: async () => new Promise(() => undefined),
+    });
+    let leaseToken: string;
+    try {
+      await first.start();
+      const client = (await authenticate(first, first.issueBootstrapTicket()))!;
+      leaseToken = client.leaseToken!;
+      const evt1 = semanticInputEvent(1);
+      sendSecure(client, evt1);
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+      const evt2 = semanticInputEvent(2);
+      ((evt2.payload as Record<string, unknown>).payload as Record<string, unknown> & { semantic_tool: Record<string, unknown> }).semantic_tool.callId = "call-2";
+      sendSecure(client, evt2);
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+      client.socket.destroy();
+    } finally {
+      await first.stop();
+      await first.drainPendingConnectionProcessing();
+      first.retireSemanticToolCallbacks();
+    }
+
+    let call2Attempts = 0;
+    const recovered = new DurablePrpControlPlane({
+      ...options,
+      recoverSemanticToolInput: async (call) => {
+        if (call.callId === "call-1") return { result: { privateContent: "x".repeat(600_000) } };
+        call2Attempts += 1;
+        if (call2Attempts === 1) return { result: { privateContent: "y".repeat(600_000) } };
+        return { result: { ok: true } };
+      },
+    });
+    try {
+      await recovered.start();
+      const runner = (await authenticate(recovered, leaseToken, identity, expectedRunnerDigest, undefined, false, 2, 1))!;
+      for (let attempt = 0; attempt < 22; attempt += 1) {
+        await recovered.recoverPendingSemanticInputs();
+      }
+      // Complete call-2's queued semantic_tool.result command.
+      const cmdFrame = await receiveSecure(runner);
+      expect(cmdFrame?.kind).toBe("command");
+      const cmd = cmdFrame!.payload as { commandId: string; controllerSeq: number; type: string };
+      sendSecure(runner, {
+        protocol: "paperclip.runner",
+        version: 1,
+        kind: "command_result",
+        payload: {
+          commandId: cmd.commandId,
+          controllerSeq: cmd.controllerSeq,
+          commandType: cmd.type,
+          status: "completed",
+          result: { status: "delivered", callId: "call-2" },
+        },
+      });
+      await vi.waitFor(() => expect(recovered.store.state.commands[0]?.status).toBe("completed"), { timeout: 2_000 });
+
+      // call-1 never succeeded or expired, so settlement MUST stay false.
+      expect(recovered.semanticToolResultsSettled()).toBe(false);
+
+      // Now expire call-1: call-2's earlier failure was cleared by recovery and call-1 expired, so settlement must succeed.
+      const base = semanticInputEvent(3);
+      const basePayload = base.payload as Record<string, unknown>;
+      sendSecure(runner, {
+        ...base,
+        payload: {
+          ...basePayload,
+          sourceEventId: "evt_expired_call_1",
+          eventType: "harness.diagnostic",
+          payload: {
+            provider: "codex",
+            code: "semantic_tool_result_expired",
+            severity: "warning",
+            calls: [{ callId: "call-1", operationId: "get_task_context" }],
+          },
+        },
+      });
+      expect((await receiveSecure(runner))!.kind).toBe("ack");
+      expect(recovered.semanticToolResultsSettled()).toBe(true);
+      runner.socket.destroy();
+    } finally {
+      await recovered.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("clears run-scoped failures on run replacement and prevents old callbacks from blocking the new run", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-run-scoped-failures-"));
+    let rejectCall1!: (error: Error) => void;
+    let rejectCall2!: (error: Error) => void;
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root,
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+      onSemanticToolInput: (call) =>
+        new Promise<{ result: unknown }>((_resolve, reject) => {
+          if (call.callId === "call-1") rejectCall1 = reject;
+          else rejectCall2 = reject;
+        }),
+    });
+    try {
+      await core.start();
+      const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+      const leaseToken = client.leaseToken!;
+      sendSecure(client, semanticInputEvent(1));
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+
+      const evt2 = semanticInputEvent(2);
+      ((evt2.payload as Record<string, unknown>).payload as Record<string, unknown> & { semantic_tool: Record<string, unknown> }).semantic_tool.callId = "call-2";
+      sendSecure(client, evt2);
+      expect((await receiveSecure(client))!.kind).toBe("ack");
+
+      // Fail call-2 before expiry (records an unresolved failure and disconnects client).
+      rejectCall2(new Error("boom"));
+      await vi.waitFor(() => expect(core.semanticToolSettlementDiagnostics()).toMatchObject({
+        persistenceFailed: true,
+        failures: [{ callId: "call-2", stage: "dispatch" }],
+      }), { timeout: 2_000 });
+      client.socket.destroy();
+
+      // Reconnect and expire both call-1 (still in-flight) and call-2 (failed).
+      const reconnected = (await authenticate(core, leaseToken, identity, expectedRunnerDigest, undefined, false, 2, 1))!;
+      const base = semanticInputEvent(3);
+      const basePayload = base.payload as Record<string, unknown>;
+      sendSecure(reconnected, {
+        ...base,
+        payload: {
+          ...basePayload,
+          sourceEventId: "evt_expire_both",
+          eventType: "harness.diagnostic",
+          payload: {
+            provider: "codex",
+            code: "semantic_tool_result_expired",
+            severity: "warning",
+            calls: [
+              { callId: "call-1", operationId: "get_task_context" },
+              { callId: "call-2", operationId: "get_task_context" },
+            ],
+          },
+        },
+      });
+      expect((await receiveSecure(reconnected))!.kind).toBe("ack");
+      expect(core.semanticToolResultsSettled()).toBe(true);
+      reconnected.socket.destroy();
+
+      // Replace the run (wipes committedEvents just like warm activation / rotation).
+      core.rotateRunIdentity({ ...identity, runId: "run_replacement_2" });
+      expect(core.semanticToolResultsSettled()).toBe(true);
+
+      // Old call-1 callback rejects after replacement: must not re-add a failure or block the new run.
+      rejectCall1(new Error("late old callback failure"));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(core.semanticToolResultsSettled()).toBe(true);
+      expect(core.store.state.commands).toHaveLength(0);
     } finally {
       await core.stop();
       rmSync(root, { recursive: true, force: true });
