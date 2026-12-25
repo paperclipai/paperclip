@@ -1,4 +1,5 @@
 import { toolInputVariantError } from "../contracts/tool-input-variants.js";
+import { withInteractiveDecisionViewRequestHumanInput } from "../protocol-actions/request-human-input.js";
 import { Ajv2020, type ValidateFunction } from "ajv/dist/2020.js";
 import { FinishTaskInputError, normalizeFinishTaskPayload } from "../protocol-actions/finish-task-payload.js";
 import type {
@@ -73,7 +74,11 @@ export class CapabilitySemanticDispatcher {
   ) {
     const ajv = new Ajv2020({ allErrors: true, strict: false });
     for (const descriptor of CAPABILITY_SEMANTIC_TOOL_CATALOG) {
-      this.#validators.set(descriptor.operationId, ajv.compile(descriptor.inputSchema));
+      const effectiveDescriptor =
+        descriptor.operationId === "request_human_input"
+          ? withInteractiveDecisionViewRequestHumanInput(descriptor, true)
+          : descriptor;
+      this.#validators.set(descriptor.operationId, ajv.compile(effectiveDescriptor.inputSchema));
     }
   }
 
@@ -87,7 +92,13 @@ export class CapabilitySemanticDispatcher {
         "exposure",
       );
       this.#record(policyContext, decision, null, null, null);
-      if (decision.allowed) definitions.push(toDefinition(descriptor));
+      if (decision.allowed) {
+        const effectiveDescriptor =
+          descriptor.operationId === "request_human_input"
+            ? withInteractiveDecisionViewRequestHumanInput(descriptor, true)
+            : descriptor;
+        definitions.push(toDefinition(effectiveDescriptor));
+      }
     }
     return deepFreeze(definitions);
   }
@@ -213,6 +224,9 @@ export class CapabilitySemanticDispatcher {
             "file_under_responsibility" as const,
             "remove_from_responsibility" as const,
             "update_routine" as const,
+            "search_routine_templates" as const,
+            "get_routine_template" as const,
+            "recommend_routine_template" as const,
             "update_skill_details" as const,
             "list_record_databases" as const,
             "get_record_database" as const,

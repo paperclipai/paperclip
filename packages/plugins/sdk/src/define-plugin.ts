@@ -5,10 +5,53 @@ import type {
   AiConnectionRouterRequest,
   AiConnectionRouterResult,
   AiProviderCatalogResult,
+  AiProviderFastResponseRequest,
+  AiProviderFastResponseResult,
   AiProviderRevokeRequest,
   AiProviderRuntimeRequest,
   AiProviderRuntimeResult,
 } from "@paperclipai/shared";
+import type {
+  OAuthBrokerStatusParams,
+  OAuthBrokerStatusResult,
+  OAuthBrokerStartAuthorizationParams,
+  OAuthBrokerStartAuthorizationResult,
+  OAuthBrokerStartMcpOAuthRelaySessionParams,
+  OAuthBrokerStartMcpOAuthRelaySessionResult,
+  OAuthBrokerClaimCredentialsParams,
+  OAuthBrokerClaimCredentialsResult,
+  OAuthBrokerRefreshCredentialsParams,
+  OAuthBrokerCredentialsPayload,
+  OAuthBrokerRevokeTokenParams,
+  OAuthBrokerRevokeTokenResult,
+} from "./oauth-broker.js";
+import type {
+  McpBrokerIdentityParams,
+  McpBrokerIdentityResult,
+  McpBrokerSyncClientMirrorParams,
+  McpBrokerSyncClientMirrorResult,
+  McpBrokerSyncRevocationIndexParams,
+  McpBrokerSyncRevocationIndexResult,
+  McpBrokerVerifySubscriptionAuthorityParams,
+  McpBrokerVerifySubscriptionAuthorityResult,
+} from "./mcp-broker.js";
+import type {
+  TrialInferenceGetStatusParams,
+  TrialInferenceStatusResult,
+  TrialInferenceResolveCredentialsParams,
+  TrialInferenceCredentialsResult,
+  TrialInferenceMarkExhaustedParams,
+  TrialInferenceOnAgentsMigratedParams,
+  TrialInferenceAckResult,
+} from "./trial-inference.js";
+import type {
+  InspectionAuthorizeReadParams,
+  InspectionAuthorizeReadResult,
+  InspectionAuthorizeLivenessParams,
+  InspectionAuthorizeLivenessResult,
+  InspectionFormatResponseParams,
+  InspectionFormatResponseResult,
+} from "./inspection-authority.js";
 /**
  * `definePlugin` — the top-level helper for authoring a Paperclip plugin.
  *
@@ -60,7 +103,12 @@ import type {
  * ```
  */
 
-import type { PluginContext, ResourceLifecycleEvent, ResourceLifecycleResult } from "./types.js";
+import type {
+  PluginContext,
+  ResourceLifecycleEvent,
+  ResourceLifecycleResult,
+  TelemetryPluginEvent,
+} from "./types.js";
 import type {
   PluginEnvironmentAcquireLeaseParams,
   PluginEnvironmentDestroyLeaseParams,
@@ -112,6 +160,14 @@ import type {
   PluginDuplexChannelStopParams,
   PluginDuplexChannelCloseParams,
   PluginDuplexChannelCloseResult,
+  PluginWebhookBrokerSetBindingParams,
+  PluginWebhookBrokerLeaseEventsParams,
+  PluginWebhookBrokerLeaseEventsResult,
+  PluginWebhookBrokerAckEventsParams,
+  PluginWebhookBrokerAckEventsResult,
+  PluginChannelBrokerOperationParams,
+  PluginAvailabilityNotice,
+  PluginAvailabilityNotifyResult,
 } from "./protocol.js";
 
 // ---------------------------------------------------------------------------
@@ -395,6 +451,83 @@ export interface PluginDefinition {
   /** Best-effort revoke one active lease or all leases for a connection/grant/agent. Requires ai.providers.provide. */
   onRevokeAiProviderRuntime?(params: AiProviderRevokeRequest): Promise<void>;
 
+  /** Optional: resolve short-lived runtime credentials/endpoint for fast-response acknowledgements. Requires ai.providers.provide. */
+  onResolveFastResponseRuntime?(params: AiProviderFastResponseRequest): Promise<AiProviderFastResponseResult | null>;
+
+  /** Receive sanitized server-side telemetry events emitted by the host. Requires telemetry.events.subscribe. */
+  onTelemetryEvent?(event: TelemetryPluginEvent): Promise<void>;
+
+  /**
+   * Return current OAuth broker availability, advertised profiles, and optional
+   * MCP OAuth relay endpoints. Requires `oauth.broker.provide`.
+   */
+  onGetOAuthBrokerStatus?(params: OAuthBrokerStatusParams): Promise<OAuthBrokerStatusResult>;
+
+  /**
+   * Start a brokered OAuth authorization session and return the provider or
+   * confirmation URL. Requires `oauth.broker.provide`.
+   *
+   * Security: never log `returnState` or any returned handoff session token.
+   */
+  onStartBrokerAuthorization?(
+    params: OAuthBrokerStartAuthorizationParams,
+  ): Promise<OAuthBrokerStartAuthorizationResult>;
+
+  /**
+   * Start a brokered MCP OAuth callback relay session. Requires `oauth.broker.provide`.
+   *
+   * Security: never log `returnState` or the minted relay `state`.
+   */
+  onStartMcpOAuthRelaySession?(
+    params: OAuthBrokerStartMcpOAuthRelaySessionParams,
+  ): Promise<OAuthBrokerStartMcpOAuthRelaySessionResult>;
+
+  /**
+   * Redeem an authorization claim for normalized OAuth credentials or an MCP
+   * OAuth relay callback payload. Requires `oauth.broker.provide`.
+   *
+   * Idempotency: bind retries to `redemptionId` so transient failures can retry safely.
+   * Security: never log parameters or returned tokens/authorization codes.
+   */
+  onClaimBrokerCredentials?(
+    params: OAuthBrokerClaimCredentialsParams,
+  ): Promise<OAuthBrokerClaimCredentialsResult>;
+
+  /**
+   * Refresh an OAuth grant via the broker and return normalized credentials.
+   * Requires `oauth.broker.provide`.
+   *
+   * Security: never log `refreshToken` or returned credentials.
+   */
+  onRefreshBrokerCredentials?(
+    params: OAuthBrokerRefreshCredentialsParams,
+  ): Promise<OAuthBrokerCredentialsPayload>;
+
+  /**
+   * Revoke an upstream OAuth token through the broker. Requires `oauth.broker.provide`.
+   *
+   * Idempotency: revocations should be safe to retry on transient failures.
+   * Security: never log `token`.
+   */
+  onRevokeBrokerToken?(
+    params: OAuthBrokerRevokeTokenParams,
+  ): Promise<OAuthBrokerRevokeTokenResult>;
+
+  /**
+   * Deliver a plugin availability notification to a subscribed recipient.
+   * Requires `plugin.availability.notify`. Return `{ accepted: true }` once
+   * delivery is accepted; return `{ accepted: false }` or throw to retry later.
+   *
+   * Delivery is at-least-once: the host may retry the same notice after an RPC
+   * timeout or worker crash even if the plugin already sent the email.
+   * `notice.issueId` is a stable delivery key for the subscription, so plugin
+   * authors MUST use `notice.issueId` as the downstream provider's idempotency
+   * key to prevent duplicate emails.
+   */
+  onPluginAvailabilityNotice?(
+    notice: PluginAvailabilityNotice,
+  ): Promise<PluginAvailabilityNotifyResult>;
+
   /**
    * Called when Paperclip needs the current normalized status for one external
    * object owned by a manifest-declared provider.
@@ -585,6 +718,142 @@ export interface PluginDefinition {
   onDuplexChannelClose?(
     params: PluginDuplexChannelCloseParams,
   ): Promise<PluginDuplexChannelCloseResult>;
+
+  /**
+   * Register or deactivate a webhook binding through a `webhooks.broker.provide`
+   * plugin. The plugin acts strictly as an untrusted transport/crypto broker:
+   * Core always performs canonical provider byte/signature verification, DB
+   * delivery idempotency, and DB-only idle-wake checks.
+   */
+  onSetWebhookBinding?(
+    params: PluginWebhookBrokerSetBindingParams,
+  ): Promise<void>;
+
+  /**
+   * Lease a batch of pending webhook events through an operator-managed
+   * `webhooks.broker.provide` plugin. Core treats every leased event as
+   * untrusted input and independently verifies provider signatures, bindings,
+   * and DB delivery idempotency.
+   */
+  onLeaseBrokerEvents?(
+    params: PluginWebhookBrokerLeaseEventsParams,
+  ): Promise<PluginWebhookBrokerLeaseEventsResult | null>;
+
+  /**
+   * Acknowledge processed delivery IDs for a leased webhook batch (optionally
+   * returning signed form receipts). Requires `webhooks.broker.provide`.
+   */
+  onAcknowledgeBrokerEvents?(
+    params: PluginWebhookBrokerAckEventsParams,
+  ): Promise<PluginWebhookBrokerAckEventsResult>;
+
+  /**
+   * Execute a generic opaque channel broker transport operation for
+   * `"slack-events" | "slack-forms" | "github-app" | "photon-receiver"`.
+   * The plugin is an untrusted transport/crypto broker; Core validates all
+   * returned receipts, signatures, and identity bindings against local state.
+   */
+  onRunChannelBrokerOperation?(
+    params: PluginChannelBrokerOperationParams,
+  ): Promise<unknown>;
+
+  /**
+   * Return current MCP broker instance identity and non-secret credential
+   * generation. Requires `mcp.broker.provide` and operator trust.
+   */
+  onGetMcpBrokerIdentity?(
+    params: McpBrokerIdentityParams,
+  ): Promise<McpBrokerIdentityResult>;
+
+  /**
+   * Publish an MCP client mirror page through an operator-trusted
+   * `mcp.broker.provide` plugin. Security: never log `serialized` (may contain `deviceKey`).
+   */
+  onSyncMcpClientMirror?(
+    params: McpBrokerSyncClientMirrorParams,
+  ): Promise<McpBrokerSyncClientMirrorResult>;
+
+  /**
+   * Publish an MCP revocation index page through an operator-trusted
+   * `mcp.broker.provide` plugin. Security: never log `serialized` (may contain HMAC `key`).
+   */
+  onSyncMcpRevocationIndex?(
+    params: McpBrokerSyncRevocationIndexParams,
+  ): Promise<McpBrokerSyncRevocationIndexResult>;
+
+  /**
+   * Verify a hosted MCP subscription authority proof through an operator-trusted
+   * `mcp.broker.provide` plugin. Security: never log `serialized` (contains bearer proof).
+   */
+  onVerifyMcpSubscriptionAuthority?(
+    params: McpBrokerVerifySubscriptionAuthorityParams,
+  ): Promise<McpBrokerVerifySubscriptionAuthorityResult>;
+
+  /**
+   * Read managed starter-trial inference status for a company through an
+   * operator-trusted `ai.trial.provide` plugin.
+   */
+  onGetTrialInferenceStatus?(
+    params: TrialInferenceGetStatusParams,
+  ): Promise<TrialInferenceStatusResult | null>;
+
+  /**
+   * Resolve short-lived upstream credentials for starter-trial inference
+   * through an operator-trusted `ai.trial.provide` plugin.
+   * Security: never log `apiKey`.
+   */
+  onResolveTrialInferenceCredentials?(
+    params: TrialInferenceResolveCredentialsParams,
+  ): Promise<TrialInferenceCredentialsResult | null>;
+
+  /**
+   * Handle exhaustion reporting for a company's starter-trial inference through
+   * an operator-trusted `ai.trial.provide` plugin.
+   */
+  onMarkTrialInferenceExhausted?(
+    params: TrialInferenceMarkExhaustedParams,
+  ): Promise<TrialInferenceAckResult>;
+
+  /**
+   * Handle notification that trial agents have been migrated onto user-owned
+   * AI connections through an operator-trusted `ai.trial.provide` plugin.
+   */
+  onNotifyTrialAgentsMigrated?(
+    params: TrialInferenceOnAgentsMigratedParams,
+  ): Promise<TrialInferenceAckResult>;
+
+  /**
+   * Authorize an incoming read-only operator inspection request through an
+   * operator-trusted `inspection.authority.provide` plugin.
+   * Security: never log `headers` (may carry single-use permit tokens).
+   */
+  onAuthorizeInspectionRead?(
+    params: InspectionAuthorizeReadParams,
+  ): Promise<InspectionAuthorizeReadResult>;
+
+  /**
+   * Authorize an incoming run-liveness query through an operator-trusted
+   * `inspection.authority.provide` plugin.
+   * Security: never log `headers` (may carry signed liveness tokens).
+   */
+  onAuthorizeInspectionLiveness?(
+    params: InspectionAuthorizeLivenessParams,
+  ): Promise<InspectionAuthorizeLivenessResult>;
+
+  /**
+   * Optionally format an already-redacted, size-bounded read-only inspection
+   * result through an operator-trusted `inspection.authority.provide` plugin.
+   * Return `null` to keep Core's default JSON response.
+   */
+  onFormatInspectionResponse?(
+    params: InspectionFormatResponseParams,
+  ): Promise<InspectionFormatResponseResult | null>;
+  /**
+   * Evaluate a team management or access-grant policy hook via a `teams.policy.provide` plugin.
+   */
+  onEvaluateTeamPolicy?(
+    params: Record<string, unknown>,
+  ): Promise<{ allowed?: boolean; reason?: string; code?: string } | null>;
 }
 
 // ---------------------------------------------------------------------------

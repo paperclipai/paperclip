@@ -1031,6 +1031,10 @@ impl AcpxSidecarTransport {
         }
     }
 
+    pub(crate) fn is_usable(&mut self) -> bool {
+        !self.poisoned && self.exited_error("session check").is_none()
+    }
+
     fn closed_error(&mut self, stage: &str) -> LocalRunnerError {
         self.drain_diagnostics(Duration::from_millis(20));
         let suffix = self.diagnostic_suffix();

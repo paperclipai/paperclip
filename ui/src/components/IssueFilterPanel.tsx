@@ -1,6 +1,7 @@
 import { useState, type ComponentProps } from "react";
 import { Bot, User } from "lucide-react";
 import { parseLabelFilterExpr, resolveAsanaLabelSwatch } from "@paperclipai/shared";
+import { AgentAvatar } from "./AgentAvatar";
 import type { IssueFiltersPopover } from "./IssueFiltersPopover";
 import { Button } from "./ui/button";
 import { FlyoutHeader } from "./ui/flyout";
@@ -27,6 +28,7 @@ export function IssueFilterPanel({ state, onChange, activeFilterCount, agents = 
   const visibleProjects = searchIssueFilterOptions(projects, queries.projects, option => option.name);
   const visibleCreators = searchIssueFilterOptions(creators, queries.creators, option => `${option.label} ${option.searchText ?? ""}`);
   const assignees = [{ id: "__unassigned", name: "No assignee", icon: null }, ...(currentUserId ? [{ id: "__me", name: "Me", icon: <User /> }] : []), ...agents.map(agent => ({ ...agent, icon: null }))];
+  const participantAgent = state.participantAgentId ? agents.find(agent => agent.id === state.participantAgentId) : undefined;
   const visibleAssignees = searchIssueFilterOptions(assignees, queries.assignees, option => option.name);
   const visibleLabels = searchIssueFilterOptions(labels, queries.labels, option => displayLabelForCatalogFilterOption(option));
   const catalogTokens = new Set(labels.map((l) => filterTokenForCatalogLabel(l)));
@@ -45,6 +47,14 @@ export function IssueFilterPanel({ state, onChange, activeFilterCount, agents = 
     <FlyoutHeader className="task-filters-header"><span>Filters</span>{activeFilterCount ? <Button variant="ghost" onClick={() => { onClear(); setQueries({ projects: "", creators: "", assignees: "", labels: "" }); }}>Clear</Button> : null}</FlyoutHeader>
     <div className="task-filters-grid">
       <div className="task-filter-group">
+        {state.participantAgentId ? <FilterGroup title="Agent" optionsKey="participant-agent">
+          <FilterRow
+            label={participantAgent?.name ?? "Selected agent"}
+            checked
+            onToggle={() => onChange({ participantAgentId: null })}
+            icon={participantAgent ? <AgentAvatar agent={participantAgent} size={16} /> : <Bot />}
+          />
+        </FilterGroup> : null}
         <FilterGroup title="Status" optionsKey="statuses">
           {issueStatusOrder.map(status => <FilterRow key={status} label={issueFilterLabel(status)} checked={state.statuses.includes(status)} onToggle={() => onChange({ statuses: toggleIssueFilterValue(state.statuses, status) })} icon={<StatusIcon status={status} />} />)}
         </FilterGroup>

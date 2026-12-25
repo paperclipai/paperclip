@@ -20,6 +20,7 @@ import {
   builtInManagedResources,
   companies,
   companySecretBindings,
+  environmentAccessMembers,
   environmentCustomImageSetupSessions,
   environmentLeases,
   sandboxCreationOperations,
@@ -29,6 +30,7 @@ import {
   instanceSettings,
   issues,
   projects,
+  teams,
 } from "@paperclipai/db";
 import {
   ENVIRONMENT_DRIVERS,
@@ -46,8 +48,9 @@ import {
   type EnvironmentLeaseStatus,
   type UpdateEnvironment,
 } from "@paperclipai/shared";
-import { conflict, forbidden } from "../errors.js";
+import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logActivity } from "./activity-log.js";
+import { getActorTeamIds } from "./authorization-read-scope.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import {
   resourceStatus,
@@ -104,12 +107,35 @@ export async function attachSandboxCreation(db: Db, id: string, scope: { company
   }));
 }
 
-export async function assertEnvironmentCompanyBinding(db: Db, environmentId: string, companyId: string): Promise<void> {
-  const [environment] = await db.select({ id: environments.id }).from(environments)
-    .where(eq(environments.id, environmentId)).for("update");
-  if (!environment) throw new Error("Sandbox creation environment no longer exists");
-  const bindings = await db.select({ companyId: builtInManagedResources.companyId }).from(builtInManagedResources)
-    .where(and(eq(builtInManagedResources.resourceKind, "environment"), eq(builtInManagedResources.resourceId, environmentId)));
+export async function assertEnvironmentCompanyBinding(
+  db: Db,
+  environmentId: string,
+  companyId: string,
+  options?: { inTransaction?: boolean },
+): Promise<void> {
+  let envExists: boolean;
+  let bindings: Array<{ companyId: string }>;
+  if (options?.inTransaction) {
+    // Only pipeline when the caller already supplies a single transaction
+    // connection so environments FOR UPDATE executes strictly before the
+    // built_in_managed_resources read on the same backend.
+    const [envRows, bindingRows] = await Promise.all([
+      db.select({ id: environments.id }).from(environments)
+        .where(eq(environments.id, environmentId)).for("update"),
+      db.select({ companyId: builtInManagedResources.companyId }).from(builtInManagedResources)
+        .where(and(eq(builtInManagedResources.resourceKind, "environment"), eq(builtInManagedResources.resourceId, environmentId))),
+    ]);
+    envExists = Boolean(envRows[0]);
+    bindings = bindingRows;
+  } else {
+    const [environment] = await db.select({ id: environments.id }).from(environments)
+      .where(eq(environments.id, environmentId)).for("update");
+    envExists = Boolean(environment);
+    if (!envExists) throw new Error("Sandbox creation environment no longer exists");
+    bindings = await db.select({ companyId: builtInManagedResources.companyId }).from(builtInManagedResources)
+      .where(and(eq(builtInManagedResources.resourceKind, "environment"), eq(builtInManagedResources.resourceId, environmentId)));
+  }
+  if (!envExists) throw new Error("Sandbox creation environment no longer exists");
   if (bindings.length && !bindings.some(binding => binding.companyId === companyId)) {
     throw forbidden("The selected environment belongs to another company.", { code: "environment_company_mismatch" });
   }
@@ -961,6 +987,281 @@ export function environmentService(db: Db) {
       return row ? toEnvironment(row) : null;
     },
 
+    listAccessMembers: async (companyId: string, environmentId: string) => {
+      return db
+        .select()
+        .from(environmentAccessMembers)
+        .where(
+          and(
+            eq(environmentAccessMembers.companyId, companyId),
+            eq(environmentAccessMembers.environmentId, environmentId),
+          ),
+        )
+        .orderBy(asc(environmentAccessMembers.createdAt));
+    },
+
+    addAccessMember: async (
+      companyId: string,
+      environmentId: string,
+      input: {
+        subjectType: "user" | "agent" | "team";
+        subjectId: string;
+        createdByUserId?: string | null;
+      },
+    ) => {
+      const [envRow] = await db
+        .select({ id: environments.id })
+        .from(environments)
+        .where(eq(environments.id, environmentId))
+        .limit(1);
+      if (!envRow) throw notFound("Environment not found");
+
+      if (input.subjectType === "team") {
+        const [teamRow] = await db
+          .select({ id: teams.id })
+          .from(teams)
+          .where(
+            and(
+              eq(teams.companyId, companyId),
+              eq(teams.id, input.subjectId),
+              isNull(teams.archivedAt),
+            ),
+          )
+          .limit(1);
+        if (!teamRow) throw unprocessable("Team not found or archived in company");
+      } else if (input.subjectType === "agent") {
+        const [agentRow] = await db
+          .select({ id: agents.id })
+          .from(agents)
+          .where(and(eq(agents.companyId, companyId), eq(agents.id, input.subjectId)))
+          .limit(1);
+        if (!agentRow) throw unprocessable("Agent not found in company");
+      } else if (!input.subjectId.trim()) {
+        throw unprocessable("subjectId is required");
+      }
+
+      const [inserted] = await db
+        .insert(environmentAccessMembers)
+        .values({
+          companyId,
+          environmentId,
+          subjectType: input.subjectType,
+          subjectId: input.subjectId,
+          createdByUserId: input.createdByUserId ?? null,
+        })
+        .onConflictDoNothing()
+        .returning();
+      if (inserted) return inserted;
+      const [existing] = await db
+        .select()
+        .from(environmentAccessMembers)
+        .where(
+          and(
+            eq(environmentAccessMembers.companyId, companyId),
+            eq(environmentAccessMembers.environmentId, environmentId),
+            eq(environmentAccessMembers.subjectType, input.subjectType),
+            eq(environmentAccessMembers.subjectId, input.subjectId),
+          ),
+        )
+        .limit(1);
+      return existing!;
+    },
+
+    removeAccessMember: async (
+      companyId: string,
+      environmentId: string,
+      memberIdOrSubject:
+        | string
+        | { subjectType: "user" | "agent" | "team"; subjectId: string },
+    ) => {
+      const whereClause =
+        typeof memberIdOrSubject === "string"
+          ? and(
+              eq(environmentAccessMembers.companyId, companyId),
+              eq(environmentAccessMembers.environmentId, environmentId),
+              eq(environmentAccessMembers.id, memberIdOrSubject),
+            )
+          : and(
+              eq(environmentAccessMembers.companyId, companyId),
+              eq(environmentAccessMembers.environmentId, environmentId),
+              eq(environmentAccessMembers.subjectType, memberIdOrSubject.subjectType),
+              eq(environmentAccessMembers.subjectId, memberIdOrSubject.subjectId),
+            );
+      const [deleted] = await db
+        .delete(environmentAccessMembers)
+        .where(whereClause)
+        .returning();
+      return deleted ?? null;
+    },
+
+    canActorAccessEnvironment: async (
+      companyId: string,
+      environmentId: string,
+      actor: {
+        userId?: string | null;
+        agentId?: string | null;
+        responsibleUserId?: string | null;
+      },
+    ): Promise<boolean> => {
+      const members = await db
+        .select({
+          subjectType: environmentAccessMembers.subjectType,
+          subjectId: environmentAccessMembers.subjectId,
+        })
+        .from(environmentAccessMembers)
+        .where(
+          and(
+            eq(environmentAccessMembers.companyId, companyId),
+            eq(environmentAccessMembers.environmentId, environmentId),
+          ),
+        );
+      // Default open when an environment has zero rows in environment_access_members.
+      if (members.length === 0) return true;
+
+      const hasTeamMember = members.some((m) => m.subjectType === "team");
+      const principalMatches = async (subjectType: "user" | "agent", subjectId: string): Promise<boolean> => {
+        if (members.some((m) => m.subjectType === subjectType && m.subjectId === subjectId)) {
+          return true;
+        }
+        if (!hasTeamMember) return false;
+        const teamIds = await getActorTeamIds(db, companyId, subjectType, subjectId);
+        return members.some((m) => m.subjectType === "team" && teamIds.includes(m.subjectId));
+      };
+
+      // Respect agent ∩ responsibleUser intersection when an agent launches/uses an environment.
+      if (actor.agentId) {
+        if (!(await principalMatches("agent", actor.agentId))) return false;
+        if (actor.responsibleUserId) {
+          if (!(await principalMatches("user", actor.responsibleUserId))) return false;
+        }
+        return true;
+      }
+      if (actor.userId) {
+        return principalMatches("user", actor.userId);
+      }
+      return false;
+    },
+
+    assertActorAccess: async (
+      companyId: string,
+      environmentId: string,
+      actor: {
+        userId?: string | null;
+        agentId?: string | null;
+        responsibleUserId?: string | null;
+      },
+    ): Promise<void> => {
+      const members = await db
+        .select({
+          subjectType: environmentAccessMembers.subjectType,
+          subjectId: environmentAccessMembers.subjectId,
+        })
+        .from(environmentAccessMembers)
+        .where(
+          and(
+            eq(environmentAccessMembers.companyId, companyId),
+            eq(environmentAccessMembers.environmentId, environmentId),
+          ),
+        );
+      if (members.length === 0) return;
+
+      const hasTeamMember = members.some((m) => m.subjectType === "team");
+      const principalMatches = async (subjectType: "user" | "agent", subjectId: string): Promise<boolean> => {
+        if (members.some((m) => m.subjectType === subjectType && m.subjectId === subjectId)) {
+          return true;
+        }
+        if (!hasTeamMember) return false;
+        const teamIds = await getActorTeamIds(db, companyId, subjectType, subjectId);
+        return members.some((m) => m.subjectType === "team" && teamIds.includes(m.subjectId));
+      };
+
+      let allowed = false;
+      if (actor.agentId) {
+        allowed = await principalMatches("agent", actor.agentId);
+        if (allowed && actor.responsibleUserId) {
+          allowed = await principalMatches("user", actor.responsibleUserId);
+        }
+      } else if (actor.userId) {
+        allowed = await principalMatches("user", actor.userId);
+      }
+      if (!allowed) {
+        throw forbidden("Actor does not have access to this execution environment", {
+          code: "environment_access_denied",
+        });
+      }
+    },
+
+    filterAccessibleEnvironments: async (
+      companyId: string,
+      items: Environment[],
+      actor: {
+        userId?: string | null;
+        agentId?: string | null;
+        responsibleUserId?: string | null;
+      },
+    ): Promise<Environment[]> => {
+      if (items.length === 0) return [];
+      const envIds = items.map((item) => item.id);
+      const allMembers = await db
+        .select({
+          environmentId: environmentAccessMembers.environmentId,
+          subjectType: environmentAccessMembers.subjectType,
+          subjectId: environmentAccessMembers.subjectId,
+        })
+        .from(environmentAccessMembers)
+        .where(
+          and(
+            eq(environmentAccessMembers.companyId, companyId),
+            inArray(environmentAccessMembers.environmentId, envIds),
+          ),
+        );
+      if (allMembers.length === 0) return items;
+
+      const membersByEnv = new Map<string, Array<{ subjectType: string; subjectId: string }>>();
+      let anyTeam = false;
+      for (const m of allMembers) {
+        if (m.subjectType === "team") anyTeam = true;
+        const bucket = membersByEnv.get(m.environmentId);
+        if (bucket) bucket.push(m);
+        else membersByEnv.set(m.environmentId, [m]);
+      }
+
+      const [agentTeamIds, userTeamIds] = await Promise.all([
+        anyTeam && actor.agentId ? getActorTeamIds(db, companyId, "agent", actor.agentId) : Promise.resolve<string[]>([]),
+        anyTeam && (actor.responsibleUserId ?? actor.userId)
+          ? getActorTeamIds(db, companyId, "user", (actor.responsibleUserId ?? actor.userId)!)
+          : Promise.resolve<string[]>([]),
+      ]);
+
+      const matches = (
+        envMembers: Array<{ subjectType: string; subjectId: string }>,
+        subjectType: "user" | "agent",
+        subjectId: string,
+        teamIds: readonly string[],
+      ) =>
+        envMembers.some(
+          (m) =>
+            (m.subjectType === subjectType && m.subjectId === subjectId) ||
+            (m.subjectType === "team" && teamIds.includes(m.subjectId)),
+        );
+
+      return items.filter((item) => {
+        const envMembers = membersByEnv.get(item.id);
+        if (!envMembers || envMembers.length === 0) return true;
+        if (actor.agentId) {
+          if (!matches(envMembers, "agent", actor.agentId, agentTeamIds)) return false;
+          if (actor.responsibleUserId) {
+            return matches(envMembers, "user", actor.responsibleUserId, userTeamIds);
+          }
+          return true;
+        }
+        if (actor.userId) {
+          return matches(envMembers, "user", actor.userId, userTeamIds);
+        }
+        return false;
+      });
+    },
+
     /**
      * List the companies that own an environment through a built-in managed
      * resource binding. A managed sandbox row binds to each company that the
@@ -1632,14 +1933,18 @@ export function environmentService(db: Db) {
         input.replacesReusableLeaseId ||
         input.reusesReusableLeaseId
           ? await db.transaction(async (tx) => {
-              if (input.heartbeatRunId) await notifyNativeEnvironmentSettlement(tx, {
-                companyId: input.companyId, runId: input.heartbeatRunId,
-              });
-              if (input.assertCompanyBinding) {
-                await assertEnvironmentCompanyBinding(tx as unknown as Db, input.environmentId, input.companyId);
-              }
+              await Promise.all([
+                input.heartbeatRunId
+                  ? notifyNativeEnvironmentSettlement(tx, { companyId: input.companyId, runId: input.heartbeatRunId })
+                  : Promise.resolve(),
+                input.assertCompanyBinding
+                  ? assertEnvironmentCompanyBinding(tx as unknown as Db, input.environmentId, input.companyId, { inTransaction: true })
+                  : Promise.resolve(),
+                input.replacesReusableLeaseId
+                  ? notifyChatInboundWakeNotices(tx, { companyId: input.companyId })
+                  : Promise.resolve(),
+              ]);
               if (input.replacesReusableLeaseId) {
-                await notifyChatInboundWakeNotices(tx, { companyId: input.companyId });
                 const retired = await tx
                   .update(environmentLeases)
                   .set({
@@ -1686,9 +1991,13 @@ export function environmentService(db: Db) {
                 }
                 const handoff = createReusableLeaseHandoff(retired[0]!, { ...values, id: replacementLeaseId! });
                 values.metadata = { ...values.metadata, reusableLeasePredecessor: handoff };
-                await tx.update(environmentLeases).set({ metadata: {
-                  ...retired[0]!.metadata, reusableLeaseSuccessor: handoff,
-                } }).where(eq(environmentLeases.id, retired[0]!.id));
+                const [, insertedRows] = await Promise.all([
+                  tx.update(environmentLeases).set({ metadata: {
+                    ...retired[0]!.metadata, reusableLeaseSuccessor: handoff,
+                  } }).where(eq(environmentLeases.id, retired[0]!.id)),
+                  tx.insert(environmentLeases).values(values).returning(),
+                ]);
+                return insertedRows[0] ?? null;
               }
               if (input.reusesReusableLeaseId) {
                 const [previous] = await tx.select({ metadata: environmentLeases.metadata }).from(environmentLeases)

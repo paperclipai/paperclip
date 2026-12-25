@@ -21,6 +21,8 @@ export function isRetryablePluginTaskCleanupReason(reason: string): boolean {
   return !PERMANENT_CLEANUP_FAILURE_REASONS.has(reason);
 }
 
+export const PLUGIN_RUNNER_TASK_CLEANUP_FAILED_CODE = "plugin_runner_task_cleanup_failed";
+
 /** A replacement run could not acquire a lease because the prior plugin task lease requires cleanup. */
 export class PluginRunnerTaskCleanupPendingError extends Error {
   readonly code = PLUGIN_RUNNER_TASK_CLEANUP_PENDING_CODE;
@@ -39,6 +41,21 @@ export class PluginRunnerTaskCleanupPendingError extends Error {
   }
 }
 
+export function pluginRunnerTaskCleanupError(input: {
+  message: string;
+  reason: string;
+  cleanupDiagnostic: Record<string, unknown>;
+  pluginTaskError?: Record<string, unknown>;
+}): Error {
+  const { reason, ...error } = input;
+  if (isRetryablePluginTaskCleanupReason(reason)) return new PluginRunnerTaskCleanupPendingError(error);
+  return Object.assign(new Error(input.message), {
+    code: PLUGIN_RUNNER_TASK_CLEANUP_FAILED_CODE,
+    cleanupDiagnostic: input.cleanupDiagnostic,
+    ...(input.pluginTaskError ? { pluginTaskError: input.pluginTaskError } : {}),
+  });
+}
+
 /** Find a cleanup-pending refusal through the orchestrator's error wrappers. */
 export function findPluginRunnerTaskCleanupPendingError(error: unknown): PluginRunnerTaskCleanupPendingError | null {
   for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth++) {
@@ -48,10 +65,10 @@ export function findPluginRunnerTaskCleanupPendingError(error: unknown): PluginR
 }
 
 /**
- * Return an unresolved `pending_cleanup` plugin task lease for the same
- * company, issue, and agent. Used to hold automatic retries scheduled after
- * `plugin_runner_task_cleanup_pending` until the prior lease clears, even when
- * the failed replacement run (`retryOfRunId`) never owned that lease.
+ * Return an unresolved, retryable `pending_cleanup` plugin task lease for the
+ * same company, issue, and agent. Used to hold queued runs until the prior
+ * lease clears, even when the predecessor failed with another error, was
+ * superseded by a fresh continuation, or never owned that lease.
  */
 export async function findPendingPluginTaskLeaseCleanup(
   db: Db,
@@ -72,6 +89,7 @@ export async function findPendingPluginTaskLeaseCleanup(
       sql`${environmentLeases.metadata}->>'driver' = 'plugin'`,
       sql`${environmentLeases.metadata}->>'agentId' = ${agentId}`,
       sql`${environmentLeases.metadata}->'portableTaskSuccessor' is null`,
+      sql`coalesce(${environmentLeases.metadata}->'runnerTaskCleanupDiagnostic'->>'reason', '') not in (${sql.join([...PERMANENT_CLEANUP_FAILURE_REASONS].map((reason) => sql`${reason}`), sql`, `)})`,
     ))
     .limit(1);
   return row ?? null;

@@ -109,6 +109,17 @@ export function ChatIdentityConfirm() {
           </p>
         </div>
         {identity.provider === "slack" && <Button asChild><a href="https://app.slack.com/" target="_blank" rel="noopener noreferrer">Return to Slack</a></Button>}
+        {identity.provider === "microsoft-teams" && (
+          <Button asChild>
+            <a
+              href="https://teams.microsoft.com/"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Return to Microsoft Teams
+            </a>
+          </Button>
+        )}
         {identity.provider === "telegram" && (
           <Button asChild>
             <a

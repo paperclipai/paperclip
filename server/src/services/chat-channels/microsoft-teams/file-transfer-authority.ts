@@ -55,7 +55,7 @@ import {
 } from "@paperclipai/shared";
 import {
   isAllowedContentType,
-  MAX_ATTACHMENT_BYTES,
+  MAX_BUFFERED_ATTACHMENT_BYTES,
 } from "../../../attachment-types.js";
 
 import {
@@ -302,7 +302,7 @@ export function createTeamsFileAuthority(options: TeamsFileAuthorityOptions) {
       !file ||
       !Number.isSafeInteger(file.asset.byteSize) ||
       file.asset.byteSize <= 0 ||
-      file.asset.byteSize > MAX_ATTACHMENT_BYTES ||
+      file.asset.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES ||
       file.asset.byteSize >= 60 * 1024 * 1024 ||
       !/^[a-f0-9]{64}$/.test(file.asset.sha256) ||
       !file.asset.objectKey.trim() ||

@@ -21,9 +21,11 @@ import {
   heartbeatRunEvents,
   heartbeatRuns,
   issueApprovals,
+  issueComments,
   issueDocuments,
   issueRelations,
   issueRecoveryActions,
+  issueThreadInteractions,
   issueTreeHolds,
   issues,
   nativeRunFinalizations,
@@ -408,6 +410,143 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
       .toMatchObject({ dispatched: false, cancellation: { outcome: "cancelled" } });
     expect(dispatch).not.toHaveBeenCalled();
   });
+
+  it.each(["dismissed_question", "historical_question", "suggest_routine"] as const)(
+    "allows interrupted_preparation retry when only a %s interaction is pending",
+    async kind => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const issueId = randomUUID();
+      await seedIssue({ companyId, issueId, assigneeAgentId: agentId, status: "in_progress" });
+      const createdAt = new Date("2026-01-01T00:00:00.000Z");
+      if (kind === "dismissed_question") {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          effectiveResolverPolicy: "anyone",
+          effectiveResolverPolicySource: "requested",
+          dismissedAt: new Date("2026-01-01T00:05:00.000Z"),
+          dismissedByUserId: "board-user",
+          payload: { version: 1, questions: [] },
+          createdAt,
+        });
+      } else if (kind === "historical_question") {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          effectiveResolverPolicy: "anyone",
+          effectiveResolverPolicySource: "requested",
+          payload: { version: 1, questions: [] },
+          createdAt,
+        });
+        await db.insert(issueComments).values({
+          companyId,
+          issueId,
+          authorUserId: "board-user",
+          authorType: "user",
+          body: "Proceed with the default option.",
+          createdAt: new Date("2026-01-01T00:05:00.000Z"),
+        });
+      } else {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId,
+          kind: "suggest_routine",
+          status: "pending",
+          effectiveResolverPolicy: "anyone",
+          effectiveResolverPolicySource: "requested",
+          payload: { version: 1, prompt: "Repeat this task weekly?" },
+          createdAt,
+        });
+      }
+
+      const retryReason = "interrupted_preparation";
+      const replacementId = await seedRun({
+        companyId,
+        agentId,
+        status: "scheduled_retry",
+        contextSnapshot: { issueId, wakeReason: retryReason, retryReason, forceFreshSession: true },
+      });
+      const adapter = createPostgresRunDispatchAdapter(db);
+      expect(await adapter.evaluateScheduledRetryGate({ companyId, runId: replacementId, retryReasonOverride: retryReason, now: new Date() }))
+        .toMatchObject({ allowed: true });
+      await db.update(heartbeatRuns).set({ status: "queued" }).where(eq(heartbeatRuns.id, replacementId));
+      const reservation = await reserveRunBudget(db, companyId, replacementId, null);
+      expect(await adapter.cancelStaleQueuedRun({ companyId, runId: replacementId, expectedStatus: "queued", now: new Date() }))
+        .toMatchObject({ outcome: "not_stale" });
+      await db.update(issues).set({ executionRunId: replacementId }).where(eq(issues.id, issueId));
+      await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, replacementId));
+      const dispatch = vi.fn(async () => undefined);
+      expect(await adapter.dispatchResolvedInteractionIfCurrent({
+        companyId,
+        runId: replacementId,
+        reservationId: reservation.id,
+        expectedStatus: "running",
+        now: new Date(),
+        dispatch,
+      })).toMatchObject({ dispatched: true });
+      expect(dispatch).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["active_question", "dismissed_governed_confirmation"] as const)(
+    "still holds interrupted_preparation retry for %s",
+    async kind => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const issueId = randomUUID();
+      await seedIssue({ companyId, issueId, assigneeAgentId: agentId, status: "in_progress" });
+      if (kind === "active_question") {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          effectiveResolverPolicy: "anyone",
+          effectiveResolverPolicySource: "requested",
+          payload: { version: 1, questions: [] },
+        });
+      } else {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId,
+          kind: "request_confirmation",
+          status: "pending",
+          effectiveResolverPolicy: "human_only",
+          effectiveResolverPolicySource: "requested",
+          dismissedAt: new Date("2026-01-01T00:05:00.000Z"),
+          dismissedByUserId: "board-user",
+          payload: {
+            version: 1,
+            prompt: "Approve secret binding?",
+            secretProposal: {
+              version: 1,
+              proposalId: randomUUID(),
+              sourceSecretLabel: "API_TOKEN",
+              configPath: "env.API_TOKEN",
+              targetAgentId: agentId,
+              targetAgentName: "Agent",
+              justification: "Needed for deploy",
+              expiresAt: "2099-01-01T00:00:00.000Z",
+            },
+          },
+        });
+      }
+
+      const retryReason = "interrupted_preparation";
+      const replacementId = await seedRun({
+        companyId,
+        agentId,
+        status: "scheduled_retry",
+        contextSnapshot: { issueId, wakeReason: retryReason, retryReason, forceFreshSession: true },
+      });
+      const adapter = createPostgresRunDispatchAdapter(db);
+      expect(await adapter.evaluateScheduledRetryGate({ companyId, runId: replacementId, retryReasonOverride: retryReason, now: new Date() }))
+        .toMatchObject({ allowed: false, errorCode: "issue_waiting_for_response" });
+    },
+  );
 
   it.each(["queued", "final", "resolved"] as const)("rechecks late native replacement dependencies at %s dispatch", async mode => {
     const { companyId, agentId } = await seedCompanyAndAgent();

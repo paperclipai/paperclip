@@ -42,11 +42,13 @@ The frontmatter and `.impeccable/design.json` describe the light defaults for de
 
 ## Colors
 
+The account menu’s **Appearance** submenu offers Light mode, Dark mode and System. Check the saved preference even when System resolves to the same colors as a manual choice. System follows device changes and clears the browser’s theme override.
+
 Use `--background` for the work area, `--sidebar` for the rail and `--border` for shared edges. In dark mode the rail is deeper than the work area. Keep the current sidebar destination on a neutral `--sidebar-accent`.
 
 **Interaction highlights.** In both themes, use `--selected` with `--foreground` for the highlighted command, menu option, picker item, tab or row. This token follows the warm gray `--muted-highlight`. When hover and selection can coexist, use `--muted` for hover or keep a distinct selection marker. The current checklist step uses a stronger gray. Use `--selection` for text ranges and search matches so they remain visible inside highlighted rows. Reserve `--info-surface` for informational content.
 
-**The Ownership Rule.** Only the viewer's messages get a solid `--liveness-blue` bubble with white text. That blue stays fixed across themes. Use `--ring` for carets and focus rings. It follows `--foreground` in both themes. Place the composer focus ring directly over its border. Use `--info` for small blue text and links.
+**The Ownership Rule.** Only the viewer's messages get a solid `--liveness-blue` bubble with white text. That blue stays fixed across themes. Use `--ring` for carets and focus rings. It follows `--foreground` in both themes. Place the composer focus ring directly over its border. In New task, show the ring only when the user tabs into the editor. Keep it above the project bar. Use `--info` for small blue text and links.
 
 Use [status-colors.ts](ui/src/lib/status-colors.ts) for labels, badges and glyphs. Pair color with text or a distinct shape.
 
@@ -79,6 +81,8 @@ Build from the 4px spacing unit. Task rows keep an 8px gap and 16px horizontal p
 
 In the refreshed sidebar, use the production uppercase group style for Recents and the task Properties section headings. Unselected navigation labels and navigation icons share the Connect apps foreground. Keep the selected label at full contrast and preserve status and avatar colors. Center a 24px agent portrait in the 16px navigation slot to match the visible size of a task icon. In dark mode, use a white switch thumb on gray and green tracks.
 
+Keep New task, Chat, Tasks and Inbox above one scroll region for pinned shortcuts, More and Recents in the Coordinator sidebar. Keep the account and Connect apps controls below it. When content scrolls behind Inbox, show a full-width divider using `--border` with six pixels of clearance from the navigation highlight. Fade the scrolling rows into the sidebar surface using the existing edge-fade width. At the top, hide the divider and top fade.
+
 Fit the company mark inside a rounded square. In mixed task header pairs, overlap the agent avatar on the right, above the user avatar. Use `--muted-foreground` for the animated page-loading paperclip in both themes.
 
 With UI Refresh on, Skills and Plugins share `CatalogTile`. Align the icon, title and corner action above a two-line description. Keep skill source and agent usage in a quiet footer.
@@ -95,7 +99,7 @@ Use 36px controls for a fine pointer and 44px controls on small or touch screens
 
 Only one tooltip should be visible. Opening a task status hint dismisses the previous hint without moving keyboard focus. Preserve the link through pointer down and click. Touch taps go straight to the task.
 
-With UI Refresh enabled, keep pending questions and confirmations anchored above the composer while the conversation scrolls independently. After 78px of upward scrolling, wait 60ms (`--motion-question-fold-delay`) before folding. On the way down, start opening as soon as the last row appears above the folded card and any controls stacked above it. Queued chat messages scroll with the conversation. The task queue and file summary move with the card. Keep the dock transparent between the rounded surfaces so the conversation shows through the gaps. Both transitions finish in 400ms with `--motion-question-fold` and `--motion-ease-question-fold`, even if scrolling stops. Keep the manual controls available and switch instantly with reduced motion.
+With UI Refresh enabled, keep pending questions and confirmations anchored above the composer over an invariant resting-height spacer while the conversation scrolls independently. Fold and unfold the card 1:1 with scroll distance across its expanded-minus-compact height so the bottom of the latest message is never covered by the card while scrolling up or down. Queued chat messages scroll with the conversation. The task queue and file summary move with the card. Keep the dock transparent between the rounded surfaces so the conversation shows through the gaps. Keep the manual controls available and snap cleanly with reduced motion.
 
 ## Elevation & Depth
 
@@ -137,6 +141,10 @@ Agents and humans modifying `ui/` treat this file as the source of truth for des
 
 Paperclip is an operational control plane: org charts, tasks, heartbeat runs, budgets, approvals, audit logs. The user is an operator scanning state and making decisions. Every screen should answer, in order: *what is happening, does it need me, what do I do about it.* Density in service of scanning beats whitespace in service of aesthetics — but density comes from information, never from chrome.
 
+## Style scope
+
+Keep frequent changes close to the elements that need them. For example, rotating sidebar icons should leave an unrelated task thread alone regardless of its length. When layout must cross component boundaries, identify who owns the state and why each region depends on it. Use the [style cost review guide](rules/ui-style-cost.mdc) to check uncertain cases locally with the built stylesheet.
+
 ## The token layer (where visual values live)
 
 The single token source is **`ui/src/index.css`** (Tailwind v4; there is no tailwind config file — tokens are CSS custom properties consumed via `@theme`). Do NOT create a parallel token source such as `ui/src/tokens/` — that would produce two sources of truth. If index.css grows unwieldy, extracted values may live in a `tokens.css` **imported by index.css** so the pipeline still has one root.
@@ -175,9 +183,10 @@ and on the completed connection page so automatic completion does not remove
 the way to use the bot. Omit Save & exit after the connection has been confirmed.
 The shared footer rule applies to its unfinished setup steps.
 
-The New task form opens immediately. Load its code with the board and fill
-agent and project choices in place as their requests finish. Keep text entered
-while those requests are pending.
+The New task form opens immediately. Warm its lazy chunk once the board settles
+after first paint (without blocking initial bundle parse) and fill agent and
+project choices in place as their requests finish. Keep text entered while those
+requests are pending.
 
 Submitting a new task closes and clears its composer immediately. Save the
 submitted text, settings, and files separately while the request runs in the
@@ -198,16 +207,16 @@ motion tokens. Keep page padding stable while the navigation moves, and honor
 reduced-motion preferences.
 
 Mobile task conversations size their shell to the visible viewport, with one
-message scroller and a normal flex footer for the composer. Navigation stays at
-the layout viewport bottom, behind the keyboard.
+full-height message scroller and constant bottom padding for the resting
+composer and navigation. Navigation stays at the layout viewport bottom, behind
+the keyboard.
 
-A task conversation is the one exception to stable page padding. Its message
-scroller drives the navigation, measured from the latest message. Reading back
-through the thread slides the composer and the navigation away together, and
-the thread takes the freed height. The chrome hides only after the reader is
-farther back than that freed height, so hiding never snaps the thread to the
-latest message. Moving back toward the latest message, or reaching it, brings
-both back. An open keyboard always keeps the composer on screen.
+The message scroller drives both bars, measured from the latest message. The
+composer overlays the bottom of the thread above the navigation so reading back
+through the thread slides both bars away together on the compositor without
+resizing the scroller or shifting the reading position. Moving back toward the
+latest message, or reaching it, brings both back with zero layout jump. An open
+keyboard keeps the composer in flow above the keyboard.
 
 Cold task opens reveal the instruction and recent conversation independently of
 recovery, related metadata, and historical run activity. Saved document cards,
@@ -1099,8 +1108,19 @@ status picker with its monospaced task ID, project and people. The title remains
 editable and the existing task-actions menu stays at the upper right. Typography
 and spacing use the shared tokens; toggling off restores the ordinary header.
 
-Task breadcrumbs link the immediate parent before the current task. Each task
-title displays at most 48 Unicode code points, including an ellipsis; saved
+In the refreshed desktop Tasks view, the collection heading keeps its position
+and typography when it becomes the link back to the list. A fresh selection
+opens at the editable title. Message links and restored reading positions take
+precedence. The status picker precedes the editable title. Both scroll behind
+the fixed bar at full size. As the last line passes the divider, a separate
+status picker and compact title rise and fade in together beside Tasks.
+The ID and any Live badge switch to the right when their row reaches the bar.
+The compact title truncates to fit. Opening a task uses the slow pane reveal and returning
+to the list uses the base duration. Reduced motion skips both transitions
+and switches the title in place.
+
+Task breadcrumbs link the immediate parent before the current task. Other task
+titles display at most 48 Unicode code points, including an ellipsis; saved
 titles, hover text and accessible names retain the full title. The parent uses
 at most 40% of the breadcrumb row, and both titles truncate when space runs out.
 Parent breadcrumbs show only the task title, with no identifier, at every width.
