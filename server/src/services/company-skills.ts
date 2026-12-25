@@ -3734,32 +3734,42 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   }
 
   /**
-   * Finds a catalog row that already points at `locator` under the legacy
-   * hashed `local/<hash>/<slug>` key. Managed-root skills imported before
-   * `deriveCanonicalSkillKey` canonicalized them still carry that key, so an
-   * import of the same directory must adopt the row instead of inserting a
-   * second entry for one directory.
+   * Finds catalog rows that already point at a managed directory under the
+   * legacy hashed `local/<hash>/<slug>` key, keyed by resolved directory.
+   * Managed-root skills imported before `deriveCanonicalSkillKey`
+   * canonicalized them still carry that key, so an import of the same
+   * directory must adopt the row instead of inserting a second entry for one
+   * directory. One query for the whole import.
    */
-  async function findLegacyHashedLocalSkill(
+  async function findLegacyHashedLocalSkills(
     companyId: string,
-    skill: Pick<ImportedSkill, "sourceType" | "sourceLocator">,
+    skills: Array<Pick<ImportedSkill, "sourceType" | "sourceLocator">>,
     database: DbOrTransaction = db,
-  ) {
-    if (skill.sourceType !== "local_path") return null;
-    const locator = asString(skill.sourceLocator);
-    if (!locator) return null;
-    const resolved = path.resolve(locator);
-    if (!isManagedSkillDirectory(companyId, resolved)) return null;
+  ): Promise<Map<string, CompanySkill>> {
+    const locators = new Set<string>();
+    for (const skill of skills) {
+      const locator = skill.sourceType === "local_path" ? asString(skill.sourceLocator) : null;
+      if (!locator || !isManagedSkillDirectory(companyId, locator)) continue;
+      locators.add(locator);
+      locators.add(path.resolve(locator));
+    }
+    if (locators.size === 0) return new Map();
     const rows = await database
       .select(selectCompanySkillColumns())
       .from(companySkills)
       .where(and(
         eq(companySkills.companyId, companyId),
         eq(companySkills.sourceType, "local_path"),
-        inArray(companySkills.sourceLocator, [locator, resolved]),
+        sql`${companySkills.sourceLocator} = any(${sql.param([...locators])}::text[])`,
       ));
-    const row = rows.find((candidate) => candidate.key.startsWith("local/"));
-    return row ? enrichFolderPath(companyId, toCompanySkill(row)) : null;
+    const byDirectory = new Map<string, typeof rows[number]>();
+    for (const row of rows) {
+      const directory = row.key.startsWith("local/") && row.sourceLocator ? path.resolve(row.sourceLocator) : null;
+      if (directory && !byDirectory.has(directory)) byDirectory.set(directory, row);
+    }
+    const skillsByDirectory = await Promise.all([...byDirectory].map(async ([directory, row]) =>
+      [directory, await enrichFolderPath(companyId, toCompanySkill(row))] as const));
+    return new Map(skillsByDirectory);
   }
 
   async function getBySlugIfUnique(companyId: string, slug: string) {
@@ -6359,6 +6369,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   ): Promise<CompanySkill[]> {
     const out: CompanySkill[] = [];
     const bundledFolders = new Map<string, Awaited<ReturnType<typeof folderSvc.ensureBundledCategory>>>();
+    const legacyHashedSkills = await findLegacyHashedLocalSkills(companyId, imported, database);
     for (const importedSkill of imported) {
       assertImportedSkillKeyAllowed(importedSkill);
       assertImportedSkillSourceAllowed(importedSkill);
@@ -6385,9 +6396,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       // Keep one catalog row per managed directory: a legacy row still keyed
       // `local/<hash>/<slug>` keeps its stored key, so agents that reference
       // it stay attached.
-      const adopted = existingByKey
+      const keyedLocator = keyed.sourceType === "local_path" ? asString(keyed.sourceLocator) : null;
+      const adopted = existingByKey || !keyedLocator
         ? null
-        : await findLegacyHashedLocalSkill(companyId, keyed, database);
+        : legacyHashedSkills.get(path.resolve(keyedLocator)) ?? null;
       const skill = adopted ? { ...keyed, key: adopted.key } : keyed;
       const existing = existingByKey ?? adopted;
       const existingMeta = existing ? getSkillMeta(existing) : {};
