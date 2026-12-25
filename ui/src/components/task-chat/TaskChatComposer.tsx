@@ -204,7 +204,6 @@ interface TaskChatComposerProps {
   issueStatus?: string;
   /** Mobile document-flow host: 16px editor text so iOS doesn't zoom on focus. */
   mobile?: boolean;
-  /** Collapse into a single-line bar (+, "Send a message", agent avatar) when empty. */
   compactWhenEmpty?: boolean;
   /** Storage key used to restore, persist, and clear this task's text draft. */
   draftKey?: string;

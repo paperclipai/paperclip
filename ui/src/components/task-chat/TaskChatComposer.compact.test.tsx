@@ -193,7 +193,6 @@ describe("TaskChatComposer compact single-line empty mode", () => {
       codieOption!.click();
     });
 
-    // Still compact, now showing Codie as the selected assignee avatar.
     expect(container.querySelector('[data-composer-compact="true"]')).not.toBeNull();
     expect(container.querySelector('[data-assignee-identity="agent:agent-2"]')).not.toBeNull();
   });
@@ -216,7 +215,6 @@ describe("TaskChatComposer compact single-line empty mode", () => {
       planAction!.click();
     });
 
-    // Selecting Plan mode expands the composer so the mode chip is visible.
     expect(container.querySelector('[data-composer-compact="true"]')).toBeNull();
     expect(container.querySelector('[data-testid="task-chat-composer-mode"]')).not.toBeNull();
   });

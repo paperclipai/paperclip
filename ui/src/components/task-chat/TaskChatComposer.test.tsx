@@ -1096,7 +1096,7 @@ beforeEach(() => {
 
     const composer = container.querySelector(
       '[data-testid="task-chat-composer-input"]',
-    )?.parentElement;
+    )?.closest(".paperclip-task-chat-composer");
 
     expect(composer?.className).toContain("p-(--sz-18px)");
     expect(composer?.className).not.toContain("p-2");
@@ -1153,9 +1153,7 @@ beforeEach(() => {
   it("scopes the wrapping placeholder override to the task-chat composer", () => {
     render(<TaskChatComposer onAdd={vi.fn()} workMode="standard" />);
 
-    expect(container.querySelector("[data-testid='task-chat-composer-input']")?.parentElement?.classList).toContain(
-      "paperclip-task-chat-composer",
-    );
+    expect(container.querySelector("[data-testid='task-chat-composer-input']")?.closest(".paperclip-task-chat-composer")).not.toBeNull();
   });
 
   it("uses a compact mobile editor that can grow with the message", () => {

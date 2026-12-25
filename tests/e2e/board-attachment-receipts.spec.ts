@@ -409,6 +409,7 @@ for (const classic of [false, true]) {
     await expect(fixture.editor).toBeEmpty();
     await expect(fixture.composer.getByRole("alert")).toHaveCount(0);
     await expect(fixture.composer.getByText("board-fresh.txt", { exact: true })).toHaveCount(0);
+    if (!classic) await fixture.editor.click();
     await expect(fixture.send).toBeDisabled();
     for (const attempt of attempts) expect(attempt).toEqual(attempts[0]);
     const settledAttempts = attempts.length;

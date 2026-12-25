@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, type RefObject } from "react";
+import { motionTokenMs } from "./motion-tokens";
 
 interface FlipSnapshot {
   surfaceHeight: number;
@@ -7,13 +8,34 @@ interface FlipSnapshot {
   right: DOMRect | null;
 }
 
-const COMPACT_FLIP_DURATION_MS = 240;
-const COMPACT_FLIP_EASING = "cubic-bezier(0.16, 1, 0.3, 1)";
+function readCompactMotion() {
+  const easing =
+    typeof document !== "undefined"
+      ? getComputedStyle(document.documentElement)
+          .getPropertyValue("--motion-ease-out-expo")
+          .trim() || "cubic-bezier(0.16, 1, 0.3, 1)"
+      : "cubic-bezier(0.16, 1, 0.3, 1)";
+  const flipDuration =
+    typeof document !== "undefined"
+      ? motionTokenMs("--motion-duration-base") || 240
+      : 240;
+  const sendDuration =
+    typeof document !== "undefined"
+      ? motionTokenMs("--motion-duration-fast") || 160
+      : 160;
+  const sendDelay =
+    typeof document !== "undefined"
+      ? motionTokenMs("--motion-cot-line-stagger") || 40
+      : 40;
+  return { easing, flipDuration, sendDuration, sendDelay };
+}
 
 function animateTranslateFlip(
   element: HTMLElement | null,
   before: DOMRect | null,
   after: DOMRect | null,
+  duration: number,
+  easing: string,
 ) {
   if (!element || !before || !after || typeof element.animate !== "function") return;
   const dx = before.left - after.left;
@@ -24,15 +46,10 @@ function animateTranslateFlip(
       { transform: `translate(${dx}px, ${dy}px)` },
       { transform: "translate(0, 0)" },
     ],
-    { duration: COMPACT_FLIP_DURATION_MS, easing: COMPACT_FLIP_EASING },
+    { duration, easing },
   );
 }
 
-/**
- * Smoothly FLIP-animates the task composer surface and its three primary slots
- * (+ button, editor input, right-side agent/action controls) between the
- * single-line empty bar and the full two-row composer.
- */
 export function useCompactComposerFlip({
   isCompact,
   reducedMotion,
@@ -86,6 +103,8 @@ export function useCompactComposerFlip({
 
     if (wasCompact === isCompact || reducedMotion || !before) return;
 
+    const { easing, flipDuration, sendDuration, sendDelay } = readCompactMotion();
+
     if (
       typeof surface.animate === "function" &&
       before.surfaceHeight > 0 &&
@@ -97,13 +116,13 @@ export function useCompactComposerFlip({
           { height: `${before.surfaceHeight}px`, overflow: "hidden" },
           { height: `${afterSurfaceHeight}px`, overflow: "hidden" },
         ],
-        { duration: COMPACT_FLIP_DURATION_MS, easing: COMPACT_FLIP_EASING },
+        { duration: flipDuration, easing },
       );
     }
 
-    animateTranslateFlip(inputRef.current, before.input, afterInput);
-    animateTranslateFlip(addRef.current, before.add, afterAdd);
-    animateTranslateFlip(rightRef.current, before.right, afterRight);
+    animateTranslateFlip(inputRef.current, before.input, afterInput, flipDuration, easing);
+    animateTranslateFlip(addRef.current, before.add, afterAdd, flipDuration, easing);
+    animateTranslateFlip(rightRef.current, before.right, afterRight, flipDuration, easing);
 
     if (!isCompact && sendRef.current && typeof sendRef.current.animate === "function") {
       sendRef.current.animate(
@@ -112,9 +131,9 @@ export function useCompactComposerFlip({
           { opacity: 1, transform: "scale(1)" },
         ],
         {
-          duration: 200,
-          delay: 40,
-          easing: COMPACT_FLIP_EASING,
+          duration: sendDuration,
+          delay: sendDelay,
+          easing,
           fill: "backwards",
         },
       );

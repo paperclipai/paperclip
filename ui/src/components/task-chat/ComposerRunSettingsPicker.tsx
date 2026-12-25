@@ -49,9 +49,7 @@ interface Props {
   initialView?: "settings" | "agents" | "models";
   initialModelSearch?: string;
   initialAssigneeSearch?: string;
-  /** Render only the circular agent avatar trigger (used in compact single-line composer). */
   compactAvatarOnly?: boolean;
-  /** Notify parent when the picker dialog/popover opens or closes. */
   onOpenChange?: (open: boolean) => void;
 }
 
@@ -269,16 +267,18 @@ export function ComposerRunSettingsPicker({
     setModelSearch("");
   }, [agentId]);
 
+  const onOpenChange = (next: boolean) => {
+    setOpen(next);
+    onOpenChangeProp?.(next);
+    if (!next) { setView("settings"); setModelSearch(""); setAssigneeSearch(""); }
+  };
   const chooseAssignee = (value: string) => {
     if (value) trackRecentAssigneeSelection(value, companyId);
     if (value !== assigneeValue) {
       onAssigneeChange(value);
       onSettingsChange(null);
     }
-    setOpen(false);
-    onOpenChangeProp?.(false);
-    setView("settings");
-    setAssigneeSearch("");
+    onOpenChange(false);
   };
   const saveSelection = (next: ComposerRunSettings, effortModel: string, effortPreference = next.effort) => {
     if (preferenceScope) rememberTaskRunSettings(preferenceScope, next.model, effortPreference, effortModel);
@@ -305,7 +305,7 @@ export function ComposerRunSettingsPicker({
   };
   const closeButton = mobile ? <DialogClose asChild><button type="button" aria-label="Close picker" className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-accent"><X className="size-4" /></button></DialogClose> : null;
   const Trigger = mobile ? DialogTrigger : PopoverTrigger;
-  const modelTrigger = <button ref={allowAssigneeChange ? undefined : triggerRef} type="button" disabled={disabled} aria-label="Select model and effort" aria-haspopup="dialog" aria-expanded={open && view !== "agents"} onClick={() => { setView("settings"); if (allowAssigneeChange) setOpen(true); }}
+  const modelTrigger = <button ref={allowAssigneeChange ? undefined : triggerRef} type="button" disabled={disabled} aria-label="Select model and effort" aria-haspopup="dialog" aria-expanded={open && view !== "agents"} onClick={() => { setView("settings"); if (allowAssigneeChange) onOpenChange(true); }}
     className="flex h-8 min-w-0 max-w-full items-center gap-1.5 rounded-full px-2.5 text-muted-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50">
     <span data-testid="task-chat-composer-model-label" className="min-w-0 truncate text-foreground/70">{open ? "Select model" : modelName || "Default"}</span>
     {!open && effort ? <span className="hidden shrink-0 sm:inline">{effortLabel}</span> : null}
@@ -403,11 +403,6 @@ export function ComposerRunSettingsPicker({
     <p className="px-2.5 pb-1 pt-2 text-xs text-muted-foreground">{provider === "openrouter" ? "Custom IDs: openrouter/provider/model. Provider access is checked when the run starts." : "Custom model IDs can be pasted here. Provider access is checked when the run starts."}</p>
   </div>;
 
-  const onOpenChange = (next: boolean) => {
-    setOpen(next);
-    onOpenChangeProp?.(next);
-    if (!next) { setView("settings"); setModelSearch(""); setAssigneeSearch(""); }
-  };
   // The desktop portal needs its own scroll lock inside the new-task dialog.
   return mobile ? <Dialog open={open} onOpenChange={onOpenChange}>{triggers}<DialogContent aria-describedby={undefined} showCloseButton={false} style={mobileViewportStyle} className="composer-mobile-dialog gap-0 overflow-hidden p-0" data-testid="composer-mobile-dialog"><DialogTitle className="sr-only">{view === "agents" ? "Select assignee" : modelSupported ? "Select model and effort" : "Agent run settings"}</DialogTitle><AnimatedBody>{body}</AnimatedBody></DialogContent></Dialog>
     : <Popover modal open={open} onOpenChange={onOpenChange}><PopoverAnchor asChild>{triggers}</PopoverAnchor><PopoverContent side="top" align="end" sideOffset={8} className="w-80 max-w-full p-0 shadow-sm" data-testid="composer-model-popover"><AnimatedBody>{body}</AnimatedBody></PopoverContent></Popover>;
