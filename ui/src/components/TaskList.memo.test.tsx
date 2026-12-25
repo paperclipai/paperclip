@@ -40,10 +40,12 @@ describe("TaskList row rendering", () => {
     expect(rendered).toEqual([]);
   });
 
-  it("keeps mounted rows of a 1,000-task list when the page re-renders", () => {
+  it("renders none of 1,000 mounted rows again when the page re-renders", () => {
     const large = Array.from({ length: 1000 }, (_, index) => base(`t${index}`, index % 4 ? `t${index - (index % 4)}` : null));
     act(() => root.render(<TaskList items={wrap(large)} />));
-    expect(rendered.length).toBeGreaterThan(50);
+    const showMore = () => [...host.querySelectorAll("button")].find(button => button.textContent === "Show more tasks");
+    for (let clicks = 0; clicks < large.length && showMore(); clicks++) act(() => showMore()!.click());
+    expect(host.querySelectorAll("[data-row]")).toHaveLength(1000);
     rendered.length = 0;
     act(() => root.render(<TaskList items={wrap(large)} />));
     expect(rendered).toEqual([]);
