@@ -4867,7 +4867,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     if (!folder) return null;
     const readDrift = async () => {
       const onDisk = await collectLocalSkillInventory(folder, inferLocalSkillInventoryMode(skill))
-        .then((inventory) => readSkillInventory(folder, inventory, skill.markdown))
+        .then((inventory) => readSkillInventory(folder, inventory))
         .catch(() => null);
       return !onDisk?.length || sameVersionFileInventory(recorded.fileInventory, onDisk) ? null : onDisk;
     };
@@ -4885,7 +4885,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       const onDisk = await readDrift();
       if (!onDisk) return null;
       const version = await createVersion(companyId, skillId, { label: "Edited outside version history" }, null, {
-        database: tx, skill: locked, fileInventory: onDisk, skipInventoryRefresh: true,
+        database: tx, skill: locked, fileInventory: onDisk,
       });
       await options.afterRecord?.(version, tx as unknown as Db);
       return version;
