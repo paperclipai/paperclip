@@ -83,7 +83,7 @@ export function builtInAgentRoutes(db: Db) {
     }
   }
 
-  async function assertCanProvisionBuiltInAgents(req: Request, companyId: string) {
+  async function assertCanConfigureBuiltInAgents(req: Request, companyId: string) {
     assertCompanyAccess(req, companyId);
     const decision = await access.decide({
       actor: req.actor,
@@ -91,6 +91,10 @@ export function builtInAgentRoutes(db: Db) {
       resource: { type: "company", companyId },
     });
     if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+  }
+
+  async function assertCanProvisionBuiltInAgents(req: Request, companyId: string) {
+    await assertCanConfigureBuiltInAgents(req, companyId);
     if (req.actor.type === "agent") await assertNoReportingLineLimitOnBulkHire(db, companyId, req.actor.agentId);
   }
 
@@ -218,7 +222,8 @@ export function builtInAgentRoutes(db: Db) {
     const companyId = req.params.companyId as string;
     const key = req.params.key as string;
     await assertBuiltInAgentsEnabled();
-    await assertCanProvisionBuiltInAgents(req, companyId);
+    // A reset never hires an agent or changes its manager, so the hiring limits don't apply.
+    await assertCanConfigureBuiltInAgents(req, companyId);
     const state = await svc.reset(companyId, key, req.body, req.actor);
     await logBuiltInAgentMutation(req, {
       companyId,

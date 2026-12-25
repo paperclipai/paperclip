@@ -176,6 +176,27 @@ describePostgres("reporting-line hiring restrictions", () => {
     expect(allowed.body.error ?? "").not.toContain("Ask a board member");
   });
 
+  it("creates no built-in agent for a key that an agent put into its approval request", async () => {
+    await instanceSettingsService(db).updateExperimental({ enableBuiltInAgents: true });
+    const f = await fixture(limits, true);
+    const asked = await f.agentRequest(f.manager).post(`/api/companies/${f.companyId}/approvals`)
+      .send({ type: "hire_agent", payload: { name: "Approved report", adapterType: "process", sourceBuiltInAgentKey: "briefs" } })
+      .expect(201);
+    const before = await db.select().from(agents).where(eq(agents.companyId, f.companyId));
+    await approvalService(db).approve(asked.body.id, "board");
+
+    const known = new Set(before.map(agent => agent.id));
+    const added = (await db.select().from(agents).where(eq(agents.companyId, f.companyId))).filter(agent => !known.has(agent.id));
+    expect(added.map(agent => agent.name)).toEqual(["Approved report"]);
+  });
+
+  it("lets an agent reset a built-in agent while the limits are on", async () => {
+    await instanceSettingsService(db).updateExperimental({ enableBuiltInAgents: true });
+    const f = await fixture();
+    await f.agentRequest(f.manager).post(`/api/companies/${f.companyId}/built-in-agents/briefs/reset`).send({}).expect(200);
+    await f.agentRequest(f.noHiring).post(`/api/companies/${f.companyId}/built-in-agents/briefs/reset`).send({}).expect(403);
+  });
+
   it("applies the hiring agent's reporting line in a plugin interaction", async () => {
     const { companyId, lead } = await fixture();
     const lifecycle = createAgentLifecycle(db);
