@@ -1035,7 +1035,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(334);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(335);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -6795,6 +6795,33 @@ it("includes Supermetrics as a hosted MCP OAuth DCR and API key connector", () =
   expect(app!.reviewedTools?.read).toHaveLength(18);
   expect(app!.reviewedTools?.write).toHaveLength(12);
   expect(app!.agentInstructions?.id).toBe("supermetrics-default-v1");
+});
+
+it("exposes Thine in the app store with OAuth DCR, reviewed read-only tools, and Allowed defaults", () => {
+  const app = getAppStoreDefinition("thine");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/thine.png");
+  expect(app!.reviewedTools).toMatchObject({
+    write: [],
+    destructive: [],
+    unlisted: "write",
+    quarantineNewEntries: true,
+  });
+  expect(app!.reviewedTools?.read).toHaveLength(10);
+  expect(app!.agentInstructions?.id).toBe("thine-default-v1");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    defaults: {
+      serverUrl: "https://mcp.thine.com/mcp",
+      scopesHint: ["mcp:read", "offline_access"],
+    },
+  });
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
 
 it("assigns at least one discovery category to every store-visible app definition", () => {
