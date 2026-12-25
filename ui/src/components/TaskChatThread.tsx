@@ -4350,6 +4350,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onPendingAssigneeChange={setPendingComposerAssignee}
                           issueStatus={issueStatus}
                           mobile={isMobile}
+                          compactWhenEmpty={!conversationMode}
                           draftKey={draftKey}
                           queuedEdit={queuedEdit}
                           onSaveQueuedEdit={saveQueuedEdit}

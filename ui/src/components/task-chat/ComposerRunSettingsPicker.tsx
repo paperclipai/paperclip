@@ -1,7 +1,7 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowLeft, Check, ChevronDown, Plus, RotateCcw, Search, X, Zap } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, Plus, RotateCcw, Search, UserRound, X, Zap } from "lucide-react";
 import { aiRuntimeConnectionBindingSchema, type Agent, type IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
 import { agentDisplayAdapterType, getAdapterLabel } from "@/adapters/adapter-display-registry";
 import { agentsApi, type AdapterModel } from "@/api/agents";
@@ -49,6 +49,10 @@ interface Props {
   initialView?: "settings" | "agents" | "models";
   initialModelSearch?: string;
   initialAssigneeSearch?: string;
+  /** Render only the circular agent avatar trigger (used in compact single-line composer). */
+  compactAvatarOnly?: boolean;
+  /** Notify parent when the picker dialog/popover opens or closes. */
+  onOpenChange?: (open: boolean) => void;
 }
 
 const PICKER_HARNESS_LABEL_OVERRIDES: Record<string, string> = {
@@ -99,6 +103,7 @@ export function ComposerRunSettingsPicker({
   companyId, assigneeValue, currentAssigneeValue, options, agents, overrides,
   settings, rememberTaskSettings = false, onSettingsChange, onAssigneeChange, allowAssigneeChange = true, disabled = false, mobile: mobileProp, triggerRef, modelOptionsOverride, renderAssigneeIdentity,
   initialOpen = false, initialView = "settings", initialModelSearch = "", initialAssigneeSearch = "",
+  compactAvatarOnly = false, onOpenChange: onOpenChangeProp,
 }: Props) {
   const [open, setOpen] = useState(initialOpen);
   const [requestedView, setView] = useState<"settings" | "agents" | "models">(initialView);
@@ -271,6 +276,7 @@ export function ComposerRunSettingsPicker({
       onSettingsChange(null);
     }
     setOpen(false);
+    onOpenChangeProp?.(false);
     setView("settings");
     setAssigneeSearch("");
   };
@@ -306,12 +312,37 @@ export function ComposerRunSettingsPicker({
     <ChevronDown className="size-3 shrink-0" aria-hidden />
   </button>;
   const AssigneeHeader = allowAssigneeChange ? "button" : "div";
-  const triggers = <div data-testid="task-chat-composer-selection" className="flex min-w-0 max-w-full items-center rounded-full bg-muted text-xs font-medium">
+  const assigneeDisplayLabel = assigneeValue
+    ? options.find((item) => item.id === assigneeValue)?.label ?? agent?.name ?? "Unassigned"
+    : NO_ASSIGNEE_OPTION.label;
+  const compactAvatarTrigger = allowAssigneeChange ? (
+    <Trigger asChild>
+      <button
+        ref={triggerRef}
+        type="button"
+        disabled={disabled}
+        aria-label={`Select assignee (${assigneeDisplayLabel})`}
+        title={assigneeDisplayLabel}
+        data-testid="task-chat-composer-assignee"
+        onClick={() => { setView("agents"); setHighlightedAssignee(0); }}
+        className="flex size-8 shrink-0 items-center justify-center rounded-full hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+      >
+        {renderAssigneeIdentity?.(assigneeValue, agent?.name ?? "Unassigned", "trigger") ?? (
+          <UserRound className="size-4 text-muted-foreground" aria-hidden />
+        )}
+      </button>
+    </Trigger>
+  ) : null;
+  const triggers = compactAvatarOnly ? (
+    <div data-testid="task-chat-composer-selection" className="flex shrink-0 items-center">
+      {compactAvatarTrigger}
+    </div>
+  ) : <div data-testid="task-chat-composer-selection" className="flex min-w-0 max-w-full items-center rounded-full bg-muted text-xs font-medium">
     {allowAssigneeChange ? <Trigger asChild><button ref={triggerRef} type="button" disabled={disabled} aria-label="Select assignee" data-testid="task-chat-composer-assignee"
       onClick={() => { setView("agents"); setHighlightedAssignee(0); }}
       className="flex h-8 min-w-0 max-w-full items-center gap-1.5 rounded-full px-2.5 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50">
       {renderAssigneeIdentity?.(assigneeValue, agent?.name ?? "Unassigned", "trigger")}
-      <span data-testid="task-chat-composer-assignee-label" className="min-w-0 truncate">{assigneeValue ? options.find((item) => item.id === assigneeValue)?.label ?? "Unassigned" : NO_ASSIGNEE_OPTION.label}</span>
+      <span data-testid="task-chat-composer-assignee-label" className="min-w-0 truncate">{assigneeDisplayLabel}</span>
       {!modelSupported ? <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden /> : null}
     </button></Trigger> : null}
     {modelSupported ? <>
@@ -372,7 +403,11 @@ export function ComposerRunSettingsPicker({
     <p className="px-2.5 pb-1 pt-2 text-xs text-muted-foreground">{provider === "openrouter" ? "Custom IDs: openrouter/provider/model. Provider access is checked when the run starts." : "Custom model IDs can be pasted here. Provider access is checked when the run starts."}</p>
   </div>;
 
-  const onOpenChange = (next: boolean) => { setOpen(next); if (!next) { setView("settings"); setModelSearch(""); setAssigneeSearch(""); } };
+  const onOpenChange = (next: boolean) => {
+    setOpen(next);
+    onOpenChangeProp?.(next);
+    if (!next) { setView("settings"); setModelSearch(""); setAssigneeSearch(""); }
+  };
   // The desktop portal needs its own scroll lock inside the new-task dialog.
   return mobile ? <Dialog open={open} onOpenChange={onOpenChange}>{triggers}<DialogContent aria-describedby={undefined} showCloseButton={false} style={mobileViewportStyle} className="composer-mobile-dialog gap-0 overflow-hidden p-0" data-testid="composer-mobile-dialog"><DialogTitle className="sr-only">{view === "agents" ? "Select assignee" : modelSupported ? "Select model and effort" : "Agent run settings"}</DialogTitle><AnimatedBody>{body}</AnimatedBody></DialogContent></Dialog>
     : <Popover modal open={open} onOpenChange={onOpenChange}><PopoverAnchor asChild>{triggers}</PopoverAnchor><PopoverContent side="top" align="end" sideOffset={8} className="w-80 max-w-full p-0 shadow-sm" data-testid="composer-model-popover"><AnimatedBody>{body}</AnimatedBody></PopoverContent></Popover>;

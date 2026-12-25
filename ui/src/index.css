@@ -2662,6 +2662,14 @@ html[data-fixed-task-viewport] #root {
   white-space: normal;
 }
 
+.paperclip-task-chat-composer[data-composer-compact="true"] .paperclip-mdxeditor [class*="_placeholder_"] {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
 .paperclip-mdxeditor-content {
   font-size: inherit;
   line-height: inherit;
