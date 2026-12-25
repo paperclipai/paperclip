@@ -39,7 +39,7 @@ describeEmbeddedPostgres("chat channels: slack ingress and threads", () => {
     const settings = instanceSettingsService(db);
     const previous = await settings.getExperimental();
     try {
-      await settings.updateExperimental({ enableChatConnectors: false, enableGitHubReviewBots: false });
+      await settings.updateExperimental({ enableChatConnectors: false });
       const fixture = await seedCompany();
       const { service } = createService();
       const app = routesApp(db, fixture.companyId, service);

@@ -700,6 +700,37 @@ describe("Record Databases Web UI", () => {
     expect(onMoveRecord).toHaveBeenCalledWith(activeRec, "done");
   });
 
+  it("stretches the board scroll area and kanban columns vertically so sparse boards fill available height for horizontal scrolling", async () => {
+    await renderWithProviders(
+      <RecordBoardView
+        records={[]}
+        columns={[volumeColumn]}
+        groupByColumn={statusColumn}
+        viewSettings={{ colorColumns: true }}
+        onOpenRecord={vi.fn()}
+        onMoveRecord={vi.fn()}
+      />,
+    );
+
+    const scrollArea = container.querySelector(".overflow-x-auto") as HTMLElement | null;
+    expect(scrollArea).not.toBeNull();
+    const boardRoot = scrollArea!.parentElement as HTMLElement | null;
+    expect(boardRoot).not.toBeNull();
+
+    // Board root and horizontal scroll container grow to fill vertical space in flex layouts
+    expect(boardRoot!.className).toContain("flex");
+    expect(boardRoot!.className).toContain("flex-col");
+    expect(boardRoot!.className).toContain("flex-auto");
+
+    // Columns stretch to fill the scroll area rather than collapsing to header height
+    expect(scrollArea!.className).toContain("flex-auto");
+    expect(scrollArea!.className).toContain("items-stretch");
+    expect(scrollArea!.className).not.toContain("items-start");
+
+    const lanes = container.querySelectorAll('section[aria-label$=" column"]');
+    expect(lanes.length).toBeGreaterThan(0);
+  });
+
   it("edits RecordDetailContent properties, relations, linked tasks, and Markdown document body", async () => {
     const onUpdateTitle = vi.fn();
     const onUpdateProperty = vi.fn();

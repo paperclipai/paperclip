@@ -51,7 +51,7 @@ export function installConnectionGuidanceFixtures(client: QueryClient, provider:
     createdAt: timestamp, updatedAt: timestamp, credentialSecretRefs: [],
   }] };
   const gallery = { apps: [app], capabilities };
-  const settings = { ...instanceExperimentalSettingsSchema.parse({}), enableMemoryConnectors: true };
+  const settings = instanceExperimentalSettingsSchema.parse({});
   const directory = { users: [{ principalId: "user-storybook", status: "active", user: {
     id: "user-storybook", email: "board@paperclip.local", name: "Riley Board", image: null,
   } }] };

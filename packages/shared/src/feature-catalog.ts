@@ -125,14 +125,6 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: true,
     selfHostedDefault: true,
   },
-  enableGitHubReviewBots: {
-    title: "GitHub review bots (compatibility)",
-    description:
-      "Deprecated compatibility key. GitHub review bots are always enabled; stored and managed values are ignored.",
-    tier: "managed",
-    cloudDefault: true,
-    selfHostedDefault: true,
-  },
   enableOpenAiDot: {
     title: "OpenAI Dot",
     description: "Add OpenAI Dot as a standalone agent choice with its own experimental opt-in. Requires an authenticated instance with a public HTTPS URL.",
@@ -168,13 +160,6 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
-  enableMemoryConnectors: {
-    title: "Memory connectors (compatibility)",
-    description: "Deprecated compatibility key. Memory connectors are always enabled; stored and managed values are ignored.",
-    tier: "managed",
-    cloudDefault: true,
-    selfHostedDefault: true,
-  },
   enablePaperclipNotebook: {
     title: "Paperclip Notebook",
     description: "Allow Paperclip Notebook connections and publishing through an explicitly enabled instance rollout.",
@@ -188,13 +173,6 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,
-  },
-  enableDreamdataConnector: {
-    title: "Dreamdata connector (compatibility)",
-    description: "Deprecated compatibility key. The Dreamdata connector is always enabled; stored and managed values are ignored.",
-    tier: "managed",
-    cloudDefault: true,
-    selfHostedDefault: true,
   },
   enableGoogleWorkspaceSelfManagedConnector: {
     title: "Google Workspace Paperclip Closed Beta",
@@ -338,22 +316,6 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enableBetaSkills: {
     title: "Beta skills",
     description: "Allow agents to pin beta releases of the Paperclip core skill.",
-    tier: "preference",
-    cloudDefault: false,
-    selfHostedDefault: false,
-  },
-  enableSummaries: {
-    title: "Summaries (compatibility)",
-    description:
-      "Deprecated compatibility key. Summaries have been removed; stored and managed values are ignored.",
-    tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
-  },
-  enableDecisions: {
-    title: "Decisions (compatibility)",
-    description:
-      "Deprecated compatibility key. The Decisions sidebar link is retired; stored values are ignored.",
     tier: "preference",
     cloudDefault: false,
     selfHostedDefault: false,

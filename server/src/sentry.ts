@@ -661,6 +661,19 @@ async function bootstrapSentry(dsn: string): Promise<void> {
     // @ts-ignore optional peer dep
     const Sentry = await import("@sentry/node");
 
+    const runningClient = Sentry.getClient?.();
+    if (runningClient?.getTransport?.() && runningClient.getOptions?.().enabled !== false) {
+      // eslint-disable-next-line no-console
+      console.warn(
+        "[paperclip] The backend Sentry DSN is set, but a Sentry client is " +
+          "already running in this process. The server does not start a " +
+          "second client. To receive the server's own error reports, the " +
+          "loader that started the client must register a reporter on " +
+          'Symbol.for("paperclip.serverErrorReporter").',
+      );
+      return;
+    }
+
     Sentry.init(buildSentryInitOptions(dsn, Sentry));
 
     Sentry.getClient?.()?.on("afterSendEvent", (event: { event_id?: string }, response?: { statusCode?: number }) => {
