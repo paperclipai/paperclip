@@ -9,13 +9,6 @@ import {
 } from "../database-retry.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 
-/**
- * Neon's proxy sends this ErrorResponse (SQLSTATE XX000) when it cannot open
- * its own connection to the compute node. postgres.js surfaces it as a
- * `PostgresError` with that code and message (see
- * `packages/db/src/postgres-type-fetch-failure.test.ts`), and Drizzle wraps it
- * as the cause of a `Failed query` error (Sentry PAPERCLIP-BACKEND-CY).
- */
 function computeNodeUnavailable(query = 'select "id" from "companies"'): Error {
   const proxy = Object.assign(new Error("Couldn't connect to compute node"), {
     name: "PostgresError",
