@@ -34,7 +34,7 @@ import {
  */
 export async function setupSlackAndPhotonBrokerFixture(
   db: Db,
-  input: { companyId: string; agentId: string; userId: string },
+  input: { companyId: string; agentId: string; userId: string; isHeld?: () => boolean },
 ) {
   const catalogRoot = await mkdtemp(path.join(tmpdir(), "idle-sleep-multi-broker-"));
   const slackCatalogKey = "a-slack-only-broker";
@@ -237,6 +237,8 @@ export async function setupSlackAndPhotonBrokerFixture(
       },
     ]);
 
+    let identityRpcCount = 0;
+    let rpcCallsWhileHeld = 0;
     const workerManager = {
       isRunning: (id: string) => id === slackPluginId || id === photonPluginId,
       getWorker: (id: string) => {
@@ -249,7 +251,12 @@ export async function setupSlackAndPhotonBrokerFixture(
         return undefined;
       },
       call: vi.fn(async (id: string, method: string, params: unknown) => {
+        if (input.isHeld?.()) {
+          rpcCallsWhileHeld += 1;
+          throw new Error("Worker is held for idle sleep");
+        }
         if (method === "runChannelBrokerOperation" && (params as { operation?: { kind?: string } })?.operation?.kind === "identity") {
+          identityRpcCount += 1;
           if (id === slackPluginId) return { instanceId: "slack-only-instance", environment: "test" };
           if (id === photonPluginId) return { instanceId: "photon-instance", environment: "test" };
         }
@@ -271,6 +278,9 @@ export async function setupSlackAndPhotonBrokerFixture(
 
     return {
       pluginIds: [slackPluginId, photonPluginId],
+      workerManager,
+      getIdentityRpcCount: () => identityRpcCount,
+      getRpcCallsWhileHeld: () => rpcCallsWhileHeld,
       binding,
       handoffId,
       cleanup,

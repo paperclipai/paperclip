@@ -50,6 +50,11 @@ function isPermanentIdentityUnsupportedError(error: unknown): boolean {
 
 const identityCache = new WeakMap<PluginWorkerManager, Map<string, CachedIdentityEntry>>();
 const inFlightIdentityProbes = new WeakMap<PluginWorkerManager, Map<string, InFlightIdentityProbe>>();
+const identityCacheEpochs = new WeakMap<PluginWorkerManager, number>();
+
+export function getWebhookBrokerIdentityCacheEpoch(workerManager: PluginWorkerManager): number {
+  return identityCacheEpochs.get(workerManager) ?? 0;
+}
 
 /**
  * Invalidate cached and in-flight plugin broker identity entries so that
@@ -59,6 +64,7 @@ export function invalidatePluginBrokerIdentityCache(
   workerManager: PluginWorkerManager,
   pluginId?: string,
 ): void {
+  identityCacheEpochs.set(workerManager, (identityCacheEpochs.get(workerManager) ?? 0) + 1);
   if (!pluginId) {
     identityCache.delete(workerManager);
     inFlightIdentityProbes.delete(workerManager);
