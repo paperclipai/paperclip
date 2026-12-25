@@ -58,10 +58,30 @@ export function isProxyAuthenticationTimeout(error: unknown): boolean {
   return false;
 }
 
+/**
+ * Neon's proxy sends this exact text (its `COULD_NOT_CONNECT` constant) with
+ * SQLSTATE XX000 when it cannot open its own TCP/TLS connection to the compute
+ * node, for example while the compute restarts. The proxy has not forwarded
+ * anything to Postgres, so no statement ran. Proxy errors that carry the
+ * compute's own message (`Couldn't connect to compute node: ...` in proxy logs)
+ * reach the client with Postgres's message instead and do not match.
+ */
+const COMPUTE_NODE_CONNECT_FAILURE_MESSAGE = "Couldn't connect to compute node";
+
+export function isComputeNodeConnectFailure(error: unknown): boolean {
+  for (let current: unknown = error; current instanceof Error; current = current.cause) {
+    if ((current as { code?: unknown }).code === "XX000" && current.message === COMPUTE_NODE_CONNECT_FAILURE_MESSAGE) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isTransientDbConnectionError(error: unknown): boolean {
   return hasDbConnectionErrorCode(error, (code) => transientDbConnectionCodes.has(code))
     || isPoolerLoginFailure(error)
-    || isProxyAuthenticationTimeout(error);
+    || isProxyAuthenticationTimeout(error)
+    || isComputeNodeConnectFailure(error);
 }
 
 /**
