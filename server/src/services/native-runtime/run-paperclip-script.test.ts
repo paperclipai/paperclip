@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+import { executeRunnerApi, runnerApiCallSchema, RUNNER_API_INLINE_BYTES } from "./runner-api-client.js";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -37,6 +39,92 @@ function baseTools() {
 }
 
 describe("run_paperclip_script sandbox runtime", () => {
+  it("rejects mutations and incomplete snapshots even when the prefix parses", async () => {
+    const dispatchToolCall = vi.fn()
+      .mockResolvedValueOnce({ ok: true, data: "1", responseText: { offsetBytes: 0, nextOffsetBytes: 1, totalBytes: 2 } })
+      .mockResolvedValueOnce({ ok: true, data: "1", responseText: { offsetBytes: 0, nextOffsetBytes: 0, totalBytes: 2 } });
+    const envelope = await executePaperclipScript({
+      tools: [{ name: "call_api", description: "API", readOnly: true }],
+      input: {
+        readOnly: true,
+        args: {},
+        timeoutMs: 10000,
+        code: `
+          const errors = [];
+          for (const operationId of ["POST /api/issues", "GET /api/issues", "GET /api/issues"]) {
+            try { await paperclip.getApiJson({ operationId }); }
+            catch (error) { errors.push(error.message); }
+          }
+          return errors;
+        `,
+      },
+      dispatchToolCall,
+    });
+    expect(envelope.result).toEqual([
+      "getApiJson requires a GET operation", "Missing API response snapshot", "Invalid API response cursor",
+    ]);
+    expect(dispatchToolCall).toHaveBeenCalledTimes(2);
+  }, SANDBOX_TEST_TIMEOUT_MS);
+
+  it("reads JSON from one stable snapshot while retaining other issue results", async () => {
+    const requests: string[] = [];
+    let saved = Buffer.alloc(0);
+    const server = createServer((req, res) => {
+      requests.push(req.url!);
+      res.setHeader("Content-Type", "application/json");
+      if (req.url === "/api/assets/saved/content") {
+        const [start, limit] = req.headers.range!.slice(6).split("-").map(Number);
+        const end = Math.min(limit, saved.length - 1);
+        res.writeHead(206, { "Content-Range": `bytes ${start}-${end}/${saved.length}` });
+        res.end(saved.subarray(start, end + 1));
+      } else if (req.url === "/api/issues/large") {
+        res.end(JSON.stringify({ body: "x".repeat(RUNNER_API_INLINE_BYTES - 10) + "🌍".repeat(7000), id: "last" }));
+      } else if (req.url === "/api/issues/small") {
+        res.end('{"id":"first"}');
+      } else {
+        res.writeHead(403).end('{"id":"denied"}');
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw Error("Missing test port");
+      const envelope = await executePaperclipScript({
+        tools: [{ name: "call_api", description: "API", readOnly: true }],
+        input: { readOnly: true, args: {}, timeoutMs: 10000, code: `
+          const rows = await Promise.allSettled(["small", "large", "denied"].map(async id => {
+            const read = "getApiJson" in paperclip ? paperclip.getApiJson : async request => {
+              const r = await paperclip.call_api({ ...request, responseText: {} });
+              if (!r.ok) throw Error("API GET failed (" + r.status + ")");
+              return JSON.parse(r.data);
+            };
+            const row = await read({operationId:"GET /api/issues/{id}", pathParams:{id}});
+            return [row.id, row.body?.endsWith("🌍") ?? false];
+          }));
+          return rows.map(r => r.status === "fulfilled" ? r.value : r.reason.message);
+        ` },
+        dispatchToolCall: async ({ tool, arguments: input }) => {
+          if (tool !== "call_api") throw Error("Unexpected tool " + tool);
+          return executeRunnerApi(runnerApiCallSchema.parse(input), {
+            companyId: "company", issueId: "issue", runId: "run", workMode: "standard",
+          }, {
+            apiUrl: `http://127.0.0.1:${address.port}`, token: "test",
+            readFile: async () => { throw Error("Unexpected upload"); },
+            saveResponse: async body => {
+              saved = Buffer.from(Buffer.isBuffer(body) ? body : await readFile(body.path));
+              return { artifactId: "saved", byteSize: saved.length };
+            },
+          });
+        },
+      });
+      expect(envelope.result).toEqual([["first", false], ["last", true], "API GET failed (403)"]);
+      expect(requests.filter(path => path === "/api/issues/large")).toHaveLength(1);
+      expect(requests.filter(path => path === "/api/assets/saved/content")).toHaveLength(2);
+    } finally {
+      server.close();
+    }
+  }, SANDBOX_TEST_TIMEOUT_MS);
+
   it("runs the advertised JSON example with structured, text and missing fields", async () => {
     const example = RUN_PAPERCLIP_SCRIPT_DEFINITION.description.match(/`(function decodeJson[^`]+)`/)?.[1];
     const decoder = example ?? "function decodeJson(value) { return JSON.parse(value); }";

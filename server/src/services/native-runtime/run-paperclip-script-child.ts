@@ -816,8 +816,43 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
     });
   };
 
+  // Keep each page on the normal bridge for authorization, cancellation and call limits.
+  const assetContent = "GET /api/assets/{assetId}/content";
+  const getApiJson = async ({ operationId, pathParams, query }) => {
+    if (typeof operationId !== "string" || !operationId.startsWith("GET ")) {
+      throw new _TypeError("getApiJson requires a GET operation");
+    }
+    let request = { operationId, pathParams, query };
+    let offsetBytes = 0;
+    let totalBytes;
+    let text = "";
+    for (;;) {
+      const page = await callTool("call_api", { ...request, responseText: { offsetBytes } });
+      if (!page.ok) throw new _TypeError("API GET failed (" + page.status + ")" + (page.error ? ": " + page.error : ""));
+      const window = page.responseText;
+      totalBytes ??= window?.totalBytes;
+      if (typeof page.data !== "string" || window?.offsetBytes !== offsetBytes ||
+          window.totalBytes !== totalBytes || (page.status === 206 && request.operationId !== assetContent)) {
+        throw new _TypeError("Incomplete API response");
+      }
+      text += page.data;
+      const next = window.nextOffsetBytes;
+      if (next === null) return _JSONParse(text);
+      if (!Number.isSafeInteger(next) || next <= offsetBytes || next >= totalBytes) {
+        throw new _TypeError("Invalid API response cursor");
+      }
+      if (request.operationId !== assetContent) {
+        const assetId = page.artifact?.artifactId;
+        if (!assetId) throw new _TypeError("Missing API response snapshot");
+        request = { operationId: assetContent, pathParams: { assetId } };
+      }
+      offsetBytes = next;
+    }
+  };
+
   const paperclipTarget = _freeze({
     tools: listTools,
+    getApiJson,
     call: callTool,
   });
 
@@ -836,7 +871,7 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
         if (typeof prop === "symbol" || _ReflectApply(_setHas, RESERVED_PROXY_KEYS, [prop])) {
           return undefined;
         }
-        if (prop === "tools" || prop === "call") {
+        if (prop === "tools" || prop === "call" || prop === "getApiJson") {
           return target[prop];
         }
         return (toolArgs = {}) => callTool(prop, toolArgs);
@@ -845,7 +880,7 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
         if (typeof prop === "symbol" || _ReflectApply(_setHas, RESERVED_PROXY_KEYS, [prop])) {
           return false;
         }
-        return prop === "tools" || prop === "call";
+        return prop === "tools" || prop === "call" || prop === "getApiJson";
       },
     })
   );
