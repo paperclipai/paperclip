@@ -868,14 +868,19 @@ function OnboardingWizardInner({
     (cloudTrialInferenceEnabled ||
       Boolean(cloudInstance) ||
       sessionOnboardingVariant === FREE_INFERENCE_ONBOARDING_VARIANT);
-  const { data: cloudTrialStatusRaw, isPending: cloudTrialStatusPending } = useQuery({
+  const {
+    data: cloudTrialStatusRaw,
+    isPending: cloudTrialStatusPending,
+    isError: cloudTrialStatusError,
+  } = useQuery({
     queryKey: queryKeys.cloudInference.status(createdCompanyId ?? "__none__"),
     queryFn: () => cloudInferenceApi.getStatus(createdCompanyId!),
     enabled: cloudTrialStatusQueryEnabled,
   });
+  const cloudTrialStatusLoading = cloudTrialStatusQueryEnabled && cloudTrialStatusPending;
   const onboardingVariantPending =
     (effectiveOnboardingOpen && onboardingSessionPending) ||
-    (cloudTrialStatusQueryEnabled && cloudTrialStatusPending);
+    cloudTrialStatusLoading;
   const cloudTrialStatus = cloudTrialStatusRaw as CloudTrialInferenceStatusCompat | undefined;
   const resolvedOnboardingVariant =
     cloudTrialStatus?.onboardingVariant
@@ -884,9 +889,12 @@ function OnboardingWizardInner({
   const resolvedCloudTrialModel = resolveCloudTrialModel(cloudTrialStatus?.defaultModel);
   const isFreeInferenceOnboarding =
     resolvedOnboardingVariant === FREE_INFERENCE_ONBOARDING_VARIANT &&
-    (!cloudTrialStatus ||
-      ((cloudTrialStatus.status === "not_issued" ||
-        cloudTrialStatus.status === "active") &&
+    !cloudTrialStatusError &&
+    (!cloudTrialStatusQueryEnabled ||
+      cloudTrialStatusLoading ||
+      (cloudTrialStatus != null &&
+        (cloudTrialStatus.status === "not_issued" ||
+          cloudTrialStatus.status === "active") &&
         Boolean(resolvedCloudTrialModel)));
   const canUseCloudTrialStarter =
     cloudTrialInferenceEnabled &&
@@ -923,6 +931,9 @@ function OnboardingWizardInner({
         const trialModel = resolveCloudTrialModel(cloudTrialStatus?.defaultModel);
         if (!trialModel) {
           setError("Starter inference is unavailable because no trial model is configured. Connect a model provider to continue.");
+          if (step === 3) {
+            setStep(4);
+          }
           return;
         }
         await setupSave.current.catch(() => {});
@@ -2470,6 +2481,7 @@ function OnboardingWizardInner({
         captureOnboardingStepSubmitted({ step: "name_org", via: "enter", companyId: createdCompanyId });
         void handleCreateCompany();
       } else if (step === 3 && agentName.trim()) {
+        if (isFreeInferenceOnboarding && cloudTrialStatusLoading) return;
         captureOnboardingStepSubmitted({ step: "create_agent", via: "enter", companyId: createdCompanyId });
         if (isFreeInferenceOnboarding) {
           void handleStartWithCloudTrial({ launchToChat: true });
@@ -2849,6 +2861,7 @@ function OnboardingWizardInner({
                         if (e.key === "Enter" && !e.nativeEvent.isComposing && agentName.trim()) {
                           e.preventDefault();
                           if (isFreeInferenceOnboarding) {
+                            if (cloudTrialStatusLoading) return;
                             void handleStartWithCloudTrial({ launchToChat: true });
                           } else if (isManagedHarnessAutoOnboarding && autoAssignManagedHarness) {
                             void handleConnectManagedHarness(autoAssignManagedHarness, { skippedConnectStep: true });
@@ -3453,14 +3466,14 @@ function OnboardingWizardInner({
                     step === 4
                       ? false
                       : step === 3
-                        ? (isFreeInferenceOnboarding ? startingCloudTrial : (loading || step3DiscoveringManagedHarness))
+                        ? (isFreeInferenceOnboarding ? (startingCloudTrial || cloudTrialStatusLoading) : (loading || step3DiscoveringManagedHarness))
                         : loading
                   }
                   primaryDisabled={
                     step === 1
                       ? !companyName.trim() || loading
                       : step === 3
-                        ? !agentName.trim() || (isFreeInferenceOnboarding && startingCloudTrial) || loading || step3DiscoveringManagedHarness
+                        ? !agentName.trim() || (isFreeInferenceOnboarding && (startingCloudTrial || cloudTrialStatusLoading)) || loading || step3DiscoveringManagedHarness
                         : step === 4
                           ? true
                           : loading || launchStateIncomplete
@@ -3470,6 +3483,7 @@ function OnboardingWizardInner({
                       captureOnboardingStepSubmitted({ step: "name_org", via: "button", companyId: createdCompanyId });
                       void handleCreateCompany();
                     } else if (step === 3) {
+                      if (isFreeInferenceOnboarding && cloudTrialStatusLoading) return;
                       captureOnboardingStepSubmitted({ step: "create_agent", via: "button", companyId: createdCompanyId });
                       if (isFreeInferenceOnboarding) {
                         void handleStartWithCloudTrial({ launchToChat: true });
