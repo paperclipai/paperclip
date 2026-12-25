@@ -31,7 +31,6 @@ import {
 import { resolveGitHubPullRequestProposalCredentials } from "../github-operation-credentials.js";
 import {
   RUN_PAPERCLIP_SCRIPT,
-  RUN_PAPERCLIP_SCRIPT_DEFINITION,
   executePaperclipScript,
   isScriptDeniedTool,
   resolveScriptReceiptEntry,
@@ -765,7 +764,11 @@ export class PaperclipRunnerToolAuthority {
     if (this.binding.taskAttachmentRead) definitions.push(...TASK_ATTACHMENT_DEFINITIONS);
     definitions.push(...SKILL_LIBRARY_TOOL_DEFINITIONS);
     definitions.push(...runnerBridgeDefinitions({ workspace: !this.binding.firstPartyOnly && !!this.binding.workspaceRoot && this.binding.workspaceBridge === true, skills: !!this.binding.runtimeContext, api: runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled), mode: workMode }));
-    if (this.binding.codeModeEnabled === true) definitions.push(RUN_PAPERCLIP_SCRIPT_DEFINITION);
+    // Budget API guidance before selecting optional connector tools.
+    const scriptDefinition = this.binding.codeModeEnabled === true
+      ? scriptDefinitionWithTools(definitions, false)
+      : null;
+    if (scriptDefinition) definitions.push(scriptDefinition);
     const connectionTools = this.binding.firstPartyOnly ? [] : [...RUNTIME_CONNECTION_TOOL_DEFINITIONS,
       ...(this.binding.connectorAssignments ?? []).flatMap((assignment) => assignment.tools)];
     if (!this.binding.firstPartyOnly && this.binding.assignedMcpTools) definitions.push(READ_TOOL_RESULT_DEFINITION);
@@ -776,8 +779,8 @@ export class PaperclipRunnerToolAuthority {
     const visible = this.binding.museRuntime ? all.filter(definition => MUSE_NATIVE_OPERATIONS.has(String(definition.name))) : all;
     if (!scriptPreview || this.binding.assignedMcpTools?.hasCustomByteBudget) return visible;
     // Keep the original catalog when a preview would displace a tool or exceed the attach budget.
-    if (visible.includes(RUN_PAPERCLIP_SCRIPT_DEFINITION)) {
-      const preview = visible.map(tool => tool === RUN_PAPERCLIP_SCRIPT_DEFINITION ? scriptDefinitionWithTools(visible) : tool);
+    if (scriptDefinition && visible.includes(scriptDefinition)) {
+      const preview = visible.map(tool => tool === scriptDefinition ? scriptDefinitionWithTools(visible) : tool);
       if (runnerCodexDynamicToolsFit(preview, this.binding.runAttachReservedBytes ?? 0)) return preview;
     }
     return visible;
