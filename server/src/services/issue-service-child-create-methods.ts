@@ -2,7 +2,7 @@ import type { Db } from "@paperclipai/db";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { evaluateAssigneeProjectStorageCompatibility, resolveEffectiveStorageProjectId } from "./task-assignee-storage-compatibility.js";
 import { type AuthorizationActor } from "./authorization.js";
-import { type TaskWorkspaceSelection } from "@paperclipai/shared";
+import { type IssueParentAdjustment, type TaskWorkspaceSelection } from "@paperclipai/shared";
 import { confirmPlacement, resolveNewTaskParent, withParentAdjustment, type IssueParentDepthPolicy } from "./issue-hierarchy.js";
 import { and, eq, isNull, notInArray, sql } from "drizzle-orm";
 import { issueCreateIdempotencyKeys, issueRelations, issues } from "@paperclipai/db";
@@ -11,6 +11,8 @@ import { conflict, notFound, unprocessable } from "../errors.js";
 import { buildIndependentTaskWorkspaceSettings, mergeExplicitWorkspaceSettings } from "./task-workspace-lineage.js";
 import { assertQualityReviewPolicyReuse } from "./required-quality-review.js";
 import type { instanceSettingsService } from "./instance-settings.js";
+import type { IssueWithLabels } from "./issue-service-list-methods.js";
+import type { IssueRelationSummaryMap } from "./issue-service-update-methods.js";
 
 export type IssueChildCreateInput = IssueCreateInput & {
   acceptanceCriteria?: string[];
@@ -63,10 +65,23 @@ type Ctx = {
   assertExecutionTaskParent: (...args: any[]) => Promise<any>;
   db: Db;
   instanceSettings: ReturnType<typeof instanceSettingsService>;
-  issueService: (...args: any[]) => any;
+  issueService: (db: Db) => {
+    create: (
+      companyId: string,
+      data: IssueCreateInput,
+      dbOrTx?: any,
+    ) => Promise<
+      IssueWithLabels &
+        IssueRelationSummaryMap & { parentAdjusted?: IssueParentAdjustment }
+    >;
+  };
   syncBlockedByIssueIds: (...args: any[]) => Promise<any>;
-  withIssueLabels: (...args: any[]) => Promise<any>;
-  withIssueRelationSummaries: (...args: any[]) => Promise<any>;
+  withIssueLabels: (...args: any[]) => Promise<IssueWithLabels[]>;
+  withIssueRelationSummaries: <T extends { id: string }>(
+    companyId: string,
+    rows: T[],
+    dbOrTx?: any,
+  ) => Promise<Array<T & IssueRelationSummaryMap>>;
 } & Record<string, any>;
 
 export function createIssueChildCreateServiceMethods(ctx: Ctx) {

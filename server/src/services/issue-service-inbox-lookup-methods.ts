@@ -10,6 +10,7 @@ import { notFound } from "../errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { lastActivityStatsForIssues } from "./issue-blocked-inbox.js";
+import type { IssueRelationSummaryMap } from "./issue-service-update-methods.js";
 
 export type IssueWithLabels = IssueRow & {
   labels: IssueLabelRow[];
@@ -32,11 +33,11 @@ type Ctx = {
   getBaseIssueByIdentifier: (...args: any[]) => Promise<any>;
   getBaseIssueByUuid: (...args: any[]) => Promise<any>;
   getCurrentScheduledRetryForIssue: (...args: any[]) => Promise<any>;
-  getIssueByIdentifier: (...args: any[]) => Promise<any>;
-  getIssueByUuid: (...args: any[]) => Promise<any>;
+  getIssueByIdentifier: (identifier: string) => Promise<IssueWithLabels | null>;
+  getIssueByUuid: (id: string) => Promise<IssueWithLabels | null>;
   getIssueReadAccessContextByIdentifier: (...args: any[]) => Promise<any>;
   getIssueReadAccessContextByUuid: (...args: any[]) => Promise<any>;
-  getIssueRelationSummaryMap: (...args: any[]) => Promise<any>;
+  getIssueRelationSummaryMap: (companyId: string, issueIds: string[], dbOrTx?: any) => Promise<Map<string, IssueRelationSummaryMap>>;
   getIssueRunPresenceContextByRef: (...args: any[]) => Promise<any>;
   getIssuesByRefsInCompany: (...args: any[]) => Promise<any>;
   inboxArchiveRowsForIssues: (...args: any[]) => Promise<any>;

@@ -273,7 +273,7 @@ export function createIssueListServiceMethods(ctx: Ctx) {
         .then((unread) => unread.map((row) => row.id));
     },
 
-    list: async (companyId: string, filters?: IssueFilters, options?: IssueListOptions) => {
+    list: async (companyId: string, filters?: IssueFilters, options?: IssueListOptions): Promise<IssueWithLabelsAndRun[]> => {
       const timePhase = options?.timePhase ?? untimedIssueListPhase;
       if (filters?.sortField === "id" && filters.attention) {
         throw unprocessable("ID ordering is not supported for blocked attention lists");

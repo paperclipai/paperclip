@@ -589,6 +589,7 @@ import {
 } from "./issue-interaction-wakes.js";
 
 export { projectWakeDiagnosticReason };
+export { withdrawIssueThreadInteractionAndNotify } from "./issue-interaction-wakes.js";
 
 import {
   assertActorMayWriteIssueScope,

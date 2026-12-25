@@ -28,6 +28,7 @@ import { authorizeNativeChatReviewPresentation, retryNativeChatReviewPresentatio
 import { redactCurrentUserText } from "../log-redaction.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, isExternalChatPresentationContext } from "./heartbeat-run-summary.js";
 import { redactIssueComment } from "./issue-comment-enrichment.js";
+import type { enrichIssueCommentsWithDb } from "./issue-comment-enrichment.js";
 import { conversationCommentLimit, recentReplyWindow, taskCommentLimit } from "./recent-comment-window.js";
 import { logActivity } from "./activity-log.js";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
@@ -78,7 +79,7 @@ export function createIssueCommentServiceMethods(ctx: Ctx) {
         humanOnly?: boolean;
         companyId?: string;
       },
-    ) => {
+    ): Promise<Awaited<ReturnType<typeof enrichIssueCommentsWithDb>>> => {
       const order = opts?.order === "asc" ? "asc" : "desc";
       const afterCommentId = opts?.afterCommentId?.trim() || null;
       const limit =

@@ -8,8 +8,10 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { issues, toolConnections, toolInvocations } from "@paperclipai/db";
 import type { AgentToolDescriptor } from "./plugin-tool-dispatcher.js";
-import { DEFAULT_SESSION_TTL_MS, ToolGatewayHttpError, deduplicateToolDescriptors, type ToolGatewaySession } from "./tool-gateway-helpers.js";
+import { type ToolAccessDecision, type ToolAccessDecisionInput } from "@paperclipai/shared";
+import type { ToolGatewayDescriptor, ToolGatewaySession } from "./tool-gateway-helpers.js";
 import type { mcpSkillsService } from "./mcp-skills.js";
+import { DEFAULT_SESSION_TTL_MS, ToolGatewayHttpError, deduplicateToolDescriptors } from "./tool-gateway-helpers.js";
 
 type Ctx = {
   MCP_SKILL_LOAD_BUDGET_MS: any;
@@ -17,15 +19,24 @@ type Ctx = {
   approvedMcpSkillConnections: (...args: any[]) => Promise<any>;
   assertAgentInCompany: (...args: any[]) => Promise<any>;
   connectedMcpToolsForCompany: (...args: any[]) => Promise<any>;
-  connectedMcpToolsForConnection: (...args: any[]) => Promise<any>;
+  connectedMcpToolsForConnection: (
+    companyId: string,
+    connectionId: string,
+    upstreamToolName?: string | null,
+  ) => Promise<ToolGatewayDescriptor[]>;
   db: Db;
-  decideToolsForListing: (...args: any[]) => Promise<any>;
+  decideToolsForListing: <T extends ToolGatewayDescriptor>(
+    tools: readonly T[],
+    inputForTool: (tool: T) => ToolAccessDecisionInput,
+    cache?: any,
+    signal?: AbortSignal,
+  ) => Promise<Array<{ tool: T; decision: ToolAccessDecision }>>;
   legacyPluginToolKeys: (...args: any[]) => Promise<any>;
   legacyToolPluginKey: (...args: any[]) => any;
   mcpSkills: ReturnType<typeof mcpSkillsService>;
   options: any;
   pluginTools: (...args: any[]) => any;
-  policyInputForAgentTool: (...args: any[]) => any;
+  policyInputForAgentTool: (input: any) => ToolAccessDecisionInput;
   policyInputForTool: (...args: any[]) => any;
   policyService: any;
   readVerifiedMcpSkillFile: (...args: any[]) => Promise<any>;

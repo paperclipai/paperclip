@@ -42,7 +42,7 @@ type Ctx = {
   options: any;
   readRunCandidateRows: (...args: any[]) => any;
   referenceCodec: (...args: any[]) => any;
-  resolveRunCandidates: (...args: any[]) => Promise<any>;
+  resolveRunCandidates: (...args: any[]) => Promise<ToolGatewayDescriptor[]>;
   sessionAttribution: ReturnType<typeof createGatewaySessionAttribution>;
   verifyRunTool: (...args: any[]) => Promise<any>;
   verifyRunToolBinding: (...args: any[]) => Promise<any>;
@@ -359,7 +359,7 @@ export function createToolGatewayRunToolMethods(ctx: Ctx) {
       };
     },
 
-    async resolveRunTools(input: RunToolBinding & { sessionToken: string; catalogEntryIds: readonly string[]; signal?: AbortSignal }) {
+    async resolveRunTools(input: RunToolBinding & { sessionToken: string; catalogEntryIds: readonly string[]; signal?: AbortSignal }): Promise<Array<ToolGatewayDescriptor & { ref: string; operationDigest: string }>> {
       const session = await toolDiscoveryScopes.exit(() => getActiveSession(input.sessionToken));
       const tools = await resolveRunCandidates(session, input, input.catalogEntryIds, "discovery", input.signal);
       await writeAudit({
@@ -370,7 +370,7 @@ export function createToolGatewayRunToolMethods(ctx: Ctx) {
       });
       if (!tools.length) return [];
       const codec = referenceCodec(session);
-      return tools.map((tool: any) => {
+      return tools.map((tool) => {
         const { versionHash: _version, schemaHash: _schema, operationDescription: _description, requiredInstructions: _guidance, ...descriptor } = tool;
         return { ...descriptor, ref: runToolReference(codec, tool), operationDigest: operationDigest(tool) };
       });

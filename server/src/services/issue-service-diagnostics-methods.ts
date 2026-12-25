@@ -101,9 +101,9 @@ type Ctx = {
   ISSUE_WAKE_DIAGNOSTICS_LOOKBACK_DAYS: any;
   ISSUE_WAKE_DIAGNOSTICS_MAX_ACTIVITY_RECORDS: any;
   ISSUE_WAKE_DIAGNOSTICS_MAX_WAKE_REQUESTS: any;
-  createIssueDependencyReadiness: (...args: any[]) => any;
+  createIssueDependencyReadiness: (issueId: string) => IssueDependencyReadiness;
   db: Db;
-  listIssueDependencyReadinessMap: (...args: any[]) => Promise<any>;
+  listIssueDependencyReadinessMap: (dbOrTx: any, companyId: string, issueIds: string[], lockSources?: boolean) => Promise<Map<string, IssueDependencyReadiness>>;
   options: any;
   wakeDiagnosticActivityTargetsIssue: (...args: any[]) => any;
   wakeRequestTargetsIssue: (...args: any[]) => any;

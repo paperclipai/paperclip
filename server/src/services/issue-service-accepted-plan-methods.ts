@@ -1,11 +1,14 @@
 import type { Db } from "@paperclipai/db";
+import type { AcceptedPlanDecomposition } from "@paperclipai/shared";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { documentRevisions, issuePlanDecompositions, issues } from "@paperclipai/db";
 
 type Ctx = {
   db: Db;
-  normalizeIssuePlanDecompositionChildIds: (...args: any[]) => any;
-  serializeAcceptedPlanDecomposition: (...args: any[]) => any;
+  normalizeIssuePlanDecompositionChildIds: (value: unknown) => string[];
+  serializeAcceptedPlanDecomposition: (
+    decomposition: typeof issuePlanDecompositions.$inferSelect,
+  ) => AcceptedPlanDecomposition;
 } & Record<string, any>;
 
 export function createIssueAcceptedPlanServiceMethods(ctx: Ctx) {
@@ -87,9 +90,9 @@ export function createIssueAcceptedPlanServiceMethods(ctx: Ctx) {
           ...decomposition,
           acceptedPlanRevisionNumber: row.revisionNumber ?? null,
           childIssues: childIds
-            .map((childId: any) => childIssueMap.get(childId) ?? null)
+            .map((childId) => childIssueMap.get(childId) ?? null)
             .filter(
-              (entry: any): entry is NonNullable<typeof entry> => entry !== null,
+              (entry): entry is NonNullable<typeof entry> => entry !== null,
             ),
         };
       });

@@ -1,6 +1,6 @@
 import type { Db } from "@paperclipai/db";
 import { type AuthorizationActor } from "./authorization.js";
-import { type TaskWorkspaceSelection } from "@paperclipai/shared";
+import { type AcceptedPlanDecomposition, type TaskWorkspaceSelection } from "@paperclipai/shared";
 import { type IssueParentDepthPolicy } from "./issue-hierarchy.js";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { documentRevisions, issuePlanDecompositions, issueDocuments, issues } from "@paperclipai/db";
@@ -64,9 +64,11 @@ type Ctx = {
   db: Db;
   findAcceptedPlanDocumentInteraction: (...args: any[]) => Promise<any>;
   issueService: (...args: any[]) => any;
-  normalizeIssuePlanDecompositionChildIds: (...args: any[]) => any;
+  normalizeIssuePlanDecompositionChildIds: (value: unknown) => string[];
   resolveAcceptedPlanClaimOwner: (...args: any[]) => Promise<any>;
-  serializeAcceptedPlanDecomposition: (...args: any[]) => any;
+  serializeAcceptedPlanDecomposition: (
+    decomposition: typeof issuePlanDecompositions.$inferSelect,
+  ) => AcceptedPlanDecomposition;
 } & Record<string, any>;
 
 export function createIssuePlanDecomposeServiceMethods(ctx: Ctx) {
@@ -342,8 +344,8 @@ export function createIssuePlanDecomposeServiceMethods(ctx: Ctx) {
           : [];
       const childIssueMap = new Map(childIssueRows.map((row) => [row.id, row]));
       const orderedChildIssues = childIssueIds
-        .map((childIssueId: any) => childIssueMap.get(childIssueId))
-        .filter((row: any): row is typeof issues.$inferSelect => Boolean(row));
+        .map((childIssueId) => childIssueMap.get(childIssueId))
+        .filter((row): row is typeof issues.$inferSelect => Boolean(row));
 
       const decomposition = serializeAcceptedPlanDecomposition(currentClaim);
 

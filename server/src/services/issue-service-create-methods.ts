@@ -37,6 +37,8 @@ import { ensurePersonalPrivateProject } from "./projects.js";
 import { secretSafeTaskTitle } from "./task-title-secrets.js";
 import { ensureAssignmentIssueAccessGrant, attachOwnedDraftImages } from "./issue-blocker-attention.js";
 import type { instanceSettingsService } from "./instance-settings.js";
+import type { IssueWithLabels } from "./issue-service-list-methods.js";
+import type { IssueRelationSummaryMap } from "./issue-service-update-methods.js";
 
 export type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -95,8 +97,12 @@ type Ctx = {
   resolveResponsibleUserIdForIssueCreate: (...args: any[]) => Promise<any>;
   syncBlockedByIssueIds: (...args: any[]) => Promise<any>;
   syncIssueLabels: (...args: any[]) => Promise<any>;
-  withIssueLabels: (...args: any[]) => Promise<any>;
-  withIssueRelationSummaries: (...args: any[]) => Promise<any>;
+  withIssueLabels: (...args: any[]) => Promise<IssueWithLabels[]>;
+  withIssueRelationSummaries: <T extends { id: string }>(
+    companyId: string,
+    rows: T[],
+    dbOrTx?: any,
+  ) => Promise<Array<T & IssueRelationSummaryMap>>;
 } & Record<string, any>;
 
 export function createIssueCreateServiceMethods(ctx: Ctx) {
