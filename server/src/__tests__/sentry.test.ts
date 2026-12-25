@@ -680,7 +680,6 @@ describe("a Sentry client that another loader already started", () => {
     const captureException = vi.fn(() => "event-id");
     const close = vi.fn(async () => true);
     vi.doMock("@sentry/node", () => ({
-      // A started client has a transport. `close()` sets `enabled: false`.
       getClient: () => ({ on: vi.fn(), getTransport: () => ({}), getOptions: () => ({ enabled }) }),
       init,
       captureException,
@@ -929,4 +928,3 @@ describe.skipIf(!sentryPackage)("captured event shape against the real @sentry/n
     expect((captured as unknown as Record<string, unknown>).request).toBeUndefined();
   });
 });
-
