@@ -294,6 +294,42 @@ const support = externalDatabaseUrl
         }
       },
     );
+    it.each(["provider_action_observed", "provider_action_silent"] as const)(
+      "keeps the unproven provider actions and the unknown-inventory marker in the saved failure detail (%s)",
+      async (mode) => {
+        const source = await seed();
+        const workspace = await mkdtemp(join(tmpdir(), "paperclip-inventory-"));
+        try {
+          await db.update(heartbeatRuns).set({ finishedAt: new Date(),
+            runnerProfileJson: { nativeExecutionInput: {
+              provider: { kind: "opencode" }, workspace: { cwd: workspace } } } })
+            .where(eq(heartbeatRuns.id, source.runId));
+          if (mode === "provider_action_observed") await appendHeartbeatRunEvent(db, {
+            companyId: source.companyId, runId: source.runId, agentId: source.agentId,
+            eventType: "tool.execution.started", stream: "system",
+            payload: { name: "Bash", executionId: "unconfirmed-shell", transport: "process" },
+          });
+          const verifyStoppedSession = vi.fn(async () => null);
+          invalidateNativeReplacementDiscovery(db);
+          await reconcileSafeNativeReplacements(db, new Date(), { verifyStoppedSession });
+          const [decision] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, source.runId));
+          expect(decision!.failureDetail?.replacementDenied).toBe("provider_effect_inventory_unavailable");
+          expect(decision!.failureDetail?.providerEffectInventoryUnavailable).toBe(true);
+          if (mode === "provider_action_observed") {
+            expect(decision!.failureDetail?.unconfirmedActions).toEqual(["unconfirmed-shell"]);
+            await settleUnrecoverableExecutions(db);
+            const [continued] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, source.issueId));
+            expect(continued!.evidence).toMatchObject({ freshContinuation: { unverifiedActions: ["unconfirmed-shell"] } });
+          } else {
+            const [continued] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, source.issueId));
+            expect(String(continued?.evidence?.executionReconciliation?.outcomeEvidence))
+              .not.toContain("No action of that run is recorded with an unknown outcome");
+          }
+        } finally {
+          await rm(workspace, { recursive: true, force: true });
+        }
+      },
+    );
     it("wakes a completed replacement scan after actual local stop proof commits", async () => {
       const source = await seed(2);
       const workspace = await mkdtemp(join(tmpdir(), "paperclip-late-stop-"));

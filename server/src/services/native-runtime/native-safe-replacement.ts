@@ -680,6 +680,10 @@ export async function reconcileSafeNativeReplacements(
           )
             return;
           await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
+          const inventoryDenied = decision.cause === "provider_effect_inventory_unavailable";
+          const deniedUnconfirmed = inventoryDenied
+            ? [...new Set(uncertainProviderActions)]
+            : [];
           await tx
             .update(nativeRunFinalizations)
             .set({
@@ -688,6 +692,8 @@ export async function reconcileSafeNativeReplacements(
                 replacementDenied: decision.cause,
                 nextAction,
                 ...(unconfirmedActions.length ? { unconfirmedActions } : {}),
+                ...(inventoryDenied && deniedUnconfirmed.length ? { unconfirmedActions: deniedUnconfirmed } : {}),
+                ...(inventoryDenied ? { providerEffectInventoryUnavailable: true } : {}),
               },
               updatedAt: now,
             })

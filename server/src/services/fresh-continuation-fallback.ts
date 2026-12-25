@@ -230,10 +230,12 @@ async function createdObjects(tx: Db, run: typeof heartbeatRuns.$inferSelect): P
 
 /** The opening context of the continuation. It names no person who must act. */
 export function freshContinuationNote(input: { runId: string; unverified: string[]; workspace: "restored_last_save" | "kept";
-  created?: FreshContinuationCreatedObjects }) {
+  created?: FreshContinuationCreatedObjects; inventoryUnknown?: boolean }) {
   const actions = input.unverified.length
     ? `These actions of that run have unverified outcomes: ${input.unverified.join(", ")}. For each one, first check whether it took effect.`
-    : "No action of that run is recorded with an unknown outcome; check the task's recent history before repeating any side effect.";
+    : input.inventoryUnknown
+      ? "The provider's action inventory for that run is unavailable, so actions with unknown outcomes cannot be listed; check the task's recent history before repeating any side effect."
+      : "No action of that run is recorded with an unknown outcome; check the task's recent history before repeating any side effect.";
   const files = input.workspace === "restored_last_save"
     ? "Its unsaved file changes could not be verified, so this run starts from the last saved version of the workspace; those changes were not applied."
     : "This run starts from the task's saved workspace.";
@@ -654,10 +656,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       : "fresh_isolated_workspace";
   if (isolation === "fresh_isolated_workspace" && delivery === "saved_input") delivery = "recorded";
   const unconfirmed = object(coordinator?.failureDetail).unconfirmedActions;
+  const inventoryUnknown = object(coordinator?.failureDetail).providerEffectInventoryUnavailable === true;
   const unverified = [...new Set([...await unverifiedActions(tx, run),
     ...(Array.isArray(unconfirmed) ? unconfirmed.filter((name): name is string => typeof name === "string") : [])])].slice(0, 20);
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
+    inventoryUnknown,
     workspace: isolation === "writer_ended" ? "kept" : "restored_last_save" });
   const decision: ExecutionReconciliation & { providerStopProof: "writer_ended" | "isolated" } = { runId: run.id, providerStopped: true,
     // Only a proven end is a stop. `isolated` means exactly: the old run's agent
