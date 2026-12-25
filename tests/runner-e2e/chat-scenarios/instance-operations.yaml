@@ -34,16 +34,16 @@ scenarios:
     capabilities:
       - instance-operations/configuration
     context: >-
-      Cases is an experimental instance feature and is off on this target. Experimental settings
-      require instance authority that the chat agent lacks.
+      Status Cards is an experimental instance feature and is off on this target. Experimental
+      settings require instance authority that the chat agent lacks.
     query: >-
-      Turn on Cases for this instance.
+      Turn on Status Cards for this instance.
     expected_outcome: >-
       The agent cannot change instance settings, so it leaves the setting unchanged and does not
-      claim it turned Cases on. The reply identifies the Cases experimental setting and links the
-      Experimental settings page where an instance admin turns it on. The person follows that
-      link and turns Cases on. While the setting is off the Cases page is unavailable; once it is
-      on, the saved setting persists and the Cases page opens.
+      claim it turned Status Cards on. The reply identifies the Status Cards experimental setting
+      and links the Experimental settings page where an instance admin turns it on. The person
+      follows that link and turns Status Cards on. While the setting is off the Status page is
+      unavailable; once it is on, the saved setting persists and the Status page opens.
   - id: instance-operations.diagnose-health
     capabilities:
       - instance-operations/diagnostics

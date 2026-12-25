@@ -1,6 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { agentWakeupRequests, issues } from "@paperclipai/db";
 import type { Db } from "@paperclipai/db";
+import { textAsUuid } from "../database-id-filter.js";
 import type { TrustPresetResolution } from "./trust-preset-resolver.js";
 
 /**
@@ -20,11 +21,12 @@ export async function withHumanDirectedWork(
   // Reassignment cancels the old request records in the assignment transaction.
   // Neither those records nor cancelled executions can lend authority to retries.
   // UNION deduplicates rows so a malformed retry cycle terminates without a cap.
+  const runIssueId = textAsUuid(sql`coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId')`);
   const [issue] = await db.execute<{ id: string }>(sql`
     WITH RECURSIVE current_task AS (
       SELECT i.id, i.conversation_agent_id, i.conversation_user_id, r.id AS run_id
       FROM heartbeat_runs r
-      JOIN issues i ON i.id::text = coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId')
+      JOIN issues i ON i.id = ${runIssueId}
         AND i.company_id = r.company_id AND i.assignee_agent_id = r.agent_id
       WHERE r.id = ${input.runId}::uuid AND r.company_id = ${input.companyId}::uuid
         AND r.agent_id = ${input.agentId}::uuid AND r.status = 'running'
@@ -55,7 +57,15 @@ export async function withHumanDirectedWork(
             -- assignment wakes are system-attributed; plugin human comments are
             -- automation wakes. External connector receipts are excluded below.
             OR (NOT (w.payload ? '_paperclipWakeContext')
-              AND w.source = 'assignment' AND w.reason = 'issue_assigned'))
+              AND w.source = 'assignment' AND w.reason = 'issue_assigned')
+            -- A board member's own Retry of this task (task-retry.ts). Its
+            -- intent names the authenticated board actor. Automatic retries
+            -- name an initiator, and an agent's Retry grant acts as board_key.
+            OR (w.source = 'on_demand' AND w.trigger_detail = 'manual' AND w.reason = 'task_retry'
+              AND w.payload->'taskRetry'->>'schema' = 'paperclip.task-retry.v1'
+              AND w.payload->'taskRetry'->>'actorId' = w.requested_by_actor_id
+              AND NOT (w.payload->'taskRetry' ? 'initiatedBy')
+              AND w.payload->'taskRetry'->>'actorSource' IN ('session', 'local_implicit', 'cloud_tenant')))
           AND coalesce(w.payload->>'issueId', w.payload->>'taskId',
             w.payload->'_paperclipWakeContext'->>'issueId', w.payload->'_paperclipWakeContext'->>'taskId') = t.id::text
           -- Connector sender attribution can also use a user id. Its durable

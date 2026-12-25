@@ -13,7 +13,7 @@ import {
   type AttentionSourceKind,
   type AttentionTransferResult,
 } from "@paperclipai/shared";
-import { attentionService } from "../services/attention.js";
+import { attentionService, invalidateAttentionSummaryCache } from "../services/attention.js";
 import { createAttentionHistoryTiming, createAttentionReadTiming } from "../services/attention-read-timing.js";
 import { createCompanySearchRateLimiter } from "../services/company-search-rate-limit.js";
 import {
@@ -23,6 +23,7 @@ import {
   type AttentionHandledSourceKind,
 } from "../services/attention-receipts.js";
 import { decisionHistoryService } from "../services/decision-history.js";
+import { decisionPrioritizationService } from "../services/decision-prioritization.js";
 import { decisionService, type DecisionServiceOptions } from "../services/decisions.js";
 import { createDecisionWakeOriginAgent } from "../services/decision-wakeup.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -49,6 +50,12 @@ export function attentionRoutes(
 ) {
   const router = Router();
   const svc = attentionService(db);
+  const prioritization = decisionPrioritizationService(db);
+  const recordBehaviorSafe = (input: Parameters<typeof prioritization.recordBehaviorForCard>[0]) => {
+    void prioritization.recordBehaviorForCard(input).catch(() => {
+      // Implicit learning signals must never break user decision actions.
+    });
+  };
   const runHistoryRateLimiter = createCompanySearchRateLimiter();
   const heartbeat = heartbeatService(db, { pluginWorkerManager: options.pluginWorkerManager });
   const decisions = decisionService(db, options.decisionServiceOptions ?? {
@@ -162,8 +169,8 @@ export function attentionRoutes(
     const queue = optionalQueryString(req.query.queue, "queue");
     const cursor = optionalQueryString(req.query.cursor, "cursor");
     const sortValue = optionalQueryString(req.query.sort, "sort");
-    if (sortValue !== undefined && sortValue !== "activity" && sortValue !== "decide") {
-      throw badRequest("sort must be 'activity' or 'decide'");
+    if (sortValue !== undefined && sortValue !== "activity" && sortValue !== "decide" && sortValue !== "priority") {
+      throw badRequest("sort must be 'activity', 'decide', or 'priority'");
     }
     const limitValue = optionalQueryString(req.query.limit, "limit");
     const limit = limitValue === undefined ? undefined : Number(limitValue);
@@ -206,6 +213,33 @@ export function attentionRoutes(
     res.json(feed);
   });
 
+  // Reset the requesting user's learned /decisions priority profile and cached
+  // Jev scores. Board users only, scoped to this company + user.
+  router.post("/companies/:companyId/attention/prioritization/reset", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    assertBoard(req);
+    const userId = req.actor.userId;
+    if (!userId) {
+      res.status(403).json({ error: "User context required" });
+      return;
+    }
+    await prioritization.resetUserProfile(companyId, userId);
+    const actor = getActorInfo(req);
+    await logActivity(db, {
+      companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      runId: actor.runId,
+      action: "attention.prioritization_reset",
+      entityType: "company",
+      entityId: companyId,
+      details: { userId },
+    });
+    res.json({ ok: true });
+  });
+
   // Claim an Unassigned card (PAP-749 plan §1, Rule 3): the claimer becomes the
   // addressee, so the card leaves every other person's pool. Board users only;
   // it changes where the card shows, never who may answer it.
@@ -217,6 +251,7 @@ export function attentionRoutes(
     }
 
     const claim = await svc.claim(companyId, { sourceKind, sourceId, userId, actor: req.actor });
+    invalidateAttentionSummaryCache(db, companyId);
     if (!claim.alreadyClaimed) {
       const actor = getActorInfo(req);
       await logActivity(db, {
@@ -236,6 +271,13 @@ export function attentionRoutes(
           claimedByUserId: claim.claimedByUserId,
           previousAddresseeAgentId: claim.previousAddresseeAgentId,
         },
+      });
+      recordBehaviorSafe({
+        companyId,
+        userId,
+        sourceKind: claim.sourceKind,
+        sourceId: claim.sourceId,
+        action: "claimed",
       });
     }
     res.json({
@@ -330,6 +372,17 @@ export function attentionRoutes(
         issueId,
         details: { sourceKind, sourceId, mode: body.mode, reason, until, closedByUserId: userId, ...details },
       });
+      invalidateAttentionSummaryCache(db, companyId);
+      if (body.mode === "archive" || body.mode === "snooze") {
+        recordBehaviorSafe({
+          companyId,
+          userId,
+          sourceKind,
+          sourceId,
+          action: body.mode === "archive" ? "archived" : "snoozed",
+          fallbackTitle: reason,
+        });
+      }
       const result: AttentionCloseResult = { sourceKind, sourceId, mode: body.mode, closedByUserId: userId, issueId, until };
       res.json(result);
     },
@@ -353,6 +406,7 @@ export function attentionRoutes(
         ? await attentionHandledFor(db, companyId, { sourceKind, sourceId }, userId)
         : null;
       const transfer = await svc.transfer(companyId, { sourceKind, sourceId, toUserId: body.userId, actor: req.actor });
+      invalidateAttentionSummaryCache(db, companyId);
       if (!transfer.alreadyTransferred) {
         const reason = body.reason?.trim() || null;
         const actor = getActorInfo(req);
@@ -380,6 +434,14 @@ export function attentionRoutes(
               ? {}
               : attentionHandledDetails(handledFor, "transferred", { reason, transferredToUserId: transfer.transferredToUserId })),
           },
+        });
+        recordBehaviorSafe({
+          companyId,
+          userId,
+          sourceKind: transfer.sourceKind,
+          sourceId: transfer.sourceId,
+          action: "transferred",
+          fallbackTitle: reason,
         });
       }
       const result: AttentionTransferResult = {

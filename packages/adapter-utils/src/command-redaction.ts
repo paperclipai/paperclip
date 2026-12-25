@@ -1,11 +1,22 @@
 import { looksLikeCredentialToken } from "@paperclipai/shared";
 import {
   containsSigV4PresignedUrl,
-  protectSigV4PresignedUrlParameters,
-} from "./sigv4-presigned-url.js";
+  containsTransferCapabilityUrl,
+  protectTransferCapabilityUrlParameters,
+} from "./transfer-capabilities.js";
 
-export { containsSigV4PresignedUrl };
+export { containsSigV4PresignedUrl, containsTransferCapabilityUrl };
 export const REDACTED_COMMAND_TEXT_VALUE = "***REDACTED***";
+
+export interface RedactCommandTextOptions {
+  /**
+   * Preserve validated short-lived transfer capability URL parameters
+   * (AWS SigV4, GCS V4, and scoped signed upload/download URLs). Defaults to
+   * `false` so durable command logs, failure diagnostics, and UI log views
+   * fail closed unless a live-delivery caller opts in explicitly.
+   */
+  preserveTransferCapabilities?: boolean;
+}
 
 // Public Executor helper addresses retained for callers of this predicate.
 // Dotted addresses alone do not meet the JWT credential heuristic.
@@ -49,74 +60,57 @@ const COMMAND_SLACK_TOKEN_RE = /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g;
 const COMMAND_AWS_KEY_ID_RE = /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g;
 const COMMAND_GOOGLE_API_KEY_RE = /\bAIza[0-9A-Za-z\-_]{20,}\b/g;
 const COMMAND_GITLAB_PAT_RE = /\bglpat-[A-Za-z0-9_-]{16,}\b/g;
+const COMMAND_TELEGRAM_BOT_URL_RE =
+  /(\/bot)\d{5,15}(?::|%3A)[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/gi;
+const COMMAND_TELEGRAM_BOT_TOKEN_SOURCE = String.raw`(?<![A-Za-z0-9_-])\d{5,15}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])`;
+const COMMAND_TELEGRAM_BOT_TOKEN_RE = new RegExp(COMMAND_TELEGRAM_BOT_TOKEN_SOURCE, "g");
 const STANDALONE_SECRET_TOKEN_RE = new RegExp(
-  `${COMMAND_OPENAI_KEY_SOURCE}|${COMMAND_GITHUB_TOKEN_SOURCE}|${COMMAND_UNDERSCORE_SECRET_KEY_SOURCE}`,
+  `${COMMAND_OPENAI_KEY_SOURCE}|${COMMAND_GITHUB_TOKEN_SOURCE}|${COMMAND_UNDERSCORE_SECRET_KEY_SOURCE}|${COMMAND_TELEGRAM_BOT_TOKEN_SOURCE}`,
 );
 const COMMAND_JWT_RE =
   /\b(?<![A-Za-z0-9_]-*)[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{8,}){2}(?:\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})?\b/g;
-/** Recognize encoded JSON headers, without treating dotted identifiers as tokens. */
+const JWT_SEGMENT_RE = /^[A-Za-z0-9_-]+$/;
+const COMMAND_SECRET_WORD_OR_TOKEN_HINT_RE =
+  /api|key|token|auth|bearer|secret|pass|credential|jwt|private|cookie|connectionstring|sk-|(?:sk|rk)_(?:live|test)_|(?:gh[pousr]|github_pat)_|xox[baprs]-|akia|asia|aiza|glpat-|\/bot\d|\b\d{5,15}:[A-Za-z0-9_-]{20}/i;
+const COMMAND_STANDALONE_TOKEN_PREFIX_RE =
+  /sk-|(?:sk|rk)_(?:live|test)_|(?:gh[pousr]|github_pat)_|xox[baprs]-|AKIA|ASIA|AIza|glpat-|\/bot\d|\b\d{5,15}:[A-Za-z0-9_-]{20}/i;
+const COMMAND_BEARER_HINT_RE = /bearer/i;
+
+function hasTwoDots(value: string): boolean {
+  const firstDot = value.indexOf(".");
+  return firstDot !== -1 && value.indexOf(".", firstDot + 1) !== -1;
+}
+
 export function looksLikeCredentialJwt(value: string): boolean {
+  if (!hasTwoDots(value)) return false;
   const segments = value.split(".");
-  if (![3, 5].includes(segments.length)) return false;
-  if (segments.some((part, index) => {
-    // Compact JWE direct encryption has no encrypted-key value.
-    if (segments.length === 5 && index === 1 && part === "") return false;
-    return !/^[A-Za-z0-9_-]+$/.test(part);
-  })) return false;
-  if (segments[0].startsWith("eyJ")) return true;
+  if (segments.length !== 3 && segments.length !== 5) return false;
+  for (let index = 0; index < segments.length; index += 1) {
+    const part = segments[index]!;
+    if (segments.length === 5 && index === 1 && part === "") continue;
+    if (!JWT_SEGMENT_RE.test(part)) return false;
+  }
+  const headerSegment = segments[0]!;
+  if (headerSegment.startsWith("eyJ")) return true;
+  const firstCode = headerSegment.charCodeAt(0);
+  if (firstCode !== 0x65 && firstCode !== 0x49 && firstCode !== 0x43 && firstCode !== 0x44) {
+    return false;
+  }
   try {
-    const header = JSON.parse(atob(segments[0].replace(/-/g, "+").replace(/_/g, "/")));
+    const header = JSON.parse(atob(headerSegment.replace(/-/g, "+").replace(/_/g, "/")));
     return typeof header === "object" && header !== null && typeof header.alg === "string";
   } catch {
     return false;
   }
 }
 
-const COMMAND_SECRET_HINTS = [
-  "api",
-  "key",
-  "token",
-  "auth",
-  "bearer",
-  "secret",
-  "pass",
-  "credential",
-  "jwt",
-  "private",
-  "cookie",
-  "connectionstring",
-  "sk-",
-  "sk_live_",
-  "sk_test_",
-  "rk_live_",
-  "rk_test_",
-  "ghp_",
-  "gho_",
-  "ghu_",
-  "ghs_",
-  "ghr_",
-  "github_pat_",
-  "xoxb-",
-  "xoxp-",
-  "xoxa-",
-  "xoxr-",
-  "xoxs-",
-  "akia",
-  "asia",
-  "aiza",
-  "glpat-",
-] as const;
-
 function maybeContainsSecretText(command: string) {
-  const lower = command.toLowerCase();
-  return (
-    COMMAND_SECRET_HINTS.some((hint) => lower.includes(hint)) ||
-    command.includes(".")
-  );
+  return COMMAND_SECRET_WORD_OR_TOKEN_HINT_RE.test(command) || hasTwoDots(command);
 }
 
-function containsStandaloneSecretToken(value: string): boolean {
+export function containsStandaloneSecretToken(value: string): boolean {
   if (STANDALONE_SECRET_TOKEN_RE.test(value)) return true;
+  if (!hasTwoDots(value)) return false;
   const jwtMatches = value.match(COMMAND_JWT_RE);
   return jwtMatches !== null && jwtMatches.some(looksLikeCredentialJwt);
 }
@@ -124,9 +118,13 @@ function containsStandaloneSecretToken(value: string): boolean {
 export function redactCommandText(
   command: string,
   redactedValue = REDACTED_COMMAND_TEXT_VALUE,
+  options?: RedactCommandTextOptions,
 ): string {
   if (!maybeContainsSecretText(command)) return command;
-  const { text, restore } = protectSigV4PresignedUrlParameters(
+  if (options?.preserveTransferCapabilities !== true) {
+    return redactSetAsideCommandText(command, redactedValue);
+  }
+  const { text, restore } = protectTransferCapabilityUrlParameters(
     command,
     containsStandaloneSecretToken,
   );
@@ -134,32 +132,64 @@ export function redactCommandText(
 }
 
 function redactSetAsideCommandText(command: string, redactedValue: string): string {
-  return command
-    .replace(COMMAND_AUTHORIZATION_BEARER_RE, `$1${redactedValue}`)
-    .replace(COMMAND_CLI_SECRET_OPTION_RE, `$1${redactedValue}$3`)
-    .replace(
-      COMMAND_ENV_SECRET_ASSIGNMENT_RE,
-      (
-        _match,
-        prefix: string,
-        escapedQuote: string | undefined,
-        _escapedValue: string | undefined,
-        rawQuote: string | undefined,
-      ) => {
-        const quote = escapedQuote ?? rawQuote;
-        return quote
-          ? `${prefix}${quote}${redactedValue}${quote}`
-          : `${prefix}${redactedValue}`;
-      },
-    )
-    .replace(COMMAND_OPENAI_KEY_RE, redactedValue)
-    .replace(COMMAND_UNDERSCORE_SECRET_KEY_RE, redactedValue)
-    .replace(COMMAND_GITHUB_TOKEN_RE, redactedValue)
-    .replace(COMMAND_SLACK_TOKEN_RE, redactedValue)
-    .replace(COMMAND_AWS_KEY_ID_RE, redactedValue)
-    .replace(COMMAND_GOOGLE_API_KEY_RE, redactedValue)
-    .replace(COMMAND_GITLAB_PAT_RE, redactedValue)
-    .replace(COMMAND_JWT_RE, (match) => looksLikeCredentialJwt(match) ? redactedValue : match);
+  let result = command;
+  if (COMMAND_SECRET_WORD_OR_TOKEN_HINT_RE.test(result)) {
+    if (result.includes(":") && COMMAND_BEARER_HINT_RE.test(result)) {
+      result = result.replace(COMMAND_AUTHORIZATION_BEARER_RE, `$1${redactedValue}`);
+    }
+    if (result.includes("-")) {
+      result = result.replace(COMMAND_CLI_SECRET_OPTION_RE, `$1${redactedValue}$3`);
+    }
+    if (result.includes("=")) {
+      result = result.replace(
+        COMMAND_ENV_SECRET_ASSIGNMENT_RE,
+        (
+          match: string,
+          prefix: string,
+          escapedQuote: string | undefined,
+          _escapedValue: string | undefined,
+          rawQuote: string | undefined,
+          _rawValue: string | undefined,
+          unquotedValue: string | undefined,
+          offset: number,
+          source: string,
+        ) => {
+          const quote = escapedQuote ?? rawQuote;
+          if (quote) {
+            return `${prefix}${quote}${redactedValue}${quote}`;
+          }
+          let trailingBackslashes = 0;
+          if (unquotedValue) {
+            for (let i = unquotedValue.length - 1; i >= 0 && unquotedValue[i] === "\\"; i -= 1) {
+              trailingBackslashes += 1;
+            }
+          }
+          const preservesEscapedQuote =
+            trailingBackslashes % 2 === 1 &&
+            (source[offset + match.length] === '"' || source[offset + match.length] === "'");
+          return preservesEscapedQuote
+            ? `${prefix}${redactedValue}\\`
+            : `${prefix}${redactedValue}`;
+        },
+      );
+    }
+    if (COMMAND_STANDALONE_TOKEN_PREFIX_RE.test(result)) {
+      result = result
+        .replace(COMMAND_OPENAI_KEY_RE, redactedValue)
+        .replace(COMMAND_UNDERSCORE_SECRET_KEY_RE, redactedValue)
+        .replace(COMMAND_GITHUB_TOKEN_RE, redactedValue)
+        .replace(COMMAND_SLACK_TOKEN_RE, redactedValue)
+        .replace(COMMAND_AWS_KEY_ID_RE, redactedValue)
+        .replace(COMMAND_GOOGLE_API_KEY_RE, redactedValue)
+        .replace(COMMAND_GITLAB_PAT_RE, redactedValue)
+        .replace(COMMAND_TELEGRAM_BOT_URL_RE, `$1${redactedValue}`)
+        .replace(COMMAND_TELEGRAM_BOT_TOKEN_RE, redactedValue);
+    }
+  }
+  if (hasTwoDots(result)) {
+    result = result.replace(COMMAND_JWT_RE, (match) => looksLikeCredentialJwt(match) ? redactedValue : match);
+  }
+  return result;
 }
 
 // A JSON secret field is a key/value pair such as `"token":"opaque-value"`. The
@@ -193,10 +223,18 @@ const JSON_ESCAPED_SECRET_FIELD_RE = new RegExp(
 export function redactDiagnosticText(
   text: string,
   redactedValue = REDACTED_COMMAND_TEXT_VALUE,
+  options?: RedactCommandTextOptions,
 ): string {
-  return redactCommandText(text, redactedValue)
-    .replace(JSON_ESCAPED_SECRET_FIELD_RE, `$1${redactedValue}$2`)
-    .replace(JSON_SECRET_FIELD_RE, `$1${redactedValue}$2`);
+  let result = redactCommandText(text, redactedValue, options);
+  if (result.includes(":")) {
+    if (result.includes('\\"')) {
+      result = result.replace(JSON_ESCAPED_SECRET_FIELD_RE, `$1${redactedValue}$2`);
+    }
+    if (result.includes('"')) {
+      result = result.replace(JSON_SECRET_FIELD_RE, `$1${redactedValue}$2`);
+    }
+  }
+  return result;
 }
 
 const PUBLIC_ENV_KEYS = new Set([
@@ -304,8 +342,8 @@ export function collectDiagnosticEnvironmentSecrets(
     if (looksLikeCredentialToken(key)) values.add(key);
     if (typeof value !== "string" || !value) continue;
     if (declared.has(key) || secretName.test(key) ||
-      containsSigV4PresignedUrl(value) ||
-      redactDiagnosticText(value) !== value || looksLikeCredentialJwt(value) ||
+      containsTransferCapabilityUrl(value, containsStandaloneSecretToken) ||
+      redactDiagnosticText(value, REDACTED_COMMAND_TEXT_VALUE, { preserveTransferCapabilities: false }) !== value || looksLikeCredentialJwt(value) ||
       /-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----/.test(value) ||
       (!isOrdinaryDiagnosticEnvSetting(key, value) && (!options.hostProcess || plausibleUndeclaredCredential(key, value)))) {
       values.add(value);

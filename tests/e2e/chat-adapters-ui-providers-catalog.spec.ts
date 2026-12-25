@@ -198,7 +198,9 @@ test.describe("native chat adapter UI catalog and management", () => {
           name:
             provider.provider === "telegram"
               ? "Choose an agent for Telegram"
-              : "Which agent do you want to chat with?",
+              : provider.provider === "microsoft-teams"
+                ? "Choose an agent for Microsoft Teams"
+                : "Which agent do you want to chat with?",
         }),
       ).toBeVisible();
       await expectSetupRail(page, true);
@@ -264,6 +266,53 @@ test.describe("native chat adapter UI catalog and management", () => {
           .click();
       }
 
+      if (provider.provider === "microsoft-teams") {
+        await expect(
+          page.getByRole("heading", { name: "Install Maya in Microsoft Teams" }),
+        ).toBeVisible();
+        await expect(
+          page.getByText(/Upload an app · Upload a custom app/),
+        ).toBeVisible();
+        await expect(
+          page.getByText(/One team install covers its standard channels/),
+        ).toBeVisible();
+        await page
+          .getByRole("button", { name: "View manifest.json" })
+          .click();
+        const manifestTextbox = page.getByRole("textbox", {
+          name: "Microsoft Teams app manifest",
+        });
+        const manifestJson = await manifestTextbox.inputValue();
+        expect(manifestJson).toContain("ChannelMessage.Read.Group");
+        expect(manifestJson).toContain("ChatMessage.Read.Chat");
+        expect(manifestJson).toContain("ChannelSettings.Read.Group");
+        expect(manifestJson).toContain('"/connect"');
+        expect(manifestJson).not.toContain("api://paperclip-chat/");
+        expect(manifestJson).not.toContain("supportsTargetedMessages");
+        await page.keyboard.press("Escape");
+        await page
+          .getByRole("button", { name: "Download Teams app package (.zip)" })
+          .click();
+        await expect(page.getByText("maya-teams-app.zip")).toBeVisible();
+        await page.getByRole("button", { name: "Continue", exact: true }).click();
+        await expect(
+          page.getByRole("heading", {
+            name: "Connect your Microsoft Teams account",
+          }),
+        ).toBeVisible();
+        await expect(
+          page.getByText("/connect", { exact: true }).first(),
+        ).toBeVisible();
+        await page
+          .getByRole("button", {
+            name: "Link Test operator to my Paperclip account",
+          })
+          .click();
+        await page
+          .getByRole("button", { name: "Continue to message test" })
+          .click();
+      }
+
       if (provider.provider === "slack") {
         await expect(page.getByRole("heading", { name: "Verify Slack connection" })).toBeVisible();
         await expect(page.getByText("Slack needs to confirm that it can reach your Paperclip instance.")).toBeVisible();
@@ -280,13 +329,18 @@ test.describe("native chat adapter UI catalog and management", () => {
       const finishButtonName =
         provider.provider === "slack"
           ? "Done"
-          : provider.provider === "telegram"
+          : provider.provider === "telegram" ||
+              provider.provider === "microsoft-teams"
             ? "Finish setup"
             : "I've sent the test message";
       await expect(
         page.getByRole("button", { name: finishButtonName }),
       ).toBeVisible();
-      if (provider.provider !== "slack" && provider.provider !== "telegram") {
+      if (
+        provider.provider !== "slack" &&
+        provider.provider !== "telegram" &&
+        provider.provider !== "microsoft-teams"
+      ) {
         await expect(
           page.getByRole("heading", {
             name: "Link the account you’re testing",
@@ -331,11 +385,18 @@ test.describe("native chat adapter UI catalog and management", () => {
           `/${seed.prefix}/apps/chat/endpoint-${provider.provider}/settings$`,
         ),
       );
+      const connectionHeader = page.locator("header").filter({
+        has: page.getByRole("heading", { name: "Maya", exact: true }),
+      });
       await expect(
-        page.getByRole("heading", { name: "Maya", exact: true }),
+        connectionHeader.getByRole("heading", { name: "Maya", exact: true }),
       ).toBeVisible();
+      // Scoped to the header: Telegram's setup instructions repeat the bot name.
       await expect(
-        page.getByText(provider.accountLabel, { exact: true }),
+        connectionHeader.getByText(provider.accountLabel, { exact: true }),
+      ).toHaveCount(1);
+      await expect(
+        connectionHeader.getByText(provider.accountLabel, { exact: true }),
       ).toBeVisible();
       await expect(
         page.getByRole("button", { name: "Continue setup" }),
@@ -350,13 +411,23 @@ test.describe("native chat adapter UI catalog and management", () => {
       await expect(
         page.getByRole("heading", {
           name:
-            provider.provider === "slack"
+            provider.provider === "slack" ||
+            provider.provider === "microsoft-teams"
               ? "Allowed Channels"
               : provider.provider === "telegram"
                 ? "Allowed Chats & Groups"
                 : "Destinations",
         }),
       ).toBeVisible();
+      if (provider.provider === "microsoft-teams") {
+        await expect(
+          page.getByRole("link", { name: "Open Microsoft Teams", exact: true }),
+        ).toBeVisible();
+        await expect(
+          page.getByText("Teams app package (.zip)", { exact: true }),
+        ).toBeVisible();
+      }
+
       if (provider.provider === "slack") {
         await expect(page.getByRole("heading", { name: "Allowed Channels" })).toBeVisible();
         await expect(page.getByRole("button", { name: "Send me a test message" })).toBeVisible();
@@ -432,7 +503,11 @@ test.describe("native chat adapter UI catalog and management", () => {
       await expect(
         page.getByRole("heading", { name: "People" }),
       ).toBeVisible();
-      if (provider.provider === "slack" || provider.provider === "telegram") {
+      if (
+        provider.provider === "slack" ||
+        provider.provider === "telegram" ||
+        provider.provider === "microsoft-teams"
+      ) {
         await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(page.url()).origin });
         await page.getByRole("button", { name: "Invite people", exact: true }).click();
         await page.getByRole("dialog").getByRole("button", { name: "Copy invitation" }).click();
@@ -605,7 +680,9 @@ test.describe("native chat adapter UI catalog and management", () => {
               ? "Add Slack credentials"
               : provider.provider === "telegram"
                 ? "Reconnect Maya in Telegram"
-                : provider.setupHeading,
+                : provider.provider === "microsoft-teams"
+                  ? "Reconnect Maya in Microsoft Teams"
+                  : provider.setupHeading,
         }),
       ).toBeVisible();
       await expect(

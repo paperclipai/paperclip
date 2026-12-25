@@ -6,6 +6,7 @@ import {
   telegramMessageId,
   telegramMessageSentAt,
 } from "./messages.js";
+import { telegramReplyToMessageId } from "./interaction-cards.js";
 
 import { type ChatRuntime } from "../../chat-runtime.js";
 import type { ChatEndpointRuntime } from "../../voice/voice-runtime.js";
@@ -36,16 +37,32 @@ import type {
 
 import type { EndpointRecord } from "../runtime-types.js";
 
+function telegramCommandForThisBot(
+  text: string,
+  botUsername?: string | null,
+): string | null {
+  const trimmed = text.trim();
+  const match = /^(\/[a-z][\w-]*)@([\w.-]+)(?=\s|$)/i.exec(trimmed);
+  if (!match) return trimmed;
+  const ownBot = botUsername?.replace(/^@/, "").trim().toLowerCase();
+  if (!ownBot || match[2]!.toLowerCase() !== ownBot) return null;
+  return `${match[1]}${trimmed.slice(match[0].length)}`;
+}
+
 export function telegramGuidanceCommand(
   text: string,
+  botUsername?: string | null,
 ): "start" | "task" | "unknown" | null {
-  const match = /^\/([a-z][\w-]*)(?:@[\w.-]+)?(?:\s|$)/i.exec(text.trim());
+  const commandText = telegramCommandForThisBot(text, botUsername);
+  if (commandText === null) return null;
+  const match = /^\/([a-z][\w-]*)(?:\s|$)/i.exec(commandText);
   const command = match?.[1]?.toLowerCase();
   if (
     !command ||
     command === "new" ||
     command === "close" ||
-    command === "status"
+    command === "status" ||
+    command === "stop"
   )
     return null;
   if (command === "start") return "start";
@@ -269,6 +286,21 @@ export function createTelegramCommands(db: Db, options: TelegramCommandsOptions)
       }
       const parsedCommandMessage =
         endpointRuntime.parseTelegramCommandMessage?.(event.event.raw) ?? null;
+      const rawRecord =
+        event.event.raw && typeof event.event.raw === "object"
+          ? (event.event.raw as { text?: unknown; caption?: unknown })
+          : null;
+      const rawText =
+        typeof rawRecord?.text === "string"
+          ? rawRecord.text
+          : typeof rawRecord?.caption === "string"
+            ? rawRecord.caption
+            : null;
+      const isReplyToMessage = telegramReplyToMessageId(event.event.raw) !== null;
+      const normalizedTaskBody = command === "/task" && text ? text : null;
+      const syntheticText =
+        normalizedTaskBody ??
+        (isReplyToMessage && rawText ? rawText : command);
       const synthetic = {
         id:
           telegramMessageId(event.event.raw) ??
@@ -287,7 +319,7 @@ export function createTelegramCommands(db: Db, options: TelegramCommandsOptions)
         // group. /task@bot <request> is therefore the provider-native root
         // activation path; direct replies and later /task commands can
         // continue the same active group/topic task.
-        text: command === "/task" && text ? text : command,
+        text: syntheticText,
         formatted: { type: "root", children: [] },
         raw: event.event.raw,
         author: event.event.user,
@@ -326,11 +358,63 @@ export function telegramGuidanceResponse(
   botUsername: string | null,
   assignedAgentName: string | null,
 ): string {
+  const agentLabel = assignedAgentName?.trim() || "this agent";
   return guidanceCommand === "start"
-            ? `Send a direct message to start work with ${assignedAgentName}. In a group, use /task@${botUsername ?? "your_bot"} followed by your request. Use /connect to link your Paperclip account, or /status, /new, and /close to manage the active task.`
+            ? `Send a direct message to start work with ${agentLabel}. In a group, use /task@${botUsername ?? "your_bot"} followed by your request. Use /connect to link your Paperclip account, or /status, /new, and /close to manage the active task.`
             : guidanceCommand === "task"
               ? `Please include a request after /task@${botUsername ?? "your_bot"}.`
               : `Available commands: /connect, /task@${botUsername ?? "your_bot"} followed by your request, /status, /new, and /close.`;
+}
+
+export function isTelegramUnwrappedTaskMessage(input: {
+  text: string;
+  raw?: unknown;
+  hasAttachments?: boolean;
+  botUsername?: string | null;
+}): boolean {
+  const rawRecord =
+    input.raw && typeof input.raw === "object"
+      ? (input.raw as {
+          text?: unknown;
+          caption?: unknown;
+          media_group_id?: unknown;
+          telegramUnwrappedTaskCommand?: unknown;
+        })
+      : null;
+  if (rawRecord?.telegramUnwrappedTaskCommand === true) {
+    return true;
+  }
+  const rawText =
+    typeof rawRecord?.text === "string"
+      ? rawRecord.text.trim()
+      : typeof rawRecord?.caption === "string"
+        ? rawRecord.caption.trim()
+        : null;
+  if (
+    rawText !== null &&
+    /^\/task(?:@[\w.-]+)?(?:\s+|$)/i.test(rawText) &&
+    (input.text.trim() !== rawText || input.hasAttachments === true)
+  ) {
+    const targeted = telegramCommandForThisBot(rawText, input.botUsername);
+    if (targeted !== null && /^\/task(?:\s+|$)/i.test(targeted)) {
+      return true;
+    }
+  }
+  if (
+    typeof rawRecord?.media_group_id === "string" &&
+    rawRecord.media_group_id.length > 0
+  ) {
+    const targeted = telegramCommandForThisBot(input.text, input.botUsername);
+    if (
+      targeted !== null &&
+      (input.hasAttachments === true
+        ? /^\/task(?:\s|$)/i.test(targeted)
+        : /^\/task\s+\S/i.test(targeted))
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function telegramForumControlResponse(command: "new" | "close", taskLabel: string, hasIssue: boolean, hasConversation: boolean): string {
@@ -342,15 +426,40 @@ export function telegramForumControlResponse(command: "new" | "close", taskLabel
     : "No task is active. Send a message to start one.";
 }
 
-export function telegramInboundControls(text: string, surfaceKind: ReturnType<typeof chatSurfaceKind>) {
+export function telegramInboundControls(
+  text: string,
+  surfaceKind: ReturnType<typeof chatSurfaceKind>,
+  options?: {
+    botUsername?: string | null;
+    raw?: unknown;
+    hasAttachments?: boolean;
+  },
+) {
+  const isForumTopic = surfaceKind === "native_thread";
+  const isUnwrappedTaskCommand = isTelegramUnwrappedTaskMessage({
+    text,
+    raw: options?.raw,
+    hasAttachments: options?.hasAttachments,
+    botUsername: options?.botUsername,
+  });
+  if (isUnwrappedTaskCommand) {
+    return {
+      controlCommand: null,
+      guidanceCommand: null,
+      isForumTopic,
+      bypassesControlChronology: false,
+    };
+  }
   // Telegram exposes its small command vocabulary in forum topics too.
   // A forum topic is a native provider thread and therefore stays bound to
   // one immutable Paperclip task, but the command must still be consumed
   // as control-plane input instead of becoming a task comment/wakeup.
-  const controlCommand = linearControlCommand(text);
-  const guidanceCommand = telegramGuidanceCommand(text);
-  const isForumTopic = surfaceKind === "native_thread";
+  const commandText = telegramCommandForThisBot(text, options?.botUsername);
+  const controlCommand =
+    commandText === null ? null : linearControlCommand(commandText);
+  const guidanceCommand = telegramGuidanceCommand(text, options?.botUsername);
   const bypassesControlChronology = controlCommand === "status" ||
+    controlCommand === "stop" ||
     (controlCommand === "new" && isForumTopic) || guidanceCommand !== null;
   return { controlCommand, guidanceCommand, isForumTopic, bypassesControlChronology };
 }

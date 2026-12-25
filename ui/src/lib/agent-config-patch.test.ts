@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { Agent } from "@paperclipai/shared";
-import { buildAgentUpdatePatch, type AgentConfigOverlay } from "./agent-config-patch";
+import { buildAgentUpdatePatch, buildEffectiveAdapterConfig, type AgentConfigOverlay } from "./agent-config-patch";
 
 function makeAgent(): Agent {
   return {
@@ -191,6 +191,43 @@ describe("buildAgentUpdatePatch", () => {
 
     expect((patch.adapterConfig as Record<string, unknown>).paperclipSkillSync).toEqual({
       desiredSkills: ["research", "code-review"],
+    });
+  });
+
+  it("strips previous harness settings in buildEffectiveAdapterConfig when switching adapter types", () => {
+    const existing = {
+      provider: "acpx",
+      acpxAgent: "grok",
+      acpxPermissionMode: "approve-all",
+      codexPermissionMode: "never",
+      disableWebSearch: true,
+      reasoningEffort: "high",
+      model: "grok-4.7",
+      graceSec: 20,
+      timeoutSec: 0,
+      promptTemplate: "Keep prompt.",
+    };
+
+    const switched = buildEffectiveAdapterConfig(existing, {
+      adapterType: "opencode_local",
+      adapterConfig: { model: "boundless/deepseek/deepseek-v4.1-flash-1214" },
+    });
+    expect(switched).toEqual({
+      graceSec: 20,
+      timeoutSec: 0,
+      promptTemplate: "Keep prompt.",
+      model: "boundless/deepseek/deepseek-v4.1-flash-1214",
+    });
+
+    const unchanged = buildEffectiveAdapterConfig(existing, {
+      adapterConfig: { model: "grok-4.8" },
+    });
+    expect(unchanged).toMatchObject({
+      provider: "acpx",
+      acpxAgent: "grok",
+      reasoningEffort: "high",
+      disableWebSearch: true,
+      model: "grok-4.8",
     });
   });
 });

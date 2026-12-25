@@ -128,29 +128,6 @@ describe("sentryReady", () => {
 });
 
 describe("captureException", () => {
-  it("sends only private normalized portfolio diagnostics on the matching event", async () => {
-    process.env[BACKEND_DSN_ENV] = "https://fixture@example.com/1";
-    const sdk = mockSentryPackage();
-    const { captureException, sentryReady } = await importFreshSentry();
-    const { CloudPortfolioError } = await import("../services/cloud-portfolio-error.js");
-    await sentryReady;
-    const error = new CloudPortfolioError("upstream", { phase: "fetch", elapsedMs: 270, upstreamStatus: null }, { code: "ECONNRESET" });
-    Object.assign(error, { cause: new Error("private cause"), headers: { authorization: "private token" } });
-    Object.defineProperty(error, "diagnostics", { value: { token: "private replacement" } });
-    captureException(error);
-    const unrelated = new Error("unrelated");
-    captureException(unrelated);
-    expect(sdk.captureException.mock.calls[0]).toEqual([
-      expect.objectContaining({ message: error.message, stack: error.stack }),
-      { tags: { error_code: "cloud_portfolio_failure" }, fingerprint: ["{{ default }}"], contexts: {
-        cloud_portfolio: { phase: "fetch", elapsedMs: 270, upstreamStatus: null, networkCode: "ECONNRESET" },
-      } },
-    ]);
-    expect(JSON.stringify(sdk.captureException.mock.calls[0])).not.toContain("private");
-    expect(sdk.captureException.mock.calls[0]![0]).not.toHaveProperty("cause");
-    expect(sdk.captureException.mock.calls[1]).toEqual([unrelated]);
-  });
-
   it("adds the normalized storage failure to the original error's event only", async () => {
     process.env[BACKEND_DSN_ENV] = "https://fixture@example.com/1";
     const sdk = mockSentryPackage();
@@ -694,6 +671,56 @@ describe("with @sentry/node mocked", () => {
 
     await shutdownSentry();
     expect(mocks.close).toHaveBeenCalledWith(5_000);
+  });
+});
+
+describe("a Sentry client that another loader already started", () => {
+  function mockSentryPackageWithClient(enabled: boolean) {
+    const init = vi.fn();
+    const captureException = vi.fn(() => "event-id");
+    const close = vi.fn(async () => true);
+    vi.doMock("@sentry/node", () => ({
+      getClient: () => ({ on: vi.fn(), getTransport: () => ({}), getOptions: () => ({ enabled }) }),
+      init,
+      captureException,
+      close,
+      httpIntegration: (options: object) => ({ name: "Http", ...options }),
+      onUnhandledRejectionIntegration: (options: object) => ({ name: "OnUnhandledRejection", ...options }),
+    }));
+    vi.doMock("../peer-version-check.js", () => ({
+      checkExactPeerVersions: () => ({ ok: true }),
+    }));
+    return { init, captureException, close };
+  }
+
+  it("does not start a second client, does not report through it, and does not close it", async () => {
+    process.env[BACKEND_DSN_ENV] = "https://public@o0.ingest.sentry.io/1";
+    const mocks = mockSentryPackageWithClient(true);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const { sentryReady, captureException, shutdownSentry } = await importFreshSentry();
+    await sentryReady;
+
+    expect(mocks.init).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]![0])).toContain("already running in this process");
+    expect(String(warn.mock.calls[0]![0])).not.toContain("o0.ingest.sentry.io");
+
+    captureException(new Error("boom"));
+    expect(mocks.captureException).not.toHaveBeenCalled();
+
+    await shutdownSentry();
+    expect(mocks.close).not.toHaveBeenCalled();
+  });
+
+  it("still starts its own client when the earlier client was closed", async () => {
+    process.env[BACKEND_DSN_ENV] = "https://public@o0.ingest.sentry.io/1";
+    const mocks = mockSentryPackageWithClient(false);
+
+    const { sentryReady } = await importFreshSentry();
+    await sentryReady;
+
+    expect(mocks.init).toHaveBeenCalledTimes(1);
   });
 });
 

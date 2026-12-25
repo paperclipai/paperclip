@@ -4,12 +4,15 @@ on:
   workflow_call:
     outputs:
       artifact_name:
-        value: ${{ jobs.build.outputs.artifact_name }}
+        value: ${{ jobs.build.outputs.artifact_name || jobs.lookup.outputs.artifact_name }}
       inputs_digest:
-        value: ${{ jobs.build.outputs.inputs_digest }}
+        value: ${{ jobs.build.outputs.inputs_digest || jobs.lookup.outputs.inputs_digest }}
+      run_id:
+        value: ${{ jobs.lookup.outputs.cached_run_id }}
   pull_request:
     paths:
       - .github/workflows/macos-runner-runtime.yml
+      - .github/scripts/resolve-stale-lockfile.mjs
       - .github/workflows/docker.yml
       - .github/workflows/docker-merge-group.yml
       - Dockerfile
@@ -24,12 +27,42 @@ permissions:
   actions: read
 
 jobs:
-  build:
-    runs-on: macos-15
-    timeout-minutes: 45
+  lookup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       artifact_name: ${{ steps.cached.outputs.artifact_name }}
       inputs_digest: ${{ steps.cached.outputs.digest }}
+      cached_run_id: ${{ steps.cached.outputs.run_id }}
+      reused: ${{ steps.cached.outputs.run_id != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86
+        with:
+          version: 9.15.4
+          run_install: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Resolve stale lockfile before hashing runtime inputs
+        run: node .github/scripts/resolve-stale-lockfile.mjs
+      - name: Find an identical runtime from a successful master image build
+        id: cached
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/macos-runner-runtime-cache.mjs
+
+  build:
+    needs: lookup
+    if: needs.lookup.outputs.reused != 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
+    outputs:
+      artifact_name: ${{ steps.runtime_inputs.outputs.artifact_name }}
+      inputs_digest: ${{ steps.runtime_inputs.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -42,50 +75,35 @@ jobs:
         with:
           node-version: 24.21.0
           package-manager-cache: false
-      - name: Find an identical runtime from a successful master image build
-        id: cached
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+      - name: Resolve stale lockfile before hashing runtime inputs
+        run: node .github/scripts/resolve-stale-lockfile.mjs
+      - name: Compute runtime inputs digest
+        id: runtime_inputs
         run: node scripts/macos-runner-runtime-cache.mjs
-      - name: Reuse the verified runtime artifact
-        if: steps.cached.outputs.run_id != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: ${{ steps.cached.outputs.artifact_name }}
-          run-id: ${{ steps.cached.outputs.run_id }}
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/macos-runner-runtime
       - run: pnpm install --frozen-lockfile
-        if: steps.cached.outputs.run_id == ''
       - run: pnpm --filter @paperclipai/paperclip-runner build:typescript
-        if: steps.cached.outputs.run_id == ''
       - run: pnpm --filter @paperclipai/paperclip-runner build:binary
-        if: steps.cached.outputs.run_id == ''
       - name: Build the pinned native provider pack
-        if: steps.cached.outputs.run_id == ''
         env:
           PAPERCLIP_RUNNER_SOURCE_REVISION: ${{ github.sha }}
         run: node packages/paperclip-runner/scripts/build-provider-pack.mjs "$RUNNER_TEMP/macos-provider-pack"
       - name: Qualify the actual OpenCode server
-        if: steps.cached.outputs.run_id == ''
         env:
           PAPERCLIP_OPENCODE_QUALIFY: "1"
         run: |
           export PAPERCLIP_TEST_OPENCODE_BINARY="$RUNNER_TEMP/macos-provider-pack/node_modules/opencode-ai/bin/opencode.exe"
           node --test packages/paperclip-runner/scripts/qualify-opencode-runtime.test.mjs
       - name: Package the macOS SSH runtime
-        if: steps.cached.outputs.run_id == ''
         env:
-          RUNTIME_INPUTS_DIGEST: ${{ steps.cached.outputs.digest }}
+          RUNTIME_INPUTS_DIGEST: ${{ steps.runtime_inputs.outputs.digest }}
         run: |
           node scripts/macos-runner-runtime.mjs package \
             "$RUNNER_TEMP/macos-provider-pack" \
             packages/paperclip-runner/dist/bin/paperclip-runnerd \
             "$GITHUB_SHA" "$RUNNER_TEMP/macos-runner-runtime" "$RUNTIME_INPUTS_DIGEST"
       - name: Verify the unpacked pack with the remote startup verifier
-        if: steps.cached.outputs.run_id == ''
         env:
-          RUNTIME_INPUTS_DIGEST: ${{ steps.cached.outputs.digest }}
+          RUNTIME_INPUTS_DIGEST: ${{ steps.runtime_inputs.outputs.digest }}
         run: |
           node scripts/macos-runner-runtime.mjs install \
             "$RUNNER_TEMP/macos-runner-runtime" "$RUNNER_TEMP/qualified-runtimes" "$GITHUB_SHA" "$RUNTIME_INPUTS_DIGEST"
@@ -108,15 +126,18 @@ jobs:
           };
           await verifyRemoteProviderPack({ runner: { execute }, cwd: packRoot, packRoot, manifest });
           JS
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ steps.cached.outputs.artifact_name }}
+          name: ${{ steps.runtime_inputs.outputs.artifact_name }}
           path: ${{ runner.temp }}/macos-runner-runtime/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 14
 
   verify_linux_controller:
-    needs: build
+    needs: [lookup, build]
+    # A reused artifact already passed verify_linux_controller on master with
+    # the exact same inputs digest (including this workflow and install script).
+    if: needs.lookup.outputs.reused != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -127,7 +148,7 @@ jobs:
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: ${{ needs.build.outputs.artifact_name }}
           path: ${{ runner.temp }}/macos-runner-runtime

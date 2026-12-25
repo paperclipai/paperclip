@@ -19,9 +19,14 @@ const fixtures = vi.hoisted(() => ({
   connections: [] as ToolConnection[],
   chatEndpoints: [] as ChatEndpoint[],
   chatEnabled: false,
+  microsoftTeamsBotEnabled: false,
   fullGallery: false,
   tailscaleConnections: { canManage: false, data: [] },
-  connectorEnabled: () => true,
+  connectorEnabled: (app?: { experimentalFeatureKey?: string } | null) =>
+    !app?.experimentalFeatureKey ||
+    (app.experimentalFeatureKey === "enableMicrosoftTeamsBot"
+      ? fixtures.microsoftTeamsBotEnabled
+      : true),
   nativeConnectorYieldOverrides: undefined as Record<string, "native" | "yield"> | undefined,
 }));
 
@@ -43,15 +48,19 @@ vi.mock("@/hooks/useCloudInstance", () => ({
 
 vi.mock("@/hooks/useChatConnectorsEnabled", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/hooks/useChatConnectorsEnabled")>();
-  return { ...actual, useChatConnectorsEnabled: () => ({ enabled: fixtures.chatEnabled }) };
+  return {
+    ...actual,
+    useChatConnectorsEnabled: () => ({
+      enabled: fixtures.chatEnabled,
+      microsoftTeamsBotEnabled: fixtures.microsoftTeamsBotEnabled,
+    }),
+  };
 });
 
-vi.mock("@/hooks/useMemoryConnectorsEnabled", () => ({
-  useMemoryConnectorsEnabled: () => ({ enabled: false }),
-}));
-
 vi.mock("@/hooks/useConnectorAvailability", () => ({
-  useConnectorAvailability: () => ({ enabled: fixtures.connectorEnabled }),
+  useConnectorAvailability: () => ({
+    enabled: fixtures.connectorEnabled,
+  }),
 }));
 
 vi.mock("@/api/companies-query", () => ({
@@ -142,6 +151,7 @@ beforeEach(() => {
   fixtures.connections = [];
   fixtures.chatEndpoints = [];
   fixtures.chatEnabled = false;
+  fixtures.microsoftTeamsBotEnabled = false;
   fixtures.fullGallery = false;
   fixtures.nativeConnectorYieldOverrides = undefined;
   host = document.createElement("div");
@@ -393,20 +403,20 @@ describe("Browse aggregator connect dialog navigation", () => {
     );
   });
 
-  it("navigates to Composio setup when clicking Composio from Plugins -> HubSpot -> Connect with no saved Composio gateway", async () => {
-    await renderBrowseAt("/PAP/apps/plugin/aggregator%3Ahubspot");
+  it("navigates to Composio setup when clicking Composio from Plugins -> Salesforce -> Connect with no saved Composio gateway", async () => {
+    await renderBrowseAt("/PAP/apps/plugin/aggregator%3Asalesforce");
 
     await vi.waitFor(() => {
-      expect(findButton("Connect HubSpot")).toBeDefined();
+      expect(findButton("Connect Salesforce")).toBeDefined();
     });
 
     await act(async () => {
-      findButton("Connect HubSpot")!.click();
+      findButton("Connect Salesforce")!.click();
     });
 
     await vi.waitFor(() => {
       const dialog = document.querySelector('[role="dialog"]');
-      expect(dialog?.textContent).toContain("Connect HubSpot");
+      expect(dialog?.textContent).toContain("Connect Salesforce");
       expect(findButton(/Composio/, dialog!)).toBeDefined();
     });
 
@@ -416,20 +426,20 @@ describe("Browse aggregator connect dialog navigation", () => {
     });
 
     expect(`${window.location.pathname}${window.location.search}`).toBe(
-      "/PAP/apps/connect?source=composio&targetToolkit=hubspot",
+      "/PAP/apps/connect?source=composio&targetToolkit=salesforce",
     );
     expect(host.querySelector('[data-testid="connect-destination"]')?.textContent).toBe(
-      "/PAP/apps/connect?source=composio&targetToolkit=hubspot",
+      "/PAP/apps/connect?source=composio&targetToolkit=salesforce",
     );
   });
 
   it("navigates to new Composio account setup instead of bouncing back to /apps when opened via ?source=composio", async () => {
     fixtures.connections = [activeComposioConnection()];
-    await renderBrowseAt("/PAP/apps?source=composio&targetToolkit=hubspot");
+    await renderBrowseAt("/PAP/apps?source=composio&targetToolkit=salesforce");
 
     await vi.waitFor(() => {
       expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
-        "Connect HubSpot through Composio",
+        "Connect Salesforce through Composio",
       );
     });
 
@@ -449,20 +459,20 @@ describe("Browse aggregator connect dialog navigation", () => {
     });
 
     expect(`${window.location.pathname}${window.location.search}`).toBe(
-      "/PAP/apps/connect?source=composio&targetToolkit=hubspot&new=1",
+      "/PAP/apps/connect?source=composio&targetToolkit=salesforce&new=1",
     );
     expect(host.querySelector('[data-testid="connect-destination"]')?.textContent).toBe(
-      "/PAP/apps/connect?source=composio&targetToolkit=hubspot&new=1",
+      "/PAP/apps/connect?source=composio&targetToolkit=salesforce&new=1",
     );
   });
 
   it("strips ?source=composio back to /apps when the dialog is dismissed without navigating", async () => {
     fixtures.connections = [activeComposioConnection()];
-    await renderBrowseAt("/PAP/apps?source=composio&targetToolkit=hubspot");
+    await renderBrowseAt("/PAP/apps?source=composio&targetToolkit=salesforce");
 
     await vi.waitFor(() => {
       expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
-        "Connect HubSpot through Composio",
+        "Connect Salesforce through Composio",
       );
     });
 
@@ -482,15 +492,15 @@ describe("Browse aggregator connect dialog navigation", () => {
     expect(`${window.location.pathname}${window.location.search}`).toBe("/PAP/apps");
   });
 
-  it("stays on the HubSpot plugin page when the connect dialog is cancelled", async () => {
-    await renderBrowseAt("/PAP/apps/plugin/aggregator%3Ahubspot");
+  it("stays on the Salesforce plugin page when the connect dialog is cancelled", async () => {
+    await renderBrowseAt("/PAP/apps/plugin/aggregator%3Asalesforce");
 
     await vi.waitFor(() => {
-      expect(findButton("Connect HubSpot")).toBeDefined();
+      expect(findButton("Connect Salesforce")).toBeDefined();
     });
 
     await act(async () => {
-      findButton("Connect HubSpot")!.click();
+      findButton("Connect Salesforce")!.click();
     });
     await vi.waitFor(() => {
       expect(findButton("Cancel")).toBeDefined();
@@ -503,7 +513,101 @@ describe("Browse aggregator connect dialog navigation", () => {
       expect(document.querySelector('[role="dialog"]')).toBeNull();
     });
     expect(`${window.location.pathname}${window.location.search}`).toBe(
-      "/PAP/apps/plugin/aggregator%3Ahubspot",
+      "/PAP/apps/plugin/aggregator%3Asalesforce",
     );
+  });
+
+  it("keeps aggregator Microsoft Teams visible without exposing Microsoft Teams Bot when enableMicrosoftTeamsBot is disabled on Cloud", async () => {
+    fixtures.fullGallery = true;
+    fixtures.chatEnabled = true;
+    fixtures.microsoftTeamsBotEnabled = false;
+    await renderBrowseAt("/PAP/apps");
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('input[type="search"][aria-label="Search plugins"]')).not.toBeNull();
+    });
+    const search = host.querySelector<HTMLInputElement>('input[type="search"][aria-label="Search plugins"]')!;
+    const setNativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      setNativeValue.call(search, "microsoft teams");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    await vi.waitFor(() => {
+      const slugs = [...host.querySelectorAll('[role="listitem"][data-app-slug]')].map((el) =>
+        el.getAttribute("data-app-slug"),
+      );
+      expect(slugs).toContain("microsoft-teams");
+      expect(slugs).not.toContain("microsoft-teams-bot");
+    });
+  });
+
+  it("exposes Microsoft Teams Bot alongside aggregator Microsoft Teams when enableMicrosoftTeamsBot is enabled", async () => {
+    fixtures.fullGallery = true;
+    fixtures.chatEnabled = false;
+    fixtures.microsoftTeamsBotEnabled = true;
+    await renderBrowseAt("/PAP/apps");
+
+    await vi.waitFor(() => {
+      expect(host.querySelector('input[type="search"][aria-label="Search plugins"]')).not.toBeNull();
+    });
+    const search = host.querySelector<HTMLInputElement>('input[type="search"][aria-label="Search plugins"]')!;
+    const setNativeValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      setNativeValue.call(search, "microsoft teams");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    await vi.waitFor(() => {
+      const slugs = [...host.querySelectorAll('[role="listitem"][data-app-slug]')].map((el) =>
+        el.getAttribute("data-app-slug"),
+      );
+      expect(slugs).toContain("microsoft-teams-bot");
+      expect(slugs).toContain("microsoft-teams");
+    });
+  });
+
+  it("connects Microsoft Teams Bot directly to chat setup and groups saved microsoft-teams chat endpoints under Microsoft Teams Bot", async () => {
+    fixtures.fullGallery = true;
+    fixtures.chatEnabled = false;
+    fixtures.microsoftTeamsBotEnabled = true;
+    fixtures.chatEndpoints = [{
+      id: "endpoint-teams-1",
+      companyId: "company-1",
+      provider: "microsoft-teams",
+      assignedAgentId: "agent-1",
+      assignedAgentName: "Maya",
+      allowUnlinkedPeople: false,
+      status: "active",
+      setup: { step: "complete" },
+    }];
+
+    await renderBrowseAt("/PAP/apps/plugin/gallery%3Amicrosoft-teams-bot");
+
+    await vi.waitFor(() => {
+      expect(host.querySelector("header")?.textContent).toContain("Microsoft Teams Bot");
+      expect(findButton("Maya · Chat", host)).toBeDefined();
+      expect(findButton("Add connection Microsoft Teams Bot", host)).toBeDefined();
+    });
+
+    await act(async () => {
+      findButton("Add connection Microsoft Teams Bot", host)!.click();
+    });
+    expect(`${window.location.pathname}${window.location.search}`).toBe(
+      "/PAP/apps/chat/connect?provider=microsoft-teams&purpose=chat",
+    );
+  });
+
+  it("opens legacy gallery:microsoft-teams plugin URLs as Microsoft Teams Bot when enableMicrosoftTeamsBot is enabled", async () => {
+    fixtures.fullGallery = true;
+    fixtures.chatEnabled = false;
+    fixtures.microsoftTeamsBotEnabled = true;
+
+    await renderBrowseAt("/PAP/apps/plugin/gallery%3Amicrosoft-teams");
+
+    await vi.waitFor(() => {
+      expect(host.querySelector("header")?.textContent).toContain("Microsoft Teams Bot");
+      expect(findButton("Connect Microsoft Teams Bot", host)).toBeDefined();
+    });
   });
 });

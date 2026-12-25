@@ -23,6 +23,7 @@ concurrency:
 
 jobs:
   macos_runner_runtime:
+    if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event.merge_group.base_ref == 'refs/heads/master'
     uses: ./.github/workflows/macos-runner-runtime.yml
     permissions:
       contents: read
@@ -61,13 +62,6 @@ jobs:
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
-        with:
-          buildkitd-config-inline: |
-            [registry."docker.io"]
-              mirrors = ["mirror.gcr.io"]
 
       - name: Compute the Runner inputs of this commit
         timeout-minutes: 5
@@ -126,6 +120,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+      actions: read
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -136,10 +131,12 @@ jobs:
           filter: blob:none
 
       - name: Download the native macOS SSH runtime
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: ${{ needs.macos_runner_runtime.outputs.artifact_name }}
           path: docker/remote-runtimes/
+          run-id: ${{ needs.macos_runner_runtime.outputs.run_id || github.run_id }}
+          github-token: ${{ needs.macos_runner_runtime.outputs.run_id != '' && github.token || '' }}
 
       # The merge queue fast-forwards master to this exact commit, so these
       # stamps match what a master build of the same commit would carry.
@@ -234,9 +231,45 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
         with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit:buildx-stable-1
           buildkitd-config-inline: |
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]
+
+      - name: Cache the cross-arch Linux SSH runtime
+        id: cross-linux-cache
+        if: needs.runner_image.outputs.mode == 'published'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            docker/remote-runtimes/linux-*.json
+            docker/remote-runtimes/linux-*.tar.gz
+          key: cross-linux-ssh-v1-${{ matrix.arch }}-${{ needs.runner_image.outputs.inputs_digest }}-${{ needs.macos_runner_runtime.outputs.inputs_digest }}
+
+      - name: Package the cross-arch Linux SSH runtime
+        if: needs.runner_image.outputs.mode == 'published' && steps.cross-linux-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 10
+        env:
+          ARCH: ${{ matrix.arch }}
+          RUNNER_BUILD_CONTEXTS: ${{ needs.runner_image.outputs.build_contexts }}
+          RUNNER_INPUTS_DIGEST: ${{ needs.runner_image.outputs.inputs_digest }}
+          RUNTIME_INPUTS_DIGEST: ${{ needs.macos_runner_runtime.outputs.inputs_digest }}
+        run: node scripts/macos-runner-runtime.mjs package-cross-linux "$ARCH" "$RUNNER_BUILD_CONTEXTS" "$RUNNER_INPUTS_DIGEST" "$RUNTIME_INPUTS_DIGEST" docker/remote-runtimes
+
+      - name: Verify cached cross-arch Linux SSH runtime
+        if: needs.runner_image.outputs.mode == 'published' && steps.cross-linux-cache.outputs.cache-hit == 'true'
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          case "$ARCH" in
+            amd64) target="linux-arm64" ;;
+            arm64) target="linux-x64" ;;
+            *) echo "Unsupported matrix arch: $ARCH" >&2; exit 1 ;;
+          esac
+          test -s "docker/remote-runtimes/${target}.json"
+          test -s "docker/remote-runtimes/${target}.tar.gz"
 
       - name: Compute schema migration labels
         id: schema
@@ -307,7 +340,7 @@ jobs:
             --runner-inputs-digest "$RUNNER_INPUTS_DIGEST"
 
       - name: Upload the verified image
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: merge-group-image-${{ matrix.arch }}
           path: |

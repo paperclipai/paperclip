@@ -9,7 +9,6 @@ import { queryKeys } from "@/lib/queryKeys";
 import * as inboxLib from "@/lib/inbox";
 import * as liveInvalidationPolicy from "@/lib/live-invalidation-policy";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
-import { createPageLoadRecorder, type PageLoadMeasurement } from "@/lib/browser-tracing/page-load-recorder";
 import { readPageContentGates, resetPageContentGatesForTest } from "@/lib/browser-tracing/page-content-gates";
 import { Inbox } from "./Inbox";
 import { CoordinatorTasks } from "./CoordinatorTasks";
@@ -154,32 +153,7 @@ describe("Issues / Inbox page-load content readiness gates", () => {
     vi.unstubAllGlobals();
   });
 
-  function startRecorder(nowMs: () => number) {
-    let frames: Array<() => void> = [];
-    const ended: PageLoadMeasurement[] = [];
-    const recorder = createPageLoadRecorder({
-      now: nowMs,
-      requestFrame: (cb) => frames.push(cb),
-      cancelFrame: () => { frames = []; },
-      setTimer: () => 0,
-      clearTimer: () => {},
-      isDocumentHidden: () => false,
-      // Always reports pending primary data because attention/summary + view=rows are still in flight.
-      hasPendingPrimaryData: () => true,
-      readGates: readPageContentGates,
-    });
-    recorder.attachSink({ begin: () => {}, end: (measurement) => ended.push(measurement) });
-    const flushFrames = (count = 3) => {
-      for (let i = 0; i < count; i++) {
-        const due = frames;
-        frames = [];
-        for (const cb of due) cb();
-      }
-    };
-    return { recorder, ended, flushFrames };
-  }
-
-  it("reveals Inbox Mine rows and finishes page.load via readySignal=content while attention/summary, projects, agents, settings, dismissals, and row details stay pending", async () => {
+  it("reveals Inbox Mine rows and marks content gate ready while attention/summary, projects, agents, settings, dismissals, and row details stay pending", async () => {
     let now = 100;
     const rafQueue: Array<FrameRequestCallback> = [];
     vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => rafQueue.push(cb));
@@ -194,9 +168,6 @@ describe("Issues / Inbox page-load content readiness gates", () => {
       failureIssueIds: [],
     });
 
-    const { recorder, ended, flushFrames } = startRecorder(() => now);
-    recorder.begin({ routeTemplate: "/:companyPrefix/issues", loadType: "hard", startTime: 0 });
-
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -208,25 +179,21 @@ describe("Issues / Inbox page-load content readiness gates", () => {
 
     await vi.waitFor(() => expect(container.querySelectorAll("[data-task]")).toHaveLength(1));
 
-    // Advance the two paint frames that usePageContentReady waits before stamping paintedAt.
     now = 480;
     while (rafQueue.length > 0) {
       const next = rafQueue.splice(0);
       for (const cb of next) cb(now);
     }
-    flushFrames(3);
 
-    expect(ended).toHaveLength(1);
-    expect(ended[0]).toMatchObject({
-      outcome: "ready",
-      readySignal: "content",
-      routeTemplate: "/:companyPrefix/issues",
+    expect(readPageContentGates()).toMatchObject({
+      blockingCount: 0,
+      contentCount: 1,
+      pendingContentCount: 0,
     });
-    expect(readPageContentGates().contentCount).toBe(1);
-    expect(readPageContentGates().pendingContentCount).toBe(0);
+    expect(readPageContentGates().lastContentReadyAt).not.toBeNull();
   });
 
-  it("finishes CoordinatorTasks page.load via readySignal=content while sidebar attention/summary and auxiliary metadata stay pending", async () => {
+  it("marks CoordinatorTasks content gate ready while sidebar attention/summary and auxiliary metadata stay pending", async () => {
     let now = 100;
     const rafQueue: Array<FrameRequestCallback> = [];
     vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => rafQueue.push(cb));
@@ -235,9 +202,6 @@ describe("Issues / Inbox page-load content readiness gates", () => {
     route.params = new URLSearchParams("view=all");
     const task = createIssue({ id: "task-2", companyId: "company-1", title: "Coordinator task" });
     api.compact.mockResolvedValue([task]);
-
-    const { recorder, ended, flushFrames } = startRecorder(() => now);
-    recorder.begin({ routeTemplate: "/:companyPrefix/issues", loadType: "hard", startTime: 0 });
 
     await act(async () => {
       root.render(
@@ -255,14 +219,13 @@ describe("Issues / Inbox page-load content readiness gates", () => {
       const next = rafQueue.splice(0);
       for (const cb of next) cb(now);
     }
-    flushFrames(3);
 
-    expect(ended).toHaveLength(1);
-    expect(ended[0]).toMatchObject({
-      outcome: "ready",
-      readySignal: "content",
-      routeTemplate: "/:companyPrefix/issues",
+    expect(readPageContentGates()).toMatchObject({
+      blockingCount: 0,
+      contentCount: 1,
+      pendingContentCount: 0,
     });
+    expect(readPageContentGates().lastContentReadyAt).not.toBeNull();
   });
 
   it("keeps Inbox Mine candidate approval and failed-run filtering linear over large non-empty collections", async () => {
@@ -353,9 +316,6 @@ describe("Issues / Inbox page-load content readiness gates", () => {
     });
 
     try {
-      const { recorder, ended, flushFrames } = startRecorder(() => now);
-      recorder.begin({ routeTemplate: "/:companyPrefix/issues", loadType: "hard", startTime: 0 });
-
       await act(async () => {
         root.render(
           <QueryClientProvider client={client}>
@@ -372,10 +332,13 @@ describe("Issues / Inbox page-load content readiness gates", () => {
         const next = rafQueue.splice(0);
         for (const cb of next) cb(now);
       }
-      flushFrames(3);
 
-      expect(ended).toHaveLength(1);
-      expect(ended[0]).toMatchObject({ outcome: "ready", readySignal: "content" });
+      expect(readPageContentGates()).toMatchObject({
+        blockingCount: 0,
+        contentCount: 1,
+        pendingContentCount: 0,
+      });
+      expect(readPageContentGates().lastContentReadyAt).not.toBeNull();
       expect(runIdLookups).toBeGreaterThan(0);
       expect(dismissalChecks).toBeGreaterThan(0);
       expect(runIdLookups + dismissalChecks).toBeLessThan(WORK_LIMIT);

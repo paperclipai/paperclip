@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -96,8 +96,23 @@ export function TelegramSetup() {
   });
   const resumeView = useQueryView(resumeQuery);
 
+  const previousResumeEndpointIdRef = useRef(resumeEndpointId);
   useEffect(() => {
-    if (!resumeQuery.data) return;
+    if (previousResumeEndpointIdRef.current === resumeEndpointId) return;
+    previousResumeEndpointIdRef.current = resumeEndpointId;
+    setViewedStep(null);
+    setIdentityReady(false);
+    setBotToken("");
+    setSetupError(null);
+    if (!resumeEndpointId) {
+      setEndpoint(null);
+      setAgentId(preselectedAgent);
+      setAvatarDone(false);
+    }
+  }, [resumeEndpointId, preselectedAgent]);
+
+  useEffect(() => {
+    if (!resumeQuery.data || resumeQuery.data.provider !== "telegram") return;
     setEndpoint(resumeQuery.data);
     setAgentId(resumeQuery.data.assignedAgentId);
     setAvatarDone(
@@ -132,7 +147,7 @@ export function TelegramSetup() {
         identity.status === "linked" &&
         identity.paperclipUserId === currentUserId,
     );
-    if (linked) setIdentityReady(true);
+    setIdentityReady(linked);
   }, [principalsQuery.data, currentUserId]);
 
   const activeAgents = useMemo(
@@ -153,7 +168,7 @@ export function TelegramSetup() {
         1,
         "rest",
       )
-    : endpoint?.assignedAgentId
+    : !agentsQuery.isPending && endpoint?.assignedAgentId
       ? agentAvatarUrl(
           resolveAgentAppearance(null, endpoint.assignedAgentId),
           512,
@@ -235,11 +250,14 @@ export function TelegramSetup() {
     reconnectRequested,
   );
 
+  const allowIdentitySkip = Boolean(endpoint?.activatedAt);
+
   const navState = telegramSetupState({
     endpoint,
     repairing,
     avatarDone,
     identityReady,
+    allowIdentitySkip,
   });
 
   const step =
@@ -247,11 +265,21 @@ export function TelegramSetup() {
       ? viewedStep
       : navState.defaultStep;
 
+  const setupAlreadyComplete =
+    endpoint?.setup?.step === "complete" && endpoint.status === "active";
+
   const testStatusQuery = useQuery({
     queryKey: ["chat-endpoint-setup-test-status", endpoint?.id],
     queryFn: () => chatEndpointsApi.setupTestStatus(endpoint!.id),
-    enabled: Boolean(endpoint?.id && step === 4 && identityReady),
-    refetchInterval: 2_000,
+    enabled: Boolean(
+      endpoint?.id &&
+        step === 4 &&
+        identityReady &&
+        !setupAlreadyComplete,
+    ),
+    refetchInterval: (query) =>
+      query.state.data?.messageReceivedAt ? false : 2_000,
+    refetchIntervalInBackground: false,
   });
 
   const tokenValidation = validateTelegramBotToken(botToken);
@@ -314,7 +342,33 @@ export function TelegramSetup() {
     );
   }
 
-  const credentialsSaved = Boolean(endpoint?.providerAccountId);
+  if (
+    resumeEndpointId &&
+    resumeQuery.data &&
+    resumeQuery.data.provider !== "telegram"
+  ) {
+    return (
+      <div className="max-w-2xl space-y-4">
+        <div
+          role="alert"
+          className="rounded-lg border border-destructive/30 bg-destructive/10 p-4 text-sm text-destructive"
+        >
+          This connection is not a Telegram bot endpoint and cannot be resumed
+          in Telegram setup.
+        </div>
+        <Button variant="outline" onClick={() => navigate("/apps")}>
+          Back to Plugins
+        </Button>
+      </div>
+    );
+  }
+
+  const hasPersistedCredentials = Boolean(
+    endpoint?.setup?.botTokenConfigured ??
+      (endpoint?.providerAccountId &&
+        (endpoint.status !== "attention" || endpoint.setup?.webhookVerifiedAt)),
+  );
+  const credentialsSaved = hasPersistedCredentials;
   const canContinueWithSavedCredentials =
     !repairing && credentialsSaved && !botToken.trim();
 
@@ -360,7 +414,11 @@ export function TelegramSetup() {
             onSaveExit={handleSaveExitFromAgent}
           >
             <Button
-              disabled={!agentId || createEndpoint.isPending}
+              disabled={
+                !agentId ||
+                (!endpoint && !selectedCompanyId) ||
+                createEndpoint.isPending
+              }
               onClick={handleContinueFromAgent}
             >
               {createEndpoint.isPending && (
@@ -486,7 +544,7 @@ export function TelegramSetup() {
               autoComplete="off"
               spellCheck={false}
               placeholder={
-                repairing || credentialsSaved
+                credentialsSaved
                   ? "Saved — leave blank to keep"
                   : "123456789:ABCdef..."
               }
@@ -517,7 +575,7 @@ export function TelegramSetup() {
                 setupAction.isPending ||
                 webhookSupport === "unsupported" ||
                 Boolean(tokenValidation.error) ||
-                (!repairing && !credentialsSaved && !tokenValidation.valid)
+                (!credentialsSaved && !tokenValidation.valid)
               }
               onClick={() => {
                 if (canContinueWithSavedCredentials) {
@@ -581,9 +639,9 @@ export function TelegramSetup() {
           endpointId={endpoint.id}
           botUsername={endpoint.botUsername}
           testStartedAt={endpoint.setup?.testStartedAt}
+          allowSkipForReconnect={allowIdentitySkip}
           onLinkedChange={setIdentityReady}
           onConnected={() => {
-            setIdentityReady(true);
             setViewedStep(4);
           }}
           onSaveExit={() => navigate("/apps")}
@@ -657,17 +715,27 @@ export function TelegramSetup() {
             </li>
           </ol>
 
-          {testStatusQuery.data?.messageReceivedAt ? (
+          {setupAlreadyComplete || testStatusQuery.data?.messageReceivedAt ? (
             <div
               role="status"
               className="flex items-center gap-2 rounded-lg border border-(--status-task-done)/30 bg-(--status-task-done)/10 p-3 text-sm"
             >
               <CheckCircle2 className="size-4 shrink-0 text-(--status-task-done)" />
               <span>
-                Message received from your Telegram account. Your connection is
-                working.
+                {setupAlreadyComplete
+                  ? "This Telegram connection is active and ready to use."
+                  : "Message received from your Telegram account. Your connection is working."}
               </span>
             </div>
+          ) : !identityReady ? (
+            <p
+              role="status"
+              className="rounded-lg border border-border bg-muted/40 p-3 text-sm text-muted-foreground"
+            >
+              Live message detection is skipped because your personal Telegram
+              account is not linked. You can finish setup now, or go back to
+              link your Telegram account to test a message here.
+            </p>
           ) : (
             <p
               role="status"

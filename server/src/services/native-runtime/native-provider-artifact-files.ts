@@ -4,6 +4,7 @@ import { lstat, open, readdir } from "node:fs/promises";
 import { join, posix } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { digestFileOffThread } from "../../storage/file-crypto-pool.js";
 import type { StorageService } from "../../storage/types.js";
 import {
   canonicalProviderPackJson,
@@ -166,29 +167,31 @@ export function descriptorIdentity(
   if (bytes > MAX_NATIVE_PROVIDER_ARTIFACT_BYTES) fail("size_limit");
 }
 
+const MAX_FILE_DIGEST_BYTES = MAX_NATIVE_PROVIDER_ARTIFACT_BYTES + 1024 * 1024;
+
 export async function fileDigest(path: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   const stat = await lstat(path);
   if (!stat.isFile() || stat.isSymbolicLink()) fail("file_unsafe");
-  const hash = createHash("sha256");
-  let byteSize = 0;
   const handle = await open(
     path,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
   );
   try {
-    for await (const bytes of handle.createReadStream({
+    const handleStat = await handle.stat();
+    if (!handleStat.isFile()) fail("file_unsafe");
+    if (handleStat.size > MAX_FILE_DIGEST_BYTES) fail("size_limit");
+    // Pass `end: MAX_FILE_DIGEST_BYTES` (inclusive, 0-indexed) so the worker reads
+    // at most MAX_FILE_DIGEST_BYTES + 1 bytes if the file grows concurrently.
+    const { hex, bytes: byteSize } = await digestFileOffThread(
+      { fd: handle.fd, algorithm: "sha256", end: MAX_FILE_DIGEST_BYTES },
       signal,
-      autoClose: false,
-    })) {
-      byteSize += bytes.length;
-      if (byteSize > MAX_NATIVE_PROVIDER_ARTIFACT_BYTES + 1024 * 1024)
-        fail("size_limit");
-      hash.update(bytes);
-    }
+    );
+    if (byteSize > MAX_FILE_DIGEST_BYTES) fail("size_limit");
+    return { sha256: `sha256:${hex}`, byteSize };
   } finally {
     await handle.close();
   }
-  return { sha256: `sha256:${hash.digest("hex")}`, byteSize };
 }
 
 export async function readDescriptor(path: string): Promise<Descriptor> {

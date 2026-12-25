@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cloudAppUrl, cloudPortfolioManageUrl, cloudStackCreateUrl, cloudStackInviteUrl, cloudStackEntryUrl, tenantSignInReturnPath } from "./cloudLinks";
+import { cloudAppUrl, cloudPortfolioManageUrl, cloudStackCreateUrl, cloudStackEntryUrl, tenantSignInReturnPath } from "./cloudLinks";
 
 describe("cloudLinks", () => {
   it.each(["https://my.paperclip.app", "https://my-staging.paperclip.app", "http://cloud.localhost:3200"])(
@@ -17,6 +17,27 @@ describe("cloudLinks", () => {
     },
   );
 
+  it.each(["/.//evil.test", "/a/..//evil.test", "/%2e%2e//evil.test", "/./\\evil.test"])(
+    "rejects targets whose normalized path would leave the tenant: %j", (path) => {
+      const result = tenantSignInReturnPath(path);
+      expect(result).toBe("/");
+      expect(new URL(result, "https://tenant.example.test").origin).toBe("https://tenant.example.test");
+    },
+  );
+
+  it.each([
+    ["/a/./b", "/a/b"],
+    ["/a/../b?x=1#y", "/b?x=1#y"],
+    ["/TEST/issues/TEST-1", "/TEST/issues/TEST-1"],
+  ])("keeps normalized in-tenant targets: %j", (path, expected) => {
+    expect(tenantSignInReturnPath(path)).toBe(expected);
+  });
+
+  it("never sends a normalized off-tenant target to Cloud", () => {
+    const url = new URL(cloudStackEntryUrl("https://cloud.example.test", "team", "/.//evil.test")!);
+    expect(url.searchParams.get("returnTo")).toBe("/");
+  });
+
   it("requires complete Cloud metadata", () => {
     expect(cloudStackEntryUrl(null, "team", "/")).toBeNull();
     expect(cloudStackEntryUrl("https://my.paperclip.app", null, "/")).toBeNull();
@@ -30,15 +51,6 @@ describe("cloudLinks", () => {
       "https://app.paperclip.app/orgs?manage=1",
     );
     expect(cloudPortfolioManageUrl(null)).toBeNull();
-  });
-
-  it("opens Cloud People settings on the configured origin with an escaped stack slug", () => {
-    expect(cloudStackInviteUrl("https://cloud.example.test/control-plane", "team/with?query")).toBe(
-      "https://cloud.example.test/workspaces/team%2Fwith%3Fquery/settings?section=people",
-    );
-    expect(cloudStackInviteUrl(null, "team")).toBeNull();
-    expect(cloudStackInviteUrl("https://cloud.example.test", " ")).toBeNull();
-    expect(cloudStackInviteUrl("javascript:alert(1)", "team")).toBeNull();
   });
 
   it("returns null without a usable base", () => {

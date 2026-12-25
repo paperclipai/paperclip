@@ -106,12 +106,13 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
       endpoint.id,
       principal.id,
       1_800,
+      null,
     );
     const linkToken = new URL(linkIntent.confirmationUrl).searchParams.get(
       "token",
     );
     if (!linkToken) throw new Error("Telegram identity token was absent");
-    await service.confirmIdentityLink(linkToken, linkedUserId);
+    await service.confirmIdentityLink(linkToken, linkedUserId, null);
 
     const interaction = await issueThreadInteractionService(db).create(
       {
@@ -1394,6 +1395,7 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
       { provider: "telegram", assignedAgentId: fixture.replacementAgentId },
       "owner-user",
     );
+    await telegram.service.update(telegramEndpoint.id, { allowUnlinkedPeople: true }, "owner-user");
     await telegram.service.configure(
       telegramEndpoint.id,
       {
@@ -1578,6 +1580,7 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
           endpoint.id,
           principal.id,
           1800,
+          null,
         );
         expect(intent.confirmationUrl).toMatch(
           new RegExp(
@@ -1608,6 +1611,7 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
       { provider: "telegram", assignedAgentId: fixture.assignedAgentId },
       "owner-user",
     );
+    await service.update(endpoint.id, { allowUnlinkedPeople: true }, "owner-user");
     await service.configure(
       endpoint.id,
       {
@@ -1734,6 +1738,7 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
       { provider: "telegram", assignedAgentId: fixture.assignedAgentId },
       "owner-user",
     );
+    await service.update(endpoint.id, { allowUnlinkedPeople: true }, "owner-user");
     await service.configure(
       endpoint.id,
       {
@@ -3923,12 +3928,13 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
       endpoint.id,
       principal.id,
       1_800,
+      null,
     );
     const identityToken = new URL(intent.confirmationUrl).searchParams.get(
       "token",
     );
     if (!identityToken) throw new Error("Telegram identity token was absent");
-    await service.confirmIdentityLink(identityToken, linkedUserId);
+    await service.confirmIdentityLink(identityToken, linkedUserId, null);
 
     async function publishQuestion(title: string) {
       const interaction = await issueThreadInteractionService(db).create(

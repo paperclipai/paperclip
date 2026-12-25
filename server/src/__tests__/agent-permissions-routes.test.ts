@@ -193,6 +193,10 @@ function registerModuleMocks() {
     secretService: () => mockSecretService,
   }));
 
+  vi.doMock("../services/agent-secret-bindings.js", () => ({
+    assertAgentAuthorizedSecretRefs: vi.fn(async () => undefined),
+  }));
+
   vi.doMock("../services/environments.js", () => ({
     environmentService: () => mockEnvironmentService,
   }));
@@ -216,6 +220,11 @@ function registerModuleMocks() {
 
   vi.doMock("../services/instance-settings.js", () => ({
     instanceSettingsService: () => mockInstanceSettingsService,
+  }));
+
+  vi.doMock("../routes/agent-person-authz.js", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../routes/agent-person-authz.js")>()),
+    isStandardTrustRequest: vi.fn(async () => true),
   }));
 
   vi.doMock("../services/index.js", () => ({
@@ -698,6 +707,92 @@ describe("agent permission routes", () => {
         runtimeConfig: {},
       }),
     ]);
+  });
+
+  it("checks board agent:read once per company instead of once per agent row", async () => {
+    const secondAgentId = "33333333-3333-4333-8333-333333333333";
+    const thirdAgentId = "44444444-4444-4444-8444-444444444444";
+    mockAgentService.list.mockResolvedValue([
+      { ...baseAgent, id: agentId, name: "Alpha" },
+      { ...baseAgent, id: secondAgentId, name: "Beta" },
+      { ...baseAgent, id: thirdAgentId, name: "Gamma" },
+    ]);
+    mockAccessService.decide.mockResolvedValue({
+      allowed: true,
+      reason: "allow_company_member",
+      explanation: "Allowed by company membership.",
+    });
+
+    const app = await createApp({
+      type: "board",
+      userId: "member-user",
+      source: "cloud_tenant",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+    });
+
+    const res = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/companies/${companyId}/agents`));
+
+    expect(res.status).toBe(200);
+    expect(res.body).toHaveLength(3);
+    const readCalls = mockAccessService.decide.mock.calls.filter(
+      ([arg]) => (arg as { action?: string })?.action === "agent:read",
+    );
+    expect(readCalls).toHaveLength(1);
+    expect(readCalls[0]?.[0]).toMatchObject({
+      action: "agent:read",
+      resource: { type: "company", companyId },
+    });
+
+    mockAccessService.decide.mockClear();
+    mockAccessService.decide.mockResolvedValue({
+      allowed: false,
+      reason: "deny_missing_membership",
+      explanation: "Denied.",
+    });
+    const deniedRes = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/companies/${companyId}/agents`));
+    expect(deniedRes.status).toBe(200);
+    expect(deniedRes.body).toEqual([]);
+  });
+
+  it("preserves per-agent read filtering and config restriction for agent actors", async () => {
+    const peerAgentId = "33333333-3333-4333-8333-333333333333";
+    mockAgentService.list.mockResolvedValue([
+      { ...baseAgent, id: agentId, adapterConfig: { model: "secret-model" }, runtimeConfig: { heartbeat: { enabled: true } } },
+      { ...baseAgent, id: peerAgentId, adapterConfig: { model: "peer-model" }, runtimeConfig: { heartbeat: { enabled: true } } },
+    ]);
+    mockAccessService.decide.mockImplementation(async (input: { action?: string; resource?: { agentId?: string } }) => {
+      if (input.action === "agent:read") {
+        return {
+          allowed: input.resource?.agentId === agentId,
+          reason: input.resource?.agentId === agentId ? "allow_self" : "deny_boundary",
+          explanation: "Filtered by agent boundary.",
+        };
+      }
+      return {
+        allowed: false,
+        reason: "deny_missing_grant",
+        explanation: "No config read grant.",
+      };
+    });
+
+    const app = await createApp({
+      type: "agent",
+      agentId,
+      companyId,
+      source: "agent_key",
+      runId: null,
+    });
+
+    const res = await requestApp(app, (baseUrl) => request(baseUrl).get(`/api/companies/${companyId}/agents`));
+
+    expect(res.status).toBe(200);
+    expect(res.body).toHaveLength(1);
+    expect(res.body[0]).toMatchObject({
+      id: agentId,
+      adapterConfig: {},
+      runtimeConfig: {},
+    });
   });
 
   it.each([{ spentMonthlyCents: 0 }, { name: "Renamed", spentMonthlyCents: 0 }])(

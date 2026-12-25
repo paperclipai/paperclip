@@ -1,5 +1,7 @@
 import { createTelegramMaintenance } from "./maintenance.js";
-import { TELEGRAM_ALLOWED_UPDATES } from "./polling.js";
+import { TELEGRAM_ALLOWED_UPDATES, TELEGRAM_POLLING_OFFSET_KEY } from "./polling.js";
+import { createPaperclipChatSdkState } from "../../chat-sdk-state.js";
+import { createChatSdkStatePersistence } from "../sdk-state.js";
 import type { EndpointRow, InternalSetupState, RuntimeContext } from "../runtime-types.js";
 
 import { type CredentialMutationLeaseGuard } from "../../chat-credential-mutation-lease.js";
@@ -39,13 +41,17 @@ export function isLocalLoopbackOrigin(baseUrl: string | null): boolean {
 export function resolveTelegramTransportMode(
   webhookPublicBaseUrl: string | null,
   isSupportedWebhookBaseUrl: (baseUrl: string | null) => boolean,
+  hasExplicitWebhookPublicBaseUrl = true,
 ): "webhook" | "long_polling" | "unsupported_webhook_url" {
   if (!webhookPublicBaseUrl || isLocalLoopbackOrigin(webhookPublicBaseUrl)) {
     return "long_polling";
   }
-  return isSupportedWebhookBaseUrl(webhookPublicBaseUrl)
-    ? "webhook"
-    : "unsupported_webhook_url";
+  if (isSupportedWebhookBaseUrl(webhookPublicBaseUrl)) {
+    return "webhook";
+  }
+  return hasExplicitWebhookPublicBaseUrl
+    ? "unsupported_webhook_url"
+    : "long_polling";
 }
 
 type TelegramSetupOptions = {
@@ -215,7 +221,51 @@ export function createTelegramSetup(db: Db, options: TelegramSetupOptions) {
     }
   }
 
-  return { registerTelegramWebhook, configureTelegramPolling };
+  async function dropTelegramPendingUpdatesOnResume(
+    endpoint: EndpointRow,
+    credentials: Record<string, string>,
+    credentialLease: CredentialMutationLeaseGuard,
+  ) {
+    if (
+      endpoint.provider !== "telegram" ||
+      endpoint.setup.telegramTransport !== "long_polling" ||
+      !credentials.botToken
+    ) {
+      return;
+    }
+    await credentialLease.assertOwned();
+    const response = await fetchImpl(
+      `https://api.telegram.org/bot${encodeURIComponent(credentials.botToken)}/deleteWebhook`,
+      {
+        method: "POST",
+        signal: AbortSignal.timeout(PROVIDER_CREDENTIAL_CHECK_TIMEOUT_MS),
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ drop_pending_updates: true }),
+      },
+    );
+    const result = (await response.json().catch(() => ({}))) as {
+      ok?: boolean;
+      description?: string;
+    };
+    if (!response.ok || !result.ok) {
+      throw unprocessable(
+        `Telegram could not drop pending updates before resuming: ${result.description ?? response.status}`,
+      );
+    }
+    const state = createPaperclipChatSdkState({
+      companyId: endpoint.companyId,
+      endpointId: endpoint.id,
+      persistence: createChatSdkStatePersistence(db),
+    });
+    await state.connect();
+    await state.delete(TELEGRAM_POLLING_OFFSET_KEY).catch(() => undefined);
+  }
+
+  return {
+    registerTelegramWebhook,
+    configureTelegramPolling,
+    dropTelegramPendingUpdatesOnResume,
+  };
 }
 
 const TELEGRAM_WEBHOOK_PORTS = new Set(["", "80", "88", "443", "8443"]);

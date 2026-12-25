@@ -20,7 +20,7 @@ env:
   PAPERCLIP_VITEST_RETRY: ${{ vars.CI_VITEST_RETRY }}
 
 concurrency:
-  group: pr-${{ github.event.pull_request.number }}
+  group: ${{ github.event_name == 'merge_group' && format('merge-group-{0}', github.ref) || (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number)) || format('{0}-{1}', github.event_name, github.ref) }}
   cancel-in-progress: true
 
 jobs:
@@ -102,7 +102,7 @@ jobs:
       - name: Upload validated selection and audit
         id: upload_selection
         if: steps.select.outputs.selected == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: vitest-selection-${{ github.run_attempt }}
           path: |
@@ -149,6 +149,10 @@ jobs:
       - name: Initialize CI profile
         continue-on-error: true
         if: env.PAPERCLIP_CI_PROFILE == 'true'
+        env:
+          HONEYCOMB_TEAM: ${{ vars.HONEYCOMB_TEAM || 'paperclip' }}
+          HONEYCOMB_ENVIRONMENT: ${{ vars.HONEYCOMB_ENVIRONMENT || 'test' }}
+          HONEYCOMB_CI_DATASET: ${{ vars.HONEYCOMB_CI_DATASET || 'paperclip-ci' }}
         run: node scripts/ci-profile/initialize.mjs
 
       - name: Select compatible Node test command
@@ -166,6 +170,7 @@ jobs:
       # pull request cannot rewrite the check that judges it.
       - name: Block untrusted lockfile edits
         id: lockfile_writer
+        if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -210,6 +215,54 @@ jobs:
           node-version-file: .nvmrc
           package-manager-cache: false
 
+      - name: Recheck refresh package ages
+        if: steps.lockfile_writer.outputs.writer == 'refresh-bot'
+        timeout-minutes: 3
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          trusted_base="$BASE_SHA"
+          if [ "$(git rev-parse --verify --quiet "$GITHUB_SHA^2")" = "$HEAD_SHA" ]; then
+            trusted_base="$(git rev-parse "$GITHUB_SHA^1")"
+          fi
+          age_dir="$RUNNER_TEMP/refresh-release-age"
+          mkdir -p "$age_dir"
+          git show "$trusted_base:.github/scripts/check-lockfile-release-age.mjs" > "$age_dir/check-lockfile-release-age.mjs"
+          pairs=()
+          for lock in pnpm-lock.yaml scripts/typecheck-sandbox-providers/pnpm-lock.yaml packages/plugins/sandbox-providers/daytona/pnpm-lock.yaml; do
+            mkdir -p "$age_dir/base/$(dirname "$lock")" "$age_dir/head/$(dirname "$lock")"
+            if git cat-file -e "$trusted_base:$lock" 2>/dev/null; then
+              git show "$trusted_base:$lock" > "$age_dir/base/$lock"
+            else
+              : > "$age_dir/base/$lock"
+            fi
+            git show "$HEAD_SHA:$lock" > "$age_dir/head/$lock"
+            pairs+=(--base "$age_dir/base/$lock" --head "$age_dir/head/$lock")
+          done
+          : > "$age_dir/output"
+          GITHUB_OUTPUT="$age_dir/output" node "$age_dir/check-lockfile-release-age.mjs" "${pairs[@]}" --min-age-days 3 --require-eligible
+          grep -qx 'eligible=true' "$age_dir/output"
+
+      - name: Verify refresh reporting-lock proof
+        if: steps.lockfile_writer.outputs.writer == 'refresh-bot'
+        timeout-minutes: 1
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          trusted_base="$BASE_SHA"
+          if [ "$(git rev-parse --verify --quiet "$GITHUB_SHA^2")" = "$HEAD_SHA" ]; then
+            trusted_base="$(git rev-parse "$GITHUB_SHA^1")"
+          fi
+          checker="$RUNNER_TEMP/check-refresh-report-proof.mjs"
+          git show "$trusted_base:.github/scripts/check-refresh-report-proof.mjs" > "$checker"
+          sdk_checker="$RUNNER_TEMP/refresh-sdk-public-inputs.mjs"
+          git show "$trusted_base:tests/runner-e2e/source-sdk-public-inputs.mjs" > "$sdk_checker"
+          : > "$RUNNER_TEMP/refresh-report-proof-output"
+          GITHUB_OUTPUT="$RUNNER_TEMP/refresh-report-proof-output" node "$checker" --base "$trusted_base" --head "$HEAD_SHA" --sdk-checker "$sdk_checker"
+          grep -qx 'verified=true' "$RUNNER_TEMP/refresh-report-proof-output"
+
       - name: Check preinstalled pnpm
         id: pnpm_preinstalled
         run: |
@@ -233,11 +286,30 @@ jobs:
           version: 9.15.4
           run_install: false
 
+      - name: Verify merge-queue candidate freshness and master source anchor
+        if: github.event_name == 'merge_group'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CI_PLAN: ${{ needs.gate.outputs.plan }}
+        run: |
+          # Execute only protected master admission scripts so a queued candidate
+          # cannot rewrite merge-queue-health.mjs or cloud-source-verification.mjs.
+          trusted_dir="$RUNNER_TEMP/trusted-master-admission"
+          rm -rf "$trusted_dir"
+          mkdir -p "$trusted_dir"
+          git archive origin/master scripts .github/scripts | tar -x -C "$trusted_dir"
+          node "$trusted_dir/scripts/ci/merge-queue-health.mjs" --verify-master-anchor
+
       - name: Validate migration ordering against target branch
-        run: >-
-          node .github/scripts/check-pr-migration-order.mjs
-          "${{ github.event.pull_request.base.sha }}"
-          "${{ github.event.pull_request.head.sha }}"
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        run: |
+          base_sha="${{ needs.gate.outputs.plan != '' && fromJSON(needs.gate.outputs.plan).diff.base || github.event.pull_request.base.sha }}"
+          if [[ "${{ github.event_name }}" == 'merge_group' ]]; then
+            base_sha="$(git rev-parse origin/master)"
+          fi
+          node .github/scripts/check-pr-migration-order.mjs \
+            "$base_sha" \
+            "${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}"
 
       - name: Validate Dockerfile deps stage
         run: |
@@ -280,7 +352,7 @@ jobs:
       - name: Check CI test budget policy
         run: |
           if [[ -f ./scripts/check-test-budget.mjs ]]; then
-            base_sha="${{ github.event.pull_request.base.sha }}"
+            base_sha="${{ needs.gate.outputs.plan != '' && fromJSON(needs.gate.outputs.plan).diff.base || (github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha) }}"
             if [[ -n "$base_sha" ]]; then
               node ./scripts/check-test-budget.mjs --base "$base_sha"
             else
@@ -317,9 +389,13 @@ jobs:
         run: node ./scripts/release-package-map.mjs check
 
       - name: Verify release package bootstrap for changed manifests
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          BOOTSTRAP_BASE_SHA: ${{ needs.gate.outputs.plan != '' && fromJSON(needs.gate.outputs.plan).diff.base || (github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha) }}
+          BOOTSTRAP_HEAD_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
         run: |
-          mapfile -t changed_paths < <(git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}")
-          PAPERCLIP_RELEASE_BOOTSTRAP_BASE_SHA="${{ github.event.pull_request.base.sha }}" \
+          mapfile -t changed_paths < <(git diff --name-only "${BOOTSTRAP_BASE_SHA}...${BOOTSTRAP_HEAD_SHA}")
+          PAPERCLIP_RELEASE_BOOTSTRAP_BASE_SHA="${BOOTSTRAP_BASE_SHA}" \
             node ./scripts/check-release-package-bootstrap.mjs "${changed_paths[@]}"
 
       # Each lane resolves a stale lockfile inline; this early check still
@@ -330,7 +406,7 @@ jobs:
       - name: Upload CI profile timings
         continue-on-error: true
         if: always() && env.PAPERCLIP_CI_PROFILE == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ci-profile-${{ github.run_attempt }}-${{ github.job }}-${{ strategy.job-index || 0 }}
           path: .ci-profile/*.ndjson
@@ -347,7 +423,7 @@ jobs:
 
     env:
       CI_PLAN: ${{ needs.gate.outputs.plan }}
-      PAPERCLIP_CI_BASE_SHA: ${{ needs.gate.outputs.plan != '' && fromJSON(needs.gate.outputs.plan).diff.base || github.event.pull_request.base.sha }}
+      PAPERCLIP_CI_BASE_SHA: ${{ needs.gate.outputs.plan != '' && fromJSON(needs.gate.outputs.plan).diff.base || (github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha) }}
       PAPERCLIP_CI_FULL: ${{ (contains(github.event.pull_request.labels.*.name, 'full-ci') || vars.CI_INCREMENTAL_MODE == 'full') && '1' || '' }}
       PAPERCLIP_CI_PROFILE: ${{ needs.gate.outputs.profile_ci }}
       PAPERCLIP_CI_PROFILE_JOB: Typecheck + Release Registry
@@ -358,6 +434,12 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
+
+      - name: Ensure merge-group base commit is available for diff guards
+        if: github.event_name == 'merge_group' && env.PAPERCLIP_CI_BASE_SHA != ''
+        run: |
+          git cat-file -e "${PAPERCLIP_CI_BASE_SHA}^{commit}" 2>/dev/null || \
+            git fetch --quiet --no-tags --filter=blob:none --depth=1 origin "${PAPERCLIP_CI_BASE_SHA}"
 
       - name: Initialize CI profile
         continue-on-error: true
@@ -489,7 +571,7 @@ jobs:
           rustup toolchain list
 
       - name: Restore Runner Rust dependencies (read only)
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ${{ steps.runner_rust_workspace.outputs.path }} -> target
           shared-key: release-runner-v2-${{ hashFiles('packages/paperclip-runner/runner/Cargo.toml', '.cargo/config', '.cargo/config.toml', 'packages/.cargo/config', 'packages/.cargo/config.toml', 'packages/paperclip-runner/.cargo/config', 'packages/paperclip-runner/.cargo/config.toml', 'packages/paperclip-runner/runner/.cargo/config', 'packages/paperclip-runner/runner/.cargo/config.toml') }}
@@ -561,7 +643,7 @@ jobs:
           path: |
             server/node_modules/.cache/paperclip-typecheck
             ui/node_modules/.cache/paperclip-ui.tsbuildinfo
-          key: typecheck-incremental-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.nvmrc', 'pnpm-lock.yaml', 'tsconfig.base.json', 'server/tsconfig.json', 'server/src/__tests__/tsconfig.json', 'server/scripts/typecheck-layers.mjs', 'ui/tsconfig.json') }}-${{ github.event.pull_request.base.sha }}
+          key: typecheck-incremental-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.nvmrc', 'pnpm-lock.yaml', 'tsconfig.base.json', 'server/tsconfig.json', 'server/src/__tests__/tsconfig.json', 'server/scripts/typecheck-layers.mjs', 'ui/tsconfig.json') }}-${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
           restore-keys: |
             typecheck-incremental-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.nvmrc', 'pnpm-lock.yaml', 'tsconfig.base.json', 'server/tsconfig.json', 'server/src/__tests__/tsconfig.json', 'server/scripts/typecheck-layers.mjs', 'ui/tsconfig.json') }}-
 
@@ -584,7 +666,7 @@ jobs:
       - name: Upload CI profile timings
         continue-on-error: true
         if: always() && env.PAPERCLIP_CI_PROFILE == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ci-profile-${{ github.run_attempt }}-${{ github.job }}-${{ strategy.job-index || 0 }}
           path: .ci-profile/*.ndjson
@@ -605,6 +687,7 @@ jobs:
 
     env:
       PAPERCLIP_CI_FULL: ${{ (contains(github.event.pull_request.labels.*.name, 'full-ci') || vars.CI_INCREMENTAL_MODE == 'full') && '1' || '' }}
+      PAPERCLIP_CI_CHANGED_FILES_JSON: ${{ needs.gate.outputs.plan != '' && toJSON(fromJSON(needs.gate.outputs.plan).changed) || '' }}
       PAPERCLIP_CI_TEST_SELECTION: ${{ matrix.selection && '.ci-test-selection/manifest.json' || '' }}
       PAPERCLIP_CI_SELECTION_HASH: ${{ matrix.selection && fromJSON(needs.test_selection.outputs.plan).testSelection.hash || '' }}
       PAPERCLIP_CI_PROFILE: ${{ needs.gate.outputs.profile_ci }}
@@ -621,7 +704,7 @@ jobs:
 
       - name: Download selected test files
         if: matrix.selection
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           artifact-ids: ${{ fromJSON(needs.test_selection.outputs.plan).testSelection.artifactId }}
           path: .ci-test-selection
@@ -716,7 +799,7 @@ jobs:
       - name: Upload CI profile timings
         continue-on-error: true
         if: always() && env.PAPERCLIP_CI_PROFILE == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ci-profile-${{ github.run_attempt }}-${{ github.job }}-${{ strategy.job-index || 0 }}
           path: .ci-profile/*.ndjson
@@ -776,7 +859,7 @@ jobs:
       - name: Upload CI profile timings
         continue-on-error: true
         if: always() && env.PAPERCLIP_CI_PROFILE == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ci-profile-${{ github.run_attempt }}-${{ github.job }}-${{ strategy.job-index || 0 }}
           path: .ci-profile/*.ndjson
@@ -855,7 +938,7 @@ jobs:
       - name: Upload CI profile timings
         continue-on-error: true
         if: always() && env.PAPERCLIP_CI_PROFILE == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ci-profile-${{ github.run_attempt }}-${{ github.job }}-${{ strategy.job-index || 0 }}
           path: .ci-profile/*.ndjson
@@ -941,7 +1024,7 @@ jobs:
       - name: Upload CI profile timings
         continue-on-error: true
         if: always() && env.PAPERCLIP_CI_PROFILE == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ci-profile-${{ github.run_attempt }}-${{ github.job }}-${{ strategy.job-index || 0 }}
           path: .ci-profile/*.ndjson
@@ -968,6 +1051,7 @@ jobs:
           assert.equal(results.gate.result, 'success', 'CI routing must succeed');
           assert.equal(results.policy.result, 'success', 'Policy must succeed');
           assert.ok(['true', 'false'].includes(process.env.FULL_CI), 'Valid scope required');
+          if (process.env.GITHUB_EVENT_NAME === 'merge_group') assert.equal(process.env.FULL_CI, 'true', 'Merge-group runs require full_ci=true scope');
           const plan = process.env.CI_PLAN ? JSON.parse(process.env.CI_PLAN) : null;
           if (plan) assert.equal(plan.version, 1, 'Supported task plan required');
           if (plan?.testSelection) assert.equal(results.test_selection.result, 'success', 'Published selection must succeed');
@@ -991,6 +1075,7 @@ jobs:
 
     env:
       PAPERCLIP_CI_FULL: ${{ (contains(github.event.pull_request.labels.*.name, 'full-ci') || vars.CI_INCREMENTAL_MODE == 'full') && '1' || '' }}
+      PAPERCLIP_CI_CHANGED_FILES_JSON: ${{ needs.gate.outputs.plan != '' && toJSON(fromJSON(needs.gate.outputs.plan).changed) || '' }}
       PAPERCLIP_CI_PROFILE: ${{ needs.gate.outputs.profile_ci }}
       PAPERCLIP_CI_PROFILE_JOB: Verify Paperclip Runner (${{ matrix.lane_label }})
 
@@ -1133,7 +1218,7 @@ jobs:
           rustup toolchain list
 
       - name: Restore Runner Rust dependencies (read only)
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ${{ steps.runner_rust_workspace.outputs.path }} -> target
           shared-key: release-runner-v2-${{ hashFiles('packages/paperclip-runner/runner/Cargo.toml', '.cargo/config', '.cargo/config.toml', 'packages/.cargo/config', 'packages/.cargo/config.toml', 'packages/paperclip-runner/.cargo/config', 'packages/paperclip-runner/.cargo/config.toml', 'packages/paperclip-runner/runner/.cargo/config', 'packages/paperclip-runner/runner/.cargo/config.toml') }}
@@ -1227,7 +1312,7 @@ jobs:
       - name: Upload CI profile timings
         continue-on-error: true
         if: always() && env.PAPERCLIP_CI_PROFILE == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ci-profile-${{ github.run_attempt }}-${{ github.job }}-${{ strategy.job-index || 0 }}
           path: .ci-profile/*.ndjson
@@ -1383,7 +1468,7 @@ jobs:
           rustup toolchain list
 
       - name: Restore Runner Rust dependencies (read only)
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ${{ steps.runner_rust_workspace.outputs.path }} -> target
           shared-key: release-runner-v2-${{ hashFiles('packages/paperclip-runner/runner/Cargo.toml', '.cargo/config', '.cargo/config.toml', 'packages/.cargo/config', 'packages/.cargo/config.toml', 'packages/paperclip-runner/.cargo/config', 'packages/paperclip-runner/.cargo/config.toml', 'packages/paperclip-runner/runner/.cargo/config', 'packages/paperclip-runner/runner/.cargo/config.toml') }}
@@ -1460,7 +1545,7 @@ jobs:
       - name: Upload CI profile timings
         continue-on-error: true
         if: always() && env.PAPERCLIP_CI_PROFILE == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ci-profile-${{ github.run_attempt }}-${{ github.job }}-${{ strategy.job-index || 0 }}
           path: .ci-profile/*.ndjson
@@ -1481,6 +1566,7 @@ jobs:
 
     env:
       PAPERCLIP_CI_FULL: ${{ (contains(github.event.pull_request.labels.*.name, 'full-ci') || vars.CI_INCREMENTAL_MODE == 'full') && '1' || '' }}
+      PAPERCLIP_CI_CHANGED_FILES_JSON: ${{ needs.gate.outputs.plan != '' && toJSON(fromJSON(needs.gate.outputs.plan).changed) || '' }}
       PAPERCLIP_CI_TEST_SELECTION: ${{ matrix.selection && '.ci-test-selection/manifest.json' || '' }}
       PAPERCLIP_CI_SELECTION_HASH: ${{ matrix.selection && fromJSON(needs.test_selection.outputs.plan).testSelection.hash || '' }}
       PAPERCLIP_CI_PROFILE: ${{ needs.gate.outputs.profile_ci }}
@@ -1494,7 +1580,7 @@ jobs:
 
       - name: Download selected test files
         if: matrix.selection
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           artifact-ids: ${{ fromJSON(needs.test_selection.outputs.plan).testSelection.artifactId }}
           path: .ci-test-selection
@@ -1583,7 +1669,7 @@ jobs:
       - name: Upload CI profile timings
         continue-on-error: true
         if: always() && env.PAPERCLIP_CI_PROFILE == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ci-profile-${{ github.run_attempt }}-${{ github.job }}-${{ strategy.job-index || 0 }}
           path: .ci-profile/*.ndjson
@@ -1738,7 +1824,7 @@ jobs:
           rustup toolchain list
 
       - name: Restore Runner Rust dependencies (read only)
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ${{ steps.runner_rust_workspace.outputs.path }} -> target
           shared-key: release-runner-v2-${{ hashFiles('packages/paperclip-runner/runner/Cargo.toml', '.cargo/config', '.cargo/config.toml', 'packages/.cargo/config', 'packages/.cargo/config.toml', 'packages/paperclip-runner/.cargo/config', 'packages/paperclip-runner/.cargo/config.toml', 'packages/paperclip-runner/runner/.cargo/config', 'packages/paperclip-runner/runner/.cargo/config.toml') }}
@@ -1814,7 +1900,7 @@ jobs:
       - name: Upload CI profile timings
         continue-on-error: true
         if: always() && env.PAPERCLIP_CI_PROFILE == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ci-profile-${{ github.run_attempt }}-${{ github.job }}-${{ strategy.job-index || 0 }}
           path: .ci-profile/*.ndjson
@@ -1960,7 +2046,7 @@ jobs:
           pnpm run test:e2e $specs
 
       - name: Upload Playwright report
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: playwright-report-${{ matrix.shard_index }}
@@ -1972,7 +2058,7 @@ jobs:
       - name: Upload CI profile timings
         continue-on-error: true
         if: always() && env.PAPERCLIP_CI_PROFILE == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ci-profile-${{ github.run_attempt }}-${{ github.job }}-${{ strategy.job-index || 0 }}
           path: .ci-profile/*.ndjson
@@ -1999,6 +2085,7 @@ jobs:
           assert.equal(results.gate.result, 'success', 'CI routing must succeed');
           assert.equal(results.policy.result, 'success', 'Policy must succeed');
           assert.ok(['true', 'false'].includes(process.env.FULL_CI), 'Valid scope required');
+          if (process.env.GITHUB_EVENT_NAME === 'merge_group') assert.equal(process.env.FULL_CI, 'true', 'Merge-group runs require full_ci=true scope');
           const plan = process.env.CI_PLAN ? JSON.parse(process.env.CI_PLAN) : null;
           if (plan) assert.equal(plan.version, 1, 'Supported task plan required');
           for (const job of ["e2e_shards"]) {

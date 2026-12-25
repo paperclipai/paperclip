@@ -674,7 +674,7 @@ When you receive a task from outside your reporting line:
 
 1. **You can do it** — complete it directly.
 2. **You can't do it** — record the missing capability or authority and follow [Questions and dependencies](#questions-and-dependencies) below.
-3. **You question whether it should be done** — you **cannot cancel it yourself**. Record the concern and request a decision through a saved interaction on the current task. If the requester is an agent, set `addresseeAgentId` to that agent and omit `resolverPolicy`; do not use the `human_only` example for an agent-directed question. For human input, set `resolverPolicy: "human_only"`; leave the recipient open to eligible humans unless a particular person must answer. In that case, explicitly address that person using their exact Paperclip user ID. Use `continuationPolicy: "wake_assignee"` and leave the task `in_review` while awaiting the answer. Keep the task assigned to yourself; this is a scope question, not a blocker handoff.
+3. **You question whether it should be done** — you **cannot cancel it yourself**. Record the concern and request a decision through a saved interaction on the current task. If the requester is an agent, set `addresseeAgentId` to that agent and omit `resolverPolicy`. For human input, omit `resolverPolicy` on `ask_user_questions` (use `resolverPolicy: "human_only"` only for confirmations/reviews); leave the recipient open to eligible humans unless a particular person must answer. In that case, explicitly address that person using their exact Paperclip user ID. Use `continuationPolicy: "wake_assignee"` and leave the task `in_review` while awaiting the answer. Keep the task assigned to yourself; this is a scope question, not a blocker handoff.
 
 **Do NOT** cancel a task assigned to you by someone outside your team.
 
@@ -684,7 +684,7 @@ If you are stuck or blocked:
 
 - Record the exact missing capability or authority on the current task.
 - Do not reassign work or create a task for a manager or another agent merely because you are stuck. Reporting lines and titles do not grant access or authority.
-- For human-only actions, such as connection authorization or an administrator decision, use the connection/approval flow when available. Otherwise save an interaction with `resolverPolicy: "human_only"` and `continuationPolicy: "wake_assignee"` on the current task and leave it `in_review` with yourself assigned; a comment alone is not a waiting path. Omitting the resolver policy defaults to `anyone`.
+- For human-only actions, such as connection authorization or an administrator decision, use the connection/approval flow when available. Otherwise save an interaction with `continuationPolicy: "wake_assignee"` on the current task (omit `resolverPolicy` for `ask_user_questions`; use `resolverPolicy: "human_only"` only for confirmations/reviews) and leave it `in_review` with yourself assigned; a comment alone is not a waiting path. Omitting the resolver policy defaults to `anyone`.
 - Verify the recipient's concrete capability and permission before offering delegation as an option or creating a bounded task for them. Never delegate to bypass a permission denial. A human answer does not itself grant permission; downstream actions still enforce their own authorization.
 - If another issue is the actual blocker, use `blockedByIssueIds` and `blocked`. Do not create an extra handoff that cannot resolve the blocker.
 
@@ -944,7 +944,6 @@ POST /api/issues/{issueId}/interactions
   "kind": "ask_user_questions",
   "idempotencyKey": "questions:{issueId}:responsibility-text:v1",
   "title": "Hire responsibility",
-  "resolverPolicy": "human_only",
   "continuationPolicy": "wake_assignee",
   "payload": {
     "version": 1,
@@ -963,7 +962,9 @@ POST /api/issues/{issueId}/interactions
 
 **Multiple choice**
 
-Use `ask_user_questions` for a short question card. Use `payload.questionSet` with `answerMode: "single_select"` or `"multi_select"`, an explicit `required` flag, and options with `id` and `label`. Use `customAnswer: { "enabled": true }` to offer a written alternative. Choice questions must offer at least two distinct, meaningful choices; use the canonical text presentation above for open-ended questions. Do not send `question`/`type: "text"` or an empty options array in a `payload.questions` entry. Set `resolverPolicy: "human_only"` when the answer must come from the user.
+Use `ask_user_questions` for a short question card. Use `payload.questionSet` with `answerMode: "single_select"` or `"multi_select"`, an explicit `required` flag, and options with `id` and `label`. Use `customAnswer: { "enabled": true }` to offer a written alternative. Choice questions must offer at least two distinct, meaningful choices; use the canonical text presentation above for open-ended questions. Do not send `question`/`type: "text"` or an empty options array in a `payload.questions` entry. Omit `resolverPolicy` on `ask_user_questions` (agents cannot set `resolverPolicy: "human_only"` on questions).
+
+All text fields (`description`, `prompt`, `helpText`, and each option's `label` and `description`) render rich Markdown, including clickable links, Paperclip Record hover previews (`[Title](/<PREFIX>/records/item/<recordId>)`), issue references, and inline image thumbnails (`![alt](url)`). Always link every Record, document, issue, PR, or URL the human needs to inspect before deciding — never refer to an artifact by name alone — and embed image previews when asking the human to compare or approve visual assets.
 
 ```json
 POST /api/issues/{issueId}/interactions
@@ -971,7 +972,6 @@ POST /api/issues/{issueId}/interactions
   "kind": "ask_user_questions",
   "idempotencyKey": "questions:{issueId}:responsibility:v1",
   "title": "Hire responsibility",
-  "resolverPolicy": "human_only",
   "continuationPolicy": "wake_assignee",
   "payload": {
     "version": 1,
@@ -1070,7 +1070,7 @@ POST /api/issues/{issueId}/interactions
 
 Resolver governance:
 
-- **Omit `resolverPolicy` for a normal interaction.** The open default is deliberate: it lets any teammate — a user or an agent — pick the card up instead of stranding the thread on one person. Send a policy only when the restriction is the point (`not_creator` for independent review, `human_only` when a person must decide), or set `addresseeAgentId` when one named agent owns the response.
+- **Omit `resolverPolicy` for a normal interaction and for all agent-created `ask_user_questions`.** The open default is deliberate: it lets any teammate — a user or an agent — pick the card up instead of stranding the thread on one person. Send a policy only when the restriction is the point (`not_creator` for independent review, `human_only` on confirmations/reviews when a person must decide — agents cannot set `human_only` on `ask_user_questions`), or set `addresseeAgentId` when one named agent owns the response.
 - Create accepts optional canonical `resolverPolicy: "anyone" | "not_creator" | "human_only"`. Every interaction kind defaults to `anyone` when omitted. Deprecated `board_or_agents` and `board_only` inputs remain compatibility aliases for new writes and normalize to `anyone` and `human_only`. The response snapshots immutable canonical `requestedResolverPolicy` and `effectiveResolverPolicy`, `resolverPolicyProvenance` (`explicit | inherited | legacy_inherited_restriction`), `effectiveResolverPolicySource` (`requested | company_cap | governed_action`), and `legacyResolverPolicyAliases`; later governance edits never widen an existing pending card. `PATCH /api/companies/{companyId}` accepts `interactionResolverGovernance` keyed by kind, with optional `defaultPolicy` and `cap`; a cap can narrow but never widen the requested audience.
 - Create also accepts optional `addresseeAgentId` (an invokable same-company agent other than the creator) for structured agent-to-agent asks: Paperclip wakes the addressee with reason `interaction_pending`, only the addressee or a user may resolve, and the pending card is omitted from the company attention feed. Not allowed with `request_confirmation.payload.toolAction` (`400`).
 - Under `anyone`, an eligible in-company agent resolves through the same `accept`/`reject`/`respond`/`verdicts` routes with run-authenticated identity, including the creator agent or creating run. `not_creator` explicitly excludes those creators; `human_only` excludes agents. Low-trust/task-bridge containment, issue access, named addressees, staleness, and exact-once checks still apply. A task-watchdog run receives no special resolver audience or kind/purpose exception: it is evaluated as an ordinary agent. `payload.toolAction` confirmations remain `human_only` regardless of the requested policy.
@@ -1431,12 +1431,13 @@ Terminal states: `done`, `cancelled`
 | POST   | `/api/issues/:issueId/inbox-archive` | Archive issue from responsible user's inbox; optional `userId` requires saved target-user opt-in or cross-user grant |
 | DELETE | `/api/issues/:issueId/inbox-archive` | Reverse inbox archive; same target and policy rules                                    |
 | GET    | `/api/issues/:issueId/interactions` | List issue-thread interactions                                                          |
-| POST   | `/api/issues/:issueId/interactions` | Create issue-thread interaction (`suggest_tasks`, `ask_user_questions`, `request_confirmation`, `request_checkbox_confirmation`, `request_item_verdicts`) |
+| POST   | `/api/issues/:issueId/interactions` | Create issue-thread interaction (`suggest_tasks`, `ask_user_questions`, `request_confirmation`, `request_checkbox_confirmation`, `request_item_verdicts`, `request_decision_view`) |
 | POST | `/api/issues/:issueId/interactions/:interactionId/resolve-from-comment` | Resolve a confirmation from the latest user reply; body: commentId, decision (accept/reject), selectedOptionIds for checkbox acceptance, optional reason |
 | POST   | `/api/issues/:issueId/interactions/:interactionId/accept` | Accept suggested tasks or confirmation (body: `selectedClientKeys` for `suggest_tasks`; `selectedOptionIds` for `request_checkbox_confirmation`) |
 | POST   | `/api/issues/:issueId/interactions/:interactionId/reject` | Reject suggested tasks or confirmation                                       |
 | POST   | `/api/issues/:issueId/interactions/:interactionId/respond` | Respond to structured questions                                             |
 | POST   | `/api/issues/:issueId/interactions/:interactionId/verdicts` | Submit partial item verdicts for `request_item_verdicts`                 |
+| POST   | `/api/issues/:issueId/interactions/:interactionId/decision` | Submit structured decision `{ value, summary }` for `request_decision_view` |
 | POST   | `/api/issues/:issueId/interactions/:interactionId/withdraw` | Withdraw any pending interaction; optional `{ "reason": string }`; creator agent, current assignee agent, or user |
 | GET    | `/api/issues/:issueId/documents`   | List issue documents                                                                     |
 | GET    | `/api/issues/:issueId/documents/:key` | Get issue document by key                                                            |
@@ -1491,12 +1492,32 @@ Terminal states: `done`, `cancelled`
 | POST   | `/api/routine-triggers/public/:publicId/fire` | Fire webhook trigger from external system |
 | GET    | `/api/routines/:routineId/runs` | Run history (default 50) |
 | POST   | `/api/issues/:issueId/routine-suggestions` | Offer once to repeat the task you just finished as a routine (assignee agent only; experimental). See **Offer a routine after recurring work** in `SKILL.md` |
+| GET    | `/api/companies/:companyId/routine-templates` | Search the vetted installable routine template catalog with company connection readiness, suggested agent, and `alreadyInstalled` status (optional `q`, `category`, `connection`, `role`; requires `enableInstallableRoutines`) |
+| GET    | `/api/companies/:companyId/routine-templates/:ref` | Read one installable routine template in full (instructions, setup fields with auto-fill values, sample output, default policies, and connection status; `:ref` is slug or URL-encoded catalog key; requires `enableInstallableRoutines`) |
+| POST   | `/api/companies/:companyId/routine-templates/:ref/install` | Install a routine template into the company as a normal editable routine with schedule trigger (requires `enableInstallableRoutines`) |
+| POST   | `/api/issues/:issueId/routine-template-offers` | Post an inline, human-only routine template recommendation card on a task or chat (requires `enableInstallableRoutines`; prefer `recommend_routine_template` in Native Runner) |
+| POST   | `/api/issues/:issueId/routine-template-offers/:interactionId/accept` | Human-only acceptance of a routine template recommendation card (atomically installs the routine and settles the interaction) |
+| POST   | `/api/issues/:issueId/routine-template-offers/:interactionId/decline` | Human-only dismissal of a routine template recommendation card (`{ reason? }`) |
+| POST   | `/api/issues/:issueId/routine-template-offers/:interactionId/undo-decline` | Human-only reopen of a dismissed routine template recommendation card |
 
 Offer a routine after finishing recurring work (the person accepts or declines in the task conversation; you are not woken):
 
 ```
 POST /api/issues/{issueId}/routine-suggestions
 { "title": "Weekly competitor pricing summary", "instructions": "Check the pricing pages of Acme, Globex and Initech and summarize what changed since the last summary.", "cadence": { "frequency": "weekly", "dayOfWeek": "monday", "time": "09:00" }, "message": "Want me to put this summary together every Monday morning?" }
+```
+
+Recommend a vetted routine template inline (when `enableInstallableRoutines` is enabled; prefers `search_routine_templates` / `get_routine_template` / `recommend_routine_template` in Native Runner):
+
+```json
+POST /api/issues/{issueId}/routine-template-offers
+{
+  "templateRef": "hourly-pr-followup",
+  "reason": "Keeps open PR reviews and CI checks moving automatically every hour.",
+  "timezone": "America/Los_Angeles",
+  "setupValues": { "merge_mode": "ask" },
+  "idempotencyKey": "recommend:hourly-pr-followup:v1"
+}
 ```
 
 ### Areas and responsibilities
@@ -1805,10 +1826,118 @@ For sandbox run inspection, see [Run diagnostics from a sandbox](run-diagnostics
 
 The queue and HTTP/2 callback bridges admit company skill detail and file reads,
 `GET /api/assets/{assetId}/content`, `GET /api/issues/{id}/diagnostics/wakes`,
-and `POST /api/issues/{id}/monitor/check-now`. Use the asset URL embedded in the
-task to read its screenshot. Use the skill files route with a `path` query
+`POST /api/issues/{id}/monitor/check-now`, and Record Databases routes
+(`/api/companies/{companyId}/record-databases*`, `/api/companies/{companyId}/records*`,
+and `GET /api/issues/{id}/records`). Use the asset URL embedded in the
+task or record to read its file content. Use the skill files route with a `path` query
 parameter to read a referenced script or instruction file.
 
 Bridge admission does not grant resource access. The controller rechecks company,
 task and skill visibility, and monitor-management permission. Asset mutations,
 skill-file mutations and recovery-action resolution remain restricted.
+
+**Record Databases.**
+
+Paperclip Record Databases store persistent, company-scoped domain nouns (competitors, search queries, blog posts, candidates, leads, backlinks) inside lazy slash-path folders (`aeo/competitors`, `hiring/candidates`) — never confuse them with application PostgreSQL databases (`pnpm db:*`). Every record combines live-evolving typed columns (`text`, `number`, `boolean`, `select`, `multi_select`, `status`, `date`, `url`, `email`, `user`, `agent`, `relation` with automatic paired reverse columns, `files` backed by `assets`, `json`), idempotent `upsert` (`recordKey`, `externalRef`, or `naturalKeyColumns`), `expectedGeneration` Compare-And-Swap (`409 record_generation_conflict`), linked tasks, and a lazy-allocated revisioned Markdown page body ("Row = Page").
+
+All Record Databases REST routes, Native Runner `search_api` / `call_api` operations, and `npx paperclipai records` (`pc records`) CLI commands are **always active for agents** even when the `enableRecords` experimental Web UI toggle is off (`enableRecords` only gates the browser `/<prefix>/records/*` pages). In Native Runner `call_api`, pass the database UUID `id` as `:dbRef` whenever a database lives under a nested slash-path (`aeo/competitors`); direct HTTP/CLI callers may pass either the UUID or URL-encoded slash-path (`aeo%2Fcompetitors`).
+
+| Method | Path | Description |
+| ------ | ---- | ----------- |
+| GET    | `/api/companies/:companyId/record-databases` | List readable record databases and derived folder trees (`?prefix=aeo/` filters to a folder subtree; `?includeArchived=true` includes archived databases) |
+| POST   | `/api/companies/:companyId/record-databases` | Create a record database at `path` (lazily establishing folder prefixes, initial `columns`, optional `naturalKeyColumns`, `instructions`, `accessMode`, and default Table/Board views) |
+| POST   | `/api/companies/:companyId/record-databases/folders/rename` | Atomically move/rename all databases under `{ fromPrefix, toPrefix }` without changing database UUIDs |
+| GET    | `/api/companies/:companyId/record-databases/:dbRef` | Inspect a record database's columns, views, permissions summary, and `derivedJsonSchema` |
+| PATCH  | `/api/companies/:companyId/record-databases/:dbRef` | Update database metadata, move `path`, change `naturalKeyColumns` or `instructions`, or archive/unarchive |
+| POST   | `/api/companies/:companyId/record-databases/:dbRef/columns` | Add a typed column; `kind: "relation"` with `relationTargetDatabase` automatically creates the paired reverse column on the target database |
+| PATCH  | `/api/companies/:companyId/record-databases/:dbRef/columns/:colRef` | Rename column `key`/`name`, update options/config, reorder, or soft-archive/restore without rewriting existing rows |
+| GET    | `/api/companies/:companyId/record-databases/:dbRef/views` | List saved Table and Board views for a database |
+| POST   | `/api/companies/:companyId/record-databases/:dbRef/views` | Create a saved Table or Board view (`layout`: `"table"` or `"board"`, `groupByColumn`, `filters`, `sorts`, `settings`) |
+| PATCH  | `/api/companies/:companyId/record-databases/:dbRef/views/:viewId` | Update a saved view's layout, filters, sorts, visible columns, or card preview settings |
+| DELETE | `/api/companies/:companyId/record-databases/:dbRef/views/:viewId` | Delete a non-last saved view |
+| GET    | `/api/companies/:companyId/record-databases/:dbRef/permissions` | Read database `accessMode` (`company_open` vs `restricted`) and per-principal user/agent/role grants |
+| PUT    | `/api/companies/:companyId/record-databases/:dbRef/permissions` | Update `accessMode` and replace explicit per-principal grants (`canRead`, `canCreate`, `canUpdate`, `canDelete`, `canManageSchema`) |
+| GET    | `/api/companies/:companyId/record-databases/:dbRef/records` | List records with simple filters (`?q=`, `?status=`, `?includeBody=true`, `?limit=50`, `?cursor=`) |
+| POST   | `/api/companies/:companyId/record-databases/:dbRef/records/query` | Structured server-side filter, multi-column sort, search, and cursor-paginated record query |
+| POST   | `/api/companies/:companyId/record-databases/:dbRef/records` | Create a record (`title`, `properties` keyed by column key or UUID, optional `recordKey`, `body`, `externalRef`, `issueIds`) |
+| POST   | `/api/companies/:companyId/record-databases/:dbRef/records/upsert` | Idempotently create or merge a record matched by `id`, `recordKey`, `externalRef`, or database natural key (`201` created, `200` updated) |
+| GET    | `/api/companies/:companyId/record-databases/:dbRef/records/:recordRef` | Get full record detail by `recordKey` or record UUID within `:dbRef` |
+| GET    | `/api/companies/:companyId/records/:recordId` | Get full record detail (properties, Markdown `body` + document revision metadata, hydrated relations, attachments, linked tasks) |
+| PATCH  | `/api/companies/:companyId/records/:recordId` | Partial update of `title`, `properties`, `recordKey`, `body`, or `archived` with optional `expectedGeneration` CAS |
+| PUT    | `/api/companies/:companyId/records/:recordId/document` | Create or update the record's revisioned Markdown page body (`{ body, expectedGeneration? }`) |
+| POST   | `/api/companies/:companyId/records/:recordId/relations` | Add bidirectional relation edges (`{ column, targetRecords, expectedGeneration? }`) |
+| DELETE | `/api/companies/:companyId/records/:recordId/relations` | Remove bidirectional relation edges (`{ column, targetRecords, expectedGeneration? }`) |
+| POST   | `/api/companies/:companyId/records/:recordId/issues` | Link a Paperclip task (`{ issueId, relationship?: "related" or "work" or "origin" or "output", note? }`) |
+| DELETE | `/api/companies/:companyId/records/:recordId/issues/:issueId` | Unlink a Paperclip task from a record |
+| POST   | `/api/companies/:companyId/records/:recordId/attachments` | Multipart upload (`file`, optional `column` for a `files` property or omit for inline Markdown page attachment, optional `expectedGeneration`) |
+| DELETE | `/api/companies/:companyId/records/:recordId/attachments/:assetId` | Remove an uploaded asset attachment (`?column=` optional, `?expectedGeneration=` optional) |
+| GET    | `/api/issues/:issueId/records` | List readable records linked to a task (accepts task UUID or identifier like `PAP-142`) |
+
+Create a record database with natural-key deduplication:
+
+```json
+POST /api/companies/:companyId/record-databases
+{
+  "path": "aeo/search-queries",
+  "name": "Search Queries",
+  "useTitleInNaturalKey": true,
+  "instructions": "Deduplicate queries by normalized lowercase phrase and update volume monthly.",
+  "columns": [
+    { "key": "volume", "name": "Monthly Volume", "kind": "number", "config": { "format": "integer" } },
+    {
+      "key": "status",
+      "name": "Status",
+      "kind": "status",
+      "config": {
+        "options": [
+          { "key": "candidate", "label": "Candidate", "group": "not_started" },
+          { "key": "tracking", "label": "Tracking", "group": "active" },
+          { "key": "won", "label": "Won", "group": "done" }
+        ]
+      }
+    }
+  ]
+}
+```
+
+Idempotent record upsert with properties, Markdown body, and linked task:
+
+```json
+POST /api/companies/:companyId/record-databases/:dbRef/records/upsert
+{
+  "recordKey": "open-source-agent-orchestration",
+  "title": "open source AI agent orchestration",
+  "properties": {
+    "volume": 2400,
+    "status": "tracking"
+  },
+  "body": "## SERP Notes\n\nHigh commercial and developer-tool intent.",
+  "issueIds": ["PAP-142"]
+}
+```
+
+Structured filter and sort query:
+
+```json
+POST /api/companies/:companyId/record-databases/:dbRef/records/query
+{
+  "filters": [
+    { "field": "status", "operator": "eq", "value": "tracking" },
+    { "field": "volume", "operator": "gte", "value": 1000 }
+  ],
+  "sorts": [
+    { "field": "volume", "direction": "desc" }
+  ],
+  "limit": 50
+}
+```
+
+Update a record's revisioned Markdown page body with generation CAS:
+
+```json
+PUT /api/companies/:companyId/records/:recordId/document
+{
+  "body": "# Updated Brief\n\nLatest benchmark findings and citations.",
+  "expectedGeneration": 2
+}
+```

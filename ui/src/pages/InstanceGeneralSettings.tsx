@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { PatchInstanceGeneralSettings, BackupRetentionPolicy } from "@paperclipai/shared";
 import {
+  hidesExperimentalSetting,
   DAILY_RETENTION_PRESETS,
   WEEKLY_RETENTION_PRESETS,
   MONTHLY_RETENTION_PRESETS,
@@ -9,9 +10,10 @@ import {
 } from "@paperclipai/shared";
 import { LogOut, SlidersHorizontal } from "lucide-react";
 import { describeError } from "@/api/errors";
+import { experimentalSettingsQueryOptions } from "@/api/companies-query";
 import { healthApi } from "@/api/health";
 import { instanceSettingsApi } from "@/api/instanceSettings";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { ModeBadge } from "@/components/access/ModeBadge";
 import { Button } from "../components/ui/button";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -19,6 +21,7 @@ import { queryKeys } from "../lib/queryKeys";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { cn } from "../lib/utils";
 import { useSignOut } from "@/hooks/useSignOut";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 
 const FEEDBACK_TERMS_URL = import.meta.env.VITE_FEEDBACK_TERMS_URL?.trim() || "https://paperclip.ing/tos";
 
@@ -46,6 +49,13 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
     queryKey: queryKeys.health,
     queryFn: () => healthApi.get(),
   });
+  const healthView = useQueryView(healthQuery);
+  const isWaitingForSettings =
+    generalQuery.isLoading ||
+    !isQueryViewSettled(generalView.kind) ||
+    healthQuery.isLoading ||
+    !isQueryViewSettled(healthView.kind);
+  usePageContentReady(!isWaitingForSettings);
 
   const updateGeneralMutation = useMutation({
     mutationFn: instanceSettingsApi.updateGeneral,
@@ -63,7 +73,7 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
     },
   });
 
-  if (generalQuery.isLoading || generalView.kind === "reconnecting" || healthQuery.isLoading) {
+  if (isWaitingForSettings) {
     return <div className="text-sm text-muted-foreground">Loading general settings...</div>;
   }
 
@@ -154,6 +164,10 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
           </div>
         </div>
       </section>
+      )}
+
+      {!hidesExperimentalSetting(hiddenSettings, "enableGrokBot") && (
+        <GrokBotSetting />
       )}
 
       {showCensorUsernameInLogs && (
@@ -394,5 +408,57 @@ function StatusBox({ label, value }: { label: string; value: string }) {
       <div className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{label}</div>
       <div className="text-sm font-medium">{value}</div>
     </div>
+  );
+}
+
+function GrokBotSetting() {
+  const client = useQueryClient();
+  const query = useQuery({ ...experimentalSettingsQueryOptions, refetchOnWindowFocus: true });
+  const view = useQueryView(query);
+  usePageContentReady(isQueryViewSettled(view.kind));
+  const update = useMutation({
+    mutationFn: (enabled: boolean) => instanceSettingsApi.updateExperimental({ enableGrokBot: enabled }),
+    onSuccess: async (settings) => {
+      client.setQueryData(queryKeys.instance.experimentalSettings, settings);
+      await Promise.all([
+        client.invalidateQueries({ queryKey: queryKeys.instance.experimentalSettings }),
+        client.invalidateQueries({ queryKey: queryKeys.adapters.all }),
+        client.invalidateQueries({ queryKey: queryKeys.health }),
+      ]);
+    },
+  });
+  if (view.kind === "error") {
+    return (
+      <QueryErrorState
+        size="panel"
+        error={query.error}
+        action="load Grok Bot settings"
+        onRetry={view.retry}
+        retrying={view.isFetching}
+      />
+    );
+  }
+  if (!query.data) return <p className="text-sm text-muted-foreground">Loading Grok Bot settings...</p>;
+  const { enableGrokBot, managedKeys } = query.data;
+  const managed = managedKeys?.enableGrokBot?.managed === true;
+  return (
+    <section className="flex items-start justify-between gap-4">
+      <div className="space-y-1.5">
+        <h2 className="text-sm font-semibold">Grok Bot</h2>
+        <p className="max-w-2xl text-sm text-muted-foreground">
+          Allow organizations on this instance to connect an existing Grok Bot. Requires authenticated public HTTPS.
+          Grok does not report usage or costs. Turning this off stops new assignments and blocks calls from connected
+          Bots.
+        </p>
+        {managed && <p className="text-sm text-muted-foreground">Managed by your hosting operator.</p>}
+        {update.error && <p role="alert" className="text-sm text-destructive">{describeError(update.error).body}</p>}
+      </div>
+      <ToggleSwitch
+        aria-label="Allow Grok Bot agents"
+        checked={enableGrokBot}
+        disabled={managed || update.isPending}
+        onCheckedChange={(checked) => update.mutate(checked)}
+      />
+    </section>
   );
 }

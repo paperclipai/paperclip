@@ -85,7 +85,7 @@
     {
       "path": "schemas/provider-descriptor.schema.json",
       "id": "https://paperclip.dev/schemas/prp/v1/provider-descriptor.schema.json",
-      "sha256": "811e6a345fd21fa18a135dee082a5249db1f37b31a3ae098e7e25a5f9294495b"
+      "sha256": "507f8c87bd19e1b777b002c6dedda5d96b228a22ab86f052ca817d727fd0c14a"
     },
     {
       "path": "schemas/provider-event.schema.json",
@@ -115,7 +115,7 @@
     {
       "path": "schemas/question-set.schema.json",
       "id": "https://paperclip.dev/schemas/prp/v1/question-set.schema.json",
-      "sha256": "81dc76610e40665dbc4a42e4029296dffc597ba0bbee1fe92a130dffc0c07cba"
+      "sha256": "d6010b0b1ae6c556c43d29b69eae9f1162a31358449bacca9999ea3c4851b7b3"
     },
     {
       "path": "schemas/request.schema.json",
@@ -125,7 +125,7 @@
     {
       "path": "schemas/result.schema.json",
       "id": "https://paperclip.dev/schemas/prp/v1/result.schema.json",
-      "sha256": "e8004ce5539e9c6a2d6357369b7ef94bf282868b284b68bead1074b01fa8f776"
+      "sha256": "86d3b3c4d0f79de34a3e2e37beb183ea08d3bc9f70437a9f6f2b98bdf8faf828"
     },
     {
       "path": "schemas/semantic-tool.schema.json",
@@ -190,7 +190,7 @@
     },
     {
       "path": "fixtures/evals/native-execution-seeded.json",
-      "sha256": "683413a8c2a69dda41b1302bd7dd9c06e124c107ec753e281f079165441b2fee",
+      "sha256": "194415a7de3e7e843a681d22c23053f9dc58d6a60af11eb07992c1ce5f979fa8",
       "expectation": "accept",
       "compatibilityCase": "canonical"
     },
@@ -256,7 +256,7 @@
     },
     {
       "path": "fixtures/questions/codex.json",
-      "sha256": "a02a862b008d8327b4665bbde8ae3b73ad1f8dca7891072b0839b0e84b5920fa",
+      "sha256": "cc622f72e53c4c197407a46f98320893b35029330275fb71acd314f96d7fb683",
       "expectation": "accept",
       "compatibilityCase": "codex-structured-input"
     },

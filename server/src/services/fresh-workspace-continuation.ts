@@ -1,3 +1,4 @@
+import { throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
 import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
@@ -89,7 +90,8 @@ export async function readableOwnGitRoot(workspace: typeof executionWorkspaces.$
     if (!root || await realpath(root).catch(() => null) !== real) return false;
     await scan(["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=no"], "retry.retained_workspace_status");
     return true;
-  } catch {
+  } catch (error) {
+    throwIfRepositoryUnavailable(error);
     return false;
   }
 }
@@ -525,6 +527,7 @@ export async function verifyRetryWorkspace(
   readiness: ContinuationReadiness,
   options?: {
     selectCandidate?: (workspace: typeof executionWorkspaces.$inferSelect) => Promise<boolean>;
+    context?: Record<string, unknown> | null;
   },
 ): Promise<ContinuationReadiness> {
   if (readiness.mode !== "fresh_isolated_workspace" ||
@@ -563,12 +566,53 @@ export async function verifyRetryWorkspace(
   if (!retained) return readiness;
   const reuse: ContinuationReadiness = { mode: "reuse_issue_workspace", retryIntentId: readiness.retryIntentId,
     sourceRunId: source.id, workspaceId: retained.id, cwd: retained.cwd };
-  if (!options?.selectCandidate) await recordVerifiedRetryWorkspace(db, run, issueId, reuse);
+  if (!options?.selectCandidate) await recordVerifiedRetryWorkspace(db, run, issueId, reuse, options?.context);
   return reuse;
 }
 
-export async function recordVerifiedRetryWorkspace(db: Db, run: { companyId: string; id: string }, issueId: string,
-  readiness: Extract<ContinuationReadiness, { mode: "reuse_issue_workspace" }>) {
-  await persistActivity(db, { companyId: run.companyId, actorType: "system", actorId: "task-recovery",
-    action: "issue.retry_workspace_reused", entityType: "issue", entityId: issueId, runId: run.id, details: readiness });
+function clearAdmittedFreshReadiness(
+  context: Record<string, unknown> | null | undefined,
+  readiness: Extract<ContinuationReadiness, { mode: "reuse_issue_workspace" }>,
+) {
+  if (!context || typeof context.explicitUserContinuation !== "object" || !context.explicitUserContinuation || Array.isArray(context.explicitUserContinuation)) return;
+  const explicit = context.explicitUserContinuation as Record<string, unknown>;
+  const admitted = freshReadinessSchema.safeParse(explicit.readiness);
+  if (!admitted.success || admitted.data.mode !== "fresh_isolated_workspace"
+    || admitted.data.retryIntentId !== readiness.retryIntentId
+    || admitted.data.sourceRunId !== readiness.sourceRunId) return;
+  const { readiness: _removed, ...rest } = explicit;
+  context.explicitUserContinuation = rest;
+}
+
+export async function recordVerifiedRetryWorkspace(
+  db: Db,
+  run: { companyId: string; id: string },
+  issueId: string,
+  readiness: Extract<ContinuationReadiness, { mode: "reuse_issue_workspace" }>,
+  context?: Record<string, unknown> | null,
+) {
+  await db.transaction(async tx => {
+    await tx.update(agentWakeupRequests).set({
+      payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{taskRetry,strategy}', '"continue"'::jsonb)`,
+    }).where(and(
+      eq(agentWakeupRequests.companyId, run.companyId),
+      eq(agentWakeupRequests.id, readiness.retryIntentId),
+      eq(agentWakeupRequests.reason, "task_retry"),
+      eq(agentWakeupRequests.status, "coalesced"),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+      sql`${agentWakeupRequests.payload}#>>'{taskRetry,strategy}' in ('evaluate', 'fresh_isolated_workspace')`,
+    ));
+    await tx.update(heartbeatRuns).set({
+      contextSnapshot: sql`${heartbeatRuns.contextSnapshot} #- '{explicitUserContinuation,readiness}'`,
+    }).where(and(
+      eq(heartbeatRuns.companyId, run.companyId),
+      eq(heartbeatRuns.id, run.id),
+      sql`${heartbeatRuns.contextSnapshot}#>>'{explicitUserContinuation,readiness,mode}' = 'fresh_isolated_workspace'`,
+      sql`${heartbeatRuns.contextSnapshot}#>>'{explicitUserContinuation,readiness,retryIntentId}' = ${readiness.retryIntentId}`,
+      sql`${heartbeatRuns.contextSnapshot}#>>'{explicitUserContinuation,readiness,sourceRunId}' = ${readiness.sourceRunId}`,
+    ));
+    await persistActivity(tx as unknown as Db, { companyId: run.companyId, actorType: "system", actorId: "task-recovery",
+      action: "issue.retry_workspace_reused", entityType: "issue", entityId: issueId, runId: run.id, details: readiness });
+  });
+  clearAdmittedFreshReadiness(context, readiness);
 }

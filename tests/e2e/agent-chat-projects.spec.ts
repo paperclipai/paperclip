@@ -304,6 +304,38 @@ test("first upload creates the chat without invoking its agent; shared attachmen
   }
 });
 
+test("shows the full failed attachment message in narrow Chat", async ({ page, request }) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  const f = await setup(request);
+  try {
+    await page.route("**/attachments", (route) =>
+      route.request().method() === "POST"
+        ? route.fulfill({
+            status: 422,
+            contentType: "application/json",
+            body: JSON.stringify({ error: "Attachment is larger than the 1 GB limit" }),
+          })
+        : route.continue(),
+    );
+    await page.goto(f.route);
+    await page.locator('input[type="file"]').last().setInputFiles({
+      name: "oversize.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("oversize placeholder"),
+    });
+
+    const error = page.getByTestId("task-chat-composer-attachments")
+      .getByText("Attachment is larger than the 1 GB limit", { exact: true });
+    await expect(error).toBeInViewport({ ratio: 1 });
+    await expect.poll(() => error.evaluate((element) => ({
+      horizontalOverflow: element.scrollWidth - element.clientWidth,
+      verticalOverflow: element.scrollHeight - element.clientHeight,
+    }))).toEqual({ horizontalOverflow: 0, verticalOverflow: 0 });
+  } finally {
+    await f.restore();
+  }
+});
+
 for (const mode of ["Ask", "Plan"])
   test(`${mode} denies project mutations; Plan can draft and revise without execution`, async ({
     page,

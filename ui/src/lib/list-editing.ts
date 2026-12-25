@@ -1,4 +1,10 @@
-import { createRootEditorSubscription$, realmPlugin } from "@mdxeditor/editor";
+import {
+  addExportVisitor$,
+  addImportVisitor$,
+  createRootEditorSubscription$,
+  realmPlugin,
+  type LexicalVisitor,
+} from "@mdxeditor/editor";
 import {
   $copyNode,
   $createParagraphNode,
@@ -15,9 +21,12 @@ import {
   type LexicalNode,
   type RangeSelection,
 } from "lexical";
-import { isTextareaSelectionInList } from "./textarea-list-editing";
+import {
+  isSelectionInsideList,
+  type ComposerSubmitKey,
+} from "./list-selection";
 
-export type ComposerSubmitKey = "enter" | "mod-enter";
+export { isSelectionInsideList, type ComposerSubmitKey };
 
 const MAX_LIST_INDENT_DEPTH = 7;
 
@@ -85,6 +94,20 @@ function getSelectedListItems(selection: RangeSelection): ElementNode[] {
 function getListType(node: ElementNode): string | null {
   const candidate = node as unknown as { getListType?: () => string };
   return typeof candidate.getListType === "function" ? candidate.getListType() : null;
+}
+
+function getListStart(node: ElementNode): number | null {
+  const candidate = node as unknown as { getStart?: () => number };
+  if (typeof candidate.getStart !== "function") return null;
+  const start = candidate.getStart();
+  return typeof start === "number" && Number.isInteger(start) && start >= 0 ? start : null;
+}
+
+function setListStart(node: ElementNode, start: number): void {
+  const candidate = node as unknown as { setStart?: (value: number) => unknown };
+  if (typeof candidate.setStart === "function") {
+    candidate.setStart(start);
+  }
 }
 
 /**
@@ -159,14 +182,15 @@ function liftTopLevelListItemToParagraph(
 
   const prevSiblings = item.getPreviousSiblings();
   const nextSiblings = item.getNextSiblings();
-  item.remove();
 
   if (prevSiblings.length === 0 && nextSiblings.length === 0) {
     listNode.replace(paragraph);
   } else if (prevSiblings.length === 0) {
+    item.remove();
     listNode.insertBefore(paragraph);
     unwrapLeadingNestedLists(listNode);
   } else {
+    item.remove();
     listNode.insertAfter(paragraph);
     if (nextSiblings.length > 0) {
       const trailingList = $copyNode(listNode);
@@ -176,16 +200,18 @@ function liftTopLevelListItemToParagraph(
     }
   }
 
-  if (selection) {
+  const liveSelection = $getSelection();
+  const targetSelection = $isRangeSelection(liveSelection) ? liveSelection : selection;
+  if (targetSelection) {
     if (anchorWasItem) {
-      selection.anchor.set(
+      targetSelection.anchor.set(
         paragraph.getKey(),
         Math.min(anchorOffset, paragraph.getChildrenSize()),
         "element",
       );
     }
     if (focusWasItem) {
-      selection.focus.set(
+      targetSelection.focus.set(
         paragraph.getKey(),
         Math.min(focusOffset, paragraph.getChildrenSize()),
         "element",
@@ -369,56 +395,72 @@ export interface ListEditingPluginParams {
   submitKeyRef: { readonly current: ComposerSubmitKey };
 }
 
+export const orderedListStartExportVisitor: LexicalVisitor = {
+  priority: 1,
+  testLexicalNode: isListNode,
+  visitLexicalNode: ({ lexicalNode, actions }) => {
+    if (!isListNode(lexicalNode)) return;
+    const ordered = getListType(lexicalNode) === "number";
+    const start = ordered ? getListStart(lexicalNode) : null;
+    actions.addAndStepInto("list", {
+      ordered,
+      ...(ordered && start !== null ? { start } : {}),
+      spread: false,
+    });
+  },
+};
+
+type ListMdastImportVisitor = Exclude<(typeof addImportVisitor$)["valType"], readonly unknown[]>;
+
+function getLastPseudoParentChild(parent: unknown): LexicalNode | null {
+  if (!parent || typeof parent !== "object" || !("children" in parent)) {
+    return null;
+  }
+  const { children } = parent as { children?: unknown };
+  if (!Array.isArray(children) || children.length === 0) {
+    return null;
+  }
+  const last = children[children.length - 1];
+  return last && typeof last === "object" ? (last as LexicalNode) : null;
+}
+
+export const orderedListStartImportVisitor: ListMdastImportVisitor = {
+  priority: 1,
+  testNode: "list",
+  visitNode: ({ mdastNode, lexicalParent, actions }) => {
+    actions.nextVisitor();
+    const listMdast = mdastNode as { ordered?: boolean | null; start?: number | null };
+    if (!listMdast.ordered) return;
+    const start = listMdast.start;
+    if (typeof start !== "number" || !Number.isInteger(start) || start < 0 || start === 1) {
+      return;
+    }
+
+    let createdList: LexicalNode | null = null;
+    if (isListItemNode(lexicalParent)) {
+      const nextSibling = lexicalParent.getNextSibling();
+      if (isNestedListWrapper(nextSibling)) {
+        createdList = nextSibling.getFirstChild();
+      }
+    } else if ($isElementNode(lexicalParent)) {
+      createdList = lexicalParent.getLastChild();
+    } else {
+      createdList = getLastPseudoParentChild(lexicalParent);
+    }
+
+    if (isListNode(createdList) && getListType(createdList) === "number") {
+      setListStart(createdList, start);
+    }
+  },
+};
+
 export const listEditingPlugin = realmPlugin<ListEditingPluginParams>({
   init(realm, params) {
     const getSubmitKey = () => params?.submitKeyRef.current ?? "mod-enter";
+    realm.pub(addImportVisitor$, orderedListStartImportVisitor);
+    realm.pub(addExportVisitor$, orderedListStartExportVisitor);
     realm.pub(createRootEditorSubscription$, [
       (editor) => registerListEditingCommands(editor, { getSubmitKey }),
     ]);
   },
 });
-
-function nodeClosestList(node: Node | null): Element | null {
-  if (!node) return null;
-  const element = node instanceof Element ? node : node.parentElement;
-  return element?.closest("li, ul, ol") ?? null;
-}
-
-/**
- * Determine whether the active selection or event target sits inside a rich
- * list item (or a markdown list line in a plain-text fallback textarea).
- * Used by composer wrappers so Shift+Tab dedents lists instead of triggering
- * wrapper-level shortcuts.
- */
-export function isSelectionInsideList(target: EventTarget | null): boolean {
-  if (target instanceof HTMLTextAreaElement) {
-    return isTextareaSelectionInList(
-      target.value,
-      target.selectionStart ?? 0,
-      target.selectionEnd ?? 0,
-    );
-  }
-
-  if (typeof window !== "undefined") {
-    const selection = window.getSelection();
-    if (selection && selection.rangeCount > 0) {
-      if (nodeClosestList(selection.anchorNode) || nodeClosestList(selection.focusNode)) {
-        return true;
-      }
-      if (!selection.isCollapsed) {
-        const range = selection.getRangeAt(0);
-        const ancestor = range.commonAncestorContainer;
-        const container = ancestor instanceof Element ? ancestor : ancestor.parentElement;
-        if (container) {
-          for (const li of container.querySelectorAll("li")) {
-            if (typeof selection.containsNode === "function" && selection.containsNode(li, true)) {
-              return true;
-            }
-          }
-        }
-      }
-    }
-  }
-
-  return target instanceof Node && Boolean(nodeClosestList(target));
-}

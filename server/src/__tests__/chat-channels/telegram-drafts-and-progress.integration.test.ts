@@ -1074,6 +1074,7 @@ describeEmbeddedPostgres("chat channels: telegram drafts and progress", () => {
         },
         "owner-user",
       );
+      await initial.service.update(created.id, { allowUnlinkedPeople: true }, "owner-user");
       await initial.service.configure(
         created.id,
         {

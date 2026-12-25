@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { createUuid } from "@/lib/uuid";
 import { ANALYTICS_MASK_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 import { useCurrentAccountGuard } from "../hooks/useAccountBoundMutation";
@@ -114,6 +115,7 @@ import type {
   IssueThreadInteraction,
   RequestCheckboxConfirmationInteraction,
   RequestConfirmationInteraction,
+  RequestDecisionViewInteraction,
   RequestItemVerdictsInteraction,
   RequestItemVerdictValue,
   SuggestTasksInteraction,
@@ -167,10 +169,10 @@ import {
 import type { TaskChatIssueBrief } from "./task-chat/TaskChatDescriptionBubble";
 import { WorkspaceFileMarkdownBody } from "./WorkspaceFileMarkdownBody";
 import {
-  MarkdownEditor,
+  LazyMarkdownEditor as MarkdownEditor,
   type MentionOption,
   type MarkdownEditorRef,
-} from "./MarkdownEditor";
+} from "./LazyMarkdownEditor";
 import { Identity } from "./Identity";
 import {
   InlineEntitySelector,
@@ -220,7 +222,6 @@ import {
 import type {
   IssueCommentMetadata,
   IssueCommentPresentation,
-  SourceTrustMetadata,
 } from "@paperclipai/shared";
 import {
   describeToolInput,
@@ -280,7 +281,6 @@ import {
   type RecoveryReissueRequest,
   type RecoveryResolveOutcome,
 } from "./IssueRecoveryActionCard";
-import { SourceTrustBadge } from "./SourceTrustBadge";
 import { CommentAttributionChip } from "./CommentAttributionChip";
 import {
   ActorProfileIdentity,
@@ -289,6 +289,12 @@ import {
 } from "./CommentStructuredMeta";
 import { StandaloneSchemaBlockList } from "./SchemaBlockCard";
 import type { SchemaBlock } from "@paperclipai/shared";
+import type {
+  AcceptRoutineTemplateOfferInput,
+  DeclineRoutineTemplateOfferInput,
+  RecommendRoutineTemplateInteraction,
+} from "@paperclipai/shared";
+import type { RoutineTemplateOfferAcceptedSummary } from "./routines/RoutineTemplateOfferCard";
 import { resolveCommentAttribution } from "../lib/comment-attribution";
 import { safeExternalHttpUrl } from "../lib/safe-url";
 
@@ -334,7 +340,7 @@ interface IssueChatMessageContext {
     answers: AskUserQuestionsAnswer[],
   ) => Promise<void> | void;
   onCancelInteraction?: (
-    interaction: AskUserQuestionsInteraction,
+    interaction: AskUserQuestionsInteraction | RequestDecisionViewInteraction,
   ) => Promise<void> | void;
   /** New task-view composer takeover action. The classic thread does not render it. */
   onSkipInteraction?: (
@@ -348,6 +354,21 @@ interface IssueChatMessageContext {
       reason?: string;
     }[],
   ) => Promise<void> | void;
+  onSubmitInteractionDecision?: (
+    interaction: RequestDecisionViewInteraction,
+    decision: { value: unknown; summary: string },
+  ) => Promise<void> | void;
+  onAcceptRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
+    body: AcceptRoutineTemplateOfferInput,
+  ) => Promise<RoutineTemplateOfferAcceptedSummary | void> | void;
+  onDeclineRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
+    body?: DeclineRoutineTemplateOfferInput,
+  ) => Promise<void> | void;
+  onUndoDeclineRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
+  ) => Promise<void> | void;
   onUploadImage?: (file: File) => Promise<string>;
   issueStatus?: string;
   /**
@@ -357,8 +378,6 @@ interface IssueChatMessageContext {
   issueAssigneeAgentId?: string | null;
   successfulRunHandoff?: SuccessfulRunHandoffState | null;
   externalReferences?: MarkdownExternalReferenceMap;
-  /** Linkify `PAP-C7` case chips in comment bodies (experimental Cases flag). */
-  linkCaseReferences?: boolean;
 }
 
 const IssueChatCtx = createContext<IssueChatMessageContext>({
@@ -554,6 +573,7 @@ interface IssueChatComposerProps {
   assigneeAdapterOverrides?: IssueAssigneeAdapterOverrides | null;
   suggestedAssigneeValue?: string;
   mentions?: MentionOption[];
+  currentIssueId?: string | null;
   agentMap?: Map<string, Agent>;
   /** Whether an agent run is currently in flight, so the composer can preview an interrupt. */
   hasActiveRun?: boolean;
@@ -746,7 +766,7 @@ interface IssueChatThreadProps {
     answers: AskUserQuestionsAnswer[],
   ) => Promise<void> | void;
   onCancelInteraction?: (
-    interaction: AskUserQuestionsInteraction,
+    interaction: AskUserQuestionsInteraction | RequestDecisionViewInteraction,
   ) => Promise<void> | void;
   /** New task-view composer takeover action. The classic thread does not render it. */
   onSkipInteraction?: (
@@ -760,6 +780,21 @@ interface IssueChatThreadProps {
       reason?: string;
     }[],
   ) => Promise<void> | void;
+  onSubmitInteractionDecision?: (
+    interaction: RequestDecisionViewInteraction,
+    decision: { value: unknown; summary: string },
+  ) => Promise<void> | void;
+  onAcceptRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
+    body: AcceptRoutineTemplateOfferInput,
+  ) => Promise<RoutineTemplateOfferAcceptedSummary | void> | void;
+  onDeclineRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
+    body?: DeclineRoutineTemplateOfferInput,
+  ) => Promise<void> | void;
+  onUndoDeclineRoutineTemplateOffer?: (
+    interaction: RecommendRoutineTemplateInteraction,
+  ) => Promise<void> | void;
   composerRef?: Ref<IssueChatComposerHandle>;
   /** Optional node rendered inline directly above the sticky composer dock (e.g. the monitor strip). */
   composerAccessory?: ReactNode;
@@ -771,8 +806,6 @@ interface IssueChatThreadProps {
    */
   onRefreshLatestComments?: () => Promise<unknown> | void;
   externalReferences?: MarkdownExternalReferenceMap;
-  /** Linkify `PAP-C7` case chips in comment bodies (experimental Cases flag). */
-  linkCaseReferences?: boolean;
 }
 
 type IssueChatErrorBoundaryProps = {
@@ -881,7 +914,7 @@ function IssueChatFallbackThread({
 }) {
   return (
     <div className={cn(variant === "embedded" ? "space-y-3" : "space-y-4")}>
-      <div className="rounded-xl border border-amber-300/60 bg-amber-50/80 px-4 py-3 text-sm text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/20 dark:text-amber-200">
+      <div className={uiStyle("rounded-xl border border-amber-300/60 bg-amber-50/80 px-4 py-3 text-sm text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/20 dark:text-amber-200", "rounded-xl border border-warning/30 bg-warning-surface px-4 py-3 text-sm text-warning")}>
         <div className="flex items-start gap-2">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
           <div className="space-y-1">
@@ -1063,7 +1096,7 @@ const IssueChatTextPart = memo(function IssueChatTextPart({
   onAccent?: boolean;
   replayContent: "customer" | "work";
 }) {
-  const { onImageClick, externalReferences, linkCaseReferences } =
+  const { onImageClick, externalReferences } =
     useContext(IssueChatCtx);
   if (isSuccessfulRunHandoffComment(text)) {
     return (
@@ -1085,7 +1118,6 @@ const IssueChatTextPart = memo(function IssueChatTextPart({
       softBreaks
       onImageClick={onImageClick}
       externalReferences={externalReferences}
-      linkCaseReferences={linkCaseReferences}
     >
       {text}
     </WorkspaceFileMarkdownBody>
@@ -1107,8 +1139,8 @@ export function SuccessfulRunHandoffCommentCallout({
       className={cn(
         "rounded-md border px-3 py-2.5 text-sm shadow-sm",
         escalated
-          ? "border-red-500/35 bg-red-500/10 text-red-950 dark:text-red-100"
-          : "border-amber-300/70 bg-amber-50/90 text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100",
+          ? uiStyle("border-red-500/35 bg-red-500/10 text-red-950 dark:text-red-100", "border-destructive/30 bg-danger-surface text-destructive")
+          : uiStyle("border-amber-300/70 bg-amber-50/90 text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100", "border-warning/50 bg-warning-surface text-warning"),
       )}
       style={recessed ? { opacity: 0.55 } : undefined}
     >
@@ -1117,8 +1149,8 @@ export function SuccessfulRunHandoffCommentCallout({
           className={cn(
             "mt-1 h-4 w-4 shrink-0",
             escalated
-              ? "text-red-600 dark:text-red-300"
-              : "text-amber-600 dark:text-amber-300",
+              ? uiStyle("text-red-600 dark:text-red-300", "text-destructive")
+              : uiStyle("text-amber-600 dark:text-amber-300", "text-warning"),
           )}
         />
         <MarkdownBody
@@ -1288,7 +1320,7 @@ function IssueChatChainOfThought({
                 <Loader2 className="h-4 w-4 shrink-0 animate-spin text-muted-foreground" />
               ) : (
                 <span className="flex h-4 w-4 shrink-0 items-center justify-center">
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500/70" />
+                  <span className={uiStyle("h-1.5 w-1.5 rounded-full bg-emerald-500/70", "h-1.5 w-1.5 rounded-full bg-success-surface")} />
                 </span>
               )}
               {isActive ? (
@@ -2020,9 +2052,6 @@ function IssueChatUserMessage({
     : null;
   const queued =
     custom.queueState === "queued" || custom.clientStatus === "queued";
-  const sourceTrust = isSourceTrustMetadata(custom.sourceTrust)
-    ? custom.sourceTrust
-    : null;
   const followUpRequested = custom.followUpRequested === true;
   const sentFromIMessage = isIssueCommentMetadata(custom.commentMetadata) &&
     custom.commentMetadata.sourceChannel === "imessage-photon";
@@ -2096,7 +2125,6 @@ function IssueChatUserMessage({
             {resolvedAuthorName}
           </span>
         )}
-        <SourceTrustBadge sourceTrust={sourceTrust} artifactLabel="comment" />
         {followUpRequested ? (
           <Badge
             variant="outline"
@@ -2113,7 +2141,7 @@ function IssueChatUserMessage({
           // the bubble points at it (bottom-right for the right-aligned human).
           isCurrentUser ? "rounded-br-(--rad-4)" : "rounded-bl-(--rad-4)",
           queued
-            ? "bg-amber-50/80 dark:bg-amber-500/10"
+            ? uiStyle("bg-amber-50/80 dark:bg-amber-500/10", "bg-warning-surface")
             : deleted
               ? "bg-muted/50 text-muted-foreground"
               : isCurrentUser
@@ -2128,7 +2156,7 @@ function IssueChatUserMessage({
           <div className="mb-1.5 flex items-center gap-2">
             <Badge
               variant="outline"
-              className="border-amber-400/60 bg-amber-100/70 text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-amber-800 dark:border-amber-400/40 dark:bg-amber-500/20 dark:text-amber-200"
+              className={uiStyle("border-amber-400/60 bg-amber-100/70 text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-amber-800 dark:border-amber-400/40 dark:bg-amber-500/20 dark:text-amber-200", "border-warning/30 bg-warning-surface text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-warning")}
             >
               {queueBadgeLabel}
             </Badge>
@@ -2136,7 +2164,7 @@ function IssueChatUserMessage({
               <Button
                 size="sm"
                 variant="outline"
-                className="h-6 border-red-300 px-2 text-(length:--text-micro) text-red-700 hover:bg-red-50 hover:text-red-800 dark:border-red-500/40 dark:text-red-300 dark:hover:bg-red-500/10"
+                className={uiStyle("h-6 border-red-300 px-2 text-(length:--text-micro) text-red-700 hover:bg-red-50 hover:text-red-800 dark:border-red-500/40 dark:text-red-300 dark:hover:bg-red-500/10", "h-6 border-destructive/30 px-2 text-(length:--text-micro) text-destructive hover:bg-destructive/15 hover:text-foreground")}
                 disabled={isInterruptingQueuedRun}
                 onClick={() => void onInterruptQueued(queueTargetRunId)}
               >
@@ -2147,7 +2175,7 @@ function IssueChatUserMessage({
               <Button
                 size="sm"
                 variant="outline"
-                className="h-6 border-amber-300 px-2 text-(length:--text-micro) text-amber-900 hover:bg-amber-100/80 hover:text-amber-950 dark:border-amber-500/40 dark:text-amber-100 dark:hover:bg-amber-500/10"
+                className={uiStyle("h-6 border-amber-300 px-2 text-(length:--text-micro) text-amber-900 hover:bg-amber-100/80 hover:text-amber-950 dark:border-amber-500/40 dark:text-amber-100 dark:hover:bg-amber-500/10", "h-6 border-warning/30 px-2 text-(length:--text-micro) text-warning hover:bg-warning/15 hover:text-foreground")}
                 onClick={() => onCancelQueued(commentId)}
               >
                 Cancel
@@ -2360,9 +2388,6 @@ function IssueChatAssistantMessage({
   const commentSchemaBlocks = Array.isArray(custom.schemaBlocks)
     ? (custom.schemaBlocks as SchemaBlock[])
     : null;
-  const sourceTrust = isSourceTrustMetadata(custom.sourceTrust)
-    ? custom.sourceTrust
-    : null;
   const attribution = resolveCommentAttribution({
     authorAgentId,
     onBehalfOfUserId:
@@ -2542,8 +2567,8 @@ function IssueChatAssistantMessage({
               disabled={isStoppingRun}
               className={cn(
                 stopRunVariant === "pause"
-                  ? "text-amber-700 focus:text-amber-800 dark:text-amber-300 dark:focus:text-amber-200"
-                  : "text-red-700 focus:text-red-800 dark:text-red-300 dark:focus:text-red-200",
+                  ? uiStyle("text-amber-700 focus:text-amber-800 dark:text-amber-300 dark:focus:text-amber-200", "text-warning focus:text-warning")
+                  : uiStyle("text-red-700 focus:text-red-800 dark:text-red-300 dark:focus:text-red-200", "text-destructive focus:text-destructive"),
               )}
               onSelect={() => {
                 void onStopRun(runId);
@@ -2599,10 +2624,6 @@ function IssueChatAssistantMessage({
                 userName={attribution.userName}
               />
             ) : null}
-            <SourceTrustBadge
-              sourceTrust={sourceTrust}
-              artifactLabel="comment"
-            />
             {followUpRequested ? (
               <Badge
                 variant="outline"
@@ -2670,10 +2691,6 @@ function IssueChatAssistantMessage({
               <span className="text-sm font-medium text-foreground">
                 {authorName}
               </span>
-              <SourceTrustBadge
-                sourceTrust={sourceTrust}
-                artifactLabel="comment"
-              />
               <span className="text-xs text-muted-foreground/60">
                 {chainOfThoughtLabel?.toLowerCase()}
               </span>
@@ -2695,10 +2712,6 @@ function IssueChatAssistantMessage({
               <span className="text-sm font-medium text-foreground">
                 {authorName}
               </span>
-              <SourceTrustBadge
-                sourceTrust={sourceTrust}
-                artifactLabel="comment"
-              />
               {followUpRequested ? (
                 <Badge
                   variant="outline"
@@ -2866,7 +2879,7 @@ function IssueChatFeedbackButtons({
         className={cn(
           "inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors",
           visibleVote === "up"
-            ? "text-green-600 dark:text-green-400"
+            ? uiStyle("text-green-600 dark:text-green-400", "text-success")
             : "text-muted-foreground hover:bg-accent hover:text-foreground",
         )}
         title="Helpful"
@@ -2883,7 +2896,7 @@ function IssueChatFeedbackButtons({
             className={cn(
               "inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors",
               visibleVote === "down"
-                ? "text-amber-600 dark:text-amber-400"
+                ? uiStyle("text-amber-600 dark:text-amber-400", "text-warning")
                 : "text-muted-foreground hover:bg-accent hover:text-foreground",
             )}
             title="Needs work"
@@ -3146,15 +3159,6 @@ function isIssueCommentMetadata(value: unknown): value is IssueCommentMetadata {
   if (!value || typeof value !== "object") return false;
   const v = value as Record<string, unknown>;
   return v.version === 1 && Array.isArray(v.sections);
-}
-
-function isSourceTrustMetadata(value: unknown): value is SourceTrustMetadata {
-  if (!value || typeof value !== "object") return false;
-  const v = value as Record<string, unknown>;
-  return (
-    v.preset === "low_trust_review" &&
-    (v.disposition === "quarantined" || v.disposition === "promoted")
-  );
 }
 
 function issueStatusIsTerminalDisposition(issueStatus: string | undefined) {
@@ -3428,10 +3432,10 @@ function StaleDispositionWarningRow({
 // conveyed by color alone — the adjacent title text names the notice.
 const COMPACT_TONE_DOT: Record<SystemNoticeTone, string> = {
   neutral: "bg-muted-foreground/40",
-  info: "bg-sky-500 dark:bg-sky-400",
-  success: "bg-emerald-500 dark:bg-emerald-400",
-  warning: "bg-amber-500 dark:bg-amber-400",
-  danger: "bg-red-500 dark:bg-red-400",
+  info: uiStyle("bg-sky-500 dark:bg-sky-400", "bg-info"),
+  success: uiStyle("bg-emerald-500 dark:bg-emerald-400", "bg-success"),
+  warning: uiStyle("bg-amber-500 dark:bg-amber-400", "bg-warning"),
+  danger: uiStyle("bg-red-500 dark:bg-red-400", "bg-destructive"),
 };
 
 // A system notice whose presentation opts into `density: "compact"` collapses to
@@ -3760,6 +3764,10 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
     onSubmitInteractionAnswers,
     onCancelInteraction,
     onSubmitInteractionVerdicts,
+    onSubmitInteractionDecision,
+    onAcceptRoutineTemplateOffer,
+    onDeclineRoutineTemplateOffer,
+    onUndoDeclineRoutineTemplateOffer,
     onUploadImage,
     externalReferences,
   } = useContext(IssueChatCtx);
@@ -3828,6 +3836,10 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
             onSubmitInteractionAnswers={onSubmitInteractionAnswers}
             onCancelInteraction={onCancelInteraction}
             onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
+            onSubmitInteractionDecision={onSubmitInteractionDecision}
+            onAcceptRoutineTemplateOffer={onAcceptRoutineTemplateOffer}
+            onDeclineRoutineTemplateOffer={onDeclineRoutineTemplateOffer}
+            onUndoDeclineRoutineTemplateOffer={onUndoDeclineRoutineTemplateOffer}
             onUploadImage={onUploadImage}
             externalReferences={externalReferences}
           />
@@ -4693,6 +4705,7 @@ const IssueChatComposer = forwardRef<
     companyId,
     assigneeAdapterOverrides,
     suggestedAssigneeValue,
+    currentIssueId,
     mentions = [],
     agentMap,
     hasActiveRun = false,
@@ -5469,7 +5482,7 @@ const IssueChatComposer = forwardRef<
 
   if (composerDisabledReason) {
     return (
-      <div className="rounded-md border border-amber-300/70 bg-amber-50/80 px-3 py-2 text-sm text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100">
+      <div className={uiStyle("rounded-md border border-amber-300/70 bg-amber-50/80 px-3 py-2 text-sm text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100", "rounded-md border border-warning/50 bg-warning-surface px-3 py-2 text-sm text-warning")}>
         {composerDisabledReason}
       </div>
     );
@@ -5556,6 +5569,8 @@ const IssueChatComposer = forwardRef<
         onChange={changeBody}
         placeholder="Reply"
         mentions={mentions}
+        taskMentionCompanyId={companyId}
+        currentIssueId={currentIssueId}
         onSubmit={handleSubmit}
         submitKey={submitKey}
         imageUploadHandler={
@@ -5619,7 +5634,7 @@ const IssueChatComposer = forwardRef<
                 {attachment.status === "uploading" ? (
                   <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
                 ) : attachment.status === "attached" ? (
-                  <Check className="h-3.5 w-3.5 shrink-0 text-green-600 dark:text-green-400" />
+                  <Check className={uiStyle("h-3.5 w-3.5 shrink-0 text-green-600 dark:text-green-400", "h-3.5 w-3.5 shrink-0 text-success")} />
                 ) : (
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                 )}
@@ -5920,6 +5935,10 @@ export function IssueChatThread({
   onSubmitInteractionAnswers,
   onCancelInteraction,
   onSubmitInteractionVerdicts,
+  onSubmitInteractionDecision,
+  onAcceptRoutineTemplateOffer,
+  onDeclineRoutineTemplateOffer,
+  onUndoDeclineRoutineTemplateOffer,
   composerRef,
   composerAccessory,
   issueWorkMode,
@@ -5935,7 +5954,6 @@ export function IssueChatThread({
   onRetryFailedRun: _onRetryFailedRun,
   retryFailedRunId: _retryFailedRunId,
   externalReferences,
-  linkCaseReferences = false,
 }: IssueChatThreadProps) {
   const workspaceRetry = useCurrentWorkspaceRetry();
   const location = useLocation();
@@ -6599,6 +6617,18 @@ export function IssueChatThread({
   const stableOnSubmitInteractionVerdicts = useStableEvent(
     onSubmitInteractionVerdicts,
   );
+  const stableOnSubmitInteractionDecision = useStableEvent(
+    onSubmitInteractionDecision,
+  );
+  const stableOnAcceptRoutineTemplateOffer = useStableEvent(
+    onAcceptRoutineTemplateOffer,
+  );
+  const stableOnDeclineRoutineTemplateOffer = useStableEvent(
+    onDeclineRoutineTemplateOffer,
+  );
+  const stableOnUndoDeclineRoutineTemplateOffer = useStableEvent(
+    onUndoDeclineRoutineTemplateOffer,
+  );
   const stableOnUploadImage = useStableEvent(imageUploadHandler);
 
   const chatCtx = useMemo<IssueChatMessageContext>(
@@ -6624,12 +6654,15 @@ export function IssueChatThread({
       onSubmitInteractionAnswers: stableOnSubmitInteractionAnswers,
       onCancelInteraction: stableOnCancelInteraction,
       onSubmitInteractionVerdicts: stableOnSubmitInteractionVerdicts,
+      onSubmitInteractionDecision: stableOnSubmitInteractionDecision,
+      onAcceptRoutineTemplateOffer: stableOnAcceptRoutineTemplateOffer,
+      onDeclineRoutineTemplateOffer: stableOnDeclineRoutineTemplateOffer,
+      onUndoDeclineRoutineTemplateOffer: stableOnUndoDeclineRoutineTemplateOffer,
       onUploadImage: stableOnUploadImage,
       issueStatus,
       issueAssigneeAgentId,
       successfulRunHandoff: successfulRunHandoffWithLiveness,
       externalReferences,
-      linkCaseReferences,
     }),
     [
       feedbackDataSharingPreference,
@@ -6659,7 +6692,6 @@ export function IssueChatThread({
       issueAssigneeAgentId,
       successfulRunHandoffWithLiveness,
       externalReferences,
-      linkCaseReferences,
     ],
   );
 
@@ -6881,6 +6913,7 @@ export function IssueChatThread({
               className="sticky bottom-(--sz-calc-8) z-20 space-y-2 bg-gradient-to-t from-background via-background/95 to-background/0 pt-6"
             >
               <IssueChatComposer
+                currentIssueId={issueId}
                 ref={composerRef}
                 onSend={sendComposerComment}
                 onImageUpload={imageUploadHandler}

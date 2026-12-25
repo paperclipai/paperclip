@@ -13,6 +13,10 @@ export type {
   IssueThreadInteractionBase,
   IssueThreadInteractionContinuationPolicy,
   IssueThreadInteractionStatus,
+  RecommendRoutineTemplateDecision,
+  RecommendRoutineTemplateInteraction,
+  RecommendRoutineTemplatePayload,
+  RecommendRoutineTemplateResult,
   RequestCheckboxConfirmationInteraction,
   RequestCheckboxConfirmationOption,
   RequestCheckboxConfirmationPayload,
@@ -32,6 +36,10 @@ export type {
   RequestItemVerdictsResult,
   RequestItemVerdictsResultItem,
   RequestItemVerdictValue,
+  RequestDecisionViewInteraction,
+  RequestDecisionViewPayload,
+  RequestDecisionViewResult,
+  SubmitIssueThreadInteractionDecision,
   SubmitIssueThreadInteractionVerdicts,
   SuggestedTaskDraft,
   SuggestTasksInteraction,
@@ -113,7 +121,10 @@ export function isIssueThreadInteraction(
       || candidate.kind === "request_confirmation"
       || candidate.kind === "request_checkbox_confirmation"
       || candidate.kind === "request_item_verdicts"
+      || candidate.kind === "request_decision_view"
       || candidate.kind === "connection_intent"
+      || candidate.kind === "suggest_routine"
+      || candidate.kind === "recommend_routine_template"
     );
 }
 
@@ -289,6 +300,20 @@ export function buildIssueThreadInteractionSummary(
     return buildItemVerdictsSummary(interaction);
   }
 
+  if (interaction.kind === "request_decision_view") {
+    if (interaction.status === "answered") {
+      return interaction.result?.summary?.trim() || "Submitted interactive review";
+    }
+    if (interaction.status === "cancelled") return "Cancelled interactive review";
+    if (interaction.status === "expired") {
+      const outcome = interaction.result?.outcome;
+      if (outcome === "superseded_by_comment") return "Interactive review expired after comment";
+      if (outcome === "stale_target") return "Interactive review expired after target changed";
+      return "Interactive review expired";
+    }
+    return interaction.title?.trim() || "Interactive review requested";
+  }
+
   if (interaction.kind === "connection_intent") {
     if (interaction.status === "accepted") return `${interaction.payload.serviceName} connected`;
     if (interaction.status === "rejected") return `${interaction.payload.serviceName} declined`;
@@ -305,6 +330,14 @@ export function buildIssueThreadInteractionSummary(
     if (interaction.status === "rejected") return "Routine offer declined";
     if (interaction.status !== "pending") return "Routine offer closed";
     return `Repeat ${interaction.payload.title}?`;
+  }
+
+  if (interaction.kind === "recommend_routine_template") {
+    const title = interaction.result?.routineTitle ?? interaction.payload.recommendedTitle;
+    if (interaction.status === "accepted") return `Routine installed: ${title}`;
+    if (interaction.status === "rejected") return "Skipped routine recommendation";
+    if (interaction.status !== "pending") return "Routine recommendation closed";
+    return `Recommended routine: ${title}`;
   }
 
   if (interaction.kind === "propose_responsibility_bar") {

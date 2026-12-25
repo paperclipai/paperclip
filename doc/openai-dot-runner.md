@@ -45,6 +45,18 @@ Runner setting in addition to Dot.
 6. Assign a task to the agent. Normal scheduling, checkout, company access,
    budgets and approval rules still determine admission.
 
+If the default computer cannot run Dot, an invitation uses the active managed
+Runner sandbox when one is available. This choice applies to the invited agent.
+
+The setup prompt asks Dot to handle routine text replies to your direct Paperclip
+chat messages in the same chat. This includes checking task status, assignees,
+or comment counts when you ask and Dot already has access. If Dot needs to confirm
+that instruction, it can ask during setup. For an existing connection, give the
+same instruction directly in your Dot conversation. When the pairing operator
+sends a text-only message directly in their Paperclip chat with Dot, the
+assignment's `directChatReply` field verifies the sender and reply destination.
+Approval requirements for tools and governed actions still apply.
+
 Only the operator's one-use pairing code is displayed. OAuth tokens and callback
 signing secrets stay on the server and never enter the Runner descriptor,
 task prompt or saved adapter config. Pairing codes expire after 15 minutes.
@@ -116,7 +128,10 @@ missing discovery document. See [OpenAI's authentication guidance](https://devel
 
 ## Assignment protocol
 
-Events contain mailbox references. Dot drains the inbox after its saved cursor,
+Events contain mailbox references. A successful webhook only records delivery.
+If an assignment still awaits acceptance 45 seconds after delivery, Paperclip
+sends one reminder with a fresh mailbox cursor for the same assignment.
+Dot drains the inbox after its saved cursor,
 reads the assignment, and explicitly accepts it before executing tools. A
 webhook `2xx` does not mean Dot accepted or started the task. Duplicate or
 out-of-order events must not create another assignment.
@@ -368,7 +383,7 @@ server-side authorization.
 | Agent instructions | `read_agent_instructions`, `update_agent_instructions`, `get_agent_instruction_history`, `restore_agent_instructions` |
 | Skills | `create_skill`, `update_skill`, `list_assigned_skills`, `read_assigned_skill` |
 | Projects | `create_project`, `list_projects`, `list_project_repositories` |
-| Apps and control-plane APIs | `connections_search`, `connection_request`, `search_api`, `call_api`, `hire_agent`; assigned gateway tools are discovered from the actual catalog, or via `paperclip_search_assigned_tools` / `paperclip_call_assigned_tool` for large catalogs |
+| Apps and control-plane APIs | `connections_search`, `connection_request`, `search_api`, `call_api`, `hire_agent`; use direct app actions or find additional actions with `paperclip_search_assigned_tools` and pass `name`, `ref` and `arguments` to `paperclip_call_assigned_tool` |
 | Workspace and output | `workspace_list`, `workspace_read`, `workspace_write`, `workspace_run`, `register_deliverable` |
 | Task attachments | `list_task_attachments`, `read_task_attachment` when **Read task attachments** is enabled |
 | Bound chat inputs | `list_chat_attachments`, `reuse_chat_attachment`; `read_chat_attachment` and `read_current_wake_comments` require verified server bindings |
@@ -414,6 +429,10 @@ The [2026-10-08 cloud Runner and invitation decision](plans/2026-10-08-cloud-dot
 
 The entry is **New Agent → Invite an external agent → Dot / Hermes / Other**. Dot receives a copyable setup prompt and live connection checks, with readiness requiring a confirmed event round trip. The same components have Storybook journeys with fixture data. Cloud assignments use the selected managed sandbox Runner; idle MCP traffic does not allocate a sandbox. Hermes continues to use the existing external-agent invitation prompt.
 
+Personal Dot chats with attachment and workspace access disabled use the managed
+sandbox to run the bridge without transferring task files. Paperclip saves the
+sandbox identity so it can verify the same Runner after a controller restart.
+
 ## Agent avatar
 
 After pairing, Dot can call `paperclip_dot_set_avatar` without an active assignment or completed event test. It changes only the Paperclip agent bound to that live connection. It requires the Dot and Assistant connections experimental flags, an active operator membership, and a non-revoked grant and binding.
@@ -422,7 +441,7 @@ Input is `{ "imageBase64": "<raw base64 image bytes>" }`. PNG, JPEG and WebP are
 
 The same capability is available to agents via `PUT /api/companies/:companyId/agents/:agentId/avatar` with the same body and normal agent bearer authentication. An agent can update only itself; board users need the same `agent_config:update` permission as other agent configuration changes. Task bridge and skill test credentials cannot change avatars. Returned `appearance.customAvatarAssetId` and `avatarUrl` propagate through existing agent views. The image is a company-scoped private asset served through authenticated `/api/assets/:assetId/content`, not a public image URL for third-party embeds. Previous assets remain available for configuration history. Company exports retain the preset character and palette and warn that uploaded avatar assets must be uploaded again after import; private asset IDs are never portable. Activity records contain asset metadata, never image bytes.
 
-The setup prompt asks Dot to upload its own current image only if it can obtain it. We have not verified a supported OpenAI avatar-export API. Avatar availability must never block pairing; Dot may call the tool later. This capability does not add workspace access or change Runner assignment execution.
+Dot setup requests a one-time import of the current Dot profile picture after readiness verification. The first successful readiness confirmation also returns the import instructions so Dot can act when it handles the test event in a separate turn. Dot uses the current image it can access through its own profile tools. When the image is unavailable, the connection stays ready with its current Paperclip avatar. Rechecking an established connection leaves avatar import out of the result.
 
 
 ### Invite from the agent picker
@@ -438,6 +457,8 @@ Enable **OpenAI Dot**, then choose **New Agent → Invite an external agent → 
 Reopening setup resumes the operator's unfinished invitation. Pairing codes are not stored in browser persistence. After refreshing or when an open prompt expires, setup automatically prepares a fresh prompt to copy. It first checks current connection state and replaces only the pending capability, without revoking an established connection. A failed renewal offers a retry rather than looping. If another browser window replaces the prompt, the current window asks before replacing it again. Hermes and Other continue to use the ordinary external-agent invitation flow.
 
 Cloud instances require a managed sandbox environment and the current Runner artifact. Dot cannot fall back to a process on the control-plane host or to the legacy session backend. The control plane retains OAuth, signed events, mailbox state, and authorization. One sandbox owns an admitted assignment, including later messages and tool operations; completion and cancellation use the existing managed lease cleanup. Dot-initiated work creates a visible task and follows the same admission path.
+
+Managed task environments can host the external Runner for Dot, Grok Bot, and Muse. The environment driver must advertise the harness, and the admitted task must report the external bridge capability for its installed Runner. Each bridge uses a per-turn sandbox with no workspace mounts or provider credentials. A controller restart must recover the exact task and Runner checkpoint before the broker resumes the assignment.
 
 The first managed version does not expose Paperclip workspace tools, even when the Runner itself has a sandbox directory. Keep `dotWorkspaceAccess` off. Assigned app tools still execute through their existing control-plane gateway and scoped grants. The Runner receives no OpenAI credential.
 

@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   pgTable,
   uuid,
@@ -99,6 +100,12 @@ export const browserUseRuns = pgTable(
     uniqueIndex("browser_use_runs_invocation_uq").on(t.invocationId),
     uniqueIndex("browser_use_runs_provider_uq").on(t.providerRunId),
     index("browser_use_runs_session_idx").on(t.sessionId),
+    index("browser_use_runs_company_budget_unknown_idx")
+      .on(t.companyId, t.sessionId)
+      .where(
+        sql`(coalesce(jsonb_typeof(${t.result}->'paperclipBudgetHold') = 'object', false) AND (${t.result}->'paperclipBudgetHold'->>'state') = 'held') OR (${t.eventsDrained} = 0 AND (${t.providerRunId} IS NOT NULL OR ${t.status} IN ('creating', 'unknown', 'queued', 'dispatching', 'running')))`,
+      )
+      .concurrently(),
   ],
 );
 export const browserUseBrowsers = pgTable(

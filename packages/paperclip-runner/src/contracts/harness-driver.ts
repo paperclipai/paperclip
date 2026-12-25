@@ -497,6 +497,8 @@ export interface PersistedHarnessSession {
   pendingRuntimeRequests?: HarnessRuntimeRequest[];
   goal?: HarnessThreadGoal | null;
   lineage?: HarnessThreadLineageEntry[];
+  /** Owning root turn id per known descendant thread, preserved across recovery. */
+  descendantOwnerTurns?: Record<string, string>;
   lastSourceSequence?: number;
   /** Tagged provider identity used to reject cross-profile recovery. */
   providerIdentity?: PersistedHarnessProviderIdentity;
@@ -621,21 +623,30 @@ function ownDescriptorValue(value: unknown, key: string): unknown {
   }
 }
 
-export function isEnvironmentTaskRunnerRevisionMismatch(error: unknown): boolean {
+export function causeChainMatches(
+  error: unknown,
+  predicate: (entry: unknown) => boolean,
+): boolean {
   for (
     let current = error, depth = 0;
     current && depth < 5;
     current = ownDescriptorValue(current, "cause"), depth += 1
   ) {
-    const data = ownDescriptorValue(current, "data");
-    if (
-      ownDescriptorValue(data, "schema") === "paperclip/environment-task-error-code/v1" &&
-      ownDescriptorValue(data, "errorCode") === "runner_revision_mismatch"
-    ) {
+    if (predicate(current)) {
       return true;
     }
   }
   return false;
+}
+
+export function isEnvironmentTaskRunnerRevisionMismatch(error: unknown): boolean {
+  return causeChainMatches(error, (current) => {
+    const data = ownDescriptorValue(current, "data");
+    return (
+      ownDescriptorValue(data, "schema") === "paperclip/environment-task-error-code/v1" &&
+      ownDescriptorValue(data, "errorCode") === "runner_revision_mismatch"
+    );
+  });
 }
 
 /** Reads the closed class of an authenticated runner command failure, or of a
@@ -665,6 +676,7 @@ export interface CancelledTurnSettlement {
 }
 
 export interface HarnessSession {
+  readonly replaysSettledResult?: true;
   supportsTurnReasoning?(): boolean;
   downloadAttachment?: DownloadRunnerAttachment;
   turnControlCapabilities?(): NativeTurnControlCapabilities | null;
