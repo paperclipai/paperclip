@@ -392,7 +392,13 @@ export function resolveHostExecutionWorkspaceConfig(input: {
       realizationMode === "copy");
   return (input.fresh || input.useIsolatedTaskDirectory || input.replacesUnusedFolder ||
       input.keepsOwnTaskFolder || reusingCopyOrPrimaryWorkspace) && !input.remoteAuthority
-    ? { ...input.mergedConfig, workspaceStrategy: { type: "project_primary" } }
+    ? {
+        ...input.mergedConfig,
+        workspaceStrategy: {
+          ...parseObject(input.mergedConfig.workspaceStrategy),
+          type: "project_primary",
+        },
+      }
     : input.mergedConfig;
 }
 

@@ -995,6 +995,28 @@ describe("assertGitWorktreeBaseWorkspaceReady", () => {
     expect(config.workspaceStrategy).toEqual({ type: "project_primary" });
   });
 
+  it("keeps the configured provision commands when forcing project_primary on a reused workspace", () => {
+    const config = resolveHostExecutionWorkspaceConfig({
+      controllerOnly: false,
+      fresh: false,
+      useIsolatedTaskDirectory: false,
+      remoteAuthority: false,
+      mergedConfig: {
+        workspaceStrategy: {
+          runtimeProvisionCommand: "pnpm install --frozen-lockfile",
+        },
+      },
+      reusableExistingExecutionWorkspace: {
+        strategyType: null,
+        metadata: { workspaceRealization: { mode: "copy", provider: "local" } },
+      },
+    });
+    expect(config.workspaceStrategy).toEqual({
+      runtimeProvisionCommand: "pnpm install --frozen-lockfile",
+      type: "project_primary",
+    });
+  });
+
   it("keeps project_primary for a reused workspace realized as copy", async () => {
     const nonGitCopyCwd = await fs.mkdtemp(path.join(os.tmpdir(), "pc-copy-ws-"));
     try {
