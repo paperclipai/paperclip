@@ -2193,6 +2193,18 @@ const cloudTrialInferenceStatusSchema = z.object({
   spentUsdCents: z.number().int(),
   remainingUsdCents: z.number().int(),
   defaultModel: z.string(),
+  migrationTargetModels: z
+    .array(
+      z.object({
+        provider: z.string(),
+        model: z.string(),
+        adapterType: z.string().optional(),
+        runnerProvider: z.string().optional(),
+        acpxAgent: z.string().optional(),
+        label: z.string().optional(),
+      }),
+    )
+    .optional(),
   canMigrate: z.boolean(),
   trialAgentIds: z.array(z.string().uuid()),
   trialAgents: z.array(

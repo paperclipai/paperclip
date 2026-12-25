@@ -530,6 +530,7 @@ function OnboardingWizardInner({
   const [sourcePicked, setSourcePicked] = useState(Boolean(openedClaudeSessionId));
   const [selectedManagedHarnessKey, setSelectedManagedHarnessKey] = useState<string | null>(null);
   const [desktopNudgeDismissedFor, setDesktopNudgeDismissedFor] = useState<string | null>(null);
+  const [pluginStepBannerActive, setPluginStepBannerActive] = useState<boolean | null>(null);
   const modelSourceContainer = useRef<HTMLDivElement>(null);
   const [setupNameConflict, setSetupNameConflict] = useState<string | null>(null);
   const [gatewayConnection, setGatewayConnection] = useState<{
@@ -1328,12 +1329,22 @@ function OnboardingWizardInner({
     }
   }, [activeManagedHarness, selectedManagedHarnessKey]);
 
+  useEffect(() => {
+    if (step !== 4 || !createdCompanyId) {
+      setPluginStepBannerActive(null);
+    }
+  }, [step, createdCompanyId]);
+
   const desktopOnboardingDestination = cloudInstance && mobileOnboardingViewport
     ? cloudDesktopOnboardingUrl(cloudInstance, window.location.origin)
     : null;
-  const mobileDesktopHandoffAvailable = Boolean(desktopOnboardingDestination
+  const legacyMobileDesktopHandoffAvailable = Boolean(desktopOnboardingDestination
     && createdCompanyId && !sourcePicked && !setupAgentId && !createdAgentId
     && desktopNudgeDismissedFor !== createdCompanyId);
+  const mobileDesktopHandoffAvailable =
+    pluginStepBannerActive !== null
+      ? pluginStepBannerActive
+      : legacyMobileDesktopHandoffAvailable;
   const mobileDesktopHandoffAvailableRef = useRef(mobileDesktopHandoffAvailable);
   mobileDesktopHandoffAvailableRef.current = mobileDesktopHandoffAvailable;
 
@@ -2909,6 +2920,7 @@ function OnboardingWizardInner({
                       if (createdCompanyId) setDesktopNudgeDismissedFor(createdCompanyId);
                       modelSourceContainer.current?.querySelector<HTMLElement>('[role="radio"]')?.focus();
                     }}
+                    onActiveChange={setPluginStepBannerActive}
                   />
                   <div ref={modelSourceContainer}>
                     <ModelSourceTiles
