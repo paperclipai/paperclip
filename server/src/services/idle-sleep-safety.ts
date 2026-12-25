@@ -12,7 +12,12 @@ import { createIdleDeadlineInspectionBudget, readIdleDeadlineOwners, deadlineOwn
 import type { IdleDeadlineOwners, DomainScheduledWake, IdleDeadlineReceipt } from "./idle-deadline-types.js";
 import type { IdlePluginCatalogEntry } from "./plugin-idle-catalog.js";
 import type { ApiWakeAdmission } from "./idle-api-wake-admission.js";
-import { readIdleIncomingWakeProof, incomingWakeWorkQuery, type IdleIncomingWakeProof } from "./idle-incoming-wake.js";
+import {
+  readIdleIncomingWakeProof,
+  incomingWakeWorkQuery,
+  type IdleIncomingWakeProof,
+  type IdleWebhookBrokerIdentities,
+} from "./idle-incoming-wake.js";
 import {
   hasRegisteredWebhookBrokerManager,
   resolveInstanceWebhookBrokerConnector,
@@ -407,7 +412,7 @@ export async function readIdleSleepSafety(
       localBefore = idleWorkSnapshot();
     }
     let mcpBrokerIdentitySnapshot: IdleMcpBrokerIdentitySnapshot | undefined;
-    let webhookBrokerIdentity: WebhookBrokerIdentity | undefined;
+    let webhookBrokerIdentities: IdleWebhookBrokerIdentities | undefined;
     if (options.incomingWake?.incomingWake?.routes.includes("mcp-oauth-http-v1") && owned() && localBefore.active === 0) {
       failureReason = "durable.snapshot";
       mcpBrokerIdentitySnapshot = await prepareIdleMcpBrokerIdentitySnapshot(db, {
@@ -424,28 +429,76 @@ export async function readIdleSleepSafety(
       }
       failureReason = "local.inspection";
     }
-    const needsWebhookBrokerIdentity = Boolean(
-      options.incomingWake?.incomingWake?.routes.some((route) =>
-        route === "slack-broker-events-v1"
-        || route === "photon-broker-events-v1"
-        || route === "github-broker-events-v1",
-      ),
-    );
-    if (needsWebhookBrokerIdentity && owned() && localBefore.active === 0 && hasRegisteredWebhookBrokerManager(db)) {
+    const incomingRoutes = options.incomingWake?.incomingWake?.routes ?? [];
+    const needsSlackBrokerIdentity = incomingRoutes.includes("slack-broker-events-v1");
+    const needsPhotonBrokerIdentity = incomingRoutes.includes("photon-broker-events-v1");
+    const needsGitHubBrokerIdentity = incomingRoutes.includes("github-broker-events-v1");
+    if (
+      (needsSlackBrokerIdentity || needsPhotonBrokerIdentity || needsGitHubBrokerIdentity)
+      && owned()
+      && localBefore.active === 0
+      && hasRegisteredWebhookBrokerManager(db)
+    ) {
       failureReason = "durable.snapshot";
-      const webhookBroker = await resolveInstanceWebhookBrokerConnector(db, {
+      const probeOptions = {
         now: () => new Date(now()),
         timeoutMs: Math.min(5_000, Math.max(100, before.expiresAt!.getTime() - now())),
-      });
-      if (webhookBroker) {
-        webhookBrokerIdentity = (await webhookBroker.ensureIdentity()) ?? undefined;
-        if (!sameQuietHold(before, getDrainStatus(), now())) {
-          diagnostic?.record("inspection.hold", "unknown");
-          diagnostic?.record("durable.snapshot", "not_checked");
-          return report("unknown");
+      };
+      const resolveBrokerIdentity = async (
+        selection: {
+          channel?: "slack-events" | "slack-forms" | "photon-receiver" | "github-app";
+          method?: "runChannelBrokerOperation" | "setWebhookBinding";
+        },
+      ): Promise<WebhookBrokerIdentity | undefined> => {
+        const broker = await resolveInstanceWebhookBrokerConnector(db, {
+          ...probeOptions,
+          ...selection,
+        });
+        return broker ? ((await broker.ensureIdentity()) ?? undefined) : undefined;
+      };
+      const [slackEventsIdentity, slackFormsIdentity, photonIdentity, githubIdentity] = await Promise.all([
+        needsSlackBrokerIdentity
+          ? resolveBrokerIdentity({ channel: "slack-events", method: "runChannelBrokerOperation" })
+          : Promise.resolve(undefined),
+        needsSlackBrokerIdentity
+          ? resolveBrokerIdentity({ channel: "slack-forms", method: "runChannelBrokerOperation" })
+          : Promise.resolve(undefined),
+        needsPhotonBrokerIdentity
+          ? resolveBrokerIdentity({ channel: "photon-receiver", method: "runChannelBrokerOperation" })
+          : Promise.resolve(undefined),
+        needsGitHubBrokerIdentity
+          ? resolveBrokerIdentity({ channel: "github-app" }).then(
+              (identity) => identity ?? resolveBrokerIdentity({ method: "setWebhookBinding" }),
+            )
+          : Promise.resolve(undefined),
+      ]);
+      let slackIdentity: WebhookBrokerIdentity | null | undefined;
+      if (slackEventsIdentity && slackFormsIdentity) {
+        if (
+          slackEventsIdentity.instanceId === slackFormsIdentity.instanceId
+          && slackEventsIdentity.environment === slackFormsIdentity.environment
+        ) {
+          slackIdentity = slackEventsIdentity;
+        } else {
+          // Disagreeing Slack event and form brokers must fail closed rather than fall back to host env.
+          slackIdentity = null;
         }
-        localBefore = idleWorkSnapshot();
+      } else {
+        slackIdentity = slackEventsIdentity ?? slackFormsIdentity;
       }
+      if (slackIdentity !== undefined || photonIdentity || githubIdentity) {
+        webhookBrokerIdentities = {
+          ...(slackIdentity !== undefined ? { slack: slackIdentity } : {}),
+          ...(photonIdentity ? { photon: photonIdentity } : {}),
+          ...(githubIdentity ? { github: githubIdentity } : {}),
+        };
+      }
+      if (!sameQuietHold(before, getDrainStatus(), now())) {
+        diagnostic?.record("inspection.hold", "unknown");
+        diagnostic?.record("durable.snapshot", "not_checked");
+        return report("unknown");
+      }
+      localBefore = idleWorkSnapshot();
       failureReason = "local.inspection";
     }
     const localFirst = await inspectLocalWork(diagnostic?.record);
@@ -493,7 +546,7 @@ export async function readIdleSleepSafety(
           receiverOwner: db,
           inspectionNow: now(),
           mcpBrokerIdentitySnapshot,
-          webhookBrokerIdentity,
+          webhookBrokerIdentities,
         });
       }
       if (deadlines) {

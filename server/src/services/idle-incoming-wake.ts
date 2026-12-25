@@ -57,6 +57,12 @@ function readHostWebhookBrokerIdentity(
   });
 }
 
+export interface IdleWebhookBrokerIdentities {
+  slack?: WebhookBrokerIdentity | null;
+  photon?: WebhookBrokerIdentity | null;
+  github?: WebhookBrokerIdentity | null;
+}
+
 export interface IdleIncomingWakeProof {
   capability: IdleIncomingWakeCapability;
   apiWakeAdmission?: ApiWakeAdmission;
@@ -94,7 +100,7 @@ export async function readIdleIncomingWakeProof(
     now?: () => number;
     inspectionNow?: number;
     mcpBrokerIdentitySnapshot?: IdleMcpBrokerIdentitySnapshot;
-    webhookBrokerIdentity?: WebhookBrokerIdentity;
+    webhookBrokerIdentities?: IdleWebhookBrokerIdentities;
   },
 ): Promise<IdleIncomingWakeProof | undefined> {
   const capability = input.capabilities?.incomingWake;
@@ -143,10 +149,13 @@ export async function readIdleIncomingWakeProof(
         expiresAt: row.expiresAt === null ? null : new Date(row.expiresAt).toISOString() })),
     });
   }
-  const brokerIdentity = input.webhookBrokerIdentity ?? readHostWebhookBrokerIdentity();
+  const hostBrokerIdentity = readHostWebhookBrokerIdentity();
   if (capability.routes.includes("slack-broker-events-v1")) {
+    const slackIdentity = input.webhookBrokerIdentities?.slack === undefined
+      ? hostBrokerIdentity
+      : (input.webhookBrokerIdentities.slack ?? undefined);
     const slack = await readSlackIdleIncomingProof(tx, { capabilities: input.capabilities,
-      identity: brokerIdentity,
+      identity: slackIdentity,
       receiverBound: hasConnectionEventWakeReceiver(input.receiverOwner), beforeRead, remaining,
       registeredOptions: slackHasRegisteredOptionsAtCurrentBuild });
     if (slack) {
@@ -156,8 +165,11 @@ export async function readIdleIncomingWakeProof(
     }
   }
   if (capability.routes.includes("photon-broker-events-v1")) {
+    const photonIdentity = input.webhookBrokerIdentities?.photon === undefined
+      ? hostBrokerIdentity
+      : (input.webhookBrokerIdentities.photon ?? undefined);
     const photon = await readPhotonIdleIncomingProof(tx, { capabilities: input.capabilities!,
-      identity: brokerIdentity,
+      identity: photonIdentity,
       receiverOwner: input.receiverOwner as Db, receiverBound: hasConnectionEventWakeReceiver(input.receiverOwner), beforeRead, remaining, inspectionNow });
     if (!photon) throw new Error("Photon incoming ownership is not settled");
     proof.endpointIds.push(...photon.endpointIds); proof.connectionIds.push(...photon.connectionIds);
@@ -177,9 +189,12 @@ export async function readIdleIncomingWakeProof(
     return proof;
   }
   const broker = capability.githubBroker;
+  const githubIdentity = input.webhookBrokerIdentities?.github === undefined
+    ? hostBrokerIdentity
+    : (input.webhookBrokerIdentities.github ?? undefined);
   if (
     !broker ||
-    brokerIdentity?.instanceId !== broker.instanceId ||
+    githubIdentity?.instanceId !== broker.instanceId ||
     !hasConnectionEventWakeReceiver(input.receiverOwner)
   )
     throw new Error("Incoming GitHub receiver is not bound");
