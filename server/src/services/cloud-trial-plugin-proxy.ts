@@ -429,6 +429,31 @@ export function createCloudTrialPluginProxyHelper(
     };
   }
 
+  async function hydratePluginStatusOnUpstreamCacheMiss(
+    db: Db | undefined,
+    companyId: string,
+  ): Promise<
+    | { kind: "ok"; fallbackBaseUrl?: string }
+    | { kind: "disabled" }
+    | { kind: "work_requires_model" }
+    | { kind: "exhausted" }
+  > {
+    const cached = pluginUpstreamBaseUrls.get(companyId);
+    if (cached) return { kind: "ok", fallbackBaseUrl: cached };
+    if (!db || !pluginHooks) return { kind: "ok" };
+    const observedEpoch = getPluginExhaustionEpoch(companyId);
+    const pluginStatus = await pluginHooks.getPluginStatus(db, companyId, false);
+    if (pluginStatus) {
+      syncPluginStatusState(companyId, pluginStatus, observedEpoch);
+      if (!pluginStatus.enabled) return { kind: "disabled" };
+      if (pluginStatus.requiresModelForWork === true) return { kind: "work_requires_model" };
+      if (pluginStatus.exhausted || pluginExhaustedCompanies.has(companyId)) {
+        return { kind: "exhausted" };
+      }
+    }
+    return { kind: "ok", fallbackBaseUrl: pluginUpstreamBaseUrls.get(companyId) };
+  }
+
   async function resolveProxyUpstreamForRequest(
     db: Db | undefined,
     tokenRecord: PluginProxyTokenContext,
@@ -475,8 +500,13 @@ export function createCloudTrialPluginProxyHelper(
       }
 
       if (tokenRecord.refreshPluginCredentials || (db && pluginHooks)) {
+        const statusHydration = await hydratePluginStatusOnUpstreamCacheMiss(
+          db,
+          tokenRecord.companyId,
+        );
+        if (statusHydration.kind !== "ok") return statusHydration;
         let refreshed: CloudTrialProxyPluginUpstream | null = null;
-        const fallbackBaseUrl = pluginUpstreamBaseUrls.get(tokenRecord.companyId);
+        const fallbackBaseUrl = statusHydration.fallbackBaseUrl;
         try {
           refreshed = tokenRecord.refreshPluginCredentials
             ? await tokenRecord.refreshPluginCredentials(db)
@@ -516,8 +546,13 @@ export function createCloudTrialPluginProxyHelper(
       if (pluginExhaustedCompanies.has(tokenRecord.companyId)) {
         return { kind: "exhausted" };
       }
+      const statusHydration = await hydratePluginStatusOnUpstreamCacheMiss(
+        db,
+        tokenRecord.companyId,
+      );
+      if (statusHydration.kind !== "ok") return statusHydration;
       let resolved: CloudTrialProxyPluginUpstream | null = null;
-      const fallbackBaseUrl = pluginUpstreamBaseUrls.get(tokenRecord.companyId);
+      const fallbackBaseUrl = statusHydration.fallbackBaseUrl;
       try {
         resolved = await pluginHooks.resolvePluginCredentials(
           db,

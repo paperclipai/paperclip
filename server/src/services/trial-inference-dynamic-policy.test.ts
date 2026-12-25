@@ -1,9 +1,14 @@
-import { describe, expect, it, vi } from "vitest";
-import { agents, connectionGrants, toolConnections, type Db } from "@paperclipai/db";
+import { createServer, type Server } from "node:http";
+import express from "express";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { agents, connectionGrants, pluginCompanySettings, plugins, toolConnections, type Db } from "@paperclipai/db";
 import { HttpError } from "../errors.js";
+import { cloudInferenceInternalProxyRoutes } from "../routes/cloud-inference.js";
+import { createManagedTrialPluginEnv } from "../__tests__/helpers/trial-inference-plugin-fixture.js";
 import { createCloudTrialInferenceController } from "./cloud-trial-inference.js";
 import { migrateCloudTrialAgents } from "./cloud-trial-migration.js";
 import { createCloudTrialState } from "./cloud-trial-types.js";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 function createFakeMigrationDb(params: {
   companyId: string;
@@ -137,5 +142,176 @@ describe("trial inference dynamic policy fail-closed behavior", () => {
     expect(update).not.toHaveBeenCalled();
     expect(insert).not.toHaveBeenCalled();
     expect(del).not.toHaveBeenCalled();
+  });
+
+  const cleanups: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()?.();
+    }
+  });
+
+  it("hydrates status-only upstreamBaseUrl after a server restart before resolving credentials", async () => {
+    const pluginId = "00000000-0000-4000-8000-000000000081";
+    const catalogKey = "restart-trial-provider";
+    const pluginKey = "example.restart-trial-provider";
+    const catalog = await createManagedTrialPluginEnv(catalogKey, pluginKey);
+    cleanups.push(catalog.cleanup);
+
+    const seenUpstreamRequests: Array<{ url: string; auth: string }> = [];
+    const upstreamApp = express();
+    upstreamApp.use(express.json());
+    upstreamApp.post("/restart-gateway/v1/chat/completions", (req, res) => {
+      seenUpstreamRequests.push({
+        url: req.originalUrl,
+        auth: String(req.headers.authorization ?? ""),
+      });
+      res.status(200).json({ id: "cmpl-after-restart", choices: [] });
+    });
+    const upstreamServer = createServer(upstreamApp);
+    await new Promise<void>((resolve) => upstreamServer.listen(0, "127.0.0.1", () => resolve()));
+    const upstreamAddress = upstreamServer.address();
+    if (!upstreamAddress || typeof upstreamAddress === "string") {
+      throw new Error("Expected TCP address");
+    }
+    const statusOnlyUpstreamBaseUrl = `http://127.0.0.1:${upstreamAddress.port}/restart-gateway/v1`;
+    cleanups.push(
+      () => new Promise<void>((resolve, reject) => upstreamServer.close((err) => (err ? reject(err) : resolve()))),
+    );
+
+    const db = {
+      select: () => ({
+        from: (table: unknown) => {
+          if (table === plugins) {
+            return {
+              where: () => ({
+                orderBy: async () => [
+                  {
+                    id: pluginId,
+                    pluginKey,
+                    status: "ready",
+                    manifestJson: { capabilities: ["ai.trial.provide"] },
+                  },
+                ],
+              }),
+            };
+          }
+          if (table === pluginCompanySettings) {
+            return { where: async () => [] };
+          }
+          if (table === agents) {
+            return {
+              where: () => {
+                const rows = [{ id: "agent-restart", runtimeConfig: { cloudTrialInference: true } }];
+                const promise = Promise.resolve(rows) as Promise<typeof rows> & {
+                  limit: () => Promise<typeof rows>;
+                };
+                promise.limit = async () => rows;
+                return promise;
+              },
+            };
+          }
+          return { where: async () => [] };
+        },
+      }),
+    } as unknown as Db;
+
+    let statusCalls = 0;
+    const workerManager = {
+      isRunning: (id: string) => id === pluginId,
+      getWorker: (id: string) =>
+        id === pluginId
+          ? {
+              supportedMethods: [
+                "getTrialInferenceStatus",
+                "resolveTrialInferenceCredentials",
+                "markTrialInferenceExhausted",
+              ],
+            }
+          : undefined,
+      call: async (_id: string, method: string) => {
+        if (method === "getTrialInferenceStatus") {
+          statusCalls += 1;
+          return {
+            enabled: true,
+            exhausted: false,
+            defaultModel: "openrouter/openai/gpt-6-luna",
+            upstreamBaseUrl: statusOnlyUpstreamBaseUrl,
+            limitUsd: 1,
+            usageUsd: 0.1,
+            remainingBudgetUsd: 0.9,
+          };
+        }
+        if (method === "resolveTrialInferenceCredentials") {
+          // Intentionally omit baseUrl/upstreamBaseUrl: supplied only via status
+          return {
+            apiKey: "sk-status-only-restart-secret",
+            model: "openrouter/openai/gpt-6-luna",
+            expiresAt: null,
+          };
+        }
+        return { acknowledged: true };
+      },
+    } as unknown as PluginWorkerManager;
+
+    const sharedEnv = {
+      ...catalog.env,
+      PAPERCLIP_API_URL: "http://127.0.0.1:3100",
+      PAPERCLIP_AGENT_JWT_SECRET: "shared-restart-signing-secret",
+    };
+
+    // Controller 1 issues a signed proxy token before server restart
+    const controller1 = createCloudTrialInferenceController({ env: sharedEnv, workerManager });
+    const runtime = await controller1.prepareCloudTrialRuntime(db, {
+      companyId: "comp-restart",
+      agentId: "agent-restart",
+      runId: "run-before-restart",
+      model: "openrouter/openai/gpt-6-luna",
+    });
+    const signedToken = runtime.env.PAPERCLIP_AI_PROXY_TOKEN!;
+    expect(statusCalls).toBe(1);
+
+    // Controller 2 simulates a cold server restart (empty pluginUpstreamBaseUrls cache)
+    const controller2 = createCloudTrialInferenceController({ env: sharedEnv, workerManager });
+    const proxyApp = express();
+    proxyApp.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(controller2, db));
+    const proxyServer: Server = createServer(proxyApp);
+    await new Promise<void>((resolve) => proxyServer.listen(0, "127.0.0.1", () => resolve()));
+    const proxyAddress = proxyServer.address();
+    if (!proxyAddress || typeof proxyAddress === "string") {
+      throw new Error("Expected proxy TCP address");
+    }
+    const proxyBaseUrl = `http://127.0.0.1:${proxyAddress.port}`;
+    cleanups.push(
+      () => new Promise<void>((resolve, reject) => proxyServer.close((err) => (err ? reject(err) : resolve()))),
+    );
+
+    const resumed1 = await fetch(`${proxyBaseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${signedToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [{ role: "user", content: "hello" }] }),
+    });
+    expect(resumed1.status).toBe(200);
+    // Cold restart hydrated status once to recover the status-only upstreamBaseUrl
+    expect(statusCalls).toBe(2);
+
+    // Second resumed request uses the now-warmed upstreamBaseUrl cache without re-calling status
+    const resumed2 = await fetch(`${proxyBaseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${signedToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [{ role: "user", content: "again" }] }),
+    });
+    expect(resumed2.status).toBe(200);
+    expect(statusCalls).toBe(2);
+    expect(seenUpstreamRequests).toEqual([
+      { url: "/restart-gateway/v1/chat/completions", auth: "Bearer sk-status-only-restart-secret" },
+      { url: "/restart-gateway/v1/chat/completions", auth: "Bearer sk-status-only-restart-secret" },
+    ]);
   });
 });
