@@ -352,7 +352,8 @@ describe("RecordDatabaseDetail view tab switching", () => {
     expect(pageRoot).not.toBeNull();
     expect(pageRoot!.className).toContain("flex");
     expect(pageRoot!.className).toContain("flex-col");
-    expect(pageRoot!.className).toContain("min-h-full");
+    expect(pageRoot!.className).toContain("min-h-(--sz-calc-38)");
+    expect(pageRoot!.className).toContain("md:min-h-full");
 
     // Switching back to table view restores the standard block wrapper
     const tableTab = Array.from(container.querySelectorAll('button[role="tab"]')).find(
@@ -368,5 +369,6 @@ describe("RecordDatabaseDetail view tab switching", () => {
     const tablePageRoot = container.firstElementChild as HTMLElement | null;
     expect(tablePageRoot!.className).toContain("space-y-2.5");
     expect(tablePageRoot!.className).not.toContain("min-h-full");
+    expect(tablePageRoot!.className).not.toContain("min-h-(--sz-calc-38)");
   });
 });

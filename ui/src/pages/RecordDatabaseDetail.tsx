@@ -1044,7 +1044,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     <div
       className={cn(
         isBoardLayout
-          ? "flex min-h-full flex-col gap-2.5 pb-16 md:pb-0"
+          ? "flex min-h-(--sz-calc-38) flex-col gap-2.5 md:min-h-full"
           : "space-y-2.5 pb-16 md:pb-8",
         ANALYTICS_WORK_CONTENT_CLASS,
       )}
