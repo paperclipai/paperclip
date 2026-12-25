@@ -331,4 +331,42 @@ describe("RecordDatabaseDetail view tab switching", () => {
       { signal: expect.any(AbortSignal) },
     );
   });
+
+  it("gives the board view a full-height flex column wrapper so kanban columns fill the viewport", async () => {
+    currentSearchParams = new URLSearchParams("view=view-status");
+    mockRecordsApi.queryRecords.mockResolvedValue({
+      records: [],
+      nextCursor: null,
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <RecordDatabaseDetail databasePath="items" />
+        </QueryClientProvider>,
+      );
+    });
+    await flushTicks();
+
+    const pageRoot = container.firstElementChild as HTMLElement | null;
+    expect(pageRoot).not.toBeNull();
+    expect(pageRoot!.className).toContain("flex");
+    expect(pageRoot!.className).toContain("flex-col");
+    expect(pageRoot!.className).toContain("min-h-full");
+
+    // Switching back to table view restores the standard block wrapper
+    const tableTab = Array.from(container.querySelectorAll('button[role="tab"]')).find(
+      (btn) => btn.textContent?.includes("Table"),
+    );
+    expect(tableTab).toBeDefined();
+
+    await act(async () => {
+      tableTab!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flushTicks();
+
+    const tablePageRoot = container.firstElementChild as HTMLElement | null;
+    expect(tablePageRoot!.className).toContain("space-y-2.5");
+    expect(tablePageRoot!.className).not.toContain("min-h-full");
+  });
 });

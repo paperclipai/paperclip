@@ -1038,8 +1038,17 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       : deriveRecordDatabaseFolders(allKnownDatabases),
   );
 
+  const isBoardLayout = currentLayout === "board";
+
   return (
-    <div className={cn("space-y-2.5 pb-16 md:pb-8", ANALYTICS_WORK_CONTENT_CLASS)}>
+    <div
+      className={cn(
+        isBoardLayout
+          ? "flex min-h-full flex-col gap-2.5 pb-16 md:pb-0"
+          : "space-y-2.5 pb-16 md:pb-8",
+        ANALYTICS_WORK_CONTENT_CLASS,
+      )}
+    >
       {effectiveViewSettings.showDatabaseTitle ? (
         <div className="space-y-1">
           <h1 className="inline-flex items-center gap-2 text-2xl font-semibold tracking-tight text-foreground">
