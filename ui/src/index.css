@@ -2680,6 +2680,35 @@ html[data-fixed-task-viewport] #root {
   white-space: normal;
 }
 
+.paperclip-task-chat-composer[data-composer-compact="true"] .paperclip-mdxeditor .mdxeditor-root-contenteditable {
+  height: 2rem;
+  min-height: 2rem;
+  line-height: 2rem;
+}
+
+.paperclip-task-chat-composer[data-composer-compact="true"] .paperclip-mdxeditor [class*="_placeholder_"] {
+  display: flex;
+  align-items: center;
+  top: 0;
+  height: 2rem;
+  min-height: 2rem;
+  padding-top: 0;
+  padding-bottom: 0;
+  line-height: 1.25;
+  transform: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.paperclip-task-chat-composer[data-composer-compact="true"] .paperclip-mdxeditor [class*="_placeholder_"] > p {
+  margin: 0;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .paperclip-mdxeditor-content {
   font-size: inherit;
   line-height: inherit;
