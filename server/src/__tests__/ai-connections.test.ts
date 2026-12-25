@@ -422,6 +422,35 @@ describe("managed AI connections", () => {
     } finally { probe.mockRestore(); }
   });
 
+  it("verifies a reconnected Copilot token only on an agent computer the caller can configure", async () => {
+    // Reconnect skips the create-time agent_config:update check, so the probe must not borrow an agent's computer unchecked.
+    const { errorHandler } = await import("../middleware/index.js");
+    const owner = "copilot-reconnect-owner";
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+    const account = await service.save(companyId, owner, { provider: "github", method: "api_key", ownership: "personal", name: "Copilot reconnect", apiKey: "github_pat_fixture_reconnect_old", agentIds: [], allAgents: false }, "github_pat_fixture_reconnect_old");
+    const pluginWorkerManager = {} as PluginWorkerManager;
+    const probe = vi.spyOn(copilotProbe, "probeCopilotConnection").mockResolvedValue({
+      status: "verified", version: "1.0.88", profileDigest: "fixture-profile",
+      promptSent: false, models: [{ id: "gpt-5.6-luna", label: "GPT" }],
+    });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId: owner, companyIds: [companyId], memberships: [{ companyId, membershipRole: "member", status: "active" }] };
+      next();
+    });
+    app.use("/api", aiConnectionRoutes(db, { pluginWorkerManager }));
+    app.use(errorHandler);
+    try {
+      const response = await request(app).post(`/api/companies/${companyId}/ai-connections`).send({
+        provider: "github", method: "api_key", ownership: "personal", allAgents: false, connectionId: account.connectionId,
+        name: "Copilot reconnect", apiKey: "github_pat_fixture_reconnect_new", agentIds: [agentId],
+      });
+      expect(probe, JSON.stringify(response.body)).toHaveBeenCalledExactlyOnceWith(db, companyId, "github_pat_fixture_reconnect_new", undefined, undefined, { pluginWorkerManager });
+      expect(JSON.stringify(response.body)).not.toContain("github_pat_fixture");
+    } finally { probe.mockRestore(); }
+  });
+
   it("discovers Copilot models in the selected environment with its sandbox worker", async () => {
     const pluginWorkerManager = {} as PluginWorkerManager;
     const [environment] = await db.insert(environments).values({ name: "Copilot model discovery", driver: "sandbox", config: { provider: "daytona" } }).returning();
