@@ -366,17 +366,58 @@ describe.skipIf(process.platform === "win32")("local browser subscription login"
       "sys.argv = ['bridge', sys.executable, '-c', sys.argv[2]]",
       "exec(compile(bridge, 'PYTHON_PTY_BRIDGE', 'exec'), {'__name__': '__main__'})",
     ].join("\n");
-    const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
-      const child = spawn(findPython3(), ["-u", "-c", harness, PYTHON_PTY_BRIDGE, childScript], {
-        stdio: ["pipe", "pipe", "pipe"],
-      });
+    const child = spawn(findPython3(), ["-u", "-c", harness, PYTHON_PTY_BRIDGE, childScript], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let closed = false;
+    let timedOut = false;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    let markClosed: (() => void) | undefined;
+    const closedPromise = new Promise<void>((resolve) => {
+      markClosed = resolve;
+    });
+    const closePromise = new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
       let stdout = "";
       let stderr = "";
       child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
       child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
       child.once("error", reject);
-      child.once("close", (code) => resolve({ code, stdout, stderr }));
+      child.once("close", (code) => {
+        closed = true;
+        if (deadlineTimer) clearTimeout(deadlineTimer);
+        markClosed?.();
+        resolve({ code, stdout, stderr });
+      });
     });
+    let result: { code: number | null; stdout: string; stderr: string };
+    try {
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        deadlineTimer = setTimeout(() => {
+          timedOut = true;
+          if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+          reject(new Error("PYTHON_PTY_BRIDGE test subprocess timed out after 5000ms"));
+        }, 5_000);
+      });
+      result = await Promise.race([closePromise, timeoutPromise]);
+    } finally {
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      if (!closed) {
+        if (!timedOut && child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+        await new Promise<void>((resolve) => {
+          const forceKillTimer = setTimeout(() => {
+            if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+            child.stdin.destroy();
+            child.stdout.destroy();
+            child.stderr.destroy();
+            resolve();
+          }, 1_000);
+          closedPromise.then(() => {
+            clearTimeout(forceKillTimer);
+            resolve();
+          });
+        });
+      }
+    }
     expect(result.stderr).toBe("");
     expect(result.code).toBe(expectedCode);
     expect(result.stdout).toContain(expectedOutput);
