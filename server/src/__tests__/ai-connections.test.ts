@@ -378,6 +378,50 @@ describe("managed AI connections", () => {
     } finally { probe.mockRestore(); }
   });
 
+  it("verifies a Copilot token on the computer of a company agent it is saved for", async () => {
+    // PAPERCLIP-BACKEND-CX: the probe ran with no agent, and a Paperclip Computer environment answered 500.
+    const { errorHandler } = await import("../middleware/index.js");
+    const { unprocessable } = await import("../errors.js");
+    const pluginWorkerManager = {} as PluginWorkerManager;
+    const foreignAgentId = randomUUID();
+    await db.insert(agents).values({ id: foreignAgentId, companyId: otherCompanyId, name: "Foreign Copilot agent", adapterType: "paperclip_runner" });
+    const probe = vi.spyOn(copilotProbe, "probeCopilotConnection").mockResolvedValue({
+      status: "verified", version: "1.0.88", profileDigest: "fixture-profile",
+      promptSent: false, models: [{ id: "gpt-5.6-luna", label: "GPT" }],
+    });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "local_implicit", userId: "alice", companyIds: [companyId] };
+      next();
+    });
+    app.use("/api", aiConnectionRoutes(db, { pluginWorkerManager }));
+    app.use(errorHandler);
+    const body = { provider: "github", method: "api_key", ownership: "personal", allAgents: true };
+    try {
+      const saved = await request(app).post(`/api/companies/${companyId}/ai-connections`).send({
+        ...body, name: "Copilot agent computer", apiKey: "github_pat_fixture_agent_computer", agentIds: [agentId],
+      });
+      expect(saved.status, JSON.stringify(saved.body)).toBe(201);
+      expect(probe).toHaveBeenCalledExactlyOnceWith(db, companyId, "github_pat_fixture_agent_computer", undefined, undefined, { pluginWorkerManager, targetAgentId: agentId });
+      probe.mockClear();
+      const foreign = await request(app).post(`/api/companies/${companyId}/ai-connections`).send({
+        ...body, name: "Copilot foreign agent", apiKey: "github_pat_fixture_foreign_agent", agentIds: [foreignAgentId],
+      });
+      expect(foreign.status, JSON.stringify(foreign.body)).toBe(403);
+      expect(probe).not.toHaveBeenCalled();
+      // With no agent, the probe's own refusal answers as a client error, not a 500 crash.
+      probe.mockRejectedValueOnce(unprocessable("Choose an agent.", { code: "copilot_environment_unavailable" }));
+      const unassigned = await request(app).post(`/api/companies/${companyId}/ai-connections`).send({
+        ...body, name: "Copilot no agent", apiKey: "github_pat_fixture_no_agent", agentIds: [],
+      });
+      expect(unassigned.status, JSON.stringify(unassigned.body)).toBe(422);
+      expect(unassigned.body.code).toBe("copilot_environment_unavailable");
+      expect(probe).toHaveBeenCalledExactlyOnceWith(db, companyId, "github_pat_fixture_no_agent", undefined, undefined, { pluginWorkerManager });
+      expect(JSON.stringify([saved.body, foreign.body, unassigned.body])).not.toContain("github_pat_fixture");
+    } finally { probe.mockRestore(); }
+  });
+
   it("discovers Copilot models in the selected environment with its sandbox worker", async () => {
     const pluginWorkerManager = {} as PluginWorkerManager;
     const [environment] = await db.insert(environments).values({ name: "Copilot model discovery", driver: "sandbox", config: { provider: "daytona" } }).returning();
