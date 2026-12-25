@@ -712,7 +712,18 @@ export function startAntigravityBrowserLogin(home: string, options: { onFailure?
       const rawCliToken = await readPrivateTokenFile(join(home, ANTIGRAVITY_CLI_TOKEN_DIR), ANTIGRAVITY_CLI_TOKEN_FILE);
       const converted = canonicalAntigravityCredentialFromCliToken(rawCliToken);
       if (!converted.accessToken || converted.accessToken === "expired") throw new Error(LOGIN_ERROR);
-      const accountEmail = await fetchGoogleAccountEmail(converted.accessToken, controller.signal);
+      let accountEmail: string;
+      try {
+        accountEmail = await fetchGoogleAccountEmail(converted.accessToken, controller.signal);
+      } catch (error) {
+        const fallbackEmail = converted.idTokenEmail;
+        if (error instanceof TypeError && !controller.signal.aborted && fallbackEmail
+          && fallbackEmail.length <= 320 && !/[\x00-\x20\x7f]/.test(fallbackEmail)) {
+          accountEmail = fallbackEmail;
+        } else {
+          throw error;
+        }
+      }
       await writeCanonicalCredentialFile(home, converted.credential);
       await rm(cliTokenPath, { force: true });
       verifiedCredentials.set(home, { credential: converted.credential, accountEmail });
