@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { FilterX, RotateCcw } from "lucide-react";
 import type { CompanySearchZeroResults } from "@paperclipai/shared";
 import { Button } from "@/components/ui/button";
@@ -64,7 +65,7 @@ export function ZeroResultsRecovery({
                   {describeLoosenSuggestion(suggestion.filter, suggestion.values, lookups)}
                 </span>
               </span>
-              <span className="shrink-0 tabular-nums text-emerald-600 dark:text-emerald-400">
+              <span className={uiStyle("shrink-0 tabular-nums text-emerald-600 dark:text-emerald-400", "shrink-0 tabular-nums text-success")}>
                 +{suggestion.additionalCount} {suggestion.additionalCount === 1 ? "result" : "results"}
               </span>
             </button>

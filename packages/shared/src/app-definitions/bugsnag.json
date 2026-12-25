@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "slug": "bugsnag",
+  "name": "Bugsnag",
+  "description": "Inspect Bugsnag organizations, projects, error groups, and releases, triage errors, and post comments.",
+  "categories": [
+    "developer",
+    "analytics"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/bugsnag.png"
+  },
+  "urlPatterns": [
+    "https://app.bugsnag.com/*",
+    "https://api.bugsnag.com/*"
+  ],
+  "docsUrl": "https://bugsnagapiv2.docs.apiary.io/",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://bugsnagapiv2.docs.apiary.io/",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "bugsnag_list_organizations",
+      "bugsnag_list_projects",
+      "bugsnag_list_collaborators",
+      "bugsnag_list_errors",
+      "bugsnag_get_error",
+      "bugsnag_list_releases"
+    ],
+    "write": [
+      "bugsnag_update_error",
+      "bugsnag_create_comment"
+    ],
+    "destructive": []
+  },
+  "agentInstructions": {
+    "id": "bugsnag-default-v1",
+    "version": 1,
+    "title": "Bugsnag triage guidance",
+    "text": "When using Bugsnag, inspect organizations, projects, errors, and releases first with bugsnag_list_organizations, bugsnag_list_projects, bugsnag_list_errors, or bugsnag_get_error before mutating any error. Before retrying a write that returned bugsnag_outcome_unknown, re-read the target error with bugsnag_get_error to avoid duplicate comments or unintended state changes."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Bugsnag",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Bugsnag organizations, projects, and errors with a Personal Auth Token.",
+      "defaults": {
+        "serverUrl": "https://api.bugsnag.com"
+      },
+      "guidanceMd": "Create a Personal Auth Token in Bugsnag under Settings → My account → Personal auth tokens (https://app.bugsnag.com/settings/my-account) and paste it here. Paperclip stores the token in its encrypted vault.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Personal Auth Token",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Bugsnag Personal Auth Token",
+          "secret": true,
+          "helperMd": "Create a Personal Auth Token in Bugsnag under Settings → My account → Personal auth tokens (https://app.bugsnag.com/settings/my-account)."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://app.bugsnag.com/settings/my-account",
+        "docs": "https://bugsnagapiv2.docs.apiary.io/"
+      }
+    }
+  ]
+}

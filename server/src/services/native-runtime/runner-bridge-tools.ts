@@ -1,3 +1,4 @@
+import { assertHostProcessAllowed } from "@paperclipai/adapter-utils/host-process-policy";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { constants, existsSync } from "node:fs";
@@ -16,10 +17,20 @@ const documentKey = z.string().min(1).max(100).regex(new RegExp(taskDocumentKeyS
 const explicitTaskId = (activeTool: string) => z.uuid().describe(
   `Required task UUID from get_task_context, search_tasks, or create_task. Pass the requested task ID explicitly. For the active task, use ${activeTool} instead.`,
 );
+const taskBatchExample = `return Promise.all(args.ids.map(async taskId => {
+  try {
+    const {ok, status, data, artifact, code, message, error} = await paperclip.get_task({taskId});
+    return ok && data ? {taskId, ok, status, identifier: data.identifier}
+      : {taskId, ok, status, artifactId: artifact?.artifactId, error: error ?? code ?? message};
+  } catch (e) {
+    return {taskId, error: String(e)};
+  }
+}))`;
 const specs = [
   ["get_identity", "Read your agent identity, responsible person, permissions and currently available tools.", z.object({}).strict(), "read"],
   ["list_people", "List active company people and their IDs for human assignment; roles identify the owner.", z.object({ after: z.string().optional(), limit: z.number().int().min(1).max(100).default(50) }).strict(), "read"],
-  ["get_task", "Read another task through normal task permissions. Requires an explicit taskId UUID; use get_task_context with {} for the active task.", z.object({ taskId: explicitTaskId("get_task_context with {}") }).strict(), "read"],
+  ["get_task", `Read another task through normal task permissions. Requires an explicit taskId UUID; use get_task_context with {} for the active task. Check ok and data before reading fields. Large successes can return artifact and preview instead of data. Use call_api on the asset content with responseText for full details. Code Mode batch example with args.ids:
+${taskBatchExample}`, z.object({ taskId: explicitTaskId("get_task_context with {}") }).strict(), "read"],
   ["comment_on_task", "Post an attributed comment on an authorized task, without reopening or interrupting it. Use it to give an existing task's assignee a new or changed requirement, rather than creating a duplicate task or editing that task's workspace files, and set resume: true for such a requirement. If the assignee is running on that task now, the comment does not reach the run in progress: Paperclip saves it in the task's queue and delivers it at the start of the assignee's next turn on that task. With resume: true that delivery still happens if the assignee completes the task first; without it, a comment on finished work is only a note. Report a queued requirement as saved for the next turn, not as already applied. Requires an explicit taskId UUID; use report_progress with body and idempotencyKey for the active task.", z.object({ taskId: explicitTaskId("report_progress with body and idempotencyKey"), body: z.string().trim().min(1).max(20000), resume: z.boolean().optional() }).strict(), "mutation"],
   ["list_task_documents", "List documents on an authorized task. Requires an explicit taskId UUID; use list_documents with {} for the active task.", z.object({ taskId: explicitTaskId("list_documents with {}") }).strict(), "read"],
   ["read_task_document", "Read a document on an authorized task. Requires an explicit taskId UUID; use read_document with {key} for the active task.", z.object({ taskId: explicitTaskId("read_document with {key}"), key: documentKey }).strict(), "read"],
@@ -102,12 +113,32 @@ export async function readWorkspaceUploadFile(root: string, name: string): Promi
     return bytes.subarray(0, length);
   } finally { await handle.close(); }
 }
-async function readFilePage(file: string, offset: number) {
+export async function openWorkspaceUploadFile(root: string, name: string, maxBytes: number) {
+  const handle = await openRunnerApiWorkspaceFile(await confined(root, name));
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) {
+      throw new Error("runner_bridge_file_path_denied");
+    }
+    if (stat.size > maxBytes) {
+      throw new Error("runner_bridge_file_size_limit");
+    }
+    return { handle, byteSize: stat.size };
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    throw error;
+  }
+}
+async function readFilePage(file: string, offset: number, expected?: { sha256: string; size: number }) {
   const handle = await openRunnerApiWorkspaceFile(file);
   try {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size > 16 * 1024 * 1024) throw new Error("runner_bridge_file_size_limit");
     const bytes = await handle.readFile();
+    const sha256 = digest(bytes);
+    if (expected && (sha256 !== expected.sha256 || bytes.length !== expected.size)) {
+      throw new Error("runner_skill_file_digest_mismatch");
+    }
     // Offsets remain UTF-16 units, but page boundaries preserve complete code points.
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     const splitsCharacter = (at: number) => {
@@ -118,22 +149,34 @@ async function readFilePage(file: string, offset: number) {
     let end = Math.min(offset + 6000, text.length);
     if (splitsCharacter(end)) end--;
     const page = text.slice(offset, end);
-    return { text: page, sha256: digest(bytes), byteSize: bytes.length, nextOffset: end < text.length ? end : null };
+    return { text: page, sha256, byteSize: bytes.length, nextOffset: end < text.length ? end : null };
   } finally { await handle.close(); }
 }
-export async function readAssignedSkill(context: NativeRuntimeContextSnapshot, raw: unknown) {
+type AssignedSkill = NativeRuntimeContextSnapshot["skills"][number];
+export async function readAssignedSkill(context: NativeRuntimeContextSnapshot, raw: unknown,
+  restore?: (skill: AssignedSkill, relative: string) => Promise<AssignedSkill>) {
   const args = RUNNER_BRIDGE_SCHEMAS.get("read_assigned_skill")!.parse(raw) as { skill: string; path: string; offset: number };
   const key = resolvePaperclipSkillReference(args.skill, context.skills);
   const skill = key ? context.skills.find(entry => entry.key === key) : undefined;
   if (!skill) throw new Error("runner_skill_not_assigned");
+  try {
+    return await readPinnedFile(skill, args);
+  } catch (error) {
+    // Retry only an admitted file, once, after rechecking its version and access.
+    if (!restore || !skill.versionId || ((error as NodeJS.ErrnoException).code !== "ENOENT"
+      && !(error instanceof Error && ["runner_skill_file_digest_mismatch", "runner_skill_manifest_digest_mismatch"].includes(error.message)))) throw error;
+    return readPinnedFile(await restore(skill, args.path), args);
+  }
+}
+
+async function readPinnedFile(skill: AssignedSkill, args: { path: string; offset: number }) {
   const manifestText = await fs.readFile(path.join(path.dirname(path.dirname(skill.bundle.rootPath)), "manifests", `${skill.bundle.digest}.json`), "utf8");
   if (digest(manifestText) !== skill.bundle.manifestDigest) throw new Error("runner_skill_manifest_digest_mismatch");
   const manifest = JSON.parse(manifestText);
   if (manifest.digest !== skill.bundle.digest || digest(JSON.stringify(manifest.files)) !== skill.bundle.digest) throw new Error("runner_skill_bundle_digest_mismatch");
   const expected = manifest.files.find((file: { path: string }) => file.path === args.path);
   if (!expected) throw new Error("runner_skill_file_not_pinned");
-  const result = await readFilePage(await confined(skill.bundle.rootPath, args.path), args.offset);
-  if (result.sha256 !== expected.sha256 || result.byteSize !== expected.size) throw new Error("runner_skill_file_digest_mismatch");
+  const result = await readFilePage(await confined(skill.bundle.rootPath, args.path), args.offset, expected);
   return { skill: skill.key, versionId: skill.versionId, path: args.path, ...result };
 }
 // Read failures have no ambiguous external effect. Return a bounded terminal
@@ -188,6 +231,7 @@ async function executeWorkspaceToolInLane(root: string, name: string, raw: unkno
     }
     return { path: input.path, sha256: digest(bytes), byteSize: bytes.length };
   }
+  await assertHostProcessAllowed();
   if (name !== "workspace_run" || !workspaceCommandSandboxAvailable()) throw new Error("runner_workspace_command_sandbox_unavailable");
   const cwd = await fs.realpath(root), privateHome = path.join(cwd, ".paperclip-dot-home");
   await fs.mkdir(privateHome, { recursive: true, mode: 0o700 });

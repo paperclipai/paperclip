@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "slug": "urlscan",
+  "name": "urlscan.io",
+  "description": "Search historical web scans, inspect page metadata and security verdicts, and submit public URLs for headless analysis on urlscan.io.",
+  "categories": [
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/urlscan.png"
+  },
+  "urlPatterns": [
+    "https://urlscan.io/*"
+  ],
+  "docsUrl": "https://urlscan.io/docs/api/",
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://urlscan.io/docs/api/",
+    "quarantineNewEntries": true,
+    "read": [
+      "urlscan_search",
+      "urlscan_get_result"
+    ],
+    "write": [
+      "urlscan_submit_scan"
+    ],
+    "unlisted": "write"
+  },
+  "agentInstructions": {
+    "id": "urlscan-default-v1",
+    "version": 1,
+    "text": "Use urlscan.io read tools freely to search historical scans and retrieve scan verdicts, page metadata, and screenshot URLs. Before submitting a new URL scan, verify the target URL is public and non-secret and confirm visibility (default unlisted) because public scans are visible to everyone on urlscan.io. If a scan submission fails or times out with an unknown outcome, search recent scans before retrying to avoid duplicate submissions."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "urlscan.io API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect urlscan.io using an API key from your urlscan.io Settings & API page.",
+      "defaults": {
+        "serverUrl": "https://urlscan.io/api/v1"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "urlscan.io API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Enter your urlscan.io API key",
+          "secret": true,
+          "helperMd": "Create or copy an API key from urlscan.io -> Settings & API. Paperclip vaults it and sends it in the API-Key header."
+        }
+      ],
+      "guidanceMd": "Enter your urlscan.io API key. Paperclip verifies access with GET /api/v1/search/?q=domain:example.com&size=1 and defaults all 3 tools (2 read, 1 write) to Allowed; narrow write permissions anytime on Permissions.",
+      "warnings": [
+        "Submitted URLs are fetched by urlscan.io's remote scanners and public scans are visible to all users. Pre-dispatch validation blocks non-HTTP(S), credentialed, localhost/local/internal hostnames, and private/reserved IP-literal URLs."
+      ],
+      "consoleLinks": {
+        "keys": "https://urlscan.io/user/profile/",
+        "docs": "https://urlscan.io/docs/api/"
+      },
+      "riskTier": "S2",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Search historical scans, retrieve scan results and verdicts, and submit URLs for scanning."
+      }
+    }
+  ]
+}

@@ -81,7 +81,32 @@ pc confirm <id> "Drop legacy table?" --human-only
 pc wait <id> --event comment.posted,interaction.resolved,task.completed --after <cursor> --timeout 15m --json
 ```
 
-## 6. Error Recovery & Rules of Thumb
+## 6. Structured Company State (`pc records`)
+
+Tasks are verbs (work to execute); **Record Databases** (`pc records`) store persistent company nouns (competitors, search queries, blog posts, candidates, leads) with typed columns, two-way relations, file/media attachments, and Markdown page bodies. `pc records` works even when the `enableRecords` experimental Web UI toggle is off.
+
+```sh
+# Discover or create databases inside lazy slash-path folders (never `pc db-*`, which is Postgres backup)
+pc records db list --json
+pc records db list aeo/ --json
+pc records db create aeo/search-queries --name "Search Queries" \
+  --column "volume:number=integer" \
+  --column "status:status=candidate,tracking,won" \
+  --natural-key title
+pc records db add-column aeo/blog-posts "queries:relation=aeo/search-queries:many"
+pc records db add-column aeo/blog-posts "assets:files"
+
+# Idempotent upsert, structured query, task/relation linking, and file uploads
+pc records upsert aeo/search-queries --title "open source AI agent orchestration" \
+  --set volume=2400 --set status=tracking --task PAP-142 --json
+pc records list aeo/search-queries --where "status=tracking" --where "volume>=1000" --sort "-volume" --json
+pc records get aeo/search-queries "open-source-query" --json
+pc records link aeo/blog-posts guide-v1 --relation "queries=open source AI agent orchestration" --task PAP-145
+pc records upload aeo/blog-posts guide-v1 ./cover.png --column assets --json
+pc records for-task PAP-142 --json
+```
+
+## 7. Error Recovery & Rules of Thumb
 
 - **`403 agent_key_required` (strict Cloud mode):** Ask the operator to run `pc agent connect <name> --role <role>` or run `pc agent login --name <name> --api-base <url>`.
 - **`409 profile_matches_registered_agent`:** Never impersonate a registered `@agent`; authenticate with its key or use a distinct `--as <profile>` name.

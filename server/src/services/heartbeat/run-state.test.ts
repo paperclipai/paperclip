@@ -17,9 +17,11 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "../../__tests__/helpers/embedded-postgres.js";
+import { captureClientQueries, explainGenericPlan } from "../../__tests__/helpers/query-plan.js";
 import * as legacy from "../heartbeat.js";
 import { buildHostServices } from "../plugin-host-services.js";
 import * as extracted from "./run-state.js";
+import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { readRunCancellation } from "../run-cancellation.js";
 import { decideQueuedCommentQueueSteering } from "../issue-queued-comment-queue.js";
 import { latestFailedRunsByAgent } from "@paperclipai/shared";
@@ -31,12 +33,18 @@ function readingDatabase(serverEncoding: string, ...results: unknown[][]) {
   const scopes: unknown[][] = [];
   const columns: Record<string, unknown>[] = [];
   const offsets: number[] = [];
+  const joins: SQL[] = [];
   const execute = vi.fn(async () => [{ server_encoding: serverEncoding }]);
   const select = vi.fn((projection: Record<string, unknown> = {}) => {
     columns.push(projection);
-    const rows = results.shift() ?? [];
     const query = {
       from: () => query,
+      innerJoin: (tableOrSubquery: unknown) => {
+        if (tableOrSubquery && typeof tableOrSubquery === "object" && "queryChunks" in (tableOrSubquery as object)) {
+          joins.push(tableOrSubquery as SQL);
+        }
+        return query;
+      },
       leftJoin: () => query,
       where: (condition: SQL) => {
         scopes.push(new PgDialect().sqlToQuery(condition).params);
@@ -48,11 +56,13 @@ function readingDatabase(serverEncoding: string, ...results: unknown[][]) {
         offsets.push(value);
         return query;
       },
-      then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve(rows).then(resolve),
+      then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve(results.shift() ?? []).then(resolve),
     };
     return query;
   });
-  return { db: { execute, select } as unknown as Db, execute, select, columns, scopes, offsets };
+  const withCte = () => ({ select });
+  const declareCte = () => ({ as: (subquery: unknown) => subquery });
+  return { db: { execute, select, with: withCte, $with: declareCte } as unknown as Db, execute, select, columns, scopes, offsets, joins };
 }
 
 describe("heartbeat run state module", () => {
@@ -83,17 +93,24 @@ describe("heartbeat run state module", () => {
     expect(second.scopes[0]).toEqual(["company-two", "agent-two", "claude_local", "task-two"]);
   });
 
-  it("passes offset through to the run list query only when one is set", async () => {
+  it("passes inline literal limit and offset through materialized paged_runs only when offset is set", async () => {
     const paged = readingDatabase("UTF8", [{ id: "run-3" }]);
     const pagedState = extracted.createHeartbeatRunState(paged.db);
     const page = await pagedState.listRuns("company-one", undefined, 2, { offset: 2 });
     expect(page.map((row) => row.id)).toEqual(["run-3"]);
-    expect(paged.offsets).toEqual([2]);
+    expect(paged.joins.length).toBeGreaterThan(0);
+    const pagedJoinSql = new PgDialect().sqlToQuery(paged.joins[0]!).sql.toLowerCase();
+    expect(pagedJoinSql).toContain("as materialized");
+    expect(pagedJoinSql).toContain("limit 2 offset 2");
 
     const unpaged = readingDatabase("UTF8", [{ id: "run-1" }]);
     const unpagedState = extracted.createHeartbeatRunState(unpaged.db);
     await unpagedState.listRuns("company-one");
-    expect(unpaged.offsets).toEqual([]);
+    expect(unpaged.joins.length).toBeGreaterThan(0);
+    const unpagedJoinSql = new PgDialect().sqlToQuery(unpaged.joins[0]!).sql.toLowerCase();
+    expect(unpagedJoinSql).toContain("as materialized");
+    expect(unpagedJoinSql).toContain("limit 200");
+    expect(unpagedJoinSql).not.toContain("offset");
   });
 
   it("keeps encoding caches local to each factory and preserves full-result reads", async () => {
@@ -148,7 +165,7 @@ describe("heartbeat run state module", () => {
   });
 
   it("loads run read bindings without large fields or an encoding probe", async () => {
-    const binding = { id: "run", companyId: "company", scopeKind: "issue", issueId: "issue" };
+    const binding = { id: "run", companyId: "company", scopeKind: "issue", issueId: "issue", status: "succeeded" };
     const reader = readingDatabase("SQL_ASCII", [binding], []);
     const state = extracted.createHeartbeatRunState(reader.db);
     expect(await state.getRunReadAccess("run")).toEqual(binding);
@@ -159,8 +176,60 @@ describe("heartbeat run state module", () => {
       companyId: heartbeatRuns.companyId,
       scopeKind: heartbeatRuns.scopeKind,
       issueId: heartbeatRuns.issueId,
+      status: heartbeatRuns.status,
     }));
     expect(reader.scopes).toEqual([["run"], ["missing"]]);
+  });
+
+  it("runs runtime-state, latest task session, and accounting totals in a single concurrent wave when agent is preloaded", async () => {
+    const deferreds: Array<{ resolve: (rows: unknown[]) => void }> = [];
+    const makeDeferred = () => {
+      let resolve!: (rows: unknown[]) => void;
+      const promise = new Promise<unknown[]>((r) => { resolve = r; });
+      deferreds.push({ resolve });
+      return promise;
+    };
+    const select = vi.fn(() => {
+      const p = makeDeferred();
+      const query = {
+        from: () => query,
+        where: () => query,
+        orderBy: () => query,
+        limit: () => query,
+        then: (onFulfilled: (rows: unknown[]) => unknown, onRejected?: (err: unknown) => unknown) =>
+          p.then(onFulfilled, onRejected),
+      };
+      return query;
+    });
+    const execute = vi.fn(() => makeDeferred());
+    const state = extracted.createHeartbeatRunState({ select, execute } as unknown as Db);
+    const agent = { id: "agent-1", companyId: "company-1", adapterType: "codex_local" };
+
+    const pending = (
+      state.getRuntimeStateWithSessions as (
+        agentId: string,
+        opts?: { preloadedAgent?: typeof agent | null },
+      ) => Promise<Record<string, unknown> | null>
+    )(agent.id, { preloadedAgent: agent });
+
+    expect(select).toHaveBeenCalledTimes(2);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(deferreds).toHaveLength(3);
+
+    deferreds[0].resolve([{ agentId: agent.id, companyId: agent.companyId, adapterType: agent.adapterType, sessionId: "fallback-sess", stateJson: {} }]);
+    deferreds[1].resolve([{ sessionDisplayId: "live-sess", sessionParamsJson: { cwd: "/repo" } }]);
+    deferreds[2].resolve([{ totalCostCents: "42", totalInputTokens: "100", totalCachedInputTokens: "10", totalOutputTokens: "50" }]);
+
+    expect(await pending).toMatchObject({
+      agentId: agent.id,
+      companyId: agent.companyId,
+      sessionDisplayId: "live-sess",
+      sessionParamsJson: { cwd: "/repo" },
+      totalCostCents: 42,
+      totalInputTokens: 100,
+      totalCachedInputTokens: 10,
+      totalOutputTokens: 50,
+    });
   });
 });
 
@@ -256,7 +325,7 @@ describePostgres("heartbeat run state database wiring", () => {
     try {
       const state = extracted.createHeartbeatRunState(observed);
       expect(await state.getRunWorkspaceAccess(run.id)).toEqual({
-        id: run.id, companyId, scopeKind: "issue", issueId: issue.id, executionWorkspaceId: workspaceId,
+        id: run.id, companyId, scopeKind: "issue", issueId: issue.id, status: run.status, executionWorkspaceId: workspaceId,
       });
       capture.flush();
       const summary = events.find(event => event.event === "paperclip.test_db_response_capture.summary.v1")!;
@@ -457,6 +526,20 @@ describePostgres("heartbeat run state database wiring", () => {
     }
   });
 
+  it("projects routine dispatch provenance without returning other context sources", async () => {
+    const { companyId, agent, issue, state } = await fixture();
+    const [routine, assignment] = await db.insert(heartbeatRuns).values([
+      { companyId, agentId: agent.id, issueId: issue.id, invocationSource: "assignment", contextSnapshot: { source: "routine.dispatch" } },
+      { companyId, agentId: agent.id, issueId: issue.id, invocationSource: "assignment", contextSnapshot: { source: "issue.update" } },
+    ]).returning();
+
+    const rows = await state.listRuns(companyId, agent.id, 100, { summary: true });
+    expect(rows.find(row => row.id === routine.id)).toHaveProperty("triggeredByRoutine", true);
+    const assignmentRow = rows.find(row => row.id === assignment.id);
+    expect(assignmentRow).not.toHaveProperty("triggeredByRoutine");
+    expect(assignmentRow?.contextSnapshot).not.toHaveProperty("source");
+  });
+
   it("preserves controller lease cancellation when a large result is bounded", async () => {
     const { companyId, agent, state } = await fixture();
     const cancellation = {
@@ -497,9 +580,16 @@ describePostgres("heartbeat run state database wiring", () => {
       sessionDisplayId: "our-session", sessionParams: { sessionId: "our-session", cwd: "/saved-workspace" },
     });
     expect(await state.resolveSessionBeforeForWakeup(agent, issue.id)).toBe("our-session");
-    expect(await state.getRuntimeStateWithSessions(agent.id)).toMatchObject({
+    const preloadedFresh = await captureClientQueries(db, () =>
+      state.getRuntimeStateWithSessions(agent.id, { preloadedAgent: agent }),
+    );
+    expect(preloadedFresh.result).toMatchObject({
       companyId, sessionDisplayId: "our-session", sessionParamsJson: { sessionId: "our-session" },
     });
+    expect(preloadedFresh.queries.some((q) => q.query.toLowerCase().includes('from "agents"'))).toBe(false);
+    const withoutPreload = await state.getRuntimeStateWithSessions(agent.id);
+    expect(withoutPreload).toEqual(preloadedFresh.result);
+    expect(await state.getRuntimeStateWithSessions(randomUUID(), { preloadedAgent: agent })).toBeNull();
     expect((await state.listRuns(companyId)).map((row) => row.id)).toEqual([run.id]);
   });
 
@@ -689,6 +779,85 @@ describePostgres("heartbeat run state database wiring", () => {
     }
   });
 
+  it("extracts resultJson and preloads secret redactions in a single pass without leaking registry data", async () => {
+    const { companyId, agent, issue, state } = await fixture();
+    const secretValue = `sk-live-${randomBytes(12).toString("hex")}`;
+    const longSummary = "x".repeat(600);
+    const [withSecret] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: agent.id,
+      scopeKind: "issue",
+      issueId: issue.id,
+      status: "failed",
+      error: `boom ${secretValue}`,
+      resultJson: {
+        summary: `${longSummary} ${secretValue}`,
+        result: `res ${secretValue}`,
+        message: "msg",
+        error: "err",
+        total_cost_usd: 0.75,
+        cost_usd: 0.5,
+        costUsd: 0.25,
+      },
+      contextSnapshot: { issueId: issue.id, wakeReason: "issue_assigned" },
+    }).returning();
+    const nonObjectResults: unknown[] = [null, [], 123, "legacy", true];
+    const nonObjectRunIds: string[] = [];
+    for (const value of nonObjectResults) {
+      const [inserted] = await db.insert(heartbeatRuns).values({
+        companyId,
+        agentId: agent.id,
+        status: "succeeded",
+        resultJson: value as Record<string, unknown>,
+      }).returning();
+      nonObjectRunIds.push(inserted.id);
+    }
+
+    const redactions = createRunSecretRedactionRegistry(db);
+    await redactions.register(companyId, withSecret.id, secretValue);
+
+    const listed = await state.listRuns(companyId, agent.id, 20);
+    const targetRow = listed.find((row) => row.id === withSecret.id)!;
+    expect(targetRow).toBeDefined();
+    expect(targetRow.contextSnapshot ?? {}).not.toHaveProperty("paperclipSecretRedactions");
+    expect(targetRow).not.toHaveProperty("contextSecretRedactions");
+    expect(targetRow.resultJson).toEqual({
+      summary: "x".repeat(500),
+      result: `res ${secretValue}`,
+      message: "msg",
+      error: "err",
+      total_cost_usd: 0.75,
+      cost_usd: 0.5,
+      costUsd: 0.25,
+    });
+    expect(Number(targetRow.costUsd)).toBeCloseTo(0.25);
+
+    for (const runId of nonObjectRunIds) {
+      const row = listed.find((entry) => entry.id === runId)!;
+      expect(row.resultJson).toBeNull();
+      expect(row.costUsd).toBeNull();
+    }
+
+    const preloadedRegistries = extracted.readPreloadedHeartbeatRunRedactions(listed);
+    expect(preloadedRegistries).toBeDefined();
+    expect(preloadedRegistries?.size).toBe(listed.length);
+
+    const noDb = {
+      select: vi.fn(() => {
+        throw new Error("unexpected database query during preloaded redaction");
+      }),
+    } as unknown as Db;
+    const redacted = await createRunSecretRedactionRegistry(noDb).redactForRuns(
+      companyId,
+      listed,
+      null,
+      { preloadedRegistries },
+    );
+    const redactedTarget = redacted.find((row) => row.id === withSecret.id)!;
+    expect(redactedTarget.error).not.toContain(secretValue);
+    expect(JSON.stringify(redactedTarget)).not.toContain(secretValue);
+  });
+
   it("does not re-create a plugin session row after the plugin closed the session", async () => {
     const { companyId, agent, state } = await fixture();
     const eventBus = { forPlugin: () => ({ emit: async () => {}, subscribe: () => {}, clear: () => {} }) };
@@ -714,5 +883,82 @@ describePostgres("heartbeat run state database wiring", () => {
     expect(await state.upsertTaskSession({ ...input, sessionDisplayId: "late-finalization" })).toBeNull();
     expect(await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, created.taskKey))).toEqual([]);
     host.dispose();
+  });
+
+  it("materializes paged_runs with inline literal LIMIT and extracts 200 TOASTed runs without jsonb_path_query_first or jsonb_to_record", async () => {
+    const { companyId, agent, issue, state } = await fixture();
+    const toastPrompt = randomBytes(24 * 1024).toString("hex");
+    const toastStdout = randomBytes(24 * 1024).toString("hex");
+    const baseMs = Date.parse("2026-07-01T00:00:00.000Z");
+
+    const rowsToInsert = Array.from({ length: 230 }, (_, idx) => ({
+      companyId,
+      agentId: agent.id,
+      scopeKind: "issue" as const,
+      issueId: issue.id,
+      status: idx % 7 === 0 ? ("failed" as const) : ("succeeded" as const),
+      createdAt: new Date(baseMs + idx * 1000),
+      startedAt: new Date(baseMs + idx * 1000),
+      finishedAt: new Date(baseMs + idx * 1000 + 500),
+      usageJson: { inputTokens: 100 + idx, cachedInputTokens: 10, outputTokens: 25, totalTokens: 125 + idx },
+      contextSnapshot: {
+        issueId: issue.id,
+        wakeReason: "issue_assigned",
+        ...(idx === 229 ? { source: "routine.dispatch" } : {}),
+        prompt: idx < 30 || idx >= 210 ? toastPrompt : "short",
+      },
+      resultJson: {
+        summary: `${"s".repeat(520)}-${idx}`,
+        costUsd: 0.12,
+        stdout: idx < 30 || idx >= 210 ? toastStdout : "ok",
+      },
+    }));
+    for (let offset = 0; offset < rowsToInsert.length; offset += 50) {
+      await db.insert(heartbeatRuns).values(rowsToInsert.slice(offset, offset + 50));
+    }
+    await db.execute(sql`analyze heartbeat_runs;`);
+
+    const captured = await captureClientQueries(db, () => state.listRuns(companyId, agent.id, 200));
+    expect(captured.result).toHaveLength(200);
+    expect(captured.result[0]?.triggeredByRoutine).toBe(true);
+    expect((captured.result[0]?.resultJson as Record<string, unknown> | null)?.summary).toBe("s".repeat(500));
+    expect(Number(captured.result[0]?.costUsd)).toBeCloseTo(0.12);
+
+    const listQuery = captured.queries.find((q) => q.query.toLowerCase().includes("paged_runs"))!;
+    expect(listQuery).toBeDefined();
+    expect(listQuery.query.toLowerCase()).toContain("as materialized");
+    expect(listQuery.query.toLowerCase()).toContain("limit 200");
+    expect(listQuery.query.toLowerCase()).not.toMatch(/limit\s+\$\d+/);
+    expect(listQuery.query.toLowerCase()).not.toContain("jsonb_path_query_first");
+    expect(listQuery.query.toLowerCase()).not.toContain("jsonb_to_record");
+
+    const reserved = await (db.$client as unknown as { reserve: () => Promise<{ release: () => void; unsafe: (...args: unknown[]) => Promise<unknown[]> }> }).reserve();
+    let genericPlan: Awaited<ReturnType<typeof explainGenericPlan>>;
+    try {
+      const pinnedDb = { $client: Object.assign((strings: TemplateStringsArray, ...vals: unknown[]) => {
+        let text = strings[0] ?? "";
+        vals.forEach((_v, idx) => { text += `$${idx + 1}${strings[idx + 1] ?? ""}`; });
+        return reserved.unsafe(text, vals);
+      }, { unsafe: reserved.unsafe.bind(reserved) }) } as unknown as typeof db;
+      genericPlan = await explainGenericPlan(pinnedDb, listQuery);
+    } finally {
+      reserved.release();
+    }
+    expect(genericPlan.some((node) => node.type === "CTE Scan")).toBe(true);
+
+    const preloadedRegistries = extracted.readPreloadedHeartbeatRunRedactions(captured.result);
+    const noDb = {
+      select: vi.fn(() => {
+        throw new Error("unexpected database query");
+      }),
+    } as unknown as Db;
+    const redacted = await createRunSecretRedactionRegistry(noDb).redactForRuns(
+      companyId,
+      captured.result,
+      null,
+      { preloadedRegistries },
+    );
+    expect(redacted).toHaveLength(200);
+    expect(redacted[0]).toBe(captured.result[0]);
   });
 });

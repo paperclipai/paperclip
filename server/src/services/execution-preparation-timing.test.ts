@@ -47,7 +47,7 @@ it.each([undefined, "", "  "])("does not consult tracing for endpoint %s", async
     await expect(withRunWorkspaceFinalizationTiming("run", () => 42)).resolves.toBe(42);
     await expect(withRunResponsePresentationTiming("run", () => 42)).resolves.toBe(42);
     for (const phase of ["execution.usage_startup", "execution.mcp_handoff", "execution.dispatch_admission", "execution.budget_reservation",
-      "skills.inventory", "skills.inventory.wait", "skills.cache.acquire", "skills.version.materialize", "skills.consume",
+      "skills.rows", "skills.version.materialize", "skills.consume",
       "workspace_sync.seed_read_copy", "workspace_sync.seed_read_hash", "workspace_sync.seed_read_touch"] as const) {
       const result = {};
       const work = vi.fn(() => {
@@ -132,7 +132,7 @@ it("keeps cache outcomes and clone references on their owning concurrent phases"
     "paperclip.execution.repositoryCache.reference_supplied": false,
   });
   expect(spans.filter(span => span.name === "task.execution_attempt").every(span =>
-    Object.keys(span.attributes).every(key => key === "paperclip.task.run.run_id"))).toBe(true);
+    Object.keys(span.attributes).every(key => ["paperclip.task.run.run_id", "paperclip.task.run.attempt_class", "paperclip.task.run.input_class", "paperclip.task.run.worktree_state"].includes(key)))).toBe(true);
 });
 
 it("does not let cache attribute failures replace the operation result", async () => {

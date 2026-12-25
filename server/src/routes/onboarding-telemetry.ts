@@ -5,14 +5,23 @@ import {
   type OnboardingTelemetryEventInput,
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
-import { isPostHogDirectTelemetryActive, trackCloudPostHogEvent } from "../telemetry.js";
+import { emitServerTelemetryPluginEvent, isServerTelemetryActive } from "../telemetry.js";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
 const DEFAULT_MAX_EVENTS_PER_WINDOW = 120;
 const MAX_TRACKED_ACTORS = 2_000;
+const MAX_CLIENT_CLOCK_SKEW_MS = 5 * 60_000;
 
 export const TELEMETRY_DELIVERED_HEADER = "X-Paperclip-Telemetry-Delivered";
+
+function resolveSafeOccurredAt(raw: string | undefined, serverNowMs: number): string | undefined {
+  if (!raw) return undefined;
+  const parsedMs = Date.parse(raw);
+  if (!Number.isFinite(parsedMs)) return undefined;
+  if (Math.abs(parsedMs - serverNowMs) > MAX_CLIENT_CLOCK_SKEW_MS) return undefined;
+  return new Date(parsedMs).toISOString();
+}
 
 export interface OnboardingTelemetryRouteOptions {
   windowMs?: number;
@@ -25,15 +34,15 @@ export interface OnboardingTelemetryRouteOptions {
  *
  * Events are validated against a strict allowlist schema (enums, booleans,
  * bounded integers, and safe slugs only — never free-form text or secrets)
- * and forwarded straight to PostHog via `posthog-node` on Paperclip Cloud.
- * Routing onboarding funnel events through the server avoids adblockers and
- * browser `posthog-js` lazy-load races.
+ * and dispatched through `server/src/telemetry.ts` to active telemetry plugin
+ * subscribers (`telemetry.events.subscribe`).
  *
- * The response sets `X-Paperclip-Telemetry-Delivered: 1` when direct PostHog
- * delivery is active and `0` when it is inactive (self-hosted installs,
- * `PAPERCLIP_POSTHOG_DIRECT=0`, or missing `PAPERCLIP_POSTHOG_ENVIRONMENT`).
- * Browser callers can fall back to `posthog-js` only when the header is `0`,
- * guaranteeing single-sender delivery with no silent loss in hybrid configs.
+ * The response sets `X-Paperclip-Telemetry-Delivered: 1` when an active
+ * server-side telemetry plugin subscriber accepts the event, and `0` when
+ * server-side delivery is inactive or refused (self-hosted installs without a
+ * telemetry plugin, sleeping/unavailable plugin workers, or telemetry opted
+ * out). Browser callers can fall back to client-side analytics only when the
+ * header is `0`, guaranteeing single-sender delivery with no silent loss.
  */
 export function onboardingTelemetryRoutes(options: OnboardingTelemetryRouteOptions = {}) {
   const router = Router();
@@ -65,8 +74,12 @@ export function onboardingTelemetryRoutes(options: OnboardingTelemetryRouteOptio
 
   router.post(
     "/onboarding/telemetry",
+    (req, _res, next) => {
+      assertBoard(req);
+      next();
+    },
     validate(onboardingTelemetryEventSchema),
-    (req, res) => {
+    async (req, res) => {
       assertBoard(req);
       const body = req.body as OnboardingTelemetryEventInput;
       if (body.companyId) {
@@ -77,13 +90,20 @@ export function onboardingTelemetryRoutes(options: OnboardingTelemetryRouteOptio
         res.status(429).json({ error: "Too many onboarding telemetry events" });
         return;
       }
-      const delivered = isPostHogDirectTelemetryActive();
-      if (delivered) {
+      let delivered = false;
+      if (isServerTelemetryActive()) {
         const properties = onboardingTelemetryEventToPostHogProperties(body);
-        trackCloudPostHogEvent(body.event, properties, {
-          userId: actor.actorId,
-          companyId: body.companyId ?? null,
-        });
+        const occurredAt = resolveSafeOccurredAt(body.occurredAt, now());
+        const outcome = await emitServerTelemetryPluginEvent(
+          body.event,
+          properties,
+          {
+            userId: actor.actorId,
+            companyId: body.companyId ?? null,
+          },
+          occurredAt ? { occurredAt } : undefined,
+        );
+        delivered = outcome === "accepted" || outcome === "timed_out";
       }
       res.setHeader(TELEMETRY_DELIVERED_HEADER, delivered ? "1" : "0");
       res.status(204).end();

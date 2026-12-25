@@ -3,6 +3,11 @@ import request from "supertest";
 import { isAcknowledgedNativeStop } from "../services/acknowledged-native-stop.js";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+vi.mock("../services/claude-code-version-failure.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../services/claude-code-version-failure.js")>(),
+  readTaskClaudeCodeRetryBlock: vi.fn(async () => undefined),
+}));
+
 vi.mock("../services/activity-log.js", () => ({
   logActivity: vi.fn(async () => undefined),
   publishActivity: vi.fn(),
@@ -524,7 +529,7 @@ describe("issue update comment wakeups", () => {
     expect(res.status).toBe(200);
     expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
       "run-1",
-      "Interrupted by board comment",
+      "Interrupted by a user comment",
       expect.objectContaining({
         errorCode: "operator_interrupted",
         resultJson: expect.objectContaining({
@@ -532,7 +537,7 @@ describe("issue update comment wakeups", () => {
           interruptionSource: "issue_comment_interrupt",
           interruptedIssueId: existing.id,
         }),
-        eventMessage: "run interrupted by board comment",
+        eventMessage: "run interrupted by a user comment",
         eventPayload: expect.objectContaining({
           issueId: existing.id,
           source: "issue_comment_interrupt",
@@ -627,7 +632,7 @@ describe("issue update comment wakeups", () => {
     expect(res.status).toBe(200);
     expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
       "run-2",
-      "Interrupted by board comment",
+      "Interrupted by a user comment",
       expect.objectContaining({
         errorCode: "operator_interrupted",
         resultJson: expect.objectContaining({
@@ -635,7 +640,7 @@ describe("issue update comment wakeups", () => {
           interruptionSource: "issue_comment_interrupt",
           interruptedIssueId: existing.id,
         }),
-        eventMessage: "run interrupted by board comment",
+        eventMessage: "run interrupted by a user comment",
       }),
     );
     await new Promise<void>((resolve) => setImmediate(resolve));

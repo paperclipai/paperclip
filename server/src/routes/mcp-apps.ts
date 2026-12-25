@@ -14,8 +14,14 @@ import { logActivity } from "../services/index.js";
 import { assertBoard, getAccessibleResource } from "./authz.js";
 import { connectionRequestUserId } from "./connection-management-authz.js";
 import { authorizationService } from "../services/authorization.js";
+import { withoutGoogleToolRowsForSupportSession } from "../services/cloud-support-session.js";
 import { mcpAppViewsService, toMcpAppViewSummary } from "../services/mcp-app-views.js";
 import { listToolCallProgress } from "../services/tool-call-progress.js";
+import {
+  DEFAULT_DECLARED_AGENT_SLOT_ACTIVATIONS_CACHE_TTL_MS,
+  preloadDeclaredAgentSlotActivations,
+  readIssuePluginChatEmbeds,
+} from "../services/plugin-task-panels.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
 
 const uuidSchema = z.string().uuid();
@@ -42,15 +48,37 @@ export function mcpAppsRoutes(db: Db, toolGateway: McpAppsGateway) {
       return;
     }
     const [issue] = await db.select({
-      id: issues.id, companyId: issues.companyId, status: issues.status,
-      assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+      id: issues.id,
+      companyId: issues.companyId,
+      status: issues.status,
+      projectId: issues.projectId,
+      parentId: issues.parentId,
+      assigneeAgentId: issues.assigneeAgentId,
+      assigneeUserId: issues.assigneeUserId,
+      originKind: issues.originKind,
+      originId: issues.originId,
+      responsibleUserId: issues.responsibleUserId,
     }).from(issues)
       .where(eq(issues.id, req.params.issueId as string)).limit(1);
     if (!(await getAccessibleResource(req, res, issue, "Task not found"))) return;
     // Company access is not enough: private tasks also need task read access.
-    const readable = await authorizationService(db).decide({ actor: req.actor, action: "issue:read", resource: {
-      type: "issue", companyId: issue.companyId, issueId: issue.id,
-    } });
+    const readable = await authorizationService(db).decide({
+      actor: req.actor,
+      action: "issue:read",
+      resource: {
+        type: "issue",
+        companyId: issue.companyId,
+        issueId: issue.id,
+        projectId: issue.projectId,
+        parentIssueId: issue.parentId,
+        assigneeAgentId: issue.assigneeAgentId,
+        assigneeUserId: issue.assigneeUserId,
+        originKind: issue.originKind,
+        originId: issue.originId,
+        responsibleUserId: issue.responsibleUserId,
+        status: issue.status,
+      },
+    });
     if (!readable.allowed) {
       res.status(404).json({ error: "Task not found" });
       return;
@@ -61,12 +89,23 @@ export function mcpAppsRoutes(db: Db, toolGateway: McpAppsGateway) {
   };
   router.use("/issues/:issueId/mcp-app-views", readableTask);
   router.use("/issues/:issueId/tool-call-progress", readableTask);
+  router.use("/issues/:issueId/plugin-chat-embeds", (req, res, next) => {
+    if (req.actor.type === "board" && uuidSchema.safeParse(req.params.issueId).success) {
+      void preloadDeclaredAgentSlotActivations(
+        db,
+        "chatEmbed",
+        DEFAULT_DECLARED_AGENT_SLOT_ACTIVATIONS_CACHE_TTL_MS,
+      );
+    }
+    return readableTask(req, res, next);
+  });
 
   async function viewFor(req: Request, res: Response) {
     const issue = res.locals.mcpAppIssue as { id: string; companyId: string };
     const viewId = req.params.viewId as string;
     const view = uuidSchema.safeParse(viewId).success ? await views.get(issue.companyId, viewId) : null;
-    if (!view || view.issueId !== issue.id) {
+    if (!view || view.issueId !== issue.id
+      || (await withoutGoogleToolRowsForSupportSession(db, req.actor, issue.companyId, [view])).length === 0) {
       res.status(404).json({ error: "View not found" });
       return null;
     }
@@ -166,14 +205,22 @@ export function mcpAppsRoutes(db: Db, toolGateway: McpAppsGateway) {
   });
 
   // The latest progress of the task's running app tool calls (and recently finished ones, as done), for a reload mid-call.
-  router.get("/issues/:issueId/tool-call-progress", async (_req, res) => {
+  router.get("/issues/:issueId/tool-call-progress", async (req, res) => {
     const issue = res.locals.mcpAppIssue as { id: string; companyId: string };
-    res.json(await listToolCallProgress(db, issue.companyId, issue.id));
+    res.json(await withoutGoogleToolRowsForSupportSession(db, req.actor, issue.companyId, await listToolCallProgress(db, issue.companyId, issue.id)));
+  });
+
+  // Runner-authenticated plugin chat-embed activations across runs on this task or agent chat.
+  router.get("/issues/:issueId/plugin-chat-embeds", async (_req, res) => {
+    const issue = res.locals.mcpAppIssue as { id: string; companyId: string };
+    res.json(await readIssuePluginChatEmbeds(db, issue.companyId, issue.id, {
+      cacheTtlMs: DEFAULT_DECLARED_AGENT_SLOT_ACTIVATIONS_CACHE_TTL_MS,
+    }));
   });
 
   router.get("/issues/:issueId/mcp-app-views", async (req, res) => {
     const issue = res.locals.mcpAppIssue as { id: string; companyId: string };
-    res.json(await views.listForIssue(issue.companyId, issue.id));
+    res.json(await withoutGoogleToolRowsForSupportSession(db, req.actor, issue.companyId, await views.listForIssue(issue.companyId, issue.id)));
   });
 
   router.get("/issues/:issueId/mcp-app-views/:viewId", async (req, res) => {

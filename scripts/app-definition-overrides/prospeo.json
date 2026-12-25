@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "slug": "prospeo",
+  "name": "Prospeo",
+  "description": "Enrich B2B person and company profiles, search Prospeo's contact and company databases, and inspect account credits via Prospeo's REST API.",
+  "categories": [
+    "data",
+    "commerce"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/prospeo.png"
+  },
+  "urlPatterns": [
+    "https://prospeo.io/*",
+    "https://app.prospeo.io/*",
+    "https://api.prospeo.io/*"
+  ],
+  "docsUrl": "https://prospeo.io/api-docs",
+  "agentInstructions": {
+    "id": "prospeo-default-v1",
+    "version": 1,
+    "text": "Use Prospeo to check account credits, search B2B contacts and companies, and enrich person or company profiles:\n- Inspect remaining credits first before running batch enrichments or searches.\n- Leave mobile enrichment disabled unless the user explicitly asks for phone numbers, since mobile lookups consume additional credits.\n- Prefer targeted filters and specific person/company identifiers (domain, LinkedIn URL, email) to maximize match quality."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://api.prospeo.io",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "prospeo_get_account",
+      "prospeo_enrich_person",
+      "prospeo_enrich_company",
+      "prospeo_search_person",
+      "prospeo_search_company"
+    ],
+    "write": []
+  },
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Prospeo",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect headlessly to Prospeo's B2B enrichment and search REST API using a Prospeo API key.",
+      "defaults": {
+        "serverUrl": "https://api.prospeo.io"
+      },
+      "guidanceMd": "Copy your API key from Prospeo Dashboard -> API. Paperclip stores the key in its encrypted vault and sends it in the X-KEY header to https://api.prospeo.io.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Prospeo API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Prospeo API key",
+          "secret": true,
+          "helperMd": "Copy your API key from Prospeo Dashboard -> API. Paperclip stores the key in its encrypted vault and sends it in the X-KEY header to https://api.prospeo.io."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://app.prospeo.io/api",
+        "docs": "https://prospeo.io/api-docs"
+      }
+    }
+  ]
+}

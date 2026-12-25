@@ -1,19 +1,23 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, approvals, budgetIncidents, budgetPolicies, companies, createDb, decisions, decisionTargetIssues, heartbeatRuns, issueApprovals, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, projects } from "@paperclipai/db";
+import { activityLog, agents, approvals, budgetIncidents, budgetPolicies, chatTaskHandoffs, companies, createDb, decisions, decisionTargetIssues, heartbeatRuns, issueApprovals, issueComments, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, projects } from "@paperclipai/db";
 import { attentionRoutes } from "../routes/attention.js";
 import { errorHandler } from "../middleware/index.js";
 import { approvalHistoryAction, decisionHistoryAction, decisionHistoryService, decodeDecisionHistoryCursor, decisionHistoryHref, decisionHistoryTarget, interactionHistoryAction, itemVerdictsHistoryLabel } from "../services/decision-history.js";
 import { issueService } from "../services/issues.js";
-import { hydrateSuccessfulRunHandoffLiveness } from "../services/successful-run-handoff-state.js";
+import {
+  hydrateSuccessfulRunHandoffLiveness,
+  selectLatestSuccessfulRunHandoffActivityRows,
+} from "../services/successful-run-handoff-state.js";
 import { conversationDecisionReceiptsService } from "../services/conversation-decision-receipts.js";
 import { decisionRetentionService } from "../services/decision-retention.js";
 import { documentService } from "../services/documents.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
 
 describe("decision receipt navigation", () => {
   it("preserves all verdict outcomes in a mixed review summary", () => {
@@ -429,6 +433,282 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect(items.find((item) => item.subject.id === legacyId)?.interaction).toBeUndefined();
   });
 
+  it("filters conversation pending-questions in SQL and short-circuits when historical direct tasks have no open questions", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const conversationId = randomUUID();
+    const handoffTaskId = randomUUID();
+    const staleGenHandoffTaskId = randomUUID();
+    const activeDirectTaskId = randomUUID();
+    const userId = "chat-sql-perf-user";
+    const actor = { type: "board" as const, userId, source: "cloud_tenant" as const, isInstanceAdmin: false };
+
+    await db.insert(companies).values({ id: companyId, name: "Chat SQL Perf", issuePrefix: "CSP" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Chat Agent", role: "engineer", adapterType: "codex_local" });
+    await db.insert(issues).values([
+      {
+        id: conversationId, companyId, identifier: "CSP-1", title: "Standing chat",
+        conversationAgentId: agentId, conversationUserId: userId, conversationState: "waiting",
+        conversationSessionGeneration: 1, assigneeAgentId: agentId, createdByUserId: userId, status: "in_review",
+      },
+      {
+        id: handoffTaskId, companyId, identifier: "CSP-2", title: "Current gen handoff",
+        assigneeAgentId: agentId, createdByUserId: userId, status: "in_progress",
+      },
+      {
+        id: staleGenHandoffTaskId, companyId, identifier: "CSP-3", title: "Previous gen handoff",
+        assigneeAgentId: agentId, createdByUserId: userId, status: "in_progress",
+      },
+      {
+        id: activeDirectTaskId, companyId, identifier: "CSP-4", title: "Direct task",
+        assigneeAgentId: agentId, createdByUserId: userId, status: "in_progress",
+      },
+      ...Array.from({ length: 40 }, (_, i) => ({
+        id: randomUUID(),
+        companyId,
+        identifier: `CSP-${i + 10}`,
+        title: `Historical direct task ${i}`,
+        assigneeAgentId: agentId,
+        createdByUserId: userId,
+        status: "done",
+      })),
+    ]);
+    await db.insert(chatTaskHandoffs).values([
+      { companyId, conversationId, taskId: handoffTaskId, agentId, sessionGeneration: 1 },
+      { companyId, conversationId, taskId: staleGenHandoffTaskId, agentId, sessionGeneration: 0 },
+    ]);
+
+    const connStr = externalUrl ?? temp!.connectionString;
+    const planDb = createDb(connStr, { maxConnections: 1 });
+    try {
+      const receipts = conversationDecisionReceiptsService(planDb);
+
+      // With zero pending questions across 40+ historical direct tasks, listPendingQuestions
+      // must drive from the partial-indexed issue_thread_interactions query and short-circuit
+      // without scanning handoff/direct task scopes or running attention queries.
+      const emptyCall = await captureClientQueries(planDb, () =>
+        receipts.listPendingQuestions(companyId, conversationId, { actor, userId }),
+      );
+      expect(emptyCall.result).toEqual([]);
+      expect(
+        emptyCall.queries.some(
+          (q) =>
+            q.query.includes('from "issue_thread_interactions"') &&
+            q.query.includes(`"status" = 'pending'`),
+        ),
+      ).toBe(true);
+      expect(emptyCall.queries.some((q) => q.query.includes('from "chat_task_handoffs"'))).toBe(false);
+      expect(emptyCall.queries.filter((q) => q.query.includes('from "issues"'))).toHaveLength(1);
+      expect(emptyCall.queries.some((q) => q.query.includes('from "inbox_dismissals"'))).toBe(false);
+
+      // Decision receipts after reset with missing boundary fail closed for direct tasks,
+      // skip the direct-tasks scan, and prune zero-receipt handoff tasks in SQL without
+      // invoking decisionHistoryService.list().
+      const postResetHistoryCall = await captureClientQueries(planDb, () =>
+        receipts.list(companyId, conversationId, { actor, userId }),
+      );
+      expect(postResetHistoryCall.result).toEqual({ items: [], nextCursor: null });
+      expect(postResetHistoryCall.queries.some((q) => q.query.includes('"conversation_agent_id" is null'))).toBe(false);
+      expect(postResetHistoryCall.queries.some((q) => q.query.includes('from "approvals"'))).toBe(false);
+
+      // When a conversation has neither handoffs nor direct history scope, skip decisionHistoryService.list completely.
+      const emptyAgentId = randomUUID();
+      const emptyConversationId = randomUUID();
+      await db.insert(agents).values({ id: emptyAgentId, companyId, name: "Empty Chat Agent", role: "engineer", adapterType: "codex_local" });
+      await db.insert(issues).values({
+        id: emptyConversationId, companyId, identifier: "CSP-99", title: "Empty reset chat",
+        conversationAgentId: emptyAgentId, conversationUserId: userId, conversationState: "waiting",
+        conversationSessionGeneration: 2, assigneeAgentId: emptyAgentId, createdByUserId: userId, status: "in_review",
+      });
+      const emptyHistoryCall = await captureClientQueries(planDb, () =>
+        receipts.list(companyId, emptyConversationId, { actor, userId }),
+      );
+      expect(emptyHistoryCall.result).toEqual({ items: [], nextCursor: null });
+      expect(emptyHistoryCall.queries.some((q) => q.query.includes('from "approvals"'))).toBe(false);
+
+      // Now add pending questions on current-gen handoff, stale-gen handoff (excluded), and direct task.
+      const handoffQuestionId = randomUUID();
+      const staleGenQuestionId = randomUUID();
+      const directQuestionId = randomUUID();
+      await db.insert(issueThreadInteractions).values([
+        {
+          id: handoffQuestionId, companyId, issueId: handoffTaskId, kind: "ask_user_questions", status: "pending",
+          title: "Handoff Q", createdByAgentId: agentId, addresseeUserId: userId,
+          payload: { version: 1, questions: [{ id: "q1", prompt: "Handoff?", selectionMode: "single", options: [{ id: "y", label: "Yes" }] }] },
+        },
+        {
+          id: staleGenQuestionId, companyId, issueId: staleGenHandoffTaskId, kind: "ask_user_questions", status: "pending",
+          title: "Stale Gen Q", createdByAgentId: agentId, addresseeUserId: userId,
+          payload: { version: 1, questions: [{ id: "q1", prompt: "Old?", selectionMode: "single", options: [{ id: "y", label: "Yes" }] }] },
+        },
+        {
+          id: directQuestionId, companyId, issueId: activeDirectTaskId, kind: "ask_user_questions", status: "pending",
+          title: "Direct Q", createdByAgentId: agentId, addresseeUserId: userId,
+          payload: { version: 1, questions: [{ id: "q1", prompt: "Direct?", selectionMode: "single", options: [{ id: "y", label: "Yes" }] }] },
+        },
+      ]);
+
+      const activeCall = await captureClientQueries(planDb, () =>
+        receipts.listPendingQuestions(companyId, conversationId, { actor, userId }),
+      );
+      expect(new Set(activeCall.result.map((item) => item.subject.id))).toEqual(new Set([handoffQuestionId, directQuestionId]));
+      // Single UNION ALL scope query (1 round-trip combining handoff and direct arms).
+      const activeScopeQueries = activeCall.queries.filter((q) => q.query.includes('"chat_task_handoffs"'));
+      expect(activeScopeQueries).toHaveLength(1);
+      expect(activeScopeQueries[0]!.query.toLowerCase()).toContain("union all");
+      // Pending-only interactions must still be pruned by list() (0 resolved receipts).
+      const pendingOnlyHistoryCall = await captureClientQueries(planDb, () =>
+        receipts.list(companyId, conversationId, { actor, userId }),
+      );
+      expect(pendingOnlyHistoryCall.result).toEqual({ items: [], nextCursor: null });
+      expect(pendingOnlyHistoryCall.queries.some((q) => q.query.includes('from "approvals"'))).toBe(false);
+
+      // Seed resolved receipts across all 3 sources on distinct single-source tasks
+      // (interaction-only handoff, approval-only handoff, decision-only post-boundary
+      // direct task, plus a separate pre-boundary direct task) so removing any one
+      // EXISTS branch in hasResolvedReceiptCondition() fails this test.
+      const boundaryCommentId = randomUUID();
+      const boundaryAt = new Date("2026-10-06T12:00:00.000Z");
+      const beforeBoundaryAt = new Date("2026-10-06T11:55:00.000Z");
+      const afterBoundaryAt = new Date("2026-10-06T12:05:00.000Z");
+      await db.insert(issueComments).values({
+        id: boundaryCommentId, companyId, issueId: conversationId, authorUserId: userId, body: "/new", createdAt: boundaryAt,
+      });
+      await db.update(issues).set({ conversationBoundaryCommentId: boundaryCommentId }).where(eq(issues.id, conversationId));
+
+      const handoffApprovalTaskId = randomUUID();
+      const preBoundaryDirectTaskId = randomUUID();
+      await db.insert(issues).values([
+        {
+          id: handoffApprovalTaskId, companyId, identifier: "CSP-5", title: "Approval-only handoff",
+          assigneeAgentId: agentId, createdByUserId: userId, status: "in_progress",
+        },
+        {
+          id: preBoundaryDirectTaskId, companyId, identifier: "CSP-6", title: "Pre-boundary direct task",
+          assigneeAgentId: agentId, createdByUserId: userId, status: "done",
+        },
+      ]);
+      await db.insert(chatTaskHandoffs).values({
+        companyId, conversationId, taskId: handoffApprovalTaskId, agentId, sessionGeneration: 1,
+      });
+
+      const resolvedInteractionId = randomUUID();
+      const preBoundaryInteractionId = randomUUID();
+      const resolvedDecisionId = randomUUID();
+      const resolvedApprovalId = randomUUID();
+      const decisionRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: decisionRunId, companyId, agentId, status: "succeeded", invocationSource: "manual",
+      });
+      await db.insert(issueThreadInteractions).values([
+        {
+          id: resolvedInteractionId, companyId, issueId: handoffTaskId, kind: "request_confirmation", status: "accepted",
+          title: "Resolved handoff confirm", createdByAgentId: agentId, resolvedByUserId: userId, resolvedAt: afterBoundaryAt,
+          payload: { version: 1, prompt: "Ship it?" }, result: { version: 1, outcome: "accepted" },
+        },
+        {
+          id: preBoundaryInteractionId, companyId, issueId: preBoundaryDirectTaskId, kind: "request_confirmation", status: "accepted",
+          title: "Pre-boundary direct confirm", createdByAgentId: agentId, resolvedByUserId: userId, resolvedAt: beforeBoundaryAt,
+          payload: { version: 1, prompt: "Old?" }, result: { version: 1, outcome: "accepted" },
+        },
+      ]);
+      await db.insert(decisions).values({
+        id: resolvedDecisionId, companyId, originAgentId: agentId, originIssueId: activeDirectTaskId, originRunId: decisionRunId,
+        title: "Post-boundary direct decision", body: "Pick one", options: [{ id: "a", label: "Option A", effects: [] }],
+        status: "decided", chosenOptionId: "a", decidedByUserId: userId, decidedAt: afterBoundaryAt,
+        expiresAt: new Date("2099-01-01T00:00:00.000Z"), signedSpec: "sig", targetSnapshots: {}, updatedAt: afterBoundaryAt,
+      });
+      await db.insert(approvals).values({
+        id: resolvedApprovalId, companyId, type: "hire_agent", requestedByAgentId: agentId,
+        status: "approved", payload: { title: "Handoff approval" }, decidedByUserId: userId, decidedAt: afterBoundaryAt, updatedAt: afterBoundaryAt,
+      });
+      await db.insert(issueApprovals).values({
+        companyId, issueId: handoffApprovalTaskId, approvalId: resolvedApprovalId, linkedByAgentId: agentId,
+      });
+
+      const resolvedPage = await receipts.list(companyId, conversationId, { actor, userId });
+      expect(new Set(resolvedPage.items.map((item) => item.id))).toEqual(new Set([
+        `issue_thread_interaction:${resolvedInteractionId}`,
+        `decision:${resolvedDecisionId}`,
+        `approval:${resolvedApprovalId}`,
+      ]));
+
+      // Seed 300 unrelated company tasks across another agent/user and prove with
+      // generic EXPLAIN plans that the combined UNION ALL taskScopes() query stays
+      // indexed (no Seq Scan on issues) on both the source() and preauthorized paths.
+      const unrelatedAgentId = randomUUID();
+      await db.insert(agents).values({
+        id: unrelatedAgentId, companyId, name: "Unrelated Agent", role: "engineer", adapterType: "codex_local",
+      });
+      await db.insert(issues).values(
+        Array.from({ length: 300 }, (_, i) => ({
+          id: randomUUID(),
+          companyId,
+          identifier: `CSP-${i + 200}`,
+          title: `Unrelated company task ${i}`,
+          assigneeAgentId: unrelatedAgentId,
+          createdByUserId: `other-user-${i % 10}`,
+          status: "done",
+        })),
+      );
+      await planDb.execute(sql`analyze issues`);
+      await planDb.execute(sql`analyze chat_task_handoffs`);
+
+      const sourceListCall = await captureClientQueries(planDb, () =>
+        receipts.list(companyId, conversationId, { actor, userId }),
+      );
+      const sourceScopeQuery = sourceListCall.queries.find((q) => q.query.toLowerCase().includes("union all"));
+      expect(sourceScopeQuery).toBeDefined();
+      expect(sourceScopeQuery!.query).not.toContain("conversation_issue");
+      const sourcePlan = (await explainGenericPlan(planDb, sourceScopeQuery!)).join("\n");
+      expect(sourcePlan).not.toMatch(/Seq Scan on issues\b/);
+
+      const preauthListCall = await captureClientQueries(planDb, () =>
+        receipts.list(companyId, conversationId, {
+          actor,
+          userId,
+          conversation: {
+            id: conversationId,
+            companyId,
+            conversationAgentId: agentId,
+            conversationUserId: userId,
+            conversationSessionGeneration: 1,
+            conversationBoundaryCommentId: boundaryCommentId,
+            createdAt: boundaryAt,
+          },
+        }),
+      );
+      expect(new Set(preauthListCall.result.items.map((item) => item.id))).toEqual(new Set([
+        `issue_thread_interaction:${resolvedInteractionId}`,
+        `decision:${resolvedDecisionId}`,
+        `approval:${resolvedApprovalId}`,
+      ]));
+      const preauthScopeQuery = preauthListCall.queries.find((q) => q.query.toLowerCase().includes("union all"));
+      expect(preauthScopeQuery).toBeDefined();
+      const preauthPlan = (await explainGenericPlan(planDb, preauthScopeQuery!)).join("\n");
+      expect(preauthPlan).not.toMatch(/Seq Scan on issues\b/);
+
+      // Passing a stale conversation snapshot (generation 0) while the live DB
+      // row is already on generation 1 must still exclude old-generation handoffs.
+      const staleSnapshotItems = await receipts.listPendingQuestions(companyId, conversationId, {
+        actor,
+        userId,
+        conversation: {
+          id: conversationId,
+          companyId,
+          conversationAgentId: agentId,
+          conversationUserId: userId,
+          conversationSessionGeneration: 0,
+          conversationBoundaryCommentId: null,
+          createdAt: new Date(),
+        },
+      });
+      expect(new Set(staleSnapshotItems.map((item) => item.subject.id))).toEqual(new Set([handoffQuestionId, directQuestionId]));
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
+  });
+
   it("syncItems skips the write transaction in steady state and still updates when activityAt changes", async () => {
     const companyId = randomUUID();
     const sourceId = randomUUID();
@@ -747,70 +1027,8 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     const connStr = externalUrl ?? temp!.connectionString;
     const planDb = createDb(connStr, { maxConnections: 1 });
     try {
-      type Captured = { query: string; params: unknown[] };
-      const captureCalls = async <T>(fn: () => Promise<T>): Promise<{ result: T; queries: Captured[] }> => {
-        const queries: Captured[] = [];
-        const client = planDb.$client as unknown as { unsafe: (...args: unknown[]) => unknown };
-        const origUnsafe = client.unsafe.bind(client);
-        client.unsafe = (query: unknown, params?: unknown, opts?: unknown) => {
-          if (typeof query === "string") {
-            queries.push({ query, params: Array.isArray(params) ? params : [] });
-          }
-          return origUnsafe(query, params, opts);
-        };
-        try {
-          return { result: await fn(), queries };
-        } finally {
-          client.unsafe = origUnsafe;
-        }
-      };
-
-      type PlanNode = { type: string; index?: string; relation?: string; sortKey?: string[]; loops?: number };
-      const flattenPlan = (node: Record<string, unknown>, out: PlanNode[] = []): PlanNode[] => {
-        out.push({
-          type: String(node["Node Type"] ?? ""),
-          index: typeof node["Index Name"] === "string" ? node["Index Name"] : undefined,
-          relation: typeof node["Relation Name"] === "string" ? node["Relation Name"] : undefined,
-          sortKey: Array.isArray(node["Sort Key"]) ? node["Sort Key"].map(String) : undefined,
-          loops: typeof node["Actual Loops"] === "number" ? node["Actual Loops"] : undefined,
-        });
-        if (Array.isArray(node.Plans)) {
-          for (const child of node.Plans) flattenPlan(child as Record<string, unknown>, out);
-        }
-        return out;
-      };
-
-      const explainGeneric = async (captured: Captured): Promise<PlanNode[]> => {
-        const stmtName = `plan_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-        await planDb.$client.unsafe("SET plan_cache_mode = force_generic_plan");
-        try {
-          await planDb.$client.unsafe(`PREPARE ${stmtName} AS ${captured.query}`);
-          const [meta] = await planDb.$client`
-            select parameter_types::text[] as parameter_types
-            from pg_prepared_statements
-            where name = ${stmtName}
-          `;
-          const paramTypes = (meta?.parameter_types as string[] | undefined) ?? [];
-          const argsSql = captured.params
-            .map((val, idx) => {
-              const typ = paramTypes[idx] ?? "text";
-              if (val === null || val === undefined) return `NULL::${typ}`;
-              if (val instanceof Date) return `'${val.toISOString()}'::${typ}`;
-              if (Array.isArray(val)) {
-                return `ARRAY[${val.map((v) => `'${String(v).replace(/'/g, "''")}'`).join(",")}]::${typ}`;
-              }
-              return `'${String(val).replace(/'/g, "''")}'::${typ}`;
-            })
-            .join(", ");
-          const execSql = captured.params.length > 0 ? `EXECUTE ${stmtName}(${argsSql})` : `EXECUTE ${stmtName}`;
-          const [explained] = await planDb.$client.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${execSql}`);
-          const root = (explained["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan;
-          return flattenPlan(root);
-        } finally {
-          await planDb.$client.unsafe(`DEALLOCATE ${stmtName}`).catch(() => {});
-          await planDb.$client.unsafe("SET plan_cache_mode = auto");
-        }
-      };
+      const captureCalls = <T>(fn: () => Promise<T>) => captureClientQueries(planDb, fn);
+      const explainGeneric = (captured: Parameters<typeof explainGenericPlan>[1]) => explainGenericPlan(planDb, captured);
 
       const actor = { type: "board" as const, userId, isInstanceAdmin: true, companyIds: [companyId] };
       const historySvc = decisionHistoryService(planDb);
@@ -872,6 +1090,76 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         detectedProgressSummary: null,
         createdAt: new Date(baseMs).toISOString(),
       };
+      // Seed historical runs (to ensure generic plans do not scan historical context_snapshot rows)
+      // and live runs (both issueId and fallback taskId), plus multiple handoff transitions per issue.
+      const liveIssueRunId = randomUUID();
+      const liveTaskFallbackRunId = randomUUID();
+      const decoyCompanyId = randomUUID();
+      await db.insert(companies).values({ id: decoyCompanyId, name: "Handoff decoy", issuePrefix: `D${decoyCompanyId.slice(0, 6)}` });
+      await db.$client`
+        insert into heartbeat_runs (id, company_id, agent_id, status, context_snapshot, created_at)
+        select
+          gen_random_uuid(),
+          ${companyId},
+          ${agentId},
+          'succeeded',
+          jsonb_build_object('issueId', case when g % 2 = 0 then ${issueId}::text else ${altIssueId}::text end),
+          ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' minutes')::interval)
+        from generate_series(1, 200) g
+      `;
+      await db.insert(heartbeatRuns).values([
+        { id: liveIssueRunId, companyId, agentId, status: "running", contextSnapshot: { issueId } },
+        { id: liveTaskFallbackRunId, companyId, agentId, status: "scheduled_retry", contextSnapshot: { taskId: altIssueId } },
+        { id: randomUUID(), companyId, agentId, status: "queued", contextSnapshot: null },
+        { id: randomUUID(), companyId, agentId, status: "queued", contextSnapshot: ["non-object"] as unknown as Record<string, unknown> },
+      ]);
+      const handoffOlderId = randomUUID();
+      const handoffLatestId = randomUUID();
+      const handoffTieLoId = "00000000-0000-0000-0000-000000000001";
+      const handoffTieHiId = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+      const tieAt = new Date(baseMs + 5_000);
+      await db.insert(activityLog).values([
+        { id: handoffOlderId, companyId, actorType: "system", actorId: "heartbeat", action: "issue.successful_run_handoff_required", entityType: "issue", entityId: issueId, createdAt: new Date(baseMs) },
+        { id: handoffLatestId, companyId, actorType: "system", actorId: "heartbeat", action: "issue.successful_run_handoff_resolved", entityType: "issue", entityId: issueId, createdAt: new Date(baseMs + 1_000) },
+        { id: handoffTieLoId, companyId, actorType: "system", actorId: "heartbeat", action: "issue.successful_run_handoff_required", entityType: "issue", entityId: altIssueId, createdAt: tieAt },
+        { id: handoffTieHiId, companyId, actorType: "system", actorId: "heartbeat", action: "issue.successful_run_handoff_escalated", entityType: "issue", entityId: altIssueId, createdAt: tieAt },
+        { id: randomUUID(), companyId, actorType: "system", actorId: "heartbeat", action: "issue.updated", entityType: "issue", entityId: issueId, createdAt: new Date(baseMs + 2_000) },
+        { id: randomUUID(), companyId: decoyCompanyId, actorType: "system", actorId: "heartbeat", action: "issue.successful_run_handoff_required", entityType: "issue", entityId: issueId, createdAt: new Date(baseMs + 9_000) },
+      ]);
+      await db.$client`
+        insert into activity_log (id, company_id, actor_type, actor_id, action, entity_type, entity_id, created_at)
+        select
+          gen_random_uuid(),
+          ${companyId},
+          'system',
+          'heartbeat',
+          case when g % 3 = 0 then 'heartbeat_run.started' else 'issue.updated' end,
+          case when g % 3 = 0 then 'heartbeat_run' else 'issue' end,
+          case when g % 2 = 0 then ${issueId}::text else ${altIssueId}::text end,
+          ${new Date(baseMs).toISOString()}::timestamptz - ((g || ' seconds')::interval)
+        from generate_series(1, 1500) g
+      `;
+      await db.$client`analyze heartbeat_runs, activity_log`;
+
+      const latestActivity = await captureCalls(() =>
+        selectLatestSuccessfulRunHandoffActivityRows(planDb, companyId, [issueId, altIssueId, issueId]),
+      );
+      expect(latestActivity.result).toHaveLength(2);
+      const byEntity = new Map(latestActivity.result.map((row) => [row.entityId, row]));
+      expect(byEntity.get(issueId)?.action).toBe("issue.successful_run_handoff_resolved");
+      expect(byEntity.get(altIssueId)?.action).toBe("issue.successful_run_handoff_escalated");
+      const activityQuery = latestActivity.queries.find((q) => q.query.includes('from "activity_log"'));
+      expect(activityQuery).toBeDefined();
+      expect(activityQuery!.query).toContain("distinct on");
+      expect(activityQuery!.query).toContain("'issue.successful_run_handoff_required'");
+      const activityNodes = await explainGeneric(activityQuery!);
+      expect(
+        activityNodes.some((n) => n.index === "activity_log_company_issue_handoff_idx"),
+        `activityNodes: ${JSON.stringify(activityNodes)}`,
+      ).toBe(true);
+      expect(activityNodes.filter((n) => n.type === "Sort" || n.type === "Incremental Sort")).toEqual([]);
+      expect(activityNodes.some((n) => n.type === "Seq Scan" && n.relation === "activity_log")).toBe(false);
+
       const handoff = await captureCalls(() =>
         hydrateSuccessfulRunHandoffLiveness(
           planDb,
@@ -882,6 +1170,17 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
           ]),
         ),
       );
+      expect(handoff.result.get(issueId)).toMatchObject({ hasLiveContinuation: true, liveRunId: liveIssueRunId });
+      expect(handoff.result.get(altIssueId)).toMatchObject({ hasLiveContinuation: true, liveRunId: liveTaskFallbackRunId });
+      const handoffRunQuery = handoff.queries.find((q) => q.query.includes('from "heartbeat_runs"'));
+      expect(handoffRunQuery).toBeDefined();
+      const handoffRunNodes = await explainGeneric(handoffRunQuery!);
+      expect(
+        handoffRunNodes.some((n) => n.index === "heartbeat_runs_company_live_ctx_issue_idx"),
+        `handoffRunNodes: ${JSON.stringify(handoffRunNodes)}`,
+      ).toBe(true);
+      expect(handoffRunNodes.some((n) => n.index === "heartbeat_runs_company_ctx_issue_created_idx")).toBe(false);
+      expect(handoffRunNodes.some((n) => n.type === "Seq Scan" && n.relation === "heartbeat_runs")).toBe(false);
       const handoffWakeQuery = handoff.queries.find((q) => q.query.includes('from "agent_wakeup_requests"'));
       expect(handoffWakeQuery).toBeDefined();
       const handoffWakeNodes = await explainGeneric(handoffWakeQuery!);

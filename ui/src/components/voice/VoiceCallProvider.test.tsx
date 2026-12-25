@@ -35,20 +35,22 @@ function TriggerCall() {
 }
 
 describe("VoiceCallProvider", () => {
-  it("lifts the active voice call panel above MobileBottomNav with mobile max-height and horizontal fit", () => {
+  it("lifts the active voice call panel above MobileBottomNav with mobile max-height and horizontal fit", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
     const root = createRoot(container);
     try {
-      act(() =>
+      await act(async () => {
         root.render(
           <VoiceCallProvider companyId="company-1" userId="user-1">
             <TriggerCall />
           </VoiceCallProvider>,
-        ),
-      );
+        );
+      });
       const openButton = container.querySelector("button")!;
-      act(() => openButton.click());
+      await act(async () => {
+        openButton.click();
+      });
 
       const panel = container.querySelector('aside[aria-label="Current voice call"]');
       expect(panel).not.toBeNull();

@@ -4,6 +4,7 @@ import type { TaskBrowser } from "@paperclipai/shared";
 import { browserUseApi } from "@/api/browser-use";
 import { retryTransientOnly } from "@/lib/query-client";
 import { useHasCompanyLiveConnection } from "@/context/LiveUpdatesProvider";
+import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { taskBrowsersQueryKey } from "@/lib/task-browsers-refresh";
 export const TASK_BROWSERS_REFETCH_MS = 3000;
 
@@ -30,11 +31,14 @@ export function useTaskBrowsers(issueId?: string, companyId?: string | null) {
   // Socket open and reconnect reconcile active queries, including this one.
   // Browser activity refreshes it through `refreshTaskBrowsers`.
   const connected = useHasCompanyLiveConnection(companyId);
-  const enabled = Boolean(issueId) && !issueId?.startsWith("chat:");
+  const chatChromeReady = useChatInitialLoadSettled();
+  const enabled = Boolean(issueId) && !issueId?.startsWith("chat:") && chatChromeReady;
   return useQuery({
     queryKey: taskBrowsersQueryKey(issueId),
     queryFn: () => browserUseApi.list(issueId!),
     enabled,
+    staleTime: 5_000,
+    refetchOnWindowFocus: false,
     refetchInterval: (query) => taskBrowsersRefetchInterval(connected, query.state),
     // The 3s poll cadence already retries reads; stacking the shared backoff
     // inside a tick only adds duplicate requests. The next tick refetches anyway.

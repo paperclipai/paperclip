@@ -15,17 +15,13 @@ import {
 } from "@paperclipai/shared";
 import { getCompanySchema } from "../headless-schemas.js";
 import {
-  isLowTrustQuarantined,
-  resolveActorSourceTrustForIssue,
-} from "../source-trust.js";
-import {
   isPlainRecord,
   MAX_SCHEMA_FENCE_BODY_CHARS,
   scanFencedSchemaBlocks,
 } from "./native-schema-fences.js";
 
 type CandidatePayloadOutcome =
-  | { kind: "valid" }
+  | { kind: "valid"; block: SchemaBlock }
   | { kind: "invalid"; errors: string[] };
 
 function evaluateStructuredBlocksForRef(
@@ -44,7 +40,7 @@ function evaluateStructuredBlocksForRef(
       continue;
     }
     const validation = validateAgainstJsonSchema(jsonSchema, block.data);
-    if (validation.valid) return { kind: "valid" };
+    if (validation.valid) return { kind: "valid", block };
     firstInvalid ??= validation.errors;
   }
   return firstInvalid ? { kind: "invalid", errors: firstInvalid } : null;
@@ -86,7 +82,16 @@ function evaluateFencedMarkdownForRef(
       continue;
     }
     const validation = validateAgainstJsonSchema(jsonSchema, parsedJson);
-    if (validation.valid) return { kind: "valid" };
+    if (validation.valid) {
+      return {
+        kind: "valid",
+        block: {
+          schema: fenceRef.name,
+          version: fenceRef.version,
+          data: parsedJson,
+        },
+      };
+    }
     firstInvalid ??= validation.errors;
   }
   return firstInvalid ? { kind: "invalid", errors: firstInvalid } : null;
@@ -102,22 +107,19 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
   },
   result: unknown,
   createError: (message: string) => E,
-): Promise<void> {
+): Promise<SchemaBlock | null> {
   const [issueRow] = await db
     .select({
       resultSchemaRef: issues.resultSchemaRef,
       schemaBlocks: issues.schemaBlocks,
       description: issues.description,
       conversationAgentId: issues.conversationAgentId,
-      projectId: issues.projectId,
-      executionPolicy: issues.executionPolicy,
-      sourceTrust: issues.sourceTrust,
     })
     .from(issues)
     .where(and(eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId)))
     .limit(1);
 
-  if (!issueRow?.resultSchemaRef || issueRow.conversationAgentId) return;
+  if (!issueRow?.resultSchemaRef || issueRow.conversationAgentId) return null;
 
   let parsedRef: ParsedSchemaRef;
   try {
@@ -154,34 +156,15 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     isPlainRecord(continuationTrigger) && typeof continuationTrigger.sourceRunId === "string"
       ? continuationTrigger.sourceRunId
       : null;
-  const readerSourceTrust = runRow?.agentId
-    ? await resolveActorSourceTrustForIssue({
-        db,
-        issue: {
-          id: binding.issueId,
-          companyId: binding.companyId,
-          projectId: issueRow.projectId,
-          executionPolicy: issueRow.executionPolicy,
-        },
-        actor: {
-          actorType: "agent",
-          actorId: runRow.agentId,
-          agentId: runRow.agentId,
-          runId: binding.runId,
-        },
-      })
-    : null;
-  const hideQuarantined = !isLowTrustQuarantined(readerSourceTrust);
-
-  const invalidHolder: { errors: string[] | null; untrustedOrPriorSkipped: boolean } = {
+  const invalidHolder: { errors: string[] | null; priorSkipped: boolean } = {
     errors: null,
-    untrustedOrPriorSkipped: false,
+    priorSkipped: false,
   };
-  const recordOutcome = (outcome: CandidatePayloadOutcome | null): boolean => {
-    if (!outcome) return false;
-    if (outcome.kind === "valid") return true;
+  const recordOutcome = (outcome: CandidatePayloadOutcome | null): SchemaBlock | null => {
+    if (!outcome) return null;
+    if (outcome.kind === "valid") return outcome.block;
     invalidHolder.errors ??= outcome.errors;
-    return false;
+    return null;
   };
 
   // 1. Run's final completion summary text (when checked before final comment insertion).
@@ -189,16 +172,18 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     isPlainRecord(result) && typeof result.summary === "string"
       ? result.summary
       : null;
-  if (recordOutcome(evaluateFencedMarkdownForRef(resultSummary, parsedRef, schemaJson))) {
-    return;
+  const matchedSummary = recordOutcome(
+    evaluateFencedMarkdownForRef(resultSummary, parsedRef, schemaJson),
+  );
+  if (matchedSummary) {
+    return matchedSummary;
   }
 
-  // 2. Non-deleted comments produced by this run (or bound continuation run / promoted trust).
+  // 2. Non-deleted comments produced by this run (or bound continuation run).
   const commentQuery = db
     .select({
       body: issueComments.body,
       schemaBlocks: issueComments.schemaBlocks,
-      sourceTrust: issueComments.sourceTrust,
       authorAgentId: issueComments.authorAgentId,
       createdByRunId: issueComments.createdByRunId,
     })
@@ -221,32 +206,32 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
       comment.createdByRunId === continuationSourceRunId &&
       Boolean(runRow?.agentId) &&
       comment.authorAgentId === runRow?.agentId;
-    const ownedOrPromoted =
-      comment.createdByRunId === binding.runId ||
-      producedByBoundContinuation ||
-      comment.sourceTrust?.disposition === "promoted";
-    if ((hideQuarantined && isLowTrustQuarantined(comment.sourceTrust)) || !ownedOrPromoted) {
+    const ownedByRun =
+      comment.createdByRunId === binding.runId || producedByBoundContinuation;
+    if (!ownedByRun) {
       if (
         evaluateStructuredBlocksForRef(comment.schemaBlocks, parsedRef, schemaJson)?.kind === "valid" ||
         evaluateFencedMarkdownForRef(comment.body, parsedRef, schemaJson)?.kind === "valid"
       ) {
-        invalidHolder.untrustedOrPriorSkipped = true;
+        invalidHolder.priorSkipped = true;
       }
       continue;
     }
-    if (
-      recordOutcome(
-        evaluateStructuredBlocksForRef(comment.schemaBlocks, parsedRef, schemaJson),
-      )
-    ) {
-      return;
+    const matchedCommentBlocks = recordOutcome(
+      evaluateStructuredBlocksForRef(comment.schemaBlocks, parsedRef, schemaJson),
+    );
+    if (matchedCommentBlocks) {
+      return matchedCommentBlocks;
     }
-    if (recordOutcome(evaluateFencedMarkdownForRef(comment.body, parsedRef, schemaJson))) {
-      return;
+    const matchedCommentFence = recordOutcome(
+      evaluateFencedMarkdownForRef(comment.body, parsedRef, schemaJson),
+    );
+    if (matchedCommentFence) {
+      return matchedCommentFence;
     }
   }
 
-  // 3. Task-level schemaBlocks or description ONLY when explicitly written by this run (or promoted),
+  // 3. Task-level schemaBlocks or description ONLY when explicitly written by this run,
   //    never from requester-seeded prompt examples or pre-existing task fields.
   const [runFieldEdits] = await db
     .select({
@@ -265,31 +250,21 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     );
   const runUpdatedSchemaBlocks = Boolean(runFieldEdits?.updatedSchemaBlocks);
   const runUpdatedDescription = Boolean(runFieldEdits?.updatedDescription);
-  const issuePromoted = issueRow.sourceTrust?.disposition === "promoted";
-  if (hideQuarantined && isLowTrustQuarantined(issueRow.sourceTrust)) {
-    if (
-      evaluateStructuredBlocksForRef(issueRow.schemaBlocks, parsedRef, schemaJson)?.kind === "valid" ||
-      evaluateFencedMarkdownForRef(issueRow.description, parsedRef, schemaJson)?.kind === "valid"
-    ) {
-      invalidHolder.untrustedOrPriorSkipped = true;
-    }
-  } else {
-    if (
-      (runUpdatedSchemaBlocks || issuePromoted) &&
-      recordOutcome(
+  const matchedIssueBlocks = runUpdatedSchemaBlocks
+    ? recordOutcome(
         evaluateStructuredBlocksForRef(issueRow.schemaBlocks, parsedRef, schemaJson),
       )
-    ) {
-      return;
-    }
-    if (
-      (runUpdatedDescription || issuePromoted) &&
-      recordOutcome(
+    : null;
+  if (matchedIssueBlocks) {
+    return matchedIssueBlocks;
+  }
+  const matchedIssueDescription = runUpdatedDescription
+    ? recordOutcome(
         evaluateFencedMarkdownForRef(issueRow.description, parsedRef, schemaJson),
       )
-    ) {
-      return;
-    }
+    : null;
+  if (matchedIssueDescription) {
+    return matchedIssueDescription;
   }
 
   // 4. Completed final assistant messages on this run (when evaluated before finalizer persists reply comment).
@@ -314,8 +289,11 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     const prpEvent = payload && isPlainRecord(payload.prpEvent) ? payload.prpEvent : null;
     const inner = prpEvent && isPlainRecord(prpEvent.payload) ? prpEvent.payload : null;
     const text = inner && typeof inner.text === "string" ? inner.text : null;
-    if (recordOutcome(evaluateFencedMarkdownForRef(text, parsedRef, schemaJson))) {
-      return;
+    const matchedEventBlock = recordOutcome(
+      evaluateFencedMarkdownForRef(text, parsedRef, schemaJson),
+    );
+    if (matchedEventBlock) {
+      return matchedEventBlock;
     }
   }
 
@@ -325,9 +303,9 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     );
   }
 
-  if (invalidHolder.untrustedOrPriorSkipped) {
+  if (invalidHolder.priorSkipped) {
     throw createError(
-      `Task requires a valid structured result matching schema '${parsedRef.ref}' produced by this run (untrusted, quarantined, or prior-run blocks cannot satisfy completion unless promoted). Post a valid \`\`\`json schema=${parsedRef.ref} block via report_progress or include it in your completion reply before finishing.`,
+      `Task requires a valid structured result matching schema '${parsedRef.ref}' produced by this run (prior-run blocks cannot satisfy completion). Post a valid \`\`\`json schema=${parsedRef.ref} block via report_progress or include it in your completion reply before finishing.`,
     );
   }
 

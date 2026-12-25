@@ -34,6 +34,7 @@ export function cloudStackCreateUrl(cloudBaseUrl: string | null | undefined): st
 export function tenantSignInReturnPath(path: string): string {
   if (!path.startsWith("/") || path.startsWith("//") || /[\\\x00-\x20]/.test(path)) return "/";
   const url = new URL(path, "https://tenant.invalid");
+  if (url.pathname.startsWith("//")) return "/";
   if (url.pathname.replace(/\/+$/, "") === "/auth") return "/";
   return `${url.pathname}${url.search}${url.hash}`;
 }
@@ -51,16 +52,6 @@ export function cloudStackEntryUrl(
   const url = new URL(entry);
   url.searchParams.set("returnTo", tenantSignInReturnPath(returnTo));
   return url.toString();
-}
-
-/** Cloud manages human invitations in the current stack's People settings. */
-export function cloudStackInviteUrl(
-  cloudBaseUrl: string | null | undefined,
-  stackSlug: string | null | undefined,
-): string | null {
-  const slug = stackSlug?.trim();
-  if (!slug) return null;
-  return cloudAppUrl(cloudBaseUrl, `/workspaces/${encodeURIComponent(slug)}/settings?section=people`);
 }
 
 /**

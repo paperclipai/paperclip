@@ -1,5 +1,6 @@
 import { sql, type SQL } from "drizzle-orm";
 import type { heartbeatRuns } from "@paperclipai/db";
+import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
 
 /**
  * Run failure codes that only a person can resolve (the test for each: did a
@@ -10,6 +11,32 @@ import type { heartbeatRuns } from "@paperclipai/db";
  * a budget stop, or a provider usage limit that is waiting as designed. Every
  * other code, including codes that do not exist yet, gets the fallback.
  */
+import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
+import {
+  WORKSPACE_PROVIDER_FAILED_CODE,
+  WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
+  WORKSPACE_RUNTIME_UPDATING_CODE,
+  WORKSPACE_STORAGE_INCOMPLETE_CODE,
+  WORKSPACE_STORAGE_PENDING_CODE,
+} from "./workspace-provider-failure.js";
+import { PLUGIN_TASK_OPERATION_FAILED_CODE, PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE } from "./plugin-task-error-codes.js";
+import { PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE } from "./plugin-workspace-lifecycle-error.js";
+import { REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE } from "./remote-workspace-authority-error.js";
+import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
+import { STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
+import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "./native-runtime/remote-recovery-lease-mismatch.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
+import { PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX } from "./plugin-task-ownership.js";
+import {
+  PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
+  PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE,
+} from "./execution-workspace-policy.js";
+import {
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+} from "./native-runtime/native-staged-attachment-diagnostics.js";
+import { isProviderAccessActionRequired, providerAccessFailureSql } from "./ai-auth-failure.js";
+
 export const PERSON_OWNED_FAILURE_CODES = [
   // A person stopped or paused the work.
   "cancelled", "operator_cancelled", "operator_interrupted", "issue_cancelled", "issue_paused", "agent_paused",
@@ -20,7 +47,8 @@ export const PERSON_OWNED_FAILURE_CODES = [
   "permission_denied", "responsible_user_unauthorized", "oauth_access_projection_disabled",
   "acpx_auth_required", "codex_auth_required", "claude_auth_required", "provider_auth_failed", "hermes_gateway_auth_failed",
   // A configuration choice the person must change.
-  "native_provider_model_rejected", "provider_tool_definition_invalid", "turn_limit_exhausted",
+  "native_provider_model_rejected", "provider_tool_definition_invalid", "turn_limit_exhausted", CLAUDE_CODE_VERSION_FAILURE,
+  "dot_remote_workspace_access_unavailable",
   // Budget stops.
   "budget_blocked", "budget_hard_stop", "budget_exceeded",
   // Provider usage limits that wait (and resume) as designed.
@@ -41,13 +69,54 @@ export const PERMANENT_FAILURE_CODES = [
   "agent_interaction_delivery_denied", "adapter_engine_unavailable", "agent_not_invokable", "agent_not_found",
   "low_trust_isolation_unavailable", "low_trust_requires_isolated_workspace", "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment", "low_trust_runtime_services_denied",
+  "binding_not_allowed",
+  "ephemeral_execution_configuration_required",
+  "task_workspace_binding_unavailable",
+  "plugin_workspace_owner_mismatch",
+  "runner_remote_artifact_platform_mismatch",
+  "runner_remote_codex_artifact_unavailable",
+  "runner_remote_artifact_verification_failed",
+  WORKSPACE_PROVIDER_FAILED_CODE,
+  PLUGIN_TASK_OPERATION_FAILED_CODE,
+  PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX,
+  PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
+  PAPERCLIP_RUNNER_ATTACHMENT_STAGING_COUNT_DENIED,
+  ...TRUST_PRESET_DENY_REASONS,
 ] as const;
+
+/**
+ * Infrastructure wait and bounded workspace-preparation codes that own their
+ * own bounded retry lane (`runner_revision_wait`, `runtime_update_wait`,
+ * `storage_unavailable_wait`, or bounded `transient_failure` preparation
+ * retries for `workspace_storage_pending`, `workspace_storage_incomplete`, and
+ * `workspace_runtime_unavailable`). Once that bounded retry exhausts, generic
+ * fresh-continuation must not override the exhaustion, force a fresh session,
+ * or reset the retry counter into an unbounded loop.
+ */
+export const DEDICATED_WAIT_RETRY_FAILURE_CODES = [
+  RUNNER_REVISION_MISMATCH_CODE,
+  WORKSPACE_RUNTIME_UPDATING_CODE,
+  STORAGE_UNAVAILABLE_CODE,
+  WORKSPACE_STORAGE_PENDING_CODE,
+  WORKSPACE_STORAGE_INCOMPLETE_CODE,
+  WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
+  PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE,
+] as const;
+
+export function isWaitRetryFailureCode(code: string | null | undefined): boolean {
+  return typeof code === "string" && (DEDICATED_WAIT_RETRY_FAILURE_CODES as readonly string[]).includes(code);
+}
+
+export const NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH = "native_plugin_recovery_lease_mismatch";
+export const NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED = "native_plugin_recovery_termination_unconfirmed";
 
 export const RESTART_CLASS_FAILURE_CODES = [
   "native_restart_recovery_blocked", "native_continuation_requires_reconciliation", "native_session_interrupted",
   "native_runner_process_exited", "server_shutdown_interrupted", "process_lost", "controller_lease_lost",
   "execution_finalization_deadline_exceeded", "local_runtime_api_listener_unavailable",
-  "runner_remote_process_identity_unavailable", "continuation_user_authorization_missing",
+  "runner_remote_process_identity_unavailable", "continuation_user_authorization_missing", "runner_harness_state_mismatch",
+  NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH,
 ] as const;
 
 /**
@@ -81,6 +150,10 @@ type ClassifiedRun = Pick<typeof heartbeatRuns.$inferSelect, "status" | "errorCo
 const TRANSIENT_SETUP_FAILURE_CODES = [
   REUSABLE_SANDBOX_RESUME_FAILED, "remote_workspace_prepare_timeout", "environment_provider_unavailable",
   "workspace_git_scan_timeout", "workspace_git_scan_saturated", "repository_catalog_unavailable",
+  "managed_project_auth_check_unavailable", "workspace_repository_busy", "workspace_repository_not_writable",
+  PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE, "provider_transport_failed", PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE,
+  REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE,
+  NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED,
 ] as const;
 
 export const SETUP_FAILURE_CODES = ["setup_failed", ...TRANSIENT_SETUP_FAILURE_CODES] as const;
@@ -90,11 +163,32 @@ const object = (value: unknown): Record<string, unknown> =>
 
 export function isSystemOwnedFailureCode(code: string | null | undefined): boolean {
   return typeof code === "string" && code.length > 0 && !isPersonOwnedFailureCode(code)
-    && !(PERMANENT_FAILURE_CODES as readonly string[]).includes(code);
+    && !(PERMANENT_FAILURE_CODES as readonly string[]).includes(code)
+    && !isWaitRetryFailureCode(code);
 }
 
-export function continuationCauseIsSystemOwned(run: Pick<ClassifiedRun, "status" | "errorCode" | "error" | "runnerProfileJson">): boolean {
+function isGitAuthenticationFailure(resultJson: unknown): boolean {
+  const connectionFailure = object(object(resultJson).connectionFailure);
+  return connectionFailure.provider === "git" && connectionFailure.reason === "authentication_failed";
+}
+
+function isNonRetryableWorkspaceProviderFailure(
+  resultJson: unknown,
+  options?: { allowBindingMismatch?: boolean },
+): boolean {
+  const failure = object(object(resultJson).workspaceProviderFailure);
+  if (failure.retryable !== false) return false;
+  if (options?.allowBindingMismatch && failure.reason === "binding_mismatch") return false;
+  return true;
+}
+
+export function continuationCauseIsSystemOwned(
+  run: Pick<ClassifiedRun, "status" | "errorCode" | "error" | "runnerProfileJson" | "resultJson">,
+): boolean {
   if (!UNFINISHED_RUN_STATUSES.includes(run.status) || !isSystemOwnedFailureCode(run.errorCode)) return false;
+  if (isProviderAccessActionRequired(run)) return false;
+  if (isGitAuthenticationFailure(run.resultJson)) return false;
+  if (isNonRetryableWorkspaceProviderFailure(run.resultJson, { allowBindingMismatch: true })) return false;
   const provider = object(object(object(run.runnerProfileJson).nativeExecutionInput).provider).kind;
   if ((EXTERNAL_STOP_UNCONFIRMED_PROVIDERS as readonly unknown[]).includes(provider)) return false;
   if (run.errorCode !== REUSABLE_SANDBOX_RESUME_FAILED) return true;
@@ -124,6 +218,9 @@ export function canContinueRecoveryRunAutomatically(run: ClassifiedRun): boolean
  * allowance and the company-wide automatic run brake, not by this test.
  */
 export function isSetupFailureBeforeProviderWork(run: Pick<ClassifiedRun, "errorCode" | "resultJson">): boolean {
+  if (isProviderAccessActionRequired(run)) return false;
+  if (isGitAuthenticationFailure(run.resultJson)) return false;
+  if (isNonRetryableWorkspaceProviderFailure(run.resultJson)) return false;
   const recovery = object(object(run.resultJson).executionRecovery);
   return (SETUP_FAILURE_CODES as readonly unknown[]).includes(run.errorCode)
     && recovery.kind === "bootstrap" && recovery.providerWorkStarted === false;
@@ -143,11 +240,31 @@ export function isRestartClassFailureCode(code: string | null | undefined): bool
 
 const list = (values: readonly string[]) => sql.join(values.map(value => sql`${value}`), sql`, `);
 
+function gitAuthenticationFailureSql(alias: string): SQL {
+  const resultJson = sql.raw(`${alias}.result_json`);
+  return sql`(coalesce(${resultJson}#>>'{connectionFailure,provider}', '') = 'git'
+    and coalesce(${resultJson}#>>'{connectionFailure,reason}', '') = 'authentication_failed')`;
+}
+
+function nonRetryableWorkspaceProviderFailureSql(
+  alias: string,
+  options?: { allowBindingMismatch?: boolean },
+): SQL {
+  const resultJson = sql.raw(`${alias}.result_json`);
+  return options?.allowBindingMismatch
+    ? sql`(coalesce(${resultJson}#>>'{workspaceProviderFailure,retryable}', '') = 'false'
+      and coalesce(${resultJson}#>>'{workspaceProviderFailure,reason}', '') <> 'binding_mismatch')`
+    : sql`coalesce(${resultJson}#>>'{workspaceProviderFailure,retryable}', '') = 'false'`;
+}
+
 export function continuationCauseIsSystemOwnedSql(alias: string): SQL {
   const column = (name: string) => sql.raw(`${alias}.${name}`);
   const code = column("error_code");
   return sql`(${column("status")} in (${list(UNFINISHED_RUN_STATUSES)}) and ${code} is not null and ${code} <> ''
-    and ${code} not in (${list([...PERSON_OWNED_FAILURE_CODES, ...PERMANENT_FAILURE_CODES])})
+    and ${code} not in (${list([...PERSON_OWNED_FAILURE_CODES, ...PERMANENT_FAILURE_CODES, ...DEDICATED_WAIT_RETRY_FAILURE_CODES])})
+    and not (${providerAccessFailureSql(alias)})
+    and not (${gitAuthenticationFailureSql(alias)})
+    and not (${nonRetryableWorkspaceProviderFailureSql(alias, { allowBindingMismatch: true })})
     and coalesce(${column("runner_profile_json")}#>>'{nativeExecutionInput,provider,kind}', '') not in (${list(EXTERNAL_STOP_UNCONFIRMED_PROVIDERS)})
     and (${code} <> ${REUSABLE_SANDBOX_RESUME_FAILED}
       or substring(coalesce(${column("error")}, '') from '\\(cause=([a-z_]+)') in (${list(TRANSIENT_SANDBOX_CAUSES)})))`;
@@ -167,6 +284,9 @@ export function recoveryRunSql(alias: string): SQL {
 export function setupFailureBeforeProviderWorkSql(alias: string): SQL {
   const column = (name: string) => sql.raw(`${alias}.${name}`);
   return sql`(${column("error_code")} in (${list(SETUP_FAILURE_CODES)})
+    and not (${providerAccessFailureSql(alias)})
+    and not (${gitAuthenticationFailureSql(alias)})
+    and not (${nonRetryableWorkspaceProviderFailureSql(alias)})
     and ${column("result_json")}#>>'{executionRecovery,kind}' = 'bootstrap'
     and ${column("result_json")}#>>'{executionRecovery,providerWorkStarted}' = 'false')`;
 }

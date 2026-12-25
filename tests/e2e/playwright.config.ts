@@ -56,15 +56,13 @@ export const SERIAL_SPECS = [
   "agent-configuration-revisions.spec.ts",
   "agent-configuration.spec.ts",
   "ai-personal-connection-recovery.spec.ts",
-  "cases-read-only.spec.ts",
   "classic-workspace.spec.ts",
+  "completed-task-paused-assignee.spec.ts",
   "composer-stop.spec.ts",
   "connection-intents.spec.ts",
   "document-image-gallery.spec.ts",
   "onboarding-resume.spec.ts",
   "onboarding.spec.ts",
-  "smoke-lab-p1-p4.spec.ts",
-  "smoke-lab-p5-p7.spec.ts",
 ];
 
 function extractCliSpecBasenames(argv: string[]): string[] {
@@ -145,6 +143,13 @@ export default defineConfig({
   fullyParallel: EXECUTION_MODE.fullyParallel,
   use: {
     baseURL: BASE_URL,
+    // The board user has visited before: the UI clears browser data whose
+    // owner is unknown, so specs that seed drafts or visit history before the
+    // first load start from the state an earlier signed-in visit leaves.
+    storageState: {
+      cookies: [],
+      origins: [{ origin: BASE_URL, localStorage: [{ name: "paperclip:browser-data-owner", value: "local-board" }] }],
+    },
     headless: true,
     screenshot: "only-on-failure",
     trace: "on-first-retry",

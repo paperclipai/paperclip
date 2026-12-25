@@ -1,8 +1,12 @@
 import { chatConversations, issues, type Db } from "@paperclipai/db";
 import { and, desc, eq } from "drizzle-orm";
 import type { EndpointRow } from "../runtime-types.js";
+import {
+  chatConversationColumnsWithoutGuidance,
+  type ChatConversationWithoutGuidance,
+} from "../conversation-columns.js";
 
-type ConversationRow = typeof chatConversations.$inferSelect;
+type ConversationRow = ChatConversationWithoutGuidance;
 
 type ConversationBindingInput = {
   endpoint: Pick<EndpointRow, "id" | "companyId">;
@@ -21,7 +25,7 @@ export async function resolveInboundConversationBinding(
     lookupConversation
       ? await lookupConversation()
       : await db
-          .select()
+          .select(chatConversationColumnsWithoutGuidance)
           .from(chatConversations)
           .where(
             and(

@@ -10,8 +10,13 @@ import {
   Lock,
   RotateCcw,
   UserPlus,
+  Users,
 } from "lucide-react";
-import type { IssueAccessGrant, IssueAccessGrantSource } from "@paperclipai/shared";
+import type {
+  IssueAccessGrant,
+  IssueAccessGrantSource,
+  IssuePrivacyConstraints,
+} from "@paperclipai/shared";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -24,6 +29,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -37,15 +43,25 @@ import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { agentsApi } from "@/api/agents";
 import { accessApi } from "@/api/access";
 import { issuesApi } from "@/api/issues";
+import { TeamBadge } from "@/components/teams/TeamBadge";
 import { useToastActions } from "@/context/ToastContext";
+import { useTeamsEnabled } from "@/hooks/useTeamsEnabled";
 import { queryKeys } from "@/lib/queryKeys";
+import {
+  canShareWithTeam,
+  isCompanyAdminAccess,
+  teamsListQueryOptions,
+} from "@/lib/teams-query";
 import { timeAgo } from "@/lib/timeAgo";
 import { cn } from "@/lib/utils";
 import {
   agentVisibilityFromPermissions,
+  currentBoardAccessQueryOptions,
   grantIsRevocable,
   isSharedAgentVisibility,
+  issueAccessGrantsQueryOptions,
 } from "@/lib/issuePrivacy";
+import { getTrustPreset } from "@/lib/trust-policy-ui";
 
 /**
  * A role-based principal that can read the task by virtue of *who they are*
@@ -90,6 +106,12 @@ const SOURCE_BADGES: Record<IssueAccessGrantSource, SourceBadgeSpec> = {
     icon: Folder,
     className:
       "border-border bg-accent text-accent-foreground",
+  },
+  team: {
+    label: "via team",
+    icon: Users,
+    className:
+      "border-border bg-secondary text-secondary-foreground",
   },
 };
 
@@ -158,6 +180,14 @@ function RowShell({
   );
 }
 
+function formatAgentNameList(names: string[]): string {
+  const unique = [...new Set(names.filter(Boolean))];
+  if (unique.length === 0) return "low-trust agents";
+  if (unique.length === 1) return unique[0]!;
+  if (unique.length === 2) return `${unique[0]} and ${unique[1]}`;
+  return `${unique.slice(0, -1).join(", ")}, and ${unique[unique.length - 1]}`;
+}
+
 export function IssueShareSheet({
   issueId,
   companyId,
@@ -166,6 +196,7 @@ export function IssueShareSheet({
   onOpenChange,
   aclDescription = "Sharing grants access to this task and its descendants, including comments, documents, and run history. Parents and siblings need separate access.",
   implicitPrincipals = [],
+  constraints,
   initialView = "list",
   initialAddSelection = "",
 }: {
@@ -176,6 +207,7 @@ export function IssueShareSheet({
   onOpenChange: (open: boolean) => void;
   aclDescription?: string;
   implicitPrincipals?: ShareSheetImplicitPrincipal[];
+  constraints?: IssuePrivacyConstraints | null;
   /** Initial panel — `add` opens straight into the add flow (stories/tests). */
   initialView?: "list" | "add";
   /** Pre-selected add subject (`type:id`), used by stories/tests to show the caution. */
@@ -183,15 +215,21 @@ export function IssueShareSheet({
 }) {
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();
+  const { enabled: teamsEnabled } = useTeamsEnabled();
   const [view, setView] = useState<"list" | "add">(initialView);
   const [addSelection, setAddSelection] = useState<string>(initialAddSelection);
+  const [selectedReferencedIssueIds, setSelectedReferencedIssueIds] = useState<string[]>([]);
   const [revokeTarget, setRevokeTarget] = useState<IssueAccessGrant | null>(null);
 
-  const grantsQuery = useQuery({
-    queryKey: queryKeys.issues.accessGrants(issueId),
-    queryFn: () => issuesApi.listAccessGrants(issueId),
-    enabled: open,
+  const grantsQuery = useQuery(
+    issueAccessGrantsQueryOptions({ issueId, enabled: open }),
+  );
+  const constraintsQuery = useQuery({
+    queryKey: queryKeys.issues.privacyConstraints(issueId),
+    queryFn: () => issuesApi.privacyConstraints(issueId),
+    enabled: open && canManage && constraints === undefined && Boolean(issuesApi.privacyConstraints),
   });
+  const effectiveConstraints = constraints ?? constraintsQuery.data ?? null;
   const directoryQuery = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(companyId),
     queryFn: () => accessApi.listUserDirectory(companyId),
@@ -202,6 +240,20 @@ export function IssueShareSheet({
     queryFn: () => agentsApi.list(companyId),
     enabled: open && view === "add" && canManage,
   });
+  const teamsQuery = useQuery({
+    ...teamsListQueryOptions(companyId),
+    enabled: open && view === "add" && canManage && teamsEnabled,
+  });
+  const boardAccessQuery = useQuery(
+    currentBoardAccessQueryOptions({ enabled: open && view === "add" && canManage && teamsEnabled }),
+  );
+  const directoryView = useQueryView(directoryQuery);
+  const agentsView = useQueryView(agentsQuery);
+  const teamsView = useQueryView(teamsQuery);
+  const isCompanyAdmin = useMemo(
+    () => isCompanyAdminAccess(boardAccessQuery.data, companyId),
+    [boardAccessQuery.data, companyId],
+  );
 
   const activeGrants = useMemo(
     () => (grantsQuery.data ?? []).filter((grant) => grant.revokedAt === null),
@@ -214,12 +266,16 @@ export function IssueShareSheet({
   );
 
   const addMutation = useMutation({
-    mutationFn: (payload: { subjectType: "user" | "agent"; subjectId: string }) =>
-      issuesApi.createAccessGrant(issueId, payload),
+    mutationFn: (payload: {
+      subjectType: "user" | "agent" | "team";
+      subjectId: string;
+      includeReferencedIssueIds?: string[];
+    }) => issuesApi.createAccessGrant(issueId, payload),
     onSuccess: () => {
       // A task grant also changes descendant access and cached task discovery.
       queryClient.invalidateQueries({ queryKey: ["issues"] });
       setAddSelection("");
+      setSelectedReferencedIssueIds([]);
       setView("list");
       pushToast({ title: "Access granted", tone: "success" });
     },
@@ -263,27 +319,77 @@ export function IssueShareSheet({
         searchText: agent.name,
         identity: <><AgentAvatar agent={agent} size={24} /><span className="truncate">{agent.name}</span></>,
       }));
+    const teamOptions = teamsEnabled
+      ? (teamsQuery.data?.teams ?? [])
+          .filter(
+            (team) =>
+              canShareWithTeam(team, isCompanyAdmin) && !grantedSubjectKeys.has(`team:${team.id}`),
+          )
+          .map((team) => ({
+            key: `team:${team.id}`,
+            value: `team:${team.id}`,
+            label: team.name,
+            searchText: team.name,
+            identity: <><TeamBadge size="sm" /><span className="truncate">{team.name}</span></>,
+          }))
+      : [];
     const groups: SearchableSelectGroup<string, AccessSelectOption>[] = [];
+    if (teamOptions.length > 0) groups.push({ id: "teams", label: "Teams", options: teamOptions });
     if (users.length > 0) groups.push({ id: "people", label: "People", options: users });
     if (agents.length > 0) groups.push({ id: "agents", label: "Agents", options: agents });
     return groups;
-  }, [directoryQuery.data, agentsQuery.data, grantedSubjectKeys]);
+  }, [directoryQuery.data, agentsQuery.data, isCompanyAdmin, teamsEnabled, teamsQuery.data?.teams, grantedSubjectKeys]);
+
+  const selectedAgent = useMemo(() => {
+    if (!addSelection.startsWith("agent:")) return null;
+    const agentId = addSelection.slice("agent:".length);
+    return (agentsQuery.data ?? []).find((candidate) => candidate.id === agentId) ?? null;
+  }, [addSelection, agentsQuery.data]);
 
   // Is the currently-selected add subject a *shared* agent? Drives the caution.
   const selectedSharedAgentName = useMemo(() => {
-    if (!addSelection.startsWith("agent:")) return null;
-    const agentId = addSelection.slice("agent:".length);
-    const agent = (agentsQuery.data ?? []).find((candidate) => candidate.id === agentId);
-    if (!agent) return null;
-    return isSharedAgentVisibility(agentVisibilityFromPermissions(agent.permissions))
-      ? agent.name
+    if (!selectedAgent) return null;
+    return isSharedAgentVisibility(agentVisibilityFromPermissions(selectedAgent.permissions))
+      ? selectedAgent.name
       : null;
-  }, [addSelection, agentsQuery.data]);
+  }, [selectedAgent]);
+
+  const isSelectedStandardTrustAgent = Boolean(
+    selectedAgent && getTrustPreset(selectedAgent.permissions) === "standard",
+  );
+
+  const affectedLowTrustNames = useMemo(() => {
+    const names: string[] = [];
+    if (effectiveConstraints?.assignedLowTrustAgent) {
+      names.push(effectiveConstraints.assignedLowTrustAgent.name);
+    }
+    const shareDescendantNames = (
+      effectiveConstraints as
+        | (IssuePrivacyConstraints & { shareDescendantLowTrustAgentNames?: string[] })
+        | null
+    )?.shareDescendantLowTrustAgentNames;
+    if (shareDescendantNames && shareDescendantNames.length > 0) {
+      names.push(...shareDescendantNames);
+    } else {
+      for (const entry of effectiveConstraints?.descendantLowTrustAssignees ?? []) {
+        names.push(entry.agentName);
+      }
+    }
+    return [...new Set(names.filter(Boolean))];
+  }, [effectiveConstraints]);
+
+  const referencedPrivateIssues = effectiveConstraints?.referencedPrivateIssues ?? [];
+  const linkedRestrictedDatabases = effectiveConstraints?.linkedRestrictedDatabases ?? [];
+
+  const showLowTrustAutoUnassignWarning =
+    affectedLowTrustNames.length > 0 &&
+    (isSelectedStandardTrustAgent || !addSelection);
 
   function resetAndClose(next: boolean) {
     if (!next) {
       setView("list");
       setAddSelection("");
+      setSelectedReferencedIssueIds([]);
       setRevokeTarget(null);
     }
     onOpenChange(next);
@@ -291,9 +397,23 @@ export function IssueShareSheet({
 
   function submitAdd() {
     if (!addSelection) return;
-    const [subjectType, subjectId] = addSelection.split(/:(.+)/) as ["user" | "agent", string];
+    const [subjectType, subjectId] = addSelection.split(/:(.+)/) as ["user" | "agent" | "team", string];
     if (!subjectId) return;
-    addMutation.mutate({ subjectType, subjectId });
+    addMutation.mutate({
+      subjectType,
+      subjectId,
+      ...(selectedReferencedIssueIds.length > 0
+        ? { includeReferencedIssueIds: selectedReferencedIssueIds }
+        : {}),
+    });
+  }
+
+  function toggleReferencedIssue(id: string, checked: boolean) {
+    setSelectedReferencedIssueIds((current) =>
+      checked
+        ? current.includes(id) ? current : [...current, id]
+        : current.filter((item) => item !== id),
+    );
   }
 
   const grantsView = useQueryView(grantsQuery);
@@ -370,11 +490,15 @@ export function IssueShareSheet({
                     <RowShell
                       key={grant.id}
                       avatar={
-                        <PrincipalAvatar
-                          displayName={displayName}
-                          avatarUrl={grant.subjectAvatarUrl}
-                          initials={grant.subjectInitials}
-                        />
+                        grant.subjectType === "team" ? (
+                          <TeamBadge size="sm" className="mt-0.5" />
+                        ) : (
+                          <PrincipalAvatar
+                            displayName={displayName}
+                            avatarUrl={grant.subjectAvatarUrl}
+                            initials={grant.subjectInitials}
+                          />
+                        )
                       }
                       title={displayName}
                       subtitle={implicitPrincipal ? `${implicitPrincipal.roleLabel} — access remains while this role applies` : grant.inherited ? "Inherited access — managed at its source" : `${granter} ${timeAgo(grant.createdAt)}`}
@@ -417,19 +541,71 @@ export function IssueShareSheet({
           </div>
         ) : (
           <div className="space-y-3">
+            {directoryView.kind === "error" ||
+            agentsView.kind === "error" ||
+            (teamsEnabled && teamsView.kind === "error") ? (
+              <div className="flex items-center justify-between gap-2 text-xs text-destructive">
+                <span>
+                  {teamsEnabled && teamsView.kind === "error" && directoryView.kind !== "error" && agentsView.kind !== "error"
+                    ? "Couldn't load teams."
+                    : "Couldn't load the company directory."}
+                </span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => {
+                    if (directoryView.kind === "error") directoryView.retry();
+                    if (agentsView.kind === "error") agentsView.retry();
+                    if (teamsEnabled && teamsView.kind === "error") teamsView.retry();
+                  }}
+                >
+                  Retry
+                </Button>
+              </div>
+            ) : null}
             <SearchableSelect
               value={addSelection}
               groups={addGroups}
-              renderValue={(option) => option ? renderAccessIdentity(option) : "Choose a person or agent…"}
+              renderValue={(option) => option ? renderAccessIdentity(option) : teamsEnabled ? "Choose a person, agent, or team…" : "Choose a person or agent…"}
               renderOption={renderAccessIdentity}
               onValueChange={(value) => setAddSelection(value)}
-              placeholder="Choose a person or agent…"
-              searchPlaceholder="Search people and agents…"
-              loading={directoryQuery.isLoading || agentsQuery.isLoading}
+              placeholder={teamsEnabled ? "Choose a person, agent, or team…" : "Choose a person or agent…"}
+              searchPlaceholder={teamsEnabled ? "Search people, agents, and teams…" : "Search people and agents…"}
+              loading={directoryQuery.isLoading || agentsQuery.isLoading || (teamsEnabled && teamsQuery.isLoading)}
               loadingMessage="Loading directory…"
               emptyMessage="No one left to add."
               triggerClassName="w-full"
             />
+
+            {addSelection || affectedLowTrustNames.length > 0 ? (
+              <div
+                role="note"
+                data-testid="whole-thread-exposure-notice"
+                className="flex items-start gap-2 rounded-md border border-border bg-muted/60 px-3 py-2 text-xs leading-relaxed text-foreground"
+              >
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" aria-hidden="true" />
+                <span>
+                  Sharing exposes the full thread, comments, documents, attachments, and run history.
+                </span>
+              </div>
+            ) : null}
+
+            {showLowTrustAutoUnassignWarning ? (
+              <div
+                role="note"
+                aria-label="Low-trust agent write-lock warning"
+                data-testid="low-trust-share-warning"
+                className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning-surface px-3 py-2 text-xs leading-relaxed text-foreground"
+              >
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" aria-hidden="true" />
+                <span>
+                  Sharing with a standard-trust agent will lock{" "}
+                  <span className="font-semibold">{formatAgentNameList(affectedLowTrustNames)}</span>{" "}
+                  out of writing and automatically unassign them.
+                </span>
+              </div>
+            ) : null}
 
             {selectedSharedAgentName ? (
               <div
@@ -447,6 +623,64 @@ export function IssueShareSheet({
               </div>
             ) : null}
 
+            {referencedPrivateIssues.length > 0 ? (
+              <div
+                data-testid="referenced-private-issues-section"
+                className="space-y-1.5 rounded-md border border-border bg-muted/30 px-3 py-2.5"
+              >
+                <div className="text-xs font-medium text-foreground">
+                  Also share referenced private tasks
+                </div>
+                <div className="space-y-1.5">
+                  {referencedPrivateIssues.map((refIssue) => {
+                    const checked = selectedReferencedIssueIds.includes(refIssue.id);
+                    const checkboxId = `share-referenced-issue-${refIssue.id}`;
+                    return (
+                      <label
+                        key={refIssue.id}
+                        htmlFor={checkboxId}
+                        className="flex items-start gap-2 text-xs text-foreground cursor-pointer"
+                      >
+                        <Checkbox
+                          id={checkboxId}
+                          checked={checked}
+                          onCheckedChange={(next) => toggleReferencedIssue(refIssue.id, next === true)}
+                          className="mt-0.5"
+                        />
+                        <span className="min-w-0 leading-snug">
+                          {refIssue.identifier ? (
+                            <span className="font-mono text-muted-foreground mr-1.5">
+                              {refIssue.identifier}
+                            </span>
+                          ) : null}
+                          <span>{refIssue.title}</span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            {linkedRestrictedDatabases.length > 0 ? (
+              <div
+                role="note"
+                data-testid="linked-restricted-databases-warning"
+                className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning-surface px-3 py-2 text-xs leading-relaxed text-foreground"
+              >
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" aria-hidden="true" />
+                <span>
+                  Linked restricted{" "}
+                  {linkedRestrictedDatabases.length === 1 ? "database" : "databases"} (
+                  <span className="font-medium">
+                    {linkedRestrictedDatabases.map((db) => db.name).join(", ")}
+                  </span>
+                  ) are not shared automatically. Granting a standard-trust agent access to them
+                  will block low-trust writes.
+                </span>
+              </div>
+            ) : null}
+
             <div className="flex items-center justify-between gap-2 pt-1">
               <Button
                 variant="ghost"
@@ -454,6 +688,7 @@ export function IssueShareSheet({
                 onClick={() => {
                   setView("list");
                   setAddSelection("");
+                  setSelectedReferencedIssueIds([]);
                 }}
               >
                 Back

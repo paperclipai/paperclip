@@ -836,3 +836,144 @@ fn host_credential_file_reaches_only_file_credential_sidecars() {
     assert_eq!(response["environment"], "/host/credentials/auth.json");
     transport.shutdown().unwrap();
 }
+
+#[test]
+#[cfg(unix)]
+fn preconfigured_and_prepared_homes_forward_user_identity_without_synthesizing_claude_config_dir_or_leaking_to_isolated_runs(
+) {
+    const CHILD: &str = "PAPERCLIP_TEST_PRECONFIGURED_USER_ENV_CHILD";
+    const MODE: &str = "PAPERCLIP_TEST_PRECONFIGURED_USER_ENV_MODE";
+    const EXPLICIT_CLAUDE_DIR: &str = "PAPERCLIP_TEST_PRECONFIGURED_EXPLICIT_CLAUDE_DIR";
+    if std::env::var_os(CHILD).is_none() {
+        for (agent, mode, explicit_claude_dir) in [
+            ("claude", "preconfigured", false),
+            ("claude", "preconfigured", true),
+            ("claude", "prepared", false),
+            ("claude", "isolated", false),
+            ("codex", "isolated", false),
+        ] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "preconfigured_and_prepared_homes_forward_user_identity_without_synthesizing_claude_config_dir_or_leaking_to_isolated_runs",
+                ])
+                .env_clear()
+                .env(CHILD, agent)
+                .env(MODE, mode)
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", "/Users/operator")
+                .env("USER", "operator")
+                .env("LOGNAME", "operator-login");
+            if mode == "preconfigured" {
+                command.env("PAPERCLIP_RUNNER_HOME_MODE", "preconfigured");
+                if explicit_claude_dir {
+                    command
+                        .env(EXPLICIT_CLAUDE_DIR, "1")
+                        .env("CLAUDE_CONFIG_DIR", "/Users/operator/.claude-custom");
+                }
+            } else if mode == "prepared" {
+                command.env(
+                    "PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME",
+                    "/Users/operator/.claude-prepared",
+                );
+            } else {
+                command.env("CLAUDE_CONFIG_DIR", "/Users/operator/.claude-ambient");
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "agent={agent}, mode={mode}, explicit_claude_dir={explicit_claude_dir}: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+        return;
+    }
+
+    let agent = std::env::var(CHILD).unwrap();
+    let mode = std::env::var(MODE).unwrap();
+    let explicit_claude_dir = std::env::var_os(EXPLICIT_CLAUDE_DIR).is_some();
+    let probes = [
+        ("HOME", "\"$HOME\""),
+        ("USER", "\"$USER\""),
+        ("USER_SET", "\"${USER+set}\""),
+        ("LOGNAME", "\"$LOGNAME\""),
+        ("LOGNAME_SET", "\"${LOGNAME+set}\""),
+        ("CLAUDE_CONFIG_DIR", "\"$CLAUDE_CONFIG_DIR\""),
+        ("CLAUDE_CONFIG_DIR_SET", "\"${CLAUDE_CONFIG_DIR+set}\""),
+        (
+            "PAPERCLIP_RUNNER_HOME_MODE",
+            "\"$PAPERCLIP_RUNNER_HOME_MODE\"",
+        ),
+        (
+            "PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME",
+            "\"$PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME\"",
+        ),
+    ];
+    let arguments = probes.map(|(_, expr)| expr).join(" ");
+    let response = json!({
+        "protocolVersion": GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
+        "id": 1,
+        "ok": true,
+        "result": { "environment": vec!["%s"; probes.len()] },
+    });
+    let config = AcpxSidecarTransportConfig {
+        command: PathBuf::from("/bin/sh"),
+        args: vec![
+            "-c".into(),
+            format!("IFS= read -r request; printf '{response}\\n' {arguments}; IFS= read -r next"),
+        ],
+        verified_launch: None,
+        request_timeout: Duration::from_secs(1),
+        shutdown_grace: Duration::from_millis(100),
+    };
+    let mut transport = AcpxSidecarTransport::start_for_agent(&config, &agent).unwrap();
+    let observed = transport
+        .request(GeneratedAcpxSidecarCommand::Initialize, json!({}))
+        .expect("sidecar should report its launch environment");
+    let get = |key: &str| -> &str {
+        let index = probes.iter().position(|(name, _)| *name == key).unwrap();
+        observed["environment"][index].as_str().unwrap()
+    };
+    assert_eq!(get("HOME"), "/Users/operator");
+    match mode.as_str() {
+        "preconfigured" => {
+            assert_eq!(get("USER"), "operator");
+            assert_eq!(get("USER_SET"), "set");
+            assert_eq!(get("LOGNAME"), "operator-login");
+            assert_eq!(get("LOGNAME_SET"), "set");
+            assert_eq!(get("PAPERCLIP_RUNNER_HOME_MODE"), "preconfigured");
+            if explicit_claude_dir {
+                assert_eq!(get("CLAUDE_CONFIG_DIR"), "/Users/operator/.claude-custom");
+                assert_eq!(get("CLAUDE_CONFIG_DIR_SET"), "set");
+            } else {
+                assert_eq!(get("CLAUDE_CONFIG_DIR"), "");
+                assert_eq!(get("CLAUDE_CONFIG_DIR_SET"), "");
+            }
+        }
+        "prepared" => {
+            assert_eq!(get("USER"), "operator");
+            assert_eq!(get("USER_SET"), "set");
+            assert_eq!(get("LOGNAME"), "operator-login");
+            assert_eq!(get("LOGNAME_SET"), "set");
+            assert_eq!(
+                get("PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME"),
+                "/Users/operator/.claude-prepared"
+            );
+            assert_eq!(get("CLAUDE_CONFIG_DIR_SET"), "");
+        }
+        "isolated" => {
+            assert_eq!(get("USER"), "");
+            assert_eq!(get("USER_SET"), "");
+            assert_eq!(get("LOGNAME"), "");
+            assert_eq!(get("LOGNAME_SET"), "");
+            assert_eq!(get("CLAUDE_CONFIG_DIR"), "");
+            assert_eq!(get("CLAUDE_CONFIG_DIR_SET"), "");
+            assert_eq!(get("PAPERCLIP_RUNNER_HOME_MODE"), "");
+            assert_eq!(get("PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME"), "");
+        }
+        _ => unreachable!(),
+    }
+    transport.shutdown().unwrap();
+}

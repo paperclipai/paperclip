@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createRunnerProviderLaunch, preparedRunnerLaunchWorkingDirectory, runnerLaunchRequirementsDigest, runnerLaunchSettingsMatch, validatePreparedRunnerLaunch,
-  runnerProviderLaunchRequirements, type RunnerProviderLaunchEnvironment, type RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
+  runnerProviderLaunchRequirements, preparedLaunchPolicy, recoveredRunnerLaunchParams, type RunnerProviderLaunchEnvironment, type RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
 import { createSecuredCodexThreadParams } from "../drivers/codex/codex-security-config.js";
 
 const requirements: RunnerProviderLaunchRequirements = {
@@ -20,6 +20,15 @@ const environment: RunnerProviderLaunchEnvironment = {
 };
 
 describe("built-in provider launch preparation", () => {
+  it.each(["openai_dot", "grok_bot", "muse"] as const)("prepares a controller-only %s launch without a local model command", provider => {
+    const controller = { ...requirements, provider, model: null, instructions: "", approvalPolicy: "never" as const };
+    const launch = createRunnerProviderLaunch(controller, environment);
+    expect(launch).toEqual({ kind: provider, model: null });
+    const prepared = { configurationId: "external-test", requirementsDigest: runnerLaunchRequirementsDigest(controller), provider: launch };
+    expect(() => validatePreparedRunnerLaunch(controller, prepared)).not.toThrow();
+    expect(() => validatePreparedRunnerLaunch(controller, { ...prepared, provider: { ...launch, command: "unexpected" } })).toThrow();
+  });
+
   it("compares effective ACPX defaults without changing the saved requirements", () => {
     const frozen = { ...requirements, provider: "acpx" as const, model: "gpt-5.4", settings: {} };
     expect(runnerLaunchSettingsMatch(frozen, { acpxAgent: "codex", acpxPermissionMode: "approve-all", acpxPermissionModePinned: true })).toBe(true);
@@ -77,6 +86,38 @@ describe("built-in provider launch preparation", () => {
     expect(provider.args).toEqual(["-c", "project_doc_max_bytes=0", "app-server"]);
     expect(() => validatePreparedRunnerLaunch(selected, { configurationId: "probe", provider,
       requirementsDigest: runnerLaunchRequirementsDigest(selected) })).not.toThrow();
+  });
+
+  it("rebuilds an ACPX launch's requirements from its kept policy, which the descriptor does not carry", () => {
+    // A native ACPX run is a prepared conversation; its descriptor records neither that nor the collaboration flag.
+    const original = runnerProviderLaunchRequirements({ provider: "acpx", acpxAgent: "claude" }, requirements.identity,
+      { model: "claude-sonnet-5", conversationMode: "prepared", config: { include_collaboration_mode_instructions: false } },
+      null, "Follow the assigned instructions.");
+    expect(original).toMatchObject({ preparedConversation: true, includeCollaborationModeInstructions: false });
+    const descriptor = createRunnerProviderLaunch(original, environment);
+    expect(descriptor).not.toHaveProperty("conversationMode");
+    expect(descriptor).not.toHaveProperty("includeCollaborationModeInstructions");
+    const rebuild = (params: Record<string, unknown>) => runnerProviderLaunchRequirements(
+      { provider: "acpx", acpxAgent: "claude" }, requirements.identity, params, null, "Follow the assigned instructions.");
+
+    // A checkpoint saved before the policy was kept can only read the descriptor, which drifts the digest.
+    expect(runnerLaunchRequirementsDigest(rebuild(recoveredRunnerLaunchParams(descriptor))))
+      .not.toBe(runnerLaunchRequirementsDigest(original));
+    const rebuilt = rebuild(recoveredRunnerLaunchParams(descriptor, preparedLaunchPolicy(original)));
+    expect(rebuilt).toEqual(original);
+    expect(() => validatePreparedRunnerLaunch(rebuilt, { configurationId: "kept",
+      requirementsDigest: runnerLaunchRequirementsDigest(original), provider: descriptor })).not.toThrow();
+  });
+
+  it.each([
+    { readOnly: true, approvalPolicy: "on-request" as const, preparedConversation: true, includeCollaborationModeInstructions: true },
+    { readOnly: false, approvalPolicy: "never" as const, preparedConversation: false, includeCollaborationModeInstructions: false },
+  ])("rebuilds a Codex launch's requirements from its descriptor alone (%o)", policy => {
+    const original = { ...requirements, ...policy };
+    const descriptor = createRunnerProviderLaunch(original, environment);
+    const rebuilt = runnerProviderLaunchRequirements({ provider: "codex" }, requirements.identity,
+      recoveredRunnerLaunchParams(descriptor), null, requirements.instructions);
+    expect(runnerLaunchRequirementsDigest(rebuilt)).toBe(runnerLaunchRequirementsDigest(original));
   });
 
   it("names the harness state directory in an ACPX descriptor only when the environment sets one", () => {
@@ -208,5 +249,103 @@ describe("built-in provider launch preparation", () => {
       expect(() => validatePreparedRunnerLaunch(selected, prepared(cwd)))
         .toThrow("runner_prepared_launch_working_directory_invalid");
     }
+  });
+
+  it("collapses per-session remote skill roots under context/skills so non-external-sandbox remote Codex launches stay within arg bounds", () => {
+    const runnerFilesystemRoot = "/home/runner/.paperclip/sessions/019f6b9d-e844-4900-a154-b5cdc5da7489/filesystem";
+    const digest = "a".repeat(64);
+    const runtimeContext = {
+      schema: "paperclip.runtime-context.v1",
+      aggregateDigest: digest,
+      instructions: {
+        entryPath: "AGENTS.md",
+        bundle: {
+          schema: "paperclip.runtime-asset.v1",
+          rootPath: `${runnerFilesystemRoot}/context/instructions`,
+          digest,
+          fileCount: 1,
+          totalBytes: 12,
+        },
+        workingCopy: null,
+      },
+      skills: Array.from({ length: 40 }, (_, index) => ({
+        key: `skill-${index}`,
+        runtimeName: `skill-${index}`,
+        versionId: null,
+        bundle: {
+          schema: "paperclip.runtime-asset.v1",
+          rootPath: `${runnerFilesystemRoot}/context/skills/${index}-${String(index).padStart(12, "b")}`,
+          digest,
+          fileCount: 1,
+          totalBytes: 12,
+        },
+      })),
+      mcp: { bindingId: "mcp-1", servers: [] },
+    } as unknown as NonNullable<RunnerProviderLaunchRequirements["runtimeContext"]>;
+
+    const launch = createRunnerProviderLaunch(
+      { ...requirements, readOnly: false, runtimeContext },
+      {
+        ...environment,
+        options: {
+          environment: { HOME: "/home/runner", PATH: "/usr/bin" },
+          runnerFilesystemRoot,
+        },
+      },
+    );
+    const args = launch.args as string[];
+    const workspaceFs = args.find((arg) => arg.startsWith("permissions.paperclip-runner-workspace-only.filesystem="))!;
+    expect(workspaceFs).toContain(`"${runnerFilesystemRoot}/context/skills"="read"`);
+    expect(workspaceFs).not.toContain(`${runnerFilesystemRoot}/context/skills/0-`);
+    expect(Math.max(...args.map((arg) => arg.length))).toBeLessThanOrEqual(4096);
+  });
+
+  it("preserves individual local skill bundle roots outside a per-session context/skills directory", () => {
+    const digest = "c".repeat(64);
+    const skillRoot = `/Users/example/.paperclip/instances/default/runtime-context-assets/bundles/${digest}`;
+    const runtimeContext = {
+      schema: "paperclip.runtime-context.v1",
+      aggregateDigest: digest,
+      instructions: {
+        entryPath: "AGENTS.md",
+        bundle: {
+          schema: "paperclip.runtime-asset.v1",
+          rootPath: `/Users/example/.paperclip/instances/default/runtime-context-assets/bundles/${"d".repeat(64)}`,
+          digest,
+          fileCount: 1,
+          totalBytes: 12,
+        },
+        workingCopy: null,
+      },
+      skills: [
+        {
+          key: "local-skill",
+          runtimeName: "local-skill",
+          versionId: null,
+          bundle: {
+            schema: "paperclip.runtime-asset.v1",
+            rootPath: skillRoot,
+            digest,
+            fileCount: 1,
+            totalBytes: 12,
+          },
+        },
+      ],
+      mcp: { bindingId: "mcp-1", servers: [] },
+    } as unknown as NonNullable<RunnerProviderLaunchRequirements["runtimeContext"]>;
+
+    const launch = createRunnerProviderLaunch(
+      { ...requirements, readOnly: false, runtimeContext },
+      {
+        ...environment,
+        options: {
+          environment: { HOME: "/Users/example", PATH: "/usr/bin" },
+        },
+      },
+    );
+    const args = launch.args as string[];
+    const workspaceFs = args.find((arg) => arg.startsWith("permissions.paperclip-runner-workspace-only.filesystem="))!;
+    expect(workspaceFs).toContain(`"${skillRoot}"="read"`);
+    expect(workspaceFs).not.toContain('"/Users/example/.paperclip/instances/default/runtime-context-assets/bundles"="read"');
   });
 });

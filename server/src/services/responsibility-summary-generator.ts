@@ -28,7 +28,6 @@ import { isCloudManagedInstance } from "./cloud-instance.js";
 import { createCostEventInTransaction } from "./costs.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { fastResponseReceipt, runTextGenerationProvider, type FastResponseOutcome } from "./fast-response-provider.js";
-import { instanceSettingsService } from "./instance-settings.js";
 import { getHiddenSettings } from "./settings-visibility.js";
 import type {
   ResponsibilitySummaryFeature,
@@ -81,7 +80,6 @@ export function responsibilitySummaryModelGenerator(db: Db, options: { provider?
     ) {
       throw new SummaryUnavailable("not_configured");
     }
-    if (!(await instanceSettingsService(executor).getExperimental()).enableFastResponses) throw new SummaryUnavailable("disabled");
     const query = executor.select().from(companyFastResponses).where(eq(companyFastResponses.companyId, companyId));
     const [config] = await (lock ? query.for("share") : query);
     if (!config?.enabled || !config.connectionId || !config.grantId || !config.model) throw new SummaryUnavailable("not_configured");

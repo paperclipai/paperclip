@@ -7,9 +7,9 @@ function source(relativePath: string) {
 
 describe("chat connector UI contract", () => {
   it("describes the close command as a conversation control rather than a task status change", () => {
-    const setup = source("./ChatEndpointSetup.tsx");
-    expect(setup).toContain("Close the active chat conversation");
-    expect(setup).not.toContain("Close the active Paperclip task");
+    const manifestSource = source("../../../../../packages/shared/src/microsoft-teams-app-manifest.ts");
+    expect(manifestSource).toContain("Close the active chat conversation");
+    expect(manifestSource).not.toContain("Close the active Paperclip task");
   });
 
   it("retries the selected failed run from every Board entry point", () => {
@@ -17,7 +17,6 @@ describe("chat connector UI contract", () => {
       "AgentDetail.tsx",
       "AgentDetail.production.tsx",
       "Inbox.tsx",
-      "LegacyInbox.tsx",
     ]) {
       const page = source(`../../${file}`);
       expect(page).toMatch(
@@ -32,17 +31,17 @@ describe("chat connector UI contract", () => {
       /agentsApi\.retryFailedRun\(\s*failedRun\.agentId,\s*failedRun\.runId,\s*companyId/,
     );
     expect(issue).toContain("Retry queued");
-    for (const file of ["Inbox.tsx", "LegacyInbox.tsx"]) {
+    for (const file of ["Inbox.tsx"]) {
       const page = source(`../../${file}`);
       expect(page).toMatch(
         /const retryRunMutation = useMutation\(\{[\s\S]*?onError: \(error\) => \{\s*pushToast\(\{\s*title: "Run retry failed"/,
       );
     }
   });
-  it("keeps the exact dual-purpose choice and immutable searchable agent selection", () => {
+  it("opens chat setup directly without a dual-purpose menu and keeps immutable searchable agent selection", () => {
     const setup = source("./ChatEndpointSetup.tsx");
-    expect(setup).toContain("Chat with an agent");
-    expect(setup).toContain("Use this connection as an agent tool");
+    expect(setup).not.toContain("Choose how to connect");
+    expect(setup).not.toContain("Use this connection as an agent tool");
     expect(setup).toContain("<AgentSelect");
     expect(setup).not.toContain("Change agent");
   });
@@ -120,7 +119,11 @@ describe("chat connector UI contract", () => {
 
   it("states the provider boundary for reconnect and removal", () => {
     const detail = source("./ChatEndpointDetail.tsx");
-    const setup = source("./ChatEndpointSetup.tsx");
+    const setup = [
+      source("./ChatEndpointSetup.tsx"),
+      source("./microsoft-teams/MicrosoftTeamsSetup.tsx"),
+      source("./microsoft-teams/MicrosoftTeamsCredentialsStep.tsx"),
+    ].join("\n");
     for (const reconnectCopy of [
       "does not reinstall the app or change its workspace or channel membership",
       "does not reinstall the App or change repository access",
@@ -145,7 +148,17 @@ describe("chat connector UI contract", () => {
   });
 
   it("uses only executable provider credential flows", () => {
-    const setup = source("./ChatEndpointSetup.tsx");
+    const setup = [
+      source("./ChatEndpointSetup.tsx"),
+      source("./microsoft-teams/MicrosoftTeamsSetup.tsx"),
+      source("./microsoft-teams/MicrosoftTeamsCredentialsStep.tsx"),
+      source("./microsoft-teams/MicrosoftTeamsPackageStep.tsx"),
+      source("./microsoft-teams/MicrosoftTeamsIdentityStep.tsx"),
+      source("./microsoft-teams/MicrosoftTeamsTryStep.tsx"),
+      source("./microsoft-teams/setup-state.ts"),
+      source("../../../../../packages/shared/src/microsoft-teams-app-manifest.ts"),
+      source("../../../../../packages/shared/src/validators/chat-channels.ts"),
+    ].join("\n");
     for (const credential of [
       "botToken",
       "appId",
@@ -155,13 +168,13 @@ describe("chat connector UI contract", () => {
       "tenantId",
       "clientSecret",
     ]) {
-      expect(setup).toContain(`\"${credential}\"`);
+      expect(setup).toContain(credential);
     }
     expect(setup).toContain("credentials.privateKey");
     expect(setup).toContain("credentials.signingSecret");
     expect(setup).toContain("Create Slack app");
     expect(setup).toContain("Create or connect a GitHub App");
-    expect(setup).toContain("create a single-tenant app registration");
+    expect(setup).toContain("Create a single-tenant Microsoft Entra app registration");
     expect(setup).toContain("Create a bot with BotFather");
     expect(setup).toContain("Create one dedicated Discord application");
     expect(setup).toContain("enable Message Content Intent");
@@ -194,23 +207,18 @@ describe("chat connector UI contract", () => {
     expect(setup).toContain("GCC High");
     expect(setup).toContain("operated by 21Vianet");
     expect(setup).toContain("Client secret value");
-    expect(setup).toContain("Microsoft portal field map");
+    expect(setup).toContain("Secret ID");
     expect(setup).toContain(
       "Accounts in this organizational directory only (Single tenant)",
     );
     expect(setup).toContain("Use existing app registration");
     expect(setup).toContain("Settings · Configuration");
-    expect(setup).toContain("Configure · App features · Bot");
-    expect(setup).toContain("Configure · Permissions");
     expect(setup).toContain("Upload an app · Upload a custom app");
-    expect(setup).toContain("Copy manifest settings");
-    expect(setup).toContain("disabled={!credentials.clientId?.trim()}");
-    expect(setup).toContain(
-      "Enter the Application / Client ID above before copying",
-    );
-    expect(setup).toContain("not a complete app package");
+    expect(setup).toContain("Download Teams app package (.zip)");
+    expect(setup).toContain("View manifest.json");
+    expect(setup).toContain("buildMicrosoftTeamsAppManifest");
     expect(setup).toContain('scopes: ["personal", "team", "groupChat"]');
-    expect(setup).toContain('scopes: ["personal", "groupChat"]');
+    expect(setup).toContain('title: "/connect"');
     expect(setup).toContain('title: "/status"');
     expect(setup).toContain('title: "/new"');
     expect(setup).toContain('title: "/close"');
@@ -218,6 +226,7 @@ describe("chat connector UI contract", () => {
     expect(setup).toContain("resourceSpecific");
     expect(setup).toContain("ChannelMessage.Read.Group");
     expect(setup).toContain("ChatMessage.Read.Chat");
+    expect(setup).toContain("ChannelSettings.Read.Group");
     expect(setup).toContain("not Microsoft Graph permissions in Entra");
     expect(setup).toContain("does not use Teams single sign-on");
     expect(setup).toContain("webApplicationInfo");

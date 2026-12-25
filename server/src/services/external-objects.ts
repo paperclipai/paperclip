@@ -27,6 +27,7 @@ import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.
 import { registerScopedDeadlineWork } from "./scoped-deadline-work.js";
 import { publishLiveEvent } from "./live-events.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+import { preparedStatement } from "./prepared-statements.js";
 
 export interface ExternalObjectSourceContext {
   companyId: string;
@@ -76,7 +77,8 @@ export interface ExternalObjectResolverSnapshot {
 }
 
 export type ExternalObjectResolveResult =
-  | { ok: true; snapshot: ExternalObjectResolverSnapshot }
+  | { ok: true; notModified?: false; snapshot: ExternalObjectResolverSnapshot }
+  | { ok: true; notModified: true; etag?: string | null; ttlSeconds?: number; isTerminal?: boolean }
   | {
       ok: false;
       liveness: Extract<ExternalObjectLivenessState, "auth_required" | "rate_limited" | "unreachable">;
@@ -96,12 +98,183 @@ export interface ExternalObjectResolver {
 }
 
 type ExternalObjectRecord = typeof externalObjects.$inferSelect;
+
+type SummaryExternalObjectRow = Pick<
+  ExternalObjectRecord,
+  | "id"
+  | "providerKey"
+  | "objectType"
+  | "displayKey"
+  | "iconKey"
+  | "displayTitle"
+  | "statusIconKey"
+  | "statusCategory"
+  | "statusTone"
+  | "liveness"
+  | "isTerminal"
+  | "nextRefreshAt"
+>;
+
+const summaryObjectColumns = {
+  id: externalObjects.id,
+  providerKey: externalObjects.providerKey,
+  objectType: externalObjects.objectType,
+  displayKey: externalObjects.displayKey,
+  iconKey: externalObjects.iconKey,
+  displayTitle: externalObjects.displayTitle,
+  statusIconKey: externalObjects.statusIconKey,
+  statusCategory: externalObjects.statusCategory,
+  statusTone: externalObjects.statusTone,
+  liveness: externalObjects.liveness,
+  isTerminal: externalObjects.isTerminal,
+  nextRefreshAt: externalObjects.nextRefreshAt,
+};
+
+function supportsPreparedStatements(db: Db): boolean {
+  return typeof db === "object" && db !== null && typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
+}
+
+const listForIssueExternalObjectsStatement = preparedStatement((db: Db) =>
+  db
+    .select({
+      issueId: issues.id,
+      companyId: issues.companyId,
+      mention: externalObjectMentions,
+      object: externalObjects,
+    })
+    .from(issues)
+    .leftJoin(
+      externalObjectMentions,
+      and(
+        eq(externalObjectMentions.companyId, issues.companyId),
+        eq(externalObjectMentions.sourceIssueId, issues.id),
+      ),
+    )
+    .leftJoin(externalObjects, eq(externalObjectMentions.objectId, externalObjects.id))
+    .where(eq(issues.id, sql.placeholder("issueId")))
+    .orderBy(asc(externalObjectMentions.sourceKind), asc(externalObjectMentions.createdAt))
+    .prepare("external_objects_list_for_issue"),
+);
+
+const issueCompanyByIdStatement = preparedStatement((db: Db) =>
+  db
+    .select({ id: issues.id, companyId: issues.companyId })
+    .from(issues)
+    .where(eq(issues.id, sql.placeholder("issueId")))
+    .limit(1)
+    .prepare("external_objects_issue_company_by_id"),
+);
+
+const distinctMentionObjectIdsForIssuesStatement = preparedStatement((db: Db) =>
+  db
+    .selectDistinct({
+      issueId: externalObjectMentions.sourceIssueId,
+      objectId: externalObjectMentions.objectId,
+    })
+    .from(externalObjectMentions)
+    .where(
+      and(
+        eq(externalObjectMentions.companyId, sql.placeholder("companyId")),
+        sql`${externalObjectMentions.sourceIssueId} = any(${sql.placeholder("issueIds")}::uuid[])`,
+        isNotNull(externalObjectMentions.objectId),
+      ),
+    )
+    .prepare("external_objects_distinct_mention_ids_for_issues"),
+);
+
+const distinctMentionObjectIdsForProjectIssuesStatement = preparedStatement((db: Db) =>
+  db
+    .selectDistinct({
+      objectId: externalObjectMentions.objectId,
+    })
+    .from(externalObjectMentions)
+    .where(
+      and(
+        eq(externalObjectMentions.companyId, sql.placeholder("companyId")),
+        sql`${externalObjectMentions.sourceIssueId} = any(${sql.placeholder("issueIds")}::uuid[])`,
+        isNotNull(externalObjectMentions.objectId),
+      ),
+    )
+    .prepare("external_objects_distinct_mention_ids_for_project"),
+);
+
+const summaryObjectsByIdsStatement = preparedStatement((db: Db) =>
+  db
+    .select(summaryObjectColumns)
+    .from(externalObjects)
+    .where(
+      and(
+        eq(externalObjects.companyId, sql.placeholder("companyId")),
+        sql`${externalObjects.id} = any(${sql.placeholder("objectIds")}::uuid[])`,
+      ),
+    )
+    .prepare("external_objects_summary_by_ids"),
+);
+
+const externalObjectByIdStatement = preparedStatement((db: Db) =>
+  db
+    .select()
+    .from(externalObjects)
+    .where(
+      and(
+        eq(externalObjects.id, sql.placeholder("objectId")),
+        eq(externalObjects.companyId, sql.placeholder("companyId")),
+      ),
+    )
+    .limit(1)
+    .prepare("external_objects_get_by_id"),
+);
 type ExternalObjectMentionRecord = typeof externalObjectMentions.$inferSelect;
 
 const DEFAULT_REFRESH_TTL_SECONDS = 300;
 const DEFAULT_RETRY_AFTER_SECONDS = 300;
 const DEFAULT_REFRESH_LEASE_SECONDS = 300;
 const REFRESH_LEASE_RENEW_INTERVAL_MS = 60_000;
+const MAX_AUTH_REQUIRED_BACKOFF_SECONDS = 4 * 3_600;
+const MAX_UNREACHABLE_BACKOFF_SECONDS = 3_600;
+const STALE_UNCHANGED_ONE_DAY_MS = 24 * 60 * 60_000;
+const STALE_UNCHANGED_SEVEN_DAYS_MS = 7 * 24 * 60 * 60_000;
+const STALE_UNCHANGED_MEDIUM_TTL_SECONDS = 15 * 60;
+const STALE_UNCHANGED_LONG_TTL_SECONDS = 60 * 60;
+
+export function computeFailureBackoffSeconds(
+  object: Pick<ExternalObjectRecord, "liveness" | "lastErrorAt" | "nextRefreshAt">,
+  result: { liveness: "auth_required" | "rate_limited" | "unreachable"; retryAfterSeconds?: number },
+): number {
+  const baseSeconds = Math.max(1, result.retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SECONDS);
+  if (result.liveness === "rate_limited") return baseSeconds;
+  const maxSeconds = result.liveness === "auth_required"
+    ? MAX_AUTH_REQUIRED_BACKOFF_SECONDS
+    : MAX_UNREACHABLE_BACKOFF_SECONDS;
+  if (object.liveness !== result.liveness || !object.lastErrorAt || !object.nextRefreshAt) {
+    return Math.min(maxSeconds, baseSeconds);
+  }
+  const previousSeconds = Math.round((object.nextRefreshAt.getTime() - object.lastErrorAt.getTime()) / 1000);
+  if (!Number.isFinite(previousSeconds) || previousSeconds < baseSeconds) {
+    return Math.min(maxSeconds, baseSeconds);
+  }
+  return Math.min(maxSeconds, Math.max(baseSeconds, previousSeconds * 2));
+}
+
+export function computeResolvedTtlSeconds(
+  object: Pick<ExternalObjectRecord, "lastChangedAt" | "createdAt">,
+  baseTtlSeconds: number,
+  changed: boolean,
+  now: Date,
+): number {
+  const base = Math.max(1, baseTtlSeconds);
+  if (changed) return base;
+  const baseline = object.lastChangedAt ?? object.createdAt;
+  if (!baseline) return base;
+  const unchangedMs = now.getTime() - baseline.getTime();
+  if (unchangedMs >= STALE_UNCHANGED_SEVEN_DAYS_MS) {
+    return Math.max(base, STALE_UNCHANGED_LONG_TTL_SECONDS);
+  }
+  if (unchangedMs >= STALE_UNCHANGED_ONE_DAY_MS) {
+    return Math.max(base, STALE_UNCHANGED_MEDIUM_TTL_SECONDS);
+  }
+  return base;
+}
 
 type RefreshScope = { companyId: string; objectId?: string; identity?: ExternalObjectRefreshIdentity };
 type RefreshDeadline = { id: string; companyId: string; dueAt: number; providerKey: string; objectType: string; externalId: string };
@@ -143,7 +316,10 @@ function addSeconds(date: Date, seconds: number) {
   return new Date(date.getTime() + Math.max(1, seconds) * 1000);
 }
 
-function visibleLiveness(object: ExternalObjectRecord, now = new Date()): ExternalObjectLivenessState {
+function visibleLiveness(
+  object: Pick<ExternalObjectRecord, "isTerminal" | "liveness" | "nextRefreshAt">,
+  now = new Date(),
+): ExternalObjectLivenessState {
   // Terminal objects are never refreshed again, so "stale" (refresh overdue) is
   // misleading — their resolved status is final. Keep the last liveness as-is.
   if (object.isTerminal) return object.liveness;
@@ -240,6 +416,20 @@ function manifestProvidesObject(
   );
 }
 
+const INTERNAL_EXTERNAL_OBJECT_DATA_KEYS = new Set([
+  "_credentialSource",
+  "_credentialFingerprint",
+]);
+
+function stripInternalDataFields<T>(data: T): T {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return data;
+  const entries = Object.entries(data as Record<string, unknown>);
+  if (!entries.some(([key]) => INTERNAL_EXTERNAL_OBJECT_DATA_KEYS.has(key))) return data;
+  return Object.fromEntries(
+    entries.filter(([key]) => !INTERNAL_EXTERNAL_OBJECT_DATA_KEYS.has(key)),
+  ) as T;
+}
+
 function objectSnapshot(object: ExternalObjectRecord): PluginExternalObjectRecordSnapshot {
   return {
     id: object.id,
@@ -259,7 +449,7 @@ function objectSnapshot(object: ExternalObjectRecord): PluginExternalObjectRecor
     statusTone: object.statusTone,
     liveness: object.liveness,
     isTerminal: object.isTerminal,
-    data: object.data as Record<string, unknown>,
+    data: stripInternalDataFields(object.data as Record<string, unknown>),
     remoteVersion: object.remoteVersion,
     etag: object.etag,
   };
@@ -436,10 +626,38 @@ export function externalObjectService(
     return and(
       refreshableObjectWhere(), isNotNull(externalObjects.nextRefreshAt),
       supported.length ? or(...supported) : sql`false`,
-      exists(database.select({ id: externalObjectMentions.id }).from(externalObjectMentions).where(and(
-        eq(externalObjectMentions.companyId, externalObjects.companyId),
-        eq(externalObjectMentions.objectId, externalObjects.id),
-      ))),
+      or(
+        exists(
+          database
+            .select({ id: externalObjectMentions.id })
+            .from(externalObjectMentions)
+            .innerJoin(
+              issues,
+              and(
+                eq(issues.id, externalObjectMentions.sourceIssueId),
+                eq(issues.companyId, externalObjectMentions.companyId),
+              ),
+            )
+            .where(and(
+              eq(externalObjectMentions.companyId, externalObjects.companyId),
+              eq(externalObjectMentions.objectId, externalObjects.id),
+              not(inArray(issues.status, ["done", "cancelled"])),
+              isNull(issues.hiddenAt),
+            )),
+        ),
+        and(
+          isNull(externalObjects.lastResolvedAt),
+          exists(
+            database
+              .select({ id: externalObjectMentions.id })
+              .from(externalObjectMentions)
+              .where(and(
+                eq(externalObjectMentions.companyId, externalObjects.companyId),
+                eq(externalObjectMentions.objectId, externalObjects.id),
+              )),
+          ),
+        ),
+      )!,
     )!;
   }
 
@@ -537,7 +755,6 @@ export function externalObjectService(
       if (seen.has(sourceKey)) continue;
       seen.add(sourceKey);
       const object = await upsertObjectFromDetection(input.companyId, detection, dbOrTx);
-      await notifyExternalObjectRefresh(dbOrTx, input.companyId, object.id);
       values.push({
         companyId: input.companyId,
         sourceIssueId: input.sourceIssueId,
@@ -684,26 +901,46 @@ export function externalObjectService(
     void refreshToken;
     return {
       ...payload,
+      data: stripInternalDataFields(payload.data),
       liveness: visibleLiveness(object, now),
     };
   }
 
   async function listForIssue(issueId: string) {
-    if (!(await isEnabled())) return [];
-    const issue = await issueById(issueId);
-    if (!issue) throw notFound("Issue not found");
-    const rows = await db
-      .select({
-        mention: externalObjectMentions,
-        object: externalObjects,
-      })
-      .from(externalObjectMentions)
-      .leftJoin(externalObjects, eq(externalObjectMentions.objectId, externalObjects.id))
-      .where(and(
-        eq(externalObjectMentions.companyId, issue.companyId),
-        eq(externalObjectMentions.sourceIssueId, issue.id),
-      ))
-      .orderBy(asc(externalObjectMentions.sourceKind), asc(externalObjectMentions.createdAt));
+    if (opts.enabled === false) return [];
+    const [enabled, rowsResult] = await Promise.all([
+      isEnabled(),
+      (supportsPreparedStatements(db)
+        ? listForIssueExternalObjectsStatement(db).execute({ issueId })
+        : db
+            .select({
+              issueId: issues.id,
+              companyId: issues.companyId,
+              mention: externalObjectMentions,
+              object: externalObjects,
+            })
+            .from(issues)
+            .leftJoin(
+              externalObjectMentions,
+              and(
+                eq(externalObjectMentions.companyId, issues.companyId),
+                eq(externalObjectMentions.sourceIssueId, issues.id),
+              ),
+            )
+            .leftJoin(externalObjects, eq(externalObjectMentions.objectId, externalObjects.id))
+            .where(eq(issues.id, issueId))
+            .orderBy(asc(externalObjectMentions.sourceKind), asc(externalObjectMentions.createdAt))
+      ).then(
+        (rows) => ({ ok: true as const, rows }),
+        (error: unknown) => ({ ok: false as const, error }),
+      ),
+    ]);
+    if (!enabled) return [];
+    if (!rowsResult.ok) throw rowsResult.error;
+    if (rowsResult.rows.length === 0) throw notFound("Issue not found");
+    const rows = rowsResult.rows.filter(
+      (row): row is typeof row & { mention: ExternalObjectMentionRecord } => row.mention !== null,
+    );
     const now = new Date();
     const grouped = new Map<string, {
       object: ReturnType<typeof toObjectPayload> | null;
@@ -732,7 +969,14 @@ export function externalObjectService(
     return [...grouped.values()];
   }
 
-  function summarizeObjects(objects: Array<ReturnType<typeof toObjectPayload>>) {
+  function toSummaryObjectPayload(object: SummaryExternalObjectRow, now = new Date()) {
+    return {
+      ...object,
+      liveness: visibleLiveness(object, now),
+    };
+  }
+
+  function summarizeObjects(objects: Array<Pick<ReturnType<typeof toSummaryObjectPayload>, "statusCategory" | "statusTone" | "liveness">>) {
     const byStatusCategory: Record<string, number> = {};
     const byLiveness: Record<string, number> = {};
     let highestSeverity: ExternalObjectStatusTone = "neutral";
@@ -765,7 +1009,7 @@ export function externalObjectService(
     };
   }
 
-  function summarizeObjectPayloads(objects: Array<ReturnType<typeof toObjectPayload>>, objectLimit = objects.length) {
+  function summarizeObjectPayloads(objects: Array<ReturnType<typeof toSummaryObjectPayload>>, objectLimit = objects.length) {
     return {
       ...summarizeObjects(objects),
       objects: objects.slice(0, objectLimit).map((object) => ({
@@ -786,9 +1030,26 @@ export function externalObjectService(
 
   async function getIssueSummary(issueId: string) {
     if (!(await isEnabled())) return emptySummary();
-    const groups = await listForIssue(issueId);
-    const objects = groups.flatMap((group) => (group.object ? [group.object] : []));
-    return summarizeObjectPayloads(objects);
+    const [issue] = supportsPreparedStatements(db)
+      ? await issueCompanyByIdStatement(db).execute({ issueId })
+      : await db
+          .select({ id: issues.id, companyId: issues.companyId })
+          .from(issues)
+          .where(eq(issues.id, issueId))
+          .limit(1);
+    if (!issue) throw notFound("Issue not found");
+    const summaries = await getIssueSummaries(issue.companyId, [issue.id]);
+    return summaries.get(issue.id) ?? emptySummary();
+  }
+
+  async function loadSummaryObjectsByIds(companyId: string, objectIds: string[]): Promise<SummaryExternalObjectRow[]> {
+    if (objectIds.length === 0) return [];
+    return supportsPreparedStatements(db)
+      ? await summaryObjectsByIdsStatement(db).execute({ companyId, objectIds })
+      : await db
+          .select(summaryObjectColumns)
+          .from(externalObjects)
+          .where(and(eq(externalObjects.companyId, companyId), inArray(externalObjects.id, objectIds)));
   }
 
   async function getIssueSummaries(companyId: string, issueIds: string[]) {
@@ -797,23 +1058,34 @@ export function externalObjectService(
     const summaries = new Map<string, ReturnType<typeof summarizeObjectPayloads>>();
     if (uniqueIssueIds.length === 0) return summaries;
 
-    const rows = await db
-      .select({
-        issueId: externalObjectMentions.sourceIssueId,
-        object: externalObjects,
-      })
-      .from(externalObjectMentions)
-      .innerJoin(externalObjects, eq(externalObjectMentions.objectId, externalObjects.id))
-      .where(and(
-        eq(externalObjectMentions.companyId, companyId),
-        inArray(externalObjectMentions.sourceIssueId, uniqueIssueIds),
-      ));
+    const mentionRows = supportsPreparedStatements(db)
+      ? await distinctMentionObjectIdsForIssuesStatement(db).execute({ companyId, issueIds: uniqueIssueIds })
+      : await db
+          .selectDistinct({
+            issueId: externalObjectMentions.sourceIssueId,
+            objectId: externalObjectMentions.objectId,
+          })
+          .from(externalObjectMentions)
+          .where(and(
+            eq(externalObjectMentions.companyId, companyId),
+            inArray(externalObjectMentions.sourceIssueId, uniqueIssueIds),
+            isNotNull(externalObjectMentions.objectId),
+          ));
+    if (mentionRows.length === 0) return summaries;
 
+    const uniqueObjectIds = [...new Set(mentionRows.map((row) => row.objectId).filter((id): id is string => id !== null))];
+    if (uniqueObjectIds.length === 0) return summaries;
+    const objectRows = await loadSummaryObjectsByIds(companyId, uniqueObjectIds);
     const now = new Date();
-    const objectsByIssueId = new Map<string, Map<string, ReturnType<typeof toObjectPayload>>>();
-    for (const row of rows) {
-      const issueObjects = objectsByIssueId.get(row.issueId) ?? new Map<string, ReturnType<typeof toObjectPayload>>();
-      issueObjects.set(row.object.id, toObjectPayload(row.object, now));
+    const payloadById = new Map(objectRows.map((row) => [row.id, toSummaryObjectPayload(row, now)]));
+
+    const objectsByIssueId = new Map<string, Map<string, ReturnType<typeof toSummaryObjectPayload>>>();
+    for (const row of mentionRows) {
+      if (!row.objectId) continue;
+      const payload = payloadById.get(row.objectId);
+      if (!payload) continue;
+      const issueObjects = objectsByIssueId.get(row.issueId) ?? new Map<string, ReturnType<typeof toSummaryObjectPayload>>();
+      issueObjects.set(payload.id, payload);
       objectsByIssueId.set(row.issueId, issueObjects);
     }
 
@@ -833,19 +1105,23 @@ export function externalObjectService(
     if (projectIssues.length === 0) return { ...summarizeObjects([]), objects: [] };
     const companyIds = new Set(projectIssues.map((issue) => issue.companyId));
     if (companyIds.size !== 1) return { ...summarizeObjects([]), objects: [] };
+    const companyId = projectIssues[0]!.companyId;
     const issueIds = projectIssues.map((issue) => issue.id);
-    const rows = await db
-      .select({ object: externalObjects })
-      .from(externalObjectMentions)
-      .innerJoin(externalObjects, eq(externalObjectMentions.objectId, externalObjects.id))
-      .where(and(
-        eq(externalObjectMentions.companyId, projectIssues[0]!.companyId),
-        inArray(externalObjectMentions.sourceIssueId, issueIds),
-      ));
+    const mentionRows = supportsPreparedStatements(db)
+      ? await distinctMentionObjectIdsForProjectIssuesStatement(db).execute({ companyId, issueIds })
+      : await db
+          .selectDistinct({ objectId: externalObjectMentions.objectId })
+          .from(externalObjectMentions)
+          .where(and(
+            eq(externalObjectMentions.companyId, companyId),
+            inArray(externalObjectMentions.sourceIssueId, issueIds),
+            isNotNull(externalObjectMentions.objectId),
+          ));
+    const uniqueObjectIds = mentionRows.map((row) => row.objectId).filter((id): id is string => id !== null);
+    if (uniqueObjectIds.length === 0) return { ...summarizeObjects([]), objects: [] };
+    const objectRows = await loadSummaryObjectsByIds(companyId, uniqueObjectIds);
     const now = new Date();
-    const objectsById = new Map<string, ReturnType<typeof toObjectPayload>>();
-    for (const row of rows) objectsById.set(row.object.id, toObjectPayload(row.object, now));
-    const objects = [...objectsById.values()];
+    const objects = objectRows.map((row) => toSummaryObjectPayload(row, now));
     return summarizeObjectPayloads(objects, 25);
   }
 
@@ -919,13 +1195,14 @@ export function externalObjectService(
       // terminal. Clear a previous terminal verdict so the object keeps being
       // scheduled for automatic refresh and self-heals (e.g. a GitHub "not
       // found" that later resolves once repo access improves).
+      const retryAfterSeconds = computeFailureBackoffSeconds(object, result);
       const [updated] = await persistRefresh(object, refreshToken, {
           liveness: result.liveness,
           isTerminal: false,
           lastErrorAt: now,
           lastErrorCode: result.errorCode,
           lastErrorMessage: sanitizeErrorMessage(result.errorMessage),
-          nextRefreshAt: addSeconds(now, result.retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SECONDS),
+          nextRefreshAt: addSeconds(now, retryAfterSeconds),
           refreshStartedAt: null,
           refreshToken: null,
           updatedAt: now,
@@ -939,7 +1216,57 @@ export function externalObjectService(
       return { object: toObjectPayload(updated ?? object, now), refreshed: true, reason: result.liveness };
     }
 
+    if (!("snapshot" in result)) {
+      const ttlSeconds = computeResolvedTtlSeconds(
+        object,
+        result.ttlSeconds ?? DEFAULT_REFRESH_TTL_SECONDS,
+        false,
+        now,
+      );
+      const restoredTerminal = result.isTerminal ?? object.isTerminal;
+      const [updated] = await persistRefresh(object, refreshToken, {
+        etag: result.etag ?? object.etag,
+        liveness: "fresh" as ExternalObjectLivenessState,
+        isTerminal: restoredTerminal,
+        lastResolvedAt: now,
+        lastErrorAt: null,
+        lastErrorCode: null,
+        lastErrorMessage: null,
+        nextRefreshAt: restoredTerminal ? null : addSeconds(now, ttlSeconds),
+        refreshStartedAt: null,
+        refreshToken: null,
+        updatedAt: now,
+      }, input.scheduled, pluginResolution?.pluginId);
+      if (!updated) return refreshSupersededResult(object, now);
+      const next = updated ?? object;
+      if (object.liveness !== "fresh") {
+        publishLiveEvent({
+          companyId: object.companyId,
+          type: "external_object.updated",
+          payload: { objectId: object.id, statusCategory: next.statusCategory, liveness: next.liveness },
+        });
+      }
+      return { object: toObjectPayload(next, now), refreshed: true, reason: "resolved" as const };
+    }
+
     const snapshot = result.snapshot;
+    const candidateNext = {
+      ...object,
+      statusKey: snapshot.statusKey ?? object.statusKey,
+      statusLabel: snapshot.statusLabel ?? object.statusLabel,
+      statusIconKey: snapshot.statusIconKey ?? object.statusIconKey,
+      statusCategory: snapshot.statusCategory,
+      statusTone: snapshot.statusTone,
+      isTerminal: snapshot.isTerminal ?? object.isTerminal,
+    };
+    const changed = objectChanged(object, candidateNext);
+    const contentChanged = changed || (snapshot.remoteVersion != null && snapshot.remoteVersion !== object.remoteVersion);
+    const ttlSeconds = computeResolvedTtlSeconds(
+      object,
+      snapshot.ttlSeconds ?? DEFAULT_REFRESH_TTL_SECONDS,
+      contentChanged,
+      now,
+    );
     const patch = {
       displayKey: snapshot.displayKey ?? object.displayKey,
       iconKey: snapshot.iconKey ?? object.iconKey,
@@ -958,14 +1285,14 @@ export function externalObjectService(
       lastErrorAt: null,
       lastErrorCode: null,
       lastErrorMessage: null,
-      nextRefreshAt: addSeconds(now, snapshot.ttlSeconds ?? DEFAULT_REFRESH_TTL_SECONDS),
+      nextRefreshAt: addSeconds(now, ttlSeconds),
       refreshStartedAt: null,
       refreshToken: null,
       updatedAt: now,
     };
     const [updated] = await persistRefresh(object, refreshToken, {
           ...patch,
-          lastChangedAt: objectChanged(object, { ...object, ...patch }) ? now : object.lastChangedAt,
+          lastChangedAt: contentChanged ? now : object.lastChangedAt,
         }, input.scheduled, pluginResolution?.pluginId);
     if (!updated) return refreshSupersededResult(object, now);
     const next = updated ?? object;
@@ -1000,7 +1327,7 @@ export function externalObjectService(
   }
 
   async function claimObjectRefresh(
-    object: ExternalObjectRecord,
+    object: Pick<ExternalObjectRecord, "id" | "companyId">,
     input: RefreshObjectInput,
     now: Date,
   ) {
@@ -1063,38 +1390,48 @@ export function externalObjectService(
 
   const objectRefreshesInFlight = new Map<string, Promise<Awaited<ReturnType<typeof resolveObjectRefresh>>>>();
 
+  async function readExternalObjectById(objectId: string, companyId: string): Promise<ExternalObjectRecord | null> {
+    const rows = supportsPreparedStatements(db)
+      ? await externalObjectByIdStatement(db).execute({ objectId, companyId })
+      : await db
+          .select()
+          .from(externalObjects)
+          .where(and(eq(externalObjects.id, objectId), eq(externalObjects.companyId, companyId)))
+          .limit(1);
+    return rows[0] ?? null;
+  }
+
   async function refreshObject(
     objectId: string,
     input: RefreshObjectInput,
   ) {
     const now = input.now ?? new Date();
-    const object = await db
-      .select()
-      .from(externalObjects)
-      .where(and(eq(externalObjects.id, objectId), eq(externalObjects.companyId, input.companyId)))
-      .then((rows) => rows[0] ?? null);
-    if (!object) throw notFound("External object not found");
-    if (!input.force && object.nextRefreshAt && object.nextRefreshAt > now) {
-      return { object: toObjectPayload(object, now), refreshed: false, reason: "backoff" as const };
-    }
-
-    const refreshKey = `${object.companyId}:${object.id}`;
+    const refreshKey = `${input.companyId}:${objectId}`;
     const existingRefresh = objectRefreshesInFlight.get(refreshKey);
     if (existingRefresh) return observeRefreshCancellation(existingRefresh, input.signal);
 
-    const claimed = await claimObjectRefresh(object, input, now);
+    let object: ExternalObjectRecord | null = null;
+    if (!input.scheduled) {
+      object = await readExternalObjectById(objectId, input.companyId);
+      if (!object) throw notFound("External object not found");
+      if (!input.force && object.nextRefreshAt && object.nextRefreshAt > now) {
+        return { object: toObjectPayload(object, now), refreshed: false, reason: "backoff" as const };
+      }
+    }
+
+    const claimed = await claimObjectRefresh({ id: objectId, companyId: input.companyId }, input, now);
     if (!claimed) {
-      const latest = await db
-        .select()
-        .from(externalObjects)
-        .where(and(eq(externalObjects.id, object.id), eq(externalObjects.companyId, object.companyId)))
-        .then((rows) => rows[0] ?? null);
+      const latest = await readExternalObjectById(objectId, input.companyId);
       if (!latest) throw notFound("External object not found");
+      if (!input.force && latest.nextRefreshAt && latest.nextRefreshAt > now) {
+        return { object: toObjectPayload(latest, now), refreshed: false, reason: "backoff" as const };
+      }
       return { object: toObjectPayload(latest, now), refreshed: false, reason: "refresh_in_progress" as const };
     }
     if (!claimed.refreshToken) {
       throw new Error("External object refresh claim did not return a refresh token");
     }
+    object = claimed;
 
     const stopRenewingRefreshLease = startRefreshLeaseRenewal(object, claimed.refreshToken);
     const refresh = resolveObjectRefresh(object, input, now, claimed.refreshToken).catch(async error => {
@@ -1130,10 +1467,11 @@ export function externalObjectService(
     canRun: () => boolean,
   ) {
     const cursors = new Map<string, string>();
+    const retryFloors = new Map<string, number>();
     const scopeKey = (scope?: RefreshScope) => JSON.stringify(scope ?? null);
     async function load(scope?: RefreshScope) {
       refreshWorkEnabled = await isEnabled();
-      if (!refreshWorkEnabled) { cursors.clear(); return []; }
+      if (!refreshWorkEnabled) { cursors.clear(); retryFloors.clear(); return []; }
       const key = scopeKey(scope);
       const cursor = cursors.get(key);
       const rows = await db.select({ id: externalObjects.id, companyId: externalObjects.companyId,
@@ -1156,9 +1494,20 @@ export function externalObjectService(
       return { rows: entries, complete: rows.length < 250 };
     }
     function deadline(object: Pick<ExternalObjectRecord, "id" | "companyId" | "nextRefreshAt" | "refreshStartedAt" | "providerKey" | "objectType" | "externalId">): RefreshDeadline {
-      return { id: object.id, companyId: object.companyId, providerKey: object.providerKey, objectType: object.objectType, externalId: object.externalId,
-        dueAt: Math.max(object.nextRefreshAt!.getTime(), object.refreshStartedAt
-          ? object.refreshStartedAt.getTime() + DEFAULT_REFRESH_LEASE_SECONDS * 1000 : 0) };
+      const rawDueAt = Math.max(object.nextRefreshAt!.getTime(), object.refreshStartedAt
+        ? object.refreshStartedAt.getTime() + DEFAULT_REFRESH_LEASE_SECONDS * 1000 : 0);
+      const floor = retryFloors.get(object.id);
+      if (floor !== undefined && (floor <= Date.now() || rawDueAt >= floor)) {
+        retryFloors.delete(object.id);
+      }
+      return {
+        id: object.id,
+        companyId: object.companyId,
+        providerKey: object.providerKey,
+        objectType: object.objectType,
+        externalId: object.externalId,
+        dueAt: Math.max(rawDueAt, retryFloors.get(object.id) ?? 0),
+      };
     }
     return registerScopedDeadlineWork<RefreshDeadline, RefreshScope>(coordinator, {
       queue: DELIVERY_QUEUES.externalObjectRefresh,
@@ -1178,15 +1527,35 @@ export function externalObjectService(
         if (signal?.aborted || !canRun()) return entry;
         const current = await load({ companyId: entry.companyId, objectId: entry.id });
         const scheduled = Array.isArray(current) ? current[0] : current.rows[0];
-        if (!scheduled || scheduled.dueAt > Date.now()) return scheduled ?? null;
-        await refreshObject(entry.id, {
+        if (!scheduled) { retryFloors.delete(entry.id); return null; }
+        if (scheduled.dueAt > Date.now()) return scheduled;
+        const outcome = await refreshObject(entry.id, {
           companyId: entry.companyId,
           scheduled: true,
           signal,
           actor: { actorType: "system", actorId: "external-object-resolver", agentId: null, runId: null },
         });
-        const updated = await load({ companyId: entry.companyId, objectId: entry.id });
-        return (Array.isArray(updated) ? updated[0] : updated.rows[0]) ?? null;
+        const refreshed = outcome.object;
+        const stillRefreshable = (!refreshed.isTerminal
+          || (refreshed.providerKey === "github"
+            && refreshed.statusKey === "not_found"
+            && refreshed.data?.probeVerified !== true))
+          && refreshed.nextRefreshAt !== null;
+        if (!stillRefreshable) { retryFloors.delete(entry.id); return null; }
+        const nextEntry = deadline(refreshed);
+        // Guard against a tight spin loop when a refresh could not advance
+        // nextRefreshAt past now (e.g. slow resolver outlasting its TTL or an
+        // unclaimed race) while minimumPassIntervalMs is 0. Persist the floor
+        // in retryFloors so the self-notification from persistRefresh() cannot
+        // overwrite the pause during the reload pass.
+        const nowMs = Date.now();
+        if (nextEntry.dueAt > nowMs) {
+          retryFloors.delete(entry.id);
+          return nextEntry;
+        }
+        const floor = nowMs + 5_000;
+        retryFloors.set(entry.id, floor);
+        return { ...nextEntry, dueAt: floor };
       },
     }, canRun);
   }

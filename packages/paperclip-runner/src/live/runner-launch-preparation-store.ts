@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import type { DurableRecoveryIdentity } from "../contracts/durable-recovery.js";
-import { atomicPrivateWrite, readPrivateFile, durableRecoveryInternals } from "../control-plane/durable-prp-control-plane.js";
+import { readPrivateFile, durableRecoveryInternals } from "../control-plane/durable-prp-control-plane.js";
+import { atomicPrivateWrite, atomicPrivateWriteAsync } from "../control-plane/staged-private-write.js";
 import { runnerLaunchRequirementsDigest, validatePreparedRunnerLaunch,
   type PreparedRunnerProviderLaunch, type RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
 
@@ -10,6 +11,7 @@ interface LaunchPreparation {
 }
 
 const schema = "paperclip.runner.launch-preparation-store.v1";
+const saveQueues = new Map<string, Promise<void>>();
 const sameIdentity = (left: DurableRecoveryIdentity, right: DurableRecoveryIdentity) =>
   Object.keys(right).every(key => left[key as keyof DurableRecoveryIdentity] === right[key as keyof DurableRecoveryIdentity]);
 
@@ -37,18 +39,61 @@ export class RunnerLaunchPreparationStore {
     return this.#read().find(entry => sameIdentity(entry.requirements.identity, identity));
   }
 
-  save(requirements: RunnerProviderLaunchRequirements, prepared: PreparedRunnerProviderLaunch, activeIdentity: DurableRecoveryIdentity): void {
+  #prepareSave(
+    requirements: RunnerProviderLaunchRequirements,
+    prepared: PreparedRunnerProviderLaunch,
+    activeIdentity: DurableRecoveryIdentity,
+    options?: { replaceExisting?: boolean },
+  ): string | null {
     validatePreparedRunnerLaunch(requirements, prepared);
     const entries = this.#read();
     const existing = entries.find(entry => sameIdentity(entry.requirements.identity, requirements.identity));
-    if (existing && (runnerLaunchRequirementsDigest(existing.requirements) !== runnerLaunchRequirementsDigest(requirements)
-      || existing.prepared.configurationId !== prepared.configurationId
-      || durableRecoveryInternals.canonicalJson(existing.prepared) !== durableRecoveryInternals.canonicalJson(prepared))) {
+    const changed = Boolean(
+      existing && (runnerLaunchRequirementsDigest(existing.requirements) !== runnerLaunchRequirementsDigest(requirements)
+        || existing.prepared.configurationId !== prepared.configurationId
+        || durableRecoveryInternals.canonicalJson(existing.prepared) !== durableRecoveryInternals.canonicalJson(prepared)),
+    );
+    if (changed && options?.replaceExisting !== true) {
       throw new Error("runner_prepared_launch_recovery_changed");
     }
-    const active = entries.find(entry => sameIdentity(entry.requirements.identity, activeIdentity));
-    atomicPrivateWrite(this.#path, JSON.stringify({ schema,
-      entries: existing ? entries : [{ requirements, prepared }, ...(active ? [active] : [])],
-    }));
+    if (existing && !changed) return null;
+    const active = entries.find(entry =>
+      sameIdentity(entry.requirements.identity, activeIdentity) &&
+      !sameIdentity(entry.requirements.identity, requirements.identity));
+    return JSON.stringify({
+      schema,
+      entries: [{ requirements, prepared }, ...(active ? [active] : [])],
+    });
+  }
+
+  save(
+    requirements: RunnerProviderLaunchRequirements,
+    prepared: PreparedRunnerProviderLaunch,
+    activeIdentity: DurableRecoveryIdentity,
+    options?: { replaceExisting?: boolean },
+  ): void {
+    const payload = this.#prepareSave(requirements, prepared, activeIdentity, options);
+    if (payload !== null) atomicPrivateWrite(this.#path, payload);
+  }
+
+  async saveAsync(
+    requirements: RunnerProviderLaunchRequirements,
+    prepared: PreparedRunnerProviderLaunch,
+    activeIdentity: DurableRecoveryIdentity,
+    options?: { replaceExisting?: boolean },
+  ): Promise<void> {
+    const previous = saveQueues.get(this.#path) ?? Promise.resolve();
+    const task = previous.catch(() => undefined).then(async () => {
+      const payload = this.#prepareSave(requirements, prepared, activeIdentity, options);
+      if (payload !== null) await atomicPrivateWriteAsync(this.#path, payload);
+    });
+    saveQueues.set(this.#path, task);
+    try {
+      await task;
+    } finally {
+      if (saveQueues.get(this.#path) === task) {
+        saveQueues.delete(this.#path);
+      }
+    }
   }
 }

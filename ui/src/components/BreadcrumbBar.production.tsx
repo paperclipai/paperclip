@@ -13,6 +13,8 @@ import {
   BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb";
 import { Fragment, useMemo } from "react";
+import { breadcrumbWorkContentClass } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 import { PluginSlotOutlet, usePluginSlots } from "@/plugins/slots";
 import { PluginLauncherOutlet, usePluginLaunchers } from "@/plugins/launchers";
 
@@ -54,22 +56,6 @@ export function BreadcrumbBar() {
 
   const globalToolbarSlots = <GlobalToolbar context={globalToolbarSlotContext} />;
 
-  if (isMobile && mobileToolbar) {
-    return (
-      <div className="border-b border-border px-2 h-12 shrink-0 flex items-center">
-        {mobileToolbar}
-      </div>
-    );
-  }
-
-  if (breadcrumbs.length === 0) {
-    return (
-      <div className="border-b border-border px-4 md:px-6 h-12 shrink-0 flex items-center justify-end">
-        {globalToolbarSlots}
-      </div>
-    );
-  }
-
   const menuButton = isMobile && (
     <Button
       variant="ghost"
@@ -81,6 +67,23 @@ export function BreadcrumbBar() {
       <Menu className="h-5 w-5" />
     </Button>
   );
+
+  if (isMobile && mobileToolbar) {
+    return (
+      <div className="border-b border-border px-2 h-12 shrink-0 flex items-center">
+        {menuButton}
+        <div className="flex min-w-0 flex-1 items-center">{mobileToolbar}</div>
+      </div>
+    );
+  }
+
+  if (breadcrumbs.length === 0) {
+    return (
+      <div className="border-b border-border px-4 md:px-6 h-12 shrink-0 flex items-center justify-end">
+        {globalToolbarSlots}
+      </div>
+    );
+  }
 
   // Single breadcrumb = page title (uppercase)
   if (breadcrumbs.length === 1) {
@@ -94,7 +97,7 @@ export function BreadcrumbBar() {
                 <span className="flex shrink-0 items-center">{breadcrumbs[0].leading}</span>
               )}
               <CrumbIdentifier identifier={breadcrumbs[0].identifier} />
-              <span className="truncate">{breadcrumbs[0].label}</span>
+              <span className={cn("truncate", breadcrumbWorkContentClass(breadcrumbs, breadcrumbs[0]))}>{breadcrumbs[0].label}</span>
             </h1>
           ) : (
             <h1 className="text-sm font-semibold uppercase tracking-wider truncate">
@@ -116,6 +119,7 @@ export function BreadcrumbBar() {
           <BreadcrumbList className="flex-nowrap">
             {breadcrumbs.map((crumb, i) => {
               const isLast = i === breadcrumbs.length - 1;
+              const workClass = breadcrumbWorkContentClass(breadcrumbs, crumb);
               return (
                 <Fragment key={i}>
                   {i > 0 && <BreadcrumbSeparator />}
@@ -127,10 +131,10 @@ export function BreadcrumbBar() {
                             <span className="flex shrink-0 items-center">{crumb.leading}</span>
                           )}
                           <CrumbIdentifier identifier={crumb.identifier} />
-                          <span className="truncate">{crumb.label}</span>
+                          <span className={cn("truncate", workClass)}>{crumb.label}</span>
                         </BreadcrumbPage>
                       ) : (
-                        <BreadcrumbPage className="truncate">{crumb.label}</BreadcrumbPage>
+                        <BreadcrumbPage className={cn("truncate", workClass)}>{crumb.label}</BreadcrumbPage>
                       )
                     ) : (
                       <BreadcrumbLink asChild>
@@ -140,10 +144,10 @@ export function BreadcrumbBar() {
                               <span className="flex shrink-0 items-center">{crumb.leading}</span>
                             )}
                             <CrumbIdentifier identifier={crumb.identifier} />
-                            <span className="truncate">{crumb.label}</span>
+                            <span className={cn("truncate", workClass)}>{crumb.label}</span>
                           </Link>
                         ) : (
-                          <Link to={crumb.href} onClick={crumb.onClick}>{crumb.label}</Link>
+                          <Link to={crumb.href} onClick={crumb.onClick} className={workClass}>{crumb.label}</Link>
                         )}
                       </BreadcrumbLink>
                     )}

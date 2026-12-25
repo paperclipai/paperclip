@@ -55,6 +55,7 @@ describe("buildLocalAdapterTestProbeEnv", () => {
         AWS_ACCESS_KEY_ID: "aws-key",
         AWS_SECRET_ACCESS_KEY: "aws-secret",
         AWS_REGION: "us-east-1",
+        CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT: "1",
         CLAUDE_CONFIG_DIR: "/managed/config",
       },
       trustedEnv: { PATH: dir },
@@ -66,6 +67,7 @@ describe("buildLocalAdapterTestProbeEnv", () => {
     expect(built.env.AWS_ACCESS_KEY_ID).toBe("aws-key");
     expect(built.env.AWS_SECRET_ACCESS_KEY).toBe("aws-secret");
     expect(built.env.AWS_REGION).toBe("us-east-1");
+    expect(built.env.CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT).toBe("1");
     expect(built.env.CLAUDE_CONFIG_DIR).toBe("/managed/config");
   });
 

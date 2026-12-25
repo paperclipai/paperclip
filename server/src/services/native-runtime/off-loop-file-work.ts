@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { open, readdir, readlink, stat } from "node:fs/promises";
+import fs from "node:fs";
+import { lstat, open, readdir, readlink, stat } from "node:fs/promises";
 import { join } from "node:path";
 
 // File hashing and archive commands on a run path must not block the event
@@ -12,12 +12,13 @@ import { join } from "node:path";
 /** `sha256:<hex>` of a file, streamed. */
 export async function sha256FileStreamed(path: string, signal?: AbortSignal): Promise<string> {
   const hash = createHash("sha256");
-  for await (const chunk of createReadStream(path, { signal })) hash.update(chunk as Buffer);
+  for await (const chunk of fs.createReadStream(path, { signal })) hash.update(chunk as Buffer);
   return `sha256:${hash.digest("hex")}`;
 }
 
 type CachedDigest = { key: string; digest: Promise<string> };
 const digestCache = new Map<string, CachedDigest>();
+const treeDigestCache = new Map<string, CachedDigest>();
 const DIGEST_CACHE_LIMIT = 64;
 
 /**
@@ -42,6 +43,7 @@ export async function cachedFileSha256(path: string): Promise<string> {
 /** Test seam: forget every cached digest. */
 export function clearCachedFileSha256(): void {
   digestCache.clear();
+  treeDigestCache.clear();
 }
 
 const HEADER_BYTES = 64 * 1024;
@@ -100,6 +102,51 @@ export async function sha256DirectoryTreeStreamed(
   };
   await visit(root);
   return `sha256:${hash.digest("hex")}`;
+}
+
+async function directoryTreeMetadataKey(
+  root: string,
+  unsupported: (relativePath: string) => Error,
+): Promise<string> {
+  const hash = createHash("sha256");
+  const visit = async (directory: string, prefix = ""): Promise<void> => {
+    const entries = (await readdir(directory, { withFileTypes: true })).sort(
+      (left, right) => left.name.localeCompare(right.name),
+    );
+    for (const entry of entries) {
+      const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const absolutePath = join(directory, entry.name);
+      const metadata = await lstat(absolutePath, { bigint: true });
+      if (metadata.isDirectory()) {
+        hash.update(`d\0${relativePath}\0${metadata.dev}:${metadata.ino}:${metadata.mtimeNs}:${metadata.ctimeNs}\n`);
+        await visit(absolutePath, relativePath);
+      } else if (metadata.isFile()) {
+        hash.update(`f\0${relativePath}\0${metadata.dev}:${metadata.ino}:${metadata.size}:${metadata.mtimeNs}:${metadata.ctimeNs}\n`);
+      } else if (metadata.isSymbolicLink()) {
+        hash.update(`l\0${relativePath}\0${metadata.dev}:${metadata.ino}:${metadata.mtimeNs}:${metadata.ctimeNs}\0${await readlink(absolutePath)}\n`);
+      } else {
+        throw unsupported(relativePath);
+      }
+    }
+  };
+  await visit(root);
+  return hash.digest("hex");
+}
+
+export async function cachedDirectoryTreeSha256(
+  root: string,
+  unsupported: (relativePath: string) => Error,
+): Promise<string> {
+  const key = await directoryTreeMetadataKey(root, unsupported);
+  const cached = treeDigestCache.get(root);
+  if (cached?.key === key) return cached.digest;
+  const digest = sha256DirectoryTreeStreamed(root, unsupported);
+  treeDigestCache.set(root, { key, digest });
+  if (treeDigestCache.size > DIGEST_CACHE_LIMIT) treeDigestCache.delete(treeDigestCache.keys().next().value!);
+  digest.catch(() => {
+    if (treeDigestCache.get(root)?.digest === digest) treeDigestCache.delete(root);
+  });
+  return digest;
 }
 
 export type FileCommandOptions = {

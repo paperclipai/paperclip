@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { issueExecutionPolicySchema, type IssueExecutionPolicy } from "@paperclipai/shared";
-import { buildExecutionPolicy, stageParticipantValues } from "./issue-execution-policy";
+import {
+  buildExecutionPolicy,
+  buildExecutionStageDecisionUpdate,
+  getPendingExecutionStageForUser,
+  stageParticipantValues,
+  statusRequiresExecutionStageDecision,
+} from "./issue-execution-policy";
 
 const AGENT_ID = "00000000-0000-4000-8000-000000000001";
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -182,4 +188,146 @@ describe("buildExecutionPolicy", () => {
         reviewerValues: [], approverValues: [] })).toThrow();
     },
   );
+});
+
+describe("getPendingExecutionStageForUser", () => {
+  const ATTEMPT_ID = "22222222-2222-4222-8222-222222222222";
+  const baseExecutionState = {
+    status: "pending" as const,
+    currentStageId: STAGE_ID,
+    currentStageAttemptId: ATTEMPT_ID,
+    currentStageIndex: 0,
+    currentStageType: "approval" as const,
+    currentParticipant: { type: "user" as const, agentId: null, userId: "board-approver" },
+    returnAssignee: { type: "agent" as const, agentId: AGENT_ID, userId: null },
+    reviewRequest: null,
+    completedStageIds: [],
+    lastDecisionId: null,
+    lastDecisionOutcome: null,
+  };
+
+  it("returns the active pending stage for the matching user participant", () => {
+    expect(
+      getPendingExecutionStageForUser(
+        { status: "in_review", executionState: baseExecutionState },
+        "board-approver",
+      ),
+    ).toEqual({
+      stageId: STAGE_ID,
+      stageAttemptId: ATTEMPT_ID,
+      stageType: "approval",
+      canRequestChanges: true,
+    });
+  });
+
+  it("reports stageAttemptId=null for legacy pending states without currentStageAttemptId and canRequestChanges=false without return assignee", () => {
+    const { currentStageAttemptId: _omitted, ...legacyState } = baseExecutionState;
+    expect(
+      getPendingExecutionStageForUser(
+        {
+          status: "in_review",
+          executionState: { ...legacyState, currentStageType: "review", returnAssignee: null },
+        },
+        "board-approver",
+      ),
+    ).toEqual({
+      stageId: STAGE_ID,
+      stageAttemptId: null,
+      stageType: "review",
+      canRequestChanges: false,
+    });
+  });
+
+  it("returns null for non-participants, agent participants, non-pending stages, or terminal tasks", () => {
+    expect(
+      getPendingExecutionStageForUser(
+        { status: "in_review", executionState: baseExecutionState },
+        "other-user",
+      ),
+    ).toBeNull();
+    expect(
+      getPendingExecutionStageForUser(
+        {
+          status: "in_review",
+          executionState: {
+            ...baseExecutionState,
+            currentParticipant: { type: "agent", agentId: AGENT_ID, userId: null },
+          },
+        },
+        "board-approver",
+      ),
+    ).toBeNull();
+    expect(
+      getPendingExecutionStageForUser(
+        {
+          status: "in_review",
+          executionState: { ...baseExecutionState, status: "changes_requested" },
+        },
+        "board-approver",
+      ),
+    ).toBeNull();
+    expect(
+      getPendingExecutionStageForUser(
+        { status: "done", executionState: baseExecutionState },
+        "board-approver",
+      ),
+    ).toBeNull();
+    expect(
+      getPendingExecutionStageForUser(
+        { status: "in_review", executionState: baseExecutionState },
+        null,
+      ),
+    ).toBeNull();
+  });
+});
+
+describe("buildExecutionStageDecisionUpdate", () => {
+  const ATTEMPT_ID = "22222222-2222-4222-8222-222222222222";
+
+  it("builds a fenced approval update with status done and trimmed comment", () => {
+    expect(
+      buildExecutionStageDecisionUpdate({
+        stageId: STAGE_ID,
+        stageAttemptId: ATTEMPT_ID,
+        decision: "approve",
+        comment: "  Approved for release.  ",
+      }),
+    ).toEqual({
+      status: "done",
+      comment: "Approved for release.",
+      expectedExecutionStageId: STAGE_ID,
+      expectedExecutionStageAttemptId: ATTEMPT_ID,
+    });
+  });
+
+  it("builds a fenced request-changes update with status in_progress and trimmed comment", () => {
+    expect(
+      buildExecutionStageDecisionUpdate({
+        stageId: STAGE_ID,
+        stageAttemptId: null,
+        decision: "request_changes",
+        comment: "  Please fix the layout spacing.  ",
+      }),
+    ).toEqual({
+      status: "in_progress",
+      comment: "Please fix the layout spacing.",
+      expectedExecutionStageId: STAGE_ID,
+      expectedExecutionStageAttemptId: null,
+    });
+  });
+});
+
+describe("statusRequiresExecutionStageDecision", () => {
+  const stageWithReturn = { stageId: STAGE_ID, stageAttemptId: null, stageType: "approval" as const, canRequestChanges: true };
+  const stageWithoutReturn = { stageId: STAGE_ID, stageAttemptId: null, stageType: "approval" as const, canRequestChanges: false };
+
+  it("requires a decision for done, and for in_progress only when changes can be requested", () => {
+    expect(statusRequiresExecutionStageDecision("done", stageWithReturn)).toBe(true);
+    expect(statusRequiresExecutionStageDecision("done", stageWithoutReturn)).toBe(true);
+    expect(statusRequiresExecutionStageDecision("in_progress", stageWithReturn)).toBe(true);
+    expect(statusRequiresExecutionStageDecision("in_progress", stageWithoutReturn)).toBe(false);
+    expect(statusRequiresExecutionStageDecision("cancelled", stageWithReturn)).toBe(false);
+    expect(statusRequiresExecutionStageDecision("todo", stageWithReturn)).toBe(false);
+    expect(statusRequiresExecutionStageDecision("done", null)).toBe(false);
+  });
 });

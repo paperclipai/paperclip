@@ -305,6 +305,31 @@ describePostgres("durable plugin lifecycle delivery", () => {
         await d.worker.dispose();
       }
     });
+
+    it("batches ownership checks and acknowledgments for unowned agent runtime events in constant SQL", async () => {
+      await db.update(plugins).set({ manifestJson: runtimeManifest(["agents.lifecycle.manage"]) }).where(eq(plugins.id, pluginId));
+      const owned = await agent("Owned batch", [pluginId]);
+      for (let i = 0; i < 20; i++) {
+        await agent(`Unowned ${i}`, []);
+      }
+      const d = delivery();
+      const clientOptions = (db.$client as unknown as { options: { debug?: (conn: unknown, query: string) => void } }).options;
+      const prevDebug = clientOptions.debug;
+      let queryCount = 0;
+      try {
+        await d.worker.ready;
+        clientOptions.debug = () => { queryCount++; };
+        await d.run();
+        clientOptions.debug = prevDebug;
+        expect(delivered(d)).toEqual(new Set([owned]));
+        expect(queryCount).toBeLessThanOrEqual(25);
+        await drain(d);
+        expect(await pluginLifecycleInbox(db, pluginId).list(companyId, 100, undefined, ["agent_runtime"])).toEqual([]);
+      } finally {
+        clientOptions.debug = prevDebug;
+        await d.worker.dispose();
+      }
+    });
   });
 
   it("drains creation before transitions, recovers acknowledgments across dispatcher replacement, and ignores agent events", async () => {
@@ -728,7 +753,7 @@ describePostgres("durable plugin lifecycle delivery", () => {
       expect(created).toBe(2);
       expect(calls.mock.calls.some(([, , value]) => value.companyId === foreignCompany)).toBe(false);
       const [resumed] = await identity(); expect(resumed).toBeDefined(); expect(resumed!.pid).not.toBe(before!.pid);
-      await vi.waitFor(async () => expect(await db.execute(sql`SELECT 1 FROM plugin_lifecycle_acknowledgments ack JOIN resource_lifecycle_events event ON event.id = ack.event_id WHERE ack.plugin_id = ${pluginId}::uuid AND event.resource_id = ${arrivalId}::uuid AND event.company_id = ${companyId}::uuid`)).not.toHaveLength(0), { timeout: 5_000 });
+      await vi.waitFor(async () => expect(await db.execute(sql`SELECT 1 FROM plugin_lifecycle_resource_cursors c JOIN resource_lifecycle_events event ON event.company_id = c.company_id AND event.resource_type = c.resource_type AND event.resource_id = c.resource_id WHERE c.plugin_id = ${pluginId}::uuid AND c.resource_id = ${arrivalId}::uuid AND c.company_id = ${companyId}::uuid AND c.acknowledged_through_id >= event.id`)).not.toHaveLength(0), { timeout: 5_000 });
       expect(errors).toEqual([]);
     } finally {
       try { await worker.dispose(); } finally { try { await expiry.stop(); } finally { await coordinator.stop(); } }
@@ -762,7 +787,7 @@ describePostgres("durable plugin lifecycle delivery", () => {
       await d.run(); await d.run();
       expect(d.call.mock.calls.some(([, , value]) => value.resourceId === agent!.id && value.companyId === companyId)).toBe(true);
       expect(d.call.mock.calls.some(([, , value]) => value.companyId === foreignCompany)).toBe(false);
-      const acknowledged = await db.execute(sql`SELECT 1 FROM plugin_lifecycle_acknowledgments ack JOIN resource_lifecycle_events event ON event.id = ack.event_id WHERE ack.plugin_id = ${pluginId}::uuid AND event.company_id = ${companyId}::uuid AND event.resource_id = ${agent!.id}::uuid`);
+      const acknowledged = await db.execute(sql`SELECT 1 FROM plugin_lifecycle_resource_cursors c JOIN resource_lifecycle_events event ON event.company_id = c.company_id AND event.resource_type = c.resource_type AND event.resource_id = c.resource_id WHERE c.plugin_id = ${pluginId}::uuid AND c.company_id = ${companyId}::uuid AND c.resource_id = ${agent!.id}::uuid AND c.acknowledged_through_id >= event.id`);
       expect(acknowledged.length).toBeGreaterThan(0);
     } finally { await d.worker.dispose(); await foreign.unlisten(); }
   });

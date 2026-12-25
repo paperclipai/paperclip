@@ -6,6 +6,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { NativeRunCoordinatorStore } from "./native-run-coordinator-store.js";
 import { finalizeNativeRun, recoverCommittedNativeChatResponse } from "./native-run-finalizer.js";
+import { readPendingGovernedWaitInteraction } from "./native-session-executor.js";
 import { nativeStatusReassessmentWork } from "./native-status-reassessment-work.js";
 import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
 import { nativeResponsePresentationWork } from "./native-response-presentation-work.js";
@@ -43,6 +44,33 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     db = createDb(external ?? database!.connectionString);
   }, 60_000);
   afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
+
+  it("checks terminal sources before loading evidence and reuses both prepared reads", async () => {
+    const prepared = createDb(external ?? database!.connectionString, { prepare: true, maxConnections: 1 });
+    try {
+      const f = await fixture(true, { succeed: false });
+      const worker = nativeResponsePresentationWork(prepared);
+      const reads = () => prepared.$client.unsafe<{ evidence: boolean; binds: number; executions: number }[]>(
+        `select position('status_decision_effects' in statement) > 0 as evidence, cardinality(parameter_types) as binds,
+          (generic_plans + custom_plans)::int as executions from pg_prepared_statements
+          where position($1 in statement) > 0 order by evidence`, ["native_run_finalizations"], { prepare: false });
+      expect(await worker.load(f.input)).toEqual([]);
+      expect(await worker.load({ ...f.input, runId: randomUUID() })).toEqual([]);
+      expect(await reads()).toEqual([{ evidence: false, binds: 3, executions: 2 }]);
+
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+      const [found] = await worker.load(f.input);
+      expect(found?.id).toBe(f.runId);
+      expect(await worker.check(found)).toBeNull();
+      expect(await worker.load(f.input)).toEqual([]);
+      expect(await reads()).toEqual(expect.arrayContaining([
+        { evidence: false, binds: 3, executions: 4 }, { evidence: true, binds: 5, executions: 2 },
+      ]));
+      expect(await comments(f.runId)).toHaveLength(1);
+    } finally {
+      await prepared.$client.end();
+    }
+  });
 
   async function fixture(conversation = true, options: { succeed?: boolean; disposition?: "done" | "needs_review" | "yielded"; channel?: "final" | "unknown";
     beforeFinalize?: (ids: { companyId: string; issueId: string; runId: string; agentId: string }) => Promise<void>;
@@ -923,7 +951,7 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
   // must not lose that answer. The run is saved exactly as the previous
   // release's finalizer saves it, with no presentation recorded yet.
   type Hold = "pending approval" | "approval sent back for revision" | "execution stage" | "own question card"
-    | "someone else's confirmation card";
+    | "someone else's confirmation card" | "own connection card";
   async function heldTurn(hold: Hold, disposition: "yielded" | "done" = "yielded") {
     return fixture(true, { disposition, beforeFinalize: async ({ companyId, issueId, runId, agentId }) => {
       if (hold.includes("approval")) {
@@ -937,6 +965,8 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
           sourceRunId: runId, createdByAgentId: agentId, payload: { version: 1, questions: [{ id: "model", prompt: "Which model?",
             selectionMode: "single", required: true, options: [{ id: "flash", label: "Flash" }] }] } });
       }
+      // The turn asked for access with a card and also wrote its reply.
+      if (hold === "own connection card") await insertConnectionCard({ companyId, issueId, runId, agentId });
       // The board addressed this card to another person; the run did not create it.
       if (hold === "someone else's confirmation card") {
         await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "request_confirmation", status: "pending",
@@ -949,6 +979,7 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
   it.each([
     ["pending approval", "yielded"], ["approval sent back for revision", "yielded"], ["execution stage", "yielded"],
     ["pending approval", "done"], ["someone else's confirmation card", "yielded"],
+    ["own connection card", "yielded"], ["own connection card", "done"],
   ] as const)(
     "recovers a held conversation turn's answer exactly once after a restart: %s (%s)", async (hold, disposition) => {
       const f = await heldTurn(hold, disposition);
@@ -1005,6 +1036,147 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     expect(await issue(f.issueId)).toMatchObject({ conversationState: "waiting" });
     expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, f.issueId))).toEqual(cards);
     expect(await work.load(f.input)).toEqual([]);
+    await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(false);
+    expect(await comments(f.runId)).toEqual([]);
+  });
+
+  async function insertConnectionCard(ids: { companyId: string; issueId: string; runId: string; agentId: string }) {
+    const [card] = await db.insert(issueThreadInteractions).values({
+      companyId: ids.companyId, issueId: ids.issueId, sourceRunId: ids.runId, createdByAgentId: ids.agentId,
+      kind: "connection_intent", status: "pending", effectiveResolverPolicy: "human_only",
+      continuationPolicy: "wake_assignee", title: "Connect AWS",
+      payload: { version: 1, serviceSlug: "aws", serviceName: "AWS", requestingAgentId: ids.agentId,
+        requestingAgentName: "Conversation agent", phase: "requested" },
+    }).returning();
+    return card;
+  }
+  // The turn that sends a connection card keeps running so its reply reaches the
+  // person. Only the end of the turn parks on the card; questions park at once.
+  it("parks a turn on its connection card only when the turn ends", async () => {
+    const f = await fixture();
+    const card = await insertConnectionCard(f);
+    const lookup = { ...f, continuingInteractionIds: [] as string[] };
+    expect(await readPendingGovernedWaitInteraction(db, { ...lookup, midTurn: true })).toBeNull();
+    expect(await readPendingGovernedWaitInteraction(db, { ...lookup, midTurn: false }))
+      .toMatchObject({ id: card.id, title: "Connect AWS" });
+    const [question] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
+      sourceRunId: f.runId, createdByAgentId: f.agentId, kind: "ask_user_questions", status: "pending",
+      effectiveResolverPolicy: "human_only", continuationPolicy: "wake_assignee", title: "Choose a region",
+      payload: { version: 1, questions: [{ id: "region", prompt: "Which region?", selectionMode: "single",
+        required: true, options: [{ id: "us", label: "US" }] }] } }).returning();
+    expect(await readPendingGovernedWaitInteraction(db, { ...lookup, midTurn: true })).toMatchObject({ id: question.id });
+  });
+
+  async function boardCommentYieldedTurn(scenario: "in_review_prior_card" | "in_progress_wait" | "prior_approval_hold" | "own_question_card") {
+    const reply = "Yes — both the blog and docs are live in production.";
+    const f = await fixture(false, {
+      disposition: "yielded",
+      channel: "unknown",
+      reply,
+      beforeFinalize: async ({ companyId, issueId, runId, agentId }) => {
+        const wakeReqId = randomUUID();
+        const [comment] = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+        await db.update(issueComments)
+          .set({ authorType: "user", updatedAt: comment!.createdAt })
+          .where(eq(issueComments.id, comment!.id));
+        await db.insert(agentWakeupRequests).values({
+          id: wakeReqId,
+          companyId,
+          agentId,
+          source: "automation",
+          reason: "issue_commented",
+          status: "claimed",
+          requestedByActorType: "user",
+          requestedByActorId: comment!.authorUserId!,
+          runId,
+          claimedAt: new Date("2020-01-01T00:01:00Z"),
+          payload: { issueId, commentId: comment!.id },
+        });
+        await db.update(heartbeatRuns)
+          .set({ startedAt: new Date("2020-01-01T00:01:00Z"), wakeupRequestId: wakeReqId })
+          .where(eq(heartbeatRuns.id, runId));
+        if (scenario === "in_review_prior_card") {
+          const priorRunId = randomUUID();
+          await db.insert(heartbeatRuns).values({
+            id: priorRunId, companyId, agentId, nativeIssueId: issueId, status: "succeeded",
+            runtimeMode: "native", createdAt: new Date("2019-12-31T23:50:00Z"),
+            finishedAt: new Date("2019-12-31T23:55:00Z"),
+          });
+          await db.insert(issueThreadInteractions).values({
+            companyId, issueId, kind: "ask_user_questions", status: "pending",
+            sourceRunId: priorRunId, createdByAgentId: agentId,
+            createdAt: new Date("2019-12-31T23:54:00Z"),
+            payload: {
+              version: 1,
+              title: "Approve Wave 1 Distribution Go-Live",
+              supersedeOnUserComment: false,
+              questions: [{ id: "go_live", prompt: "Publish Wave 1?", selectionMode: "single", required: true, options: [{ id: "yes", label: "Yes" }] }],
+            },
+          });
+          await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, issueId));
+        }
+        if (scenario === "prior_approval_hold") {
+          const [approval] = await db.insert(approvals).values({
+            companyId, type: "hire_agent", status: "pending", payload: { name: "Publisher" },
+          }).returning();
+          await db.insert(issueApprovals).values({ companyId, issueId, approvalId: approval.id });
+        }
+        if (scenario === "own_question_card") {
+          await db.insert(issueThreadInteractions).values({
+            companyId, issueId, kind: "ask_user_questions", status: "pending",
+            sourceRunId: runId, createdByAgentId: agentId,
+            payload: {
+              version: 1,
+              title: "Choose an output format",
+              questions: [{ id: "format", prompt: "Which format?", selectionMode: "single", required: true, options: [{ id: "md", label: "Markdown" }] }],
+            },
+          });
+        }
+      },
+    });
+    return f;
+  }
+
+  it.each([
+    ["in_review_prior_card", "board_response_wait_superseded", "in_review"],
+    ["prior_approval_hold", "governed_response_waiting", "in_review"],
+  ] as const)(
+    "presents a yielded Board comment answer on an ordinary task when this run created no card (%s)",
+    async (scenario, expectedReasonCode, expectedStatus) => {
+      const f = await boardCommentYieldedTurn(scenario);
+      const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, f.runId));
+      expect(decision?.reasonCode).toBe(expectedReasonCode);
+
+      await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(true);
+      expect(await comments(f.runId)).toEqual([
+        expect.objectContaining({ body: f.reply, authorAgentId: f.agentId, createdByRunId: f.runId }),
+      ]);
+      expect(await issue(f.issueId)).toMatchObject({ status: expectedStatus });
+      // Idempotent: a second pass must never duplicate the comment.
+      await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(false);
+      expect(await comments(f.runId)).toHaveLength(1);
+    },
+  );
+
+  it("reuses the committed comment on an in_progress Board response wait without duplicating", async () => {
+    const f = await boardCommentYieldedTurn("in_progress_wait");
+    const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, f.runId));
+    expect(decision?.reasonCode).toBe("board_response_waiting");
+    const committed = await comments(f.runId);
+    expect(committed).toHaveLength(1);
+
+    await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(false);
+    expect(await comments(f.runId)).toEqual(committed);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0].resultJson).toMatchObject({
+      presentationDecision: { commentAction: "reuse", commentId: committed[0]!.id },
+    });
+  });
+
+  it("keeps a yielded Board comment run silent when this run created its own pending question card", async () => {
+    const f = await boardCommentYieldedTurn("own_question_card");
+    const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, f.runId));
+    expect(decision?.reasonCode).toBe("governed_response_waiting");
+
     await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(false);
     expect(await comments(f.runId)).toEqual([]);
   });

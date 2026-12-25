@@ -72,19 +72,6 @@ const states: Record<string, Record<string, State>> = {
       text: "Budget data could not be loaded. Please try again shortly.",
     },
   },
-  // Cases currently uses its empty presentation after a failed list query.
-  "feature-case-browse": {
-    loading: skeleton,
-    empty: { text: "No cases yet" },
-    failed: { text: "No cases yet" },
-    "permission-denied": { text: "No cases yet" },
-  },
-  "feature-case-detail": {
-    loading: skeleton,
-    failed: { text: "Case not found." },
-    "permission-denied": { text: "Case not found." },
-    "arbitrary-fields": { text: "0.3.1" },
-  },
   "feature-channel-attachments": {
     "no-files": { text: "Here is the release report.", absent: /Files ·/ },
     "multiple-files": { text: "Files · 2" },
@@ -211,17 +198,6 @@ const states: Record<string, Record<string, State>> = {
     loading: { text: "Loading skill…" },
     "load-failed": { text: "Skill not found." },
     "permission-denied": { text: "Skill not found." },
-  },
-  "feature-status-card-states": {
-    loading: { text: "Loading cards…" },
-    empty: { text: "No status cards yet" },
-    "load-failed": { text: "Could not load status cards" },
-    "permission-denied": {
-      text: "You do not have permission to perform this action.",
-    },
-    "setting-up": { text: "Setting up your card…" },
-    "generation-failed": { text: "Last update failed" },
-    "stale-summary": { text: "3 changes since last update" },
   },
   "feature-composer-draft-recovery": {
     restored: { text: "Review the release before publishing.", editable: true },

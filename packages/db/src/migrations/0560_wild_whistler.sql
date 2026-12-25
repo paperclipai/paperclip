@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "heartbeat_run_events_company_run_runtime_activity_idx" ON "heartbeat_run_events" USING btree ("company_id","run_id","seq") WHERE "heartbeat_run_events"."event_type" = 'runtime.activity.recorded';

@@ -1,4 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
+import type { AskUserQuestionsInteraction } from "../../packages/shared/src/types/issue.js";
+import { askUserQuestionsPayloadSchema } from "../../packages/shared/src/validators/issue.js";
+import { presentReviewQuestion } from "../../server/src/services/question-interaction-answers.js";
 import type { ContinuationCheckpoint } from "./continuation-scoring.js";
 import { isSingleClaudeQuestion } from "./runtime-question-readiness.js";
 import { includesSubmittedReference } from "./submitted-reference.js";
@@ -11,15 +14,24 @@ const questions = (c?: ContinuationCheckpoint): Row[] =>
 export const resumeQuestionFields = (i?: Row): Row[] =>
   Array.isArray(i?.payload?.questionSet?.questions) ? i.payload.questionSet.questions : [];
 
+function matchesQuestionCreation(original: Row | undefined, observed: Row) {
+  if (original?.kind !== "ask_user_questions" || original.status !== "pending"
+    || typeof original.idempotencyKey !== "string") return false;
+  if (sameQuestion(original, observed)) return true;
+
+  return askUserQuestionsPayloadSchema.safeParse(original.payload).success
+    && sameQuestion(presentReviewQuestion(original as AskUserQuestionsInteraction), observed);
+}
+
 function nativeApiQuestionReceipt(run: Row | undefined, question: Row) {
   const hash = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
   return Object.entries(run?.resultJson?.apiToolReceipts ?? {}).find(([key, value]) => {
     const receipt = value as Row, original = receipt?.result?.data;
     return hash(key) && hash(receipt?.digest) && receipt?.state === "completed"
       && receipt.operationId === "POST /api/issues/{id}/interactions" && receipt.result?.operationId === receipt.operationId
-      && receipt.result.ok === true && receipt.result.status === 201 && original?.status === "pending"
-      && original.kind === "ask_user_questions" && original.createdByUserId === null && question.createdByUserId === null
-      && sameQuestion(original, question);
+      && receipt.result.ok === true && receipt.result.status === 201
+      && original?.createdByUserId === null && question.createdByUserId === null
+      && matchesQuestionCreation(original, question);
   });
 }
 
@@ -52,9 +64,7 @@ export function questionPath(checkpoint: ContinuationCheckpoint | undefined, i?:
   if (run.status !== "succeeded" || i.continuationPolicy !== "wake_assignee") return null;
   if (
     receipt?.operationId === "request_human_input" && receipt.result?.disposition === "applied" &&
-    created?.id === i.id && created?.sourceRunId === run.id && created?.issueId === i.issueId &&
-    created?.companyId === i.companyId && created?.kind === "ask_user_questions" &&
-    isDeepStrictEqual(created?.payload?.questionSet, i.payload?.questionSet)) return "semantic";
+    matchesQuestionCreation(created, i)) return "semantic";
   return nativeApiQuestionReceipt(run, i) ? "api" : null;
 }
 

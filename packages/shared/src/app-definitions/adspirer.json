@@ -1,0 +1,94 @@
+{
+  "schemaVersion": 1,
+  "slug": "adspirer",
+  "name": "Adspirer",
+  "description": "Analyze paid media performance, research keywords, audit wasted spend, and manage Google, Meta, LinkedIn, TikTok, and Amazon ad campaigns through Adspirer's official hosted MCP server.",
+  "categories": [
+    "analytics",
+    "commerce"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/adspirer.svg"
+  },
+  "urlPatterns": [
+    "https://mcp.adspirer.com/mcp",
+    "https://mcp.adspirer.com/*",
+    "https://adspirer.com/*"
+  ],
+  "docsUrl": "https://adspirer.com",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "adspirer-default-v1",
+    "version": 1,
+    "text": "When using Adspirer, call get_connections_status first to verify which ad accounts are linked and which account is primary before querying metrics or proposing changes. Always inspect current campaign performance and wasted spend before recommending budget or keyword updates, create new campaigns in a paused state when supported, and get explicit user confirmation before modifying live budgets, bids, or campaign status."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-19",
+    "sourceUrl": "https://mcp.adspirer.com/.well-known/oauth-protected-resource/mcp",
+    "read": [
+      "analyze_search_terms",
+      "analyze_wasted_spend",
+      "get_campaign_performance",
+      "get_connections_status",
+      "get_linkedin_campaign_performance",
+      "get_meta_campaign_performance",
+      "get_usage_status",
+      "research_keywords",
+      "suggest_ad_content"
+    ],
+    "write": [
+      "add_negative_keywords",
+      "create_monitor",
+      "create_search_campaign",
+      "optimize_budget_allocation",
+      "switch_primary_account",
+      "update_campaign"
+    ],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Adspirer",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Use browser sign-in for Adspirer's official hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://mcp.adspirer.com/mcp",
+        "discoveryUrl": "https://mcp.adspirer.com/.well-known/oauth-protected-resource/mcp",
+        "scopesHint": [
+          "openid",
+          "profile",
+          "email",
+          "mcp.full",
+          "campaigns:read",
+          "campaigns:write",
+          "performance:read",
+          "accounts:read"
+        ]
+      },
+      "guidanceMd": "Sign in to Adspirer and approve access. Paperclip registers its own OAuth client automatically, so you do not need to create an OAuth app. Connect your ad accounts inside Adspirer to query performance and manage campaigns.",
+      "warnings": [
+        "An Adspirer account (Free Forever or paid) with linked ad platforms is required. Write actions can create or modify campaigns, keywords, and budgets on connected ad accounts."
+      ],
+      "consoleLinks": {
+        "docs": "https://adspirer.com"
+      },
+      "riskTier": "S3",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Inspect connected ad accounts, analyze campaign performance and wasted spend, research keywords, and create or update paid media campaigns."
+      }
+    }
+  ]
+}

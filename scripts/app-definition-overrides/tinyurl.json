@@ -1,0 +1,89 @@
+{
+  "schemaVersion": 1,
+  "slug": "tinyurl",
+  "name": "TinyURL",
+  "description": "List, inspect, create, update, redirect, and archive branded short links in TinyURL.",
+  "categories": [
+    "content",
+    "analytics"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/tinyurl.png"
+  },
+  "urlPatterns": [
+    "https://api.tinyurl.com/*",
+    "https://tinyurl.com/*"
+  ],
+  "docsUrl": "https://tinyurl.com/app/dev",
+  "redirectConstraints": "https-or-loopback-http",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://tinyurl.com/app/dev",
+    "read": [
+      "tinyurl_count_links",
+      "tinyurl_list_links",
+      "tinyurl_get_link"
+    ],
+    "write": [
+      "tinyurl_create_link",
+      "tinyurl_update_link",
+      "tinyurl_change_destination",
+      "tinyurl_archive_link"
+    ],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "tinyurl-default-v1",
+    "version": 1,
+    "text": "When using TinyURL, check existing links before creating a custom alias to avoid collisions, and confirm before changing an existing short link's destination URL or archiving a live link. Never blindly retry a timed-out write — inspect existing links first to confirm whether the previous request already succeeded."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Use a TinyURL API token",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect to TinyURL's REST API with a personal TinyURL API token from Account → API.",
+      "defaults": {
+        "serverUrl": "https://api.tinyurl.com"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "TinyURL API token",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your TinyURL API token",
+          "secret": true,
+          "helperMd": "Create an API token in TinyURL under Account → API (https://tinyurl.com/app/settings/api). Paperclip sends it as a Bearer token to https://api.tinyurl.com."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Create an API token in TinyURL under Account → API (https://tinyurl.com/app/settings/api), then paste it here. Paperclip stores it in the vault and sends it to https://api.tinyurl.com.",
+      "warnings": [
+        "Your TinyURL API token can read, create, update, redirect, and archive short links according to the permissions granted on the token.",
+        "Discovered read and write actions start Allowed; switch any action to Ask first or Off on the Permissions screen, and newly added tools are quarantined until reviewed."
+      ],
+      "consoleLinks": {
+        "keys": "https://tinyurl.com/app/settings/api",
+        "docs": "https://tinyurl.com/app/dev"
+      },
+      "riskTier": "S3",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read, create, update, and archive short links",
+        "description": "Count, list, inspect, create, update, redirect, and archive TinyURL short links."
+      }
+    }
+  ]
+}

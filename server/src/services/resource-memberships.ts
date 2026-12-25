@@ -108,7 +108,7 @@ function latestDate(...dates: Array<Date | null | undefined>): Date | null {
 
 function assertBoardSelfMembershipAccess(actor: BoardActor, companyId: string, userId: string) {
   if (actor.type !== "board" || !actor.userId) {
-    throw forbidden("Board user access required");
+    throw forbidden("User access required");
   }
   if (actor.userId !== userId) {
     throw forbidden("Users may only update their own resource memberships");

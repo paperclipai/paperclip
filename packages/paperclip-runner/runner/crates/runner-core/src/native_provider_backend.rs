@@ -19,6 +19,68 @@ use crate::managed_provider_backend::{
 };
 use crate::provider_backend::{CodexCommandExecutor, CODEX_PROVIDER_STATE_FILE};
 
+fn check_initial_catalog(command: &Command) -> Result<(), DurableRunnerError> {
+    if command.command_type != "run.prepare" || command.controller_seq != 1 {
+        return Ok(());
+    }
+    let limit = match command
+        .payload
+        .pointer("/provider/kind")
+        .and_then(Value::as_str)
+    {
+        Some("aws_agentcore") => crate::aws_agentcore_provider::MAX_AGENTCORE_TOOLS,
+        Some("azure_foundry") => crate::azure_foundry_provider::MAX_AZURE_FOUNDRY_TOOLS,
+        Some("claude_managed") => crate::claude_managed_provider::MAX_REMOTE_TOOLS,
+        Some("codex" | "acpx" | "cursor_cloud" | "opencode") => {
+            crate::provider_bridge::MAX_AUTHORIZED_TOOLS
+        }
+        _ => return Ok(()),
+    };
+    let Some(value) = command.payload.get("authorizedTools") else {
+        return Ok(());
+    };
+    if !value
+        .get("operations")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| tools.len() > limit)
+    {
+        return Ok(());
+    }
+    use crate::provider_bridge::{
+        authorized_tool_catalog_digest, AuthorizedToolSet, TOOL_SET_SCHEMA,
+    };
+    let Ok(tools) = serde_json::from_value::<AuthorizedToolSet>(value.clone()) else {
+        return Ok(());
+    };
+    if command
+        .payload
+        .pointer("/provider/kind")
+        .and_then(Value::as_str)
+        == Some("acpx")
+        && tools
+            .operations
+            .iter()
+            .filter(|tool| {
+                !crate::acpx_provider_backend::is_reserved_terminal_operation_id(&tool.operation_id)
+            })
+            .count()
+            <= limit
+    {
+        return Ok(());
+    }
+    if tools.schema == TOOL_SET_SCHEMA
+        && tools.schema_version == 1
+        && authorized_tool_catalog_digest(&tools.operations)
+            .is_ok_and(|digest| digest == tools.catalog_digest)
+    {
+        return Err(
+            DurableRunnerError::invalid("authorized tool set exceeds the operation limit")
+                .with_classification("initial_tool_catalog_capacity"),
+        );
+    }
+    Ok(())
+}
+
 enum SelectedExecutor {
     LocalFacade(CodexCommandExecutor),
     Acpx(AcpxCommandExecutor),
@@ -333,7 +395,7 @@ impl NativeProviderCommandExecutor {
                 &self.state_dir,
                 &self.config,
             )),
-            "claude_managed" | "aws_agentcore" => SelectedExecutor::Managed(
+            "claude_managed" | "aws_agentcore" | "azure_foundry" => SelectedExecutor::Managed(
                 ManagedProviderCommandExecutor::with_runner_config(&self.state_dir, &self.config),
             ),
             _ => {
@@ -466,6 +528,7 @@ impl CommandExecutor for NativeProviderCommandExecutor {
         if self.selected.is_none()
             && matches!(command.command_type.as_str(), "run.prepare" | "run.attach")
         {
+            check_initial_catalog(command)?;
             self.select_from_payload(&command.payload)?;
         }
         if matches!(
@@ -643,6 +706,81 @@ mod tests {
             max_runtime: Duration::from_secs(60),
             turn_scoped: false,
             controller_silence: crate::durable::DEFAULT_CONTROLLER_SILENCE,
+        }
+    }
+
+    #[test]
+    fn initial_catalog_rejection_precedes_provider_selection() {
+        use crate::provider_bridge::{
+            authorized_tool_catalog_digest, AuthorizedTool, AuthorizedToolSet, TOOL_SET_SCHEMA,
+        };
+        for (provider, limit) in [
+            ("aws_agentcore", 64),
+            ("claude_managed", 128),
+            ("codex", 256),
+            ("acpx", 256),
+        ] {
+            let directory =
+                std::env::temp_dir().join(format!("catalog-admission-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&directory).unwrap();
+            let mut configuration = config(
+                &directory,
+                AcpxLaunchProfile {
+                    candidate_admission: None,
+                    authority_digest: format!("sha256:{}", "a".repeat(64)),
+                    command: PathBuf::from("/fixture/node"),
+                    args: vec![],
+                    artifacts: vec![],
+                },
+            );
+            configuration.acpx_launch_profile = None;
+            let mut runner =
+                NativeProviderCommandExecutor::with_runner_config(&directory, &configuration);
+            let catalog = |count| {
+                let operations = (0..count)
+                    .map(|index| AuthorizedTool {
+                        operation_id: format!("operation_{index}"),
+                        version: 1,
+                        description: "Check".into(),
+                        input_schema: json!({}),
+                        response_schema: json!({}),
+                    })
+                    .collect::<Vec<_>>();
+                AuthorizedToolSet {
+                    schema: TOOL_SET_SCHEMA.into(),
+                    schema_version: 1,
+                    catalog_digest: authorized_tool_catalog_digest(&operations).unwrap(),
+                    operations,
+                }
+            };
+            let mut command = Command {
+                schema: "paperclip.prp.command.v1".to_owned(),
+                command_id: "first".to_owned(),
+                controller_seq: 1,
+                command_type: "run.prepare".to_owned(),
+                issued_at: "2020-01-01T00:00:00.000Z".to_owned(),
+                deadline_at: None,
+                precondition: None,
+                payload: json!({"provider":{"kind":provider},"authorizedTools":catalog(limit)}),
+            };
+            check_initial_catalog(&command).unwrap();
+            command.payload["authorizedTools"] = json!(catalog(limit + 1));
+            let error = runner.execute(&command).err().unwrap();
+            assert_eq!(
+                error.classification(),
+                Some("initial_tool_catalog_capacity"),
+                "{error}"
+            );
+            assert!(runner.selected.is_none());
+            command.controller_seq = 2;
+            check_initial_catalog(&command).unwrap();
+            command.controller_seq = 1;
+            command.command_type = "run.attach".to_owned();
+            check_initial_catalog(&command).unwrap();
+            command.command_type = "run.prepare".to_owned();
+            std::fs::remove_dir_all(directory).unwrap();
+            command.payload["authorizedTools"]["catalogDigest"] = json!("corrupted");
+            check_initial_catalog(&command).unwrap();
         }
     }
 

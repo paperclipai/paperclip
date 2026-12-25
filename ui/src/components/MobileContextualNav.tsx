@@ -86,7 +86,7 @@ export function MobileContextualNav({
                     <Badge
                       variant={item.badgeTone === "danger" ? "destructive" : "secondary"}
                       aria-label={item.badgeLabel ? `${item.badge} ${item.badgeLabel}` : undefined}
-                      className="px-1.5 py-0 text-(length:--text-nano) leading-tight tabular-nums"
+                      className={cn("px-1.5 py-0 text-(length:--text-nano) leading-tight tabular-nums", item.badgeTone !== "danger" && "count-unread")}
                     >
                       {item.badge > 99 ? "99+" : item.badge}
                     </Badge>

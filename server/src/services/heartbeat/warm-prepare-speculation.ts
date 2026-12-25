@@ -1,0 +1,448 @@
+import type { Db } from "@paperclipai/db";
+import type { agents, heartbeatRuns, projects } from "@paperclipai/db";
+import {
+  agentHarnessType,
+  isAgentUsingCloudTrialInference,
+  type AiConnectionBinding,
+} from "@paperclipai/shared";
+import { parseObject } from "../../adapters/utils.js";
+import { logger } from "../../middleware/logger.js";
+import { deriveCommentId, extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
+import {
+  agentObservabilityService,
+  unavailableAgentObservability,
+  type ResolvedAgentObservability,
+} from "../agent-observability.js";
+import { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
+import { supportsPaperclipRunnerPreconfiguredHome } from "../native-runtime/provider-profile.js";
+import type { PluginWorkerManager } from "../plugin-worker-manager.js";
+import type { selectHeartbeatEnvironment } from "./environment-selection.js";
+import { createHeartbeatPreparationTiming } from "./preparation-timing.js";
+import type { HeartbeatWorkspacePreparationInput } from "./workspace-preparation.js";
+import {
+  computeWarmTurnPrepareInputDigest,
+  computeWarmTurnWorkspacePolicyScope,
+  defaultWarmTurnPrepareCache,
+  getWarmTurnPrepareCacheIneligibilityReason,
+  type WarmTurnAgentSnapshotKey,
+  type WarmTurnEarlyFingerprintPrefetch,
+  type WarmTurnPrepareCache,
+  type WarmTurnPrepareCacheKey,
+  type WarmTurnPrepareCacheLookupResult,
+} from "./warm-turn-prepare-cache.js";
+
+type ManagedAiRuntime = Awaited<ReturnType<typeof prepareManagedAiRuntime>>;
+type EnvironmentSelection = Awaited<ReturnType<typeof selectHeartbeatEnvironment>>;
+
+export interface WarmPrepareSpeculation {
+  readonly inputDigest: string;
+  readonly lookupStartedAtMs: number;
+  readonly consume: () => Promise<{
+    lookup: WarmTurnPrepareCacheLookupResult;
+    lookupStartedAtMs: number;
+    lookupEndedAtMs: number;
+    aiRuntimePromise: Promise<ManagedAiRuntime> | null;
+    observabilityPromise: Promise<ResolvedAgentObservability | null> | null;
+  }>;
+  readonly transferAiRuntimeOwnership: () => void;
+  readonly dispose: () => Promise<void>;
+}
+
+export function startWarmPrepareSpeculation(params: {
+  db: Db;
+  warmCache: WarmTurnPrepareCache;
+  key: WarmTurnPrepareCacheKey;
+  agentKey?: WarmTurnAgentSnapshotKey;
+  inputDigest: string;
+  wakeCommentIds: readonly string[];
+  selectedEnvironmentId: string | null;
+  storedSkillVersions: Record<string, string | null> | null;
+  savedShadowedSkills: ReadonlyArray<{ key: string; shadowedBy: string }>;
+  runId: string;
+  companyId: string;
+  agentId: string;
+  issueId: string;
+  responsibleUserId: string | null;
+  adapterType: string;
+  aiBinding: AiConnectionBinding | undefined;
+  pluginWorkerManager: PluginWorkerManager | undefined;
+  unsupportedObservability: "unsupported_harness" | "unsupported_home_mode" | undefined;
+  time: <T>(phase: "configuration_ai_runtime", work: () => Promise<T>) => Promise<T>;
+  prepareAiRuntime?: typeof prepareManagedAiRuntime;
+  resolveObservability?: () => Promise<ResolvedAgentObservability | null>;
+  requirePeekHit?: boolean;
+  earlyFingerprintPrefetch?: WarmTurnEarlyFingerprintPrefetch | null;
+}): WarmPrepareSpeculation | null {
+  const peeked = params.warmCache.peekCandidate(params.key, params.inputDigest, {
+    storedSkillVersions: params.storedSkillVersions,
+    savedShadowedSkills: params.savedShadowedSkills,
+    agentKey: params.agentKey,
+  });
+  if (params.requirePeekHit && !peeked) {
+    return null;
+  }
+
+  const lookupStartedAtMs = Date.now();
+  let lookupEndedAtMs = lookupStartedAtMs;
+  const lookupPromise = params.warmCache
+    .getValidatedDetailed(params.db, params.key, params.inputDigest, {
+      wakeCommentIds: params.wakeCommentIds,
+      selectedEnvironmentId: params.selectedEnvironmentId,
+      storedSkillVersions: params.storedSkillVersions,
+      savedShadowedSkills: params.savedShadowedSkills,
+      agentKey: params.agentKey,
+      earlyFingerprintPrefetch: params.earlyFingerprintPrefetch,
+    })
+    .finally(() => {
+      lookupEndedAtMs = Date.now();
+    });
+
+  const prepareAi = params.prepareAiRuntime ?? prepareManagedAiRuntime;
+  let aiRuntimeSettledPromise: Promise<PromiseSettledResult<ManagedAiRuntime>> | null = null;
+  let aiRuntimePromise: Promise<ManagedAiRuntime> | null = null;
+  if (peeked && params.aiBinding) {
+    const aiBinding = params.aiBinding;
+    const rawAiPromise = params.time("configuration_ai_runtime", () =>
+      prepareAi(params.db, {
+        companyId: params.companyId,
+        agentId: params.agentId,
+        responsibleUserId: params.responsibleUserId,
+        adapterType: params.adapterType,
+        binding: aiBinding,
+        pluginWorkerManager: params.pluginWorkerManager,
+        config: { ...peeked.resolvedConfig },
+      }),
+    );
+    aiRuntimeSettledPromise = rawAiPromise.then(
+      (value) => ({ status: "fulfilled" as const, value }),
+      (reason) => ({ status: "rejected" as const, reason }),
+    );
+    aiRuntimePromise = aiRuntimeSettledPromise.then((settled) => {
+      if (settled.status === "fulfilled") return settled.value;
+      throw settled.reason;
+    });
+    aiRuntimePromise.catch(() => {});
+  }
+
+  let observabilityPromise: Promise<ResolvedAgentObservability | null> | null = null;
+  if (peeked && peeked.observabilityCache.mode === "enabled") {
+    const rawObsPromise = params.resolveObservability
+      ? params.resolveObservability()
+      : agentObservabilityService(params.db)
+          .resolve(params.companyId, {
+            runId: params.runId,
+            agentId: params.agentId,
+            responsibleUserId: params.responsibleUserId,
+            issueId: params.issueId,
+            unavailableReason: params.unsupportedObservability,
+          })
+          .catch(() => unavailableAgentObservability(params.companyId, "configuration_invalid"));
+    observabilityPromise = rawObsPromise;
+    observabilityPromise.catch(() => {});
+  }
+
+  let disposed = false;
+  let ownershipTransferred = false;
+  const transferAiRuntimeOwnership = () => {
+    ownershipTransferred = true;
+  };
+  const dispose = async () => {
+    if (disposed) return;
+    disposed = true;
+    await lookupPromise.catch(() => {});
+    if (aiRuntimeSettledPromise && !ownershipTransferred) {
+      const settled = await aiRuntimeSettledPromise;
+      if (settled.status === "fulfilled" && !ownershipTransferred) {
+        await settled.value.cleanup().catch(() => {
+          logger.warn({ runId: params.runId }, "Speculative warm AI runtime cleanup failed");
+        });
+      }
+    }
+    if (observabilityPromise) {
+      await observabilityPromise.catch(() => {});
+    }
+  };
+
+  return {
+    inputDigest: params.inputDigest,
+    lookupStartedAtMs,
+    transferAiRuntimeOwnership,
+    dispose,
+    consume: async () => {
+      let lookup: WarmTurnPrepareCacheLookupResult;
+      try {
+        lookup = await lookupPromise;
+      } catch (error) {
+        await dispose();
+        throw error;
+      }
+      if (lookup.hit) {
+        if (peeked && lookup.entryVersion !== peeked.entryVersion) {
+          await dispose();
+          return {
+            lookup,
+            lookupStartedAtMs,
+            lookupEndedAtMs,
+            aiRuntimePromise: null,
+            observabilityPromise: null,
+          };
+        }
+        return {
+          lookup,
+          lookupStartedAtMs,
+          lookupEndedAtMs,
+          aiRuntimePromise,
+          observabilityPromise,
+        };
+      }
+      await dispose();
+      return {
+        lookup,
+        lookupStartedAtMs,
+        lookupEndedAtMs,
+        aiRuntimePromise: null,
+        observabilityPromise: null,
+      };
+    },
+  };
+}
+
+export function resolveWarmPrepareInputState(input: {
+  run: typeof heartbeatRuns.$inferSelect;
+  agent: typeof agents.$inferSelect;
+  issueId: string | null;
+  context: Record<string, unknown>;
+  responsibleUserId: string | null;
+  acceptedPlanContinuationWake: boolean;
+  taskProjectContext: Pick<typeof projects.$inferSelect, "id" | "env"> | null;
+  routineEnvContext: { routineId: string | null; env: unknown };
+  pinnedSkillTest?: { key: string; versionId: string } | null;
+  adoptingLiveRunner?: boolean;
+  sourceWorkspaceConfig: Record<string, unknown>;
+  aiBinding: AiConnectionBinding | undefined;
+  isCloudTrial: boolean;
+  policy: Pick<
+    HeartbeatWorkspacePreparationInput["policy"],
+    "trustPreset" | "useIsolatedTaskDirectory" | "requestedExecutionWorkspaceMode"
+  > & { explicitTaskDirectory: boolean };
+  environment: Pick<
+    EnvironmentSelection,
+    "selectedEnvironmentId" | "selectedEnvironmentForConfig" | "persistedNativeExecutionInput"
+  >;
+}) {
+  const { run, agent, issueId, context, responsibleUserId } = input;
+  const { selectedEnvironmentId, selectedEnvironmentForConfig, persistedNativeExecutionInput } = input.environment;
+  const storedVersions = parseObject(run.contextSnapshot?.skillVersions);
+  const hasStoredVersions = Object.prototype.hasOwnProperty.call(run.contextSnapshot ?? {}, "skillVersions");
+  const storedVersionsInvalid =
+    hasStoredVersions &&
+    (!run.contextSnapshot?.skillVersions ||
+      typeof run.contextSnapshot.skillVersions !== "object" ||
+      Array.isArray(run.contextSnapshot.skillVersions) ||
+      Object.values(storedVersions).some(
+        (value) => typeof value !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value),
+      ));
+  const normalizedStoredSkillVersions: Record<string, string | null> | null =
+    hasStoredVersions && !storedVersionsInvalid
+      ? Object.fromEntries(
+          Object.entries(storedVersions).filter((entry): entry is [string, string | null] => entry[1] === null || typeof entry[1] === "string"),
+        )
+      : null;
+  const savedShadowedSkills = Array.isArray(run.contextSnapshot?.shadowedSkills)
+    ? run.contextSnapshot.shadowedSkills.flatMap((value) => {
+        const saved = parseObject(value);
+        return typeof saved.key === "string" && typeof saved.shadowedBy === "string" && Object.hasOwn(storedVersions, saved.shadowedBy)
+          ? [{ key: saved.key, shadowedBy: saved.shadowedBy }]
+          : [];
+      })
+    : [];
+  const warmIneligibilityReason = getWarmTurnPrepareCacheIneligibilityReason({
+    issueId,
+    context,
+    hasStoredSkillVersions: hasStoredVersions,
+    storedSkillVersionsInvalid: storedVersionsInvalid,
+    agentStatus: agent.status,
+    trustPresetKind: input.policy.trustPreset.kind,
+    pinnedSkillTest: input.pinnedSkillTest ?? null,
+    persistedNativeExecutionInput,
+    adoptingLiveRunner: input.adoptingLiveRunner,
+    acceptedPlanContinuationWake: input.acceptedPlanContinuationWake,
+    routineId: input.routineEnvContext.routineId,
+    usesCloudTrialInference: input.isCloudTrial,
+  });
+  const warmEligible = warmIneligibilityReason === null;
+  const derivedWakeCommentId = deriveCommentId(context);
+  const wakeCommentIds = [
+    ...new Set([...extractWakeCommentIds(context), ...(derivedWakeCommentId ? [derivedWakeCommentId] : [])]),
+  ];
+  const warmInputDigest = warmEligible
+    ? computeWarmTurnPrepareInputDigest({
+        responsibleUserId,
+        selectedEnvironmentId,
+        selectedEnvironmentForConfig,
+        aiBinding: input.aiBinding,
+        sourceWorkspaceConfig: input.sourceWorkspaceConfig,
+        trustPreset: input.policy.trustPreset,
+        useIsolatedTaskDirectory: input.policy.useIsolatedTaskDirectory,
+        explicitTaskDirectory: input.policy.explicitTaskDirectory,
+        requestedExecutionWorkspaceMode: input.policy.requestedExecutionWorkspaceMode,
+        projectEnv: input.taskProjectContext?.env ?? null,
+        routineId: input.routineEnvContext.routineId,
+        routineEnv: input.routineEnvContext.env,
+      })
+    : "";
+  const agentSnapshotKey: WarmTurnAgentSnapshotKey | null = warmEligible
+    ? {
+        companyId: agent.companyId,
+        agentId: agent.id,
+        actingUserId: responsibleUserId,
+        adapterType: agent.adapterType,
+        workspacePolicyScope: computeWarmTurnWorkspacePolicyScope({
+          projectId: input.taskProjectContext?.id ?? null,
+          selectedEnvironmentId,
+          trustPreset: input.policy.trustPreset,
+          requestedExecutionWorkspaceMode: input.policy.requestedExecutionWorkspaceMode,
+          useIsolatedTaskDirectory: input.policy.useIsolatedTaskDirectory,
+          explicitTaskDirectory: input.policy.explicitTaskDirectory,
+          routineId: input.routineEnvContext.routineId,
+        }),
+      }
+    : null;
+  return {
+    storedVersions,
+    hasStoredVersions,
+    storedVersionsInvalid,
+    normalizedStoredSkillVersions,
+    savedShadowedSkills,
+    warmIneligibilityReason,
+    warmEligible,
+    wakeCommentIds,
+    warmInputDigest,
+    agentSnapshotKey,
+  };
+}
+
+export function prefetchHeartbeatWarmExecutionConfiguration(
+  db: Db,
+  input: {
+    run: typeof heartbeatRuns.$inferSelect;
+    agent: typeof agents.$inferSelect;
+    issueId: string | null;
+    context: Record<string, unknown>;
+    responsibleUserId: string | null;
+    acceptedPlanContinuationWake: boolean;
+    taskProjectContext: Pick<typeof projects.$inferSelect, "id" | "env"> | null;
+    routineEnvContext: { routineId: string | null; env: unknown };
+    adoptingLiveRunner?: boolean;
+    sourceWorkspaceConfig: Record<string, unknown>;
+    aiBinding: AiConnectionBinding | undefined;
+    policy: Pick<
+      HeartbeatWorkspacePreparationInput["policy"],
+      "trustPreset" | "useIsolatedTaskDirectory" | "requestedExecutionWorkspaceMode"
+    > & { explicitTaskDirectory: boolean };
+    environment: Pick<
+      EnvironmentSelection,
+      "selectedEnvironmentId" | "selectedEnvironmentForConfig" | "persistedNativeExecutionInput"
+    >;
+    pluginWorkerManager?: PluginWorkerManager;
+    warmPrepareCache?: WarmTurnPrepareCache;
+    earlyFingerprintPrefetch?: WarmTurnEarlyFingerprintPrefetch | null;
+    bindHomeMode: (config: Record<string, unknown>, persistedExecution: unknown) => Record<string, unknown>;
+  },
+): WarmPrepareSpeculation | null {
+  const { run, agent, issueId, context, responsibleUserId } = input;
+  if (!issueId) return null;
+  const warmCache = input.warmPrepareCache ?? defaultWarmTurnPrepareCache;
+  const warmCacheKey: WarmTurnPrepareCacheKey = { companyId: agent.companyId, agentId: agent.id, issueId };
+  if (!warmCache.has(warmCacheKey) && !warmCache.hasAgent(agent.companyId, agent.id)) return null;
+
+  const { selectedEnvironmentId, selectedEnvironmentForConfig, persistedNativeExecutionInput } = input.environment;
+  const useSshHostAuth =
+    selectedEnvironmentForConfig?.driver === "ssh" &&
+    selectedEnvironmentForConfig.config.useHostAuth !== false &&
+    !persistedNativeExecutionInput;
+  let sshRunnerHomeMode: "isolated" | "preconfigured" | undefined;
+  if (agent.adapterType === "paperclip_runner" && selectedEnvironmentForConfig?.driver === "ssh" && !persistedNativeExecutionInput) {
+    sshRunnerHomeMode =
+      useSshHostAuth && supportsPaperclipRunnerPreconfiguredHome(agent.adapterConfig, { companyId: agent.companyId })
+        ? "preconfigured"
+        : "isolated";
+  }
+  const permittedConfig =
+    agent.adapterType === "paperclip_runner" &&
+    input.sourceWorkspaceConfig.homeMode === "preconfigured" &&
+    !persistedNativeExecutionInput &&
+    !supportsPaperclipRunnerPreconfiguredHome(agent.adapterConfig, { companyId: agent.companyId })
+      ? { ...input.sourceWorkspaceConfig, homeMode: "isolated" }
+      : input.sourceWorkspaceConfig;
+  const sourceWorkspaceConfig =
+    agent.adapterType === "paperclip_runner"
+      ? {
+          ...permittedConfig,
+          homeMode: input.bindHomeMode(
+            { ...parseObject(agent.adapterConfig), ...(sshRunnerHomeMode ? { homeMode: sshRunnerHomeMode } : {}) },
+            persistedNativeExecutionInput,
+          ).homeMode,
+        }
+      : permittedConfig;
+  const preconfiguredHome = agent.adapterType === "paperclip_runner" && sourceWorkspaceConfig.homeMode === "preconfigured";
+  const aiBinding = preconfiguredHome || useSshHostAuth ? undefined : input.aiBinding;
+  const isCloudTrial = !aiBinding && isAgentUsingCloudTrialInference(agent.runtimeConfig);
+
+  const warmState = resolveWarmPrepareInputState({
+    run,
+    agent,
+    issueId,
+    context,
+    responsibleUserId,
+    acceptedPlanContinuationWake: input.acceptedPlanContinuationWake,
+    taskProjectContext: input.taskProjectContext,
+    routineEnvContext: input.routineEnvContext,
+    adoptingLiveRunner: input.adoptingLiveRunner,
+    sourceWorkspaceConfig,
+    aiBinding,
+    isCloudTrial,
+    policy: input.policy,
+    environment: input.environment,
+  });
+  if (!warmState.warmEligible) return null;
+
+  const initialHarness = agentHarnessType(agent.adapterType, sourceWorkspaceConfig);
+  const observabilityKind =
+    initialHarness === "codex_local"
+      ? ("codex" as const)
+      : initialHarness === "claude_local"
+        ? ("claude" as const)
+        : initialHarness === "opencode_local" && agent.adapterType === "paperclip_runner"
+          ? ("opencode" as const)
+          : undefined;
+  const unsupportedObservability = !observabilityKind
+    ? ("unsupported_harness" as const)
+    : preconfiguredHome && initialHarness === "codex_local"
+      ? ("unsupported_home_mode" as const)
+      : undefined;
+
+  return startWarmPrepareSpeculation({
+    db,
+    warmCache,
+    key: warmCacheKey,
+    agentKey: warmState.agentSnapshotKey ?? undefined,
+    inputDigest: warmState.warmInputDigest,
+    wakeCommentIds: warmState.wakeCommentIds,
+    selectedEnvironmentId,
+    storedSkillVersions: warmState.normalizedStoredSkillVersions,
+    savedShadowedSkills: warmState.savedShadowedSkills,
+    runId: run.id,
+    companyId: agent.companyId,
+    agentId: agent.id,
+    issueId,
+    responsibleUserId,
+    adapterType: agent.adapterType,
+    aiBinding,
+    pluginWorkerManager: input.pluginWorkerManager,
+    unsupportedObservability,
+    time: createHeartbeatPreparationTiming(run.id),
+    requirePeekHit: true,
+    earlyFingerprintPrefetch: input.earlyFingerprintPrefetch,
+  });
+}

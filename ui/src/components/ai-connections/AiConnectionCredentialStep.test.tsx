@@ -14,10 +14,10 @@ const getExperimentalSettings = vi.fn();
 const getGeneralSettings = vi.fn();
 const getHealth = vi.fn();
 
-vi.mock("@/components/new-agent/AgentProviderConnection", () => ({
-  AgentProviderConnection: (props: Record<string, unknown>) => {
+vi.mock("@/components/provider-auth/ProviderAuthStep", () => ({
+  ProviderAuthStep: (props: Record<string, unknown>) => {
     agentProviderConnectionProps(props);
-    return <div data-testid="agent-provider-connection" />;
+    return <div data-testid="provider-auth-step" />;
   },
 }));
 

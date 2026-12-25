@@ -1,19 +1,33 @@
-import { useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import type { IssueDocument } from "@paperclipai/shared";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { DocumentRevision, ExactDocumentRevision, IssueDocument } from "@paperclipai/shared";
 import { ArrowUpRight, FileQuestion, Loader2 } from "lucide-react";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { ApiError } from "@/api/client";
+import { describeError } from "@/api/errors";
 import { issuesApi } from "@/api/issues";
+import { DocumentDiffModal } from "@/components/DocumentDiffModal";
+import {
+  DocumentHistoricalPreviewBanner,
+  DocumentRevisionPicker,
+  type DocumentRevisionActorMaps,
+} from "@/components/DocumentRevisionControls";
 import { DocumentAnnotationsCountChip, IssueDocumentAnnotations } from "@/components/IssueDocumentAnnotations";
 import { DocumentMarkdownBody } from "@/components/DocumentMarkdownBody";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
-import { queryKeys } from "@/lib/queryKeys";
+import { Button } from "@/components/ui/button";
+import { deriveDocumentRevisionState } from "@/lib/document-revisions";
 import { documentDisplayTitle } from "@/lib/issue-artifacts";
 import { createIssueDetailPath } from "@/lib/issueDetailBreadcrumb";
+import { queryKeys } from "@/lib/queryKeys";
 import { Link, useLocation } from "@/lib/router";
 
 type HeadingNode = { type: string; value?: string; children?: HeadingNode[] };
+
+type RevisionSelection =
+  | { mode: "initial" }
+  | { mode: "latest" }
+  | { mode: "revision"; revisionId: string };
 
 function headingText(node: HeadingNode): string {
   if (node.type === "text" || node.type === "inlineCode") return node.value ?? "";
@@ -28,6 +42,21 @@ function startsWithMatchingHeading(body: string, title: string): boolean {
   );
   const normalize = (value: string) => value.trim().replace(/\s+/g, " ").toLowerCase();
   return first?.type === "heading" && normalize(headingText(first)) === normalize(title);
+}
+
+function projectRevisionAsDocument(
+  current: IssueDocument,
+  revision: Pick<DocumentRevision | ExactDocumentRevision, "id" | "revisionNumber" | "title" | "format" | "body" | "createdAt">,
+): IssueDocument {
+  return {
+    ...current,
+    title: revision.title,
+    body: revision.body,
+    format: revision.format,
+    latestRevisionId: revision.id,
+    latestRevisionNumber: revision.revisionNumber,
+    updatedAt: revision.createdAt,
+  };
 }
 
 export function TaskDocumentSourceLink({ taskRef }: { taskRef: string }) {
@@ -45,44 +74,189 @@ export function TaskDocumentPanel({
   documentKey,
   initialDocument,
   revisionId,
+  revisionNumber,
   documentIssueId,
   currentIssueId = issueId,
+  agentMap,
+  userProfileMap,
 }: {
   companyId?: string;
   issueId: string;
   documentKey: string;
   initialDocument?: IssueDocument;
   revisionId?: string;
+  revisionNumber?: number;
   documentIssueId?: string;
   currentIssueId?: string;
+  agentMap?: DocumentRevisionActorMaps["agentMap"];
+  userProfileMap?: DocumentRevisionActorMaps["userProfileMap"];
 }) {
   const location = useLocation();
+  const queryClient = useQueryClient();
   const [annotationPanelOpen, setAnnotationPanelOpen] = useState(false);
-  const query = useQuery<IssueDocument | null>({
-    queryKey: [...queryKeys.issues.documents(issueId), documentKey, ...(revisionId ? ["revision", revisionId] : []), ...(documentIssueId && companyId ? ["company", companyId] : [])],
+  const [revisionMenuOpen, setRevisionMenuOpen] = useState(false);
+  const [diffModalOpen, setDiffModalOpen] = useState(false);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+  const [selection, setSelection] = useState<RevisionSelection>({ mode: "initial" });
+  const activeTargetRef = useRef({ issueId, documentKey });
+  activeTargetRef.current = { issueId, documentKey };
+
+  useEffect(() => {
+    setSelection({ mode: "initial" });
+    setRestoreError(null);
+  }, [issueId, documentKey, revisionId, revisionNumber]);
+
+  const currentDocQuery = useQuery<IssueDocument | null>({
+    queryKey: [
+      ...queryKeys.issues.documents(issueId),
+      documentKey,
+      ...(documentIssueId && companyId ? ["company", companyId] : []),
+    ],
     queryFn: async () => {
       try {
         const current = await issuesApi.getDocument(issueId, documentKey);
         if (companyId && current.companyId !== companyId) return null;
-        if (!revisionId) return current;
-        const revision = await issuesApi.getDocumentRevision(issueId, documentKey, revisionId);
-        return { ...current, title: revision.title, body: revision.body, format: revision.format,
-          latestRevisionId: revision.id, latestRevisionNumber: revision.revisionNumber, updatedAt: revision.createdAt };
+        return current;
       } catch (error) {
         if (error instanceof ApiError && error.status === 404) return null;
         throw error;
       }
     },
-    initialData: revisionId ? undefined : initialDocument,
+    initialData: initialDocument,
   });
 
-  const view = useQueryView(query);
-  const document = query.data;
-  const title = document ? documentDisplayTitle(document) : "";
-  const body = document?.body ?? "";
+  const needsPinnedRevision = selection.mode === "initial" && Boolean(revisionId);
+  const pinnedRevisionQuery = useQuery<ExactDocumentRevision | null>({
+    queryKey: [
+      ...queryKeys.issues.documents(issueId),
+      documentKey,
+      "revision",
+      revisionId ?? "",
+      ...(documentIssueId && companyId ? ["company", companyId] : []),
+    ],
+    queryFn: async () => {
+      if (!revisionId) return null;
+      try {
+        return await issuesApi.getDocumentRevision(issueId, documentKey, revisionId);
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 404) return null;
+        throw error;
+      }
+    },
+    enabled: needsPinnedRevision && Boolean(currentDocQuery.data),
+  });
+
+  const needsRevisionList =
+    revisionMenuOpen ||
+    (selection.mode === "initial" && revisionNumber != null && !revisionId) ||
+    selection.mode === "revision";
+
+  const revisionsQuery = useQuery<DocumentRevision[]>({
+    queryKey: queryKeys.issues.documentRevisions(issueId, documentKey),
+    queryFn: () => issuesApi.listDocumentRevisions(issueId, documentKey),
+    enabled: needsRevisionList && Boolean(currentDocQuery.data),
+  });
+
+  const restoreMutation = useMutation({
+    mutationFn: (vars: {
+      targetIssueId: string;
+      targetDocumentKey: string;
+      targetCompanyId?: string;
+      targetDocumentIssueId?: string;
+      targetRevisionId: string;
+    }) =>
+      issuesApi.restoreDocumentRevision(vars.targetIssueId, vars.targetDocumentKey, vars.targetRevisionId),
+    onSuccess: (restored, vars) => {
+      queryClient.setQueryData<IssueDocument | null>(
+        [
+          ...queryKeys.issues.documents(vars.targetIssueId),
+          vars.targetDocumentKey,
+          ...(vars.targetDocumentIssueId && vars.targetCompanyId ? ["company", vars.targetCompanyId] : []),
+        ],
+        restored,
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.issues.documents(vars.targetIssueId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(vars.targetIssueId) });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.issues.documentRevisions(vars.targetIssueId, vars.targetDocumentKey),
+      });
+      if (
+        activeTargetRef.current.issueId === vars.targetIssueId &&
+        activeTargetRef.current.documentKey === vars.targetDocumentKey
+      ) {
+        setRestoreError(null);
+        setSelection({ mode: "latest" });
+      }
+    },
+    onError: (error, vars) => {
+      if (
+        activeTargetRef.current.issueId === vars.targetIssueId &&
+        activeTargetRef.current.documentKey === vars.targetDocumentKey
+      ) {
+        setRestoreError(describeError(error, { action: "restore the revision" }).body);
+      }
+    },
+  });
+
+  const currentView = useQueryView(currentDocQuery);
+  const pinnedView = useQueryView(pinnedRevisionQuery);
+  const revisionsView = useQueryView(revisionsQuery);
+  const currentDoc = currentDocQuery.data ?? null;
+
+  const revisionState = useMemo(
+    () => (currentDoc ? deriveDocumentRevisionState(currentDoc, revisionsQuery.data ?? []) : null),
+    [currentDoc, revisionsQuery.data],
+  );
+
+  const selectedHistoricalRevision = useMemo<Pick<DocumentRevision | ExactDocumentRevision, "id" | "revisionNumber" | "title" | "format" | "body" | "createdAt"> | null>(() => {
+    if (!currentDoc) return null;
+    if (selection.mode === "latest") return null;
+    if (selection.mode === "revision") {
+      const match = revisionState?.revisions.find((r) => r.id === selection.revisionId) ?? null;
+      if (!match || match.id === revisionState?.currentRevision.id) return null;
+      return match;
+    }
+    if (revisionId) {
+      const pinned = pinnedRevisionQuery.data ?? null;
+      if (!pinned) return null;
+      if (pinned.id === currentDoc.latestRevisionId) return null;
+      return pinned;
+    }
+    if (revisionNumber != null) {
+      const match = revisionState?.revisions.find((r) => r.revisionNumber === revisionNumber) ?? null;
+      if (!match || match.id === revisionState?.currentRevision.id) return null;
+      return match;
+    }
+    return null;
+  }, [currentDoc, pinnedRevisionQuery.data, revisionId, revisionNumber, revisionState, selection]);
+
+  const displayedDocument = useMemo(() => {
+    if (!currentDoc) return null;
+    if (selectedHistoricalRevision) {
+      return projectRevisionAsDocument(currentDoc, selectedHistoricalRevision);
+    }
+    if (revisionState?.currentRevision && revisionState.currentRevision.id !== currentDoc.latestRevisionId) {
+      return projectRevisionAsDocument(currentDoc, revisionState.currentRevision);
+    }
+    return currentDoc;
+  }, [currentDoc, revisionState, selectedHistoricalRevision]);
+
+  const isHistoricalPreview = Boolean(selectedHistoricalRevision);
+  const effectiveRevisionId = selectedHistoricalRevision?.id
+    ?? (selection.mode === "initial" && revisionId && pinnedRevisionQuery.data ? pinnedRevisionQuery.data.id : undefined);
+  const title = displayedDocument ? documentDisplayTitle(displayedDocument) : "";
+  const body = displayedDocument?.body ?? "";
   const hasMatchingHeading = useMemo(() => startsWithMatchingHeading(body, title), [body, title]);
 
-  if (query.isLoading || view.kind === "reconnecting") {
+  const waitingForPinned = needsPinnedRevision && Boolean(currentDoc) && (pinnedRevisionQuery.isLoading || pinnedView.kind === "reconnecting");
+  const waitingForNumberedRevision =
+    selection.mode === "initial" &&
+    revisionNumber != null &&
+    !revisionId &&
+    Boolean(currentDoc) &&
+    (revisionsQuery.isLoading || revisionsView.kind === "reconnecting");
+
+  if (currentDocQuery.isLoading || currentView.kind === "reconnecting" || waitingForPinned || waitingForNumberedRevision) {
     return (
       <div className="flex items-center gap-2 py-8 text-sm text-muted-foreground" role="status">
         <Loader2 className="size-4 animate-spin" aria-hidden />
@@ -90,14 +264,28 @@ export function TaskDocumentPanel({
       </div>
     );
   }
-  if (view.kind === "error") {
+  if (currentView.kind === "error") {
     return (
       <div className="py-6">
-        <QueryErrorState error={query.error} action="load the document" onRetry={view.retry} retrying={view.isFetching} />
+        <QueryErrorState error={currentDocQuery.error} action="load the document" onRetry={currentView.retry} retrying={currentView.isFetching} />
       </div>
     );
   }
-  if (!document) {
+  if (needsPinnedRevision && pinnedView.kind === "error") {
+    return (
+      <div className="py-6">
+        <QueryErrorState error={pinnedRevisionQuery.error} action="load the document revision" onRetry={pinnedView.retry} retrying={pinnedView.isFetching} />
+      </div>
+    );
+  }
+  if (selection.mode === "initial" && revisionNumber != null && !revisionId && revisionsView.kind === "error") {
+    return (
+      <div className="py-6">
+        <QueryErrorState error={revisionsQuery.error} action="load document revisions" onRetry={revisionsView.retry} retrying={revisionsView.isFetching} />
+      </div>
+    );
+  }
+  if (!currentDoc || !displayedDocument) {
     return (
       <div className="flex items-start gap-3 py-8 text-sm" role="status">
         <FileQuestion className="mt-0.5 size-5 shrink-0 text-muted-foreground" aria-hidden />
@@ -110,44 +298,149 @@ export function TaskDocumentPanel({
       </div>
     );
   }
+  if (needsPinnedRevision && !pinnedRevisionQuery.data) {
+    return (
+      <div className="flex items-start gap-3 py-8 text-sm" role="status">
+        <FileQuestion className="mt-0.5 size-5 shrink-0 text-muted-foreground" aria-hidden />
+        <div className="space-y-1">
+          <p className="font-medium">Reviewed revision unavailable</p>
+          <p className="text-muted-foreground">
+            The exact reviewed revision could not be found. The current version has not been substituted.
+          </p>
+          <div className="pt-2">
+            <Button type="button" variant="outline" size="sm" onClick={() => setSelection({ mode: "latest" })}>
+              View latest revision
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+  if (
+    selection.mode === "initial" &&
+    revisionNumber != null &&
+    !revisionId &&
+    revisionsQuery.isFetched &&
+    !revisionState?.revisions.some((r) => r.revisionNumber === revisionNumber)
+  ) {
+    return (
+      <div className="flex items-start gap-3 py-8 text-sm" role="status">
+        <FileQuestion className="mt-0.5 size-5 shrink-0 text-muted-foreground" aria-hidden />
+        <div className="space-y-1">
+          <p className="font-medium">{`Revision ${revisionNumber} unavailable`}</p>
+          <p className="text-muted-foreground">
+            That document revision could not be found. The current version has not been substituted.
+          </p>
+          <div className="pt-2">
+            <Button type="button" variant="outline" size="sm" onClick={() => setSelection({ mode: "latest" })}>
+              View latest revision
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const displayedRevisionNumber = displayedDocument.latestRevisionNumber ?? 1;
+  const canRestore = (!documentIssueId || documentIssueId === currentIssueId) && !currentDoc.lockedAt;
 
   return (
     <article className="space-y-4">
       <header className="space-y-1">
         {!hasMatchingHeading ? <h2 className="text-lg font-semibold">{title}</h2> : null}
         <div className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
-          <span>{`Revision ${document.latestRevisionNumber ?? 1}`}</span>
+          <DocumentRevisionPicker
+            currentDocument={currentDoc}
+            revisions={revisionsQuery.data ?? []}
+            loading={revisionsQuery.isFetching}
+            error={revisionsQuery.error}
+            onRetry={() => void revisionsQuery.refetch()}
+            open={revisionMenuOpen}
+            onOpenChange={setRevisionMenuOpen}
+            displayedRevisionNumber={displayedRevisionNumber}
+            selectedRevisionId={selectedHistoricalRevision?.id ?? null}
+            historicalPreview={isHistoricalPreview}
+            onSelectRevision={(revision, isCurrentRevision) => {
+              setRestoreError(null);
+              if (isCurrentRevision) {
+                setSelection({ mode: "latest" });
+              } else {
+                setSelection({ mode: "revision", revisionId: revision.id });
+              }
+            }}
+            onOpenDiff={() => setDiffModalOpen(true)}
+            agentMap={agentMap}
+            userProfileMap={userProfileMap}
+          />
           <span aria-hidden>·</span>
-          <span>{`Updated ${new Date(document.updatedAt).toLocaleString()}`}</span>
-          {!revisionId ? <DocumentAnnotationsCountChip
-            issueId={issueId}
-            docKey={document.key}
-            panelOpen={annotationPanelOpen}
-            onToggle={() => setAnnotationPanelOpen((open) => !open)}
-          /> : <span>· Reviewed version</span>}
+          <span>{`Updated ${new Date(displayedDocument.updatedAt).toLocaleString()}`}</span>
+          {!isHistoricalPreview ? (
+            <DocumentAnnotationsCountChip
+              issueId={issueId}
+              docKey={displayedDocument.key}
+              panelOpen={annotationPanelOpen}
+              onToggle={() => setAnnotationPanelOpen((open) => !open)}
+            />
+          ) : revisionId && selection.mode === "initial" ? (
+            <span>· Earlier revision</span>
+          ) : null}
         </div>
       </header>
-      {document.body.trim() ? (
+      {isHistoricalPreview && selectedHistoricalRevision ? (
+        <DocumentHistoricalPreviewBanner
+          revisionNumber={selectedHistoricalRevision.revisionNumber}
+          onReturnToLatest={() => {
+            setRestoreError(null);
+            setSelection({ mode: "latest" });
+          }}
+          canRestore={canRestore}
+          onRestore={() =>
+            restoreMutation.mutate({
+              targetIssueId: issueId,
+              targetDocumentKey: documentKey,
+              targetCompanyId: companyId,
+              targetDocumentIssueId: documentIssueId,
+              targetRevisionId: selectedHistoricalRevision.id,
+            })
+          }
+          restoring={restoreMutation.isPending}
+          restoreError={restoreError}
+        />
+      ) : null}
+      {displayedDocument.body.trim() ? (
         <IssueDocumentAnnotations
           issueId={issueId}
-          doc={document}
-          bodyMarkdown={document.body}
+          doc={displayedDocument}
+          bodyMarkdown={displayedDocument.body}
           draftDirty={false}
           draftConflicted={false}
-          historicalPreview={!!revisionId}
+          historicalPreview={isHistoricalPreview}
           locationHash={location.hash}
           panelOpen={annotationPanelOpen}
           onPanelOpenChange={setAnnotationPanelOpen}
           panelPlacement="popover"
         >
-          <DocumentMarkdownBody documentKey={document.key} revisionId={revisionId}
-            documentIssueId={documentIssueId} currentIssueId={currentIssueId}>
-            {document.body}
+          <DocumentMarkdownBody
+            documentKey={displayedDocument.key}
+            revisionId={effectiveRevisionId}
+            documentIssueId={documentIssueId}
+            currentIssueId={currentIssueId}
+          >
+            {displayedDocument.body}
           </DocumentMarkdownBody>
         </IssueDocumentAnnotations>
       ) : (
         <p className="text-sm text-muted-foreground">Document is empty.</p>
       )}
+      <DocumentDiffModal
+        issueId={issueId}
+        documentKey={currentDoc.key}
+        latestRevisionNumber={currentDoc.latestRevisionNumber}
+        open={diffModalOpen}
+        onOpenChange={setDiffModalOpen}
+        initialLeftRevisionNumber={isHistoricalPreview ? displayedRevisionNumber : undefined}
+        initialRightRevisionNumber={isHistoricalPreview ? currentDoc.latestRevisionNumber : undefined}
+      />
     </article>
   );
 }

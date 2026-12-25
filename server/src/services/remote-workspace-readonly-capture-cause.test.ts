@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { readWorkspaceFailureCause } from "./native-runtime/native-run-finalizer.js";
 import { readonlyWorkspaceInventoryScript } from "./remote-workspace-readonly-inventory.js";
-import { captureRemoteWorkspaceArchive, remoteWorkspaceFailureCause, type RemoteWorkspaceTarget } from "./remote-workspace-transport.js";
+import { captureReadOnlyWorkspaceArchive, captureRemoteWorkspaceArchive, remoteWorkspaceFailureCause, sandboxProviderFailureLabel, type RemoteWorkspaceTarget } from "./remote-workspace-transport.js";
 import { remoteWorkspaceSaveFailure } from "./remote-workspaces.js";
 
 const exec = promisify(execFile);
@@ -112,5 +112,93 @@ describe("recorded cause of a failed full-disk read-only capture", () => {
   it("does not attach a cause outside the fallback grammar", () => {
     const failure = new Error(DISK_FULL, { cause: new Error("remote_workspace_readonly_capture_failed: stage=inspect reason=x /private/path") });
     expect(remoteWorkspaceFailureCause(failure)).toBe(DISK_FULL);
+  });
+
+  it("labels stopped sandbox container-IP 400 errors as sandbox_not_running", () => {
+    const error = Object.assign(
+      new Error("bad request: failed to resolve container IP after 3 attempts: no IP address found. Is the Sandbox started?"),
+      { status: 400 },
+    );
+    expect(sandboxProviderFailureLabel(error)).toEqual({
+      label: "sandbox_not_running",
+      code: null,
+      status: 400,
+    });
+  });
+
+  it("retries transient stage=verify inspect timeouts without discarding or re-transferring the archive", async () => {
+    await fs.writeFile(path.join(workspace, "saved.txt"), "retained work\n");
+    const runReal: CommandManagedRuntimeRunner["execute"] = async input => {
+      const result = await exec(input.command, input.args ?? [], {
+        cwd: input.cwd ?? workspace, timeout: input.timeoutMs, maxBuffer: 4 * 1024 * 1024, env: { PATH: process.env.PATH, ...input.env },
+      }).then(output => ({ ...output, exitCode: 0 }), (error: { code?: number; stdout?: string; stderr?: string }) =>
+        ({ stdout: error.stdout ?? "", stderr: error.stderr ?? "", exitCode: typeof error.code === "number" ? error.code : 1 }));
+      return { ...result, timedOut: false, signal: null, pid: process.pid, startedAt: new Date().toISOString() };
+    };
+    let inspectCalls = 0;
+    const execute = vi.fn<CommandManagedRuntimeRunner["execute"]>(async input => {
+      inspectCalls += 1;
+      // Call 1: pre-transfer inspect (succeeds)
+      // Call 2: pre-archive verify inspect (transient timeout -> retry succeeds on call 3)
+      // Call 4: post-archive verify inspect (transient ABORT_ERR timeout -> retry succeeds on call 5)
+      if (inspectCalls === 2) {
+        return { stdout: "", stderr: "", exitCode: null, signal: "SIGKILL", timedOut: true, pid: process.pid, startedAt: new Date().toISOString() };
+      }
+      if (inspectCalls === 4) {
+        const timeoutErr = Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError", code: "ABORT_ERR" });
+        throw timeoutErr;
+      }
+      return runReal(input);
+    });
+    const syncOut = vi.fn<NonNullable<CommandManagedRuntimeRunner["syncOut"]>>(async operations => {
+      const file = operations[0]!.files[0]!;
+      await fs.cp(file.sourcePath, file.targetPath, { recursive: true, verbatimSymlinks: true });
+      return { operations: [] };
+    });
+    const remote = { kind: "remote", transport: "sandbox", remoteCwd: workspace, runner: { execute, syncOut, syncIn: syncOut } } as RemoteWorkspaceTarget;
+    const captured = await captureReadOnlyWorkspaceArchive({
+      target: remote,
+      remoteCwd: workspace,
+      operationId: randomUUID(),
+    });
+    try {
+      expect(syncOut).toHaveBeenCalledTimes(1);
+      expect(inspectCalls).toBe(5);
+      expect(captured.byteSize).toBeGreaterThan(0);
+    } finally {
+      await captured.cleanup();
+    }
+  });
+
+  it("fails with stage=verify reason=timed_out once bounded verify retries are exhausted", async () => {
+    await fs.writeFile(path.join(workspace, "saved.txt"), "retained work\n");
+    const runReal: CommandManagedRuntimeRunner["execute"] = async input => {
+      const result = await exec(input.command, input.args ?? [], {
+        cwd: input.cwd ?? workspace, timeout: input.timeoutMs, maxBuffer: 4 * 1024 * 1024, env: { PATH: process.env.PATH, ...input.env },
+      }).then(output => ({ ...output, exitCode: 0 }), (error: { code?: number; stdout?: string; stderr?: string }) =>
+        ({ stdout: error.stdout ?? "", stderr: error.stderr ?? "", exitCode: typeof error.code === "number" ? error.code : 1 }));
+      return { ...result, timedOut: false, signal: null, pid: process.pid, startedAt: new Date().toISOString() };
+    };
+    let inspectCalls = 0;
+    const execute = vi.fn<CommandManagedRuntimeRunner["execute"]>(async input => {
+      inspectCalls += 1;
+      if (inspectCalls >= 2) {
+        return { stdout: "", stderr: "", exitCode: null, signal: "SIGKILL", timedOut: true, pid: process.pid, startedAt: new Date().toISOString() };
+      }
+      return runReal(input);
+    });
+    const syncOut = vi.fn<NonNullable<CommandManagedRuntimeRunner["syncOut"]>>(async operations => {
+      const file = operations[0]!.files[0]!;
+      await fs.cp(file.sourcePath, file.targetPath, { recursive: true, verbatimSymlinks: true });
+      return { operations: [] };
+    });
+    const remote = { kind: "remote", transport: "sandbox", remoteCwd: workspace, runner: { execute, syncOut, syncIn: syncOut } } as RemoteWorkspaceTarget;
+    await expect(captureReadOnlyWorkspaceArchive({
+      target: remote,
+      remoteCwd: workspace,
+      operationId: randomUUID(),
+    })).rejects.toThrow(/remote_workspace_readonly_capture_failed: stage=verify reason=timed_out transport=transport_timeout/);
+    expect(syncOut).toHaveBeenCalledTimes(1);
+    expect(inspectCalls).toBe(4);
   });
 });

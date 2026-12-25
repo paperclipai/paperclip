@@ -125,6 +125,24 @@ describe("executionWorkspacesApi.listSummariesByIds", () => {
     expect(chunks.map((chunk) => chunk.length)).toEqual([100, 100, 5]);
     expect(summaries.map((summary) => summary.id)).toEqual(ids);
   });
+
+  it("forwards RequestOptions signal through listSummariesByIds and listSummaries when provided", async () => {
+    const controller = new AbortController();
+    await executionWorkspacesApi.listSummariesByIds("company-1", ["ws-1"], { signal: controller.signal });
+    expect(mockApi.get).toHaveBeenCalledWith(
+      "/companies/company-1/execution-workspaces?ids=ws-1&summary=true",
+      { signal: controller.signal },
+    );
+  });
+
+  it("forwards RequestOptions signal through list when provided", async () => {
+    const controller = new AbortController();
+    await executionWorkspacesApi.list("company-1", { projectId: "project-1" }, { signal: controller.signal });
+    expect(mockApi.get).toHaveBeenCalledWith(
+      "/companies/company-1/execution-workspaces?projectId=project-1",
+      { signal: controller.signal },
+    );
+  });
 });
 
 describe("executionWorkspacesApi.reconcile", () => {

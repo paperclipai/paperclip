@@ -205,6 +205,16 @@ path. Dot stop holds remain unsupported because that owner has no completed
 worker-stop receipt. Grok Bot shares Dot tables but has independent routine and
 dispatch/recovery obligations; even revoked Grok bindings retain their blocker.
 
+A tenant with OpenAI Dot enabled can pass the MCP front door check once Cloud
+acknowledges the current `hosted-dot-v1` client and device mirror and the tenant
+records the cutover for the same stack, instance, and origin. The existing
+transaction-triggered mirror worker publishes and retires this profile. A missing
+or stale acknowledgement, pending legacy device authorization, or unsupported
+Grok Bot transport still blocks sleep. The cutover keeps new Dot device mints
+under Cloud admission and allows pre-cutover requests already in progress to
+finish through their original owner. Bound grants, event delivery, active
+assignments, and pending retries still pass their existing sleep checks.
+
 Action/provider variants without an established receipt proof remain blocked.
 This includes Photon notice lineage and unqualified legacy action results,
 adapter-managed runtime resources, and active persistent transports. These
@@ -702,6 +712,14 @@ Tenant authorization still runs after wake. Personal GitHub credential continuit
 and unsupported transports retain their blockers. See [authenticated incoming
 wake proof](idle-incoming-wake.md) for scope, HTTP versus durable-event guarantees,
 rate/availability bounds, compatibility and remaining transport dependencies.
+
+Photon's `photon-broker-events-v1` route requires a current signed aggregate
+of the exact managed receiver bindings and accepted custody, plus a positive
+physical-idle inspection of the same App resource owners. Initial clients,
+in-flight work, failed closes, uncommitted receipts, missing authority and
+partial or uncertain coverage keep the instance awake. Cloud can retain
+reception for already enrolled bindings while new enrollment is disabled.
+This local safety proof does not establish deployed suspension or wake behavior.
 
 ## Registered owner deadline coverage
 

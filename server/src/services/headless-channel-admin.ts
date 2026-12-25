@@ -1,21 +1,24 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
   channelAccessMembers,
   channels,
   companyMemberships,
+  teams,
 } from "@paperclipai/db";
 import {
   channelMemberInputSchema,
   channelQueueConfigSchema,
   isUuidLike,
   updateChannelInputSchema,
+  type ChannelAccessSubjectType,
   type ChannelMemberView,
   type ChannelQueueConfig,
   type ChannelView,
 } from "@paperclipai/shared";
-import { badRequest, forbidden, notFound } from "../errors.js";
+import { badRequest, forbidden, notFound, unprocessable } from "../errors.js";
+import { teamService } from "./teams.js";
 import { logger } from "../middleware/logger.js";
 import {
   logActivity,
@@ -201,6 +204,52 @@ export async function updateChannel(
           : await resolveProjectReference(tx, companyId, input.defaultProjectId, actor);
     }
 
+    if (input.ownerTeamId !== undefined) {
+      if (input.ownerTeamId !== null) {
+        const [ownerTeam] = await tx
+          .select({ id: teams.id })
+          .from(teams)
+          .where(
+            and(
+              eq(teams.companyId, companyId),
+              eq(teams.id, input.ownerTeamId),
+              isNull(teams.archivedAt),
+            ),
+          )
+          .limit(1);
+        if (!ownerTeam) {
+          throw unprocessable("Owner team must be an active team in this company");
+        }
+        if (input.ownerTeamId !== (existing.ownerTeamId ?? null)) {
+          const authActor =
+            actor.principalType === "agent" && actor.agentId
+              ? {
+                  type: "agent" as const,
+                  agentId: actor.agentId,
+                  companyId,
+                  source: "agent_key" as const,
+                  ...(actor.responsibleUserId ? { onBehalfOfUserId: actor.responsibleUserId } : {}),
+                }
+              : {
+                  type: "board" as const,
+                  userId: actor.userId ?? "local-board",
+                  source:
+                    actor.principalType === "local_trusted"
+                      ? ("local_implicit" as const)
+                      : ("session" as const),
+                  isInstanceAdmin: actor.isInstanceAdmin,
+                };
+          await teamService(tx as unknown as Db).assertTeamGrantAllowed({
+            companyId,
+            teamId: input.ownerTeamId,
+            actor: authActor,
+            target: { resourceType: "channel", resourceId: existing.id, via: "owner_team" },
+          });
+        }
+      }
+      updates.ownerTeamId = input.ownerTeamId;
+    }
+
     if (input.queueConfig !== undefined || input.managedPool !== undefined) {
       let nextQueueConfig: ChannelQueueConfig =
         input.queueConfig === null
@@ -354,24 +403,45 @@ export async function listChannelMembers(
   const agentIds = rows
     .filter((r) => r.subjectType === "agent")
     .map((r) => r.subjectId);
+  const teamIds = rows
+    .filter((r) => r.subjectType === "team")
+    .map((r) => r.subjectId);
   const agentNameMap = new Map<string, string>();
-  if (agentIds.length > 0) {
-    const agentRows = await db
-      .select({ id: agents.id, name: agents.name })
-      .from(agents)
-      .where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds)));
-    for (const a of agentRows) {
-      agentNameMap.set(a.id, a.name);
-    }
-  }
+  const teamNameMap = new Map<string, string>();
+  await Promise.all([
+    agentIds.length > 0
+      ? db
+          .select({ id: agents.id, name: agents.name })
+          .from(agents)
+          .where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds)))
+          .then((agentRows) => {
+            for (const a of agentRows) agentNameMap.set(a.id, a.name);
+          })
+      : Promise.resolve(),
+    teamIds.length > 0
+      ? db
+          .select({ id: teams.id, name: teams.name })
+          .from(teams)
+          .where(and(eq(teams.companyId, companyId), inArray(teams.id, teamIds)))
+          .then((teamRows) => {
+            for (const t of teamRows) teamNameMap.set(t.id, t.name);
+          })
+      : Promise.resolve(),
+  ]);
 
   return rows.map((r) => ({
     id: r.id,
     channelId: r.channelId,
-    subjectType: r.subjectType === "agent" ? "agent" : "user",
+    subjectType: (r.subjectType === "agent" || r.subjectType === "team"
+      ? r.subjectType
+      : "user") as ChannelAccessSubjectType,
     subjectId: r.subjectId,
     displayName:
-      r.subjectType === "agent" ? (agentNameMap.get(r.subjectId) ?? null) : null,
+      r.subjectType === "agent"
+        ? (agentNameMap.get(r.subjectId) ?? null)
+        : r.subjectType === "team"
+          ? (teamNameMap.get(r.subjectId) ?? null)
+          : null,
     createdAt: r.createdAt.toISOString(),
   }));
 }
@@ -382,10 +452,10 @@ async function resolveChannelMemberTarget(
   input: {
     agent?: string;
     userId?: string;
-    subjectType?: "user" | "agent";
+    subjectType?: ChannelAccessSubjectType;
     subjectId?: string;
   },
-): Promise<{ subjectType: "user" | "agent"; subjectId: string; displayName: string | null }> {
+): Promise<{ subjectType: ChannelAccessSubjectType; subjectId: string; displayName: string | null }> {
   if (input.agent) {
     const agentId = await resolveAssigneeAgent(dbOrTx, companyId, {
       for: input.agent,
@@ -426,6 +496,28 @@ async function resolveChannelMemberTarget(
         displayName: agentRow?.name ?? null,
       };
     }
+    if (input.subjectType === "team") {
+      const teamId = input.subjectId.trim();
+      const [teamRow] = await dbOrTx
+        .select({ id: teams.id, name: teams.name })
+        .from(teams)
+        .where(
+          and(
+            eq(teams.companyId, companyId),
+            eq(teams.id, teamId),
+            isNull(teams.archivedAt),
+          ),
+        )
+        .limit(1);
+      if (!teamRow) {
+        throw unprocessable(`Active team '${teamId}' not found in this company`);
+      }
+      return {
+        subjectType: "team",
+        subjectId: teamRow.id,
+        displayName: teamRow.name,
+      };
+    }
     return {
       subjectType: "user",
       subjectId: input.subjectId.trim(),
@@ -457,6 +549,32 @@ export async function addChannelMember(
     await assertCanManageChannel(tx, companyId, ch, actor);
 
     const target = await resolveChannelMemberTarget(tx, companyId, input);
+    if (target.subjectType === "team") {
+      const authActor =
+        actor.principalType === "agent" && actor.agentId
+          ? {
+              type: "agent" as const,
+              agentId: actor.agentId,
+              companyId,
+              source: "agent_key" as const,
+              ...(actor.responsibleUserId ? { onBehalfOfUserId: actor.responsibleUserId } : {}),
+            }
+          : {
+              type: "board" as const,
+              userId: actor.userId ?? "local-board",
+              source:
+                actor.principalType === "local_trusted"
+                  ? ("local_implicit" as const)
+                  : ("session" as const),
+              isInstanceAdmin: actor.isInstanceAdmin,
+            };
+      await teamService(tx as unknown as Db).assertTeamGrantAllowed({
+        companyId,
+        teamId: target.subjectId,
+        actor: authActor,
+        target: { resourceType: "channel", resourceId: ch.id },
+      });
+    }
     const [inserted] = await tx
       .insert(channelAccessMembers)
       .values({
@@ -510,7 +628,9 @@ export async function addChannelMember(
     return {
       id: row.id,
       channelId: row.channelId,
-      subjectType: row.subjectType === "agent" ? ("agent" as const) : ("user" as const),
+      subjectType: (row.subjectType === "agent" || row.subjectType === "team"
+        ? row.subjectType
+        : "user") as ChannelAccessSubjectType,
       subjectId: row.subjectId,
       displayName: target.displayName,
       createdAt: row.createdAt.toISOString(),

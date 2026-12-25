@@ -18,7 +18,7 @@ import {
   type AntigravitySwarmReceipt,
 } from "./antigravity-swarm-guard.js";
 import { GENERATED_ANTIGRAVITY_SWARM_DEFAULT_CHANNEL, GENERATED_ANTIGRAVITY_SWARM_ENVELOPE_SCHEMA, GENERATED_ANTIGRAVITY_SWARM_REQUEST_FIELD, GENERATED_ANTIGRAVITY_SWARM_REQUEST_MAX_CHARS } from "./generated-sidecar-contract.js";
-import { antigravitySwarmEvent, antigravitySwarmLine, createAntigravityTerminalHintFilter } from "./antigravity-swarm-presentation.js";
+import { antigravitySwarmEvent, antigravitySwarmLine, createAntigravityTerminalHintFilter, resolveWorkspaceVariants } from "./antigravity-swarm-presentation.js";
 import { acpRuntimeEventFromValidatedSessionUpdate } from "./acp-session-update-event.js";
 import { awaitVerifiedAcpxProviderOwnership } from "./installation-integrity.js";
 import { canonicalRunnerToolName } from "../runner-tool-bridge.js";
@@ -223,7 +223,7 @@ export async function openAntigravitySwarmRuntime(
   if (options.readOnly === true) {
     throw new AntigravitySwarmError("ANTIGRAVITY_SWARM_UNAVAILABLE", "Swarm is not available while planning: helpers change files, and a planning run must not. Approve the plan first, then send /swarm.");
   }
-  if (options.restoringSession === true) {
+  if (options.resumeIdentity !== undefined) {
     // Typed so the server starts a fresh conversation instead of showing Retry:
     // a swarm's helpers are gone after an interruption and reload resets mode and model.
     throw new AntigravitySavedStateIncompatibleError("a swarm always starts in a fresh session");
@@ -422,6 +422,7 @@ export async function openAntigravitySwarmRuntime(
     };
     // The token counts the CLI last streamed during the current prompt, kept only when that prompt's own answer never arrives.
     let streamedUsage: Json | null = null;
+    const workspaceVariants = resolveWorkspaceVariants(workspace);
 
     updateListener = params => {
       try { guard.observe(params); } catch (error) {
@@ -465,7 +466,7 @@ export async function openAntigravitySwarmRuntime(
         blocked += 1;
         show(line(`blocked-${blocked}`, "A helper was blocked from changing something outside the task folder"));
       }
-      const event = antigravitySwarmEvent(update, workspace);
+      const event = antigravitySwarmEvent(update, workspaceVariants);
       if (event) show(event);
     };
     connection.onRequest = async (method, params) => {
@@ -555,8 +556,16 @@ export async function openAntigravitySwarmRuntime(
       if (cancelled || stopReason === "cancelled") return stopped();
       const refusal = classifyAntigravityRefusalText(transcript);
       if (refusal) {
-        input.onTerminalSessionFailure?.({ category: refusal.kind === "authentication" ? "access" : "limit", title: refusal.message,
-          provider: { kind: refusal.kind, ...(refusal.httpStatus ? { httpStatus: refusal.httpStatus } : {}), ...(refusal.status ? { status: refusal.status } : {}) } });
+        input.onTerminalSessionFailure?.({
+          category: refusal.kind === "authentication" ? "access" : "limit",
+          title: refusal.message,
+          provider: {
+            kind: refusal.kind,
+            ...(refusal.httpStatus ? { httpStatus: refusal.httpStatus } : {}),
+            ...(refusal.status ? { status: refusal.status } : {}),
+            ...(refusal.retryAfterSeconds !== undefined ? { retryAfterSeconds: refusal.retryAfterSeconds } : {}),
+          },
+        });
         return failed(refusal.kind === "authentication" ? "ANTIGRAVITY_SWARM_SIGN_IN_REQUIRED" : "ANTIGRAVITY_SWARM_PROVIDER_REFUSED", refusal.message);
       }
       // The CLI reports its own failures (for example a toolbox it could not build)

@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { matchesGlob } from "node:path";
 import { fileURLToPath } from "node:url";
 import { documentationInput, productInputs } from "./ci-inputs.mjs";
-import { mergeDiff } from "./ci-diff.mjs";
+import { mergeDiff, queueDiff } from "./ci-diff.mjs";
 
 const releaseNote = /^releases\/(beta\/)?v[^/]+\.md$/;
 const validPath = (file) => typeof file === "string" && file.length > 0
@@ -197,7 +197,9 @@ if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.me
     let paths = [], diff, forceReason = process.env.CI_FORCE_REASON || null;
     try {
       if (process.env.CI_DIFF_REPOSITORY) {
-        const result = mergeDiff(process.env.EVENT_MERGE_SHA, process.env.EVENT_HEAD_SHA, process.env.CI_DIFF_REPOSITORY);
+        const result = process.env.EVENT_NAME === "merge_group"
+          ? queueDiff(process.env.EVENT_BASE_SHA, process.env.EVENT_MERGE_SHA, process.env.CI_DIFF_REPOSITORY)
+          : mergeDiff(process.env.EVENT_MERGE_SHA, process.env.EVENT_HEAD_SHA, process.env.CI_DIFF_REPOSITORY);
         paths = result.changed;
         diff = result.diff;
       } else if (process.env.CI_COMPARISON) {

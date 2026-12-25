@@ -1,3 +1,5 @@
+import { bindOrgLayout } from "@/lib/layout-flag";
+import { uiStyle } from "@/lib/ui-refresh";
 import { PrimaryAgentIndicator } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { AgentBulkRoster } from "@/components/agents/AgentBulkRoster";
 import { AgentRosterFilters, useAgentRosterFilters } from "@/components/agents/AgentRosterFilters";
@@ -6,20 +8,16 @@ import { AgentChatPin, useAgentChatPins } from "@/components/AgentChatPin";
 import { useAgentChatEnabled } from "../hooks/useAgentChatEnabled";
 import { useState, useEffect, useMemo, useRef, lazy, Suspense } from "react";
 import { Link, useNavigate, useLocation } from "@/lib/router";
-import { useQuery } from "@tanstack/react-query";
-import { agentsApi, type OrgNode } from "../api/agents";
-import { builtInAgentsApi, type BuiltInAgentState } from "../api/builtInAgents";
-import { environmentsApi } from "../api/environments";
-import { heartbeatsApi } from "../api/heartbeats";
-import { instanceSettingsApi } from "../api/instanceSettings";
+import type { OrgNode } from "../api/agents";
+import type { BuiltInAgentState } from "../api/builtInAgents";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useSidebar } from "../context/SidebarContext";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
-import { queryKeys } from "../lib/queryKeys";
 import { isPlatformManagedEnvironment } from "../lib/managed-sandbox-environment";
 import { AgentStatusBadge, AgentStatusCapsule } from "../components/StatusBadge";
+import { LiveRunIndicator } from "../components/LiveRunIndicator";
 import { EntityRow } from "../components/EntityRow";
 import { BuiltInLifecycleChip } from "../components/BuiltInAgentBadges";
 import { EmptyState } from "../components/EmptyState";
@@ -34,7 +32,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Tooltip as TooltipPrimitive } from "radix-ui";
 import { AlertTriangle, Bot, MessagesSquare } from "lucide-react";
 import { AGENT_ROLE_LABELS, type Agent, type Environment, type EnvironmentCapabilities } from "@paperclipai/shared";
-import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
+import { useAgentsPageQueries, useAgentsPageReadiness, type InstanceDefaultEnvironmentStatus } from "./agents-page-queries";
 
 import { agentDisplayAdapterType, getAdapterLabel } from "../adapters/adapter-display-registry";
 
@@ -72,6 +70,12 @@ const loadingEnvironmentDescriptor: EnvironmentDescriptor = {
   label: "—",
   detail: "Loading environment",
   title: "Loading environment",
+};
+
+const unavailableEnvironmentDescriptor: EnvironmentDescriptor = {
+  label: "—",
+  detail: "Environment unavailable",
+  title: "Environment unavailable",
 };
 
 // Agents in these states never appear in the agents list — `terminated` is
@@ -158,14 +162,22 @@ function resolveAgentEnvironment(
   agent: Agent,
   environmentsById: Map<string, Environment>,
   instanceDefaultEnvironmentId: string | null,
+  instanceDefaultEnvironmentStatus: InstanceDefaultEnvironmentStatus,
   capabilities?: EnvironmentCapabilities | null,
 ): EnvironmentDescriptor {
-  const environmentId = agent.defaultEnvironmentId ?? instanceDefaultEnvironmentId;
-  if (!environmentId) return localEnvironmentDescriptor;
-  const environment = environmentsById.get(environmentId);
+  if (agent.defaultEnvironmentId) {
+    const environment = environmentsById.get(agent.defaultEnvironmentId);
+    return environment
+      ? describeEnvironment(environment, capabilities)
+      : describeMissingEnvironment(agent.defaultEnvironmentId);
+  }
+  if (instanceDefaultEnvironmentStatus === "loading") return loadingEnvironmentDescriptor;
+  if (instanceDefaultEnvironmentStatus === "error") return unavailableEnvironmentDescriptor;
+  if (!instanceDefaultEnvironmentId) return localEnvironmentDescriptor;
+  const environment = environmentsById.get(instanceDefaultEnvironmentId);
   return environment
     ? describeEnvironment(environment, capabilities)
-    : describeMissingEnvironment(environmentId);
+    : describeMissingEnvironment(instanceDefaultEnvironmentId);
 }
 
 export function filterOrgTree(nodes: OrgNode[], tab: FilterTab, builtInAgentIds: Set<string>, matchingIds?: Set<string>): OrgNode[] {
@@ -220,18 +232,20 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
     setView(previewTasks ? "org" : streamlinedUiEnabled ? initialView : "org");
   }, [initialView, streamlinedUiEnabled, previewTasks]);
 
-  const { data: instanceSettings } = useQuery({
-    queryKey: queryKeys.instance.settings,
-    queryFn: () => instanceSettingsApi.get(),
-    enabled: !!selectedCompanyId,
-  });
-  const builtInAgentsEnabled = instanceSettings?.experimental.enableBuiltInAgents === true;
+  const {
+    agentsQuery,
+    orgTreeQuery,
+    environmentsQuery,
+    builtInAgentsEnabled,
+    builtInAgents,
+    environments,
+    environmentCapabilities,
+    instanceDefaultEnvironmentId,
+    instanceDefaultEnvironmentStatus,
+    orgTree,
+    runs,
+  } = useAgentsPageQueries(selectedCompanyId, effectiveView);
   const tab: FilterTab = "all";
-  const { data: builtInAgents } = useQuery({
-    queryKey: queryKeys.builtInAgents.list(selectedCompanyId!),
-    queryFn: () => builtInAgentsApi.list(selectedCompanyId!),
-    enabled: !!selectedCompanyId && builtInAgentsEnabled,
-  });
   const builtInByAgentId = useMemo(() => {
     const map = new Map<string, BuiltInAgentState>();
     if (!builtInAgentsEnabled) return map;
@@ -243,51 +257,19 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
   const builtInAgentIds = useMemo(() => new Set(builtInByAgentId.keys()), [builtInByAgentId]);
   const [configureState, setConfigureState] = useState<BuiltInAgentState | null>(null);
 
-  const agentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId!),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
-  });
   const { data: agents, isLoading } = agentsQuery;
   const rosterFilters = useAgentRosterFilters(selectedCompanyId, agents);
   const agentsView = useQueryView(agentsQuery);
-
-  const { data: orgTree } = useQuery({
-    queryKey: queryKeys.org(selectedCompanyId!),
-    queryFn: () => agentsApi.org(selectedCompanyId!),
-    enabled: !!selectedCompanyId && effectiveView === "org",
+  const orgTreeView = useQueryView(orgTreeQuery);
+  const environmentsView = useQueryView(environmentsQuery);
+  useAgentsPageReadiness({
+    selectedCompanyId,
+    requestedTab,
+    effectiveView,
+    agentsView,
+    orgTreeView,
+    environmentsView,
   });
-
-  const environmentsEnabled = instanceSettings?.experimental.enableEnvironments === true;
-
-  const { data: environments } = useQuery({
-    queryKey: queryKeys.environments.list(selectedCompanyId!),
-    queryFn: () => environmentsApi.list(selectedCompanyId!),
-    enabled: !!selectedCompanyId && environmentsEnabled,
-  });
-
-  const { data: environmentCapabilities } = useQuery({
-    queryKey: queryKeys.environments.capabilities(selectedCompanyId!),
-    queryFn: () => environmentsApi.capabilities(selectedCompanyId!),
-    enabled: !!selectedCompanyId && environmentsEnabled,
-  });
-
-  const runsQueryKey = [...queryKeys.liveRuns(selectedCompanyId!), "agents-page"] as const;
-  const sharedRuns = useSharedPollingQuery({
-    companyId: selectedCompanyId,
-    resourceKey: "live-runs:agents-page",
-    queryKey: runsQueryKey,
-    enabled: !!selectedCompanyId,
-    refetchInterval: 15_000,
-    leaderOnly: true,
-  });
-  const { data: runs, dataUpdatedAt: runsUpdatedAt } = useQuery({
-    queryKey: runsQueryKey,
-    queryFn: () => heartbeatsApi.liveRunsForCompany(selectedCompanyId!),
-    enabled: sharedRuns.enabled,
-    refetchInterval: sharedRuns.refetchInterval,
-  });
-  usePublishSharedQueryData(sharedRuns, runs, runsUpdatedAt);
 
   // Map agentId -> first live run + live run count
   const liveRunByAgent = useMemo(() => {
@@ -318,13 +300,14 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
         resolveAgentEnvironment(
           agent,
           environmentsById,
-          instanceSettings?.defaultEnvironmentId ?? null,
+          instanceDefaultEnvironmentId,
+          instanceDefaultEnvironmentStatus,
           environmentCapabilities,
         ),
       );
     }
     return map;
-  }, [agents, environmentsById, environmentCapabilities, instanceSettings?.defaultEnvironmentId]);
+  }, [agents, environmentsById, environmentCapabilities, instanceDefaultEnvironmentId, instanceDefaultEnvironmentStatus]);
 
   useEffect(() => {
     setBreadcrumbs([{ label: "Agents" }]);
@@ -347,9 +330,16 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
     return <EmptyState icon={Bot} message="Select an organization to view agents." />;
   }
 
+  const environmentsLoading = environments === undefined && environmentsQuery.isLoading;
   // Keep a loaded list on screen through a failed refetch; only a real
   // failure, or an outage before the first load, replaces the page.
-  if (isLoading || agentsView.kind === "reconnecting") {
+  // Also wait for initial environments so single-env and multi-env rows paint
+  // with their final height instead of collapsing or expanding after reveal.
+  if (
+    isLoading ||
+    agentsView.kind === "reconnecting" ||
+    (agentsView.kind !== "error" && environmentsLoading)
+  ) {
     return <PageSkeleton variant="list" />;
   }
   if (agentsView.kind === "error") {
@@ -364,8 +354,8 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
     );
   }
 
-  const environmentDataLoading = environmentsEnabled && environments === undefined;
-  const showEnvironmentColumn = environmentsEnabled && (environments === undefined || environments.length > 1);
+  const environmentDataLoading = environments === undefined;
+  const showEnvironmentColumn = (environments?.length ?? 0) > 1;
   const resolveRenderedEnvironment = (agentId: string) => (
     environmentDataLoading
       ? loadingEnvironmentDescriptor
@@ -411,7 +401,7 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
         to={agentUrl(agent)}
         className="agent-roster-identity group py-3 group-hover/agent-pin:bg-accent/50 group-focus-within/agent-pin:bg-accent/50"
         leading={hasInvalidOrgChain ? (
-          <AlertTriangle className="h-3.5 w-3.5 text-amber-500" aria-label="Invalid reporting chain" />
+          <AlertTriangle className={uiStyle("h-3.5 w-3.5 text-amber-500", "h-3.5 w-3.5 text-warning")} aria-label="Invalid reporting chain" />
         ) : (
           <AgentAvatar agent={agent} size={32} />
         )}
@@ -445,7 +435,7 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
   );
 
   return (
-    <div className={cn(
+    <div ref={effectiveView === "org" ? bindOrgLayout : undefined} className={cn(
       "agents-surface flex flex-col gap-4 @container",
       effectiveView === "org" && "agents-org-surface h-full min-h-0",
     )}>
@@ -504,6 +494,14 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
           No organizational hierarchy defined.
         </p>
       )}
+      {effectiveView === "org" && orgTreeView.kind === "error" && (
+        <QueryErrorState
+          error={orgTreeView.error}
+          action="load the org chart"
+          onRetry={orgTreeView.retry}
+          retrying={orgTreeView.isFetching}
+        />
+      )}
       {configureState && selectedCompanyId && (
         <Suspense fallback={null}>
           <ConfigureBuiltInAgentModal
@@ -554,7 +552,7 @@ function OrgTreeNode({
         className="group flex items-center gap-3 rounded-lg px-3 py-2 hover:bg-accent/50 transition-colors w-full text-left no-underline text-inherit"
       >
         {hasInvalidOrgChain ? (
-          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" aria-label="Invalid reporting chain" />
+          <AlertTriangle className={uiStyle("h-3.5 w-3.5 shrink-0 text-amber-500", "h-3.5 w-3.5 shrink-0 text-warning")} aria-label="Invalid reporting chain" />
         ) : (
           <AgentAvatar agent={agent ?? node} size={24} />
         )}
@@ -693,31 +691,5 @@ function AgentMetaColumns({
         {agent.lastHeartbeatAt ? relativeTime(agent.lastHeartbeatAt) : "—"}
       </span>
     </>
-  );
-}
-
-function LiveRunIndicator({
-  agentRef,
-  runId,
-  liveCount,
-}: {
-  agentRef: string;
-  runId: string;
-  liveCount: number;
-}) {
-  return (
-    <Link
-      to={`/agents/${agentRef}/runs/${runId}`}
-      className="flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-blue-500/10 hover:bg-blue-500/20 transition-colors no-underline"
-      onClick={(e) => e.stopPropagation()}
-    >
-      <span className="relative flex h-2 w-2">
-        <span className="animate-pulse absolute inline-flex h-full w-full rounded-full bg-blue-400 opacity-75" />
-        <span className="relative inline-flex rounded-full h-2 w-2 bg-blue-500" />
-      </span>
-      <span className="text-(length:--text-micro) font-medium text-blue-600 dark:text-blue-400">
-        Live{liveCount > 1 ? ` (${liveCount})` : ""}
-      </span>
-    </Link>
   );
 }

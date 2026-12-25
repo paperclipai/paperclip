@@ -14,11 +14,16 @@ import {
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { logActivity, type LogActivityInput } from "./activity-log.js";
+import { getActorTeamIds, resolveActorResponsibleUserIds } from "./authorization-read-scope.js";
 
 export type SkillPolicyPrincipal = {
   type: "agent" | "board";
   id: string;
   role: string | null;
+  teamIds?: string[];
+  denyTeamIds?: string[];
+  onBehalfOfUserId?: string | null;
+  authorizingUserId?: string | null;
 };
 
 const OPEN_DEFAULT_POLICY: EffectiveSkillPolicy = {
@@ -46,6 +51,13 @@ function subjectMatches(rule: SkillPolicyRule, principal: SkillPolicyPrincipal) 
   if (rule.subject.type === "all_agents") return principal.type === "agent";
   if (rule.subject.type === "agents") {
     return principal.type === "agent" && rule.subject.agentIds.includes(principal.id);
+  }
+  if (rule.subject.type === "teams") {
+    const teamIds =
+      rule.effect === "deny"
+        ? (principal.denyTeamIds ?? principal.teamIds ?? [])
+        : (principal.teamIds ?? []);
+    return teamIds.length > 0 && rule.subject.teamIds.some((teamId) => teamIds.includes(teamId));
   }
   const role = normalizeRole(principal.role);
   return Boolean(role && rule.subject.roles.some((candidate) => normalizeRole(candidate) === role));
@@ -122,7 +134,14 @@ export function companySkillPolicyService(db: Db) {
     return row ? effectivePolicyFromRow(row) : { ...OPEN_DEFAULT_POLICY };
   }
 
-  async function resolveAgentPrincipal(companyId: string, agentId: string): Promise<SkillPolicyPrincipal> {
+  async function resolveAgentPrincipal(
+    companyId: string,
+    agentId: string,
+    actorContext?: {
+      onBehalfOfUserId?: string | null;
+      authorizingUserId?: string | null;
+    },
+  ): Promise<SkillPolicyPrincipal> {
     const agent = await db
       .select({ id: agents.id, companyId: agents.companyId, role: agents.role })
       .from(agents)
@@ -134,7 +153,17 @@ export function companySkillPolicyService(db: Db) {
         code: "skill_company_boundary_denied",
       });
     }
-    return { type: "agent", id: agent.id, role: agent.role };
+    return {
+      type: "agent",
+      id: agent.id,
+      role: agent.role,
+      ...(actorContext?.onBehalfOfUserId !== undefined
+        ? { onBehalfOfUserId: actorContext.onBehalfOfUserId }
+        : {}),
+      ...(actorContext?.authorizingUserId !== undefined
+        ? { authorizingUserId: actorContext.authorizingUserId }
+        : {}),
+    };
   }
 
   async function hasLegacyBroadMutationGrant(companyId: string, principal: SkillPolicyPrincipal) {
@@ -153,38 +182,97 @@ export function companySkillPolicyService(db: Db) {
     return Boolean(row);
   }
 
+  async function evaluateMany(input: {
+    companyId: string;
+    principal: SkillPolicyPrincipal;
+    checks: Array<{
+      action: SkillPolicyAction;
+      resource?: SkillPolicyEvaluationResource;
+    }>;
+  }): Promise<SkillPolicyDecision[]> {
+    if (input.checks.length === 0) return [];
+    const policy = await get(input.companyId);
+    if (!policy.materialized) {
+      return input.checks.map((check) => decision(true, check.action, "no_policy_default", policy.revision));
+    }
+    let principal = input.principal;
+    if (
+      principal.teamIds === undefined
+      && policy.rules.some((rule) => rule.subject.type === "teams")
+    ) {
+      if (principal.type === "agent") {
+        const responsibleUserIds = resolveActorResponsibleUserIds({
+          type: "agent",
+          onBehalfOfUserId: principal.onBehalfOfUserId ?? null,
+          authorizingUserId: principal.authorizingUserId ?? null,
+        });
+        const [agentTeamIds, ...userTeamLists] = await Promise.all([
+          getActorTeamIds(db, input.companyId, "agent", principal.id),
+          ...responsibleUserIds.map((uid) => getActorTeamIds(db, input.companyId, "user", uid)),
+        ]);
+        // Allow rules require agent ∩ every responsible user; deny rules apply if ANY involved identity is in a denied team.
+        const allowTeamIds =
+          userTeamLists.length === 0
+            ? agentTeamIds
+            : agentTeamIds.filter((teamId) => userTeamLists.every((uTeams) => uTeams.includes(teamId)));
+        const denyTeamIds = [...new Set([...agentTeamIds, ...userTeamLists.flat()])];
+        principal = { ...principal, teamIds: allowTeamIds, denyTeamIds };
+      } else {
+        const teamIds = principal.id && principal.id !== "board"
+          ? await getActorTeamIds(db, input.companyId, "user", principal.id)
+          : [];
+        principal = { ...principal, teamIds, denyTeamIds: teamIds };
+      }
+    }
+    const sortedRules = [...policy.rules].sort(
+      (left, right) => left.priority - right.priority || left.id.localeCompare(right.id),
+    );
+    let legacyBroadGrant: boolean | null = null;
+    const decisions: SkillPolicyDecision[] = [];
+    for (const check of input.checks) {
+      const resource = check.resource ?? {};
+      const matchingRule = sortedRules.find((rule) => rule.actions.includes(check.action)
+        && subjectMatches(rule, principal)
+        && resourceMatches(rule, resource));
+      if (matchingRule) {
+        decisions.push(decision(
+          matchingRule.effect === "allow",
+          check.action,
+          "explicit_rule",
+          policy.revision,
+          matchingRule.id,
+        ));
+        continue;
+      }
+      // These grants historically authorized the full company-skill mutation surface.
+      // Preserve that broad scope only as a default-deny compatibility fallback;
+      // explicit policy rules and platform invariants still take precedence.
+      if (policy.defaultEffect === "deny") {
+        if (legacyBroadGrant === null) {
+          legacyBroadGrant = await hasLegacyBroadMutationGrant(input.companyId, principal);
+        }
+        if (legacyBroadGrant) {
+          decisions.push(decision(true, check.action, "legacy_compatibility", policy.revision));
+          continue;
+        }
+      }
+      decisions.push(decision(policy.defaultEffect === "allow", check.action, "policy_default", policy.revision));
+    }
+    return decisions;
+  }
+
   async function evaluate(input: {
     companyId: string;
     principal: SkillPolicyPrincipal;
     action: SkillPolicyAction;
     resource?: SkillPolicyEvaluationResource;
   }): Promise<SkillPolicyDecision> {
-    const policy = await get(input.companyId);
-    if (!policy.materialized) {
-      return decision(true, input.action, "no_policy_default", policy.revision);
-    }
-    const resource = input.resource ?? {};
-    const matchingRule = [...policy.rules]
-      .sort((left, right) => left.priority - right.priority || left.id.localeCompare(right.id))
-      .find((rule) => rule.actions.includes(input.action)
-        && subjectMatches(rule, input.principal)
-        && resourceMatches(rule, resource));
-    if (matchingRule) {
-      return decision(
-        matchingRule.effect === "allow",
-        input.action,
-        "explicit_rule",
-        policy.revision,
-        matchingRule.id,
-      );
-    }
-    // These grants historically authorized the full company-skill mutation surface.
-    // Preserve that broad scope only as a default-deny compatibility fallback;
-    // explicit policy rules and platform invariants still take precedence.
-    if (policy.defaultEffect === "deny" && await hasLegacyBroadMutationGrant(input.companyId, input.principal)) {
-      return decision(true, input.action, "legacy_compatibility", policy.revision);
-    }
-    return decision(policy.defaultEffect === "allow", input.action, "policy_default", policy.revision);
+    const [result] = await evaluateMany({
+      companyId: input.companyId,
+      principal: input.principal,
+      checks: [{ action: input.action, resource: input.resource }],
+    });
+    return result!;
   }
 
   async function replace(input: {
@@ -289,5 +377,5 @@ export function companySkillPolicyService(db: Db) {
     });
   }
 
-  return { get, resolveAgentPrincipal, evaluate, replace, reset };
+  return { get, resolveAgentPrincipal, evaluate, evaluateMany, replace, reset };
 }

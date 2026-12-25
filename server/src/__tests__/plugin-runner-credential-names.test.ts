@@ -67,6 +67,8 @@ describe("plugin Runner provider credential names", () => {
     const internalProxyEnvKeys = new Set([
       "PAPERCLIP_AI_PROVIDER_URL",
       "PAPERCLIP_AI_PROVIDER_KEY",
+      "PAPERCLIP_AI_PROXY_BASE_URL",
+      "PAPERCLIP_AI_PROXY_TOKEN",
       "PAPERCLIP_OPENROUTER_PROXY_URL",
       "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
     ]);

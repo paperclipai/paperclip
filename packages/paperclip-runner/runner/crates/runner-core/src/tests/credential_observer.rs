@@ -23,6 +23,7 @@ impl Fixture {
             revision: 0,
             armed: false,
             pending: None,
+            notify_after_ack: false,
             host_file: None,
             write_intent: None,
             silent: false,
@@ -643,33 +644,55 @@ fn antigravity_reports_only_refresh_rotation_for_both_native_formats() {
             serde_json::from_slice::<Value>(&fs::read(&host).unwrap()).unwrap(),
             json!({"refresh_token":"rotated-token","client_id":"selected-client"})
         );
-        let mut resumed = CredentialObserver::new(&state_dir, "session");
-        resumed
-            .restore_with_host_file(|| Ok(Some(host.clone())))
-            .unwrap();
-        resumed.acknowledge(1).unwrap();
-        let mut interrupted = resumed.state.clone().unwrap();
+        // Shutdown can poll the sidecar's final handoff before Core acknowledges revision 1.
+        let acp = observer
+            .state
+            .as_ref()
+            .unwrap()
+            .path
+            .parent()
+            .unwrap()
+            .to_owned();
+        fs::create_dir_all(&acp).unwrap();
+        let final_file = acp.join("auth-refresh.json");
+        write("second-token", "next-access");
+        observer.poll(true).unwrap();
+        assert_eq!(observer.pending(), Some(update_event("antigravity", 1)));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&host).unwrap()).unwrap(),
+            json!({"refresh_token":"second-token","client_id":"selected-client"})
+        );
+        // A restart between the host rename and the observer journal commit must
+        // recover that rotation and still read a newer final file in the same poll.
+        let mut interrupted = observer.state.clone().unwrap();
         interrupted.write_intent = Some(antigravity_snapshot("intermediate").fingerprint);
-        resumed.save(&interrupted).unwrap();
+        observer.save(&interrupted).unwrap();
         f.write(
             "host.json",
             &json!({"client_id":"selected-client","refresh_token":"intermediate"}),
         );
+        fs::remove_file(&path).unwrap();
+        fs::write(&final_file, bytes(&json!({"refresh_token":"last-token"}))).unwrap();
+        fs::set_permissions(&final_file, fs::Permissions::from_mode(0o600)).unwrap();
         let mut resumed = CredentialObserver::new(&state_dir, "session");
         resumed
             .restore_with_host_file(|| Ok(Some(host.clone())))
             .unwrap();
-        write("rotated-again", "other-access");
         resumed.poll(true).unwrap();
+        assert_eq!(resumed.pending(), Some(update_event("antigravity", 1)));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&host).unwrap()).unwrap(),
+            json!({"refresh_token":"last-token","client_id":"selected-client"})
+        );
+        fs::remove_file(&final_file).unwrap();
+        let mut resumed = CredentialObserver::new(&state_dir, "session");
+        resumed
+            .restore_with_host_file(|| Ok(Some(host.clone())))
+            .unwrap();
+        resumed.acknowledge(1).unwrap();
         assert_eq!(resumed.pending(), Some(update_event("antigravity", 2)));
         resumed.acknowledge(1).unwrap();
-        resumed.poll(true).unwrap();
-        assert_eq!(resumed.pending(), Some(update_event("antigravity", 3)));
-        assert_eq!(
-            serde_json::from_slice::<Value>(&fs::read(&host).unwrap()).unwrap()["refresh_token"],
-            "rotated-again"
-        );
-        resumed.acknowledge(1).unwrap();
+        assert!(resumed.pending().is_none());
         f.write("host.json", &json!({"refresh_token":"reconnected"}));
         write("stale-run", "access");
         resumed.poll(true).unwrap();

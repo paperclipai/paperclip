@@ -134,9 +134,11 @@ external and bundled dependency graph with an empty npm cache. It imports both
 installed packages. This check uses local archive URLs because public objects
 do not exist yet; all versions and integrity pins remain unchanged.
 
-Artifacts use the existing runner-history S3 bucket and CloudFront distribution,
-under the separate `cloud-migrators/v1/` prefix. The manifest at
-`https://d1p6rlowie26tp.cloudfront.net/cloud-migrators/v1/<full-sha>/manifest.json`
+Artifacts use the configured S3 bucket (`CLOUD_MIGRATOR_S3_BUCKET`, defaulting in CI
+from `RUNNER_E2E_HISTORY_S3_BUCKET`) and CDN distribution (`CLOUD_MIGRATOR_PUBLIC_BASE_URL`,
+defaulting in CI from `RUNNER_E2E_HISTORY_PUBLIC_BASE_URL`), under the separate
+`cloud-migrators/v1/` prefix. The manifest at
+`<CLOUD_MIGRATOR_PUBLIC_BASE_URL>/cloud-migrators/v1/<full-sha>/manifest.json`
 records the full source SHA, exact preview version, and the size, URL, and SHA-512
 hash of each archive and the lockfile. Blob URLs include the content hash.
 The publisher validates the complete bundle before any write, writes all blobs
@@ -176,5 +178,5 @@ Local verification:
 
 ```sh
 node --test scripts/cloud-migrator-artifacts.test.mjs
-node scripts/cloud-migrator-artifacts.mjs verify <full-sha>
+CLOUD_MIGRATOR_PUBLIC_BASE_URL=https://<your-cdn-host> node scripts/cloud-migrator-artifacts.mjs verify <full-sha>
 ```

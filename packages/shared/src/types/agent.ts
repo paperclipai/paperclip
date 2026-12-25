@@ -102,6 +102,7 @@ export interface Agent {
   avatarUrl?: string;
   status: AgentStatus;
   lifecycleState?: AgentLifecycleState;
+  lifecycleHolds?: string[];
   lifecycleVersion?: number;
   lifecycleError?: string | null;
   reportsTo: string | null;
@@ -112,6 +113,7 @@ export interface Agent {
   configurationWarnings?: import("../runner-configuration-warnings.js").AgentConfigurationWarning[];
   runtimeConfig: AgentRuntimeConfig;
   defaultEnvironmentId?: string | null;
+  ownerTeamId?: string | null;
   budgetMonthlyCents: number;
   spentMonthlyCents: number;
   pauseReason: PauseReason | null;

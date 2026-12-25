@@ -102,7 +102,14 @@ async function createIssue(db: ReturnType<typeof createDb>, companyId: string, t
   }).returning().then((rows) => rows[0]!);
 }
 
-async function createTool(db: ReturnType<typeof createDb>, companyId: string) {
+async function createTool(
+  db: ReturnType<typeof createDb>,
+  companyId: string,
+  options?: {
+    toolName?: string;
+    riskLevel?: "low" | "medium" | "high" | "critical" | "read" | "write" | "destructive";
+  },
+) {
   const application = await db.insert(toolApplications).values({
     companyId,
     applicationKey: `fixture-${randomUUID()}`,
@@ -120,13 +127,14 @@ async function createTool(db: ReturnType<typeof createDb>, companyId: string) {
     enabled: true,
     config: { url: "https://example.invalid/mcp" },
   }).returning().then((rows) => rows[0]!);
+  const toolName = options?.toolName ?? "send_email";
   const catalogEntry = await db.insert(toolCatalogEntries).values({
     companyId,
     applicationId: application.id,
     connectionId: connection.id,
-    name: "send_email",
-    toolName: "send_email",
-    riskLevel: "write",
+    name: toolName,
+    toolName,
+    riskLevel: options?.riskLevel ?? "write",
     versionHash: randomUUID(),
     schemaHash: randomUUID(),
   }).returning().then((rows) => rows[0]!);
@@ -661,6 +669,61 @@ describeEmbeddedPostgres("tool access policy service", () => {
     expect(remainingTrustRules.map((policy) => policy.id)).toEqual([trustRule.id]);
   });
 
+  it("returns 409 when a tool policy create or rename reuses an existing company policy name", async () => {
+    const company = await createCompany(db);
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        userId: "board-user",
+        userName: "Board User",
+        userEmail: null,
+        isInstanceAdmin: true,
+        source: "local_implicit",
+      };
+      next();
+    });
+    app.use("/api", toolAccessRoutes(db));
+    app.use(errorHandler);
+    const policyBody = (name: string) => ({
+      name,
+      description: "Require approval before outbound sends.",
+      policyType: "require_approval",
+      priority: 10,
+      enabled: true,
+      selectors: { toolNames: ["send_email"] },
+      conditions: null,
+      config: null,
+    });
+
+    const first = await request(app)
+      .post(`/api/companies/${company.id}/tools/policies`)
+      .send(policyBody("Require approval for outbound sends"))
+      .expect(201);
+    const duplicate = await request(app)
+      .post(`/api/companies/${company.id}/tools/policies`)
+      .send(policyBody("Require approval for outbound sends"));
+    expect(duplicate.status).toBe(409);
+    expect(duplicate.body.error).toBe("A tool policy with that name already exists");
+
+    const second = await request(app)
+      .post(`/api/companies/${company.id}/tools/policies`)
+      .send(policyBody("Second outbound policy"))
+      .expect(201);
+    const rename = await request(app)
+      .patch(`/api/companies/${company.id}/tools/policies/${second.body.id}`)
+      .send({ name: "Require approval for outbound sends" });
+    expect(rename.status).toBe(409);
+    expect(rename.body.error).toBe("A tool policy with that name already exists");
+
+    const rows = await db.select({ id: toolPolicies.id, name: toolPolicies.name })
+      .from(toolPolicies)
+      .where(eq(toolPolicies.companyId, company.id));
+    expect(rows.map((row) => row.name).sort()).toEqual(["Require approval for outbound sends", "Second outbound policy"]);
+    expect(rows.map((row) => row.id)).toContain(first.body.id);
+  });
+
   it("treats glob-looking action-name selectors as exact names", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
@@ -829,7 +892,7 @@ describeEmbeddedPostgres("tool access policy service", () => {
       name: "Review writes",
       policyType: "require_approval",
       selectors: { toolName: "send_email" },
-      description: "Writes require board review.",
+      description: "Writes require review.",
     }).returning().then((rows) => rows[0]!);
     const input = {
       companyId: company.id,
@@ -2459,6 +2522,353 @@ describeEmbeddedPostgres("tool access policy service", () => {
         eq(principalPermissionGrants.permissionKey, "tools:use"),
       ));
     expect(await decideFor(agentB.id)).toMatchObject({
+      allowed: false,
+      decision: "deny",
+      reasonCode: "deny_connection_not_installed",
+    });
+  });
+
+  it("removes app_gallery_finish bindings on app:<connectionId> when putConnectionInstalls removes an install target for a tool connection", async () => {
+    const company = await createCompany(db);
+    const ceo = await createAgent(db, company.id, { name: "CEO", role: "ceo" });
+    const other = await createAgent(db, company.id, { name: "Engineer", role: "engineer" });
+    await grantStandardAgentDefaults(company.id, ceo.id);
+    await grantStandardAgentDefaults(company.id, other.id);
+
+    const [application] = await db.insert(toolApplications).values({
+      companyId: company.id,
+      applicationKey: `app-gallery:make:${randomUUID()}`,
+      name: "Make",
+      type: "mcp_http",
+      status: "active",
+    }).returning();
+    const [connection] = await db.insert(toolConnections).values({
+      companyId: company.id,
+      applicationId: application!.id,
+      uid: `make-${randomUUID().slice(0, 8)}`,
+      name: "Make",
+      transport: "mcp_remote",
+      connectionPurpose: "tool",
+      authKind: "oauth",
+      credentialPolicy: "shared",
+      status: "active",
+      enabled: true,
+      healthStatus: "ok",
+      config: { url: "https://mcp.make.com", sourceTemplateKey: "make", connectionMethodKey: "mcp-oauth" },
+      transportConfig: { url: "https://mcp.make.com", sourceTemplateKey: "make", connectionMethodKey: "mcp-oauth" },
+    }).returning();
+    const [catalogEntry] = await db.insert(toolCatalogEntries).values({
+      companyId: company.id,
+      applicationId: application!.id,
+      connectionId: connection!.id,
+      entryKind: "tool",
+      name: "run_scenario",
+      toolName: "run_scenario",
+      title: "Run scenario",
+      description: "Run a Make scenario",
+      riskLevel: "write",
+      isReadOnly: false,
+      isWrite: true,
+      isDestructive: false,
+      status: "active",
+      inputSchema: { type: "object", properties: {} },
+      versionHash: "v1",
+      schemaHash: "s1",
+    }).returning();
+
+    const accessSvc = toolAccessService(db);
+    const policySvc = toolAccessPolicyService(db);
+
+    // 1. Assign Make action as Allowed only to CEO via finishGalleryAppConnection.
+    const finished = await accessSvc.finishGalleryAppConnection(company.id, connection!.id, {
+      enabledCatalogEntryIds: [catalogEntry!.id],
+      askFirstCatalogEntryIds: [],
+      access: { agentIds: [ceo.id] },
+    });
+    expect(finished.profileBindings).toEqual([
+      expect.objectContaining({ targetType: "agent", targetId: ceo.id }),
+    ]);
+
+    // 2. Removing CEO's install via putConnectionInstalls must also remove the
+    // app_gallery_finish binding on app:<connectionId> so the Permissions UI
+    // cannot keep showing CEO as assigned while runtime denies execution.
+    await accessSvc.putConnectionInstalls(connection!.id, { installs: [] });
+
+    const profileAfterRemove = await accessSvc.getProfile(finished.profile.id, company.id);
+    expect(profileAfterRemove.bindings).toEqual([]);
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: ceo.id, agentId: ceo.id },
+      request: { connectionId: connection!.id, catalogEntryId: catalogEntry!.id, toolName: "run_scenario" },
+    })).toMatchObject({
+      allowed: false,
+      decision: "deny",
+      reasonCode: "deny_connection_not_installed",
+    });
+
+    // 3. Narrowing from all_agents (company app_gallery_finish binding) to a single
+    // agent via putConnectionInstalls must also drop the company binding.
+    await accessSvc.finishGalleryAppConnection(company.id, connection!.id, {
+      enabledCatalogEntryIds: [catalogEntry!.id],
+      askFirstCatalogEntryIds: [],
+      access: "all_agents",
+    });
+    await accessSvc.putConnectionInstalls(connection!.id, {
+      installs: [{ targetType: "agent", targetId: ceo.id }],
+    });
+
+    const profileAfterNarrow = await accessSvc.getProfile(finished.profile.id, company.id);
+    expect(profileAfterNarrow.bindings).toEqual([
+      expect.objectContaining({ targetType: "agent", targetId: ceo.id }),
+    ]);
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: ceo.id, agentId: ceo.id },
+      request: { connectionId: connection!.id, catalogEntryId: catalogEntry!.id, toolName: "run_scenario" },
+    })).toMatchObject({ allowed: true, decision: "allow", reasonCode: "allow_profile" });
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: other.id, agentId: other.id },
+      request: { connectionId: connection!.id, catalogEntryId: catalogEntry!.id, toolName: "run_scenario" },
+    })).toMatchObject({ allowed: false, decision: "deny", reasonCode: "deny_connection_not_installed" });
+  });
+
+  it("denies company-wide MCP/app-connector tools by default for low_trust_review agents unless explicitly assigned", async () => {
+    const company = await createCompany(db);
+    const standardAgent = await createAgent(db, company.id);
+    const lowTrustAgent = await createAgent(db, company.id, {
+      trustPreset: "low_trust_review",
+      authorizationPolicy: {
+        trustPreset: "low_trust_review",
+        reviewPreset: {
+          id: "low_trust_review",
+          version: 1,
+          rawOutputDisposition: "quarantine",
+        },
+        trustBoundary: {
+          mode: "low_trust_review",
+          companyId: company.id,
+          projectIds: [randomUUID()],
+        },
+      },
+    });
+    const orgTool = await createTool(db, company.id);
+    const explicitTool = await createTool(db, company.id, { toolName: "pull_request_read", riskLevel: "read" });
+    const explicitWriteTool = await createTool(db, company.id, { toolName: "update_pull_request", riskLevel: "write" });
+    const explicitDestructiveTool = await createTool(db, company.id, { toolName: "actions_run_trigger", riskLevel: "destructive" });
+    const legacyTool = await createTool(db, company.id);
+
+    // Give the low-trust agent an unscoped tools:use grant (matching default agent grants)
+    // and add a company-wide allow policy to verify neither bypasses explicit assignment.
+    await db.insert(principalPermissionGrants).values({
+      companyId: company.id,
+      principalType: "agent",
+      principalId: lowTrustAgent.id,
+      permissionKey: "tools:use",
+      scope: null,
+    });
+    await db.insert(toolPolicies).values({
+      companyId: company.id,
+      name: "Company wide allow",
+      policyType: "allow",
+      enabled: true,
+      priority: 100,
+      selectors: { connectionId: orgTool.connection.id },
+    });
+
+    const accessSvc = toolAccessService(db);
+    const policySvc = toolAccessPolicyService(db);
+
+    // Install orgTool for all agents (company-wide default).
+    await accessSvc.finishGalleryAppConnection(company.id, orgTool.connection.id, {
+      enabledCatalogEntryIds: [orgTool.catalogEntry.id],
+      askFirstCatalogEntryIds: [],
+      access: "all_agents",
+    });
+
+    // Install explicitTool (read), explicitWriteTool (write), and explicitDestructiveTool (destructive)
+    // specifically for the low-trust agent, with all tools enabled (askFirstCatalogEntryIds: []).
+    await accessSvc.finishGalleryAppConnection(company.id, explicitTool.connection.id, {
+      enabledCatalogEntryIds: [explicitTool.catalogEntry.id],
+      askFirstCatalogEntryIds: [],
+      access: { agentIds: [lowTrustAgent.id] },
+    });
+    await accessSvc.finishGalleryAppConnection(company.id, explicitWriteTool.connection.id, {
+      enabledCatalogEntryIds: [explicitWriteTool.catalogEntry.id],
+      askFirstCatalogEntryIds: [],
+      access: { agentIds: [lowTrustAgent.id] },
+    });
+    await accessSvc.finishGalleryAppConnection(company.id, explicitDestructiveTool.connection.id, {
+      enabledCatalogEntryIds: [explicitDestructiveTool.catalogEntry.id],
+      askFirstCatalogEntryIds: [],
+      access: { agentIds: [lowTrustAgent.id] },
+    });
+    // Also add a company-wide trust_rule for orgTool and explicit allow policy for explicitWriteTool
+    // to verify neither bypasses low-trust containment.
+    await db.insert(toolPolicies).values([
+      {
+        companyId: company.id,
+        name: "Org trust rule",
+        policyType: "trust_rule",
+        enabled: true,
+        priority: 50,
+        selectors: { connectionId: orgTool.connection.id, catalogEntryId: orgTool.catalogEntry.id },
+        config: {
+          trustRule: {
+            catalogVersionHash: orgTool.catalogEntry.versionHash,
+            schemaHash: orgTool.catalogEntry.schemaHash,
+          },
+        },
+      },
+      {
+        companyId: company.id,
+        name: "Explicit write allow",
+        policyType: "allow",
+        enabled: true,
+        priority: 80,
+        selectors: { connectionId: explicitWriteTool.connection.id, catalogEntryId: explicitWriteTool.catalogEntry.id },
+      },
+    ]);
+
+    // Company-wide default profile with defaultAction: "allow" covering legacyTool (no installs).
+    const [companyAllowProfile] = await db.insert(toolProfiles).values({
+      companyId: company.id,
+      profileKey: "company-allow-all",
+      name: "Company Allow All",
+      status: "active",
+      defaultAction: "allow",
+    }).returning();
+    await db.insert(toolProfileBindings).values({
+      companyId: company.id,
+      profileId: companyAllowProfile!.id,
+      targetType: "company",
+      targetId: company.id,
+    });
+
+    // 1. Standard agent still inherits company-wide orgTool.
+    const standardAssignments = await accessSvc.getEffectiveToolAssignmentsForAgent(company.id, standardAgent.id);
+    expect(standardAssignments.installedConnections.map((c) => c.id)).toContain(orgTool.connection.id);
+    expect(standardAssignments.allowedTools.map((t) => t.id)).toContain(orgTool.catalogEntry.id);
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: standardAgent.id, agentId: standardAgent.id },
+      request: { connectionId: orgTool.connection.id, catalogEntryId: orgTool.catalogEntry.id, toolName: orgTool.catalogEntry.toolName },
+    })).toMatchObject({ allowed: true, decision: "allow" });
+
+    // 2. Low-trust agent does NOT get company-wide orgTool or legacyTool in assignments or connections view,
+    //    but DOES get explicitly installed connections.
+    const lowTrustAssignments = await accessSvc.getEffectiveToolAssignmentsForAgent(company.id, lowTrustAgent.id);
+    expect(new Set(lowTrustAssignments.installedConnections.map((c) => c.id))).toEqual(
+      new Set([explicitTool.connection.id, explicitWriteTool.connection.id, explicitDestructiveTool.connection.id]),
+    );
+    expect(new Set(lowTrustAssignments.allowedTools.map((t) => t.id))).toEqual(
+      new Set([explicitTool.catalogEntry.id, explicitWriteTool.catalogEntry.id, explicitDestructiveTool.catalogEntry.id]),
+    );
+
+    const lowTrustConnectionsView = await accessSvc.getEffectiveProfilesForAgent(company.id, lowTrustAgent.id, { view: "connections" });
+    expect(new Set(lowTrustConnectionsView.installedConnections.map((c) => c.id))).toEqual(
+      new Set([explicitTool.connection.id, explicitWriteTool.connection.id, explicitDestructiveTool.connection.id]),
+    );
+    expect(new Set(lowTrustConnectionsView.allowedConnectionIds)).toEqual(
+      new Set([explicitTool.connection.id, explicitWriteTool.connection.id, explicitDestructiveTool.connection.id]),
+    );
+
+    // 3. Policy evaluation denies orgTool (even with trust_rule) and legacyTool for low-trust agent,
+    //    allows explicitly installed read-only explicitTool, and requires human approval for
+    //    explicitly installed write and destructive tools even when allow_profile / allow_policy match.
+    const cache = new Map();
+    await policySvc.prefetchEvaluationContext({
+      companyId: company.id,
+      agentId: lowTrustAgent.id,
+      projectId: null,
+      routineId: null,
+      issueId: null,
+      gatewayId: null,
+      boundaryConnectionIds: [
+        orgTool.connection.id,
+        explicitTool.connection.id,
+        explicitWriteTool.connection.id,
+        explicitDestructiveTool.connection.id,
+        legacyTool.connection.id,
+      ],
+    }, cache);
+
+    for (const opts of [{}, { cache }]) {
+      expect(await policySvc.decide({
+        companyId: company.id,
+        actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+        request: { connectionId: orgTool.connection.id, catalogEntryId: orgTool.catalogEntry.id, toolName: orgTool.catalogEntry.toolName },
+      }, opts)).toMatchObject({
+        allowed: false,
+        decision: "deny",
+        reasonCode: "deny_connection_not_installed",
+      });
+
+      expect(await policySvc.decide({
+        companyId: company.id,
+        actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+        request: { connectionId: legacyTool.connection.id, catalogEntryId: legacyTool.catalogEntry.id, toolName: legacyTool.catalogEntry.toolName },
+      }, opts)).toMatchObject({
+        allowed: false,
+        decision: "deny",
+        reasonCode: "deny_connection_not_installed",
+      });
+
+      expect(await policySvc.decide({
+        companyId: company.id,
+        actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+        request: { connectionId: explicitTool.connection.id, catalogEntryId: explicitTool.catalogEntry.id, toolName: explicitTool.catalogEntry.toolName },
+      }, opts)).toMatchObject({
+        allowed: true,
+        decision: "allow",
+        reasonCode: "allow_profile",
+      });
+
+      expect(await policySvc.decide({
+        companyId: company.id,
+        actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+        request: { connectionId: explicitWriteTool.connection.id, catalogEntryId: explicitWriteTool.catalogEntry.id, toolName: explicitWriteTool.catalogEntry.toolName },
+      }, opts)).toMatchObject({
+        allowed: false,
+        decision: "require_approval",
+        reasonCode: "requires_approval_policy",
+      });
+
+      expect(await policySvc.decide({
+        companyId: company.id,
+        actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+        request: { connectionId: explicitDestructiveTool.connection.id, catalogEntryId: explicitDestructiveTool.catalogEntry.id, toolName: explicitDestructiveTool.catalogEntry.toolName },
+      }, opts)).toMatchObject({
+        allowed: false,
+        decision: "require_approval",
+        reasonCode: "requires_approval_policy",
+      });
+    }
+
+    // 4. A standard agent running under a low_trust_review run/issue policy also cannot use
+    //    company-wide orgTool unless explicitly assigned to that agent.
+    const issue = await createIssue(db, company.id, "Low-trust review task");
+    const lowTrustRun = await createRun(db, company.id, standardAgent.id, {
+      issueId: issue.id,
+      executionPolicy: {
+        trustPreset: "low_trust_review",
+        authorizationPolicy: {
+          trustPreset: "low_trust_review",
+          trustBoundary: {
+            mode: "low_trust_review",
+            companyId: company.id,
+            rootIssueId: issue.id,
+            issueIds: [issue.id],
+          },
+        },
+      },
+    });
+    expect(await policySvc.decide({
+      companyId: company.id,
+      actor: { actorType: "agent", actorId: standardAgent.id, agentId: standardAgent.id },
+      runContext: { heartbeatRunId: lowTrustRun.id, issueId: issue.id },
+      request: { connectionId: orgTool.connection.id, catalogEntryId: orgTool.catalogEntry.id, toolName: orgTool.catalogEntry.toolName },
+    })).toMatchObject({
       allowed: false,
       decision: "deny",
       reasonCode: "deny_connection_not_installed",

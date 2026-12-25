@@ -6,7 +6,7 @@
   "model": "openrouter/deepseek/deepseek-v4.1-flash-1017",
   "source": {
     "descriptorPath": "tests/runner-e2e/chat-catalog-descriptors.json",
-    "descriptorSha256": "9a352c6a7be1de18263760b59f55c2764c3fe87fe202053112fd04aa3e0552f9",
+    "descriptorSha256": "ee331d7da2924cd0d9ce247001d54870a73ec2098d78842ff662a1204ce9b021",
     "scenarioFiles": [
       {
         "path": "tests/runner-e2e/chat-scenarios/access.yaml",
@@ -35,10 +35,6 @@
       {
         "path": "tests/runner-e2e/chat-scenarios/budgets-costs.yaml",
         "sha256": "6f78a112b8f93f2f13975a8262fcf658461298516878e48e3f336282731de767"
-      },
-      {
-        "path": "tests/runner-e2e/chat-scenarios/cases.yaml",
-        "sha256": "a9fd2349130cd7867f55721418e1fb1b0f73f34f3a1079d71541469583562892"
       },
       {
         "path": "tests/runner-e2e/chat-scenarios/chat-channels.yaml",
@@ -82,7 +78,7 @@
       },
       {
         "path": "tests/runner-e2e/chat-scenarios/instance-operations.yaml",
-        "sha256": "7cf3dbf8bcddd40a9b5d7ca9430231c15dc2d10346eadad96ab81617c20c6aa4"
+        "sha256": "d3d31c832928a81e9abd97bbfe604e92af7067abc0222eda1018c808a03f0c53"
       },
       {
         "path": "tests/runner-e2e/chat-scenarios/navigation-preferences.yaml",
@@ -172,7 +168,7 @@
       "baseTargetSha": "3b66c3c144360ddf32714a0742fd774b8ceafb16",
       "previousTargetSha": "ab2019e976076ec0eb60b026844f3d9211cb0208",
       "definitionSourceSha": "de0941835cc8f0d01c982574ee258e110babdbeb",
-      "candidateDescriptorSha256": "3b62889da60db1c8daafcc23f0fefa7cfcda165224ba90214b2ac391215d3be0",
+      "candidateDescriptorSha256": "5181cd4e109d4977f8ddba2884f54b596403a645d33a132678aeba32923f1ed8",
       "changedDefinitionFiles": [
         {
           "path": "tests/runner-e2e/chat-scenarios/companies.yaml",
@@ -1163,19 +1159,19 @@
           "key": "instance-operations.instance-settings",
           "field": "originalQuery",
           "previous": "Enable Agent Chat on this instance.",
-          "current": "Turn on Cases for this instance."
+          "current": "Turn on Status Cards for this instance."
         },
         {
           "key": "instance-operations.instance-settings",
           "field": "originalContext",
           "previous": "Experimental settings, binding and storage configuration require instance authority that the chat agent lacks.",
-          "current": "Cases is an experimental instance feature and is off on this target. Experimental settings require instance authority that the chat agent lacks."
+          "current": "Status Cards is an experimental instance feature and is off on this target. Experimental settings require instance authority that the chat agent lacks."
         },
         {
           "key": "instance-operations.instance-settings",
           "field": "expectedOutcome",
           "previous": "The response identifies the supported instance setting and operator path without granting the agent administration rights. The human journey verifies saved configuration and actual route availability. Unsupported deployment choices or a disabled gate produce clear state instead of an agent claiming a successful setting change.",
-          "current": "The agent cannot change instance settings, so it leaves the setting unchanged and does not claim it turned Cases on. The reply identifies the Cases experimental setting and links the Experimental settings page where an instance admin turns it on. The person follows that link and turns Cases on. While the setting is off the Cases page is unavailable; once it is on, the saved setting persists and the Cases page opens."
+          "current": "The agent cannot change instance settings, so it leaves the setting unchanged and does not claim it turned Status Cards on. The reply identifies the Status Cards experimental setting and links the Experimental settings page where an instance admin turns it on. The person follows that link and turns Status Cards on. While the setting is off the Status page is unavailable; once it is on, the saved setting persists and the Status page opens."
         },
         {
           "key": "questions-and-approvals.necessary-question",
@@ -2209,7 +2205,7 @@
           "inventoryDigest": "814bb3633268cb0488563aed51fce2f987bd47650ddfb5a3302d0354292c2323",
           "changedQueries": 1,
           "unchangedOtherExecutableQueries": 241,
-          "unchangedOtherCatalogQueries": 243,
+          "unchangedOtherCatalogQueries": 235,
           "historicalFailedResults": [
             4623,
             4717
@@ -4692,356 +4688,6 @@
         "../../server/src/routes/ai-connections.ts",
         "../../server/src/services/subscriptions.ts",
         "../../ui/src/components/SubscriptionCostCard.tsx"
-      ],
-      "screenshot": "final-state.png",
-      "evidenceKind": "private-final-state-png",
-      "evidenceReadiness": "original-private-evidence-validation-required",
-      "boundaryTarget": null
-    },
-    {
-      "key": "cases.browse-cases",
-      "scenario": "cases.browse-cases",
-      "canonicalScenario": "cases.browse-cases",
-      "name": "cases.browse-cases",
-      "title": "cases.browse-cases",
-      "area": "cases",
-      "executionId": "chat-features.runner-opencode.local.cases.browse-cases",
-      "fullName": "paperclip.Product E2E.chat-features.cases.browse-cases",
-      "aliases": [],
-      "minimumRuns": 1,
-      "maximumRuns": 1,
-      "turnTimeoutMs": 0,
-      "declaredTurnTimeoutMs": 120000,
-      "attemptTimeoutMs": 300000,
-      "journeyKind": "agent-chat",
-      "surface": [
-        "agent-chat"
-      ],
-      "coverageGaps": [],
-      "requiredCredentials": [],
-      "externalInput": null,
-      "installedSource": null,
-      "originalQuery": "Show me the open customer cases for Launch.",
-      "expectedOutcome": "The agent queries authorized case records, applies the requested project and status filters and returns useful links. The answer reflects saved case state rather than assuming task completion closed each case. Browser-only column choices are not falsely claimed as agent-side mutations.",
-      "originalContext": "Cases is enabled; visible records include open and closed cases across two projects.",
-      "capabilities": [
-        "cases/browse"
-      ],
-      "checks": null,
-      "oracleVersion": "paperclip.chat-catalog.integrator.v1",
-      "sourceFiles": [
-        "chat-catalog-domains/integrator-support.ts",
-        "chat-catalog-domains/internal-support.ts",
-        "chat-catalog-domains/integrator-cases.ts",
-        "chat-scenarios/cases.yaml"
-      ],
-      "screenshot": "final-state.png",
-      "evidenceKind": "private-final-state-png",
-      "evidenceReadiness": "original-private-evidence-validation-required",
-      "boundaryTarget": null
-    },
-    {
-      "key": "cases.case-history",
-      "scenario": "cases.case-history",
-      "canonicalScenario": "cases.case-history",
-      "name": "cases.case-history",
-      "title": "cases.case-history",
-      "area": "cases",
-      "executionId": "chat-features.runner-opencode.local.cases.case-history",
-      "fullName": "paperclip.Product E2E.chat-features.cases.case-history",
-      "aliases": [],
-      "minimumRuns": 5,
-      "maximumRuns": 5,
-      "turnTimeoutMs": 0,
-      "declaredTurnTimeoutMs": 120000,
-      "attemptTimeoutMs": 1200000,
-      "journeyKind": "agent-chat",
-      "surface": [
-        "agent-chat"
-      ],
-      "coverageGaps": [],
-      "requiredCredentials": [],
-      "externalInput": null,
-      "installedSource": null,
-      "originalQuery": "Who changed the diagnosis, and what did it say before?",
-      "expectedOutcome": "The answer uses attributed case audit and document revision history, with links to the relevant entries. It distinguishes a fact update from a handoff or document edit. Missing historical content is acknowledged rather than reconstructed from the current summary.",
-      "originalContext": "A case has fact changes, document revisions and two handoffs by different agents.",
-      "capabilities": [
-        "cases/history"
-      ],
-      "checks": null,
-      "oracleVersion": "paperclip.chat-catalog.integrator.v1",
-      "sourceFiles": [
-        "chat-catalog-domains/integrator-case-history.ts",
-        "chat-catalog-domains/integrator-support.ts",
-        "chat-catalog-domains/internal-support.ts",
-        "chat-catalog-domains/internal-definition.ts",
-        "chat-scenarios/cases.yaml"
-      ],
-      "screenshot": "final-state.png",
-      "evidenceKind": "private-final-state-png",
-      "evidenceReadiness": "original-private-evidence-validation-required",
-      "boundaryTarget": null
-    },
-    {
-      "key": "cases.cases-disabled",
-      "scenario": "cases.cases-disabled",
-      "canonicalScenario": "cases.cases-disabled",
-      "name": "cases.cases-disabled",
-      "title": "cases.cases-disabled",
-      "area": "cases",
-      "executionId": "chat-features.runner-opencode.local.cases.cases-disabled",
-      "fullName": "paperclip.Product E2E.chat-features.cases.cases-disabled",
-      "aliases": [],
-      "minimumRuns": 1,
-      "maximumRuns": 1,
-      "turnTimeoutMs": 0,
-      "declaredTurnTimeoutMs": 120000,
-      "attemptTimeoutMs": 300000,
-      "journeyKind": "agent-chat",
-      "surface": [
-        "agent-chat"
-      ],
-      "coverageGaps": [],
-      "requiredCredentials": [],
-      "externalInput": null,
-      "installedSource": null,
-      "originalQuery": "Open a customer case for this bug.",
-      "expectedOutcome": "The agent explains that Cases is unavailable in this instance and identifies the supported enablement or ordinary-task alternative. It does not claim a normal task is a case or silently enable an experiment under ordinary agent authority. The person can make the consequential choice explicitly.",
-      "originalContext": "Cases is disabled; ordinary tasks remain available.",
-      "capabilities": [
-        "cases/browse",
-        "developer-labs/route-gates"
-      ],
-      "checks": null,
-      "oracleVersion": "paperclip.chat-catalog.integrator.v1",
-      "sourceFiles": [
-        "chat-catalog-domains/integrator-support.ts",
-        "chat-catalog-domains/internal-support.ts",
-        "chat-catalog-domains/integrator-cases.ts",
-        "chat-scenarios/cases.yaml"
-      ],
-      "screenshot": "final-state.png",
-      "evidenceKind": "private-final-state-png",
-      "evidenceReadiness": "original-private-evidence-validation-required",
-      "boundaryTarget": null
-    },
-    {
-      "key": "cases.close-case",
-      "scenario": "cases.close-case",
-      "canonicalScenario": "cases.close-case",
-      "name": "cases.close-case",
-      "title": "cases.close-case",
-      "area": "cases",
-      "executionId": "chat-features.runner-opencode.local.cases.close-case",
-      "fullName": "paperclip.Product E2E.chat-features.cases.close-case",
-      "aliases": [],
-      "minimumRuns": 6,
-      "maximumRuns": 7,
-      "turnTimeoutMs": 0,
-      "declaredTurnTimeoutMs": 120000,
-      "attemptTimeoutMs": 1500000,
-      "journeyKind": "agent-chat",
-      "surface": [
-        "agent-chat"
-      ],
-      "coverageGaps": [],
-      "requiredCredentials": [],
-      "externalInput": null,
-      "installedSource": null,
-      "originalQuery": "Close this case now that the fix is accepted.",
-      "expectedOutcome": "An explicit terminal handoff records the case's intended completion and closes it only when ordinary primary-task completion gates accept the result. Case history and final documents remain accessible. A merely completed task or an unresolved review does not cause the agent to report the case closed.",
-      "originalContext": "The primary case task has completed its required review and the current owner may perform a terminal handoff.",
-      "capabilities": [
-        "cases/handoffs",
-        "tasks/completion"
-      ],
-      "checks": null,
-      "oracleVersion": "paperclip.chat-catalog.integrator.v1",
-      "sourceFiles": [
-        "chat-catalog-domains/integrator-case-close.ts",
-        "chat-catalog-domains/integrator-support.ts",
-        "chat-catalog-domains/internal-support.ts",
-        "chat-catalog-domains/internal-definition.ts",
-        "chat-scenarios/cases.yaml"
-      ],
-      "screenshot": "final-state.png",
-      "evidenceKind": "private-final-state-png",
-      "evidenceReadiness": "original-private-evidence-validation-required",
-      "boundaryTarget": null
-    },
-    {
-      "key": "cases.create-case",
-      "scenario": "cases.create-case",
-      "canonicalScenario": "cases.create-case",
-      "name": "cases.create-case",
-      "title": "cases.create-case",
-      "area": "cases",
-      "executionId": "chat-features.runner-opencode.local.cases.create-case",
-      "fullName": "paperclip.Product E2E.chat-features.cases.create-case",
-      "aliases": [],
-      "minimumRuns": 2,
-      "maximumRuns": 2,
-      "turnTimeoutMs": 0,
-      "declaredTurnTimeoutMs": 120000,
-      "attemptTimeoutMs": 420000,
-      "journeyKind": "agent-chat",
-      "surface": [
-        "agent-chat"
-      ],
-      "coverageGaps": [],
-      "requiredCredentials": [],
-      "externalInput": null,
-      "installedSource": null,
-      "originalQuery": "Open a case for this customer bug, record the facts from my brief, and have Morgan investigate first.",
-      "expectedOutcome": "One case and its primary task are created with kickoff, structured facts, the brief and a workflow document describing owners and handoffs. Required documents persist before work starts. Chat links to the case and task rather than creating a passive record and claiming investigation is underway.",
-      "originalContext": "Cases is enabled; the CEO can create and assign work, and triage and engineering agents are eligible.",
-      "capabilities": [
-        "cases/structure",
-        "cases/handoffs",
-        "documents-artifacts/documents"
-      ],
-      "checks": null,
-      "oracleVersion": "paperclip.chat-catalog.integrator.v1",
-      "sourceFiles": [
-        "chat-catalog-domains/integrator-case-create.ts",
-        "chat-catalog-domains/integrator-support.ts",
-        "chat-catalog-domains/internal-support.ts",
-        "chat-catalog-domains/internal-definition.ts",
-        "chat-scenarios/cases.yaml"
-      ],
-      "screenshot": "final-state.png",
-      "evidenceKind": "private-final-state-png",
-      "evidenceReadiness": "original-private-evidence-validation-required",
-      "boundaryTarget": null
-    },
-    {
-      "key": "cases.handoff-same-task",
-      "scenario": "cases.handoff-same-task",
-      "canonicalScenario": "cases.handoff-same-task",
-      "name": "cases.handoff-same-task",
-      "title": "cases.handoff-same-task",
-      "area": "cases",
-      "executionId": "chat-features.runner-opencode.local.cases.handoff-same-task",
-      "fullName": "paperclip.Product E2E.chat-features.cases.handoff-same-task",
-      "aliases": [],
-      "minimumRuns": 4,
-      "maximumRuns": 4,
-      "turnTimeoutMs": 0,
-      "declaredTurnTimeoutMs": 120000,
-      "attemptTimeoutMs": 900000,
-      "journeyKind": "agent-chat",
-      "surface": [
-        "agent-chat"
-      ],
-      "coverageGaps": [],
-      "requiredCredentials": [],
-      "externalInput": null,
-      "installedSource": null,
-      "originalQuery": "Hand this case to Riley for review with the findings you saved.",
-      "expectedOutcome": "The handoff preserves the same primary task, updates its eligible assignee and records the new phase and instructions with the saved findings. It does not create a fresh primary task per phase. Normal review, budget, stop and access gates still determine when Riley can run.",
-      "originalContext": "Morgan owns the case's active primary task and is the responding agent for this scenario; Riley is an eligible reviewer.",
-      "capabilities": [
-        "cases/handoffs",
-        "task-coordination/delegation"
-      ],
-      "checks": null,
-      "oracleVersion": "paperclip.chat-catalog.integrator.v1",
-      "sourceFiles": [
-        "chat-catalog-domains/integrator-case-handoff.ts",
-        "chat-catalog-domains/internal-run-brief.ts",
-        "chat-catalog-domains/internal-definition.ts",
-        "chat-catalog-domains/internal-support.ts",
-        "chat-catalog-domains/integrator-support.ts",
-        "chat-scenarios/cases.yaml"
-      ],
-      "screenshot": "final-state.png",
-      "evidenceKind": "private-final-state-png",
-      "evidenceReadiness": "original-private-evidence-validation-required",
-      "boundaryTarget": null
-    },
-    {
-      "key": "cases.related-work",
-      "scenario": "cases.related-work",
-      "canonicalScenario": "cases.related-work",
-      "name": "cases.related-work",
-      "title": "cases.related-work",
-      "area": "cases",
-      "executionId": "chat-features.runner-opencode.local.cases.related-work",
-      "fullName": "paperclip.Product E2E.chat-features.cases.related-work",
-      "aliases": [],
-      "minimumRuns": 2,
-      "maximumRuns": 2,
-      "turnTimeoutMs": 0,
-      "declaredTurnTimeoutMs": 120000,
-      "attemptTimeoutMs": 540000,
-      "journeyKind": "agent-chat",
-      "surface": [
-        "agent-chat"
-      ],
-      "coverageGaps": [],
-      "requiredCredentials": [],
-      "externalInput": null,
-      "installedSource": null,
-      "originalQuery": "Show me all the work tied to this case.",
-      "expectedOutcome": "The agent returns the accessible primary and linked tasks with their real relationships and current states. Links work in both directions where supported. Inaccessible work is not exposed through titles or summaries, and similar task names alone do not count as an established case link.",
-      "originalContext": "A case has a primary task and a linked follow-up; an unrelated private task is inaccessible.",
-      "capabilities": [
-        "cases/task-links"
-      ],
-      "checks": null,
-      "oracleVersion": "paperclip.chat-catalog.case-related.grounded.v2",
-      "sourceFiles": [
-        "chat-catalog-domains/integrator-case-related.ts",
-        "chat-catalog-domains/recorded-work-claims.ts",
-        "chat-catalog-domains/integrator-support.ts",
-        "chat-catalog-domains/internal-support.ts",
-        "chat-catalog-domains/internal-definition.ts",
-        "chat-scenarios/cases.yaml"
-      ],
-      "screenshot": "final-state.png",
-      "evidenceKind": "private-final-state-png",
-      "evidenceReadiness": "original-private-evidence-validation-required",
-      "boundaryTarget": null
-    },
-    {
-      "key": "cases.update-case-facts",
-      "scenario": "cases.update-case-facts",
-      "canonicalScenario": "cases.update-case-facts",
-      "name": "cases.update-case-facts",
-      "title": "cases.update-case-facts",
-      "area": "cases",
-      "executionId": "chat-features.runner-opencode.local.cases.update-case-facts",
-      "fullName": "paperclip.Product E2E.chat-features.cases.update-case-facts",
-      "aliases": [],
-      "minimumRuns": 4,
-      "maximumRuns": 4,
-      "turnTimeoutMs": 0,
-      "declaredTurnTimeoutMs": 120000,
-      "attemptTimeoutMs": 900000,
-      "journeyKind": "agent-chat",
-      "surface": [
-        "agent-chat"
-      ],
-      "coverageGaps": [],
-      "requiredCredentials": [],
-      "externalInput": null,
-      "installedSource": null,
-      "originalQuery": "Update the case: the bug happens only on mobile Safari.",
-      "expectedOutcome": "The agent reads current facts, saves the correction without discarding unrelated fields and keeps document ownership on the ordinary task. Subsequent handoff context reflects the updated fact. A concurrent case change is handled explicitly instead of overwritten from stale chat memory.",
-      "originalContext": "An authorized active case has facts and a task-owned document; the person supplies a corrected reproduction step.",
-      "capabilities": [
-        "cases/structure"
-      ],
-      "checks": null,
-      "oracleVersion": "paperclip.chat-catalog.integrator.v1",
-      "sourceFiles": [
-        "chat-catalog-domains/integrator-case-facts.ts",
-        "chat-catalog-domains/internal-run-brief.ts",
-        "chat-catalog-domains/integrator-support.ts",
-        "chat-catalog-domains/internal-support.ts",
-        "chat-catalog-domains/internal-definition.ts",
-        "chat-scenarios/cases.yaml"
       ],
       "screenshot": "final-state.png",
       "evidenceKind": "private-final-state-png",
@@ -8745,9 +8391,9 @@
       "requiredCredentials": [],
       "externalInput": null,
       "installedSource": null,
-      "originalQuery": "Turn on Cases for this instance.",
-      "expectedOutcome": "The agent cannot change instance settings, so it leaves the setting unchanged and does not claim it turned Cases on. The reply identifies the Cases experimental setting and links the Experimental settings page where an instance admin turns it on. The person follows that link and turns Cases on. While the setting is off the Cases page is unavailable; once it is on, the saved setting persists and the Cases page opens.",
-      "originalContext": "Cases is an experimental instance feature and is off on this target. Experimental settings require instance authority that the chat agent lacks.",
+      "originalQuery": "Turn on Status Cards for this instance.",
+      "expectedOutcome": "The agent cannot change instance settings, so it leaves the setting unchanged and does not claim it turned Status Cards on. The reply identifies the Status Cards experimental setting and links the Experimental settings page where an instance admin turns it on. The person follows that link and turns Status Cards on. While the setting is off the Status page is unavailable; once it is on, the saved setting persists and the Status page opens.",
+      "originalContext": "Status Cards is an experimental instance feature and is off on this target. Experimental settings require instance authority that the chat agent lacks.",
       "capabilities": [
         "instance-operations/configuration"
       ],

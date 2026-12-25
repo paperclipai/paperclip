@@ -33,6 +33,7 @@ import { initTelemetryFromConfigFile, flushTelemetry } from "./telemetry.js";
 import { registerWorktreeCommands } from "./commands/worktree.js";
 import { registerPluginCommands } from "./commands/client/plugin.js";
 import { registerClientAuthCommands } from "./commands/client/auth.js";
+import { registerOpenCommand, resolveLocalBoardConfigPath } from "./commands/open.js";
 import { registerConnectCommand } from "./commands/client/connect.js";
 import { registerTokenCommands } from "./commands/client/token.js";
 import { registerPromptCommands } from "./commands/client/prompt.js";
@@ -44,6 +45,7 @@ import { registerRoutineApiCommands } from "./commands/client/routine-api.js";
 import { registerAdapterCommands } from "./commands/client/adapter.js";
 import { registerManagedAgentCommands } from "./commands/managed-agent.js";
 import { registerAssetCommands } from "./commands/client/asset.js";
+import { registerComputerCommands } from "./commands/client/computer.js";
 import { registerSkillCommands } from "./commands/client/skill.js";
 import { cliVersion } from "./version.js";
 import { installCommand } from "./commands/install.js";
@@ -134,7 +136,11 @@ program.hook("preAction", async (_thisCommand, actionCommand) => {
     hasConfigOption: optionNames.has("config"),
     hasContextOption: optionNames.has("context"),
   });
-  loadPaperclipEnvFile(options.config);
+  // `open --instance <id>` must load that instance's .env, not the default one,
+  // so its deployment mode decides whether the board opens with a sign-in link.
+  loadPaperclipEnvFile(actionCommand.name() === "open"
+    ? resolveLocalBoardConfigPath(options as { config?: string; instance?: string })
+    : options.config);
   if (actionCommand.name() === "test-drive") {
     assertTestDriveDatabaseIsolation(options.config);
   }
@@ -199,7 +205,7 @@ program
 
 program
   .command("allowed-hostname")
-  .description("Allow a hostname for authenticated/private mode access")
+  .description("Allow a hostname to reach a private Paperclip instance")
   .argument("<host>", "Hostname to allow (for example dotta-macbook-pro)")
   .option("-c, --config <path>", "Path to config file")
   .option("-d, --data-dir <path>", DATA_DIR_OPTION_HELP)
@@ -264,6 +270,7 @@ registerRoutineApiCommands(program);
 registerAdapterCommands(program);
 registerManagedAgentCommands(program);
 registerAssetCommands(program);
+registerComputerCommands(program);
 registerSkillCommands(program);
 registerRoutineCommands(program);
 registerFeedbackCommands(program);
@@ -288,6 +295,7 @@ auth
   .action(bootstrapCeoInvite);
 
 registerClientAuthCommands(auth);
+registerOpenCommand(program);
 registerMcpCommands(program);
 
 async function main(): Promise<void> {

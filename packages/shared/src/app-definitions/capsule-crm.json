@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "slug": "capsule-crm",
+  "name": "Capsule CRM",
+  "description": "Search and inspect Capsule CRM contacts, organisations, opportunities, tasks, and projects, and create parties or follow-up tasks via the Capsule CRM v2 REST API.",
+  "categories": [
+    "productivity",
+    "commerce"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/capsule-crm.png"
+  },
+  "urlPatterns": [
+    "https://*.capsulecrm.com/*",
+    "https://api.capsulecrm.com/*"
+  ],
+  "docsUrl": "https://developer.capsulecrm.com/v2/overview/getting-started",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Capsule CRM",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect your Capsule CRM workspace using a Personal Access Token (Authorization: Bearer <token>).",
+      "defaults": {
+        "serverUrl": "https://api.capsulecrm.com/api/v2"
+      },
+      "guidanceMd": "Open Capsule CRM My Preferences -> API Authentication Tokens, generate a Personal Access Token, and paste it below. Paperclip stores the token in its encrypted vault and authenticates requests with `Authorization: Bearer <token>`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Capsule CRM Personal Access Token",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Capsule CRM Personal Access Token",
+          "secret": true,
+          "helperMd": "Create a Personal Access Token in Capsule CRM My Preferences -> API Authentication Tokens. The token stays encrypted in the Paperclip vault."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://developer.capsulecrm.com/v2/overview/authentication",
+        "docs": "https://developer.capsulecrm.com/v2/overview/getting-started"
+      }
+    }
+  ],
+  "agentInstructions": {
+    "id": "capsule-crm-default-v1",
+    "version": 1,
+    "text": "Read or search existing Capsule CRM contacts, organisations, opportunities, tasks, and projects before creating new records so you avoid duplicates. Pass valid YYYY-MM-DD calendar dates for task due dates, and confirm person vs organisation required fields before creating a party. If a request fails with 401/403, report that the Personal Access Token is invalid; if a write returns capsule_crm_outcome_unknown or times out, inspect existing parties or tasks before retrying."
+  }
+}

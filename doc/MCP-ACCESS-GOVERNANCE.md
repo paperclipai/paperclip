@@ -130,8 +130,12 @@ validation and redaction. The provider receives a bounded asset reference and
 uses `read_tool_result` to retrieve UTF-8 JSON pages. The entire result is preserved:
 each page includes the next byte offset until EOF.
 The reader fits each encoded page within 500,000 bytes, including JSON escaping,
-with space left for PRP framing. Reading the saved response
-does not call the upstream tool again. The reader requires a currently authorized
+with space left for PRP framing. For native Claude Code runs, Paperclip caps
+assigned-tool results and saved-result pages at 24,000 encoded bytes to fit
+Claude Code's default MCP output limits. An oversized Claude result includes
+the first page and a cursor for the next page. Append the `data` chunks in
+order, then parse the complete JSON. Reading the saved response does not call
+the upstream tool again. The reader requires a currently authorized
 run, the same task and agent, and the existing asset/responsible-user access checks.
 It works when generic API tools are disabled. Storage uses the existing response
 capture quotas and audit path. A failure to save a completed action remains an

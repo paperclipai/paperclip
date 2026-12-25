@@ -6,7 +6,8 @@ import { AiConnectionSelect } from "./AiConnectionSelect";
 import { replayLeaks } from "@/lib/analytics/replay-recording.test-utils";
 import type { ComponentProps } from "react";
 
-vi.mock("@/pages/apps/AppLogo", () => ({ AppLogo: () => null }));
+const appLogoMock = vi.fn((_props: Record<string, unknown>) => null);
+vi.mock("@/pages/apps/AppLogo", () => ({ AppLogo: (props: Record<string, unknown>) => appLogoMock(props) }));
 
 let root: Root;
 let container: HTMLDivElement;
@@ -125,4 +126,114 @@ it("masks the selected connection in the trigger and the account labels in the o
   expect(replayLeaks("ivo.castellan@example.test", document.body)).toEqual({ rendered: true, recorded: false });
   expect(replayLeaks("wren.halloway@example.test", document.body)).toEqual({ rendered: true, recorded: false });
   expect(replayLeaks("Connect an account", document.body)).toEqual({ rendered: true, recorded: false });
+});
+
+it("passes plugin provider logoUrl and darkLogoUrl to AppLogo for plugin-backed connections", async () => {
+  appLogoMock.mockClear();
+  const pluginKey = "fixture.managed-ai";
+  const connections = [{
+    id: "plugin-conn",
+    grantId: "plugin-grant",
+    companyId: "company",
+    provider: "openai" as const,
+    method: "api_key" as const,
+    name: "Company Managed AI",
+    ownership: "shared" as const,
+    status: "connected" as const,
+    routing: {
+      kind: "plugin" as const,
+      pluginKey,
+      protocol: "chat" as const,
+      auth: "bearer" as const,
+      harnesses: ["opencode_local" as const],
+      models: [{ id: "default", label: "Default" }],
+    },
+  }];
+  const pluginProviders = [{
+    pluginKey,
+    slug: "ai-provider-fixture",
+    name: "Managed AI",
+    description: "Managed AI models",
+    protocol: "chat" as const,
+    logoUrl: "/brands/apps/paperclip.svg",
+    darkLogoUrl: "/brands/apps/paperclip-dark.svg",
+    harnesses: ["opencode_local" as const],
+    available: true,
+    models: [{ id: "default", label: "Default" }],
+  }];
+  await openConnections({
+    adapterType: "opencode_local",
+    connections,
+    pluginProviders,
+    value: {
+      provider: "openai",
+      method: "api_key",
+      mode: "shared",
+      connectionId: "plugin-conn",
+      grantId: "plugin-grant",
+    },
+  });
+  expect(appLogoMock).toHaveBeenCalledWith(expect.objectContaining({
+    name: "Managed AI",
+    logoUrl: "/brands/apps/paperclip.svg",
+    darkLogoUrl: "/brands/apps/paperclip-dark.svg",
+  }));
+});
+
+it("hides managed-harness connections with hideFromPlugins from manual connection selection", async () => {
+  const pluginKey = "fixture.hidden-managed-ai";
+  const connections = [{
+    id: "hidden-plugin-conn",
+    grantId: "hidden-plugin-grant",
+    companyId: "company",
+    provider: "openai" as const,
+    method: "api_key" as const,
+    name: "Managed AI",
+    ownership: "shared" as const,
+    status: "connected" as const,
+    routing: {
+      kind: "plugin" as const,
+      pluginKey,
+      protocol: "chat" as const,
+      auth: "bearer" as const,
+      harnesses: ["opencode_local" as const],
+      models: [{ id: "default", label: "Default" }],
+    },
+  }];
+  const pluginProviders = [{
+    pluginKey,
+    slug: "ai-provider-hidden",
+    name: "Managed AI",
+    description: "Managed AI models",
+    protocol: "chat" as const,
+    harnesses: ["opencode_local" as const],
+    managedHarness: {
+      baseHarness: "opencode_local" as const,
+      label: "Managed AI",
+      hideFromPlugins: true,
+      hideModelSelector: true,
+      autoEnable: true,
+    },
+    available: true,
+    models: [{ id: "default", label: "Default" }],
+  }];
+  const options = await openConnections({
+    adapterType: "opencode_local",
+    connections,
+    pluginProviders,
+  });
+  expect(options.some((option) => option.textContent?.includes("Managed AI"))).toBe(false);
+});
+
+it.each([true, false])("applies You.com availability to saved and default accounts (available=%s)", async allowYouCom => {
+  const options = await openConnections({
+    adapterType: "codex_local", allowYouCom, requirement: { companyId: "company", provider: "openai" },
+    connections: [{
+      id: "you", grantId: "grant", companyId: "company", provider: "openai", method: "api_key",
+      routing: { kind: "youcom-inference", protocol: "chat", auth: "bearer", models: [] },
+      name: "Inference account", ownership: "personal", ownerUserId: "user", isDefault: true, status: "connected",
+    }],
+  });
+  expect(options.some(option => option.textContent?.includes("Inference account"))).toBe(allowYouCom);
+  expect(options.some(option => option.textContent?.includes("Responsible user"))).toBe(allowYouCom);
 });

@@ -498,7 +498,7 @@ describeEmbeddedPostgres("chat endpoint deadlock lock ordering", () => {
     try {
       await isAgentLocked;
 
-      intentPromise = svc.createLinkIntent(f.endpointId, f.principalId, 900);
+      intentPromise = svc.createLinkIntent(f.endpointId, f.principalId, 900, null);
       revokePromise = svc.revokeLink(f.endpointId, f.principalId);
       void intentPromise.catch(() => undefined);
       void revokePromise.catch(() => undefined);

@@ -79,10 +79,15 @@ function normalizeArtifactsResponse(
 }
 
 export const artifactsApi = {
-  list: async (companyId: string, params?: ListArtifactsParams): Promise<CompanyArtifactsResponse> => {
-    const raw = await api.get<CompanyArtifactsResponse | CompanyArtifact[]>(
-      `/companies/${companyId}/artifacts${buildArtifactsQuery(params)}`,
-    );
+  list: async (
+    companyId: string,
+    params?: ListArtifactsParams,
+    options?: { signal?: AbortSignal },
+  ): Promise<CompanyArtifactsResponse> => {
+    const path = `/companies/${companyId}/artifacts${buildArtifactsQuery(params)}`;
+    const raw = await (options?.signal
+      ? api.get<CompanyArtifactsResponse | CompanyArtifact[]>(path, { signal: options.signal })
+      : api.get<CompanyArtifactsResponse | CompanyArtifact[]>(path));
     return normalizeArtifactsResponse(raw);
   },
 };

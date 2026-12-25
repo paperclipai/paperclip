@@ -598,6 +598,7 @@ async function runReleaseRecoveryTail(
     HEARTBEAT_RUN_TERMINAL_STATUSES.has(run.status);
 
   const immediateApplies =
+    run.configurationRestored !== true &&
     (issue.status === "todo" || issue.status === "in_progress") &&
     !issue.assigneeUserId &&
     !issue.hiddenAt &&

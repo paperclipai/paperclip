@@ -182,6 +182,7 @@ describe("genericConnectGuidance", () => {
       "oauth_dcr_not_supported",
       "oauth_dcr_client_auth_unsupported",
       "oauth_client_registration_unavailable",
+      "oauth_client_not_configured",
       "oauth_manual_client_required",
       "oauth_manual_client_rebinding_required",
     ]) {

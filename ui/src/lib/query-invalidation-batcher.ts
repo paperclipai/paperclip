@@ -86,13 +86,21 @@ export const AMBIENT_INVALIDATION_SPACING_MS = 10_000;
 
 /**
  * Minimum time between two off-surface ambient refreshes of the sidebar
- * attention summary (`GET /attention/summary`) triggered by indirect run or
- * task events while the user is not viewing `/decisions` or
- * `/issues?view=needs_attention`. Direct attention events (`attention.*`,
- * approvals, interactions, join requests, decisions, budget incidents) and
- * on-surface views continue to use the fast lane.
+ * attention summary (`GET /attention/summary`) triggered by background run or
+ * company events while the user is not viewing `/decisions` or
+ * `/issues?view=needs_attention`. On-surface views, the current user's own
+ * attention mutations, and permission/audience resets remain immediate.
  */
 export const OFF_SURFACE_ATTENTION_SPACING_MS = 45_000;
+
+/**
+ * Minimum time between two calm background refreshes of `GET /inbox/mine` when
+ * an untracked company event omits enough detail (e.g. stripped authenticated
+ * activity payloads on non-toast-classified actions) to prove non-relevance.
+ * Events affecting tracked Mine tasks, subtasks, or the current user continue
+ * to refresh on the regular ambient lane.
+ */
+export const CALM_INBOX_MINE_SPACING_MS = 60_000;
 
 export function createInvalidationBatcher(
   queryClient: Pick<QueryClient, "invalidateQueries">,

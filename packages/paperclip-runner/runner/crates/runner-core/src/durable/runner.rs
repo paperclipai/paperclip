@@ -529,10 +529,32 @@ impl HostedRunnerControl {
 }
 
 pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
+    config: DurableRunnerConfig,
+    bootstrap_ticket: BootstrapTicket,
+    executor: E,
+    host_control: Option<HostControl>,
+) -> Result<(), DurableRunnerError> {
+    let mut opened = None;
+    let outcome = run_durable_runner_session(
+        config,
+        bootstrap_ticket,
+        executor,
+        host_control,
+        &mut opened,
+    );
+    if let (Err(error), Some(store)) = (&outcome, opened) {
+        store.record_exit_reason(error);
+    }
+    outcome
+}
+
+/// `opened` receives the state store once this Runner owns the state in it.
+fn run_durable_runner_session<E: CommandExecutor>(
     mut config: DurableRunnerConfig,
     bootstrap_ticket: BootstrapTicket,
     mut executor: E,
     #[allow(unused_variables)] host_control: Option<HostControl>,
+    opened: &mut Option<DurableStateStore>,
 ) -> Result<(), DurableRunnerError> {
     #[cfg(unix)]
     let mut host_control = host_control.map(HostedRunnerControl::new);
@@ -560,6 +582,7 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
         executor.observe_fresh_durable_state()?;
     }
     let (mut state, recovered) = store.load_or_create(&config)?;
+    *opened = Some(store.clone());
     #[cfg(unix)]
     if let Some(control) = host_control
         .as_mut()
@@ -1120,10 +1143,8 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                 &mut sent_source_seq,
                 connection.protocol_version,
             ) {
-                disconnected_since.get_or_insert_with(Instant::now);
                 state.record_diagnostic(error.to_string());
-                state.reconnect_count = state.reconnect_count.saturating_add(1);
-                store.save(&state)?;
+                schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
                 break;
             }
             if current_unix_ms()? >= connection.expires_at_unix_ms {
@@ -1160,10 +1181,8 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                         "connectionLeaseRevocationEpoch": connection.revocation_epoch,
                     }),
                 )) {
-                    disconnected_since.get_or_insert_with(Instant::now);
                     state.record_diagnostic(format!("lease renewal reconnect scheduled: {error}"));
-                    state.reconnect_count = state.reconnect_count.saturating_add(1);
-                    store.save(&state)?;
+                    schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
                     break;
                 }
                 // Retry a lost reply before expiry without flooding the channel.
@@ -1236,20 +1255,16 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                 Ok(Some(message)) => message,
                 Ok(None) => continue,
                 Err(error) => {
-                    disconnected_since.get_or_insert_with(Instant::now);
                     state.record_diagnostic(error.to_string());
-                    state.reconnect_count = state.reconnect_count.saturating_add(1);
-                    store.save(&state)?;
+                    schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
                     break;
                 }
             };
             if let Err(error) = validate_control_identity(&message, &state, Some(&connection)) {
-                disconnected_since.get_or_insert_with(Instant::now);
                 state.record_diagnostic(format!(
                     "control identity mismatch closed the connection: {error}"
                 ));
-                state.reconnect_count = state.reconnect_count.saturating_add(1);
-                store.save(&state)?;
+                schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
                 break;
             }
             match message.get("kind").and_then(Value::as_str) {
@@ -1336,10 +1351,8 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                                 error,
                             );
                         }
-                        disconnected_since.get_or_insert_with(Instant::now);
                         state.record_diagnostic(error.to_string());
-                        state.reconnect_count = state.reconnect_count.saturating_add(1);
-                        store.save(&state)?;
+                        schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
                         break;
                     }
                     if lifecycle.durable_state().is_some() {
@@ -1435,7 +1448,7 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                     return Ok(());
                 }
                 Some("ping") => {
-                    transport.send_json(&control_envelope(
+                    if let Err(error) = transport.send_json(&control_envelope(
                         &state,
                         &connection,
                         "pong",
@@ -1444,15 +1457,17 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                             "ackedSourceSeq": state.acked_source_seq,
                             "outboxBytes": state.outbox_bytes(),
                         }),
-                    ))?;
+                    )) {
+                        state.record_diagnostic(error.to_string());
+                        schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
+                        break;
+                    }
                 }
                 _ => {
-                    disconnected_since.get_or_insert_with(Instant::now);
                     state.record_diagnostic(
                         "malformed or unsupported control frame closed the connection",
                     );
-                    state.reconnect_count = state.reconnect_count.saturating_add(1);
-                    store.save(&state)?;
+                    schedule_transport_reconnect(&mut state, &store, &mut disconnected_since)?;
                     break;
                 }
             }
@@ -1471,6 +1486,16 @@ pub fn run_durable_runner_with_host_control<E: CommandExecutor>(
                 .retry_delay(config.reconnect_delay)
                 .min(reconnect_deadline.saturating_duration_since(Instant::now()));
     }
+}
+
+fn schedule_transport_reconnect(
+    state: &mut DurableState,
+    store: &DurableStateStore,
+    disconnected_since: &mut Option<Instant>,
+) -> Result<(), DurableRunnerError> {
+    disconnected_since.get_or_insert_with(Instant::now);
+    state.reconnect_count = state.reconnect_count.saturating_add(1);
+    store.save(state)
 }
 
 #[cfg(unix)]

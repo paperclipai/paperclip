@@ -30,6 +30,13 @@ const companySnapshotSchema: z.ZodType<Company> = z.object({
   updatedAt: z.coerce.date(),
 });
 
+const workspacePreferenceSnapshotSchema = z.object({
+  userId: z.string().min(1),
+  coordinatorWorkspaceEnabled: z.boolean(),
+  timeZone: z.string().nullable().default(null),
+  updatedAt: z.string().nullable().default(null),
+});
+
 const bootstrapSchema: z.ZodType<BoardBootstrap> = z.object({
   userId: z.string().min(1),
   companies: z.array(companySnapshotSchema),
@@ -38,12 +45,18 @@ const bootstrapSchema: z.ZodType<BoardBootstrap> = z.object({
     isInstanceAdmin: z.boolean(),
     companyIds: z.array(z.string().min(1)),
   }),
+  workspacePreference: workspacePreferenceSnapshotSchema.optional(),
 });
 
 /** An unusable optional projection falls back to the existing authenticated reads. */
 export function readBoardBootstrap(value: unknown, userId: string): BoardBootstrap | undefined {
   const parsed = bootstrapSchema.safeParse(value);
-  return parsed.success && parsed.data.userId === userId && parsed.data.boardAccess.userId === userId
-    ? parsed.data
-    : undefined;
+  if (!parsed.success || parsed.data.userId !== userId || parsed.data.boardAccess.userId !== userId) {
+    return undefined;
+  }
+  if (parsed.data.workspacePreference && parsed.data.workspacePreference.userId !== userId) {
+    const { workspacePreference: _ignored, ...rest } = parsed.data;
+    return rest;
+  }
+  return parsed.data;
 }

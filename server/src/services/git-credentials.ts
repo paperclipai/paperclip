@@ -10,7 +10,7 @@ import {
   userSecretDefinitions,
   type Db,
 } from "@paperclipai/db";
-import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { and, eq, inArray, notInArray, or, sql } from "drizzle-orm";
 import { isGitHubDotCom } from "./github-fetch.js";
 import { secretService } from "./secrets.js";
 import { toolAccessService } from "./tool-access.js";
@@ -377,6 +377,7 @@ export async function resolveManagedGitHubIdentitySelection(
     responsibleUserId?: string | null;
     agentId?: string | null;
     allowStandingDelegation?: boolean;
+    viewerPersonalLookup?: boolean;
     excludeGrantId?: string;
     explicitGrantId?: string;
   },
@@ -388,12 +389,14 @@ export async function resolveManagedGitHubIdentitySelection(
 }> {
   const connections = await db.select().from(toolConnections).where(and(
     eq(toolConnections.companyId, companyId),
+    notInArray(toolConnections.status, ["draft", "archived"]),
     or(
       sql`${toolConnections.config}->'sourceTemplateKey' = '"github"'::jsonb`,
       sql`${toolConnections.transportConfig}->'sourceTemplateKey' = '"github"'::jsonb`,
     ),
   ));
   const githubConnections = connections.filter((connection) => {
+    if (connection.status === "draft" || connection.status === "archived") return false;
     const config = connection.config && typeof connection.config === "object" ? connection.config as Record<string, unknown> : {};
     const transportConfig = connection.transportConfig && typeof connection.transportConfig === "object"
       ? connection.transportConfig as Record<string, unknown>
@@ -403,16 +406,27 @@ export async function resolveManagedGitHubIdentitySelection(
   if (githubConnections.length === 0) return { configured: false };
 
   const connectionIds = githubConnections.map((connection) => connection.id);
-  const installs = await db.select().from(toolConnectionInstalls).where(and(
-    eq(toolConnectionInstalls.companyId, companyId),
-    inArray(toolConnectionInstalls.connectionId, connectionIds),
-  ));
-  const sharedGrants = context.agentId
-    ? await sharedAgentGrantIds(db, companyId, context.agentId, githubConnections
-      .filter((connection) => connection.credentialPolicy === "per_agent").map((connection) => connection.id))
-    : new Map<string, string>();
+  const [installs, sharedGrants, viewerPersonalConnectionIds] = await Promise.all([
+    db.select().from(toolConnectionInstalls).where(and(
+      eq(toolConnectionInstalls.companyId, companyId),
+      inArray(toolConnectionInstalls.connectionId, connectionIds),
+    )),
+    context.agentId
+      ? sharedAgentGrantIds(db, companyId, context.agentId, githubConnections
+        .filter((connection) => connection.credentialPolicy === "per_agent").map((connection) => connection.id))
+      : Promise.resolve(new Map<string, string>()),
+    context.viewerPersonalLookup && !context.agentId && context.responsibleUserId
+      ? db.select({ connectionId: connectionGrants.connectionId }).from(connectionGrants).where(and(
+        eq(connectionGrants.companyId, companyId),
+        inArray(connectionGrants.connectionId, connectionIds),
+        eq(connectionGrants.kind, "user"),
+        eq(connectionGrants.subjectUserId, context.responsibleUserId),
+      )).then((rows) => new Set(rows.map((row) => row.connectionId)))
+      : Promise.resolve(new Set<string>()),
+  ]);
   const sharedConnectionIds = new Set(sharedGrants.values());
   const eligibleConnectionIds = new Set(githubConnections.filter((connection) => sharedConnectionIds.has(connection.id)
+    || viewerPersonalConnectionIds.has(connection.id)
     || installs.some((install) =>
       install.connectionId === connection.id && (
         (install.targetType === "company" && install.targetId === companyId)
@@ -567,9 +581,17 @@ export async function resolveManagedGitHubCredential(
     responsibleUserId?: string | null;
     agentId?: string | null;
     allowStandingDelegation?: boolean;
+    viewerPersonalLookup?: boolean;
     explicitGrantId?: string;
   },
-): Promise<{ configured: boolean; identitySource?: "personal" | "dedicated"; credential?: GitCredential; error?: string }> {
+): Promise<{
+  configured: boolean;
+  identitySource?: "personal" | "dedicated";
+  credential?: GitCredential;
+  error?: string;
+  /** Acquisition failed (refresh in progress, vault outage); the authorization itself may still be valid. */
+  temporary?: true;
+}> {
   const selection = await resolveManagedGitHubIdentitySelection(db, companyId, context);
   if (!selection.configured) return { configured: false };
   if (!selection.grant) return { configured: true, identitySource: selection.identitySource, error: selection.error };
@@ -654,13 +676,13 @@ export async function resolveManagedGitHubCredential(
       },
     };
   };
-  let failure: { configured: boolean; identitySource?: "personal" | "dedicated"; error?: string };
+  let failure: { configured: boolean; identitySource?: "personal" | "dedicated"; error?: string; temporary?: true };
   try {
     const result = await acquire(selection);
     if (result.credential) return result;
     failure = result;
   } catch {
-    failure = { configured: true, identitySource: selection.identitySource, error: "GitHub credentials are temporarily unavailable" };
+    failure = { configured: true, identitySource: selection.identitySource, error: "GitHub credentials are temporarily unavailable", temporary: true };
   }
   if (context.explicitGrantId) return failure;
   // Retry credential acquisition, never the GitHub operation. An alternate
