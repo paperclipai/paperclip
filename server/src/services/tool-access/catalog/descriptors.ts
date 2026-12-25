@@ -52,7 +52,7 @@ export function normalizeToolDescriptor(tool: unknown): McpToolDescriptor | null
 // form and silently classifies writes as read-only. We normalise camelCase to
 // snake_case first so "postMessage" -> "post_message", then match the verb when
 // it is delimiter- or word-bounded. This mirrors the gateway classifier in
-// tool-gateway.ts (inferToolRisk) so the two stay consistent.
+// tool-risk-inference.ts (inferToolRisk) so the two stay consistent.
 function verbMatches(toolName: string, verbs: string): boolean {
   const normalized = toolName
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
