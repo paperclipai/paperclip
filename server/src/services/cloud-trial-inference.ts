@@ -468,14 +468,13 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
               setResolvedOnboardingVariant(onboardingVariant);
               setResolvedCloudTrialInferenceEnabled(trialInferenceEnabled);
             }
-            const resolvedTrialModel =
-              status?.defaultModel?.trim() || status?.model?.trim();
+            const resolvedTrialModel = resolveCloudTrialModel(
+              status?.defaultModel ?? status?.model,
+            );
             return {
               onboardingVariant,
               trialInferenceEnabled,
-              ...(resolvedTrialModel
-                ? { trialModel: resolveCloudTrialModel(resolvedTrialModel) }
-                : {}),
+              ...(resolvedTrialModel ? { trialModel: resolvedTrialModel } : {}),
             };
           } catch (err) {
             logger.warn(
@@ -617,7 +616,7 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
               pluginKey: statusClient.pluginKey,
               err: err instanceof Error ? err.message : String(err),
             },
-            "Trial inference plugin getStatus failed during migrateTrialAgents; using fallback migration defaults",
+            "Trial inference plugin getStatus failed during migrateTrialAgents; using cached or configured migration targets",
           );
         }
       }

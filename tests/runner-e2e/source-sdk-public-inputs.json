@@ -461,7 +461,7 @@
     "packages/shared/src/cliplab/svg-canvas.ts": "2b1bb631749524487d05a61df435da7effb5d607",
     "packages/shared/src/cliplab/svg-path.ts": "69ab5fc506a0ad9965837ddb41ecc245b2df1916",
     "packages/shared/src/cliplab/svg-snapshot.ts": "f1ef8e5d8e4d69db0d1cdcf80ba9b54a7ad3d0c7",
-    "packages/shared/src/cloud-inference.ts": "2f729f33712c454a673b6ccaaeac6e6d1629b965",
+    "packages/shared/src/cloud-inference.ts": "5f9a3c14b642be75a325f7099c6b64863764037d",
     "packages/shared/src/company-import-transfer.test.ts": "213169db79a3f4b6788f4107d6a7b49cd0beb6b9",
     "packages/shared/src/company-import-transfer.ts": "376482a8c28feba53b1e4973db0ba2e158b65b41",
     "packages/shared/src/composio-app-setup.ts": "dfefc5aded0e4a437d929c355e6ce968f4d10004",
