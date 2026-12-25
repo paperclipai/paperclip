@@ -150,9 +150,6 @@ WITH RECURSIVE "quarantined_artifact_tree" AS (
       ) THEN target."execution_locked_at"
       ELSE NULL
     END,
-    -- A chat's conversation agent must stay its assignee
-    -- (issues_conversation_identity_check), so clearing a standard-trust
-    -- assignee also ends the conversation, as agent deletion does.
     "conversation_agent_id" = CASE
       WHEN EXISTS (
         SELECT 1
