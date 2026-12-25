@@ -458,7 +458,7 @@ export function TaskChatComposer({
   onRunnerGoalReassign,
 }: TaskChatComposerProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
-  const submitKey = useComposerSubmitKey();
+  const submitKey = useComposerSubmitKey({ mobile });
   const stopControl = useComposerStop(onStop, stopPending, confirmedStoppedRunIds);
   const [draft] = useState(() => createReplyDraft(draftKey ? loadDraft(draftKey) : ""));
   const replyKind = useSyncExternalStore(draft.subscribe, draft.controls, draft.controls);
