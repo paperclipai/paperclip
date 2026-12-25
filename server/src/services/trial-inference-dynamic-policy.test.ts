@@ -314,4 +314,149 @@ describe("trial inference dynamic policy fail-closed behavior", () => {
       { url: "/restart-gateway/v1/chat/completions", auth: "Bearer sk-status-only-restart-secret" },
     ]);
   });
+
+  it("does not repeat status RPCs across resumed post-restart requests when baseUrl is returned only on credentials", async () => {
+    const pluginId = "00000000-0000-4000-8000-000000000082";
+    const catalogKey = "cred-only-url-provider";
+    const pluginKey = "example.cred-only-url-provider";
+    const catalog = await createManagedTrialPluginEnv(catalogKey, pluginKey);
+    cleanups.push(catalog.cleanup);
+
+    const upstreamApp = express();
+    upstreamApp.use(express.json());
+    upstreamApp.post("/cred-gateway/v1/chat/completions", (_req, res) => {
+      res.status(200).json({ id: "cmpl-cred-only", choices: [] });
+    });
+    const upstreamServer = createServer(upstreamApp);
+    await new Promise<void>((resolve) => upstreamServer.listen(0, "127.0.0.1", () => resolve()));
+    const upstreamAddress = upstreamServer.address();
+    if (!upstreamAddress || typeof upstreamAddress === "string") {
+      throw new Error("Expected TCP address");
+    }
+    const credOnlyBaseUrl = `http://127.0.0.1:${upstreamAddress.port}/cred-gateway/v1`;
+    cleanups.push(
+      () => new Promise<void>((resolve, reject) => upstreamServer.close((err) => (err ? reject(err) : resolve()))),
+    );
+
+    const db = {
+      select: () => ({
+        from: (table: unknown) => {
+          if (table === plugins) {
+            return {
+              where: () => ({
+                orderBy: async () => [
+                  {
+                    id: pluginId,
+                    pluginKey,
+                    status: "ready",
+                    manifestJson: { capabilities: ["ai.trial.provide"] },
+                  },
+                ],
+              }),
+            };
+          }
+          if (table === pluginCompanySettings) {
+            return { where: async () => [] };
+          }
+          if (table === agents) {
+            return {
+              where: () => {
+                const rows = [{ id: "agent-cred-only", runtimeConfig: { cloudTrialInference: true } }];
+                const promise = Promise.resolve(rows) as Promise<typeof rows> & {
+                  limit: () => Promise<typeof rows>;
+                };
+                promise.limit = async () => rows;
+                return promise;
+              },
+            };
+          }
+          return { where: async () => [] };
+        },
+      }),
+    } as unknown as Db;
+
+    let statusCalls = 0;
+    const workerManager = {
+      isRunning: (id: string) => id === pluginId,
+      getWorker: (id: string) =>
+        id === pluginId
+          ? {
+              supportedMethods: [
+                "getTrialInferenceStatus",
+                "resolveTrialInferenceCredentials",
+                "markTrialInferenceExhausted",
+              ],
+            }
+          : undefined,
+      call: async (_id: string, method: string) => {
+        if (method === "getTrialInferenceStatus") {
+          statusCalls += 1;
+          // Intentionally omit upstreamBaseUrl on status
+          return {
+            enabled: true,
+            exhausted: false,
+            defaultModel: "openrouter/openai/gpt-6-luna",
+            limitUsd: 1,
+            usageUsd: 0.1,
+            remainingBudgetUsd: 0.9,
+          };
+        }
+        if (method === "resolveTrialInferenceCredentials") {
+          return {
+            baseUrl: credOnlyBaseUrl,
+            apiKey: "sk-cred-only-secret",
+            model: "openrouter/openai/gpt-6-luna",
+            expiresAt: null,
+          };
+        }
+        return { acknowledged: true };
+      },
+    } as unknown as PluginWorkerManager;
+
+    const sharedEnv = {
+      ...catalog.env,
+      PAPERCLIP_API_URL: "http://127.0.0.1:3100",
+      PAPERCLIP_AGENT_JWT_SECRET: "shared-cred-only-signing-secret",
+    };
+
+    const controller1 = createCloudTrialInferenceController({ env: sharedEnv, workerManager });
+    const runtime = await controller1.prepareCloudTrialRuntime(db, {
+      companyId: "comp-cred-only",
+      agentId: "agent-cred-only",
+      runId: "run-1",
+      model: "openrouter/openai/gpt-6-luna",
+    });
+    const signedToken = runtime.env.PAPERCLIP_AI_PROXY_TOKEN!;
+    expect(statusCalls).toBe(1);
+
+    // Cold controller after server restart
+    const controller2 = createCloudTrialInferenceController({ env: sharedEnv, workerManager });
+    const proxyApp = express();
+    proxyApp.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(controller2, db));
+    const proxyServer: Server = createServer(proxyApp);
+    await new Promise<void>((resolve) => proxyServer.listen(0, "127.0.0.1", () => resolve()));
+    const proxyAddress = proxyServer.address();
+    if (!proxyAddress || typeof proxyAddress === "string") {
+      throw new Error("Expected proxy TCP address");
+    }
+    const proxyBaseUrl = `http://127.0.0.1:${proxyAddress.port}`;
+    cleanups.push(
+      () => new Promise<void>((resolve, reject) => proxyServer.close((err) => (err ? reject(err) : resolve()))),
+    );
+
+    for (let i = 0; i < 3; i += 1) {
+      const res = await fetch(`${proxyBaseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${signedToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [{ role: "user", content: `turn ${i}` }] }),
+      });
+      expect(res.status).toBe(200);
+    }
+
+    // Status hydrated once after restart (1 pre-restart + 1 post-restart), not repeated per request
+    expect(statusCalls).toBe(2);
+  });
 });

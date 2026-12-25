@@ -136,6 +136,7 @@ export function createCloudTrialPluginProxyHelper(
   const pluginRequiresModelForWorkCompanies = new Set<string>();
   const pluginFastResponseModels = new Map<string, string>();
   const pluginUpstreamBaseUrls = new Map<string, string>();
+  const pluginStatusHydrated = new Set<string>();
   const pluginDefaultModels = new Map<string, string>();
   const pluginMigrationTargetModels = new Map<string, TrialMigrationModelOption[]>();
 
@@ -143,6 +144,7 @@ export function createCloudTrialPluginProxyHelper(
     pluginFastResponseModels.delete(companyId);
     pluginRequiresModelForWorkCompanies.delete(companyId);
     pluginUpstreamBaseUrls.delete(companyId);
+    pluginStatusHydrated.delete(companyId);
     pluginDefaultModels.delete(companyId);
     pluginMigrationTargetModels.delete(companyId);
   }
@@ -195,6 +197,7 @@ export function createCloudTrialPluginProxyHelper(
     const staleAgainstExhaustion =
       observedEpoch !== undefined && observedEpoch !== currentEpoch;
     if (!staleAgainstExhaustion) {
+      pluginStatusHydrated.add(companyId);
       recordFastResponseModelFromStatus(companyId, status);
       if (status.upstreamBaseUrl) {
         pluginUpstreamBaseUrls.set(companyId, status.upstreamBaseUrl);
@@ -439,7 +442,9 @@ export function createCloudTrialPluginProxyHelper(
     | { kind: "exhausted" }
   > {
     const cached = pluginUpstreamBaseUrls.get(companyId);
-    if (cached) return { kind: "ok", fallbackBaseUrl: cached };
+    if (cached || pluginStatusHydrated.has(companyId)) {
+      return { kind: "ok", fallbackBaseUrl: cached };
+    }
     if (!db || !pluginHooks) return { kind: "ok" };
     const observedEpoch = getPluginExhaustionEpoch(companyId);
     const pluginStatus = await pluginHooks.getPluginStatus(db, companyId, false);
@@ -980,6 +985,7 @@ export function createCloudTrialPluginProxyHelper(
       pluginRequiresModelForWorkCompanies.clear();
       pluginFastResponseModels.clear();
       pluginUpstreamBaseUrls.clear();
+      pluginStatusHydrated.clear();
       pluginDefaultModels.clear();
       pluginMigrationTargetModels.clear();
     },
