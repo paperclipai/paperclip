@@ -62,7 +62,16 @@ export async function setupSlackAndPhotonBrokerFixture(
     notify: () => {},
   });
 
+  const previousCatalogRoot = process.env[BUNDLED_CATALOG_ROOT_ENV_VAR];
+  const previousManagedConfig = process.env[MANAGED_CONFIG_ENV_KEY];
+  const restoreEnv = (key: string, value: string | undefined) => {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  };
+
   const cleanup = async () => {
+    restoreEnv(BUNDLED_CATALOG_ROOT_ENV_VAR, previousCatalogRoot);
+    restoreEnv(MANAGED_CONFIG_ENV_KEY, previousManagedConfig);
     await photonOwner.close();
     unregisterDbPluginWorkerManager(db);
     await db.delete(plugins).where(eq(plugins.id, slackPluginId));
@@ -264,17 +273,14 @@ export async function setupSlackAndPhotonBrokerFixture(
       }),
     } as unknown as PluginWorkerManager;
     registerDbPluginWorkerManager(db, workerManager);
-    vi.stubEnv(BUNDLED_CATALOG_ROOT_ENV_VAR, catalogRoot);
-    vi.stubEnv(
-      MANAGED_CONFIG_ENV_KEY,
-      JSON.stringify({
-        v: 1,
-        mode: "cloud",
-        catalogVersion: "1",
-        features: {},
-        plugins: { autoInstall: [slackCatalogKey, photonCatalogKey] },
-      }),
-    );
+    process.env[BUNDLED_CATALOG_ROOT_ENV_VAR] = catalogRoot;
+    process.env[MANAGED_CONFIG_ENV_KEY] = JSON.stringify({
+      v: 1,
+      mode: "cloud",
+      catalogVersion: "1",
+      features: {},
+      plugins: { autoInstall: [slackCatalogKey, photonCatalogKey] },
+    });
 
     return {
       pluginIds: [slackPluginId, photonPluginId],
