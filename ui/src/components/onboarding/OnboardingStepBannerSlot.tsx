@@ -57,6 +57,7 @@ export function OnboardingStepBannerSlot({
 
   const activeBySlotRef = useRef(new Map<string, boolean>());
   const slotActiveHandlersRef = useRef(new Map<string, (active: boolean) => void>());
+  const slotErrorHandlersRef = useRef(new Map<string, () => void>());
   const hasReportedRef = useRef(false);
   const lastEmittedRef = useRef<boolean | null>(null);
 
@@ -82,6 +83,19 @@ export function OnboardingStepBannerSlot({
     return handler;
   };
 
+  const getSlotErrorHandler = (slotKey: string) => {
+    let handler = slotErrorHandlersRef.current.get(slotKey);
+    if (!handler) {
+      handler = () => {
+        if (activeBySlotRef.current.delete(slotKey)) {
+          emitAggregateActive();
+        }
+      };
+      slotErrorHandlersRef.current.set(slotKey, handler);
+    }
+    return handler;
+  };
+
   const activeSlots = latchedRef.current?.slots ?? [];
   const activeSlotKeysSignature = activeSlots.map(getSlotKey).join("\0");
 
@@ -99,6 +113,11 @@ export function OnboardingStepBannerSlot({
         slotActiveHandlersRef.current.delete(key);
       }
     }
+    for (const key of slotErrorHandlersRef.current.keys()) {
+      if (!validKeys.has(key)) {
+        slotErrorHandlersRef.current.delete(key);
+      }
+    }
     if (removed) {
       emitAggregateActive();
     }
@@ -109,6 +128,7 @@ export function OnboardingStepBannerSlot({
     return () => {
       activeBySlotRef.current.clear();
       slotActiveHandlersRef.current.clear();
+      slotErrorHandlersRef.current.clear();
       if (lastEmittedRef.current === true) {
         lastEmittedRef.current = false;
         onActiveChangeRef.current?.(false);
@@ -148,6 +168,7 @@ export function OnboardingStepBannerSlot({
             context={{ companyId, companyPrefix }}
             componentProps={slotProps}
             fallback={null}
+            onError={getSlotErrorHandler(slotKey)}
           />
         );
       })}

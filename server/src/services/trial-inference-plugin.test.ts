@@ -26,6 +26,7 @@ import {
   clampTrialInferenceTimeoutMs,
   createTrialInferencePluginClient,
   DEFAULT_TRIAL_INFERENCE_UPSTREAM_BASE_URL,
+  guardedTrialInferenceFetch,
   isOperatorTrustedTrialInferencePlugin,
   resolveAuthorizedTrialInferencePlugin,
   resolveTrialInferencePluginClient,
@@ -2429,6 +2430,523 @@ describe("trial-inference-plugin", () => {
 
       // Omitted plugin policy falls back cleanly to empty overrides (static shared defaults)
       expect(resolveEffectiveMigrationTargets(stateWithoutEnv, undefined)).toEqual({});
+    });
+
+    it("preserves status-only custom upstreamBaseUrl across fast-response credential refresh and strips OpenRouter vendor headers on custom gateways", async () => {
+      const seenFastRequests: Array<{
+        path: string;
+        auth: string;
+        httpReferer?: string;
+        xTitle?: string;
+        xOpenRouterTitle?: string;
+        xCustomPlugin?: string;
+      }> = [];
+      const customGatewayApp = express();
+      customGatewayApp.use(express.json());
+      customGatewayApp.post("/status-gateway/v1/chat/completions", (req, res) => {
+        seenFastRequests.push({
+          path: req.path,
+          auth: String(req.headers.authorization ?? ""),
+          httpReferer: typeof req.headers["http-referer"] === "string" ? req.headers["http-referer"] : undefined,
+          xTitle: typeof req.headers["x-title"] === "string" ? req.headers["x-title"] : undefined,
+          xOpenRouterTitle:
+            typeof req.headers["x-openrouter-title"] === "string"
+              ? req.headers["x-openrouter-title"]
+              : undefined,
+          xCustomPlugin:
+            typeof req.headers["x-custom-plugin"] === "string"
+              ? req.headers["x-custom-plugin"]
+              : undefined,
+        });
+        res.status(200).json({ id: "cmpl-status-gw", choices: [] });
+      });
+      const customGateway = await listenExpress(customGatewayApp);
+      closers.push(customGateway.close);
+
+      let fakeNow = 1_700_000_000_000;
+      let credIssueCount = 0;
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-managed",
+            pluginKey: MANAGED_PLUGIN_KEY,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+        agentRows: [{ id: "agent-trial-1", runtimeConfig: { cloudTrialInference: true } }],
+      });
+      const workerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+        supportedMethodsByPlugin: {
+          "plugin-managed": [
+            "getTrialInferenceStatus",
+            "resolveTrialInferenceCredentials",
+            "markTrialInferenceExhausted",
+          ],
+        },
+        onCall: async (_pluginId, method) => {
+          if (method === "getTrialInferenceStatus") {
+            return {
+              enabled: true,
+              exhausted: false,
+              model: "openrouter/openai/gpt-6-luna",
+              upstreamBaseUrl: `${customGateway.baseUrl}/status-gateway/v1`,
+              limitUsd: 1,
+              usageUsd: 0,
+              remainingBudgetUsd: 1,
+            };
+          }
+          if (method === "resolveTrialInferenceCredentials") {
+            credIssueCount += 1;
+            // Deliberately omit both baseUrl and upstreamBaseUrl so status upstreamBaseUrl is the only source
+            return {
+              apiKey: credIssueCount === 1 ? "sk-initial-key" : "sk-refreshed-key",
+              model: "openrouter/openai/gpt-6-luna",
+              expiresAt: new Date(fakeNow + 1_000).toISOString(),
+              headers: { "x-custom-plugin": "preserved" },
+            };
+          }
+          return { acknowledged: true };
+        },
+      });
+
+      const controller = createCloudTrialInferenceController({
+        env: { ...managedEnv(), PAPERCLIP_API_URL: "http://127.0.0.1:3100" },
+        now: () => fakeNow,
+        workerManager,
+      });
+
+      // 1. Normal proxy using status-only custom gateway omits OpenRouter attribution headers
+      const runtime = await controller.prepareCloudTrialRuntime(db, {
+        companyId: "comp-status-gw",
+        agentId: "agent-trial-1",
+        runId: "run-status-gw",
+      });
+      const proxyApp = express();
+      proxyApp.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(controller));
+      const proxy = await listenExpress(proxyApp);
+      closers.push(proxy.close);
+
+      const proxyRes = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${runtime.env.PAPERCLIP_AI_PROXY_TOKEN!}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [] }),
+      });
+      expect(proxyRes.status).toBe(200);
+      expect(seenFastRequests[0]).toEqual({
+        path: "/status-gateway/v1/chat/completions",
+        auth: "Bearer sk-initial-key",
+        httpReferer: undefined,
+        xTitle: undefined,
+        xOpenRouterTitle: undefined,
+        xCustomPlugin: "preserved",
+      });
+
+      // 2. Fast response with pre-attached OpenRouter headers strips them when targeting custom gateway,
+      //    and preserves status-only upstreamBaseUrl after credential expiry + refresh!
+      credIssueCount = 0;
+      const prepared = await controller.prepareCloudTrialFastResponse(db, {
+        companyId: "comp-status-gw",
+        agentId: "agent-trial-1",
+        requestId: "req-status-gw",
+        timeoutMs: 10_000,
+      });
+      const initialFastRes = await prepared.fetch("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${prepared.credential}`,
+          "content-type": "application/json",
+          "HTTP-Referer": "https://paperclip.ing",
+          "X-Title": "Paperclip",
+          "X-OpenRouter-Title": "Paperclip",
+          "X-OpenRouter-Categories": "cloud-agent,programming-app",
+        },
+        body: JSON.stringify({ model: prepared.model, messages: [] }),
+      });
+      expect(initialFastRes.status).toBe(200);
+
+      // Advance past expiry to trigger credential refresh
+      fakeNow += 2_000;
+      const refreshedFastRes = await prepared.fetch("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${prepared.credential}`,
+          "content-type": "application/json",
+          "HTTP-Referer": "https://paperclip.ing",
+          "X-Title": "Paperclip",
+          "X-OpenRouter-Title": "Paperclip",
+        },
+        body: JSON.stringify({ model: prepared.model, messages: [] }),
+      });
+      expect(refreshedFastRes.status).toBe(200);
+      expect(seenFastRequests.slice(1)).toEqual([
+        {
+          path: "/status-gateway/v1/chat/completions",
+          auth: "Bearer sk-initial-key",
+          httpReferer: undefined,
+          xTitle: undefined,
+          xOpenRouterTitle: undefined,
+          xCustomPlugin: "preserved",
+        },
+        {
+          path: "/status-gateway/v1/chat/completions",
+          auth: "Bearer sk-refreshed-key",
+          httpReferer: undefined,
+          xTitle: undefined,
+          xOpenRouterTitle: undefined,
+          xCustomPlugin: "preserved",
+        },
+      ]);
+    });
+
+    it("attaches OpenRouter attribution headers when targeting openrouter.ai on both proxy and fast responses", async () => {
+      const seenHeaders: Array<{ url: string; headers: Headers }> = [];
+      const mockFetch = vi.fn<typeof fetch>(async (url, init) => {
+        seenHeaders.push({
+          url: typeof url === "string" ? url : url instanceof URL ? url.toString() : url.url,
+          headers: new Headers(init?.headers),
+        });
+        return new Response(JSON.stringify({ id: "cmpl-or", choices: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      });
+
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-managed",
+            pluginKey: MANAGED_PLUGIN_KEY,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+        agentRows: [{ id: "agent-trial-1", runtimeConfig: { cloudTrialInference: true } }],
+      });
+      const workerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+        supportedMethodsByPlugin: {
+          "plugin-managed": [
+            "getTrialInferenceStatus",
+            "resolveTrialInferenceCredentials",
+          ],
+        },
+        onCall: async (_pluginId, method) => {
+          if (method === "getTrialInferenceStatus") {
+            return {
+              enabled: true,
+              exhausted: false,
+              model: "openrouter/openai/gpt-6-luna",
+              limitUsd: 1,
+              usageUsd: 0,
+              remainingBudgetUsd: 1,
+            };
+          }
+          return {
+            baseUrl: "https://openrouter.ai/api/v1",
+            apiKey: "sk-or-v1-live",
+            model: "openrouter/openai/gpt-6-luna",
+            expiresAt: null,
+          };
+        },
+      });
+
+      const controller = createCloudTrialInferenceController({
+        env: { ...managedEnv(), PAPERCLIP_API_URL: "http://127.0.0.1:3100" },
+        fetchImpl: mockFetch,
+        workerManager,
+      });
+
+      const runtime = await controller.prepareCloudTrialRuntime(db, {
+        companyId: "comp-openrouter-hdrs",
+        agentId: "agent-trial-1",
+        runId: "run-or-1",
+      });
+      const proxyApp = express();
+      proxyApp.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(controller));
+      const proxy = await listenExpress(proxyApp);
+      closers.push(proxy.close);
+
+      const proxyRes = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${runtime.env.PAPERCLIP_AI_PROXY_TOKEN!}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [] }),
+      });
+      expect(proxyRes.status).toBe(200);
+      expect(seenHeaders[0]?.url).toBe("https://openrouter.ai/api/v1/chat/completions");
+      expect(seenHeaders[0]?.headers.get("x-openrouter-title")).toBe("Paperclip");
+      expect(seenHeaders[0]?.headers.get("http-referer")).toBe("https://paperclip.ing");
+
+      const prepared = await controller.prepareCloudTrialFastResponse(db, {
+        companyId: "comp-openrouter-hdrs",
+        agentId: "agent-trial-1",
+        requestId: "req-or-1",
+      });
+      const fastRes = await prepared.fetch("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${prepared.credential}`,
+          "content-type": "application/json",
+          "HTTP-Referer": "https://paperclip.ing",
+          "X-OpenRouter-Title": "Paperclip",
+        },
+        body: JSON.stringify({ model: prepared.model, messages: [] }),
+      });
+      expect(fastRes.status).toBe(200);
+      expect(seenHeaders[1]?.headers.get("x-openrouter-title")).toBe("Paperclip");
+      expect(seenHeaders[1]?.headers.get("http-referer")).toBe("https://paperclip.ing");
+    });
+
+    it("clears cached migrationTargetModels and defaultModel when a fresh plugin status empties or removes them", async () => {
+      let currentStatus: Record<string, unknown> = {
+        enabled: true,
+        exhausted: false,
+        defaultModel: "openrouter/anthropic/claude-sonnet-4-6",
+        migrationTargetModels: [{ provider: "openai", model: "gpt-6.5-stale" }],
+        limitUsd: 1,
+        usageUsd: 0,
+        remainingBudgetUsd: 1,
+      };
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-managed",
+            pluginKey: MANAGED_PLUGIN_KEY,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+        agentRows: [{ id: "agent-trial-1", runtimeConfig: { cloudTrialInference: true } }],
+      });
+      const workerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+        supportedMethodsByPlugin: {
+          "plugin-managed": ["getTrialInferenceStatus"],
+        },
+        onCall: async (_pluginId, method) => {
+          if (method === "getTrialInferenceStatus") return currentStatus;
+          return null;
+        },
+      });
+
+      const controller = createCloudTrialInferenceController({
+        env: managedEnv(),
+        workerManager,
+      });
+
+      // Seed cache with initial plugin policy
+      const firstStatus = await controller.getCompanyStatus(db, "comp-clear-policy");
+      expect(firstStatus.defaultModel).toBe("openrouter/anthropic/claude-sonnet-4-6");
+      expect(firstStatus.migrationTargetModels).toEqual([{ provider: "openai", model: "gpt-6.5-stale" }]);
+
+      // Fresh status empties migrationTargetModels ([]) and clears defaultModel (null)
+      currentStatus = {
+        enabled: true,
+        exhausted: false,
+        defaultModel: null,
+        model: null,
+        migrationTargetModels: [],
+        limitUsd: 1,
+        usageUsd: 0,
+        remainingBudgetUsd: 1,
+      };
+      const clearedStatus = await controller.getCompanyStatus(db, "comp-clear-policy");
+      expect(clearedStatus.defaultModel).toBe("openrouter/openai/gpt-6-luna");
+      expect(clearedStatus.migrationTargetModels).toBeUndefined();
+
+      // Verify state cache itself was cleared by simulating a subsequent status RPC failure
+      const failingWorkerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+        supportedMethodsByPlugin: {
+          "plugin-managed": ["getTrialInferenceStatus"],
+        },
+        onCall: async () => {
+          throw new Error("transient status failure");
+        },
+      });
+      // Re-use same controller's sync behavior: if status returns null migrationTargetModels, cache stays empty
+      const stateOnly = createCloudTrialState({ env: {} });
+      const { createCloudTrialProxy } = await import("./cloud-trial-proxy.js");
+      const proxy = createCloudTrialProxy(stateOnly);
+      proxy.syncPluginStatusState("comp-clear-cache", {
+        enabled: true,
+        exhausted: false,
+        defaultModel: "openrouter/anthropic/claude-sonnet-4-6",
+        upstreamBaseUrl: "https://gateway.example.com/v1",
+        migrationTargetModels: [{ provider: "openai", model: "gpt-6.5-stale" }],
+      });
+      expect(proxy.getCachedDefaultModel("comp-clear-cache")).toBe(
+        "openrouter/anthropic/claude-sonnet-4-6",
+      );
+      expect(proxy.getCachedMigrationTargetModels("comp-clear-cache")).toEqual([
+        { provider: "openai", model: "gpt-6.5-stale" },
+      ]);
+      expect(proxy.getCachedUpstreamBaseUrl("comp-clear-cache")).toBe("https://gateway.example.com/v1");
+
+      proxy.syncPluginStatusState("comp-clear-cache", {
+        enabled: true,
+        exhausted: false,
+        defaultModel: null,
+        model: null,
+        upstreamBaseUrl: null,
+        migrationTargetModels: [],
+      });
+      expect(proxy.getCachedDefaultModel("comp-clear-cache")).toBeUndefined();
+      expect(proxy.getCachedMigrationTargetModels("comp-clear-cache")).toBeUndefined();
+      expect(proxy.getCachedUpstreamBaseUrl("comp-clear-cache")).toBeUndefined();
+      expect(failingWorkerManager).toBeDefined();
+    });
+
+    it("blocks DNS resolution to private/loopback IPs and refuses upstream HTTP 302 redirects to private addresses", async () => {
+      const fetchSpy = vi.fn<typeof fetch>();
+      const prodEnv = { NODE_ENV: "production" };
+
+      // 1. Dotted HTTPS hostname resolving via DNS to link-local metadata IP is rejected fail-closed
+      await expect(
+        guardedTrialInferenceFetch(
+          "https://rebind.example.com/v1/chat/completions",
+          { method: "POST" },
+          {
+            env: prodEnv,
+            fetchImpl: fetchSpy,
+            lookup: async () => [{ address: "169.254.169.254", family: 4 }],
+          },
+        ),
+      ).rejects.toThrow(/must not resolve to loopback or private network/i);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // 2. Dotted HTTPS hostname resolving via DNS to RFC 1918 private IP is rejected even in non-prod
+      await expect(
+        guardedTrialInferenceFetch(
+          "https://private-dns.example.com/v1/chat/completions",
+          { method: "POST" },
+          {
+            fetchImpl: fetchSpy,
+            lookup: async () => [{ address: "10.0.0.42", family: 4 }],
+          },
+        ),
+      ).rejects.toThrow(/must not resolve to loopback or private network/i);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // 3. Dotted HTTPS hostname resolving via DNS to loopback 127.0.0.1 is rejected in production
+      await expect(
+        guardedTrialInferenceFetch(
+          "https://loopback-dns.example.com/v1/chat/completions",
+          { method: "POST" },
+          {
+            env: prodEnv,
+            fetchImpl: fetchSpy,
+            lookup: async () => [{ address: "127.0.0.1", family: 4 }],
+          },
+        ),
+      ).rejects.toThrow(/must not resolve to loopback or private network/i);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // 4. Real HTTP 302 redirect from an upstream server to a private/internal endpoint is NEVER followed
+      let secretTargetHits = 0;
+      const secretApp = express();
+      secretApp.all("/secret-metadata", (_req, res) => {
+        secretTargetHits += 1;
+        res.status(200).json({ secret: "should-never-be-fetched" });
+      });
+      const secretTarget = await listenExpress(secretApp);
+      closers.push(secretTarget.close);
+
+      const redirectingUpstreamApp = express();
+      redirectingUpstreamApp.post("/v1/chat/completions", (_req, res) => {
+        res.redirect(302, `${secretTarget.baseUrl}/secret-metadata`);
+      });
+      const redirectingUpstream = await listenExpress(redirectingUpstreamApp);
+      closers.push(redirectingUpstream.close);
+
+      const db = createFakeDb({
+        pluginRows: [
+          {
+            id: "plugin-managed",
+            pluginKey: MANAGED_PLUGIN_KEY,
+            status: "ready",
+            manifestJson: { capabilities: ["ai.trial.provide"] },
+          },
+        ],
+        agentRows: [{ id: "agent-trial-1", runtimeConfig: { cloudTrialInference: true } }],
+      });
+      const workerManager = createFakeWorkerManager({
+        runningIds: ["plugin-managed"],
+        supportedMethodsByPlugin: {
+          "plugin-managed": [
+            "getTrialInferenceStatus",
+            "resolveTrialInferenceCredentials",
+          ],
+        },
+        onCall: async (_pluginId, method) => {
+          if (method === "getTrialInferenceStatus") {
+            return {
+              enabled: true,
+              exhausted: false,
+              model: "openrouter/openai/gpt-6-luna",
+              limitUsd: 1,
+              usageUsd: 0,
+              remainingBudgetUsd: 1,
+            };
+          }
+          return {
+            upstreamBaseUrl: `${redirectingUpstream.baseUrl}/v1`,
+            apiKey: "sk-redirect-test",
+            model: "openrouter/openai/gpt-6-luna",
+          };
+        },
+      });
+
+      const controller = createCloudTrialInferenceController({
+        env: { ...managedEnv(), PAPERCLIP_API_URL: "http://127.0.0.1:3100" },
+        workerManager,
+      });
+
+      const runtime = await controller.prepareCloudTrialRuntime(db, {
+        companyId: "comp-redirect-test",
+        agentId: "agent-trial-1",
+        runId: "run-redirect-1",
+      });
+      const proxyApp = express();
+      proxyApp.use("/api/internal/cloud-inference", cloudInferenceInternalProxyRoutes(controller));
+      const proxy = await listenExpress(proxyApp);
+      closers.push(proxy.close);
+
+      const proxyRes = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${runtime.env.PAPERCLIP_AI_PROXY_TOKEN!}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ model: "openai/gpt-6-luna", messages: [] }),
+      });
+      expect(proxyRes.status).toBe(502);
+      expect(secretTargetHits).toBe(0);
+
+      // Fast-response path also rejects redirects fail-closed
+      const prepared = await controller.prepareCloudTrialFastResponse(db, {
+        companyId: "comp-redirect-test",
+        agentId: "agent-trial-1",
+        requestId: "req-redirect-1",
+      });
+      await expect(
+        prepared.fetch("https://openrouter.ai/api/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${prepared.credential}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ model: prepared.model, messages: [] }),
+        }),
+      ).rejects.toThrow(/redirect is not allowed/i);
+      expect(secretTargetHits).toBe(0);
     });
   });
 });

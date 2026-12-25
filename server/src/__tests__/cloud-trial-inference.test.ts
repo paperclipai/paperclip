@@ -347,7 +347,8 @@ describe("cloud-trial-inference", () => {
     const okBody = (await okRes.json()) as { choices: Array<{ message: { content: string } }> };
     expect(okBody.choices[0]!.message.content).toBe("Hello from Luna!");
     expect(seenAuthHeaders[0]).toBe("Bearer sk-or-v1-real-secret-key-never-sent-to-sandbox");
-    expect(seenAttributionHeaders[0]).toBe("Paperclip");
+    // Non-OpenRouter upstream (loopback mock) must not receive automatic OpenRouter vendor headers
+    expect(seenAttributionHeaders[0]).toBeUndefined();
 
     fakeNow += 3 * 60 * 60_000;
     const renewedRes = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {

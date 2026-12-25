@@ -4,6 +4,10 @@ import {
   resolveCloudTrialModel,
 } from "@paperclipai/shared";
 import {
+  isOpenRouterUrl,
+  OPENROUTER_ATTRIBUTION_HEADERS,
+} from "@paperclipai/shared/openrouter-attribution";
+import {
   JsonRpcCallError,
   PLUGIN_RPC_ERROR_CODES,
   type TrialInferenceResolveCredentialsParams,
@@ -24,6 +28,7 @@ import {
 import { publishLiveEvent } from "./live-events.js";
 import {
   DEFAULT_TRIAL_INFERENCE_UPSTREAM_BASE_URL,
+  guardedTrialInferenceFetch,
   type TrialInferenceMethodName,
   type TrialInferenceRpcCallOptions,
   type ValidatedTrialInferenceCredentials,
@@ -179,16 +184,18 @@ export function createCloudTrialPluginProxyHelper(
       recordFastResponseModelFromStatus(companyId, status);
       if (status.upstreamBaseUrl) {
         pluginUpstreamBaseUrls.set(companyId, status.upstreamBaseUrl);
-      } else if (status.upstreamBaseUrl === null) {
+      } else {
         pluginUpstreamBaseUrls.delete(companyId);
       }
       const statusDefaultModel = status.defaultModel?.trim() || status.model?.trim();
       if (statusDefaultModel) {
         pluginDefaultModels.set(companyId, statusDefaultModel);
+      } else {
+        pluginDefaultModels.delete(companyId);
       }
       if (status.migrationTargetModels && status.migrationTargetModels.length > 0) {
         pluginMigrationTargetModels.set(companyId, [...status.migrationTargetModels]);
-      } else if (status.migrationTargetModels === null) {
+      } else {
         pluginMigrationTargetModels.delete(companyId);
       }
     }
@@ -785,6 +792,7 @@ export function createCloudTrialPluginProxyHelper(
           throw new Error("Trial inference fast-response credential expired");
         }
         const remaining = deadlineAt !== undefined ? Math.max(0, deadlineAt - now()) : undefined;
+        const refreshFallbackBaseUrl = pluginUpstreamBaseUrls.get(input.companyId);
         let refreshed: CloudTrialProxyPluginUpstream | null = null;
         try {
           refreshed = await pluginHooks.resolvePluginCredentials(
@@ -798,6 +806,7 @@ export function createCloudTrialPluginProxyHelper(
             {
               ...(remaining !== undefined ? { timeoutMs: remaining } : {}),
               ...(combinedSignal ? { signal: combinedSignal } : {}),
+              ...(refreshFallbackBaseUrl ? { fallbackBaseUrl: refreshFallbackBaseUrl } : {}),
             },
           );
         } catch {
@@ -828,21 +837,28 @@ export function createCloudTrialPluginProxyHelper(
         ?? defaultOpenRouterBase;
       const targetUrl = rawUrl.startsWith(defaultOpenRouterBase)
         ? `${effectiveBaseUrl}${rawUrl.slice(defaultOpenRouterBase.length)}`
-        : url;
-      let nextInit = init;
-      if (refreshedCredential || activeCreds.headers) {
-        const mergedHeaders = new Headers(init?.headers);
-        if (refreshedCredential) {
-          mergedHeaders.set("authorization", `Bearer ${activeCreds.apiKey}`);
+        : rawUrl;
+      const mergedHeaders = new Headers(init?.headers);
+      if (!isOpenRouterUrl(targetUrl)) {
+        for (const name of Object.keys(OPENROUTER_ATTRIBUTION_HEADERS)) {
+          mergedHeaders.delete(name);
         }
-        if (activeCreds.headers) {
-          for (const [key, value] of Object.entries(activeCreds.headers)) {
-            if (!mergedHeaders.has(key)) mergedHeaders.set(key, value);
-          }
-        }
-        nextInit = { ...init, headers: mergedHeaders };
       }
-      const response = await fetchImpl(targetUrl, nextInit);
+      if (refreshedCredential) {
+        mergedHeaders.set("authorization", `Bearer ${activeCreds.apiKey}`);
+      }
+      if (activeCreds.headers) {
+        for (const [key, value] of Object.entries(activeCreds.headers)) {
+          if (!mergedHeaders.has(key)) mergedHeaders.set(key, value);
+        }
+      }
+      const nextInit: RequestInit = { ...init, headers: mergedHeaders };
+      const response = await guardedTrialInferenceFetch(targetUrl, nextInit, {
+        env: env as NodeJS.ProcessEnv,
+        allowLoopback: state.allowLoopback,
+        fetchImpl: state.customFetchImpl ?? (fetchImpl !== fetch ? fetchImpl : undefined),
+        lookup: state.lookup,
+      });
       if (
         !response.ok
         && (response.status === 402 || response.status === 403 || response.status === 429)

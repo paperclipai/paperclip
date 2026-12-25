@@ -401,4 +401,56 @@ describe("OnboardingStepBannerSlot", () => {
     root = createRoot(host);
     expect(onActiveChange).not.toHaveBeenCalled();
   });
+
+  it("clears a slot's active state when the mounted banner crashes after reporting active", async () => {
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const onActiveChange = vi.fn();
+    let shouldThrow = false;
+
+    registerPluginReactComponent(
+      PLUGIN_SLOT.pluginKey,
+      PLUGIN_SLOT.exportName,
+      ({
+        onboardingStepBanner,
+      }: {
+        slot: { id: string; displayName: string };
+        onboardingStepBanner?: PluginOnboardingStepBannerProps["onboardingStepBanner"];
+      }) => {
+        if (shouldThrow) {
+          throw new Error("banner crashed after activating");
+        }
+        const cb = onboardingStepBanner?.onActiveChange;
+        useEffect(() => {
+          cb?.(true);
+        }, [cb]);
+        return <div data-testid="crashing-active-banner">Active</div>;
+      },
+    );
+
+    mockUsePluginSlots.mockReturnValue({
+      slots: [PLUGIN_SLOT],
+      isLoading: false,
+      hasDiscoveryFailure: false,
+      errorMessage: null,
+    });
+
+    await renderSlot({ onActiveChange });
+    expect(host.querySelector('[data-testid="crashing-active-banner"]')).not.toBeNull();
+    expect(onActiveChange).toHaveBeenCalledTimes(1);
+    expect(onActiveChange).toHaveBeenLastCalledWith(true);
+
+    // Trigger a render crash while the slot remains in discovery
+    shouldThrow = true;
+    await renderSlot({ onActiveChange, hasSetupAgent: true });
+    expect(host.querySelector('[data-testid="crashing-active-banner"]')).toBeNull();
+    expect(onActiveChange).toHaveBeenCalledTimes(2);
+    expect(onActiveChange).toHaveBeenLastCalledWith(false);
+    expect(consoleErrorSpy).toHaveBeenCalledWith(
+      "Plugin slot render failed",
+      expect.objectContaining({
+        pluginKey: PLUGIN_SLOT.pluginKey,
+        slotId: PLUGIN_SLOT.id,
+      }),
+    );
+  });
 });

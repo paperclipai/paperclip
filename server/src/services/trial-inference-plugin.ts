@@ -1,3 +1,5 @@
+import { lookup as dnsLookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import { and, asc, eq, inArray, type SQLWrapper } from "drizzle-orm";
 import { pluginCompanySettings, plugins, type Db } from "@paperclipai/db";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
@@ -18,6 +20,8 @@ import {
 import { inUuidArray, isCanonicalUuid } from "../database-id-filter.js";
 import { logger } from "../middleware/logger.js";
 import { isLoopbackHost } from "../url-utils.js";
+import type { RemoteHttpEndpointLookup } from "./remote-http-endpoint-guard.js";
+import { guardedRemoteHttpFetch } from "./remote-http-fetch.js";
 import { getManagedInstanceConfig } from "./managed-config.js";
 import {
   hasManagedPluginEnabledCompaniesScope,
@@ -37,6 +41,15 @@ export interface ValidateTrialInferenceBaseUrlOptions {
   env?: NodeJS.ProcessEnv;
   /** Explicit test override to permit loopback HTTP/HTTPS (127.0.0.1 / localhost / [::1]). */
   allowLoopback?: boolean;
+}
+
+export interface GuardedTrialInferenceFetchOptions extends ValidateTrialInferenceBaseUrlOptions {
+  /** Custom fetch override (e.g. unit test double). When omitted or `globalThis.fetch`, uses DNS-pinned `guardedRemoteHttpFetch`. */
+  fetchImpl?: typeof fetch;
+  /** Optional DNS lookup override for testing DNS-rebinding / private IP resolution checks. */
+  lookup?: RemoteHttpEndpointLookup;
+  /** Response header & idle body timeout in milliseconds when using pinned transport. */
+  responseTimeoutMs?: number;
 }
 
 export type TrialInferenceMethodName =
@@ -336,6 +349,81 @@ export function validateTrialInferenceBaseUrl(
     );
   }
   return parsed.toString().replace(/\/+$/, "");
+}
+
+function defaultTrialDnsLookup(hostname: string): Promise<Array<{ address: string; family: number }>> {
+  return dnsLookup(hostname, { all: true, verbatim: true });
+}
+
+function assertApprovedTrialResolvedAddress(address: string, allowLoopback: boolean): void {
+  const hostClass = classifyTrialInferenceHost(address);
+  if (hostClass === "private" || (hostClass === "loopback" && !allowLoopback)) {
+    throw new Error(
+      "Trial inference plugin baseUrl must not resolve to loopback or private network hosts",
+    );
+  }
+}
+
+/**
+ * SSRF-hardened fetch for trial inference upstream requests:
+ * - Re-validates the destination URL (protocol, credentials, host classification).
+ * - Resolves DNS and rejects any private, link-local, metadata, or disallowed
+ *   loopback IP addresses, pinning the socket directly to the approved IP via
+ *   `guardedRemoteHttpFetch` so DNS rebinding cannot redirect to internal hosts.
+ * - Never follows HTTP redirects (`redirect: "error"` / rejects any 3xx response).
+ */
+export async function guardedTrialInferenceFetch(
+  url: string | URL,
+  init: RequestInit = {},
+  options: GuardedTrialInferenceFetchOptions = {},
+): Promise<Response> {
+  const endpoint = url instanceof URL ? url : new URL(url);
+  validateTrialInferenceBaseUrl(endpoint.toString(), {
+    env: options.env,
+    allowLoopback: options.allowLoopback,
+  });
+
+  const env = options.env ?? process.env;
+  const isProduction = env.NODE_ENV?.trim().toLowerCase() === "production";
+  const allowLoopback = options.allowLoopback ?? !isProduction;
+
+  const baseLookup = options.lookup ?? defaultTrialDnsLookup;
+  const usesCustomFetch = Boolean(options.fetchImpl && options.fetchImpl !== globalThis.fetch);
+  const bareHost = endpoint.hostname.replace(/^\[|\]$/g, "");
+  let pinnedLookup: RemoteHttpEndpointLookup | undefined;
+
+  if (isIP(bareHost) === 0 && (!usesCustomFetch || options.lookup !== undefined)) {
+    const resolved = await baseLookup(bareHost);
+    if (resolved.length === 0) {
+      throw new Error("Trial inference upstream hostname did not resolve");
+    }
+    for (const entry of resolved) {
+      assertApprovedTrialResolvedAddress(entry.address, allowLoopback);
+    }
+    pinnedLookup = async () => resolved;
+  }
+
+  let response: Response;
+  if (usesCustomFetch) {
+    response = await options.fetchImpl!(endpoint.toString(), {
+      ...init,
+      redirect: "error",
+    });
+  } else {
+    response = await guardedRemoteHttpFetch(endpoint, init, {
+      allowPrivateNetwork: allowLoopback,
+      ...(pinnedLookup ? { lookup: pinnedLookup } : {}),
+      ...(options.responseTimeoutMs !== undefined
+        ? { responseTimeoutMs: options.responseTimeoutMs }
+        : {}),
+      error: (message) => new Error(message),
+    });
+  }
+
+  if (response.status >= 300 && response.status < 400) {
+    throw new Error("Trial inference upstream redirect is not allowed");
+  }
+  return response;
 }
 
 function readOptionalTrimmedBoundedString(

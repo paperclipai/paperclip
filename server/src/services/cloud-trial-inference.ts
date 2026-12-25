@@ -52,6 +52,7 @@ import {
 } from "./cloud-trial-status.js";
 import { publishLiveEvent } from "./live-events.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+import type { RemoteHttpEndpointLookup } from "./remote-http-endpoint-guard.js";
 import {
   resolveAuthorizedTrialInferencePlugin,
   resolveTrialInferencePluginClient,
@@ -77,6 +78,8 @@ export function assertCloudTrialInferenceEligible(db: Db, companyId: string): Pr
 export interface CloudTrialInferenceOptions {
   env?: CloudInstanceEnv;
   fetchImpl?: typeof fetch;
+  lookup?: RemoteHttpEndpointLookup;
+  allowLoopback?: boolean;
   now?: () => number;
   workerManager?: PluginWorkerManager | null;
   pluginTimeoutMs?: number;
@@ -601,10 +604,11 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
             pluginDefaultModel =
               pluginStatus.defaultModel?.trim()
               || pluginStatus.model?.trim()
-              || pluginDefaultModel;
-            if (pluginStatus.migrationTargetModels && pluginStatus.migrationTargetModels.length > 0) {
-              pluginMigrationTargetModels = [...pluginStatus.migrationTargetModels];
-            }
+              || undefined;
+            pluginMigrationTargetModels =
+              pluginStatus.migrationTargetModels && pluginStatus.migrationTargetModels.length > 0
+                ? [...pluginStatus.migrationTargetModels]
+                : undefined;
           }
         } catch (err) {
           logger.warn(
