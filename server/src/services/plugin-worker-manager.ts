@@ -1479,6 +1479,19 @@ export function createPluginWorkerHandle(
       return companyId ? { companyId } : null;
     }
 
+    if (
+      (method === "authorizeInspectionRead" || method === "formatInspectionResponse")
+      && isRecord(params.query)
+    ) {
+      const companyId = readNonEmptyString(params.query.companyId);
+      return companyId ? { companyId } : null;
+    }
+
+    if (method === "authorizeInspectionLiveness" && isRecord(params.target)) {
+      const companyId = readNonEmptyString(params.target.companyId);
+      return companyId ? { companyId } : null;
+    }
+
     return null;
   }
 
