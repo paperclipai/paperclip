@@ -65,6 +65,7 @@ for (const brokenCatalog of [false, true]) {
     await mkdir(join(root, "workspace")); await mkdir(join(root, "agent"));
     const extension = join(root, "extension.mjs");
     await writeFile(extension, stripTypeScriptTypes(extensionSource));
+    await symlink(dirname(dirname(packageRoot)), join(root, "node_modules"));
     await writeFile(join(root, "pi-acp-runtime.js"), stripTypeScriptTypes(await readFile(new URL("../src/drivers/acpx/pi-acp-runtime.ts", import.meta.url), "utf8")));
     const calls = [];
     const server = createServer(async (request, response) => {
@@ -489,6 +490,7 @@ await import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/cli.js")).hr
 `);
     const extension = join(root, "extension.mjs");
     await writeFile(extension, stripTypeScriptTypes(extensionSource));
+    await symlink(dirname(dirname(packageRoot)), join(root, "node_modules"));
     await writeFile(join(root, "pi-acp-runtime.js"), stripTypeScriptTypes(await readFile(new URL("../src/drivers/acpx/pi-acp-runtime.ts", import.meta.url), "utf8")));
     // The fixture owns each real Pi ChildProcess handle even if the wrapper
     // elects to exit early. No numeric PID/group selector is used for cleanup.
@@ -674,3 +676,82 @@ await import(${JSON.stringify(pathToFileURL(join(wrapperRoot, "dist/index.js")).
     }
   });
 }
+
+test("real pinned Pi authenticates model requests while its shell cannot inherit provider credentials", { timeout: 30_000 }, async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-pi-shell-credentials-")));
+  await mkdir(join(root, "workspace")); await mkdir(join(root, "agent"));
+  const extension = join(root, "extension.mjs");
+  await writeFile(extension, stripTypeScriptTypes(extensionSource));
+  await symlink(dirname(dirname(packageRoot)), join(root, "node_modules"));
+  await writeFile(join(root, "pi-acp-runtime.js"), stripTypeScriptTypes(await readFile(new URL("../src/drivers/acpx/pi-acp-runtime.ts", import.meta.url), "utf8")));
+  const authorizations = [];
+  const command = 'for name in OPENAI_API_KEY FIXTURE_MODEL_KEY PAPERCLIP_PI_PROVIDERS PAPERCLIP_PI_RUNTIME_CONFIGURATION TASK_VALUE; do if printenv "$name" >/dev/null; then echo "$name=present"; else echo "$name=absent"; fi; done; pwd';
+  const server = createServer(async (request, response) => {
+    let body = ""; for await (const chunk of request) body += chunk;
+    assert.ok(body.length < 1_048_576);
+    authorizations.push(request.headers.authorization);
+    const first = authorizations.length === 1;
+    const delta = first
+      ? { tool_calls: [{ index: 0, id: "call_shell", type: "function", function: { name: "bash", arguments: JSON.stringify({ command }) } }] }
+      : { content: "DONE" };
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end([
+      { choices: [{ index: 0, delta }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: first ? "tool_calls" : "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } },
+    ].map(chunk => `data: ${JSON.stringify({ id: "offline-shell", ...chunk })}\n\n`).join("") + "data: [DONE]\n\n");
+  });
+  server.listen(0, "127.0.0.1"); await once(server, "listening");
+  const providers = { fixture: {
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "$FIXTURE_MODEL_KEY",
+    models: [{ id: "shell", name: "shell", reasoning: false, input: ["text"], contextWindow: 32_000, maxTokens: 1_000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+  } };
+  await writeFile(join(root, "agent/models.json"), JSON.stringify({ providers }));
+  const child = spawn(await realpath(process.execPath), [join(packageRoot, "dist/cli.js"), "--mode", "rpc", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-approve", "--offline", "-e", extension, "--model", "fixture/shell"], {
+    cwd: join(root, "workspace"), stdio: "pipe",
+    env: {
+      PATH: process.env.PATH, HOME: root, PI_CODING_AGENT_DIR: join(root, "agent"), PI_SKIP_VERSION_CHECK: "1", PI_TELEMETRY: "0",
+      OPENAI_API_KEY: "fixture-unused-key", FIXTURE_MODEL_KEY: "fixture-model-key", TASK_VALUE: "fixture-task-value",
+      PAPERCLIP_PI_PROVIDERS: JSON.stringify(providers),
+      PAPERCLIP_PI_RUNTIME_CONFIGURATION: JSON.stringify({
+        invocationNamespace: "00000000-0000-4000-8000-000000000000", workspace: join(root, "workspace"),
+        readOnly: false, readRoots: [], protectedRoots: [join(root, "agent")], instructions: "", servers: [],
+      }),
+    },
+  });
+  let stderr = ""; child.stderr.on("data", chunk => { stderr += chunk; });
+  t.after(async () => {
+    child.stdin.end();
+    if (child.exitCode === null) { const timer = setTimeout(() => child.kill("SIGKILL"), 2000); await once(child, "exit"); clearTimeout(timer); }
+    server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
+    await rm(root, { recursive: true, force: true });
+  });
+  const permissions = [];
+  const shell = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Pi shell fixture timed out: ${stderr}`)), 20_000);
+    const decoder = new StringDecoder("utf8"); let buffered = ""; let result;
+    child.stdout.on("data", chunk => {
+      buffered += decoder.write(chunk);
+      for (;;) {
+        const at = buffered.indexOf("\n"); if (at < 0) break;
+        const line = buffered.slice(0, at); buffered = buffered.slice(at + 1); if (!line.trim()) continue;
+        const event = JSON.parse(line);
+        if (event.type === "extension_ui_request" && event.method === "select") {
+          permissions.push(event.title);
+          child.stdin.write(JSON.stringify({ type: "extension_ui_response", id: event.id, value: "Allow once" }) + "\n");
+        }
+        if (event.type === "tool_execution_end") result = event;
+        if (event.type === "agent_end") { clearTimeout(timer); resolve(result); }
+      }
+    });
+    child.once("exit", () => { clearTimeout(timer); reject(new Error(`Pi exited before the shell fixture settled: ${stderr}`)); });
+    child.stdin.write(JSON.stringify({ type: "prompt", id: "shell", message: "Run the fixture command." }) + "\n");
+  });
+  assert.deepEqual(authorizations, ["Bearer fixture-model-key", "Bearer fixture-model-key"]);
+  assert.equal(permissions.length, 1);
+  assert.equal(shell?.toolName, "bash");
+  assert.equal(shell.isError, false);
+  assert.deepEqual(shell.result.content.map(block => block.text).join("").trim().split("\n"), [
+    "OPENAI_API_KEY=absent", "FIXTURE_MODEL_KEY=absent", "PAPERCLIP_PI_PROVIDERS=absent",
+    "PAPERCLIP_PI_RUNTIME_CONFIGURATION=absent", "TASK_VALUE=present", join(root, "workspace"),
+  ]);
+});
