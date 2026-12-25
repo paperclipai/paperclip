@@ -151,11 +151,11 @@ For Paperclip's existing preview host, use the branch preview area that
 CloudFront already has permission to read:
 
 ```sh
-aws sso login --profile paperclip-dev
-export PAPERCLIP_PAGE_AWS_PROFILE=paperclip-dev
-export PAPERCLIP_PAGE_BUCKET=paperclipai-runner-e2e-history-078455283791-us-east-1
-export PAPERCLIP_PAGE_BASE_URL=https://d1p6rlowie26tp.cloudfront.net
-export PAPERCLIP_PAGE_DEFAULT_PREFIX=storybook/branches/codex-announcements
+aws sso login --profile <your-aws-profile>
+export PAPERCLIP_PAGE_AWS_PROFILE=<your-aws-profile>
+export PAPERCLIP_PAGE_BUCKET=<your-preview-s3-bucket>
+export PAPERCLIP_PAGE_BASE_URL=https://<your-preview-cdn-host>
+export PAPERCLIP_PAGE_DEFAULT_PREFIX=<your-preview-prefix>
 
 # Copy the public fixture into an ignored directory and edit current.json there.
 mkdir -p .paperclip
@@ -181,7 +181,7 @@ mkdir -p .paperclip/announcement-test-drive/instances/default
 # On a new test directory, create this file. On reuse, update these entries
 # while preserving the file's existing keys.
 cat > .paperclip/announcement-test-drive/instances/default/.env <<'EOF'
-PAPERCLIP_ANNOUNCEMENTS_FEED_URL=https://d1p6rlowie26tp.cloudfront.net/storybook/branches/codex-announcements/announcements/staging/my-preview/v1/current.json
+PAPERCLIP_ANNOUNCEMENTS_FEED_URL=https://<your-preview-cdn-host>/<your-preview-prefix>/announcements/staging/my-preview/v1/current.json
 PAPERCLIP_ANNOUNCEMENTS_ENABLED=true
 PAPERCLIP_DB_BACKUP_ENABLED=false
 HEARTBEAT_SCHEDULER_ENABLED=false
