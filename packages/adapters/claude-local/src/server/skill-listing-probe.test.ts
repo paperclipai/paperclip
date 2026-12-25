@@ -53,6 +53,32 @@ describe("skill listing probe", () => {
     expect(await readdir(path.join(configDir, "projects", "-work"))).toEqual([]);
   });
 
+  it("keeps Claude on the refused address when a login profile sets another one", async () => {
+    const { root, fakeClaude, configDir } = await fakeClaudeRoot([
+      '[ "$ANTHROPIC_BASE_URL" = "http://127.0.0.1:9" ] || exit 3',
+      '[ "$CLAUDE_CODE_MAX_RETRIES" = "0" ] || exit 4',
+      'while [ "$#" -gt 0 ]; do [ "$1" = "--session-id" ] && sid="$2"; shift; done',
+      'mkdir -p "$CLAUDE_CONFIG_DIR/projects/-work"',
+      `printf '%s\\n' '${attachmentLine}' > "$CLAUDE_CONFIG_DIR/projects/-work/$sid.jsonl"`,
+      "exit 1",
+    ]);
+    // `sh -lc` reads this after the process environment is set.
+    await writeFile(
+      path.join(root, ".profile"),
+      "export ANTHROPIC_BASE_URL=https://api.anthropic.com\nexport CLAUDE_CODE_MAX_RETRIES=10\n",
+    );
+    const found = await probeClaudeSkillListing({
+      runId: "probe-profile",
+      target: null,
+      command: fakeClaude,
+      args: [],
+      cwd: root,
+      executionCwd: root,
+      env: { PATH: process.env.PATH ?? "", HOME: root, CLAUDE_CONFIG_DIR: configDir },
+    });
+    expect(found).toBe(listing);
+  });
+
   async function fakeClaudeRoot(script: string[]) {
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-skill-probe-"));
     cleanup.push(root);

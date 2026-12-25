@@ -77,11 +77,15 @@ export function buildSkillListingProbeScript(
   sessionId: string,
   cwd: string,
 ): string {
-  const claude = [command, ...args, "--strict-mcp-config", "--session-id", sessionId].map(shellQuote).join(" ");
+  // Set on the command itself: `sh -lc` reads login profiles after the
+  // process environment, and a profile could point Claude at a paid endpoint.
+  const probeEnv = Object.entries(PROBE_ENV).map(([key, value]) => `${key}=${shellQuote(value)}`);
+  const claude = [command, ...args, "--strict-mcp-config", "--session-id", sessionId].map(shellQuote);
+  const claudeLine = [...probeEnv, ...claude].join(" ");
   return [
     ...providerSwitchGuard(),
     `cd ${shellQuote(cwd)} || exit 0`,
-    `printf x | ${claude} >/dev/null 2>&1`,
+    `printf x | ${claudeLine} >/dev/null 2>&1`,
     ...sessionFileLoop(sessionId, [
       `grep -m 1 '"type":"skill_listing"' "$f"`,
       `rm -rf "$f" "\${f%.jsonl}"`,
@@ -154,7 +158,7 @@ export async function probeClaudeSkillListing(input: {
   const script = buildSkillListingProbeScript(input.command, input.args, sessionId, input.executionCwd);
   const shellOptions = {
     cwd: input.cwd,
-    env: { ...input.env, ...PROBE_ENV },
+    env: input.env,
     // The sandbox exposes the files of the program it starts, here `sh`;
     // Claude is started by the script, so it is named as a companion.
     localProcessSandbox: input.localProcessSandbox
