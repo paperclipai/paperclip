@@ -190,15 +190,15 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
     });
   });
 
-  async function waitForLockWaiter() {
+  async function waitForLockWaiter(count = 1) {
     for (let attempt = 0; attempt < 200; attempt += 1) {
       const rows = await db.execute<{ waiting: number }>(sql`
         select count(*)::int as waiting from pg_stat_activity
         where datname = current_database() and wait_event_type = 'Lock'`);
-      if (Number(rows[0]?.waiting ?? 0) > 0) return;
+      if (Number(rows[0]?.waiting ?? 0) >= count) return;
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    throw new Error("second writer never waited for the first writer's lock");
+    throw new Error(`expected ${count} writer(s) to wait for a row lock`);
   }
 
   /**
@@ -272,6 +272,39 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
     expect(updateResult).toMatchObject({ status: "fulfilled", value: { document: { latestRevisionNumber: 3 } } });
     expect(restoreResult).toMatchObject({ status: "fulfilled", value: { document: { body: "# Plan", latestRevisionNumber: 4 } } });
     expect(await svc.getIssueDocumentByKey(issueId, "plan")).toMatchObject({ body: "# Plan", latestRevisionNumber: 4 });
+  });
+
+  it("does not deadlock an agent update against an agent locking the same document", async () => {
+    const { issueId, companyId } = await createIssueWithDocuments();
+    const agentId = await createAgent(companyId);
+    const base = (await svc.getIssueDocumentByKey(issueId, "plan"))!;
+
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let markHeld!: () => void;
+    const held = new Promise<void>((resolve) => { markHeld = resolve; });
+    const agentHold = db.transaction(async (tx) => {
+      await tx.execute(sql`select id from agents where id = ${agentId} for update`);
+      markHeld();
+      await released;
+    });
+    await held;
+
+    // The lock request takes the issue row, then waits for the agent row.
+    const lock = svc.lockIssueDocument({ issueId, key: "plan", lockedByAgentId: agentId });
+    await waitForLockWaiter(1);
+    // The update must wait for the issue row before it takes the document row.
+    const update = svc.upsertIssueDocument({
+      issueId, key: "plan", title: "Plan", format: "markdown", body: "# Agent update",
+      baseRevisionId: base.latestRevisionId, createdByAgentId: agentId,
+    });
+    await waitForLockWaiter(2);
+    release();
+    await agentHold;
+
+    const [lockResult, updateResult] = await Promise.allSettled([lock, update]);
+    expect(lockResult).toMatchObject({ status: "fulfilled", value: { changed: true } });
+    expect(updateResult).toMatchObject({ status: "rejected", reason: { status: 409, message: "Document is locked" } });
   });
 
   it("returns the saved document from update and restore exactly as a fresh read returns it", async () => {
