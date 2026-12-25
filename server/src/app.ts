@@ -1570,11 +1570,12 @@ export async function createApp(
     postDiscord: process.env.PAPERCLIP_STALE_RUN_WATCHDOG_WEBHOOK_URL
       ? async (embed) => {
           const url = process.env.PAPERCLIP_STALE_RUN_WATCHDOG_WEBHOOK_URL as string;
-          await fetch(url, {
+          const res = await fetch(url, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ embeds: [{ ...embed, timestamp: new Date().toISOString() }] }),
           });
+          if (!res.ok) throw new Error(`stale run watchdog: Discord webhook rejected with status ${res.status}`);
         }
       : undefined,
   });
@@ -1583,7 +1584,6 @@ export async function createApp(
     void staleRunWatchdog.sweep().catch((err) => logger.warn({ err }, "stale run watchdog sweep failed"));
   }, 12 * 60 * 60 * 1000);
   staleRunWatchdogTimer.unref?.();
-  // Run once shortly after boot.
   setTimeout(() => {
     if (isWarmStandby() || isIdleTaskDrainActive()) return;
     void staleRunWatchdog.sweep().catch((err) => logger.warn({ err }, "stale run watchdog sweep failed"));

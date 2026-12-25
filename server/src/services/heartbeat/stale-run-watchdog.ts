@@ -25,7 +25,7 @@ export function createStaleRunWatchdog(deps: StaleRunWatchdogDeps) {
   async function findStaleRuns() {
     const cutoff = new Date(now().getTime() - STALE_RUN_MAX_AGE_MS);
     return deps.db
-      .select()
+      .select({ id: heartbeatRuns.id })
       .from(heartbeatRuns)
       .where(
         and(
@@ -46,7 +46,11 @@ export function createStaleRunWatchdog(deps: StaleRunWatchdogDeps) {
       const cancelledIds: string[] = [];
       for (const run of stale) {
         try {
-          await deps.cancelRun(run.id, "Stale run watchdog: run exceeded 4 hours", { errorCode: "stale_run" });
+          const wasCancelled = await deps.cancelRun(run.id, "Stale run watchdog: run exceeded 4 hours", {
+            errorCode: "stale_run",
+            expectedStatus: "running",
+          });
+          if (!wasCancelled) continue;
           cancelled += 1;
           cancelledIds.push(run.id);
         } catch (err) {

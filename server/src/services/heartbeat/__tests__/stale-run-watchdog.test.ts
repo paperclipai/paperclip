@@ -52,7 +52,7 @@ describe("stale run watchdog", () => {
     expect(result.scanned).toBe(1);
     expect(result.cancelled).toBe(1);
     expect(result.requeued).toBe(1);
-    expect(cancelRun).toHaveBeenCalledWith("run-1", "Stale run watchdog: run exceeded 4 hours", { errorCode: "stale_run" });
+    expect(cancelRun).toHaveBeenCalledWith("run-1", "Stale run watchdog: run exceeded 4 hours", { errorCode: "stale_run", expectedStatus: "running" });
     expect(postDiscord).toHaveBeenCalled();
   });
 
