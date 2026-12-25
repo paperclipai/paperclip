@@ -1080,7 +1080,6 @@ function parseCompletionSources(value: unknown): NativeCompletionSources {
   };
 }
 
-/** UTF-8 byte bound for inlined task-description completion criteria (exceeded only when complete `Done when:` lines alone do not fit). */
 export const NATIVE_INLINE_DESCRIPTION_CRITERION_MAX_BYTES = 8 * 1024;
 const NATIVE_INLINE_DESCRIPTION_EXCERPT_MAX_BYTES = 1024;
 const NATIVE_INLINE_DESCRIPTION_EXCERPT_MIN_BYTES = 32;
@@ -1134,7 +1133,6 @@ function boundInlineDescriptionText(description: string, prefix: string, maxByte
     : [OMITTED_DESCRIPTION_POINTER];
   const base = `${prefix}${baseParts.join("\n\n")}`;
 
-  // Shrink start and end excerpts to zero first; never cut complete `Done when:` lines.
   const excerptOverheadBytes = Buffer.byteLength("\n\n...\n\n\n", "utf8");
   const remainingBytes = maxBytes - Buffer.byteLength(base, "utf8") - excerptOverheadBytes;
   if (remainingBytes < NATIVE_INLINE_DESCRIPTION_EXCERPT_MIN_BYTES) {
