@@ -43,7 +43,6 @@ function removeKimiRuntimeOverrides(environment: NodeJS.ProcessEnv): void {
 
 const isCandidate = (agent: QualifiedAcpxAgent) => agent === "pi" || agent === "cursor" || agent === "copilot" || agent === "kimi" || agent === "antigravity";
 
-/** Agents whose shell runs the managed `git` and `gh` launchers. They receive broker capabilities, never a GitHub token. */
 const usesManagedGitHubLaunchers = (agent: QualifiedAcpxAgent) => agent === "claude" || agent === "pi";
 
 /** Mint only at the controller's explicit task-environment boundary, never by copying a marker. */

@@ -70,7 +70,6 @@ const RESERVED_PI_CREDENTIAL_NAMES = new Set<string>([
 
 const isReservedPiCredentialName = (name: string) => /^(?:PAPERCLIP_|NODE_|NPM_)/i.test(name) || RESERVED_PI_CREDENTIAL_NAMES.has(name.toUpperCase());
 
-/** Pinned Pi interpolates `$NAME` and `${NAME}`; `$$` and `$!` are escapes. */
 const PI_VARIABLE_REFERENCE = /\$(?:[$!]|\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g;
 
 export function piProviderConfiguration(environment?: NodeJS.ProcessEnv): {
@@ -85,7 +84,6 @@ export function piProviderConfiguration(environment?: NodeJS.ProcessEnv): {
   const names = new Set<string>();
   const credential = (value: unknown) => {
     if (typeof value !== "string" || value.trimStart().startsWith("!")) throw invalid();
-    // Pi would send a referenced value to the provider's own endpoint.
     for (const [, braced, plain] of value.matchAll(PI_VARIABLE_REFERENCE)) {
       const name = braced ?? plain;
       if (name && isReservedPiCredentialName(name)) throw invalid();
