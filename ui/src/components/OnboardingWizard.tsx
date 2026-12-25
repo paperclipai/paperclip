@@ -130,7 +130,6 @@ import {
 } from "./onboarding/core-model-sources";
 import { useMobileOnboardingViewport } from "./onboarding/useMobileOnboardingViewport";
 import { OnboardingStepBannerSlot } from "./onboarding/OnboardingStepBannerSlot";
-import { cloudDesktopOnboardingUrl } from "../lib/cloud-onboarding-handoff";
 import { FooterNav } from "./onboarding/FooterNav";
 import { OnboardingHeading } from "./onboarding/OnboardingPrimitives";
 import { DEFAULT_AGENT_ROLE } from "../lib/onboarding-agent-role";
@@ -530,7 +529,7 @@ function OnboardingWizardInner({
   const [sourcePicked, setSourcePicked] = useState(Boolean(openedClaudeSessionId));
   const [selectedManagedHarnessKey, setSelectedManagedHarnessKey] = useState<string | null>(null);
   const [desktopNudgeDismissedFor, setDesktopNudgeDismissedFor] = useState<string | null>(null);
-  const [pluginStepBannerActive, setPluginStepBannerActive] = useState<boolean | null>(null);
+  const [pluginStepBannerActive, setPluginStepBannerActive] = useState(false);
   const modelSourceContainer = useRef<HTMLDivElement>(null);
   const [setupNameConflict, setSetupNameConflict] = useState<string | null>(null);
   const [gatewayConnection, setGatewayConnection] = useState<{
@@ -882,14 +881,17 @@ function OnboardingWizardInner({
     cloudTrialStatus?.onboardingVariant
       ? getCloudTrialOnboardingVariant(cloudTrialStatus)
       : sessionOnboardingVariant ?? "baseline";
+  const resolvedCloudTrialModel = resolveCloudTrialModel(cloudTrialStatus?.defaultModel);
   const isFreeInferenceOnboarding =
     resolvedOnboardingVariant === FREE_INFERENCE_ONBOARDING_VARIANT &&
     (!cloudTrialStatus ||
-      cloudTrialStatus.status === "not_issued" ||
-      cloudTrialStatus.status === "active");
+      ((cloudTrialStatus.status === "not_issued" ||
+        cloudTrialStatus.status === "active") &&
+        Boolean(resolvedCloudTrialModel)));
   const canUseCloudTrialStarter =
     cloudTrialInferenceEnabled &&
     Boolean(cloudTrialStatus) &&
+    Boolean(resolvedCloudTrialModel) &&
     (cloudTrialStatus?.status === "not_issued" || cloudTrialStatus?.status === "active");
   const [startingCloudTrial, setStartingCloudTrial] = useState(false);
   const trackedTrialExposureCompaniesRef = useRef<Set<string>>(new Set());
@@ -919,6 +921,10 @@ function OnboardingWizardInner({
       if (!agentId) {
         const hireName = agentName.trim() || AGENT_ROLE_LABELS[agentRole];
         const trialModel = resolveCloudTrialModel(cloudTrialStatus?.defaultModel);
+        if (!trialModel) {
+          setError("Starter inference is unavailable because no trial model is configured. Connect a model provider to continue.");
+          return;
+        }
         await setupSave.current.catch(() => {});
         const hire = await agentsApi.hire(createdCompanyId, {
           ...(setupAgentId ? { setupAgentId } : {}),
@@ -1331,20 +1337,11 @@ function OnboardingWizardInner({
 
   useEffect(() => {
     if (step !== 4 || !createdCompanyId) {
-      setPluginStepBannerActive(null);
+      setPluginStepBannerActive(false);
     }
   }, [step, createdCompanyId]);
 
-  const desktopOnboardingDestination = cloudInstance && mobileOnboardingViewport
-    ? cloudDesktopOnboardingUrl(cloudInstance, window.location.origin)
-    : null;
-  const legacyMobileDesktopHandoffAvailable = Boolean(desktopOnboardingDestination
-    && createdCompanyId && !sourcePicked && !setupAgentId && !createdAgentId
-    && desktopNudgeDismissedFor !== createdCompanyId);
-  const mobileDesktopHandoffAvailable =
-    pluginStepBannerActive !== null
-      ? pluginStepBannerActive
-      : legacyMobileDesktopHandoffAvailable;
+  const mobileDesktopHandoffAvailable = pluginStepBannerActive;
   const mobileDesktopHandoffAvailableRef = useRef(mobileDesktopHandoffAvailable);
   mobileDesktopHandoffAvailableRef.current = mobileDesktopHandoffAvailable;
 
@@ -2879,7 +2876,7 @@ function OnboardingWizardInner({
                               Start right away
                             </span>
                             <Badge variant="secondary" className="rounded-full text-xs">
-                              {resolveCloudTrialModel(cloudTrialStatus?.defaultModel).split("/").pop() ?? "Starter"}
+                              {resolvedCloudTrialModel?.split("/").pop() ?? "Starter"}
                             </Badge>
                           </div>
                           <p className="text-xs text-muted-foreground">

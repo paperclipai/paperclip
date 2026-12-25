@@ -27,7 +27,6 @@ import {
 } from "./cloud-trial-status.js";
 import { publishLiveEvent } from "./live-events.js";
 import {
-  DEFAULT_TRIAL_INFERENCE_UPSTREAM_BASE_URL,
   guardedTrialInferenceFetch,
   type TrialInferenceMethodName,
   type TrialInferenceRpcCallOptions,
@@ -105,6 +104,21 @@ export function looksLikeTrialLimitExhausted(status: number, bodyText: string): 
     );
   }
   return false;
+}
+
+function resolveFastResponseTargetUrl(rawUrl: string, effectiveBaseUrl: string): string {
+  const normalizedBase = effectiveBaseUrl.replace(/\/+$/, "");
+  if (rawUrl.startsWith(`${normalizedBase}/`) || rawUrl === normalizedBase) {
+    return rawUrl;
+  }
+  if (isOpenRouterUrl(rawUrl)) {
+    const parsed = new URL(rawUrl);
+    const suffix = parsed.pathname.startsWith("/api/v1")
+      ? parsed.pathname.slice("/api/v1".length)
+      : parsed.pathname;
+    return `${normalizedBase}${suffix}${parsed.search}`;
+  }
+  return rawUrl;
 }
 
 export function createCloudTrialPluginProxyHelper(
@@ -340,6 +354,11 @@ export function createCloudTrialPluginProxyHelper(
     }
 
     const defaultModel = resolveCloudTrialModel(creds.model);
+    if (!defaultModel) {
+      throw unprocessable("Trial inference plugin did not supply a valid default model.", {
+        code: "cloud_trial_model_unavailable",
+      });
+    }
     const allowedModel = stripOpenRouterPrefix(creds.model);
     if (input.model?.trim() && stripOpenRouterPrefix(input.model) !== allowedModel) {
       throw unprocessable(
@@ -758,7 +777,6 @@ export function createCloudTrialPluginProxyHelper(
     pluginFastResponseModels.set(input.companyId, resolvedModel);
 
     let activeCreds = creds;
-    const defaultOpenRouterBase = DEFAULT_TRIAL_INFERENCE_UPSTREAM_BASE_URL;
     const assertNoTrialStops = () => {
       if (pluginRequiresModelForWorkCompanies.has(input.companyId)) {
         throw new CloudTrialWorkRequiresModelError(undefined, {
@@ -833,11 +851,11 @@ export function createCloudTrialPluginProxyHelper(
       const effectiveBaseUrl =
         activeCreds.upstreamBaseUrl
         ?? activeCreds.baseUrl
-        ?? pluginUpstreamBaseUrls.get(input.companyId)
-        ?? defaultOpenRouterBase;
-      const targetUrl = rawUrl.startsWith(defaultOpenRouterBase)
-        ? `${effectiveBaseUrl}${rawUrl.slice(defaultOpenRouterBase.length)}`
-        : rawUrl;
+        ?? pluginUpstreamBaseUrls.get(input.companyId);
+      if (!effectiveBaseUrl) {
+        throw new Error("Trial inference plugin did not supply an upstream baseUrl");
+      }
+      const targetUrl = resolveFastResponseTargetUrl(rawUrl, effectiveBaseUrl);
       const mergedHeaders = new Headers(init?.headers);
       if (!isOpenRouterUrl(targetUrl)) {
         for (const name of Object.keys(OPENROUTER_ATTRIBUTION_HEADERS)) {
