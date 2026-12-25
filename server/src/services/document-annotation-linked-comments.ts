@@ -1,6 +1,7 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { documentAnnotationComments, issueComments } from "@paperclipai/db";
 import type { DocumentAnnotationComment } from "@paperclipai/shared";
+import { inUuidArray } from "../database-id-filter.js";
 
 type CommentAuthor = { authorAgentId: string | null; authorUserId: string | null };
 type LinkedAnnotationComment = Pick<DocumentAnnotationComment, "id" | "threadId">;
@@ -39,7 +40,7 @@ export async function detachOtherAuthorsAnnotationComments(
     await tx
       .update(documentAnnotationComments)
       .set({ issueCommentId: null })
-      .where(inArray(documentAnnotationComments.id, detachedCommentIds));
+      .where(inUuidArray(documentAnnotationComments.id, detachedCommentIds));
   }
   return linkedRows.filter(sameAuthor);
 }
