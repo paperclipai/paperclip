@@ -393,7 +393,7 @@ export function TeamDetailPanel({
               <Badge
                 variant="outline"
                 data-testid="team-low-trust-badge"
-                className="border-warning/30 bg-warning-surface text-[11px] text-warning"
+                className="border-warning/30 bg-warning-surface text-xs text-warning"
               >
                 Low-trust
               </Badge>
@@ -401,7 +401,7 @@ export function TeamDetailPanel({
               <Badge
                 variant="outline"
                 data-testid="team-mixed-trust-badge"
-                className="border-destructive/40 bg-destructive/10 text-[11px] text-destructive"
+                className="border-destructive/40 bg-destructive/10 text-xs text-destructive"
               >
                 Mixed trust
               </Badge>

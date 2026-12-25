@@ -1057,29 +1057,56 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
         role: input.role,
       });
 
-      if (
-        existing.subjectType === "agent" &&
-        input.role === "lead" &&
-        (await isAgentPositivelyLowTrust(db, companyId, existing.subjectId))
-      ) {
-        throw forbidden("Low-trust agents cannot be assigned the team lead role.", {
-          code: "low_trust_team_lead_forbidden",
-          agentId: existing.subjectId,
-          teamId,
-        });
-      }
+      const updated = await db.transaction(async (tx) => {
+        if (existing.subjectType === "agent") {
+          // Lock agent row first, then team row FOR UPDATE to match addTeamMember
+          // and agents.ts updatePermissions lock ordering and serialize against
+          // concurrent trust-preset switches to low_trust_review.
+          const [agent] = await tx
+            .select({
+              id: agents.id,
+              companyId: agents.companyId,
+              permissions: agents.permissions,
+            })
+            .from(agents)
+            .where(and(eq(agents.companyId, companyId), eq(agents.id, existing.subjectId)))
+            .for("update");
+          await tx
+            .select({ id: teams.id })
+            .from(teams)
+            .where(and(eq(teams.companyId, companyId), eq(teams.id, teamId)))
+            .for("update");
+          if (agent && input.role === "lead") {
+            const trustPreset = resolveCoreTrustPreset({
+              companyId,
+              agent: { companyId, permissions: agent.permissions },
+            });
+            const isLowTrust =
+              trustPreset.kind === "low_trust_review" ||
+              trustPreset.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET;
+            if (isLowTrust) {
+              throw forbidden("Low-trust agents cannot be assigned the team lead role.", {
+                code: "low_trust_team_lead_forbidden",
+                agentId: existing.subjectId,
+                teamId,
+              });
+            }
+          }
+        }
 
-      const [updated] = await db
-        .update(teamMembers)
-        .set({ role: input.role })
-        .where(
-          and(
-            eq(teamMembers.companyId, companyId),
-            eq(teamMembers.teamId, teamId),
-            eq(teamMembers.id, memberId),
-          ),
-        )
-        .returning();
+        const [row] = await tx
+          .update(teamMembers)
+          .set({ role: input.role })
+          .where(
+            and(
+              eq(teamMembers.companyId, companyId),
+              eq(teamMembers.teamId, teamId),
+              eq(teamMembers.id, memberId),
+            ),
+          )
+          .returning();
+        return row;
+      });
       if (!updated) throw notFound("Team member not found");
       return updated;
     },

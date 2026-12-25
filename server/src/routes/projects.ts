@@ -748,40 +748,76 @@ export function projectRoutes(db: Db) {
     const project = !needsTransaction
       ? (updateOpts ? await svc.update(id, body, updateOpts) : await svc.update(id, body))
       : await db.transaction(async (tx) => {
+        if (settingOwnerTeamOnPrivateProject) {
+          // Lock the team row FOR UPDATE before mutating the project or checking
+          // team membership (lock order: agents -> teams -> projects -> issues)
+          // so concurrent addTeamMember / trust-preset changes serialize cleanly.
+          await tx
+            .select({ id: teams.id })
+            .from(teams)
+            .where(and(eq(teams.companyId, existing.companyId), eq(teams.id, body.ownerTeamId as string)))
+            .for("update");
+        }
         const updated = updateOpts
           ? await projectService(tx as unknown as Db).update(id, body, updateOpts)
           : await projectService(tx as unknown as Db).update(id, body);
         if (updated && body.env !== undefined) await secretsSvc.syncEnvBindingsForTarget?.(
           updated.companyId, { targetType: "project", targetId: updated.id }, updated.env, { db: tx },
         );
-        if (updated && (becomingOpen || settingOwnerTeamOnPrivateProject)) {
-          const shouldAutoUnassign =
-            becomingOpen ||
-            (settingOwnerTeamOnPrivateProject &&
-              (await teamContainsStandardTrustAgents(tx, updated.companyId, [body.ownerTeamId as string])));
-          if (shouldAutoUnassign) {
-            const affectedIssueIds = await findPrivateSubtreeIssueIdsForProjects(
+        if (updated && becomingOpen) {
+          // Opening a private project only exposes tasks whose own visibility is
+          // open and that do not inherit a private ancestor task boundary.
+          const openedIssues = await tx
+            .select({ id: issues.id })
+            .from(issues)
+            .where(
+              and(
+                eq(issues.companyId, updated.companyId),
+                eq(issues.projectId, updated.id),
+                eq(issues.visibility, "open"),
+                isNull(issues.privacyRootIssueId),
+              ),
+            );
+          const affectedIssueIds = openedIssues.map((row) => row.id);
+          if (affectedIssueIds.length > 0) {
+            await autoUnassignLowTrustAssignees(
               tx,
               updated.companyId,
-              [updated.id],
+              affectedIssueIds,
+              {
+                actorType: actor.actorType,
+                actorId: actor.actorId,
+                agentId: actor.agentId,
+                runId: actor.runId,
+                agentApiKeyId: actor.agentApiKeyId,
+                reason: "project_visibility_opened",
+              },
             );
-            if (affectedIssueIds.length > 0) {
-              await autoUnassignLowTrustAssignees(
-                tx,
-                updated.companyId,
-                affectedIssueIds,
-                {
-                  actorType: actor.actorType,
-                  actorId: actor.actorId,
-                  agentId: actor.agentId,
-                  runId: actor.runId,
-                  agentApiKeyId: actor.agentApiKeyId,
-                  reason: becomingOpen
-                    ? "project_visibility_opened"
-                    : "project_owner_team_standard_agents",
-                },
-              );
-            }
+          }
+        } else if (
+          updated &&
+          settingOwnerTeamOnPrivateProject &&
+          (await teamContainsStandardTrustAgents(tx, updated.companyId, [body.ownerTeamId as string]))
+        ) {
+          const affectedIssueIds = await findPrivateSubtreeIssueIdsForProjects(
+            tx,
+            updated.companyId,
+            [updated.id],
+          );
+          if (affectedIssueIds.length > 0) {
+            await autoUnassignLowTrustAssignees(
+              tx,
+              updated.companyId,
+              affectedIssueIds,
+              {
+                actorType: actor.actorType,
+                actorId: actor.actorId,
+                agentId: actor.agentId,
+                runId: actor.runId,
+                agentApiKeyId: actor.agentApiKeyId,
+                reason: "project_owner_team_standard_agents",
+              },
+            );
           }
         }
         return updated;
@@ -860,6 +896,16 @@ export function projectRoutes(db: Db) {
     }
     const actor = getActorInfo(req);
     await db.transaction(async (tx) => {
+      if (subjectType === "team") {
+        // Lock team row FOR UPDATE before inserting access member or checking
+        // team membership (lock order: agents -> teams -> projects -> issues)
+        // so concurrent addTeamMember / trust-preset changes serialize cleanly.
+        await tx
+          .select({ id: teams.id })
+          .from(teams)
+          .where(and(eq(teams.companyId, project.companyId), eq(teams.id, subjectId)))
+          .for("update");
+      }
       await ensureProjectAccessMember(tx as unknown as Db, {
         companyId: project.companyId,
         projectId: project.id,

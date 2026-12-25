@@ -15954,6 +15954,16 @@ export function issueRoutes(
       }
       const actor = getActorInfo(req);
       const { primary: result, additionalGrants } = await db.transaction(async (tx) => {
+        if (subjectType === "team") {
+          // Lock team row FOR UPDATE before checking team membership or locking issues
+          // (lock order: agents -> teams -> issues) so concurrent addTeamMember /
+          // trust-preset changes serialize cleanly with team issue shares.
+          await tx
+            .select({ id: teams.id })
+            .from(teams)
+            .where(and(eq(teams.companyId, issue.companyId), eq(teams.id, subjectId)))
+            .for("update");
+        }
         const grantingToStandardAgent =
           (subjectType === "agent" && !(await isAgentPositivelyLowTrust(tx, issue.companyId, subjectId))) ||
           (subjectType === "team" && (await teamContainsStandardTrustAgents(tx, issue.companyId, [subjectId])));

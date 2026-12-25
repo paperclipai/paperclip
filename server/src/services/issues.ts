@@ -52,6 +52,7 @@ import {
   resolveEffectiveStorageProjectId,
 } from "./task-assignee-storage-compatibility.js";
 import { type AuthorizationActor, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, issueReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
+import { LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH } from "./trust-preset-resolver.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
 import {
@@ -4290,7 +4291,27 @@ function lowTrustBoundaryIssueCondition(
   const clauses: SQL[] = [];
   const issueIds = [...new Set(boundary.issueIds ?? [])];
   const projectIds = [...new Set(boundary.projectIds ?? [])];
-  if (issueIds.length > 0) clauses.push(inArray(issues.id, issueIds));
+  if (issueIds.length > 0) {
+    clauses.push(sql<boolean>`
+      ${issues.id} IN (
+        WITH RECURSIVE descendants(id, depth) AS (
+          SELECT ${issues.id}, 0
+          FROM ${issues}
+          WHERE ${issues.companyId} = ${companyId}
+            AND ${issues.id} = ANY(${sql.param(issueIds)}::uuid[])
+          UNION ALL
+          SELECT child.id, descendants.depth + 1
+          FROM issues child
+          JOIN descendants
+            ON COALESCE(child.privacy_parent_issue_id, child.parent_id) = descendants.id
+          WHERE child.company_id = ${companyId}
+            AND (child.visibility = 'private' OR child.privacy_root_issue_id IS NOT NULL)
+            AND descendants.depth < ${LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH - 1}
+        )
+        SELECT id FROM descendants
+      )
+    `);
+  }
   if (projectIds.length > 0)
     clauses.push(inArray(issues.projectId, projectIds));
   if (boundary.rootIssueId) {

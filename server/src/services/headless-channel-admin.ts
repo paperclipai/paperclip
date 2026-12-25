@@ -185,6 +185,16 @@ export async function updateChannel(
   const publications: ActivityPublication[] = [];
   const committed = await db.transaction(async (tx) => {
     const resolved = await resolveChannelByIdOrPath(tx, companyId, channelRef);
+    if (typeof input.ownerTeamId === "string" && input.ownerTeamId.length > 0) {
+      // Lock the team row FOR UPDATE before locking the channel row
+      // (lock order: agents -> teams -> channels -> issues) so concurrent
+      // addTeamMember / trust-preset changes serialize cleanly with ownerTeamId updates.
+      await tx
+        .select({ id: teams.id })
+        .from(teams)
+        .where(and(eq(teams.companyId, companyId), eq(teams.id, input.ownerTeamId)))
+        .for("update");
+    }
     await tx.execute(
       sql`SELECT id FROM channels WHERE id = ${resolved.id} AND company_id = ${companyId} FOR UPDATE`,
     );
@@ -596,6 +606,14 @@ export async function addChannelMember(
         actor: authActor,
         target: { resourceType: "channel", resourceId: ch.id },
       });
+      // Lock team row FOR UPDATE before inserting membership or checking
+      // team agents (lock order: agents -> teams -> channels -> issues)
+      // so concurrent addTeamMember / trust-preset changes serialize cleanly.
+      await tx
+        .select({ id: teams.id })
+        .from(teams)
+        .where(and(eq(teams.companyId, companyId), eq(teams.id, target.subjectId)))
+        .for("update");
     }
     const [inserted] = await tx
       .insert(channelAccessMembers)
