@@ -119,7 +119,7 @@ vi.mock("../api/builtInAgents", () => ({
 
 vi.mock("../api/environments", () => ({
   environmentsApi: {
-    list: vi.fn().mockReturnValue(new Promise(() => {})),
+    list: vi.fn().mockResolvedValue([]),
     capabilities: vi.fn().mockReturnValue(new Promise(() => {})),
   },
 }));

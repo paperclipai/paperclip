@@ -36,7 +36,7 @@ describe("instance experimental settings validators", () => {
     expect(patchInstanceExperimentalSettingsSchema.safeParse({ enableLegacyComposerSubmit: "true" }).success).toBe(false);
   });
   it("keeps Notebook disabled by default and accepts only explicit boolean rollout values", () => {
-    expect(instanceExperimentalSettingsSchema.parse({ enableApps: true, enableMemoryConnectors: true }).enablePaperclipNotebook).toBe(false);
+    expect(instanceExperimentalSettingsSchema.parse({ enableApps: true }).enablePaperclipNotebook).toBe(false);
     expect(patchInstanceExperimentalSettingsSchema.parse({})).toEqual({});
     for (const enabled of [true, false]) {
       expect(patchInstanceExperimentalSettingsSchema.parse({ enablePaperclipNotebook: enabled })).toEqual({ enablePaperclipNotebook: enabled });
@@ -46,23 +46,16 @@ describe("instance experimental settings validators", () => {
     }
     expect(patchInstanceExperimentalSettingsSchema.safeParse({ enablePaperclipNotebook: "true" }).success).toBe(false);
   });
-  it("defaults the retired GitHub review bots compatibility key on and accepts explicit patches", () => {
-    expect(instanceExperimentalSettingsSchema.parse({}).enableGitHubReviewBots).toBe(true);
-    expect(instanceExperimentalSettingsSchema.parse({ enableChatConnectors: false }).enableGitHubReviewBots).toBe(true);
-    expect(patchInstanceExperimentalSettingsSchema.parse({ enableGitHubReviewBots: false })).toEqual({ enableGitHubReviewBots: false });
-    expect(patchInstanceExperimentalSettingsSchema.parse({ enableGitHubReviewBots: true })).toEqual({ enableGitHubReviewBots: true });
-  });
-  it("defaults the retired Dreamdata and memory connector compatibility keys on and accepts explicit patches", () => {
-    expect(instanceExperimentalSettingsSchema.parse({}).enableDreamdataConnector).toBe(true);
-    expect(instanceExperimentalSettingsSchema.parse({}).enableMemoryConnectors).toBe(true);
-    expect(patchInstanceExperimentalSettingsSchema.parse({ enableDreamdataConnector: false, enableMemoryConnectors: false })).toEqual({
-      enableDreamdataConnector: false,
-      enableMemoryConnectors: false,
-    });
-    expect(patchInstanceExperimentalSettingsSchema.parse({ enableDreamdataConnector: true, enableMemoryConnectors: true })).toEqual({
-      enableDreamdataConnector: true,
-      enableMemoryConnectors: true,
-    });
+  it("strips retired compatibility flags from experimental settings patches", () => {
+    expect(
+      patchInstanceExperimentalSettingsSchema.parse({
+        enableGitHubReviewBots: false,
+        enableMemoryConnectors: false,
+        enableDreamdataConnector: false,
+        enableSummaries: true,
+        enableDecisions: true,
+      }),
+    ).toEqual({});
   });
   it("defaults chat connectors off independently of Apps and accepts only explicit boolean patches", () => {
     expect(instanceExperimentalSettingsSchema.parse({}).enableChatConnectors).toBe(false);
@@ -201,22 +194,6 @@ describe("instance experimental settings validators", () => {
     });
   });
 
-  it("defaults the decisions sidebar link off", () => {
-    const settings = instanceExperimentalSettingsSchema.parse({});
-
-    expect(settings.enableDecisions).toBe(false);
-  });
-
-  it("accepts decisions patches", () => {
-    expect(
-      patchInstanceExperimentalSettingsSchema.parse({
-        enableDecisions: true,
-      }),
-    ).toEqual({
-      enableDecisions: true,
-    });
-  });
-
   it("accepts server info debug view patches", () => {
     expect(
       patchInstanceExperimentalSettingsSchema.parse({
@@ -279,5 +256,17 @@ describe("instance experimental settings validators", () => {
       enableCodeMode: false,
     });
     expect(patchInstanceExperimentalSettingsSchema.safeParse({ enableCodeMode: "true" }).success).toBe(false);
+  });
+
+  it("defaults Teams off and accepts explicit boolean patches", () => {
+    expect(instanceExperimentalSettingsSchema.parse({}).enableTeams).toBe(false);
+    expect(patchInstanceExperimentalSettingsSchema.parse({})).not.toHaveProperty("enableTeams");
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableTeams: true })).toEqual({
+      enableTeams: true,
+    });
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableTeams: false })).toEqual({
+      enableTeams: false,
+    });
+    expect(patchInstanceExperimentalSettingsSchema.safeParse({ enableTeams: "true" }).success).toBe(false);
   });
 });

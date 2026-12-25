@@ -4,6 +4,7 @@ import { Tabs } from "@/components/ui/tabs";
 import { useCompany } from "@/context/CompanyContext";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
+import { useTeamsEnabled } from "@/hooks/useTeamsEnabled";
 import { INSTANCE_SETTINGS_PATH_PREFIX } from "@/lib/instance-settings";
 import { useLocation, useNavigate } from "@/lib/router";
 import { usePluginSlots } from "@/plugins/slots";
@@ -46,6 +47,7 @@ export type CompanySettingsTab =
   | "export"
   | "import"
   | "members"
+  | "teams"
   | "secrets"
   | "instance-profile"
   | "instance-environments"
@@ -125,6 +127,10 @@ export function getCompanySettingsTab(
     return "members";
   }
 
+  if (matchesSettingsPath(normalizedPath, "/company/settings/teams")) {
+    return "teams";
+  }
+
   if (matchesSettingsPath(normalizedPath, "/company/settings/secrets")) {
     return "secrets";
   }
@@ -147,6 +153,7 @@ export function CompanySettingsNav() {
   const navigate = useNavigate();
   const { selectedCompanyId } = useCompany();
   const { hidden: hiddenSettings } = useHiddenSettings();
+  const { enabled: teamsEnabled } = useTeamsEnabled();
   // Import is floored server-side on cloud-managed instances (403 cloud_managed), so the
   // tab is suppressed there rather than dead-ending.
   const isCloud = Boolean(useCloudInstance());
@@ -157,6 +164,9 @@ export function CompanySettingsNav() {
   });
 
   const visibleItems = useMemo<CompanySettingsNavItem[]>(() => {
+    const teamItems: CompanySettingsNavItem[] = teamsEnabled
+      ? [{ value: "teams", label: "Teams", href: "/company/settings/teams" }]
+      : [];
     const pluginItems: CompanySettingsNavItem[] = companySettingsPluginSlots
       .filter((slot) => Boolean(normalizePluginRoutePath(slot.routePath)))
       .map((slot) => {
@@ -168,11 +178,11 @@ export function CompanySettingsNav() {
         };
       });
 
-    return [...builtInPrefixItems, ...pluginItems, ...builtInSuffixItems].filter((item) => {
+    return [...builtInPrefixItems, ...teamItems, ...pluginItems, ...builtInSuffixItems].filter((item) => {
       if (item.hideOnCloud && isCloud) return false;
       return !item.hiddenKey || !hiddenSettings.has(item.hiddenKey);
     });
-  }, [companySettingsPluginSlots, hiddenSettings, isCloud]);
+  }, [companySettingsPluginSlots, hiddenSettings, isCloud, teamsEnabled]);
 
   const activeTab = getCompanySettingsTab(location.pathname, companySettingsPluginSlots);
 

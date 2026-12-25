@@ -72,7 +72,7 @@ export async function readIdleMcpSleepProof(tx: Pick<Db, "select">, owner: objec
     inspectDestination: row => (row.bindingId ? dotDestination : personalDestination)?.(row) ?? Promise.resolve(false) });
   const retries = await readIdleMcpEventSchedule(tx, { now: context.now, coveredGrantIds: ingress.grantIds, personal, dot, budget: context.budget });
   const deviceStatus=await readIdleMcpDeviceStatus(tx,{enabled:true,receipt:frontDoor.receipt,budget:context.budget});
-  const legacyDevices=await readIdleMcpDeviceCutover(tx,context);
+  const legacyDevices=await readIdleMcpDeviceCutover(tx,{...context,brokerOwner:owner,instanceId:clientMirrorInstanceId});
   const transfers = await readIdleMcpTransferSchedule(tx, context);
   const handoffs = await readIdleMcpAuthorizationHandoffs(tx, context);
   const schedule = { blocked: frontDoor.blocked || deviceStatus.blocked || legacyDevices.blocked || retries.blocked || transfers.blocked || handoffs.blocked, state: [frontDoor.state,deviceStatus.state,legacyDevices.state,retries.state,transfers.state,handoffs.state], deadlines: [...legacyDevices.deadlines,...retries.deadlines,...transfers.deadlines,...handoffs.deadlines] };

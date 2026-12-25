@@ -29,7 +29,6 @@ const CLOUD_STAGING_EXPERIMENTAL_KEYS: ReadonlySet<string> = new Set([
   "enableResponsibilities",
   "enableServerInfoDebugView",
   "enableSimplifiedEnglishInteractions",
-  "enableSmokeLab",
   "enableWorktreeRunExecution",
 ] satisfies ManagedExperimentalFeatureKey[]);
 

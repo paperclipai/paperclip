@@ -631,11 +631,8 @@
   --tc-status-notice-warning-border: color-mix(in oklch, var(--status-task-todo) 40%, transparent);
   --tc-status-notice-warning-bg: color-mix(in oklch, var(--status-task-todo) 8%, transparent);
 
-  /* Agent-comment comparison fill used by TaskChatLab. The chosen production
-     treatment sits directly on the page surface; this token keeps the darker
-     card available as an explicit lab alternative. */
+  /* Agent-comment surface fill used by task-chat description bubbles. */
   --bubble-agent: oklch(0.97 0 0);
-  --bubble-agent-card-padding-inline: 0.875rem;
 
   /* Redesigned thread viewport bound: lets the thread own its scroll (auto-
      follow + pinned composer) inside the page flow. The issue header lives
@@ -1903,42 +1900,6 @@ html[data-fixed-task-viewport] #root {
 .tc-cursor { animation: tc-cursor-blink var(--motion-streaming-cursor-blink) step-end infinite; }
 .tc-enter-plan-entry { animation: tc-fade-rise var(--motion-plan-check) var(--motion-ease-out-expo) both; }
 
-/* ────────────────────────────────────────────────────────────────────────
-   Agent-bubble treatment explorations (PAP-501). Scoped to the TaskChatLab
-   stage via [data-bubble-variant]; the live thread never sets that attribute,
-   so these overrides remain lab-only comparisons. Feedback: the former
-   dark-mode agent card (oklch 0.24) read too light against the near-black page
-   for the bulk of the text. The production treatment now sits directly on
-   the page background; the card alternatives remain available for comparison.
-   ──────────────────────────────────────────────────────────────────────── */
-
-/* Former production treatment, retained as a direct before/after comparison
-   for the darker default. */
-[data-bubble-variant="former"] { --bubble-agent: oklch(0.955 0 0); }
-.dark [data-bubble-variant="former"] { --bubble-agent: oklch(0.24 0 0); }
-
-/* B · Hairline flush — near-page fill + a 1px hairline for gentle definition
-   without any brightness lift. */
-[data-bubble-variant="hairline"] { --bubble-agent: var(--background); }
-[data-bubble-variant="hairline"] [data-testid="task-chat-agent-bubble"] {
-  border: 1px solid var(--border);
-}
-.dark [data-bubble-variant="hairline"] { --bubble-agent: oklch(0.17 0 0); }
-.dark [data-bubble-variant="hairline"] [data-testid="task-chat-agent-bubble"] {
-  border-color: oklch(1 0 0 / 8%);
-}
-
-/* Card variants restore the shared card geometry that production no longer
-   applies to agent prose. */
-[data-bubble-variant="former"] [data-testid="task-chat-agent-bubble"],
-[data-bubble-variant="darker"] [data-testid="task-chat-agent-bubble"],
-[data-bubble-variant="hairline"] [data-testid="task-chat-agent-bubble"] {
-  background: var(--bubble-agent);
-  border-radius: var(--radius-2xl);
-  padding-left: var(--bubble-agent-card-padding-inline);
-  padding-right: var(--bubble-agent-card-padding-inline);
-  max-width: var(--pct-85);
-}
 /* Live-line viewport (PAP-361): exactly one line-height tall, clipping the
    wrapped interstitial block. On wrap, the inner block translates up whole
    line-heights (set inline as translateY(-(n−1)·1lh)) so the completed line
@@ -3394,17 +3355,23 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
 }
 
 /* Inline issue references in markdown: no pill chrome, just a status icon
-   beside the link label — keeps the pair from splitting across lines. */
+   beside the link label. Allow long labels to wrap inside narrow mobile and
+   task containers while the leading icon stays attached to the first token. */
 .paperclip-markdown-issue-ref {
   display: inline;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* External object URL decorations follow the same pattern: the host renders
-   the icon prefix, the link text is left untouched (Postel's Law). */
+   the icon prefix, the link text is left untouched (Postel's Law) and wraps
+   naturally inside narrow containers. */
 .paperclip-markdown-external-ref {
   display: inline;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* Optional link enrichment uses the same semantic status vocabulary in each theme. */

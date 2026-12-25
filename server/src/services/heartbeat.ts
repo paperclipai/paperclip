@@ -49,7 +49,8 @@ import { heartbeatExternalProvider, nativeRuntimeHasInstructionFilesystem } from
 import { recordLegacyPreparationSettlement, recordLegacyProcessSettlement, recoverLegacyProcessSettlement } from "./heartbeat/legacy-process-settlement.js";
 import { hasStoppedLocalProcessTree, legacyAdapterNeedsLocalProcessSettlement } from "./heartbeat/process-settlement.js";
 import { dotRunnerBroker } from "./dot-runner-broker.js";
-import { withRunExecutionTiming, measureRunPhase, measureWorkspaceSyncPhase, isWorkspaceSyncDetailPhase, drainRunPreparationPhases } from "./execution-preparation-timing.js";
+import { attemptClass, readRunInputClass } from "./heartbeat/run-history.js";
+import { recordRunHistory, withRunExecutionTiming, measureRunPhase, measureWorkspaceSyncPhase, isWorkspaceSyncDetailPhase, drainRunPreparationPhases } from "./execution-preparation-timing.js";
 import { createHeartbeatPreparationTiming } from "./heartbeat/preparation-timing.js";
 import { beginRunStartupStages, endRunStartup, finishRunStartupStages } from "./run-startup-stage.js";
 import { createHeartbeatInstructionCopyRelease, createHeartbeatInstructionWorkingCopy } from "./heartbeat/instruction-working-copy.js";
@@ -2103,6 +2104,10 @@ export function heartbeatService(
       }
       run = claimed;
     }
+
+    const admittedRun = run;
+    recordRunHistory(runId, attemptClass(admittedRun, Boolean(runOptions.nativeRestartRecovery || runOptions.nativeResumeClaim)),
+      () => readRunInputClass(db, admittedRun));
 
     const releaseInstructionCopy = createHeartbeatInstructionCopyRelease(run, instructionCopies, appendRunEvent);
 
@@ -4213,6 +4218,7 @@ export function heartbeatService(
               managedAiRuntime,
               codeModeEnabled: context.paperclipCodeModeEnabled === true,
               interactiveDecisionViewsEnabled: context.paperclipInteractiveDecisionViewsEnabled === true,
+              installableRoutinesEnabled: context.paperclipInstallableRoutinesEnabled === true,
             },
             recovery: runOptions,
             trace: { providerTraceRequested, providerTraceCapture },

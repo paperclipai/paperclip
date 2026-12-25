@@ -4,15 +4,22 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { PluginUiContribution } from "@/api/plugins";
 import { queryKeys } from "@/lib/queryKeys";
+import { _resetPluginModuleLoader, usePluginSlots } from "@/plugins/slots";
 import { SentryGate } from "./SentryGate";
 
 const getSessionMock = vi.hoisted(() => vi.fn());
+const listUiContributionsMock = vi.hoisted(() => vi.fn<() => Promise<PluginUiContribution[]>>());
 const initBrowserErrorMonitoringMock = vi.hoisted(() => vi.fn(async (_dsn: string, _environment?: string) => {}));
 const teardownBrowserErrorMonitoringMock = vi.hoisted(() => vi.fn(async () => {}));
 
 vi.mock("@/api/auth", () => ({
   authApi: { getSession: () => getSessionMock() },
+}));
+
+vi.mock("@/api/plugins", () => ({
+  pluginsApi: { listUiContributions: () => listUiContributionsMock() },
 }));
 
 vi.mock("@/lib/sentry", () => ({
@@ -38,12 +45,17 @@ describe("SentryGate", () => {
     container = document.createElement("div");
     document.body.appendChild(container);
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    listUiContributionsMock.mockResolvedValue([]);
   });
 
   afterEach(() => {
     container.remove();
     document.body.innerHTML = "";
+    queryClient.clear();
+    _resetPluginModuleLoader();
     vi.clearAllMocks();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   async function renderGate() {
@@ -186,5 +198,122 @@ describe("SentryGate", () => {
     root.unmount();
 
     expect(teardownBrowserErrorMonitoringMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("suppresses fallback Sentry initialization when the cloud-observability slot is active", async () => {
+    vi.stubGlobal("__paperclipPluginBridge__", {});
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(() => {})));
+    listUiContributionsMock.mockResolvedValue([
+      {
+        pluginId: "observability-plugin",
+        pluginKey: "paperclip-cloud.plugin-observability",
+        displayName: "Observability",
+        version: "1.0.0",
+        uiEntryFile: "index.js",
+        launchers: [],
+        slots: [
+          {
+            id: "cloud-observability",
+            type: "appShellOverlay",
+            displayName: "Observability Runtime",
+            exportName: "ObservabilityRuntime",
+          },
+        ],
+      },
+    ]);
+    getSessionMock.mockResolvedValue({
+      session: { id: "s1", userId: "u1" },
+      user: { id: "u1", email: "a@b.com", name: "Jane", image: null },
+      sentryDsn: "https://public@o0.ingest.sentry.io/1",
+    });
+
+    const root = await renderGate();
+
+    expect(initBrowserErrorMonitoringMock).not.toHaveBeenCalled();
+    root.unmount();
+  });
+
+  it("waits while appShellOverlay slots are loading before opening fallback Sentry", async () => {
+    let resolveContributions!: (value: PluginUiContribution[]) => void;
+    listUiContributionsMock.mockReturnValue(
+      new Promise<PluginUiContribution[]>((resolve) => {
+        resolveContributions = resolve;
+      }),
+    );
+    getSessionMock.mockResolvedValue({
+      session: { id: "s1", userId: "u1" },
+      user: { id: "u1", email: "a@b.com", name: "Jane", image: null },
+      sentryDsn: "https://public@o0.ingest.sentry.io/1",
+    });
+
+    const root = await renderGate();
+    expect(initBrowserErrorMonitoringMock).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveContributions([]);
+    });
+    await flushReact();
+
+    expect(initBrowserErrorMonitoringMock).toHaveBeenCalledTimes(1);
+    expect(initBrowserErrorMonitoringMock).toHaveBeenCalledWith("https://public@o0.ingest.sentry.io/1", undefined);
+    root.unmount();
+  });
+
+  it("fails open to fallback Sentry when plugin discovery ends with a temporary HTTP 503 error", async () => {
+    listUiContributionsMock.mockRejectedValue(
+      Object.assign(new Error("Service Unavailable"), { status: 503 }),
+    );
+    getSessionMock.mockResolvedValue({
+      session: { id: "s1", userId: "u1" },
+      user: { id: "u1", email: "a@b.com", name: "Jane", image: null },
+      sentryDsn: "https://public@o0.ingest.sentry.io/1",
+    });
+
+    let observedSlots: ReturnType<typeof usePluginSlots> | null = null;
+    function SlotsProbe() {
+      observedSlots = usePluginSlots({ slotTypes: ["appShellOverlay"] });
+      return null;
+    }
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <SlotsProbe />
+          <SentryGate />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    await flushReact();
+
+    // Confirm the real hook exposes the transient-error shape (isLoading stays
+    // true and errorMessage stays null while hasDiscoveryFailure is true).
+    expect(observedSlots).toMatchObject({
+      isLoading: true,
+      isDiscoveryLoading: true,
+      hasDiscoveryFailure: true,
+      errorMessage: null,
+    });
+    expect(initBrowserErrorMonitoringMock).toHaveBeenCalledTimes(1);
+    expect(initBrowserErrorMonitoringMock).toHaveBeenCalledWith("https://public@o0.ingest.sentry.io/1", undefined);
+    root.unmount();
+  });
+
+  it("fails open to fallback Sentry when appShellOverlay slot loading errors", async () => {
+    listUiContributionsMock.mockRejectedValue(
+      Object.assign(new Error("Internal server error"), { status: 500 }),
+    );
+    getSessionMock.mockResolvedValue({
+      session: { id: "s1", userId: "u1" },
+      user: { id: "u1", email: "a@b.com", name: "Jane", image: null },
+      sentryDsn: "https://public@o0.ingest.sentry.io/1",
+    });
+
+    const root = await renderGate();
+
+    expect(initBrowserErrorMonitoringMock).toHaveBeenCalledTimes(1);
+    expect(initBrowserErrorMonitoringMock).toHaveBeenCalledWith("https://public@o0.ingest.sentry.io/1", undefined);
+    root.unmount();
   });
 });

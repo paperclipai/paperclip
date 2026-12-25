@@ -970,14 +970,14 @@ describeEmbeddedPostgres("tool access service", () => {
     if (externalDatabaseUrl) {
       await applyPendingMigrations(externalDatabaseUrl);
       db = createDb(externalDatabaseUrl, { maxConnections: 4 });
-      await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: true, enableGoogleWorkspaceConnector: true });
+      await instanceSettingsService(db).updateExperimental({ enableGoogleWorkspaceConnector: true });
       return;
     }
     tempDb = await startEmbeddedPostgresTestDatabase(
       "paperclip-tool-access-service-",
     );
     db = createDb(tempDb.connectionString, { maxConnections: 4 });
-    await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: true, enableGoogleWorkspaceConnector: true });
+    await instanceSettingsService(db).updateExperimental({ enableGoogleWorkspaceConnector: true });
   }, 20_000);
 
   afterEach(async () => {
@@ -15010,9 +15010,8 @@ describeEmbeddedPostgres("tool access service", () => {
     );
   });
 
-  it.each(["mem0", "zep", "supermemory", "cognee", "honcho"])("always includes %s in the gallery even after legacy disable patches", async (provider) => {
+  it.each(["mem0", "zep", "supermemory", "cognee", "honcho"])("always includes %s in the gallery", async (provider) => {
     const company = await createCompany(db);
-    await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: false });
     const response = await request(createRouteApp(db)).get(`/api/companies/${company.id}/tools/gallery`).expect(200);
     expect(response.body.apps.some((app: { slug: string }) => app.slug === provider)).toBe(true);
   });

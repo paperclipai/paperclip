@@ -6,10 +6,11 @@ import { telegramDeliveryHasZeroMessageId } from "../telegram/messages.js";
 import { fastResponseTurnQueued } from "../../fast-responses.js";
 import { fastResponseRequests } from "@paperclipai/db";
 import { canActorReadIssuePrivacy } from "../../authorization.js";
+import { resolveCoreTrustPreset } from "../../trust-preset-resolver.js";
 import { and, eq, sql } from "drizzle-orm";
 import { preparedStatement, preparedStatements, supportsPreparedStatements } from "../../prepared-statements.js";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, agents, chatActions, chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, chatMessageLinks, issueComments, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, channels, chatActions, chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, chatMessageLinks, issueComments, issues, projects } from "@paperclipai/db";
 import { forbidden } from "../../../errors.js";
 import { resolveGitHubWakeAuthority, isGitHubAutomaticDelivery } from "../github/wake-authority.js";
 import { assertSlackWakeMention } from "../slack/wake-authority.js";
@@ -286,7 +287,36 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
       if (automatic.kind === "denied") throw deny("automatic_policy");
       if (automatic.kind === "allowed") authorization.userId = automatic.userId;
     }
-    if (!(await canActorReadIssuePrivacy(tx, authorization.userId
+    let isSelfContainedChatTask =
+      issue.originKind === "chat_channel" &&
+      (issue.originId === endpoint.id || Boolean(issue.originId?.startsWith(`${endpoint.id}:`))) &&
+      issue.visibility === "private" &&
+      issue.privacyParentIssueId === null &&
+      resolveCoreTrustPreset({ companyId: issue.companyId, issue }).kind === "low_trust_review";
+    if (isSelfContainedChatTask && (issue.projectId || issue.channelId)) {
+      const [projectRow, channelRow] = await Promise.all([
+        issue.projectId
+          ? tx
+              .select({ visibility: projects.visibility })
+              .from(projects)
+              .where(and(eq(projects.id, issue.projectId), eq(projects.companyId, issue.companyId)))
+              .limit(1)
+              .then((rows) => rows[0] ?? null)
+          : Promise.resolve(null),
+        issue.channelId
+          ? tx
+              .select({ visibility: channels.visibility })
+              .from(channels)
+              .where(and(eq(channels.id, issue.channelId), eq(channels.companyId, issue.companyId)))
+              .limit(1)
+              .then((rows) => rows[0] ?? null)
+          : Promise.resolve(null),
+      ]);
+      if (projectRow?.visibility === "private" || channelRow?.visibility === "private") {
+        isSelfContainedChatTask = false;
+      }
+    }
+    if (!isSelfContainedChatTask && !(await canActorReadIssuePrivacy(tx, authorization.userId
       ? { type: "board", userId: authorization.userId }
       : { type: "none" }, issue))) throw deny("task_privacy");
     const expectedUserId =

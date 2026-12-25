@@ -78,20 +78,10 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableMuse: z.boolean().default(false),
   enableChatConnectors: z.boolean().default(false),
   enableMicrosoftTeamsBot: z.boolean().default(false),
-  // Deprecated compatibility key. GitHub review bots graduated from
-  // Experimental and are always enabled; older stored rows, managed configs
-  // and clients may still send it.
-  enableGitHubReviewBots: z.boolean().default(true),
   // Compatibility only: old stored and managed values must still parse.
   enableMcpAggregators: z.boolean().default(true),
-  // Deprecated compatibility key. Memory connectors graduated from Experimental
-  // and are always enabled; older stored rows and managed configs may still send it.
-  enableMemoryConnectors: z.boolean().default(true),
   enablePaperclipNotebook: z.boolean().default(false),
   enableGoogleWorkspaceConnector: z.boolean().default(false),
-  // Deprecated compatibility key. The Dreamdata connector graduated from Experimental
-  // and is always enabled; older stored rows and managed configs may still send it.
-  enableDreamdataConnector: z.boolean().default(true),
   enableGoogleWorkspaceSelfManagedConnector: z.boolean().default(true),
   enableAwsConnector: z.boolean().default(true),
   enableAzureFoundry: z.boolean().default(false),
@@ -107,20 +97,14 @@ export const instanceExperimentalSettingsSchema = z.object({
   // and are always enabled; older stored rows, managed configs, and clients may
   // still send it.
   enableExternalObjects: z.boolean().default(true),
-  enableSmokeLab: z.boolean().default(false),
   enableBuiltInAgents: z.boolean().default(false),
   enableBetaSkills: z.boolean().default(false),
-  // Deprecated compatibility key. Summaries have been removed; older stored
-  // rows, managed configs, and clients may still reference it.
-  enableSummaries: z.boolean().default(false),
   // Deprecated compatibility key. Status Cards have been removed; older stored
   // rows, managed configs, and clients may still reference it.
   enableStatusCards: z.boolean().default(false),
   enableResponsibilities: z.boolean().default(false),
   enableRecords: z.boolean().default(false),
-  // Deprecated compatibility key. The Decisions sidebar link was retired; older
-  // stored rows and clients may still send it.
-  enableDecisions: z.boolean().default(false),
+  enableInstallableRoutines: z.boolean().default(false),
   // Deprecated compatibility key. Fast responses graduated from Experimental
   // and are always enabled; older stored rows, managed configs, and clients may
   // still send it.
@@ -153,6 +137,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   // and clients may still send it.
   enableInteractiveDecisionViews: z.boolean().default(true),
   enableCodeMode: z.boolean().default(false),
+  enableTeams: z.boolean().default(false),
   worktreeRunExecutionActivatedAt: z.string().datetime().nullable().default(null),
   worktreeRunExecutionActivationInstanceId: z.string().min(1).nullable().default(null),
 }).strict();

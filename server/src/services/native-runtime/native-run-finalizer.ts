@@ -21,6 +21,7 @@ import { notifyInstructionCollection } from "../instruction-collection-notificat
 import { readRequiredQualityReview } from "../required-quality-review.js";
 import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
 import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
+import { externalObjectService } from "../external-objects.js";
 import { OWN_QUESTION_UNANSWERED_REASON, pendingOwnQuestionId, reportsOnlyProviderMessage } from "./own-question-wait.js";
 import { boardResponseWaitPresentsAnswer, conversationTurnPresentsAnswer, pendingNativeGovernance } from "./native-governance.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
@@ -945,7 +946,7 @@ async function materializeNativeReviewResponse(db: Db, runId: string, dbOrTx: Db
     dbOrTx,
   );
   await persistValidFencedSchemaBlocksOnComment(dbOrTx, run.companyId, comment.id, summary);
-  return run;
+  return { ...run, materializedCommentId: comment.id };
 }
 
 function publishNativeReviewResponse(run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "nativeIssueId">) {
@@ -956,7 +957,10 @@ function publishNativeReviewResponse(run: Pick<typeof heartbeatRuns.$inferSelect
 async function materializeCommittedReviewResponse(db: Db, runId: string) {
   try {
     const run = await materializeNativeReviewResponse(db, runId);
-    if (run) publishNativeReviewResponse(run);
+    if (run) {
+      await externalObjectService(db).syncCommentSafely(run.materializedCommentId);
+      publishNativeReviewResponse(run);
+    }
   } catch (error) {
     logger.warn({ runId, error }, "Committed chat review response is awaiting presentation retry");
   }
@@ -1135,6 +1139,7 @@ async function recoverCommittedNativeChatResponseInScope(
   input: { companyId: string; issueId: string; runId: string; onlyWhenDue?: boolean },
 ): Promise<boolean> {
   let agentId: string | null = null;
+  let materializedCommentId: string | null = null;
   let materialized = false;
   let conversationReply = false;
   let settledWithoutReply = false;
@@ -1294,6 +1299,7 @@ async function recoverCommittedNativeChatResponseInScope(
         await notifyChatRunMilestones(tx, input);
         const comment = await issueService(db).addComment(input.issueId, resolved.text,
           { agentId: run.agentId, runId: run.id }, { authorizationReason, completionReply: true }, tx);
+        materializedCommentId = comment.id;
         await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
         await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
@@ -1446,6 +1452,7 @@ async function recoverCommittedNativeChatResponseInScope(
         const comment = await issueService(db).addComment(input.issueId, resolved.text,
           { agentId: run.agentId, runId: run.id },
           { authorizationReason: replyAuthorization, completionReply: true }, tx);
+        materializedCommentId = comment.id;
         await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
         await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
@@ -1496,6 +1503,7 @@ async function recoverCommittedNativeChatResponseInScope(
         { authorizationReason: CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, completionReply: true },
         tx,
       );
+      materializedCommentId = comment.id;
       await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
       const presentationDecision = {
         ...resolved.decision,
@@ -1533,6 +1541,9 @@ async function recoverCommittedNativeChatResponseInScope(
     entered();
   }
   if (settledWithoutReply) await settleConversationTurnForRun(db, input.companyId, input.runId);
+  if (materialized && materializedCommentId) {
+    await externalObjectService(db).syncCommentSafely(materializedCommentId);
+  }
   if (materialized && agentId) {
     if (conversationReply) await settleConversationTurnForRun(db, input.companyId, input.runId);
     publishChatPublicationCommitSignal({
@@ -1583,7 +1594,10 @@ export async function recoverCommittedNativeReviewResponse(db: Db, input: {
     if (!await restoreNativeChatReviewPresentationInTransaction(tx, input)) return null;
     return materializeNativeReviewResponse(db, input.runId, tx);
   });
-  if (materialized) publishNativeReviewResponse(materialized);
+  if (materialized) {
+    await externalObjectService(db).syncCommentSafely(materialized.materializedCommentId);
+    publishNativeReviewResponse(materialized);
+  }
   return materialized !== null;
 }
 

@@ -1,4 +1,4 @@
-import { measureRunPhase } from "../execution-preparation-timing.js";
+import { measureRunPhase, recordRunWorktree } from "../execution-preparation-timing.js";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { isNonRetryablePluginTaskError, readPluginTaskError } from "../plugin-task-error.js";
@@ -56,6 +56,7 @@ async function createStoppedPluginRunnerTaskError(
     runnerExitEvidence: formatStoppedPluginTaskStatus(status, durableState),
   });
   if (
+    status.sessionStateAvailable === true &&
     settledExitPolicy &&
     readStateRecord &&
     diagnosticMatchesSettledRunnerExit(error.remoteRunnerRecovery, settledExitPolicy) &&
@@ -352,7 +353,7 @@ export function createPluginRunnerTaskOwner(input: {
       stoppedState = state;
       const code = state.exitCode ?? (state.phase === "completed" ? 0 : 1);
       const identity = submitted ? preparedIdentity : input.priorIdentity ?? preparedIdentity;
-      if (submitted && !stopRequested && !released && state.sessionStateAvailable === true && identity && (state.phase !== "completed" || code !== 0)) {
+      if (submitted && !stopRequested && !released && identity && (state.phase !== "completed" || code !== 0)) {
         return readStoppedPluginTaskCompletionDiagnostic({
           status: state,
           readState: () => call({ kind: "read_state", identity, ...(!submitted && input.resumeFrom ? { resumeFrom: input.resumeFrom } : {}) }),
@@ -549,6 +550,12 @@ export function createPluginRunnerTaskOwner(input: {
         rejectFailure(error);
         confirmStopped(1, error);
         return;
+      }
+      // A provider can accept before entry into the workspace. Wait for
+      // running status or authenticated ingress, even on the overlap path.
+      const stateAtSubmit = result?.kind === "accepted" && result.worktreeState;
+      if (stateAtSubmit) {
+        void running.then(() => recordRunWorktree(native.identity.runId, stateAtSubmit), () => {});
       }
       markSubmitAccepted();
       let pollAttempt = 0;
