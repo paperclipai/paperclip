@@ -8,7 +8,6 @@ import { BrowserRouter } from "@/lib/router";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { App } from "./App";
 import { AppErrorBoundary } from "./components/AppErrorBoundary";
-import { SentryGate } from "./components/SentryGate";
 import { CompanyProvider, useCompany } from "./context/CompanyContext";
 import { LinkPreviewProvider } from "./context/LinkPreviewContext";
 import { LiveUpdatesProvider } from "./context/LiveUpdatesProvider";
@@ -34,7 +33,7 @@ import { getOrCreatePaperclipReactRoot } from "./lib/react-root";
 import { startServiceWorkerUpdates } from "./lib/service-worker-updates";
 import { connectivity } from "./lib/connectivity";
 import { bindConnectivity, createAppQueryClient } from "./lib/query-client";
-import { captureQueryException } from "./lib/sentry";
+import { reportQueryException } from "./lib/browser-error-reporter";
 import { startPersistedQueryCache } from "./lib/persisted-query-cache";
 import { startBrowserDataOwnerGuard } from "./lib/account-browser-data";
 import { adoptHardLoadChatBootstrap } from "./lib/issue-chat-bootstrap";
@@ -84,7 +83,7 @@ function MutationErrorToastBridge() {
 const queryClient = createAppQueryClient(
   {
     connectivity,
-    reportError: (error, queryKey) => captureQueryException(error, queryKey),
+    reportError: (error, queryKey) => reportQueryException(error, queryKey),
     notifyMutationError: ({ title, body }) => pushMutationErrorToast?.({ title, body, tone: "error" }),
   },
   {
@@ -152,7 +151,6 @@ getOrCreatePaperclipReactRoot(window, rootElement).render(
   <StrictMode>
     <AppErrorBoundary>
       <QueryClientProvider client={queryClient}>
-        <SentryGate />
         <ThemeProvider>
           <BrowserRouter>
             <CompanyProvider>

@@ -42,8 +42,7 @@ import { routineService } from "../services/routines.ts";
 import { secretService } from "../services/secrets.ts";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { readTaskCreationProvenance } from "../services/task-creation-provenance.js";
-import { createSentryRunLinkResolver } from "../services/sentry-run-links.js";
-import { addSentryRunLinks, setSentryRunLinkResolver } from "../sentry-links.js";
+import { createServerErrorRunLinkResolver } from "../services/error-run-links.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ROUTINES_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalUrl ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
@@ -80,7 +79,6 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
 
   afterEach(async () => {
     vi.unstubAllEnvs();
-    setSentryRunLinkResolver(null);
     if (originalSecretsProviderEnv === undefined) {
       delete process.env.PAPERCLIP_SECRETS_PROVIDER;
     } else {
@@ -306,11 +304,14 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(await readTaskCreationProvenance(db, f.companyId, second.linkedIssueId!))
       .toEqual({ status: "complete", routineIds: expectedIds, shareable: true });
     const [secondTask] = await db.select().from(issues).where(eq(issues.id, second.linkedIssueId!));
-    setSentryRunLinkResolver(createSentryRunLinkResolver(db));
-    const event = await addSentryRunLinks({ tags: { event_kind: "run_failure", failure_source: "task_interruption",
-      company_id: f.companyId, agent_id: f.agentId, run_id: secondTask!.executionRunId! } });
-    expect(event.tags).toMatchObject({ automation_origin_status: "complete", automation_routine_ids: expectedIds.join(","), task_shareable: "true" });
-    expect(event).toHaveProperty("contexts.paperclip_creation.routineIds", expectedIds);
+    const resolver = createServerErrorRunLinkResolver(db);
+    const links = await resolver({
+      runId: secondTask!.executionRunId!,
+      companyId: f.companyId,
+      agentId: f.agentId,
+      includeCreationProvenance: true,
+    });
+    expect(links?.creationProvenance).toEqual({ status: "complete", routineIds: expectedIds, shareable: true });
     const manual = await f.svc.runRoutine(secondRoutine.id, { source: "manual", payload: { event: "internal.call" } },
       { agentId: f.agentId, runId: caller!.id });
     expect(await readTaskCreationProvenance(db, f.companyId, manual.linkedIssueId!))

@@ -1,9 +1,9 @@
 import { and, eq, sql } from "drizzle-orm";
 import { companies, heartbeatRuns, issues, type Db } from "@paperclipai/db";
-import type { SentryRunLinkResolver } from "../sentry-links.js";
+import type { ServerErrorRunLinkResolver } from "../error-reporter.js";
 import { readTaskCreationProvenance, unknownTaskCreationProvenance } from "./task-creation-provenance.js";
 
-export function createSentryRunLinkResolver(db: Db): SentryRunLinkResolver {
+export function createServerErrorRunLinkResolver(db: Db): ServerErrorRunLinkResolver {
   return async ({ runId, companyId, agentId, includeCreationProvenance }) => {
     const deadlineAt = Date.now() + 750;
     const [run] = await db.select({

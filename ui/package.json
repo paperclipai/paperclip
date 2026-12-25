@@ -90,7 +90,6 @@
     "@opentelemetry/resources": "2.10.0",
     "@opentelemetry/sdk-trace-web": "2.10.0",
     "@paperclipai/plugin-sdk": "workspace:*",
-    "@sentry/browser": "10.71.0",
     "@storybook/addon-a11y": "11.0.7",
     "@storybook/addon-docs": "11.0.7",
     "@storybook/react-vite": "11.0.7",

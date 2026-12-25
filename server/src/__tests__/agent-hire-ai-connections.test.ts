@@ -28,9 +28,9 @@ import { configureAgentLifecycle } from "../services/agent-lifecycle.js";
 import { updateAgentConfigurationInTransaction } from "../services/agent-configuration-transaction.js";
 
 const captureRunFailure = vi.hoisted(() => vi.fn());
-vi.mock("../sentry.js", async (importOriginal) => ({
-  ...await importOriginal<typeof import("../sentry.js")>(),
-  captureRunFailure,
+vi.mock("../error-reporter.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../error-reporter.js")>(),
+  reportServerRunFailure: captureRunFailure,
 }));
 
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
