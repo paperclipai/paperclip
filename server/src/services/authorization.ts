@@ -2663,6 +2663,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     // non-cancelled issue (direct blocker, direct sibling, or direct parent)
     // so reviewers can inspect evidence documents without widening write,
     // comment, or metadata access beyond issueMatchesTaskBridgeWriteBoundary.
+    // The actor must not have made the link itself. Otherwise a key could name
+    // any issue as a blocker of its own issue, or create a child below it, and
+    // then read its documents.
     if (!input.resource.issueId) return false;
     const target = await loadIssue(input.resource.issueId);
     if (!target || target.companyId !== input.resource.companyId) return false;
@@ -2693,7 +2696,13 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     const directParentOrSibling = await db
       .select({ id: issues.id })
       .from(issues)
-      .where(and(ownIssuePredicate, parentOrSiblingPredicate))
+      .where(
+        and(
+          ownIssuePredicate,
+          parentOrSiblingPredicate,
+          or(isNull(issues.createdByAgentId), ne(issues.createdByAgentId, input.actorAgentId)),
+        ),
+      )
       .limit(1)
       .then((rows) => rows.length > 0);
     if (directParentOrSibling) return true;
@@ -2707,6 +2716,10 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           eq(issueRelations.companyId, target.companyId),
           eq(issueRelations.type, "blocks"),
           eq(issueRelations.issueId, target.id),
+          or(
+            isNull(issueRelations.createdByAgentId),
+            ne(issueRelations.createdByAgentId, input.actorAgentId),
+          ),
           ownIssuePredicate,
         ),
       )
@@ -4251,8 +4264,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     }
     if (
       (effectiveInput.action !== "issue:read" && effectiveInput.action !== "issue_document:read")
-      || effectiveInput.resource.type !== "issue"
-      || !effectiveInput.resource.issueId
+      || input.resource.type !== "issue"
+      || !input.resource.issueId
       || !intersectedDecision.allowed
     ) return intersectedDecision;
 

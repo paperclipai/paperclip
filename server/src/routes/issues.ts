@@ -12632,7 +12632,12 @@ export function issueRoutes(
       res.status(404).json({ error: "Document not found" });
       return;
     }
-    if (!shouldIncludeDocumentAnnotations(req)) {
+    // Annotations quote the discussion on the issue, so they need issue read
+    // access. A task bridge key may hold document access alone.
+    if (
+      !shouldIncludeDocumentAnnotations(req) ||
+      !(await decideIssueAccess(req, issue, "issue:read")).allowed
+    ) {
       await recordAgentChildTaskRead(db, req, issue);
       res.json(doc);
       return;
@@ -16452,6 +16457,12 @@ export function issueRoutes(
         throw conflict("The task status or assignment changed. Read the task again before starting work.", {
           code: "issue_status_version_changed",
         });
+      }
+      // A task's parent opens the documents of that parent and its children to a
+      // task bridge key, and the issue row does not record who chose the parent.
+      // So a bridge key cannot choose one. It may still clear the link.
+      if (isTaskBridgeKeyActor(req) && req.body.parentId && req.body.parentId !== existing.parentId) {
+        throw forbidden("Task bridge keys cannot move a task under another parent");
       }
       if (req.body.parentId) {
         const parent = await getBaseIssueById(req.body.parentId);

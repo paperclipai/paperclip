@@ -892,6 +892,26 @@ describe("agent issue mutation checkout ownership", () => {
     expect(mockIssueService.list).not.toHaveBeenCalled();
   });
 
+  it("does not let a task bridge key open documents by moving its assigned task", async () => {
+    const parentId = "77777777-7777-4777-8777-777777777777";
+    // Someone else created the task and assigned it to the key's agent.
+    const own = makeIssue({ assigneeAgentId: peerAgentId, createdByAgentId: ownerAgentId });
+    mockIssueService.getById.mockImplementation(async (id: string) => id === issueId ? own : { ...own, id });
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({ ...own, ...patch }));
+    const keyId = "99999999-9999-4999-8999-999999999999";
+    const bridge = await createApp(peerActor({ keyId, keyScope: { kind: "task_bridge" } }));
+
+    const moved = await request(bridge).patch(`/api/issues/${issueId}`).send({ parentId });
+    expect(moved.status, JSON.stringify(moved.body)).toBe(403);
+    expect(moved.body.error).toContain("cannot move a task under another parent");
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+
+    // Other edits of the same task still work, also when they repeat the current parent.
+    own.parentId = parentId as never;
+    const renamed = await request(bridge).patch(`/api/issues/${issueId}`).send({ title: "Renamed", parentId });
+    expect(renamed.status, JSON.stringify(renamed.body)).toBe(200);
+  });
+
   it("uses the company-scope fast path on the issue list route", async () => {
     mockAccessService.decide.mockImplementation(async (input: { action: string }) => {
       if (input.action === "company_scope:read") {

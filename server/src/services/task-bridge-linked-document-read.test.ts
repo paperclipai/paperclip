@@ -64,9 +64,13 @@ describeEmbedded("task_bridge linked document reads", () => {
       keyScope: { kind: "task_bridge" as const, projectId: openProject.id },
     };
     const authz = authorizationService(db);
-    const check = async (action: "issue_document:read" | "issue:read" | "issue:comment" | "issue:mutate", target: typeof assigned) =>
+    const check = async (
+      action: "issue_document:read" | "issue:read" | "issue:comment" | "issue:mutate",
+      target: typeof assigned,
+      scope: { projectIds: string[] } | null = null,
+    ) =>
       (await authz.decide({
-        actor,
+        actor: scope ? { ...actor, keyScope: { kind: "task_bridge" as const, ...scope } } : actor,
         action,
         resource: {
           type: "issue",
@@ -90,6 +94,11 @@ describeEmbedded("task_bridge linked document reads", () => {
     expect(await check("issue_document:read", otherProjSibling)).toBe(false);
     expect(await check("issue_document:read", cancelledBlocker)).toBe(false);
     expect(await check("issue_document:read", crossCoIssue)).toBe(false);
+
+    // With the project inside the key's bounds, only the privacy check can refuse.
+    const bothProjects = { projectIds: [openProject.id, privateProject.id] };
+    expect(await check("issue_document:read", sibling, bothProjects)).toBe(true);
+    expect(await check("issue_document:read", privProjSibling, bothProjects)).toBe(false);
 
     expect(await check("issue:read", sibling)).toBe(false);
     expect(await check("issue:comment", sibling)).toBe(false);
