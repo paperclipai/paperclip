@@ -825,11 +825,13 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
     let request = { operationId, pathParams, query };
     let offsetBytes = 0;
     let totalBytes;
+    let pagination;
     let text = "";
     for (;;) {
       const page = await callTool("call_api", { ...request, responseText: { offsetBytes } });
       if (!page.ok) throw new _TypeError("API GET failed (" + page.status + ")" + (page.error ? ": " + page.error : ""));
       const window = page.responseText;
+      if (offsetBytes === 0) pagination = page.pagination;
       totalBytes ??= window?.totalBytes;
       if (typeof page.data !== "string" || window?.offsetBytes !== offsetBytes ||
           window.totalBytes !== totalBytes || (page.status === 206 && request.operationId !== assetContent)) {
@@ -837,7 +839,7 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
       }
       text += page.data;
       const next = window.nextOffsetBytes;
-      if (next === null) return _JSONParse(text);
+      if (next === null) return { data: _JSONParse(text), pagination };
       if (!Number.isSafeInteger(next) || next <= offsetBytes || next >= totalBytes) {
         throw new _TypeError("Invalid API response cursor");
       }
@@ -850,9 +852,10 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
     }
   };
 
+  const hasApi = toolsCatalog.some(tool => tool.name === "call_api");
   const paperclipTarget = _freeze({
     tools: listTools,
-    getApiJson,
+    ...(hasApi ? { getApiJson } : {}),
     call: callTool,
   });
 
@@ -871,7 +874,7 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
         if (typeof prop === "symbol" || _ReflectApply(_setHas, RESERVED_PROXY_KEYS, [prop])) {
           return undefined;
         }
-        if (prop === "tools" || prop === "call" || prop === "getApiJson") {
+        if (prop === "tools" || prop === "call" || (hasApi && prop === "getApiJson")) {
           return target[prop];
         }
         return (toolArgs = {}) => callTool(prop, toolArgs);
@@ -880,7 +883,7 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
         if (typeof prop === "symbol" || _ReflectApply(_setHas, RESERVED_PROXY_KEYS, [prop])) {
           return false;
         }
-        return prop === "tools" || prop === "call" || prop === "getApiJson";
+        return prop === "tools" || prop === "call" || (hasApi && prop === "getApiJson");
       },
     })
   );

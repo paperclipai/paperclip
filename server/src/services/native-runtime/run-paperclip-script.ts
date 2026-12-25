@@ -67,7 +67,11 @@ export function scriptDefinitionWithTools(tools: readonly Record<string, unknown
     .filter(name => SCRIPT_TOOL_NAME.test(name) && !isScriptDeniedTool(name));
   return {
     ...RUN_PAPERCLIP_SCRIPT_DEFINITION,
-    description: RUN_PAPERCLIP_SCRIPT_DEFINITION.description + ` Script tools at launch: ${names.join(", ")}.`,
+    description: RUN_PAPERCLIP_SCRIPT_DEFINITION.description
+      + (names.includes("call_api")
+        ? " For JSON GETs use `const { data, pagination } = await paperclip.getApiJson({operationId, pathParams, query})`. It reads one complete response from a stable snapshot. Follow pagination.hasMore for further list pages. Never parse a partial responseText window. Use Promise.allSettled to keep successes and retry only incomplete reads in smaller batches within tool limits."
+        : "")
+      + ` Script tools at launch: ${names.join(", ")}.`,
   };
 }
 
@@ -96,7 +100,6 @@ export const RUN_PAPERCLIP_SCRIPT_DEFINITION = {
     + "Set `readOnly: true` for read-only aggregation (automatically enforced outside standard mode); pass `idempotencyKey` for write scripts so retries replay safely. "
     + "Approval-gated (`ask_first`) inner tools post a human approval card and reject with `approval_required`; use `Promise.allSettled(...)` when queuing multiple independent approval-gated calls in one script so every card is posted. "
     + "Inner calls return tool values directly. Use search.tools from paperclip_search_assigned_tools. App results can have structured data or string content. Check tool errors first. "
-    + "For JSON GETs use `await paperclip.getApiJson({operationId, pathParams, query})` to read one complete response via call_api and its saved snapshot. Never parse a single partial responseText window. Use Promise.allSettled to keep successes and retry only incomplete reads in smaller batches within tool limits. "
     + "For read_tool_result join all data chunks in order through responseText.nextOffsetBytes === null before decoding. "
     + 'For expected JSON only, use `function decodeJson(value, field) { if (value == null || (typeof value === "string" && !value.trim())) throw Error("Missing " + field); if (typeof value !== "string") return value; try { return JSON.parse(value); } catch { throw Error("Invalid JSON in " + field); } }` as in `decodeJson(files?.content, "files.content")`. '
     + "Return a compact JSON-serializable summary.",

@@ -39,6 +39,29 @@ function baseTools() {
 }
 
 describe("run_paperclip_script sandbox runtime", () => {
+  it("keeps list pagination from the source across asset windows", async () => {
+    const pagination = { hasMore: true, nextOffset: 1 };
+    const dispatchToolCall = vi.fn()
+      .mockResolvedValueOnce({
+        ok: true, data: "[1", pagination, artifact: { artifactId: "saved" },
+        responseText: { offsetBytes: 0, nextOffsetBytes: 2, totalBytes: 3 },
+      })
+      .mockResolvedValueOnce({
+        ok: true, data: "]", responseText: { offsetBytes: 2, nextOffsetBytes: null, totalBytes: 3 },
+      });
+    const envelope = await executePaperclipScript({
+      tools: [{ name: "call_api", description: "API", readOnly: true }],
+      input: {
+        readOnly: true,
+        args: {},
+        timeoutMs: 10000,
+        code: 'return paperclip.getApiJson({ operationId: "GET /api/companies/{companyId}/issues" });',
+      },
+      dispatchToolCall,
+    });
+    expect(envelope.result).toEqual({ data: [1], pagination });
+  }, SANDBOX_TEST_TIMEOUT_MS);
+
   it("rejects mutations and incomplete snapshots even when the prefix parses", async () => {
     const dispatchToolCall = vi.fn()
       .mockResolvedValueOnce({ ok: true, data: "1", responseText: { offsetBytes: 0, nextOffsetBytes: 1, totalBytes: 2 } })
@@ -93,12 +116,7 @@ describe("run_paperclip_script sandbox runtime", () => {
         tools: [{ name: "call_api", description: "API", readOnly: true }],
         input: { readOnly: true, args: {}, timeoutMs: 10000, code: `
           const rows = await Promise.allSettled(["small", "large", "denied"].map(async id => {
-            const read = "getApiJson" in paperclip ? paperclip.getApiJson : async request => {
-              const r = await paperclip.call_api({ ...request, responseText: {} });
-              if (!r.ok) throw Error("API GET failed (" + r.status + ")");
-              return JSON.parse(r.data);
-            };
-            const row = await read({operationId:"GET /api/issues/{id}", pathParams:{id}});
+            const { data: row } = await paperclip.getApiJson({operationId:"GET /api/issues/{id}", pathParams:{id}});
             return [row.id, row.body?.endsWith("🌍") ?? false];
           }));
           return rows.map(r => r.status === "fulfilled" ? r.value : r.reason.message);
