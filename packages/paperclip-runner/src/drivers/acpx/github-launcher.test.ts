@@ -17,7 +17,10 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-it.skipIf(process.platform === "win32").each(["isolated", "prepared", "preconfigured"])("authenticates Claude shell commands through its session broker (%s home)", async homeMode => {
+it.skipIf(process.platform === "win32").each([
+  ["claude", "isolated"], ["claude", "prepared"], ["claude", "preconfigured"], ["pi", "isolated"],
+] as const)("authenticates %s shell commands through its session broker (%s home)", async (agent, homeMode) => {
+  const model = agent === "pi" ? "openrouter/fixture-model" : "claude-sonnet-5";
   const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-acpx-github-")));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   const workspace = join(root, "workspace");
@@ -31,8 +34,9 @@ it.skipIf(process.platform === "win32").each(["isolated", "prepared", "preconfig
     runtimeDirectory,
     normalizedSessionId: "github-session",
     workingDirectory: workspace,
-    profile: resolveQualifiedAcpxProfile("claude", "claude-sonnet-5"),
-    requestedModel: "claude-sonnet-5",
+    profile: resolveQualifiedAcpxProfile(agent, model),
+    requestedModel: model,
+    ...(agent === "pi" ? { piThinkingLevel: "low" as const } : {}),
     permissionMode: "approve-reads",
   });
   let identity: "first" | "second" | null = "first";
@@ -79,7 +83,8 @@ console.log(identity);
     ...(homeMode === "preconfigured" ? { HOME: home, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" } : {}),
     ...(homeMode === "prepared" ? { PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME: join(home, ".claude") } : {}),
   };
-  const sandbox = await prepareAcpxRuntimeSandbox({ binding, agent: "claude", environment });
+  const launch = { binding, agent, environment, ...(agent === "pi" ? { providerPolicy: { readOnly: false } } : {}) };
+  const sandbox = await prepareAcpxRuntimeSandbox(launch);
   const commands = "git ls-remote https://github.com/example/fixture; gh api user";
   for (const currentIdentity of ["first", "second", null] as const) {
     identity = currentIdentity;
@@ -92,7 +97,7 @@ console.log(identity);
   expect(sandbox.launchEnvironment.GH_TOKEN).toBeUndefined();
   expect(sandbox.launchEnvironment.GITHUB_TOKEN).toBeUndefined();
   expect(JSON.stringify(sandbox.persistedEnvironment)).not.toMatch(/fixture-(?:session|bridge|operation)|PAPERCLIP_GITHUB_BROKER|PAPERCLIP_GITHUB_BRIDGE/);
-  const recovered = await prepareAcpxRuntimeSandbox({ binding, agent: "claude", environment });
+  const recovered = await prepareAcpxRuntimeSandbox(launch);
   identity = "first";
   expect((await execute("/bin/bash", ["-c", commands], { cwd: workspace, env: recovered.launchEnvironment, timeout: 10_000 })).stdout.trim().split("\n")).toEqual(["first", "first"]);
   expect(requests).toBe(8);

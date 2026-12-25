@@ -672,20 +672,23 @@ fn pi_ordinary_request_timeout_still_retires_the_sidecar() {
 
 #[test]
 #[cfg(unix)]
-fn managed_claude_broker_transport_reaches_the_sidecar_without_host_credentials() {
+fn managed_broker_transport_reaches_the_sidecar_without_host_credentials() {
     const CHILD: &str = "PAPERCLIP_TEST_MANAGED_BROKER_CHILD";
     if std::env::var_os(CHILD).is_none() {
         for (agent, launcher) in [
             ("claude", "/managed"),
             ("claude", ""),
             ("claude", "  "),
+            ("pi", "/managed"),
+            ("pi", ""),
+            ("pi", "  "),
             ("codex", "/managed"),
             ("cursor", "/managed"),
         ] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "managed_claude_broker_transport_reaches_the_sidecar_without_host_credentials",
+                    "managed_broker_transport_reaches_the_sidecar_without_host_credentials",
                 ])
                 .env_clear()
                 .env(CHILD, agent)
@@ -740,7 +743,8 @@ fn managed_claude_broker_transport_reaches_the_sidecar_without_host_credentials(
         shutdown_grace: Duration::from_millis(100),
     };
     let mut transport = AcpxSidecarTransport::start_for_agent(&config, &agent).unwrap();
-    let managed = agent == "claude"
+    let helpers = matches!(agent.as_str(), "claude" | "pi");
+    let managed = helpers
         && !std::env::var("PAPERCLIP_GITHUB_LAUNCHER_DIR")
             .unwrap()
             .trim()
@@ -750,7 +754,7 @@ fn managed_claude_broker_transport_reaches_the_sidecar_without_host_credentials(
         .expect("sidecar should report its launch environment");
     for (index, name) in names.iter().enumerate() {
         let value = response["environment"][index].as_str().unwrap();
-        let expected = if (index < 4 && agent == "claude") || ((4..7).contains(&index) && managed) {
+        let expected = if (index < 4 && helpers) || ((4..7).contains(&index) && managed) {
             std::env::var(name).unwrap()
         } else {
             String::new()
