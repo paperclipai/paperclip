@@ -1456,7 +1456,7 @@ describeEmbeddedPostgres("low-trust task privacy enforcement (PAP-14483)", { con
       disposition: "quarantined" as const,
       sourceAgentId: fixture.lowTrustA.id,
     };
-    const chatValues = (agentId: string, title: string) => ({
+    const chatValues = (agentId: string, title: string): typeof issues.$inferInsert => ({
       companyId: fixture.companyId,
       projectId: fixture.openProject.id,
       title,
