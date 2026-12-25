@@ -9,25 +9,18 @@ interface FlipSnapshot {
 }
 
 function readCompactMotion() {
-  const easing =
-    typeof document !== "undefined"
-      ? getComputedStyle(document.documentElement)
-          .getPropertyValue("--motion-ease-out-expo")
-          .trim() || "cubic-bezier(0.16, 1, 0.3, 1)"
-      : "cubic-bezier(0.16, 1, 0.3, 1)";
-  const flipDuration =
-    typeof document !== "undefined"
-      ? motionTokenMs("--motion-duration-base") || 240
-      : 240;
-  const sendDuration =
-    typeof document !== "undefined"
-      ? motionTokenMs("--motion-duration-fast") || 160
-      : 160;
-  const sendDelay =
-    typeof document !== "undefined"
-      ? motionTokenMs("--motion-cot-line-stagger") || 40
-      : 40;
-  return { easing, flipDuration, sendDuration, sendDelay };
+  if (typeof document === "undefined") {
+    return { easing: undefined, flipDuration: 0, sendDuration: 0, sendDelay: 0 };
+  }
+  const rawEasing = getComputedStyle(document.documentElement)
+    .getPropertyValue("--motion-ease-out-expo")
+    .trim();
+  return {
+    easing: rawEasing || undefined,
+    flipDuration: motionTokenMs("--motion-duration-base"),
+    sendDuration: motionTokenMs("--motion-duration-fast"),
+    sendDelay: motionTokenMs("--motion-cot-line-stagger"),
+  };
 }
 
 function animateTranslateFlip(
@@ -35,7 +28,7 @@ function animateTranslateFlip(
   before: DOMRect | null,
   after: DOMRect | null,
   duration: number,
-  easing: string,
+  easing: string | undefined,
 ) {
   if (!element || !before || !after || typeof element.animate !== "function") return;
   const dx = before.left - after.left;
@@ -46,7 +39,7 @@ function animateTranslateFlip(
       { transform: `translate(${dx}px, ${dy}px)` },
       { transform: "translate(0, 0)" },
     ],
-    { duration, easing },
+    { duration, ...(easing ? { easing } : {}) },
   );
 }
 
@@ -116,7 +109,7 @@ export function useCompactComposerFlip({
           { height: `${before.surfaceHeight}px`, overflow: "hidden" },
           { height: `${afterSurfaceHeight}px`, overflow: "hidden" },
         ],
-        { duration: flipDuration, easing },
+        { duration: flipDuration, ...(easing ? { easing } : {}) },
       );
     }
 
@@ -133,7 +126,7 @@ export function useCompactComposerFlip({
         {
           duration: sendDuration,
           delay: sendDelay,
-          easing,
+          ...(easing ? { easing } : {}),
           fill: "backwards",
         },
       );
