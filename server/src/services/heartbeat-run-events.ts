@@ -358,7 +358,7 @@ async function appendRunEvent(
       return receipts[0]!;
     }
   }
-  return targetDb.transaction(async (tx) => {
+  const appendInTransaction = () => targetDb.transaction(async (tx) => {
     input.assertWritable?.();
     const receipt = input.nativeSource
       ? await appendNativeSourceEvent(tx as unknown as Db, input as NativeSourceEventInput, wakes)
@@ -366,6 +366,7 @@ async function appendRunEvent(
     input.assertWritable?.();
     return receipt;
   });
+  return is(db, PgTransaction) ? appendInTransaction() : retryDeadlockVictim(appendInTransaction);
 }
 
 /**
@@ -377,7 +378,8 @@ async function appendRunEvent(
  * batch, chat progress included. Any other batch (a replay, a gap, an event
  * that registers another wake, a run without a cursor, or a run another writer
  * changed meanwhile) appends its events one by one in one transaction, with the
- * checks of a single append, and runs again when it is a deadlock victim.
+ * checks of a single append. Every append outside a caller's transaction runs
+ * again when it is a deadlock victim.
  */
 export async function appendHeartbeatRunEventBatch(
   db: Db,
@@ -598,12 +600,15 @@ async function appendNewNativeSourceEvents(
   const parameters = [first.runId, first.companyId, first.agentId, source.sourceInstanceId, String(firstSeq), String(inputs.length),
     new Date().toISOString(), eventIds, rows];
   let inserted: Record<string, unknown>[];
+  const client = db.$client;
   try {
-    recordDatabaseStatement();
-    inserted = progressWake
-      ? await db.$client.unsafe<Record<string, unknown>[]>(APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_SQL, [...parameters,
-        chatNativeProgressCommitNotification(db), DATABASE_WORK_CHANNEL])
-      : await db.$client.unsafe<Record<string, unknown>[]>(APPEND_NEW_NATIVE_SOURCE_EVENTS_SQL, parameters);
+    inserted = await retryDeadlockVictim(async () => {
+      recordDatabaseStatement();
+      return progressWake
+        ? client.unsafe<Record<string, unknown>[]>(APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_SQL, [...parameters,
+          chatNativeProgressCommitNotification(db), DATABASE_WORK_CHANNEL])
+        : client.unsafe<Record<string, unknown>[]>(APPEND_NEW_NATIVE_SOURCE_EVENTS_SQL, parameters);
+    });
   } catch (error) {
     if (isUniqueViolation(error)) return null;
     throw error;

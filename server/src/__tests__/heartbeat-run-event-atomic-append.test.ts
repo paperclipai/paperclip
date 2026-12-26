@@ -624,7 +624,12 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     } finally { unsubscribe(); }
   });
 
-  it("runs a batch again when it loses a deadlock against a writer that holds its agent and wants its run", async () => {
+  it.each([
+    ["a batch with a final answer", true, true],
+    ["a batch of only progress", true, false],
+    ["a final answer", false, true],
+    ["a progress event", false, false],
+  ] as const)("runs %s again when it loses a deadlock against a writer that holds its agent and wants its run", async (_name, batched, answered) => {
     const runId = await nativeTaskRun("Deadlock victim");
     let locked!: () => void;
     const agentLocked = new Promise<void>(resolve => { locked = resolve; });
@@ -638,11 +643,15 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
       await tx.update(heartbeatRuns).set({ updatedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
     });
     await Promise.race([agentLocked, writer]);
-    const batch = [nativeEvent(runId, 1, "tool.execution.started"), finalMessage(runId, 2)];
-    const [appended, written] = await Promise.allSettled([appendHeartbeatRunEventBatch(db, batch), writer]);
+    const last = batched ? 2 : 1;
+    const final = answered ? finalMessage(runId, last) : nativeEvent(runId, last, "tool.execution.progressed");
+    const append = batched
+      ? appendHeartbeatRunEventBatch(db, [nativeEvent(runId, 1, "tool.execution.started"), final])
+      : appendHeartbeatRunEvent(db, final);
+    const [appended, written] = await Promise.allSettled([append, writer]);
     expect(written).toMatchObject({ status: "fulfilled" });
     expect(appended).toMatchObject({ status: "fulfilled" });
-    expect((await readEvents(runId)).map(row => [row.seq, row.sourceSeq])).toEqual([[1, 1], [2, 2]]);
+    expect((await readEvents(runId)).map(row => [row.seq, row.sourceSeq])).toEqual(batched ? [[1, 1], [2, 2]] : [[1, 1]]);
     await reconcileDatabaseWork(db, DELIVERY_QUEUES.chatNativeProgress);
     expect(databaseWorkPending(db, DELIVERY_QUEUES.chatNativeProgress)).toBe(false);
   }, 30_000);
