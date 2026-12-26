@@ -18076,27 +18076,6 @@ async function executePaperclipNativeSessionAttempt(
         pluginTaskError,
         bootstrap,
       });
-      // An unexpected runner exit after a provider session is established cannot
-      // be resumed via same-run exact_checkpoint_resume when either:
-      // 1. The failure itself is non-recoverable (`scheduled-resume-continuation`
-      //    refuses `recoverable: false`), OR
-      // 2. The target is a remote plugin sandbox (`scheduled-resume-continuation`
-      //    refuses `remote_target`, and same-run resume releases the dead task
-      //    and provisions a fresh lease without a retained suspended checkpoint,
-      //    causing `checkpoint_status_unconfirmed`).
-      // Fail closed as ambiguous_state at Attempt 1 instead of scheduling a
-      // doomed Attempt 2.
-      const isPluginSandboxTarget =
-        input.runnerExecutionTarget?.kind === "remote" &&
-        input.runnerExecutionTarget.transport === "sandbox" &&
-        Boolean(input.runnerExecutionTarget.runnerTask);
-      const unresumableRunnerExitCheckpoint =
-        rawRecoveryEvidence.recoveryMode === "exact_checkpoint_resume" &&
-        initialSourceFailureCode === "native_runner_process_exited" &&
-        ((error instanceof NativeProviderTerminalFailure && !error.recoverable) || isPluginSandboxTarget);
-      const recoveryEvidence = unresumableRunnerExitCheckpoint
-        ? { ...rawRecoveryEvidence, recoveryMode: "ambiguous_state" as const }
-        : rawRecoveryEvidence;
       const adoptedRunnerUnanswered = input.runnerExecutionTarget?.kind === "remote"
         && input.restartRecovery?.kind === "reattach_remote_runner"
         && input.restartRecovery.remote.kind !== "plugin_task" && nativeRecoveryCommandUnanswered(error);
@@ -18109,6 +18088,42 @@ async function executePaperclipNativeSessionAttempt(
         attempt, now, adoptedRunnerUnanswered,
         replacing: input.restartRecovery?.kind === "reattach_remote_runner" && input.restartRecovery.replaceUnansweredRunner === true,
       });
+      // A mid-turn or reattachment failure after a provider session is established
+      // cannot be resumed via same-run exact_checkpoint_resume when either:
+      // 1. A runner exit failure itself is non-recoverable
+      //    (`scheduled-resume-continuation` refuses `recoverable: false`), OR
+      // 2. The target is a remote plugin sandbox (`scheduled-resume-continuation`
+      //    refuses `remote_target`, `reattach_remote_runner` excludes
+      //    `plugin_task` from unanswered-runner replacement, and a same-run
+      //    retry provisions a fresh lease without a retained suspended
+      //    checkpoint, causing `checkpoint_status_unconfirmed`). Keep transient
+      //    plugin-task resume authorization waits (e.g. `predecessor_not_stopped`)
+      //    and governed-wait settlement retries retryable, and preserve specific
+      //    permanent failure classifications.
+      // Fail closed as ambiguous_state instead of scheduling a doomed retry.
+      const isPluginSandboxTarget =
+        input.runnerExecutionTarget?.kind === "remote" &&
+        input.runnerExecutionTarget.transport === "sandbox" &&
+        Boolean(input.runnerExecutionTarget.runnerTask);
+      const transientPluginResumeWait =
+        classifyPluginTaskResumeRefusal(error) === "transient" &&
+        !isConfirmedStoppedUnavailablePluginCheckpoint(error);
+      const retryableDispositionCode =
+        nativeSessionFailureDisposition(1, now, initialSourceFailureCode, {
+          freshBootstrap: bootstrap !== undefined,
+        }).phase === "retryable_failure";
+      const unresumableExactCheckpoint =
+        rawRecoveryEvidence.recoveryMode === "exact_checkpoint_resume" &&
+        ((initialSourceFailureCode === "native_runner_process_exited" &&
+          error instanceof NativeProviderTerminalFailure &&
+          !error.recoverable) ||
+          (isPluginSandboxTarget &&
+            retryableDispositionCode &&
+            initialSourceFailureCode !== "native_governed_wait_settlement_pending" &&
+            !transientPluginResumeWait));
+      const recoveryEvidence = unresumableExactCheckpoint
+        ? { ...rawRecoveryEvidence, recoveryMode: "ambiguous_state" as const }
+        : rawRecoveryEvidence;
       const finalizationMissingTerminal =
         error instanceof NativeFinalizationMissingError &&
         initialSourceFailureCode === "native_session_interrupted" &&
