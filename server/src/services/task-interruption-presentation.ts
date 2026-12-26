@@ -123,6 +123,8 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   rejectedModel?: string | null;
   /** A cleanup-gate refusal after this run's own provider turn completed; its work is saved. */
   completedTurnCleanup?: boolean;
+  /** The person undid the message this run answered. */
+  undone?: boolean;
 };
 type ProjectionWait = { id: string; requestedAt: Date; sourceRunId?: string | null; executionWaitReason?: string | null;
   preparationStatus?: string | null; preparationRetryAt?: number | string | null; preparationUpdatedAt?: Date | null;
@@ -316,6 +318,9 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     state: "resolved", nextRetryAt: null, canRetry: false, userAction: null,
     sourceRunIds: [run.id], observedRunId: run.id, observedRunStatus: run.status };
   if (["done", "cancelled"].includes(issue.status)) return base;
+  // Nothing is left to retry once the message is back in the composer. A new
+  // message that waits behind this run brings the notice back.
+  if (run.undone && !wait) return base;
   // Retry took effect: the saved result is being applied again.
   if (run.status === "succeeded" && run.nativeFinalizationRetryPending)
     return { ...base, state: "working", recoveryStep: "finishing_recovery" };

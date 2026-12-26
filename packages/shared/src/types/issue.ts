@@ -1216,6 +1216,10 @@ export interface IssueComment {
   deletedByAgentId?: string | null;
   deletedByUserId?: string | null;
   deletedByRunId?: string | null;
+  /** Set when a person undid their last message, on it and on the replies it produced. */
+  undoneAt?: Date | null;
+  /** On an undone message that joined a run already in progress: that run. */
+  undoneRunId?: string | null;
   actorProfile?: string | null;
   kvLabels?: Record<string, string>;
   schemaBlocks?: SchemaBlock[];
@@ -2049,6 +2053,18 @@ export interface IssueAttachment {
   contentPath: string;
   openPath?: string;
   downloadPath?: string;
+}
+
+/** What `POST /issues/:id/comments/:commentId/undo` hands back to the composer. */
+export interface UndoIssueMessageResult {
+  commentId: string;
+  undoneAt: Date;
+  /** The message text. Null when an earlier request already undid the message. */
+  body: string | null;
+  attachments: IssueAttachment[];
+  nativeCommand?: "swarm";
+  /** Agent replies that left the conversation with the message. */
+  undoneReplyIds: string[];
 }
 
 /** Bounded cold-open window; the complete chronological feed stays paginated. */

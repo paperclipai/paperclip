@@ -1303,6 +1303,7 @@ export type {
   IssueExecutionStagePrincipal,
   IssueExecutionDecision,
   IssueComment,
+  UndoIssueMessageResult,
   IssueRecentComments,
   IssueChatBootstrap,
   IssueChatBootstrapItem,

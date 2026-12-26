@@ -1,7 +1,8 @@
 import { and, asc, desc, eq, isNull, lte, or, sql, type SQL } from "drizzle-orm";
 import { documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
-import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, withoutLegacyRunLines } from "../issue-continuation-summary.js";
+import { getIssueContinuationSummaryDocument, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "../issue-continuation-summary.js";
+import { undoneRunContentCondition } from "../message-undo.js";
 import { fastResponseHistoryBody } from "@paperclipai/shared";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
 
@@ -102,6 +103,8 @@ export async function buildNativeSessionHandoff(input: {
       sql`${issueThreadInteractions.kind} in ('ask_user_questions', 'request_confirmation', 'request_checkbox_confirmation', 'connection_intent')`,
       sql`not (${issueThreadInteractions.payload} ?| array['toolAction', 'secretProposal', 'connectionAuthorization'])`,
       lte(issueThreadInteractions.resolvedAt, input.before), afterBoundary(issueThreadInteractions.createdAt),
+      sql`not exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issueThreadInteractions.sourceRunId}
+        and ${undoneRunContentCondition(issueThreadInteractions.createdAt)})`,
       cutoff ? and(lte(issueThreadInteractions.createdAt, cutoff.createdAt), lte(issueThreadInteractions.resolvedAt, cutoff.createdAt)) : undefined,
     )).orderBy(desc(issueThreadInteractions.resolvedAt), desc(issueThreadInteractions.id)).limit(9),
     db.select({ id: sql<string>`${heartbeatRunEvents.id}::text`, runId: heartbeatRuns.id,
@@ -113,6 +116,8 @@ export async function buildNativeSessionHandoff(input: {
         sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' = 'agentMessage'`, sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}' = 'final'`,
         sql`nullif(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,text}', '') is not null`,
         lte(heartbeatRunEvents.createdAt, input.before), afterBoundary(heartbeatRuns.createdAt),
+        // A reply to a message the person undid is not history any more.
+        sql`not ${undoneRunContentCondition(heartbeatRunEvents.createdAt)}`,
         issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${String(issue.generation)}` : undefined,
         cutoff ? and(lte(heartbeatRuns.createdAt, cutoff.createdAt), lte(heartbeatRunEvents.createdAt, cutoff.createdAt)) : undefined,
       )).orderBy(desc(heartbeatRunEvents.createdAt), desc(heartbeatRunEvents.id)).limit(5),
@@ -133,6 +138,7 @@ export async function buildNativeSessionHandoff(input: {
       truncated: sql<boolean>`length(${runSummaryBody}) > ${ENTRY_MAX_CHARS}`,
     }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), runIssueScope,
       lte(heartbeatRuns.finishedAt, input.before), afterBoundary(heartbeatRuns.createdAt),
+      sql`not ${undoneRunContentCondition(heartbeatRuns.finishedAt)}`,
       issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${String(issue.generation)}` : undefined,
       cutoff ? and(lte(heartbeatRuns.createdAt, cutoff.createdAt), lte(heartbeatRuns.finishedAt, cutoff.createdAt)) : undefined,
     )).orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.id)).limit(3),
@@ -149,11 +155,18 @@ export async function buildNativeSessionHandoff(input: {
   for (const row of replies.slice(0, 4)) {
     entries.push({ ...row, kind: "agent_reply" });
   }
-  savedDocuments.slice(0, 3).forEach(row => entries.push({
-    ...(row.key === ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY ? { ...row, body: withoutLegacyRunLines(row.body) } : row),
-    kind: "document",
-    ...(row.key === "workflow" ? { readPath: `/api/issues/${issueId}/documents/workflow` } : {}),
-  }));
+  for (const row of savedDocuments.slice(0, 3)) {
+    let body = row.body;
+    if (row.key === ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY) {
+      const summary = await getIssueContinuationSummaryDocument(db, issueId);
+      if (!summary) continue;
+      body = summary.body;
+    }
+    entries.push({
+      ...row, body, kind: "document",
+      ...(row.key === "workflow" ? { readPath: `/api/issues/${issueId}/documents/workflow` } : {}),
+    });
+  }
   for (const row of runSummaries.slice(0, 2)) {
     if (!row.body) continue;
     entries.push({ ...row, kind: "run_summary" });

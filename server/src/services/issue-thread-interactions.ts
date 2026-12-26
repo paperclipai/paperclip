@@ -3739,6 +3739,86 @@ export function issueThreadInteractionService(
     return rejected;
   }
 
+  /** Closes pending cards without an answer, together with whatever they gate. */
+  async function expirePendingInteractionRows(
+    issue: { id: string; companyId: string },
+    rows: IssueThreadInteractionRow[],
+    actor: InteractionActor,
+    close: { outcome: "issue_closed" | "withdrawn"; reason: string | null; secretProposalReason: string },
+  ): Promise<IssueThreadInteraction[]> {
+    if (rows.length === 0) return [];
+
+    const now = new Date();
+    const expired: IssueThreadInteraction[] = [];
+    for (const row of rows) {
+      // Same ordering as withdrawal: revoke the linked tool action before
+      // resolving the card, inside one transaction. A concurrent gateway
+      // claim (approved -> executing) blocks on the revocation's row lock
+      // and then aborts; if the card was concurrently resolved instead, the
+      // no-row update below rolls the revocation back. A claim that already
+      // committed is in flight and cannot be recalled — the card still
+      // expires and the execution result lands on it via the gateway's
+      // lifecycle reflection.
+      const updated = await db
+        .transaction(async (tx) => {
+          await notifyChatConfirmationResolution(tx, row);
+          if (["ask_user_questions", "request_confirmation"].includes(row.kind)) await notifyChatRunMilestones(tx, row);
+          else await notifyIssueReviewState(tx, row);
+          if (row.kind === "connection_intent") {
+            await tx
+              .delete(toolOauthStates)
+              .where(eq(toolOauthStates.interactionId, row.id));
+          }
+          await resolveLinkedToolActionRequests(tx, row, {
+            status: "expired",
+            fromStatuses: ["pending", "approved"],
+            actor,
+            now,
+          });
+          await resolveLinkedSecretProposal(tx as unknown as Db, row, {
+            status: "expired",
+            actor,
+            reason: close.secretProposalReason,
+            now,
+          });
+          const [resolved] = await tx
+            .update(issueThreadInteractions)
+            .set({
+              status: "expired",
+              result: buildAdministrativeOutcomeResult(row, close.outcome, close.reason),
+              resolvedByAgentId: actor.agentId ?? null,
+              resolvedByUserId: actor.userId ?? null,
+              resolvedAt: now,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(issueThreadInteractions.id, row.id),
+                eq(issueThreadInteractions.status, "pending"),
+              ),
+            )
+            .returning();
+          if (!resolved) throw new InteractionResolvedConcurrentlyError();
+          await enqueueTerminalIssueInteractionChatPublications(
+            tx as unknown as Db,
+            hydrateInteraction(resolved),
+          );
+          return resolved;
+        })
+        .catch((err: unknown) => {
+          if (err instanceof InteractionResolvedConcurrentlyError)
+            return null;
+          throw err;
+        });
+      if (updated) expired.push(hydrateInteraction(updated));
+    }
+    if (expired.length > 0) {
+      await touchIssue(db, issue.id, issue.companyId);
+      await emitResolvedInteractionsTelemetry(db, expired);
+    }
+    return expired;
+  }
+
   return {
     getForIssue,
     createConnectionIntent: async (
@@ -7924,77 +8004,36 @@ export function issueThreadInteractionService(
             issue.status === "done" ? ne(issueThreadInteractions.kind, "propose_dashboard_changes") : undefined,
           ),
         );
-      if (rows.length === 0) return [];
+      return expirePendingInteractionRows(issue, rows, actor, {
+        outcome: "issue_closed",
+        reason: null,
+        secretProposalReason: "Issue closed before the secret proposal was resolved",
+      });
+    },
 
-      const now = new Date();
-      const expired: IssueThreadInteraction[] = [];
-      for (const row of rows) {
-        // Same ordering as withdrawal: revoke the linked tool action before
-        // resolving the card, inside one transaction. A concurrent gateway
-        // claim (approved -> executing) blocks on the revocation's row lock
-        // and then aborts; if the card was concurrently resolved instead, the
-        // no-row update below rolls the revocation back. A claim that already
-        // committed is in flight and cannot be recalled — the card still
-        // expires and the execution result lands on it via the gateway's
-        // lifecycle reflection.
-        const updated = await db
-          .transaction(async (tx) => {
-            await notifyChatConfirmationResolution(tx, row);
-            if (["ask_user_questions", "request_confirmation"].includes(row.kind)) await notifyChatRunMilestones(tx, row);
-            else await notifyIssueReviewState(tx, row);
-            if (row.kind === "connection_intent") {
-              await tx
-                .delete(toolOauthStates)
-                .where(eq(toolOauthStates.interactionId, row.id));
-            }
-            await resolveLinkedToolActionRequests(tx, row, {
-              status: "expired",
-              fromStatuses: ["pending", "approved"],
-              actor,
-              now,
-            });
-            await resolveLinkedSecretProposal(tx as unknown as Db, row, {
-              status: "expired",
-              actor,
-              reason: "Issue closed before the secret proposal was resolved",
-              now,
-            });
-            const [resolved] = await tx
-              .update(issueThreadInteractions)
-              .set({
-                status: "expired",
-                result: buildAdministrativeOutcomeResult(row, "issue_closed"),
-                resolvedByAgentId: actor.agentId ?? null,
-                resolvedByUserId: actor.userId ?? null,
-                resolvedAt: now,
-                updatedAt: now,
-              })
-              .where(
-                and(
-                  eq(issueThreadInteractions.id, row.id),
-                  eq(issueThreadInteractions.status, "pending"),
-                ),
-              )
-              .returning();
-            if (!resolved) throw new InteractionResolvedConcurrentlyError();
-            await enqueueTerminalIssueInteractionChatPublications(
-              tx as unknown as Db,
-              hydrateInteraction(resolved),
-            );
-            return resolved;
-          })
-          .catch((err: unknown) => {
-            if (err instanceof InteractionResolvedConcurrentlyError)
-              return null;
-            throw err;
-          });
-        if (updated) expired.push(hydrateInteraction(updated));
-      }
-      if (expired.length > 0) {
-        await touchIssue(db, issue.id, issue.companyId);
-        await emitResolvedInteractionsTelemetry(db, expired);
-      }
-      return expired;
+    /** Cards an undone turn left open. Nobody can answer them any more. */
+    expirePendingInteractionsForUndoneMessage: async (
+      issue: { id: string; companyId: string },
+      interactionIds: string[],
+      actor: InteractionActor,
+    ) => {
+      if (interactionIds.length === 0) return [];
+      const rows = await db
+        .select()
+        .from(issueThreadInteractions)
+        .where(
+          and(
+            eq(issueThreadInteractions.companyId, issue.companyId),
+            eq(issueThreadInteractions.issueId, issue.id),
+            eq(issueThreadInteractions.status, "pending"),
+            inArray(issueThreadInteractions.id, interactionIds),
+          ),
+        );
+      return expirePendingInteractionRows(issue, rows, actor, {
+        outcome: "withdrawn",
+        reason: "The message was undone",
+        secretProposalReason: "The message was undone before the secret proposal was resolved",
+      });
     },
 
     withdrawInteraction: async (

@@ -15981,13 +15981,17 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       },
       options?: {
         afterTombstone?: (comment: IssueComment, tx: any) => Promise<void>;
+        /** Runs inside the caller's transaction. */
+        dbOrTx?: Db | DbTransaction;
+        /** Marks the tombstone as part of an undone turn. */
+        undone?: { at: Date; runId: string | null };
       },
     ) => {
       const currentUserRedactionOptions = {
         enabled: (await instanceSettings.getGeneral()).censorUsernameInLogs,
       };
 
-      return db.transaction(async (tx) => {
+      return (options?.dbOrTx ?? db).transaction(async (tx) => {
         if (!(await lockIssueForCommentMutation(tx, commentId))) return null;
         const [source] = await tx.select({ companyId: issueComments.companyId, issueId: issueComments.issueId })
           .from(issueComments).where(and(eq(issueComments.id, commentId), isNull(issueComments.deletedAt)))
@@ -15998,7 +16002,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         });
         await notifyExternalConversationSettlement(tx, source);
         await notifyChatInboundWakeNotices(tx, source);
-        const now = new Date();
+        const now = options?.undone?.at ?? new Date();
         const [comment] = await tx
           .update(issueComments)
           .set({
@@ -16014,6 +16018,8 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
             deletedByUserId:
               actor.actorType === "user" ? (actor.userId ?? null) : null,
             deletedByRunId: actor.runId ?? null,
+            undoneAt: options?.undone?.at ?? null,
+            undoneRunId: options?.undone?.runId ?? null,
             updatedAt: now,
           })
           .where(

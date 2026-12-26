@@ -19,6 +19,7 @@ import {
 } from "./workspaces.js";
 import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } from "./workspace-preparation.js";
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
+import { taskSessionContainsUndoneTurn } from "../message-undo.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
 
 type RunState = ReturnType<typeof createHeartbeatRunState>;
@@ -97,6 +98,14 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       ? runContentDeleted(db, agent.companyId, taskSession.lastRunId)
       : Promise.resolve(false);
   runContentDeletedPromise.catch(() => {});
+  // The provider session still remembers a message the person undid.
+  const sessionContainsUndoneTurnPromise =
+    !earlyResetTaskSession && taskSession && issueRef
+      ? taskSessionContainsUndoneTurn(db, {
+          companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, session: taskSession,
+        })
+      : Promise.resolve(false);
+  sessionContainsUndoneTurnPromise.catch(() => {});
 
   const [latestAgentConfigRevision, managedInstructions] = await Promise.all([
     getLatestAgentConfigRevision(agent.companyId, agent.id),
@@ -220,7 +229,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const resetTaskSession =
     earlyResetTaskSession ||
     sessionConfigFreshness.reset ||
-    (await runContentDeletedPromise);
+    (await runContentDeletedPromise) ||
+    (await sessionContainsUndoneTurnPromise);
   const sessionResetReason =
     sessionConfigFreshness.reasons.join("; ") || null;
   const taskSessionForRun = resetTaskSession ? null : taskSession;
