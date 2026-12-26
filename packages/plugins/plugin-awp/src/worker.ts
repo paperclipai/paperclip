@@ -107,31 +107,12 @@ const plugin = definePlugin({
       if (!result.plan) return { ...result, rootIssueId: null, steps: [], failed: null };
       const workflow = result.plan;
       const actor = { actorUserId: context.actor.userId, actorAgentId: context.actor.agentId, actorRunId: context.actor.runId };
-      const projectId = stringField(params.projectId) ?? undefined;
       const userId = context.actor.userId;
       if (context.actor.type !== "user" || !userId) throw new Error("A signed-in user must run the import");
-      const targets = [
-        { stepId: null as string | null, assigneeAgentId: null as string | null, assigneeUserId: null as string | null },
-        ...workflow.steps.map((step) => ({
-          stepId: step.id,
-          assigneeAgentId: step.assigneeAgentId,
-          assigneeUserId: step.executor === "human" ? userId : null,
-        })),
-      ];
-      for (const target of targets) {
-        const decision = await ctx.authorization.policies.previewAssignment({
-          companyId,
-          actor: { type: "board", userId, companyIds: [companyId] },
-          target: { projectId: projectId ?? null, assigneeAgentId: target.assigneeAgentId, assigneeUserId: target.assigneeUserId, status: "backlog" },
-        });
-        if (!decision.allowed) {
-          throw new Error(`You are not allowed to create ${target.stepId ? `the task for step ${target.stepId}` : "the workflow task"}: ${decision.explanation}`);
-        }
-      }
       const resumeRootIssueId = stringField(params.rootIssueId);
       const issueIdByStep = new Map<string, string>();
       const steps: ImportedStep[] = [];
-      let rootId: string;
+      let rootId = "";
       if (resumeRootIssueId) {
         const existingRoot = await ctx.issues.get(resumeRootIssueId, companyId);
         if (!existingRoot || existingRoot.originKind !== rootOriginKind || existingRoot.originId !== workflow.digest) {
@@ -143,10 +124,28 @@ const plugin = definePlugin({
         for (const issue of existing) {
           if (issue.parentId === rootId && issue.originId?.startsWith(prefix)) issueIdByStep.set(issue.originId.slice(prefix.length), issue.id);
         }
-      } else {
+      }
+      const targets = [
+        ...(resumeRootIssueId ? [] : [{ stepId: null as string | null, assigneeAgentId: null as string | null, assigneeUserId: null as string | null }]),
+        ...workflow.steps.filter((step) => !issueIdByStep.has(step.id)).map((step) => ({
+          stepId: step.id,
+          assigneeAgentId: step.assigneeAgentId,
+          assigneeUserId: step.executor === "human" ? userId : null,
+        })),
+      ];
+      for (const target of targets) {
+        const decision = await ctx.authorization.policies.previewAssignment({
+          companyId,
+          actor: { type: "board", userId, companyIds: [companyId] },
+          target: { parentIssueId: resumeRootIssueId, assigneeAgentId: target.assigneeAgentId, assigneeUserId: target.assigneeUserId, status: "backlog" },
+        });
+        if (!decision.allowed) {
+          throw new Error(`You are not allowed to create ${target.stepId ? `the task for step ${target.stepId}` : "the workflow task"}: ${decision.explanation}`);
+        }
+      }
+      if (!resumeRootIssueId) {
         const created = await ctx.issues.create({
           companyId,
-          projectId,
           title: workflow.title,
           description: workflow.description,
           status: "backlog",
@@ -180,7 +179,6 @@ const plugin = definePlugin({
         const blockedByIssueIds = step.dependsOn.map((id) => issueIdByStep.get(id)).filter((id): id is string => Boolean(id));
         const created = await createStep(() => ctx.issues.create({
           companyId,
-          projectId,
           parentId: root.id,
           title: step.title,
           description: step.description,

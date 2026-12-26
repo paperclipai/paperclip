@@ -92,7 +92,7 @@ export function AwpPage({ context }: PluginPageProps) {
     setError(null);
     try {
       const source = manifest;
-      const response = await action({ companyId: context.companyId, projectId: context.projectId, manifest: source, ...extra }) as PlanResult;
+      const response = await action({ companyId: context.companyId, manifest: source, ...extra }) as PlanResult;
       if (latestManifest.current === source) setResult(response);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));

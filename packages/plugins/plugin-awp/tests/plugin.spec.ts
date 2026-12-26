@@ -62,6 +62,13 @@ describe("AWP plugin", () => {
     const all = await harness.ctx.issues.list({ companyId, limit: 200 });
     expect(all.filter((issue) => issue.parentId === stopped.rootIssueId)).toHaveLength(3);
     expect(all.filter((issue) => issue.parentId === null || issue.parentId === undefined)).toHaveLength(1);
+    const checked: Array<string | null | undefined> = [];
+    harness.ctx.authorization.policies.previewAssignment = async (input) => {
+      checked.push(input.target.parentIssueId);
+      return { allowed: true, action: "tasks:assign", explanation: "ok", reason: "test" };
+    };
+    await harness.performAction<ImportResult>("import", { companyId, manifest: TICKET_OPTIMIZER, rootIssueId: stopped.rootIssueId }, USER);
+    expect(checked).toEqual([]);
     await expect(harness.performAction("import", { companyId, manifest: STARTER_MANIFEST, rootIssueId: stopped.rootIssueId }, USER)).rejects.toThrow("The task is not an import of this manifest");
   });
 
