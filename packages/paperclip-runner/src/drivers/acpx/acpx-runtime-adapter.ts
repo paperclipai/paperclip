@@ -12,7 +12,7 @@ import { CLAUDE_ASYNC_TASKS_CAPABILITY } from "./claude-background-tasks.js";
 import { ClaudeProviderCycles } from "./claude-provider-turns.js";
 import { ANTIGRAVITY_MODEL_UNAVAILABLE, acpxProviderFailure, acpxTypedSessionFailureClientCapabilities, acpxTypedTerminalSessionFailure, type AcpxTerminalSessionFailure } from "./provider-failure.js";
 import type { QualifiedAcpxAgent } from "./qualified-profiles.js";
-import type { AcpxTurnControlMode } from "./turn-controls.js";
+import { AcpxTurnSettledError, type AcpxTurnControlMode } from "./turn-controls.js";
 import type { ProviderFailure } from "../../contracts/provider-failure.generated.js";
 import { createPiThinkingAdmission, resolvePiThinkingLevel } from "./pi-thinking.js";
 import { usesPreconfiguredHome } from "../preconfigured-home.js";
@@ -1516,8 +1516,11 @@ function runtimePort(
     const active = extensionBoundary.active;
     const supported = mode === "steer"
       ? extensionBoundary.steering?.steering : extensionBoundary.steering?.queuedFollowUp;
-    if (!supported || !runtime.requestExtension || !active || active.requestId !== requestId || active.signal.aborted) {
+    if (!supported || !runtime.requestExtension) {
       return Promise.reject(new Error("ACPX extension control does not own a supported active turn"));
+    }
+    if (!active || active.requestId !== requestId || active.signal.aborted) {
+      return Promise.reject(new AcpxTurnSettledError());
     }
     if (!text.trim() || Buffer.byteLength(text, "utf8") > 65_536 || text.includes("\0")) {
       return Promise.reject(new Error("ACPX extension control message is invalid"));
@@ -1532,6 +1535,7 @@ function runtimePort(
       }), active.signal);
       active.signal.throwIfAborted();
       if (extensionBoundary.active !== active) throw new Error("ACPX extension control turn expired");
+      if (response.outcome === "promptRequired") throw new AcpxTurnSettledError();
       if (!control.accepted(response)) throw new Error("ACPX extension control was not acknowledged");
     };
     const delivery = extensionControls.then(send);

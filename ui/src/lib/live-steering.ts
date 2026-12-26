@@ -4,6 +4,8 @@ import type { Agent, IssueComment, IssueQueuedCommentEntry, IssueQueuedCommentQu
 export const LIVE_STEERING_GRACE_MS = 5_000;
 /** A chat's run takes messages only once its first turn starts, so a starting run gets longer. */
 export const CONVERSATION_LIVE_STEERING_GRACE_MS = 30_000;
+/** How long a message that missed the end of the turn waits for the next one before it shows as queued. */
+export const TURN_ENDED_GRACE_MS = 60_000;
 export const LIVE_STEERING_MAX_ATTEMPTS = 3;
 
 /** One automatic delivery is tracked for each revision of a message. */
@@ -78,6 +80,8 @@ export function liveSteeringPlacements(input: {
   /** Used until the server reports the target run's steering disposition. */
   expectsSteering: (runId: string) => boolean;
   failedKeys: ReadonlySet<string>;
+  /** Failed because the agent had already finished. The next turn takes them. */
+  endedKeys: ReadonlySet<string>;
   editingCommentId: string | null;
   graceExpired: boolean;
 }): Map<string, LivePlacement> {
@@ -90,9 +94,13 @@ export function liveSteeringPlacements(input: {
     return listed.protocol === "paperclip_runner_v1" && (listed.steeringDisposition === "available" ||
       (listed.steeringDisposition === "temporarily_unavailable" && !input.graceExpired && input.expectsSteering(runId)));
   };
+  // Messages after one that missed the turn wait for the next turn with it.
+  let turnEnded = false;
   const add = (comment: LiveCandidate, targetRunId: string, listedComment?: IssueComment): boolean => {
-    if (!joins(targetRunId) || !messageCanJoinLiveTurn(comment.body) ||
-      input.failedKeys.has(liveSteeringKey(comment as IssueComment)) || input.editingCommentId === comment.id) return false;
+    const key = liveSteeringKey(comment as IssueComment);
+    turnEnded ||= input.endedKeys.has(key);
+    if ((!turnEnded && (!joins(targetRunId) || input.failedKeys.has(key))) ||
+      !messageCanJoinLiveTurn(comment.body) || input.editingCommentId === comment.id) return false;
     placements.set(comment.id, {
       targetRunId, anchorAt: new Date(comment.createdAt).toISOString(), sequence: placements.size,
       ...(listedComment ? { comment: listedComment } : {}),
@@ -127,10 +135,19 @@ const RETRYABLE_STEERING_ERRORS = new Set([
   "steering_rejected",
 ]);
 
-export function steeringErrorIsRetryable(error: unknown): boolean {
+function steeringErrorCode(error: unknown): unknown {
   const body = (error as { status?: unknown; body?: { code?: unknown; details?: { code?: unknown } } } | null)?.body;
-  const code = body?.code ?? body?.details?.code;
+  return body?.code ?? body?.details?.code;
+}
+
+export function steeringErrorIsRetryable(error: unknown): boolean {
+  const code = steeringErrorCode(error);
   return typeof code === "string" && RETRYABLE_STEERING_ERRORS.has(code);
+}
+
+/** The agent had finished before the message arrived, often while the page still showed its last text. */
+export function steeringErrorMeansTurnEnded(error: unknown): boolean {
+  return steeringErrorCode(error) === "steering_stale_turn";
 }
 
 /**

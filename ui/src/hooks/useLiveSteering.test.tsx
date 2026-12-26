@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { IssueComment, IssueQueuedCommentEntry, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { ApiError } from "../api/client";
-import { liveSteeringKey } from "../lib/live-steering";
+import { liveSteeringKey, TURN_ENDED_GRACE_MS } from "../lib/live-steering";
 import { useLiveSteeringDelivery, useLiveSteeringState } from "./useLiveSteering";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -59,7 +59,13 @@ describe("useLiveSteering", () => {
     await render(queueOf(["a"]));
     for (let index = 0; index < 5; index++) await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
     expect(steer).toHaveBeenCalledTimes(3);
-    expect(state.failedKeys).toEqual(new Set([liveSteeringKey(entry("a", 0).comment)]));
+    const key = new Set([liveSteeringKey(entry("a", 0).comment)]);
+    expect(state.failedKeys).toEqual(key);
+    // The turn was over, so the message waits for the next one before it shows as queued.
+    expect(state.endedKeys).toEqual(key);
+    await act(async () => { await vi.advanceTimersByTimeAsync(TURN_ENDED_GRACE_MS); });
+    expect(state.endedKeys.size).toBe(0);
+    expect(state.failedKeys).toEqual(key);
   });
 
   it("never repeats a delivery whose outcome is unknown", async () => {
@@ -68,6 +74,7 @@ describe("useLiveSteering", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
     expect(steer).toHaveBeenCalledTimes(1);
     expect(state.failedKeys.size).toBe(1);
+    expect(state.endedKeys.size).toBe(0);
   });
 
   it("gives a briefly unavailable turn a limited time", async () => {

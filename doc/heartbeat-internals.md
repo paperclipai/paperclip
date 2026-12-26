@@ -299,6 +299,11 @@ that `/new` ends. The acknowledgement moves the run's reply boundary and replay
 cutoff to the steered message: settlement then treats it as answered, and a retry
 in a fresh session includes it.
 
+A provider can finish while the page still shows its last text arriving. It then
+refuses the message with `steering_stale_turn`. The message was never taken, so
+the next turn receives it. The page keeps it in the conversation for up to a
+minute instead of showing it as queued.
+
 If steering is unavailable or unsupported, the composer offers Interrupt.
 Interrupt records the board user's intent,
 requests cancellation, and delivers the saved queue through normal admission after

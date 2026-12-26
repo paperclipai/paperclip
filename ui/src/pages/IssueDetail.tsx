@@ -2037,10 +2037,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       liveRunIds,
       expectsSteering: (runId) => liveRunUsuallySteers && runId === liveRuntimeRunId,
       failedKeys: liveSteering.failedKeys,
+      endedKeys: liveSteering.endedKeys,
       editingCommentId: editingQueuedCommentId,
       graceExpired: liveSteering.graceExpired,
     }), [authoritativeQueuedCommentQueue, comments, editingQueuedCommentId, liveRunIds, liveRunUsuallySteers,
-    liveRuntimeRunId, liveSteering.failedKeys, liveSteering.graceExpired, locallyQueuedCommentRunIds, queuedCommentQueueEnabled]);
+    liveRuntimeRunId, liveSteering.endedKeys, liveSteering.failedKeys, liveSteering.graceExpired, locallyQueuedCommentRunIds, queuedCommentQueueEnabled]);
   const commentsWithRunMeta = useMemo<IssueDetailComment[]>(() => {
     const activeRunStartedAt =
       interruptibleIssueRun?.startedAt ??

@@ -13153,6 +13153,17 @@ describe("native session same-turn steering", () => {
       prepare: () => steer.mockRejectedValue(new Error("request rejected")),
       code: "steering_rejected",
     },
+    {
+      label: "Codex turn that already ended",
+      prepare: () => steer.mockRejectedValue(new Error("Codex turn/steer failed: no active turn to steer")),
+      code: "steering_stale_turn",
+    },
+    {
+      label: "Claude turn that already ended",
+      prepare: () => steer.mockRejectedValue(new Error(
+        "ACPX sidecar command turn.steer was rejected (retryable=false, classification=active_turn_settled)")),
+      code: "steering_stale_turn",
+    },
   ])("keeps $label retryable with a stable code", async ({ prepare, code }) => {
     prepare();
     const { running } = await startActiveSession();

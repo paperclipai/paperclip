@@ -5,6 +5,8 @@ import {
   liveSteeringKey,
   nextLiveSteeringEntry,
   steeringErrorIsRetryable,
+  steeringErrorMeansTurnEnded,
+  TURN_ENDED_GRACE_MS,
 } from "../lib/live-steering";
 
 const RETRY_DELAY_MS = 1_000;
@@ -15,18 +17,31 @@ const RETRY_DELAY_MS = 1_000;
  */
 export function useLiveSteeringState(issueId: string, queue: IssueQueuedCommentQueue | null | undefined, graceMs: number) {
   const [failedKeys, setFailedKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [endedKeys, setEndedKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [graceExpired, setGraceExpired] = useState(false);
   const waitingOn = queue?.entries.length && queue.steeringDisposition === "temporarily_unavailable"
     ? `${queue.queueId}:${queue.targetRunId}` : null;
-  useEffect(() => setFailedKeys((current) => current.size ? new Set() : current), [issueId]);
+  useEffect(() => {
+    setFailedKeys((current) => current.size ? new Set() : current);
+    setEndedKeys((current) => current.size ? new Set() : current);
+  }, [issueId]);
+  // The next turn takes the message. If none starts, it shows as queued.
+  useEffect(() => {
+    if (!endedKeys.size) return;
+    const timer = setTimeout(() => setEndedKeys(new Set()), TURN_ENDED_GRACE_MS);
+    return () => clearTimeout(timer);
+  }, [endedKeys]);
   useEffect(() => {
     setGraceExpired(false);
     if (!waitingOn) return;
     const timer = setTimeout(() => setGraceExpired(true), graceMs);
     return () => clearTimeout(timer);
   }, [waitingOn, graceMs]);
-  const fail = useCallback((key: string) => setFailedKeys((current) => new Set(current).add(key)), []);
-  return { failedKeys, graceExpired, fail };
+  const fail = useCallback((key: string, turnEnded: boolean) => {
+    setFailedKeys((current) => new Set(current).add(key));
+    if (turnEnded) setEndedKeys((current) => new Set(current).add(key));
+  }, []);
+  return { failedKeys, endedKeys, graceExpired, fail };
 }
 
 /** Sends the author's waiting messages into the running turn, one at a time and in order. */
@@ -37,7 +52,7 @@ export function useLiveSteeringDelivery(input: {
   consumedIds: ReadonlySet<string>;
   editingCommentId: string | null;
   steer: (entry: IssueQueuedCommentEntry, queue: IssueQueuedCommentQueue) => Promise<void>;
-  fail: (key: string) => void;
+  fail: (key: string, turnEnded: boolean) => void;
 }) {
   const { enabled, queue, failedKeys, consumedIds, editingCommentId, steer, fail } = input;
   const attempts = useRef(new Map<string, number>());
@@ -66,7 +81,7 @@ export function useLiveSteeringDelivery(input: {
       .then(() => { deliveredIds.current.add(entry.comment.id); })
       .catch(async (error: unknown) => {
         if (!steeringErrorIsRetryable(error) || attempt >= LIVE_STEERING_MAX_ATTEMPTS) {
-          if (mounted.current) fail(key);
+          if (mounted.current) fail(key, steeringErrorMeansTurnEnded(error));
           return;
         }
         await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));

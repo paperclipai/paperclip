@@ -830,7 +830,7 @@ describe("Codex ACPX runtime adapter", () => {
     await expect(port.steerActiveTurn!("Update", "turn-1")).rejects.toThrow("supported active turn");
     initializeOverWire(created, { agentCapabilities: { _meta: { paperclipPi: { version: 1, steering: true, queuedFollowUp: true } } } });
     expect(port.steeringCapability!()).toEqual({ steering: true, queuedFollowUp: true });
-    await expect(port.steerActiveTurn!("Update", "wrong")).rejects.toThrow("supported active turn");
+    await expect(port.steerActiveTurn!("Update", "wrong")).rejects.toThrow("already ended");
     await port.steerActiveTurn!("Update", "turn-1");
     await Promise.all([port.queueFollowUp!("One", "turn-1"), port.queueFollowUp!("Two", "turn-1")]);
     expect(runtime.requestExtension.mock.calls.map((call) => call[0])).toEqual([
@@ -845,7 +845,7 @@ describe("Codex ACPX runtime adapter", () => {
     const stale = port.queueFollowUp!("Stale", "turn-1");
     const rejected = expect(stale).rejects.toThrow("expired");
     pending.settle(); await turn.result; await rejected;
-    await expect(port.queueFollowUp!("Late", "turn-1")).rejects.toThrow("supported active turn");
+    await expect(port.queueFollowUp!("Late", "turn-1")).rejects.toThrow("already ended");
     await port.close({ reason: "test finished" });
   });
 
@@ -878,7 +878,10 @@ describe("Codex ACPX runtime adapter", () => {
     expect(runtime.requestExtension).toHaveBeenLastCalledWith(expect.objectContaining({
       params: expect.objectContaining({ prompt: [{ type: "text", text: "Message:\n/clear" }] }) }));
     await expect(port.queueFollowUp!("Later", "turn-1")).rejects.toThrow("supported active turn");
-    for (const outcome of ["promptRequired", "startedNewTurn", "failed"]) {
+    // The turn was over before the message arrived, so it was never taken.
+    runtime.requestExtension.mockResolvedValueOnce({ outcome: "promptRequired" });
+    await expect(port.steerActiveTurn!("Late", "turn-1")).rejects.toMatchObject({ code: "ACPX_TURN_SETTLED" });
+    for (const outcome of ["startedNewTurn", "failed"]) {
       runtime.requestExtension.mockResolvedValueOnce({ outcome });
       await expect(port.steerActiveTurn!("Late", "turn-1")).rejects.toThrow("not acknowledged");
     }

@@ -12995,7 +12995,7 @@ export async function steerNativeSession(input: {
   } catch (error) {
     if (error instanceof NativeSessionSteeringError) throw error;
     const message = error instanceof Error ? error.message : String(error);
-    if (/stale|terminal|active turn/i.test(message)) {
+    if (/stale|terminal|active[ _]turn/i.test(message)) {
       throw new NativeSessionSteeringError(
         "steering_stale_turn",
         "The target turn is no longer active.",

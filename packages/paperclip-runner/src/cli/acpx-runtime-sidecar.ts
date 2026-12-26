@@ -136,7 +136,7 @@ import {
   verifyOpenedAcpxSidecarHost,
 } from "./acpx-sidecar-lifecycle.js";
 
-import { AcpxTurnControlLedger, parseAcpxTurnControl } from "../drivers/acpx/turn-controls.js";
+import { AcpxTurnControlLedger, AcpxTurnSettledError, parseAcpxTurnControl } from "../drivers/acpx/turn-controls.js";
 import { createAcpxTurnDispatchJournal } from "../drivers/acpx/turn-dispatch-journal.js";
 
 const turnControls = new AcpxTurnControlLedger();
@@ -571,7 +571,7 @@ async function dispatch(
   if (request.command === "turn.steer") {
     const control = parseAcpxTurnControl(request.params);
     const activeHost = requireHost();
-    if (!runId || control.turnId !== turnId) throw new Error("cannot control a stale ACPX turn");
+    if (!runId || control.turnId !== turnId) throw new AcpxTurnSettledError();
     const capability = activeHost.steeringCapability();
     if (!(control.mode === "steer" ? capability?.steering : capability?.queuedFollowUp)) {
       throw new Error("ACP provider did not negotiate this turn control");

@@ -29,7 +29,7 @@ const next = (queue: IssueQueuedCommentQueue, overrides: Partial<Parameters<type
   nextLiveSteeringEntry({ queue, failedKeys: none, consumedIds: none, editingCommentId: null, ...overrides })?.comment.id ?? null;
 const placed = (overrides: Partial<Parameters<typeof liveSteeringPlacements>[0]>) => [...liveSteeringPlacements({
   comments: [], queue: null, locallyQueuedRunIds: new Map(), liveRunIds: new Set([RUN]), expectsSteering: () => true,
-  failedKeys: none, editingCommentId: null, graceExpired: false, ...overrides,
+  failedKeys: none, endedKeys: none, editingCommentId: null, graceExpired: false, ...overrides,
 }).keys()];
 
 describe("live steering", () => {
@@ -50,6 +50,16 @@ describe("live steering", () => {
     ["Look ![shot](/api/attachments/abc/content)", false], ["Look ![shot](/api/assets/abc/content)", false],
   ])("decides whether %j can join the running turn", (body, expected) => {
     expect(messageCanJoinLiveTurn(body)).toBe(expected);
+  });
+
+  it("keeps a message that missed the end of the turn, and those after it, out of the queue", () => {
+    const first = comment("a", 1);
+    const queue = queueOf([first, comment("b", 2)]);
+    const keys = new Set([liveSteeringKey(first)]);
+    expect(placed({ queue, failedKeys: keys })).toEqual([]);
+    expect(placed({ queue, failedKeys: keys, endedKeys: keys })).toEqual(["a", "b"]);
+    expect(placed({ queue, failedKeys: keys, endedKeys: keys, liveRunIds: none })).toEqual(["a", "b"]);
+    expect(next(queue, { failedKeys: keys })).toBeNull();
   });
 
   it("delivers in the order sent, and never past a message that has to wait", () => {
