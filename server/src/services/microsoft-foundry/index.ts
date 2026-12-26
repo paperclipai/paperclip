@@ -37,6 +37,7 @@ export {
 
 export {
   authorizeCompanyMicrosoftFoundryConnection,
+  isLoopbackFoundryEndpointAllowedForTest,
   listCompanyMicrosoftFoundryConnections,
   resolveCompanyMicrosoftFoundryConnection,
   type AuthorizeMicrosoftFoundryConnectionInput,

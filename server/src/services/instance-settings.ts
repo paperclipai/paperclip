@@ -54,7 +54,6 @@ import {
 import { eq } from "drizzle-orm";
 import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-config.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
-import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
 import { resolveVisibleExperimentalSettings } from "./settings-visibility.js";
 import { forbidden } from "../errors.js";
 import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./instance-settings-cache.js";
@@ -272,14 +271,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableGrokBot: parsed.data.enableGrokBot ?? false,
       enableChatConnectors: parsed.data.enableChatConnectors ?? false,
       enableMicrosoftTeamsBot: parsed.data.enableMicrosoftTeamsBot ?? false,
-      // GitHub review bots graduated from Experimental; ignore historical off values.
-      enableGitHubReviewBots: true,
-      // Memory connectors graduated from Experimental; ignore historical off values.
-      enableMemoryConnectors: true,
       enablePaperclipNotebook: parsed.data.enablePaperclipNotebook ?? false,
       enableGoogleWorkspaceConnector: parsed.data.enableGoogleWorkspaceConnector ?? false,
-      // The Dreamdata connector graduated from Experimental; ignore historical off values.
-      enableDreamdataConnector: true,
       enableGoogleWorkspaceSelfManagedConnector: parsed.data.enableGoogleWorkspaceSelfManagedConnector ?? true,
       enableAgentChat: true,
       enableCombinedInboxTasks: parsed.data.enableCombinedInboxTasks ?? false,
@@ -291,16 +284,13 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableExperimentalFileViewer: parsed.data.enableExperimentalFileViewer ?? false,
       // External Objects graduated from Experimental; ignore historical off values.
       enableExternalObjects: true,
-      enableSmokeLab: parsed.data.enableSmokeLab ?? false,
       enableBuiltInAgents: parsed.data.enableBuiltInAgents ?? false,
       enableBetaSkills: parsed.data.enableBetaSkills ?? false,
-      // Summaries and Status Cards have been removed; ignore historical on values.
-      enableSummaries: false,
+      // Status Cards have been removed; ignore historical on values.
       enableStatusCards: false,
       enableResponsibilities: parsed.data.enableResponsibilities ?? false,
       enableRecords: parsed.data.enableRecords ?? false,
-      // Decisions sidebar link was retired; ignore historical on values.
-      enableDecisions: false,
+      enableInstallableRoutines: parsed.data.enableInstallableRoutines ?? false,
       // Fast responses graduated from Experimental; ignore historical off values.
       enableFastResponses: true,
       enableDecisionPrioritization: parsed.data.enableDecisionPrioritization ?? false,
@@ -321,6 +311,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       // Interactive decision views graduated from Experimental; ignore historical off values.
       enableInteractiveDecisionViews: true,
       enableCodeMode: parsed.data.enableCodeMode ?? false,
+      enableTeams: parsed.data.enableTeams ?? false,
       worktreeRunExecutionActivatedAt: parsed.data.worktreeRunExecutionActivatedAt ?? null,
       worktreeRunExecutionActivationInstanceId:
         parsed.data.worktreeRunExecutionActivationInstanceId ?? null,
@@ -348,11 +339,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableGrokBot: false,
     enableChatConnectors: false,
     enableMicrosoftTeamsBot: false,
-    enableGitHubReviewBots: true,
-    enableMemoryConnectors: true,
     enablePaperclipNotebook: false,
     enableGoogleWorkspaceConnector: false,
-    enableDreamdataConnector: true,
     enableGoogleWorkspaceSelfManagedConnector: true,
     enableAwsConnector: true,
     enableAzureFoundry: false,
@@ -365,14 +353,12 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableIssuePlanDecompositions: false,
     enableExperimentalFileViewer: false,
     enableExternalObjects: true,
-    enableSmokeLab: false,
     enableBuiltInAgents: false,
     enableBetaSkills: false,
-    enableSummaries: false,
     enableStatusCards: false,
     enableResponsibilities: false,
     enableRecords: false,
-    enableDecisions: false,
+    enableInstallableRoutines: false,
     enableFastResponses: true,
     enableDecisionPrioritization: false,
     enableGoalsSidebarLink: false,
@@ -388,6 +374,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableMcpTasks: false,
     enableInteractiveDecisionViews: true,
     enableCodeMode: false,
+    enableTeams: false,
     enableAntigravitySwarm: false,
     enableRunnerPreviewIngress: false,
     enableWorktreeRunExecution: false,
@@ -430,14 +417,10 @@ export function applyManagedExperimentalOverlay(
       || key === "enableEnvironments"
       || key === "enableNativeRunner"
       || key === "enableAwsConnector"
-      || key === "enableGitHubReviewBots"
-      || key === "enableDreamdataConnector"
-      || key === "enableMemoryConnectors"
       || key === "enableExternalObjects"
       || key === "enableFastResponses"
       || key === "enableInteractiveDecisionViews"
       || key === "enableStatusCards"
-      || key === "enableSummaries"
       || key === "enableStreamlinedUi"
     ) continue;
     next[key] = value;
@@ -544,18 +527,12 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
   const runtimeEnv = options.runtimeEnv ?? process.env;
   const managedConfig = getManagedInstanceConfig(runtimeEnv);
   const explicitVisible = resolveVisibleExperimentalSettings(runtimeEnv);
-  const stagingFallback = !explicitVisible.configured && isCloudStagingInstance(runtimeEnv);
-  const hasVisibleExperimentalOverrides = explicitVisible.configured
-    ? explicitVisible.keys.size > 0
-    : stagingFallback;
-  const isVisibleExperimentalSetting = explicitVisible.configured
-    ? (key: string) => explicitVisible.keys.has(key)
-    : isCloudStagingExperimentalSetting;
+  const hasVisibleExperimentalOverrides = explicitVisible.configured && explicitVisible.keys.size > 0;
   const enforcedManagedConfig = hasVisibleExperimentalOverrides && managedConfig
     ? {
       ...managedConfig,
       features: Object.fromEntries(Object.entries(managedConfig.features)
-        .filter(([key, enabled]) => enabled || !isVisibleExperimentalSetting(key))),
+        .filter(([key, enabled]) => enabled || !explicitVisible.keys.has(key))),
     }
     : managedConfig;
   // Same posture for PAPERCLIP_SETTING_DEFAULTS: parsed once, applied per
@@ -714,14 +691,10 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           || key === "enableEnvironments"
           || key === "enableNativeRunner"
           || key === "enableAwsConnector"
-          || key === "enableGitHubReviewBots"
-          || key === "enableDreamdataConnector"
-          || key === "enableMemoryConnectors"
           || key === "enableExternalObjects"
           || key === "enableFastResponses"
           || key === "enableInteractiveDecisionViews"
           || key === "enableStatusCards"
-          || key === "enableSummaries"
           || key === "enableStreamlinedUi"
         ) continue;
         if (enabled && patch[key as ManagedExperimentalFeatureKey] === false) {

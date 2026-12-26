@@ -43,6 +43,7 @@ import type { ManagedAiRuntimeCleanupOptions } from "./plugin-ai-lease-handover.
 import {
   defaultEntraTokenCache,
   EntraTokenError,
+  isLoopbackFoundryEndpointAllowedForTest,
   FOUNDRY_INFERENCE_TOKEN_SCOPE,
   hashSecretForTokenCache,
   resolvePublicPaperclipBaseUrl,
@@ -74,6 +75,7 @@ function projectAuthConflict(files: string[]) {
 export const AI_AUTH_ENV_KEYS = [
   "COPILOT_GITHUB_TOKEN",
   "PAPERCLIP_AI_PROVIDER_KEY", "PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW", "PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT", "PAPERCLIP_CODEX_PROVIDERS",
+  "PAPERCLIP_AI_PROXY_BASE_URL", "PAPERCLIP_AI_PROXY_TOKEN",
   "PAPERCLIP_OPENROUTER_PROXY_URL", "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
   "GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_GENAI_USE_VERTEXAI",
   "GEMINI_HOME", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_ACCESS_TOKEN", "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET",
@@ -584,9 +586,7 @@ export async function prepareManagedAiRuntime(
       const parsedFoundry = parseMicrosoftFoundryProjectEndpoint(
         effectiveRouting.foundry.projectEndpoint,
         {
-          allowLoopbackHttpForTest:
-            process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "1" ||
-            process.env.PAPERCLIP_ALLOW_LOOPBACK_FOUNDRY_ENDPOINT === "true",
+          allowLoopbackHttpForTest: isLoopbackFoundryEndpointAllowedForTest(),
         },
       );
       if (!parsedFoundry) {

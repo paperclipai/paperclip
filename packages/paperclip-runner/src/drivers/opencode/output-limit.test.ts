@@ -11,7 +11,7 @@ const ANSWER = "Here is the actual final answer.";
 // A provider message that OpenCode finished with `length` was cut off at the
 // model output limit. Its text is incomplete and must never become the final
 // answer; the turn gets the same single correction as an empty response.
-it.each(["limit-then-answer", "limit-twice", "normal"] as const)("does not settle a truncated OpenCode response: %s", async mode => {
+it.each(["debate-then-answer", "limit-then-answer", "limit-twice", "normal"] as const)("does not settle an incomplete OpenCode response: %s", async mode => {
   const root = await mkdtemp(join(tmpdir(), "opencode-output-limit-"));
   const command = join(root, "fake-opencode.mjs");
   await copyFile(resolve("test/fixtures/fake-opencode-server.mjs"), command);
@@ -35,8 +35,12 @@ it.each(["limit-then-answer", "limit-twice", "normal"] as const)("does not settl
         const limited = mode === "limit-twice" || mode === "limit-then-answer" && number === 1;
         queueMicrotask(() => {
           emit({ type: "message.updated", properties: { info: { id: messageID, sessionID, role: "assistant" } } });
+          if (mode === "debate-then-answer" && number === 1) {
+            emit({ type: "message.part.updated", properties: { sessionID, part: { id: "planning", messageID,
+              type: "text", text: "I will write the result now.", time: { start: 0, end: 1 } } } });
+          }
           emit({ type: "message.part.updated", properties: { sessionID, part: { id: `part-${number}`, messageID,
-            type: "text", text: limited ? RUNAWAY : ANSWER, time: { start: 1, end: 2 } } } });
+            type: "text", text: limited ? RUNAWAY : mode === "debate-then-answer" && number === 1 ? "I keep narrating tool calls. Emit the tool call now." : ANSWER, time: { start: 1, end: 2 } } } });
           emit({ type: "message.updated", properties: { info: { id: messageID, sessionID, role: "assistant",
             finish: limited ? "length" : "stop", time: { completed: Date.now() }, tokens: { output: limited ? 32_000 : 12 } } } });
           emit({ type: "session.idle", properties: { sessionID } });
@@ -65,6 +69,12 @@ it.each(["limit-then-answer", "limit-twice", "normal"] as const)("does not settl
     const events = await completed;
     const final = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage" && event.payload.channel === "final");
     const diagnostics = events.filter(event => event.eventType === "harness.diagnostic" && event.payload.code === "opencode_output_limit_reached");
+    if (mode === "debate-then-answer") {
+      expect(prompts).toHaveLength(2);
+      expect(JSON.stringify(prompts[1]!.parts)).toContain("explain the blocker");
+      expect(final.map(event => event.payload.text)).toEqual([ANSWER]);
+      return;
+    }
     if (mode === "normal") {
       expect(events.at(-1)?.eventType).toBe("turn.completed");
       expect(final.map(event => event.payload.text)).toEqual([ANSWER]);

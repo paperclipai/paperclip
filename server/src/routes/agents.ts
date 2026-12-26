@@ -7,7 +7,7 @@ import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
 import { providerNeedsAssetInspection, validateAgentSkillLimits } from "../services/agent-skill-limits.js";
 import { composeConnectionInstructions } from "../services/connection-instructions.js";
-import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
+import { assertProviderApiPlacementPolicy, isProviderApiSetupDraft, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
 import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
 import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-runtime-response-delivery.js";
@@ -19,9 +19,10 @@ import { prepareRuntimeSettingsPatch } from "../services/agent-runtime-settings.
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionManagementService, continuingConnectionManagement } from "../services/connection-management.js";
 import { connectionManagementGuard, connectionRequestContext, connectionRequestUserId, aiLoginUserAction } from "./connection-management-authz.js";
+import { isStandardTrustRequest } from "./agent-person-authz.js";
 import { cancellationRequestId } from "../services/native-runtime/native-cancellation-request.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE } from "../services/native-runtime/completed-turn-cleanup.js";
-import { agentHarnessType, isEnvironmentDriverSupportedForAdapter, normalizeClaudeRunnerOptions, type AgentConfigurationWarning, type AgentRunnerChoice } from "@paperclipai/shared";
+import { agentHarnessType, isEnvironmentDriverSupportedForAdapter, isProviderApiPlacementAgent, normalizeClaudeRunnerOptions, type AgentConfigurationWarning, type AgentRunnerChoice } from "@paperclipai/shared";
 import { assertRunnerTaskEnvironmentSupportsHarness, resolveNewAgentRunnerForCompany } from "../services/agent-runner-selection.js";
 import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, pluginEnvironmentRunnerTaskDriver, pluginRunnerAiConnectionRequiredMessage, pluginRunnerAiConnectionRequiredTestResult } from "../services/plugin-runner-ai-connection.js";
 import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
@@ -327,7 +328,7 @@ import {
 } from "../services/default-agent-instructions.js";
 import { buildOnboardingFirstAgentInstructionsBundle } from "../services/onboarding-first-task-assets.js";
 import { emitSkillAgentSynced } from "../services/skill-telemetry.js";
-import { getTelemetryClient, trackCloudPostHogEvent } from "../telemetry.js";
+import { emitServerTelemetryPluginEvent, getTelemetryClient } from "../telemetry.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { resolveCoreTrustPreset } from "../services/trust-preset-resolver.js";
@@ -4759,9 +4760,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
       ? rows.filter((issue) => new Date(issue.createdAt) >= new Date(worktreeActivation.cutoff))
       : [];
     const issueIds = eligibleRows.map((issue) => issue.id);
-    const [dependencyReadiness, recoveryActionByIssue] = await Promise.all([
+    const [dependencyReadiness, recoveryActionByIssue, standardTrust] = await Promise.all([
       issuesSvc.listDependencyReadiness(req.actor.companyId, issueIds),
       recoveryActionsSvc.listActiveForIssues(req.actor.companyId, issueIds),
+      isStandardTrustRequest(db, req, req.actor.companyId),
     ]);
 
     res.json(
@@ -4772,7 +4774,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         status: issue.status,
         priority: issue.priority,
         projectId: issue.projectId,
-        goalId: issue.goalId,
+        goalId: standardTrust ? issue.goalId : null,
         parentId: issue.parentId,
         updatedAt: issue.updatedAt,
         activeRun: issue.activeRun,
@@ -4799,18 +4801,25 @@ function inlineAgentFileMimeType(filename: string): string | null {
       status: query.status,
       limit: ISSUE_LIST_DEFAULT_LIMIT,
     });
-    const decisions = await access.decideReads(req.actor, rows.map((issue) => ({
-      type: "issue" as const,
-      companyId: issue.companyId,
-      issueId: issue.id,
-      projectId: issue.projectId,
-      parentIssueId: issue.parentId,
-      assigneeAgentId: issue.assigneeAgentId,
-      assigneeUserId: issue.assigneeUserId,
-      status: issue.status,
-    })));
+    const [decisions, standardTrust] = await Promise.all([
+      access.decideReads(req.actor, rows.map((issue) => ({
+        type: "issue" as const,
+        companyId: issue.companyId,
+        issueId: issue.id,
+        projectId: issue.projectId,
+        parentIssueId: issue.parentId,
+        assigneeAgentId: issue.assigneeAgentId,
+        assigneeUserId: issue.assigneeUserId,
+        status: issue.status,
+      }))),
+      isStandardTrustRequest(db, req, req.actor.companyId),
+    ]);
 
-    res.json(rows.filter((_, index) => decisions[index]?.allowed));
+    res.json(
+      rows
+        .filter((_, index) => decisions[index]?.allowed)
+        .map((issue) => (standardTrust ? issue : { ...issue, goalId: null })),
+    );
   });
 
   router.get("/agents/:id/identity", async (req, res) => {
@@ -5484,7 +5493,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }
       if ((agent.runtimeConfig as Record<string, unknown> | null)?.cloudTrialInference === true) {
         const rawModel = (agent.adapterConfig as Record<string, unknown> | null)?.model;
-        trackCloudPostHogEvent(
+        void emitServerTelemetryPluginEvent(
           "cloud_trial.started",
           {
             source: "onboarding_wizard",
@@ -6572,6 +6581,16 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }, existing, requestedAdapterType, existing.adapterType);
     }
     const nextAiConfig = (patchData.adapterConfig ?? existing.adapterConfig) as Record<string, unknown>;
+    if (
+      isProviderApiPlacementAgent({
+        adapterType: requestedAdapterType,
+        adapterConfig: nextAiConfig,
+      }) &&
+      (hasOwn(patchData, "defaultEnvironmentId") ||
+        existing.defaultEnvironmentId !== null)
+    ) {
+      patchData.defaultEnvironmentId = null;
+    }
     if (touchesAdapterConfiguration || hasOwn(patchData, "defaultEnvironmentId")) {
       await assertAntigravityCandidateCoversEnvironment(existing.companyId, requestedAdapterType, nextAiConfig,
         hasOwn(patchData, "defaultEnvironmentId") ? patchData.defaultEnvironmentId as string | null : existing.defaultEnvironmentId);

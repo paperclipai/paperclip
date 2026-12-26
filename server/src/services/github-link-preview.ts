@@ -1,11 +1,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { Db } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import { externalObjects, type Db } from "@paperclipai/db";
 import type { LinkPreviewState } from "@paperclipai/shared";
 import {
   createGitHubExternalObjectProvider,
+  getSharedGitHubMergeQueueCache,
   getSharedGitHubRateLimitBackoff,
+  matchesCompanySecretGitHubCache,
   type GitHubExternalObjectProviderOptions,
-  type PullRequestMergeQueueCacheEntry,
 } from "./github-external-object-provider.js";
 import {
   resolveGitHubApiCredential,
@@ -15,7 +17,8 @@ import {
 import { secretService } from "./secrets.js";
 import type { LinkPreviewProvider, LinkPreviewScope } from "./link-previews.js";
 
-const TERMINAL_PULL_REQUEST_MAX_AGE_MS = 30 * 60_000;
+const MERGED_PULL_REQUEST_MAX_AGE_MS = 24 * 60 * 60_000;
+const CLOSED_PULL_REQUEST_MAX_AGE_MS = 2 * 60 * 60_000;
 const ACTIVE_PULL_REQUEST_MAX_AGE_MS = 5 * 60_000;
 const FALLBACK_PULL_REQUEST_MAX_AGE_MS = 60_000;
 const FALLBACK_CREDENTIAL_CACHE_TTL_MS = 30_000;
@@ -108,6 +111,7 @@ async function resolveLinkPreviewGitHubCredentialUncached(
     const managed = await resolveManagedGitHubCredential(db, secretService(db), scope.companyId, {
       responsibleUserId: scope.userId,
       allowStandingDelegation: false,
+      viewerPersonalLookup: true,
     });
     if (managed.configured) {
       if (!managed.credential) throw new Error("GitHub connection unavailable");
@@ -147,18 +151,36 @@ export async function resolveLinkPreviewGitHubCredential(db: Db, scope: LinkPrev
 }
 
 function maxAgeForPullRequestState(state: LinkPreviewState): number {
-  if (state === "merged" || state === "closed") return TERMINAL_PULL_REQUEST_MAX_AGE_MS;
+  if (state === "merged") return MERGED_PULL_REQUEST_MAX_AGE_MS;
+  if (state === "closed") return CLOSED_PULL_REQUEST_MAX_AGE_MS;
   if (state === "open" || state === "draft" || state === "queued" || state === "conflicts") {
     return ACTIVE_PULL_REQUEST_MAX_AGE_MS;
   }
   return FALLBACK_PULL_REQUEST_MAX_AGE_MS;
 }
 
+function previewStateFromData(data: Record<string, unknown>): LinkPreviewState {
+  return data.merged === true ? "merged"
+    : data.state === "closed" ? "closed"
+    : data.state !== "open" ? "unknown"
+    : data.draft === true ? "draft"
+    : data.inMergeQueue === true ? "queued"
+    : data.mergeable === false ? "conflicts" : "open";
+}
+
+function canReadExternalObjects(db: Db): boolean {
+  return db !== null && typeof db === "object" && typeof (db as { select?: unknown }).select === "function";
+}
+
 export function createGitHubLinkPreviewProvider(db: Db, options?: GitHubExternalObjectProviderOptions): LinkPreviewProvider {
-  const mergeQueueCache = options?.mergeQueueCache ?? new Map<string, PullRequestMergeQueueCacheEntry>();
+  const mergeQueueCache = options?.mergeQueueCache ?? getSharedGitHubMergeQueueCache(db);
   const rateLimitBackoff = options?.rateLimitBackoff ?? getSharedGitHubRateLimitBackoff(db);
   const cacheHost: object = db !== null && typeof db === "object" ? db : {};
-  const scopeStorage = new AsyncLocalStorage<LinkPreviewScope>();
+  type ActiveLookupContext = LinkPreviewScope & {
+    hasResolvedCredential?: boolean;
+    resolvedCredential?: GitHubApiCredential | null;
+  };
+  const scopeStorage = new AsyncLocalStorage<ActiveLookupContext>();
   const createPullRequestResolver = () =>
     createGitHubExternalObjectProvider(db, {
       ...options,
@@ -166,6 +188,7 @@ export function createGitHubLinkPreviewProvider(db: Db, options?: GitHubExternal
       rateLimitBackoff,
       credentialProvider: options?.credentialProvider ?? ((companyId) => {
         const activeScope = scopeStorage.getStore() ?? { companyId, userId: null };
+        if (activeScope.hasResolvedCredential) return activeScope.resolvedCredential ?? null;
         return resolveCoalescedCredential(cacheHost, db, activeScope);
       }),
     }).resolvers.find((candidate) => candidate.objectType === "pull_request")!;
@@ -189,13 +212,72 @@ export function createGitHubLinkPreviewProvider(db: Db, options?: GitHubExternal
     key: "github",
     async resolve(target, scope, signal) {
       const [, owner, repo, , number] = new URL(target.canonicalUrl).pathname.split("/");
+      const externalId = `${owner}/${repo}#pull/${number}`;
+      let activeContext: ActiveLookupContext = scope;
+      if (!options?.credentialProvider && !options?.tokenProvider && canReadExternalObjects(db)) {
+        let viewerCredential: GitHubApiCredential | null;
+        try {
+          viewerCredential = await resolveCoalescedCredential(cacheHost, db, scope);
+        } catch {
+          return { preview: null, maxAgeMs: FALLBACK_PULL_REQUEST_MAX_AGE_MS };
+        }
+        activeContext = { ...scope, hasResolvedCredential: true, resolvedCredential: viewerCredential };
+        if (viewerCredential?.source === "company_secret") {
+          try {
+            const [cached] = await db
+              .select()
+              .from(externalObjects)
+              .where(and(
+                eq(externalObjects.companyId, scope.companyId),
+                eq(externalObjects.providerKey, "github"),
+                eq(externalObjects.objectType, "pull_request"),
+                eq(externalObjects.externalId, externalId.toLowerCase()),
+              ))
+              .limit(1);
+            const now = new Date();
+            const cachedData = cached?.data && typeof cached.data === "object" && !Array.isArray(cached.data)
+              ? cached.data as Record<string, unknown>
+              : null;
+            if (cached && matchesCompanySecretGitHubCache(cachedData, viewerCredential)) {
+              const isFreshMerged = Boolean(
+                (cached.statusKey === "merged" || cachedData?.merged === true) &&
+                cached.liveness === "fresh" &&
+                cached.lastResolvedAt &&
+                now.getTime() - cached.lastResolvedAt.getTime() < MERGED_PULL_REQUEST_MAX_AGE_MS,
+              );
+              const isFreshClosed = Boolean(
+                cached.statusKey === "closed" &&
+                cached.liveness === "fresh" &&
+                cached.lastResolvedAt &&
+                now.getTime() - cached.lastResolvedAt.getTime() < CLOSED_PULL_REQUEST_MAX_AGE_MS,
+              );
+              const isFresh = Boolean(cached.liveness === "fresh" && cached.nextRefreshAt && cached.nextRefreshAt > now);
+              if ((isFreshMerged || isFreshClosed || isFresh) && cachedData && typeof cachedData.title === "string" && cachedData.title.trim()) {
+                const state = previewStateFromData(cachedData);
+                return {
+                  preview: {
+                    target,
+                    title: cachedData.title,
+                    state,
+                    author: typeof cachedData.authorLogin === "string" ? cachedData.authorLogin : null,
+                    updatedAt: cached.remoteVersion ?? null,
+                  },
+                  maxAgeMs: maxAgeForPullRequestState(state),
+                };
+              }
+            }
+          } catch {
+            // Fall through to live GitHub resolution.
+          }
+        }
+      }
       const pullRequestResolver = getBoundedPullRequestResolver();
-      const result = await scopeStorage.run(scope, () =>
+      const result = await scopeStorage.run(activeContext, () =>
         pullRequestResolver.resolve({
           companyId: scope.companyId,
           signal,
           object: {
-            externalId: `${owner}/${repo}#pull/${number}`,
+            externalId,
             sanitizedCanonicalUrl: target.canonicalUrl,
           },
         }),
@@ -206,17 +288,15 @@ export function createGitHubLinkPreviewProvider(db: Db, options?: GitHubExternal
           maxAgeMs: Math.max(FALLBACK_PULL_REQUEST_MAX_AGE_MS, (result.retryAfterSeconds ?? 60) * 1_000),
         };
       }
+      if ("notModified" in result && result.notModified) {
+        return { preview: null, maxAgeMs: FALLBACK_PULL_REQUEST_MAX_AGE_MS };
+      }
       const snapshot = result.snapshot;
       const data = snapshot.data;
       if (!data || typeof data.title !== "string" || !data.title.trim()) {
         return { preview: null, maxAgeMs: FALLBACK_PULL_REQUEST_MAX_AGE_MS };
       }
-      const state: LinkPreviewState = data.merged === true ? "merged"
-        : data.state === "closed" ? "closed"
-        : data.state !== "open" ? "unknown"
-        : data.draft === true ? "draft"
-        : data.inMergeQueue === true ? "queued"
-        : data.mergeable === false ? "conflicts" : "open";
+      const state = previewStateFromData(data);
       return {
         preview: {
           target,

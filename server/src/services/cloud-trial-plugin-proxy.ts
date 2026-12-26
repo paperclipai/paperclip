@@ -4,27 +4,33 @@ import {
   resolveCloudTrialModel,
 } from "@paperclipai/shared";
 import {
+  isOpenRouterUrl,
+  OPENROUTER_ATTRIBUTION_HEADERS,
+} from "@paperclipai/shared/openrouter-attribution";
+import {
   JsonRpcCallError,
   PLUGIN_RPC_ERROR_CODES,
   type TrialInferenceResolveCredentialsParams,
   type TrialInferenceStatusResult,
+  type TrialMigrationModelOption,
 } from "@paperclipai/plugin-sdk";
 import { unprocessable } from "../errors.js";
 import {
   CloudTrialExhaustedError,
   CloudTrialWorkRequiresModelError,
   stripOpenRouterPrefix,
-  type CloudTrialKeyStore,
-} from "./cloud-trial-key-store.js";
+  type CloudTrialState,
+} from "./cloud-trial-types.js";
 import {
   isCompanyOnTrialOnlyInference,
   resolveHeldTrialIssues,
 } from "./cloud-trial-status.js";
 import { publishLiveEvent } from "./live-events.js";
-import type {
-  TrialInferenceMethodName,
-  TrialInferenceRpcCallOptions,
-  ValidatedTrialInferenceCredentials,
+import {
+  guardedTrialInferenceFetch,
+  type TrialInferenceMethodName,
+  type TrialInferenceRpcCallOptions,
+  type ValidatedTrialInferenceCredentials,
 } from "./trial-inference-plugin.js";
 import type {
   PreparedCloudTrialFastResponse,
@@ -85,7 +91,6 @@ export interface PluginProxyTokenContext {
 }
 
 export type ResolvedPluginProxyUpstream =
-  | { kind: "legacy" }
   | { kind: "disabled" }
   | { kind: "work_requires_model" }
   | { kind: "exhausted" }
@@ -101,8 +106,23 @@ export function looksLikeTrialLimitExhausted(status: number, bodyText: string): 
   return false;
 }
 
+function resolveFastResponseTargetUrl(rawUrl: string, effectiveBaseUrl: string): string {
+  const normalizedBase = effectiveBaseUrl.replace(/\/+$/, "");
+  if (rawUrl.startsWith(`${normalizedBase}/`) || rawUrl === normalizedBase) {
+    return rawUrl;
+  }
+  if (isOpenRouterUrl(rawUrl)) {
+    const parsed = new URL(rawUrl);
+    const suffix = parsed.pathname.startsWith("/api/v1")
+      ? parsed.pathname.slice("/api/v1".length)
+      : parsed.pathname;
+    return `${normalizedBase}${suffix}${parsed.search}`;
+  }
+  return rawUrl;
+}
+
 export function createCloudTrialPluginProxyHelper(
-  keyStore: CloudTrialKeyStore,
+  state: CloudTrialState,
   pluginHooks: CloudTrialProxyPluginHooks | undefined,
   callbacks: {
     clearCompanyTokens: (companyId: string) => void;
@@ -110,11 +130,24 @@ export function createCloudTrialPluginProxyHelper(
     registerPluginRunToken: (record: PluginProxyTokenContext) => void;
   },
 ) {
-  const { env, fetchImpl, now } = keyStore;
+  const { env, fetchImpl, now } = state;
   const pluginExhaustedCompanies = new Set<string>();
   const pluginExhaustionEpochs = new Map<string, number>();
   const pluginRequiresModelForWorkCompanies = new Set<string>();
   const pluginFastResponseModels = new Map<string, string>();
+  const pluginUpstreamBaseUrls = new Map<string, string>();
+  const pluginStatusHydrated = new Set<string>();
+  const pluginDefaultModels = new Map<string, string>();
+  const pluginMigrationTargetModels = new Map<string, TrialMigrationModelOption[]>();
+
+  function clearCompanyPluginCaches(companyId: string): void {
+    pluginFastResponseModels.delete(companyId);
+    pluginRequiresModelForWorkCompanies.delete(companyId);
+    pluginUpstreamBaseUrls.delete(companyId);
+    pluginStatusHydrated.delete(companyId);
+    pluginDefaultModels.delete(companyId);
+    pluginMigrationTargetModels.delete(companyId);
+  }
 
   function getPluginExhaustionEpoch(companyId: string): number {
     return pluginExhaustionEpochs.get(companyId) ?? 0;
@@ -123,6 +156,7 @@ export function createCloudTrialPluginProxyHelper(
   function recordCompanyPluginExhaustion(companyId: string): void {
     pluginExhaustionEpochs.set(companyId, getPluginExhaustionEpoch(companyId) + 1);
     pluginExhaustedCompanies.add(companyId);
+    state.recordExhaustedAt(companyId);
     pluginFastResponseModels.delete(companyId);
     callbacks.clearCompanyTokens(companyId);
   }
@@ -163,17 +197,36 @@ export function createCloudTrialPluginProxyHelper(
     const staleAgainstExhaustion =
       observedEpoch !== undefined && observedEpoch !== currentEpoch;
     if (!staleAgainstExhaustion) {
+      pluginStatusHydrated.add(companyId);
       recordFastResponseModelFromStatus(companyId, status);
+      if (status.upstreamBaseUrl) {
+        pluginUpstreamBaseUrls.set(companyId, status.upstreamBaseUrl);
+      } else {
+        pluginUpstreamBaseUrls.delete(companyId);
+      }
+      const statusDefaultModel = status.defaultModel?.trim() || status.model?.trim();
+      if (statusDefaultModel) {
+        pluginDefaultModels.set(companyId, statusDefaultModel);
+      } else {
+        pluginDefaultModels.delete(companyId);
+      }
+      if (status.migrationTargetModels && status.migrationTargetModels.length > 0) {
+        pluginMigrationTargetModels.set(companyId, [...status.migrationTargetModels]);
+      } else {
+        pluginMigrationTargetModels.delete(companyId);
+      }
     }
     if (status.enabled && !status.exhausted) {
       if (!staleAgainstExhaustion) {
         pluginExhaustedCompanies.delete(companyId);
+        state.clearExhaustedAt(companyId);
       }
     } else if (status.exhausted) {
       if (!pluginExhaustedCompanies.has(companyId)) {
         pluginExhaustionEpochs.set(companyId, currentEpoch + 1);
       }
       pluginExhaustedCompanies.add(companyId);
+      state.recordExhaustedAt(companyId);
     }
     if (status.requiresModelForWork === true) {
       pluginRequiresModelForWorkCompanies.add(companyId);
@@ -207,7 +260,7 @@ export function createCloudTrialPluginProxyHelper(
         pluginKey: params.pluginKey,
       }).catch(() => false);
     }
-    const heldIssues = keyStore.getHeldIssues(params.companyId);
+    const heldIssues = state.getHeldIssues(params.companyId);
     publishLiveEvent({
       companyId: params.companyId,
       type: "cloud_trial.status.updated",
@@ -240,9 +293,9 @@ export function createCloudTrialPluginProxyHelper(
     if (!active) return null;
 
     const heldIssues =
-      keyStore.getGateReason(input.companyId) === "work_requires_model"
-        ? keyStore.getHeldIssues(input.companyId)
-        : await resolveHeldTrialIssues(db, input.companyId, keyStore, true);
+      state.getHeldIssues(input.companyId).length > 0
+        ? state.getHeldIssues(input.companyId)
+        : await resolveHeldTrialIssues(db, input.companyId, state, true);
     if (heldIssues.length > 0) {
       throw new CloudTrialWorkRequiresModelError(undefined, {
         companyId: input.companyId,
@@ -284,12 +337,17 @@ export function createCloudTrialPluginProxyHelper(
       });
     }
 
-    const creds = await pluginHooks.resolvePluginCredentials(db, {
-      companyId: input.companyId,
-      agentId: input.agentId,
-      runId: input.runId,
-      purpose: "runtime",
-    });
+    const cachedUpstreamBaseUrl = pluginUpstreamBaseUrls.get(input.companyId);
+    const creds = await pluginHooks.resolvePluginCredentials(
+      db,
+      {
+        companyId: input.companyId,
+        agentId: input.agentId,
+        runId: input.runId,
+        purpose: "runtime",
+      },
+      cachedUpstreamBaseUrl ? { fallbackBaseUrl: cachedUpstreamBaseUrl } : undefined,
+    );
     if (!creds) {
       throw new CloudTrialExhaustedError(undefined, {
         companyId: input.companyId,
@@ -299,6 +357,11 @@ export function createCloudTrialPluginProxyHelper(
     }
 
     const defaultModel = resolveCloudTrialModel(creds.model);
+    if (!defaultModel) {
+      throw unprocessable("Trial inference plugin did not supply a valid default model.", {
+        code: "cloud_trial_model_unavailable",
+      });
+    }
     const allowedModel = stripOpenRouterPrefix(creds.model);
     if (input.model?.trim() && stripOpenRouterPrefix(input.model) !== allowedModel) {
       throw unprocessable(
@@ -315,7 +378,6 @@ export function createCloudTrialPluginProxyHelper(
     const proxyUrl = `${serverOrigin}/api/internal/cloud-inference/v1`;
     const token = callbacks.signProxyToken(input.companyId, input.agentId, allowedModel);
     if (!input.probeOnly) {
-      keyStore.recordRunPrepared();
       callbacks.registerPluginRunToken({
         token,
         companyId: input.companyId,
@@ -330,13 +392,19 @@ export function createCloudTrialPluginProxyHelper(
             pluginKey,
             "resolveTrialInferenceCredentials",
           ),
-        refreshPluginCredentials: (requestDb?: Db) =>
-          pluginHooks.resolvePluginCredentials(requestDb ?? db, {
-            companyId: input.companyId,
-            agentId: input.agentId,
-            runId: input.runId,
-            purpose: "runtime",
-          }),
+        refreshPluginCredentials: (requestDb?: Db) => {
+          const fallbackBaseUrl = pluginUpstreamBaseUrls.get(input.companyId);
+          return pluginHooks.resolvePluginCredentials(
+            requestDb ?? db,
+            {
+              companyId: input.companyId,
+              agentId: input.agentId,
+              runId: input.runId,
+              purpose: "runtime",
+            },
+            fallbackBaseUrl ? { fallbackBaseUrl } : undefined,
+          );
+        },
         pluginMarkExhausted: async (reason, statusCode, pluginKey) => {
           await pluginHooks.markPluginExhausted(db, {
             companyId: input.companyId,
@@ -353,6 +421,8 @@ export function createCloudTrialPluginProxyHelper(
     return {
       env: {
         OPENROUTER_API_KEY: "",
+        PAPERCLIP_AI_PROXY_BASE_URL: proxyUrl,
+        PAPERCLIP_AI_PROXY_TOKEN: token,
         PAPERCLIP_OPENROUTER_PROXY_URL: proxyUrl,
         PAPERCLIP_OPENROUTER_PROXY_TOKEN: token,
       },
@@ -360,6 +430,33 @@ export function createCloudTrialPluginProxyHelper(
       defaultModel,
       cleanup: async () => {},
     };
+  }
+
+  async function hydratePluginStatusOnUpstreamCacheMiss(
+    db: Db | undefined,
+    companyId: string,
+  ): Promise<
+    | { kind: "ok"; fallbackBaseUrl?: string }
+    | { kind: "disabled" }
+    | { kind: "work_requires_model" }
+    | { kind: "exhausted" }
+  > {
+    const cached = pluginUpstreamBaseUrls.get(companyId);
+    if (cached || pluginStatusHydrated.has(companyId)) {
+      return { kind: "ok", fallbackBaseUrl: cached };
+    }
+    if (!db || !pluginHooks) return { kind: "ok" };
+    const observedEpoch = getPluginExhaustionEpoch(companyId);
+    const pluginStatus = await pluginHooks.getPluginStatus(db, companyId, false);
+    if (pluginStatus) {
+      syncPluginStatusState(companyId, pluginStatus, observedEpoch);
+      if (!pluginStatus.enabled) return { kind: "disabled" };
+      if (pluginStatus.requiresModelForWork === true) return { kind: "work_requires_model" };
+      if (pluginStatus.exhausted || pluginExhaustedCompanies.has(companyId)) {
+        return { kind: "exhausted" };
+      }
+    }
+    return { kind: "ok", fallbackBaseUrl: pluginUpstreamBaseUrls.get(companyId) };
   }
 
   async function resolveProxyUpstreamForRequest(
@@ -391,7 +488,7 @@ export function createCloudTrialPluginProxyHelper(
 
       if (!stillAuthorized) {
         onEvictToken();
-        pluginFastResponseModels.delete(tokenRecord.companyId);
+        clearCompanyPluginCaches(tokenRecord.companyId);
         return { kind: "disabled" };
       }
 
@@ -408,16 +505,26 @@ export function createCloudTrialPluginProxyHelper(
       }
 
       if (tokenRecord.refreshPluginCredentials || (db && pluginHooks)) {
+        const statusHydration = await hydratePluginStatusOnUpstreamCacheMiss(
+          db,
+          tokenRecord.companyId,
+        );
+        if (statusHydration.kind !== "ok") return statusHydration;
         let refreshed: CloudTrialProxyPluginUpstream | null = null;
+        const fallbackBaseUrl = statusHydration.fallbackBaseUrl;
         try {
           refreshed = tokenRecord.refreshPluginCredentials
             ? await tokenRecord.refreshPluginCredentials(db)
-            : await pluginHooks!.resolvePluginCredentials(db!, {
-                companyId: tokenRecord.companyId,
-                agentId: tokenRecord.agentId,
-                runId: tokenRecord.runId,
-                purpose: "runtime",
-              });
+            : await pluginHooks!.resolvePluginCredentials(
+                db!,
+                {
+                  companyId: tokenRecord.companyId,
+                  agentId: tokenRecord.agentId,
+                  runId: tokenRecord.runId,
+                  purpose: "runtime",
+                },
+                fallbackBaseUrl ? { fallbackBaseUrl } : undefined,
+              );
         } catch {
           refreshed = null;
         }
@@ -444,14 +551,24 @@ export function createCloudTrialPluginProxyHelper(
       if (pluginExhaustedCompanies.has(tokenRecord.companyId)) {
         return { kind: "exhausted" };
       }
+      const statusHydration = await hydratePluginStatusOnUpstreamCacheMiss(
+        db,
+        tokenRecord.companyId,
+      );
+      if (statusHydration.kind !== "ok") return statusHydration;
       let resolved: CloudTrialProxyPluginUpstream | null = null;
+      const fallbackBaseUrl = statusHydration.fallbackBaseUrl;
       try {
-        resolved = await pluginHooks.resolvePluginCredentials(db, {
-          companyId: tokenRecord.companyId,
-          agentId: tokenRecord.agentId,
-          runId: tokenRecord.runId,
-          purpose: "runtime",
-        });
+        resolved = await pluginHooks.resolvePluginCredentials(
+          db,
+          {
+            companyId: tokenRecord.companyId,
+            agentId: tokenRecord.agentId,
+            runId: tokenRecord.runId,
+            purpose: "runtime",
+          },
+          fallbackBaseUrl ? { fallbackBaseUrl } : undefined,
+        );
       } catch {
         resolved = null;
       }
@@ -462,7 +579,8 @@ export function createCloudTrialPluginProxyHelper(
       return { kind: "upstream", upstream: resolved };
     }
 
-    return { kind: "legacy" };
+    onEvictToken();
+    return { kind: "disabled" };
   }
 
   async function tryCheckPluginFastResponseEligible(
@@ -484,14 +602,13 @@ export function createCloudTrialPluginProxyHelper(
       "resolveTrialInferenceCredentials",
     );
     if (!active) {
-      pluginFastResponseModels.delete(companyId);
-      pluginRequiresModelForWorkCompanies.delete(companyId);
+      clearCompanyPluginCaches(companyId);
       return null;
     }
 
     const { trialOnly } = await isCompanyOnTrialOnlyInference(db, companyId);
     if (!trialOnly) return false;
-    if (keyStore.getGateReason(companyId) !== null) {
+    if (state.getHeldIssues(companyId).length > 0) {
       return false;
     }
     const deadlineAt = options.timeoutMs !== undefined ? now() + options.timeoutMs : undefined;
@@ -522,7 +639,7 @@ export function createCloudTrialPluginProxyHelper(
       return false;
     }
     if (options.checkHeldIssues) {
-      const heldIssues = await resolveHeldTrialIssues(db, companyId, keyStore, true);
+      const heldIssues = await resolveHeldTrialIssues(db, companyId, state, true);
       if (heldIssues.length > 0) return false;
     }
     return true;
@@ -533,16 +650,15 @@ export function createCloudTrialPluginProxyHelper(
     companyId: string,
     options: { allowRemoteFetch?: boolean; timeoutMs?: number; signal?: AbortSignal } = {},
   ): Promise<string> {
-    if (!pluginHooks) return keyStore.configuredFastResponseModel();
+    if (!pluginHooks) return state.configuredFastResponseModel();
     const active = await pluginHooks.hasActivePlugin(
       db,
       companyId,
       "resolveTrialInferenceCredentials",
     );
     if (!active) {
-      pluginFastResponseModels.delete(companyId);
-      pluginRequiresModelForWorkCompanies.delete(companyId);
-      return keyStore.configuredFastResponseModel();
+      clearCompanyPluginCaches(companyId);
+      return state.configuredFastResponseModel();
     }
     const cached = pluginFastResponseModels.get(companyId);
     if (cached) return cached;
@@ -556,7 +672,7 @@ export function createCloudTrialPluginProxyHelper(
       const fromStatus = pluginFastResponseModels.get(companyId);
       if (fromStatus) return fromStatus;
     }
-    return keyStore.configuredFastResponseModel();
+    return state.configuredFastResponseModel();
   }
 
   async function tryPreparePluginFastResponse(
@@ -576,8 +692,7 @@ export function createCloudTrialPluginProxyHelper(
       "resolveTrialInferenceCredentials",
     );
     if (!active) {
-      pluginFastResponseModels.delete(input.companyId);
-      pluginRequiresModelForWorkCompanies.delete(input.companyId);
+      clearCompanyPluginCaches(input.companyId);
       return null;
     }
 
@@ -589,9 +704,9 @@ export function createCloudTrialPluginProxyHelper(
     }
 
     const heldIssues =
-      keyStore.getGateReason(input.companyId) === "work_requires_model"
-        ? keyStore.getHeldIssues(input.companyId)
-        : await resolveHeldTrialIssues(db, input.companyId, keyStore, true);
+      state.getHeldIssues(input.companyId).length > 0
+        ? state.getHeldIssues(input.companyId)
+        : await resolveHeldTrialIssues(db, input.companyId, state, true);
     if (heldIssues.length > 0) {
       throw new CloudTrialWorkRequiresModelError(undefined, {
         companyId: input.companyId,
@@ -676,6 +791,7 @@ export function createCloudTrialPluginProxyHelper(
 
     assertWithinFastResponseBudget();
 
+    const fastFallbackBaseUrl = pluginUpstreamBaseUrls.get(input.companyId);
     const creds = await pluginHooks.resolvePluginCredentials(
       db,
       {
@@ -684,7 +800,10 @@ export function createCloudTrialPluginProxyHelper(
         runId: `fast-response:${input.requestId}`,
         purpose: "fast_response",
       },
-      remainingRpcOptions(),
+      {
+        ...remainingRpcOptions(),
+        ...(fastFallbackBaseUrl ? { fallbackBaseUrl: fastFallbackBaseUrl } : {}),
+      },
     );
     if (!creds) {
       throw new CloudTrialExhaustedError(undefined, {
@@ -698,7 +817,6 @@ export function createCloudTrialPluginProxyHelper(
     pluginFastResponseModels.set(input.companyId, resolvedModel);
 
     let activeCreds = creds;
-    const defaultOpenRouterBase = "https://openrouter.ai/api/v1";
     const assertNoTrialStops = () => {
       if (pluginRequiresModelForWorkCompanies.has(input.companyId)) {
         throw new CloudTrialWorkRequiresModelError(undefined, {
@@ -732,6 +850,7 @@ export function createCloudTrialPluginProxyHelper(
           throw new Error("Trial inference fast-response credential expired");
         }
         const remaining = deadlineAt !== undefined ? Math.max(0, deadlineAt - now()) : undefined;
+        const refreshFallbackBaseUrl = pluginUpstreamBaseUrls.get(input.companyId);
         let refreshed: CloudTrialProxyPluginUpstream | null = null;
         try {
           refreshed = await pluginHooks.resolvePluginCredentials(
@@ -745,6 +864,7 @@ export function createCloudTrialPluginProxyHelper(
             {
               ...(remaining !== undefined ? { timeoutMs: remaining } : {}),
               ...(combinedSignal ? { signal: combinedSignal } : {}),
+              ...(refreshFallbackBaseUrl ? { fallbackBaseUrl: refreshFallbackBaseUrl } : {}),
             },
           );
         } catch {
@@ -768,23 +888,35 @@ export function createCloudTrialPluginProxyHelper(
           : url instanceof URL
             ? url.toString()
             : url.url;
-      const targetUrl = rawUrl.startsWith(defaultOpenRouterBase)
-        ? `${activeCreds.baseUrl}${rawUrl.slice(defaultOpenRouterBase.length)}`
-        : url;
-      let nextInit = init;
-      if (refreshedCredential || activeCreds.headers) {
-        const mergedHeaders = new Headers(init?.headers);
-        if (refreshedCredential) {
-          mergedHeaders.set("authorization", `Bearer ${activeCreds.apiKey}`);
-        }
-        if (activeCreds.headers) {
-          for (const [key, value] of Object.entries(activeCreds.headers)) {
-            if (!mergedHeaders.has(key)) mergedHeaders.set(key, value);
-          }
-        }
-        nextInit = { ...init, headers: mergedHeaders };
+      const effectiveBaseUrl =
+        activeCreds.upstreamBaseUrl
+        ?? activeCreds.baseUrl
+        ?? pluginUpstreamBaseUrls.get(input.companyId);
+      if (!effectiveBaseUrl) {
+        throw new Error("Trial inference plugin did not supply an upstream baseUrl");
       }
-      const response = await fetchImpl(targetUrl, nextInit);
+      const targetUrl = resolveFastResponseTargetUrl(rawUrl, effectiveBaseUrl);
+      const mergedHeaders = new Headers(init?.headers);
+      if (!isOpenRouterUrl(targetUrl)) {
+        for (const name of Object.keys(OPENROUTER_ATTRIBUTION_HEADERS)) {
+          mergedHeaders.delete(name);
+        }
+      }
+      if (refreshedCredential) {
+        mergedHeaders.set("authorization", `Bearer ${activeCreds.apiKey}`);
+      }
+      if (activeCreds.headers) {
+        for (const [key, value] of Object.entries(activeCreds.headers)) {
+          if (!mergedHeaders.has(key)) mergedHeaders.set(key, value);
+        }
+      }
+      const nextInit: RequestInit = { ...init, headers: mergedHeaders };
+      const response = await guardedTrialInferenceFetch(targetUrl, nextInit, {
+        env: env as NodeJS.ProcessEnv,
+        allowLoopback: state.allowLoopback,
+        fetchImpl: state.customFetchImpl ?? (fetchImpl !== fetch ? fetchImpl : undefined),
+        lookup: state.lookup,
+      });
       if (
         !response.ok
         && (response.status === 402 || response.status === 403 || response.status === 429)
@@ -824,15 +956,25 @@ export function createCloudTrialPluginProxyHelper(
     resolveFastResponseModel,
     getCachedFastResponseModel: (companyId?: string) =>
       (companyId ? pluginFastResponseModels.get(companyId) : undefined)
-      ?? keyStore.configuredFastResponseModel(),
+      ?? state.configuredFastResponseModel(),
+    getCachedUpstreamBaseUrl: (companyId: string) =>
+      pluginUpstreamBaseUrls.get(companyId),
+    getCachedDefaultModel: (companyId: string) =>
+      pluginDefaultModels.get(companyId),
+    getCachedMigrationTargetModels: (companyId: string) =>
+      pluginMigrationTargetModels.get(companyId),
     tryPreparePluginFastResponse,
     notifyPluginExhaustedAndBroadcast,
     recordFastResponseModelFromStatus,
     getPluginExhaustionEpoch,
     syncPluginStatusState,
+    isCompanyExhausted: (companyId: string) => pluginExhaustedCompanies.has(companyId),
+    isCompanyRequiresModelForWork: (companyId: string) =>
+      pluginRequiresModelForWorkCompanies.has(companyId),
     clearPluginExhausted: (companyId: string) => {
       pluginExhaustedCompanies.delete(companyId);
       pluginRequiresModelForWorkCompanies.delete(companyId);
+      state.clearExhaustedAt(companyId);
     },
     markCompanyPluginExhausted: (companyId: string) => {
       recordCompanyPluginExhaustion(companyId);
@@ -842,6 +984,10 @@ export function createCloudTrialPluginProxyHelper(
       pluginExhaustionEpochs.clear();
       pluginRequiresModelForWorkCompanies.clear();
       pluginFastResponseModels.clear();
+      pluginUpstreamBaseUrls.clear();
+      pluginStatusHydrated.clear();
+      pluginDefaultModels.clear();
+      pluginMigrationTargetModels.clear();
     },
   };
 }

@@ -32,6 +32,7 @@ import {
 } from "./tool-access/connections/permissions-view.js";
 import { isOAuthEndpointRejection } from "./tool-access/catalog/failures.js";
 import { createCatalogDefaultAccess, toPolicy } from "./tool-access/catalog/default-access.js";
+import { assertAgentFinishDoesNotRelaxPolicies } from "./tool-access/agent-policy-relaxation-guard.js";
 import { createToolCatalogDiscovery } from "./tool-access/catalog/discovery.js";
 import { createConnectionHealth } from "./tool-access/catalog/health.js";
 import { getToolConnectionReviewCounts } from "./tool-access/catalog/review-counts.js";
@@ -4046,6 +4047,22 @@ export function toolAccessService(
       );
       const priorEntries = existingProfile ? await tx.select().from(toolProfileEntries)
         .where(and(eq(toolProfileEntries.companyId, companyId), eq(toolProfileEntries.profileId, existingProfile.id))) : [];
+      if (sourceAgentId) {
+        await assertAgentFinishDoesNotRelaxPolicies(tx, {
+          companyId,
+          connectionId: connection.id,
+          hasExistingProfile: Boolean(existingProfile),
+          preserveExistingAccess: Boolean(input.preserveExistingAccess),
+          priorProfile: existingProfile ?? null,
+          requestedEnabledCatalogEntryIds: entries
+            .map((entry) => entry.catalogEntryId)
+            .filter((entryId): entryId is string => typeof entryId === "string"),
+          requestedAskFirstCatalogEntryIds: askFirstRows
+            .filter(isCatalogEntryOffered)
+            .map((entry) => entry.id),
+          priorEntries,
+        });
+      }
       let profileId: string;
       if (existingProfile) {
         if (input.preserveExistingAccess) {

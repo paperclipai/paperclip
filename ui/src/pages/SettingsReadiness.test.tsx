@@ -483,4 +483,37 @@ describe("Settings pages content readiness", () => {
       expect(readPageContentGates().pendingContentCount).toBe(0);
     });
   });
+
+  it("reserves emergency stop card space while stopStatus is loading to prevent settings layout shift", async () => {
+    let resolveStopStatus!: (value: unknown) => void;
+    state.listMembers.mockResolvedValue([]);
+    state.stopStatus.mockReturnValue(new Promise((resolve) => { resolveStopStatus = resolve; }));
+    state.getGeneral.mockResolvedValue(sampleGeneral);
+    state.getHealth.mockResolvedValue(sampleHealth);
+
+    await renderElement(<CompanySettings />);
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="company-emergency-stop-skeleton"]')).not.toBeNull();
+      expect(container.querySelectorAll('[data-testid="company-emergency-stop-skeleton-row"]')).toHaveLength(5);
+    });
+
+    await act(async () => {
+      resolveStopStatus({
+        emergencyStopped: false,
+        admissionBlocked: false,
+        verifiedStopped: false,
+        stopReason: null,
+        stoppedAt: null,
+        activeRuns: 0,
+        queuedRuns: 0,
+        scheduledRetryRuns: 0,
+        activeBrowserSessions: 0,
+        unconfirmedLeaseCount: 0,
+        unconfirmedLeases: [],
+      });
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="company-emergency-stop-skeleton"]')).toBeNull();
+    });
+  });
 });

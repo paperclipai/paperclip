@@ -1376,6 +1376,7 @@ export type {
   RequestDecisionViewInteraction,
   ConnectionIntentInteraction,
   SuggestRoutineInteraction,
+  RecommendRoutineTemplateInteraction,
   ProposeResponsibilityBarInteraction,
   ProposeAutomationInteraction,
   ProposeDashboardChangesInteraction,
@@ -1511,6 +1512,7 @@ export type {
   UserProfileWindowStats,
   SidebarBadges,
   SidebarOrderPreference,
+  SidebarPinnedNavigationPreference,
   InboxDismissal,
   InboxDismissalKind,
   AccessUserProfile,
@@ -1956,6 +1958,12 @@ export {
   sidebarOrderPreferenceSchema,
   upsertSidebarOrderPreferenceSchema,
   type UpsertSidebarOrderPreference,
+  sidebarPinnedNavigationPreferenceSchema,
+  upsertSidebarPinnedNavigationSchema,
+  type UpsertSidebarPinnedNavigation,
+  isSidebarPinKeyForCompany,
+  SIDEBAR_PIN_KEY_MAX_LENGTH,
+  SIDEBAR_PINS_MAX,
 } from "./validators/sidebar-preferences.js";
 export {
   importRecentTasksSchema,
@@ -2657,8 +2665,6 @@ export {
   createBoardApiKeySchema,
   currentUserProfileSchema,
   authSessionSchema,
-  browserTracingConfigSchema,
-  browserAnalyticsConfigSchema,
   updateCurrentUserProfileSchema,
   updateCompanyMemberSchema,
   updateCompanyMemberWithPermissionsSchema,
@@ -2684,8 +2690,6 @@ export {
   type CreateBoardApiKey,
   type CurrentUserProfile,
   type AuthSession,
-  type BrowserTracingConfig,
-  type BrowserAnalyticsConfig,
   type UpdateCurrentUserProfile,
   type UpdateCompanyMember,
   type UpdateCompanyMemberWithPermissions,
@@ -3127,6 +3131,7 @@ export { isCatalogEntryBlocked, isCatalogEntryOffered, isCatalogEntryRemovedByPr
 export { isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "./retired-composio.js";
 
 export * from "./slack-tools.js";
+export * from "./microsoft-teams-tools.js";
 
 export { MEMORY_CONNECTOR_IDS, isMemoryConnectorId, type MemoryConnectorId } from "./memory-connectors.js";
 export * from "./connection-routing.js";
@@ -3202,7 +3207,7 @@ export {
   type AntigravityThinkingLevel,
 } from "./antigravity-models.js";
 export { ANTIGRAVITY_GENERATED_MODEL_CATALOG } from "./antigravity-models.generated.js";
-export { agentHarnessName, agentHarnessType, agentRuntimeSettingsHarness, agentRunner, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness, paperclipRunnerSupportsPlatform, supportsLinuxLibc, PAPERCLIP_RUNNER_MINIMUM_GLIBC_VERSION, type AgentRunnerChoice, type AgentRunner, type AgentRunnerAvailability } from "./agent-runner.js";
+export { agentHarnessName, agentHarnessType, agentRuntimeSettingsHarness, agentRunner, isProviderApiPlacementAgent, isProviderApiRunnerProvider, paperclipRunnerCreationLifecycle, paperclipRunnerProfileForHarness, paperclipRunnerSupportsPlatform, supportsLinuxLibc, PAPERCLIP_RUNNER_MINIMUM_GLIBC_VERSION, type AgentRunnerChoice, type AgentRunner, type AgentRunnerAvailability, type ProviderApiRunnerProvider } from "./agent-runner.js";
 export { normalizeClaudeRunnerOptions, type AgentConfigurationWarning } from "./runner-configuration-warnings.js";
 export { EXTERNAL_AGENT_TOOL_GUIDANCE, DOT_AGENT_TOOL_GUIDANCE, GROK_BOT_AGENT_TOOL_GUIDANCE } from "./external-agent-guidance.js";
 
@@ -3272,6 +3277,8 @@ export * from "./unified-labels.js";
 export * from "./oauth-code-input.js";
 export * from "./types/records.js";
 export * from "./validators/records.js";
+export * from "./types/routine-templates.js";
+export * from "./validators/routine-templates.js";
 export * from "./records-schema.js";
 export * from "./types/coordination.js";
 export * from "./validators/coordination.js";

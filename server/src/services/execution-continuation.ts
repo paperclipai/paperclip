@@ -11,7 +11,6 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
-import { sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
 import { hasConversationContinuationPolicy } from "./conversation-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
@@ -434,9 +433,7 @@ export async function buildExecutionContinuation(input: {
   if (originCommentIds.some((id) => !rows.some((row) => row.id === id)))
     throw new Error("continuation_source_context_missing");
   const messages = rows.map((row) => {
-    const safe = input.exposeLowTrustRaw
-      ? row
-      : sanitizeQuarantinedCommentForHigherTrust(row);
+    const safe = row;
     return {
       id: row.id,
       authorType:

@@ -599,6 +599,13 @@ describe("persisted read cache", () => {
     expect(persistedQueryScope(["agent-chats", "company-one", "bob"], [], "alice", ["company-one"])).toBeUndefined();
   });
 
+  it("keeps sidebar pins for the same user and one of their companies only", () => {
+    const pins = { pins: ["/apps"], updatedAt: null };
+    expect(persistedQueryScope(queryKeys.sidebarPreferences.pinnedNavigation("company-one", "alice"), pins, "alice", ["company-one"])).toBe("company-one");
+    expect(persistedQueryScope(queryKeys.sidebarPreferences.pinnedNavigation("company-one", "bob"), pins, "alice", ["company-one"])).toBeUndefined();
+    expect(persistedQueryScope(queryKeys.sidebarPreferences.pinnedNavigation("other-company", "alice"), pins, "alice", ["company-one"])).toBeUndefined();
+  });
+
   it("restores Mine's reveal sources for the same user and company only", () => {
     const first = setup(); seed(first.client);
     const sources = { userId: "alice", companyId: "company-one", approvals: [{ id: "approval-1", status: "pending" }], joinRequests: [], dismissals: [] };

@@ -31,7 +31,7 @@ import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Tooltip as TooltipPrimitive } from "radix-ui";
 import { AlertTriangle, Bot, MessagesSquare } from "lucide-react";
-import { AGENT_ROLE_LABELS, type Agent, type Environment, type EnvironmentCapabilities } from "@paperclipai/shared";
+import { AGENT_ROLE_LABELS, isProviderApiPlacementAgent, type Agent, type Environment, type EnvironmentCapabilities } from "@paperclipai/shared";
 import { useAgentsPageQueries, useAgentsPageReadiness, type InstanceDefaultEnvironmentStatus } from "./agents-page-queries";
 
 import { agentDisplayAdapterType, getAdapterLabel } from "../adapters/adapter-display-registry";
@@ -76,6 +76,18 @@ const unavailableEnvironmentDescriptor: EnvironmentDescriptor = {
   label: "—",
   detail: "Environment unavailable",
   title: "Environment unavailable",
+};
+
+const microsoftFoundryEnvironmentDescriptor: EnvironmentDescriptor = {
+  label: "Microsoft Foundry",
+  detail: "Provider-hosted",
+  title: "Microsoft Foundry - Provider-hosted",
+};
+
+const cursorCloudEnvironmentDescriptor: EnvironmentDescriptor = {
+  label: "Cursor Cloud",
+  detail: "Provider-hosted",
+  title: "Cursor Cloud - Provider-hosted",
 };
 
 // Agents in these states never appear in the agents list — `terminated` is
@@ -158,13 +170,18 @@ function describeMissingEnvironment(environmentId: string): EnvironmentDescripto
   };
 }
 
-function resolveAgentEnvironment(
+export function resolveAgentEnvironment(
   agent: Agent,
   environmentsById: Map<string, Environment>,
   instanceDefaultEnvironmentId: string | null,
   instanceDefaultEnvironmentStatus: InstanceDefaultEnvironmentStatus,
   capabilities?: EnvironmentCapabilities | null,
 ): EnvironmentDescriptor {
+  if (isProviderApiPlacementAgent(agent)) {
+    return agent.adapterConfig?.provider === "azure_foundry"
+      ? microsoftFoundryEnvironmentDescriptor
+      : cursorCloudEnvironmentDescriptor;
+  }
   if (agent.defaultEnvironmentId) {
     const environment = environmentsById.get(agent.defaultEnvironmentId);
     return environment
@@ -235,6 +252,7 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
   const {
     agentsQuery,
     orgTreeQuery,
+    environmentsQuery,
     builtInAgentsEnabled,
     builtInAgents,
     environments,
@@ -260,7 +278,15 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
   const rosterFilters = useAgentRosterFilters(selectedCompanyId, agents);
   const agentsView = useQueryView(agentsQuery);
   const orgTreeView = useQueryView(orgTreeQuery);
-  useAgentsPageReadiness({ selectedCompanyId, requestedTab, effectiveView, agentsView, orgTreeView });
+  const environmentsView = useQueryView(environmentsQuery);
+  useAgentsPageReadiness({
+    selectedCompanyId,
+    requestedTab,
+    effectiveView,
+    agentsView,
+    orgTreeView,
+    environmentsView,
+  });
 
   // Map agentId -> first live run + live run count
   const liveRunByAgent = useMemo(() => {
@@ -321,9 +347,16 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
     return <EmptyState icon={Bot} message="Select an organization to view agents." />;
   }
 
+  const environmentsLoading = environments === undefined && environmentsQuery.isLoading;
   // Keep a loaded list on screen through a failed refetch; only a real
   // failure, or an outage before the first load, replaces the page.
-  if (isLoading || agentsView.kind === "reconnecting") {
+  // Also wait for initial environments so single-env and multi-env rows paint
+  // with their final height instead of collapsing or expanding after reveal.
+  if (
+    isLoading ||
+    agentsView.kind === "reconnecting" ||
+    (agentsView.kind !== "error" && environmentsLoading)
+  ) {
     return <PageSkeleton variant="list" />;
   }
   if (agentsView.kind === "error") {
@@ -339,7 +372,7 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
   }
 
   const environmentDataLoading = environments === undefined;
-  const showEnvironmentColumn = environments === undefined || environments.length > 1;
+  const showEnvironmentColumn = (environments?.length ?? 0) > 1;
   const resolveRenderedEnvironment = (agentId: string) => (
     environmentDataLoading
       ? loadingEnvironmentDescriptor

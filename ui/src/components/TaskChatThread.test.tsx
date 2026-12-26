@@ -1300,7 +1300,7 @@ beforeEach(() => {
     expect(container.textContent).toContain("Thread message 1");
   });
 
-  it("does not delay the first reveal for an older run outside the loaded comment window", () => {
+  it("does not delay the first reveal for an older run outside the loaded comment window", async () => {
     renderThread({
       issueId: "issue-1",
       comments: createLongThreadComments(),
@@ -1314,6 +1314,7 @@ beforeEach(() => {
         finishedAt: "2026-08-01T12:01:00.000Z",
       }],
     });
+    await settleThreadLayout();
     expect(container.querySelector('[aria-busy="false"]')).not.toBeNull();
   });
 

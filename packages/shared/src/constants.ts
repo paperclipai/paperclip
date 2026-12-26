@@ -280,6 +280,11 @@ export const ISSUE_THREAD_INTERACTION_KINDS = [
   // (experimental `enableResponsibilities`). Not creatable through the generic
   // interactions endpoint; see server/src/services/routine-suggestions.ts.
   "suggest_routine",
+  // Server-authored offer recommending a ready-made routine template from the
+  // bundled catalog (experimental `enableInstallableRoutines`). Not creatable
+  // through the generic interactions endpoint; created via the dedicated
+  // routine-template-offers endpoint.
+  "recommend_routine_template",
   // Server-authored bar an agent proposes in a responsibility's bar
   // conversation (experimental `enableResponsibilities`). Not creatable through
   // the generic interactions endpoint; see
@@ -1679,6 +1684,14 @@ export const PLUGIN_CAPABILITIES = [
    * to operator-trusted plugins.
    */
   "mcp.broker.provide",
+  /**
+   * Provide external authorization, replay fencing, and optional response
+   * formatting for read-only operator inspection requests and run-liveness
+   * checks. Core always owns query parsing, read-only database execution,
+   * secret/credential redaction, company-scope enforcement, and response size
+   * bounds, and restricts selection strictly to operator-trusted plugins.
+   */
+  "inspection.authority.provide",
   // UI
   "instance.settings.register",
   "ui.sidebar.register",

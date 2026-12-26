@@ -8,11 +8,11 @@ import { useTranslation } from "@/i18n";
 import { Layout } from "./components/Layout";
 import { ConferenceRoomChatGate } from "./components/ConferenceRoomChatGate";
 import { ResponsibilitiesGate } from "./components/ResponsibilitiesGate";
+import { TeamsGate } from "./components/TeamsGate";
 import { CompanyHomeRedirect } from "./components/CompanyHomeRedirect";
 import { useCompanyHomePath } from "./hooks/useCompanyHomePath";
 import { instanceSettingsApi } from "./api/instanceSettings";
 import { queryKeys } from "./lib/queryKeys";
-import { CloudManagedPageGate } from "./components/CloudManagedPageGate";
 import { HiddenSettingsPageGate } from "./components/HiddenSettingsPageGate";
 import { IsolatedWorkspacesRouteGate } from "./components/IsolatedWorkspacesRouteGate";
 import {
@@ -61,16 +61,17 @@ const McpDevicePage = lazy(() => import("./pages/McpConnect").then((module) => (
 const AssistantConnectionsPage = lazy(() => import("./pages/McpConnect").then((module) => ({ default: module.AssistantConnectionsPage })));
 const ProductionLayout = lazy(() => import("./components/Layout.production").then((module) => ({ default: module.Layout })));
 
-const TaskChatLab = lazy(() => import("./pages/TaskChatLab").then((module) => ({ default: module.TaskChatLab })));
 const Issues = lazy(loadIssues);
 const IssueDetail = lazy(loadIssueDetail);
 const AgentChats = lazy(() => import("./pages/AgentChats").then((module) => ({ default: module.AgentChats })));
 const AgentChat = lazy(loadAgentChat);
-const IssueChatLongThreadPerf = lazy(() => import("./pages/IssueChatLongThreadPerf").then((module) => ({ default: module.IssueChatLongThreadPerf })));
+const IssueChatLongThreadPerf = import.meta.env.DEV
+  ? lazy(() => import("./pages/IssueChatLongThreadPerf").then((module) => ({ default: module.IssueChatLongThreadPerf })))
+  : null;
 const Inbox = lazy(loadInbox);
-const BootstrapSetupUxLab = lazy(() => import("./pages/BootstrapSetupUxLab").then((module) => ({ default: module.BootstrapSetupUxLab })));
-const ResponsibleUserDenialUxLab = lazy(() => import("./pages/ResponsibleUserDenialUxLab").then((module) => ({ default: module.ResponsibleUserDenialUxLab })));
-const CrossIssueCollaborationUxLab = lazy(() => import("./pages/CrossIssueCollaborationUxLab").then((module) => ({ default: module.CrossIssueCollaborationUxLab })));
+const ResponsibleUserDenialUxLab = import.meta.env.DEV
+  ? lazy(() => import("./pages/ResponsibleUserDenialUxLab").then((module) => ({ default: module.ResponsibleUserDenialUxLab })))
+  : null;
 const Agents = lazy(() => import("./pages/Agents").then((module) => ({ default: module.Agents })));
 const Dashboard = lazy(() => import("./pages/Dashboard").then((module) => ({ default: module.Dashboard })));
 const Responsibilities = lazy(() => import("./pages/Responsibilities").then((module) => ({ default: module.Responsibilities })));
@@ -85,6 +86,7 @@ const ProjectWorkspaceDetail = lazy(() => import("./pages/ProjectWorkspaceDetail
 const Workspaces = lazy(() => import("./pages/Workspaces").then((module) => ({ default: module.Workspaces })));
 const Search = lazy(() => import("./pages/Search").then((module) => ({ default: module.Search })));
 const Routines = lazy(() => import("./pages/Routines").then((module) => ({ default: module.Routines })));
+const RoutinesDirectory = lazy(() => import("./pages/RoutinesDirectory").then((module) => ({ default: module.RoutinesDirectory })));
 import { RecordsExperimentalGate } from "./components/records/RecordsExperimentalGate";
 
 const RecordDatabases = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDatabases })));
@@ -111,6 +113,8 @@ const CompanyEnvironments = lazy(() => import("./pages/CompanyEnvironments").the
 const CompanySettingsPluginPage = lazy(() => import("./pages/CompanySettingsPluginPage").then((module) => ({ default: module.CompanySettingsPluginPage })));
 const CompanyAccess = lazy(() => import("./pages/CompanyAccess").then((module) => ({ default: module.CompanyAccess })));
 const CompanyAccessLegacyRoute = lazy(() => import("./pages/CompanyAccess").then((module) => ({ default: module.CompanyAccessLegacyRoute })));
+const CompanyTeams = lazy(() => import("./pages/CompanyTeams").then((module) => ({ default: module.CompanyTeams })));
+const TeamProfile = lazy(() => import("./pages/TeamProfile").then((module) => ({ default: module.TeamProfile })));
 const AdvancedToolsRoute = lazy(() => import("./pages/tools/AdvancedToolsRoute").then((module) => ({ default: module.AdvancedToolsRoute })));
 const ProfileWizardRoute = lazy(() => import("./pages/tools/profiles/ProfileWizardRoute").then((module) => ({ default: module.ProfileWizardRoute })));
 const ProfileDetailRoute = lazy(() => import("./pages/tools/profiles/ProfileDetailRoute").then((module) => ({ default: module.ProfileDetailRoute })));
@@ -182,6 +186,11 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
         <Route path="company/settings/members" element={<CompanyAccess />} />
         <Route path="company/settings/access" element={<CompanyAccessLegacyRoute />} />
       </Route>
+      <Route element={<TeamsGate />}>
+        <Route path="teams/:teamId" element={<TeamProfile />} />
+        <Route path="company/settings/teams" element={<CompanyTeams />} />
+        <Route path="company/settings/teams/:teamId" element={<CompanyTeams />} />
+      </Route>
       {/* Invites moved into the Members page; the old URL redirects (and stays
           gated so a hidden Invites surface never round-trips through it). */}
       <Route element={<HiddenSettingsPageGate pageKey="company.invites" />}>
@@ -200,10 +209,8 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
           )}
         />
       </Route>
-      <Route element={<CloudManagedPageGate />}>
-        <Route element={<HiddenSettingsPageGate pageKey="company.import" />}>
-          <Route path="company/import" element={<CompanyImport />} />
-        </Route>
+      <Route element={<HiddenSettingsPageGate pageKey="company.import" />}>
+        <Route path="company/import" element={<CompanyImport />} />
       </Route>
       <Route element={<HiddenSettingsPageGate pageKey="company.secrets" />}>
         <Route path="company/settings/secrets" element={<Secrets />} />
@@ -349,10 +356,11 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route path="chats" element={<AgentChats />} />
       <Route path="chats/:agentRef" element={<AgentChat />} />
       <Route path="issues/:issueId" element={<IssueDetail />} />
-      {import.meta.env.DEV ? (
+      {import.meta.env.DEV && IssueChatLongThreadPerf ? (
         <Route path="tests/perf/long-thread" element={<IssueChatLongThreadPerf />} />
       ) : null}
       <Route path="routines" element={streamlinedUiEnabled ? <Routines /> : <ProductionSurface><ProductionRoutines /></ProductionSurface>} />
+      <Route path="routines/directory" element={<RoutinesDirectory />} />
       <Route
         path="records"
         element={<RecordsExperimentalGate><RecordDatabases /></RecordsExperimentalGate>}
@@ -422,10 +430,6 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
         <Route path="board-chat" element={<BoardChat />} />
         <Route path="artifacts" element={<Artifacts />} />
       </Route>
-      {/* Task chat dev harness — dev builds only. */}
-      {import.meta.env.DEV ? (
-        <Route path="dev/task-chat-lab" element={<TaskChatLab />} />
-      ) : null}
       <Route path="decisions" element={<WhatNeedsMe />} />
       <Route path="decisions/queues/:key" element={<DecisionQueuePage />} />
       {/* Combined Inbox + Task List: Inbox is a view inside Tasks. Every /inbox/* URL still
@@ -857,10 +861,12 @@ export function App() {
           <Route path="chat-identity/confirm" element={<ChatIdentityConfirm />} />
           </Route>
         </Route>
-        <Route path="tests/perf/long-thread" element={<IssueChatLongThreadPerf />} />
-        <Route path="ux-lab/bootstrap-setup" element={<BootstrapSetupUxLab />} />
-        <Route path="ux-lab/responsible-user-denial" element={<ResponsibleUserDenialUxLab />} />
-        <Route path="ux-lab/cross-issue-collaboration" element={<CrossIssueCollaborationUxLab />} />
+        {import.meta.env.DEV && IssueChatLongThreadPerf && ResponsibleUserDenialUxLab ? (
+          <>
+            <Route path="tests/perf/long-thread" element={<IssueChatLongThreadPerf />} />
+            <Route path="ux-lab/responsible-user-denial" element={<ResponsibleUserDenialUxLab />} />
+          </>
+        ) : null}
 
         <Route element={<CloudAccessGate />}>
           <Route element={<ShellConfigurationGate loaded={shellSelectionLoaded} allowPendingTaskDetail={classicStreamlinedUiLoaded && !coordinatorWorkspaceLoaded} allowPendingAgentChatReveal={classicStreamlinedUiLoaded && classicStreamlinedUiEnabled} />}>
@@ -875,6 +881,7 @@ export function App() {
           <Route path="issues/:issueId" element={<UnprefixedBoardRedirect />} />
           <Route path="approvals/:approvalId" element={<UnprefixedBoardRedirect />} />
           <Route path="routines" element={<UnprefixedBoardRedirect />} />
+          <Route path="routines/directory" element={<UnprefixedBoardRedirect />} />
           <Route path="routines/:routineId" element={<UnprefixedBoardRedirect />} />
           <Route path="records" element={<UnprefixedBoardRedirect />} />
           <Route path="records/*" element={<UnprefixedBoardRedirect />} />
@@ -895,6 +902,7 @@ export function App() {
           ) : null}
           <Route path="decisions" element={<UnprefixedBoardRedirect />} />
           <Route path="u/:userSlug" element={<UnprefixedBoardRedirect />} />
+          <Route path="teams/:teamId" element={<UnprefixedBoardRedirect />} />
           <Route path="skills/studio" element={<UnprefixedBoardRedirect />} />
           <Route path="skills/studio/new" element={<UnprefixedBoardRedirect />} />
           <Route path="skills/studio/:skillId" element={<UnprefixedBoardRedirect />} />

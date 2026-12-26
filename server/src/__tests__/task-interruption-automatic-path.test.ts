@@ -10,7 +10,7 @@ import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_TASK_INTERRUPTION_TEST_DATABASE_URL");
 const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
-vi.mock("../sentry.js", () => ({ captureTaskInterruptionFailure: vi.fn() }));
+vi.mock("../error-reporter.js", () => ({ reportTaskInterruptionFailure: vi.fn() }));
 
 describe.skipIf(!support.supported)("Retry is offered only when no automatic path exists", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;

@@ -63,12 +63,15 @@ const AUDIT_COUNT_PAYLOAD_KEYS = new Set([
   "postTokens",
 ]);
 
+const NULLABLE_AUDIT_COUNT_PAYLOAD_KEYS = new Set([
+  "preTokens",
+  "postTokens",
+]);
+
 function isAuditCountField(key: string, value: unknown): boolean {
-  return (
-    AUDIT_COUNT_PAYLOAD_KEYS.has(key) &&
-    typeof value === "number" &&
-    Number.isFinite(value)
-  );
+  if (!AUDIT_COUNT_PAYLOAD_KEYS.has(key)) return false;
+  if (value === null && NULLABLE_AUDIT_COUNT_PAYLOAD_KEYS.has(key)) return true;
+  return typeof value === "number" && Number.isFinite(value);
 }
 const COMMAND_PAYLOAD_KEY_RE =
   /(^command$|^cmd$|command[-_]?line|resolved[-_]?command|PAPERCLIP_RESOLVED_COMMAND)/i;
@@ -412,7 +415,7 @@ const ESCAPED_JSON_SECRET_FIELD_TEXT_RE = new RegExp(
   "gi",
 );
 const SECRET_TEXT_WORD_OR_TOKEN_HINT_RE =
-  /api|key|token|auth|bearer|secret|pass|credential|jwt|private|cookie|connectionstring|sk-|(?:sk|rk)_(?:live|test)_|(?:gh[pousr]|github_pat)_|xox[baprs]-|akia|asia|aiza|glpat-/i;
+  /api|key|token|auth|bearer|secret|pass|credential|jwt|private|cookie|connectionstring|sk-|(?:sk|rk)_(?:live|test)_|(?:gh[pousr]|github_pat)_|xox[baprs]-|akia|asia|aiza|glpat-|\/bot\d|\b\d{5,15}:[A-Za-z0-9_-]{20}/i;
 const AUTHORIZATION_WORD_HINT_RE = /authorization/i;
 const BEARER_WORD_HINT_RE = /bearer/i;
 const AUTHORIZATION_WORD_RE = /(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*Authorization[A-Za-z0-9_-]*\b/gi;

@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import express from "express";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -12,6 +14,8 @@ import {
   companies,
   companyMemberships,
   createDb,
+  documentAnnotationComments,
+  documentAnnotationThreads,
   documentRevisions,
   documents,
   heartbeatRuns,
@@ -21,6 +25,7 @@ import {
   issueReferenceMentions,
   issueRelations,
   issues,
+  issueWorkProducts,
   projectAccessMembers,
   projects,
   recordDatabasePermissions,
@@ -134,6 +139,9 @@ describeEmbeddedPostgres("low-trust task privacy enforcement (PAP-14483)", { con
     await db.delete(records);
     await db.delete(recordDatabases);
     await db.delete(issueReferenceMentions);
+    await db.delete(documentAnnotationComments);
+    await db.delete(documentAnnotationThreads);
+    await db.delete(issueWorkProducts);
     await db.delete(issueDocuments);
     await db.delete(documentRevisions);
     await db.delete(documents);
@@ -1032,5 +1040,474 @@ describeEmbeddedPostgres("low-trust task privacy enforcement (PAP-14483)", { con
     expect(reloadedParent?.assigneeAgentId).toBeNull();
     expect(reloadedChild?.visibility).toBe("open");
     expect(reloadedChild?.assigneeAgentId).toBeNull();
+  }, 20_000);
+
+  async function runMigration0582() {
+    const migrationPath = fileURLToPath(
+      new URL(
+        "../../../packages/db/src/migrations/0582_quarantined_artifacts_issues_to_private.sql",
+        import.meta.url,
+      ),
+    );
+    const migrationStatements = readFileSync(migrationPath, "utf8")
+      .split(/-->\s*statement-breakpoint/g)
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
+    await db.transaction(async (tx) => {
+      for (const stmt of migrationStatements) await tx.execute(sql.raw(stmt));
+    });
+  }
+
+  it("migration 0582 idempotently privatizes open tasks containing quarantined comments, documents, annotation comments, or work products", async () => {
+    const fixture = await seedFixture();
+    const quarantinedTrust = {
+      preset: LOW_TRUST_REVIEW_PRESET,
+      disposition: "quarantined" as const,
+      sourceAgentId: fixture.lowTrustA.id,
+    };
+
+    // 1. Open task with quarantined comment + open child descendant
+    const [commentIssue] = await db
+      .insert(issues)
+      .values({
+        companyId: fixture.companyId,
+        projectId: fixture.openProject.id,
+        title: "Open task with quarantined comment",
+        status: "todo",
+        priority: "medium",
+        visibility: "open",
+        createdByAgentId: fixture.lowTrustA.id,
+        assigneeAgentId: fixture.lowTrustB.id,
+        responsibleUserId: fixture.ownerId,
+      })
+      .returning();
+    const [commentIssueChild] = await db
+      .insert(issues)
+      .values({
+        companyId: fixture.companyId,
+        projectId: fixture.openProject.id,
+        parentId: commentIssue!.id,
+        title: "Open child of quarantined-comment task",
+        status: "todo",
+        priority: "medium",
+        visibility: "open",
+        responsibleUserId: fixture.ownerId,
+      })
+      .returning();
+    await db.insert(issueComments).values({
+      companyId: fixture.companyId,
+      issueId: commentIssue!.id,
+      authorAgentId: fixture.lowTrustA.id,
+      authorType: "agent",
+      body: "Quarantined comment",
+      sourceTrust: quarantinedTrust,
+    });
+
+    // 2. Open task with quarantined document via issue_documents
+    const [docIssue] = await db
+      .insert(issues)
+      .values({
+        companyId: fixture.companyId,
+        projectId: fixture.openProject.id,
+        title: "Open task with quarantined doc",
+        status: "todo",
+        priority: "medium",
+        visibility: "open",
+        responsibleUserId: fixture.ownerId,
+      })
+      .returning();
+    const [qDoc] = await db
+      .insert(documents)
+      .values({
+        companyId: fixture.companyId,
+        title: "Quarantined plan",
+        latestBody: "Untrusted plan",
+        createdByAgentId: fixture.lowTrustA.id,
+        sourceTrust: quarantinedTrust,
+      })
+      .returning();
+    await db.insert(issueDocuments).values({
+      companyId: fixture.companyId,
+      issueId: docIssue!.id,
+      documentId: qDoc!.id,
+      key: "plan",
+    });
+
+    // 3. Open task with quarantined document annotation comment
+    const [annotationIssue] = await db
+      .insert(issues)
+      .values({
+        companyId: fixture.companyId,
+        projectId: fixture.openProject.id,
+        title: "Open task with quarantined annotation",
+        status: "todo",
+        priority: "medium",
+        visibility: "open",
+        responsibleUserId: fixture.ownerId,
+      })
+      .returning();
+    const [cleanDoc] = await db
+      .insert(documents)
+      .values({
+        companyId: fixture.companyId,
+        title: "Clean doc",
+        latestBody: "Clean body",
+        createdByUserId: fixture.ownerId,
+      })
+      .returning();
+    const [cleanRev] = await db
+      .insert(documentRevisions)
+      .values({
+        companyId: fixture.companyId,
+        documentId: cleanDoc!.id,
+        revisionNumber: 1,
+        title: "Clean doc",
+        body: "Clean body",
+        createdByUserId: fixture.ownerId,
+      })
+      .returning();
+    await db.insert(issueDocuments).values({
+      companyId: fixture.companyId,
+      issueId: annotationIssue!.id,
+      documentId: cleanDoc!.id,
+      key: "spec",
+    });
+    const [thread] = await db
+      .insert(documentAnnotationThreads)
+      .values({
+        companyId: fixture.companyId,
+        issueId: annotationIssue!.id,
+        documentId: cleanDoc!.id,
+        documentKey: "spec",
+        originalRevisionId: cleanRev!.id,
+        originalRevisionNumber: 1,
+        currentRevisionId: cleanRev!.id,
+        currentRevisionNumber: 1,
+        selectedText: "Clean",
+        prefixText: "",
+        suffixText: " body",
+        normalizedStart: 0,
+        normalizedEnd: 5,
+        markdownStart: 0,
+        markdownEnd: 5,
+        anchorSelector: {
+          quote: { exact: "Clean", prefix: "", suffix: " body" },
+          position: { normalizedStart: 0, normalizedEnd: 5, markdownStart: 0, markdownEnd: 5 },
+        },
+        createdByAgentId: fixture.lowTrustA.id,
+      })
+      .returning();
+    await db.insert(documentAnnotationComments).values({
+      companyId: fixture.companyId,
+      threadId: thread!.id,
+      issueId: annotationIssue!.id,
+      documentId: cleanDoc!.id,
+      body: "Quarantined annotation comment",
+      authorType: "agent",
+      authorAgentId: fixture.lowTrustA.id,
+      sourceTrust: quarantinedTrust,
+    });
+
+    // 4. Open task with quarantined work product assigned to a standard-trust agent + existing standard-trust grant
+    const [wpIssue] = await db
+      .insert(issues)
+      .values({
+        companyId: fixture.companyId,
+        projectId: fixture.openProject.id,
+        title: "Open task with quarantined work product",
+        status: "todo",
+        priority: "medium",
+        visibility: "open",
+        assigneeAgentId: fixture.standardAgent.id,
+        responsibleUserId: fixture.ownerId,
+      })
+      .returning();
+    await db.insert(issueAccessGrants).values({
+      issueId: wpIssue!.id,
+      subjectType: "agent",
+      subjectId: fixture.standardAgent.id,
+      source: "explicit",
+      grantedByUserId: fixture.ownerId,
+    });
+    await db.insert(issueWorkProducts).values({
+      companyId: fixture.companyId,
+      issueId: wpIssue!.id,
+      type: "artifact",
+      provider: "test",
+      title: "Quarantined artifact",
+      status: "active",
+      sourceTrust: quarantinedTrust,
+    });
+
+    // 5. company_open record database containing a quarantined record, an already-restricted DB with a standard-trust reader, and a clean company_open DB
+    const [quarantinedDb] = await db
+      .insert(recordDatabases)
+      .values({
+        companyId: fixture.companyId,
+        path: "triage/legacy-open-quarantined",
+        name: "Legacy Open Quarantined DB",
+        accessMode: "company_open",
+        createdByUserId: fixture.ownerId,
+      })
+      .returning();
+    await db.insert(records).values({
+      companyId: fixture.companyId,
+      databaseId: quarantinedDb!.id,
+      title: "Quarantined legacy record",
+      createdByAgentId: fixture.lowTrustA.id,
+      sourceTrust: quarantinedTrust,
+    });
+    const [restrictedQuarantinedDb] = await db
+      .insert(recordDatabases)
+      .values({
+        companyId: fixture.companyId,
+        path: "triage/legacy-restricted-quarantined",
+        name: "Legacy Restricted Quarantined DB",
+        accessMode: "restricted",
+        createdByUserId: fixture.ownerId,
+      })
+      .returning();
+    await db.insert(records).values({
+      companyId: fixture.companyId,
+      databaseId: restrictedQuarantinedDb!.id,
+      title: "Quarantined restricted record",
+      createdByAgentId: fixture.lowTrustA.id,
+      sourceTrust: quarantinedTrust,
+    });
+    await db.insert(recordDatabasePermissions).values([
+      {
+        companyId: fixture.companyId,
+        databaseId: restrictedQuarantinedDb!.id,
+        principalType: "agent",
+        principalId: fixture.standardAgent.id,
+        canRead: true,
+        canCreate: false,
+        canUpdate: false,
+        canDelete: false,
+        canManageSchema: false,
+      },
+      {
+        companyId: fixture.companyId,
+        databaseId: restrictedQuarantinedDb!.id,
+        principalType: "role",
+        principalId: "agent",
+        canRead: true,
+        canCreate: false,
+        canUpdate: false,
+        canDelete: false,
+        canManageSchema: false,
+      },
+      {
+        companyId: fixture.companyId,
+        databaseId: restrictedQuarantinedDb!.id,
+        principalType: "agent",
+        principalId: fixture.lowTrustA.id,
+        canRead: true,
+        canCreate: true,
+        canUpdate: true,
+        canDelete: false,
+        canManageSchema: false,
+      },
+    ]);
+    const [cleanOpenDb] = await db
+      .insert(recordDatabases)
+      .values({
+        companyId: fixture.companyId,
+        path: "triage/clean-open-db",
+        name: "Clean Open DB",
+        accessMode: "company_open",
+        createdByUserId: fixture.ownerId,
+      })
+      .returning();
+
+    // Execute migration twice to prove idempotency
+    for (let run = 0; run < 2; run += 1) await runMigration0582();
+
+    const fetchIssue = async (id: string) =>
+      (await db.select().from(issues).where(eq(issues.id, id)))[0]!;
+
+    expect(await fetchIssue(commentIssue!.id)).toMatchObject({
+      visibility: "private",
+      privacyRootIssueId: commentIssue!.id,
+    });
+    expect(await fetchIssue(commentIssueChild!.id)).toMatchObject({
+      visibility: "private",
+      privacyRootIssueId: commentIssue!.id,
+      privacyParentIssueId: commentIssue!.id,
+    });
+    expect(await fetchIssue(docIssue!.id)).toMatchObject({
+      visibility: "private",
+      privacyRootIssueId: docIssue!.id,
+    });
+    expect(await fetchIssue(annotationIssue!.id)).toMatchObject({
+      visibility: "private",
+      privacyRootIssueId: annotationIssue!.id,
+    });
+    expect(await fetchIssue(wpIssue!.id)).toMatchObject({
+      visibility: "private",
+      privacyRootIssueId: wpIssue!.id,
+      assigneeAgentId: null,
+    });
+    const wpGrants = await db
+      .select()
+      .from(issueAccessGrants)
+      .where(eq(issueAccessGrants.issueId, wpIssue!.id));
+    expect(wpGrants).toHaveLength(1);
+    expect(wpGrants[0]!.revokedAt).not.toBeNull();
+    // Ordinary open task with no quarantined artifacts remains open
+    expect((await fetchIssue(fixture.openIssue.id)).visibility).toBe("open");
+
+    // Active grants backfilled for agent creator and assignee without duplicates across reruns
+    const grants = await db
+      .select()
+      .from(issueAccessGrants)
+      .where(eq(issueAccessGrants.issueId, commentIssue!.id));
+    expect(grants).toHaveLength(2);
+    expect(grants).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          subjectType: "agent",
+          subjectId: fixture.lowTrustB.id,
+          source: "assignment",
+        }),
+        expect.objectContaining({
+          subjectType: "agent",
+          subjectId: fixture.lowTrustA.id,
+          source: "explicit",
+        }),
+      ]),
+    );
+
+    // Record DB with quarantined record is converted to restricted with human & low-trust agent permissions
+    const [migratedDb] = await db
+      .select()
+      .from(recordDatabases)
+      .where(eq(recordDatabases.id, quarantinedDb!.id));
+    const [untouchedDb] = await db
+      .select()
+      .from(recordDatabases)
+      .where(eq(recordDatabases.id, cleanOpenDb!.id));
+    expect(migratedDb?.accessMode).toBe("restricted");
+    expect(untouchedDb?.accessMode).toBe("company_open");
+
+    const dbPerms = await db
+      .select()
+      .from(recordDatabasePermissions)
+      .where(eq(recordDatabasePermissions.databaseId, quarantinedDb!.id));
+    expect(dbPerms).toHaveLength(4);
+    expect(dbPerms).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ principalType: "role", principalId: "owner", canRead: true, canManageSchema: true }),
+        expect.objectContaining({ principalType: "role", principalId: "admin", canRead: true, canManageSchema: true }),
+        expect.objectContaining({ principalType: "user", principalId: fixture.ownerId, canRead: true, canManageSchema: true }),
+        expect.objectContaining({
+          principalType: "agent",
+          principalId: fixture.lowTrustA.id,
+          canRead: true,
+          canCreate: true,
+          canUpdate: true,
+          canDelete: false,
+          canManageSchema: false,
+        }),
+      ]),
+    );
+
+    // Already-restricted DB with quarantined record converts standard-trust agent and non-human role readers into explicit denies
+    const restrictedPerms = await db
+      .select()
+      .from(recordDatabasePermissions)
+      .where(eq(recordDatabasePermissions.databaseId, restrictedQuarantinedDb!.id));
+    expect(restrictedPerms).toHaveLength(3);
+    expect(restrictedPerms).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          principalType: "agent",
+          principalId: fixture.standardAgent.id,
+          canRead: false,
+          canCreate: false,
+          canUpdate: false,
+          canDelete: false,
+          canManageSchema: false,
+        }),
+        expect.objectContaining({
+          principalType: "role",
+          principalId: "agent",
+          canRead: false,
+          canCreate: false,
+          canUpdate: false,
+          canDelete: false,
+          canManageSchema: false,
+        }),
+        expect.objectContaining({
+          principalType: "agent",
+          principalId: fixture.lowTrustA.id,
+          canRead: true,
+          canCreate: true,
+          canUpdate: true,
+        }),
+      ]),
+    );
+  }, 20_000);
+
+  it("migration 0582 ends a quarantined chat with a standard-trust agent instead of violating its conversation identity", async () => {
+    const fixture = await seedFixture();
+    const quarantinedTrust = {
+      preset: LOW_TRUST_REVIEW_PRESET,
+      disposition: "quarantined" as const,
+      sourceAgentId: fixture.lowTrustA.id,
+    };
+    const chatValues = (agentId: string, title: string): typeof issues.$inferInsert => ({
+      companyId: fixture.companyId,
+      projectId: fixture.openProject.id,
+      title,
+      status: "in_review",
+      priority: "medium",
+      visibility: "open",
+      scope: "chat",
+      assigneeAgentId: agentId,
+      conversationAgentId: agentId,
+      conversationUserId: fixture.ownerId,
+      conversationState: "waiting",
+      responsibleUserId: fixture.ownerId,
+      createdByUserId: fixture.ownerId,
+    });
+    const [standardChat] = await db
+      .insert(issues)
+      .values(chatValues(fixture.standardAgent.id, "Chat with Standard Engineer"))
+      .returning();
+    const [lowTrustChat] = await db
+      .insert(issues)
+      .values(chatValues(fixture.lowTrustA.id, "Chat with PR Review Bot A"))
+      .returning();
+    for (const chat of [standardChat!, lowTrustChat!]) {
+      await db.insert(issueComments).values({
+        companyId: fixture.companyId,
+        issueId: chat.id,
+        authorAgentId: fixture.lowTrustA.id,
+        authorType: "agent",
+        body: "Quarantined chat reply",
+        sourceTrust: quarantinedTrust,
+      });
+    }
+
+    for (let run = 0; run < 2; run += 1) await runMigration0582();
+
+    const fetchIssue = async (id: string) =>
+      (await db.select().from(issues).where(eq(issues.id, id)))[0]!;
+    expect(await fetchIssue(standardChat!.id)).toMatchObject({
+      visibility: "private",
+      status: "in_review",
+      assigneeAgentId: null,
+      conversationAgentId: null,
+      conversationUserId: null,
+      conversationState: null,
+    });
+    expect(await fetchIssue(lowTrustChat!.id)).toMatchObject({
+      visibility: "private",
+      assigneeAgentId: fixture.lowTrustA.id,
+      conversationAgentId: fixture.lowTrustA.id,
+      conversationUserId: fixture.ownerId,
+      conversationState: "waiting",
+    });
   }, 20_000);
 });

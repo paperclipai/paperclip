@@ -10,7 +10,8 @@ import { matchesAdapterLoginTarget, useAdapterLoginCancellation } from "./useAda
 import { QueryStateConflictError } from "@/lib/query-client";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, antigravityModelGroup, isAccountBoundAcpxAgent } from "@/lib/native-model-catalog";
 import { resolveModelForAiConnectionChange, useConnectionModels } from "./ai-connections/useConnectionModels";
-import { agentHarnessName, agentHarnessType, agentRunner, paperclipRunnerProfileForHarness, normalizeClaudeRunnerOptions, type AgentRunnerChoice } from "@paperclipai/shared";
+import { agentHarnessName, agentHarnessType, agentRunner, isProviderApiRunnerProvider, paperclipRunnerProfileForHarness, normalizeClaudeRunnerOptions, type AgentRunnerChoice } from "@paperclipai/shared";
+import { adapterAvailabilityQueryOptions } from "../adapters/adapters-query";
 import { adaptersApi } from "../api/adapters";
 import { canQualifyRunnerEnvironment, qualifyRunnerEnvironment } from "../lib/qualify-claude-setup";
 import { aiRoutingHarness } from "@paperclipai/shared";
@@ -796,8 +797,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     return selected?.driver === "local" ? "" : rawCurrentDefaultEnvironmentId;
   }, [environments, rawCurrentDefaultEnvironmentId]);
   const runnerDiscovery = useQuery({
-    queryKey: queryKeys.adapters.availability(selectedCompanyId, rawCurrentDefaultEnvironmentId || null),
-    queryFn: () => adaptersApi.list({ companyId: selectedCompanyId!, environmentId: rawCurrentDefaultEnvironmentId || null }),
+    ...adapterAvailabilityQueryOptions(selectedCompanyId, rawCurrentDefaultEnvironmentId || null),
     enabled: Boolean(selectedCompanyId),
   });
   const runnerDiscoveryView = useQueryView(runnerDiscovery);
@@ -807,11 +807,6 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     ? (runner === "paperclip" || (runner === "auto" && runnerAvailability?.defaultRunner === "paperclip") ? "paperclip_runner" : harnessType)
     : adapterType;
   const isCursorCloudRunner = harnessType === "cursor_cloud" && fieldsAdapterType === "paperclip_runner";
-  useEffect(() => {
-    if (props.mode !== "create" || !isCursorCloudRunner || !props.values.defaultEnvironmentId) return;
-    props.onChange({ defaultEnvironmentId: "" });
-  }, [props.mode, isCursorCloudRunner, isCreate ? props.values.defaultEnvironmentId : undefined,
-    isCreate ? props.onChange : undefined]);
   useEffect(() => {
     if (props.mode !== "create" || !isRunnerHarness) return;
     const resolvedRunner = runner === "auto" ? runnerAvailability?.defaultRunner : runner;
@@ -838,6 +833,12 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const isGrokBotRunner = runnerProvider === "grok_bot";
   const isMuseRunner = runnerProvider === "muse";
   const isAzureFoundryRunner = runnerProvider === "azure_foundry";
+  const isProviderApiRunner = isCursorCloudRunner || isProviderApiRunnerProvider(runnerProvider);
+  useEffect(() => {
+    if (props.mode !== "create" || !isProviderApiRunner || !props.values.defaultEnvironmentId) return;
+    props.onChange({ defaultEnvironmentId: "" });
+  }, [props.mode, isProviderApiRunner, isCreate ? props.values.defaultEnvironmentId : undefined,
+    isCreate ? props.onChange : undefined]);
   const productHarnessName = agentHarnessName(adapterType, effectiveConfig);
   const isAntigravityRunner = adapterType === "paperclip_runner" && productHarnessName === "antigravity_runtime";
   const isCopilotRunner = adapterType === "paperclip_runner" && productHarnessName === "copilot_runtime";
@@ -1162,10 +1163,10 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // Only applies in create mode and only once the K8s environment is loaded; if
   // none is available the UI surfaces a notice instead of silently selecting it.
   useEffect(() => {
-    if (!isCreate || !set || isCursorCloudRunner || !forcedKubernetes || !kubernetesEnvironment) return;
+    if (!isCreate || !set || isProviderApiRunner || !forcedKubernetes || !kubernetesEnvironment) return;
     if (currentDefaultEnvironmentId === kubernetesEnvironment.id) return;
     set({ defaultEnvironmentId: kubernetesEnvironment.id });
-  }, [isCreate, set, isCursorCloudRunner, forcedKubernetes, kubernetesEnvironment, currentDefaultEnvironmentId]);
+  }, [isCreate, set, isProviderApiRunner, forcedKubernetes, kubernetesEnvironment, currentDefaultEnvironmentId]);
 
   const runnableEnvironments = useMemo(
     () => environments.filter((environment) => {
@@ -2177,7 +2178,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       )}
 
       {/* ---- Execution ---- */}
-      {isCursorCloudRunner ? null : forcedKubernetes ? (
+      {isProviderApiRunner ? null : forcedKubernetes ? (
         // Instance execution policy forces the managed Kubernetes sandbox
         // (executionMode=kubernetes): never offer local / non-Kubernetes targets.
         // Render the environment read-only instead of the selectable picker.
@@ -2259,39 +2260,43 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
           )}
         </div>}
         <div data-agent-tile={panels ? "" : undefined} className={cn(cards ? cardBody : "px-4 pb-3 space-y-3")}>
-          {isAzureFoundryRunner && !isCreate && (
-            <FoundryHiredAgentPanel
-              foundryAgentName={String(eff("adapterConfig", "foundryAgentName", config.foundryAgentName) ?? props.agent.name)}
-              foundryAgentVersion={
-                typeof eff("adapterConfig", "foundryAgentVersion", config.foundryAgentVersion) === "string"
-                  ? String(eff("adapterConfig", "foundryAgentVersion", config.foundryAgentVersion))
-                  : null
-              }
-              foundryProtocol={
-                eff("adapterConfig", "foundryProtocol", config.foundryProtocol) === "a2a"
-                  ? "a2a"
-                  : "responses"
-              }
-              enablePaperclipMcp={Boolean(eff("adapterConfig", "enablePaperclipMcp", config.enablePaperclipMcp ?? false))}
-              maxEstimatedSessionCostUsd={
-                Number(eff("adapterConfig", "maxEstimatedSessionCostUsd", config.maxEstimatedSessionCostUsd ?? 5)) || 5
-              }
-              companyContextInstructions={String(
-                eff("adapterConfig", "companyContextInstructions", config.companyContextInstructions ?? "") ?? "",
-              )}
-              foundryPortalUrl={
-                typeof eff("adapterConfig", "foundryPortalUrl", config.foundryPortalUrl) === "string"
-                  ? String(eff("adapterConfig", "foundryPortalUrl", config.foundryPortalUrl))
-                  : null
-              }
-              onChangeProtocol={(next) => mark("adapterConfig", "foundryProtocol", next)}
-              onChangeEnablePaperclipMcp={(next) => mark("adapterConfig", "enablePaperclipMcp", next)}
-              onChangeMaxSessionCostUsd={(next) => mark("adapterConfig", "maxEstimatedSessionCostUsd", next)}
-              onChangeCompanyContextInstructions={(next) =>
-                mark("adapterConfig", "companyContextInstructions", next || undefined)
-              }
-            />
-          )}
+          {isAzureFoundryRunner && !isCreate && (() => {
+            void eff("adapterConfig", "enablePaperclipMcp", config.enablePaperclipMcp);
+            return (
+              <FoundryHiredAgentPanel
+                foundryAgentName={String(eff("adapterConfig", "foundryAgentName", config.foundryAgentName) ?? props.agent.name)}
+                foundryAgentVersion={
+                  typeof eff("adapterConfig", "foundryAgentVersion", config.foundryAgentVersion) === "string"
+                    ? String(eff("adapterConfig", "foundryAgentVersion", config.foundryAgentVersion))
+                    : null
+                }
+                foundryProtocol={
+                  eff("adapterConfig", "foundryProtocol", config.foundryProtocol) === "a2a"
+                    ? "a2a"
+                    : "responses"
+                }
+                maxEstimatedSessionCostUsd={
+                  Number(eff("adapterConfig", "maxEstimatedSessionCostUsd", config.maxEstimatedSessionCostUsd ?? 5)) || 5
+                }
+                companyContextInstructions={String(
+                  eff("adapterConfig", "companyContextInstructions", config.companyContextInstructions ?? "") ?? "",
+                )}
+                foundryPortalUrl={
+                  typeof eff("adapterConfig", "foundryPortalUrl", config.foundryPortalUrl) === "string"
+                    ? String(eff("adapterConfig", "foundryPortalUrl", config.foundryPortalUrl))
+                    : null
+                }
+                onChangeProtocol={(next) => {
+                  mark("adapterConfig", "foundryProtocol", next);
+                  mark("adapterConfig", "enablePaperclipMcp", next === "responses");
+                }}
+                onChangeMaxSessionCostUsd={(next) => mark("adapterConfig", "maxEstimatedSessionCostUsd", next)}
+                onChangeCompanyContextInstructions={(next) =>
+                  mark("adapterConfig", "companyContextInstructions", next || undefined)
+                }
+              />
+            );
+          })()}
           {showAdapterTypeField && isGrokBotRunner && (
             <Field label="Harness" hint={help.adapterType}>
               <div className="inline-flex items-center gap-1.5">

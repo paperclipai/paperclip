@@ -61,6 +61,31 @@ export async function canManageAiConnections(db: Db, req: Request, companyId: st
   }, { mutation: false, readContext: connectionRequestContext(req) })).allowed;
 }
 
+/**
+ * The agent whose computer verifies a new Copilot token. An agent computer
+ * environment runs only for a named agent, so the probe borrows one of the
+ * company's agents the connection is saved for, preferring one that uses the
+ * selected environment. Agents from another company are never used. The probe
+ * needs one agent, so only that agent's permission is checked: the caller must
+ * be able to configure it, because a reconnect does not check
+ * agent_config:update for agentIds. Without it the probe runs agentless.
+ */
+async function copilotProbeAgentId(db: Db, req: Request, companyId: string, agentIds: readonly string[], environmentId?: string | null) {
+  if (agentIds.length === 0) return undefined;
+  const owned = await db.select({ id: agents.id, environmentId: agents.defaultEnvironmentId }).from(agents)
+    .where(and(eq(agents.companyId, companyId), inArray(agents.id, [...agentIds])));
+  const byId = new Map(owned.map((agent) => [agent.id, agent]));
+  const ordered = agentIds.flatMap((id) => byId.get(id) ?? []);
+  const candidate = (environmentId ? ordered.find((agent) => agent.environmentId === environmentId) : undefined) ?? ordered[0];
+  if (!candidate) return undefined;
+  const decision = await accessService(db).decide({
+    actor: req.actor,
+    action: "agent_config:update",
+    resource: { type: "agent", companyId, agentId: candidate.id },
+  });
+  return decision.allowed ? candidate.id : undefined;
+}
+
 export async function assertAiConnectionCreateAccess(
   db: Db,
   req: Request,
@@ -465,7 +490,11 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
           };
         } else if (input.provider === "github") {
           if (!input.apiKey?.startsWith("github_pat_")) throw unprocessable("Use a personal fine-grained token with Copilot Requests permission.", { code: "COPILOT_AUTH_REQUIRED" });
-          await probeCopilotConnection(db, companyId, input.apiKey, input.environmentId, undefined, { pluginWorkerManager: options.pluginWorkerManager });
+          const targetAgentId = await copilotProbeAgentId(db, req, companyId, input.agentIds, input.environmentId);
+          await probeCopilotConnection(db, companyId, input.apiKey, input.environmentId, undefined, {
+            pluginWorkerManager: options.pluginWorkerManager,
+            ...(targetAgentId ? { targetAgentId } : {}),
+          });
         } else if (input.routing?.kind === "youcom-inference") {
           const models = await loadYouComModels(input.apiKey!);
           effectiveInput = { ...input, routing: { ...input.routing, models } };

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef } from "react";
 import { readExecutionPolicy } from "../lib/issue-execution-policy";
-import { captureBrowserException } from "../lib/sentry";
+import { reportBrowserException } from "../lib/browser-error-reporter";
 
 /** Keep an invalid policy visible without crashing the task or enabling edits. */
 export function useExecutionPolicy(value: unknown) {
@@ -17,7 +17,7 @@ export function useExecutionPolicy(value: unknown) {
         : field === "authorizationPolicy" ? "authorization"
           : field === "reviewPreset" ? "review_preset"
             : "policy";
-    captureBrowserException(new Error(`Invalid task execution policy (${category})`));
+    reportBrowserException(new Error(`Invalid task execution policy (${category})`));
   }, [result]);
   return result;
 }

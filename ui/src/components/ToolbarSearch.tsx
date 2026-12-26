@@ -1,12 +1,13 @@
-import { useImperativeHandle, useRef, type KeyboardEvent, type Ref } from "react";
+import { useImperativeHandle, useRef, useState, type FocusEvent, type KeyboardEvent, type Ref } from "react";
 import { Command } from "cmdk";
 import { uiRefresh } from "@/lib/ui-refresh";
 import { Search, X } from "lucide-react";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 
-/** Shared collection search field: one surface, focus ring and clear affordance. */
-export function ToolbarSearch({ query, onQueryChange, label, placeholder, clearLabel = "Clear search", inputRef, inputType = "text", maxLength, pageSearchTarget, command }: {
+/** Shared collection search field: one surface, focus ring and clear affordance.
+ *  Pass `expandable` to render a borderless search icon that animates open on click. */
+export function ToolbarSearch({ query, onQueryChange, label, placeholder, clearLabel = "Clear search", inputRef, inputType = "text", maxLength, pageSearchTarget, command, expandable = false }: {
   query: string;
   onQueryChange: (value: string) => void;
   label: string;
@@ -17,35 +18,108 @@ export function ToolbarSearch({ query, onQueryChange, label, placeholder, clearL
   maxLength?: number;
   pageSearchTarget?: boolean;
   command?: boolean;
+  expandable?: boolean;
 }) {
   const field = useRef<HTMLInputElement>(null);
-  useImperativeHandle(uiRefresh ? inputRef : undefined, () => field.current!, []);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const isExpanded = !expandable || expanded || query.length > 0;
+  useImperativeHandle(uiRefresh || expandable ? inputRef : undefined, () => field.current!, []);
+
   function clear() {
+    if (expandable) setExpanded(true);
     onQueryChange("");
-    if (uiRefresh) field.current?.focus();
+    if (uiRefresh || expandable) field.current?.focus();
   }
+
+  function openSearch() {
+    setExpanded(true);
+    queueMicrotask(() => field.current?.focus());
+  }
+
+  function handleContainerFocus(event: FocusEvent<HTMLDivElement>) {
+    if (!expandable) return;
+    if (event.target === field.current) {
+      setExpanded(true);
+    }
+  }
+
+  function handleContainerBlur(event: FocusEvent<HTMLDivElement>) {
+    if (!expandable) return;
+    if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) {
+      return;
+    }
+    if (!query) {
+      setExpanded(false);
+    }
+  }
+
   const fieldProps = {
-    ref: uiRefresh ? field : inputRef,
+    ref: uiRefresh || expandable ? field : inputRef,
     "aria-label": label,
     placeholder,
     maxLength,
     value: query,
+    tabIndex: isExpanded ? undefined : -1,
+    "aria-hidden": !isExpanded || undefined,
     onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
-      if (uiRefresh && query && event.key === "Escape" && !event.nativeEvent.isComposing) {
-        event.stopPropagation();
-        clear();
+      if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+        if ((uiRefresh || expandable) && query) {
+          event.stopPropagation();
+          clear();
+          return;
+        }
+        if (expandable && !query) {
+          event.stopPropagation();
+          setExpanded(false);
+          queueMicrotask(() => triggerRef.current?.focus());
+        }
       }
     },
   };
-  return <div className="design-task-search" data-toolbar-search>
-    <Search aria-hidden />
-    {command ? <Command.Input {...fieldProps} onValueChange={onQueryChange} className="placeholder:text-muted-foreground" /> : <Input
-      {...fieldProps}
-      type={inputType}
-      enterKeyHint={inputType === "search" ? "search" : undefined}
-      data-page-search-target={pageSearchTarget}
-      onChange={event => onQueryChange(event.target.value)}
-    />}
-    {query && <Button type="button" variant="ghost" size="icon-xs" data-toolbar-clear aria-label={clearLabel} onClick={clear}><X aria-hidden /></Button>}
-  </div>;
+
+  return (
+    <div
+      className="design-task-search"
+      data-toolbar-search
+      data-toolbar-search-expandable={expandable ? "true" : undefined}
+      data-expanded={expandable ? (isExpanded ? "true" : "false") : undefined}
+      onFocus={handleContainerFocus}
+      onBlur={handleContainerBlur}
+    >
+      {expandable ? (
+        <button
+          ref={triggerRef}
+          type="button"
+          data-toolbar-search-trigger
+          data-toolbar-icon-bare
+          aria-label={label}
+          aria-expanded={isExpanded}
+          title={label}
+          tabIndex={isExpanded ? -1 : 0}
+          onClick={openSearch}
+        >
+          <Search aria-hidden />
+        </button>
+      ) : (
+        <Search aria-hidden />
+      )}
+      {command ? (
+        <Command.Input {...fieldProps} onValueChange={onQueryChange} className="placeholder:text-muted-foreground" />
+      ) : (
+        <Input
+          {...fieldProps}
+          type={inputType}
+          enterKeyHint={inputType === "search" ? "search" : undefined}
+          data-page-search-target={pageSearchTarget}
+          onChange={event => onQueryChange(event.target.value)}
+        />
+      )}
+      {query && isExpanded && (
+        <Button type="button" variant="ghost" size="icon-xs" data-toolbar-clear aria-label={clearLabel} onClick={clear}>
+          <X aria-hidden />
+        </Button>
+      )}
+    </div>
+  );
 }

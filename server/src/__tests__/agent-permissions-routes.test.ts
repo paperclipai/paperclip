@@ -222,6 +222,11 @@ function registerModuleMocks() {
     instanceSettingsService: () => mockInstanceSettingsService,
   }));
 
+  vi.doMock("../routes/agent-person-authz.js", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../routes/agent-person-authz.js")>()),
+    isStandardTrustRequest: vi.fn(async () => true),
+  }));
+
   vi.doMock("../services/index.js", () => ({
     agentService: () => mockAgentService,
     agentInstructionsService: () => mockAgentInstructionsService,

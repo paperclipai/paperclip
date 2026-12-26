@@ -5,7 +5,7 @@ import {
   type OnboardingTelemetryEventInput,
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
-import { isServerTelemetryActive, trackCloudPostHogEvent } from "../telemetry.js";
+import { emitServerTelemetryPluginEvent, isServerTelemetryActive } from "../telemetry.js";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
@@ -74,6 +74,10 @@ export function onboardingTelemetryRoutes(options: OnboardingTelemetryRouteOptio
 
   router.post(
     "/onboarding/telemetry",
+    (req, _res, next) => {
+      assertBoard(req);
+      next();
+    },
     validate(onboardingTelemetryEventSchema),
     async (req, res) => {
       assertBoard(req);
@@ -90,17 +94,16 @@ export function onboardingTelemetryRoutes(options: OnboardingTelemetryRouteOptio
       if (isServerTelemetryActive()) {
         const properties = onboardingTelemetryEventToPostHogProperties(body);
         const occurredAt = resolveSafeOccurredAt(body.occurredAt, now());
-        delivered = Boolean(
-          await trackCloudPostHogEvent(
-            body.event,
-            properties,
-            {
-              userId: actor.actorId,
-              companyId: body.companyId ?? null,
-            },
-            occurredAt ? { occurredAt } : undefined,
-          ),
+        const outcome = await emitServerTelemetryPluginEvent(
+          body.event,
+          properties,
+          {
+            userId: actor.actorId,
+            companyId: body.companyId ?? null,
+          },
+          occurredAt ? { occurredAt } : undefined,
         );
+        delivered = outcome === "accepted" || outcome === "timed_out";
       }
       res.setHeader(TELEMETRY_DELIVERED_HEADER, delivered ? "1" : "0");
       res.status(204).end();

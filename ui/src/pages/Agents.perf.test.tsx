@@ -8,8 +8,12 @@ import type { Agent, Environment, InstanceSettings } from "@paperclipai/shared";
 import { experimentalSettingsQueryOptions, liveRunsQueryOptions } from "../api/companies-query";
 import { companyAgentsQuery } from "../lib/company-agents-query";
 import { queryKeys } from "../lib/queryKeys";
-import { Agents } from "./Agents";
-import { Agents as ProductionAgents } from "./Agents.production";
+import { readPageContentGates, resetPageContentGatesForTest } from "@/lib/browser-tracing/page-content-gates";
+import { Agents, resolveAgentEnvironment } from "./Agents";
+import {
+  Agents as ProductionAgents,
+  resolveAgentEnvironment as resolveProductionAgentEnvironment,
+} from "./Agents.production";
 import { useAgentsPageQueries, type InstanceDefaultEnvironmentStatus } from "./agents-page-queries";
 
 const mockAgentsList = vi.hoisted(() => vi.fn());
@@ -613,5 +617,133 @@ describe.each([
     expect(mockInstanceSettingsGet).toHaveBeenCalledTimes(1);
     expect(mockEnvironmentsList).toHaveBeenCalledTimes(1);
     expect(container.querySelector('[title="Local - Paperclip host"]')).toBeNull();
+  });
+
+  it("holds the list skeleton and readiness gate until environments settle so neither single-env nor multi-env rows shift height", async () => {
+    resetPageContentGatesForTest();
+    let resolveEnvironments!: (value: unknown[]) => void;
+    mockEnvironmentsList.mockReturnValue(new Promise((resolve) => { resolveEnvironments = resolve; }));
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          {renderPage()}
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    // While /environments is pending, rows must not render prematurely and page readiness must remain pending.
+    expect(readPageContentGates().pendingContentCount).toBeGreaterThan(0);
+    expect(container.textContent).not.toContain("Loading environment");
+    expect(container.textContent).not.toContain("Ada");
+
+    // Once a delayed multi-environment response arrives, rows paint once with their environment details and readiness clears.
+    await act(async () => {
+      resolveEnvironments([
+        { id: "env-1", name: "Remote Sandbox", driver: "daytona" },
+        { id: "env-2", name: "Secondary Host", driver: "ssh" },
+      ]);
+    });
+    await flush();
+
+    await vi.waitFor(() => {
+      expect(readPageContentGates().pendingContentCount).toBe(0);
+    });
+    expect(container.textContent).toContain("Ada");
+    expect(container.textContent).toContain("Remote Sandbox");
+  });
+
+  it("renders Microsoft Foundry and Cursor Cloud as Provider-hosted instead of falling back to instanceDefaultEnvironmentId (e.g. Paperclip Sandbox (Legacy))", async () => {
+    const now = Date.now();
+    const inheritedLocalAgent = makeAgent("agent-local", "Ada");
+    const foundryAgent: Agent = {
+      ...makeAgent("agent-foundry", "Foundry Triage"),
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "azure_foundry", foundryAgentName: "triage-bot" },
+      defaultEnvironmentId: null,
+    };
+    const cursorCloudAgent: Agent = {
+      ...makeAgent("agent-cursor", "Cursor Cloud Bot"),
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "cursor_cloud", model: "gpt-5" },
+      defaultEnvironmentId: null,
+    };
+    const legacySandbox: Environment = {
+      ...makeEnvironment("env-legacy", "Paperclip Sandbox (Legacy)"),
+      driver: "sandbox",
+      metadata: { managedByPaperclip: true },
+    };
+    const environmentsById = new Map<string, Environment>([
+      [legacySandbox.id, legacySandbox],
+      ["env-2", makeEnvironment("env-2", "Secondary Host")],
+    ]);
+
+    for (const resolver of [resolveAgentEnvironment, resolveProductionAgentEnvironment]) {
+      for (const status of ["resolved", "loading", "error"] as const) {
+        expect(resolver(foundryAgent, environmentsById, "env-legacy", status)).toEqual({
+          label: "Microsoft Foundry",
+          detail: "Provider-hosted",
+          title: "Microsoft Foundry - Provider-hosted",
+        });
+        expect(resolver(cursorCloudAgent, environmentsById, "env-legacy", status)).toEqual({
+          label: "Cursor Cloud",
+          detail: "Provider-hosted",
+          title: "Cursor Cloud - Provider-hosted",
+        });
+      }
+      expect(
+        resolver(
+          { ...foundryAgent, defaultEnvironmentId: "env-legacy" },
+          environmentsById,
+          "env-legacy",
+          "resolved",
+        ),
+      ).toEqual({
+        label: "Microsoft Foundry",
+        detail: "Provider-hosted",
+        title: "Microsoft Foundry - Provider-hosted",
+      });
+    }
+
+    queryClient.setQueryData(
+      experimentalSettingsQueryOptions.queryKey,
+      { enableBuiltInAgents: false, enableEnvironments: true },
+      { updatedAt: now },
+    );
+    queryClient.setQueryData(
+      companyAgentsQuery(COMPANY_ID).queryKey,
+      [inheritedLocalAgent, foundryAgent, cursorCloudAgent],
+      { updatedAt: now },
+    );
+    queryClient.setQueryData(liveRunsQueryOptions(COMPANY_ID).queryKey, [], { updatedAt: now });
+    mockAgentsOrg.mockResolvedValue([
+      { id: inheritedLocalAgent.id, name: inheritedLocalAgent.name, role: "engineer", status: "active", reports: [] },
+      { id: foundryAgent.id, name: foundryAgent.name, role: "engineer", status: "active", reports: [] },
+      { id: cursorCloudAgent.id, name: cursorCloudAgent.name, role: "engineer", status: "active", reports: [] },
+    ]);
+    mockEnvironmentsList.mockResolvedValue([
+      legacySandbox,
+      makeEnvironment("env-2", "Secondary Host"),
+    ]);
+    mockInstanceSettingsGet.mockResolvedValue({
+      defaultEnvironmentId: "env-legacy",
+      experimental: { enableBuiltInAgents: false, enableEnvironments: true },
+    });
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          {renderPage()}
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(container.querySelector('[title="Microsoft Foundry - Provider-hosted"]')).not.toBeNull();
+    expect(container.querySelector('[title="Cursor Cloud - Provider-hosted"]')).not.toBeNull();
+    expect(container.querySelectorAll('[title="Paperclip Sandbox (Legacy) - Managed by Paperclip"]')).toHaveLength(1);
   });
 });
