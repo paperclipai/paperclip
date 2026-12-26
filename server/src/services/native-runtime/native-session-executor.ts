@@ -8482,7 +8482,9 @@ async function recoverQuiescentRunnerdState(input: {
     processPid: number;
     processGroupId: number;
   }> = [];
-  for (const root of candidates) {
+  const pendingRoots = [...candidates];
+  const stoppedRoots = new Set<string>();
+  for (const root of pendingRoots) {
     if (!isSafeNativeStateDirectory(root)) continue;
     const identity = readRunnerdDurableIdentity(root);
     if (!durableIdentityMatchesSession(identity, input.execution)) continue;
@@ -8527,7 +8529,7 @@ async function recoverQuiescentRunnerdState(input: {
           "itemId",
         ].some((key) => runner[key] !== identity[key]) ||
         !Array.isArray(runner.outbox) ||
-        runner.outbox.length !== 0 ||
+        runner.outbox.some((event) => record(event).eventType !== "harness.diagnostic") ||
         runner.pendingTerminalDelivery !== null ||
         !Array.isArray(events) ||
         !isSettledRemoteWarmControlState(control, identity) ||
@@ -8645,9 +8647,12 @@ async function recoverQuiescentRunnerdState(input: {
         continue;
       const priorProcessGone = () => localProcessDefinitelyGone(priorProcess?.processPid)
         && localProcessDefinitelyGone(priorProcess?.processGroupId, true);
-      if (!priorProcessGone() && root === input.scoped) {
+      if (!priorProcessGone() && root === input.scoped && !stoppedRoots.has(root)) {
         const stopped = await inspectFinishedPerTurnRunnerdOwner({ ...input, root, identity, stopAbandonedLocalRunner: true }).catch(() => null);
         if (!stopped?.finished) continue;
+        stoppedRoots.add(root);
+        pendingRoots.push(root);
+        continue;
       }
       if (await abandonedLocalRunnerFamilyRuns(identity.runId)) continue;
       if (!priorProcessGone()) continue;
@@ -8744,7 +8749,7 @@ async function recoverQuiescentRunnerdState(input: {
   writeFileSync(
     temporary,
     // A grace-expired runner's failure cause is resolved by this proof.
-    JSON.stringify({ ...candidate.runner, lifecycle: "suspended",
+    JSON.stringify({ ...candidate.runner, lifecycle: "suspended", outbox: [],
       ...(candidate.runner.recoverableFailure === "transport_reconnect_grace_exceeded" ? { recoverableFailure: null } : {}) }),
     { encoding: "utf8", mode: 0o600, flag: "wx" },
   );

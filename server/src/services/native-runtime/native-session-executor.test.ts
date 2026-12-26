@@ -27758,11 +27758,13 @@ describe("runnerd provider runtime wiring", () => {
     },
   );
 
-  it.each(["runner-stopped", "runner-abandoned", "runner-abandoned-with-thread", "runner-abandoned-with-stuck-provider", "runner-of-other-start", "runner-alive"] as const)(
+  it.each(["runner-stopped", "runner-abandoned", "runner-abandoned-with-thread", "runner-abandoned-with-stuck-provider", "runner-abandoned-with-late-diagnostic", "runner-abandoned-with-unsent-output", "runner-of-other-start", "runner-alive"] as const)(
     "starts the next local turn after a killed controller left a finished warm owner only once its Runner is stopped: %s",
     async mode => {
       const stuckProvider = mode === "runner-abandoned-with-stuck-provider";
-      const withThread = mode === "runner-abandoned-with-thread" || stuckProvider;
+      const lateDiagnostic = mode === "runner-abandoned-with-late-diagnostic";
+      const unsentOutput = mode === "runner-abandoned-with-unsent-output";
+      const withThread = mode === "runner-abandoned-with-thread" || stuckProvider || lateDiagnostic || unsentOutput;
       const providerState = join(isolatedStateDirectory, `provider-state-${randomUUID()}`);
       const provider = `const fs = require("node:fs"); fs.writeFileSync(process.argv[1], String(process.pid));
         process.stdin.resume().on("end", () => {
@@ -27773,7 +27775,12 @@ describe("runnerd provider runtime wiring", () => {
           setTimeout(() => { fs.writeFileSync(process.argv[1], "exited"); process.exit(0); }, ${stuckProvider ? 60_000 : 1_500});
         }); process.stdout.write("ready");`;
       const abandonedRunner = `const child = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(provider)}, process.argv[1]],
-        { detached: true, stdio: ["pipe", "pipe", "ignore"] }); child.stdout.once("data", () => process.stdout.write("ready"));`;
+        { detached: true, stdio: ["pipe", "pipe", "ignore"] }); child.stdout.once("data", () => process.stdout.write("ready"));
+        if (${lateDiagnostic}) process.once("SIGTERM", () => {
+          const { path, state } = JSON.parse(require("node:fs").readFileSync(process.argv[1] + ".late", "utf8"));
+          require("node:fs").writeFileSync(path, JSON.stringify(state));
+          process.kill(process.pid, "SIGTERM");
+        });`;
       const abandoned = mode === "runner-abandoned" || withThread || mode === "runner-of-other-start"
         ? withThread
           ? spawn(process.execPath, ["-e", abandonedRunner, providerState], { detached: true, stdio: ["ignore", "pipe", "ignore"] })
@@ -27806,8 +27813,12 @@ describe("runnerd provider runtime wiring", () => {
         commands: [{ type: "turn.start", status: "completed" }],
         committedEvents: [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
       }));
-      await writeFile(join(scoped, "runner/runner-state.json"), JSON.stringify({
-        ...durableRunnerState(identity, "ready"), ...(withThread ? { outbox: [], pendingTerminalDelivery: null } : {}),
+      const runnerState = {
+        ...durableRunnerState(identity, "ready"), ...(withThread ? { outbox: unsentOutput ? [{ eventType: "message.delta" }] : [], pendingTerminalDelivery: null } : {}),
+      };
+      await writeFile(join(scoped, "runner/runner-state.json"), JSON.stringify(runnerState));
+      if (lateDiagnostic) await writeFile(`${providerState}.late`, JSON.stringify({
+        path: join(scoped, "runner/runner-state.json"), state: { ...runnerState, reconnectCount: 1, outbox: [{ eventType: "harness.diagnostic" }] },
       }));
       if (withThread) await writeFile(join(scoped, "runner/codex-provider-state.json"), JSON.stringify({
         schema: "paperclip.runner.codex-provider-state.v1", lifecycle: "session_open",
@@ -27859,7 +27870,7 @@ describe("runnerd provider runtime wiring", () => {
       }) as Db["select"];
       state.createBackend.mockClear();
       const launch = createRunnerdBackend({ db, execution: next, runnerInstanceId: "runner" });
-      if (withThread) {
+      if (withThread && !unsentOutput) {
         await expect(launch).resolves.toBeDefined();
         expect(abandoned!.signalCode).toBe("SIGTERM");
         expect(await runningLocalProcessFamily(providers)).toEqual([]);
@@ -27869,9 +27880,9 @@ describe("runnerd provider runtime wiring", () => {
           for (const pid of left) expect(await localProcessFamily(Number(pid))).toEqual([]);
         } else expect(left).toEqual(["exited"]);
         expect(existsSync(join(scoped, "continuity-breaks"))).toBe(false);
-        expect(JSON.parse(await readFile(join(scoped, "runner/runner-state.json"), "utf8"))).toMatchObject({ lifecycle: "suspended" });
+        expect(JSON.parse(await readFile(join(scoped, "runner/runner-state.json"), "utf8"))).toMatchObject({ lifecycle: "suspended", outbox: [] });
         expect(JSON.parse(await readFile(join(scoped, "runner/codex-provider-state.json"), "utf8"))).toMatchObject({ threadId: "warm-thread" });
-      } else if (mode === "runner-stopped" || mode === "runner-abandoned") {
+      } else if (mode === "runner-stopped" || mode === "runner-abandoned" || unsentOutput) {
         await expect(launch).resolves.toBeDefined();
         if (abandoned) expect(abandoned.signalCode).toBe("SIGTERM");
         expect(state.createBackend).toHaveBeenCalledOnce();
