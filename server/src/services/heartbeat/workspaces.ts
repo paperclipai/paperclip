@@ -365,6 +365,43 @@ export function stripHostWorkspaceProvision(input: {
   return nextConfig;
 }
 
+export function resolveHostExecutionWorkspaceConfig(input: {
+  controllerOnly: boolean;
+  fresh: boolean;
+  useIsolatedTaskDirectory: boolean;
+  replacesUnusedFolder?: boolean;
+  keepsOwnTaskFolder?: boolean;
+  remoteAuthority: boolean;
+  mergedConfig: Record<string, unknown>;
+  reusableExistingExecutionWorkspace?: {
+    strategyType?: string | null;
+    metadata?: unknown;
+  } | null;
+}): Record<string, unknown> {
+  if (input.controllerOnly) return {};
+  const explicitStrategyType = readNonEmptyString(
+    parseObject(input.mergedConfig.workspaceStrategy).type,
+  );
+  const reusableMetadata = parseObject(input.reusableExistingExecutionWorkspace?.metadata);
+  const realizationMode = readNonEmptyString(
+    parseObject(reusableMetadata.workspaceRealization).mode,
+  );
+  const reusingCopyOrPrimaryWorkspace =
+    !explicitStrategyType &&
+    (input.reusableExistingExecutionWorkspace?.strategyType === "project_primary" ||
+      realizationMode === "copy");
+  return (input.fresh || input.useIsolatedTaskDirectory || input.replacesUnusedFolder ||
+      input.keepsOwnTaskFolder || reusingCopyOrPrimaryWorkspace) && !input.remoteAuthority
+    ? {
+        ...input.mergedConfig,
+        workspaceStrategy: {
+          ...parseObject(input.mergedConfig.workspaceStrategy),
+          type: "project_primary",
+        },
+      }
+    : input.mergedConfig;
+}
+
 export async function preflightLowTrustWorkspaceIsolation(input: {
   db?: Db;
   trustPreset: TrustPresetResolution;
