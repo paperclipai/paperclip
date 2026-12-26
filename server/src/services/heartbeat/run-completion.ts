@@ -1886,8 +1886,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       : !storageUnavailable ? thrownMessage
         : failureErrorCode === STORAGE_UNAVAILABLE_CODE ? storageUnavailableMessage(err) : storageUnavailableHeldMessage(err);
     const failureCause = GENERIC_RUN_FAILURE_CODES.has(failureErrorCode) ? thrownFailureCause : null;
-    logger.error({ err: identityRedactor.redact({ message: err instanceof Error ? err.message : String(err), stack: err instanceof Error ? err.stack : undefined }), runId,
-      errorCode: failureErrorCode, failureCause: thrownFailureCause }, "heartbeat execution failed");
+    const redactedThrownError = () => identityRedactor.redact({
+      message: err instanceof Error ? err.message : String(err),
+      stack: err instanceof Error ? err.stack : undefined,
+    });
+    const logLiveFailure = (errorCode: string) => logger.error({ err: redactedThrownError(), runId, agentId: agent.id,
+      errorCode, failureCause: thrownFailureCause }, "heartbeat execution failed");
 
     let logSummary: {
       bytes: number | null;
@@ -1933,10 +1937,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const workspaceProviderFailure = !stoppedDuringFailure ? findWorkspaceProviderFailureSummary(err) : null;
     const nativePreDispatchFailure = !stoppedDuringFailure && nativeTerminalFailureCode === null
       ? await nativePreDispatchFailureResult(run.id, nativeDispatchMayHaveStarted) : null;
+    const writtenErrorCode = stopSnapshot?.errorCode ?? (stoppedDuringFailure ? "cancelled" : failureErrorCode);
     const deferFailedStatusBroadcast = failureOutcome === "failed";
     const failedRunPatch = {
       error: message,
-      errorCode: stopSnapshot?.errorCode ?? (stoppedDuringFailure ? "cancelled" : failureErrorCode),
+      errorCode: writtenErrorCode,
       finishedAt: new Date(),
       resultJson: mergeRunStopMetadataForAgent(agent, failureOutcome, {
         errorCode: failureErrorCode,
@@ -1989,7 +1994,17 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             deferLiveStatusBroadcast: true,
           })
         : setRunStatusIfRunning(run.id, failureOutcome, failedRunPatch, failedRunReportOptions),
-    );
+    ).catch((writeErr: unknown) => {
+      logLiveFailure(writtenErrorCode);
+      throw writeErr;
+    });
+    const ownNativeTerminalFailure = Boolean(nativeTerminalFailureCode) && failedRunWrite.run?.status === "failed";
+    if ((failedRunWrite.updated && failedRunWrite.run?.status === "failed") || (!failedRunWrite.updated && ownNativeTerminalFailure)) {
+      logLiveFailure(failedRunWrite.run?.errorCode ?? writtenErrorCode);
+    } else {
+      logger.warn({ runId, agentId: agent.id, status: failedRunWrite.run?.status ?? null, errorCode: failureErrorCode,
+        failureCause: thrownFailureCause }, "heartbeat adapter failed after the run left running state");
+    }
     if (
       !failedRunWrite.updated &&
       !(
