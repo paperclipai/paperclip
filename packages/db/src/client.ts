@@ -1395,20 +1395,27 @@ async function constraintExists(
   return rows[0]?.exists ?? false;
 }
 
-async function functionExists(
+async function functionBodyMatches(
   sql: ReturnType<typeof postgres>,
   functionName: string,
+  statement: string,
 ): Promise<boolean> {
-  const rows = await sql<{ exists: boolean }[]>`
-    SELECT EXISTS (
-      SELECT 1
-      FROM pg_proc p
-      JOIN pg_namespace n ON n.oid = p.pronamespace
-      WHERE n.nspname = 'public'
-        AND p.proname = ${functionName}
-    ) AS exists
+  const withoutComments = statement.replace(/^\s*--.*$/gm, "");
+  const bodyStart = withoutComments.match(/\bAS\s+(\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$)/i);
+  if (!bodyStart || bodyStart.index === undefined) return false;
+  const tag = bodyStart[1];
+  const bodyFrom = bodyStart.index + bodyStart[0].length;
+  const bodyEnd = withoutComments.indexOf(tag, bodyFrom);
+  if (bodyEnd < 0) return false;
+  const expectedBody = withoutComments.slice(bodyFrom, bodyEnd).trim();
+  const rows = await sql<{ prosrc: string }[]>`
+    SELECT p.prosrc
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public'
+      AND p.proname = ${functionName}
   `;
-  return rows[0]?.exists ?? false;
+  return rows.some((row) => row.prosrc.trim() === expectedBody);
 }
 
 async function triggerExists(
@@ -1507,7 +1514,7 @@ async function migrationStatementAlreadyApplied(
     /^CREATE OR REPLACE FUNCTION "?([A-Za-z_][A-Za-z0-9_]*)"?\s*\(/i,
   );
   if (createFunctionMatch) {
-    return functionExists(sql, createFunctionMatch[1]);
+    return functionBodyMatches(sql, createFunctionMatch[1], statement);
   }
 
   const createTriggerMatch = normalized.match(
