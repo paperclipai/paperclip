@@ -90,23 +90,30 @@ describe("sortAttachmentsChronologically", () => {
 
 describe("buildIssueMediaGalleryItems", () => {
   it("orders multi-run screenshots chronologically so advancing from 01-v2 goes to 02-v2 then 03-v2", () => {
+    const v1FirstId = "10000000-0000-4000-8000-000000000001";
+    const v1SecondId = "10000000-0000-4000-8000-000000000002";
+    const v2FirstId = "20000000-0000-4000-8000-000000000001";
+    const v2SecondId = "20000000-0000-4000-8000-000000000002";
+    const v2ThirdId = "20000000-0000-4000-8000-000000000003";
+    const v2FourthId = "20000000-0000-4000-8000-000000000004";
+
     // Mirrors GET /api/issues/:id/attachments (desc createdAt) on PAP-15116:
     const attachmentsNewestFirst: IssueAttachment[] = [
-      makeAttachment({ id: "v2-04", originalFilename: "04-project-settings-workspaces-v2.png", createdAt: "2026-12-26T20:22:19.314Z" }),
-      makeAttachment({ id: "v2-03", originalFilename: "03-project-settings-context-v2.png", createdAt: "2026-12-26T20:22:18.030Z" }),
-      makeAttachment({ id: "v2-02", originalFilename: "02-project-settings-general-v2.png", createdAt: "2026-12-26T20:22:16.826Z" }),
-      makeAttachment({ id: "v2-01", originalFilename: "01-project-tasks-page-v2.png", createdAt: "2026-12-26T20:22:15.580Z" }),
-      makeAttachment({ id: "v1-02", originalFilename: "02-project-settings-general.png", createdAt: "2026-12-26T19:19:16.974Z" }),
-      makeAttachment({ id: "v1-01", originalFilename: "01-project-tasks-page.png", createdAt: "2026-12-26T19:19:15.424Z" }),
+      makeAttachment({ id: v2FourthId, originalFilename: "04-project-settings-workspaces-v2.png", createdAt: "2026-12-26T20:22:19.314Z" }),
+      makeAttachment({ id: v2ThirdId, originalFilename: "03-project-settings-context-v2.png", createdAt: "2026-12-26T20:22:18.030Z" }),
+      makeAttachment({ id: v2SecondId, originalFilename: "02-project-settings-general-v2.png", createdAt: "2026-12-26T20:22:16.826Z" }),
+      makeAttachment({ id: v2FirstId, originalFilename: "01-project-tasks-page-v2.png", createdAt: "2026-12-26T20:22:15.580Z" }),
+      makeAttachment({ id: v1SecondId, originalFilename: "02-project-settings-general.png", createdAt: "2026-12-26T19:19:16.974Z" }),
+      makeAttachment({ id: v1FirstId, originalFilename: "01-project-tasks-page.png", createdAt: "2026-12-26T19:19:15.424Z" }),
     ];
 
     const workProductsNewestFirst: IssueWorkProduct[] = [
-      makeMediaWorkProduct({ id: "wp-v2-04", attachmentId: "v2-04", originalFilename: "04-project-settings-workspaces-v2.png", createdAt: "2026-12-26T20:22:19.314Z" }),
-      makeMediaWorkProduct({ id: "wp-v2-03", attachmentId: "v2-03", originalFilename: "03-project-settings-context-v2.png", createdAt: "2026-12-26T20:22:18.030Z" }),
-      makeMediaWorkProduct({ id: "wp-v2-02", attachmentId: "v2-02", originalFilename: "02-project-settings-general-v2.png", createdAt: "2026-12-26T20:22:16.826Z" }),
-      makeMediaWorkProduct({ id: "wp-v2-01", attachmentId: "v2-01", originalFilename: "01-project-tasks-page-v2.png", createdAt: "2026-12-26T20:22:15.580Z" }),
-      makeMediaWorkProduct({ id: "wp-v1-02", attachmentId: "v1-02", originalFilename: "02-project-settings-general.png", createdAt: "2026-12-26T19:19:16.974Z" }),
-      makeMediaWorkProduct({ id: "wp-v1-01", attachmentId: "v1-01", originalFilename: "01-project-tasks-page.png", createdAt: "2026-12-26T19:19:15.424Z" }),
+      makeMediaWorkProduct({ id: "wp-v2-04", attachmentId: v2FourthId, originalFilename: "04-project-settings-workspaces-v2.png", createdAt: "2026-12-26T20:22:19.314Z", isPrimary: true }),
+      makeMediaWorkProduct({ id: "wp-v2-03", attachmentId: v2ThirdId, originalFilename: "03-project-settings-context-v2.png", createdAt: "2026-12-26T20:22:18.030Z" }),
+      makeMediaWorkProduct({ id: "wp-v2-02", attachmentId: v2SecondId, originalFilename: "02-project-settings-general-v2.png", createdAt: "2026-12-26T20:22:16.826Z" }),
+      makeMediaWorkProduct({ id: "wp-v2-01", attachmentId: v2FirstId, originalFilename: "01-project-tasks-page-v2.png", createdAt: "2026-12-26T20:22:15.580Z" }),
+      makeMediaWorkProduct({ id: "wp-v1-02", attachmentId: v1SecondId, originalFilename: "02-project-settings-general.png", createdAt: "2026-12-26T19:19:16.974Z" }),
+      makeMediaWorkProduct({ id: "wp-v1-01", attachmentId: v1FirstId, originalFilename: "01-project-tasks-page.png", createdAt: "2026-12-26T19:19:15.424Z" }),
     ];
 
     const gallery = buildIssueMediaGalleryItems(attachmentsNewestFirst, workProductsNewestFirst);
@@ -124,6 +131,26 @@ describe("buildIssueMediaGalleryItems", () => {
     expect(clickedIndex).toBe(2);
     expect(gallery[clickedIndex + 1]?.originalFilename).toBe("02-project-settings-general-v2.png");
     expect(gallery[clickedIndex + 2]?.originalFilename).toBe("03-project-settings-context-v2.png");
+  });
+
+  it("orders multiple work-product-only images chronologically even when primary/newest-first", () => {
+    const wpFirstAttachmentId = "30000000-0000-4000-8000-000000000001";
+    const wpSecondAttachmentId = "30000000-0000-4000-8000-000000000002";
+    const wpThirdAttachmentId = "30000000-0000-4000-8000-000000000003";
+
+    const workProductsNewestFirst: IssueWorkProduct[] = [
+      makeMediaWorkProduct({ id: "wp-03", attachmentId: wpThirdAttachmentId, originalFilename: "03-final.png", createdAt: "2026-12-26T20:25:03.000Z", isPrimary: true }),
+      makeMediaWorkProduct({ id: "wp-02", attachmentId: wpSecondAttachmentId, originalFilename: "02-middle.png", createdAt: "2026-12-26T20:25:02.000Z" }),
+      makeMediaWorkProduct({ id: "wp-01", attachmentId: wpFirstAttachmentId, originalFilename: "01-start.png", createdAt: "2026-12-26T20:25:01.000Z" }),
+    ];
+
+    const gallery = buildIssueMediaGalleryItems([], workProductsNewestFirst);
+
+    expect(gallery.map((item) => ({ id: item.id, filename: item.originalFilename }))).toEqual([
+      { id: "work-product-wp-01", filename: "01-start.png" },
+      { id: "work-product-wp-02", filename: "02-middle.png" },
+      { id: "work-product-wp-03", filename: "03-final.png" },
+    ]);
   });
 
   it("interleaves work-product-only media chronologically, deduplicates shared attachments, and excludes non-media files", () => {
