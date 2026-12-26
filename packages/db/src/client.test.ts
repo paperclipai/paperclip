@@ -258,4 +258,69 @@ describeEmbeddedPostgres("applyPendingMigrations", () => {
 
     await expect(inspectMigrations(connectionString)).resolves.toMatchObject({ status: "upToDate" });
   }, 20_000);
+
+  it("runs a pending CREATE OR REPLACE FUNCTION migration when the live body differs", async () => {
+    const connectionString = await createTempDatabase();
+    const sql = postgres(connectionString, { max: 1, onnotice: () => {} });
+    try {
+      const hash = await migrationHash("0535_agent_runtime_key_share_locks.sql");
+      const deleted = await sql.unsafe(
+        `DELETE FROM "drizzle"."__drizzle_migrations" WHERE hash = '${hash}'`,
+      );
+      expect(deleted.count).toBe(1);
+      await sql.unsafe(`
+        CREATE OR REPLACE FUNCTION paperclip_skill_runtime_changed() RETURNS trigger
+        LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$
+      `);
+    } finally {
+      await sql.end();
+    }
+
+    await applyPendingMigrations(connectionString);
+
+    const verifySql = postgres(connectionString, { max: 1, onnotice: () => {} });
+    try {
+      const rows = await verifySql.unsafe<{ prosrc: string }[]>(`
+        SELECT prosrc FROM pg_proc WHERE proname = 'paperclip_skill_runtime_changed'
+      `);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].prosrc).toContain("FOR KEY SHARE");
+    } finally {
+      await verifySql.end();
+    }
+    await expect(inspectMigrations(connectionString)).resolves.toMatchObject({ status: "upToDate" });
+  }, 20_000);
+
+  it("repairs history for a superseded function migration instead of replaying it", async () => {
+    const connectionString = await createTempDatabase();
+    const sql = postgres(connectionString, { max: 1, onnotice: () => {} });
+    try {
+      // 0535 rewrote three functions first created by 0378. With only the
+      // 0378 history row missing, the live bodies are the newer 0535
+      // definitions; replaying 0378 would downgrade them and then fail on
+      // its CREATE TRIGGER statements, which already exist.
+      const hash = await migrationHash("0378_environment_skill_runtime_hooks.sql");
+      const deleted = await sql.unsafe(
+        `DELETE FROM "drizzle"."__drizzle_migrations" WHERE hash = '${hash}'`,
+      );
+      expect(deleted.count).toBe(1);
+    } finally {
+      await sql.end();
+    }
+
+    await applyPendingMigrations(connectionString);
+
+    const verifySql = postgres(connectionString, { max: 1, onnotice: () => {} });
+    try {
+      const rows = await verifySql.unsafe<{ prosrc: string }[]>(`
+        SELECT prosrc FROM pg_proc WHERE proname = 'paperclip_skill_runtime_changed'
+      `);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].prosrc).toContain("FOR KEY SHARE");
+      expect(rows[0].prosrc).not.toContain("FOR NO KEY UPDATE");
+    } finally {
+      await verifySql.end();
+    }
+    await expect(inspectMigrations(connectionString)).resolves.toMatchObject({ status: "upToDate" });
+  }, 20_000);
 });

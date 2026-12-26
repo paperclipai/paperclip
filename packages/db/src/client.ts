@@ -1395,20 +1395,62 @@ async function constraintExists(
   return rows[0]?.exists ?? false;
 }
 
-async function functionExists(
+function extractFunctionBody(statement: string): string | null {
+  const withoutComments = statement.replace(/^\s*--.*$/gm, "");
+  const bodyStart = withoutComments.match(/\bAS\s+(\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$)/i);
+  if (!bodyStart || bodyStart.index === undefined) return null;
+  const tag = bodyStart[1];
+  const bodyFrom = bodyStart.index + bodyStart[0].length;
+  const bodyEnd = withoutComments.indexOf(tag, bodyFrom);
+  if (bodyEnd < 0) return null;
+  return withoutComments.slice(bodyFrom, bodyEnd).trim();
+}
+
+async function functionBodyMatches(
   sql: ReturnType<typeof postgres>,
   functionName: string,
+  statement: string,
+  laterMigrationFiles: string[] = [],
+  migrationContentCache: Map<string, string> = new Map(),
 ): Promise<boolean> {
-  const rows = await sql<{ exists: boolean }[]>`
-    SELECT EXISTS (
-      SELECT 1
-      FROM pg_proc p
-      JOIN pg_namespace n ON n.oid = p.pronamespace
-      WHERE n.nspname = 'public'
-        AND p.proname = ${functionName}
-    ) AS exists
+  const expectedBody = extractFunctionBody(statement);
+  if (expectedBody === null) return false;
+  const rows = await sql<{ prosrc: string }[]>`
+    SELECT p.prosrc
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public'
+      AND p.proname = ${functionName}
   `;
-  return rows[0]?.exists ?? false;
+  const liveBodies = rows.map((row) => row.prosrc.trim());
+  if (liveBodies.includes(expectedBody)) return true;
+
+  // A later migration may have superseded this definition (e.g. 0535 rewrote
+  // functions first created by 0378). If the live body is exactly a later
+  // definition, this migration's effect is already in the database and only
+  // its history row is missing; replaying it would downgrade the function
+  // and can fail on non-idempotent statements such as CREATE TRIGGER.
+  for (const migrationFile of laterMigrationFiles) {
+    let content = migrationContentCache.get(migrationFile);
+    if (content === undefined) {
+      content = await readMigrationFileContent(migrationFile);
+      migrationContentCache.set(migrationFile, content);
+    }
+    if (!content.includes(functionName)) continue;
+    for (const laterStatement of splitMigrationStatements(content)) {
+      const normalized = laterStatement
+        .replace(/^\s*--.*$/gm, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      const createFunctionMatch = normalized.match(
+        /^CREATE OR REPLACE FUNCTION "?([A-Za-z_][A-Za-z0-9_]*)"?\s*\(/i,
+      );
+      if (!createFunctionMatch || createFunctionMatch[1] !== functionName) continue;
+      const laterBody = extractFunctionBody(laterStatement);
+      if (laterBody !== null && liveBodies.includes(laterBody)) return true;
+    }
+  }
+  return false;
 }
 
 async function triggerExists(
@@ -1463,6 +1505,8 @@ async function heartbeatNextEventSequencesAreCurrent(
 async function migrationStatementAlreadyApplied(
   sql: ReturnType<typeof postgres>,
   statement: string,
+  laterMigrationFiles: string[] = [],
+  migrationContentCache: Map<string, string> = new Map(),
 ): Promise<boolean> {
   const normalized = statement
     .replace(/^\s*--.*$/gm, "")
@@ -1507,7 +1551,13 @@ async function migrationStatementAlreadyApplied(
     /^CREATE OR REPLACE FUNCTION "?([A-Za-z_][A-Za-z0-9_]*)"?\s*\(/i,
   );
   if (createFunctionMatch) {
-    return functionExists(sql, createFunctionMatch[1]);
+    return functionBodyMatches(
+      sql,
+      createFunctionMatch[1],
+      statement,
+      laterMigrationFiles,
+      migrationContentCache,
+    );
   }
 
   const createTriggerMatch = normalized.match(
@@ -1540,12 +1590,19 @@ async function migrationStatementAlreadyApplied(
 async function migrationContentAlreadyApplied(
   sql: ReturnType<typeof postgres>,
   migrationContent: string,
+  laterMigrationFiles: string[] = [],
+  migrationContentCache: Map<string, string> = new Map(),
 ): Promise<boolean> {
   const statements = splitMigrationStatements(migrationContent);
   if (statements.length === 0) return false;
 
   for (const statement of statements) {
-    const applied = await migrationStatementAlreadyApplied(sql, statement);
+    const applied = await migrationStatementAlreadyApplied(
+      sql,
+      statement,
+      laterMigrationFiles,
+      migrationContentCache,
+    );
     if (!applied) return false;
   }
 
@@ -1637,9 +1694,19 @@ export async function reconcilePendingMigrationHistory(
     const columnNames = await getMigrationTableColumnNames(sql, migrationTableSchema);
     const qualifiedTable = `${quoteIdentifier(migrationTableSchema)}.${quoteIdentifier(DRIZZLE_MIGRATIONS_TABLE)}`;
 
+    const migrationContentCache = new Map<string, string>();
     for (const migrationFile of state.pendingMigrations) {
       const migrationContent = await readMigrationFileContent(migrationFile);
-      const alreadyApplied = await migrationContentAlreadyApplied(sql, migrationContent);
+      const migrationIndex = state.availableMigrations.indexOf(migrationFile);
+      const laterMigrationFiles = migrationIndex >= 0
+        ? state.availableMigrations.slice(migrationIndex + 1)
+        : [];
+      const alreadyApplied = await migrationContentAlreadyApplied(
+        sql,
+        migrationContent,
+        laterMigrationFiles,
+        migrationContentCache,
+      );
       if (!alreadyApplied) break;
 
       const hash = createHash("sha256").update(migrationContent).digest("hex");
