@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { ToastProvider } from "@/context/ToastContext";
 import { CoordinatorTasks } from "./CoordinatorTasks";
 
 const scope = vi.hoisted(() => ({ companyId: "company-a", userId: "user-a" }));
@@ -24,6 +25,20 @@ vi.mock("@/context/BreadcrumbContext", () => ({
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
   useCoordinatorWorkspaceEnabled: () => ({ userId: scope.userId, loaded: true }),
 }));
+vi.mock("@/components/KanbanBoard", () => ({
+  KanbanBoard: ({ issues, onUpdateIssue }: {
+    issues: ReadonlyArray<{ id: string; title: string }>;
+    onUpdateIssue: (id: string, data: Record<string, unknown>) => void;
+  }) => (
+    <div>
+      {issues.map((issue) => (
+        <button key={issue.id} onClick={() => onUpdateIssue(issue.id, { status: "in_progress" })}>
+          {issue.title}
+        </button>
+      ))}
+    </div>
+  ),
+}));
 
 it("remembers the layout after reloading and keeps it scoped to the viewer and organization", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -37,7 +52,9 @@ it("remembers the layout after reloading and keeps it scoped to the viewer and o
       <QueryClientProvider client={client}>
         <MemoryRouter key={navigation} initialEntries={["/issues?view=all"]}>
           <TooltipProvider>
-            <CoordinatorTasks />
+            <ToastProvider>
+              <CoordinatorTasks />
+            </ToastProvider>
           </TooltipProvider>
         </MemoryRouter>
       </QueryClientProvider>,
@@ -106,8 +123,10 @@ it("enables the filter indicator and shows '<agent name>'s Tasks' with avatar wh
         <QueryClientProvider client={client}>
           <MemoryRouter initialEntries={["/issues?participantAgentId=agent-1&view=all"]}>
             <TooltipProvider>
-              <CoordinatorTasks />
-              <LocationProbe />
+              <ToastProvider>
+                <CoordinatorTasks />
+                <LocationProbe />
+              </ToastProvider>
             </TooltipProvider>
           </MemoryRouter>
         </QueryClientProvider>,
@@ -143,6 +162,74 @@ it("enables the filter indicator and shows '<agent name>'s Tasks' with avatar wh
     expect(container.querySelector('button[title="Filter"]')).toBeTruthy();
     const clearedCrumbs = setBreadcrumbsMock.mock.calls.at(-1)?.[0];
     expect(clearedCrumbs).toEqual([{ label: "Tasks" }]);
+  } finally {
+    await act(async () => root.unmount());
+    client.clear();
+    container.remove();
+    localStorage.clear();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("keeps the task visible when a board update is rejected", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const task = {
+    id: "issue-1", identifier: "PAP-1", issueNumber: 1, companyId: "company-a",
+    projectId: null, parentId: null, title: "Seeded board task", status: "todo",
+    priority: "medium", labels: [], labelIds: [], assigneeAgentId: null, assigneeUserId: null,
+    createdAt: "2026-05-05T00:00:00.000Z", updatedAt: "2026-05-05T00:00:00.000Z",
+  };
+  const seen: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+    seen.push(`${method} ${url}`);
+    if (method === "PATCH") {
+      return Response.json({ error: { message: "Update refused" } }, { status: 422 });
+    }
+    if (url.includes("/api/auth/get-session")) {
+      return Response.json({ user: { id: "user-a" } });
+    }
+    if (url.includes("/companies/company-a/issues")) {
+      return Response.json([task]);
+    }
+    return Response.json([]);
+  }));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const button = (label: string) => container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+
+  try {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/issues?view=all"]}>
+            <TooltipProvider>
+              <ToastProvider>
+                <CoordinatorTasks />
+              </ToastProvider>
+            </TooltipProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("Seeded board task"));
+    await act(async () => button("Board view").click());
+    await vi.waitFor(() => {
+      expect([...container.querySelectorAll("button")].some((el) => el.textContent === "Seeded board task")).toBe(true);
+    });
+
+    await act(async () => {
+      [...container.querySelectorAll("button")].find((el) => el.textContent === "Seeded board task")!.click();
+    });
+    await vi.waitFor(() => {
+      expect(seen.some((entry) => entry.startsWith("PATCH /api/issues/issue-1"))).toBe(true);
+      expect(seen.filter((entry) => entry.startsWith("GET") && entry.includes("/companies/company-a/issues")).length).toBeGreaterThan(1);
+    });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).toContain("Seeded board task");
   } finally {
     await act(async () => root.unmount());
     client.clear();
