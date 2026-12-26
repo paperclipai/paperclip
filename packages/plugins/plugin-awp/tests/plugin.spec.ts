@@ -14,6 +14,8 @@ type ImportResult = {
   plan?: { steps: Array<{ id: string; assigneeAgentId: string | null }> } | null;
 };
 
+const USER = { actor: { type: "user" as const, userId: "user-1" } };
+
 async function setup(overrides: { status?: "idle" | "terminated" } = {}) {
   const companyId = crypto.randomUUID();
   const agentId = crypto.randomUUID();
@@ -48,11 +50,11 @@ describe("AWP plugin", () => {
       if (calls === 3) throw new Error("Cannot assign work to terminated agents");
       return create(input);
     };
-    const stopped = await harness.performAction<ImportResult>("import", { companyId, manifest: TICKET_OPTIMIZER });
+    const stopped = await harness.performAction<ImportResult>("import", { companyId, manifest: TICKET_OPTIMIZER }, USER);
     expect(stopped.failed).toEqual({ stepId: "optimize", message: "Cannot assign work to terminated agents" });
     expect(stopped.steps.map((step) => step.stepId)).toEqual(["read"]);
     harness.ctx.issues.create = create;
-    const resumed = await harness.performAction<ImportResult>("import", { companyId, manifest: TICKET_OPTIMIZER, rootIssueId: stopped.rootIssueId });
+    const resumed = await harness.performAction<ImportResult>("import", { companyId, manifest: TICKET_OPTIMIZER, rootIssueId: stopped.rootIssueId }, USER);
     expect(resumed.failed).toBeNull();
     expect(resumed.rootIssueId).toBe(stopped.rootIssueId);
     expect(resumed.steps.map((step) => step.stepId)).toEqual(["read", "optimize", "write"]);
@@ -60,7 +62,20 @@ describe("AWP plugin", () => {
     const all = await harness.ctx.issues.list({ companyId, limit: 200 });
     expect(all.filter((issue) => issue.parentId === stopped.rootIssueId)).toHaveLength(3);
     expect(all.filter((issue) => issue.parentId === null || issue.parentId === undefined)).toHaveLength(1);
-    await expect(harness.performAction("import", { companyId, manifest: STARTER_MANIFEST, rootIssueId: stopped.rootIssueId })).rejects.toThrow("The task is not an import of this manifest");
+    await expect(harness.performAction("import", { companyId, manifest: STARTER_MANIFEST, rootIssueId: stopped.rootIssueId }, USER)).rejects.toThrow("The task is not an import of this manifest");
+  });
+
+  it("creates nothing when the host denies an assignment for the user", async () => {
+    const { companyId, agentId, harness } = await setup();
+    const targets: Array<string | null | undefined> = [];
+    harness.ctx.authorization.policies.previewAssignment = async (input) => {
+      targets.push(input.target.assigneeAgentId);
+      return { allowed: input.target.assigneeAgentId !== agentId, action: "tasks:assign", explanation: "No grant for this agent.", reason: "denied" };
+    };
+    await expect(harness.performAction("import", { companyId, manifest: TICKET_OPTIMIZER }, USER)).rejects.toThrow("step optimize: No grant for this agent.");
+    expect(targets).toContain(agentId);
+    await expect(harness.ctx.issues.list({ companyId, limit: 10 })).resolves.toHaveLength(0);
+    await expect(harness.performAction("import", { companyId, manifest: TICKET_OPTIMIZER })).rejects.toThrow("signed-in user");
   });
 
   it("refuses each action for an agent actor", async () => {
@@ -81,9 +96,9 @@ describe("AWP plugin", () => {
       if (calls === 3) throw new Error("stop");
       return create(input);
     };
-    const stopped = await harness.performAction<ImportResult>("import", { companyId, manifest: TICKET_OPTIMIZER });
+    const stopped = await harness.performAction<ImportResult>("import", { companyId, manifest: TICKET_OPTIMIZER }, USER);
     harness.ctx.issues.create = create;
-    const resume = () => harness.performAction<ImportResult>("import", { companyId, manifest: TICKET_OPTIMIZER, rootIssueId: stopped.rootIssueId });
+    const resume = () => harness.performAction<ImportResult>("import", { companyId, manifest: TICKET_OPTIMIZER, rootIssueId: stopped.rootIssueId }, USER);
     const [first, second] = await Promise.all([resume(), resume()]);
     expect(first.steps.map((step) => step.issueId)).toEqual(second.steps.map((step) => step.issueId));
     const all = await harness.ctx.issues.list({ companyId, limit: 200 });
@@ -111,7 +126,7 @@ describe("AWP plugin", () => {
 
   it("imports a workflow as an issue tree with blockers, assignees and the manifest document", async () => {
     const { companyId, agentId, harness } = await setup();
-    const result = await harness.performAction<ImportResult>("import", { companyId, manifest: TICKET_OPTIMIZER });
+    const result = await harness.performAction<ImportResult>("import", { companyId, manifest: TICKET_OPTIMIZER }, USER);
     expect(result.valid).toBe(true);
     expect(result.steps.map((step) => [step.stepId, step.executor, step.assigneeAgentId])).toEqual([
       ["read", "operator", null],
@@ -135,7 +150,7 @@ describe("AWP plugin", () => {
 
   it("creates nothing for an invalid manifest", async () => {
     const { companyId, harness } = await setup();
-    const result = await harness.performAction<ImportResult>("import", { companyId, manifest: TICKET_OPTIMIZER.replace("type: tool", "type: magic") });
+    const result = await harness.performAction<ImportResult>("import", { companyId, manifest: TICKET_OPTIMIZER.replace("type: tool", "type: magic") }, USER);
     expect(result.valid).toBe(false);
     expect(result.rootIssueId).toBeNull();
     expect(await harness.ctx.issues.list({ companyId })).toEqual([]);
@@ -143,7 +158,7 @@ describe("AWP plugin", () => {
 
   it("exports the imported tree as a valid AWP manifest", async () => {
     const { companyId, harness } = await setup();
-    const imported = await harness.performAction<ImportResult>("import", { companyId, manifest: TICKET_OPTIMIZER });
+    const imported = await harness.performAction<ImportResult>("import", { companyId, manifest: TICKET_OPTIMIZER }, USER);
     const exported = await harness.performAction<{ valid: boolean; yaml: string }>("export", { companyId, issueId: imported.rootIssueId });
     expect(exported.valid).toBe(true);
     expect(exported.yaml).toContain("id: optimize");

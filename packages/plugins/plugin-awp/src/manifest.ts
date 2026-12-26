@@ -15,6 +15,7 @@ const manifest: PaperclipPluginManifestV1 = {
     "issue.documents.read",
     "issue.documents.write",
     "agents.read",
+    "authorization.policies.read",
     "ui.page.register",
     "ui.detailTab.register"
   ],
