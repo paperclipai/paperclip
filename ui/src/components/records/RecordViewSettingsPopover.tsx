@@ -33,7 +33,6 @@ import type {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { NativeSelect } from "@/components/ui/select";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
@@ -525,54 +524,114 @@ export function RecordViewSettingsPopover({
                 </>
               ) : null}
 
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-foreground">Open records in</span>
-                <NativeSelect
+              <div className="space-y-1.5">
+                <span className="block text-foreground">Open records in</span>
+                <div
+                  role="radiogroup"
                   aria-label="Open records in"
-                  value={settings.openMode}
-                  onChange={(e) =>
-                    onUpdateSettings({ openMode: e.target.value as RecordViewOpenMode })
-                  }
-                  className="h-7 w-auto shrink-0 py-0.5 text-base whitespace-nowrap md:text-xs"
+                  className="grid grid-cols-2 gap-1.5"
                 >
-                  <option value="side_peek">Side peek</option>
-                  <option value="full_page">Full page</option>
-                </NativeSelect>
+                  {(
+                    [
+                      { value: "side_peek", label: "Side peek" },
+                      { value: "full_page", label: "Full page" },
+                    ] as const satisfies readonly { value: RecordViewOpenMode; label: string }[]
+                  ).map((opt) => {
+                    const active = settings.openMode === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        onClick={() => onUpdateSettings({ openMode: opt.value })}
+                        className={cn(
+                          "rounded-md border px-2 py-1.5 text-center text-xs font-medium transition-colors",
+                          active
+                            ? "border-primary bg-accent/60 text-foreground"
+                            : "border-border text-muted-foreground hover:bg-muted/50 hover:text-foreground",
+                        )}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
 
             {layout === "board" ? (
               <div className="space-y-2.5 border-t border-border pt-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-foreground">Card preview</span>
-                  <NativeSelect
+                <div className="space-y-1.5">
+                  <span className="block text-foreground">Card preview</span>
+                  <div
+                    role="radiogroup"
                     aria-label="Card preview"
-                    value={settings.cardPreview}
-                    onChange={(e) =>
-                      onUpdateSettings({ cardPreview: e.target.value as RecordViewCardPreview })
-                    }
-                    className="h-7 w-auto shrink-0 py-0.5 text-base whitespace-nowrap md:text-xs"
+                    className="grid grid-cols-3 gap-1.5"
                   >
-                    <option value="none">None</option>
-                    <option value="document">Document content</option>
-                    <option value="files">Files &amp; media</option>
-                  </NativeSelect>
+                    {(
+                      [
+                        { value: "none", label: "None" },
+                        { value: "document", label: "Document" },
+                        { value: "files", label: "Files" },
+                      ] as const satisfies readonly { value: RecordViewCardPreview; label: string }[]
+                    ).map((opt) => {
+                      const active = settings.cardPreview === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          onClick={() => onUpdateSettings({ cardPreview: opt.value })}
+                          className={cn(
+                            "rounded-md border px-1.5 py-1.5 text-center text-xs font-medium transition-colors",
+                            active
+                              ? "border-primary bg-accent/60 text-foreground"
+                              : "border-border text-muted-foreground hover:bg-muted/50 hover:text-foreground",
+                          )}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-foreground">Card size</span>
-                  <NativeSelect
+                <div className="space-y-1.5">
+                  <span className="block text-foreground">Card size</span>
+                  <div
+                    role="radiogroup"
                     aria-label="Card size"
-                    value={settings.cardSize}
-                    onChange={(e) =>
-                      onUpdateSettings({ cardSize: e.target.value as RecordViewCardSize })
-                    }
-                    className="h-7 w-auto shrink-0 py-0.5 text-base whitespace-nowrap md:text-xs"
+                    className="grid grid-cols-3 gap-1.5"
                   >
-                    <option value="small">Small</option>
-                    <option value="medium">Medium</option>
-                    <option value="large">Large</option>
-                  </NativeSelect>
+                    {(
+                      [
+                        { value: "small", label: "Small" },
+                        { value: "medium", label: "Medium" },
+                        { value: "large", label: "Large" },
+                      ] as const satisfies readonly { value: RecordViewCardSize; label: string }[]
+                    ).map((opt) => {
+                      const active = settings.cardSize === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          onClick={() => onUpdateSettings({ cardSize: opt.value })}
+                          className={cn(
+                            "rounded-md border px-1.5 py-1.5 text-center text-xs font-medium transition-colors",
+                            active
+                              ? "border-primary bg-accent/60 text-foreground"
+                              : "border-border text-muted-foreground hover:bg-muted/50 hover:text-foreground",
+                          )}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
                 <div className="space-y-1.5 rounded-md bg-muted/30 p-2">
@@ -678,7 +737,7 @@ export function RecordViewSettingsPopover({
                       size="icon-xs"
                       aria-label={`Move ${col.name} up`}
                       onClick={() => moveVisibleColumn(col.id, -1)}
-                      className="opacity-0 group-hover/prop:opacity-100 focus-visible:opacity-100"
+                      className="opacity-100 sm:opacity-0 sm:group-hover/prop:opacity-100 focus-visible:opacity-100"
                     >
                       <ArrowUp className="size-3" />
                     </Button>
@@ -688,7 +747,7 @@ export function RecordViewSettingsPopover({
                       size="icon-xs"
                       aria-label={`Move ${col.name} down`}
                       onClick={() => moveVisibleColumn(col.id, 1)}
-                      className="opacity-0 group-hover/prop:opacity-100 focus-visible:opacity-100"
+                      className="opacity-100 sm:opacity-0 sm:group-hover/prop:opacity-100 focus-visible:opacity-100"
                     >
                       <ArrowDown className="size-3" />
                     </Button>

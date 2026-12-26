@@ -426,6 +426,74 @@ describe("Record Databases Web UI", () => {
     expect(container.querySelector('[data-testid="records-protected"]')).not.toBeNull();
   });
 
+  it("sorts databases in Records by Name (default), Recently updated, and Recently created", async () => {
+    const response: ListRecordDatabasesResponse = {
+      databases: [
+        makeDatabase({
+          id: "db-alpha",
+          path: "alpha",
+          name: "Alpha",
+          createdAt: "2026-12-01T10:00:00Z",
+          updatedAt: "2026-12-02T10:00:00Z",
+        }),
+        makeDatabase({
+          id: "db-beta",
+          path: "beta",
+          name: "Beta",
+          createdAt: "2026-12-05T10:00:00Z",
+          updatedAt: "2026-12-06T10:00:00Z",
+        }),
+        makeDatabase({
+          id: "db-gamma",
+          path: "gamma",
+          name: "Gamma",
+          createdAt: "2026-12-03T10:00:00Z",
+          updatedAt: "2026-12-10T10:00:00Z",
+        }),
+      ],
+      folders: [],
+    };
+    mockRecordsApi.listDatabases.mockResolvedValue(response);
+
+    await renderWithProviders(<RecordDatabases />, "/records");
+
+    const rowNames = () =>
+      Array.from(container.querySelectorAll("tbody tr td:first-child a")).map((a) =>
+        a.textContent?.trim(),
+      );
+
+    expect(rowNames()).toEqual(["Alpha", "Beta", "Gamma"]);
+
+    const openSortMenu = async () => {
+      const sortBtn = container.querySelector('button[aria-label="Sort databases"]') as HTMLButtonElement | null;
+      expect(sortBtn).not.toBeNull();
+      await act(async () => {
+        sortBtn!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+        sortBtn!.click();
+      });
+    };
+
+    await openSortMenu();
+    const recentlyUpdatedItem = Array.from(document.body.querySelectorAll('[role="menuitem"]')).find(
+      (el) => el.textContent?.includes("Recently updated"),
+    ) as HTMLElement | undefined;
+    expect(recentlyUpdatedItem).toBeDefined();
+    await act(async () => {
+      recentlyUpdatedItem!.click();
+    });
+    expect(rowNames()).toEqual(["Gamma", "Beta", "Alpha"]);
+
+    await openSortMenu();
+    const recentlyCreatedItem = Array.from(document.body.querySelectorAll('[role="menuitem"]')).find(
+      (el) => el.textContent?.includes("Recently created"),
+    ) as HTMLElement | undefined;
+    expect(recentlyCreatedItem).toBeDefined();
+    await act(async () => {
+      recentlyCreatedItem!.click();
+    });
+    expect(rowNames()).toEqual(["Beta", "Gamma", "Alpha"]);
+  });
+
   it("derives lazy folder navigation, filters by folder subtree and search, and renames folders", async () => {
     const response: ListRecordDatabasesResponse = {
       databases: [

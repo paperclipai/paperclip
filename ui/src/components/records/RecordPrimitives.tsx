@@ -1,18 +1,20 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   AlignLeft,
-  ArrowDownAZ,
-  ArrowUpAZ,
+  ArrowDown,
+  ArrowUp,
   ArrowUpDown,
   ArrowUpRight,
   Bot,
   Braces,
   Calendar,
+  Check,
   CheckSquare,
   ChevronDown,
   ChevronRight,
   CircleChevronDown,
   CircleDashed,
+  Clock,
   Database,
   Folder,
   FolderOpen,
@@ -51,7 +53,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { NativeSelect } from "@/components/ui/select";
+import { selectTriggerClassName } from "@/components/ui/select";
 import { Link } from "@/lib/router";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
@@ -476,6 +478,107 @@ export interface RecordFilterSortToolbarProps {
   onSortOpenChange?: (open: boolean) => void;
 }
 
+interface InlinePopoverSelectOption {
+  value: string;
+  label: string;
+}
+
+/**
+ * In-flow expandable option picker for use inside Radix PopoverContent.
+ * Avoids native <select> (whose iOS Safari picker dismisses the parent Popover)
+ * and avoids portaled nested popovers (which trigger outside-interaction dismissal).
+ */
+function InlinePopoverSelect({
+  id,
+  ariaLabel,
+  value,
+  options,
+  open,
+  onOpenChange,
+  onChange,
+}: {
+  id: string;
+  ariaLabel: string;
+  value: string;
+  options: readonly InlinePopoverSelectOption[];
+  open: boolean;
+  onOpenChange: (next: boolean) => void;
+  onChange: (nextValue: string) => void;
+}) {
+  const selected = options.find((opt) => opt.value === value) ?? options[0];
+
+  return (
+    <div className="space-y-1">
+      <button
+        id={id}
+        type="button"
+        aria-label={ariaLabel}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => onOpenChange(!open)}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            onOpenChange(true);
+          } else if (e.key === "Escape" && open) {
+            e.preventDefault();
+            e.stopPropagation();
+            onOpenChange(false);
+          }
+        }}
+        className={cn(
+          selectTriggerClassName,
+          "h-9 w-full min-w-0 px-2.5 py-1 text-base md:h-8 md:text-xs",
+        )}
+      >
+        <span className="min-w-0 truncate text-left">{selected?.label ?? value}</span>
+        <ChevronDown
+          className={cn("size-3.5 shrink-0 opacity-60 transition-transform", open && "rotate-180")}
+          aria-hidden="true"
+        />
+      </button>
+
+      {open ? (
+        <div
+          role="listbox"
+          aria-label={ariaLabel}
+          className="max-h-44 space-y-0.5 overflow-y-auto rounded-md border border-border bg-background p-1"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              onOpenChange(false);
+            }
+          }}
+        >
+          {options.map((opt) => {
+            const isSelected = opt.value === value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                role="option"
+                aria-selected={isSelected}
+                onClick={() => {
+                  onChange(opt.value);
+                  onOpenChange(false);
+                }}
+                className={cn(
+                  "flex min-h-8 w-full items-center justify-between gap-2 rounded px-2 py-1 text-left text-xs transition-colors hover:bg-accent sm:min-h-7",
+                  isSelected ? "bg-accent/60 font-medium text-foreground" : "text-foreground",
+                )}
+              >
+                <span className="min-w-0 truncate">{opt.label}</span>
+                {isSelected ? <Check className="size-3.5 shrink-0 text-foreground" aria-hidden="true" /> : null}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function RecordViewToolbarActions({
   columns,
   search,
@@ -502,16 +605,79 @@ export function RecordViewToolbarActions({
   const [draftField, setDraftField] = useState("title");
   const [draftOperator, setDraftOperator] = useState<RecordFilterOperator>("contains");
   const [draftValue, setDraftValue] = useState("");
+  const [openFilterPicker, setOpenFilterPicker] = useState<"field" | "op" | "val" | null>(null);
 
   useEffect(() => {
     if (search) setSearchExpanded(true);
   }, [search]);
+
+  useEffect(() => {
+    if (!filterOpen) setOpenFilterPicker(null);
+  }, [filterOpen]);
 
   const activeSort = sorts[0] ?? { field: "position", direction: "asc" as const };
   const hasCustomSort =
     activeSort.field !== "position" || activeSort.direction !== "asc";
   const selectedColumn = columns.find((c) => c.key === draftField || c.id === draftField);
   const isUnary = draftOperator === "is_empty" || draftOperator === "is_not_empty";
+
+  const sortableColumns = columns.filter(
+    (c) => c.kind !== "relation" && c.kind !== "json" && c.kind !== "files",
+  );
+
+  const isDateLikeSortField = (() => {
+    const field = activeSort.field;
+    if (field === "updatedAt" || field === "createdAt") return true;
+    const col = sortableColumns.find((c) => c.key === field || c.id === field);
+    return col?.kind === "date";
+  })();
+
+  const filterFieldOptions: InlinePopoverSelectOption[] = [
+    { value: "title", label: "Title" },
+    { value: "hasLinkedTasks", label: "Has linked tasks" },
+    ...columns.map((col) => ({ value: col.key, label: col.name })),
+  ];
+
+  const filterOperatorOptions: InlinePopoverSelectOption[] = INTERACTIVE_OPERATORS.map((op) => ({
+    value: op,
+    label: FILTER_OPERATOR_LABELS[op],
+  }));
+
+  const handleSelectFilterField = (next: string) => {
+    setDraftField(next);
+    const col = columns.find((c) => c.key === next);
+    if (next === "hasLinkedTasks" || col?.kind === "boolean") {
+      setDraftOperator("eq");
+      setDraftValue("true");
+    } else if (col?.kind === "select" || col?.kind === "status") {
+      setDraftOperator("eq");
+      setDraftValue(col.config?.options?.[0]?.key ?? "");
+    } else if (col?.kind === "files") {
+      setDraftOperator("is_not_empty");
+      setDraftValue("");
+    } else {
+      setDraftOperator("contains");
+      setDraftValue("");
+    }
+  };
+
+  const handleSelectSortField = (field: string, defaultDirection: "asc" | "desc") => {
+    const isSameField =
+      activeSort.field === field ||
+      sortableColumns.some(
+        (col) =>
+          (col.key === field || col.id === field) &&
+          (activeSort.field === col.key || activeSort.field === col.id),
+      );
+    if (isSameField) {
+      if (field === "position") return;
+      onSortsChange([
+        { field, direction: activeSort.direction === "asc" ? "desc" : "asc" },
+      ]);
+      return;
+    }
+    onSortsChange([{ field, direction: defaultDirection }]);
+  };
 
   const handleAddFilter = (event: FormEvent) => {
     event.preventDefault();
@@ -569,55 +735,30 @@ export function RecordViewToolbarActions({
               <Label htmlFor="record-filter-field" className="text-xs">
                 Property
               </Label>
-              <NativeSelect
+              <InlinePopoverSelect
                 id="record-filter-field"
+                ariaLabel="Filter property"
                 value={draftField}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  setDraftField(next);
-                  const col = columns.find((c) => c.key === next);
-                  if (next === "hasLinkedTasks" || col?.kind === "boolean") {
-                    setDraftOperator("eq");
-                    setDraftValue("true");
-                  } else if (col?.kind === "select" || col?.kind === "status") {
-                    setDraftOperator("eq");
-                    setDraftValue(col.config?.options?.[0]?.key ?? "");
-                  } else if (col?.kind === "files") {
-                    setDraftOperator("is_not_empty");
-                    setDraftValue("");
-                  } else {
-                    setDraftOperator("contains");
-                    setDraftValue("");
-                  }
-                }}
-                className="h-8 text-base md:text-xs"
-              >
-                <option value="title">Title</option>
-                <option value="hasLinkedTasks">Has linked tasks</option>
-                {columns.map((col) => (
-                  <option key={col.id} value={col.key}>
-                    {col.name}
-                  </option>
-                ))}
-              </NativeSelect>
+                options={filterFieldOptions}
+                open={openFilterPicker === "field"}
+                onOpenChange={(next) => setOpenFilterPicker(next ? "field" : null)}
+                onChange={handleSelectFilterField}
+              />
             </div>
 
             <div className="space-y-1">
               <Label htmlFor="record-filter-op" className="text-xs">
                 Condition
               </Label>
-              <NativeSelect
+              <InlinePopoverSelect
                 id="record-filter-op"
+                ariaLabel="Filter condition"
                 value={draftOperator}
-                onChange={(e) => setDraftOperator(e.target.value as RecordFilterOperator)}
-                className="h-8 text-base md:text-xs"
-              >
-                {INTERACTIVE_OPERATORS.map((op) => (
-                  <option key={op} value={op}>
-                    {FILTER_OPERATOR_LABELS[op]}
-                  </option>
-                ))}
-              </NativeSelect>
+                options={filterOperatorOptions}
+                open={openFilterPicker === "op"}
+                onOpenChange={(next) => setOpenFilterPicker(next ? "op" : null)}
+                onChange={(next) => setDraftOperator(next as RecordFilterOperator)}
+              />
             </div>
 
             {!isUnary ? (
@@ -626,28 +767,31 @@ export function RecordViewToolbarActions({
                   Value
                 </Label>
                 {draftField === "hasLinkedTasks" || selectedColumn?.kind === "boolean" ? (
-                  <NativeSelect
+                  <InlinePopoverSelect
                     id="record-filter-val"
+                    ariaLabel="Filter value"
                     value={draftValue || "true"}
-                    onChange={(e) => setDraftValue(e.target.value)}
-                    className="h-8 text-base md:text-xs"
-                  >
-                    <option value="true">True</option>
-                    <option value="false">False</option>
-                  </NativeSelect>
+                    options={[
+                      { value: "true", label: "True" },
+                      { value: "false", label: "False" },
+                    ]}
+                    open={openFilterPicker === "val"}
+                    onOpenChange={(next) => setOpenFilterPicker(next ? "val" : null)}
+                    onChange={setDraftValue}
+                  />
                 ) : selectedColumn?.kind === "select" || selectedColumn?.kind === "status" ? (
-                  <NativeSelect
+                  <InlinePopoverSelect
                     id="record-filter-val"
+                    ariaLabel="Filter value"
                     value={draftValue}
-                    onChange={(e) => setDraftValue(e.target.value)}
-                    className="h-8 text-base md:text-xs"
-                  >
-                    {(selectedColumn.config?.options ?? []).map((opt) => (
-                      <option key={opt.id} value={opt.key}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </NativeSelect>
+                    options={(selectedColumn.config?.options ?? []).map((opt) => ({
+                      value: opt.key,
+                      label: opt.label,
+                    }))}
+                    open={openFilterPicker === "val"}
+                    onOpenChange={(next) => setOpenFilterPicker(next ? "val" : null)}
+                    onChange={setDraftValue}
+                  />
                 ) : (
                   <Input
                     id="record-filter-val"
@@ -655,7 +799,7 @@ export function RecordViewToolbarActions({
                     value={draftValue}
                     onChange={(e) => setDraftValue(e.target.value)}
                     placeholder="Value…"
-                    className="h-8 text-base md:text-xs"
+                    className="h-9 text-base md:h-8 md:text-xs"
                   />
                 )}
               </div>
@@ -697,60 +841,139 @@ export function RecordViewToolbarActions({
         <PopoverContent
           align="end"
           className={cn(
-            "w-64 max-w-(--sz-record-popover-max-w) space-y-2.5 p-3",
+            "w-64 max-h-(--sz-record-popover-max-h) max-w-(--sz-record-popover-max-w) space-y-2 overflow-y-auto p-2.5",
             ANALYTICS_WORK_CONTENT_CLASS,
           )}
         >
-          <div className="text-xs font-medium text-foreground">Sort by</div>
-          <div className="flex items-center gap-1.5">
-            <NativeSelect
-              aria-label="Sort records by"
-              value={activeSort.field}
-              onChange={(e) =>
-                onSortsChange([{ field: e.target.value, direction: activeSort.direction }])
-              }
-              className="h-8 flex-1 py-1 text-base md:text-xs"
-            >
-              <option value="position">Manual order</option>
-              <option value="title">Title</option>
-              <option value="updatedAt">Updated</option>
-              <option value="createdAt">Created</option>
-              {columns
-                .filter(
-                  (c) => c.kind !== "relation" && c.kind !== "json" && c.kind !== "files",
-                )
-                .map((col) => (
-                  <option key={col.id} value={col.key}>
-                    {col.name}
-                  </option>
-                ))}
-            </NativeSelect>
-
-            <Button
-              type="button"
-              variant="outline"
-              size="icon-xs"
-              aria-label={
-                activeSort.direction === "asc" ? "Sort descending" : "Sort ascending"
-              }
-              onClick={() =>
-                onSortsChange([
-                  {
-                    field: activeSort.field,
-                    direction: activeSort.direction === "asc" ? "desc" : "asc",
-                  },
-                ])
-              }
-            >
-              {activeSort.direction === "asc" ? (
-                <ArrowUpAZ className="size-3.5" />
-              ) : (
-                <ArrowDownAZ className="size-3.5" />
-              )}
-            </Button>
+          <div className="flex items-center justify-between gap-2 px-1">
+            <span className="text-xs font-medium text-foreground">Sort by</span>
+            <div className="inline-flex items-center rounded-md border border-border p-0.5">
+              <button
+                type="button"
+                aria-label="Sort descending"
+                aria-pressed={activeSort.direction === "desc"}
+                onClick={() =>
+                  onSortsChange([{ field: activeSort.field, direction: "desc" }])
+                }
+                className={cn(
+                  "inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-xs transition-colors",
+                  activeSort.direction === "desc"
+                    ? "bg-selected font-medium text-foreground"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <ArrowDown className="size-3" aria-hidden="true" />
+                <span>{isDateLikeSortField ? "Newest" : "Desc"}</span>
+              </button>
+              <button
+                type="button"
+                aria-label="Sort ascending"
+                aria-pressed={activeSort.direction === "asc"}
+                onClick={() =>
+                  onSortsChange([{ field: activeSort.field, direction: "asc" }])
+                }
+                className={cn(
+                  "inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-xs transition-colors",
+                  activeSort.direction === "asc"
+                    ? "bg-selected font-medium text-foreground"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <ArrowUp className="size-3" aria-hidden="true" />
+                <span>{isDateLikeSortField ? "Oldest" : "Asc"}</span>
+              </button>
+            </div>
           </div>
+
+          <div
+            role="listbox"
+            aria-label="Sort records by"
+            className="space-y-0.5"
+          >
+            {[
+              {
+                value: "position",
+                label: "Manual order",
+                defaultDirection: "asc" as const,
+                icon: <ArrowUpDown className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />,
+              },
+              {
+                value: "updatedAt",
+                label: "Recently updated",
+                defaultDirection: "desc" as const,
+                icon: <Clock className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />,
+              },
+              {
+                value: "createdAt",
+                label: "Recently created",
+                defaultDirection: "desc" as const,
+                icon: <Calendar className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />,
+              },
+              {
+                value: "title",
+                label: "Title",
+                defaultDirection: "asc" as const,
+                icon: <RecordColumnIcon kind="title" />,
+              },
+            ].map((opt) => {
+              const isSelected = activeSort.field === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  onClick={() => handleSelectSortField(opt.value, opt.defaultDirection)}
+                  className={cn(
+                    "flex min-h-9 w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent sm:min-h-7",
+                    isSelected ? "bg-selected font-medium text-foreground" : "text-foreground",
+                  )}
+                >
+                  <span className="inline-flex min-w-0 items-center gap-2">
+                    {opt.icon}
+                    <span className="truncate">{opt.label}</span>
+                  </span>
+                  {isSelected ? (
+                    <Check className="size-3.5 shrink-0 text-foreground" aria-hidden="true" />
+                  ) : null}
+                </button>
+              );
+            })}
+
+            {sortableColumns.length > 0 ? (
+              <div className="my-1 border-t border-border" />
+            ) : null}
+
+            {sortableColumns.map((col) => {
+              const isSelected =
+                activeSort.field === col.key || activeSort.field === col.id;
+              const defaultDirection = col.kind === "date" ? "desc" : "asc";
+              return (
+                <button
+                  key={col.id}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  onClick={() => handleSelectSortField(col.key, defaultDirection)}
+                  className={cn(
+                    "flex min-h-9 w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent sm:min-h-7",
+                    isSelected ? "bg-selected font-medium text-foreground" : "text-foreground",
+                  )}
+                >
+                  <span className="inline-flex min-w-0 items-center gap-2">
+                    <RecordColumnIcon kind={col.kind} />
+                    <span className="truncate">{col.name}</span>
+                  </span>
+                  {isSelected ? (
+                    <Check className="size-3.5 shrink-0 text-foreground" aria-hidden="true" />
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+
           {hasCustomSort ? (
-            <div className="flex justify-end">
+            <div className="flex justify-end border-t border-border pt-1.5">
               <Button
                 type="button"
                 variant="ghost"
