@@ -825,7 +825,7 @@
     "packages/shared/src/validators/issue-chat-bootstrap.test.ts": "e1ebb9aa94da22c825bc3ddd32ce2cfc98bfe645",
     "packages/shared/src/validators/issue-tree-control.ts": "7144ef86a83e008ac0626e1d62a1d6164c46f438",
     "packages/shared/src/validators/issue.test.ts": "37093d6457c2e6fa597b94997a88025f8e94b76f",
-    "packages/shared/src/validators/issue.ts": "e401f4baebaa2070b02edf45291fee92f8924a39",
+    "packages/shared/src/validators/issue.ts": "626220391b4cc51486d868fd40ad463ba336f3c4",
     "packages/shared/src/validators/json-schema.ts": "b6cba6a3f76b49afce1c7dc1c2f086ab946c6133",
     "packages/shared/src/validators/native-finalization.test.ts": "40c68bdd1d0e8a77cd70c4576fae53334fe5be0d",
     "packages/shared/src/validators/native-finalization.ts": "d4e674de6ac7d36385e6f6c2172fa16ffc9b1830",
