@@ -39,6 +39,7 @@ const mockCompanySkillService = vi.hoisted(() => ({
   installFromCatalog: vi.fn(),
   createLocalSkill: vi.fn(),
   updateSkill: vi.fn(),
+  recordFileStateOutsideVersionHistory: vi.fn(),
   updateFile: vi.fn(),
   deleteFile: vi.fn(),
   scanProjectWorkspaces: vi.fn(),
@@ -92,6 +93,8 @@ const mockCatalogService = vi.hoisted(() => ({
 }));
 
 const mockLogActivity = vi.hoisted(() => vi.fn());
+const mockPersistActivity = vi.hoisted(() => vi.fn());
+const mockPublishActivity = vi.hoisted(() => vi.fn());
 const mockTrackSkillImported = vi.hoisted(() => vi.fn());
 const mockGetTelemetryClient = vi.hoisted(() => vi.fn());
 const mockReflectionCoachMutationGate = vi.hoisted(() => ({
@@ -165,8 +168,8 @@ function registerModuleMocks() {
   }));
 
   vi.doMock("../services/activity-log.js", () => ({
-    persistActivity: vi.fn(),
-    publishActivity: vi.fn(),
+    persistActivity: mockPersistActivity,
+    publishActivity: mockPublishActivity,
     logActivity: mockLogActivity,
   }));
 
@@ -747,6 +750,37 @@ describe("company skill mutation permissions", () => {
     expect(response.body).toEqual(receipt);
     expect(database.execute).toHaveBeenCalledOnce();
     expect(where).toHaveBeenCalledTimes(2);
+  });
+
+  it("records out-of-band file state before the version-checked save and publishes its activity", async () => {
+    const recovered = { id: "33333333-3333-4333-8333-333333333333", revisionNumber: 4, label: "Edited outside version history" };
+    const database = { marker: "recovery-tx" };
+    const publication = { companyId: "company-1", action: "company.skill_version_created" };
+    mockCompanySkillService.recordFileStateOutsideVersionHistory.mockImplementationOnce(
+      async (_companyId: string, _skillId: string, options: { afterRecord?: (version: unknown, db: unknown) => Promise<void> }) => {
+        await options.afterRecord?.(recovered, database);
+        return recovered;
+      },
+    );
+    mockPersistActivity.mockResolvedValueOnce({ publication });
+    mockPublishActivity.mockImplementationOnce(() => { throw new Error("notification failed"); });
+
+    await request(createApp(boardActor())).patch("/api/companies/company-1/skills/skill-1/files")
+      .send({ path: "SKILL.md", content: "# Saved", expectedVersionId: "11111111-1111-4111-8111-111111111111" })
+      .expect(200);
+
+    expect(mockCompanySkillService.recordFileStateOutsideVersionHistory).toHaveBeenCalledWith("company-1", "skill-1", expect.anything());
+    expect(mockPersistActivity).toHaveBeenCalledWith(database, expect.objectContaining({
+      companyId: "company-1",
+      action: "company.skill_version_created",
+      entityType: "company_skill_version",
+      entityId: recovered.id,
+      details: { skillId: "skill-1", revisionNumber: 4, label: recovered.label, editedOutsideVersionHistory: true },
+    }));
+    expect(mockPublishActivity).toHaveBeenCalledWith(publication);
+    expect(mockCompanySkillService.updateFile).toHaveBeenCalledOnce();
+    expect(mockCompanySkillService.recordFileStateOutsideVersionHistory.mock.invocationCallOrder[0])
+      .toBeLessThan(mockCompanySkillService.updateFile.mock.invocationCallOrder[0]);
   });
 
   it("allows local board operators to mutate company skills", async () => {
