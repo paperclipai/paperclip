@@ -27761,8 +27761,17 @@ describe("runnerd provider runtime wiring", () => {
     "starts the next local turn after a killed controller left a finished warm owner only once its Runner is stopped: %s",
     async mode => {
       const withThread = mode === "runner-abandoned-with-thread";
+      const providerExited = join(isolatedStateDirectory, `provider-exited-${randomUUID()}`);
+      const provider = `process.stdin.resume().on("end", () => setTimeout(() => {
+        require("node:fs").writeFileSync(process.argv[1], ""); process.exit(0); }, 1500)); process.stdout.write("ready");`;
+      const abandonedRunner = `const child = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(provider)}, process.argv[1]],
+        { detached: true, stdio: ["pipe", "pipe", "ignore"] }); child.stdout.once("data", () => process.stdout.write("ready"));`;
       const abandoned = mode === "runner-abandoned" || withThread || mode === "runner-of-other-start"
-        ? spawn("sleep", ["120"], { detached: true, stdio: "ignore" }) : null;
+        ? withThread
+          ? spawn(process.execPath, ["-e", abandonedRunner, providerExited], { detached: true, stdio: ["ignore", "pipe", "ignore"] })
+          : spawn("sleep", ["120"], { detached: true, stdio: "ignore" })
+        : null;
+      if (withThread) await once(abandoned!.stdout!, "data");
       onTestFinished(() => { if (abandoned) { try { process.kill(-abandoned.pid!, "SIGKILL"); } catch { return; } } });
       const first = {
         ...scopedNativeExecution(`warm-local-${mode}`),
@@ -27843,6 +27852,7 @@ describe("runnerd provider runtime wiring", () => {
       if (withThread) {
         await expect(launch).resolves.toBeDefined();
         expect(abandoned!.signalCode).toBe("SIGTERM");
+        expect(existsSync(providerExited)).toBe(true);
         expect(existsSync(join(scoped, "continuity-breaks"))).toBe(false);
         expect(JSON.parse(await readFile(join(scoped, "runner/runner-state.json"), "utf8"))).toMatchObject({ lifecycle: "suspended" });
         expect(JSON.parse(await readFile(join(scoped, "runner/codex-provider-state.json"), "utf8"))).toMatchObject({ threadId: "warm-thread" });

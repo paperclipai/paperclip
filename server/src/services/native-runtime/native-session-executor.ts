@@ -503,6 +503,7 @@ import {
   NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE,
   NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT,
 } from "./native-runner-ownership.js";
+import { anyLocalProcessRunning, localProcessDescendants } from "./native-workspace-owner-stop-proof.js";
 import {
   currentNativeControllerIdentity,
   evaluateNativeControllerTakeover,
@@ -7336,7 +7337,9 @@ function retirementReasonName(kind: keyof typeof RETIREMENT_REASON_NAMES, value:
  * process, process group and provider processes are all stopped. A Runner that
  * outlived its killed controller can only retry a connection nobody accepts, so
  * with `stopAbandonedLocalRunner` this stops it first, once every other proof
- * holds and its PID, start time, group and process space match the record.
+ * holds and its PID, start time, group and process space match the record. Its
+ * provider processes can sit in their own groups and exit later, so it lists
+ * them before the stop and waits until they are gone too.
  */
 async function inspectFinishedPerTurnRunnerdOwner(input: {
   db: Db;
@@ -7482,12 +7485,18 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
     const { processPid, processGroupId, processHostHash } = prior.run;
     if (!runnerStopped.stopped && runnerStopped.reason === "runner_process_alive" && input.stopAbandonedLocalRunner
       && !provenFinishedHere && processPid && processGroupId === processPid && processHostHash === currentProcessSpaceHash()) {
+      const providers = await localProcessDescendants(processPid).catch(() => []);
       await terminateLocalService({ pid: processPid, processGroupId }).catch(() => undefined);
+      const proveAllStopped = async (): Promise<NativeLocalRunnerStopProof> => {
+        const proof = await proveLocalRunnerStopped();
+        return proof.stopped && await anyLocalProcessRunning(providers).catch(() => true)
+          ? { stopped: false, reason: "provider_process_alive" } : proof;
+      };
       const deadline = Date.now() + ABANDONED_LOCAL_RUNNER_EXIT_MS;
-      runnerStopped = await proveLocalRunnerStopped();
+      runnerStopped = await proveAllStopped();
       while (!runnerStopped.stopped && Date.now() < deadline) {
         await new Promise(resolve => setTimeout(resolve, 50));
-        runnerStopped = await proveLocalRunnerStopped();
+        runnerStopped = await proveAllStopped();
       }
     }
     if (!runnerStopped.stopped) return refuse(runnerStopped.reason);

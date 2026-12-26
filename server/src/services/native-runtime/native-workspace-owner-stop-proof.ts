@@ -103,6 +103,27 @@ async function listProcesses(): Promise<ProcessRow[]> {
   return rows;
 }
 
+export async function localProcessDescendants(pid: number): Promise<number[]> {
+  const rows = await listProcesses();
+  const family = new Set([pid]);
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const row of rows) if (!family.has(row.pid) && family.has(row.ppid)) { family.add(row.pid); grew = true; }
+  }
+  family.delete(pid);
+  return [...family];
+}
+
+export async function anyLocalProcessRunning(pids: readonly number[]): Promise<boolean> {
+  const present = pids.filter(pid => {
+    try { process.kill(pid, 0); return true; }
+    catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+  });
+  if (present.length === 0) return false;
+  const states = (await run("ps", ["-A", "-o", "pid=,stat="])).split("\n").map(line => line.trim().split(/\s+/));
+  return states.some(([pid, state]) => present.includes(Number(pid)) && !state?.startsWith("Z"));
+}
+
 function groupAbsent(pgid: number): boolean {
   try { process.kill(-pgid, 0); return false; }
   catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
