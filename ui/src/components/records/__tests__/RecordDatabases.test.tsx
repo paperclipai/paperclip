@@ -426,26 +426,26 @@ describe("Record Databases Web UI", () => {
     expect(container.querySelector('[data-testid="records-protected"]')).not.toBeNull();
   });
 
-  it("sorts databases in Records by Name (default), Recently updated, and Recently created", async () => {
+  it("sorts databases in Records by Name (default, independent of path), Recently updated, and Recently created", async () => {
     const response: ListRecordDatabasesResponse = {
       databases: [
         makeDatabase({
           id: "db-alpha",
-          path: "alpha",
+          path: "z-alpha",
           name: "Alpha",
           createdAt: "2026-12-01T10:00:00Z",
           updatedAt: "2026-12-02T10:00:00Z",
         }),
         makeDatabase({
           id: "db-beta",
-          path: "beta",
+          path: "m-beta",
           name: "Beta",
           createdAt: "2026-12-05T10:00:00Z",
           updatedAt: "2026-12-06T10:00:00Z",
         }),
         makeDatabase({
           id: "db-gamma",
-          path: "gamma",
+          path: "a-gamma",
           name: "Gamma",
           createdAt: "2026-12-03T10:00:00Z",
           updatedAt: "2026-12-10T10:00:00Z",

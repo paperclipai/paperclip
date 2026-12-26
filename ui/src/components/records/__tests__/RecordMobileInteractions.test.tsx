@@ -361,11 +361,132 @@ describe("Records iOS mobile interactions & sorting", () => {
 
     const moveUpBtn = popover.querySelector('button[aria-label="Move Status up"]') as HTMLButtonElement | null;
     expect(moveUpBtn).not.toBeNull();
-    expect(moveUpBtn!.className).toContain("opacity-100");
-    expect(moveUpBtn!.className).toContain("sm:opacity-0");
+    expect(moveUpBtn!.className).toContain("pointer-coarse:opacity-100");
+    expect(moveUpBtn!.className).not.toContain("sm:opacity-0");
   });
 
-  it("prevents iOS Safari auto-zoom on NativeSelect and keeps touch actions visible on mobile cells", () => {
+  it("supports keyboard arrow navigation and focus restoration in filter, sort, and settings controls", async () => {
+    const onSortsChange = vi.fn();
+    const onUpdateSettings = vi.fn();
+
+    act(() => {
+      root.render(
+        <div>
+          <RecordViewToolbarActions
+            columns={SAMPLE_COLUMNS}
+            search=""
+            onSearchChange={vi.fn()}
+            filters={[]}
+            onFiltersChange={vi.fn()}
+            sorts={[{ field: "position", direction: "asc" }]}
+            onSortsChange={onSortsChange}
+          />
+          <RecordViewSettingsPopover
+            viewName="Board"
+            isSavedView
+            canDeleteView={false}
+            layout="board"
+            allColumns={SAMPLE_COLUMNS}
+            visibleColumns={SAMPLE_COLUMNS}
+            groupableColumns={[SAMPLE_COLUMNS[0]!]}
+            groupByColumn={SAMPLE_COLUMNS[0]!}
+            settings={normalizeRecordViewSettings({})}
+            filterCount={0}
+            hasCustomSort={false}
+            onChangeLayout={vi.fn()}
+            onChangeGroupByColumn={vi.fn()}
+            onChangeVisibleColumnIds={vi.fn()}
+            onUpdateSettings={onUpdateSettings}
+            onOpenFilters={vi.fn()}
+            onOpenSorts={vi.fn()}
+          />
+        </div>,
+      );
+    });
+
+    // 1. InlinePopoverSelect: ArrowDown opens & moves focus into listbox, ArrowDown moves to next option, Escape restores focus to trigger
+    const filterTrigger = container.querySelector('button[aria-label="Filter records"]') as HTMLButtonElement;
+    await act(async () => {
+      filterTrigger.click();
+    });
+    const filterPopover = document.body.querySelector('[data-slot="popover-content"]') as HTMLElement;
+    const fieldTrigger = filterPopover.querySelector("#record-filter-field") as HTMLButtonElement;
+    fieldTrigger.focus();
+    await act(async () => {
+      fieldTrigger.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+    });
+    const filterOptions = Array.from(filterPopover.querySelectorAll('[role="option"]')) as HTMLButtonElement[];
+    expect(filterOptions.length).toBeGreaterThan(2);
+    expect(document.activeElement).toBe(filterOptions[0]);
+
+    await act(async () => {
+      filterOptions[0]!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(filterOptions[1]);
+
+    await act(async () => {
+      filterOptions[1]!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(document.body.contains(filterPopover)).toBe(true);
+    expect(filterPopover.querySelector('[role="listbox"]')).toBeNull();
+    expect(document.activeElement).toBe(fieldTrigger);
+
+    // Close filter popover
+    await act(async () => {
+      filterTrigger.click();
+    });
+
+    // 2. Sort listbox: ArrowDown / ArrowUp / End / Home move focus between options
+    const sortTrigger = container.querySelector('button[aria-label="Sort records"]') as HTMLButtonElement;
+    await act(async () => {
+      sortTrigger.click();
+    });
+    const sortPopover = document.body.querySelector('[data-slot="popover-content"]') as HTMLElement;
+    const sortOptions = Array.from(sortPopover.querySelectorAll('[role="option"]')) as HTMLButtonElement[];
+    expect(sortOptions.length).toBeGreaterThan(3);
+    sortOptions[0]!.focus();
+    await act(async () => {
+      sortOptions[0]!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(sortOptions[1]);
+    await act(async () => {
+      sortOptions[1]!.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(sortOptions[sortOptions.length - 1]);
+    await act(async () => {
+      sortOptions[sortOptions.length - 1]!.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(sortOptions[0]);
+
+    await act(async () => {
+      sortTrigger.click();
+    });
+
+    // 3. View Settings radiogroup: ArrowRight / ArrowLeft change value and move focus
+    const settingsBtn = container.querySelector('button[aria-label="View settings"]') as HTMLButtonElement;
+    await act(async () => {
+      settingsBtn.click();
+    });
+    const settingsPopover = document.body.querySelector('[data-slot="popover-content"]') as HTMLElement;
+    const layoutBtn = Array.from(settingsPopover.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Layout"),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      layoutBtn.click();
+    });
+
+    const openModeGroup = settingsPopover.querySelector('[role="radiogroup"][aria-label="Open records in"]') as HTMLElement;
+    const openModeRadios = Array.from(openModeGroup.querySelectorAll('[role="radio"]')) as HTMLButtonElement[];
+    expect(openModeRadios.length).toBe(2);
+    openModeRadios[0]!.focus();
+    await act(async () => {
+      openModeRadios[0]!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(openModeRadios[1]);
+    expect(onUpdateSettings).toHaveBeenCalledWith({ openMode: "full_page" });
+  });
+
+  it("prevents iOS Safari auto-zoom on NativeSelect and uses pointer-coarse for touch actions on any viewport width", () => {
     expect(nativeSelectClassName).toContain("text-base");
 
     act(() => {
@@ -395,17 +516,17 @@ describe("Records iOS mobile interactions & sorting", () => {
 
     const editUrlBtn = container.querySelector('button[aria-label="Edit Website for Acme"]') as HTMLButtonElement | null;
     expect(editUrlBtn).not.toBeNull();
-    expect(editUrlBtn!.className).toContain("opacity-100");
-    expect(editUrlBtn!.className).toContain("sm:opacity-0");
+    expect(editUrlBtn!.className).toContain("pointer-coarse:opacity-100");
+    expect(editUrlBtn!.className).not.toContain("sm:opacity-0");
 
     const removeFileBtn = container.querySelector('button[aria-label="Remove spec.pdf"]') as HTMLButtonElement | null;
     expect(removeFileBtn).not.toBeNull();
-    expect(removeFileBtn!.className).toContain("inline-flex");
-    expect(removeFileBtn!.className).toContain("sm:hidden");
+    expect(removeFileBtn!.className).toContain("pointer-coarse:inline-flex");
+    expect(removeFileBtn!.className).not.toContain("sm:hidden");
 
     const resizeHandle = container.querySelector('[role="separator"]') as HTMLElement | null;
     expect(resizeHandle).not.toBeNull();
-    expect(resizeHandle!.className).toContain("hidden");
-    expect(resizeHandle!.className).toContain("sm:block");
+    expect(resizeHandle!.className).toContain("pointer-coarse:hidden");
+    expect(resizeHandle!.className).not.toContain("sm:block");
   });
 });

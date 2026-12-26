@@ -136,7 +136,7 @@ export function RecordRelationPicker({
                 e.stopPropagation();
                 onUnlink(column.key, item.id);
               }}
-              className="inline-flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground opacity-100 transition-opacity sm:opacity-0 sm:group-hover/rel:opacity-100 focus-visible:opacity-100 hover:bg-accent hover:text-foreground"
+              className="inline-flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity group-hover/rel:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100 hover:bg-accent hover:text-foreground"
             >
               <X className="size-3" />
             </button>
@@ -159,8 +159,8 @@ export function RecordRelationPicker({
                   type="button"
                   aria-label={triggerAriaLabel}
                   className={cn(
-                    "flex min-h-5 w-full items-center gap-1 text-left text-xs text-muted-foreground transition-opacity sm:group-hover:opacity-100 focus-visible:opacity-100",
-                    open ? "opacity-100" : "opacity-100 sm:opacity-0",
+                    "flex min-h-5 w-full items-center gap-1 text-left text-xs text-muted-foreground transition-opacity group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100",
+                    open ? "opacity-100" : "opacity-0",
                   )}
                 >
                   <Plus className="size-3 shrink-0" />
@@ -183,8 +183,8 @@ export function RecordRelationPicker({
                   "inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground",
                   isTable &&
                     cn(
-                      "transition-opacity sm:group-hover:opacity-100 focus-visible:opacity-100",
-                      open ? "opacity-100" : "opacity-100 sm:opacity-0",
+                      "transition-opacity group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100",
+                      open ? "opacity-100" : "opacity-0",
                     ),
                 )}
               >
@@ -700,7 +700,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
               size="icon-xs"
               aria-label={`Edit ${column.name} for ${record.title}`}
               onClick={() => setEditing(true)}
-              className="size-5 shrink-0 opacity-100 sm:opacity-0 sm:group-hover/cell:opacity-100 focus-visible:opacity-100"
+              className="size-5 shrink-0 opacity-0 group-hover/cell:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
             >
               <Pencil className="size-3" />
             </Button>
@@ -727,7 +727,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
             size="icon-xs"
             aria-label={`Edit ${column.name} for ${record.title}`}
             onClick={() => setEditing(true)}
-            className="size-5 shrink-0 opacity-100 sm:opacity-0 sm:group-hover/cell:opacity-100 focus-visible:opacity-100"
+            className="size-5 shrink-0 opacity-0 group-hover/cell:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
           >
             <Pencil className="size-3" />
           </Button>

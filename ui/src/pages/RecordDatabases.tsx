@@ -169,6 +169,9 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
         } else if (sortBy === "created") {
           const diff = Date.parse(b.createdAt) - Date.parse(a.createdAt);
           if (Number.isFinite(diff) && diff !== 0) return diff;
+        } else {
+          const nameDiff = a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+          if (nameDiff !== 0) return nameDiff;
         }
         return a.path.localeCompare(b.path);
       });
