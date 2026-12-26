@@ -133,7 +133,7 @@ import { executePluginConnectionTool as executePluginConnectionWorkerTool, plugi
 import { requestConfirmationPayloadSchema } from "@paperclipai/shared";
 import { instanceSettingsService } from "./instance-settings.js";
 import { redactSensitiveText } from "../redaction.js";
-import { collectSensitiveStringValues } from "../middleware/redact-sensitive.js";
+import { collectSensitiveStringValues, redactSensitiveValueOccurrences } from "../middleware/redact-sensitive.js";
 import { mcpErrorMessage, mcpErrorRequestSecrets } from "./mcp-error-message.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
@@ -543,14 +543,21 @@ export interface ToolGatewaySession {
 
 export type ToolGatewayRuntimeSlot = ToolRuntimeSlotView;
 
-export function toolResultErrorMessage(result: Record<string, unknown>, failureInstructions?: string): string {
+export function toolResultErrorMessage(
+  result: Record<string, unknown>,
+  failureInstructions?: string,
+  sensitiveValues: readonly string[] = [],
+): string {
   const content = Array.isArray(result.content)
     ? result.content.map((item) => (item && typeof item === "object" && typeof (item as { text?: unknown }).text === "string"
       ? (item as { text: string }).text : "")).filter(Boolean).join("\n")
     : result.content;
   const error = typeof result.error === "string" ? result.error : "";
   const message = (typeof content === "string" && content) || error || "The tool returned an error.";
-  return failureInstructions ? `${message}\n\n${failureInstructions}` : message;
+  const safeMessage = sensitiveValues.length > 0
+    ? redactSensitiveValueOccurrences(message, sensitiveValues) as string
+    : message;
+  return failureInstructions ? `${safeMessage}\n\n${failureInstructions}` : safeMessage;
 }
 
 
@@ -564,16 +571,23 @@ function explicitToolCode(code: unknown): string | undefined {
   return typeof code === "string" && code.length <= 91 && /^[a-z][a-z0-9_.-]*$/.test(code) && !/[_.-]$/.test(code) ? code : undefined;
 }
 
+function explicitErrorCategory(category: unknown): string | undefined {
+  return typeof category === "string" && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(category) ? category : undefined;
+}
+
 /**
  * A connected tool's own stable error code and retryability, normalized once for
  * every caller. Structured fields win; then the plugin marker, a JSON "code", and
  * a first-line prefix that contains a separator, so prose labels are never codes.
  */
-export function toolResultErrorDetails(result: Record<string, unknown>): { toolCode?: string; retryable?: true } {
+export function toolResultErrorDetails(result: Record<string, unknown>): {
+  toolCode?: string; retryable?: true; errorCategory?: string; isRetryable?: boolean;
+} {
   const object = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
   const data = object(result.data);
   const structured = object(result.structuredContent ?? data.structuredContent);
-  const sources = [result, structured, data];
+  const errorSources = [object(result.error), object(structured.error), object(data.error)];
+  const sources = [result, structured, data, ...errorSources];
   const content = Array.isArray(result.content) ? result.content : Array.isArray(data.content) ? data.content : [];
   const text = [
     ...(typeof result.content === "string" ? [result.content] : []),
@@ -582,12 +596,31 @@ export function toolResultErrorDetails(result: Record<string, unknown>): { toolC
   ].join("\n");
   const firstLine = text.trim().split("\n")[0] ?? "";
   const prefixCode = PREFIX_TOOL_CODE.exec(firstLine)?.[1];
-  const toolCode = [result.code, structured.code, data.code].map(explicitToolCode).find(Boolean)
+  const toolCode = [result.code, structured.code, data.code, ...errorSources.map((source) => source.code)].map(explicitToolCode).find(Boolean)
     ?? explicitToolCode(PLUGIN_TOOL_CODE.exec(text)?.[1])
     ?? [...text.matchAll(JSON_TOOL_CODE)].map((match) => explicitToolCode(match[1])).find(Boolean)
     ?? (prefixCode && /[_.-]/.test(prefixCode) ? explicitToolCode(prefixCode) : undefined);
-  const retryable = sources.some((source) => source.retryable === true || source.retryability === "later") || RETRYABLE_TOOL_TEXT.test(text);
-  return { ...(toolCode ? { toolCode } : {}), ...(retryable ? { retryable: true as const } : {}) };
+  const explicitRetryable = sources
+    .map((source) => typeof source.is_retryable === "boolean" ? source.is_retryable
+      : typeof source.isRetryable === "boolean" ? source.isRetryable : undefined)
+    .find((value) => value !== undefined)
+    ?? (/"is_retryable"\s*:\s*(true|false)/.exec(text)?.[1] === "true" ? true
+      : /"is_retryable"\s*:\s*(true|false)/.exec(text)?.[1] === "false" ? false : undefined);
+  const errorCategory = sources
+    .map((source) => explicitErrorCategory(source.error_category ?? source.errorCategory))
+    .find(Boolean)
+    ?? [...text.matchAll(/"error_category"\s*:\s*"([^"]+)"/g)]
+      .map((match) => explicitErrorCategory(match[1])).find(Boolean);
+  const retryable = explicitRetryable === undefined
+    ? sources.some((source) => source.retryable === true || source.retryability === "later")
+      || RETRYABLE_TOOL_TEXT.test(text)
+    : explicitRetryable;
+  return {
+    ...(toolCode ? { toolCode } : {}),
+    ...(retryable ? { retryable: true as const } : {}),
+    ...(errorCategory ? { errorCategory } : {}),
+    ...(explicitRetryable !== undefined ? { isRetryable: explicitRetryable } : {}),
+  };
 }
 
 function failedCallEventError(error: unknown, reasonCode: string): { errorCode: string; errorMessage: string } {
@@ -730,6 +763,8 @@ type RemoteHttpExecutionResult = {
   failureInstructions?: string;
   headerSummary?: HeaderPolicySummary;
   execution?: RemoteHttpExecutionAudit;
+  /** Resolved credential values that the provider error text may echo. */
+  sensitiveValues?: string[];
 };
 
 type RemoteHttpExecutionAudit = {
@@ -6957,7 +6992,7 @@ export function createToolGatewayService(
     tool: ToolGatewayDescriptor,
     parameters: unknown,
     requestedTimeoutMs: number | undefined,
-  ) {
+  ): Promise<RemoteHttpExecutionResult> {
     const [connection] = await db.select().from(toolConnections).where(and(
       eq(toolConnections.companyId, session.companyId),
       eq(toolConnections.id, tool.connectionId ?? ""),
@@ -6983,7 +7018,7 @@ export function createToolGatewayService(
     identity: NonNullable<ReturnType<typeof pluginConnectionIdentity>>,
     parameters: unknown,
     executionTimeoutMs: number,
-  ) {
+  ): Promise<RemoteHttpExecutionResult> {
     const grant = await resolveConnectionGrant(session, connection);
     let credential: { kind: "api_key"; value: string } | undefined;
     if (connection.authKind === "api_key") {
@@ -7023,7 +7058,10 @@ export function createToolGatewayService(
     }
     // A worker error is returned, not thrown: callers screen and redact the
     // result (error text included) before reporting it.
-    return result;
+    return {
+      result,
+      ...(credential ? { sensitiveValues: [credential.value] } : {}),
+    };
   }
 
   async function resolveConnectionGrant(
@@ -10290,6 +10328,7 @@ export function createToolGatewayService(
       callerHeaders,
     });
     let headers = builtHeaders.headers;
+    let requestHeaders = headers;
     let headerSummary = builtHeaders.summary;
     const requestId = `paperclip-tool-${randomUUID()}`;
     const execution: RemoteHttpExecutionAudit = {
@@ -10349,6 +10388,7 @@ export function createToolGatewayService(
         credentialHeaders = { ...projectedConnectionHeaders(connection), ...resolvedCredentials };
         builtHeaders = buildRemoteHeaders({ session, connection, credentialHeaders, callerHeaders });
         headers = builtHeaders.headers;
+        requestHeaders = headers;
         headerSummary = builtHeaders.summary;
       };
       const requireExplicitRetryAfterOAuthRefresh = async (refreshedResponse: Response): Promise<never> => {
@@ -10474,7 +10514,6 @@ export function createToolGatewayService(
       // a form-deferral stub.
       const declareMcpApps = tool.risk === "read";
       const appsScope = declareMcpApps ? "mcp-apps" : "no-mcp-apps";
-      let requestHeaders = headers;
       const knownVersion = knownMcpProtocolVersion(eraKey);
       if (isModernMcpProtocolVersion(knownVersion)) {
         requestHeaders = { ...headers, "MCP-Protocol-Version": knownVersion };
@@ -11075,7 +11114,20 @@ export function createToolGatewayService(
           "Remote MCP server responded to tools/call.",
         );
         const errorDetails = workspaceTarget?.transport === "google_mcp" && result.data.isError ? googleWorkspaceMcpErrorDetails(callResult, { readOnly: tool.risk === "read" }) : undefined;
-        return { result, sourceTemplateKey, ...(errorDetails ? { errorDetails } : {}), failureInstructions, headerSummary, execution };
+        // Provider error text may echo the connection's resolved credential values.
+        // Strip those exact values (as the protocol-error path does) before the
+        // text is forwarded to the agent.
+        const sensitiveValues = [...new Set([
+          ...collectSensitiveStringValues(parameters),
+          ...Object.values(resolvedCredentials),
+          ...mcpErrorRequestSecrets(new URL(endpoint).searchParams),
+          ...mcpErrorRequestSecrets({ ...requestHeaders, ...headers, ...credentialHeaders }),
+          ...Object.entries({ ...requestHeaders, ...headers, ...credentialHeaders })
+            .filter(([key]) => /^(proxy-)?authorization$/i.test(key))
+            .map(([, value]) => value.replace(/^\S+\s+/, "")),
+        ].filter((value) => typeof value === "string" && value.length > 0))];
+        return { result, sourceTemplateKey, ...(errorDetails ? { errorDetails } : {}), failureInstructions, headerSummary, execution,
+          ...(sensitiveValues.length > 0 ? { sensitiveValues } : {}) };
       }
     } catch (error) {
       // The app never got the answers this call carried: the next identical call sends them.
@@ -11220,6 +11272,11 @@ export function createToolGatewayService(
     );
     return {
       result: normalizeMcpToolResult(result, template.templateId === "paperclip.cognee-cloud" ? "cognee_cloud" : "local_stdio", template.templateId !== "paperclip.cognee-cloud"),
+      ...(template.envKeys.length > 0 ? {
+        sensitiveValues: template.envKeys
+          .map((key) => env[key])
+          .filter((value): value is string => typeof value === "string" && value.length > 0),
+      } : {}),
     };
   }
 
@@ -12307,7 +12364,7 @@ export function createToolGatewayService(
               )
             : args.tool.providerType === "paperclip_plugin_connection"
               // Test calls run plugin connector tools through the same worker path.
-              ? { result: await executePluginConnectionTool(args.session, args.tool, args.parameters, args.timeoutMs) } as unknown as Awaited<ReturnType<typeof executeLocalStdioTool>>
+              ? await executePluginConnectionTool(args.session, args.tool, args.parameters, args.timeoutMs) as unknown as Awaited<ReturnType<typeof executeLocalStdioTool>>
               : null;
       if (!connectedMcpExecution) {
         throw new ToolGatewayHttpError(
@@ -12331,7 +12388,7 @@ export function createToolGatewayService(
       if (providerResult?.error) {
         const githubCode = isGitHubAccessErrorCode(providerResult.errorCode) ? providerResult.errorCode : null;
         throw new ToolGatewayHttpError(githubCode ? 403 : 502,
-          toolResultErrorMessage(providerResult, connectedMcpExecution.failureInstructions),
+          toolResultErrorMessage(providerResult, connectedMcpExecution.failureInstructions, connectedMcpExecution.sensitiveValues),
           githubCode ?? "tool_error",
           { execution: connectedMcpExecution.execution, ...connectedToolErrorDetails(connectedMcpExecution, providerResult) });
       }
@@ -13212,10 +13269,13 @@ export function createToolGatewayService(
                 invocation.id,
               )
             : null;
+      const pluginConnectionExecution = connectedMcpExecution || tool.providerType !== "paperclip_plugin_connection"
+        ? null
+        : await executePluginConnectionTool(session, tool, parameters, executionTimeoutMs);
       const result = connectedMcpExecution
         ? connectedMcpExecution.result
-        : tool.providerType === "paperclip_plugin_connection"
-          ? await executePluginConnectionTool(session, tool, parameters, executionTimeoutMs)
+        : pluginConnectionExecution
+          ? pluginConnectionExecution.result
         : tool.providerType !== "paperclip_plugin"
           ? await runWithTimeout(
               executeBuiltinTool(session, tool, parameters, invocation.id),
@@ -13240,7 +13300,8 @@ export function createToolGatewayService(
         const githubCode = isGitHubAccessErrorCode(resultRecord.errorCode) ? resultRecord.errorCode : null;
         throw new ToolGatewayHttpError(
           githubCode ? 403 : 502,
-          toolResultErrorMessage(resultRecord, connectedMcpExecution?.failureInstructions),
+          toolResultErrorMessage(resultRecord, connectedMcpExecution?.failureInstructions,
+            connectedMcpExecution?.sensitiveValues ?? pluginConnectionExecution?.sensitiveValues),
           githubCode ?? "tool_execution_failed",
           connectedToolErrorDetails(connectedMcpExecution, resultRecord),
         );
@@ -17021,10 +17082,13 @@ export function createToolGatewayService(
                   invocationId,
                 )
               : null;
+        const pluginConnectionExecution = connectedMcpExecution || recoveredGitHubPublication || tool.providerType !== "paperclip_plugin_connection"
+          ? null
+          : await executePluginConnectionTool(session, tool, effectiveParameters, input.timeoutMs);
         const result = recoveredGitHubPublication ?? (connectedMcpExecution
           ? connectedMcpExecution.result
-          : tool.providerType === "paperclip_plugin_connection"
-            ? await executePluginConnectionTool(session, tool, effectiveParameters, input.timeoutMs)
+          : pluginConnectionExecution
+            ? pluginConnectionExecution.result
           : tool.providerType === "paperclip_plugin"
             ? await runWithTimeout(
                 pluginToolDispatcher!.executeTool(
@@ -17059,7 +17123,8 @@ export function createToolGatewayService(
           const githubCode = isGitHubAccessErrorCode(validatedMcpResult.errorCode) ? validatedMcpResult.errorCode : null;
           throw new ToolGatewayHttpError(
             githubCode ? 403 : 502,
-            toolResultErrorMessage(validatedMcpResult, connectedMcpExecution?.failureInstructions),
+            toolResultErrorMessage(validatedMcpResult, connectedMcpExecution?.failureInstructions,
+              connectedMcpExecution?.sensitiveValues ?? pluginConnectionExecution?.sensitiveValues),
             githubCode ?? "tool_error",
             { execution: connectedMcpExecution?.execution, ...connectedToolErrorDetails(connectedMcpExecution, validatedMcpResult) },
           );

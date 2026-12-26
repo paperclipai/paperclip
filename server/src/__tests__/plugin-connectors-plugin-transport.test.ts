@@ -74,7 +74,7 @@ function fakeWorkers() {
     call: vi.fn(async (_id: string, method: string, params: any) => {
       calls.push({ method, params: structuredClone(params) });
       if (method === "listConnectorTools") return { tools: dynamicTools };
-      if (method === "executeTool" && params.toolName === "request_access") return { error: `upstream rejected: Authorization: Bearer ${"ghp_" + "a".repeat(36)}` };
+      if (method === "executeTool" && params.toolName === "request_access") return { error: `upstream rejected: Authorization: Bearer ${"ghp_" + "a".repeat(36)}; credential ${params.runContext.connection.credential.value} rejected` };
       if (method === "executeTool") return { content: `ran ${params.toolName}`, data: { ok: true } };
       throw new Error(`unexpected ${method}`);
     }),
@@ -186,6 +186,8 @@ const support = await getEmbeddedPostgresTestSupport();
       .then(() => null, (error: unknown) => error as { status: number; reasonCode: string; message: string });
     expect(failure).toMatchObject({ status: 502, reasonCode: "tool_error" });
     expect(failure!.message).not.toContain("ghp_" + "a".repeat(36));
+    expect(failure!.message).not.toContain("key-one");
+    expect(failure!.message).toContain("credential");
     // The board's Test tab runs the same worker path.
     const before = f.workers.calls.filter(call => call.method === "executeTool").length;
     const tested = await f.gateway.executeTestCall({ companyId: f.company.id, agentId: f.agentA.id, userId: actor.actorId,

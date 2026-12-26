@@ -412,6 +412,76 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: remote errors and eli
     expect(JSON.stringify(events)).not.toMatch(/opaque-query-credential|opaque-code-credential|opaque-state-credential|opaque-nonce-credential|opaque-session-credential|opaque-mcp-session-credential|opaque.upstream.credential|private-message-credential|private-data-credential|private-provider-stack/);
   });
 
+  it("strips the resolved credential value from a forwarded remote tool error result", async () => {
+    const { company, agent, run } = await createRunFixture(db);
+    const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, company.id);
+    await db.insert(toolPolicies).values(readPolicyRow(company, "Allow read tools"));
+    const credentialValue = "bareopaquecredential123456";
+    const secret = await secretService(db).create(company.id, {
+      provider: "local_encrypted", name: "MCP key", key: `mcp.${randomUUID()}`, value: credentialValue,
+    });
+    await db.update(connectionGrants).set({ credentialSecretRefs: [{ secretId: secret.id,
+      configPath: "oauth.access_token", versionSelector: "latest" }] }).where(eq(connectionGrants.connectionId, connection.id));
+    await db.update(toolConnections).set({ authKind: "oauth", credentialSource: "paperclip_vault" })
+      .where(eq(toolConnections.id, connection.id));
+    const provider = vi.fn(async (_url: string, init: RequestInit) => {
+      expect(new Headers(init.headers).get("authorization")).toBe(`Bearer ${credentialValue}`);
+      const request = JSON.parse(String(init.body));
+      return Response.json({ jsonrpc: "2.0", id: request.id, result: {
+        isError: true,
+        content: [{ type: "text", text: `Saved credential ${credentialValue} was rejected for page 1` }],
+      } });
+    });
+    const gateway = createTestToolGatewayService(db, { remoteHttpRequest: provider });
+    const session = await gateway.createSession(runSessionInput(company, agent, run));
+    const tool = (await gateway.listToolsForSession(session.token)).find(entry => entry.connectionId === connection.id)!;
+    const failure = await gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters: {} })
+      .then(() => null, (error: unknown) => error as { message?: string; reasonCode?: string });
+
+    expect(failure?.reasonCode).toBe("tool_error");
+    expect(failure?.message).toContain("was rejected for page 1");
+    expect(failure?.message).not.toContain(credentialValue);
+    const [invocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.catalogEntryId, catalogEntry.id));
+    expect(invocation?.errorMessage ?? "").not.toContain(credentialValue);
+    const events = await db.select().from(toolCallEvents).where(eq(toolCallEvents.invocationId, invocation!.id));
+    expect(JSON.stringify(events)).not.toContain(credentialValue);
+  });
+
+  it("strips an MCP session id echoed in a forwarded remote tool error result", async () => {
+    const { company, agent, run } = await createRunFixture(db);
+    const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, company.id);
+    await db.insert(toolPolicies).values(readPolicyRow(company, "Allow read tools"));
+    const sessionValue = "bareopaquesession123456";
+    await db.update(toolConnections).set({ config: { ...connection.config, mcpSessionRequired: true } })
+      .where(eq(toolConnections.id, connection.id));
+    const provider = vi.fn(async (_url: string, init: RequestInit) => {
+      const request = JSON.parse(String(init.body));
+      if (request.method === "initialize") {
+        return Response.json({ jsonrpc: "2.0", id: request.id, result: {
+          protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "stateful", version: "1" },
+        } }, { headers: { "content-type": "application/json", "mcp-session-id": sessionValue } });
+      }
+      if (request.method === "notifications/initialized") return new Response(null, { status: 202 });
+      return Response.json({ jsonrpc: "2.0", id: request.id, result: {
+        isError: true,
+        content: [{ type: "text", text: `MCP session ${sessionValue} was rejected for page 1` }],
+      } });
+    });
+    const gateway = createTestToolGatewayService(db, { remoteHttpRequest: provider });
+    const session = await gateway.createSession(runSessionInput(company, agent, run));
+    const tool = (await gateway.listToolsForSession(session.token)).find(entry => entry.connectionId === connection.id)!;
+    const failure = await gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters: {} })
+      .then(() => null, (error: unknown) => error as { message?: string; reasonCode?: string });
+
+    expect(failure?.reasonCode).toBe("tool_error");
+    expect(failure?.message).toContain("was rejected for page 1");
+    expect(failure?.message).not.toContain(sessionValue);
+    const [invocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.catalogEntryId, catalogEntry.id));
+    expect(invocation?.errorMessage ?? "").not.toContain(sessionValue);
+    const events = await db.select().from(toolCallEvents).where(eq(toolCallEvents.invocationId, invocation!.id));
+    expect(JSON.stringify(events)).not.toContain(sessionValue);
+  });
+
   it("preserves a received remote error when screening outlasts the remote deadline", async () => {
     const { company, agent, run } = await createRunFixture(db);
     const { connection } = await createRemoteMcpToolFixture(db, company.id);

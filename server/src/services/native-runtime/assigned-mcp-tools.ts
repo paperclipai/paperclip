@@ -27,7 +27,8 @@ import {
   isIgnoringAssignedMcpNewUnboundProfileInsert,
 } from "../assigned-mcp-invalidation-guard.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
-import { deduplicateToolDescriptors, ToolGatewayHttpError, toolResultErrorDetails, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
+import { redactSensitiveText } from "../../redaction.js";
+import { deduplicateToolDescriptors, ToolGatewayHttpError, toolResultErrorDetails, toolResultErrorMessage, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
 import {
   acquireDigestCatalogEntry,
   acquireOrBuildAssignedCatalog,
@@ -348,10 +349,26 @@ function runnerToolCode(code: string | undefined): string {
 export const PAPERCLIP_REFUSAL_MAX_CHARACTERS = 2000;
 const STABLE_GATEWAY_REASON_CODE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,95}$/;
 
-export function toolReportedError(details: { toolCode?: string; retryable?: boolean; paperclipRefusal?: string }): ToolGatewayHttpError {
-  const reason = details.paperclipRefusal?.slice(0, PAPERCLIP_REFUSAL_MAX_CHARACTERS) || "The connected tool reported an error.";
-  return new ToolGatewayHttpError(details.retryable ? 429 : 422, `${runnerToolCode(details.toolCode)}: ${reason}`,
-    "tool_error", details.retryable ? { retryable: true } : undefined);
+export function toolReportedError(details: {
+  toolCode?: string; retryable?: boolean; paperclipRefusal?: string; message?: string; errorCategory?: string; isRetryable?: boolean;
+}): ToolGatewayHttpError {
+  const redactedMessage = details.message ? redactSensitiveText(details.message).trim() : "";
+  const reason = details.paperclipRefusal || redactedMessage || "The connected tool reported an error.";
+  const metadata = [
+    details.errorCategory && !reason.toLowerCase().includes("error_category") ? `error_category: ${details.errorCategory}` : "",
+    details.isRetryable !== undefined && !reason.toLowerCase().includes("is_retryable") ? `is_retryable: ${details.isRetryable}` : "",
+  ].filter(Boolean).join(", ");
+  const suffix = metadata ? ` (${metadata})` : "";
+  const code = runnerToolCode(details.toolCode);
+  const body = `${reason.slice(0, Math.max(0, PAPERCLIP_REFUSAL_MAX_CHARACTERS - suffix.length))}${suffix}`;
+  const errorDetails = {
+    ...(details.retryable ? { retryable: true } : {}),
+    ...(details.errorCategory ? { error_category: details.errorCategory } : {}),
+    ...(details.isRetryable !== undefined ? { is_retryable: details.isRetryable } : {}),
+  };
+  return new ToolGatewayHttpError(details.retryable ? 429 : 422,
+    body.startsWith(`${code}:`) ? body : `${code}: ${body}`,
+    "tool_error", Object.keys(errorDetails).length > 0 ? errorDetails : undefined);
 }
 
 /**
@@ -911,10 +928,17 @@ export async function executeAssignedAction(
     result = await execute();
   } catch (error) {
     if (error instanceof ToolGatewayHttpError && error.reasonCode === "tool_error") {
+      const errorCategory = typeof error.details.errorCategory === "string" ? error.details.errorCategory
+        : typeof error.details.error_category === "string" ? error.details.error_category : undefined;
+      const isRetryable = typeof error.details.isRetryable === "boolean" ? error.details.isRetryable
+        : typeof error.details.is_retryable === "boolean" ? error.details.is_retryable : undefined;
       throw toolReportedError({
         toolCode: typeof error.details.toolCode === "string" ? error.details.toolCode : undefined,
-        retryable: error.details.retryable === true,
+        retryable: error.details.retryable === true || isRetryable === true,
         paperclipRefusal: typeof error.details.paperclipRefusal === "string" ? error.details.paperclipRefusal : undefined,
+        message: error.message,
+        errorCategory,
+        isRetryable,
       });
     }
     throw error;
@@ -925,7 +949,15 @@ export async function executeAssignedAction(
   // The gateway normally throws provider errors. Keep a malformed or older
   // provider response from being reported as successful through PRP.
   if (result.result && typeof result.result === "object" && "isError" in result.result && result.result.isError === true) {
-    throw toolReportedError(toolResultErrorDetails(result.result as Record<string, unknown>));
+    const resultRecord = result.result as Record<string, unknown>;
+    const errorDetails = toolResultErrorDetails(resultRecord);
+    throw toolReportedError({
+      toolCode: errorDetails.toolCode,
+      retryable: errorDetails.retryable === true || errorDetails.isRetryable === true,
+      message: toolResultErrorMessage(resultRecord),
+      errorCategory: errorDetails.errorCategory,
+      isRetryable: errorDetails.isRetryable,
+    });
   }
   if (onDemand && result.result && typeof result.result === "object" && !Array.isArray(result.result)) {
     const response = result.result as Record<string, unknown>;
