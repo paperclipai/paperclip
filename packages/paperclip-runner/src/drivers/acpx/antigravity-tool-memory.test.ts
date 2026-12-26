@@ -74,6 +74,26 @@ describe("Antigravity sandbox tool OOM preference", () => {
     );
     expect(stdout).toBe("tool-ok");
     expect(stderr).toBe("");
+
+    if (process.platform === "linux") {
+      const parentScore = (await readFile("/proc/self/oom_score_adj", "utf8")).trim();
+      const nonInteractive = await execFileAsync(
+        "/bin/bash",
+        ["-c", 'cat /proc/self/oom_score_adj; /bin/sh -c "cat /proc/self/oom_score_adj"'],
+        { env: sandbox.launchEnvironment, timeout: 10_000 },
+      );
+      expect(nonInteractive.stdout.trim().split(/\s+/)).toEqual(["1000", "1000"]);
+      expect(nonInteractive.stderr).toBe("");
+
+      const interactive = await execFileAsync(
+        "/bin/bash",
+        ["-i", "-c", "cat /proc/self/oom_score_adj"],
+        { env: sandbox.launchEnvironment, timeout: 10_000 },
+      );
+      expect(interactive.stdout.trim()).toBe("1000");
+
+      expect((await readFile("/proc/self/oom_score_adj", "utf8")).trim()).toBe(parentScore);
+    }
   });
 
   it("does not overwrite existing shell startup files or run on non-Linux", async () => {
