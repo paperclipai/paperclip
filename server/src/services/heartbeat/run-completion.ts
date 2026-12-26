@@ -1,5 +1,6 @@
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
 import { isContextCompactionRun } from "../context-compaction.js";
+import { isProviderInputLimitError, PROVIDER_INPUT_LIMIT_ERROR_CODE } from "../provider-input-limit.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD,
   PRE_DISPATCH_TASK_WAIT_KEY, failureCauseFromAdapterResult, failureCauseFromError,
@@ -751,8 +752,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             );
     const recordedResponsibleUserDenialCode =
       normalizeResponsibleUserDenialCode(latestRun?.errorCode);
+    const providerInputRejected = outcome === "failed" &&
+      isProviderInputLimitError(adapterResult.errorCode, adapterResult.errorMessage);
     const exhaustedAiProviderPluginKey =
-      outcome === "failed" && shouldCheckAiProviderBudgetExhaustion(adapterResult.errorCode)
+      outcome === "failed" && !providerInputRejected && shouldCheckAiProviderBudgetExhaustion(adapterResult.errorCode)
         ? await findExhaustedBoundAiProviderPluginKey(
             db,
             pluginWorkerManager,
@@ -766,7 +769,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         : outcome === "cancelled"
           ? (latestRun?.errorCode ?? "cancelled")
           : outcome === "failed"
-            ? (exhaustedAiProviderPluginKey
+            ? (providerInputRejected
+                ? PROVIDER_INPUT_LIMIT_ERROR_CODE
+                : exhaustedAiProviderPluginKey
                 ? AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE
                 : (adapterResult.errorCode ??
                   recordedResponsibleUserDenialCode ??
