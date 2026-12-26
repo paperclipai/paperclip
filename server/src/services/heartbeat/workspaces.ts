@@ -479,6 +479,7 @@ export async function ensureManagedProjectWorkspace(input: {
       await prepareTaskRepository({ ...input, cwd });
     }
   }
+  await retainCurrentWorkspaceSource(cwd);
   const inFlight = managedCheckoutMaterializations.get(cwd);
   if (inFlight) {
     await inFlight;
