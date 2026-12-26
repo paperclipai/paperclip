@@ -12,6 +12,40 @@ const receipt: AdapterUsageCheckpoint = { complete: true, usageBasis: "per_run",
   billingType: "metered_api", model: "claude-sonnet-5", costUsd: null, costStatus: "unpriced",
   usage: { inputTokens: 22462, cachedInputTokens: 208218, cacheWriteTokens: 22450, outputTokens: 2450 } };
 describe("complete Anthropic receipt pricing", () => {
+  it("prices the complete OpenCode Anthropic receipt without changing its model", () => {
+    const original = { ...receipt, model: "anthropic/claude-haiku-5-5",
+      usage: { inputTokens: 125140, cachedInputTokens: 737221, cacheWriteTokens: 125120, outputTokens: 11293 } };
+    const priced = priceAnthropicReceipt(original);
+    expect(priced.costStatus).toBe("estimated");
+    expect(priced.costUsdExact).toBe("0.190223550");
+    expect(priced.model).toBe(original.model);
+    expect(priced.pricingProvenance).toMatchObject({ source: "rate_card", version: "anthropic-standard-2026-12-03" });
+    expect(original.costStatus).toBe("unpriced");
+  });
+  it.each([...Object.keys(ANTHROPIC_RATE_CARDS), "claude-sonnet-latest", "claude-fable-5-2[1m]"])(
+    "uses the same rates for anthropic/%s as its unprefixed model", model => {
+      const expected = priceAnthropicReceipt({ ...receipt, model });
+      const priced = priceAnthropicReceipt({ ...receipt, model: `anthropic/${model}` });
+      expect(priced.costStatus).toBe("estimated");
+      expect(priced.costUsdExact).toBe(expected.costUsdExact);
+      expect(priced.pricingProvenance).toMatchObject({
+        version: expected.pricingProvenance!.version,
+        inputCentsPerMillion: expected.pricingProvenance!.inputCentsPerMillion,
+        cachedInputCentsPerMillion: expected.pricingProvenance!.cachedInputCentsPerMillion,
+        cacheWriteCentsPerMillion: expected.pricingProvenance!.cacheWriteCentsPerMillion,
+        outputCentsPerMillion: expected.pricingProvenance!.outputCentsPerMillion,
+      });
+      expect(priced.model).toBe(`anthropic/${model}`);
+    },
+  );
+  it.each([
+    { provider: "unknown" }, { biller: "openrouter" }, { billingType: "subscription_included" },
+    { billingType: "unknown" }, { model: "openrouter/anthropic/claude-haiku-5-5" },
+    { model: "other/claude-haiku-5-5" },
+  ] as Partial<AdapterUsageCheckpoint>[])("preserves pricing restrictions for prefixed receipts: %j", override => {
+    const original = { ...receipt, model: "anthropic/claude-haiku-5-5", ...override };
+    expect(priceAnthropicReceipt(original)).toBe(original);
+  });
   it("prices Opus 5.5 cache writes at the one-hour upper rate", () => {
     const priced = priceAnthropicReceipt({ ...receipt, model: "claude-opus-5-5" });
     expect(priced.costUsdExact).toBe("0.270291600");

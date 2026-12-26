@@ -14,6 +14,12 @@ const anthropic: AdapterUsageCheckpoint = {
 };
 
 describe("live run budget pricing", () => {
+  it("includes OpenCode Anthropic token estimates in live budget exposure", () => {
+    const receipt = { ...anthropic, model: "anthropic/claude-haiku-5-5",
+      usage: { inputTokens: 125140, cachedInputTokens: 737221, cacheWriteTokens: 125120, outputTokens: 11293 } };
+    expect(liveRunUsageCostCents(receipt)).toBe("19.0223550");
+    expect(receipt).toMatchObject({ complete: false, costStatus: "unpriced", model: "anthropic/claude-haiku-5-5" });
+  });
   it("projects partial OpenAI token usage while preserving final-accounting uncertainty", () => {
     const receipt = Object.freeze({ ...openai, usage: Object.freeze({ ...openai.usage! }) });
     expect(liveRunUsageCostCents(receipt)).toBe("1.2100000");
