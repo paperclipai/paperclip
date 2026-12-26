@@ -488,7 +488,19 @@ const HOST_OWNED_SANDBOX_FLAGS = [
   "streamRunLogs",
   "runnerLifecycleMode",
   "runnerIdleTimeoutMs",
+  "timeoutMs",
+  "bridgeRequestTimeoutMs",
 ] as const;
+
+function normalizeHostOwnedSandboxFlag(key: typeof HOST_OWNED_SANDBOX_FLAGS[number], value: unknown): unknown {
+  if (key !== "bridgeRequestTimeoutMs") return value;
+  const parsed = typeof value === "number"
+    ? value
+    : typeof value === "string" && value.trim().length > 0
+      ? Number(value)
+      : Number.NaN;
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 86_400_000 ? parsed : undefined;
+}
 
 function applyHostOwnedSandboxFlags(
   normalizedConfig: Record<string, unknown>,
@@ -496,8 +508,9 @@ function applyHostOwnedSandboxFlags(
 ): Record<string, unknown> {
   const merged: Record<string, unknown> = { ...normalizedConfig };
   for (const key of HOST_OWNED_SANDBOX_FLAGS) {
-    if (envelope[key] !== undefined) {
-      merged[key] = envelope[key];
+    const value = normalizeHostOwnedSandboxFlag(key, envelope[key]);
+    if (value !== undefined) {
+      merged[key] = value;
     }
   }
   return merged;
