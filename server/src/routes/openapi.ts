@@ -2305,7 +2305,7 @@ registry.registerPath({
   tags: ["cloud"],
   summary: "Record server-side onboarding funnel telemetry",
   description:
-    "Requires an authenticated user session (and company access when companyId is supplied). Validates strict allowlisted event fields and dispatches onboarding funnel events to active server telemetry plugin subscribers. Sets X-Paperclip-Telemetry-Delivered to 1 when a server telemetry plugin subscriber accepts the event, or 0 otherwise.",
+    "Requires an authenticated user session (and company access when companyId is supplied). Validates strict allowlisted event fields and dispatches onboarding funnel events to active server telemetry plugin subscribers. Sets X-Paperclip-Telemetry-Delivered to 1 when a subscriber accepts the event or delivery times out with an uncertain result (preventing a possible duplicate browser send), and 0 when server-side delivery is inactive or refused.",
   request: {
     body: jsonBody(onboardingTelemetryEventSchema),
   },

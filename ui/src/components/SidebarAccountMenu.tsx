@@ -181,6 +181,23 @@ export function SidebarAccountMenu({
     signOutMutation.mutate();
   }
 
+  const standaloneFeedbackAction = (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <a
+          href={FEEDBACK_URL}
+          target="_blank"
+          rel="noreferrer"
+          aria-label="Share feedback"
+          className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground/50 transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <Flag className="h-4 w-4" aria-hidden="true" />
+        </a>
+      </TooltipTrigger>
+      <TooltipContent side="top">Share feedback</TooltipContent>
+    </Tooltip>
+  );
+
   return (
     <div data-sidebar-account="" className="bg-border/50 px-3 py-2 dark:bg-muted">
       <div className="flex items-center gap-0.5 px-2">
@@ -324,7 +341,7 @@ export function SidebarAccountMenu({
           </FlyoutContent>
         </Popover>
         {hasPluginFooterAction
-          ? footerActionSlots.map((slot) => (
+          ? footerActionSlots.map((slot, index) => (
             <PluginSlotMount
               key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
               slot={slot}
@@ -335,25 +352,10 @@ export function SidebarAccountMenu({
               componentProps={{
                 sidebarFooterAction: { variant: "sidebar" },
               }}
+              fallback={index === 0 ? standaloneFeedbackAction : null}
             />
           ))
-          : null}
-        {!hasPluginFooterAction ? (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <a
-                href={FEEDBACK_URL}
-                target="_blank"
-                rel="noreferrer"
-                aria-label="Share feedback"
-                className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground/50 transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                <Flag className="h-4 w-4" aria-hidden="true" />
-              </a>
-            </TooltipTrigger>
-            <TooltipContent side="top">Share feedback</TooltipContent>
-          </Tooltip>
-        ) : null}
+          : standaloneFeedbackAction}
       </div>
     </div>
   );
