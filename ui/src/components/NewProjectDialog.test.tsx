@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ApiError } from "@/api/api-error";
 import { agentChatsApi } from "@/api/agentChats";
 import { artifactsApi } from "@/api/artifacts";
 import { issuesApi } from "@/api/issues";
@@ -719,6 +720,167 @@ it("bounds icon-picker filtering over the full shipped PROJECT_ICON_NAMES catalo
     } finally {
       includesSpy.mockRestore();
     }
+  } finally {
+    await harness.unmount();
+  }
+});
+
+it("rotates idempotencyKey after a confirmed 4xx rejection and locks payload for uncertain create errors", async () => {
+  vi.mocked(projectsApi.environmentOptions).mockResolvedValue({
+    groups: [],
+    defaultEnvironmentId: null,
+    error: null,
+  } as never);
+  vi.mocked(projectsApi.repositoryOptions).mockResolvedValue({
+    repositories: [],
+    connectionCount: 0,
+    failedConnectionCount: 0,
+  });
+  vi.mocked(projectsApi.uploadDraftContextFile).mockResolvedValue({
+    assetId: "44444444-4444-4444-8444-444444444444",
+    originalFilename: "spec.md",
+    contentType: "text/markdown",
+    byteSize: 12,
+    sha256: "e".repeat(64),
+    contentPath: "/api/assets/44444444-4444-4444-8444-444444444444/content",
+  });
+  vi.mocked(projectsApi.create)
+    .mockRejectedValueOnce(new ApiError("Project name already taken", 422, { error: "Project name already taken" }))
+    .mockRejectedValueOnce(new Error("Failed to fetch"))
+    .mockResolvedValueOnce({ id: "proj-recovered" } as never);
+
+  const harness = renderForm();
+  try {
+    await harness.mount();
+
+    const name = document.querySelector<HTMLInputElement>('input[aria-label="Project name"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name, "Duplicate Name");
+      name.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const fileInput = document.querySelector<HTMLInputElement>('input[aria-label="Upload files"]')!;
+    const file = new File(["# Spec"], "spec.md", { type: "text/markdown" });
+    Object.defineProperty(fileInput, "files", { value: [file], configurable: true });
+    await act(async () => {
+      fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    // 1. Confirmed 422 rejection: form remains editable and idempotencyKey rotates on edited retry
+    const submitBtn = () =>
+      [...document.querySelectorAll("button")].find(
+        (b) => b.textContent === "Create project" || b.textContent === "Retry project creation",
+      )!;
+
+    await act(async () => {
+      submitBtn().click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(projectsApi.create).toHaveBeenCalledTimes(1);
+    expect(name.disabled).toBe(false);
+    expect(document.querySelector<HTMLButtonElement>('button[aria-label="Remove spec.md"]')!.disabled).toBe(false);
+    const firstKey = (vi.mocked(projectsApi.create).mock.calls[0]?.[1] as { idempotencyKey?: string }).idempotencyKey;
+    expect(firstKey).toBeTruthy();
+
+    // Edit project name and retry -> hits uncertain network error ("Failed to fetch")
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name, "Unique Name");
+      name.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      submitBtn().click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(projectsApi.create).toHaveBeenCalledTimes(2);
+    const secondPayload = vi.mocked(projectsApi.create).mock.calls[1]?.[1] as {
+      idempotencyKey?: string;
+      name?: string;
+    };
+    expect(secondPayload.name).toBe("Unique Name");
+    expect(secondPayload.idempotencyKey).not.toBe(firstKey);
+
+    // 2. Uncertain failure locks inputs & context removals so retry replays exact payload + key
+    expect(name.disabled).toBe(true);
+    expect(document.querySelector<HTMLButtonElement>('button[aria-label="Remove spec.md"]')!.disabled).toBe(true);
+    expect(document.body.textContent).toContain("couldn't confirm whether the project was created");
+    expect(submitBtn().textContent).toBe("Retry project creation");
+
+    await act(async () => {
+      submitBtn().click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(projectsApi.create).toHaveBeenCalledTimes(3);
+    const thirdPayload = vi.mocked(projectsApi.create).mock.calls[2]?.[1];
+    expect(thirdPayload).toEqual(secondPayload);
+    expect(harness.onClose).toHaveBeenCalledTimes(1);
+  } finally {
+    await harness.unmount();
+  }
+});
+
+it("bounds concurrent single-file draft uploads and retries transient 429 rate-limit responses", async () => {
+  vi.mocked(projectsApi.environmentOptions).mockResolvedValue({
+    groups: [],
+    defaultEnvironmentId: null,
+    error: null,
+  } as never);
+  vi.mocked(projectsApi.repositoryOptions).mockResolvedValue({
+    repositories: [],
+    connectionCount: 0,
+    failedConnectionCount: 0,
+  });
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let uploadSeq = 0;
+  let rateLimitedOnce = false;
+
+  vi.mocked(projectsApi.uploadDraftContextFile).mockImplementation(async (_companyId, file) => {
+    inFlight += 1;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      if (!rateLimitedOnce && file.name === "burst-3.txt") {
+        rateLimitedOnce = true;
+        throw new ApiError("Too many requests", 429, { error: "Too many requests" }, { retryAfterMs: 1 });
+      }
+      uploadSeq += 1;
+      const hex = String(uploadSeq).padStart(12, "0");
+      return {
+        assetId: `55555555-5555-4555-8555-${hex}`,
+        originalFilename: file.name,
+        contentType: "text/plain",
+        byteSize: 4,
+        sha256: "f".repeat(64),
+        contentPath: `/api/assets/55555555-5555-4555-8555-${hex}/content`,
+      };
+    } finally {
+      inFlight -= 1;
+    }
+  });
+
+  const harness = renderForm();
+  try {
+    await harness.mount();
+    const fileInput = document.querySelector<HTMLInputElement>('input[aria-label="Upload files"]')!;
+    const burstFiles = Array.from(
+      { length: 20 },
+      (_, index) => new File(["x"], `burst-${index + 1}.txt`, { type: "text/plain" }),
+    );
+    Object.defineProperty(fileInput, "files", { value: burstFiles, configurable: true });
+
+    await act(async () => {
+      fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await vi.waitFor(() => {
+      expect(uploadSeq).toBe(20);
+      expect(document.querySelector('[role="alert"]')).toBeNull();
+    });
+
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+    expect(rateLimitedOnce).toBe(true);
+    expect(projectsApi.uploadDraftContextFile).toHaveBeenCalledTimes(21);
   } finally {
     await harness.unmount();
   }

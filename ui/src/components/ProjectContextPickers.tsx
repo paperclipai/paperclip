@@ -507,6 +507,9 @@ export function ProjectChatsPickerDialog({
   const hasData = chatsQuery.data !== undefined || issuesQuery.data !== undefined;
   const loading = !hasData && (chatsQuery.isPending || issuesQuery.isPending);
   const error = !hasData && chatsQuery.error && issuesQuery.error ? chatsQuery.error : null;
+  const chatsSourceError = !error && chatsQuery.error ? chatsQuery.error : null;
+  const issuesSourceError = !error && issuesQuery.error ? issuesQuery.error : null;
+  const hasPartialError = Boolean(chatsSourceError || issuesSourceError);
   const hasMore = Boolean(chatsQuery.hasNextPage || issuesQuery.hasNextPage);
   const loadingMore = chatsQuery.isFetchingNextPage || issuesQuery.isFetchingNextPage;
 
@@ -582,12 +585,38 @@ export function ProjectChatsPickerDialog({
                   retrying={chatsQuery.isFetching || issuesQuery.isFetching}
                 />
               </div>
-            ) : filtered.length === 0 && !hasMore ? (
+            ) : filtered.length === 0 && !hasMore && !hasPartialError ? (
               <p className="px-4 py-8 text-center text-sm text-muted-foreground">
                 No matching chats or tasks.
               </p>
             ) : (
               <div className="divide-y divide-border/60">
+                {chatsSourceError && (
+                  <div className="p-3">
+                    <QueryErrorState
+                      size="inline"
+                      error={chatsSourceError}
+                      action="load chats"
+                      onRetry={() => {
+                        void chatsQuery.refetch();
+                      }}
+                      retrying={chatsQuery.isFetching}
+                    />
+                  </div>
+                )}
+                {issuesSourceError && (
+                  <div className="p-3">
+                    <QueryErrorState
+                      size="inline"
+                      error={issuesSourceError}
+                      action="load tasks"
+                      onRetry={() => {
+                        void issuesQuery.refetch();
+                      }}
+                      retrying={issuesQuery.isFetching}
+                    />
+                  </div>
+                )}
                 {filtered.length === 0 && hasMore && (
                   <p className="px-4 py-6 text-center text-sm text-muted-foreground">
                     No matching chats or tasks in the loaded range.

@@ -647,4 +647,32 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
       await chatsHarness.unmount();
     }
   });
+
+  it("shows an inline source error instead of an empty state when one picker source fails", async () => {
+    vi.mocked(agentChatsApi.listPicker).mockRejectedValueOnce(new Error("Chats search timed out"));
+    vi.mocked(issuesApi.listCompact).mockResolvedValue([]);
+
+    const chatsHarness = mountElement(
+      <ProjectChatsPickerDialog
+        open
+        onOpenChange={() => {}}
+        companyId="company-1"
+        initialSelected={[]}
+        onConfirm={() => {}}
+      />,
+    );
+    try {
+      await chatsHarness.mount();
+      await vi.waitFor(() => {
+        expect(document.body.textContent).toContain("Chats search timed out");
+      });
+      expect(document.body.textContent).not.toContain("No matching chats or tasks.");
+      const retryBtn = [...document.querySelectorAll("button")].find((b) =>
+        b.textContent?.toLowerCase().includes("retry") || b.textContent?.toLowerCase().includes("try again"),
+      );
+      expect(retryBtn).toBeTruthy();
+    } finally {
+      await chatsHarness.unmount();
+    }
+  });
 });

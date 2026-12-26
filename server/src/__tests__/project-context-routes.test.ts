@@ -24,7 +24,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { errorHandler } from "../middleware/index.js";
 import { projectRoutes } from "../routes/projects.js";
 import { listConversationsForPicker } from "../services/agent-chat-read-state.js";
-import { canActorReadAssetContent } from "../services/asset-content-access.js";
+import { canActorReadAssetContent, filterActorReadableAssetIds } from "../services/asset-content-access.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { attachProjectContextInTransaction } from "../services/project-context.js";
 import type { StorageService } from "../storage/types.js";
@@ -854,5 +854,61 @@ const support = await getEmbeddedPostgresTestSupport();
       meter.uninstall();
       await meteredDb.$client.end({ timeout: 1 });
     }
+  });
+
+  it("denies reading project context assets after the owning project is deleted", async () => {
+    const app = createApp();
+    const adminApp = createApp(userId, true);
+    const createRes = await request(app)
+      .post(`/api/companies/${companyId}/projects`)
+      .send({ name: "Private Ephemeral Project" });
+    expect(createRes.status).toBe(201);
+    const projectId = createRes.body.id as string;
+
+    // Upload a file directly to the project (objectKey: <companyId>/assets/projects/<projectId>/...)
+    const uploadRes = await request(app)
+      .post(`/api/projects/${projectId}/context/files`)
+      .field("relativePath", "secret/plan.md")
+      .attach("file", Buffer.from("top secret project plan"), {
+        filename: "plan.md",
+        contentType: "text/markdown",
+      });
+    expect(uploadRes.status).toBe(201);
+    const assetId = uploadRes.body.assetId as string;
+
+    // Mark the project private (non-members cannot read it)
+    await db
+      .update(projects)
+      .set({ visibility: "private", privacyOwnerUserId: userId })
+      .where(eq(projects.id, projectId));
+
+    const [assetRow] = await db
+      .select()
+      .from(assets)
+      .where(eq(assets.id, assetId));
+    expect(assetRow).toBeTruthy();
+
+    const otherMemberActor = {
+      type: "board" as const,
+      userId: otherUserId,
+      companyIds: [companyId],
+      source: "session" as const,
+      isInstanceAdmin: false,
+    };
+
+    // Denied while the project is private
+    expect(await canActorReadAssetContent(db, otherMemberActor, assetRow!)).toBe(false);
+    expect(
+      (await filterActorReadableAssetIds(db, otherMemberActor, companyId, [assetRow!])).size,
+    ).toBe(0);
+
+    // Delete the project -> asset MUST remain unreadable (fail-closed) in both single and batch paths
+    const delRes = await request(adminApp).delete(`/api/projects/${projectId}`);
+    expect(delRes.status).toBe(200);
+
+    expect(await canActorReadAssetContent(db, otherMemberActor, assetRow!)).toBe(false);
+    expect(
+      (await filterActorReadableAssetIds(db, otherMemberActor, companyId, [assetRow!])).size,
+    ).toBe(0);
   });
 });

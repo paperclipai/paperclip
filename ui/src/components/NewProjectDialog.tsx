@@ -22,6 +22,7 @@ import {
   Settings2,
   X,
 } from "lucide-react";
+import { ApiError } from "@/api/api-error";
 import { describeError } from "@/api/errors";
 import { projectsApi } from "@/api/projects";
 import { useCompany } from "@/context/CompanyContext";
@@ -66,6 +67,50 @@ interface DraftUploadEntry {
   status: "uploading" | "ready" | "error";
   error?: string;
   files: ProjectContextFileUploadInput[];
+}
+
+const MAX_CONCURRENT_DRAFT_UPLOADS = 4;
+const MAX_UPLOAD_RETRY_ATTEMPTS = 3;
+
+function generateCreateIdempotencyKey(): string {
+  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `proj-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * Returns true only when the server definitively rejected project creation without committing.
+ * Network errors, timeouts (408), rate limits (429), and 5xx errors are uncertain: the server
+ * may have created the project, so retry must reuse the exact saved payload and idempotency key.
+ */
+function isConfirmedCreateRejection(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    err.status >= 400 &&
+    err.status < 500 &&
+    err.status !== 408 &&
+    err.status !== 429
+  );
+}
+
+async function uploadDraftWithRetry(companyId: string, file: File, relativePath: string) {
+  let attempt = 0;
+  while (true) {
+    attempt += 1;
+    try {
+      return await projectsApi.uploadDraftContextFile(companyId, file, relativePath);
+    } catch (err) {
+      const retryable = err instanceof ApiError && (err.status === 429 || err.status === 503);
+      if (!retryable || attempt >= MAX_UPLOAD_RETRY_ATTEMPTS) {
+        throw err;
+      }
+      const delayMs = Math.min(
+        err.retryAfterMs !== null && err.retryAfterMs > 0 ? err.retryAfterMs : 150 * attempt,
+        2000,
+      );
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
 }
 
 export function NewProjectDialog() {
@@ -113,13 +158,22 @@ export function NewProjectForm({
     attachedChatIds: ReadonlySet<string>;
     attachedArtifactKeys: ReadonlySet<string>;
   } | null>(null);
+  const [hasUncertainCreate, setHasUncertainCreate] = useState(false);
   const hasPendingCreated = pendingProgress !== null;
   const suppressMenuCloseFocusRef = useRef(false);
-  const createIdempotencyKeyRef = useRef<string>(
-    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-      ? crypto.randomUUID()
-      : `proj-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
-  );
+  const createIdempotencyKeyRef = useRef<string>(generateCreateIdempotencyKey());
+  const pendingCreateSubmissionRef = useRef<{
+    payload: Parameters<typeof projectsApi.create>[1];
+    initialFiles: ProjectContextFileUploadInput[];
+    initialChats: string[];
+    initialArtifacts: Array<{
+      source: "document" | "attachment" | "work_product";
+      sourceId: string;
+      title?: string;
+      mediaKind?: string | null;
+      href?: string | null;
+    }>;
+  } | null>(null);
   const pendingCreatedRef = useRef<{
     project: Project;
     attachedAssetIds: Set<string>;
@@ -309,40 +363,61 @@ export function NewProjectForm({
 
   async function uploadSingleFiles(files: File[]) {
     if (!files.length) return;
+    const batchStamp = Date.now();
+    const queued = files.map((file, index) => ({
+      file,
+      entryId: `file-${batchStamp}-${index}-${Math.random().toString(36).slice(2, 7)}`,
+    }));
+    setUploads((prev) => [
+      ...prev,
+      ...queued.map(({ entryId, file }) => ({
+        id: entryId,
+        kind: "file" as const,
+        name: file.name,
+        status: "uploading" as const,
+        files: [],
+      })),
+    ]);
+
+    let nextIndex = 0;
+    const workerCount = Math.min(MAX_CONCURRENT_DRAFT_UPLOADS, queued.length);
     await Promise.all(
-      files.map(async (file, index) => {
-        const entryId = `file-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 7)}`;
-        setUploads((prev) => [
-          ...prev,
-          { id: entryId, kind: "file", name: file.name, status: "uploading", files: [] },
-        ]);
-        try {
-          const uploaded = await projectsApi.uploadDraftContextFile(companyId, file, file.name);
-          setUploads((prev) =>
-            prev.map((entry) =>
-              entry.id === entryId
-                ? {
-                    ...entry,
-                    status: "ready",
-                    files: [
-                      {
-                        assetId: uploaded.assetId,
-                        relativePath: file.name,
-                        title: uploaded.originalFilename ?? file.name,
-                      },
-                    ],
-                  }
-                : entry,
-            ),
-          );
-        } catch (err) {
-          setUploads((prev) =>
-            prev.map((entry) =>
-              entry.id === entryId
-                ? { ...entry, status: "error", error: describeError(err).body }
-                : entry,
-            ),
-          );
+      Array.from({ length: workerCount }, async () => {
+        while (nextIndex < queued.length) {
+          const current = queued[nextIndex]!;
+          nextIndex += 1;
+          try {
+            const uploaded = await uploadDraftWithRetry(
+              companyId,
+              current.file,
+              current.file.name,
+            );
+            setUploads((prev) =>
+              prev.map((entry) =>
+                entry.id === current.entryId
+                  ? {
+                      ...entry,
+                      status: "ready",
+                      files: [
+                        {
+                          assetId: uploaded.assetId,
+                          relativePath: current.file.name,
+                          title: uploaded.originalFilename ?? current.file.name,
+                        },
+                      ],
+                    }
+                  : entry,
+              ),
+            );
+          } catch (err) {
+            setUploads((prev) =>
+              prev.map((entry) =>
+                entry.id === current.entryId
+                  ? { ...entry, status: "error", error: describeError(err).body }
+                  : entry,
+              ),
+            );
+          }
         }
       }),
     );
@@ -363,7 +438,7 @@ export function NewProjectForm({
       for (const file of files) {
         const rel =
           (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
-        const uploaded = await projectsApi.uploadDraftContextFile(companyId, file, rel);
+        const uploaded = await uploadDraftWithRetry(companyId, file, rel);
         uploadedFiles.push({
           assetId: uploaded.assetId,
           relativePath: rel,
@@ -401,7 +476,7 @@ export function NewProjectForm({
   function handleDrop(event: DragEvent<HTMLDivElement>) {
     event.preventDefault();
     setDraggingFiles(false);
-    if (create.isPending || hasPendingCreated) return;
+    if (create.isPending || hasPendingCreated || hasUncertainCreate) return;
     const files = Array.from(event.dataTransfer.files ?? []);
     if (!files.length) return;
     void uploadSingleFiles(files);
@@ -428,52 +503,76 @@ export function NewProjectForm({
 
       let pending = pendingCreatedRef.current;
       if (!pending) {
-        const initialFiles = fileUploads.slice(0, MAX_CONTEXT_FILES_PER_BATCH);
-        const initialChats = chatIssueIds.slice(0, MAX_CONTEXT_LINKS_PER_BATCH);
-        const initialArtifacts = artifacts.slice(0, MAX_CONTEXT_LINKS_PER_BATCH);
+        let submission = pendingCreateSubmissionRef.current;
+        if (!submission) {
+          const initialFiles = fileUploads.slice(0, MAX_CONTEXT_FILES_PER_BATCH);
+          const initialChats = chatIssueIds.slice(0, MAX_CONTEXT_LINKS_PER_BATCH);
+          const initialArtifacts = artifacts.slice(0, MAX_CONTEXT_LINKS_PER_BATCH);
 
-        const hasInitialContext =
-          initialFiles.length > 0 || initialChats.length > 0 || initialArtifacts.length > 0;
-        const context: ProjectContextInput | undefined = hasInitialContext
-          ? {
-              ...(initialFiles.length > 0 ? { fileUploads: initialFiles } : {}),
-              ...(initialChats.length > 0 ? { chatIssueIds: initialChats } : {}),
-              ...(initialArtifacts.length > 0 ? { artifacts: initialArtifacts } : {}),
-            }
-          : undefined;
+          const hasInitialContext =
+            initialFiles.length > 0 || initialChats.length > 0 || initialArtifacts.length > 0;
+          const context: ProjectContextInput | undefined = hasInitialContext
+            ? {
+                ...(initialFiles.length > 0 ? { fileUploads: initialFiles } : {}),
+                ...(initialChats.length > 0 ? { chatIssueIds: initialChats } : {}),
+                ...(initialArtifacts.length > 0 ? { artifacts: initialArtifacts } : {}),
+              }
+            : undefined;
 
-        const trimmedRefs: Record<string, string> = {};
-        for (const repo of repos) {
-          const ref = repoRefs[repo.id]?.trim();
-          if (ref) trimmedRefs[repo.id] = ref;
+          const trimmedRefs: Record<string, string> = {};
+          for (const repo of repos) {
+            const ref = repoRefs[repo.id]?.trim();
+            if (ref) trimmedRefs[repo.id] = ref;
+          }
+
+          submission = {
+            payload: {
+              idempotencyKey: createIdempotencyKeyRef.current,
+              name: name.trim(),
+              ...(description.trim() ? { description: description.trim() } : {}),
+              ...(icon ? { icon } : {}),
+              ...(color ? { color } : {}),
+              status: "planned",
+              repositoryIds: repos.map((repo) => repo.id),
+              ...(effectiveDefaultRepoId ? { defaultRepositoryId: effectiveDefaultRepoId } : {}),
+              ...(Object.keys(trimmedRefs).length > 0 ? { repositoryRefs: trimmedRefs } : {}),
+              ...(needsGitConsent ? { gitAuthorizationGrantId: gitGrantId } : {}),
+              ...(selectedGroup
+                ? {
+                    environmentId,
+                    expectedStorageProviderPluginId: selectedGroup.storageProviderPluginId,
+                  }
+                : {}),
+              ...(context ? { context } : {}),
+            },
+            initialFiles,
+            initialChats,
+            initialArtifacts,
+          };
+          pendingCreateSubmissionRef.current = submission;
+          setHasUncertainCreate(true);
         }
 
-        const created = await projectsApi.create(companyId, {
-          idempotencyKey: createIdempotencyKeyRef.current,
-          name: name.trim(),
-          ...(description.trim() ? { description: description.trim() } : {}),
-          ...(icon ? { icon } : {}),
-          ...(color ? { color } : {}),
-          status: "planned",
-          repositoryIds: repos.map((repo) => repo.id),
-          ...(effectiveDefaultRepoId ? { defaultRepositoryId: effectiveDefaultRepoId } : {}),
-          ...(Object.keys(trimmedRefs).length > 0 ? { repositoryRefs: trimmedRefs } : {}),
-          ...(needsGitConsent ? { gitAuthorizationGrantId: gitGrantId } : {}),
-          ...(selectedGroup
-            ? {
-                environmentId,
-                expectedStorageProviderPluginId: selectedGroup.storageProviderPluginId,
-              }
-            : {}),
-          ...(context ? { context } : {}),
-        });
+        let created: Project;
+        try {
+          created = await projectsApi.create(companyId, submission.payload);
+        } catch (err) {
+          if (isConfirmedCreateRejection(err)) {
+            pendingCreateSubmissionRef.current = null;
+            setHasUncertainCreate(false);
+            createIdempotencyKeyRef.current = generateCreateIdempotencyKey();
+          }
+          throw err;
+        }
 
+        pendingCreateSubmissionRef.current = null;
+        setHasUncertainCreate(false);
         pending = {
           project: created,
-          attachedAssetIds: new Set(initialFiles.map((file) => file.assetId)),
-          attachedChatIds: new Set(initialChats),
+          attachedAssetIds: new Set(submission.initialFiles.map((file) => file.assetId)),
+          attachedChatIds: new Set(submission.initialChats),
           attachedArtifactKeys: new Set(
-            initialArtifacts.map((artifact) => `${artifact.source}:${artifact.sourceId}`),
+            submission.initialArtifacts.map((artifact) => `${artifact.source}:${artifact.sourceId}`),
           ),
         };
         pendingCreatedRef.current = pending;
@@ -539,7 +638,13 @@ export function NewProjectForm({
     },
   });
 
-  const formLocked = create.isPending || hasPendingCreated;
+  const formLocked = create.isPending || hasPendingCreated || hasUncertainCreate;
+  const canSubmit =
+    !create.isPending &&
+    (hasUncertainCreate ||
+      (hasPendingCreated
+        ? uploadingCount === 0 && !hasUploadError
+        : Boolean(name.trim()) && ready));
 
   return (
     <>
@@ -597,7 +702,7 @@ export function NewProjectForm({
               className="flex min-h-0 flex-col overflow-hidden"
               onSubmit={(event) => {
                 event.preventDefault();
-                if (name.trim() && ready && !create.isPending) create.mutate();
+                if (canSubmit) create.mutate();
               }}
             >
               {/* Dialog header */}
@@ -999,7 +1104,7 @@ export function NewProjectForm({
                                 type="button"
                                 variant="ghost"
                                 size="icon-xs"
-                                disabled={create.isPending || alreadyAttached}
+                                disabled={create.isPending || hasUncertainCreate || alreadyAttached}
                                 aria-label={
                                   partiallyAttached
                                     ? `Skip ${unattachedCount} unsaved files in ${item.name}`
@@ -1053,7 +1158,7 @@ export function NewProjectForm({
                               type="button"
                               variant="ghost"
                               size="icon-xs"
-                              disabled={create.isPending || alreadyAttached}
+                              disabled={create.isPending || hasUncertainCreate || alreadyAttached}
                               aria-label={`Remove ${chat.title}`}
                               onClick={() =>
                                 setSelectedChats((prev) => prev.filter((c) => c.id !== chat.id))
@@ -1086,7 +1191,7 @@ export function NewProjectForm({
                               type="button"
                               variant="ghost"
                               size="icon-xs"
-                              disabled={create.isPending || alreadyAttached}
+                              disabled={create.isPending || hasUncertainCreate || alreadyAttached}
                               aria-label={`Remove ${artifact.title}`}
                               onClick={() =>
                                 setSelectedArtifacts((prev) =>
@@ -1153,6 +1258,11 @@ export function NewProjectForm({
                   The project was created, but some context items could not be attached. Retry to finish attaching them.
                 </p>
               )}
+              {!hasPendingCreated && hasUncertainCreate && create.status === "error" && (
+                <p role="status" className="px-5 pt-3 text-xs text-muted-foreground">
+                  We couldn&apos;t confirm whether the project was created. Retry to recover it.
+                </p>
+              )}
               {create.status === "error" && (
                 <p role="alert" className="px-5 pt-3 text-sm text-destructive">
                   {describeError(create.error).body}
@@ -1171,7 +1281,7 @@ export function NewProjectForm({
                 </Button>
                 <Button
                   type="submit"
-                  disabled={!name.trim() || !ready || create.isPending}
+                  disabled={!canSubmit}
                 >
                   {create.isPending
                     ? hasPendingCreated
@@ -1181,7 +1291,9 @@ export function NewProjectForm({
                       ? "Uploading…"
                       : hasPendingCreated
                         ? "Retry remaining context"
-                        : "Create project"}
+                        : hasUncertainCreate
+                          ? "Retry project creation"
+                          : "Create project"}
                 </Button>
               </div>
             </form>

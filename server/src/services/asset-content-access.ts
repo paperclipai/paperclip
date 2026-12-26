@@ -5,6 +5,7 @@ import {
   issues,
   issueAttachments,
   projectContextItems,
+  projects,
   recordAttachments,
   recordDatabasePermissions,
   recordDatabases,
@@ -50,7 +51,7 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
   const isProjectDraft = parts[1] === "assets" && parts[2] === "projects" && parts[3] === "drafts";
   const sourceIssueId = parts[1] === "assets" ? parts[3] : parts[2];
   const needsSourceIssueCheck = ns === "issues" && !isDraft;
-  const sourceProjectId = parts[1] === "assets" && parts[2] === "projects" && !isProjectDraft ? parts[3] : undefined;
+  const sourceProjectId = !isProjectDraft ? (parts[1] === "assets" ? parts[3] : parts[2]) : undefined;
   const needsSourceProjectCheck = ns === "projects" && !isProjectDraft;
   if (needsSourceIssueCheck && (!sourceIssueId || !isUuidLike(sourceIssueId))) return false;
   if (needsSourceProjectCheck && (!sourceProjectId || !isUuidLike(sourceProjectId))) return false;
@@ -69,10 +70,14 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
         )
       : null;
 
-  const [sourceIssueRows, captures, attachments, projectContextRows, recBindings] = await Promise.all([
+  const [sourceIssueRows, sourceProjectRows, captures, attachments, projectContextRows, recBindings] = await Promise.all([
     needsSourceIssueCheck
       ? db.select({ id: issues.id }).from(issues)
           .where(and(eq(issues.id, sourceIssueId!), eq(issues.companyId, asset.companyId))).limit(1)
+      : Promise.resolve<Array<{ id: string }>>([]),
+    needsSourceProjectCheck
+      ? db.select({ id: projects.id }).from(projects)
+          .where(and(eq(projects.id, sourceProjectId!), eq(projects.companyId, asset.companyId))).limit(1)
       : Promise.resolve<Array<{ id: string }>>([]),
     db.select({ run: heartbeatRuns }).from(runnerApiResponseReservations)
       .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, runnerApiResponseReservations.runId))
@@ -96,6 +101,7 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
   ]);
 
   if (needsSourceIssueCheck && !sourceIssueRows[0]) return false;
+  if (needsSourceProjectCheck && !sourceProjectRows[0]) return false;
   if (ns === "runner-api" && !captures.length) return false;
   for (const { run } of captures) {
     const owns = run && (actor.type === "agent"
@@ -286,6 +292,7 @@ export async function filterActorReadableAssetIds(
   const eligible: AssetMeta[] = [];
   const seenIds = new Set<string>();
   const sourceIssueIdSet = new Set<string>();
+  const sourceProjectIdSet = new Set<string>();
 
   for (const asset of candidateAssets) {
     if (seenIds.has(asset.id)) continue;
@@ -300,7 +307,7 @@ export async function filterActorReadableAssetIds(
     const isProjectDraft = parts[1] === "assets" && parts[2] === "projects" && parts[3] === "drafts";
     const sourceIssueId = parts[1] === "assets" ? parts[3] : parts[2];
     const needsSourceIssueCheck = ns === "issues" && !isDraft;
-    const sourceProjectId = parts[1] === "assets" && parts[2] === "projects" && !isProjectDraft ? parts[3] : undefined;
+    const sourceProjectId = !isProjectDraft ? (parts[1] === "assets" ? parts[3] : parts[2]) : undefined;
     const needsSourceProjectCheck = ns === "projects" && !isProjectDraft;
     if (needsSourceIssueCheck && (!sourceIssueId || !isUuidLike(sourceIssueId))) continue;
     if (needsSourceProjectCheck && (!sourceProjectId || !isUuidLike(sourceProjectId))) continue;
@@ -315,6 +322,9 @@ export async function filterActorReadableAssetIds(
 
     if (needsSourceIssueCheck && sourceIssueId && isCanonicalUuid(sourceIssueId)) {
       sourceIssueIdSet.add(sourceIssueId);
+    }
+    if (needsSourceProjectCheck && sourceProjectId && isCanonicalUuid(sourceProjectId)) {
+      sourceProjectIdSet.add(sourceProjectId);
     }
     eligible.push({
       asset,
@@ -332,14 +342,22 @@ export async function filterActorReadableAssetIds(
 
   const eligibleAssetIds = eligible.map((item) => item.asset.id);
   const sourceIssueIds = [...sourceIssueIdSet];
+  const sourceProjectIds = [...sourceProjectIdSet];
 
-  const [sourceIssueRows, captureRows, issueAttachmentRows, projectContextRows, recBindingRows] = await Promise.all([
-    sourceIssueIds.length > 0
-      ? db
-          .select({ id: issues.id })
-          .from(issues)
-          .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, sourceIssueIds)))
-      : Promise.resolve<Array<{ id: string }>>([]),
+  const [sourceIssueRows, sourceProjectRows, captureRows, issueAttachmentRows, projectContextRows, recBindingRows] =
+    await Promise.all([
+      sourceIssueIds.length > 0
+        ? db
+            .select({ id: issues.id })
+            .from(issues)
+            .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, sourceIssueIds)))
+        : Promise.resolve<Array<{ id: string }>>([]),
+      sourceProjectIds.length > 0
+        ? db
+            .select({ id: projects.id })
+            .from(projects)
+            .where(and(eq(projects.companyId, companyId), inUuidArray(projects.id, sourceProjectIds)))
+        : Promise.resolve<Array<{ id: string }>>([]),
     db
       .select({
         assetId: runnerApiResponseReservations.assetId,
@@ -393,6 +411,7 @@ export async function filterActorReadableAssetIds(
   ]);
 
   const existingSourceIssueIds = new Set(sourceIssueRows.map((r) => r.id));
+  const existingSourceProjectIds = new Set(sourceProjectRows.map((r) => r.id));
 
   const capturesByAssetId = new Map<string, Array<{ run: typeof heartbeatRuns.$inferSelect | null }>>();
   for (const row of captureRows) {
@@ -460,6 +479,9 @@ export async function filterActorReadableAssetIds(
       needsSourceProjectCheck,
     } = meta;
     if (needsSourceIssueCheck && (!sourceIssueId || !existingSourceIssueIds.has(sourceIssueId))) {
+      continue;
+    }
+    if (needsSourceProjectCheck && (!sourceProjectId || !existingSourceProjectIds.has(sourceProjectId))) {
       continue;
     }
 
