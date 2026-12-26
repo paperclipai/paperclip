@@ -61,7 +61,7 @@ describe("nativeProcessReuseKey for OpenCode model limits", () => {
         workspace: { access: "none" },
       },
       runnerEnvironment,
-    } as Parameters<typeof nativeProcessReuseKey>[0]);
+    } as unknown as Parameters<typeof nativeProcessReuseKey>[0]);
 
   it("changes the reuse key when OpenCode context or output limits change or are removed, and stays stable when unchanged or absent", () => {
     const absentA = reuseKey({});
