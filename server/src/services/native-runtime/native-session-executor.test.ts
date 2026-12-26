@@ -7484,6 +7484,82 @@ describe("native provider bootstrap environment", () => {
     });
   });
 
+  it("inherits host proxy and TLS trust settings while preserving explicit overrides and keeping remote runners isolated", () => {
+    const transport = {
+      SSL_CERT_FILE: "/host/ca.pem",
+      SSL_CERT_DIR: "/host/certs",
+      GIT_SSL_CAINFO: "/host/git-ca.pem",
+      NODE_EXTRA_CA_CERTS: "/host/node-ca.pem",
+      DENO_CERT: "/host/deno-ca.pem",
+      REQUESTS_CA_BUNDLE: "/host/requests-ca.pem",
+      CURL_CA_BUNDLE: "/host/curl-ca.pem",
+      HTTP_PROXY: "http://host-proxy:8080",
+      HTTPS_PROXY: "http://host-proxy:8443",
+      NO_PROXY: "127.0.0.1,localhost",
+      ALL_PROXY: "socks5://host-proxy:1080",
+      http_proxy: "http://host-proxy-lower:8080",
+      https_proxy: "http://host-proxy-lower:8443",
+      no_proxy: "127.0.0.1,localhost",
+      all_proxy: "socks5://host-proxy-lower:1080",
+    };
+    const provider = { kind: "acpx", agent: "antigravity" } as NativeExecutionInput["provider"];
+    const host = { PATH: "/host/bin", HOME: "/host/home", ...transport, PAPERCLIP_INTERNAL_SECRET: "must-not-leak" };
+    expect(resolveNativeProviderEnvironment(provider, undefined, null, host)).toEqual({
+      PATH: "/host/bin",
+      HOME: "/host/home",
+      ...transport,
+    });
+    const explicit = {
+      HTTPS_PROXY: "http://agent-proxy:9443",
+      NO_PROXY: "internal.example",
+      SSL_CERT_FILE: "/agent/ca.pem",
+    };
+    expect(resolveNativeProviderEnvironment(provider, explicit, null, host)).toBe(explicit);
+    expect(buildNativeProviderEnvironment(explicit, host)).toEqual({
+      PATH: "/host/bin",
+      HOME: "/host/home",
+      ...transport,
+      ...explicit,
+    });
+    expect(resolveNativeProviderEnvironment(provider, undefined, { kind: "remote" }, host)).toEqual({});
+  });
+
+  it("keeps host proxy and TLS settings out of remote runner environments built by the heartbeat", () => {
+    const provider = { kind: "acpx", agent: "antigravity" } as NativeExecutionInput["provider"];
+    const host = {
+      PATH: "/host/bin",
+      HOME: "/host/home",
+      HTTPS_PROXY: "http://localhost:8080",
+      SSL_CERT_FILE: "/host/ca.pem",
+      PAPERCLIP_INTERNAL_SECRET: "must-not-leak",
+    };
+    expect(buildNativeProviderEnvironment({}, host)).toEqual({
+      PATH: "/host/bin",
+      HOME: "/host/home",
+      HTTPS_PROXY: "http://localhost:8080",
+      SSL_CERT_FILE: "/host/ca.pem",
+    });
+    const explicit = {
+      HTTPS_PROXY: "http://agent-proxy:9443",
+      SSL_CERT_FILE: "/agent/ca.pem",
+    };
+    const remoteWithExplicit = buildNativeProviderEnvironment(explicit, host, undefined, {
+      inheritHostTransport: false,
+    });
+    expect(remoteWithExplicit).toEqual({
+      PATH: "/host/bin",
+      HOME: "/host/home",
+      HTTPS_PROXY: "http://agent-proxy:9443",
+      SSL_CERT_FILE: "/agent/ca.pem",
+    });
+    const remoteWithoutExplicit = buildNativeProviderEnvironment({}, host, undefined, {
+      inheritHostTransport: false,
+    });
+    expect(remoteWithoutExplicit).toEqual({ PATH: "/host/bin", HOME: "/host/home" });
+    expect(resolveNativeProviderEnvironment(provider, remoteWithoutExplicit, { kind: "remote" }, host))
+      .toBe(remoteWithoutExplicit);
+  });
+
   it("pins the server-assigned workspace over configured environment input", () => {
     expect(
       buildNativeProviderEnvironment(
