@@ -124,7 +124,7 @@ export type UndoneMessage = {
 };
 
 export type MessageUndoDependencies = {
-  tombstone: (tx: Tx, commentId: string, undone: { at: Date; runId: string | null }) => Promise<void>;
+  tombstone: (tx: Tx, removed: { messageId: string; replyIds: string[]; joinedRunId: string | null; undoneAt: Date }) => Promise<void>;
   withdrawInteractions: (tx: Tx, interactionIds: string[]) => Promise<string[]>;
   recordUndo: (tx: Tx, undone: UndoneMessage & { body: string }) => Promise<void>;
 };
@@ -235,8 +235,7 @@ export function messageUndoService(db: Db, deps: MessageUndoDependencies) {
       ]);
       const undoneAt = new Date();
       const undoneReplyIds = replies.map((reply) => reply.id);
-      await deps.tombstone(tx, commentId, { at: undoneAt, runId: joinedRunId });
-      for (const id of undoneReplyIds) await deps.tombstone(tx, id, { at: undoneAt, runId: null });
+      await deps.tombstone(tx, { messageId: commentId, replyIds: undoneReplyIds, joinedRunId, undoneAt });
       const withdrawnInteractionIds = openInteractions.length
         ? await deps.withdrawInteractions(tx, openInteractions.map((interaction) => interaction.id))
         : [];

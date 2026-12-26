@@ -814,6 +814,16 @@ export function externalObjectService(
     await tx.delete(externalObjectMentions).where(source);
   }
 
+  async function deleteCommentSources(companyId: string, commentIds: string[], tx: any) {
+    if (commentIds.length === 0 || !(await isEnabled())) return;
+    const removed: Array<{ objectId: string | null }> = await tx.delete(externalObjectMentions).where(and(
+      eq(externalObjectMentions.companyId, companyId),
+      eq(externalObjectMentions.sourceKind, "comment"),
+      inArray(externalObjectMentions.sourceRecordId, commentIds),
+    )).returning({ objectId: externalObjectMentions.objectId });
+    if (removed.some((mention) => mention.objectId)) await notifyExternalObjectRefresh(tx, companyId);
+  }
+
   async function syncComment(commentId: string, dbOrTx: any = db) {
     const runSync = async (tx: any) => {
       if (!(await isEnabled())) return;
@@ -1585,6 +1595,7 @@ export function externalObjectService(
     syncDocument,
     syncIssueSafely,
     syncCommentSafely,
+    deleteCommentSources,
     syncDocumentSafely,
     listForIssue,
     getIssueSummary,

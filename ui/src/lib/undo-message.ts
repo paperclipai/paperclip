@@ -84,6 +84,18 @@ export function isRunUndone(run: UndoneRun): boolean {
   return Boolean(run.undoneFrom) && time(run.undoneFrom) <= time(run.createdAt);
 }
 
+const END_OF_RUN_RESPONSE_KEYS = [
+  "nativeResult", "acceptedResult", "semanticResult", "presentationDecision", "finalResponseRecorded", "summary", "result", "message",
+];
+
+export function runBeforeUndo<T extends { undoneFrom?: string | null; resultJson?: Record<string, unknown> | null }>(run: T): T {
+  if (!run.undoneFrom || !run.resultJson) return run;
+  return {
+    ...run,
+    resultJson: Object.fromEntries(Object.entries(run.resultJson).filter(([key]) => !END_OF_RUN_RESPONSE_KEYS.includes(key))),
+  };
+}
+
 export function transcriptBeforeUndo<T extends { ts: string }>(entries: T[], undoneFrom: string | null | undefined): T[] {
   if (!undoneFrom) return entries;
   const from = time(undoneFrom);

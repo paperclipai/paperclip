@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/api/api-error";
-import { isRunUndone, transcriptBeforeUndo, undoableMessageId, undoMessage, type UndoCandidateComment } from "./undo-message";
+import { isRunUndone, runBeforeUndo, transcriptBeforeUndo, undoableMessageId, undoMessage, type UndoCandidateComment } from "./undo-message";
 
 const api = vi.hoisted(() => ({ undo: vi.fn(), cancel: vi.fn(), wait: vi.fn() }));
 vi.mock("@/api/issues", () => ({ issuesApi: { undoMessage: api.undo } }));
@@ -69,5 +69,12 @@ describe("undone runs", () => {
     const entries = [{ ts: at(1) }, { ts: at(3) }];
     expect(transcriptBeforeUndo(entries, at(2))).toEqual([{ ts: at(1) }]);
     expect(transcriptBeforeUndo(entries, null)).toBe(entries);
+  });
+
+  it("drops a joined run's closing response but keeps how the run ended", () => {
+    const resultJson = { nativeResult: { summary: "Later reply" }, presentationDecision: { commentId: "c" }, stopReason: "cancelled" };
+    expect(runBeforeUndo({ undoneFrom: at(2), resultJson }).resultJson).toEqual({ stopReason: "cancelled" });
+    const untouched = { undoneFrom: null, resultJson };
+    expect(runBeforeUndo(untouched)).toBe(untouched);
   });
 });

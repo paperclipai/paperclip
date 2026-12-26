@@ -4105,9 +4105,28 @@ export function issueRoutes(
       }
     },
   });
-  const steerAutomaticGoalComment = createAutomaticGoalCommentSteering({
+  const steerAutomaticGoalComment = createAutomaticGoalCommentSteering<ReturnType<typeof getActorInfo>>({
     readGoal: runnerGoals.projection,
     queueCommand: queueLiveRunnerPrpCommand,
+    recordDelivery: async ({ companyId, issueId, actor, commentId, runId }) => {
+      if (actor.actorType !== "user") return;
+      await logActivity(db, {
+        companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "issue.queued_comment_steered",
+        entityType: "issue",
+        entityId: issueId,
+        details: { commentId, targetRunId: runId, source: "goal", duplicate: false },
+      });
+    },
+    reportRecordFailure: (details) => logger.error(
+      details,
+      "failed to record a comment delivered to an active session goal",
+    ),
     reportCommandFailure: (details) => logger.warn(
       details,
       "failed to steer an active session goal; falling back to a boundary wake",
@@ -21598,6 +21617,35 @@ export function issueRoutes(
     return annotationCleanup;
   }
 
+  async function cleanUpAfterMessageUndo(
+    issue: { id: string; companyId: string },
+    commentIds: string[],
+    undoneAt: Date,
+    actor: ReturnType<typeof getActorInfo>,
+    tx: any,
+  ) {
+    const annotationCleanup =
+      await documentAnnotationsSvc.cleanupForIssueCommentDeletion(
+        issue.id,
+        commentIds,
+        {
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          agentId: actor.agentId,
+          userId: actor.actorType === "user" ? actor.actorId : null,
+          runId: actor.runId,
+        },
+        tx,
+      );
+    const deletedSourceIds = [...commentIds, ...annotationCleanup.deletedCommentIds];
+    await issueReferencesSvc.deleteCommentSources(deletedSourceIds, tx);
+    await externalObjectsSvc.deleteCommentSources(issue.companyId, deletedSourceIds, tx);
+    await decisionTrainingSvc.scrubDeletedComments(
+      { companyId: issue.companyId, issueId: issue.id, commentIds: deletedSourceIds, deletedAt: undoneAt },
+      tx,
+    );
+  }
+
   router.delete("/issues/:id/comments/:commentId", async (req, res) => {
     const id = req.params.id as string;
     const commentId = req.params.commentId as string;
@@ -21802,14 +21850,12 @@ export function issueRoutes(
     const [marked] = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, [comment]);
     const publications: ActivityPublication[] = [];
     const undone = await messageUndoService(db, {
-      tombstone: async (tx, id, mark) => {
-        await svc.tombstoneComment(id, { actorType: "user", userId: actor.actorId, runId: actor.runId }, {
-          dbOrTx: tx,
-          undone: mark,
-          afterTombstone: async (deleted, commentTx) => {
-            await cleanUpAfterCommentTombstone(issue, deleted, actor, commentTx);
-          },
-        });
+      tombstone: async (tx, removed) => {
+        await svc.tombstoneUndoneMessage(
+          { companyId: issue.companyId, issueId: issue.id, userId: actor.actorId, runId: actor.runId, ...removed },
+          tx,
+        );
+        await cleanUpAfterMessageUndo(issue, [removed.messageId, ...removed.replyIds], removed.undoneAt, actor, tx);
       },
       withdrawInteractions: async (tx, interactionIds) => {
         const expired = await issueThreadInteractionService(tx as unknown as Db)

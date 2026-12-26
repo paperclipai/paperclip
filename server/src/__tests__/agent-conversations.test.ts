@@ -11,7 +11,7 @@ import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/index.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
@@ -27,6 +27,7 @@ import {
   issueAttachments,
   issueComments,
   issueTreeHolds,
+  issueReferenceMentions,
   issueThreadInteractions,
   issueRecoveryActions,
   issues,
@@ -1085,12 +1086,24 @@ import {
         const before = await say(issue.id, "Outline is ready", 5, { authorAgentId: agentId, createdByRunId: run.id });
         const last = await say(issue.id, "Make it a limerick", 10, { authorUserId: user });
         const after = await say(issue.id, "There once was a brief", 12, { authorAgentId: agentId, createdByRunId: run.id });
+        const later = await say(issue.id, "Whose limerick was short", 13, { authorAgentId: agentId, createdByRunId: run.id });
+        const referenced = await task();
+        await db.insert(issueReferenceMentions).values([before, after, later].map((source) => ({
+          companyId, sourceIssueId: issue.id, targetIssueId: referenced.id, sourceKind: "comment" as const, sourceRecordId: source.id,
+        })));
         await db.insert(activityLog).values({
           companyId, actorType: "user", actorId: user, action: "issue.queued_comment_steered", entityType: "issue", entityId: issue.id,
           details: { commentId: last.id, targetRunId: run.id, duplicate: false },
         });
-        expect((await undo(user, issue.id, last.id)).body.undoneReplyIds).toEqual([after.id]);
+        expect((await undo(user, issue.id, last.id)).body.undoneReplyIds.sort()).toEqual([after.id, later.id].sort());
         expect((await comment(before.id)).deletedAt).toBeNull();
+        expect(await comment(last.id)).toMatchObject({ undoneAt: expect.any(Date), undoneRunId: run.id });
+        for (const reply of [after, later]) {
+          expect(await comment(reply.id)).toMatchObject({ undoneAt: expect.any(Date), undoneRunId: null, deletedByUserId: user });
+        }
+        const mentions = await db.select({ id: issueReferenceMentions.sourceRecordId }).from(issueReferenceMentions)
+          .where(inArray(issueReferenceMentions.sourceRecordId, [before.id, after.id, later.id]));
+        expect(mentions).toEqual([{ id: before.id }]);
         const [projected] = await activityService(db).runsForIssue(companyId, issue.id, user, undefined, undefined, { skipLivenessBackfill: true });
         expect({ ...projected, undoneFrom: new Date(projected!.undoneFrom!) }).toMatchObject({ runId: run.id, undoneFrom: last.createdAt });
         expect(await taskSessionContainsUndoneTurn(db, {

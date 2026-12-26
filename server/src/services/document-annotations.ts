@@ -689,7 +689,7 @@ export function documentAnnotationService(db: Db) {
 
     cleanupForIssueCommentDeletion: async (
       issueId: string,
-      issueCommentId: string,
+      issueCommentIds: string | string[],
       actor: ActorInput,
       dbOrTx: any = db,
     ) => {
@@ -702,7 +702,7 @@ export function documentAnnotationService(db: Db) {
           .from(documentAnnotationComments)
           .where(and(
             eq(documentAnnotationComments.issueId, issueId),
-            eq(documentAnnotationComments.issueCommentId, issueCommentId),
+            inArray(documentAnnotationComments.issueCommentId, [issueCommentIds].flat()),
           ));
         if (linkedComments.length === 0) {
           return { deletedCommentIds: [], resolvedThreadIds: [] };
