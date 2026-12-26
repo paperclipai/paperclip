@@ -202,8 +202,6 @@ describe("plugin SQL firewall hardening", () => {
       "CREATE TABLE plugin_test.part PARTITION OF public.issues DEFAULT",
       "ALTER TABLE plugin_test.parent ATTACH PARTITION public.issues DEFAULT",
       "ALTER TABLE plugin_test.parent DETACH PARTITION public.issues",
-      "CREATE TABLE plugin_test.copy (LIKE public.issues)",
-      "CREATE TABLE plugin_test.copy (LIKE issues)",
       "COMMENT ON TABLE public.issues IS 'tampered'",
       "COMMENT ON COLUMN public.issues.title IS 'tampered'",
       "COMMENT ON INDEX public.issues_pkey IS 'tampered'",
@@ -215,10 +213,31 @@ describe("plugin SQL firewall hardening", () => {
       expect(() => validatePluginMigrationStatement(migration, "plugin_test"), migration).toThrow();
     }
 
-    // Namespace-scoped COMMENT ON remains allowed
+    // Verify LIKE guards specifically (using a non-banned destination table name)
+    expect(() =>
+      validatePluginMigrationStatement(
+        "CREATE TABLE plugin_test.cloned_issues (LIKE public.issues)",
+        "plugin_test",
+      ),
+    ).toThrow(/public\.issues/i);
+    expect(() =>
+      validatePluginMigrationStatement(
+        "CREATE TABLE plugin_test.cloned_issues (LIKE issues)",
+        "plugin_test",
+      ),
+    ).toThrow(/fully qualified/i);
+    expect(() =>
+      validatePluginMigrationStatement(
+        "CREATE TABLE plugin_test.cloned_rows (LIKE plugin_test.rows)",
+        "plugin_test",
+      ),
+    ).not.toThrow();
+
+    // Namespace-scoped COMMENT ON (including quoted identifiers) remains allowed
     for (const validMigration of [
       "COMMENT ON TABLE plugin_test.rows IS 'plugin rows table'",
       "COMMENT ON COLUMN plugin_test.rows.id IS 'primary key'",
+      "COMMENT ON COLUMN plugin_test.rows.\"display-name\" IS 'label'",
       "COMMENT ON INDEX plugin_test.rows_idx IS 'lookup index'",
       "COMMENT ON CONSTRAINT rows_pkey ON plugin_test.rows IS 'primary key constraint'",
     ]) {

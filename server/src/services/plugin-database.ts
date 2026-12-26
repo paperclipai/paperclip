@@ -503,15 +503,28 @@ function assertNoBannedSql(statement: string): void {
 
 function assertNamespaceScopedCommentStatement(statement: string, namespace: string): void {
   const cleaned = stripSqlCommentsAndLiterals(statement).replace(/\s+/g, " ").trim();
+  const ident = `(?:[A-Za-z_][A-Za-z0-9_]*|"(?:""|[^"])+")`;
   const patterns = [
-    /^comment\s+on\s+(?:table|view|materialized\s+view|index|sequence|type)\s+"?([A-Za-z_][A-Za-z0-9_]*)"?\s*\.\s*"?[A-Za-z_][A-Za-z0-9_]*"?\s+is\s+(?:''|null)$/i,
-    /^comment\s+on\s+column\s+"?([A-Za-z_][A-Za-z0-9_]*)"?\s*\.\s*"?[A-Za-z_][A-Za-z0-9_]*"?\s*\.\s*"?[A-Za-z_][A-Za-z0-9_]*"?\s+is\s+(?:''|null)$/i,
-    /^comment\s+on\s+constraint\s+"?[A-Za-z_][A-Za-z0-9_]*"?\s+on\s+(?:domain\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?\s*\.\s*"?[A-Za-z_][A-Za-z0-9_]*"?\s+is\s+(?:''|null)$/i,
+    new RegExp(
+      `^comment\\s+on\\s+(?:table|view|materialized\\s+view|index|sequence|type)\\s+(${ident})\\s*\\.\\s*${ident}\\s+is\\s+(?:''|null)$`,
+      "i",
+    ),
+    new RegExp(
+      `^comment\\s+on\\s+column\\s+(${ident})\\s*\\.\\s*${ident}\\s*\\.\\s*${ident}\\s+is\\s+(?:''|null)$`,
+      "i",
+    ),
+    new RegExp(
+      `^comment\\s+on\\s+constraint\\s+${ident}\\s+on\\s+(?:domain\\s+)?(${ident})\\s*\\.\\s*${ident}\\s+is\\s+(?:''|null)$`,
+      "i",
+    ),
   ];
   for (const pattern of patterns) {
     const match = pattern.exec(cleaned);
     if (match) {
-      const schema = match[1]!;
+      const rawSchema = match[1]!;
+      const schema = rawSchema.startsWith("\"")
+        ? rawSchema.slice(1, -1).replace(/""/g, "\"")
+        : rawSchema.toLowerCase();
       if (schema !== namespace) {
         throw new Error(`Plugin SQL COMMENT ON references schema "${schema}" outside namespace "${namespace}"`);
       }
