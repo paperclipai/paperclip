@@ -1224,6 +1224,25 @@ const support = externalDatabaseUrl
         ).toHaveLength(1);
       },
     );
+    it("leaves a contested decision to the sweep that holds its lock", async () => {
+      const source = await seed();
+      let competingSweep: ReturnType<typeof reconcileSafeNativeReplacements> | undefined;
+      const owningSweep = await reconcileSafeNativeReplacements(db, new Date(), {
+        failpoint: async (phase) => {
+          if (phase !== "successor_inserted") return;
+          competingSweep = reconcileSafeNativeReplacements(db);
+          await expect(competingSweep).resolves.toMatchObject({ scheduled: 0 });
+        },
+      });
+      expect(owningSweep.scheduled).toBe(1);
+      expect(competingSweep).toBeDefined();
+      expect(
+        await db
+          .select()
+          .from(heartbeatRuns)
+          .where(eq(heartbeatRuns.retryOfRunId, source.runId)),
+      ).toHaveLength(1);
+    });
     it.each([false, true])(
       "does not replay a provider-native command with unknown effects (PRP envelope: %s)",
       async (wrapped) => {
