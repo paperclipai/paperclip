@@ -43,8 +43,10 @@ import {
 } from "./SentFromContextBadge";
 import type { MinichatMessage, MinichatPageContext } from "./types";
 
-const WINDOW_WIDTH = 388;
-const WINDOW_HEIGHT = 516;
+const FALLBACK_PANEL_WIDTH = 388;
+const FALLBACK_PANEL_HEIGHT = 516;
+const FALLBACK_PILL_WIDTH = 240;
+const FALLBACK_PILL_HEIGHT = 48;
 const SAFE_INSET = 16;
 
 export interface MinichatWindowProps {
@@ -56,6 +58,8 @@ export interface MinichatWindowProps {
   context: MinichatPageContext;
   messages: MinichatMessage[];
   onSendMessage: (body: string, attachContext: boolean) => void;
+  onRetryMessage?: (messageId: string, body: string, attachContext: boolean) => void;
+  onRetryLoad?: () => void;
   onMinimizeChange: (minimized: boolean) => void;
   onClose: () => void;
   /** Real route href for "Open in full chat" (renders a real `<Link>`). */
@@ -66,7 +70,7 @@ export interface MinichatWindowProps {
   loading?: boolean;
   /** Sending state while posting a message. */
   sending?: boolean;
-  /** Optional inline error message. */
+  /** Optional inline error message (load or send failure). */
   error?: string | null;
   /** Unread counts by agent ID shown in the agent picker. */
   unreadByAgentId?: ReadonlyMap<string, number>;
@@ -101,6 +105,8 @@ export function MinichatWindow({
   context,
   messages,
   onSendMessage,
+  onRetryMessage,
+  onRetryLoad,
   onMinimizeChange,
   onClose,
   fullChatHref,
@@ -150,6 +156,7 @@ export function MinichatWindow({
     originX: number;
     originY: number;
   } | null>(null);
+  const panelRef = useRef<HTMLElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const activeAgent = useMemo(
@@ -177,14 +184,28 @@ export function MinichatWindow({
   const clampOffset = useCallback(
     (nextX: number, nextY: number) => {
       const container = boundsRef?.current;
-      const width = container?.clientWidth ?? window.innerWidth;
-      const height = container?.clientHeight ?? window.innerHeight;
-      const panelW = minimized ? 240 : WINDOW_WIDTH;
-      const panelH = minimized ? 48 : WINDOW_HEIGHT;
-      const minX = -(width - panelW - SAFE_INSET * 2);
+      const viewportWidth =
+        container?.clientWidth ?? window.visualViewport?.width ?? window.innerWidth;
+      const viewportHeight =
+        container?.clientHeight ?? window.visualViewport?.height ?? window.innerHeight;
+      const measuredW = panelRef.current?.offsetWidth;
+      const measuredH = panelRef.current?.offsetHeight;
+      const panelW =
+        measuredW && measuredW > 0
+          ? measuredW
+          : minimized
+            ? FALLBACK_PILL_WIDTH
+            : Math.min(FALLBACK_PANEL_WIDTH, Math.max(240, viewportWidth - SAFE_INSET * 2));
+      const panelH =
+        measuredH && measuredH > 0
+          ? measuredH
+          : minimized
+            ? FALLBACK_PILL_HEIGHT
+            : Math.min(FALLBACK_PANEL_HEIGHT, Math.max(240, viewportHeight - 72));
+      const minX = Math.min(0, -(viewportWidth - panelW - SAFE_INSET * 2));
       const maxX = 0;
       const minY = 0;
-      const maxY = Math.max(0, height - panelH - SAFE_INSET * 2 - 48);
+      const maxY = Math.max(0, viewportHeight - panelH - SAFE_INSET * 2 - 48);
       return {
         x: Math.min(maxX, Math.max(minX, nextX)),
         y: Math.min(maxY, Math.max(minY, nextY)),
@@ -192,6 +213,23 @@ export function MinichatWindow({
     },
     [boundsRef, minimized],
   );
+
+  // Re-clamp dragged offset whenever the viewport or visual viewport resizes.
+  useEffect(() => {
+    if (!open || typeof window === "undefined") return;
+    const reclamp = () => {
+      const clamped = clampOffset(offset.x, offset.y);
+      if (clamped.x !== offset.x || clamped.y !== offset.y) {
+        setOffset(clamped);
+      }
+    };
+    window.addEventListener("resize", reclamp);
+    window.visualViewport?.addEventListener("resize", reclamp);
+    return () => {
+      window.removeEventListener("resize", reclamp);
+      window.visualViewport?.removeEventListener("resize", reclamp);
+    };
+  }, [clampOffset, offset.x, offset.y, open, setOffset]);
 
   const handleHeaderPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
@@ -234,6 +272,7 @@ export function MinichatWindow({
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       handleSend();
@@ -248,14 +287,70 @@ export function MinichatWindow({
     ? { duration: 0 }
     : { duration: 0.2, ease: [0.16, 1, 0.3, 1] as const };
 
-  const positionClass = positioning === "fixed" ? "fixed top-14 right-4 z-50" : "absolute top-14 right-4 z-40";
+  const positionClass =
+    positioning === "fixed" ? "fixed top-14 right-4 z-50" : "absolute top-14 right-4 z-40";
+  const panelSizeClass =
+    positioning === "fixed"
+      ? "w-[min(var(--minichat-width),calc(100vw-2rem))] h-[min(var(--minichat-height),calc(100dvh-4.5rem))]"
+      : "w-[min(var(--minichat-width),calc(100%-2rem))] h-[min(var(--minichat-height),calc(100%-4.5rem))]";
 
   return (
     <MotionConfig reducedMotion={reducedMotion ? "always" : "user"}>
       <AnimatePresence mode="wait">
+        {open && !activeAgent && (error || loading) && (
+          <motion.section
+            key="minichat-fallback"
+            role="dialog"
+            aria-label="Minichat"
+            data-testid="minichat-window"
+            initial={{ opacity: 0, scale: 0.96, x: offset.x, y: offset.y - 10 }}
+            animate={{ opacity: 1, scale: 1, x: offset.x, y: offset.y }}
+            exit={{ opacity: 0, scale: 0.96, x: offset.x, y: offset.y - 8 }}
+            transition={springTransition}
+            className={cn(
+              positionClass,
+              panelSizeClass,
+              "flex flex-col overflow-hidden rounded-2xl border border-border bg-background text-foreground shadow-(--shadow-dialog)",
+            )}
+          >
+            <div className="flex items-center justify-between border-b border-border bg-card/80 px-3 py-2">
+              <span className="text-label font-label text-foreground">Minichat</span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label="Close Minichat"
+                onClick={onClose}
+                className="size-7 rounded-md text-muted-foreground hover:text-foreground"
+              >
+                <X className="size-3.5" aria-hidden="true" />
+              </Button>
+            </div>
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 px-5 text-center">
+              {error ? (
+                <>
+                  <p role="alert" className="text-xs text-destructive">
+                    {error}
+                  </p>
+                  {onRetryLoad && (
+                    <Button type="button" variant="outline" size="sm" onClick={onRetryLoad}>
+                      Retry
+                    </Button>
+                  )}
+                </>
+              ) : (
+                <p className="text-xs text-muted-foreground">Loading agents…</p>
+              )}
+            </div>
+          </motion.section>
+        )}
+
         {open && minimized && activeAgent && (
           <motion.div
             key="minichat-pill"
+            ref={(node) => {
+              panelRef.current = node;
+            }}
             data-testid="minichat-pill"
             initial={{ opacity: 0, scale: 0.92, x: offset.x, y: offset.y - 6 }}
             animate={{ opacity: 1, scale: 1, x: offset.x, y: offset.y }}
@@ -285,7 +380,7 @@ export function MinichatWindow({
                 </div>
                 <div className="flex flex-col leading-tight">
                   <span className="text-xs font-medium text-foreground">{activeAgent.name}</span>
-                  <span className="text-[11px] text-muted-foreground">
+                  <span className="text-(length:--text-micro) text-muted-foreground">
                     {isAgentWorking ? "Working…" : context.kindLabel}
                   </span>
                 </div>
@@ -312,6 +407,9 @@ export function MinichatWindow({
         {open && !minimized && activeAgent && (
           <motion.section
             key="minichat-window"
+            ref={(node) => {
+              panelRef.current = node;
+            }}
             role="dialog"
             aria-label={`Minichat with ${activeAgent.name}`}
             data-testid="minichat-window"
@@ -319,12 +417,9 @@ export function MinichatWindow({
             animate={{ opacity: 1, scale: 1, x: offset.x, y: offset.y }}
             exit={{ opacity: 0, scale: 0.96, x: offset.x, y: offset.y - 8 }}
             transition={isDragging ? { duration: 0 } : springTransition}
-            style={{
-              width: WINDOW_WIDTH,
-              height: WINDOW_HEIGHT,
-            }}
             className={cn(
               positionClass,
+              panelSizeClass,
               "flex flex-col overflow-hidden rounded-2xl border border-border bg-background text-foreground",
               isDragging
                 ? "shadow-(--shadow-dialog) ring-1 ring-ring/40"
@@ -378,7 +473,7 @@ export function MinichatWindow({
                         <span className="truncate text-label font-label text-foreground">
                           {activeAgent.name}
                         </span>
-                        <span className="truncate text-[11px] text-muted-foreground">
+                        <span className="truncate text-(length:--text-micro) text-muted-foreground">
                           {activeAgent.id === context.defaultAgentId && context.defaultAgentReason
                             ? context.defaultAgentReason
                             : activeAgent.title ?? activeAgent.role}
@@ -424,7 +519,7 @@ export function MinichatWindow({
                                   <span className="truncate text-label font-label text-foreground">
                                     {agent.name}
                                   </span>
-                                  <span className="truncate text-[11px] text-muted-foreground">
+                                  <span className="truncate text-(length:--text-micro) text-muted-foreground">
                                     {isDefault
                                       ? context.defaultAgentReason ?? "Page default"
                                       : isRecent
@@ -532,7 +627,7 @@ export function MinichatWindow({
                 <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
                   Loading conversation…
                 </div>
-              ) : messages.length === 0 ? (
+              ) : messages.length === 0 && !error ? (
                 <div className="flex h-full flex-col items-center justify-center gap-2.5 px-4 text-center">
                   <AgentAvatar agent={activeAgent} size={40} />
                   <div className="space-y-1">
@@ -572,7 +667,8 @@ export function MinichatWindow({
                           <div
                             className={cn(
                               "max-w-[85%] rounded-2xl rounded-br-(--radius-tail) bg-(--liveness-blue) px-3.5 py-2 text-sm leading-relaxed text-white",
-                              msg.optimistic && "opacity-80",
+                              msg.optimistic && !msg.failed && "opacity-80",
+                              msg.failed && "ring-1 ring-destructive",
                             )}
                           >
                             {msg.body}
@@ -580,7 +676,7 @@ export function MinichatWindow({
                         ) : (
                           <div className="max-w-[94%] space-y-1.5 px-0.5 text-sm leading-relaxed text-foreground">
                             <MarkdownBody className="text-sm leading-relaxed">{msg.body}</MarkdownBody>
-                            <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                            <div className="flex items-center gap-1.5 text-(length:--text-micro) text-muted-foreground">
                               <span>{msg.timestamp}</span>
                               {msg.workSummary && (
                                 <>
@@ -603,9 +699,30 @@ export function MinichatWindow({
                                 defaultOpen={initialHoverDetailsOpen && idx === 0}
                               />
                             )}
-                            <span className="text-[11px] text-muted-foreground">
-                              {msg.optimistic ? "Sending…" : msg.timestamp}
-                            </span>
+                            {msg.failed ? (
+                              <span className="inline-flex items-center gap-1.5 text-(length:--text-micro) text-destructive">
+                                <span>Failed to send</span>
+                                {msg.retryPayload && onRetryMessage && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onRetryMessage(
+                                        msg.id,
+                                        msg.retryPayload!.body,
+                                        msg.retryPayload!.attachContext,
+                                      )
+                                    }
+                                    className="font-medium underline hover:opacity-80"
+                                  >
+                                    Retry
+                                  </button>
+                                )}
+                              </span>
+                            ) : (
+                              <span className="text-(length:--text-micro) text-muted-foreground">
+                                {msg.optimistic ? "Sending…" : msg.timestamp}
+                              </span>
+                            )}
                           </div>
                         )}
                       </motion.div>
@@ -626,7 +743,7 @@ export function MinichatWindow({
                     <span className="text-xs font-medium text-foreground">
                       {activeAgent.name}
                     </span>
-                    <span className="inline-flex items-center gap-1 text-[11px] text-(--info)">
+                    <span className="inline-flex items-center gap-1 text-(length:--text-micro) text-(--info)">
                       <Clock className="size-3 animate-spin" aria-hidden="true" />
                       <span>Working…</span>
                     </span>
@@ -642,9 +759,18 @@ export function MinichatWindow({
               {error && (
                 <div
                   role="alert"
-                  className="rounded-lg border border-destructive/30 bg-danger-surface px-3 py-2 text-xs text-destructive"
+                  className="flex items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-danger-surface px-3 py-2 text-xs text-destructive"
                 >
-                  {error}
+                  <span>{error}</span>
+                  {onRetryLoad && (
+                    <button
+                      type="button"
+                      onClick={onRetryLoad}
+                      className="shrink-0 font-medium underline hover:opacity-80"
+                    >
+                      Retry
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -667,7 +793,7 @@ export function MinichatWindow({
                         <PopoverTrigger asChild>
                           <button
                             type="button"
-                            className="inline-flex min-w-0 items-center gap-1.5 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-[11px] text-foreground transition-colors hover:bg-muted"
+                            className="inline-flex min-w-0 items-center gap-1.5 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-(length:--text-micro) text-foreground transition-colors hover:bg-muted"
                           >
                             <ContextKindIcon
                               kind={context.kind}
@@ -709,7 +835,7 @@ export function MinichatWindow({
                       exit={{ opacity: 0, y: -2 }}
                       transition={expoTransition}
                       onClick={() => setAttachContext(true)}
-                      className="inline-flex items-center gap-1 rounded-full border border-dashed border-border px-2 py-0.5 text-[11px] text-muted-foreground hover:border-foreground/30 hover:text-foreground"
+                      className="inline-flex items-center gap-1 rounded-full border border-dashed border-border px-2 py-0.5 text-(length:--text-micro) text-muted-foreground hover:border-foreground/30 hover:text-foreground"
                     >
                       <ContextKindIcon kind={context.kind} className="size-3" />
                       <span>Attach {context.kindLabel.toLowerCase()} context</span>
@@ -721,7 +847,7 @@ export function MinichatWindow({
                   <button
                     type="button"
                     onClick={() => setDraft(suggestedPrompt)}
-                    className="shrink-0 text-[11px] text-(--info) hover:underline"
+                    className="shrink-0 text-(length:--text-micro) text-(--info) hover:underline"
                   >
                     Try example
                   </button>

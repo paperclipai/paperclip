@@ -33,6 +33,10 @@ export interface MinichatMessage {
   workSummary?: string;
   /** Optimistic send state. */
   optimistic?: boolean;
+  /** True when sending failed; allows one-click retry without losing text. */
+  failed?: boolean;
+  /** Original payload preserved for retry when a send fails. */
+  retryPayload?: { body: string; attachContext: boolean };
 }
 
 function clampSingleLine(value: string, maxLength: number): string {

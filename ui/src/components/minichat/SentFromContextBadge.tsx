@@ -51,7 +51,7 @@ export function MinichatContextDetailsCard({
           <ContextKindIcon kind={context.kind} className="size-3.5 text-muted-foreground" />
           <span>{heading}</span>
         </span>
-        <Badge variant="secondary" className="px-1.5 py-0 text-[11px] font-medium">
+        <Badge variant="secondary" className="px-1.5 py-0 text-(length:--text-micro) font-medium">
           {context.kindLabel}
         </Badge>
       </div>
@@ -63,7 +63,7 @@ export function MinichatContextDetailsCard({
             <dd
               className={cn(
                 "min-w-0 truncate text-right text-foreground",
-                param.mono && "font-mono text-[11px]",
+                param.mono && "font-mono text-(length:--text-micro)",
               )}
               title={param.value}
             >
@@ -77,7 +77,7 @@ export function MinichatContextDetailsCard({
             <span>Page URL</span>
           </dt>
           <dd
-            className="min-w-0 truncate font-mono text-[11px] text-(--info)"
+            className="min-w-0 truncate font-mono text-(length:--text-micro) text-(--info)"
             title={context.pageUrl}
           >
             {context.pageUrl}
@@ -133,7 +133,7 @@ export function SentFromContextBadge({
           onMouseEnter={openNow}
           onMouseLeave={scheduleClose}
           className={cn(
-            "inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors",
+            "inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-(length:--text-micro) text-muted-foreground transition-colors",
             "hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
             open && "bg-muted text-foreground",
           )}

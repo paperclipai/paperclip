@@ -1,8 +1,7 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { IssueComment } from "@paperclipai/shared";
 import { agentChatsApi } from "@/api/agentChats";
-import { agentsApi } from "@/api/agents";
 import { authApi } from "@/api/auth";
 import { describeError } from "@/api/errors";
 import { issuesApi } from "@/api/issues";
@@ -11,6 +10,7 @@ import {
   resolveMinichatDefaultAgentId,
   useOptionalMinichat,
 } from "@/context/MinichatContext";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { queryKeys } from "@/lib/queryKeys";
 import {
   recordAgentChatVisit,
@@ -22,6 +22,8 @@ import {
   toMinichatPageContextPayload,
   type MinichatMessage,
 } from "./types";
+
+const MINICHAT_RECENT_LIMIT = 40;
 
 function formatShortTime(value: Date | string): string {
   const date = typeof value === "string" ? new Date(value) : value;
@@ -63,6 +65,20 @@ export function MinichatHost() {
   const [optimisticMessages, setOptimisticMessages] = useState<MinichatMessage[]>([]);
   const [sendError, setSendError] = useState<string | null>(null);
 
+  // Never allow retained page context to cross a company boundary.
+  useEffect(() => {
+    if (
+      minichat?.open &&
+      minichat.companyId &&
+      selectedCompanyId &&
+      minichat.companyId !== selectedCompanyId
+    ) {
+      setOptimisticMessages([]);
+      setSendError(null);
+      minichat.closeMinichat();
+    }
+  }, [minichat, selectedCompanyId]);
+
   const sessionQuery = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
@@ -71,8 +87,7 @@ export function MinichatHost() {
   const userId = sessionQuery.data?.user?.id ?? null;
 
   const agentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(selectedCompanyId ?? ""),
-    queryFn: () => agentsApi.list(selectedCompanyId!),
+    ...companyAgentsQuery(selectedCompanyId ?? ""),
     enabled: Boolean(selectedCompanyId && minichat?.open),
   });
 
@@ -82,7 +97,12 @@ export function MinichatHost() {
     enabled: Boolean(selectedCompanyId && minichat?.open),
   });
 
-  const recentAgentIds = useRecentAgentChats(selectedCompanyId ?? "", userId);
+  const rawRecentAgentIds = useRecentAgentChats(selectedCompanyId ?? "", userId);
+  const recentAgentIdsKey = rawRecentAgentIds.join(",");
+  const recentAgentIds = useMemo(
+    () => (recentAgentIdsKey ? recentAgentIdsKey.split(",") : []),
+    [recentAgentIdsKey],
+  );
 
   const orderedAgents = useMemo(() => {
     const active = (agentsQuery.data ?? []).filter((a) => a.status !== "terminated");
@@ -141,20 +161,34 @@ export function MinichatHost() {
 
   const chatIssue = ensureChatQuery.data ?? null;
 
+  // Use a dedicated subkey so Minichat's bounded flat array never collides with
+  // full chat's `{ pages, pageParams }` infinite-query cache under `issues.comments(id)`.
+  const minichatCommentsKey = useMemo(
+    () => [...queryKeys.issues.comments(chatIssue?.id ?? ""), "minichat"] as const,
+    [chatIssue?.id],
+  );
+
   const commentsQuery = useQuery({
-    queryKey: queryKeys.issues.comments(chatIssue?.id ?? ""),
-    queryFn: () => issuesApi.listComments(chatIssue!.id),
+    queryKey: minichatCommentsKey,
+    queryFn: ({ signal }) =>
+      issuesApi.listComments(
+        chatIssue!.id,
+        { order: "desc", limit: MINICHAT_RECENT_LIMIT },
+        { signal },
+      ),
     enabled: Boolean(chatIssue?.id && minichat?.open),
   });
 
   const serverMessages = useMemo(() => {
-    const raw = commentsQuery.data ?? [];
+    const raw = Array.isArray(commentsQuery.data) ? commentsQuery.data : [];
+    // `order: "desc"` returns newest first; reverse to chronological (oldest -> newest) for display.
+    const chronological = [...raw].reverse();
     const mapped: MinichatMessage[] = [];
-    for (const comment of raw) {
+    for (const comment of chronological) {
       const msg = commentToMinichatMessage(comment);
       if (msg) mapped.push(msg);
     }
-    return mapped.slice(-40);
+    return mapped;
   }, [commentsQuery.data]);
 
   const messages = useMemo(() => {
@@ -169,9 +203,13 @@ export function MinichatHost() {
     }: {
       body: string;
       attachContext: boolean;
+      retryMessageId?: string;
     }) => {
       if (!selectedCompanyId || !activeAgent) {
         throw new Error("No active agent selected.");
+      }
+      if (minichat?.companyId && minichat.companyId !== selectedCompanyId) {
+        throw new Error("Workspace changed. Re-open Minichat on this page to send.");
       }
       const ensured =
         chatIssue ??
@@ -194,24 +232,28 @@ export function MinichatHost() {
       recordAgentChatVisit(selectedCompanyId, userId, activeAgent.id, ensured.id);
       return { issueId: ensured.id, created };
     },
-    onMutate: ({ body, attachContext }) => {
+    onMutate: ({ body, attachContext, retryMessageId }) => {
       setSendError(null);
-      const tempId = `optimistic-${Date.now()}`;
+      const tempId = retryMessageId ?? `optimistic-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const pageContextPayload =
         attachContext && minichat?.context
           ? toMinichatPageContextPayload(minichat.context)
           : null;
-      setOptimisticMessages((prev) => [
-        ...prev,
-        {
-          id: tempId,
-          author: "user",
-          body,
-          timestamp: "Sending…",
-          pageContext: pageContextPayload,
-          optimistic: true,
-        },
-      ]);
+      const nextMessage: MinichatMessage = {
+        id: tempId,
+        author: "user",
+        body,
+        timestamp: "Sending…",
+        pageContext: pageContextPayload,
+        optimistic: true,
+        failed: false,
+        retryPayload: { body, attachContext },
+      };
+      setOptimisticMessages((prev) =>
+        retryMessageId
+          ? prev.map((m) => (m.id === retryMessageId ? nextMessage : m))
+          : [...prev, nextMessage],
+      );
       return { tempId };
     },
     onSuccess: ({ issueId }, _vars, ctx) => {
@@ -227,29 +269,48 @@ export function MinichatHost() {
     },
     onError: (err, _vars, ctx) => {
       if (ctx?.tempId) {
-        setOptimisticMessages((prev) => prev.filter((m) => m.id !== ctx.tempId));
+        setOptimisticMessages((prev) =>
+          prev.map((m) => (m.id === ctx.tempId ? { ...m, failed: true } : m)),
+        );
       }
       setSendError(describeError(err).body);
     },
   });
 
-  if (!minichat || !minichat.open || !minichat.context || !activeAgent) {
+  const handleRetryLoad = useCallback(() => {
+    setSendError(null);
+    if (agentsQuery.isError) void agentsQuery.refetch();
+    if (ensureChatQuery.isError) void ensureChatQuery.refetch();
+    if (commentsQuery.isError) void commentsQuery.refetch();
+  }, [agentsQuery, ensureChatQuery, commentsQuery]);
+
+  if (!minichat || !minichat.open || !minichat.context) {
     return null;
   }
 
-  const companyPrefix = selectedCompany?.issuePrefix;
-  const fullChatHref = companyPrefix
-    ? `/${companyPrefix}/chats/${agentRouteRef(activeAgent)}`
-    : `/chats/${agentRouteRef(activeAgent)}`;
+  // If the user switched companies, do not render stale context while the effect closes Minichat.
+  if (minichat.companyId && selectedCompanyId && minichat.companyId !== selectedCompanyId) {
+    return null;
+  }
 
-  const isAgentWorking = activeAgent.status === "running";
+  const loadError = agentsQuery.error ?? ensureChatQuery.error ?? commentsQuery.error;
+  const displayedError = sendError ?? (loadError ? describeError(loadError).body : null);
+
+  const companyPrefix = selectedCompany?.issuePrefix;
+  const fullChatHref = activeAgent
+    ? companyPrefix
+      ? `/${companyPrefix}/chats/${agentRouteRef(activeAgent)}`
+      : `/chats/${agentRouteRef(activeAgent)}`
+    : undefined;
+
+  const isAgentWorking = activeAgent?.status === "running";
 
   return (
     <MinichatWindow
       open={minichat.open}
       minimized={minichat.minimized}
       agents={orderedAgents}
-      activeAgentId={activeAgent.id}
+      activeAgentId={activeAgent?.id ?? ""}
       onSelectAgent={(nextAgentId) => {
         setSendError(null);
         setOptimisticMessages([]);
@@ -263,13 +324,17 @@ export function MinichatHost() {
       onSendMessage={(body, attachContext) => {
         sendMutation.mutate({ body, attachContext });
       }}
+      onRetryMessage={(messageId, body, attachContext) => {
+        sendMutation.mutate({ body, attachContext, retryMessageId: messageId });
+      }}
+      onRetryLoad={loadError ? handleRetryLoad : undefined}
       onMinimizeChange={minichat.setMinimized}
       onClose={minichat.closeMinichat}
       fullChatHref={fullChatHref}
-      isAgentWorking={isAgentWorking}
-      loading={ensureChatQuery.isLoading || commentsQuery.isLoading}
+      isAgentWorking={Boolean(isAgentWorking)}
+      loading={agentsQuery.isLoading || ensureChatQuery.isLoading || commentsQuery.isLoading}
       sending={sendMutation.isPending}
-      error={sendError}
+      error={displayedError}
       unreadByAgentId={unreadByAgentId}
       recentAgentIds={recentAgentIds}
       offset={minichat.offset}

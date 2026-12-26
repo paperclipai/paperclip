@@ -18,6 +18,7 @@ export interface MinichatOffset {
 export interface MinichatContextValue {
   open: boolean;
   minimized: boolean;
+  companyId: string | null;
   context: MinichatPageContext | null;
   selectedAgentId: string | null;
   offset: MinichatOffset;
@@ -83,6 +84,7 @@ const ZERO_OFFSET: MinichatOffset = { x: 0, y: 0 };
 export function MinichatProvider({ children }: { children: ReactNode }) {
   const [open, setOpen] = useState(false);
   const [minimized, setMinimized] = useState(false);
+  const [companyId, setCompanyId] = useState<string | null>(null);
   const [context, setContext] = useState<MinichatPageContext | null>(null);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [offset, setOffset] = useState<MinichatOffset>(ZERO_OFFSET);
@@ -98,10 +100,11 @@ export function MinichatProvider({ children }: { children: ReactNode }) {
   minimizedRef.current = minimized;
 
   const openMinichat = useCallback(
-    (nextContext: MinichatPageContext, companyId?: string | null) => {
+    (nextContext: MinichatPageContext, nextCompanyId?: string | null) => {
       contextRef.current = nextContext;
       openRef.current = true;
       minimizedRef.current = false;
+      setCompanyId(nextCompanyId ?? null);
       setContext(nextContext);
       setOpen(true);
       setMinimized(false);
@@ -110,7 +113,7 @@ export function MinichatProvider({ children }: { children: ReactNode }) {
         setSelectedAgentId(nextContext.defaultAgentId);
       } else {
         const remembered =
-          lastAgentByPageRef.current[pageMemoryKey(companyId, nextContext.pageUrl)] ?? null;
+          lastAgentByPageRef.current[pageMemoryKey(nextCompanyId, nextContext.pageUrl)] ?? null;
         setSelectedAgentId(remembered);
       }
     },
@@ -120,8 +123,12 @@ export function MinichatProvider({ children }: { children: ReactNode }) {
   const closeMinichat = useCallback(() => {
     openRef.current = false;
     minimizedRef.current = false;
+    contextRef.current = null;
     setOpen(false);
     setMinimized(false);
+    setCompanyId(null);
+    setContext(null);
+    setSelectedAgentId(null);
     setOffset(ZERO_OFFSET);
   }, []);
 
@@ -165,6 +172,7 @@ export function MinichatProvider({ children }: { children: ReactNode }) {
     () => ({
       open,
       minimized,
+      companyId,
       context,
       selectedAgentId,
       offset,
@@ -181,6 +189,7 @@ export function MinichatProvider({ children }: { children: ReactNode }) {
     [
       open,
       minimized,
+      companyId,
       context,
       selectedAgentId,
       offset,
