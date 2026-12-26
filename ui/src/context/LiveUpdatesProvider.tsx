@@ -93,6 +93,7 @@ import {
 } from "../lib/optimistic-issue-runs";
 import { useConnectivityStore } from "../lib/connectivity";
 import { queryKeys } from "../lib/queryKeys";
+import { issueCommentInputFactsQueryKey, recentIssueActivityQueryKey } from "../lib/issue-chat-history-queries";
 import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/company-routes";
 import { useLocation } from "../lib/router";
 import { agentRouteRef } from "../lib/utils";
@@ -2680,7 +2681,19 @@ function invalidateActivityQueries(
             ? { refetchType: "inactive" as const }
             : undefined;
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref), ...invalidationOptions });
-        queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref), ...invalidationOptions });
+        if (invalidationOptions) {
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref), exact: true, refetchType: "none" });
+          queryClient.invalidateQueries({ queryKey: recentIssueActivityQueryKey(ref), ...invalidationOptions });
+          // A long conversation leaves many cached, unmounted comment-facts
+          // batches; eagerly refetching all of them on every deferred event
+          // grows background traffic with history length. The targeted
+          // invalidateCommentInputFacts call below still refreshes the batch a
+          // new comment actually changes, so mark the rest stale and let them
+          // refetch on next use.
+          queryClient.invalidateQueries({ queryKey: issueCommentInputFactsQueryKey(ref), refetchType: "none" });
+        } else {
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref) });
+        }
         if (action === "issue.comment_added" || action === "issue.queued_comment_steered") {
           const commentId = readString(details?.commentId) ?? readString(payload.commentInputId)
             ?? readString(readRecord(payload.notificationDetails)?.commentId);
