@@ -1,10 +1,30 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { GrokAuthPayload } from "@paperclipai/adapter-grok-local/server";
 import { readVerifiedLocalAiCredential } from "../services/local-ai-credentials.js";
-const mocks = vi.hoisted(() => ({ claude: vi.fn(), claudeIsolatedKeychain: vi.fn(), codex: vi.fn(), codexQuota: vi.fn(), readFile: vi.fn(), credentialFile: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  claude: vi.fn(),
+  claudeIsolatedKeychain: vi.fn(),
+  codex: vi.fn(),
+  codexQuota: vi.fn(),
+  verifyGrok: vi.fn(),
+  actualVerifyGrok: undefined as ((payload: GrokAuthPayload) => Promise<boolean>) | undefined,
+  readFile: vi.fn(),
+  credentialFile: vi.fn(),
+}));
 vi.mock("@paperclipai/adapter-claude-local/server", () => ({ readClaudeToken: mocks.claude, readIsolatedClaudeKeychainToken: mocks.claudeIsolatedKeychain }));
 vi.mock("@paperclipai/adapter-codex-local/server", () => ({ readCodexAuthInfo: mocks.codex, fetchCodexQuota: mocks.codexQuota }));
+vi.mock("@paperclipai/adapter-grok-local/server", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@paperclipai/adapter-grok-local/server")>();
+  mocks.actualVerifyGrok = actual.verifyGrokAuthPayload;
+  return { ...actual, verifyGrokAuthPayload: mocks.verifyGrok };
+});
 vi.mock("../services/local-ai-credential-file.js", () => ({ readLocalAiCredentialFile: mocks.credentialFile }));
 vi.mock("node:fs/promises", () => ({ default: { readFile: mocks.readFile } }));
+beforeEach(() => {
+  mocks.verifyGrok.mockImplementation(async (payload: GrokAuthPayload) =>
+    mocks.actualVerifyGrok ? mocks.actualVerifyGrok(payload) : false,
+  );
+});
 afterEach(() => { vi.resetAllMocks(); vi.unstubAllGlobals(); });
 describe("explicit local subscription import", () => {
   it("verifies Claude only from the selected isolated home, never the host account", async () => {
@@ -58,7 +78,125 @@ describe("explicit local subscription import", () => {
     const fetch = vi.fn().mockResolvedValue(new Response("{}")); vi.stubGlobal("fetch", fetch);
     await expect(readVerifiedLocalAiCredential("xai", "/isolated/grok")).resolves.toBe(credential);
     expect(mocks.readFile).toHaveBeenCalledWith("/isolated/grok/auth.json", "utf8");
+    expect(mocks.verifyGrok).toHaveBeenCalledWith({
+      identityKey: "https://issuer.x.ai::11111111-1111-4111-8111-111111111111",
+      value: { key: "fixture-key", refresh_token: "fixture-refresh" },
+    });
     expect(fetch).toHaveBeenCalledWith("https://api.x.ai/v1/models", expect.objectContaining({ redirect: "error" }));
+  });
+  it("delegates Grok credential verification to the grok-local adapter helper", async () => {
+    const credential = JSON.stringify({
+      "cursor::session": {
+        key: "cursor-delegated-key",
+        refresh_token: "cursor-delegated-refresh",
+        oidc_issuer: "https://cursor.com",
+      },
+    });
+    mocks.readFile.mockResolvedValueOnce(credential);
+    mocks.verifyGrok.mockResolvedValueOnce(true);
+    await expect(readVerifiedLocalAiCredential("xai", "/isolated/grok")).resolves.toBe(credential);
+    expect(mocks.verifyGrok).toHaveBeenCalledWith({
+      identityKey: "cursor::session",
+      value: {
+        key: "cursor-delegated-key",
+        refresh_token: "cursor-delegated-refresh",
+        oidc_issuer: "https://cursor.com",
+      },
+    });
+
+    mocks.readFile.mockResolvedValueOnce(credential);
+    mocks.verifyGrok.mockResolvedValueOnce(false);
+    await expect(readVerifiedLocalAiCredential("xai", "/isolated/grok")).rejects.toThrow(
+      /^Could not verify the local subscription\. Finish browser sign-in for this connection, then try Connect again\.$/,
+    );
+
+    mocks.verifyGrok.mockClear();
+    mocks.readFile.mockResolvedValueOnce(JSON.stringify({ "cursor::session": { key: "", refresh_token: "r" } }));
+    await expect(readVerifiedLocalAiCredential("xai", "/isolated/grok")).rejects.toThrow("Finish browser sign-in");
+    expect(mocks.verifyGrok).not.toHaveBeenCalled();
+  });
+  it("verifies a Grok CLI 2.x Cursor OIDC subscription against the allowlisted Cursor API origin", async () => {
+    const credential = JSON.stringify({
+      "cursor::session": {
+        key: "cursor-fixture-key",
+        refresh_token: "cursor-fixture-refresh",
+        auth_mode: "oidc",
+        oidc_issuer: "https://cursor.com",
+        api_origin: "https://api2.cursor.sh",
+      },
+    });
+    mocks.readFile.mockResolvedValue(credential);
+    const fetch = vi.fn().mockResolvedValue(new Response("{}"));
+    vi.stubGlobal("fetch", fetch);
+    await expect(readVerifiedLocalAiCredential("xai", "/isolated/grok")).resolves.toBe(credential);
+    expect(fetch).toHaveBeenCalledWith(
+      "https://api2.cursor.sh/aiserver.v1.DashboardService/GetMe",
+      expect.objectContaining({
+        method: "POST",
+        headers: {
+          Authorization: "Bearer cursor-fixture-key",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+        redirect: "error",
+      }),
+    );
+  });
+  it("defaults Cursor OIDC verification origin when api_origin is omitted and rejects failed or untrusted origins", async () => {
+    const omittedOrigin = JSON.stringify({
+      "cursor::session": {
+        key: "cursor-default-key",
+        refresh_token: "cursor-default-refresh",
+        auth_mode: "oidc",
+        oidc_issuer: "https://cursor.com",
+      },
+    });
+    mocks.readFile.mockResolvedValueOnce(omittedOrigin);
+    const fetch = vi.fn().mockResolvedValueOnce(new Response("{}"));
+    vi.stubGlobal("fetch", fetch);
+    await expect(readVerifiedLocalAiCredential("xai", "/isolated/grok")).resolves.toBe(omittedOrigin);
+    expect(fetch).toHaveBeenCalledWith(
+      "https://api2.cursor.sh/aiserver.v1.DashboardService/GetMe",
+      expect.objectContaining({ method: "POST", redirect: "error" }),
+    );
+
+    fetch.mockReset();
+    fetch.mockResolvedValueOnce(new Response("secret-cursor-error", { status: 401 }));
+    mocks.readFile.mockResolvedValueOnce(omittedOrigin);
+    await expect(readVerifiedLocalAiCredential("xai", "/isolated/grok")).rejects.toThrow(
+      /^Could not verify the local subscription\. Finish browser sign-in for this connection, then try Connect again\.$/,
+    );
+
+    fetch.mockReset();
+    for (const untrusted of [
+      {
+        "cursor::session": {
+          key: "cursor-secret",
+          refresh_token: "cursor-refresh",
+          oidc_issuer: "https://cursor.com",
+          api_origin: "https://evil.example",
+        },
+      },
+      {
+        "cursor::session": {
+          key: "cursor-secret",
+          refresh_token: "cursor-refresh",
+          oidc_issuer: "https://evil.example",
+          api_origin: "https://api2.cursor.sh",
+        },
+      },
+      {
+        "https://auth.x.ai::11111111-1111-4111-8111-111111111111": {
+          key: "xai-secret",
+          refresh_token: "xai-refresh",
+          api_origin: "https://evil.example",
+        },
+      },
+    ]) {
+      mocks.readFile.mockResolvedValueOnce(JSON.stringify(untrusted));
+      await expect(readVerifiedLocalAiCredential("xai", "/isolated/grok")).rejects.toThrow("Finish browser sign-in");
+    }
+    expect(fetch).not.toHaveBeenCalled();
   });
   it("rejects missing and invalid logins with actionable, redacted errors", async () => {
     await expect(readVerifiedLocalAiCredential("anthropic")).rejects.toThrow("Start browser sign-in");

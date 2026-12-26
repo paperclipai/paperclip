@@ -6,7 +6,7 @@ import {
   type AiConnectionUsageLimit,
   type AiConnectionUsageOverage,
 } from "@paperclipai/shared";
-import { parseGrokAuthPayload } from "@paperclipai/adapter-grok-local/server";
+import { parseGrokAuthPayload, resolveGrokAuthOrigin } from "@paperclipai/adapter-grok-local/server";
 
 type Observation = Pick<AiConnectionUsage, "source" | "planType" | "limits" | "overage">;
 type ObjectValue = Record<string, unknown>;
@@ -261,6 +261,9 @@ async function claude(credential: string, request: typeof fetch): Promise<Observ
 
 async function grok(credential: string, request: typeof fetch): Promise<Observation> {
   const payload = parseGrokAuthPayload(parseCredential(credential));
+  const origin = payload ? resolveGrokAuthOrigin(payload) : null;
+  if (origin?.kind === "cursor") throw new ProbeFailure("unsupported");
+  if (!origin) throw new ProbeFailure("authentication_required");
   const body = await readUsage("https://cli-chat-proxy.grok.com/v1/billing?format=credits", {
     Authorization: `Bearer ${requireToken(payload?.value.key)}`,
     "x-xai-token-auth": "xai-grok-cli", Accept: "application/json",
@@ -425,6 +428,11 @@ export async function probeAiConnectionUsage(
     return { ...base, ...observation, status: "ok", checkedAt: new Date().toISOString() };
   } catch (error) {
     const errorCode = error instanceof ProbeFailure ? error.code : "provider_unavailable";
-    return { ...base, status: errorCode === "authentication_required" || errorCode === "permission_denied" ? "unavailable" : "error", errorCode, message: messages[errorCode] };
+    const status = errorCode === "unsupported"
+      ? "unsupported"
+      : errorCode === "authentication_required" || errorCode === "permission_denied"
+        ? "unavailable"
+        : "error";
+    return { ...base, status, errorCode, message: messages[errorCode] };
   }
 }

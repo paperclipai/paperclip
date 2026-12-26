@@ -294,3 +294,30 @@ it("transfers only broker authority even when the provider owns its AI account",
     GH_TOKEN:"ambient-secret",PAPERCLIP_API_KEY:"unrelated-key",HOME:"/controller/private"}});
   expect(result).toEqual({githubBroker:{url:"https://core.example.test",token:"runtime-capability"}});
 });
+
+it("transfers a Grok CLI 2.x cursor::session auth-file credential for plugin Runners", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "plugin-runner-grok-cursor-"));
+  homes.push(directory);
+  const content = JSON.stringify({
+    "cursor::session": {
+      key: "cursor-access",
+      refresh_token: "cursor-refresh",
+      auth_mode: "oidc",
+      oidc_issuer: "https://cursor.com",
+      api_origin: "https://api2.cursor.sh",
+    },
+  });
+  await writeFile(join(directory, "auth.json"), content, { mode: 0o600 });
+  const transfer = await preparePluginRunnerCredentials({
+    provider: "grok",
+    identity: "revision",
+    accountIdentity: "account",
+    home: directory,
+    environment: {},
+  });
+  expect(transfer).toEqual({
+    accountIdentity: "account",
+    writeback: { mode: "live" },
+    credential: { type: "auth-file", provider: "grok", content },
+  });
+});

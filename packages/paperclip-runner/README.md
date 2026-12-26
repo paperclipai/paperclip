@@ -1143,7 +1143,7 @@ Admission fails closed when:
   256 KiB, is not owned by the Runner user, or grants group or other access;
 - the document does not match the agent's format. A Codex document carries
   either `OPENAI_API_KEY` or `tokens.account_id` with token material. A Grok
-  document has exactly one `<issuer>::<uuid>` key whose value has a non-empty
+  document has exactly one `<issuer>::<uuid>` or `cursor::<id>` key whose value has a non-empty
   `key` and `refresh_token`.
 
 Seeding reads the file once and stages those exact bytes into the isolated
@@ -1159,7 +1159,8 @@ refreshed credential is strictly fresher for the same identity:
 - Codex: the same `tokens.account_id` and a later `last_refresh` (RFC 3339)
   that is no more than five minutes past the Runner clock. API-key documents
   are never written back.
-- Grok: the same `<issuer>::<uuid>` key and a later `expires_at` (ISO 8601
+- Grok: the same `<issuer>::<uuid>` key (or the same `cursor::<id>` key with
+  a matching `refresh_token`) and a later `expires_at` (ISO 8601
   string, epoch seconds below 10^12, or epoch milliseconds) that is no more
   than 400 days past the Runner clock. Both expiries must be present and
   readable.

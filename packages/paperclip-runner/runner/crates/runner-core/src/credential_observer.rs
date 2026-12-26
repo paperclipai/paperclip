@@ -710,14 +710,17 @@ fn parse_snapshot(provider: &str, bytes: &[u8]) -> Option<Snapshot> {
                 return None;
             }
             let (identity, auth) = object.iter().next()?;
-            let (issuer, account) = identity.rsplit_once("::")?;
-            if issuer.is_empty() || uuid::Uuid::parse_str(account).is_err() {
+            if !credential_write_back::is_grok_identity(identity) {
                 return None;
             }
-            (
-                identity.clone(),
-                json!([nonempty(&auth["key"])?, nonempty(&auth["refresh_token"])?]),
-            )
+            let key = nonempty(&auth["key"])?;
+            let refresh = nonempty(&auth["refresh_token"])?;
+            let account_identity = if credential_write_back::is_grok_uuid_identity(identity) {
+                identity.clone()
+            } else {
+                format!("{identity}\0{refresh}")
+            };
+            (account_identity, json!([key, refresh]))
         }
         _ => return None,
     };

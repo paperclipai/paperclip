@@ -630,4 +630,135 @@ describe("grok device-login credential promotion", () => {
       }),
     ).rejects.toThrow(/relative path segment/);
   });
+
+  it("promotes a cursor::session credential into an empty slot and guards refresh_token on overwrite", async () => {
+    const home = await makeInstanceRoot();
+    const env = envFor(home);
+    const now = Date.now();
+    const first = Buffer.from(
+      JSON.stringify({
+        "cursor::session": {
+          key: "cursor-key-1",
+          refresh_token: "cursor-refresh-a",
+          expires_at: new Date(now + 60_000).toISOString(),
+          auth_mode: "oidc",
+          oidc_issuer: "https://cursor.com",
+          api_origin: "https://api2.cursor.sh",
+        },
+      }),
+    );
+    const fresherSame = Buffer.from(
+      JSON.stringify({
+        "cursor::session": {
+          key: "cursor-key-2",
+          refresh_token: "cursor-refresh-a",
+          expires_at: new Date(now + 120_000).toISOString(),
+          auth_mode: "oidc",
+          oidc_issuer: "https://cursor.com",
+          api_origin: "https://api2.cursor.sh",
+        },
+      }),
+    );
+    const foreignAccount = Buffer.from(
+      JSON.stringify({
+        "cursor::session": {
+          key: "cursor-key-foreign",
+          refresh_token: "cursor-refresh-b",
+          expires_at: new Date(now + 240_000).toISOString(),
+          auth_mode: "oidc",
+          oidc_issuer: "https://cursor.com",
+          api_origin: "https://api2.cursor.sh",
+        },
+      }),
+    );
+
+    expect((await checkStagedGrokCredentialReadiness(first)).ready).toBe(true);
+    expect(
+      await promoteGrokDeviceLoginCredential({
+        authBytes: first,
+        companyId: COMPANY_A,
+        userInitiated: true,
+        checkReadiness: checkStagedGrokCredentialReadiness,
+        isSoleActiveOwner: soleOwner,
+        env,
+        log: noopLog,
+      }),
+    ).toBe("promoted");
+
+    expect(
+      await promoteGrokDeviceLoginCredential({
+        authBytes: foreignAccount,
+        companyId: COMPANY_A,
+        userInitiated: true,
+        checkReadiness: checkStagedGrokCredentialReadiness,
+        isSoleActiveOwner: soleOwner,
+        env,
+        log: noopLog,
+      }),
+    ).toBe("kept_foreign_identity");
+    expect((await readFile(companyHomeAuthPath(env, COMPANY_A))).equals(first)).toBe(true);
+
+    const olderSame = Buffer.from(
+      JSON.stringify({
+        "cursor::session": {
+          key: "cursor-key-older",
+          refresh_token: "cursor-refresh-a",
+          expires_at: new Date(now + 30_000).toISOString(),
+          auth_mode: "oidc",
+          oidc_issuer: "https://cursor.com",
+          api_origin: "https://api2.cursor.sh",
+        },
+      }),
+    );
+    const foreignNoExpiry = Buffer.from(
+      JSON.stringify({
+        "cursor::session": {
+          key: "cursor-key-foreign-no-exp",
+          refresh_token: "cursor-refresh-c",
+          auth_mode: "oidc",
+          oidc_issuer: "https://cursor.com",
+          api_origin: "https://api2.cursor.sh",
+        },
+      }),
+    );
+
+    expect(
+      await promoteGrokDeviceLoginCredential({
+        authBytes: foreignNoExpiry,
+        companyId: COMPANY_A,
+        userInitiated: true,
+        checkReadiness: checkStagedGrokCredentialReadiness,
+        isSoleActiveOwner: soleOwner,
+        env,
+        log: noopLog,
+      }),
+    ).toBe("kept_foreign_identity");
+    expect((await readFile(companyHomeAuthPath(env, COMPANY_A))).equals(first)).toBe(true);
+
+    expect(
+      await promoteGrokDeviceLoginCredential({
+        authBytes: olderSame,
+        companyId: COMPANY_A,
+        userInitiated: true,
+        checkReadiness: checkStagedGrokCredentialReadiness,
+        isSoleActiveOwner: soleOwner,
+        env,
+        log: noopLog,
+      }),
+    ).toBe("kept");
+    expect((await readFile(companyHomeAuthPath(env, COMPANY_A))).equals(first)).toBe(true);
+
+    expect(
+      await promoteGrokDeviceLoginCredential({
+        authBytes: fresherSame,
+        companyId: COMPANY_A,
+        userInitiated: true,
+        checkReadiness: checkStagedGrokCredentialReadiness,
+        isSoleActiveOwner: soleOwner,
+        env,
+        log: noopLog,
+      }),
+    ).toBe("promoted");
+    expect((await readFile(companyHomeAuthPath(env, COMPANY_A))).equals(fresherSame)).toBe(true);
+  });
 });

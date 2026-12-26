@@ -208,4 +208,67 @@ describe("grok-auth-merge-decision predicate", () => {
     const code = await runDecision({ sourceAuth: forgedSourceAuth, destinationAuth });
     expect(code).toBe(IMPLAUSIBLE_EXPIRY);
   });
+
+  it("uses a fresher cursor::session source only when refresh_token matches", async () => {
+    const now = Date.now();
+    const older = new Date(now + 60_000).toISOString();
+    const newer = new Date(now + 2 * 60_000).toISOString();
+    const destinationAuth = JSON.stringify({
+      "cursor::session": {
+        key: "key-dst",
+        refresh_token: "refresh-account-a",
+        expires_at: older,
+        oidc_issuer: "https://cursor.com",
+        api_origin: "https://api2.cursor.sh",
+      },
+    });
+    const sameAccountRefresh = JSON.stringify({
+      "cursor::session": {
+        key: "key-src",
+        refresh_token: "refresh-account-a",
+        expires_at: newer,
+        oidc_issuer: "https://cursor.com",
+        api_origin: "https://api2.cursor.sh",
+      },
+    });
+    const differentAccount = JSON.stringify({
+      "cursor::session": {
+        key: "key-other",
+        refresh_token: "refresh-account-b",
+        expires_at: newer,
+        oidc_issuer: "https://cursor.com",
+        api_origin: "https://api2.cursor.sh",
+      },
+    });
+    const olderSameAccount = JSON.stringify({
+      "cursor::session": {
+        key: "key-old",
+        refresh_token: "refresh-account-a",
+        expires_at: new Date(now + 30_000).toISOString(),
+      },
+    });
+
+    expect(await runDecision({ sourceAuth: sameAccountRefresh, destinationAuth })).toBe(USE_SOURCE);
+    expect(await runDecision({ sourceAuth: differentAccount, destinationAuth })).toBe(KEEP_DESTINATION);
+    expect(await runDecision({ sourceAuth: olderSameAccount, destinationAuth })).toBe(KEEP_DESTINATION);
+  });
+
+  it("rejects non-cursor non-UUID identity keys", async () => {
+    const now = Date.now();
+    const badKey = JSON.stringify({
+      "issuer::not-a-uuid": {
+        key: "k",
+        refresh_token: "r",
+        expires_at: new Date(now + 2 * 60_000).toISOString(),
+      },
+    });
+    const badDst = JSON.stringify({
+      "issuer::not-a-uuid": {
+        key: "k",
+        refresh_token: "r",
+        expires_at: new Date(now + 60_000).toISOString(),
+      },
+    });
+    expect(await runDecision({ sourceAuth: badKey, destinationAuth: badDst })).toBe(KEEP_DESTINATION);
+  });
 });
