@@ -175,6 +175,39 @@ describe("heartbeat run-log chunk formatting", () => {
     expect(compacted).toContain("[omitted base64 image data: 70000 chars]");
     expect(compacted).not.toContain("[paperclip truncated");
   });
+
+  it("does not truncate a 64 KiB chunk that only exceeds the limit due to secret redaction expansion", () => {
+    const prefix = '{"type":"item.completed","token":"a","output":"';
+    const suffix = '"}\n';
+    const output = "x".repeat(64 * 1024 - prefix.length - suffix.length);
+    const chunk = `${prefix}${output}${suffix}`;
+    expect(chunk).toHaveLength(64 * 1024);
+
+    const compacted = compactRunLogChunk(chunk);
+    expect(compacted.length).toBeGreaterThan(64 * 1024);
+    expect(compacted).not.toContain("[paperclip truncated");
+    expect(JSON.parse(compacted)).toEqual({
+      type: "item.completed",
+      token: "***REDACTED***",
+      output,
+    });
+  });
+
+  it("honors a valid sourceChars length within maxChars while still compacting oversized chunks", () => {
+    const carried = `-${"b".repeat(64 * 1024)}`;
+    expect(carried).toHaveLength(64 * 1024 + 1);
+    expect(compactRunLogChunk(carried, undefined, { sourceChars: 64 * 1024 })).toBe(carried);
+    expect(compactRunLogChunk(carried)).toContain("[paperclip truncated run log chunk: omitted ");
+    expect(compactRunLogChunk(carried, undefined, { sourceChars: 64 * 1024 + 1 })).toContain(
+      "[paperclip truncated run log chunk: omitted ",
+    );
+    expect(compactRunLogChunk(carried, undefined, { sourceChars: -1 })).toContain(
+      "[paperclip truncated run log chunk: omitted ",
+    );
+    expect(compactRunLogChunk(carried, undefined, { sourceChars: Number.NaN })).toContain(
+      "[paperclip truncated run log chunk: omitted ",
+    );
+  });
 });
 
 describe("complete canonical native log privacy", () => {
