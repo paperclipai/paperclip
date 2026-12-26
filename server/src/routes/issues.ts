@@ -38,7 +38,7 @@ import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryR
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { parseObject } from "../adapters/utils.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
-import { ISSUE_SUMMARIES_MAX_IDS, extractIssueReferenceMatches, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
+import { ISSUE_SUMMARIES_MAX_IDS, extractIssueReferenceMatches, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueCommentMetadata, type IssueSummary } from "@paperclipai/shared";
 import {
   createChatBootstrapConcurrencyLimiter,
   readIssueChatBootstrapItems,
@@ -7710,10 +7710,12 @@ export function issueRoutes(
   function assertStructuredCommentFieldsAllowed(
     req: Request,
     res: Response,
-    input: { presentation?: unknown; metadata?: unknown },
+    input: { presentation?: unknown; metadata?: unknown; pageContext?: unknown },
   ) {
     const hasStructuredFields =
-      input.presentation !== undefined || input.metadata !== undefined;
+      input.presentation !== undefined ||
+      input.metadata !== undefined ||
+      input.pageContext !== undefined;
     if (!hasStructuredFields) return true;
     if (req.actor.type === "board") return true;
     res.status(403).json({
@@ -7728,6 +7730,19 @@ export function issueRoutes(
       },
     });
     return false;
+  }
+
+  function mergeCommentPageContextMetadata(
+    metadata: IssueCommentMetadata | null | undefined,
+    pageContext: IssueCommentMetadata["pageContext"] | null | undefined,
+  ): IssueCommentMetadata | null {
+    if (!pageContext) return metadata ?? null;
+    return {
+      version: 1,
+      sections: [],
+      ...(metadata ?? {}),
+      pageContext,
+    };
   }
 
   async function assertBoardCommentNotPaused(
@@ -22359,8 +22374,10 @@ export function issueRoutes(
             eq(issueComments.issueId, issue.id), eq(issueComments.authorUserId, userId),
             eq(issueComments.clientRequestId, req.body.clientRequestId),
           ));
+          const chatCommentMetadata = mergeCommentPageContextMetadata(undefined, req.body.pageContext);
           const saved = await svc.addComment(issue.id, req.body.body, { userId }, {
             clientRequestId: req.body.clientRequestId, authorType: "user", attachmentIds: req.body.attachmentIds,
+            ...(chatCommentMetadata ? { metadata: chatCommentMetadata } : {}),
             ...(validatedCommentKvLabels !== undefined ? { kvLabels: validatedCommentKvLabels } : {}),
             ...(validatedCommentSchemaBlocks.length > 0 || req.body.schemaBlocks !== undefined
               ? { schemaBlocks: validatedCommentSchemaBlocks }
@@ -22420,6 +22437,7 @@ export function issueRoutes(
         !assertStructuredCommentFieldsAllowed(req, res, {
           presentation: req.body.presentation,
           metadata: req.body.metadata,
+          pageContext: req.body.pageContext,
         })
       )
         return;
@@ -22820,7 +22838,7 @@ export function issueRoutes(
             req.body.authorType ??
             (actor.actorType === "agent" ? "agent" : "user"),
           presentation: commentPresentation,
-          metadata: req.body.metadata ?? null,
+          metadata: mergeCommentPageContextMetadata(req.body.metadata, req.body.pageContext),
           attachmentIds: req.body.attachmentIds,
           ...(validatedCommentKvLabels !== undefined
             ? { kvLabels: validatedCommentKvLabels }
@@ -22954,7 +22972,7 @@ export function issueRoutes(
             req.body.authorType ??
             (actor.actorType === "agent" ? "agent" : "user"),
           presentation: commentPresentation,
-          metadata: req.body.metadata ?? null,
+          metadata: mergeCommentPageContextMetadata(req.body.metadata, req.body.pageContext),
           attachmentIds: req.body.attachmentIds,
           ...(validatedCommentKvLabels !== undefined
             ? { kvLabels: validatedCommentKvLabels }
