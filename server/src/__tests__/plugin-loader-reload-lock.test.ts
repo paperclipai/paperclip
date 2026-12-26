@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -18,7 +18,8 @@ const registryMock = vi.hoisted(() => {
     rows,
     getById: async (id: string) => rows.get(id) ?? null,
     listByStatus: async (status: string) => [...rows.values()].filter((row) => row.status === status),
-    listConfigs: async () => [],
+    listConfigs: vi.fn(async (): Promise<Array<{ companyId: string; configJson: unknown }>> => []),
+    uninstall: async (id: string) => write(id, { status: "uninstalled" }),
     updateStatus: async (id: string, patch: { status: string }) => write(id, patch),
     updateStatusIf: async (id: string, expected: { status: string }, patch: { status: string }) =>
       rows.get(id)?.status === expected.status ? write(id, patch) : null,
@@ -26,7 +27,25 @@ const registryMock = vi.hoisted(() => {
 });
 
 vi.mock("../services/plugin-registry.js", () => ({ pluginRegistryService: () => registryMock }));
+vi.mock("../services/plugin-app-catalog.js", async (importOriginal) => ({
+  ...await importOriginal<object>(),
+  retirePluginAppConnections: async () => {},
+}));
+const revokeAllForPlugin = vi.hoisted(() => vi.fn(async () => {}));
+vi.mock("../services/ai-provider-plugin.js", async (importOriginal) => ({
+  ...await importOriginal<object>(),
+  aiProviderPluginService: () => ({ revokeAllForPlugin, ensureManagedConnectionsForPlugin: async () => {} }),
+}));
 
+vi.mock("../middleware/logger.js", () => {
+  const mockLogger: Record<string, unknown> = {
+    trace: vi.fn(), debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), fatal: vi.fn(),
+    child: vi.fn(() => mockLogger),
+  };
+  return { logger: mockLogger, httpLogger: vi.fn() };
+});
+
+import { logger } from "../middleware/logger.js";
 import { createManagedBundledPluginWorkerRecovery } from "../app.js";
 import { pluginLifecycleManager } from "../services/plugin-lifecycle.js";
 import {
@@ -49,7 +68,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
     const poll = setInterval(() => {
       if (!fs.existsSync(path.join(root, "released"))) return;
       clearInterval(poll);
-      send({ id, result: { ok: true, supportedMethods: [] } });
+      send({ id, result: { ok: !fs.existsSync(path.join(root, "broken")), supportedMethods: [] } });
     }, 10);
   } else if (method === "shutdown") {
     send({ id, result: {} });
@@ -66,6 +85,8 @@ describe("plugin activations outside the lifecycle manager and the per-plugin re
     root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "plugin-loader-reload-lock-")));
     workerManager = createPluginWorkerManager();
     registryMock.rows.clear();
+    registryMock.listConfigs.mockReset().mockResolvedValue([]);
+    revokeAllForPlugin.mockReset().mockResolvedValue(undefined);
   });
 
   afterEach(async () => {
@@ -99,6 +120,10 @@ describe("plugin activations outside the lifecycle manager and the per-plugin re
     writeFileSync(path.join(root, id, "released"), "");
   }
 
+  function breakInitialize(id: string) {
+    writeFileSync(path.join(root, id, "broken"), "");
+  }
+
   function livePids(id: string) {
     return readFileSync(path.join(root, id, "pids"), "utf8").trim().split("\n").map(Number).filter((pid) => {
       try { process.kill(pid, 0); return true; } catch { return false; }
@@ -108,19 +133,20 @@ describe("plugin activations outside the lifecycle manager and the per-plugin re
   function createRuntime() {
     const bootLifecycle = pluginLifecycleManager({} as Db, { workerManager });
     const markError = vi.spyOn(bootLifecycle, "markError");
+    const jobStore = { syncJobDeclarations: vi.fn(async () => {}) };
     const loader = pluginLoader({} as Db, {
       localPluginDir: root, enableLocalFilesystem: false, enableNpmDiscovery: false,
     }, {
       workerManager,
       lifecycleManager: bootLifecycle,
-      jobStore: { syncJobDeclarations: vi.fn() },
+      jobStore,
       jobScheduler: { registerPlugin: vi.fn(), unregisterPlugin: vi.fn(), stop: vi.fn() },
       toolDispatcher: { registerPluginTools: vi.fn(), unregisterPluginTools: vi.fn() },
       eventBus: { forPlugin: vi.fn(), subscriptionCount: vi.fn(() => 0), clearPlugin: vi.fn() },
       buildHostHandlers: vi.fn(() => ({})),
       instanceInfo: { instanceId: "fixture", hostVersion: "1.0.0" },
     } as unknown as PluginRuntimeServices);
-    return { loader, markError, lifecycle: pluginLifecycleManager({} as Db, { loader, workerManager }) };
+    return { loader, markError, jobStore, lifecycle: pluginLifecycleManager({} as Db, { loader, workerManager }) };
   }
 
   async function starting(id: string) {
@@ -139,24 +165,161 @@ describe("plugin activations outside the lifecycle manager and the per-plugin re
     return { finish: async (...steps: Array<() => Promise<unknown>>) => { run.push(...steps); open(); await held; } };
   }
 
+  async function within<T>(ms: number, work: Promise<T>): Promise<T> {
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([work, new Promise<never>((_, reject) => {
+        deadline = setTimeout(() => reject(new Error(`not finished in ${ms} ms`)), ms);
+      })]);
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+
   const pause = () => new Promise((resolve) => setTimeout(resolve, 100));
 
   it("ends disabled with no worker when a disable arrives while boot initializes the worker", async () => {
     addPlugin("slow");
-    const { loader, lifecycle } = createRuntime();
+    const { loader, lifecycle, markError } = createRuntime();
     const boot = loader.loadAll();
     await starting("slow");
 
     const disable = lifecycle.disable("slow", "operator");
     await pause();
-    expect(workerManager.getWorker("slow")?.status).toBe("starting");
+    breakInitialize("slow");
     release("slow");
 
-    expect(await boot).toMatchObject({ succeeded: 1, failed: 0 });
     await expect(disable).resolves.toMatchObject({ status: "disabled" });
+    expect(await boot).toMatchObject({ succeeded: 0, failed: 1 });
+    expect(markError).not.toHaveBeenCalled();
     expect(registryMock.rows.get("slow")).toMatchObject({ status: "disabled", lastError: "operator" });
     expect(workerManager.getWorker("slow")).toBeUndefined();
     expect(livePids("slow")).toEqual([]);
+  }, 30_000);
+
+  it("ends uninstalled with no worker when an unload arrives while boot initializes the worker", async () => {
+    addPlugin("slow");
+    const { loader, lifecycle } = createRuntime();
+    const boot = loader.loadAll();
+    await starting("slow");
+
+    expect(await within(5_000, lifecycle.unload("slow"))).toMatchObject({ status: "uninstalled" });
+
+    expect(await boot).toMatchObject({ succeeded: 0, failed: 1 });
+    expect(workerManager.getWorker("slow")).toBeUndefined();
+  }, 30_000);
+
+  it("ends disabled soon when a disable arrives while boot delivers a config the worker never answers", async () => {
+    addPlugin("mute", { released: true });
+    registryMock.listConfigs.mockResolvedValue([
+      { companyId: "company-1", configJson: {} }, { companyId: "company-2", configJson: {} },
+    ]);
+    const { loader, lifecycle, markError } = createRuntime();
+    const boot = loader.loadAll();
+    await vi.waitFor(() => expect(workerManager.getWorker("mute")?.diagnostics().pendingRequests).toBe(1), { timeout: 10_000 });
+    await vi.waitFor(() => expect(workerManager.isRunning("mute")).toBe(true), { timeout: 10_000 });
+
+    const runningAtRevoke: boolean[] = [];
+    revokeAllForPlugin.mockImplementation(async () => { runningAtRevoke.push(workerManager.isRunning("mute")); });
+    expect(await within(5_000, lifecycle.disable("mute"))).toMatchObject({ status: "disabled" });
+
+    await boot;
+    expect(runningAtRevoke).toEqual([true]);
+    expect(markError).not.toHaveBeenCalled();
+    expect(workerManager.getWorker("mute")).toBeUndefined();
+    expect(livePids("mute")).toEqual([]);
+  }, 60_000);
+
+  it("does not start a worker when a disable arrives before boot reaches the worker start", async () => {
+    addPlugin("early");
+    let deliver!: () => void;
+    registryMock.listConfigs.mockImplementationOnce(() => new Promise((resolve) => { deliver = () => resolve([]); }));
+    const { loader, lifecycle } = createRuntime();
+    const boot = loader.loadAll();
+    await vi.waitFor(() => expect(registryMock.listConfigs).toHaveBeenCalled(), { timeout: 10_000 });
+
+    const disable = lifecycle.disable("early");
+    await pause();
+    deliver();
+
+    expect(await within(5_000, disable)).toMatchObject({ status: "disabled" });
+    expect(await boot).toMatchObject({ succeeded: 0, failed: 1 });
+    expect(existsSync(path.join(root, "early", "pids"))).toBe(false);
+
+    release("early");
+    expect(await lifecycle.enable("early")).toMatchObject({ status: "ready" });
+    expect(workerManager.isRunning("early")).toBe(true);
+  }, 30_000);
+
+  it("does not mark a plugin errored when its activation fails after a disable stopped the worker", async () => {
+    addPlugin("late", { released: true });
+    const { loader, lifecycle, jobStore, markError } = createRuntime();
+    let fail!: () => void;
+    jobStore.syncJobDeclarations.mockImplementationOnce(() => new Promise((_, reject) => {
+      fail = () => reject(new Error("worker is gone"));
+    }));
+    const boot = loader.loadAll();
+    await vi.waitFor(() => expect(jobStore.syncJobDeclarations).toHaveBeenCalled(), { timeout: 10_000 });
+
+    const disable = lifecycle.disable("late");
+    await vi.waitFor(() => expect(workerManager.getWorker("late")).toBeUndefined(), { timeout: 5_000 });
+    fail();
+
+    expect(await disable).toMatchObject({ status: "disabled" });
+    await boot;
+    expect(markError).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it.each(["upgrade", "restartWorker", "enable"] as const)("lets a disable overtake an %s that initializes the worker", async (operation) => {
+    const { manifestJson } = addPlugin("slow", { status: operation === "enable" ? "disabled" : "ready", released: true });
+    const { loader, lifecycle, markError } = createRuntime();
+    vi.spyOn(loader, "upgradePlugin").mockResolvedValue({
+      oldManifest: manifestJson, newManifest: manifestJson, discovered: { version: "1.0.0" },
+    } as never);
+    if (operation !== "enable") await loader.loadAll();
+    rmSync(path.join(root, "slow", "released"));
+    writeFileSync(path.join(root, "slow", "pids"), "");
+    const overtaken = lifecycle[operation]("slow").then(() => "done", (error: Error) => error.message);
+    await starting("slow");
+
+    expect(await within(5_000, lifecycle.disable("slow"))).toMatchObject({ status: "disabled" });
+
+    expect(await overtaken).toBe('Worker for plugin "slow" was stopped or restarted while starting');
+    expect(markError).not.toHaveBeenCalled();
+    expect(registryMock.rows.get("slow")?.status).toBe("disabled");
+    expect(workerManager.getWorker("slow")).toBeUndefined();
+    expect(livePids("slow")).toEqual([]);
+  }, 30_000);
+
+  it.each([
+    { operation: "disable", status: "upgrade_pending" },
+    { operation: "unload", status: "uninstalled" },
+  ] as const)("does not stop a worker for an $operation that is not allowed", async ({ operation, status }) => {
+    addPlugin("held", { released: true });
+    const { loader, lifecycle } = createRuntime();
+    await loader.loadAll();
+    const lock = holdLock("held");
+    registryMock.rows.get("held")!.status = status;
+
+    const refused = expect(lifecycle[operation]("held")).rejects.toThrow(status);
+    await pause();
+    expect(workerManager.isRunning("held")).toBe(true);
+    await lock.finish();
+    await refused;
+    expect(workerManager.isRunning("held")).toBe(true);
+  }, 30_000);
+
+  it("activates the listed row when boot cannot re-read the plugin", async () => {
+    addPlugin("plain", { released: true });
+    const { loader } = createRuntime();
+    vi.spyOn(registryMock, "getById").mockRejectedValueOnce(new Error("connection reset"));
+    const warn = vi.spyOn(logger, "warn");
+
+    expect(await loader.loadAll()).toMatchObject({ succeeded: 1, failed: 0 });
+
+    expect(workerManager.isRunning("plain")).toBe(true);
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({ pluginId: "plain", err: "connection reset" }),
+      expect.stringContaining("could not re-read a plugin"));
   }, 30_000);
 
   it("ends ready with one worker when a restart arrives while boot initializes the worker", async () => {

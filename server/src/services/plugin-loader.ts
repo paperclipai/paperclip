@@ -58,7 +58,7 @@ import type { DistributionPlugin } from "./distribution-plugin-catalog.js";
 import { resolveBundledCatalogRoot } from "./bundled-plugins.js";
 import { managedPluginWorkerEnvGrant } from "./managed-plugin-worker-env.js";
 import { createWorkScheduler } from "./work-scheduler.js";
-import { runDetachedWithPluginReloadLock, runWithPluginReloadLock } from "./plugin-reload-lock.js";
+import { isPluginTeardownWaiting, runDetachedWithPluginReloadLock, runWithPluginReloadLock } from "./plugin-reload-lock.js";
 import { PluginWorkerStartOvertakenError } from "./plugin-worker-unavailable-error.js";
 
 const execFileAsync = promisify(execFile);
@@ -1252,7 +1252,11 @@ export function pluginLoader(
 
   function activateAtBoot(plugin: PluginRecord, workerManager: PluginWorkerManager): Promise<PluginLoadResult> {
     return runWithPluginReloadLock(workerManager, plugin.id, async () => {
-      const current = (await registry.getById(plugin.id)) as PluginRecord | null;
+      const current = (await registry.getById(plugin.id).catch((err: unknown) => {
+        log.warn({ pluginId: plugin.id, pluginKey: plugin.pluginKey, err: err instanceof Error ? err.message : String(err) },
+          "plugin-loader: could not re-read a plugin before its boot activation; using the listed row");
+        return plugin;
+      })) as PluginRecord | null;
       const running = current?.status === "ready" && workerManager.isRunning(plugin.id);
       if (current?.status === "ready" && !running) return activatePlugin(current);
       log.info({ pluginId: plugin.id, pluginKey: plugin.pluginKey, status: current?.status ?? null, running },
@@ -2517,6 +2521,9 @@ export function pluginLoader(
         workerOptions.execArgv = ["--import", DEV_TSX_LOADER_PATH];
       }
 
+      if (isPluginTeardownWaiting(workerManager, pluginId)) {
+        throw new PluginWorkerStartOvertakenError(`Plugin "${pluginKey}" is about to be disabled or unloaded`);
+      }
       await workerManager.startWorker(pluginId, workerOptions);
       registered.worker = true;
 
@@ -2670,9 +2677,9 @@ export function pluginLoader(
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
 
-      if (err instanceof PluginWorkerStartOvertakenError) {
+      if (err instanceof PluginWorkerStartOvertakenError || isPluginTeardownWaiting(workerManager, pluginId)) {
         log.info({ pluginId, pluginKey, err: errorMessage },
-          "plugin-loader: plugin activation abandoned because its worker start was overtaken");
+          "plugin-loader: plugin activation abandoned because a later stop or start overtook it");
         return { plugin: activePlugin, success: false, error: errorMessage, registered };
       }
 
