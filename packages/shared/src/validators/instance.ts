@@ -128,6 +128,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableInteractiveDecisionViews: z.boolean().default(true),
   enableCodeMode: z.boolean().default(false),
   enableCreateLatchOwnership: z.boolean().default(true),
+  enableDottasRightTask: z.boolean().default(false),
   enableTeams: z.boolean().default(false),
   worktreeRunExecutionActivatedAt: z.string().datetime().nullable().default(null),
   worktreeRunExecutionActivationInstanceId: z.string().min(1).nullable().default(null),

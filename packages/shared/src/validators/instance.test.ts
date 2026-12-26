@@ -237,6 +237,18 @@ describe("instance experimental settings validators", () => {
     expect(patchInstanceExperimentalSettingsSchema.safeParse({ enableCodeMode: "true" }).success).toBe(false);
   });
 
+  it("defaults Dotta's Right Task off and accepts explicit boolean patches", () => {
+    expect(instanceExperimentalSettingsSchema.parse({}).enableDottasRightTask).toBe(false);
+    expect(patchInstanceExperimentalSettingsSchema.parse({})).not.toHaveProperty("enableDottasRightTask");
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableDottasRightTask: true })).toEqual({
+      enableDottasRightTask: true,
+    });
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableDottasRightTask: false })).toEqual({
+      enableDottasRightTask: false,
+    });
+    expect(patchInstanceExperimentalSettingsSchema.safeParse({ enableDottasRightTask: "true" }).success).toBe(false);
+  });
+
   it("defaults Teams off and accepts explicit boolean patches", () => {
     expect(instanceExperimentalSettingsSchema.parse({}).enableTeams).toBe(false);
     expect(patchInstanceExperimentalSettingsSchema.parse({})).not.toHaveProperty("enableTeams");

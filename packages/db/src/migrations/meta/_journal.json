@@ -4082,6 +4082,20 @@
       "when": 1798293636578,
       "tag": "0584_confused_jack_flag",
       "breakpoints": true
+    },
+    {
+      "idx": 585,
+      "version": "7",
+      "when": 1798301446481,
+      "tag": "0585_neat_cannonball",
+      "breakpoints": true
+    },
+    {
+      "idx": 586,
+      "version": "7",
+      "when": 1798304898362,
+      "tag": "0586_yielding_sway",
+      "breakpoints": true
     }
   ]
 }

@@ -8,6 +8,7 @@ import { DocumentAnnotationsCountChip, IssueDocumentAnnotations } from "./IssueD
 
 const listMock = vi.hoisted(() => vi.fn());
 const listForTargetMock = vi.hoisted(() => vi.fn());
+const panelPropsSpy = vi.hoisted(() => vi.fn());
 
 vi.mock("@/api/document-annotations", () => ({
   documentAnnotationsApi: {
@@ -21,7 +22,10 @@ vi.mock("./DocumentAnnotationLayer", () => ({
 }));
 
 vi.mock("./DocumentAnnotationPanel", () => ({
-  DocumentAnnotationPanel: () => null,
+  DocumentAnnotationPanel: (props: Record<string, unknown>) => {
+    panelPropsSpy(props);
+    return null;
+  },
 }));
 
 vi.mock("./DocumentAnnotationPopover", () => ({
@@ -119,6 +123,48 @@ describe("IssueDocumentAnnotations query AbortSignal & options", () => {
     const query = queryClient.getQueryCache().getAll()[0];
     expect((query?.options as { staleTime?: number; refetchOnWindowFocus?: boolean })?.staleTime).toBe(30_000);
     expect((query?.options as { refetchOnWindowFocus?: boolean })?.refetchOnWindowFocus).toBe(false);
+
+    await act(async () => {
+      root.unmount();
+    });
+    queryClient.clear();
+  });
+
+  it("opens and focuses the linked discussion from local locationHash and forwards annotationLinkPathname", async () => {
+    panelPropsSpy.mockClear();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const root = createRoot(container);
+    const onPanelOpenChange = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <IssueDocumentAnnotations
+            issueId="issue-right"
+            doc={{ key: "spec", latestRevisionId: "rev-1", latestRevisionNumber: 1 }}
+            bodyMarkdown="Hello world"
+            draftDirty={false}
+            draftConflicted={false}
+            historicalPreview={false}
+            locationHash="#document-spec&thread=thread-42&comment=comment-7"
+            annotationLinkPathname="/PAP/issues/PAP-302"
+            panelOpen
+            onPanelOpenChange={onPanelOpenChange}
+            panelPlacement="popover"
+          >
+            <div>Body</div>
+          </IssueDocumentAnnotations>
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(onPanelOpenChange).toHaveBeenCalledWith(true);
+    const lastProps = panelPropsSpy.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
+    expect(lastProps?.focusedThreadId).toBe("thread-42");
+    expect(lastProps?.focusedCommentId).toBe("comment-7");
+    expect(lastProps?.annotationLinkPathname).toBe("/PAP/issues/PAP-302");
 
     await act(async () => {
       root.unmount();

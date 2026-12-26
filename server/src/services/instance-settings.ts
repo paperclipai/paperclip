@@ -282,6 +282,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableLegacyComposerSubmit: parsed.data.enableLegacyComposerSubmit ?? false,
       enableIssuePlanDecompositions: parsed.data.enableIssuePlanDecompositions ?? false,
       enableExperimentalFileViewer: parsed.data.enableExperimentalFileViewer ?? false,
+      enableDottasRightTask: parsed.data.enableDottasRightTask ?? false,
       // External Objects graduated from Experimental; ignore historical off values.
       enableExternalObjects: true,
       enableBuiltInAgents: parsed.data.enableBuiltInAgents ?? false,
@@ -353,6 +354,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableLegacyComposerSubmit: false,
     enableIssuePlanDecompositions: false,
     enableExperimentalFileViewer: false,
+    enableDottasRightTask: false,
     enableExternalObjects: true,
     enableBuiltInAgents: false,
     enableBetaSkills: false,

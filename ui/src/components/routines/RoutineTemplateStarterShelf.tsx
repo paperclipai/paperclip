@@ -11,12 +11,13 @@ import { routineTemplatesApi } from "@/api/routine-templates";
 import { describeError } from "@/api/errors";
 import { Button } from "@/components/ui/button";
 import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
-} from "@/components/ui/sheet";
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { usePrimaryAgent } from "@/hooks/usePrimaryAgent";
 import { Link } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
 import {
@@ -40,6 +41,7 @@ export interface RoutineTemplateStarterShelfProps {
   totalTemplatesCount?: number;
   agents?: readonly RoutineTemplateAgentOption[];
   projects?: readonly RoutineTemplateProjectOption[];
+  primaryAgentId?: string | null;
   selectedDetail?: RoutineTemplateDetail | null;
   selectedDetailLoading?: boolean;
   selectedDetailError?: string | null;
@@ -63,6 +65,7 @@ export function RoutineTemplateStarterShelf({
   totalTemplatesCount,
   agents = [],
   projects = [],
+  primaryAgentId = null,
   selectedDetail,
   selectedDetailLoading = false,
   selectedDetailError = null,
@@ -167,20 +170,19 @@ export function RoutineTemplateStarterShelf({
         </div>
       ) : null}
 
-      <Sheet
+      <Dialog
         open={Boolean(selectedTemplate)}
         onOpenChange={(open) => !open && handleSelectSlug(null)}
       >
-        <SheetContent
-          side="right"
-          className="w-full gap-0 p-0 sm:max-w-xl"
+        <DialogContent
+          className="flex max-h-(--sz-calc-18) flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl"
           aria-describedby={undefined}
           onOpenAutoFocus={(event) => event.preventDefault()}
         >
-          <SheetHeader className="sr-only">
-            <SheetTitle>{selectedTemplate?.name ?? "Routine template"}</SheetTitle>
-            <SheetDescription>Inspect instructions and install as an editable routine.</SheetDescription>
-          </SheetHeader>
+          <DialogHeader className="sr-only">
+            <DialogTitle>{selectedTemplate?.name ?? "Routine template"}</DialogTitle>
+            <DialogDescription>Configure and install this routine template.</DialogDescription>
+          </DialogHeader>
           {selectedTemplate ? (
             <RoutineTemplateInspectorBody
               key={selectedTemplate.slug}
@@ -194,6 +196,7 @@ export function RoutineTemplateStarterShelf({
               onRetryDetail={onRetrySelectedDetail}
               agents={agents}
               projects={projects}
+              primaryAgentId={primaryAgentId}
               onInstall={(input) => onInstall(selectedTemplate, input)}
               onCancel={() => handleSelectSlug(null)}
               onOpenRoutine={
@@ -207,8 +210,8 @@ export function RoutineTemplateStarterShelf({
               onConnectService={onConnectService}
             />
           ) : null}
-        </SheetContent>
-      </Sheet>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -228,6 +231,7 @@ export function ConnectedRoutineTemplateStarterShelf({
   onInspectorOpenChange?: (open: boolean) => void;
 }) {
   const queryClient = useQueryClient();
+  const primary = usePrimaryAgent(companyId);
   const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
   const selectedSlugRef = useRef<string | null>(null);
   const pendingRoutinesRefreshRef = useRef(false);
@@ -293,6 +297,7 @@ export function ConnectedRoutineTemplateStarterShelf({
       totalTemplatesCount={templates.length}
       agents={agents}
       projects={projects}
+      primaryAgentId={primary.data?.primaryAgentId ?? null}
       selectedDetail={detailQuery.data ?? null}
       selectedDetailLoading={detailQuery.isLoading}
       selectedDetailError={

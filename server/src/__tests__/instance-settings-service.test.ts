@@ -193,6 +193,7 @@ describe("instance settings service", () => {
       enableCloudTrialInference: false,
       enableIssuePlanDecompositions: true,
       enableExperimentalFileViewer: true,
+      enableDottasRightTask: false,
       enableBuiltInAgents: true,
       enableBetaSkills: false,
       enableStatusCards: false,
@@ -243,6 +244,14 @@ describe("instance settings service", () => {
     expect(
       normalizeExperimentalSettings({ enableRunnerPreviewIngress: true })
         .enableRunnerPreviewIngress,
+    ).toBe(true);
+  });
+
+  it("defaults enableDottasRightTask to false and preserves explicit opt-in", () => {
+    expect(normalizeExperimentalSettings(undefined).enableDottasRightTask).toBe(false);
+    expect(normalizeExperimentalSettings({}).enableDottasRightTask).toBe(false);
+    expect(
+      normalizeExperimentalSettings({ enableDottasRightTask: true }).enableDottasRightTask,
     ).toBe(true);
   });
 

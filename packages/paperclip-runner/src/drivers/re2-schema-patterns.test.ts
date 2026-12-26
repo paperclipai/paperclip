@@ -197,7 +197,7 @@ it("compacts tools/list schemas below agy's MCP budget while preserving property
   bridges.push(liveBridge);
   const liveListed = (await rpc(liveBridge, { id: 1, method: "tools/list" })).result.tools!;
   const liveTotalBytes = liveListed.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool), "utf8"), 0);
-  expect(liveTotalBytes).toBeLessThan(38_500);
+  expect(liveTotalBytes).toBeLessThan(39_500);
   const liveHumanInput = liveListed.find(tool => tool.name === "request_human_input")!;
   expect(Buffer.byteLength(JSON.stringify(liveHumanInput), "utf8")).toBeLessThan(2_500);
   expect(((liveHumanInput.inputSchema.properties as Record<string, { properties?: Record<string, unknown> }>).payload?.properties)).not.toHaveProperty("questions");

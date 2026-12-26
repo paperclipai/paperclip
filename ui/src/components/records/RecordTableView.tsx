@@ -249,7 +249,7 @@ function ColumnResizeHandle({
     <div
       {...divProps}
       className={cn(
-        "pane-resize-handle group/resize absolute inset-y-0 z-10 w-2 cursor-col-resize touch-none outline-none",
+        "pane-resize-handle group/resize absolute inset-y-0 z-10 w-2 cursor-col-resize touch-none outline-none pointer-coarse:hidden",
         isLast ? "right-0" : "-right-1",
       )}
     >
@@ -780,7 +780,7 @@ export function RecordFilesCell({
             disabled={uploading}
             aria-label={`Add file to ${column.name} for ${record.title}`}
             onClick={openFilePicker}
-            className="flex min-h-5 w-full items-center gap-1 text-left text-xs text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 group-hover/files:opacity-100 focus-visible:opacity-100"
+            className="flex min-h-5 w-full items-center gap-1 text-left text-xs text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 group-hover/files:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
           >
             <Plus className="size-3 shrink-0" />
             <span>{uploading ? "Uploading…" : "Upload"}</span>
@@ -826,7 +826,7 @@ export function RecordFilesCell({
                     e.stopPropagation();
                     void onRemoveAttachment?.(record, column.key, item.assetId);
                   }}
-                  className="hidden size-3.5 shrink-0 items-center justify-center rounded-xs text-muted-foreground group-hover/chip:inline-flex hover:text-foreground focus-visible:inline-flex"
+                  className="hidden size-3.5 shrink-0 items-center justify-center rounded-xs text-muted-foreground group-hover/chip:inline-flex hover:text-foreground focus-visible:inline-flex pointer-coarse:inline-flex"
                 >
                   <X className="size-2.5" />
                 </button>
@@ -851,7 +851,7 @@ export function RecordFilesCell({
                 e.stopPropagation();
                 openFilePicker();
               }}
-              className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 group-hover/files:opacity-100 focus-visible:opacity-100"
+              className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 group-hover/files:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
             >
               <Plus className="size-3" />
             </Button>

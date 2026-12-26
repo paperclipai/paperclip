@@ -183,6 +183,12 @@ export interface InstanceExperimentalSettings {
    */
   enableCodeMode: boolean;
   /**
+   * Render tasks opened in the right side panel using the full task view
+   * (header, conversation thread, bottom-aligned composer) with a top Open task
+   * link and breadcrumb drill-down for nested side-panel views.
+   */
+  enableDottasRightTask: boolean;
+  /**
    * Show the experimental Teams management UI (/company/settings/teams) and
    * unified Person, Agent, or Team sharing controls across private resources.
    * Core Teams APIs and security boundary enforcement remain active when hidden.

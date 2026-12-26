@@ -8,6 +8,8 @@ import { BoardDialogs } from "./BoardDialogs";
 import { CloudTrialGate } from "./CloudTrialGate";
 import { AiProviderConnectHostDialog } from "./ai-connections/AiProviderConnectHostDialog";
 import { ChatSetupSidebarProvider } from "@/context/ChatSetupSidebarContext";
+import { MinichatProvider, useOptionalMinichat } from "@/context/MinichatContext";
+import { useExperimentalMinichat } from "@/lib/experimental-minichat";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { ArrowLeft } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
@@ -98,9 +100,29 @@ const AgentContextualSidebar = lazy(() =>
 const AgentContextualMobileNav = lazy(() =>
   import("./AgentContextualSidebar").then((module) => ({ default: module.AgentContextualMobileNav })),
 );
+const ProjectSettingsSidebar = lazy(() =>
+  import("./ProjectSettingsSidebar").then((module) => ({ default: module.ProjectSettingsSidebar })),
+);
+const ProjectSettingsMobileNav = lazy(() =>
+  import("./ProjectSettingsSidebar").then((module) => ({ default: module.ProjectSettingsMobileNav })),
+);
 const SkillsContextualSidebar = lazy(() =>
   import("./SkillsContextualSidebar").then((module) => ({ default: module.SkillsContextualSidebar })),
 );
+const MinichatHost = lazy(() =>
+  import("./minichat/MinichatHost").then((module) => ({ default: module.MinichatHost })),
+);
+
+function MinichatHostSlot() {
+  const enabled = useExperimentalMinichat();
+  const minichat = useOptionalMinichat();
+  if (!enabled || !minichat?.open) return null;
+  return (
+    <Suspense fallback={null}>
+      <MinichatHost />
+    </Suspense>
+  );
+}
 
 function getCompanyRouteSegment(pathname: string, companyPrefix: string | undefined): string | null {
   return getCompanyPathSegments(pathname, companyPrefix)[0]?.toLowerCase() ?? null;
@@ -175,10 +197,12 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     companyPrefix,
     pluginRoutePath: matchedPluginRoutePath,
     agentId,
+    projectId,
   } = useParams<{
     companyPrefix: string;
     pluginRoutePath?: string;
     agentId?: string;
+    projectId?: string;
   }>();
   const navigate = useNavigate();
   const location = useLocation();
@@ -187,10 +211,14 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   const { enabled: coordinatorWorkspaceEnabled, userId: workspacePreferenceUserId } = useCoordinatorWorkspaceEnabled();
   useBrowserTimeZoneSync(selectedCompanyId, workspacePreferenceUserId);
   const streamlinedUiEnabled = classicStreamlinedUiEnabled || coordinatorWorkspaceEnabled;
-  const shellRoute = classifyShellRoute(location.pathname, companyPrefix);
+  const shellRoute = classifyShellRoute(location.pathname, companyPrefix, location.search);
   const isCompanySettingsRoute = shellRoute.builtInContextualSurface === "settings";
   const companyPathSegments = shellRoute.companySegments;
   const isTaskDetailRoute = shellRoute.isTaskDetail;
+  const projectSettingsRef =
+    shellRoute.builtInContextualSurface === "project-settings"
+      ? (projectId ?? companyPathSegments[1] ?? null)
+      : null;
   useLayoutEffect(() => {
     if (coordinatorWorkspaceEnabled) setPanelVisible(false);
   }, [coordinatorWorkspaceEnabled, location.pathname, setPanelVisible]);
@@ -320,6 +348,10 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     <Suspense fallback={null}>
       <AgentContextualSidebar agentRef={agentId} />
     </Suspense>
+  ) : projectSettingsRef ? (
+    <Suspense fallback={null}>
+      <ProjectSettingsSidebar projectRef={projectSettingsRef} />
+    </Suspense>
   ) : sharedSecondarySidebar;
   const hasSecondarySidebar = secondarySidebar != null;
   const mobileContextualNav = !isMobile ? null : isCompanySettingsRoute ? (
@@ -333,6 +365,10 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   ) : shellRoute.builtInContextualSurface === "agent" && agentId ? (
     <Suspense fallback={<div aria-hidden="true" data-testid="mobile-contextual-nav-skeleton" className="h-11 border-b border-border bg-background" />}>
       <AgentContextualMobileNav agentRef={agentId} />
+    </Suspense>
+  ) : projectSettingsRef ? (
+    <Suspense fallback={<div aria-hidden="true" data-testid="mobile-contextual-nav-skeleton" className="h-11 border-b border-border bg-background" />}>
+      <ProjectSettingsMobileNav projectRef={projectSettingsRef} />
     </Suspense>
   ) : appDetailApplicationId ? (
     <Suspense fallback={<div aria-hidden="true" data-testid="mobile-contextual-nav-skeleton" className="h-11 border-b border-border bg-background" />}>
@@ -348,13 +384,15 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     ? "Chats"
     : shellRoute.builtInContextualSurface === "agent"
       ? "Agent"
-      : isCompanySettingsRoute
-        ? "Settings"
-        : appDetailApplicationId || isAppsRoute || isToolsRoute
-          ? "Apps"
-          : shellRoute.builtInContextualSurface === "skills"
-            ? "Skills"
-            : routeSidebarSlot?.displayName ?? "Section";
+      : projectSettingsRef
+        ? "Project"
+        : isCompanySettingsRoute
+          ? "Settings"
+          : appDetailApplicationId || isAppsRoute || isToolsRoute
+            ? "Apps"
+            : shellRoute.builtInContextualSurface === "skills"
+              ? "Skills"
+              : routeSidebarSlot?.displayName ?? "Section";
   const defaultMobileDrawerPane: "workspace" | "contextual" =
     hasSecondarySidebar && mobileContextualNav == null ? "contextual" : "workspace";
   const [mobileDrawerPane, setMobileDrawerPane] = useState<"workspace" | "contextual">(defaultMobileDrawerPane);
@@ -362,6 +400,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   const keepsPrimarySidebar = streamlinedUiEnabled && hasSecondarySidebar && (
     isAgentChatRoute
     || shellRoute.builtInContextualSurface === "agent"
+    || shellRoute.builtInContextualSurface === "project-settings"
     || isAppsRoute
     || isToolsRoute
   );
@@ -642,6 +681,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     <CoordinatorPresentation.Provider value={coordinatorWorkspaceEnabled}>
     <CoordinatorChatReferencesProvider enabled={coordinatorWorkspaceEnabled}>
     <ChatSetupSidebarProvider>
+    <MinichatProvider>
       <div
       ref={mobileViewportRef}
       data-mobile={isMobile ? "true" : undefined}
@@ -709,7 +749,13 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
             <BreadcrumbBar
               showPropertiesToggle={isAgentChatRoute}
               titleAddon={useDecChatTopNav ? <AgentConversationsSidebar topNavSwitcher /> : undefined}
-              toolbarAction={chatListCollapsed ? <AgentConversationsSidebar compact /> : undefined}
+              toolbarAction={
+                useDecChatTopNav ? (
+                  <AgentConversationsSidebar topNavActions />
+                ) : chatListCollapsed ? (
+                  <AgentConversationsSidebar compact />
+                ) : undefined
+              }
             />
             {mobileContextualNav}
           </div>
@@ -870,6 +916,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
         </div>
       ) : null}
       <DeferredCommandPalette />
+      <MinichatHostSlot />
       <BoardDialogs />
       <CloudTrialGate />
       <AiProviderConnectHostDialog />
@@ -886,6 +933,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
       {isMobile ? <AnnouncementWell health={health} placement="floating" /> : null}
       <PluginAppShellOverlays localTrusted={health?.deploymentMode === "local_trusted"} />
       </div>
+    </MinichatProvider>
     </ChatSetupSidebarProvider>
     </CoordinatorChatReferencesProvider>
     </CoordinatorPresentation.Provider>

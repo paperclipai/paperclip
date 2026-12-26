@@ -18,6 +18,7 @@ import { EmptyState } from "@/components/EmptyState";
 import { KanbanBoard } from "@/components/KanbanBoard";
 import { TaskListPagination } from "@/components/TaskListPagination";
 import { TaskList, type TaskListItem } from "@/components/TaskList";
+import { buildTaskListItems } from "@/components/TaskCollection";
 import { TaskListToolbar } from "@/components/TaskListToolbar";
 import { TruncatedTextMarqueeProvider } from "@/components/TruncatedText";
 import { Button } from "@/components/ui/button";
@@ -31,8 +32,6 @@ import { useIssueRowDetails } from "@/hooks/useIssueRowDetails";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSharedPolling";
 import { collectLiveIssueIds } from "@/lib/liveIssueIds";
-import { formatUserLabel } from "@/lib/assignees";
-import { buildCompanyUserProfileMap } from "@/lib/company-members";
 import { coordinatorAttentionTasksQueryKey } from "@/lib/coordinator-attention";
 import { createIssueDetailLocationState } from "@/lib/issueDetailBreadcrumb";
 import { defaultIssueFilterState, issueUpdatedServerBefore, readIssueUpdatedParams, resolveFilteredTaskAgent, writeIssueUpdatedParams, type IssueFilterState } from "@/lib/issue-filters";
@@ -200,9 +199,6 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const sharedLiveRuns = useSharedPollingQuery({ companyId, resourceKey: "live-runs", queryKey: queryKeys.liveRuns(companyId!), enabled: !!companyId, refetchInterval: false, leaderOnly: true });
   const liveRuns = useQuery({ queryKey: queryKeys.liveRuns(companyId!), queryFn: () => heartbeatsApi.liveRunsForCompany(companyId!), enabled: sharedLiveRuns.enabled, refetchInterval: sharedLiveRuns.refetchInterval });
   usePublishSharedQueryData(sharedLiveRuns, liveRuns.data, liveRuns.dataUpdatedAt);
-  const users = buildCompanyUserProfileMap(directory.data?.users);
-  const agentById = new Map(agents.data?.map(agent => [agent.id, agent]));
-  const projectById = new Map(projects.data?.map(project => [project.id, project]));
   const records = (needsAttention ? attentionTasks.flatMap(task => task.data ?? []) : tasks.data?.pages.flatMap(page => page.items) ?? []) as Issue[];
   const unreadIds = new Set(view === "unread" ? records.map(issue => issue.id) : []);
   const parentIds = view === "unread" ? [...new Set(records.flatMap(issue =>
@@ -232,14 +228,13 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const recordsWithContext = [...records, ...(view === "unread" ? parentContext.data ?? [] : [])];
   const scopedRecords = needsAttention && workspaceIds.length ? records.filter(issue =>
     workspaceIds.includes(issue.executionWorkspaceId ?? "") || workspaceIds.includes(issue.projectWorkspaceId ?? "")) : recordsWithContext;
-  const items: TaskListItem[] = [...new Map(scopedRecords.map(issue => [issue.id, issue])).values()].map(issue => ({
-    issue: { ...issue, project: issue.project ?? projectById.get(issue.projectId ?? "") },
-    unread: unreadIds.has(issue.id) || issue.isUnreadForMe === true,
-    createdBy: issue.createdByAgentId ? agentById.get(issue.createdByAgentId)?.name ?? "Unknown agent" : users.get(issue.createdByUserId ?? "")?.label ?? "Unknown user",
-    assignee: issue.assigneeAgentId ? agentById.get(issue.assigneeAgentId)?.name ?? "Unknown agent" : users.get(issue.assigneeUserId ?? "")?.label ?? formatUserLabel(issue.assigneeUserId),
-    assigneeAgent: agentById.get(issue.assigneeAgentId ?? ""),
-    assigneeUserAvatarUrl: users.get(issue.assigneeUserId ?? "")?.image,
-  }));
+  const items = buildTaskListItems({
+    issues: scopedRecords,
+    agents: agents.data,
+    projects: projects.data,
+    directoryUsers: directory.data?.users,
+    unreadIds,
+  });
   const collection = useTaskListCollection({ items, companyId, userId, query, onQueryChange: setQuery, view: needsAttention ? "all" : view,
     layout, onLayoutChange: setLayout,
     searchMode: "server",

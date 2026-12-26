@@ -6,7 +6,7 @@ const recoveryContextKeys = [
   "handoffReason", "handoffRequired", "handoffAttempt", "maxHandoffAttempts",
   "sourceRunId", "resumeFromRunId", "missingDisposition",
   "providerQuotaRetryNotBefore", "transientRetryNotBefore",
-  "dispositionRepairAttempt", "dispositionRepairFingerprint", "legacyDispositionEpisode",
+  "dispositionRepairAttempt", "dispositionRepairFingerprint", "legacyDispositionEpisode", "interruptedDispositionEpisode",
   "reviewPathRecoveryAttempt", "reviewPathConsumedRef", "interactionId", "approvalId",
   "clearReason", "monitorAttemptCount", "wakeCommentIds", "wakeCommentId", "commentId",
   "externalChatContinuation", "paperclipWake", "paperclipWorkspace",

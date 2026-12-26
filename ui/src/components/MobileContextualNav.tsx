@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef } from "react";
 import type { LucideIcon } from "lucide-react";
-import { NavLink, useLocation } from "@/lib/router";
+import { Link, NavLink, useLocation } from "@/lib/router";
 import { Badge } from "@/components/ui/badge";
 import { SIDEBAR_SCROLL_RESET_STATE } from "@/lib/navigation-scroll";
 import { cn } from "@/lib/utils";
@@ -11,6 +11,7 @@ export interface MobileContextualNavItem {
   label: string;
   icon?: LucideIcon;
   end?: boolean;
+  active?: boolean;
   badge?: number;
   badgeTone?: "default" | "danger";
   badgeLabel?: string;
@@ -65,21 +66,15 @@ export function MobileContextualNav({
             ) : null}
             {group.items.map((item) => {
               const Icon = item.icon;
-              return (
-                <NavLink
-                  key={item.key}
-                  to={item.to}
-                  end={item.end}
-                  state={SIDEBAR_SCROLL_RESET_STATE}
-                  className={({ isActive }) =>
-                    cn(
-                      "inline-flex min-h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                      isActive
-                        ? "bg-accent text-foreground"
-                        : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
-                    )
-                  }
-                >
+              const getLinkClassName = (isActive: boolean) =>
+                cn(
+                  "inline-flex min-h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  isActive
+                    ? "bg-accent text-foreground"
+                    : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+                );
+              const content = (
+                <>
                   {Icon ? <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" /> : null}
                   <span>{item.label}</span>
                   {item.badge != null && item.badge > 0 ? (
@@ -91,6 +86,30 @@ export function MobileContextualNav({
                       {item.badge > 99 ? "99+" : item.badge}
                     </Badge>
                   ) : null}
+                </>
+              );
+              if (item.active !== undefined) {
+                return (
+                  <Link
+                    key={item.key}
+                    to={item.to}
+                    state={SIDEBAR_SCROLL_RESET_STATE}
+                    aria-current={item.active ? "page" : undefined}
+                    className={getLinkClassName(item.active)}
+                  >
+                    {content}
+                  </Link>
+                );
+              }
+              return (
+                <NavLink
+                  key={item.key}
+                  to={item.to}
+                  end={item.end}
+                  state={SIDEBAR_SCROLL_RESET_STATE}
+                  className={({ isActive }) => getLinkClassName(isActive)}
+                >
+                  {content}
                 </NavLink>
               );
             })}
