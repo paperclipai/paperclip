@@ -27757,10 +27757,11 @@ describe("runnerd provider runtime wiring", () => {
     },
   );
 
-  it.each(["runner-stopped", "runner-abandoned", "runner-of-other-start", "runner-alive"] as const)(
+  it.each(["runner-stopped", "runner-abandoned", "runner-abandoned-with-thread", "runner-of-other-start", "runner-alive"] as const)(
     "starts the next local turn after a killed controller left a finished warm owner only once its Runner is stopped: %s",
     async mode => {
-      const abandoned = mode === "runner-abandoned" || mode === "runner-of-other-start"
+      const withThread = mode === "runner-abandoned-with-thread";
+      const abandoned = mode === "runner-abandoned" || withThread || mode === "runner-of-other-start"
         ? spawn("sleep", ["120"], { detached: true, stdio: "ignore" }) : null;
       onTestFinished(() => { if (abandoned) { try { process.kill(-abandoned.pid!, "SIGKILL"); } catch { return; } } });
       const first = {
@@ -27786,7 +27787,18 @@ describe("runnerd provider runtime wiring", () => {
         commands: [{ type: "turn.start", status: "completed" }],
         committedEvents: [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
       }));
-      await writeFile(join(scoped, "runner/runner-state.json"), JSON.stringify(durableRunnerState(identity, "ready")));
+      await writeFile(join(scoped, "runner/runner-state.json"), JSON.stringify({
+        ...durableRunnerState(identity, "ready"), ...(withThread ? { outbox: [], pendingTerminalDelivery: null } : {}),
+      }));
+      if (withThread) await writeFile(join(scoped, "runner/codex-provider-state.json"), JSON.stringify({
+        schema: "paperclip.runner.codex-provider-state.v1", lifecycle: "session_open",
+        config: { provider: "codex", driver: "codex_app_server" }, threadId: "warm-thread",
+        activeProviderTurnId: null, ambiguousTurnStartPending: false, completedTurnAuthoritative: true, goal: null,
+      }));
+      const profile = { nativeExecutionInput: first, ...(withThread ? { sessionCheckpoint: {
+        identity: { ...first.binding, sessionId: identity.normalizedSessionId }, driverKind: "codex_app_server",
+        providerSessionId: "warm-thread", activeTurnId: null, pendingRuntimeRequests: [],
+      } } : {}) };
       const { currentNativeControllerIdentity } = await import("./native-restart-recovery.js");
       const controller = await currentNativeControllerIdentity();
       const processPid = abandoned?.pid ?? (mode === "runner-alive" ? process.pid : 2_000_000_031);
@@ -27796,7 +27808,7 @@ describe("runnerd provider runtime wiring", () => {
         run: {
           id: first.binding.runId, companyId: first.binding.companyId, agentId: first.binding.agentId,
           nativeIssueId: first.binding.issueId, runtimeMode: "native", status: "succeeded",
-          resultJson: null, runnerProfileJson: { nativeExecutionInput: first },
+          resultJson: null, runnerProfileJson: profile,
           processPid, processGroupId: processPid, processStartedAt: abandonedStart ?? controller.processStartedAt,
           processHostHash: controller.hostHash,
         },
@@ -27811,6 +27823,10 @@ describe("runnerd provider runtime wiring", () => {
       const db = leaseDb(next);
       const ordinarySelect = db.select.bind(db);
       db.select = ((fields?: Record<string, unknown>) => {
+        if (withThread && fields?.contextSnapshot === heartbeatRuns.contextSnapshot && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson) {
+          return { from: () => ({ where: () => ({ limit: async () => [{ ...committedPrior.run,
+            contextSnapshot: { paperclipEnvironment: { driver: "local" } } }] }) }) };
+        }
         if (fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson) {
           return priorNativeRunDb(first, "succeeded").select(fields as never);
         }
@@ -27824,7 +27840,13 @@ describe("runnerd provider runtime wiring", () => {
       }) as Db["select"];
       state.createBackend.mockClear();
       const launch = createRunnerdBackend({ db, execution: next, runnerInstanceId: "runner" });
-      if (mode === "runner-stopped" || mode === "runner-abandoned") {
+      if (withThread) {
+        await expect(launch).resolves.toBeDefined();
+        expect(abandoned!.signalCode).toBe("SIGTERM");
+        expect(existsSync(join(scoped, "continuity-breaks"))).toBe(false);
+        expect(JSON.parse(await readFile(join(scoped, "runner/runner-state.json"), "utf8"))).toMatchObject({ lifecycle: "suspended" });
+        expect(JSON.parse(await readFile(join(scoped, "runner/codex-provider-state.json"), "utf8"))).toMatchObject({ threadId: "warm-thread" });
+      } else if (mode === "runner-stopped" || mode === "runner-abandoned") {
         await expect(launch).resolves.toBeDefined();
         if (abandoned) expect(abandoned.signalCode).toBe("SIGTERM");
         expect(state.createBackend).toHaveBeenCalledOnce();

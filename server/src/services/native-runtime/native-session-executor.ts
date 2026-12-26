@@ -8409,12 +8409,15 @@ async function migrateRunnerdStateRoot(input: {
 }
 
 // A terminal warm run can lose its controller before session.suspend. Older
-// controllers quarantined even fully settled state in that case. Recover the
+// controllers quarantined even fully settled state in that case. A Runner that
+// outlived its killed controller is stopped first, under the same proof as its
+// retirement, so its conversation is resumed instead of replaced. Recover the
 // exact provider thread, never bootstrap a replacement from an ambiguous root.
 async function recoverQuiescentRunnerdState(input: {
   db: Db;
   execution: NativeExecutionInput;
   scoped: string;
+  runnerExecutionTarget?: AdapterExecutionTarget | null;
   installableRoutinesEnabled?: boolean;
   codeModeEnabled?: boolean;
   interactiveDecisionViewsEnabled?: boolean;
@@ -8617,11 +8620,15 @@ async function recoverQuiescentRunnerdState(input: {
         latestIdentity.issueId !== previous.binding.issueId ||
         checkpoint.activeTurnId !== null ||
         !Array.isArray(checkpoint.pendingRuntimeRequests) ||
-        checkpoint.pendingRuntimeRequests.length !== 0 ||
-        !localProcessDefinitelyGone(priorProcess?.processPid) ||
-        !localProcessDefinitelyGone(priorProcess?.processGroupId, true)
+        checkpoint.pendingRuntimeRequests.length !== 0
       )
         continue;
+      const priorProcessGone = () => localProcessDefinitelyGone(priorProcess?.processPid)
+        && localProcessDefinitelyGone(priorProcess?.processGroupId, true);
+      if (!priorProcessGone() && root === input.scoped) {
+        await inspectFinishedPerTurnRunnerdOwner({ ...input, root, identity, stopAbandonedLocalRunner: true }).catch(() => null);
+      }
+      if (!priorProcessGone()) continue;
       // Provider processes are normally inside the runner group. Check any
       // independently recorded child identities too, including detached ones.
       const processIds = [
