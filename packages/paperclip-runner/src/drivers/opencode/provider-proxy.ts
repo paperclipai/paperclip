@@ -355,12 +355,33 @@ function matchProviderProxyRequest(
   }
 }
 
-function buildUpstreamHeaders(input: {
+const OPENCODE_SESSION_HEADERS = ["x-opencode-session", "x-opencode-session-id", "x-session-id", "x-session-affinity"];
+
+function isOpenCodeGatewayUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    const hostname = url.hostname;
+    return url.protocol === "https:" && (hostname === "opencode.ai" || hostname.endsWith(".opencode.ai")) && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+function openCodeSession(headers: IncomingHttpHeaders, fallback: string): string {
+  for (const name of OPENCODE_SESSION_HEADERS) {
+    const value = headerString(headers, name);
+    if (value) return value;
+  }
+  return fallback;
+}
+
+export function buildUpstreamHeaders(input: {
   route: OpenCodeProviderRoute;
   authMode: ProxyAuthMode;
   matched: MatchedUpstreamRequest;
   incomingHeaders: IncomingHttpHeaders;
   contentLength: number;
+  openCodeSessionId: string;
 }): Record<string, string | number> {
   const headers: Record<string, string | number> = {
     ...(isOpenRouterUrl(input.route.baseUrl) ? OPENROUTER_ATTRIBUTION_HEADERS : {}),
@@ -378,11 +399,12 @@ function buildUpstreamHeaders(input: {
       if (value) headers[name] = value;
     }
   }
-  if (input.matched.forwardOpenCodeHeaders) {
-    for (const name of ["x-opencode-client", "x-opencode-project", "x-opencode-request", "x-opencode-session"]) {
+  if (input.matched.forwardOpenCodeHeaders || isOpenCodeGatewayUrl(input.route.baseUrl)) {
+    for (const name of ["x-opencode-client", "x-opencode-project", "x-opencode-request"]) {
       const value = headerString(input.incomingHeaders, name);
       if (value) headers[name] = value;
     }
+    headers["x-opencode-session"] = openCodeSession(input.incomingHeaders, input.openCodeSessionId);
   }
   return headers;
 }
@@ -398,6 +420,7 @@ export async function startOpenCodeProviderProxy(
   const normalizedBaseUrl = route.baseUrl.replace(/\/+$/, "");
   const baseOriginUrl = new URL(normalizedBaseUrl);
   const token = randomBytes(32).toString("base64url");
+  const openCodeSessionId = `ses_${randomBytes(16).toString("hex")}`;
   // Byte and request counts only, so a killed OpenCode can be compared with its model traffic.
   const traffic = createOpenCodeProviderTrafficMeter();
   // Agent-local settings keep one runtime's transport configuration out of other sessions.
@@ -509,6 +532,7 @@ export async function startOpenCodeProviderProxy(
                 matched,
                 incomingHeaders: request.headers,
                 contentLength: body.length,
+                openCodeSessionId,
               }),
               signal: AbortSignal.any([controller.signal, AbortSignal.timeout(600_000)]),
             },
