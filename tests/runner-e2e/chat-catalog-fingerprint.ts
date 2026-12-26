@@ -5,8 +5,9 @@ import { verifyRetainedChatOracleIdentity } from "./chat-private-inputs.js";
 import { installedChatFingerprintIdentity, installedChatScenarioIds } from "./chat-installed-lane.js";
 import { chatPrivateInputRequirements, chatPrivateInputNameIdentity } from "./chat-private-inputs.js";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import path from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { buildSync } from "esbuild";
 import type { MatrixExecution } from "./types.js";
@@ -33,20 +34,44 @@ function conservativeSources(directory: string): string[] {
   });
 }
 const importScans = new Map<string, { dependencies: readonly string[]; variableImport: boolean }>();
+type CapturedSource = { absolute: string; body: string };
+function scanImportsBatch(inputs: readonly CapturedSource[]) {
+  const missing = inputs.filter(({absolute,body}) => !importScans.has(`${absolute}\0${hash(body)}`));
+  if (!missing.length) return;
+  const scratch = mkdtempSync(path.join(tmpdir(), "chat-fingerprint-scans-"));
+  try {
+    const entryPoints = missing.map(({absolute,body},index) => {
+      // Match stock stdin loader selection, including JS parsing for .mts/.cts/.jsx.
+      const extension = absolute.endsWith(".tsx") ? ".tsx" : /\.ts$/.test(absolute) ? ".ts" : ".js";
+      const input = path.join(scratch, `${index}${extension}`);
+      writeFileSync(input, body);
+      return { in: input, out: String(index) };
+    });
+    const parsed = buildSync({entryPoints, outdir: path.join(scratch,"out"), tsconfigRaw: {},
+      bundle: false, metafile: true, write: false, format: "esm", platform: "node", minifyWhitespace: true,
+      legalComments: "none", logLevel: "silent"});
+    const outputs = new Map(parsed.outputFiles.map(file => [file.path,file]));
+    const scans = new Map(Object.entries(parsed.metafile!.outputs).map(([name,meta]) => {
+      const output = outputs.get(path.resolve(name));
+      if (!output || !meta.entryPoint) throw new Error("Missing fingerprint scan output or identity");
+      return [path.resolve(meta.entryPoint), {dependencies: meta.imports.map(item => item.path),
+        variableImport: /\bimport\s*\(\s*(?!["'])/.test(output.text)}] as const;
+    }));
+    const rows = missing.map(({absolute,body},index) => {
+      const scan = scans.get(entryPoints[index]!.in);
+      if (!scan) throw new Error("Missing fingerprint scan");
+      return {key: `${absolute}\0${hash(body)}`, scan};
+    });
+    // A failed batch must not publish partial cache entries.
+    for (const {key,scan} of rows) importScans.set(key,scan);
+  } finally { rmSync(scratch, {recursive:true,force:true}); }
+}
 function scanImports(absolute: string, body: string) {
   const key = `${absolute}\0${hash(body)}`;
   const cached = importScans.get(key);
   if (cached) return cached;
-  const parsed = buildSync({ stdin: { contents: body, sourcefile: absolute,
-    loader: absolute.endsWith(".tsx") ? "tsx" : /\.ts$/.test(absolute) ? "ts" : "js" },
-    bundle: false, metafile: true, write: false, format: "esm", platform: "node", minifyWhitespace: true,
-    legalComments: "none", logLevel: "silent" });
-  const scan = {
-    dependencies: Object.values(parsed.metafile!.outputs).flatMap(output => output.imports.map(item => item.path)),
-    variableImport: /\bimport\s*\(\s*(?!["'])/.test(parsed.outputFiles[0]!.text),
-  };
-  importScans.set(key, scan);
-  return scan;
+  scanImportsBatch([{absolute,body}]);
+  return importScans.get(key)!;
 }
 /** Compile and inspect actual executable imports, rather than trusting a hand-maintained sourceFiles list. */
 export function fingerprintChatDependencyClosure(input: {
@@ -58,6 +83,34 @@ export function fingerprintChatDependencyClosure(input: {
   reviewedDynamicResolutions?: Readonly<Record<string, { sourceSha256: string; resolution: string; dependencies: readonly string[] }>>;
 
 }) {
+  // Discover imports in batches, then retain the stock depth-first result order.
+  // Every scan consumes the same captured text later bound into the fingerprint.
+  const captured = new Map<string,string>();
+  const discovered = new Set<string>();
+  let pending = input.entries.map(entry => resolveSource(`./${entry}`, path.join(input.root,"entry.ts")));
+  while (pending.length) {
+    const batch: CapturedSource[] = [];
+    for (const absolute of pending) {
+      const relative = path.relative(input.root,absolute).split(path.sep).join("/");
+      if (relative.startsWith("../")) throw new Error(`Fingerprint dependency escaped repository: ${relative}`);
+      if (discovered.has(absolute)) continue;
+      discovered.add(absolute);
+      if (input.normalizedMetadata?.[relative] !== undefined) continue;
+      const body = readFileSync(absolute,"utf8");
+      captured.set(absolute,body);
+      if (/\.[cm]?[jt]sx?$/.test(absolute)) batch.push({absolute,body});
+    }
+    scanImportsBatch(batch);
+    pending = [];
+    for (const {absolute,body} of batch) {
+      const relative = path.relative(input.root,absolute).split(path.sep).join("/");
+      const {dependencies,variableImport} = scanImports(absolute,body);
+      const reviewed = input.reviewedDynamicResolutions?.[relative];
+      if (variableImport && relative !== input.selectedDispatchFile && reviewed?.sourceSha256 === hash(body))
+        pending.push(...reviewed.dependencies.map(dependency => path.resolve(input.root,dependency)));
+      pending.push(...dependencies.filter(value => value.startsWith(".")).map(dependency => resolveSource(dependency,absolute)));
+    }
+  }
   const files = new Map<string, string>();
   const unknownDynamicImports: string[] = [];
   const resolvedDynamicImports: Array<{ file: string; resolution: string }> = [];
@@ -67,7 +120,7 @@ export function fingerprintChatDependencyClosure(input: {
     if (files.has(relative)) return;
     const normalized = input.normalizedMetadata?.[relative];
     if (normalized !== undefined) { files.set(relative, JSON.stringify(normalized)); return; }
-    const body = readFileSync(absolute, "utf8");
+    const body = captured.get(absolute)!;
     files.set(relative, body);
     if (!/\.[cm]?[jt]sx?$/.test(absolute)) return;
     const { dependencies, variableImport } = scanImports(absolute, body);
