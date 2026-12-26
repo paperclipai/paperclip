@@ -14,6 +14,7 @@ import { DATABASE_WORK_CHANNEL } from "@paperclipai/db/work-signals";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { trackRunIntake } from "./run-intake-stall-watch.js";
+import { retryDeadlockVictim } from "./transient-lock-contention.js";
 import { executeUnsafeSql, getUnsafeSqlClient, preparedStatement } from "./prepared-statements.js";
 
 function serializeJsonbParam(payload: Record<string, unknown> | null | undefined): string | null {
@@ -373,9 +374,10 @@ async function appendRunEvent(
  * append path. Also appends native source events of one run and one source in the
  * given order, and returns one receipt per event. A stream that continues its
  * source's stored cursor with new events takes one statement for the whole
- * batch. Any other batch (a replay, a gap, an event that registers a wake, a
- * run without a cursor, or a run another writer changed meanwhile) appends its
- * events one by one in one transaction, with the checks of a single append.
+ * batch, chat progress included. Any other batch (a replay, a gap, an event
+ * that registers another wake, a run without a cursor, or a run another writer
+ * changed meanwhile) appends its events one by one in one transaction, with the
+ * checks of a single append, and runs again when it is a deadlock victim.
  */
 export async function appendHeartbeatRunEventBatch(
   db: Db,
@@ -412,12 +414,13 @@ async function appendRunEventBatch(
   }
   if (inputs.length === 1) return [await appendRunEvent(db, assertWritable ? { ...first, assertWritable } : first)];
   const wakes = inputs.map(runEventWakes);
-  if (!wakes.some(wake => Object.values(wake).some(Boolean)) && !is(db, PgTransaction)) {
+  const progressWake = wakes.some(wake => wake.progress);
+  if (!wakes.some(wake => wake.recovery || wake.reassessment || wake.response || wake.retention) && !is(db, PgTransaction)) {
     assertWritable?.();
-    const receipts = await appendNewNativeSourceEvents(targetDb, inputs as NativeSourceEventInput[]);
+    const receipts = await appendNewNativeSourceEvents(targetDb, inputs as NativeSourceEventInput[], progressWake);
     if (receipts) return finish(receipts);
   }
-  return targetDb.transaction(async (transaction) => {
+  const appendInTransaction = () => targetDb.transaction(async (transaction) => {
     const tx = transaction as unknown as Db;
     assertWritable?.();
     const appendOneByOne = async () => {
@@ -494,6 +497,7 @@ async function appendRunEventBatch(
       highestContiguousSourceSeq: input.nativeSource!.sourceSeq,
     })));
   });
+  return is(db, PgTransaction) ? appendInTransaction() : retryDeadlockVictim(appendInTransaction);
 
   function finish(receipts: AppendHeartbeatRunEventResult[]) {
     assertWritable?.();
