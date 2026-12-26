@@ -3234,6 +3234,393 @@
   },
   {
     "allowedModes": [
+      "standard",
+      "ask",
+      "planning",
+      "skill_test"
+    ],
+    "description": "Search vetted installable routine templates with company connection readiness and installed status. Check this catalog before drafting a bespoke routine. Requires Installable Routines.",
+    "effect": "read",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "category": {
+          "description": "Filter by template category.",
+          "enum": [
+            "chief-of-staff",
+            "engineering",
+            "quality-ops",
+            "support",
+            "community"
+          ],
+          "type": "string"
+        },
+        "connection": {
+          "description": "Filter by connection service (github, slack, sentry, discord, plain).",
+          "maxLength": 100,
+          "minLength": 1,
+          "type": "string"
+        },
+        "limit": {
+          "description": "Max templates to return (default 10, max 25).",
+          "maximum": 25,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "query": {
+          "description": "Keywords matching name, tagline, tags, or category.",
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
+        "role": {
+          "description": "Filter by recommended agent role.",
+          "maxLength": 100,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "operationId": "search_routine_templates",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Search routine templates",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard",
+      "ask",
+      "planning",
+      "skill_test"
+    ],
+    "description": "Read a routine template's instructions, setup fields, defaults, schedule, and installed copies. Requires Installable Routines.",
+    "effect": "read",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "templateRef": {
+          "description": "Template slug (hourly-pr-followup) or catalog key from search_routine_templates.",
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "templateRef"
+      ],
+      "type": "object"
+    },
+    "operationId": "get_routine_template",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Get routine template",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard",
+      "planning",
+      "skill_test"
+    ],
+    "description": "Post an inline routine template recommendation card on a task or chat for one-click install. Call get_routine_template first and skip alreadyInstalled templates unless asked. Requires Installable Routines.",
+    "effect": "write",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "assigneeAgentId": {
+          "description": "Agent UUID to run the installed routine.",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "customizedInstructions": {
+          "description": "Customized instructions overriding the template default.",
+          "maxLength": 50000,
+          "minLength": 1,
+          "type": "string"
+        },
+        "idempotencyKey": {
+          "description": "Stable retry key so retries reuse the same recommendation card.",
+          "maxLength": 255,
+          "minLength": 1,
+          "type": "string"
+        },
+        "projectId": {
+          "description": "Project UUID for the installed routine.",
+          "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "One plain sentence explaining why this routine helps right now.",
+          "maxLength": 1000,
+          "minLength": 1,
+          "type": "string"
+        },
+        "schedule": {
+          "additionalProperties": false,
+          "description": "Schedule override. Weekly requires dayOfWeek; monthly requires dayOfMonth.",
+          "properties": {
+            "dayOfMonth": {
+              "description": "Required when frequency is monthly.",
+              "maximum": 28,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "dayOfWeek": {
+              "description": "Required when frequency is weekly.",
+              "enum": [
+                "sunday",
+                "monday",
+                "tuesday",
+                "wednesday",
+                "thursday",
+                "friday",
+                "saturday"
+              ],
+              "type": "string"
+            },
+            "frequency": {
+              "enum": [
+                "hourly",
+                "daily",
+                "weekdays",
+                "weekly",
+                "monthly"
+              ],
+              "type": "string"
+            },
+            "hour": {
+              "maximum": 23,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "intervalHours": {
+              "enum": [
+                1,
+                2,
+                3,
+                4,
+                6,
+                8,
+                12,
+                24
+              ],
+              "type": "integer"
+            },
+            "minute": {
+              "maximum": 59,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "frequency"
+          ],
+          "type": "object"
+        },
+        "setupValues": {
+          "additionalProperties": {
+            "maxLength": 4000,
+            "type": "string"
+          },
+          "description": "Setup field values keyed by the template's setup field keys.",
+          "type": "object"
+        },
+        "taskId": {
+          "description": "Task UUID or identifier (e.g. PAP-42). Omit for the active task or chat.",
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
+        "templateRef": {
+          "description": "Template slug or catalog key from search_routine_templates.",
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
+        "timezone": {
+          "description": "IANA timezone (e.g. America/Los_Angeles).",
+          "maxLength": 100,
+          "minLength": 1,
+          "type": "string"
+        },
+        "title": {
+          "description": "Custom routine title overriding the template default.",
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "templateRef",
+        "reason",
+        "idempotencyKey"
+      ],
+      "type": "object"
+    },
+    "operationId": "recommend_routine_template",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Recommend routine template",
+    "version": 1
+  },
+  {
+    "allowedModes": [
+      "standard",
+      "planning",
+      "skill_test"
+    ],
+    "description": "Add a reusable routine template to the company Routines Directory so anyone in the company can install it. Attributed to the creating agent. Requires Installable Routines.",
+    "effect": "write",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "category": {
+          "description": "Optional category: chief-of-staff, engineering, quality-ops, support, or community.",
+          "type": "string"
+        },
+        "defaultSchedule": {
+          "additionalProperties": true,
+          "description": "Default schedule: { frequency: hourly|daily|weekdays|weekly|monthly, hour?, minute?, intervalHours?, dayOfWeek?, dayOfMonth? }. Weekly requires dayOfWeek; monthly requires dayOfMonth.",
+          "properties": {
+            "frequency": {
+              "enum": [
+                "hourly",
+                "daily",
+                "weekdays",
+                "weekly",
+                "monthly"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "frequency"
+          ],
+          "type": "object"
+        },
+        "icon": {
+          "description": "Optional icon: sunrise, git-pull-request, flask-conical, bug, message-square, life-buoy, file-text, or repeat.",
+          "type": "string"
+        },
+        "instructions": {
+          "description": "Markdown instructions for the routine. May include {{field_key}} placeholders matching setupFields.",
+          "maxLength": 50000,
+          "minLength": 1,
+          "type": "string"
+        },
+        "name": {
+          "description": "Display name for the routine template in the Routines Directory.",
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
+        "optionalConnections": {
+          "description": "Optional connection service keys.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20,
+          "type": "array"
+        },
+        "recommendedRole": {
+          "description": "Optional recommended agent role.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recommendedSkills": {
+          "description": "Optional recommended skill keys.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20,
+          "type": "array"
+        },
+        "requiredConnections": {
+          "description": "Optional required connection service keys (e.g. github, slack).",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20,
+          "type": "array"
+        },
+        "setupFields": {
+          "description": "Optional setup fields: [{ key, label, type?, placeholder?, hint?, required?, default?, options? }].",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "maxItems": 20,
+          "type": "array"
+        },
+        "slug": {
+          "description": "Optional URL slug (lowercase letters, numbers, hyphens). Auto-generated from name if omitted.",
+          "maxLength": 100,
+          "minLength": 1,
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+          "type": "string"
+        },
+        "tagline": {
+          "description": "One-line summary shown on the Routines Directory card.",
+          "maxLength": 500,
+          "minLength": 1,
+          "type": "string"
+        },
+        "tags": {
+          "description": "Optional search tags.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20,
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "tagline",
+        "instructions",
+        "defaultSchedule"
+      ],
+      "type": "object"
+    },
+    "operationId": "create_routine_template",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Create routine template",
+    "version": 1
+  },
+  {
+    "allowedModes": [
       "standard"
     ],
     "description": "Change a company skill's catalog details outside SKILL.md: its tagline (one line) and categories; send tagline, categories or both. Its name and description are SKILL.md frontmatter; change those with update_skill. Uses the skill page's edit policy.",

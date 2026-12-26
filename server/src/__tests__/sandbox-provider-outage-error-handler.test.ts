@@ -6,7 +6,7 @@ import { errorHandler } from "../middleware/error-handler.js";
 
 const captureExceptionMock = vi.hoisted(() => vi.fn());
 
-vi.mock("../sentry.js", () => ({ captureException: captureExceptionMock }));
+vi.mock("../error-reporter.js", () => ({ reportServerError: captureExceptionMock }));
 vi.mock("../telemetry.js", () => ({ getTelemetryClient: () => null }));
 
 const cleanup = {

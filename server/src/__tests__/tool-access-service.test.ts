@@ -116,7 +116,7 @@ import {
 } from "../services/tool-gateway.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { errorHandler } from "../middleware/index.js";
-import * as sentry from "../sentry.js";
+import * as errorReporter from "../error-reporter.js";
 import { HttpError } from "../errors.js";
 import { githubConnectionEventService } from "../services/github-connection-events.js";
 import type { VercelConnectClient } from "../services/vercel-connect.js";
@@ -970,14 +970,14 @@ describeEmbeddedPostgres("tool access service", () => {
     if (externalDatabaseUrl) {
       await applyPendingMigrations(externalDatabaseUrl);
       db = createDb(externalDatabaseUrl, { maxConnections: 4 });
-      await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: true, enableGoogleWorkspaceConnector: true });
+      await instanceSettingsService(db).updateExperimental({ enableGoogleWorkspaceConnector: true });
       return;
     }
     tempDb = await startEmbeddedPostgresTestDatabase(
       "paperclip-tool-access-service-",
     );
     db = createDb(tempDb.connectionString, { maxConnections: 4 });
-    await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: true, enableGoogleWorkspaceConnector: true });
+    await instanceSettingsService(db).updateExperimental({ enableGoogleWorkspaceConnector: true });
   }, 20_000);
 
   afterEach(async () => {
@@ -3733,7 +3733,7 @@ describeEmbeddedPostgres("tool access service", () => {
       transportConfig: { url: "https://audit-failure.example.test/mcp" },
     }).returning();
     vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 503 }));
-    const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+    const capture = vi.spyOn(errorReporter, "reportServerError").mockImplementation(() => {});
     await db.execute(sql`CREATE FUNCTION test_mcp_audit_failure() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN RAISE EXCEPTION 'synthetic MCP audit write failure'; END $$`);
     await db.execute(sql`CREATE TRIGGER test_mcp_audit_failure BEFORE INSERT ON tool_access_audit_events
@@ -15010,9 +15010,8 @@ describeEmbeddedPostgres("tool access service", () => {
     );
   });
 
-  it.each(["mem0", "zep", "supermemory", "cognee", "honcho"])("always includes %s in the gallery even after legacy disable patches", async (provider) => {
+  it.each(["mem0", "zep", "supermemory", "cognee", "honcho"])("always includes %s in the gallery", async (provider) => {
     const company = await createCompany(db);
-    await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: false });
     const response = await request(createRouteApp(db)).get(`/api/companies/${company.id}/tools/gallery`).expect(200);
     expect(response.body.apps.some((app: { slug: string }) => app.slug === provider)).toBe(true);
   });
@@ -15880,7 +15879,7 @@ describeEmbeddedPostgres("tool access service", () => {
       }),
     });
     await db.delete(toolCatalogEntries).where(eq(toolCatalogEntries.connectionId, connect.connectionId));
-    const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+    const capture = vi.spyOn(errorReporter, "reportServerError").mockImplementation(() => {});
     const app = createRouteApp(db, boardSessionActor(company.id, "owner", "board"));
     const url = `/api/tool-connections/${connect.connectionId}/${path}`;
     const response = await (path === "catalog" ? request(app).get(url) : request(app).post(url));
@@ -17443,7 +17442,7 @@ describeEmbeddedPostgres("tool access service", () => {
         } }),
         { status: 400, headers: { "content-type": "application/json" } },
       ));
-      const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+      const capture = vi.spyOn(errorReporter, "reportServerError").mockImplementation(() => {});
       const app = createRouteApp(db);
       const url = `/api/tool-connections/${connection!.id}/${path}`;
       const response = await (path === "catalog" ? request(app).get(url) : request(app).post(url));
@@ -17493,7 +17492,7 @@ describeEmbeddedPostgres("tool access service", () => {
         JSON.stringify({ error: "private provider details" }),
         { status: upstreamStatus, headers: { "www-authenticate": 'Bearer error="insufficient_scope", scope="tools:read"' } },
       ));
-      const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+      const capture = vi.spyOn(errorReporter, "reportServerError").mockImplementation(() => {});
       const app = createRouteApp(db);
       const url = `/api/tool-connections/${connection!.id}/${path}`;
       const response = await (path === "catalog" ? request(app).get(url) : request(app).post(url));
@@ -17572,7 +17571,7 @@ describeEmbeddedPostgres("tool access service", () => {
         }),
       );
       const capture = vi
-        .spyOn(sentry, "captureException")
+        .spyOn(errorReporter, "reportServerError")
         .mockImplementation(() => {});
       const app = createRouteApp(db);
       const url = `/api/tool-connections/${connection!.id}/${path}`;
@@ -17636,7 +17635,7 @@ describeEmbeddedPostgres("tool access service", () => {
       }
       return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: "2025-06-18" } }));
     });
-    const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+    const capture = vi.spyOn(errorReporter, "reportServerError").mockImplementation(() => {});
     const response = await request(createRouteApp(db)).post(`/api/tool-connections/${connection!.id}/catalog/refresh`);
     expect(response.status).toBe(502);
     expect(response.body.error).toBeTruthy();
@@ -17673,7 +17672,7 @@ describeEmbeddedPostgres("tool access service", () => {
         transportConfig: { url: "https://transport-status.example.test/mcp" },
       }).returning();
       vi.spyOn(globalThis, "fetch").mockImplementation(async () => reply());
-      const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+      const capture = vi.spyOn(errorReporter, "reportServerError").mockImplementation(() => {});
       const response = await request(createRouteApp(db)).post(`/api/tool-connections/${connection!.id}/catalog/refresh`);
 
       expect(response.status).toBe(502);

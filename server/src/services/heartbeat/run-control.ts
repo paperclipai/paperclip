@@ -82,7 +82,7 @@ import { isTransientLockContention, postgresErrorCode } from "../transient-lock-
 import { pendingBudgetRunCancellationPredicate, pendingBudgetRunIdsForScopeQuery } from "./budget-cancellation.js";
 import { notifyBudgetStopsSettled } from "../budget-resume-continuation.js";
 import { withBudgetSpan } from "../budget-tracing.js";
-import { captureException } from "../../sentry.js";
+import { reportServerError } from "../../error-reporter.js";
 import { randomUUID } from "node:crypto";
 import {
   and,
@@ -2306,7 +2306,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               // The owned adapter is still settling (for example copying the
               // workspace back) and keeps its Stop proof requirements. Answer
               // this request honestly; report only a Stop that never settles.
-              reportAdapterStopIfUnsettled(control.settled, captureException, stopDiagnostics, control, {
+              reportAdapterStopIfUnsettled(control.settled, reportServerError, stopDiagnostics, control, {
                 stopRequestedAt,
               });
               throw conflict(error.message, { code: "adapter_stop_pending", runId: run.id });

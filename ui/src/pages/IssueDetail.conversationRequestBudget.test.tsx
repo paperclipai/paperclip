@@ -318,7 +318,6 @@ describe("IssueDetail conversationMode secondary query gating and post-paint def
         return json({
           session: { id: "s1", userId: "user-1" },
           user: { id: "user-1", email: "user@example.test", name: "User", image: null },
-          sentryDsn: null,
         });
       }
       if (pathname === "/api/cli-auth/me") {
@@ -406,7 +405,6 @@ describe("IssueDetail conversationMode secondary query gating and post-paint def
     client.setQueryData(queryKeys.auth.session, {
       session: { id: "s1", userId: "user-1" },
       user: { id: "user-1", email: "user@example.test", name: "User", image: null },
-      sentryDsn: null,
     });
     client.setQueryData(queryKeys.access.currentBoardAccess, {
       source: "session",
@@ -547,7 +545,6 @@ describe("IssueDetail conversationMode secondary query gating and post-paint def
     client.setQueryData(queryKeys.auth.session, {
       session: { id: "s1", userId: "user-1" },
       user: { id: "user-1", email: "user@example.test", name: "User", image: null },
-      sentryDsn: null,
     });
     seedBootstrap(chatIssue.id, chatIssue, {
       liveRuns: liveState.liveRuns as never,
@@ -603,7 +600,6 @@ describe("IssueDetail conversationMode secondary query gating and post-paint def
     client.setQueryData(queryKeys.auth.session, {
       session: { id: "s1", userId: "user-1" },
       user: { id: "user-1", email: "user@example.test", name: "User", image: null },
-      sentryDsn: null,
     });
     client.setQueryData(queryKeys.access.currentBoardAccess, {
       source: "session",

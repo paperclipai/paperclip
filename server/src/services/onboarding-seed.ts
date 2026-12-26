@@ -12,7 +12,7 @@ import { withDedicatedDbConnection } from "@paperclipai/db";
 import { PAPERCLIP_CORE_SKILL_KEYS } from "./company-skills.js";
 import { goalService } from "./goals.js";
 import { readBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
-import { getTelemetryClient, trackCloudPostHogEvent, trackCloudTrialExposure } from "../telemetry.js";
+import { emitServerTelemetryPluginEvent, getTelemetryClient, trackCloudTrialExposure } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
 import { logger } from "../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
@@ -174,12 +174,14 @@ export function onboardingSeedService(db: Db) {
               .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.connectionPurpose, "ai")))
               .limit(1)
           : [];
-        const useCloudTrial =
-          effectiveOnboarding.trialInferenceEnabled && existingAiConnections.length === 0;
-        const adapterType = useCloudTrial ? "paperclip_runner" : seededAgentAdapterType();
         const trialModel = resolveCloudTrialModel(
           effectiveOnboarding.trialModel ?? process.env.PAPERCLIP_CLOUD_TRIAL_MODEL,
         );
+        const useCloudTrial =
+          effectiveOnboarding.trialInferenceEnabled &&
+          existingAiConnections.length === 0 &&
+          trialModel !== null;
+        const adapterType = useCloudTrial ? "paperclip_runner" : seededAgentAdapterType();
         const adapterConfig = useCloudTrial
           ? {
               ...seededAgentAdapterConfig("paperclip_runner"),
@@ -212,7 +214,7 @@ export function onboardingSeedService(db: Db) {
           logger.warn({ err, companyId, agentId: created.id }, "failed to emit agent.created telemetry");
         }
         if (useCloudTrial) {
-          trackCloudPostHogEvent(
+          void emitServerTelemetryPluginEvent(
             "cloud_trial.started",
             { source: "onboarding_seed", model: trialModel },
             { userId: actorUserId, companyId },

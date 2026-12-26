@@ -22,8 +22,11 @@ import {
 import { parseQuestionInteractionAnswers, pendingReviewQuestionPayload } from "./question-interaction-answers.js";
 import { bindQualityReview, requiredQualityReview } from "./required-quality-review.js";
 import { resolveChatTaskAssignment } from "./chat-task-assignment.js";
-import { buildLowTrustSourceTrust, isLowTrustQuarantined } from "./source-trust.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
+import {
+  findStandardTrustAgentMembersForPrivateProject,
+  findStandardTrustAgentReadersForIssue,
+} from "./low-trust-privacy.js";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { isUniqueViolation } from "../db-errors.js";
 import { inUuidArray } from "../database-id-filter.js";
@@ -100,6 +103,9 @@ import type {
   SuggestRoutineInteraction,
   SuggestRoutinePayload,
   SuggestRoutineResult,
+  RecommendRoutineTemplateInteraction,
+  RecommendRoutineTemplatePayload,
+  RecommendRoutineTemplateResult,
   ProposeResponsibilityBarInteraction,
   ProposeResponsibilityBarPayload,
   ProposeResponsibilityBarResult,
@@ -142,6 +148,8 @@ import {
   submitIssueThreadInteractionDecisionSchema,
   suggestRoutinePayloadSchema,
   suggestRoutineResultSchema,
+  recommendRoutineTemplatePayloadSchema,
+  recommendRoutineTemplateResultSchema,
   proposeResponsibilityBarPayloadSchema,
   proposeResponsibilityBarResultSchema,
   proposeAutomationPayloadSchema,
@@ -493,6 +501,7 @@ export const DEFAULT_RESOLVER_POLICY_BY_KIND: Record<
   request_decision_view: "anyone",
   connection_intent: "human_only",
   suggest_routine: "human_only",
+  recommend_routine_template: "human_only",
   propose_responsibility_bar: "human_only",
   propose_automation: "human_only",
   propose_dashboard_changes: "human_only",
@@ -954,6 +963,17 @@ export function hydrateInteraction(
           row,
         ),
       } satisfies SuggestRoutineInteraction;
+    case "recommend_routine_template":
+      return {
+        ...base,
+        kind: "recommend_routine_template",
+        payload: recommendRoutineTemplatePayloadSchema.parse(row.payload),
+        result: parseStoredInteractionResult(
+          recommendRoutineTemplateResultSchema,
+          row.result,
+          row,
+        ),
+      } satisfies RecommendRoutineTemplateInteraction;
     case "propose_responsibility_bar":
       return {
         ...base,
@@ -1107,9 +1127,19 @@ function isDashboardChangesOpenOnIssue(row: Pick<IssueThreadInteractionRow, "kin
   return row.kind === "propose_dashboard_changes" && issueStatus !== "cancelled";
 }
 
+/**
+ * A routine template recommendation is an optional inline card: it never holds
+ * the conversation open and stays actionable after the task is done. Only
+ * cancelling the task withdraws it.
+ */
+function isRoutineTemplateOfferOpenOnIssue(row: Pick<IssueThreadInteractionRow, "kind">, issueStatus: string) {
+  return row.kind === "recommend_routine_template" && issueStatus !== "cancelled";
+}
+
 /** Cards that stay pending on a finished task instead of reading as expired. */
 function staysOpenOnTerminalIssue(row: Pick<IssueThreadInteractionRow, "kind">, issueStatus: string) {
-  return isRoutineSuggestionOpenOnIssue(row, issueStatus) || isBarProposalOpenOnIssue(row, issueStatus)
+  return isRoutineSuggestionOpenOnIssue(row, issueStatus) || isRoutineTemplateOfferOpenOnIssue(row, issueStatus)
+    || isBarProposalOpenOnIssue(row, issueStatus)
     || isAutomationProposalOpenOnIssue(row, issueStatus) || isDashboardChangesOpenOnIssue(row, issueStatus);
 }
 
@@ -1910,6 +1940,7 @@ async function emitInteractionResolvedTelemetry(
     withTelemetryCompany(interaction.companyId, () => trackInteractionResolved(telemetryClient, {
       interactionKind:
         interaction.kind === "connection_intent" || interaction.kind === "suggest_routine"
+          || interaction.kind === "recommend_routine_template"
           || interaction.kind === "propose_responsibility_bar" || interaction.kind === "propose_automation"
           || interaction.kind === "propose_dashboard_changes" ? "other" : interaction.kind,
       status: interaction.status,
@@ -1935,6 +1966,7 @@ async function emitInteractionResolvedTelemetry(
 
 function telemetryInteractionKind(kind: IssueThreadInteractionKind) {
   return kind === "connection_intent" || kind === "suggest_routine"
+    || kind === "recommend_routine_template"
     || kind === "propose_responsibility_bar" || kind === "propose_automation"
     || kind === "propose_dashboard_changes"
     ? "other"
@@ -3707,6 +3739,85 @@ export function issueThreadInteractionService(
     return rejected;
   }
 
+  async function expirePendingInteractionRows(
+    issue: { id: string; companyId: string },
+    rows: IssueThreadInteractionRow[],
+    actor: InteractionActor,
+    close: { outcome: "issue_closed" | "withdrawn"; reason: string | null; secretProposalReason: string },
+  ): Promise<IssueThreadInteraction[]> {
+    if (rows.length === 0) return [];
+
+    const now = new Date();
+    const expired: IssueThreadInteraction[] = [];
+    for (const row of rows) {
+      // Same ordering as withdrawal: revoke the linked tool action before
+      // resolving the card, inside one transaction. A concurrent gateway
+      // claim (approved -> executing) blocks on the revocation's row lock
+      // and then aborts; if the card was concurrently resolved instead, the
+      // no-row update below rolls the revocation back. A claim that already
+      // committed is in flight and cannot be recalled — the card still
+      // expires and the execution result lands on it via the gateway's
+      // lifecycle reflection.
+      const updated = await db
+        .transaction(async (tx) => {
+          await notifyChatConfirmationResolution(tx, row);
+          if (["ask_user_questions", "request_confirmation"].includes(row.kind)) await notifyChatRunMilestones(tx, row);
+          else await notifyIssueReviewState(tx, row);
+          if (row.kind === "connection_intent") {
+            await tx
+              .delete(toolOauthStates)
+              .where(eq(toolOauthStates.interactionId, row.id));
+          }
+          await resolveLinkedToolActionRequests(tx, row, {
+            status: "expired",
+            fromStatuses: ["pending", "approved"],
+            actor,
+            now,
+          });
+          await resolveLinkedSecretProposal(tx as unknown as Db, row, {
+            status: "expired",
+            actor,
+            reason: close.secretProposalReason,
+            now,
+          });
+          const [resolved] = await tx
+            .update(issueThreadInteractions)
+            .set({
+              status: "expired",
+              result: buildAdministrativeOutcomeResult(row, close.outcome, close.reason),
+              resolvedByAgentId: actor.agentId ?? null,
+              resolvedByUserId: actor.userId ?? null,
+              resolvedAt: now,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(issueThreadInteractions.id, row.id),
+                eq(issueThreadInteractions.status, "pending"),
+              ),
+            )
+            .returning();
+          if (!resolved) throw new InteractionResolvedConcurrentlyError();
+          await enqueueTerminalIssueInteractionChatPublications(
+            tx as unknown as Db,
+            hydrateInteraction(resolved),
+          );
+          return resolved;
+        })
+        .catch((err: unknown) => {
+          if (err instanceof InteractionResolvedConcurrentlyError)
+            return null;
+          throw err;
+        });
+      if (updated) expired.push(hydrateInteraction(updated));
+    }
+    if (expired.length > 0) {
+      await touchIssue(db, issue.id, issue.companyId);
+      await emitResolvedInteractionsTelemetry(db, expired);
+    }
+    return expired;
+  }
+
   return {
     getForIssue,
     createConnectionIntent: async (
@@ -4898,6 +5009,353 @@ export function issueThreadInteractionService(
           sql`${issueThreadInteractions.result} ->> 'routineId' is null`,
         ));
       await touchIssue(db, issue.id, issue.companyId);
+    },
+
+    /**
+     * Create or idempotently reuse a pending inline routine template offer on
+     * an issue. Reuses an existing interaction with the same idempotencyKey or
+     * an existing pending offer for the same templateKey on the issue.
+     */
+    createRoutineTemplateOfferInteraction: async (
+      issue: { id: string; companyId: string },
+      input: {
+        payload: RecommendRoutineTemplatePayload;
+        title: string;
+        summary: string | null;
+        createdByAgentId: string | null;
+        createdByUserId: string | null;
+        sourceRunId: string | null;
+        idempotencyKey?: string | null;
+      },
+    ): Promise<{ interaction: RecommendRoutineTemplateInteraction; created: boolean }> => {
+      const payload = recommendRoutineTemplatePayloadSchema.parse(input.payload);
+      const idempotencyKey = input.idempotencyKey?.trim() || null;
+      const result = await db.transaction(async (tx) => {
+        const [issueRow] = await tx
+          .select({ status: issues.status })
+          .from(issues)
+          .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)))
+          .for("update");
+        if (!issueRow) throw notFound("Issue not found");
+        if (issueRow.status === "cancelled") {
+          throw conflict("A routine template cannot be recommended on a cancelled task", {
+            code: "routine_template_offer_issue_cancelled",
+          });
+        }
+
+        if (idempotencyKey) {
+          const [existingByKey] = await tx
+            .select()
+            .from(issueThreadInteractions)
+            .where(and(
+              eq(issueThreadInteractions.companyId, issue.companyId),
+              eq(issueThreadInteractions.issueId, issue.id),
+              eq(issueThreadInteractions.idempotencyKey, idempotencyKey),
+            ))
+            .limit(1);
+          if (existingByKey) {
+            if (existingByKey.kind !== "recommend_routine_template") {
+              throw conflict("Idempotency key is already used by another interaction", {
+                code: "interaction_idempotency_conflict",
+              });
+            }
+            return { row: existingByKey, created: false };
+          }
+        }
+
+        const [existingPending] = await tx
+          .select()
+          .from(issueThreadInteractions)
+          .where(and(
+            eq(issueThreadInteractions.companyId, issue.companyId),
+            eq(issueThreadInteractions.issueId, issue.id),
+            eq(issueThreadInteractions.kind, "recommend_routine_template"),
+            eq(issueThreadInteractions.status, "pending"),
+            sql`${issueThreadInteractions.payload} ->> 'templateKey' = ${payload.templateKey}`,
+          ))
+          .orderBy(desc(issueThreadInteractions.createdAt))
+          .limit(1);
+        if (existingPending) {
+          return { row: existingPending, created: false };
+        }
+
+        let sourceRunId: string | null = null;
+        if (input.sourceRunId && input.createdByAgentId) {
+          const [run] = await tx
+            .select({ id: heartbeatRuns.id })
+            .from(heartbeatRuns)
+            .where(and(
+              eq(heartbeatRuns.id, input.sourceRunId),
+              eq(heartbeatRuns.companyId, issue.companyId),
+              eq(heartbeatRuns.agentId, input.createdByAgentId),
+            ));
+          sourceRunId = run?.id ?? null;
+        }
+
+        const [row] = await tx
+          .insert(issueThreadInteractions)
+          .values({
+            companyId: issue.companyId,
+            issueId: issue.id,
+            kind: "recommend_routine_template",
+            status: "pending",
+            continuationPolicy: "none",
+            requestedResolverPolicy: "human_only",
+            effectiveResolverPolicy: "human_only",
+            resolverPolicyProvenance: "explicit",
+            effectiveResolverPolicySource: "requested",
+            idempotencyKey,
+            sourceRunId,
+            title: input.title,
+            summary: input.summary,
+            createdByAgentId: input.createdByAgentId,
+            createdByUserId: input.createdByUserId,
+            payload,
+          })
+          .returning();
+        await touchIssue(tx, issue.id, issue.companyId);
+        return { row: row!, created: true };
+      });
+
+      if (result.created) {
+        await emitInteractionCreatedTelemetry(db, {
+          issue,
+          interactionKind: "recommend_routine_template",
+          usedDeprecatedResolverPolicyAlias: false,
+        });
+      }
+      return {
+        interaction: hydrateInteraction(result.row) as RecommendRoutineTemplateInteraction,
+        created: result.created,
+      };
+    },
+
+    /**
+     * Atomically accept a pending routine template offer: locks the interaction
+     * row, installs the routine inside the same database transaction, and
+     * records `result.routineId` before committing so concurrent or retried
+     * accepts can never install a duplicate routine. Returns idempotently when
+     * the offer has already been accepted.
+     */
+    acceptRoutineTemplateOfferInteraction: async <TInstalled>(
+      issue: { id: string; companyId: string },
+      interactionId: string,
+      actor: InteractionActor,
+      install: (
+        payload: RecommendRoutineTemplatePayload,
+        context: { tx: Db; strandedRoutineId: string | null },
+      ) => Promise<{
+        installed: TInstalled;
+        result: Omit<RecommendRoutineTemplateResult, "version" | "decision">;
+      }>,
+    ): Promise<{
+      interaction: RecommendRoutineTemplateInteraction;
+      alreadyAccepted: boolean;
+      installed: TInstalled | null;
+    }> => {
+      const txResult = await db.transaction(async (tx) => {
+        const [issueRow] = await tx
+          .select({ status: issues.status })
+          .from(issues)
+          .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)))
+          .for("update");
+        if (!issueRow) throw notFound("Issue not found");
+        const [current] = await tx
+          .select()
+          .from(issueThreadInteractions)
+          .where(and(
+            eq(issueThreadInteractions.id, interactionId),
+            eq(issueThreadInteractions.companyId, issue.companyId),
+            eq(issueThreadInteractions.issueId, issue.id),
+          ))
+          .for("update");
+        if (!current || current.kind !== "recommend_routine_template") throw interactionNotFoundError();
+        assertInteractionResolutionAllowed(current, actor);
+
+        if (current.status === "accepted") {
+          const parsedExisting = recommendRoutineTemplateResultSchema.safeParse(current.result);
+          if (parsedExisting.success && parsedExisting.data.routineId) {
+            return { alreadyAccepted: true as const, row: current, installed: null as TInstalled | null };
+          }
+        }
+
+        const acceptedAt = now();
+        const stranded = strandedAcceptClaim(current, "accepted", acceptedAt);
+        if (current.status !== "pending" && !stranded) throw interactionTerminalError(current);
+        if (!isRoutineTemplateOfferOpenOnIssue(current, issueRow.status)) throw interactionIssueClosedError();
+
+        const payload = recommendRoutineTemplatePayloadSchema.parse(current.payload);
+        const strandedRoutineId = stranded ? pendingRoutineIdOf(current.result) : null;
+        const outcome = await install(payload, {
+          tx: tx as unknown as Db,
+          strandedRoutineId,
+        });
+
+        const finalResult = recommendRoutineTemplateResultSchema.parse({
+          version: 1,
+          outcome: "accepted",
+          decision: "accepted",
+          ...outcome.result,
+        });
+        const [finalRow] = await tx
+          .update(issueThreadInteractions)
+          .set({
+            status: "accepted",
+            result: finalResult,
+            resolvedByUserId: actor.userId ?? null,
+            resolvedByAgentId: null,
+            resolvedAt: current.resolvedAt ?? acceptedAt,
+            updatedAt: acceptedAt,
+          })
+          .where(and(
+            eq(issueThreadInteractions.id, interactionId),
+            eq(issueThreadInteractions.companyId, issue.companyId),
+            eq(issueThreadInteractions.issueId, issue.id),
+            eq(issueThreadInteractions.kind, "recommend_routine_template"),
+            stranded
+              ? and(eq(issueThreadInteractions.status, "accepted"), eq(issueThreadInteractions.updatedAt, current.updatedAt))
+              : eq(issueThreadInteractions.status, "pending"),
+          ))
+          .returning();
+        if (!finalRow) throw acceptClaimLostError();
+        await touchIssue(tx, issue.id, issue.companyId);
+        return { alreadyAccepted: false as const, row: finalRow, installed: outcome.installed };
+      });
+
+      const interaction = hydrateInteraction(txResult.row) as RecommendRoutineTemplateInteraction;
+      if (txResult.alreadyAccepted) {
+        return {
+          interaction,
+          alreadyAccepted: true,
+          installed: null,
+        };
+      }
+
+      try {
+        await emitInteractionResolvedTelemetry(db, interaction);
+      } catch (error) {
+        logger.warn({ err: error, interactionId }, "Saved an accepted routine template offer but could not emit telemetry");
+      }
+      return {
+        interaction,
+        alreadyAccepted: false,
+        installed: txResult.installed,
+      };
+    },
+
+    /** Decline a pending routine template offer. */
+    declineRoutineTemplateOfferInteraction: async (
+      issue: { id: string; companyId: string },
+      interactionId: string,
+      input: { reason?: string },
+      actor: InteractionActor,
+    ): Promise<RecommendRoutineTemplateInteraction> => {
+      const updated = await db.transaction(async (tx) => {
+        const [issueRow] = await tx
+          .select({ status: issues.status })
+          .from(issues)
+          .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)))
+          .for("update");
+        if (!issueRow) throw notFound("Issue not found");
+        const [current] = await tx
+          .select()
+          .from(issueThreadInteractions)
+          .where(and(
+            eq(issueThreadInteractions.id, interactionId),
+            eq(issueThreadInteractions.companyId, issue.companyId),
+            eq(issueThreadInteractions.issueId, issue.id),
+          ))
+          .for("update");
+        if (!current || current.kind !== "recommend_routine_template") throw interactionNotFoundError();
+        if (current.status !== "pending") throw interactionTerminalError(current);
+        if (!isRoutineTemplateOfferOpenOnIssue(current, issueRow.status)) throw interactionIssueClosedError();
+        assertInteractionResolutionAllowed(current, actor);
+
+        const resolvedAt = now();
+        const result = recommendRoutineTemplateResultSchema.parse({
+          version: 1,
+          outcome: "declined",
+          decision: "declined",
+          ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+        });
+        const [row] = await tx
+          .update(issueThreadInteractions)
+          .set({
+            status: "rejected",
+            result,
+            resolvedByUserId: actor.userId ?? null,
+            resolvedByAgentId: null,
+            resolvedAt,
+            updatedAt: resolvedAt,
+          })
+          .where(and(
+            eq(issueThreadInteractions.id, interactionId),
+            eq(issueThreadInteractions.status, "pending"),
+          ))
+          .returning();
+        if (!row) throw interactionAlreadyResolvedError();
+        await touchIssue(tx, issue.id, issue.companyId);
+        return row;
+      });
+      const interaction = hydrateInteraction(updated) as RecommendRoutineTemplateInteraction;
+      await emitInteractionResolvedTelemetry(db, interaction);
+      return interaction;
+    },
+
+    /** Reopen a declined routine template offer back to pending for inline Undo. */
+    undoDeclineRoutineTemplateOfferInteraction: async (
+      issue: { id: string; companyId: string },
+      interactionId: string,
+      actor: InteractionActor,
+    ): Promise<RecommendRoutineTemplateInteraction> => {
+      const updated = await db.transaction(async (tx) => {
+        const [issueRow] = await tx
+          .select({ status: issues.status })
+          .from(issues)
+          .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)))
+          .for("update");
+        if (!issueRow) throw notFound("Issue not found");
+        const [current] = await tx
+          .select()
+          .from(issueThreadInteractions)
+          .where(and(
+            eq(issueThreadInteractions.id, interactionId),
+            eq(issueThreadInteractions.companyId, issue.companyId),
+            eq(issueThreadInteractions.issueId, issue.id),
+          ))
+          .for("update");
+        if (!current || current.kind !== "recommend_routine_template") throw interactionNotFoundError();
+        if (!isRoutineTemplateOfferOpenOnIssue(current, issueRow.status)) throw interactionIssueClosedError();
+        assertInteractionResolutionAllowed(current, actor);
+        if (current.status === "pending") return current;
+        if (current.status !== "rejected") {
+          throw conflict("Only a declined routine template offer can be reopened", {
+            code: "interaction_cannot_undo_decline",
+          });
+        }
+
+        const reopenedAt = now();
+        const [row] = await tx
+          .update(issueThreadInteractions)
+          .set({
+            status: "pending",
+            result: null,
+            resolvedByUserId: null,
+            resolvedByAgentId: null,
+            resolvedByRunId: null,
+            resolvedAt: null,
+            updatedAt: reopenedAt,
+          })
+          .where(and(
+            eq(issueThreadInteractions.id, interactionId),
+            eq(issueThreadInteractions.status, "rejected"),
+          ))
+          .returning();
+        if (!row) throw interactionAlreadyResolvedError();
+        await touchIssue(tx, issue.id, issue.companyId);
+        return row;
+      });
+      return hydrateInteraction(updated) as RecommendRoutineTemplateInteraction;
     },
 
     mergedPullRequestConfirmationPage,
@@ -6283,7 +6741,7 @@ export function issueThreadInteractionService(
         ? sourceIssueRow
         : null;
       const proposerAgentId = interaction.createdByAgentId ?? null;
-      let shouldQuarantineSuggestedTasks = isLowTrustQuarantined(sourceIssueRow?.sourceTrust);
+      let shouldQuarantineSuggestedTasks = false;
       if (!shouldQuarantineSuggestedTasks && proposerAgentId) {
         const [proposerAgent, proposerRun] = await Promise.all([
           db
@@ -6404,31 +6862,111 @@ export function issueThreadInteractionService(
                 .filter((id): id is string => Boolean(id)),
             ),
           ];
-          if (distinctAssigneeIds.length > 0) {
-            const assigneeRows = await tx
-              .select({
-                id: agents.id,
-                companyId: agents.companyId,
-                permissions: agents.permissions,
-              })
-              .from(agents)
-              .where(
-                and(
-                  eq(agents.companyId, issue.companyId),
-                  inArray(agents.id, distinctAssigneeIds),
-                ),
+          const uniqueParentIds = [
+            ...new Set(
+              orderedTasks
+                .filter((task) => !task.parentClientKey)
+                .map((task) => {
+                  const proposed =
+                    task.parentId ??
+                    interaction.payload.defaultParentId ??
+                    (sourceConversation ? null : issue.id);
+                  return proposed === sourceConversation?.id ? null : proposed;
+                })
+                .filter((id): id is string => Boolean(id)),
+            ),
+          ];
+          const uniqueProjectIds = [
+            ...new Set(
+              orderedTasks
+                .map((task) => task.projectId ?? issue.projectId)
+                .filter((id): id is string => Boolean(id)),
+            ),
+          ];
+          const [assigneeRows, parentRows, projectReaderLists] = await Promise.all([
+            distinctAssigneeIds.length > 0
+              ? tx
+                  .select({
+                    id: agents.id,
+                    companyId: agents.companyId,
+                    permissions: agents.permissions,
+                  })
+                  .from(agents)
+                  .where(
+                    and(
+                      eq(agents.companyId, issue.companyId),
+                      inArray(agents.id, distinctAssigneeIds),
+                    ),
+                  )
+              : Promise.resolve([]),
+            uniqueParentIds.length > 0
+              ? tx
+                  .select({
+                    id: issues.id,
+                    companyId: issues.companyId,
+                    visibility: issues.visibility,
+                    privacyRootIssueId: issues.privacyRootIssueId,
+                    privacyParentIssueId: issues.privacyParentIssueId,
+                    assigneeAgentId: issues.assigneeAgentId,
+                    projectId: issues.projectId,
+                    channelId: issues.channelId,
+                  })
+                  .from(issues)
+                  .where(and(eq(issues.companyId, issue.companyId), inArray(issues.id, uniqueParentIds)))
+              : Promise.resolve([]),
+            Promise.all(
+              uniqueProjectIds.map((projectId) =>
+                findStandardTrustAgentMembersForPrivateProject(tx, issue.companyId, projectId),
+              ),
+            ),
+          ]);
+          for (const assigneeAgent of assigneeRows) {
+            const assigneeTrust = resolveCoreTrustPreset({
+              companyId: issue.companyId,
+              agent: assigneeAgent,
+            });
+            if (assigneeTrust.kind === "low_trust_review") {
+              lowTrustAssigneeIds.add(assigneeAgent.id);
+            }
+          }
+          const proposerExcludeAgentId =
+            proposerAgentId && !lowTrustAssigneeIds.has(proposerAgentId)
+              ? await (async () => {
+                  const [row] = await tx
+                    .select({ companyId: agents.companyId, permissions: agents.permissions })
+                    .from(agents)
+                    .where(and(eq(agents.id, proposerAgentId), eq(agents.companyId, issue.companyId)))
+                    .limit(1);
+                  const trust = row ? resolveCoreTrustPreset({ companyId: issue.companyId, agent: row }) : null;
+                  return trust?.kind === "low_trust_review" ? null : proposerAgentId;
+                })()
+              : null;
+          if (
+            projectReaderLists.some((readers) =>
+              readers.some((agentId) => agentId !== proposerExcludeAgentId),
+            )
+          ) {
+            throw forbidden(
+              "Low-trust suggested tasks cannot be created in a private project readable by standard-trust agents",
+              { code: "low_trust_mixed_trust_write_blocked" },
+            );
+          }
+          const privateParents = parentRows.filter(
+            (parentRow) => parentRow.visibility === "private" || parentRow.privacyRootIssueId !== null,
+          );
+          if (privateParents.length > 0) {
+            const parentReaderLists = await Promise.all(
+              privateParents.map((parentRow) =>
+                findStandardTrustAgentReadersForIssue(tx, issue.companyId, parentRow, {
+                  excludeAgentId: proposerExcludeAgentId,
+                }),
+              ),
+            );
+            if (parentReaderLists.some((readers) => readers.length > 0)) {
+              throw forbidden(
+                "Low-trust suggested tasks cannot be created under a private parent readable by standard-trust agents",
+                { code: "low_trust_mixed_trust_write_blocked" },
               );
-            for (const assigneeAgent of assigneeRows) {
-              const assigneeTrust = resolveCoreTrustPreset({
-                companyId: issue.companyId,
-                agent: assigneeAgent,
-              });
-              if (
-                assigneeTrust.kind === "low_trust_review" ||
-                assigneeTrust.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET
-              ) {
-                lowTrustAssigneeIds.add(assigneeAgent.id);
-              }
             }
           }
         }
@@ -6446,27 +6984,29 @@ export function issueThreadInteractionService(
             );
           }
 
-          const suggestedIssueId = shouldQuarantineSuggestedTasks ? randomUUID() : null;
+          const rawAssignment = resolveChatTaskAssignment(task, sourceConversation?.conversationAgentId);
+          const effectiveAssignment = shouldQuarantineSuggestedTasks
+            ? {
+                ...rawAssignment,
+                assigneeAgentId:
+                  rawAssignment.assigneeAgentId && lowTrustAssigneeIds.has(rawAssignment.assigneeAgentId)
+                    ? rawAssignment.assigneeAgentId
+                    : null,
+              }
+            : rawAssignment;
+          const effectiveProjectId = task.projectId ?? issue.projectId;
+
           const createInput = {
-            ...(suggestedIssueId
-              ? {
-                  id: suggestedIssueId,
-                  sourceTrust: buildLowTrustSourceTrust({
-                    issueId: suggestedIssueId,
-                    runId: interaction.sourceRunId ?? null,
-                    agentId: proposerAgentId ?? sourceIssueRow?.sourceTrust?.sourceAgentId ?? null,
-                  }),
-                }
-              : {}),
             title: task.title,
             description: task.description ?? null,
             initialPlan: task.initialPlan ?? null,
             ...(task.requiredQualityReview ? { executionPolicy: { mode: "normal" as const, commentRequired: true, stages: [], requiredQualityReview: task.requiredQualityReview } } : {}),
+            ...(shouldQuarantineSuggestedTasks ? { visibility: "private" as const } : {}),
             status: "todo",
             workMode: task.workMode ?? "standard",
             priority: task.priority ?? "medium",
-            ...resolveChatTaskAssignment(task, sourceConversation?.conversationAgentId),
-            projectId: task.projectId ?? issue.projectId,
+            ...effectiveAssignment,
+            projectId: effectiveProjectId,
             goalId: task.goalId ?? issue.goalId,
             billingCode: task.billingCode ?? null,
             createdByAgentId: actor.agentId ?? null,
@@ -6508,17 +7048,11 @@ export function issueThreadInteractionService(
             parentIssueId,
             parentIdentifier,
           });
-          const holdWakeUntilPromotion =
-            shouldQuarantineSuggestedTasks &&
-            Boolean(createdIssue.assigneeAgentId) &&
-            !lowTrustAssigneeIds.has(createdIssue.assigneeAgentId!);
-          if (!holdWakeUntilPromotion) {
-            createdWakeTargets.push({
-              id: createdIssue.id,
-              assigneeAgentId: createdIssue.assigneeAgentId ?? null,
-              status: createdIssue.status,
-            });
-          }
+          createdWakeTargets.push({
+            id: createdIssue.id,
+            assigneeAgentId: createdIssue.assigneeAgentId ?? null,
+            status: createdIssue.status,
+          });
         }
 
         const [updated] = await tx
@@ -7459,6 +7993,8 @@ export function issueThreadInteractionService(
             // A routine offer is made after the task is done and stays open;
             // cancelling the task still withdraws it.
             issue.status === "done" ? ne(issueThreadInteractions.kind, "suggest_routine") : undefined,
+            // A routine template recommendation stays open after the task is done.
+            issue.status === "done" ? ne(issueThreadInteractions.kind, "recommend_routine_template") : undefined,
             // A bar proposal stays open after its conversation is done.
             issue.status === "done" ? ne(issueThreadInteractions.kind, "propose_responsibility_bar") : undefined,
             // So does an automation proposal.
@@ -7467,77 +8003,35 @@ export function issueThreadInteractionService(
             issue.status === "done" ? ne(issueThreadInteractions.kind, "propose_dashboard_changes") : undefined,
           ),
         );
-      if (rows.length === 0) return [];
+      return expirePendingInteractionRows(issue, rows, actor, {
+        outcome: "issue_closed",
+        reason: null,
+        secretProposalReason: "Issue closed before the secret proposal was resolved",
+      });
+    },
 
-      const now = new Date();
-      const expired: IssueThreadInteraction[] = [];
-      for (const row of rows) {
-        // Same ordering as withdrawal: revoke the linked tool action before
-        // resolving the card, inside one transaction. A concurrent gateway
-        // claim (approved -> executing) blocks on the revocation's row lock
-        // and then aborts; if the card was concurrently resolved instead, the
-        // no-row update below rolls the revocation back. A claim that already
-        // committed is in flight and cannot be recalled — the card still
-        // expires and the execution result lands on it via the gateway's
-        // lifecycle reflection.
-        const updated = await db
-          .transaction(async (tx) => {
-            await notifyChatConfirmationResolution(tx, row);
-            if (["ask_user_questions", "request_confirmation"].includes(row.kind)) await notifyChatRunMilestones(tx, row);
-            else await notifyIssueReviewState(tx, row);
-            if (row.kind === "connection_intent") {
-              await tx
-                .delete(toolOauthStates)
-                .where(eq(toolOauthStates.interactionId, row.id));
-            }
-            await resolveLinkedToolActionRequests(tx, row, {
-              status: "expired",
-              fromStatuses: ["pending", "approved"],
-              actor,
-              now,
-            });
-            await resolveLinkedSecretProposal(tx as unknown as Db, row, {
-              status: "expired",
-              actor,
-              reason: "Issue closed before the secret proposal was resolved",
-              now,
-            });
-            const [resolved] = await tx
-              .update(issueThreadInteractions)
-              .set({
-                status: "expired",
-                result: buildAdministrativeOutcomeResult(row, "issue_closed"),
-                resolvedByAgentId: actor.agentId ?? null,
-                resolvedByUserId: actor.userId ?? null,
-                resolvedAt: now,
-                updatedAt: now,
-              })
-              .where(
-                and(
-                  eq(issueThreadInteractions.id, row.id),
-                  eq(issueThreadInteractions.status, "pending"),
-                ),
-              )
-              .returning();
-            if (!resolved) throw new InteractionResolvedConcurrentlyError();
-            await enqueueTerminalIssueInteractionChatPublications(
-              tx as unknown as Db,
-              hydrateInteraction(resolved),
-            );
-            return resolved;
-          })
-          .catch((err: unknown) => {
-            if (err instanceof InteractionResolvedConcurrentlyError)
-              return null;
-            throw err;
-          });
-        if (updated) expired.push(hydrateInteraction(updated));
-      }
-      if (expired.length > 0) {
-        await touchIssue(db, issue.id, issue.companyId);
-        await emitResolvedInteractionsTelemetry(db, expired);
-      }
-      return expired;
+    expirePendingInteractionsForUndoneMessage: async (
+      issue: { id: string; companyId: string },
+      interactionIds: string[],
+      actor: InteractionActor,
+    ) => {
+      if (interactionIds.length === 0) return [];
+      const rows = await db
+        .select()
+        .from(issueThreadInteractions)
+        .where(
+          and(
+            eq(issueThreadInteractions.companyId, issue.companyId),
+            eq(issueThreadInteractions.issueId, issue.id),
+            eq(issueThreadInteractions.status, "pending"),
+            inUuidArray(issueThreadInteractions.id, interactionIds),
+          ),
+        );
+      return expirePendingInteractionRows(issue, rows, actor, {
+        outcome: "withdrawn",
+        reason: "The message was undone",
+        secretProposalReason: "The message was undone before the secret proposal was resolved",
+      });
     },
 
     withdrawInteraction: async (

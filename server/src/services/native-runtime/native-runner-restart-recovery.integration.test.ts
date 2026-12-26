@@ -95,11 +95,11 @@ import { onControllerStamp } from "../controller-process-identity.js";
 import { registerControllerInstanceDb, resetControllerInstanceLeaseForTests } from "../controller-instance-lease.js";
 
 const mockCaptureRunFailure = vi.hoisted(() => vi.fn());
-vi.mock("../../sentry.js", async () => {
-  const actual = await vi.importActual<typeof import("../../sentry.js")>("../../sentry.js");
+vi.mock("../../error-reporter.js", async () => {
+  const actual = await vi.importActual<typeof import("../../error-reporter.js")>("../../error-reporter.js");
   return {
     ...actual,
-    captureRunFailure: mockCaptureRunFailure,
+    reportServerRunFailure: mockCaptureRunFailure,
   };
 });
 import { ensureFreshContinuation } from "../fresh-continuation-fallback.js";

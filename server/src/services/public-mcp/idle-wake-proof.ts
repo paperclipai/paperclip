@@ -14,7 +14,6 @@ import {
   type McpRevocationIndexReceipt,
 } from "./revocation-index-contract.js";
 import { createMcpWakeAdmission, type McpWakeAdmission, type McpWakeProfile, type McpWakeTokenKind } from "./wake-admission.js";
-import { cloudStackAuthConfigFromEnv } from "../cloud-stack-jws.js";
 import {
   createMcpBrokerScopedResolver,
   getMcpBrokerCacheEpoch,
@@ -358,52 +357,35 @@ export async function readIdleMcpWakeProof(tx: Pick<Db, "select">, input: IdleMc
         }
         if (brokerPass.hasCandidatePlugins) {
           verifiedPerCompany = true;
-          const legacyConfig = cloudStackAuthConfigFromEnv();
           for (const [companyId, companyKeyIds] of keyIdsByCompany.entries()) {
             input.budget?.check();
             const resolution = snapshot.resolutionsByCompany.get(companyId);
-            if (!resolution || resolution.transientFailure) {
+            if (!resolution || resolution.transientFailure || !resolution.identity) {
               throw new Error("MCP revocation key rotation is incomplete");
             }
             if (
-              resolution.identity
-              && (
-                !snapshot.candidatePluginTokens.has(resolution.identity.pluginId)
-                || snapshot.candidatePluginTokens.get(resolution.identity.pluginId) !== resolution.identity.processToken
-              )
+              !snapshot.candidatePluginTokens.has(resolution.identity.pluginId)
+              || snapshot.candidatePluginTokens.get(resolution.identity.pluginId) !== resolution.identity.processToken
             ) {
               throw new Error("MCP revocation key rotation is incomplete");
             }
-            const expectedInstanceId = resolution.identity
-              ? resolution.identity.instanceId
-              : legacyConfig?.instanceId ?? null;
-            if (!expectedInstanceId) {
-              throw new Error("MCP revocation key rotation is incomplete");
-            }
             const actualKeyId = companyKeyIds.values().next().value;
-            if (actualKeyId !== expectedKeyIdForInstance(expectedInstanceId)) {
+            if (actualKeyId !== expectedKeyIdForInstance(resolution.identity.instanceId)) {
               throw new Error("MCP revocation key rotation is incomplete");
             }
           }
         }
       } else if (brokerPass.hasCandidatePlugins) {
         verifiedPerCompany = true;
-        const legacyConfig = cloudStackAuthConfigFromEnv();
         await Promise.all(
           [...keyIdsByCompany.entries()].map(async ([companyId, companyKeyIds]) => {
             const pluginResolution = await brokerPass.resolveClientForCompany(companyId);
             input.budget?.check();
-            if (pluginResolution.transientFailure) {
-              throw new Error("MCP revocation key rotation is incomplete");
-            }
-            const expectedInstanceId = pluginResolution.client
-              ? pluginResolution.client.identity.instanceId
-              : legacyConfig?.instanceId ?? null;
-            if (!expectedInstanceId) {
+            if (pluginResolution.transientFailure || !pluginResolution.client) {
               throw new Error("MCP revocation key rotation is incomplete");
             }
             const actualKeyId = companyKeyIds.values().next().value;
-            if (actualKeyId !== expectedKeyIdForInstance(expectedInstanceId)) {
+            if (actualKeyId !== expectedKeyIdForInstance(pluginResolution.client.identity.instanceId)) {
               throw new Error("MCP revocation key rotation is incomplete");
             }
           }),
@@ -413,15 +395,7 @@ export async function readIdleMcpWakeProof(tx: Pick<Db, "select">, input: IdleMc
       throw new Error("MCP revocation key rotation is incomplete");
     }
     if (!verifiedPerCompany) {
-      const legacyConfig = cloudStackAuthConfigFromEnv();
-      if (legacyConfig) {
-        const expectedKeyId = expectedKeyIdForInstance(legacyConfig.instanceId);
-        for (const receipt of revocationAuthorities) {
-          if (receipt.keyId !== expectedKeyId) {
-            throw new Error("MCP revocation key rotation is incomplete");
-          }
-        }
-      } else if (new Set(revocationAuthorities.map(receipt => receipt.keyId)).size > 1) {
+      if (new Set(revocationAuthorities.map(receipt => receipt.keyId)).size > 1) {
         throw new Error("MCP revocation key rotation is incomplete");
       }
     }

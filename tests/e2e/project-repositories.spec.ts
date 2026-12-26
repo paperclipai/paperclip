@@ -36,6 +36,11 @@ test("project creation and repository configuration persist on a short mobile vi
   expect(project.urlKey).toBeTruthy();
   await expect(page).toHaveURL((url) => url.pathname === `/${company.issuePrefix}/projects/${project.urlKey}/configuration`);
   await expect(page.getByRole("tab", { name: "Overview", exact: true })).toHaveCount(0);
+  const created = page.getByText("Created", { exact: true });
+  await created.scrollIntoViewIfNeeded();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.getByRole("link", { name: "Codebase & env", exact: true }).click();
+  await expect(page).toHaveURL((url) => url.pathname === `/${company.issuePrefix}/projects/${project.urlKey}/repositories`);
   const section = page.getByRole("region", { name: "Repositories", exact: true });
   await expect(section.getByText("org/repo-40", { exact: true })).toBeVisible();
   await section.getByRole("button", { name: "Remove org/repo-40", exact: true }).click();
@@ -53,8 +58,6 @@ test("project creation and repository configuration persist on a short mobile vi
   await expect(section.getByText("https://git.example/org/updated", { exact: true })).toBeVisible();
   await expect(page.getByText("Set the KEY to the env var name", { exact: false })).toHaveCount(0);
   await expect(page.getByText("Applied to all runs for tasks in this project.", { exact: false })).toHaveCount(0);
-  const created = page.getByText("Created", { exact: true });
-  await created.scrollIntoViewIfNeeded();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   const persisted = await (await page.request.get(`/api/projects/${project.id}`)).json();
   expect(persisted.workspaces.filter((workspace: { metadata?: { githubRepositoryId?: string } }) => workspace.metadata?.githubRepositoryId)).toHaveLength(39);

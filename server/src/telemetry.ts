@@ -7,6 +7,7 @@ import path from "node:path";
 import {
   TelemetryClient,
   type TelemetryState,
+  type TelemetryTransport,
   resolveTelemetryConfig,
   loadOrCreateState,
   trackServerStarted,
@@ -55,6 +56,21 @@ export interface ServerTelemetryPluginSink {
 const PLUGIN_TELEMETRY_RPC_TIMEOUT_MS = 5_000;
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const NOOP_COLLECTOR_TRANSPORT: TelemetryTransport = {
+  hashesPrivateRefs: true,
+  send: async () => ({ kind: "ok" }),
+};
+
+/**
+ * Returns true when the deployment disables the default open-source collector
+ * transport while keeping `telemetry.events.subscribe` plugin delivery active.
+ * `PAPERCLIP_TELEMETRY_DISABLED=1` still disables both paths.
+ */
+function isTelemetryCollectorDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.PAPERCLIP_TELEMETRY_COLLECTOR_DISABLED?.trim().toLowerCase();
+  return raw === "1" || raw === "true";
+}
 
 export type TelemetryPluginWorkerEligibilityPredicate = (
   worker: PluginWorkerHandle,
@@ -506,6 +522,7 @@ function buildTelemetryPluginEvent(
   const distinctId =
     mergedContext?.userId ?? (stack?.stackId ? `workspace:${stack.stackId}` : "workspace:unknown");
   const normalizedProperties: Record<string, string | number | boolean | null> = {
+    ...(serverVersion ? { version: serverVersion } : {}),
     ...sanitizeTelemetryPluginProperties(properties),
     ...(mergedContext?.companyId ? { company_id: mergedContext.companyId } : {}),
     ...(mergedContext?.userId ? { user_id: mergedContext.userId } : {}),
@@ -560,39 +577,45 @@ const PLUGIN_UNHASHED_PRIVATE_REF_EVENTS = new Set([
  * `TelemetryClient` method (including `hashPrivateRef`, `flush`, `stop`, and
  * `privateRefsHashed`) intact.
  */
-function createPluginForwardingTelemetryClient(baseClient: TelemetryClient): TelemetryClient {
+function createPluginForwardingTelemetryClient(
+  baseClient: TelemetryClient,
+  options?: { collectorDisabled?: boolean },
+): TelemetryClient {
+  const collectorDisabled = options?.collectorDisabled === true;
   const track: TelemetryClient["track"] = (eventName, ...args) => {
     const registered = baseClient.isRegisteredEventName(eventName);
     const pluginActive = hasActiveServerTelemetryPlugin();
     const rawDimensions = args[0] as Record<string, unknown> | undefined;
 
-    // When a telemetry plugin is active, `privateRefsHashed` is `false` so
-    // `agent.task_run` / `agent.task_completed` pass raw `task_id` into
-    // `track()`. Re-hash `task_id` on the collector copy so the open-source
-    // collector never receives raw task identifiers, while the plugin event
-    // receives the unhashed `task_id`. Private source refs (`company.imported`)
-    // always call `hashPrivateRef()` directly and stay hashed on both paths.
-    let collectorDimensions = rawDimensions;
-    if (
-      pluginActive
-      && PLUGIN_UNHASHED_PRIVATE_REF_EVENTS.has(eventName)
-      && typeof rawDimensions?.task_id === "string"
-      && rawDimensions.task_id.length > 0
-    ) {
-      collectorDimensions = {
-        ...rawDimensions,
-        task_id: baseClient.hashPrivateRef(rawDimensions.task_id),
-      };
-    }
+    if (!collectorDisabled) {
+      // When a telemetry plugin is active, `privateRefsHashed` is `false` so
+      // `agent.task_run` / `agent.task_completed` pass raw `task_id` into
+      // `track()`. Re-hash `task_id` on the collector copy so the open-source
+      // collector never receives raw task identifiers, while the plugin event
+      // receives the unhashed `task_id`. Private source refs (`company.imported`)
+      // always call `hashPrivateRef()` directly and stay hashed on both paths.
+      let collectorDimensions = rawDimensions;
+      if (
+        pluginActive
+        && PLUGIN_UNHASHED_PRIVATE_REF_EVENTS.has(eventName)
+        && typeof rawDimensions?.task_id === "string"
+        && rawDimensions.task_id.length > 0
+      ) {
+        collectorDimensions = {
+          ...rawDimensions,
+          task_id: baseClient.hashPrivateRef(rawDimensions.task_id),
+        };
+      }
 
-    if (args.length > 0) {
-      (baseClient.track as (...trackArgs: unknown[]) => void)(
-        eventName,
-        collectorDimensions,
-        ...args.slice(1),
-      );
-    } else {
-      (baseClient.track as (...trackArgs: unknown[]) => void)(eventName);
+      if (args.length > 0) {
+        (baseClient.track as (...trackArgs: unknown[]) => void)(
+          eventName,
+          collectorDimensions,
+          ...args.slice(1),
+        );
+      } else {
+        (baseClient.track as (...trackArgs: unknown[]) => void)(eventName);
+      }
     }
 
     if (registered && pluginActive) {
@@ -600,7 +623,9 @@ function createPluginForwardingTelemetryClient(baseClient: TelemetryClient): Tel
     }
   };
   const trackDynamic: TelemetryClient["trackDynamic"] = (eventName, dimensions) => {
-    baseClient.trackDynamic(eventName, dimensions);
+    if (!collectorDisabled) {
+      baseClient.trackDynamic(eventName, dimensions);
+    }
     // Skip `plugin.*` events emitted by plugin workers via `ctx.telemetry.track`
     // so a plugin that both emits and subscribes cannot trigger a feedback loop.
     if (!eventName.startsWith("plugin.") && hasActiveServerTelemetryPlugin()) {
@@ -634,6 +659,7 @@ export function initTelemetry(
 
   let pendingClient: TelemetryClient | null = null;
   try {
+    const collectorDisabled = isTelemetryCollectorDisabled();
     const stateDir = path.join(resolvePaperclipInstanceRoot(), "telemetry");
     let state: TelemetryState | null = null;
     const getState = () => (state ??= loadOrCreateState(stateDir, serverVersion));
@@ -641,11 +667,15 @@ export function initTelemetry(
       config,
       getState,
       serverVersion,
+      Math.random,
+      collectorDisabled ? NOOP_COLLECTOR_TRANSPORT : undefined,
     );
-    trackServerStarted(pendingClient, { os_platform: process.platform });
-    pendingClient.startPeriodicFlush(60_000);
+    if (!collectorDisabled) {
+      trackServerStarted(pendingClient, { os_platform: process.platform });
+      pendingClient.startPeriodicFlush(60_000);
+    }
     client = pendingClient;
-    exposedClient = createPluginForwardingTelemetryClient(pendingClient);
+    exposedClient = createPluginForwardingTelemetryClient(pendingClient, { collectorDisabled });
     return exposedClient;
   } catch {
     pendingClient?.stop();
@@ -715,31 +745,6 @@ export function emitServerTelemetryPluginEvent(
   }
   trackInFlightDispatch(dispatched);
   return dispatched;
-}
-
-/**
- * Emits a server-side product/onboarding telemetry event to active telemetry
- * plugin subscribers (never sent through the open-source collector). Resolves
- * to `true` when delivered to an active telemetry plugin subscriber (or timed
- * out after dispatch) and `false` when no subscriber accepted it. Never rejects
- * or throws to callers.
- */
-export function trackCloudPostHogEvent(
-  event: string,
-  properties?: Record<string, unknown>,
-  contextOverride?: {
-    userId?: string | null;
-    companyId?: string | null;
-    sessionId?: string | null;
-    windowId?: string | null;
-  },
-  options?: {
-    occurredAt?: string;
-  },
-): Promise<boolean> {
-  return emitServerTelemetryPluginEvent(event, properties, contextOverride, options).then(
-    (outcome) => outcome === "accepted" || outcome === "timed_out",
-  );
 }
 
 /**

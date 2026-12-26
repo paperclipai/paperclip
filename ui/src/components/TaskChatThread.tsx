@@ -73,6 +73,7 @@ import {
   TaskChatTurnStatusIsland,
   taskChatTurnStatusModel,
 } from "@/components/task-chat/TaskChatTurnStatusIsland";
+import { runBeforeUndo, transcriptBeforeUndo } from "@/lib/undo-message";
 import { commentsToTaskChatItems, groupFastReplies, replyCopyText } from "@/components/task-chat/task-chat-adapter";
 import {
   taskChatStatusRelevance,
@@ -500,6 +501,8 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   onRetryInitialHistory?: () => void;
   onOpenSkill?: (skillId: string, name: string) => void;
   onDismissInteraction?: (interaction: IssueThreadInteraction) => Promise<void>;
+  /** When false (e.g. rendered inside a right-panel task), skip global page-paint telemetry. */
+  reportPagePaint?: boolean;
 };
 
 type PendingComposerInput =
@@ -533,6 +536,8 @@ function durableInputLabel(
     return interaction.title ?? "Connect service";
   if (interaction.kind === "suggest_routine")
     return interaction.title ?? "Routine offer";
+  if (interaction.kind === "recommend_routine_template")
+    return interaction.title ?? "Routine recommendation";
   if (interaction.kind === "propose_responsibility_bar")
     return interaction.title ?? "Proposed bar";
   if (interaction.kind === "propose_automation")
@@ -726,6 +731,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     preferImmediateReveal = false,
     initialHistoryError = false,
     onRetryInitialHistory,
+    reportPagePaint = true,
     comments,
     interactions: storedInteractions,
     documents = EMPTY_DOCUMENTS,
@@ -750,7 +756,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     composerDisabledReason,
     emptyMessage = "No messages yet.",
     companyId,
-    linkedRuns,
+    linkedRuns: savedLinkedRuns,
     liveRuns,
     activeRun,
     onAttachImage,
@@ -771,6 +777,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     onSkipInteraction,
     onSubmitInteractionVerdicts,
     onSubmitInteractionDecision,
+    onAcceptRoutineTemplateOffer,
+    onDeclineRoutineTemplateOffer,
+    onUndoDeclineRoutineTemplateOffer,
     externalReferences,
     threadHeader,
     browsers = EMPTY_BROWSERS,
@@ -811,6 +820,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const interactions = useMemo(() => storedInteractions?.filter(
     interaction => !isOutdatedPlanConfirmation(interaction, planDocument),
   ), [storedInteractions, planDocument]);
+  const linkedRuns = useMemo(() => savedLinkedRuns?.map(runBeforeUndo), [savedLinkedRuns]);
   const confirmedStoppedRunIds = useMemo(() => new Set((linkedRuns ?? []).filter((run) =>
     companyId && (run.runtimeMode === "legacy" || run.runtimeMode === "native") && isRunStopConfirmed({
       id: run.runId, companyId, status: run.status, runtimeMode: run.runtimeMode, resultJson: run.resultJson ?? null,
@@ -1413,8 +1423,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         && entry.family === "verification" && entry.payload.status === "not_run"
         && isOverviewVerificationPlaceholder(entry.payload))));
     }
+    for (const run of linkedRuns ?? []) {
+      const entries = run.undoneFrom ? next.get(run.runId) : undefined;
+      if (entries) next.set(run.runId, transcriptBeforeUndo(entries, run.undoneFrom));
+    }
     return next;
   }, [
+    linkedRuns,
     overviewRunId,
     cachedSettledTranscripts,
     logTranscriptByRun,
@@ -1701,6 +1716,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // the agent made it before that message was saved.
       const handoffAtMs =
         (interaction.kind === "request_confirmation" || interaction.kind === "suggest_routine"
+          || interaction.kind === "recommend_routine_template"
           || interaction.kind === "propose_responsibility_bar" || interaction.kind === "propose_automation"
           || interaction.kind === "propose_dashboard_changes") && interaction.sourceRunId
           ? latestSameRunHandoffTimestamp({
@@ -3137,6 +3153,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           interaction.status === "pending" &&
           interaction.kind !== "connection_intent" &&
           interaction.kind !== "suggest_routine" &&
+          // A routine template recommendation stays inline in the thread; the agent does not wait on it.
+          interaction.kind !== "recommend_routine_template" &&
           // A proposed bar stays in the conversation; the agent does not wait on it.
           interaction.kind !== "propose_responsibility_bar" &&
           // Nor does a proposed automation.
@@ -3488,6 +3506,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           onCancelInteraction={onCancelInteraction}
           onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
           onSubmitInteractionDecision={onSubmitInteractionDecision}
+          onAcceptRoutineTemplateOffer={onAcceptRoutineTemplateOffer}
+          onDeclineRoutineTemplateOffer={onDeclineRoutineTemplateOffer}
+          onUndoDeclineRoutineTemplateOffer={onUndoDeclineRoutineTemplateOffer}
           onUploadImage={imageUploadHandler}
           mentions={mentions}
           externalReferences={externalReferences}
@@ -3505,6 +3526,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       onCancelInteraction,
       onSubmitInteractionVerdicts,
       onSubmitInteractionDecision,
+      onAcceptRoutineTemplateOffer,
+      onDeclineRoutineTemplateOffer,
+      onUndoDeclineRoutineTemplateOffer,
       imageUploadHandler,
       mentions,
       externalReferences,
@@ -3572,6 +3596,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           onSubmitInteractionAnswers={onSubmitInteractionAnswers}
           onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
           onSubmitInteractionDecision={onSubmitInteractionDecision}
+          onAcceptRoutineTemplateOffer={onAcceptRoutineTemplateOffer}
+          onDeclineRoutineTemplateOffer={onDeclineRoutineTemplateOffer}
+          onUndoDeclineRoutineTemplateOffer={onUndoDeclineRoutineTemplateOffer}
           onUploadImage={imageUploadHandler}
           mentions={mentions}
           externalReferences={externalReferences}
@@ -3800,8 +3827,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const savedHistoryPending = initialHistoryPending || planLoading || deferredCardChunkPending;
   const historyPending = savedHistoryPending || transcriptHistoryPending;
   useEffect(() => {
+    if (!reportPagePaint) return;
     recordIssueDetailReadiness({ plan: !planLoading, transcripts: !transcriptHistoryPending, history: !historyPending });
-  }, [issueId, planLoading, transcriptHistoryPending, historyPending]);
+  }, [reportPagePaint, issueId, planLoading, transcriptHistoryPending, historyPending]);
   const historyError =
     initialHistoryError ||
     planError ||
@@ -3904,7 +3932,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     frame = requestAnimationFrame(revealWhenSettled);
     return () => cancelAnimationFrame(frame);
   }, [historyPending, historyRevealed, historyKey]);
-  useScheduleIssueDetailContentPaint(Boolean(historyRevealed && issueId));
+  useScheduleIssueDetailContentPaint(Boolean(reportPagePaint && historyRevealed && issueId));
   useEffect(() => {
     if (conversationMode && historyRevealed) {
       markAgentChatPainted();
@@ -4097,6 +4125,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                   <>
                     {items.length === 0 && !tailRunId && !optimisticRunnerStartup && !(conversationMode && queuedMessageQueue) && !scrollingHistory?.hasMore ? (
                       <div
+                        data-task-chat-empty-scroller=""
                         className={cn("min-h-0 flex-1 overflow-y-auto", ANALYTICS_MASK_CLASS)}
                       >
                         {threadHeaderWithBlockers || pendingQuestions.isError || decisionReceipts.isError || decisionReceipts.hasNextPage || taskHandoffs.isError || taskHandoffs.hasNextPage ? (
@@ -4333,6 +4362,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onPendingAssigneeChange={setPendingComposerAssignee}
                           issueStatus={issueStatus}
                           mobile={isMobile}
+                          compactWhenEmpty={streamlinedUiEnabled}
                           draftKey={draftKey}
                           queuedEdit={queuedEdit}
                           onSaveQueuedEdit={saveQueuedEdit}

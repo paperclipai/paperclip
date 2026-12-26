@@ -2,49 +2,51 @@ import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { useShowAgentCreatedTasks } from "../hooks/useShowAgentCreatedTasks";
 import { usePageContentReady } from "../hooks/usePageContentReady";
 import { configurationWarningMessages } from "../lib/configuration-warnings";
-import { useCallback, useEffect, useMemo, useState, useRef, type MouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { Link, useParams, useNavigate, useLocation, Navigate } from "@/lib/router";
-import { useQuery, useMutation, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
-import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary, type ExecutionWorkspace, type ExecutionWorkspaceSummary, type Issue, type Project } from "@paperclipai/shared";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { ArrowLeft, Settings } from "lucide-react";
+import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary, type Project } from "@paperclipai/shared";
 import { budgetsApi } from "../api/budgets";
-import { executionWorkspacesApi } from "../api/execution-workspaces";
-import { instanceSettingsApi } from "../api/instanceSettings";
 import { projectsApi } from "../api/projects";
 import { issuesApi } from "../api/issues";
-import { companyAgentsQuery } from "@/lib/company-agents-query";
-import { heartbeatsApi } from "../api/heartbeats";
 import { assetsApi } from "../api/assets";
 import { usePanel } from "../context/PanelContext";
 import { useCompany } from "../context/CompanyContext";
 import { useToastActions } from "../context/ToastContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
+import { canFetchProjectDetail, projectDetailQueryOptions } from "@/lib/project-detail-query";
 import { ProjectProperties, type ProjectConfigFieldKey, type ProjectFieldSaveState } from "../components/ProjectProperties";
 import { InlineEditor } from "../components/InlineEditor";
-import { StatusBadge } from "../components/StatusBadge";
 import { ProjectTile } from "../components/ProjectTile";
 import { BudgetPolicyCard } from "../components/BudgetPolicyCard";
-import { IssuesList } from "../components/IssuesList";
+import { ProjectIssuesList, ProjectPluginOperationsList } from "../components/ProjectTaskCollections";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
-import { PageTabBar } from "../components/PageTabBar";
 import { ProjectWorkspacesContent } from "../components/ProjectWorkspacesContent";
 import { MembershipAction } from "../components/MembershipAction";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
 import { StarToggle } from "../components/StarToggle";
-import { buildProjectWorkspaceSummaries } from "../lib/project-workspaces-tab";
-import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import { projectRouteRef } from "../lib/utils";
 import { createProjectResponseOrder, syncProjectRouteAfterRename } from "./project-detail/project-route";
-import { PROJECT_ISSUES_STALE_TIME_MS, projectIssuesQueryOptions, projectWorkspaceIssuesQueryOptions } from "./project-detail/project-issues-query";
+import { projectIssuesQueryOptions, projectWorkspaceIssuesQueryOptions } from "./project-detail/project-issues-query";
+import {
+  isProjectPluginTab,
+  isProjectSettingsView,
+  projectDetailHref,
+  projectSettingsViewDescription,
+  projectSettingsViewLabel,
+  resolveProjectDetailView,
+  type ProjectPluginTab,
+} from "./project-detail/project-settings-navigation";
+import { useProjectWorkspacesVisibility } from "./project-detail/useProjectWorkspacesVisibility";
 import { PROJECT_ICONS } from "../lib/project-icons";
-import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { Button } from "@/components/ui/button";
 import { ColorSwatch } from "@/components/ui/color-swatch";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
-import { Tabs } from "@/components/ui/tabs";
 import { PluginLauncherOutlet } from "@/plugins/launchers";
 import { PluginSlotMount, PluginSlotOutlet, usePluginSlots } from "@/plugins/slots";
 import {
@@ -53,38 +55,10 @@ import {
   useResourceMembershipMutation,
   useResourceMemberships,
 } from "../hooks/useResourceMemberships";
-import { useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
-import { companyProjectsQuery } from "@/lib/company-projects-query";
-
-/* ── Top-level tab types ── */
-
-type ProjectBaseTab = "list" | "plugin-operations" | "workspaces" | "configuration" | "budget";
-type ProjectPluginTab = `plugin:${string}`;
-type ProjectTab = ProjectBaseTab | ProjectPluginTab;
-
-function isProjectPluginTab(value: string | null): value is ProjectPluginTab {
-  return typeof value === "string" && value.startsWith("plugin:");
-}
-
-function resolveProjectTab(pathname: string, projectId: string): ProjectTab | null {
-  const segments = pathname.split("/").filter(Boolean);
-  const projectsIdx = segments.indexOf("projects");
-  if (projectsIdx === -1 || segments[projectsIdx + 1] !== projectId) return null;
-  const tab = segments[projectsIdx + 2];
-  if (tab === "overview") return "configuration";
-  if (tab === "configuration") return "configuration";
-  if (tab === "budget") return "budget";
-  if (tab === "issues") return "list";
-  if (tab === "plugin-operations") return "plugin-operations";
-  if (tab === "workspaces") return "workspaces";
-  return null;
-}
 
 /* ── Combined icon + color picker popover (PAP-72 / PAP-68 part 4) ── */
 
 const DEFAULT_PROJECT_ICON = "folder";
-const EMPTY_PROJECT_ISSUES: Issue[] = [];
-const EMPTY_PROJECT_EXECUTION_WORKSPACES: Array<ExecutionWorkspace | ExecutionWorkspaceSummary> = [];
 
 function ProjectTilePicker({
   color,
@@ -182,103 +156,7 @@ function ProjectTilePicker({
   );
 }
 
-function matchesProjectRef(project: Project, lookupCompanyId: string | undefined, routeProjectRef: string): boolean {
-  if (!routeProjectRef || (lookupCompanyId && project.companyId !== lookupCompanyId)) return false;
-  if (!lookupCompanyId && !isUuidLike(routeProjectRef)) return false;
-  return project.id === routeProjectRef || projectRouteRef(project) === routeProjectRef;
-}
-
-function findCachedProjectPlaceholder(
-  queryClient: ReturnType<typeof useQueryClient>, previous: Project | undefined,
-  lookupCompanyId: string | undefined, routeProjectRef: string,
-): Project | undefined {
-  const normalize = (p: Project) => (Array.isArray(p.workspaces) ? p : { ...p, workspaces: [] });
-  if (previous && previous.id === routeProjectRef && matchesProjectRef(previous, lookupCompanyId, routeProjectRef)) return previous;
-  if (!lookupCompanyId) return undefined;
-  const slugMatches = new Map<string, Project>();
-  if (previous && matchesProjectRef(previous, lookupCompanyId, routeProjectRef)) slugMatches.set(previous.id, previous);
-  for (const includeArchived of [true, false]) {
-    for (const item of queryClient.getQueryData<Project[]>(queryKeys.projects.list(lookupCompanyId, { includeArchived })) ?? []) {
-      if (!matchesProjectRef(item, lookupCompanyId, routeProjectRef)) continue;
-      if (item.id === routeProjectRef) return normalize(item);
-      if (!slugMatches.has(item.id)) slugMatches.set(item.id, item);
-      if (slugMatches.size > 1) return undefined;
-    }
-  }
-  return slugMatches.size === 1 ? normalize([...slugMatches.values()][0]!) : undefined;
-}
-
-function hasIntrinsicWorkspaceTab(project: Project | null | undefined): boolean {
-  return Boolean(
-    project?.workspaces?.some(
-      (w) => w.isPrimary || Boolean(w.runtimeConfig?.workspaceRuntime) || (w.runtimeServices?.length ?? 0) > 0,
-    ),
-  );
-}
-
-/* ── List (issues) tab content ── */
-
-function useProjectCollectionSupport(companyId: string) {
-  const { data: agents } = useQuery({ ...companyAgentsQuery(companyId), enabled: !!companyId });
-  const { data: projects } = useQuery({ ...companyProjectsQuery(companyId), enabled: !!companyId });
-  const liveRunsQueryKey = queryKeys.liveRuns(companyId);
-  const sharedLiveRuns = useSharedPollingQuery({
-    companyId, resourceKey: "live-runs", queryKey: liveRunsQueryKey, enabled: !!companyId, refetchInterval: false, leaderOnly: true,
-  });
-  const { data: liveRuns, dataUpdatedAt: liveRunsUpdatedAt } = useQuery({
-    queryKey: liveRunsQueryKey, queryFn: () => heartbeatsApi.liveRunsForCompany(companyId),
-    enabled: sharedLiveRuns.enabled, refetchInterval: sharedLiveRuns.refetchInterval,
-  });
-  usePublishSharedQueryData(sharedLiveRuns, liveRuns, liveRunsUpdatedAt);
-  return { agents, projects, liveRuns };
-}
-
-function readSavedBoardViewMode(viewStateKey: string, companyId: string): boolean {
-  try { const raw = localStorage.getItem(`${viewStateKey}:${companyId}`); return raw ? (JSON.parse(raw) as { viewMode?: string }).viewMode === "board" : false; } catch { return false; }
-}
-
-function useProjectBoardSearchScope(viewStateKey: string, companyId: string, issues: Issue[] | undefined) {
-  const [hasSearchQuery, setHasSearchQuery] = useState(false);
-  const [isBoardView, setIsBoardView] = useState(() => readSavedBoardViewMode(viewStateKey, companyId));
-  useEffect(() => { setIsBoardView(readSavedBoardViewMode(viewStateKey, companyId)); }, [viewStateKey, companyId]);
-  const onClickCapture = useCallback((event: MouseEvent<HTMLDivElement>) => {
-    const target = event.target instanceof Element ? event.target : null;
-    if (target?.closest('button[aria-label="Board view"]')) setIsBoardView(true);
-    else if (target?.closest('button[aria-label="List view"]')) setIsBoardView(false);
-  }, []);
-  const onSearchChange = useCallback((query: string) => setHasSearchQuery(query.trim().length > 0), []);
-  const searchWithinLoadedIssues = (isBoardView || !hasSearchQuery) && (issues === undefined || issues.length < PROJECT_ISSUES_PAGE_LIMIT);
-  return { searchWithinLoadedIssues, onSearchChange, onClickCapture };
-}
-
-function ProjectIssuesList({ projectId, companyId, issuesQuery }: { projectId: string; companyId: string; issuesQuery: UseQueryResult<Issue[]> }) {
-  const { agents, projects, liveRuns } = useProjectCollectionSupport(companyId);
-  const { data: issues } = issuesQuery;
-  const issuesView = useQueryView(issuesQuery);
-  const liveIssueIds = useMemo(() => collectLiveIssueIds(liveRuns, issues), [issues, liveRuns]);
-  const updateIssue = useUpdateIssueMutation({ companyId, invalidateKeys: [queryKeys.issues.listByProject(companyId, projectId), queryKeys.issues.list(companyId)] });
-  const viewStateKey = "paperclip:project-issues-view";
-  const { searchWithinLoadedIssues, onSearchChange, onClickCapture } = useProjectBoardSearchScope(viewStateKey, companyId, issues);
-  if (issuesView.kind === "error") return <QueryErrorState error={issuesView.error} action="load project tasks" onRetry={issuesView.retry} retrying={issuesView.isFetching} />;
-  return <div onClickCapture={onClickCapture}><IssuesList issues={issues ?? []} isLoading={issuesView.kind === "loading" || issuesView.kind === "reconnecting"} agents={agents} projects={projects} liveIssueIds={liveIssueIds} projectId={projectId} searchWithinLoadedIssues={searchWithinLoadedIssues} onSearchChange={onSearchChange} enableAgentCreatedVisibilityFilter toolbarPresentation="collection" viewStateKey={viewStateKey} onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })} /></div>;
-}
-
-function ProjectPluginOperationsList({ projectId, companyId, pluginKey, issuesQuery }: { projectId: string; companyId: string; pluginKey: string; issuesQuery: UseQueryResult<Issue[]> }) {
-  const originKindPrefix = `plugin:${pluginKey}`;
-  const { agents, projects, liveRuns } = useProjectCollectionSupport(companyId);
-  const { data: issues } = issuesQuery;
-  const issuesView = useQueryView(issuesQuery);
-  const liveIssueIds = useMemo(() => collectLiveIssueIds(liveRuns, issues), [issues, liveRuns]);
-  const updateIssue = useUpdateIssueMutation({ companyId, invalidateKeys: [queryKeys.issues.listPluginOperationsByProject(companyId, projectId, originKindPrefix), queryKeys.issues.listByProject(companyId, projectId), queryKeys.issues.list(companyId)] });
-  const viewStateKey = `paperclip:project-plugin-operations-view:${pluginKey}`;
-  const { searchWithinLoadedIssues, onSearchChange, onClickCapture } = useProjectBoardSearchScope(viewStateKey, companyId, issues);
-  if (issuesView.kind === "error") return <QueryErrorState error={issuesView.error} action="load project tasks" onRetry={issuesView.retry} retrying={issuesView.isFetching} />;
-  return <div onClickCapture={onClickCapture}><IssuesList issues={issues ?? []} isLoading={issuesView.kind === "loading" || issuesView.kind === "reconnecting"} agents={agents} projects={projects} liveIssueIds={liveIssueIds} projectId={projectId} searchWithinLoadedIssues={searchWithinLoadedIssues} onSearchChange={onSearchChange} toolbarPresentation="collection" viewStateKey={viewStateKey} onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })} /></div>;
-}
-
 /* ── Main project page ── */
-
-const PROJECT_ISSUES_PAGE_LIMIT = 500;
 
 export function ProjectDetail() {
   const { companyPrefix, projectId, filter } = useParams<{
@@ -306,23 +184,17 @@ export function ProjectDetail() {
     return companies.find((company) => company.issuePrefix.toUpperCase() === requestedPrefix)?.id ?? null;
   }, [companies, companyPrefix]);
   const lookupCompanyId = routeCompanyId ?? selectedCompanyId ?? undefined;
-  const canFetchProject = routeProjectRef.length > 0 && (isUuidLike(routeProjectRef) || Boolean(lookupCompanyId));
-  const activeRouteTab = routeProjectRef ? resolveProjectTab(location.pathname, routeProjectRef) : null;
-  const pluginTabFromSearch = useMemo(() => {
-    const tab = new URLSearchParams(location.search).get("tab");
-    return isProjectPluginTab(tab) ? tab : null;
-  }, [location.search]);
-  const activeTab = activeRouteTab ?? pluginTabFromSearch;
+  const canFetchProject = canFetchProjectDetail(routeProjectRef, lookupCompanyId);
+  const resolvedView = routeProjectRef
+    ? resolveProjectDetailView(location.pathname, location.search, routeProjectRef)
+    : null;
+  const activeView = resolvedView ?? "tasks";
+  const pluginTabFromSearch = isProjectPluginTab(activeView) ? activeView : null;
+  const isSettingsView = isProjectSettingsView(activeView);
 
-  const projectQuery = useQuery({
-    queryKey: [...queryKeys.projects.detail(routeProjectRef), lookupCompanyId ?? null],
-    queryFn: () => projectsApi.get(routeProjectRef, lookupCompanyId),
-    enabled: canFetchProject,
-    // Seed from projects.list cache on navigation from /projects or sidebar, and
-    // preserve current project across URL canonicalization without crossing companies.
-    placeholderData: (previous) =>
-      findCachedProjectPlaceholder(queryClient, previous, lookupCompanyId, routeProjectRef),
-  });
+  const projectQuery = useQuery(
+    projectDetailQueryOptions(queryClient, routeProjectRef, lookupCompanyId),
+  );
   const { data: project, isLoading, error } = projectQuery;
   const projectView = useQueryView(projectQuery);
   const canonicalProjectRef = project ? projectRouteRef(project) : routeProjectRef;
@@ -334,10 +206,6 @@ export function ProjectDetail() {
   const projectMembershipState = project?.id
     ? resourceMembershipState(membershipsQuery.data, "project", project.id)
     : "joined";
-  const experimentalSettingsQuery = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-  });
   const {
     slots: pluginDetailSlots,
     isLoading: pluginDetailSlotsLoading,
@@ -345,7 +213,7 @@ export function ProjectDetail() {
     slotTypes: ["detailTab"],
     entityType: "project",
     companyId: resolvedCompanyId,
-    enabled: !!resolvedCompanyId,
+    enabled: Boolean(resolvedCompanyId && isProjectPluginTab(activeView)),
   });
   const pluginTabItems = useMemo(
     () => pluginDetailSlots.map((slot) => ({
@@ -355,12 +223,11 @@ export function ProjectDetail() {
     })),
     [pluginDetailSlots],
   );
-  const activePluginTab = pluginTabItems.find((item) => item.value === activeTab) ?? null;
+  const activePluginTab = pluginTabItems.find((item) => item.value === activeView) ?? null;
   // The slots query is disabled until the project's company resolves, and a
   // disabled query reports isLoading=false — so "not loading" alone cannot
   // distinguish "contribution unavailable" from "not asked yet" on cold loads.
   const pluginTabDecisionLoaded = Boolean(resolvedCompanyId) && !pluginDetailSlotsLoading;
-  const isolatedWorkspacesEnabled = experimentalSettingsQuery.data?.enableIsolatedWorkspaces === true;
   const resolvedProjectId = project?.id ?? (isUuidLike(routeProjectRef) ? routeProjectRef : null);
   const projectIssuesQuery = useQuery({
     ...projectIssuesQueryOptions(resolvedCompanyId, resolvedProjectId, showAgentCreatedTasks),
@@ -369,7 +236,7 @@ export function ProjectDetail() {
       if (showAgentCreatedTasks) queryClient.setQueryData(projectWorkspaceIssuesQueryOptions(resolvedCompanyId, resolvedProjectId).queryKey, issues, { updatedAt: Date.now() });
       return issues;
     },
-    enabled: Boolean(activeTab === "list" && resolvedCompanyId && resolvedProjectId),
+    enabled: Boolean(activeView === "tasks" && resolvedCompanyId && resolvedProjectId),
   });
   const projectIssuesView = useQueryView(projectIssuesQuery);
   const managedPluginOriginPrefix = project?.managedByPlugin ? `plugin:${project.managedByPlugin.pluginKey}` : "__none__";
@@ -380,78 +247,21 @@ export function ProjectDetail() {
       managedPluginOriginPrefix,
     ),
     queryFn: () => issuesApi.list(resolvedCompanyId!, { projectId: resolvedProjectId!, originKindPrefix: managedPluginOriginPrefix }),
-    enabled: Boolean(activeTab === "plugin-operations" && resolvedCompanyId && resolvedProjectId && project?.managedByPlugin),
+    enabled: Boolean(activeView === "plugin-operations" && resolvedCompanyId && resolvedProjectId && project?.managedByPlugin),
   });
   const pluginOperationsView = useQueryView(pluginOperationsIssuesQuery);
-  const intrinsicWorkspaceTab = hasIntrinsicWorkspaceTab(project);
-  const hasNonPrimaryProjectWorkspaces = !intrinsicWorkspaceTab && (project?.workspaces?.length ?? 0) > 0;
-  const needsFullWorkspaceSummaries = activeTab === "workspaces";
-  const needsFallbackWorkspaceProbe =
-    Boolean(project) && isolatedWorkspacesEnabled && !intrinsicWorkspaceTab && activeTab !== "workspaces";
-  const canReuseTasksTabForWorkspaceProbe = activeTab === "list" && showAgentCreatedTasks;
-  const workspaceTabExecutionWorkspacesQuery = useQuery<Array<ExecutionWorkspace | ExecutionWorkspaceSummary>>({
-    queryKey: resolvedProjectId && resolvedCompanyId
-      ? (needsFullWorkspaceSummaries ? queryKeys.executionWorkspaces.list(resolvedCompanyId, { projectId: resolvedProjectId }) : ([...queryKeys.executionWorkspaces.list(resolvedCompanyId, { projectId: resolvedProjectId }), "summary"] as const))
-      : ["execution-workspaces", "__workspace-tab__", "disabled"],
-    queryFn: ({ signal }) => (needsFullWorkspaceSummaries ? executionWorkspacesApi.list : executionWorkspacesApi.listSummaries)(resolvedCompanyId!, { projectId: resolvedProjectId! }, { signal }),
-    staleTime: PROJECT_ISSUES_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-    enabled: Boolean(resolvedCompanyId && resolvedProjectId && isolatedWorkspacesEnabled && (needsFullWorkspaceSummaries || needsFallbackWorkspaceProbe)),
-  });
   const {
-    data: workspaceTabExecutionWorkspaces = EMPTY_PROJECT_EXECUTION_WORKSPACES,
-    isLoading: isWorkspaceTabExecutionWorkspacesLoading,
-  } = workspaceTabExecutionWorkspacesQuery;
-  const workspaceTabExecutionWorkspacesView = useQueryView(workspaceTabExecutionWorkspacesQuery);
-  // Only fetch the unfiltered project issues list on the Workspaces tab itself, or when a
-  // project has non-primary project workspaces whose visibility depends on issue links.
-  const shouldFetchUnfilteredWorkspaceIssues =
-    needsFullWorkspaceSummaries ||
-    (needsFallbackWorkspaceProbe && hasNonPrimaryProjectWorkspaces && !canReuseTasksTabForWorkspaceProbe);
-  const fullWorkspaceIssuesState = resolvedCompanyId && resolvedProjectId
-    ? queryClient.getQueryState<Issue[]>(projectIssuesQueryOptions(resolvedCompanyId, resolvedProjectId, true).queryKey)
-    : undefined;
-  const workspaceTabIssuesQuery = useQuery({
-    ...projectWorkspaceIssuesQueryOptions(resolvedCompanyId, resolvedProjectId),
-    initialData: () => (fullWorkspaceIssuesState?.data !== undefined && !fullWorkspaceIssuesState.isInvalidated ? fullWorkspaceIssuesState.data : undefined),
-    initialDataUpdatedAt: () => (fullWorkspaceIssuesState?.data !== undefined && !fullWorkspaceIssuesState.isInvalidated ? fullWorkspaceIssuesState.dataUpdatedAt : undefined),
-    enabled: Boolean(resolvedCompanyId && resolvedProjectId && isolatedWorkspacesEnabled && shouldFetchUnfilteredWorkspaceIssues),
+    showWorkspaces: showWorkspacesTab,
+    decisionLoaded: workspaceTabDecisionLoaded,
+    workspaceSummaries,
+    failure: workspaceTabFailure,
+  } = useProjectWorkspacesVisibility({
+    project,
+    companyId: resolvedCompanyId,
+    projectId: resolvedProjectId,
+    mode: "full",
+    enabled: activeView === "workspaces",
   });
-  const { data: workspaceTabIssues = EMPTY_PROJECT_ISSUES, isLoading: isWorkspaceTabIssuesLoading } = workspaceTabIssuesQuery;
-  const workspaceTabIssuesView = useQueryView(workspaceTabIssuesQuery);
-  const candidateWorkspaceIssues = shouldFetchUnfilteredWorkspaceIssues
-    ? workspaceTabIssues
-    : (projectIssuesQuery.data ?? EMPTY_PROJECT_ISSUES);
-  const workspaceSummaries = useMemo(() => {
-    if (!project || !isolatedWorkspacesEnabled) return [];
-    return buildProjectWorkspaceSummaries({
-      project,
-      issues: candidateWorkspaceIssues,
-      executionWorkspaces: workspaceTabExecutionWorkspaces as ExecutionWorkspace[],
-    });
-  }, [project, isolatedWorkspacesEnabled, candidateWorkspaceIssues, workspaceTabExecutionWorkspaces]);
-  const showWorkspacesTab = isolatedWorkspacesEnabled && (intrinsicWorkspaceTab || workspaceSummaries.length > 0);
-  const workspaceTabReconnecting =
-    workspaceTabIssuesView.kind === "reconnecting" || workspaceTabExecutionWorkspacesView.kind === "reconnecting";
-  const fallbackIssuesLoading = shouldFetchUnfilteredWorkspaceIssues
-    ? isWorkspaceTabIssuesLoading
-    : activeTab === "list" && hasNonPrimaryProjectWorkspaces
-      ? projectIssuesQuery.isLoading
-      : false;
-  const workspaceTabDecisionLoaded = needsFullWorkspaceSummaries
-    ? experimentalSettingsQuery.isFetched &&
-      (!isolatedWorkspacesEnabled ||
-        (!isWorkspaceTabIssuesLoading && !isWorkspaceTabExecutionWorkspacesLoading && !workspaceTabReconnecting))
-    : experimentalSettingsQuery.isFetched &&
-      (!isolatedWorkspacesEnabled ||
-        intrinsicWorkspaceTab ||
-        (!isWorkspaceTabExecutionWorkspacesLoading && !fallbackIssuesLoading && !workspaceTabReconnecting));
-  // Only a real failure shows an error; loaded summaries stay through an outage.
-  const workspaceTabFailure = workspaceTabIssuesView.kind === "error"
-    ? workspaceTabIssuesView
-    : workspaceTabExecutionWorkspacesView.kind === "error"
-      ? workspaceTabExecutionWorkspacesView
-      : null;
 
   useEffect(() => {
     if (!project?.companyId || project.companyId === selectedCompanyId) return;
@@ -527,7 +337,7 @@ export function ProjectDetail() {
   const budgetOverviewQuery = useQuery({
     queryKey: [...queryKeys.budgets.overview(resolvedCompanyId ?? "__none__"), "project", project?.id ?? "__none__"],
     queryFn: ({ signal }) => budgetsApi.overview(resolvedCompanyId!, { scopeType: "project", scopeId: project!.id, signal }),
-    enabled: Boolean(resolvedCompanyId && project?.id && activeTab === "budget"),
+    enabled: Boolean(resolvedCompanyId && project?.id && activeView === "budget"),
     staleTime: 30_000,
     refetchInterval: 30_000,
     refetchIntervalInBackground: false,
@@ -539,58 +349,56 @@ export function ProjectDetail() {
   const isProjectPageContentReady = (() => {
     if (!canFetchProject) return false;
     if (projectView.kind === "error") return true;
-    if (isLoading || projectView.kind === "reconnecting" || !project || activeTab === null) return false;
+    if (isLoading || projectView.kind === "reconnecting" || !project) return false;
     if (pluginTabFromSearch && !activePluginTab) return false;
-    if (activeTab === "list") return projectIssuesView.kind !== "loading" && projectIssuesView.kind !== "reconnecting";
-    if (activeTab === "plugin-operations") {
+    if (activeView === "tasks") return projectIssuesView.kind !== "loading" && projectIssuesView.kind !== "reconnecting";
+    if (activeView === "plugin-operations") {
       return !project.managedByPlugin || (pluginOperationsView.kind !== "loading" && pluginOperationsView.kind !== "reconnecting");
     }
-    if (activeTab === "workspaces") return workspaceTabDecisionLoaded && showWorkspacesTab;
-    if (activeTab === "budget") return budgetOverviewView.kind !== "loading" && budgetOverviewView.kind !== "reconnecting";
+    if (activeView === "workspaces") return workspaceTabDecisionLoaded && showWorkspacesTab;
+    if (activeView === "budget") return budgetOverviewView.kind !== "loading" && budgetOverviewView.kind !== "reconnecting";
     return true;
   })();
   usePageContentReady(isProjectPageContentReady, null, { enabled: Boolean(routeProjectRef) });
 
+  const activeSettingsTitle = useMemo(() => {
+    if (!isSettingsView) return null;
+    if (activePluginTab) return activePluginTab.label;
+    if (isProjectPluginTab(activeView)) return "App";
+    return projectSettingsViewLabel(activeView);
+  }, [activePluginTab, activeView, isSettingsView]);
+
+  const activeSettingsDescription = useMemo(() => {
+    if (!isSettingsView || isProjectPluginTab(activeView)) return null;
+    return projectSettingsViewDescription(activeView);
+  }, [activeView, isSettingsView]);
+
   useEffect(() => {
+    const projectLabel = project?.name ?? routeProjectRef ?? "Project";
+    if (isSettingsView && activeSettingsTitle) {
+      setBreadcrumbs([
+        { label: "Projects", href: "/projects" },
+        { label: projectLabel, href: projectDetailHref(canonicalProjectRef, "tasks") },
+        { label: activeSettingsTitle },
+      ]);
+      return;
+    }
     setBreadcrumbs([
       { label: "Projects", href: "/projects" },
-      { label: project?.name ?? routeProjectRef ?? "Project" },
+      { label: projectLabel },
     ]);
-  }, [setBreadcrumbs, project, routeProjectRef]);
+  }, [setBreadcrumbs, project, routeProjectRef, canonicalProjectRef, isSettingsView, activeSettingsTitle]);
 
   useEffect(() => {
     if (!project) return;
-    if (routeProjectRef === canonicalProjectRef && !location.pathname.endsWith("/overview")) return;
-    if (isProjectPluginTab(activeTab)) {
-      navigate(`/projects/${canonicalProjectRef}?tab=${encodeURIComponent(activeTab)}`, { replace: true });
+    const isAliasRoute = location.pathname.endsWith("/overview") || location.pathname.endsWith("/settings");
+    if (routeProjectRef === canonicalProjectRef && !isAliasRoute) return;
+    if (activeView === "tasks" && filter) {
+      navigate(`/projects/${canonicalProjectRef}/issues/${filter}`, { replace: true });
       return;
     }
-    if (activeTab === "configuration") {
-      navigate(`/projects/${canonicalProjectRef}/configuration`, { replace: true });
-      return;
-    }
-    if (activeTab === "budget") {
-      navigate(`/projects/${canonicalProjectRef}/budget`, { replace: true });
-      return;
-    }
-    if (activeTab === "plugin-operations") {
-      navigate(`/projects/${canonicalProjectRef}/plugin-operations`, { replace: true });
-      return;
-    }
-    if (activeTab === "workspaces") {
-      navigate(`/projects/${canonicalProjectRef}/workspaces`, { replace: true });
-      return;
-    }
-    if (activeTab === "list") {
-      if (filter) {
-        navigate(`/projects/${canonicalProjectRef}/issues/${filter}`, { replace: true });
-        return;
-      }
-      navigate(`/projects/${canonicalProjectRef}/issues`, { replace: true });
-      return;
-    }
-    navigate(`/projects/${canonicalProjectRef}`, { replace: true });
-  }, [project, routeProjectRef, canonicalProjectRef, activeTab, filter, navigate, location.pathname]);
+    navigate(projectDetailHref(canonicalProjectRef, activeView), { replace: true });
+  }, [project, routeProjectRef, canonicalProjectRef, activeView, filter, navigate, location.pathname]);
 
   useEffect(() => {
     closePanel();
@@ -706,41 +514,11 @@ export function ProjectDetail() {
     if (!pluginTabDecisionLoaded) {
       return <PageSkeleton variant="detail" />;
     }
-    return <Navigate to={`/projects/${canonicalProjectRef}/issues`} replace />;
+    return <Navigate to={projectDetailHref(canonicalProjectRef, "tasks")} replace />;
   }
 
-  if (activeTab === "workspaces" && workspaceTabDecisionLoaded && !showWorkspacesTab) {
-    return <Navigate to={`/projects/${canonicalProjectRef}/issues`} replace />;
-  }
-
-  // Redirect bare /projects/:id to cached tab or default /issues
-  if (routeProjectRef && activeTab === null) {
-    let cachedTab: string | null = null;
-    if (project?.id) {
-      try { cachedTab = localStorage.getItem(`paperclip:project-tab:${project.id}`); } catch {}
-    }
-    if (cachedTab === "overview") {
-      return <Navigate to={`/projects/${canonicalProjectRef}/configuration`} replace />;
-    }
-    if (cachedTab === "configuration") {
-      return <Navigate to={`/projects/${canonicalProjectRef}/configuration`} replace />;
-    }
-    if (cachedTab === "budget") {
-      return <Navigate to={`/projects/${canonicalProjectRef}/budget`} replace />;
-    }
-    if (cachedTab === "plugin-operations" && project?.managedByPlugin) {
-      return <Navigate to={`/projects/${canonicalProjectRef}/plugin-operations`} replace />;
-    }
-    if (cachedTab === "workspaces" && workspaceTabDecisionLoaded && showWorkspacesTab) {
-      return <Navigate to={`/projects/${canonicalProjectRef}/workspaces`} replace />;
-    }
-    if (cachedTab === "workspaces" && !workspaceTabDecisionLoaded) {
-      return <PageSkeleton variant="detail" />;
-    }
-    if (isProjectPluginTab(cachedTab)) {
-      return <Navigate to={`/projects/${canonicalProjectRef}?tab=${encodeURIComponent(cachedTab)}`} replace />;
-    }
-    return <Navigate to={`/projects/${canonicalProjectRef}/issues`} replace />;
+  if (activeView === "workspaces" && workspaceTabDecisionLoaded && !showWorkspacesTab) {
+    return <Navigate to={projectDetailHref(canonicalProjectRef, "tasks")} replace />;
   }
 
   if (isLoading || projectView.kind === "reconnecting") return <PageSkeleton variant="detail" />;
@@ -757,28 +535,6 @@ export function ProjectDetail() {
   const projectStarred = isStarred(membershipsQuery.data, "project", project.id);
   const projectStarPending = projectMembershipPending && membershipMutation.variables?.starred !== undefined;
   const projectJoinLeavePending = projectMembershipPending && membershipMutation.variables?.starred === undefined;
-
-  const handleTabChange = (tab: ProjectTab) => {
-    // Cache the active tab per project
-    if (project?.id) {
-      try { localStorage.setItem(`paperclip:project-tab:${project.id}`, tab); } catch {}
-    }
-    if (isProjectPluginTab(tab)) {
-      navigate(`/projects/${canonicalProjectRef}?tab=${encodeURIComponent(tab)}`);
-      return;
-    }
-    if (tab === "workspaces") {
-      navigate(`/projects/${canonicalProjectRef}/workspaces`);
-    } else if (tab === "budget") {
-      navigate(`/projects/${canonicalProjectRef}/budget`);
-    } else if (tab === "plugin-operations") {
-      navigate(`/projects/${canonicalProjectRef}/plugin-operations`);
-    } else if (tab === "configuration") {
-      navigate(`/projects/${canonicalProjectRef}/configuration`);
-    } else {
-      navigate(`/projects/${canonicalProjectRef}/issues`);
-    }
-  };
 
   return (
     <div className="space-y-6">
@@ -845,8 +601,8 @@ export function ProjectDetail() {
             </div>
           ) : null}
         </div>
-        {classicWorkspace && (
-          <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex shrink-0 items-center gap-2">
+          {classicWorkspace && (
             <StarToggle
               size="button"
               starred={projectStarred}
@@ -859,55 +615,73 @@ export function ProjectDetail() {
                 starred: next,
               })}
             />
-          </div>
-        )}
+          )}
+          {isSettingsView ? (
+            <Button variant="outline" size="sm" asChild>
+              <Link to={projectDetailHref(canonicalProjectRef, "tasks")}>
+                <ArrowLeft className="h-3.5 w-3.5 mr-1.5" aria-hidden="true" />
+                Back to tasks
+              </Link>
+            </Button>
+          ) : (
+            <Button variant="ghost" size="icon-sm" asChild>
+              <Link
+                to={projectDetailHref(canonicalProjectRef, "general")}
+                aria-label="Project settings"
+                title="Project settings"
+                data-testid="project-settings-link"
+              >
+                <Settings className="h-4 w-4" aria-hidden="true" />
+              </Link>
+            </Button>
+          )}
+        </div>
       </div>
 
-      <PluginSlotOutlet
-        slotTypes={["toolbarButton", "contextMenuItem"]}
-        entityType="project"
-        context={{ companyId: resolvedCompanyId ?? null, companyPrefix: companyPrefix ?? null, projectId: project.id, projectRef: canonicalProjectRef, entityId: project.id, entityType: "project" }}
-        className="flex flex-wrap gap-2"
-        itemClassName="inline-flex"
-        missingBehavior="placeholder"
-      />
-      <PluginLauncherOutlet
-        placementZones={["toolbarButton"]}
-        entityType="project"
-        context={{ companyId: resolvedCompanyId ?? null, companyPrefix: companyPrefix ?? null, projectId: project.id, projectRef: canonicalProjectRef, entityId: project.id, entityType: "project" }}
-        className="flex flex-wrap gap-2"
-        itemClassName="inline-flex"
-      />
-      <Tabs value={activeTab ?? "list"} onValueChange={(value) => handleTabChange(value as ProjectTab)}>
-        <PageTabBar
-          items={[
-            { value: "list", label: "Tasks" },
-            ...(project.managedByPlugin ? [{ value: "plugin-operations", label: "Plugin operations" }] : []),
-            ...(showWorkspacesTab ? [{ value: "workspaces", label: "Workspaces" }] : []),
-            { value: "configuration", label: "Configuration" },
-            { value: "budget", label: "Budget" },
-            ...pluginTabItems.map((item) => ({ value: item.value, label: item.label })),
-          ]}
-          align="start"
-          value={activeTab ?? "list"}
-          onValueChange={(value) => handleTabChange(value as ProjectTab)}
-        />
-      </Tabs>
-
-      {activeTab === "list" && project?.id && resolvedCompanyId && (
-        <ProjectIssuesList projectId={project.id} companyId={resolvedCompanyId} issuesQuery={projectIssuesQuery} />
+      {!isSettingsView && (
+        <>
+          <PluginSlotOutlet
+            slotTypes={["toolbarButton", "contextMenuItem"]}
+            entityType="project"
+            context={{ companyId: resolvedCompanyId ?? null, companyPrefix: companyPrefix ?? null, projectId: project.id, projectRef: canonicalProjectRef, entityId: project.id, entityType: "project" }}
+            className="flex flex-wrap gap-2"
+            itemClassName="inline-flex"
+            missingBehavior="placeholder"
+          />
+          <PluginLauncherOutlet
+            placementZones={["toolbarButton"]}
+            entityType="project"
+            context={{ companyId: resolvedCompanyId ?? null, companyPrefix: companyPrefix ?? null, projectId: project.id, projectRef: canonicalProjectRef, entityId: project.id, entityType: "project" }}
+            className="flex flex-wrap gap-2"
+            itemClassName="inline-flex"
+          />
+        </>
       )}
 
-      {activeTab === "plugin-operations" && project?.id && resolvedCompanyId && project.managedByPlugin && (
+      {isSettingsView && activeSettingsTitle ? (
+        <div className="mb-4 space-y-1">
+          <h2 className="text-lg font-semibold text-foreground">{activeSettingsTitle}</h2>
+          {activeSettingsDescription ? (
+            <p className="text-sm text-muted-foreground">{activeSettingsDescription}</p>
+          ) : null}
+        </div>
+      ) : null}
+
+      {activeView === "tasks" && project?.id && resolvedCompanyId && (
+        <ProjectIssuesList projectId={project.id} projectName={project.name} companyId={resolvedCompanyId} issuesQuery={projectIssuesQuery} />
+      )}
+
+      {activeView === "plugin-operations" && project?.id && resolvedCompanyId && project.managedByPlugin && (
         <ProjectPluginOperationsList
           projectId={project.id}
+          projectName={project.name}
           companyId={resolvedCompanyId}
           pluginKey={project.managedByPlugin.pluginKey}
           issuesQuery={pluginOperationsIssuesQuery}
         />
       )}
 
-      {activeTab === "workspaces" ? (
+      {activeView === "workspaces" ? (
         workspaceTabDecisionLoaded ? (
           workspaceTabFailure ? (
             <QueryErrorState
@@ -929,10 +703,11 @@ export function ProjectDetail() {
         )
       ) : null}
 
-      {activeTab === "configuration" && (
+      {(activeView === "general" || activeView === "repositories") && (
         <div className="max-w-4xl">
           <ProjectProperties
             project={project}
+            section={activeView}
             onUpdate={(data) => updateProject.mutate(data)}
             onFieldUpdate={updateProjectField}
             getFieldSaveState={(field) => fieldSaveStates[field] ?? "idle"}
@@ -942,7 +717,7 @@ export function ProjectDetail() {
         </div>
       )}
 
-      {activeTab === "budget" && resolvedCompanyId ? (
+      {activeView === "budget" && resolvedCompanyId ? (
         <div className="max-w-3xl">
           <BudgetPolicyCard
             summary={projectBudgetSummary}

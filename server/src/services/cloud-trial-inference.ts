@@ -52,6 +52,7 @@ import {
 } from "./cloud-trial-status.js";
 import { publishLiveEvent } from "./live-events.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+import type { RemoteHttpEndpointLookup } from "./remote-http-endpoint-guard.js";
 import {
   resolveAuthorizedTrialInferencePlugin,
   resolveTrialInferencePluginClient,
@@ -77,6 +78,8 @@ export function assertCloudTrialInferenceEligible(db: Db, companyId: string): Pr
 export interface CloudTrialInferenceOptions {
   env?: CloudInstanceEnv;
   fetchImpl?: typeof fetch;
+  lookup?: RemoteHttpEndpointLookup;
+  allowLoopback?: boolean;
   now?: () => number;
   workerManager?: PluginWorkerManager | null;
   pluginTimeoutMs?: number;
@@ -296,7 +299,13 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
     ]);
     const heldIssueIds = heldIssues.map((h) => h.id);
 
-    const defaultModel = resolveCloudTrialModel(pluginStatus?.model ?? undefined);
+    const defaultModel = resolveCloudTrialModel(
+      pluginStatus?.defaultModel ?? pluginStatus?.model ?? undefined,
+    );
+    const migrationTargetModels =
+      pluginStatus?.migrationTargetModels && pluginStatus.migrationTargetModels.length > 0
+        ? [...pluginStatus.migrationTargetModels]
+        : undefined;
 
     if (!pluginStatus || !enabled) {
       return {
@@ -315,6 +324,7 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
         spentUsdCents: 0,
         remainingUsdCents: 0,
         defaultModel,
+        ...(migrationTargetModels ? { migrationTargetModels } : {}),
         canMigrate,
         trialAgentIds,
         trialAgents,
@@ -366,6 +376,7 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
       spentUsdCents,
       remainingUsdCents: effectiveStatus === "exhausted" ? 0 : rawRemainingCents,
       defaultModel,
+      ...(migrationTargetModels ? { migrationTargetModels } : {}),
       canMigrate,
       trialAgentIds,
       trialAgents,
@@ -457,12 +468,13 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
               setResolvedOnboardingVariant(onboardingVariant);
               setResolvedCloudTrialInferenceEnabled(trialInferenceEnabled);
             }
+            const resolvedTrialModel = resolveCloudTrialModel(
+              status?.defaultModel ?? status?.model,
+            );
             return {
               onboardingVariant,
               trialInferenceEnabled,
-              ...(status?.model?.trim()
-                ? { trialModel: resolveCloudTrialModel(status.model) }
-                : {}),
+              ...(resolvedTrialModel ? { trialModel: resolvedTrialModel } : {}),
             };
           } catch (err) {
             logger.warn(
@@ -572,7 +584,55 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
       input: MigrateCloudTrialAgentsInput,
       actor: CloudTrialMigrationActor,
     ) => {
-      const result = await migrateCloudTrialAgents(db, companyId, input, actor, state);
+      let pluginDefaultModel = proxy.getCachedDefaultModel(companyId);
+      let pluginMigrationTargetModels = proxy.getCachedMigrationTargetModels(companyId);
+      const statusClient = await resolveTrialInferencePluginClient(db, {
+        companyId,
+        method: "getTrialInferenceStatus",
+        workerManager: opts.workerManager,
+        env: pluginEnv,
+        timeoutMs: pluginTimeoutMs,
+        now,
+      });
+      if (statusClient) {
+        try {
+          const observedEpoch = proxy.getPluginExhaustionEpoch(companyId);
+          const pluginStatus = await statusClient.getStatus({ companyId, refreshUsage: false });
+          if (pluginStatus) {
+            proxy.syncPluginStatusState(companyId, pluginStatus, observedEpoch);
+            pluginDefaultModel =
+              pluginStatus.defaultModel?.trim()
+              || pluginStatus.model?.trim()
+              || undefined;
+            pluginMigrationTargetModels =
+              pluginStatus.migrationTargetModels && pluginStatus.migrationTargetModels.length > 0
+                ? [...pluginStatus.migrationTargetModels]
+                : undefined;
+          }
+        } catch (err) {
+          logger.warn(
+            {
+              companyId,
+              pluginKey: statusClient.pluginKey,
+              err: err instanceof Error ? err.message : String(err),
+            },
+            "Trial inference plugin getStatus failed during migrateTrialAgents; using cached or configured migration targets",
+          );
+        }
+      }
+      const result = await migrateCloudTrialAgents(
+        db,
+        companyId,
+        input,
+        actor,
+        state,
+        pluginDefaultModel || pluginMigrationTargetModels
+          ? {
+              defaultModel: pluginDefaultModel,
+              migrationTargetModels: pluginMigrationTargetModels,
+            }
+          : undefined,
+      );
       const migratedAgentIds = result.agents.map((a) => a.agentId);
       if (migratedAgentIds.length > 0) {
         proxy.revokeAgentTokens(companyId, migratedAgentIds);

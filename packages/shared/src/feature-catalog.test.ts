@@ -44,6 +44,22 @@ describe("INSTANCE_FEATURE_CATALOG", () => {
     });
     expect(buildFeatureCatalogArtifact("2026.1020.0").features.enableCodeMode).toEqual({ tier: "managed" });
   });
+  it("keeps Dotta's Right Task a preference flag disabled by default on Cloud and self-hosted instances", () => {
+    expect(INSTANCE_FEATURE_CATALOG.enableDottasRightTask).toMatchObject({
+      tier: "preference",
+      cloudDefault: false,
+      selfHostedDefault: false,
+    });
+    expect(buildFeatureCatalogArtifact("2026.1020.0").features.enableDottasRightTask).toEqual({ tier: "preference" });
+  });
+  it("keeps Teams a managed rollout disabled by default on Cloud and self-hosted instances", () => {
+    expect(INSTANCE_FEATURE_CATALOG.enableTeams).toMatchObject({
+      tier: "managed",
+      cloudDefault: false,
+      selfHostedDefault: false,
+    });
+    expect(buildFeatureCatalogArtifact("2026.1020.0").features.enableTeams).toEqual({ tier: "managed" });
+  });
   it("enables chat connectors by default on Cloud while keeping self-hosted opt-in", () => {
     expect(INSTANCE_FEATURE_CATALOG.enableChatConnectors).toMatchObject({
       tier: "managed", cloudDefault: true, selfHostedDefault: false,

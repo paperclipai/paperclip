@@ -18,7 +18,8 @@ import * as harnessStorage from "./native-harness-backup-storage.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { findNativeSessionResumeRun, nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "./native-session-resume.js";
 import { buildNativeHarnessBackupManifest, migrateRunnerdStateRootForExecution, priorLeaseReleaseWait,
-  resolveNativeHarnessPersistenceProfile, scopedRunnerdStateRoot } from "./native-session-executor.js";
+  resolveNativeHarnessPersistenceProfile, restoreRemoteSuspendedRunnerCheckpoint,
+  scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
 type Opened = "connected" | "command delivered" | "ticket used" | "session opened" | "third command" | "replayed";
@@ -164,7 +165,7 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
       beforeCreatedAt: at(50) });
     const connectedCheckpoint = async (runId: string) => (await controllerState(identity(runId), "never opened", "connected")).checkpoint;
     const owner = async () => JSON.parse(await readFile(join(root, "control-plane/control-plane-state.json"), "utf8")).identity.runId;
-    return { companyId, agentId, issueId, sessionId, sourceId, cutId, currentId, root, follow, selected, owner, download, at, writeOwnState, lastRefusedId, connectedCheckpoint, current };
+    return { companyId, agentId, issueId, sessionId, sourceId, cutId, currentId, root, follow, selected, owner, download, at, writeOwnState, lastRefusedId, connectedCheckpoint, current, settled };
   }
 
   const archives = async (root: string) => existsSync(join(root, "continuity-breaks")) ? readdir(join(root, "continuity-breaks")) : [];
@@ -374,5 +375,76 @@ describeEmbeddedPostgres("follow-ups after a run that never opened its session",
     f.download.mockRejectedValue(new Error("native_harness_storage_download_stalled"));
     await expect(f.follow(true)).resolves.toMatchObject({ priorOwnerRetired: false });
     expect(f.download).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { status: "retained", cleanupStatus: null },
+    { status: "pending_cleanup", cleanupStatus: null },
+    { status: "failed", cleanupStatus: "failed" },
+  ] as const)(
+    "skips retained-sandbox checkpoint restore when resuming a separate sandbox after a $status prior lease",
+    async ({ status, cleanupStatus }) => {
+      const f = await history(0);
+      await mkdir(join(f.root, "control-plane"), { recursive: true, mode: 0o700 });
+      await writeFile(join(f.root, "control-plane/control-plane-state.json"), f.settled.bytes, { mode: 0o600 });
+      await db.update(environmentLeases).set({
+        status,
+        releasedAt: null,
+        cleanupStatus,
+      }).where(eq(environmentLeases.heartbeatRunId, f.sourceId));
+      const execute = vi.fn();
+
+      await expect(restoreRemoteSuspendedRunnerCheckpoint({
+        db,
+        execution: f.current,
+        runnerExecutionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          remoteCwd: "/workspace",
+          environmentId: randomUUID(),
+          leaseId: `lease-${f.currentId}`,
+          providerKey: "daytona",
+          sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: `sandbox-${f.currentId}` },
+          runner: { execute },
+        } as never,
+      }, f.root)).resolves.toBeUndefined();
+      expect(execute).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps failing closed in retained-sandbox checkpoint restore when prior lease evidence is missing or matches the resumed sandbox", async () => {
+    const f = await history(0);
+    await mkdir(join(f.root, "control-plane"), { recursive: true, mode: 0o700 });
+    await writeFile(join(f.root, "control-plane/control-plane-state.json"), f.settled.bytes, { mode: 0o600 });
+    const currentProviderLeaseId = `sandbox-${f.currentId}`;
+    const target = {
+      kind: "remote",
+      transport: "sandbox",
+      remoteCwd: "/workspace",
+      environmentId: randomUUID(),
+      leaseId: `lease-${f.currentId}`,
+      providerKey: "daytona",
+      sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: currentProviderLeaseId },
+      runner: { execute: vi.fn() },
+    } as never;
+
+    await db.update(environmentLeases).set({
+      providerLeaseId: currentProviderLeaseId,
+      status: "retained",
+      releasedAt: null,
+      cleanupStatus: null,
+    }).where(eq(environmentLeases.heartbeatRunId, f.sourceId));
+    await expect(restoreRemoteSuspendedRunnerCheckpoint({
+      db,
+      execution: f.current,
+      runnerExecutionTarget: target,
+    }, f.root)).rejects.toThrow("native_controller_recovery_missing_evidence:retained_sandbox_binding");
+
+    await db.delete(environmentLeases).where(eq(environmentLeases.heartbeatRunId, f.sourceId));
+    await expect(restoreRemoteSuspendedRunnerCheckpoint({
+      db,
+      execution: f.current,
+      runnerExecutionTarget: target,
+    }, f.root)).rejects.toThrow("native_controller_recovery_missing_evidence:retained_sandbox_binding");
   });
 });

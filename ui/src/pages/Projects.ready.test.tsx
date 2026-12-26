@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -51,8 +51,10 @@ vi.mock("../hooks/usePageContentReady", () => ({
   usePageContentReady: (ready: boolean) => state.usePageContentReady(ready),
 }));
 
-vi.mock("../components/EntityRow", () => ({
-  EntityRow: ({ title }: { title: string }) => <div data-testid="project-row">{title}</div>,
+vi.mock("@/lib/router", () => ({
+  Link: ({ to, children, className }: { to: string; children: ReactNode; className?: string }) => (
+    <a href={to} className={className}>{children}</a>
+  ),
 }));
 
 vi.mock("@/components/ProjectsToolbar", () => ({

@@ -22,7 +22,7 @@ import { heartbeatsApi } from "../api/heartbeats";
 import { issuesApi } from "../api/issues";
 import { projectsApi } from "../api/projects";
 import { routinesApi } from "../api/routines";
-import { IssuesList } from "../components/IssuesList";
+import { TaskCollection } from "../components/TaskCollection";
 import { PageTabBar } from "../components/PageTabBar";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { PluginSlotMount, PluginSlotOutlet, usePluginSlots } from "@/plugins/slots";
@@ -558,7 +558,8 @@ function ExecutionWorkspaceIssuesList({
   );
 
   return (
-    <IssuesList
+    <TaskCollection
+      companyId={companyId}
       issues={issues}
       isLoading={isLoading}
       error={error}
@@ -566,8 +567,10 @@ function ExecutionWorkspaceIssuesList({
       projects={projectOptions}
       liveIssueIds={liveIssueIds}
       projectId={project?.id}
-      viewStateKey="paperclip:execution-workspace-issues-view"
-      baseCreateIssueDefaults={createIssueDefaults}
+      collectionKey="execution-workspace-issues"
+      ariaLabel={`${workspace.name} tasks`}
+      createIssueDefaults={createIssueDefaults}
+      emptyMessage="No tasks in this workspace."
       onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
     />
   );

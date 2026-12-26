@@ -9,9 +9,15 @@ import {
 import {
   defaultMigrationTargetForProvider,
   isAgentUsingCloudTrialInference,
+  migrationTargetOverridesFromOptions,
+  resolveCloudTrialModel,
+  type AiProvider,
+  type CloudTrialMigrationTarget,
+  type CloudTrialMigrationTargetOverrides,
   type MigrateCloudTrialAgentsInput,
   type MigrateCloudTrialAgentsResult,
   type MigratedCloudTrialAgentSummary,
+  type TrialMigrationModelOption,
 } from "@paperclipai/shared";
 import { badRequest, forbidden, notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
@@ -22,7 +28,7 @@ import { connectionManagementService } from "./connection-management.js";
 import { heartbeatService } from "./heartbeat.js";
 import { publishLiveEvent } from "./live-events.js";
 import { toolAccessService } from "./tool-access.js";
-import { trackCloudPostHogEvent } from "../telemetry.js";
+import { emitServerTelemetryPluginEvent } from "../telemetry.js";
 import { readJsonRecord, type CloudTrialState } from "./cloud-trial-types.js";
 import {
   canActorConfigureTrialAgent,
@@ -34,6 +40,40 @@ import {
 export interface CloudTrialMigrationActor {
   userId: string;
   actor?: AuthorizationActor;
+}
+
+export interface CloudTrialMigrationPluginPolicy {
+  defaultModel?: string | null;
+  migrationTargetModels?: readonly TrialMigrationModelOption[] | null;
+}
+
+export function resolveEffectiveMigrationTargets(
+  state: CloudTrialState,
+  pluginPolicy?: CloudTrialMigrationPluginPolicy,
+): CloudTrialMigrationTargetOverrides {
+  const pluginOverrides = migrationTargetOverridesFromOptions(
+    pluginPolicy?.migrationTargetModels,
+  );
+  if (!pluginOverrides.openrouter && pluginPolicy?.defaultModel?.trim()) {
+    const normalizedDefaultModel = resolveCloudTrialModel(pluginPolicy.defaultModel);
+    if (normalizedDefaultModel) {
+      pluginOverrides.openrouter = {
+        model: normalizedDefaultModel,
+      };
+    }
+  }
+  const envOverrides = state.configuredMigrationTargets();
+  const merged: CloudTrialMigrationTargetOverrides = { ...pluginOverrides };
+  for (const [provider, override] of Object.entries(envOverrides) as Array<
+    [AiProvider, Partial<CloudTrialMigrationTarget> | undefined]
+  >) {
+    if (!override) continue;
+    merged[provider] = {
+      ...merged[provider],
+      ...override,
+    };
+  }
+  return merged;
 }
 
 /**
@@ -53,6 +93,7 @@ export async function migrateCloudTrialAgents(
   input: MigrateCloudTrialAgentsInput,
   actorCtx: CloudTrialMigrationActor,
   state: CloudTrialState,
+  pluginPolicy?: CloudTrialMigrationPluginPolicy,
 ): Promise<MigrateCloudTrialAgentsResult> {
   // 1. Verify the connection + grant belong to this company and are active.
   const [grantRow] = await db
@@ -116,6 +157,19 @@ export async function migrateCloudTrialAgents(
     }
   }
 
+  const targetSpec = defaultMigrationTargetForProvider(
+    input.provider,
+    input.method,
+    input.model,
+    resolveEffectiveMigrationTargets(state, pluginPolicy),
+  );
+  if (!targetSpec) {
+    throw badRequest(
+      `No migration target model is configured for provider "${input.provider}". Provide a model or supply migrationTargetModels from the trial inference plugin.`,
+      { code: "cloud_trial_migration_model_required", provider: input.provider },
+    );
+  }
+
   // 3. Check & add missing connection install access atomically under the
   // connection write lock so concurrent access changes are never overwritten.
   if (targets.length > 0) {
@@ -167,12 +221,6 @@ export async function migrateCloudTrialAgents(
     }
   }
 
-  const targetSpec = defaultMigrationTargetForProvider(
-    input.provider,
-    input.method,
-    input.model,
-    state.configuredMigrationTargets(),
-  );
   const binding = {
     provider: input.provider,
     method: input.method,
@@ -426,7 +474,7 @@ export async function migrateCloudTrialAgents(
     exhaustedAtMs !== null
       ? Math.max(0, Math.round((state.now() - exhaustedAtMs) / 1000))
       : undefined;
-  trackCloudPostHogEvent(
+  void emitServerTelemetryPluginEvent(
     "cloud_trial.migrated",
     {
       provider: input.provider,

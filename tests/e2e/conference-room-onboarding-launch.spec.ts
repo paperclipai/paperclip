@@ -30,14 +30,18 @@ test.describe("Chat launch after onboarding wizard", () => {
       const response = await route.fetch();
       await route.fulfill({ response, json: { ...await response.json(), enableManagedSandboxOnly: true, enableCloudTrialInference: true } });
     });
-    await page.route("**/cloud-inference/status", route => route.fulfill({ json: { status: "not_issued" } }));
+    await page.route("**/cloud-inference/status", route => route.fulfill({
+      json: { status: "not_issued", defaultModel: "openrouter/test-starter-model" },
+    }));
     await page.goto(`/${company.issuePrefix}/onboarding`);
     await page.locator("#onboarding-agent-name").fill(fixtureAgentName);
     await page.getByRole("button", { name: "Next", exact: true }).click();
     const hire = page.waitForRequest(req => req.url().endsWith("/agent-hires") && req.method() === "POST");
     await page.getByRole("button", { name: "Start free" }).click();
     expect((await hire).postDataJSON()).toMatchObject({
-      adapterType: "paperclip_runner", runtimeConfig: { cloudTrialInference: true },
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "opencode", model: "openrouter/test-starter-model" },
+      runtimeConfig: { cloudTrialInference: true },
     });
     await page.getByRole("button", { name: "Get started" }).click();
     await expect(page.getByText(welcomeFixtureText, { exact: true })).toBeVisible();

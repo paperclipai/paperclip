@@ -85,6 +85,9 @@ const KeyboardShortcutsCheatsheet = lazy(() =>
 const AppDetailSidebar = lazy(() =>
   import("./AppConnectionSidebar.production").then((module) => ({ default: module.AppDetailSidebar })),
 );
+const ProjectSettingsSidebar = lazy(() =>
+  import("./ProjectSettingsSidebar").then((module) => ({ default: module.ProjectSettingsSidebar })),
+);
 
 function getCompanyRouteSegment(
   pathname: string,
@@ -147,16 +150,18 @@ export function Layout() {
   const navigate = useNavigate();
   const location = useLocation();
   const navigationType = useNavigationType();
-  const isTaskDetailRoute = classifyShellRoute(location.pathname, companyPrefix).isTaskDetail;
+  const shellRoute = classifyShellRoute(location.pathname, companyPrefix, location.search);
+  const isTaskDetailRoute = shellRoute.isTaskDetail;
   const isCompanySettingsRoute = [
     "/company/settings",
     "/company/export",
     "/company/import",
   ].some((settingsPath) => location.pathname.includes(settingsPath));
-  const companyPathSegments = getCompanyPathSegments(
-    location.pathname,
-    companyPrefix,
-  );
+  const companyPathSegments = shellRoute.companySegments;
+  const projectSettingsRef =
+    shellRoute.builtInContextualSurface === "project-settings"
+      ? (companyPathSegments[1] ?? null)
+      : null;
   const isToolsRoute = companyPathSegments[0]?.toLowerCase() === "tools";
   const isAppsRoute = companyPathSegments[0]?.toLowerCase() === "apps";
   const appDetailApplicationId =
@@ -222,6 +227,10 @@ export function Layout() {
   );
   const secondarySidebar = isCompanySettingsRoute ? (
     <CompanySettingsSidebar />
+  ) : projectSettingsRef ? (
+    <Suspense fallback={null}>
+      <ProjectSettingsSidebar projectRef={projectSettingsRef} />
+    </Suspense>
   ) : appDetailApplicationId ? (
     <Suspense fallback={null}>
       <AppDetailSidebar
@@ -357,48 +366,55 @@ export function Layout() {
     onGoToInbox: () => navigate("/inbox"),
   });
 
-  // Swipe gesture to open/close sidebar on mobile
+  // Swipe gesture to close sidebar on mobile.
+  // Left-edge swipe-right is intentionally not intercepted because mobile
+  // browsers use it for back navigation.
   useEffect(() => {
-    if (!isMobile) return;
+    if (!isMobile || !sidebarOpen) return;
 
-    const EDGE_ZONE = 30; // px from left edge to start open-swipe
     const MIN_DISTANCE = 50; // minimum horizontal swipe distance
     const MAX_VERTICAL = 75; // max vertical drift before we ignore
 
     let startX = 0;
     let startY = 0;
+    let tracking = false;
 
     const onTouchStart = (e: TouchEvent) => {
-      const t = e.touches[0]!;
+      const t = e.touches[0];
+      if (!t) return;
       startX = t.clientX;
       startY = t.clientY;
+      tracking = true;
     };
 
     const onTouchEnd = (e: TouchEvent) => {
-      const t = e.changedTouches[0]!;
+      if (!tracking) return;
+      tracking = false;
+      const t = e.changedTouches[0];
+      if (!t) return;
       const dx = t.clientX - startX;
       const dy = Math.abs(t.clientY - startY);
 
       if (dy > MAX_VERTICAL) return; // vertical scroll, ignore
 
-      // Swipe right from left edge → open
-      if (!sidebarOpen && startX < EDGE_ZONE && dx > MIN_DISTANCE) {
-        setSidebarOpen(true);
-        return;
-      }
-
       // Swipe left when open → close
-      if (sidebarOpen && dx < -MIN_DISTANCE) {
+      if (dx < -MIN_DISTANCE) {
         setSidebarOpen(false);
       }
     };
 
+    const onTouchCancel = () => {
+      tracking = false;
+    };
+
     document.addEventListener("touchstart", onTouchStart, { passive: true });
     document.addEventListener("touchend", onTouchEnd, { passive: true });
+    document.addEventListener("touchcancel", onTouchCancel, { passive: true });
 
     return () => {
       document.removeEventListener("touchstart", onTouchStart);
       document.removeEventListener("touchend", onTouchEnd);
+      document.removeEventListener("touchcancel", onTouchCancel);
     };
   }, [isMobile, sidebarOpen, setSidebarOpen]);
 

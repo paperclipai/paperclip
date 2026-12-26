@@ -1,41 +1,4 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import type { ManagedExperimentalFeatureKey } from "@paperclipai/shared";
-
-const CLOUD_STAGING_EXPERIMENTAL_KEYS: ReadonlySet<string> = new Set([
-  "autoRestartDevServerWhenIdle",
-  "enableAgentChat",
-  "enableBetaSkills",
-  "enableBuiltInAgents",
-  "enableArtifactsV1",
-  "enableChatConnectors",
-  "enableClassicTaskInterface",
-  "enableCodeMode",
-  "enableCombinedInboxTasks",
-  "enableConferenceRoomChat",
-  "enableExperimentalFileViewer",
-  "enableCloudTrialInference",
-  "enableGoogleWorkspaceConnector",
-  "enableGoogleWorkspaceSelfManagedConnector",
-  "enableAwsConnector",
-  "enableGoalsSidebarLink",
-  "enableGrokBot",
-  "enableIsolatedWorkspaces",
-  "enableIsolatedWorkspacesByDefault",
-  "enableIssuePlanDecompositions",
-  "enableMuse",
-  "enableOpenAiDot",
-  "enablePaperclipDeveloperMode",
-  "enableRecords",
-  "enableResponsibilities",
-  "enableServerInfoDebugView",
-  "enableSimplifiedEnglishInteractions",
-  "enableSmokeLab",
-  "enableWorktreeRunExecution",
-] satisfies ManagedExperimentalFeatureKey[]);
-
-export function isCloudStagingExperimentalSetting(key: string): boolean {
-  return CLOUD_STAGING_EXPERIMENTAL_KEYS.has(key);
-}
 
 export type CloudInstanceEnv = Record<string, string | undefined>;
 
@@ -144,11 +107,6 @@ export function cloudTenantServerCallHeaders(
     authorization: `Bearer ${bearer}`,
     ...(stackToken ? { [CLOUD_TENANT_STACK_TOKEN_HEADER]: stackToken } : {}),
   };
-}
-
-export function isCloudStagingInstance(env: CloudInstanceEnv = process.env): boolean {
-  const host = normalizeOptionalEnvValue(env.PAPERCLIP_PRIMARY_HOST);
-  return isCloudManagedInstance(env) && host !== null && /^[a-z0-9-]+\.staging\.paperclip\.app$/i.test(host);
 }
 
 /**

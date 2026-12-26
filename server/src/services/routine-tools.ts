@@ -1,5 +1,7 @@
 import {
   createCoordinatedTasksSchema,
+  createRoutineTemplateOfferSchema,
+  createRoutineTemplateSchema,
   decideRecordReviewSchema,
   inspectWorkFrontierQuerySchema,
   ISSUE_PRIORITIES,
@@ -8,17 +10,22 @@ import {
   routineSuggestionCadenceLabel,
   routineSuggestionCadenceSchema,
   routineSuggestionCronExpression,
+  routineTemplateCategorySchema,
+  routineTemplateScheduleSchema,
   setRecordRequirementsSchema,
   updateRequirementSchema,
   upsertRequirementSchema,
   type CompanyRecordDetail,
   type CreateCoordinatedTasksResponse,
   type InspectWorkFrontierResponse,
+  type RecommendRoutineTemplatePayload,
   type RecordDatabaseDetail,
   type RecordRequirementDto,
   type RequirementDto,
   type RoutineDetail,
   type RoutineListItem,
+  type RoutineTemplateDetail,
+  type RoutineTemplateSummary,
   type RoutineTrigger,
 } from "@paperclipai/shared";
 import { z } from "zod";
@@ -34,7 +41,33 @@ import { RECORD_TOOL_UUID_RE, recordHref } from "./record-tools-schemas.js";
  * routine and its schedule is one routine revision the person can restore;
  * filing it under a responsibility is saved in their Dashboard history.
  */
-export const ROUTINE_TOOL_NAMES = ["list_routines", "update_routine"] as const;
+export const ROUTINE_TEMPLATE_TOOL_NAMES = [
+  "search_routine_templates",
+  "get_routine_template",
+  "recommend_routine_template",
+  "create_routine_template",
+] as const;
+export type RoutineTemplateToolName = (typeof ROUTINE_TEMPLATE_TOOL_NAMES)[number];
+
+export function isRoutineTemplateTool(name: string): name is RoutineTemplateToolName {
+  return (ROUTINE_TEMPLATE_TOOL_NAMES as readonly string[]).includes(name);
+}
+
+export const INSTALLABLE_ROUTINES_DISABLED_CODE = "installable_routines_disabled" as const;
+
+export function routineTemplateToolsDisabledError() {
+  return new HttpError(
+    404,
+    "Installable routines are turned off on this instance. Enable Installable Routines in Experimental settings to use routine template tools.",
+    { code: INSTALLABLE_ROUTINES_DISABLED_CODE },
+  );
+}
+
+export const ROUTINE_TOOL_NAMES = [
+  "list_routines",
+  "update_routine",
+  ...ROUTINE_TEMPLATE_TOOL_NAMES,
+] as const;
 export type RoutineToolName = (typeof ROUTINE_TOOL_NAMES)[number];
 
 export function isRoutineTool(name: string): name is RoutineToolName {
@@ -42,6 +75,32 @@ export function isRoutineTool(name: string): name is RoutineToolName {
 }
 
 const uuid = z.string().guid();
+
+export const searchRoutineTemplatesToolInput = z.object({
+  query: z.string().trim().min(1).max(200).optional(),
+  category: routineTemplateCategorySchema.optional(),
+  connection: z.string().trim().min(1).max(100).optional(),
+  role: z.string().trim().min(1).max(100).optional(),
+  limit: z.number().int().min(1).max(25).optional().default(10),
+}).strict();
+
+export const getRoutineTemplateToolInput = z.object({
+  templateRef: z.string().trim().min(1).max(200),
+}).strict();
+
+export const recommendRoutineTemplateToolInput = z.object({
+  templateRef: z.string().trim().min(1).max(200),
+  reason: z.string().trim().min(1).max(1000),
+  idempotencyKey: z.string().trim().min(1).max(255),
+  taskId: z.string().trim().min(1).max(200).optional(),
+  title: z.string().trim().min(1).max(200).optional(),
+  assigneeAgentId: uuid.nullable().optional(),
+  projectId: uuid.nullable().optional(),
+  schedule: routineTemplateScheduleSchema.optional(),
+  timezone: z.string().trim().min(1).max(100).optional(),
+  setupValues: z.record(z.string().trim().min(1).max(120), z.string().max(4000)).optional(),
+  customizedInstructions: z.string().trim().min(1).max(50_000).optional(),
+}).strict();
 
 export const listRoutinesToolInput = z.object({
   query: z.string().trim().min(1).max(200).optional(),
@@ -78,9 +137,10 @@ export const updateRoutineToolInput = z.object({
 type ApiMeta = { version?: string | null; owner?: string | null };
 type ApiCall = (method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown, meta?: ApiMeta) => Promise<unknown>;
 
-function apiCaller(input: { apiUrl: string; token: string }, fetcher: typeof fetch): ApiCall {
+function apiCaller(input: { apiUrl: string; token: string; runId?: string | null }, fetcher: typeof fetch): ApiCall {
+  const headers = input.runId ? { "X-Paperclip-Run-Id": input.runId } : undefined;
   return async (method, path, body, meta) => {
-    const response = await fetchPaperclipApi({ ...input, method, path, body, fetcher });
+    const response = await fetchPaperclipApi({ ...input, method, path, body, headers, fetcher });
     const result = await response.json().catch(() => ({}));
     if (meta) {
       meta.version = response.headers.get("x-paperclip-dashboard-version");
@@ -228,6 +288,180 @@ async function updateRoutine(call: ApiCall, companyId: string, args: unknown, pr
   };
 }
 
+async function searchRoutineTemplates(
+  call: ApiCall,
+  companyId: string,
+  args: unknown,
+  prefix: string | null | undefined,
+) {
+  const input = searchRoutineTemplatesToolInput.parse(args ?? {});
+  const params = new URLSearchParams();
+  if (input.query) params.set("q", input.query);
+  if (input.category) params.set("category", input.category);
+  if (input.connection) params.set("connection", input.connection);
+  if (input.role) params.set("role", input.role);
+  const query = params.toString() ? `?${params}` : "";
+  const raw = await call("GET", `/companies/${encodeURIComponent(companyId)}/routine-templates${query}`) as
+    | RoutineTemplateSummary[]
+    | { templates?: RoutineTemplateSummary[] };
+  const matches = Array.isArray(raw) ? raw : Array.isArray(raw?.templates) ? raw.templates : [];
+  return {
+    total: matches.length,
+    templates: matches.slice(0, input.limit).map((template) => ({
+      key: template.key,
+      slug: template.slug,
+      name: template.name,
+      tagline: template.tagline,
+      category: template.category,
+      icon: template.icon,
+      tags: template.tags,
+      recommendedRole: template.recommendedRole ?? null,
+      defaultSchedule: template.defaultSchedule,
+      defaultCadenceLabel: template.defaultCadenceLabel,
+      requiredConnections: template.requiredConnections,
+      optionalConnections: template.optionalConnections,
+      connections: template.connections,
+      setupFieldsCount: template.setupFieldsCount,
+      alreadyInstalled: template.alreadyInstalled,
+      installedRoutines: template.installedRoutines.map((copy) => ({
+        id: copy.id,
+        title: copy.title,
+        status: copy.status,
+        href: pageHref(prefix, `/routines/${encodeURIComponent(copy.id)}`),
+      })),
+      suggestedAgent: template.suggestedAgent
+        ? { id: template.suggestedAgent.id, name: template.suggestedAgent.name, reason: template.suggestedAgent.reason }
+        : null,
+      hasSampleOutput: template.hasSampleOutput,
+    })),
+    truncated: matches.length > input.limit,
+  };
+}
+
+async function getRoutineTemplate(
+  call: ApiCall,
+  companyId: string,
+  args: unknown,
+  prefix: string | null | undefined,
+) {
+  const input = getRoutineTemplateToolInput.parse(args ?? {});
+  const template = await call(
+    "GET",
+    `/companies/${encodeURIComponent(companyId)}/routine-templates/${encodeURIComponent(input.templateRef)}`,
+  ) as RoutineTemplateDetail;
+  return {
+    key: template.key,
+    slug: template.slug,
+    name: template.name,
+    tagline: template.tagline,
+    category: template.category,
+    icon: template.icon,
+    tags: template.tags,
+    recommendedRole: template.recommendedRole ?? null,
+    defaultSchedule: template.defaultSchedule,
+    defaultCadenceLabel: template.defaultCadenceLabel,
+    estimatedReadMinutes: template.estimatedReadMinutes,
+    requiredConnections: template.requiredConnections,
+    optionalConnections: template.optionalConnections,
+    recommendedSkills: template.recommendedSkills,
+    connections: template.connections,
+    setupFields: template.setupFields,
+    defaultPolicies: template.defaultPolicies,
+    instructions: template.instructions,
+    sampleOutput: template.sampleOutput,
+    alreadyInstalled: template.alreadyInstalled,
+    installedRoutines: template.installedRoutines.map((copy) => ({
+      id: copy.id,
+      title: copy.title,
+      status: copy.status,
+      href: pageHref(prefix, `/routines/${encodeURIComponent(copy.id)}`),
+    })),
+    suggestedAgent: template.suggestedAgent
+      ? { id: template.suggestedAgent.id, name: template.suggestedAgent.name, reason: template.suggestedAgent.reason }
+      : null,
+  };
+}
+
+async function recommendRoutineTemplate(
+  call: ApiCall,
+  defaultIssueId: string | null | undefined,
+  args: unknown,
+) {
+  const input = recommendRoutineTemplateToolInput.parse(args ?? {});
+  const targetIssueId = input.taskId ?? defaultIssueId;
+  if (!targetIssueId) {
+    throw badRequest("No active task ID available; pass taskId or call from an active task or chat.");
+  }
+  const body = createRoutineTemplateOfferSchema.parse({
+    templateRef: input.templateRef,
+    reason: input.reason,
+    idempotencyKey: input.idempotencyKey,
+    ...(input.title !== undefined ? { title: input.title } : {}),
+    ...(input.assigneeAgentId !== undefined ? { assigneeAgentId: input.assigneeAgentId } : {}),
+    ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+    ...(input.schedule !== undefined ? { schedule: input.schedule } : {}),
+    ...(input.timezone !== undefined ? { timezone: input.timezone } : {}),
+    ...(input.setupValues !== undefined ? { setupValues: input.setupValues } : {}),
+    ...(input.customizedInstructions !== undefined ? { customizedInstructions: input.customizedInstructions } : {}),
+  });
+  const raw = await call(
+    "POST",
+    `/issues/${encodeURIComponent(targetIssueId)}/routine-template-offers`,
+    body,
+  ) as {
+    id?: string;
+    issueId?: string;
+    status?: string;
+    payload?: Partial<RecommendRoutineTemplatePayload>;
+    interaction?: {
+      id?: string;
+      issueId?: string;
+      status?: string;
+      payload?: Partial<RecommendRoutineTemplatePayload>;
+    };
+  };
+  const interaction = raw?.interaction ?? raw;
+  const payload = interaction?.payload;
+  return {
+    interactionId: interaction?.id ?? null,
+    issueId: interaction?.issueId ?? targetIssueId,
+    status: interaction?.status ?? "pending",
+    templateKey: payload?.templateKey ?? null,
+    templateSlug: payload?.templateSlug ?? null,
+    recommendedTitle: payload?.recommendedTitle ?? input.title ?? null,
+    cadenceLabel: payload?.cadenceLabel ?? null,
+    timezone: payload?.timezone ?? input.timezone ?? null,
+    note: "Posted an inline routine template recommendation card. The person can review, customize, and install or dismiss it without waking you.",
+  };
+}
+
+async function createRoutineTemplate(
+  call: ApiCall,
+  companyId: string,
+  args: unknown,
+  prefix: string | null | undefined,
+) {
+  const input = createRoutineTemplateSchema.parse(args ?? {});
+  const created = await call(
+    "POST",
+    `/companies/${encodeURIComponent(companyId)}/routine-templates`,
+    input,
+  ) as RoutineTemplateDetail;
+  return {
+    key: created.key,
+    slug: created.slug,
+    name: created.name,
+    tagline: created.tagline,
+    category: created.category,
+    icon: created.icon,
+    tags: created.tags,
+    defaultSchedule: created.defaultSchedule,
+    defaultCadenceLabel: created.defaultCadenceLabel,
+    creator: created.creator ?? null,
+    href: pageHref(prefix, `/routines/directory?template=${encodeURIComponent(created.slug)}`),
+  };
+}
+
 /** All transports use the normal authenticated API, including its validation and audit path. */
 export async function callRoutineTool(input: {
   name: RoutineToolName;
@@ -235,6 +469,10 @@ export async function callRoutineTool(input: {
   apiUrl: string;
   token: string;
   companyId: string;
+  /** Active task or chat ID; used by task-scoped tools like recommend_routine_template when taskId is omitted. */
+  issueId?: string | null;
+  /** Active run ID forwarded as X-Paperclip-Run-Id for mutation audit trails. */
+  runId?: string | null;
   /** The company's issue prefix; results then carry page hrefs. */
   companyPrefix?: string | null;
 }, fetcher: typeof fetch = fetch) {
@@ -242,6 +480,10 @@ export async function callRoutineTool(input: {
   switch (input.name) {
     case "list_routines": return listRoutines(call, input.companyId, input.arguments, input.companyPrefix);
     case "update_routine": return updateRoutine(call, input.companyId, input.arguments, input.companyPrefix);
+    case "search_routine_templates": return searchRoutineTemplates(call, input.companyId, input.arguments, input.companyPrefix);
+    case "get_routine_template": return getRoutineTemplate(call, input.companyId, input.arguments, input.companyPrefix);
+    case "recommend_routine_template": return recommendRoutineTemplate(call, input.issueId, input.arguments);
+    case "create_routine_template": return createRoutineTemplate(call, input.companyId, input.arguments, input.companyPrefix);
   }
 }
 

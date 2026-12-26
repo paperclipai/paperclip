@@ -2,7 +2,7 @@
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { defaultScheduler, notifyManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue, IssueSummary, Project } from "@paperclipai/shared";
@@ -15,7 +15,8 @@ import { CoordinatorSidebar } from "./CoordinatorSidebar";
 
 const COMPANY_ID = "company-1";
 const USER_ID = "user-1";
-const PIN_STORAGE_KEY = `paperclip.coordinator.pinned-nav.v1:${encodeURIComponent(USER_ID)}`;
+let seededPins: string[] | null = null;
+function seedPins(pins: string[]) { seededPins = pins; }
 
 const mockAgents: Agent[] = [
   {
@@ -150,8 +151,8 @@ const mockProjects: Project[] = [
     status: "in_progress",
     leadAgentId: null,
     targetDate: null,
-    color: null,
-    icon: null,
+    color: "var(--chart-1)",
+    icon: "rocket",
     env: null,
     pauseReason: null,
     pausedAt: null,
@@ -173,6 +174,41 @@ const mockProjects: Project[] = [
     createdAt: new Date(1_000),
     updatedAt: new Date(4_500),
   },
+  {
+    id: "proj-beta",
+    companyId: COMPANY_ID,
+    urlKey: "beta",
+    goalId: null,
+    goalIds: [],
+    goals: [],
+    name: "Beta Project",
+    description: null,
+    status: "in_progress",
+    leadAgentId: null,
+    targetDate: null,
+    color: null,
+    icon: null,
+    env: null,
+    pauseReason: null,
+    pausedAt: null,
+    executionWorkspacePolicy: null,
+    codebase: {
+      workspaceId: null,
+      repoUrl: null,
+      repoRef: null,
+      defaultRef: null,
+      repoName: null,
+      localFolder: null,
+      managedFolder: "",
+      effectiveLocalFolder: "",
+      origin: "managed_checkout",
+    },
+    workspaces: [],
+    primaryWorkspace: null,
+    archivedAt: null,
+    createdAt: new Date(1_000),
+    updatedAt: new Date(4_000),
+  },
 ];
 
 vi.mock("@/context/CompanyContext", () => ({
@@ -180,6 +216,15 @@ vi.mock("@/context/CompanyContext", () => ({
     selectedCompanyId: COMPANY_ID,
     selectedCompany: { id: COMPANY_ID, issuePrefix: "PAP", name: "Paperclip" },
   }),
+}));
+
+const mockUpdatePinnedNavigation = vi.fn((_companyId: string, data: { pins: string[] }) =>
+  Promise.resolve({ pins: data.pins, updatedAt: null }));
+vi.mock("@/api/sidebarPreferences", () => ({
+  sidebarPreferencesApi: {
+    getPinnedNavigation: () => Promise.resolve({ pins: seededPins, updatedAt: null }),
+    updatePinnedNavigation: (companyId: string, data: { pins: string[] }) => mockUpdatePinnedNavigation(companyId, data),
+  },
 }));
 
 vi.mock("@/context/DialogContext", () => ({
@@ -255,9 +300,12 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
   let root: Root | null = null;
 
   beforeEach(() => {
+    // Pins live in the query cache; render cache writes inside each synchronous act().
+    notifyManager.setScheduler((callback) => callback());
     container = document.createElement("div");
     document.body.appendChild(container);
     localStorage.clear();
+    seededPins = null;
     mockHasMoreRecents = false;
   });
 
@@ -270,6 +318,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     document.body.innerHTML = "";
     localStorage.clear();
     vi.clearAllMocks();
+    notifyManager.setScheduler(defaultScheduler);
   });
 
   function renderSidebar(
@@ -281,6 +330,8 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     });
     queryClient.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), mockProjects);
     queryClient.setQueryData(queryKeys.instance.experimentalSettings, experimentalSettings);
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: USER_ID } });
+    queryClient.setQueryData(queryKeys.sidebarPreferences.pinnedNavigation(COMPANY_ID, USER_ID), { pins: seededPins, updatedAt: null });
     root = createRoot(container);
     act(() => {
       root!.render(
@@ -303,7 +354,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
 
   it("scrolls pinned shortcuts and Recents together, keeps primary destinations outside the viewport, and paginates at its end", () => {
     mockHasMoreRecents = true;
-    localStorage.setItem(PIN_STORAGE_KEY, JSON.stringify([`agent-chat:${COMPANY_ID}:agent-codie`]));
+    seedPins([`agent-chat:${COMPANY_ID}:agent-codie`]);
     renderSidebar("/PAP/decisions");
 
     const scroll = container.querySelector<HTMLDivElement>('[role="region"][aria-label="Sidebar shortcuts and recents"]')!;
@@ -340,14 +391,12 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
   });
 
   it("omits pinned agents, tasks, and projects from Recents and updates when pinning or unpinning", () => {
-    localStorage.setItem(
-      PIN_STORAGE_KEY,
-      JSON.stringify([
+    seedPins([
         `agent-chat:${COMPANY_ID}:agent-codie`,
         `agent-chat:${COMPANY_ID}:agent-mayer`,
         `task:${COMPANY_ID}:${TASK_PINNED_ID}`,
         `project:${COMPANY_ID}:proj-alpha`,
-      ]),
+      ],
     );
 
     renderSidebar("/PAP/projects/alpha");
@@ -382,15 +431,13 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
   });
 
   it("hides the Recents section when every recent item is pinned", () => {
-    localStorage.setItem(
-      PIN_STORAGE_KEY,
-      JSON.stringify([
+    seedPins([
         `agent-chat:${COMPANY_ID}:agent-codie`,
         `agent-chat:${COMPANY_ID}:agent-mayer`,
         `agent-chat:${COMPANY_ID}:agent-speko`,
         `task:${COMPANY_ID}:${TASK_PINNED_ID}`,
         `task:${COMPANY_ID}:${TASK_UNPINNED_ID}`,
-      ]),
+      ],
     );
 
     renderSidebar("/PAP/issues");
@@ -399,7 +446,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
   });
 
   it("hides Databases from More and Pinned navigation when enableRecords is disabled", () => {
-    localStorage.setItem(PIN_STORAGE_KEY, JSON.stringify(["/records"]));
+    seedPins(["/records"]);
 
     renderSidebar("/PAP/issues", { enableRecords: false });
 
@@ -439,9 +486,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
   });
 
   it("omits pinned destinations from More, collapses empty separator groups, and restores items when unpinned", () => {
-    localStorage.setItem(
-      PIN_STORAGE_KEY,
-      JSON.stringify(["/routines", "/artifacts", "/agents/all", "/skills", "/apps"]),
+    seedPins(["/routines", "/artifacts", "/agents/all", "/skills", "/apps"],
     );
 
     renderSidebar("/PAP/issues", { enableRecords: true });
@@ -480,9 +525,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
   });
 
   it("closes and hides More when pinning the last destination from an open menu, moves focus to the pinned link, and restores More closed on unpin", () => {
-    localStorage.setItem(
-      PIN_STORAGE_KEY,
-      JSON.stringify([
+    seedPins([
         "/search",
         "/dashboard",
         "/projects",
@@ -493,7 +536,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
         "/skills",
         "/apps",
         "/activity",
-      ]),
+      ],
     );
 
     renderSidebar("/PAP/issues", { enableRecords: true });
@@ -529,6 +572,55 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     expect(moreContent.querySelectorAll("a")).toHaveLength(1);
     expect(moreContent.querySelector('a[href="/PAP/settings"]')).toBeTruthy();
     expect(moreContent.querySelectorAll('[role="separator"]')).toHaveLength(0);
+  });
+
+  it("renders pinned and recent projects as direct links to their tasks page with a backgroundless project-colored icon", () => {
+    seedPins([
+      `project:${COMPANY_ID}:proj-alpha`,
+      `project:${COMPANY_ID}:proj-beta`,
+    ]);
+
+    renderSidebar("/PAP/issues");
+
+    const alphaLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects/alpha/issues"]');
+    expect(alphaLink).toBeTruthy();
+    expect(alphaLink?.textContent).toContain("Alpha Project");
+    expect(
+      Array.from(container.querySelectorAll("button")).find((button) =>
+        button.textContent?.includes("Alpha Project") || button.textContent?.includes("Beta Project"),
+      ),
+    ).toBeUndefined();
+
+    const alphaIconSlot = alphaLink!.querySelector<HTMLElement>('[data-slot="sidebar-nav-icon"]');
+    const alphaSvg = alphaIconSlot?.querySelector<SVGSVGElement>("svg.lucide-rocket");
+    expect(alphaSvg).toBeTruthy();
+    expect(alphaSvg?.parentElement).toBe(alphaIconSlot);
+    expect(alphaSvg?.style.color).toBe("var(--chart-1)");
+    expect(alphaSvg?.style.backgroundColor).toBe("");
+    expect(alphaIconSlot?.style.backgroundColor).toBe("");
+
+    const betaLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects/beta/issues"]');
+    expect(betaLink).toBeTruthy();
+    expect(betaLink?.textContent).toContain("Beta Project");
+    const betaSvg = betaLink!.querySelector<SVGSVGElement>('[data-slot="sidebar-nav-icon"] > svg.lucide-folder');
+    expect(betaSvg).toBeTruthy();
+    expect(betaSvg?.style.color).toBe("");
+    expect(betaSvg?.style.backgroundColor).toBe("");
+  });
+
+  it("renders unpinned recent projects as direct links to their tasks page without expanding tasks in the sidebar", () => {
+    renderSidebar("/PAP/projects/alpha");
+
+    const recentsRegion = container.querySelector('[role="region"][aria-label="Recents"]')!;
+    const recentProjectLink = recentsRegion.querySelector<HTMLAnchorElement>('a[href="/PAP/projects/alpha/issues"]');
+    expect(recentProjectLink).toBeTruthy();
+    expect(recentProjectLink?.textContent).toContain("Alpha Project");
+    expect(recentsRegion.querySelector('button[aria-expanded]')).toBeNull();
+
+    const recentSvg = recentProjectLink!.querySelector<SVGSVGElement>('[data-slot="sidebar-nav-icon"] > svg.lucide-rocket');
+    expect(recentSvg).toBeTruthy();
+    expect(recentSvg?.style.color).toBe("var(--chart-1)");
+    expect(recentSvg?.style.backgroundColor).toBe("");
   });
 
   it("defers useRecentTasks until session settles to avoid duplicate __local_board__ fetches", () => {

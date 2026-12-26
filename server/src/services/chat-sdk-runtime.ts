@@ -64,7 +64,7 @@ import {
   type WebhookOptions,
 } from "chat";
 import type { StateAdapter } from "chat";
-import { MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES } from "../attachment-types.js";
 import {
   deriveTeamsInlineImageLocator,
   parseTeamsInlineImageLocator,
@@ -1628,7 +1628,9 @@ function createProviderAdapter(
         nativeStreaming: true,
         userName: config.userName,
       };
-      const adapter = hardenTelegramAdapter(createTelegramAdapter(adapterConfig));
+      const adapter = hardenTelegramAdapter(createTelegramAdapter(adapterConfig), {
+        requireHooks: true,
+      });
       const parser = adapter as unknown as {
         extractAttachments(raw: TelegramRawMessage): Attachment[];
         parseTelegramMessage(
@@ -3214,7 +3216,7 @@ export class ChatSdkEndpointRuntime {
         ) ||
         metadata.type !== "image" ||
         metadata.mimeType !== locator.mimeType ||
-        (metadata.size !== undefined && metadata.size > MAX_ATTACHMENT_BYTES)
+        (metadata.size !== undefined && metadata.size > MAX_BUFFERED_ATTACHMENT_BYTES)
       )
         return null;
       const normalized: ChatSdkAttachmentRecoveryDescriptor = {
@@ -3258,8 +3260,8 @@ export class ChatSdkEndpointRuntime {
             http.get(teamsInlineImageDownloadUrl(locator), {
               responseType: "arraybuffer",
               maxRedirects: 0,
-              maxContentLength: MAX_ATTACHMENT_BYTES,
-              maxBodyLength: MAX_ATTACHMENT_BYTES,
+              maxContentLength: MAX_BUFFERED_ATTACHMENT_BYTES,
+              maxBodyLength: MAX_BUFFERED_ATTACHMENT_BYTES,
               timeout: 10_000,
               signal,
             }),
@@ -3270,7 +3272,7 @@ export class ChatSdkEndpointRuntime {
             !result.data ||
             (!(result.data instanceof ArrayBuffer) &&
               !ArrayBuffer.isView(result.data)) ||
-            result.data.byteLength > MAX_ATTACHMENT_BYTES
+            result.data.byteLength > MAX_BUFFERED_ATTACHMENT_BYTES
           )
             throw new Error("Image exceeds attachment bound");
           return Buffer.from(

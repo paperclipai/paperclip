@@ -894,6 +894,16 @@ fn measurement(value: &Value) -> Value {
 /// Codex sizes the live context by the most recent request's total tokens.
 pub(crate) fn codex_context_usage(params: &Value) -> Option<Value> {
     let usage = params.get("tokenUsage").unwrap_or(params);
+    if let Some(context) = usage.get("context") {
+        let window = context
+            .get("windowTokens")
+            .and_then(Value::as_u64)
+            .filter(|value| *value > 0);
+        let used = context.get("usedTokens").and_then(Value::as_u64);
+        if let (Some(used), Some(window)) = (used, window) {
+            return Some(json!({"usedTokens": used, "windowTokens": window}));
+        }
+    }
     let window = usage
         .get("modelContextWindow")
         .and_then(Value::as_u64)
@@ -1740,23 +1750,36 @@ pub fn normalize_codex_notification_with_subagents(
                 );
             }
         }
-        "thread/compacted" => push(
-            &mut events,
-            "context.compacted",
-            EventPriority::P1,
-            json!({
-                "schema": "paperclip.context.compacted.v1",
-                // One thread compacts many times; its turn names each compaction.
-                "compactionId": stable_id(
-                    &format!("{}:{}", string(params.get("threadId")), string(params.get("turnId"))),
-                    "codex-compaction",
-                ),
-                "reason": "provider",
-                "preTokens": Value::Null,
-                "postTokens": Value::Null,
-                "sameSession": true,
-            }),
-        ),
+        "thread/compacted" => {
+            let explicit_id = string(params.get("itemId").or_else(|| params.get("compactionId")));
+            let fallback_id = format!(
+                "{}:{}",
+                string(params.get("threadId")),
+                string(params.get("turnId"))
+            );
+            push(
+                &mut events,
+                "context.compacted",
+                EventPriority::P1,
+                json!({
+                    "schema": "paperclip.context.compacted.v1",
+                    // Preserve a provider-supplied compaction identity when present;
+                    // otherwise fall back to thread+turn for Codex notifications.
+                    "compactionId": stable_id(
+                        if explicit_id.is_empty() {
+                            &fallback_id
+                        } else {
+                            explicit_id
+                        },
+                        "codex-compaction",
+                    ),
+                    "reason": "provider",
+                    "preTokens": Value::Null,
+                    "postTokens": Value::Null,
+                    "sameSession": true,
+                }),
+            );
+        }
         "turn/started" => push(
             &mut events,
             "turn.started",
@@ -3261,6 +3284,13 @@ mod tests {
         assert_eq!(
             codex_context_usage(&json!({"tokenUsage": {"last": {"totalTokens": 5}}})),
             None
+        );
+        assert_eq!(
+            codex_context_usage(&json!({"tokenUsage": {
+                "context": {"usedTokens": 57_012, "windowTokens": 1_048_576},
+                "last": {"inputTokens": 200_000, "outputTokens": 5_000}
+            }})),
+            Some(json!({"usedTokens": 57_012, "windowTokens": 1_048_576}))
         );
     }
 

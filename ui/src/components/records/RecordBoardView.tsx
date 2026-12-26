@@ -553,8 +553,8 @@ export function RecordBoardView({
   };
 
   return (
-    <div className={cn("space-y-2", ANALYTICS_WORK_CONTENT_CLASS)}>
-      <RecordHorizontalScrollArea className="flex snap-x snap-mandatory items-start gap-3 pb-2 sm:snap-none">
+    <div className={cn("flex flex-auto flex-col gap-2", ANALYTICS_WORK_CONTENT_CLASS)}>
+      <RecordHorizontalScrollArea className="flex flex-auto snap-x snap-mandatory items-stretch gap-3 pb-2 sm:snap-none">
       {lanes.map((lane) => {
         const dotVar = lane.option
           ? recordOptionCssVar(lane.option)

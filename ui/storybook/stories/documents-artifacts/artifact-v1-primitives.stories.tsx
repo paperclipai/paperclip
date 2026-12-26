@@ -5,10 +5,10 @@ import { EmptyState } from "@/components/EmptyState";
 import { ArtifactEmptyGraphic } from "@/components/artifacts/v1/ArtifactEmptyGraphic";
 import { ArtifactsV1Filters, type ArtifactsV1View } from "@/components/artifacts/v1/ArtifactsV1Filters";
 import { ProjectsToolbar } from "@/components/ProjectsToolbar";
-import capBlack from "@/artifact-directions/assets/cap-shot-black.svg";
-import capForest from "@/artifact-directions/assets/cap-shot-forest.svg";
-import contactSheet from "@/artifact-directions/assets/contact-sheet-interface-craft.svg";
-import reelPoster from "@/artifact-directions/assets/cap-reel-poster.svg";
+import capBlack from "../../support/artifact-directions/assets/cap-shot-black.svg";
+import capForest from "../../support/artifact-directions/assets/cap-shot-forest.svg";
+import contactSheet from "../../support/artifact-directions/assets/contact-sheet-interface-craft.svg";
+import reelPoster from "../../support/artifact-directions/assets/cap-reel-poster.svg";
 import { ArtifactRow, ArtifactRowGroup, ArtifactSingleTile, ArtifactStackTile, ArtifactTileGrid, inlineRowStyle, type ArtifactSubject } from "@/components/artifacts/v1";
 
 /**

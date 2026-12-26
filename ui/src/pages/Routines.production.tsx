@@ -29,7 +29,7 @@ import { createIssueDetailLocationState } from "../lib/issueDetailBreadcrumb";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { EmptyState } from "../components/EmptyState";
-import { IssuesList } from "../components/IssuesList";
+import { TaskCollection } from "../components/TaskCollection";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { describeError } from "../api/errors";
@@ -63,6 +63,9 @@ import {
   type FolderSelection,
 } from "../components/folders/FolderControls";
 import { useRecordRoutineRunInRecents } from "@/hooks/useRecordRoutineRunInRecents";
+import { experimentalSettingsQueryOptions } from "./records/records-queries";
+import { RoutinesViewSwitch } from "../components/routines/RoutinesViewSwitch";
+import { ConnectedRoutineTemplateStarterShelf } from "../components/routines/RoutineTemplateStarterShelf";
 
 
 type RoutinesTab = "routines" | "runs";
@@ -204,6 +207,8 @@ export function Routines() {
   const [runDialogRoutine, setRunDialogRoutine] = useState<RoutineListItem | null>(null);
   const [composerOpen, setComposerOpen] = useState(false);
   const [createFolderId, setCreateFolderId] = useState<string | null>(null);
+  const [starterInspectorCompanyId, setStarterInspectorCompanyId] = useState<string | null>(null);
+  const starterInspectorOpen = Boolean(selectedCompanyId && starterInspectorCompanyId === selectedCompanyId);
   const activeTab: RoutinesTab = searchParams.get("tab") === "runs" ? "runs" : "routines";
   const [routineViewState, updateRoutineView] = useRoutineListView(selectedCompanyId);
   const query = routineViewState.query;
@@ -213,6 +218,8 @@ export function Routines() {
     setBreadcrumbs([{ label: "Routines" }]);
   }, [setBreadcrumbs]);
 
+  const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions());
+  const enableInstallableRoutines = experimentalSettings?.enableInstallableRoutines === true;
   const routinesQuery = useQuery({
     ...routineListQueryOptions(selectedCompanyId!),
     enabled: !!selectedCompanyId,
@@ -540,8 +547,13 @@ export function Routines() {
 
   const emptyList = activeTab === "routines" && sortedRoutines.length === 0;
   return (
-    <div className={cn("space-y-6", emptyList && "empty-state-page")}>
+    <div className={cn("space-y-6", emptyList && !enableInstallableRoutines && "empty-state-page")}>
       <h1 className="sr-only">Routines</h1>
+      {enableInstallableRoutines ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <RoutinesViewSwitch activeView="mine" myRoutinesCount={routines?.length} />
+        </div>
+      ) : null}
       <RoutinesToolbar
         showListControls={activeTab === "routines"}
         query={query} onQueryChange={query => updateRoutineView({ query })}
@@ -580,7 +592,8 @@ export function Routines() {
           ) : null}
         </TabsContent>
         <TabsContent value="runs">
-          <IssuesList
+          <TaskCollection
+            companyId={selectedCompanyId}
             issues={routineExecutionIssues ?? []}
             isLoading={recentRunsLoading || recentRunsView.kind === "reconnecting"}
             error={recentRunsView.kind === "error" ? (recentRunsView.error as Error) : null}
@@ -589,8 +602,12 @@ export function Routines() {
             agents={agents}
             projects={projects}
             liveIssueIds={liveIssueIds}
-            viewStateKey="paperclip:routine-recent-runs-view"
+            collectionKey="routine-recent-runs"
+            ariaLabel="Recent routine runs"
             issueLinkState={recentRunsIssueLinkState}
+            enableRoutineTasksFilter={false}
+            showNewTask={false}
+            emptyMessage="No routine runs yet."
             onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
           />
         </TabsContent>
@@ -672,8 +689,21 @@ export function Routines() {
               }}
             />
           ) : null}
-          {visibleRoutines.length === 0 && !routineViewState.statuses.length ? (
-            <EmptyState placement="upper" message="No active routines." action="New routine" onAction={openCreateRoutine} />
+          {(visibleRoutines.length === 0 && !routineViewState.statuses.length) || (enableInstallableRoutines && starterInspectorOpen) ? (
+            enableInstallableRoutines ? (
+              <ConnectedRoutineTemplateStarterShelf
+                key={selectedCompanyId}
+                companyId={selectedCompanyId}
+                agents={(agents ?? []).filter((agent) => agent.status !== "terminated")}
+                projects={projects ?? []}
+                onCreateCustomRoutine={openCreateRoutine}
+                onInspectorOpenChange={(open) =>
+                  setStarterInspectorCompanyId(open ? selectedCompanyId : null)
+                }
+              />
+            ) : (
+              <EmptyState placement="upper" message="No active routines." action="New routine" onAction={openCreateRoutine} />
+            )
           ) : sortedRoutines.length === 0 ? (
             <EmptyState placement="upper"
               message={query.trim() ? "No routines match your search." : routineFilterKeys.some(key => routineViewState[key].length) || folderSelection === "all" ? "No routines match this view." : "This folder is empty."}

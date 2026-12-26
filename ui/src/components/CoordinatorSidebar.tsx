@@ -21,7 +21,8 @@ import {
 } from "@/lib/coordinator-recents";
 import type { RecentTaskEntry } from "@/lib/recent-tasks";
 import { Link, useLocation } from "@/lib/router";
-import { agentRouteRef, projectRouteRef } from "@/lib/utils";
+import { getProjectIcon } from "@/lib/project-icons";
+import { agentRouteRef, projectRouteRef, projectUrl } from "@/lib/utils";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { RecentTaskNavItem, recentTaskPathRef } from "./RecentTaskNavItem";
@@ -40,7 +41,6 @@ import { taskPinKey } from "@/lib/navigation-pin-keys";
 import { PinnedNavigationList, type PinnedNavigationItem } from "./SortablePinnedDnd";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { NavigationPinButton, type PinControls } from "./NavigationPinButton";
-import { SidebarProjectTasks } from "./SidebarProjectTasks";
 
 const NO_AGENTS: readonly Agent[] = [];
 const NO_CHATS: readonly Issue[] = [];
@@ -62,6 +62,17 @@ const moreDestinations = [
   { label: "Settings", to: "/settings", icon: Settings, group: 2 },
 ] as const;
 
+function SidebarProjectIcon({ project }: { project: Pick<Project, "icon" | "color"> }) {
+  const Icon = getProjectIcon(project.icon);
+  return (
+    <Icon
+      aria-hidden
+      className="size-4 shrink-0"
+      style={project.color ? { color: project.color } : undefined}
+    />
+  );
+}
+
 export function buildPinnedNavigationItems(
   pins: readonly string[],
   agents: readonly Agent[],
@@ -82,7 +93,14 @@ export function buildPinnedNavigationItems(
   }
   for (const project of projects) {
     const key = projectPinKey(project);
-    if (keys.has(key)) items.set(key, { key, label: project.name, project });
+    if (keys.has(key)) {
+      items.set(key, {
+        key,
+        to: `${projectUrl(project)}/issues`,
+        label: project.name,
+        icon: <SidebarProjectIcon project={project} />,
+      });
+    }
   }
   return pins.flatMap(key => {
     const item = items.get(key);
@@ -158,7 +176,7 @@ function SidebarNavigationScrollRegion({
 export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
   const unreadChatCount = chats.data?.filter(chat => chat.isUnreadForMe).length ?? 0;
-  const pinnedNavigation = usePinnedNavigation(userId);
+  const pinnedNavigation = usePinnedNavigation(companyId, userId);
   const pinnedTaskIds = useMemo(() => {
     if (!companyId || !session.isSuccess) return [];
     const prefix = taskPinKey(companyId, "");
@@ -309,7 +327,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
         onLoadMore={loadMoreRecentTasks}
       >
         <div className="design-sidebar-primary">
-          {orderedPins.length > 0 && <PinnedNavigationList key={`${companyId}:${userId}`} items={orderedPins} userId={userId} onReorder={pinnedNavigation.reorder} onUnpin={pinnedNavigation.toggle} />}
+          {orderedPins.length > 0 && <PinnedNavigationList key={`${companyId}:${userId}`} items={orderedPins} onReorder={pinnedNavigation.reorder} onUnpin={pinnedNavigation.toggle} />}
           {unpinnedDestinations.length > 0 && <Flyout open={moreOpen} onOpenChange={setMoreOpen}>
             <FlyoutTrigger asChild><button type="button" aria-label="More workspace pages" className="design-sidebar-item flex w-auto items-center gap-2.5 rounded-lg py-1.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring"><MoreHorizontal className="size-4 shrink-0" /><span>More</span></button></FlyoutTrigger>
             <FlyoutContent ref={moreContentRef} tabIndex={-1} onOpenAutoFocus={(event) => { event.preventDefault(); moreContentRef.current?.focus(); }} side={isMobile ? "bottom" : "right"} align="start" className="w-56 p-1" aria-label="More workspace pages">
@@ -325,7 +343,10 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
             </FlyoutContent>
           </Flyout>}
         </div>
-        {pinnedNavigation.error && <p role="alert" className="px-4 py-2 text-xs text-destructive">{pinnedNavigation.error}</p>}
+        {pinnedNavigation.error && <div role="alert" className="flex items-center gap-2 px-4 py-2 text-xs text-destructive">
+          <span>{pinnedNavigation.error}</span>
+          {pinnedNavigation.retry && <Button type="button" variant="link" size="sm" className="h-auto p-0 text-xs" onClick={pinnedNavigation.retry}>Try again</Button>}
+        </div>}
         {session.isSuccess && recents.length > 0 && <div className="design-sidebar-recents"><SidebarSection label="Recents" collapsible={{ open: recentsOpen, onOpenChange: setRecentsOpen }}>
           <div className="design-sidebar-recent-content" role="region" aria-label="Recents">
           {recents.map(item => item.kind === "task"
@@ -334,11 +355,9 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
               ? <RecentPinRow key={item.id} pinKey={agentChatPinKey(item.agent.companyId, item.agent.id)} label={item.agent.name} pins={pinnedNavigation}>
                   <SidebarNavItem className="design-sidebar-item" to={`/chats/${encodeURIComponent(agentRouteRef(item.agent))}`} label={item.agent.name} iconNode={<AgentAvatar agent={item.agent} size={uiRefresh ? 24 : 16} />} />
                 </RecentPinRow>
-              : <SidebarProjectTasks key={`${scope}:${item.id}`} project={item.project} userId={userId}
-                  renderTask={task => <RecentTaskPinRow task={task} pins={pinnedNavigation} />}
-                  renderRow={toggle => <RecentPinRow pinKey={projectPinKey(item.project)} label={item.project.name} pins={pinnedNavigation}>
-                    {toggle}
-                  </RecentPinRow>} />)}
+              : <RecentPinRow key={`${scope}:${item.id}`} pinKey={projectPinKey(item.project)} label={item.project.name} pins={pinnedNavigation}>
+                  <SidebarNavItem className="design-sidebar-item" to={`${projectUrl(item.project)}/issues`} label={item.project.name} iconNode={<SidebarProjectIcon project={item.project} />} />
+                </RecentPinRow>)}
           {hasMoreRecentTasks && (
             <button
               type="button"
