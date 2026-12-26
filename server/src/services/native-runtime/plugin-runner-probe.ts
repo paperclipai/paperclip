@@ -75,6 +75,13 @@ export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTe
       configuredEnvironmentProjection(probeConfiguredCandidates),
       harness,
     );
+    if (
+      harness === "codex"
+      && Boolean(environment.PAPERCLIP_AI_PROVIDER_URL?.trim())
+      && description.configuredEnvironmentVersion !== 1
+    ) {
+      throw new Error("Update the environment plugin to support configured environment v1 for routed Codex connections.");
+    }
     const credentials = await preparePluginRunnerCredentials({
       provider: harness,
       identity: managed?.identity, accountIdentity: managed?.accountIdentity,

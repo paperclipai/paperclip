@@ -678,6 +678,7 @@ describe("plugin Runner setup", () => {
             kind: "description",
             launchPreparationVersion: 1,
             projectAuthCheckVersion: 1,
+            configuredEnvironmentVersion: 1,
             taskId: "task-unikraft",
             runner: artifact,
           };
@@ -857,6 +858,50 @@ describe("plugin Runner setup", () => {
       expect(remoteConfigToml).not.toContain("[projects");
       expect(await readFile(observedKeyFile, "utf8")).toBe(proxyKey);
       expect(await readFile(observedUrlFile, "utf8")).toBe("");
+
+      // Legacy plugins without configuredEnvironmentVersion=1 must fail closed before submit
+      // rather than sending routed credentials to an older runner binary that ignores paperclip_routing.
+      const legacyOps: string[] = [];
+      const legacyProbe = await probePluginRunnerEnvironment(
+        {
+          companyId: "fixture",
+          adapterType: "paperclip_runner",
+          config: {
+            provider: "codex",
+            model: "gpt-5.4",
+            env: {
+              OPENAI_API_KEY: "",
+              CODEX_API_KEY: "",
+              PAPERCLIP_AI_PROVIDER_KEY: proxyKey,
+              PAPERCLIP_AI_PROVIDER_URL: proxyUrl,
+              CODEX_HOME: controllerAccountHome,
+            },
+            managedAiConnection: { identity: "foundry-rev", sessionIdentity: "foundry-account" },
+          },
+          executionTarget: {
+            kind: "remote",
+            transport: "sandbox",
+            providerKey: "plugin",
+            leaseId: randomUUID(),
+            remoteCwd: ".",
+            runnerTaskProbe: { runId: randomUUID(), sessionId: randomUUID() },
+            runnerTask: async (op: unknown) => {
+              const parsed = op as PluginEnvironmentTaskOperation;
+              legacyOps.push(parsed.kind);
+              return {
+                kind: "description",
+                launchPreparationVersion: 1,
+                projectAuthCheckVersion: 1,
+                taskId: "task-legacy",
+                runner: artifact,
+              };
+            },
+          },
+        },
+        { identity: "foundry-rev", accountIdentity: "foundry-account", home: controllerAccountHome },
+      );
+      expect(legacyProbe.status).toBe("fail");
+      expect(legacyOps).toEqual(["describe"]);
     } finally {
       ingress.onAuthority = null;
       for (const stop of ingress.stop.splice(0)) stop();
