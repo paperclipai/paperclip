@@ -30,7 +30,7 @@ export async function assertAgentRunWriteAllowed(tx: Db, companyId: string, acto
   source?: string | null;
 }) {
   if (!actor.agentId || !actor.runId) return;
-  const [run] = await tx.select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson,
+  const [run] = await tx.select({ agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson,
     runtimeMode: heartbeatRuns.runtimeMode, companyId: heartbeatRuns.companyId,
     contextSnapshot: heartbeatRuns.contextSnapshot })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, actor.runId),
