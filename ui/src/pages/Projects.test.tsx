@@ -10,6 +10,7 @@ import { Projects } from "./Projects";
 const mockProjects = vi.hoisted(() => ({ current: [] as Project[] }));
 const mockPinnedKeys = vi.hoisted(() => ({ current: new Set<string>() }));
 const mockTogglePin = vi.hoisted(() => vi.fn());
+const mockProjectPinKey = vi.hoisted(() => vi.fn((project: { id: string }) => `project:${project.id}`));
 
 vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({
@@ -31,7 +32,7 @@ vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
 }));
 
 vi.mock("@/hooks/usePinnedNavigation", () => ({
-  projectPinKey: (project: { id: string }) => `project:${project.id}`,
+  projectPinKey: mockProjectPinKey,
   usePinnedNavigation: () => ({
     canPin: true,
     error: null,
@@ -113,6 +114,7 @@ describe("Projects", () => {
     mockProjects.current = [];
     mockPinnedKeys.current = new Set();
     mockTogglePin.mockReset();
+    mockProjectPinKey.mockClear();
   });
 
   afterEach(() => {
@@ -187,11 +189,13 @@ describe("Projects", () => {
     expect(container.querySelector('[data-slot="card"]')).toBeNull();
     const list = container.querySelector('[role="list"]');
     expect(list?.className).toContain("sm:grid-cols-2");
-    // Pin buttons hidden until hover
+    // Pin buttons hidden until hover, but remain visible and tappable on coarse pointers
     const pinButton = container.querySelector('button[aria-label="Pin Paperclip"]');
     expect(pinButton).not.toBeNull();
     expect(pinButton?.className).toContain("opacity-0");
     expect(pinButton?.className).toContain("group-hover:opacity-100");
+    expect(pinButton?.className).toContain("pointer-coarse:opacity-100");
+    expect(pinButton?.className).not.toContain("pointer-events-none");
     // Kebab menu button present for each project
     expect(container.querySelector('button[aria-label="Project actions for Paperclip"]')).not.toBeNull();
 
@@ -275,6 +279,109 @@ describe("Projects", () => {
     expect(menuItems).toHaveLength(1);
     expect(menuItems[0]?.textContent).toContain("Settings");
     expect(menuItems[0]?.getAttribute("href")).toBe("/projects/paperclip/configuration");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("preserves keyboard focus on the pin button when moving a card between Pinned and My Projects", async () => {
+    mockProjects.current = [
+      makeProject({ id: "p1", name: "Paperclip", urlKey: "paperclip" }),
+      makeProject({ id: "p2", name: "Design System", urlKey: "design-system" }),
+    ];
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(["projects", "company-1"], mockProjects.current);
+    const root = createRoot(container);
+
+    const renderPage = async () => {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <Projects />
+          </QueryClientProvider>,
+        );
+      });
+    };
+
+    mockTogglePin.mockImplementation((pinKey: string) => {
+      const next = new Set(mockPinnedKeys.current);
+      if (next.has(pinKey)) next.delete(pinKey);
+      else next.add(pinKey);
+      mockPinnedKeys.current = next;
+    });
+
+    await renderPage();
+
+    const pinButton = container.querySelector<HTMLButtonElement>('button[aria-label="Pin Paperclip"]');
+    expect(pinButton).not.toBeNull();
+    pinButton!.focus();
+    expect(document.activeElement).toBe(pinButton);
+
+    // Pin: moves Paperclip into Pinned section and keeps focus on its pin button
+    await act(async () => {
+      pinButton!.click();
+    });
+    await renderPage();
+
+    const unpinButton = container.querySelector<HTMLButtonElement>('button[aria-label="Unpin Paperclip"]');
+    expect(unpinButton).not.toBeNull();
+    expect(document.activeElement).toBe(unpinButton);
+
+    // Unpin: moves Paperclip back into My Projects and keeps focus on its pin button
+    await act(async () => {
+      unpinButton!.click();
+    });
+    await renderPage();
+
+    const restoredPinButton = container.querySelector<HTMLButtonElement>('button[aria-label="Pin Paperclip"]');
+    expect(restoredPinButton).not.toBeNull();
+    expect(document.activeElement).toBe(restoredPinButton);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("bounds projectPinKey work linearly across hundreds of projects with pins enabled", async () => {
+    const totalProjects = 300;
+    const pinnedCount = 50;
+    mockProjects.current = Array.from({ length: totalProjects }, (_, index) =>
+      makeProject({
+        id: `p-${index}`,
+        name: `Project ${String(index).padStart(3, "0")}`,
+        urlKey: `project-${index}`,
+      }),
+    );
+    mockPinnedKeys.current = new Set(
+      Array.from({ length: pinnedCount }, (_, index) => `project:p-${index}`),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(["projects", "company-1"], mockProjects.current);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Projects />
+        </QueryClientProvider>,
+      );
+    });
+
+    const sections = Array.from(container.querySelectorAll("section"));
+    expect(sections.map((section) => section.querySelector("h2")?.textContent)).toEqual([
+      "Pinned",
+      "My Projects",
+    ]);
+    expect(sections[0]?.querySelectorAll('[role="listitem"]')).toHaveLength(pinnedCount);
+    expect(sections[1]?.querySelectorAll('[role="listitem"]')).toHaveLength(totalProjects - pinnedCount);
+    expect(mockProjectPinKey.mock.calls.length).toBeLessThanOrEqual(totalProjects);
 
     await act(async () => {
       root.unmount();

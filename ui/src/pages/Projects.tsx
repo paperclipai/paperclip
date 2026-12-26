@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { Project } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
@@ -78,6 +78,28 @@ export function Projects() {
   const { selectedCompanyId } = useCompany();
   const workspace = useCoordinatorWorkspaceEnabled();
   const pins = usePinnedNavigation(selectedCompanyId, workspace.enabled && workspace.loaded ? workspace.userId : null);
+  const pinButtonContainersRef = useRef<Map<string, HTMLSpanElement>>(new Map());
+  const pendingFocusPinKeyRef = useRef<string | null>(null);
+  const pinControls = useMemo(
+    () => ({
+      ...pins,
+      toggle: (pinKey: string) => {
+        pendingFocusPinKeyRef.current = pinKey;
+        pins.toggle(pinKey);
+      },
+    }),
+    [pins],
+  );
+
+  useLayoutEffect(() => {
+    const pinKey = pendingFocusPinKeyRef.current;
+    if (!pinKey) return;
+    pendingFocusPinKeyRef.current = null;
+    const button = pinButtonContainersRef.current.get(pinKey)?.querySelector<HTMLButtonElement>("button");
+    if (button && document.activeElement !== button) {
+      button.focus();
+    }
+  }, [pins.keys]);
   const { openNewProject } = useDialogActions();
   const { setBreadcrumbs } = useBreadcrumbs();
   const [query, setQuery] = useState("");
@@ -115,20 +137,22 @@ export function Projects() {
     [projects, query, sortDir, sortField],
   );
   const groupedProjects = useMemo(() => {
+    type ProjectEntry = { project: Project; pinKey: string | null };
     const groups = {
-      pinned: [] as typeof sortedProjects,
-      mine: [] as typeof sortedProjects,
-      other: [] as typeof sortedProjects,
+      pinned: [] as ProjectEntry[],
+      mine: [] as ProjectEntry[],
+      other: [] as ProjectEntry[],
     };
 
     for (const project of sortedProjects) {
-      if (pins.canPin && pins.keys?.has(projectPinKey(project))) {
-        groups.pinned.push(project);
+      const pinKey = pins.canPin ? projectPinKey(project) : null;
+      if (pinKey && pins.keys?.has(pinKey)) {
+        groups.pinned.push({ project, pinKey });
         continue;
       }
       const state = resourceMembershipState(membershipsQuery.data, "project", project.id);
-      if (state === "left") groups.other.push(project);
-      else groups.mine.push(project);
+      if (state === "left") groups.other.push({ project, pinKey });
+      else groups.mine.push({ project, pinKey });
     }
 
     return groups;
@@ -188,7 +212,7 @@ export function Projects() {
               <section key={label} className="space-y-2.5">
                 <h2 className="text-sm font-medium text-muted-foreground">{label}</h2>
                 <div role="list" className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  {sectionProjects.map((project) => {
+                  {sectionProjects.map(({ project, pinKey }) => {
                     const state = resourceMembershipState(membershipsQuery.data, "project", project.id);
                     const pending = membershipMutation.isPending &&
                       membershipMutation.variables?.resourceType === "project" &&
@@ -220,13 +244,26 @@ export function Projects() {
                           ) : null}
                         </div>
                         <div className="relative z-10 flex shrink-0 items-center gap-1">
-                          {pins.canPin && (
-                            <NavigationPinButton
-                              pinKey={projectPinKey(project)}
-                              label={project.name}
-                              pins={pins}
-                              className="size-7 shrink-0 opacity-0 pointer-events-none transition-opacity hover:bg-background/60 group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto"
-                            />
+                          {pinKey && (
+                            <span
+                              className="inline-flex"
+                              ref={(node) => {
+                                if (!node) return;
+                                pinButtonContainersRef.current.set(pinKey, node);
+                                return () => {
+                                  if (pinButtonContainersRef.current.get(pinKey) === node) {
+                                    pinButtonContainersRef.current.delete(pinKey);
+                                  }
+                                };
+                              }}
+                            >
+                              <NavigationPinButton
+                                pinKey={pinKey}
+                                label={project.name}
+                                pins={pinControls}
+                                className="size-7 shrink-0 opacity-0 transition-opacity hover:bg-background/60 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
+                              />
+                            </span>
                           )}
                           {workspace.loaded && !workspace.enabled && (
                             <>
