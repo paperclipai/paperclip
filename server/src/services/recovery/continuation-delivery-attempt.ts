@@ -49,6 +49,26 @@ export function continuationAgentWait(evidence: Record<string, unknown>, now = n
   return { waits: prior + 1, retryAt: new Date(now.getTime() + delay) };
 }
 
+/**
+ * Defers a pending continuation whose wake was refused. The first refusal only
+ * records the attempt, so the next pass retries right away; every further
+ * refusal applies the shared agent-wait backoff. Without a retry deadline a
+ * wake that keeps refusing (for example against a daily run cap) burns a
+ * skipped wakeup request on every pass until the reason clears on its own.
+ */
+export function deferRefusedContinuationDelivery(db: Db,
+  action: PendingAction & Pick<typeof issueRecoveryActions.$inferSelect, "evidence">, now = new Date()) {
+  const fields: Record<string, unknown> = { continuationDeliveryAttemptedAt: now.toISOString() };
+  if (action.evidence.continuationDeliveryAttemptedAt) {
+    const { waits, retryAt } = continuationAgentWait(action.evidence, now);
+    fields.continuationDeliveryRetryAt = retryAt.toISOString();
+    fields.continuationDeliveryAgentWaits = waits;
+  }
+  return db.update(issueRecoveryActions)
+    .set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify(fields)}::jsonb` })
+    .where(pendingDelivery(action));
+}
+
 export async function deferForUnwakeableAssignee(db: Db,
   action: PendingAction & Pick<typeof issueRecoveryActions.$inferSelect, "evidence" | "returnOwnerAgentId">, now = new Date()) {
   if (!action.returnOwnerAgentId) return false;
