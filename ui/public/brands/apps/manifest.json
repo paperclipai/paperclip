@@ -1966,6 +1966,12 @@
       "localAsset": "/brands/apps/templated.png"
     },
     {
+      "slug": "thine",
+      "provider": "Thine",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/thine.png"
+    },
+    {
       "slug": "ticket-tailor",
       "provider": "Ticket Tailor",
       "catalogVisible": true,

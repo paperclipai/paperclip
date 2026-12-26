@@ -7498,6 +7498,24 @@
       "reviewedAt": "2026-12-13",
       "liveProof": "verified",
       "keyPermissions": "Copy your ZeroBounce API key from ZeroBounce Dashboard -> API. Paperclip invokes only read-only credit, usage, validation, format, activity, and AI scoring endpoints."
+    },
+    {
+      "app": "thine",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp:read",
+        "offline_access"
+      ],
+      "capability": "read",
+      "supportedActions": "Search and read recorded conversations, meeting notes, transcripts, people, chats, and follow-ups via Thine's hosted MCP server.",
+      "evidence": [
+        "https://www.thine.com/mcp",
+        "https://mcp.thine.com/.well-known/oauth-protected-resource/mcp"
+      ],
+      "reviewedAt": "2026-12-24",
+      "liveProof": "verified-live: Connected through browser OAuth DCR against `https://mcp.thine.com/mcp` in an isolated local instance. Discovered 10 tools, all classified as read and Allowed. `get_overview` and `search` returned real account data through the Permissions test-call path. Catalog refresh kept 10 tools, and calls failed after removal. A run by a live agent and a forced token refresh were not exercised."
     }
   ]
 }
