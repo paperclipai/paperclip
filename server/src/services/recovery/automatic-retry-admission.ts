@@ -1,0 +1,128 @@
+import { randomUUID } from "node:crypto";
+import { sql } from "drizzle-orm";
+import type { Db } from "@paperclipai/db";
+import { automaticRunBrake, isAutomaticRun, type AutomaticRunFacts } from "./automatic-run-brake.js";
+import { createCallSiteReservations, type RunRef } from "./agent-outage/call-site-admission.js";
+import { matchingOutage, type OutageSignal } from "./agent-outage/matching-outage.js";
+import type { Scope } from "./agent-outage/scoped-admission.js";
+import type { WakeRow, ScopedStore } from "./agent-outage/serving-admission.js";
+
+const LEASE_MS = 60_000;
+const WINDOW_MS = 15 * 60_000;
+const time = (value: string | Date) => new Date(value).getTime();
+const transaction = <R>(db: unknown, work: (tx: Db) => Promise<R>): Promise<R> =>
+  (db as Db).transaction(tx => work(tx as unknown as Db));
+
+// Only structured unreachable codes are eligible. Authentication, policy and
+// safeguard failures are deliberately absent. Adapters supply the reviewed codes.
+export const UNREACHABLE_CODES = ["workspace_discovery_unreachable", "model_service_unreachable"] as const;
+
+async function refreshScope(tx: Db, scope: Scope) {
+  // Company-before-agent serialization includes the absent-row case. Namespaces
+  // are distinct from stock locks. All decisions use the same transaction.
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${scope.companyId}, 4908))`);
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${scope.companyId + ":" + scope.agentId}, 4909))`);
+  const rows = [...await tx.execute<{
+    id: string; finished_at: Date | string; status: string; error_code: string | null;
+    retry_of_run_id: string | null; scheduled_retry_reason: string | null;
+    context: Record<string, unknown>; db_now: string | Date;
+  }>(sql`select id, finished_at, status, error_code, retry_of_run_id, scheduled_retry_reason,
+      jsonb_build_object('wakeReason', context_snapshot->'wakeReason',
+        'taskRetryRequestId', context_snapshot->'taskRetryRequestId',
+        'explicitUserContinuation', context_snapshot->'explicitUserContinuation') as context,
+      clock_timestamp() as db_now
+    from heartbeat_runs where company_id=${scope.companyId}::uuid and agent_id=${scope.agentId}::uuid
+      and finished_at >= clock_timestamp() - ${WINDOW_MS} * interval '1 millisecond'
+    order by finished_at desc, id limit 128`)];
+  const signals: OutageSignal[] = rows.map(row => ({
+    id: row.id, companyId: scope.companyId, agentId: scope.agentId, finishedAt: time(row.finished_at),
+    automatic: isAutomaticRun({ id: row.id, companyId: scope.companyId, retryOfRunId: row.retry_of_run_id,
+      scheduledRetryReason: row.scheduled_retry_reason, contextSnapshot: row.context }),
+    outcome: row.status === "succeeded" ? "success"
+      : ["failed", "timed_out"].includes(row.status) && UNREACHABLE_CODES.includes(row.error_code as typeof UNREACHABLE_CODES[number])
+        ? "unreachable" : "other",
+    failureKey: row.error_code,
+  }));
+  if (!rows.length) return;
+  if (matchingOutage(signals, scope.companyId, scope.agentId, time(rows[0].db_now), WINDOW_MS)) {
+    await tx.execute(sql`select open_scoped_outage(${scope.companyId}, ${scope.agentId})`);
+  } else {
+    const success = signals.find(row => row.outcome === "success");
+    // Do not use another agent's success or a success older than the outage.
+    if (success) await tx.execute(sql`select close_scoped_outage(${scope.companyId}, ${scope.agentId})
+      where exists (select 1 from scoped_outage_brakes where company_id=${scope.companyId}
+        and agent_id=${scope.agentId} and opened
+        and next_probe_at <= ${new Date(success.finishedAt).toISOString()}::timestamptz)`);
+  }
+}
+
+const store: ScopedStore<Db> = {
+  async reserve(tx, scope, runId, token, leaseMs, phase) {
+    await refreshScope(tx, scope);
+    // Expiry never authorizes a second probe while the bound run is running.
+    const [active] = [...await tx.execute<{ retry_at: Date | string }>(sql`
+      select clock_timestamp() + interval '30 seconds' as retry_at from scoped_outage_brakes b
+      join heartbeat_runs r on r.id::text=b.bound_run_id and r.company_id::text=b.company_id
+        and r.agent_id::text=b.agent_id
+      where b.company_id=${scope.companyId} and b.agent_id=${scope.agentId}
+        and b.opened and r.status='running' for update of b`)];
+    if (active) return { admitted: false, retryAt: time(active.retry_at), token: null };
+    const [row] = [...await tx.execute<{ admitted: boolean; retry_at: Date | string | null; token: string | null }>(sql`
+      select * from reserve_scoped_probe(${scope.companyId}, ${scope.agentId}, ${runId}, ${token}, ${leaseMs}, ${phase ?? "start"})`)];
+    if (!row) throw new Error("Missing scoped reservation decision");
+    return { admitted: row.admitted, retryAt: row.retry_at === null ? null : time(row.retry_at), token: row.token };
+  },
+  async bindProbe(tx, scope, reservation, token, runId) {
+    const [row] = [...await tx.execute<{ bound: boolean }>(sql`select bind_scoped_probe(
+      ${scope.companyId}, ${scope.agentId}, ${reservation}, ${token}, ${runId}) as bound`)];
+    return row?.bound === true;
+  },
+  async releaseProbe(tx, scope, token) {
+    const [row] = [...await tx.execute<{ released: boolean }>(sql`select release_scoped_probe(
+      ${scope.companyId}, ${scope.agentId}, ${token}) as released`)];
+    return row?.released === true;
+  },
+  async hold(tx, scope, deadline) {
+    await tx.execute(sql`select hold_scoped_work(${scope.companyId}, ${scope.agentId}, ${new Date(deadline).toISOString()}::timestamptz)`);
+  },
+  async openOutage(tx, scope) { await tx.execute(sql`select open_scoped_outage(${scope.companyId}, ${scope.agentId})`); },
+  async closeOutage(tx, scope) { await tx.execute(sql`select close_scoped_outage(${scope.companyId}, ${scope.agentId})`); },
+  async dueWakes(tx) {
+    const rows = [...await tx.execute<{ company_id: string; agent_id: string; wake_at: Date | string }>(sql`select * from due_scoped_wakes(clock_timestamp())`)];
+    return rows.map(row => ({ companyId: row.company_id, agentId: row.agent_id, wakeAt: time(row.wake_at) }));
+  },
+};
+const reservations = createCallSiteReservations<Db>({
+  store, token: randomUUID, leaseMs: LEASE_MS, transaction,
+  savepoint: (tx, work) => tx.transaction(work),
+  gate: {
+    isPersonWork: (db, companyId, work) => automaticRunBrake.isPersonWork(db as Db, companyId, work),
+    isPersonOrigin: (db, run) => automaticRunBrake.isPersonOrigin(db as Db, run),
+    invalidateCompany: automaticRunBrake.invalidateCompany,
+    peekWakeAt: automaticRunBrake.peekWakeAt,
+    reserveCreation: (db, companyId, work) => automaticRunBrake.reserveCreation(db as Db, companyId, work),
+    reserveStart: (db, run) => automaticRunBrake.reserveStart(db as Db, run),
+  },
+});
+export const reserveAutomaticRunCreation = reservations.reserveAutomaticRunCreation;
+export function reserveAutomaticRunStart(db: Db, run: RunRef & AutomaticRunFacts, options: { personOrigin?: boolean } = {}) {
+  if (!isAutomaticRun(run)) return Promise.resolve({ held: false, release: async () => {} });
+  return reservations.reserveAutomaticRunStart(db, run, options);
+}
+
+export function automaticRetryWakeSource(db: Db) {
+  return {
+    due: () => transaction(db, tx => store.dueWakes(tx, Date.now())),
+    async next() {
+      const [row] = [...await db.execute<{ wake_at: Date | string | null }>(sql`select min(wake_at) as wake_at from scoped_outage_brakes`)];
+      return row?.wake_at == null ? null : time(row.wake_at);
+    },
+    async acknowledge(rows: WakeRow[]) {
+      await transaction(db, async tx => {
+        for (const row of rows) await tx.execute(sql`update scoped_outage_brakes set wake_at=null
+          where company_id=${row.companyId} and agent_id=${row.agentId}
+            and wake_at=${new Date(row.wakeAt).toISOString()}::timestamptz`);
+      });
+    },
+  };
+}

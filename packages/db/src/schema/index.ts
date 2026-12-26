@@ -374,3 +374,5 @@ export {
   type TeamMemberRow,
   type NewTeamMemberRow,
 } from "./teams.js";
+
+export { scopedOutageBrakes } from "./scoped_outage_brakes.js";

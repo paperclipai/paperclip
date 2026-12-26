@@ -15,7 +15,7 @@ import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
-import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
+import { reserveAutomaticRunStart, automaticRetryWakeSource } from "../recovery/automatic-retry-admission.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
@@ -6544,6 +6544,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           });
           if (!newRun) return { kind: "deferred" as const };
 
+          // Bind inside the insertion transaction, before another worker sees the run.
+          await opts.automaticRetryAdmission?.bindRun(newRun.id, tx as unknown as Db);
           newlyQueuedRun = newRun;
           if (
             canDirectClaimInteractiveRun &&
@@ -7447,6 +7449,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   return {
+    automaticRetryWakes: automaticRetryWakeSource(db),
     enqueueWakeup,
     dispatchPendingNativeStatusWakeups,
     createNativeStatusWakeBatch,

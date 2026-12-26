@@ -365,3 +365,28 @@ describe("isCodexTransientUpstreamError", () => {
     ).toBe(false);
   });
 });
+
+
+describe("workspace discovery outage terminal classification", () => {
+  const failure = (message: string) => JSON.stringify({ type: "turn.failed", error: { message } });
+  it("marks the exact discovery terminal failure", () => {
+    expect(parseCodexJsonl(failure("workspace routing discovery failed")).workspaceDiscoveryUnreachable).toBe(true);
+  });
+  it.each([
+    { type: "error", message: "workspace routing discovery failed" },
+    { type: "item.completed", item: { type: "agent_message", text: "workspace routing discovery failed" } },
+    { type: "turn.failed", error: { message: "Your request was rejected by a safety system." } },
+    { type: "turn.failed", error: { message: "Request rejected: workspace routing discovery failed" } },
+  ])("ignores nonterminal, quoted and refusal messages: %j", event => {
+    expect(parseCodexJsonl(JSON.stringify(event)).workspaceDiscoveryUnreachable).toBeUndefined();
+  });
+  it("clears the marker when a later turn succeeds", () => {
+    const text = [failure("workspace routing discovery failed"), JSON.stringify({ type: "turn.started" }),
+      JSON.stringify({ type: "turn.completed" })].join("\n");
+    expect(parseCodexJsonl(text).workspaceDiscoveryUnreachable).toBeUndefined();
+  });
+  it("clears the marker for a different terminal failure", () => {
+    expect(parseCodexJsonl([failure("workspace routing discovery failed"), failure("request refused")].join("\n"))
+      .workspaceDiscoveryUnreachable).toBeUndefined();
+  });
+});

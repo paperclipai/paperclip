@@ -864,6 +864,8 @@ export async function resolveRunScopedMentionedSkillKeys(input: {
 
 
 export interface WakeupOptions {
+  /** Internal insertion hook; never accepted from serialized wake data. */
+  automaticRetryAdmission?: { bindRun(runId: string, tx: Db): Promise<void> };
   /** Set only by authenticated board wake routes; never copied from caller payloads. */
   manualUserWake?: boolean;
   /** Optional observer called with the exact skip reason when this wake is skipped. */

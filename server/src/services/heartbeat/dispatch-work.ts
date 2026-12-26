@@ -16,6 +16,11 @@ type QueuedRunOwner = {
   resumeQueuedRunsAfterDrain(scope?: RunDispatchScope): Promise<unknown>;
   listUndispatchedQueuedRuns?(scope?: RunDispatchScope): Promise<UndispatchedQueuedRun[]>;
   schedulingSuppressed(): Promise<boolean>;
+  automaticRetryWakes?: {
+    due(): Promise<Array<{ companyId: string; agentId: string; wakeAt: number }>>;
+    next(): Promise<number | null>;
+    acknowledge(rows: Array<{ companyId: string; agentId: string; wakeAt: number }>): Promise<void>;
+  };
 };
 
 export function registerRunDispatchWork(coordinator: Coordinator, owner: ScheduledRetryOwner & QueuedRunOwner, canRun: () => boolean) {
@@ -56,6 +61,8 @@ export function registerQueuedRunDispatchWork(coordinator: Coordinator, owner: Q
     onSettled: hints => { for (const hint of hints ?? ["*"]) scopes.add(hint); },
     onStop: () => { unsubscribeRefresh?.(); unsubscribeRefresh = undefined; },
     run: async signal => {
+      const durableWakes = await owner.automaticRetryWakes?.due() ?? [];
+      for (const row of durableWakes) scopes.add(JSON.stringify({ companyId: row.companyId }));
       const dueWakes = takeDueAutomaticRunWakes();
       if (dueWakes.all) scopes.add("*");
       for (const companyId of dueWakes.companyIds) scopes.add(JSON.stringify({ companyId }));
@@ -77,9 +84,12 @@ export function registerQueuedRunDispatchWork(coordinator: Coordinator, owner: Q
           throw error;
         }
       }
+      // Clear only the deadline consumed here; a denial can have written a new one.
+      if (!signal.aborted && canRun()) await owner.automaticRetryWakes?.acknowledge(durableWakes);
     },
     next: async () => {
-      if (!owner.listUndispatchedQueuedRuns) return null;
+      const durableAt = await owner.automaticRetryWakes?.next() ?? null;
+      if (!owner.listUndispatchedQueuedRuns) return durableAt;
       const list = owner.listUndispatchedQueuedRuns;
       const refreshed = dispatched;
       dispatched = new Set();
@@ -98,7 +108,8 @@ export function registerQueuedRunDispatchWork(coordinator: Coordinator, owner: Q
         throw error;
       }
       for (const companyId of plan.companyIds) scopes.add(JSON.stringify({ companyId }));
-      const wakeAt = nextAutomaticRunWakeAt();
+      const stockAt = nextAutomaticRunWakeAt();
+      const wakeAt = stockAt === null ? durableAt : durableAt === null ? stockAt : Math.min(stockAt, durableAt);
       return plan.nextAt === null ? wakeAt : wakeAt === null ? plan.nextAt : Math.min(plan.nextAt, wakeAt);
     },
   });

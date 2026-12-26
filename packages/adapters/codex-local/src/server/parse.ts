@@ -43,6 +43,7 @@ export function createCodexJsonlParser() {
   let sessionId: string | null = null;
   let finalMessage: string | null = null;
   let errorMessage: string | null = null;
+  let workspaceDiscoveryUnreachable = false;
   let sawProtocolEvent = false;
   let sawProtocolTerminalEvent = false;
   let usageReported = false;
@@ -78,6 +79,7 @@ export function createCodexJsonlParser() {
         }
       }
       if (type === "turn.started") usageComplete = false;
+      if (type === "turn.started" || type === "turn.completed") workspaceDiscoveryUnreachable = false;
       if (type === "thread.started") {
         sessionId = asString(event.thread_id, sessionId ?? "") || sessionId;
         continue;
@@ -101,6 +103,9 @@ export function createCodexJsonlParser() {
       if (type === "turn.failed") {
         const err = parseObject(event.error);
         const msg = asString(err.message, "").trim();
+        // Match only the terminal protocol failure observed during discovery outages.
+        // Reconnect notices, stderr, assistant text and nested tool output do not qualify.
+        workspaceDiscoveryUnreachable = msg.toLowerCase() === "workspace routing discovery failed";
         if (msg) errorMessage = msg;
       }
     }
@@ -112,6 +117,7 @@ export function createCodexJsonlParser() {
       usage: { ...usage, inputTokens: Math.max(0, usage.inputTokens - usage.cachedInputTokens) },
       usageBasis: "per_run" as const,
       errorMessage,
+      ...(workspaceDiscoveryUnreachable ? { workspaceDiscoveryUnreachable: true as const } : {}),
       sawProtocolEvent,
       sawProtocolTerminalEvent,
       usageReported,

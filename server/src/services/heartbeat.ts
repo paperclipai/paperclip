@@ -5142,6 +5142,7 @@ export function heartbeatService(
   }
 
   const runDispatchWorkOwner = {
+    automaticRetryWakes: heartbeatQueue.automaticRetryWakes,
     promoteDueScheduledRetries,
     nextScheduledRetryAt,
     resumeQueuedRunsAfterDrain,
