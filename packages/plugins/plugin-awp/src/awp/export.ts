@@ -66,7 +66,7 @@ export function exportWorkflow(input: ExportInput): ExportResult {
     const task = source.replaceAll("${{", "{{");
     if (task !== source) expressions = true;
     if (!agent) {
-      notes.push(`The issue "${issue.title}" has no agent. It became an approval step.`);
+      notes.push(`The task "${issue.title}" has no agent. It became an approval step.`);
       return { id: stepIds[index], type: "approval", ...(dependsOn.length > 0 ? { dependsOn } : {}), approval: { message: task.slice(0, 2000) } };
     }
     return { id: stepIds[index], agent, ...(dependsOn.length > 0 ? { dependsOn } : {}), task };
