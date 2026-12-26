@@ -1,6 +1,7 @@
 import { and, desc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { canonicalExecutionUuid } from "./execution-identity.js";
+import { neverStartedDispatchCancellationPredicate } from "./pre-dispatch-review-wait.js";
 
 const UNSTARTED_SUPERSEDED_RUN_CODES = [
   "recovery_no_longer_needed",
@@ -27,6 +28,36 @@ export function taskAttemptCondition(run: { status: SQL | typeof heartbeatRuns.s
   return sql`not (${run.status} = 'cancelled' and ((${run.startedAt} is null
     and coalesce(${run.errorCode}, '') in (${sql.join(UNSTARTED_SUPERSEDED_RUN_CODES.map(code => sql`${code}`), sql`, `)}))
     or coalesce(${run.errorCode}, '') = ${PRE_DISPATCH_SUPPRESSED_REPAIR_CODE}))`;
+}
+
+const STALE_SYSTEM_DISPATCH_CODES = ["issue_terminal_status", "issue_assignee_changed"];
+const RUN_INPUT_KEYS = ["commentId", "wakeCommentId", "firstTurnQueuedInput", "taskRetry", "taskRetryRequestId",
+  "taskRetrySourceRunId", "queuedCommentInterrupt"];
+const RUN_INPUT_LISTS = ["wakeCommentIds", "queuedCommentSourceWakeIds"];
+
+function carriesRunInput(value: SQL) {
+  return sql`(coalesce(${value} ?| array[${sql.join(RUN_INPUT_KEYS.map(key => sql`${key}`), sql`, `)}]::text[], false)
+    or ${sql.join(RUN_INPUT_LISTS.map(key => sql`coalesce(${value}->${key}, '[]'::jsonb) not in ('[]'::jsonb, 'null'::jsonb)`), sql` or `)})`;
+}
+
+export function staleSystemDispatchCancellationCondition() {
+  return sql`(${heartbeatRuns.status} = 'cancelled'
+    and ${heartbeatRuns.errorCode} in (${sql.join(STALE_SYSTEM_DISPATCH_CODES.map(code => sql`${code}`), sql`, `)})
+    and ${heartbeatRuns.retryOfRunId} is null
+    and ${heartbeatRuns.triggerDetail} = 'system'
+    and ${heartbeatRuns.resultJson}->>'timeoutSource' = 'stale_queued_run_gate'
+    and ${heartbeatRuns.resultJson}->>'stopReason' = ${heartbeatRuns.errorCode}
+    and not ${carriesRunInput(sql`${heartbeatRuns.contextSnapshot}`)}
+    and ${neverStartedDispatchCancellationPredicate()}
+    and not exists (select 1 from ${agentWakeupRequests}
+      where ${agentWakeupRequests.companyId} = ${heartbeatRuns.companyId} and ${agentWakeupRequests.runId} = ${heartbeatRuns.id}
+        and (${agentWakeupRequests.requestedByActorType} is distinct from 'system'
+          or ${carriesRunInput(sql`${agentWakeupRequests.payload}`)}
+          or ${carriesRunInput(sql`${agentWakeupRequests.payload}->'_paperclipWakeContext'`)})))`;
+}
+
+export function latestTaskAttemptCondition() {
+  return sql`(${taskAttemptCondition()} and not coalesce(${staleSystemDispatchCancellationCondition()}, false))`;
 }
 
 export function liveExecutionOwnerCondition(companyId: string, issueId: SQL | string) {
@@ -60,13 +91,13 @@ export async function loadLatestAttemptRunIdsForIssues(
   const reqIssueId = sql<string>`"req_attempt_issues"."issue_id"`;
   const reqUuid = canonicalExecutionUuid(reqIssueId);
   const byIssueId = db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
-    .where(and(sql`${reqUuid} is not null`, eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, reqUuid), taskAttemptCondition()))
+    .where(and(sql`${reqUuid} is not null`, eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, reqUuid), latestTaskAttemptCondition()))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1).as("latest_attempt_by_issue");
   const byNativeIssueId = db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
-    .where(and(sql`${reqUuid} is not null`, eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, reqUuid), taskAttemptCondition()))
+    .where(and(sql`${reqUuid} is not null`, eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, reqUuid), latestTaskAttemptCondition()))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1).as("latest_attempt_by_native");
   const byCtxIssueId = db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${reqIssueId}`, taskAttemptCondition()))
+    .where(and(eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${reqIssueId}`, latestTaskAttemptCondition()))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1).as("latest_attempt_by_ctx");
   const rows = await db.select({
     issueId: reqIssueId, issueRunId: byIssueId.id, issueRunCreatedAt: byIssueId.createdAt,
