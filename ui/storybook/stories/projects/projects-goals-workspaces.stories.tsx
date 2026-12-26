@@ -7,7 +7,6 @@ import { GoalProperties } from "@/components/GoalProperties";
 import { GoalTree } from "@/components/GoalTree";
 import { ProjectProperties, type ProjectConfigFieldKey, type ProjectFieldSaveState } from "@/components/ProjectProperties";
 import { ProjectWorkspacesContent } from "@/components/ProjectWorkspacesContent";
-import { ProjectWorkspaceSummaryCard } from "@/components/ProjectWorkspaceSummaryCard";
 import {
   WorkspaceRuntimeControls,
   buildWorkspaceRuntimeControlSections,
@@ -183,12 +182,6 @@ function WorkspacesMatrix() {
     issues: storybookIssues.filter((issue) => issue.projectId === boardProject.id),
     executionWorkspaces: storybookExecutionWorkspaces,
   });
-  const localSummary = summaries.find((summary) => summary.kind === "project_workspace" && summary.workspaceId === "workspace-board-ui");
-  const remoteSummary = summaries.find((summary) => summary.workspaceId === "workspace-docs-remote");
-  const cleanupSummary = summaries.find((summary) => summary.executionWorkspaceStatus === "cleanup_failed");
-  const featuredSummaries = [localSummary, remoteSummary, cleanupSummary].filter(
-    (summary): summary is NonNullable<typeof summary> => Boolean(summary),
-  );
 
   return (
     <div className="space-y-5">
@@ -198,19 +191,6 @@ function WorkspacesMatrix() {
         projectRef={boardProject.urlKey}
         summaries={summaries}
       />
-      <div className="grid gap-4 xl:grid-cols-3">
-        {featuredSummaries.map((summary) => (
-          <ProjectWorkspaceSummaryCard
-            key={summary.key}
-            projectRef={boardProject.urlKey}
-            summary={summary}
-            runtimeActionKey={summary.runningServiceCount > 0 ? `${summary.key}:stop` : null}
-            runtimeActionPending={summary.runningServiceCount > 0}
-            onRuntimeAction={() => undefined}
-            onCloseWorkspace={() => undefined}
-          />
-        ))}
-      </div>
       <div className="rounded-lg border border-dashed border-border p-5 text-sm text-muted-foreground">
         <ProjectWorkspacesContent
           companyId={COMPANY_ID}
@@ -471,7 +451,7 @@ function ProjectsGoalsWorkspacesStories() {
             <ProjectPropertiesMatrix />
           </Section>
 
-          <Section eyebrow="ProjectWorkspacesContent" title="Workspace list with local, remote, cleanup-failed, and empty states">
+          <Section eyebrow="ProjectWorkspacesContent" title="Workspace table list with populated and empty states">
             <WorkspacesMatrix />
           </Section>
 
