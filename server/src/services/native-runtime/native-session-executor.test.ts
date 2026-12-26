@@ -16460,8 +16460,11 @@ describe("native warm session supervision", () => {
     } finally { finishClose(); await closeIdleWarmNativeSessionsForRestart(); }
   });
 
-  it("keeps only the most recently used local warm sessions in memory", async () => {
+  it.each([false, true])("keeps only the most recently used local warm sessions in memory: separate Runner=%s", async (useRunnerd) => {
     await closeIdleWarmNativeSessionsForRestart();
+    const stateBase = await mkdtemp(join(tmpdir(), "paperclip-warm-limit-"));
+    const previousPaperclipHome = process.env.PAPERCLIP_HOME;
+    process.env.PAPERCLIP_HOME = stateBase;
     const closed: number[] = [];
     try {
       for (let index = 0; index <= LOCAL_WARM_IDLE_SESSION_LIMIT; index += 1) {
@@ -16477,13 +16480,18 @@ describe("native warm session supervision", () => {
             nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
         });
         expect(closed).toEqual([]);
-        await executePaperclipNativeSession({ db: leaseDb(warmExecution), execution: warmExecution, runnerInstanceId: "runner" });
+        await executePaperclipNativeSession({ db: leaseDb(warmExecution), execution: warmExecution, runnerInstanceId: "runner", useRunnerd });
         await new Promise(resolve => setTimeout(resolve, 5));
       }
       await vi.waitFor(() => expect(closed).toEqual([0]));
       await new Promise(resolve => setTimeout(resolve, 50));
       expect(closed).toEqual([0]);
-    } finally { await closeIdleWarmNativeSessionsForRestart(); }
+    } finally {
+      await closeIdleWarmNativeSessionsForRestart();
+      if (previousPaperclipHome === undefined) delete process.env.PAPERCLIP_HOME;
+      else process.env.PAPERCLIP_HOME = previousPaperclipHome;
+      await rm(stateBase, { recursive: true, force: true });
+    }
   });
 
   it("does not close a warm session over the limit while its next turn is being prepared", async () => {
@@ -16526,10 +16534,12 @@ describe("native warm session supervision", () => {
       const immediate = timers.mock.calls.filter(([, delay]) => delay === 0).length;
       timers.mockRestore();
       expect(immediate).toBe(0);
+      expect(closed).toEqual([]);
       finishPreparing();
       expect(await continuation).toBe(stopped);
-      await new Promise(resolve => setTimeout(resolve, 150));
-      expect(closed).toEqual([]);
+      await vi.waitFor(() => expect(closed).toEqual([0]));
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(closed).toEqual([0]);
     } finally {
       finishPreparing();
       await continuation;

@@ -14171,6 +14171,7 @@ export async function executePaperclipNativeSession(input: {
             input.execution.binding.runId
         ) {
           executingRunnerdSessionScopes.delete(sessionScopeId);
+          closeOldestIdleLocalWarmSessions();
         }
         startup.resolve(null);
         startup.settle();
