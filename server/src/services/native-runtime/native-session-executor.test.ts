@@ -27730,6 +27730,79 @@ describe("runnerd provider runtime wiring", () => {
     },
   );
 
+  it.each(["runner-stopped", "runner-alive"] as const)(
+    "starts the next local turn after a killed controller left a finished warm owner only once its Runner is stopped: %s",
+    async mode => {
+      const first = {
+        ...scopedNativeExecution(`warm-local-${mode}`),
+        schema: "paperclip.native-execution-input.v5", executionMode: "default", planningContext: null, runtimeContext: nativeRuntimeContextFixture(),
+        provider: { kind: "codex", model: null, approvalPolicy: "never" },
+        session: {
+          ...execution.session, driverKind: "codex_app_server",
+          normalizedSessionId: `warm-local-${mode}`, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 },
+        },
+      } as NativeExecutionInput;
+      parseNativeExecutionInput(first);
+      const next = { ...first, binding: { ...first.binding, runId: `${first.binding.runId}-followup` } };
+      const identity = {
+        runId: first.binding.runId, normalizedSessionId: first.session.normalizedSessionId!,
+        runnerInstanceId: "local-runner", environmentLeaseId: "old-lease", turnId: "old-turn", itemId: "old-item",
+      };
+      const scoped = await initializeScopedRunnerRoot(first, identity.runnerInstanceId);
+      await mkdir(join(scoped, "control-plane"), { recursive: true });
+      await mkdir(join(scoped, "runner"), { recursive: true });
+      await writeFile(join(scoped, "control-plane/control-plane-state.json"), JSON.stringify({
+        ...durableControlPlaneState(identity),
+        commands: [{ type: "turn.start", status: "completed" }],
+        committedEvents: [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
+      }));
+      await writeFile(join(scoped, "runner/runner-state.json"), JSON.stringify(durableRunnerState(identity, "ready")));
+      const { currentNativeControllerIdentity } = await import("./native-restart-recovery.js");
+      const controller = await currentNativeControllerIdentity();
+      const processPid = mode === "runner-alive" ? process.pid : 2_000_000_031;
+      const committedPrior = {
+        run: {
+          id: first.binding.runId, companyId: first.binding.companyId, agentId: first.binding.agentId,
+          nativeIssueId: first.binding.issueId, runtimeMode: "native", status: "succeeded",
+          resultJson: null, runnerProfileJson: { nativeExecutionInput: first },
+          processPid, processGroupId: processPid, processStartedAt: controller.processStartedAt,
+        },
+        owner: {
+          runId: first.binding.runId, companyId: first.binding.companyId, issueId: first.binding.issueId,
+          phase: "committed", resultId: "result-1", failureCode: null, leaseOwner: null, recoveryState: null,
+          controllerPid: controller.pid, controllerProcessStartedAt: controller.processStartedAt,
+          controllerBootId: controller.bootId,
+        },
+      };
+      const db = leaseDb(next);
+      const ordinarySelect = db.select.bind(db);
+      db.select = ((fields?: Record<string, unknown>) => {
+        if (fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson) {
+          return priorNativeRunDb(first, "succeeded").select(fields as never);
+        }
+        if (fields && "run" in fields && "owner" in fields) {
+          return { from: () => ({ innerJoin: () => ({ where: () => ({ limit: async () => [committedPrior] }) }) }) };
+        }
+        if (fields?.payload === heartbeatRunEvents.payload && Object.keys(fields).length === 1) {
+          return { from: () => ({ where: () => ({ orderBy: () => ({ limit: async () => [] }) }) }) };
+        }
+        return ordinarySelect(fields as never);
+      }) as Db["select"];
+      state.createBackend.mockClear();
+      const launch = createRunnerdBackend({ db, execution: next, runnerInstanceId: "runner" });
+      if (mode === "runner-stopped") {
+        await expect(launch).resolves.toBeDefined();
+        expect(state.createBackend).toHaveBeenCalledOnce();
+        const [archive] = await readdir(join(scoped, "continuity-breaks"));
+        expect(JSON.parse(await readFile(join(scoped, "continuity-breaks", archive!, "runner/runner-state.json"), "utf8")))
+          .toMatchObject({ runId: identity.runId, lifecycle: "ready" });
+      } else {
+        await expect(launch).rejects.toThrow("prior_owner_terminal_state_indeterminate; retirement_refused=runner_process_alive");
+        expect(state.createBackend).not.toHaveBeenCalled();
+      }
+    },
+  );
+
   it.each([
     "retired-continuity-break",
     "retired-continuity-break-with-durable-backup",

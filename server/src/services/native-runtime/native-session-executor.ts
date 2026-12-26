@@ -7325,8 +7325,13 @@ function retirementReasonName(kind: keyof typeof RETIREMENT_REASON_NAMES, value:
  * this run received a different sandbox (created or replacement) it can never
  * be adopted here. Its terminal state is then as knowable as a per-turn
  * owner's: the same committed result, released lease, stopped controller and
- * settled journal prove it finished, so the same retirement applies. A local
- * warm Runner, or a resumed sandbox that still holds it, keeps the live path.
+ * settled journal prove it finished, so the same retirement applies. A resumed
+ * sandbox that still holds it keeps the live path.
+ *
+ * A local warm Runner stays `ready` the same way, and a killed controller never
+ * suspends it. It is retired only under the local proof above: its recorded
+ * process, process group and provider processes are all stopped. While any of
+ * them lives, the live path stays decisive.
  */
 async function inspectFinishedPerTurnRunnerdOwner(input: {
   db: Db;
@@ -7346,7 +7351,7 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
   const refuse = (refused: string) => ({ finished: false as const, refused });
   const lifecycle = input.execution.session.lifecyclePolicy.mode;
   const localRunner = !target || target.kind === "local";
-  if (lifecycle !== "per_turn" && !(lifecycle === "warm" && !localRunner)) return refuse("lifecycle_not_per_turn");
+  if (lifecycle !== "per_turn" && lifecycle !== "warm") return refuse("lifecycle_not_per_turn");
   let confirmedGonePluginTask = false;
   if (!localRunner) {
     confirmedGonePluginTask = Boolean(
