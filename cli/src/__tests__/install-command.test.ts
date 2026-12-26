@@ -26,9 +26,20 @@ import {
   writeInstallManifestAtomic,
 } from "../install-store.js";
 import { resolveCliVersion } from "../version.js";
-import { systemdServiceName } from "../services/service-manager.js";
+import { systemdServiceName, type ServiceManagerDetection } from "../services/service-manager.js";
+
+vi.mock("../services/service-manager.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../services/service-manager.js")>(),
+  detectServiceManager: async (): Promise<ServiceManagerDetection> => {
+    throw new Error("install-command tests must inject detectServiceManager instead of reaching the host service manager");
+  },
+}));
 
 const ORIGINAL_ENV = { ...process.env };
+const noServiceManager = async (): Promise<ServiceManagerDetection> => ({
+  supported: false,
+  reason: "service manager disabled in tests",
+});
 
 describe("managed install commands", () => {
   let root: string;
@@ -345,7 +356,7 @@ describe("managed install commands", () => {
     fs.mkdirSync(paths.cliRoot, { recursive: true });
     fs.writeFileSync(unrelatedFile, "keep");
 
-    await expect(uninstallCommand()).rejects.toThrow("unverified install store");
+    await expect(uninstallCommand({ detectServiceManager: noServiceManager })).rejects.toThrow("unverified install store");
     expect(fs.readFileSync(unrelatedFile, "utf8")).toBe("keep");
   });
 
@@ -367,7 +378,7 @@ describe("managed install commands", () => {
 
     await withInstallStoreLock(
       async () => {
-        await expect(uninstallCommand()).rejects.toThrow("already running");
+        await expect(uninstallCommand({ detectServiceManager: noServiceManager })).rejects.toThrow("already running");
       },
       paths,
     );
