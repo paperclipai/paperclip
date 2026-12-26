@@ -8024,7 +8024,7 @@ export function issueThreadInteractionService(
             eq(issueThreadInteractions.companyId, issue.companyId),
             eq(issueThreadInteractions.issueId, issue.id),
             eq(issueThreadInteractions.status, "pending"),
-            inArray(issueThreadInteractions.id, interactionIds),
+            inUuidArray(issueThreadInteractions.id, interactionIds),
           ),
         );
       return expirePendingInteractionRows(issue, rows, actor, {

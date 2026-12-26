@@ -1,4 +1,5 @@
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { inUuidArray } from "../database-id-filter.js";
 import type { Db } from "@paperclipai/db";
 import {
   documentAnnotationComments,
@@ -321,7 +322,7 @@ export function issueReferenceService(db: Db) {
     for (const commentId of commentIds) plainNewComments.delete(commentId);
     await dbOrTx
       .delete(issueReferenceMentions)
-      .where(and(eq(issueReferenceMentions.sourceKind, "comment"), inArray(issueReferenceMentions.sourceRecordId, commentIds)));
+      .where(and(eq(issueReferenceMentions.sourceKind, "comment"), inUuidArray(issueReferenceMentions.sourceRecordId, commentIds)));
   }
 
   async function syncAllForIssue(issueId: string, dbOrTx: any = db) {

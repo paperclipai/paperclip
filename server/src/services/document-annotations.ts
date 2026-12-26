@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
+import { inUuidArray } from "../database-id-filter.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import type { Db } from "@paperclipai/db";
 import {
@@ -702,7 +703,7 @@ export function documentAnnotationService(db: Db) {
           .from(documentAnnotationComments)
           .where(and(
             eq(documentAnnotationComments.issueId, issueId),
-            inArray(documentAnnotationComments.issueCommentId, [issueCommentIds].flat()),
+            inUuidArray(documentAnnotationComments.issueCommentId, [issueCommentIds].flat()),
           ));
         if (linkedComments.length === 0) {
           return { deletedCommentIds: [], resolvedThreadIds: [] };
@@ -714,7 +715,7 @@ export function documentAnnotationService(db: Db) {
 
         await tx
           .delete(documentAnnotationComments)
-          .where(inArray(documentAnnotationComments.id, deletedCommentIds));
+          .where(inUuidArray(documentAnnotationComments.id, deletedCommentIds));
 
         const remainingRows: Array<{ threadId: string; count: number }> = await tx
           .select({
@@ -722,7 +723,7 @@ export function documentAnnotationService(db: Db) {
             count: sql<number>`count(*)::int`,
           })
           .from(documentAnnotationComments)
-          .where(inArray(documentAnnotationComments.threadId, threadIds))
+          .where(inUuidArray(documentAnnotationComments.threadId, threadIds))
           .groupBy(documentAnnotationComments.threadId);
         const remainingByThreadId = new Map(remainingRows.map((row) => [row.threadId, Number(row.count)]));
         const emptyThreadIds = threadIds.filter((threadId) => (remainingByThreadId.get(threadId) ?? 0) === 0);
@@ -738,7 +739,7 @@ export function documentAnnotationService(db: Db) {
               updatedAt: now,
             })
             .where(and(
-              inArray(documentAnnotationThreads.id, emptyThreadIds),
+              inUuidArray(documentAnnotationThreads.id, emptyThreadIds),
               eq(documentAnnotationThreads.status, "open"),
             ))
             .returning({ id: documentAnnotationThreads.id });

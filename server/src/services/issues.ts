@@ -133,6 +133,7 @@ import {
   type SQL,
 } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
+import { inUuidArray } from "../database-id-filter.js";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -16074,7 +16075,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       }).where(and(
         eq(issueComments.companyId, companyId),
         eq(issueComments.issueId, issueId),
-        inArray(issueComments.id, [messageId, ...input.replyIds]),
+        inUuidArray(issueComments.id, [messageId, ...input.replyIds]),
         isNull(issueComments.deletedAt),
       ));
       await tx.update(issues).set({ updatedAt: undoneAt })
