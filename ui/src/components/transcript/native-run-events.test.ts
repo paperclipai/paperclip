@@ -490,6 +490,23 @@ describe("nativeRunEventsToTranscript", () => {
     expect(saved[0]!.ts).not.toBe(live[0]!.ts);
   });
 
+  it.each(["Got it: parrot.", "Waiting for your next idea."])("keeps the chat reply %j on screen while its turn is accepted and saved", (reply) => {
+    const accepted = (artifacts: Record<string, unknown>[]) => event(4, "run.result.accepted", { result: { ...runResult(reply),
+      reportedWorkDisposition: "yielded", continuation: { kind: "response_wake", summary: "Wait for the next user message.", idempotencyKey: "chat-reply" }, artifacts } });
+    const turn = [
+      itemEvent(1, "item.delta", "answer", { kind: "agentMessage", channel: "unknown", text: reply }),
+      itemEvent(2, "item.completed", "answer", { kind: "agentMessage", channel: "final", text: reply }),
+      event(3, "turn.completed", { status: "completed" }),
+      accepted([]),
+    ];
+    const items = (events: HeartbeatRunEvent[]) => transcriptToTaskChatItems(nativeRunEventsToTranscript(events), { runId: RUN_ID, running: true });
+    for (let shown = 2; shown <= turn.length; shown += 1) {
+      expect(paperclipRunnerFinalResponse(items(turn.slice(0, shown)), { allowFallback: false })?.text).toBe(reply);
+    }
+    expect(paperclipRunnerFinalResponse(items(turn), { allowFallback: false, yielded: true, waitSummary: reply })?.text).toBe(reply);
+    expect(paperclipRunnerFinalResponse(items([...turn.slice(0, 3), accepted([{ kind: "issue_thread_interaction", ref: "interaction:card" }])]), { allowFallback: false })).toBeUndefined();
+  });
+
   it("projects provider-neutral messages, tools, usage, and the final reply", () => {
     const transcript = nativeRunEventsToTranscript([
       event(6, "run.result.proposed", runResult("Done safely.")),

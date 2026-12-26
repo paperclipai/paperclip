@@ -20,6 +20,7 @@ import {
   loadTaskChatQueuedMessages,
   TaskChatThread,
 } from "./TaskChatThread";
+import type { TranscriptEntry } from "@/adapters";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import { STARTUP_LABEL_SHOW_DELAY_MS, startupLabelHoldMs } from "./task-chat/run-startup-stage";
 import { QUEUED_START_GRACE_MS } from "./task-chat/useWaitingToStart";
@@ -3857,6 +3858,42 @@ describe("TaskChatThread runtime transcript selection", () => {
     renderThread({ ...props, activeRun: null, liveRuns: [],
       linkedRuns: [{ ...run, runId, status: "succeeded", finishedAt: "2026-08-25T18:00:05.000Z" }] });
     expectStoryAbove();
+  });
+
+  it("never removes a chat answer between its last word and the saved reply", () => {
+    const runId = "native-chat-answer";
+    const reply = "Got it: the new animal is a parrot.";
+    const at = (second: number) => `2026-08-25T18:00:0${second}.000Z`;
+    const comment = { companyId: "company-1", issueId: "issue-1", authorAgentId: null, authorUserId: null, presentation: null, metadata: null };
+    const joined = { ...comment, id: "joined", authorType: "user" as const, authorUserId: "user-1", body: "Got it?", runId: null, consumedByRunId: runId,
+      steeredIntoRunId: runId, conversationAnchorAt: new Date(at(2)), createdAt: new Date(at(2)), updatedAt: new Date(at(2)) };
+    const saved = { ...comment, id: "saved", authorType: "agent" as const, authorAgentId: "agent-1", body: reply, runId, createdAt: new Date(at(7)), updatedAt: new Date(at(7)) };
+    const nativeResult = { schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded", summary: reply,
+      continuation: { kind: "response_wake", idempotencyKey: "chat-reply" } };
+    const run = { runId, runtimeMode: "native" as const, agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner",
+      createdAt: at(0), startedAt: at(0), finishedAt: at(6) };
+    const streamed: TranscriptEntry = { ...assistantEntry(at(4), reply, "unknown"), itemId: "answer", delta: true } as TranscriptEntry;
+    const completed: TranscriptEntry = { ...assistantEntry(at(5), reply, "final"), itemId: "answer", startedTs: at(4) } as TranscriptEntry;
+    const accepted: TranscriptEntry = { kind: "run_result", ts: at(5), disposition: "yielded", summary: reply, objectiveSatisfied: false,
+      verification: [], remainingWork: [], blocker: null, artifacts: [], summaryIsReply: true };
+    const show = (entries: TranscriptEntry[], phase: "live" | "settling" | "saved") => {
+      nativeTranscriptState.transcriptByRun.set(runId, entries);
+      renderThread({
+        comments: phase === "saved" ? [joined, saved] : [joined],
+        conversationMode: true,
+        onAdd: async () => {},
+        issueStatus: "in_progress",
+        activeRun: phase === "live" ? { ...run, id: runId, status: "running", invocationSource: "issue", triggerDetail: null, finishedAt: null } : null,
+        linkedRuns: phase === "live" ? [] : [{ ...run, status: "succeeded", resultJson: { nativeResult, ...(phase === "saved" ? { presentationDecision: {
+          schema: "paperclip.run_presentation_decision.v1", chosenSource: "final_agent_message", commentId: "saved" } } : {}) } }],
+      });
+      expect(container.textContent?.split(reply)).toHaveLength(2);
+    };
+    show([streamed], "live");
+    show([completed], "live");
+    show([completed, accepted], "live");
+    show([completed, accepted], "settling");
+    show([completed, accepted], "saved");
   });
 
   it("labels the live tail as a continuation after the steering bubble", () => {

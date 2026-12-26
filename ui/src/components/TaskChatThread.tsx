@@ -1,3 +1,4 @@
+import { isReplyResult } from "@/lib/reply-result";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import {
   hasIndexedVisibleRunAnswer,
@@ -415,6 +416,10 @@ function acceptedSemanticResultSummary(value: unknown): string | null {
   return typeof result?.summary === "string" && result.summary.trim()
     ? result.summary
     : null;
+}
+
+function acceptedSemanticResultWaitSummary(value: unknown): string | null {
+  return isReplyResult(acceptedSemanticResult(value)) ? null : acceptedSemanticResultSummary(value);
 }
 
 function acceptedSemanticResultDisposition(value: unknown): string | null {
@@ -1471,7 +1476,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     acceptedSemanticResultDisposition(heldRunnerResult) === "yielded" ||
     interactions?.some((interaction) => interaction.sourceRunId === heldPaperclipRunnerRunId && interaction.status === "pending")
   ));
-  const heldRunnerWaitSummary = acceptedSemanticResultSummary(heldRunnerResult);
+  const heldRunnerWaitSummary = acceptedSemanticResultWaitSummary(heldRunnerResult);
   const { finalText: finalTextForCommentDedup, requireMatchingFinalText } = usePaperclipRunnerTaskCommentPresentation({
     runId: heldPaperclipRunnerRunId,
     provider: tailOwner ? agentMap?.get(tailOwner.agentId)?.adapterConfig?.provider : undefined,
@@ -2104,7 +2109,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               agentName: meta?.agentName,
               allowFallback: false,
               yielded: true,
-              waitSummary: acceptedSummary,
+              waitSummary: acceptedSemanticResultWaitSummary(meta?.resultJson),
             })
           : undefined;
       const sourceHasNativeResponse =
@@ -2482,7 +2487,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         agentName: meta?.agentName,
         allowFallback: false,
         yielded: true,
-        waitSummary: acceptedSummary,
+        waitSummary: acceptedSemanticResultWaitSummary(meta?.resultJson),
       };
       const yieldedResponseSegmentIndex = sourceYieldedResponse
         ? projectedSegments.findLastIndex(({ parsed }) =>

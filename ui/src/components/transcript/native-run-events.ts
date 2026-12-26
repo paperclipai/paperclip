@@ -1,3 +1,4 @@
+import { isReplyResult } from "@/lib/reply-result";
 import { PROVIDER_ACTIVITY_PRESENTATIONS, type ProviderActivityEventType } from "@paperclipai/shared/provider-activity-presentations";
 import type { HeartbeatRunEvent } from "@paperclipai/shared";
 import type { TranscriptEntry } from "@/adapters";
@@ -1391,6 +1392,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       }
       if (!hasRunResult) {
         const entry = runResultEntry(result, ts);
+        if (event.eventType === "run.result.accepted" && isReplyResult(result)) entry.summaryIsReply = true;
         entries.push(entry);
         const continuation = record(result.continuation);
         const sourceEventId = text(envelope.sourceEventId);
