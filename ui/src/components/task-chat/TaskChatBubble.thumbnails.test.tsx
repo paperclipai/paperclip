@@ -108,4 +108,86 @@ describe("TaskChatBubble media preview thumbnails", () => {
     });
     expect(lightboxImg?.getAttribute("src")).toBe("/api/attachments/att-1/content");
   });
+
+  it("orders bound image attachments chronologically (oldest first) when API returns newest-first", async () => {
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={new QueryClient()}>
+          <ThemeProvider>
+            <TaskChatBubble
+              item={{
+                kind: "message",
+                id: "comment-1",
+                author: "human",
+                authorName: "Alice",
+                text: "Here are the screenshots",
+                timestamp: "12:00 PM",
+              }}
+              attachments={[
+                {
+                  id: "att-3",
+                  companyId: "co-1",
+                  issueId: "iss-1",
+                  issueCommentId: "comment-1",
+                  assetId: "asset-3",
+                  provider: "local",
+                  objectKey: "k3",
+                  contentType: "image/png",
+                  byteSize: 100,
+                  sha256: "s3",
+                  originalFilename: "03-third.png",
+                  createdByAgentId: null,
+                  createdByUserId: "u-1",
+                  createdAt: new Date("2026-12-26T20:22:18.000Z"),
+                  updatedAt: new Date("2026-12-26T20:22:18.000Z"),
+                  contentPath: "/api/attachments/att-3/content",
+                },
+                {
+                  id: "att-2",
+                  companyId: "co-1",
+                  issueId: "iss-1",
+                  issueCommentId: "comment-1",
+                  assetId: "asset-2",
+                  provider: "local",
+                  objectKey: "k2",
+                  contentType: "image/png",
+                  byteSize: 100,
+                  sha256: "s2",
+                  originalFilename: "02-second.png",
+                  createdByAgentId: null,
+                  createdByUserId: "u-1",
+                  createdAt: new Date("2026-12-26T20:22:16.000Z"),
+                  updatedAt: new Date("2026-12-26T20:22:16.000Z"),
+                  contentPath: "/api/attachments/att-2/content",
+                },
+                {
+                  id: "att-1",
+                  companyId: "co-1",
+                  issueId: "iss-1",
+                  issueCommentId: "comment-1",
+                  assetId: "asset-1",
+                  provider: "local",
+                  objectKey: "k1",
+                  contentType: "image/png",
+                  byteSize: 100,
+                  sha256: "s1",
+                  originalFilename: "01-first.png",
+                  createdByAgentId: null,
+                  createdByUserId: "u-1",
+                  createdAt: new Date("2026-12-26T20:22:15.000Z"),
+                  updatedAt: new Date("2026-12-26T20:22:15.000Z"),
+                  contentPath: "/api/attachments/att-1/content",
+                },
+              ]}
+            />
+          </ThemeProvider>
+        </QueryClientProvider>,
+      );
+    });
+
+    const mediaGrid = container.querySelector('[data-testid="task-chat-bubble-media"]');
+    expect(mediaGrid).not.toBeNull();
+    const alts = Array.from(mediaGrid!.querySelectorAll("img")).map((img) => img.getAttribute("alt"));
+    expect(alts).toEqual(["01-first.png", "02-second.png", "03-third.png"]);
+  });
 });
