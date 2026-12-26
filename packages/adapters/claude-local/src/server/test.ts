@@ -260,6 +260,11 @@ export async function testEnvironment(
       (!hasBedrock || isBedrockModelId(configuredModel))
       ? minimumClaudeCliVersionForModel(configuredModel)
       : null;
+    // A wrapper command can carry its own readiness check. The operator opt-in
+    // is honored for local and remote targets alike, so a deployment that
+    // launches claude through its own launcher can attest readiness without the
+    // managed probes ever running a binary it did not configure.
+    const selfManagedReadiness = asBoolean(config.selfManagedReadiness, false);
     const versionProbeCommand = localProbe?.command ?? (targetIsRemote ? command : null);
     const versionProbeMatchesRuntime = targetIsRemote || localExecutablesMatch(
       localProbe?.command ?? null,
@@ -269,6 +274,7 @@ export async function testEnvironment(
       canRunProbe &&
       minimumCliVersion &&
       versionProbeCommand &&
+      !selfManagedReadiness &&
       !versionProbeMatchesRuntime
     ) {
       configuredModelIsCompatible = false;
@@ -280,7 +286,7 @@ export async function testEnvironment(
         hint:
           `Ensure the runtime-selected Claude Code is ${minimumCliVersion} or newer. Execution will verify that exact executable before launch.`,
       });
-    } else if (canRunProbe && minimumCliVersion && versionProbeCommand) {
+    } else if (canRunProbe && minimumCliVersion && versionProbeCommand && !selfManagedReadiness) {
       const versionProbeEnv = localProbe?.env ?? env;
       const prepared = await prepareCompatibleClaudeCommand({
         runId,
@@ -315,7 +321,16 @@ export async function testEnvironment(
     }
 
     if (canRunProbe && configuredModelIsCompatible) {
-      if (!claudeCommandLooksLike(command, "claude")) {
+      if (selfManagedReadiness) {
+        checks.push({
+          code: "claude_readiness_self_managed",
+          level: "info",
+          message:
+            "Skipped Claude readiness probes because adapterConfig.selfManagedReadiness is true; the configured command runs its own readiness check.",
+          detail: command,
+          hint: "Unset selfManagedReadiness to restore the managed CLI version and hello probes.",
+        });
+      } else if (!claudeCommandLooksLike(command, "claude")) {
         checks.push({
           code: "claude_hello_probe_skipped_custom_command",
           level: "info",
