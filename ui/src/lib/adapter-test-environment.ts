@@ -97,26 +97,57 @@ function isActiveManagedPluginEnvironment(environment: Environment): boolean {
   );
 }
 
+function hasDeclarationOrder(environment: Environment): environment is Environment & {
+  metadata: Record<string, unknown> & { managedDeclarationOrder: number };
+} {
+  return (
+    typeof environment.metadata?.managedDeclarationOrder === "number" &&
+    Number.isFinite(environment.metadata.managedDeclarationOrder)
+  );
+}
+
 /**
  * Find the active platform-managed execution environment id in an environment
  * list. The platform provisioner stamps managed plugin environments with
  * `metadata.managedByPaperclip` and string `metadata.managedPluginEnvironment`,
- * and stamps the legacy managed sandbox slot with `driver === "sandbox"` and
- * `metadata.managedByPaperclip`. Prefer active non-legacy platform-managed
- * plugin environments first, then any active platform-managed plugin
- * environment, before falling back to the `sandbox` driver row. The local-default
- * row and unmarked operator plugin rows are never selected, and archived rows
- * are skipped so the Test resolution matches the server run-time resolver.
+ * projects `metadata.managedInstanceDefault` and `metadata.managedDeclarationOrder`
+ * from `PAPERCLIP_MANAGED_CONFIG`, and stamps the legacy managed sandbox slot
+ * with `driver === "sandbox"` and `metadata.managedByPaperclip`. Selection order
+ * matches `selectManagedExecutionEnvironment` on the server:
+ * 1. Explicit `managedInstanceDefault === true` plugin row
+ * 2. Declared non-legacy managed plugin rows in declared order
+ * 3. Other active non-legacy managed plugin rows
+ * 4. Declared legacy managed plugin rows in declared order, then any active managed plugin row
+ * 5. Active legacy `driver === "sandbox"` managed row
  */
 export function resolveManagedSandboxEnvironmentId(
   environments: readonly Environment[] | null | undefined,
 ): string | null {
   if (!environments) return null;
   const pluginEnvironments = environments.filter(isActiveManagedPluginEnvironment);
-  const preferredPlugin =
-    pluginEnvironments.find((environment) => !isLegacyManagedEnvironmentName(environment.name)) ??
-    pluginEnvironments[0];
-  if (preferredPlugin) return preferredPlugin.id;
+  if (pluginEnvironments.length > 0) {
+    const instanceDefault = pluginEnvironments.find(
+      (environment) => environment.metadata?.managedInstanceDefault === true,
+    );
+    if (instanceDefault) return instanceDefault.id;
+
+    const declaredOrdered = pluginEnvironments
+      .filter(hasDeclarationOrder)
+      .sort((left, right) => left.metadata.managedDeclarationOrder - right.metadata.managedDeclarationOrder);
+
+    const declaredNonLegacy = declaredOrdered.find(
+      (environment) => !isLegacyManagedEnvironmentName(environment.name),
+    );
+    if (declaredNonLegacy) return declaredNonLegacy.id;
+
+    const nonLegacy = pluginEnvironments.find(
+      (environment) => !isLegacyManagedEnvironmentName(environment.name),
+    );
+    if (nonLegacy) return nonLegacy.id;
+
+    if (declaredOrdered[0]) return declaredOrdered[0].id;
+    return pluginEnvironments[0]!.id;
+  }
   const managed = environments.find(
     (environment) =>
       environment.driver === "sandbox" &&

@@ -411,6 +411,51 @@ describe("managed plugin environments under managed-sandbox-only", () => {
         sandbox,
       ]),
     ).toBe("sandbox-env");
+
+    // When multiple active managed plugin environments exist, honor the server-projected
+    // `managedInstanceDefault` and `managedDeclarationOrder` markers so UI probes target
+    // the exact same environment that server dispatch selects.
+    const computerDefault = makeEnvironment({
+      id: "computer-default-env",
+      name: "Paperclip Computer",
+      driver: "plugin",
+      config: { pluginKey: "example.remote-host-plugin", driverKey: "tasks", driverConfig: {} },
+      metadata: {
+        managedByPaperclip: true,
+        managedPluginEnvironment: "example.remote-host-plugin:tasks",
+        managedDeclarationOrder: 1,
+        managedInstanceDefault: true,
+      },
+    });
+    const declaredSandboxFirst = {
+      ...pluginEnvironment,
+      metadata: {
+        ...pluginEnvironment.metadata,
+        managedDeclarationOrder: 0,
+      },
+    };
+    expect(
+      resolveManagedSandboxEnvironmentId([declaredSandboxFirst, computerDefault, sandbox]),
+    ).toBe("computer-default-env");
+
+    // Without an instanceDefault marker, declared non-legacy order wins over declared legacy rows.
+    const declaredLegacyFirst = {
+      ...legacyPluginEnvironment,
+      metadata: {
+        ...legacyPluginEnvironment.metadata,
+        managedDeclarationOrder: 0,
+      },
+    };
+    const declaredNonLegacySecond = {
+      ...pluginEnvironment,
+      metadata: {
+        ...pluginEnvironment.metadata,
+        managedDeclarationOrder: 1,
+      },
+    };
+    expect(
+      resolveManagedSandboxEnvironmentId([declaredLegacyFirst, declaredNonLegacySecond]),
+    ).toBe("plugin-env");
   });
 
   it("preserves explicit sandbox selection while redirecting unset defaults to the active managed plugin environment", () => {

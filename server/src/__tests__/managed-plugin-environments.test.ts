@@ -424,10 +424,52 @@ const support = await getEmbeddedPostgresTestSupport();
         // Reconciliation slot lookup stays strictly on driver="sandbox".
         expect((await environmentService(db).findManagedSandboxEnvironment(companyId))?.id).toBe(legacySandboxId);
 
+        // Listed environments project managedInstanceDefault / managedDeclarationOrder so the UI
+        // fallback resolver selects the exact same environment as server runtime dispatch.
+        const listed = await environmentService(db).list(companyId);
+        expect(listed.find((env) => env.id === computer.id)?.metadata).toMatchObject({
+          managedInstanceDefault: true,
+          managedDeclarationOrder: 1,
+        });
+        expect(listed.find((env) => env.id === pluginSandbox.id)?.metadata).toMatchObject({
+          managedDeclarationOrder: 0,
+        });
+
         // Managed execution/test fallback prefers declared instanceDefault plugin environment over legacy sandbox.
         const testSvc = agentEnvironmentTestService(db, workerManager as never);
         expect(await testSvc.resolveAdapterTestEnvironmentId(companyId, null, "paperclip_runner")).toBe(computer.id);
         expect((await resolveAgentRunnerTargetForCompany(db, companyId)).driver).toBe("plugin");
+
+        // A declared non-default `(Legacy)` plugin entry does not beat a non-legacy active plugin candidate.
+        const { selectManagedExecutionEnvironment } = await import("../services/managed-plugin-environments.js");
+        expect(
+          selectManagedExecutionEnvironment(
+            [
+              {
+                id: "legacy-declared",
+                name: "Paperclip Sandbox (Legacy)",
+                driver: "plugin",
+                status: "active",
+                config: { pluginKey: PLUGIN_KEY, driverKey: "legacy-tasks" },
+                metadata: { managedByPaperclip: true, managedPluginEnvironment: `${PLUGIN_KEY}:legacy-tasks` },
+              },
+              {
+                id: "modern-plugin",
+                name: "Paperclip Sandbox",
+                driver: "plugin",
+                status: "active",
+                config: { pluginKey: PLUGIN_KEY, driverKey: "unikraft-tasks" },
+                metadata: { managedByPaperclip: true, managedPluginEnvironment: `${PLUGIN_KEY}:unikraft-tasks` },
+              },
+            ],
+            {
+              pluginSpecs: [
+                { pluginKey: PLUGIN_KEY, driverKey: "legacy-tasks", instanceDefault: false },
+                { pluginKey: PLUGIN_KEY, driverKey: "unikraft-tasks", instanceDefault: false },
+              ],
+            },
+          )?.id,
+        ).toBe("modern-plugin");
 
         // When the declared instanceDefault row is archived, fallback picks the remaining active managed plugin environment before legacy sandbox.
         await db.update(environments).set({ status: "archived" }).where(eq(environments.id, computer.id));

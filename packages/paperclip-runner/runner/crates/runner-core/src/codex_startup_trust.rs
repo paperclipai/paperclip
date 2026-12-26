@@ -169,20 +169,21 @@ where
         return Ok(());
     }
 
-    // If a persistent home switches from a Paperclip-routed connection back to a direct
-    // OpenAI credential, remove the stale routed `paperclip` provider entry.
+    // If a persistent home switches from a Paperclip-routed connection (bearer or auth=none)
+    // back to a direct OpenAI credential, remove the stale routed `paperclip` provider entry.
     let has_provider_key =
         env_lookup("PAPERCLIP_AI_PROVIDER_KEY").is_some_and(|raw| !raw.trim().is_empty());
+    let paperclip_entry = document
+        .get("model_providers")
+        .and_then(|mp| mp.get("paperclip"));
     let has_managed_routed_entry = document
         .get("model_provider")
         .and_then(|item| item.as_str())
         == Some("paperclip")
-        && document
-            .get("model_providers")
-            .and_then(|mp| mp.get("paperclip"))
-            .and_then(|entry| entry.get("env_key"))
-            .and_then(|item| item.as_str())
-            == Some("PAPERCLIP_AI_PROVIDER_KEY");
+        && paperclip_entry.is_some_and(|entry| {
+            entry.get("env_key").and_then(|item| item.as_str()) == Some("PAPERCLIP_AI_PROVIDER_KEY")
+                || entry.get("name").and_then(|item| item.as_str()) == Some("Paperclip connection")
+        });
     if !has_provider_key && has_managed_routed_entry {
         document.remove("model_provider");
         let remove_parent = if let Some(providers) = document
@@ -473,6 +474,16 @@ mod tests {
             fs::read_to_string(home.join("config.toml")).unwrap(),
             before_invalid
         );
+
+        // Switching directly from an auth=none route back to direct OpenAI must also clear
+        // the managed `paperclip` provider entry rather than leaving the old endpoint selected.
+        prepare_codex_startup_home(&home, &root, |_| None).unwrap();
+        let parsed_after_no_auth = fs::read_to_string(home.join("config.toml"))
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert!(parsed_after_no_auth.get("model_provider").is_none());
+        assert!(parsed_after_no_auth.get("model_providers").is_none());
 
         // Re-apply bearer routed config, then verify switching to an unrouted direct OpenAI
         // account removes stale Paperclip-routed provider wiring from a persistent home.

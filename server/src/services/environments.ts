@@ -49,6 +49,7 @@ import {
   type UpdateEnvironment,
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { inUuidArray } from "../database-id-filter.js";
 import { logActivity } from "./activity-log.js";
 import { getActorTeamIds } from "./authorization-read-scope.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
@@ -62,6 +63,10 @@ import {
   archiveManagedPluginEnvironment as archiveManagedPluginEnvironmentRow,
   ensureManagedPluginEnvironment as ensureManagedPluginEnvironmentRow,
   findManagedPluginEnvironment as findManagedPluginEnvironmentRow,
+  MANAGED_PLUGIN_DECLARATION_ORDER_METADATA_KEY,
+  MANAGED_PLUGIN_ENVIRONMENT_MARKER_KEY,
+  MANAGED_PLUGIN_INSTANCE_DEFAULT_METADATA_KEY,
+  managedPluginEnvironmentMarker,
   selectManagedExecutionEnvironment,
   type ManagedPluginEnvironmentInput,
   type ManagedPluginEnvironmentReconcileAction,
@@ -256,15 +261,48 @@ function hasConstraintName(error: unknown, constraintName: string): boolean {
 }
 
 function toEnvironment(row: EnvironmentRow): Environment {
+  const driver = readEnum(row.driver, ENVIRONMENT_DRIVERS, "environment driver") ?? "local";
+  const config = cloneRecord(row.config) ?? {};
+  let metadata = cloneRecord(row.metadata);
+  if (
+    driver === "plugin" &&
+    metadata?.managedByPaperclip === true &&
+    typeof metadata?.[MANAGED_PLUGIN_ENVIRONMENT_MARKER_KEY] === "string"
+  ) {
+    try {
+      const specs = getManagedInstanceConfig()?.pluginEnvironments ?? [];
+      const marker = metadata[MANAGED_PLUGIN_ENVIRONMENT_MARKER_KEY];
+      const specIndex = specs.findIndex(
+        (spec) =>
+          managedPluginEnvironmentMarker(spec) === marker &&
+          config.pluginKey === spec.pluginKey &&
+          config.driverKey === spec.driverKey,
+      );
+      if (specIndex >= 0) {
+        const spec = specs[specIndex]!;
+        metadata = {
+          ...metadata,
+          ...(metadata[MANAGED_PLUGIN_DECLARATION_ORDER_METADATA_KEY] === undefined
+            ? { [MANAGED_PLUGIN_DECLARATION_ORDER_METADATA_KEY]: specIndex }
+            : {}),
+          ...(spec.instanceDefault && metadata[MANAGED_PLUGIN_INSTANCE_DEFAULT_METADATA_KEY] === undefined
+            ? { [MANAGED_PLUGIN_INSTANCE_DEFAULT_METADATA_KEY]: true }
+            : {}),
+        };
+      }
+    } catch {
+      // Malformed managed-config env is rejected by startup/config tests; leave row metadata untouched.
+    }
+  }
   return {
     id: row.id,
     name: row.name,
     description: row.description ?? null,
-    driver: readEnum(row.driver, ENVIRONMENT_DRIVERS, "environment driver") ?? "local",
+    driver,
     status: readEnum(row.status, ENVIRONMENT_STATUSES, "environment status") ?? "active",
-    config: cloneRecord(row.config) ?? {},
+    config,
     envVars: cloneRecord(row.envVars) ?? {},
-    metadata: cloneRecord(row.metadata),
+    metadata,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   } as Environment;
@@ -1495,6 +1533,7 @@ export function environmentService(db: Db) {
           and(
             inArray(environments.driver, ["plugin", "sandbox"]),
             eq(environments.status, "active"),
+            sql`${environments.metadata} -> 'managedByPaperclip' = 'true'::jsonb`,
           ),
         )
         .orderBy(desc(environments.updatedAt));
@@ -1510,7 +1549,7 @@ export function environmentService(db: Db) {
           .where(
             and(
               eq(builtInManagedResources.resourceKind, MANAGED_ENVIRONMENT_RESOURCE_KIND),
-              inArray(builtInManagedResources.resourceId, mapped.map((row) => row.id)),
+              inUuidArray(builtInManagedResources.resourceId, mapped.map((row) => row.id)),
             ),
           )
         : undefined;
