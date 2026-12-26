@@ -118,6 +118,16 @@ it("ships runtime dependencies only, never the build and test tooling", () => {
   expect(rootModules.every((line) => line.includes("--from=prod-deps"))).toBe(true);
 });
 
+it("drops native packages built for another C library from the runtime dependencies", () => {
+  // pnpm's lockfile has no `libc`, so a glibc install also gets every musl build.
+  const prodDeps = stageBody("prod-deps");
+  const run = instructions(prodDeps, "RUN").find((line) => /\bpnpm install\b/.test(line)) ?? "";
+  const prune = run.indexOf("removeForeignLibcPackagesFromProviderPack(process.cwd(), providerPackLibc())");
+  expect(prune, "prod-deps must prune foreign-libc packages").toBeGreaterThan(run.indexOf("pnpm install"));
+  expect(instructions(prodDeps, "COPY").some((line) =>
+    line.includes("packages/paperclip-runner/scripts/provider-pack-runtime-tree.mjs"))).toBe(true);
+});
+
 it("fails the image build when any link under /app dangles", () => {
   for (const stage of ["production-app-verify", "cloud"]) {
     const body = stageBody(stage);
