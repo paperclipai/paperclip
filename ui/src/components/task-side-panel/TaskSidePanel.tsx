@@ -1120,6 +1120,10 @@ function TaskSidePanelForScope({
           rightTaskStacksRef.current.set(activeTab.id, nextStack);
         }}
         centerTaskRefs={[issue.id, ...(issue.identifier ? [issue.identifier] : [])]}
+        onClose={() => {
+          rightTaskStacksRef.current.delete(activeTab.id);
+          controller.closeTab(activeTab.id);
+        }}
       />
     ) : (
       <TaskPanelReader key={activeTab.payload.taskRef} taskRef={activeTab.payload.taskRef} />

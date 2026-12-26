@@ -1138,7 +1138,7 @@ function IssueChatSkeleton() {
   );
 }
 
-export function useTaskDetailInterfaceMode(conversationMode = false) {
+export function useTaskDetailInterfaceMode(conversationMode = false, forceChatShell = false) {
   const {
     enabled: classicTaskInterfacePreferenceEnabled,
     loaded: classicTaskInterfaceLoaded,
@@ -1147,7 +1147,8 @@ export function useTaskDetailInterfaceMode(conversationMode = false) {
     useStreamlinedUiEnabled();
   const { enabled: coordinatorWorkspaceEnabled, loaded: coordinatorLoaded } = useCoordinatorWorkspaceEnabled();
   const streamlinedUiEnabled = classicStreamlinedUiEnabled || coordinatorWorkspaceEnabled;
-  const classicTaskInterfaceEnabled = classicTaskInterfacePreferenceEnabled && !conversationMode && !coordinatorWorkspaceEnabled;
+  const classicTaskInterfaceEnabled =
+    classicTaskInterfacePreferenceEnabled && !conversationMode && !coordinatorWorkspaceEnabled && !forceChatShell;
   const taskChatShellEnabled = !classicTaskInterfaceEnabled;
 
   return {
@@ -1718,8 +1719,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       || (!animateWelcome && !firstUserComment)), [interactions, animateWelcome, firstUserComment]);
   // Preserve master's Classic Task Interface seam: Streamlined UI changes the
   // TaskChatThread presentation but never swaps it for IssueChatThread.
+  // Embedded right-panel tasks always use the chat shell so the thread owns its own scroller.
   const { classicTaskInterfaceEnabled, streamlinedTaskDetailEnabled } =
-    useTaskDetailInterfaceMode(!!conversationMode);
+    useTaskDetailInterfaceMode(!!conversationMode, Boolean(embeddedPanel));
   const ThreadComponent = classicTaskInterfaceEnabled
     ? LazyIssueChatThread
     : TaskChatThread;
@@ -3619,7 +3621,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     streamlinedUiEnabled,
     loaded: taskInterfaceSettingsLoaded,
     coordinatorWorkspaceEnabled,
-  } = useTaskDetailInterfaceMode(isAgentChatRoute);
+  } = useTaskDetailInterfaceMode(isAgentChatRoute, isEmbeddedPanel);
   const designSandbox = useDesignSandbox();
   // Chat-style: the page wrapper spans the full center pane so the thread's
   // scroll viewport (and its scrollbar) reaches the properties-pane border;
@@ -7901,7 +7903,15 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     onHide: () => {
       updateIssue.mutate(
         { hiddenAt: new Date().toISOString() },
-        { onSuccess: () => navigate("/issues/all") },
+        {
+          onSuccess: () => {
+            if (isEmbeddedPanel) {
+              embeddedPanelRef.current?.onTaskHidden?.();
+              return;
+            }
+            navigate("/issues/all");
+          },
+        },
       );
     },
   });
@@ -7915,7 +7925,15 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     onHide: () => {
       updateIssue.mutate(
         { hiddenAt: new Date().toISOString() },
-        { onSuccess: () => navigate("/issues/all") },
+        {
+          onSuccess: () => {
+            if (isEmbeddedPanel) {
+              embeddedPanelRef.current?.onTaskHidden?.();
+              return;
+            }
+            navigate("/issues/all");
+          },
+        },
       );
     },
   };
@@ -9083,7 +9101,20 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
             <Button
               variant="ghost"
               size="icon-xs"
-              onClick={() => setFileViewerPromptOpen(true)}
+              onClick={() => {
+                if (isEmbeddedPanel) {
+                  embeddedPanelRef.current?.onOpenPanelView({
+                    kind: "files-browser",
+                    label: "Files",
+                    query: null,
+                    folderPath: null,
+                    projectId: null,
+                    workspaceId: null,
+                  });
+                  return;
+                }
+                setFileViewerPromptOpen(true);
+              }}
               title="Open file... (g f)"
               aria-label="Open file in this issue"
             >
@@ -9269,7 +9300,15 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                   onClick={() => {
                     updateIssue.mutate(
                       { hiddenAt: new Date().toISOString() },
-                      { onSuccess: () => navigate("/issues/all") },
+                      {
+                        onSuccess: () => {
+                          if (isEmbeddedPanel) {
+                            embeddedPanelRef.current?.onTaskHidden?.();
+                            return;
+                          }
+                          navigate("/issues/all");
+                        },
+                      },
                     );
                     setMoreOpen(false);
                   }}
@@ -9713,12 +9752,38 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                 onUpdate={(data) => updateIssue.mutate(data)}
                 onBrowseFiles={
                   fileViewerEnabled
-                    ? () => setFileViewerPromptOpen(true)
+                    ? () => {
+                        if (isEmbeddedPanel) {
+                          embeddedPanelRef.current?.onOpenPanelView({
+                            kind: "files-browser",
+                            label: "Files",
+                            query: null,
+                            folderPath: null,
+                            projectId: null,
+                            workspaceId: null,
+                          });
+                          return;
+                        }
+                        setFileViewerPromptOpen(true);
+                      }
                     : undefined
                 }
                 onOpenFileByPath={
                   fileViewerEnabled
-                    ? () => setFileViewerPromptOpen(true)
+                    ? () => {
+                        if (isEmbeddedPanel) {
+                          embeddedPanelRef.current?.onOpenPanelView({
+                            kind: "files-browser",
+                            label: "Files",
+                            query: null,
+                            folderPath: null,
+                            projectId: null,
+                            workspaceId: null,
+                          });
+                          return;
+                        }
+                        setFileViewerPromptOpen(true);
+                      }
                     : undefined
                 }
               />

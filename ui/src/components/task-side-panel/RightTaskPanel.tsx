@@ -76,6 +76,8 @@ export interface RightTaskPanelProps {
   onStackChange?: (stack: RightTaskStackEntry[]) => void;
   /** Center task refs to avoid opening the center task redundantly inside the panel. */
   centerTaskRefs?: readonly string[];
+  /** Close this right-panel task tab (for example, when the root embedded task is hidden). */
+  onClose?: () => void;
 }
 
 function EmbeddedTaskArtifactsView({
@@ -126,6 +128,7 @@ function EmbeddedTaskSlot({
   activePluginPanelId,
   onOpenPanelView,
   onClosePluginPanel,
+  onTaskHidden,
   onSubPanelContextChange,
 }: {
   taskRef: string;
@@ -133,6 +136,7 @@ function EmbeddedTaskSlot({
   activePluginPanelId: string | null;
   onOpenPanelView: (ownerTaskRef: string, view: RightTaskSubView) => void;
   onClosePluginPanel: (ownerTaskRef: string, panelId: string) => void;
+  onTaskHidden: (taskRef: string) => void;
   onSubPanelContextChange: (taskRef: string, context: EmbeddedTaskSubPanelContext | null) => void;
 }) {
   const handleOpen = useCallback(
@@ -142,6 +146,10 @@ function EmbeddedTaskSlot({
   const handleClosePlugin = useCallback(
     (panelId: string) => onClosePluginPanel(taskRef, panelId),
     [onClosePluginPanel, taskRef],
+  );
+  const handleTaskHidden = useCallback(
+    () => onTaskHidden(taskRef),
+    [onTaskHidden, taskRef],
   );
   const handleContext = useCallback(
     (ctx: EmbeddedTaskSubPanelContext | null) => onSubPanelContextChange(taskRef, ctx),
@@ -154,8 +162,9 @@ function EmbeddedTaskSlot({
       onSubPanelContextChange: handleContext,
       activePluginPanelId,
       onClosePluginPanel: handleClosePlugin,
+      onTaskHidden: handleTaskHidden,
     }),
-    [taskRef, handleOpen, handleContext, activePluginPanelId, handleClosePlugin],
+    [taskRef, handleOpen, handleContext, activePluginPanelId, handleClosePlugin, handleTaskHidden],
   );
 
   return (
@@ -188,6 +197,7 @@ export function RightTaskPanel({
   initialStack,
   onStackChange,
   centerTaskRefs = [],
+  onClose,
 }: RightTaskPanelProps) {
   const handleScroll = useScrollbarWhileScrolling();
   const [stack, setStack] = useState<RightTaskStackEntry[]>(() =>
@@ -263,6 +273,31 @@ export function RightTaskPanel({
   const popOne = useCallback(() => {
     setStack((previous) => popRightTaskStackOne(previous));
   }, []);
+
+  const handleTaskHidden = useCallback(
+    (hiddenTaskRef: string) => {
+      let shouldCloseRoot = false;
+      setStack((previous) => {
+        let matchIndex = -1;
+        for (let i = previous.length - 1; i >= 0; i -= 1) {
+          const candidate = previous[i]!;
+          if (candidate.view.kind === "task" && candidate.view.taskRef === hiddenTaskRef) {
+            matchIndex = i;
+            break;
+          }
+        }
+        if (matchIndex <= 0) {
+          shouldCloseRoot = true;
+          return previous;
+        }
+        return popRightTaskStackTo(previous, matchIndex - 1);
+      });
+      if (shouldCloseRoot) {
+        onClose?.();
+      }
+    },
+    [onClose],
+  );
 
   const companyContext = useOptionalCompany();
   const topEntry = stack[stack.length - 1]!;
@@ -457,7 +492,24 @@ export function RightTaskPanel({
           issueLinkState={activeTaskCtx.issueLinkState}
           onAddSubIssue={activeTaskCtx.onAddSubIssue}
           onUpdate={activeTaskCtx.onUpdate}
-          onFocusExecutionDecision={activeTaskCtx.onFocusExecutionDecision}
+          onFocusExecutionDecision={() => {
+            let ownerIndex = -1;
+            for (let i = stack.length - 1; i >= 0; i -= 1) {
+              const candidate = stack[i]!;
+              if (candidate.view.kind === "task" && candidate.view.taskRef === activeOwner.taskRef) {
+                ownerIndex = i;
+                break;
+              }
+            }
+            if (ownerIndex >= 0 && ownerIndex < stack.length - 1) {
+              popTo(ownerIndex);
+            }
+            if (typeof requestAnimationFrame === "function") {
+              requestAnimationFrame(() => activeTaskCtx.onFocusExecutionDecision());
+            } else {
+              activeTaskCtx.onFocusExecutionDecision();
+            }
+          }}
           hasActiveRun={activeTaskCtx.hasActiveRun}
           externalObjects={activeTaskCtx.externalObjects}
           externalObjectsLoading={activeTaskCtx.externalObjectsLoading}
@@ -801,6 +853,7 @@ export function RightTaskPanel({
               activePluginPanelId={activePluginPanelId}
               onOpenPanelView={pushView}
               onClosePluginPanel={handleClosePluginPanel}
+              onTaskHidden={handleTaskHidden}
               onSubPanelContextChange={handleSubPanelContextChange}
             />
           );

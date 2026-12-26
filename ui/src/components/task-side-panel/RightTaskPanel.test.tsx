@@ -21,7 +21,20 @@ vi.mock("@/lib/router", () => ({
 }));
 
 vi.mock("@/components/IssueProperties", () => ({
-  IssueProperties: ({ issue }: { issue: Issue }) => <div data-testid="mock-properties">Properties for {issue.identifier}</div>,
+  IssueProperties: ({
+    issue,
+    onFocusExecutionDecision,
+  }: {
+    issue: Issue;
+    onFocusExecutionDecision?: () => void;
+  }) => (
+    <div data-testid="mock-properties">
+      Properties for {issue.identifier}
+      <button type="button" onClick={onFocusExecutionDecision}>
+        Record decision
+      </button>
+    </div>
+  ),
 }));
 const childRouterLinkClickSpy = vi.fn();
 
@@ -119,6 +132,8 @@ function SubtasksPeekStub({ targetRef, targetTitle }: { targetRef: string; targe
   );
 }
 
+const focusExecutionDecisionSpy = vi.fn();
+
 vi.mock("@/pages/IssueDetail", () => ({
   TaskDetailSurface: ({ embeddedPanel }: { embeddedPanel?: EmbeddedTaskPanelHost }) => {
     const [draft, setDraft] = useState("");
@@ -139,7 +154,7 @@ vi.mock("@/pages/IssueDetail", () => ({
         childIssues: [],
         onAddSubIssue: vi.fn(),
         onUpdate: vi.fn(),
-        onFocusExecutionDecision: vi.fn(),
+        onFocusExecutionDecision: focusExecutionDecisionSpy,
         hasActiveRun: false,
         documentEditor: {},
         documents: [],
@@ -195,6 +210,12 @@ vi.mock("@/pages/IssueDetail", () => ({
         >
           Click record card
         </button>
+        <button
+          type="button"
+          onClick={() => embeddedPanel?.onTaskHidden?.()}
+        >
+          Hide {taskRef}
+        </button>
         <textarea
           aria-label={`Composer for ${taskRef}`}
           value={draft}
@@ -223,12 +244,12 @@ describe("RightTaskPanel", () => {
     container.remove();
   });
 
-  async function renderPanel() {
+  async function renderPanel(overrides?: Partial<ComponentProps<typeof RightTaskPanel>>) {
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
           <TooltipProvider>
-            <RightTaskPanel taskRef="PAP-302" initialTitle="Fix webhook retry" />
+            <RightTaskPanel taskRef="PAP-302" initialTitle="Fix webhook retry" {...overrides} />
           </TooltipProvider>
         </QueryClientProvider>,
       );
@@ -361,5 +382,50 @@ describe("RightTaskPanel", () => {
     await act(async () => openFileBtn.click());
     expect(container.querySelector('[data-testid="mock-workspace-file"]')?.textContent).toBe("File src/retry.ts");
     expect(container.querySelector('[data-testid="right-task-breadcrumb"]')?.textContent).toContain("retry.ts");
+  });
+
+  it("returns to the owning task before focusing the execution decision form and closes/pops on task hide", async () => {
+    focusExecutionDecisionSpy.mockClear();
+    const onClose = vi.fn();
+    await renderPanel({ onClose });
+
+    const propsBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Properties")!;
+    await act(async () => propsBtn.click());
+    expect(container.querySelector('[data-testid="mock-properties"]')).toBeTruthy();
+
+    const recordDecisionBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent === "Record decision",
+    )!;
+    await act(async () => {
+      recordDecisionBtn.click();
+      await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+    });
+    expect(container.querySelector('[data-testid="right-task-breadcrumb"]')).toBeNull();
+    expect(container.querySelector('[data-right-task-surface="PAP-302"]')?.hasAttribute("hidden")).toBe(false);
+    expect(focusExecutionDecisionSpy).toHaveBeenCalledTimes(1);
+
+    // Hiding a nested task pops back to parent without calling onClose
+    const tasksBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.startsWith("Tasks"))!;
+    await act(async () => tasksBtn.click());
+    const peekChild = [...container.querySelectorAll("button")].find((b) => b.textContent === "Peek PAP-303")!;
+    await act(async () => peekChild.click());
+    for (let i = 0; i < 4; i += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    const hideNestedBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Hide PAP-303")!;
+    await act(async () => hideNestedBtn.click());
+    expect(onClose).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-testid="right-task-open-full"]')?.getAttribute("href")).toBe("/issues/PAP-302");
+
+    // Return to root and hide root task -> invokes onClose instead of navigating center page
+    const rootCrumb = [...container.querySelectorAll<HTMLButtonElement>('[data-testid="right-task-breadcrumb"] button')].find(
+      (b) => b.textContent === "PAP-302",
+    )!;
+    await act(async () => rootCrumb.click());
+    const hideRootBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Hide PAP-302")!;
+    await act(async () => hideRootBtn.click());
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });
