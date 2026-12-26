@@ -111,7 +111,11 @@ function readNonEmptyString(value: unknown) {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
-export async function resolveResponsibleUserIdForActivity(db: ActivityDb, input: LogActivityInput) {
+export async function resolveResponsibleUserIdForActivity(
+  db: ActivityDb,
+  input: LogActivityInput,
+  companyDefaultUserIdCache?: Map<string, Promise<string | null>>,
+) {
   if (input.responsibleUserIdOverride !== undefined) {
     return readNonEmptyString(input.responsibleUserIdOverride);
   }
@@ -161,12 +165,19 @@ export async function resolveResponsibleUserIdForActivity(db: ActivityDb, input:
     if (apiKeyResponsibleUserId) return apiKeyResponsibleUserId;
   }
 
-  const company = await db
-    .select({ defaultResponsibleUserId: companies.defaultResponsibleUserId })
-    .from(companies)
-    .where(eq(companies.id, input.companyId))
-    .then((rows) => rows[0] ?? null);
-  return readNonEmptyString(company?.defaultResponsibleUserId);
+  const loadCompanyDefault = () =>
+    db
+      .select({ defaultResponsibleUserId: companies.defaultResponsibleUserId })
+      .from(companies)
+      .where(eq(companies.id, input.companyId))
+      .then((rows) => readNonEmptyString(rows[0]?.defaultResponsibleUserId));
+  if (!companyDefaultUserIdCache) return loadCompanyDefault();
+  let pending = companyDefaultUserIdCache.get(input.companyId);
+  if (!pending) {
+    pending = loadCompanyDefault();
+    companyDefaultUserIdCache.set(input.companyId, pending);
+  }
+  return pending;
 }
 
 export function publishActivity(publication: ActivityPublication) {
@@ -208,13 +219,14 @@ async function prepareActivityRows(
   if (inputs.length === 0) return [];
   const rawDetailsList = inputs.map(buildRawActivityDetails);
   const needsRedactor = rawDetailsList.some((raw) => raw !== null);
+  const companyDefaultUserIdCache = new Map<string, Promise<string | null>>();
   const [redactor, responsibleUserIds] = await Promise.all([
     needsRedactor
       ? (options?.redactor
           ? Promise.resolve(options.redactor)
           : createActivityDetailsRedactor(db))
       : Promise.resolve<ActivityDetailsRedactor | null>(null),
-    Promise.all(inputs.map((input) => resolveResponsibleUserIdForActivity(db, input))),
+    Promise.all(inputs.map((input) => resolveResponsibleUserIdForActivity(db, input, companyDefaultUserIdCache))),
   ]);
   return inputs.map((input, index) => {
     const rawDetails = rawDetailsList[index]!;

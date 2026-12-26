@@ -32,6 +32,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { accessService } from "../services/access.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { grantsForHumanRole } from "../services/company-member-roles.js";
 import { backfillPrincipalAccessCompatibility } from "../services/principal-access-compatibility.js";
 
@@ -66,12 +67,15 @@ async function createCompanyWithOwner(db: ReturnType<typeof createDb>) {
 
 describeEmbeddedPostgres("access service", () => {
   let db!: ReturnType<typeof createDb>;
+  let meter!: ReturnType<typeof meterDatabaseStatements>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
   beforeAll(async () => {
     if (!externalTestDatabaseUrl) tempDb = await startEmbeddedPostgresTestDatabase("paperclip-access-service-");
     if (externalTestDatabaseUrl) await applyPendingMigrations(externalTestDatabaseUrl);
-    db = createDb(externalTestDatabaseUrl ?? tempDb!.connectionString);
+    const connectionString = externalTestDatabaseUrl ?? tempDb!.connectionString;
+    db = createDb(connectionString);
+    meter = meterDatabaseStatements(db, connectionString);
   }, 20_000);
 
   afterEach(async () => {
@@ -98,8 +102,12 @@ describeEmbeddedPostgres("access service", () => {
   });
 
   afterAll(async () => {
-    await db?.$client.end({ timeout: 1 });
-    await tempDb?.cleanup();
+    try {
+      await db?.$client.end({ timeout: 1 });
+      await tempDb?.cleanup();
+    } finally {
+      meter?.uninstall();
+    }
   });
 
   it("rejects combined access updates that would demote the last active owner", async () => {
@@ -1532,5 +1540,120 @@ describeEmbeddedPostgres("access service", () => {
       profile: "direct_oauth",
       reason: "grant_revoked",
     });
+  });
+
+  it("batches connection grant updates and reauthorization activity logging with constant Postgres statements and waits", async () => {
+    const secrets = secretService(db);
+    const measureCleanup = async (sharedGrantCount: number) => {
+      const { company, owner } = await createCompanyWithOwner(db);
+      const member = await db
+        .insert(companyMemberships)
+        .values({
+          companyId: company.id,
+          principalType: "user",
+          principalId: `member-${randomUUID()}`,
+          status: "active",
+          membershipRole: "operator",
+        })
+        .returning()
+        .then((rows) => rows[0]!);
+      const [application] = await db.insert(toolApplications).values({
+        companyId: company.id,
+        name: "Linear",
+        type: "mcp_http",
+        metadata: { sourceTemplateKey: "linear" },
+      }).returning();
+      const [sharedConn] = await db.insert(toolConnections).values({
+        companyId: company.id,
+        applicationId: application!.id,
+        name: "Linear Shared",
+        uid: randomUUID(),
+        transport: "mcp_remote",
+        authKind: "oauth",
+        status: "active",
+        config: { sourceTemplateKey: "linear", oauth: { strategy: "direct_oauth" } },
+      }).returning();
+      const [sharedDef] = await db.insert(userSecretDefinitions).values({
+        companyId: company.id,
+        key: `tool_oauth.${sharedConn!.id}.refresh`,
+        name: "Shared refresh",
+        provider: "local_encrypted",
+      }).returning();
+      const sharedSecret = await secrets.createCurrentUserSecretValue(company.id, member.principalId, {
+        definitionId: sharedDef!.id,
+        value: "shared-linear-refresh-token",
+      });
+      const sharedAgents = await db.insert(agents).values(
+        Array.from({ length: sharedGrantCount }, (_, index) => ({
+          companyId: company.id,
+          name: `Agent ${index + 1}`,
+          role: "worker",
+          adapterType: "process",
+          adapterConfig: {},
+        })),
+      ).returning();
+      const secretRefs = [
+        {
+          secretId: sharedSecret.id,
+          versionSelector: "latest",
+          configPath: "oauth.refresh_token",
+          required: false,
+          label: "Refresh",
+        },
+      ] as never;
+      const insertedGrants = await db.insert(connectionGrants).values([
+        {
+          companyId: company.id,
+          connectionId: sharedConn!.id,
+          kind: "user" as const,
+          subjectUserId: member.principalId,
+          status: "active" as const,
+          credentialSecretRefs: secretRefs,
+        },
+        ...sharedAgents.map((agent) => ({
+          companyId: company.id,
+          connectionId: sharedConn!.id,
+          kind: "agent" as const,
+          subjectAgentId: agent.id,
+          status: "active" as const,
+          credentialSecretRefs: secretRefs,
+        })),
+      ]).returning();
+
+      const before = meter.read();
+      await accessService(db).updateMemberAndPermissions(
+        company.id,
+        member.id,
+        { status: "suspended", grants: [] },
+        owner.principalId,
+      );
+      const after = meter.read();
+
+      const sharedIds = insertedGrants.slice(1).map((grant) => grant.id);
+      const updatedShared = await db
+        .select({ status: connectionGrants.status })
+        .from(connectionGrants)
+        .where(inArray(connectionGrants.id, sharedIds));
+      expect(updatedShared.every((grant) => grant.status === "needs_reauthorization")).toBe(true);
+
+      const reauthActivities = await db
+        .select({ id: activityLog.id })
+        .from(activityLog)
+        .where(and(
+          eq(activityLog.companyId, company.id),
+          eq(activityLog.action, "connection_grant.needs_reauthorization"),
+        ));
+      expect(reauthActivities).toHaveLength(sharedGrantCount);
+
+      return {
+        statements: after.statements - before.statements,
+        waits: after.waits - before.waits,
+      };
+    };
+
+    const single = await measureCleanup(1);
+    const four = await measureCleanup(4);
+    expect(four.statements).toBeLessThanOrEqual(single.statements);
+    expect(four.waits).toBeLessThanOrEqual(single.waits);
   });
 });
