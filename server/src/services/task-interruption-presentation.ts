@@ -13,7 +13,11 @@ import { reportTaskInterruptionFailure } from "../error-reporter.js";
 import { isAiAuthenticationActionRequired, isAiAuthenticationBlocked, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks, describeClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
-import { describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
+import {
+  describeUnavailableCompanySecret,
+  describeWorkspaceEnvironmentIncompatibility,
+  isWorkspaceEnvironmentIncompatibilityReason,
+} from "./recovery/stranded-notice.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
@@ -537,6 +541,17 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       || (issue.status === "blocked" && Boolean(issue.unblockDescriptor)),
     actionEvidence: action?.evidence,
   })) return base;
+  if (run.status === "failed" && run.errorCode === "configuration_incomplete") {
+    const workspaceEnvironmentFailure = describeWorkspaceEnvironmentIncompatibility(run.resultJson?.configurationIncomplete);
+    if (workspaceEnvironmentFailure) {
+      return {
+        ...base,
+        state: "failed",
+        canRetry: true,
+        retryWait: workspaceEnvironmentFailure,
+      };
+    }
+  }
   return { ...base, state: "failed", canRetry: true, ...(projectAccess ? { projectAccess } : {}) };
 }
 
@@ -781,6 +796,7 @@ async function emitTaskInterruptionFailures(params: {
     const runStatus = HEARTBEAT_RUN_STATUSES.find(status => status === run?.status);
     const changedAt = taskInterruptionChangedAt(facts);
     if (presentation?.responsibility === "system" && presentation.state === "failed" && run && run.agentId && runStatus
+        && !isWorkspaceEnvironmentIncompatibilityReason(presentation.retryWait?.reason)
         && (changedAt === null || changedAt > now - TASK_INTERRUPTION_REPORT_WINDOW_MS)) {
       return [{ issueId: issue.id, run, runStatus, intentId: presentation.intentId }];
     }
