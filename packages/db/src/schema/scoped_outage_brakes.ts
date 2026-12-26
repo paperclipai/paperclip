@@ -1,7 +1,6 @@
 import { sql } from "drizzle-orm";
 import { boolean, pgTable, primaryKey, text, timestamp } from "drizzle-orm/pg-core";
 
-// Internal coordination state for automatic retries; no run content is stored.
 export const scopedOutageBrakes = pgTable("scoped_outage_brakes", {
   companyId: text("company_id").notNull(),
   agentId: text("agent_id").notNull(),

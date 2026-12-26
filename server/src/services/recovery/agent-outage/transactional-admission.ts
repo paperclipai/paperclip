@@ -2,12 +2,9 @@ import type { Scope, Claim, Decision } from './scoped-admission.js';
 export type Phase = 'creation' | 'start';
 export type TransactionPort<T> = {
   transaction: <R>(work: (tx: T) => Promise<R>) => Promise<R>;
-  // Roll back only reservation writes on rejection, retaining the outer transaction.
   savepoint: <R>(tx: T, work: () => Promise<R>) => Promise<R>;
-  // Lock company first. Both gates must use database time.
   company: (tx: T, scope: Scope, runId: string, phase: Phase) => Promise<Decision>;
   scoped: (tx: T, scope: Scope, runId: string, phase: Phase) => Promise<Claim>;
-  // Same outer transaction: commit the hold atomically with claim rollback.
   hold: (tx: T, scope: Scope, deadline: number) => Promise<void>;
 };
 class Denied extends Error {

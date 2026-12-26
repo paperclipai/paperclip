@@ -6544,7 +6544,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           });
           if (!newRun) return { kind: "deferred" as const };
 
-          // Bind inside the insertion transaction, before another worker sees the run.
           await opts.automaticRetryAdmission?.bindRun(newRun.id, tx as unknown as Db);
           newlyQueuedRun = newRun;
           if (

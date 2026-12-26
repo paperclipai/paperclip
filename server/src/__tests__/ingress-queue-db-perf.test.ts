@@ -718,7 +718,6 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
       const source = automaticRetryWakeSource(db);
       const due = (await source.due()).filter(row => row.companyId === companyId);
       expect(due).toHaveLength(256);
-      // A replacement within the same millisecond must survive the stale ack.
       await db.execute(sql`update scoped_outage_brakes set wake_at='2026-01-01T00:00:00.123789Z'
         where company_id=${companyId} and agent_id=${due[0]!.agentId}`);
       const meter = meterDatabaseStatements(db, database!.connectionString);
@@ -756,7 +755,6 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
         expect(wake).not.toHaveBeenCalled();
         throw new Error("rollback hold");
       })).rejects.toThrow("rollback hold");
-      // Settlement also wakes after rollback so consumers can resolve uncertainty.
       expect(wake).toHaveBeenCalled();
     } finally {
       stop(); person.mockRestore(); reserve.mockRestore();

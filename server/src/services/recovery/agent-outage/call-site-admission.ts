@@ -1,6 +1,3 @@
-// Creation site keeps its heldUntil/release branches and passes the assignee plus
-// the recovery action id, because the new run id does not exist until wake succeeds.
-// Start site keeps its held/release branches. The queued run already carries the agent.
 import { reserveServingAdmission, type ScopedStore, type StockCompanyGate } from './serving-admission.js';
 
 type Work = { issueId: string; sourceRunId: string | null };
@@ -15,7 +12,6 @@ const noop = async () => {};
 export function createCallSiteReservations<T>(deps: {
   gate: StockCompanyGate;
   store: ScopedStore<T>;
-  // The db argument is the handle the call site already holds. One transaction uses it.
   transaction: <R>(db: unknown, work: (tx: T) => Promise<R>) => Promise<R>;
   savepoint: <R>(tx: T, work: () => Promise<R>) => Promise<R>;
   token: () => string;
@@ -42,7 +38,6 @@ export function createCallSiteReservations<T>(deps: {
       if (!claim.admitted) return { heldUntil: new Date(claim.retryAt as number), release: noop, requiresBinding: false };
       const scope = { companyId, agentId };
       const release = async () => {
-        // Keep company-before-agent lock order and compare the original owner token.
         await (claim.releaseCompany ?? noop)();
         if (claim.token) {
           if (!deps.store.releaseProbe) throw new Error('Missing durable probe release');
@@ -57,7 +52,6 @@ export function createCallSiteReservations<T>(deps: {
         const bound = tx === undefined ? await deps.transaction(db, bind) : await bind(tx);
         if (!bound) throw new Error('Probe ownership expired or changed before binding');
       };
-      // Caller binds before queue publication; failed creation invokes release.
       return { heldUntil: null, release, bindRun, requiresBinding: claim.token !== null };
     },
     async reserveAutomaticRunStart(

@@ -11,9 +11,6 @@ CREATE TABLE "scoped_outage_brakes" (
 	CONSTRAINT "scoped_outage_brakes_company_id_agent_id_pk" PRIMARY KEY("company_id","agent_id")
 );
 
--- The caller must hold its company gate in this SAME transaction, with company
--- first then agent lock order. Roll back the transaction if either gate fails.
--- Reuse token across creation/start for the same run; new reservations use new tokens.
 --> statement-breakpoint
 CREATE FUNCTION reserve_scoped_probe(c text, a text, r text, t text, lease_ms integer, phase text DEFAULT 'creation')
 RETURNS TABLE(admitted boolean, retry_at timestamptz, token text)
@@ -24,7 +21,6 @@ BEGIN
   RAISE EXCEPTION 'invalid reservation';
  END IF;
  IF phase NOT IN ('creation', 'start') OR phase IS NULL THEN RAISE EXCEPTION 'invalid phase'; END IF;
- -- No row means this agent has no scoped outage. Do not invent a hold.
  SELECT * INTO b FROM scoped_outage_brakes WHERE company_id=c AND agent_id=a FOR UPDATE;
  IF NOT FOUND THEN RETURN QUERY SELECT true, NULL::timestamptz, NULL::text; RETURN; END IF;
  n := clock_timestamp();
@@ -49,9 +45,6 @@ BEGIN
  WHERE company_id=c AND agent_id=a AND probe_token=t;
  RETURN FOUND;
 END $$;
--- Persist before committing a rejected start; scheduler rehydrates wakes on startup.
--- A company-only denial may not have an outage row yet. Insert one closed row so the
--- wake survives restart without arming a scoped outage. Invalid deadlines fail closed.
 --> statement-breakpoint
 CREATE FUNCTION hold_scoped_work(c text,a text,d timestamptz) RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
@@ -60,7 +53,6 @@ BEGIN
  VALUES (c, a, false, d)
  ON CONFLICT (company_id, agent_id) DO UPDATE SET wake_at = EXCLUDED.wake_at;
 END $$;
--- Arm after two matching unreachable failures. A second arm keeps the current probe.
 --> statement-breakpoint
 CREATE FUNCTION open_scoped_outage(c text, a text) RETURNS void LANGUAGE plpgsql AS $$
 DECLARE n timestamptz := clock_timestamp();
@@ -72,7 +64,6 @@ BEGIN
   next_probe_at = CASE WHEN scoped_outage_brakes.opened THEN scoped_outage_brakes.next_probe_at
                        ELSE LEAST(scoped_outage_brakes.next_probe_at, n) END;
 END $$;
--- Own-agent success only. An existing wake becomes due now; do not invent one.
 --> statement-breakpoint
 CREATE FUNCTION close_scoped_outage(c text, a text) RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
@@ -90,8 +81,6 @@ LANGUAGE sql AS $$
  ORDER BY b.wake_at, b.company_id, b.agent_id;
 $$;
 
--- Bind once before publishing the created run to the queue. Same-binding retries
--- are idempotent; a stale owner cannot rebind after lease expiry or replacement.
 --> statement-breakpoint
 CREATE FUNCTION bind_scoped_probe(c text,a text,r text,t text,created text)
 RETURNS boolean LANGUAGE plpgsql AS $$

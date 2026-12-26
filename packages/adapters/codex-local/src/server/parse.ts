@@ -103,8 +103,6 @@ export function createCodexJsonlParser() {
       if (type === "turn.failed") {
         const err = parseObject(event.error);
         const msg = asString(err.message, "").trim();
-        // Match only the terminal protocol failure observed during discovery outages.
-        // Reconnect notices, stderr, assistant text and nested tool output do not qualify.
         workspaceDiscoveryUnreachable = msg.toLowerCase() === "workspace routing discovery failed";
         if (msg) errorMessage = msg;
       }

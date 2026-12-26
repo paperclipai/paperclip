@@ -14,13 +14,9 @@ const time = (value: string | Date) => new Date(value).getTime();
 const transaction = <R>(db: unknown, work: (tx: Db) => Promise<R>): Promise<R> =>
   (db as Db).transaction(tx => work(tx as unknown as Db));
 
-// Only structured unreachable codes are eligible. Authentication, policy and
-// safeguard failures are deliberately absent. Adapters supply the reviewed codes.
 export const UNREACHABLE_CODES = ["workspace_discovery_unreachable", "model_service_unreachable"] as const;
 
 async function refreshScope(tx: Db, scope: Scope) {
-  // Company-before-agent serialization includes the absent-row case. Namespaces
-  // are distinct from stock locks. All decisions use the same transaction.
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${scope.companyId}, 4908))`);
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${scope.companyId + ":" + scope.agentId}, 4909))`);
   const rows = [...await tx.execute<{
@@ -49,7 +45,6 @@ async function refreshScope(tx: Db, scope: Scope) {
     await tx.execute(sql`select open_scoped_outage(${scope.companyId}, ${scope.agentId})`);
   } else {
     const success = signals.find(row => row.outcome === "success");
-    // Do not use another agent's success or a success older than the outage.
     if (success) {
       const [open] = [...await tx.execute(sql`select company_id from scoped_outage_brakes
         where company_id=${scope.companyId} and agent_id=${scope.agentId} and opened
@@ -65,7 +60,6 @@ async function refreshScope(tx: Db, scope: Scope) {
 const store: ScopedStore<Db> = {
   async reserve(tx, scope, runId, token, leaseMs, phase) {
     await refreshScope(tx, scope);
-    // Expiry never authorizes a second probe while the bound run is running.
     const [active] = [...await tx.execute<{ retry_at: Date | string }>(sql`
       select clock_timestamp() + interval '30 seconds' as retry_at from scoped_outage_brakes b
       join heartbeat_runs r on r.id=b.bound_run_id::uuid and r.company_id=b.company_id::uuid
@@ -132,8 +126,6 @@ export function automaticRetryWakeSource(db: Db) {
     },
     async acknowledge(rows: WakeRow[]) {
       if (!rows.length) return;
-      // Keep PostgreSQL precision and use one array-bound write for the batch.
-      // Exact equality preserves a replacement written during dispatch.
       const batch = rows.map(row => ({ company_id: row.companyId, agent_id: row.agentId, wake_at: row.wakeVersion }));
       await transaction(db, tx => tx.execute(sql`update scoped_outage_brakes b set wake_at=null
         from jsonb_to_recordset(${JSON.stringify(batch)}::jsonb)

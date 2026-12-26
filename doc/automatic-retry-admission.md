@@ -6,7 +6,7 @@ The agent gate opens after two recent automatic runs for the same company and ag
 
 One probe can run while the gate is open. The reservation has a 60-second lease. A running bound probe still excludes another probe after the lease expires. Recovery-created probes bind to the new run inside the run insertion transaction, before queue publication. Start-only retries bind to their existing run ID. Unused or failed reservations release their claims.
 
-A successful run for the same agent closes the gate. Another agent's success does not close it. Denied work stores its wake deadline in PostgreSQL. The existing dispatch scheduler reads these deadlines on startup and resumes eligible work without a separate polling service.
+A successful run for the same agent closes the gate. Another agent's success does not close it. Denied work stores its wake deadline in PostgreSQL. The existing dispatch scheduler reads these deadlines on startup and resumes eligible work without a separate polling service. Producers register a dispatch notification before they save a hold in the same transaction. Dispatch reads at most 256 due wakes per batch. It keeps the exact PostgreSQL timestamp for acknowledgement and clears the batch in one write. A changed deadline survives an old acknowledgement.
 
 The additive database migration creates `scoped_outage_brakes` and its reservation functions. Apply the migration before the new server code starts. An older server can ignore this table. Keep the table during an application rollback; it contains coordinator state and does not replace run history. The fixed window and lease values are implementation constants, not new configuration settings.
 

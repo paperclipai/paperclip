@@ -86,7 +86,6 @@ export function registerQueuedRunDispatchWork(coordinator: Coordinator, owner: Q
           throw error;
         }
       }
-      // Clear only the deadline consumed here; a denial can have written a new one.
       if (!signal.aborted && canRun()) await owner.automaticRetryWakes?.acknowledge(durableWakes);
     },
     next: async () => {

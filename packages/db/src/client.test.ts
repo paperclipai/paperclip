@@ -270,7 +270,6 @@ describeEmbeddedPostgres("scoped outage probe migration", () => {
       sql`select * from reserve_scoped_probe('company', 'agent', ${`run-${i}`}, ${`owner-${i}`}, 60000, 'start')`));
     expect(claims.filter(rows => rows[0].admitted)).toHaveLength(1);
     const [state] = await sql`select * from scoped_outage_brakes where company_id='company' and agent_id='agent'`;
-    // The application uses bound_run_id to exclude a running probe after lease expiry.
     expect(state.bound_run_id).toBe(state.probe_run_id);
     const [stale] = await sql`select release_scoped_probe('company', 'agent', 'stale') as released`;
     expect(stale.released).toBe(false);

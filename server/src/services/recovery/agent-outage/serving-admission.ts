@@ -1,5 +1,3 @@
-// company before each decision and again after savepoint rollback. The same tx is
-// the stock db handle and the scoped-store handle; this module does not open a second one.
 import { matchingOutage, type OutageSignal } from './matching-outage.js';
 import type { Claim, Decision, Scope } from './scoped-admission.js';
 import { reserveTransactionalAdmission, type Phase } from './transactional-admission.js';
@@ -7,7 +5,6 @@ import type { RunRef } from './call-site-admission.js';
 
 export type StockSlot = { heldUntil?: Date | null; held?: boolean; release?: () => Promise<void> };
 export type StockCompanyGate = {
-  // Delete only this company's cached admission. Leave other companies and wake deadlines.
   invalidateCompany: (companyId: string) => void;
   isPersonWork?: (db: unknown, companyId: string, work: { issueId: string; sourceRunId: string | null }) => Promise<boolean>;
   isPersonOrigin?: (db: unknown, run: { id: string; companyId: string }) => Promise<boolean>;
@@ -48,7 +45,6 @@ export async function stockCompanyDecision(
   }
   const slot = await gate.reserveStart(db, run ?? { id: runId, companyId: scope.companyId });
   if (!slot.held) return { admitted: true, retryAt: null, release: slot.release ?? null };
-  // Rejected starts schedule one company wake. Creation holds do not, so do not read it here.
   return { admitted: false, retryAt: finite(gate.peekWakeAt(scope.companyId)), release: null };
 }
 
@@ -71,8 +67,6 @@ export async function reserveServingAdmission<T>(args: {
       return admittedNow();
     }
     let releaseCompany: (() => Promise<void>) | null = null;
-    // Stock callbacks capture their db argument. Route them through the active
-    // transaction so release never queries a committed admission transaction.
     let activeDb: unknown = tx;
     const companyDb = new Proxy({}, {
       get(_target, property) {

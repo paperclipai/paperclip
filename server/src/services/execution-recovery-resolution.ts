@@ -722,7 +722,6 @@ export async function deliverReconciledExecutions(
         }).catch(async error => { await slot.release(); throw error; });
         seenAgents.add(action.returnOwnerAgentId);
         if (!run || !bound) {
-          // Coalesced or already delivered work never keeps this unused reservation.
           releasePace?.();
           await slot.release();
           await deferRefusedContinuation(action);

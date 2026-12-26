@@ -8,8 +8,6 @@ export type OutageSignal = {
   failureKey: string | null;
 };
 
-// failureKey must come from a structured, reviewed unreachable classifier.
-// Never use raw provider text, authentication errors or safeguard refusals.
 export function matchingOutage(
   rows: OutageSignal[], companyId: string, agentId: string,
   now: number, windowMs: number,
@@ -22,7 +20,6 @@ export function matchingOutage(
   for (const row of ordered) {
     if (seen.has(row.id)) continue;
     seen.add(row.id);
-    // A successful ordinary run is recovery evidence too; other agents are excluded above.
     if (row.outcome === 'success') return null;
     if (!row.automatic || row.outcome !== 'unreachable' || !row.failureKey) continue;
     if (!first) { first = row; continue; }
