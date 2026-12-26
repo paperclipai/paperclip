@@ -345,6 +345,8 @@ must wait for the new work; nesting is not a wait. Users are not limited.
 
 **Step 9 — Optional task creation.** `POST /api/companies/{companyId}/issues` supports `parentId` and `goalId`. If you omit `parentId` while running an ordinary execution task, the server sets `parentId` to your current task and records that default in the creation activity (if you may not create a child under that task, for example under a protected assignment policy, the task stays standalone instead); send `parentId: null` only when the new task is intentionally top-level work (CLI: `--standalone`). Either way the follow-up keeps run provenance, and the task page shows "Created from <your task> by <you>" without implying a blocker. For conversation tasks, use the project handoff above instead. Every subtask gets its own workspace from the project base, never your checkout, branch or unmerged changes; to hand a subtask code, push or merge it first. Set `billingCode` for cross-team work.
 
+**Put all authorization-relevant configuration in the CREATE payload** — assignee (`assigneeAgentId`), privacy/visibility, responsible user, and labels. A run-created task is checkout-latched to your run from creation, and your task's wake claim adopts that latch; if the assignment or privacy configuration instead arrives through a later `PATCH` from another actor, ownership provenance splits across two activities and the wake claim can inherit a latch that no longer matches the task's actual authority.
+
 ### Delegating review tasks
 
 Run-scoped writes are subtree-scoped: the delegate's run can write to its own issue and descendants, generally **not** to your issue. Write review-task descriptions accordingly:
