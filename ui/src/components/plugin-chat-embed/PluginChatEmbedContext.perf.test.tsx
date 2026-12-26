@@ -6,26 +6,34 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Issue, RunnerGoalProjection } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { heartbeatsApi } from "@/api/heartbeats";
+import { environmentsApi } from "@/api/environments";
+import { instanceSettingsApi } from "@/api/instanceSettings";
 import { issuesApi } from "@/api/issues";
 import { pluginChatEmbedsApi } from "@/api/pluginChatEmbeds";
 import { queryKeys } from "@/lib/queryKeys";
 import { useRunnerGoalControl } from "@/components/task-chat/RunnerGoalWidget";
-import { PluginChatEmbedProvider } from "./PluginChatEmbedContext";
+import { PluginChatEmbedProvider, usePluginChatEmbeds } from "./PluginChatEmbedContext";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+const mockPluginSlots = vi.hoisted(() => ({
+  slots: [
+    {
+      id: "slot-1",
+      pluginKey: "plugin-a",
+      pluginDisplayName: "Plugin A",
+      chatEmbed: {
+        activation: { namespace: "ns", activityKey: "act" },
+      },
+    },
+  ] as Array<Record<string, unknown>>,
+}));
+
+const mockResolvedAgentsById = vi.hoisted(() => new Map<string, unknown>());
+
 vi.mock("@/plugins/slots", () => ({
   usePluginSlots: () => ({
-    slots: [
-      {
-        id: "slot-1",
-        pluginKey: "plugin-a",
-        pluginDisplayName: "Plugin A",
-        chatEmbed: {
-          activation: { namespace: "ns", activityKey: "act" },
-        },
-      },
-    ],
+    slots: mockPluginSlots.slots,
     errorMessage: null,
   }),
 }));
@@ -37,7 +45,7 @@ vi.mock("@/context/LiveUpdatesProvider", () => ({
 }));
 
 vi.mock("@/plugins/useAgentEnvironmentSlots", () => ({
-  useRosterOrDetailAgents: () => ({ agentsById: new Map() }),
+  useRosterOrDetailAgents: () => ({ agentsById: mockResolvedAgentsById }),
 }));
 
 const CANONICAL_UUID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -77,6 +85,17 @@ beforeEach(() => {
   queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: Infinity } },
   });
+  mockPluginSlots.slots = [
+    {
+      id: "slot-1",
+      pluginKey: "plugin-a",
+      pluginDisplayName: "Plugin A",
+      chatEmbed: {
+        activation: { namespace: "ns", activityKey: "act" },
+      },
+    },
+  ];
+  mockResolvedAgentsById.clear();
   vi.restoreAllMocks();
 });
 
@@ -204,4 +223,81 @@ describe("PluginChatEmbedProvider & RunnerGoalWidget canonicalization", () => {
       queryClient.getQueryState(queryKeys.issues.runnerGoal(CANONICAL_UUID, "agent-1"))?.data,
     ).toEqual(projection);
   });
+
+  it.each(["azure_foundry", "cursor_cloud"])(
+    "does not inherit instanceDefaultEnvironmentId plugin chat embed slots for %s provider-hosted agents",
+    async (provider) => {
+      mockPluginSlots.slots = [
+        {
+          id: "computer-slot",
+          pluginKey: "example.computer",
+          pluginDisplayName: "Computer",
+          agentEnvironmentDriver: "tasks",
+          chatEmbed: {
+            activation: { namespace: "computer", activityKey: "screen" },
+          },
+        },
+      ];
+      mockResolvedAgentsById.set("agent-provider", {
+        id: "agent-provider",
+        companyId: "company-1",
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider },
+        defaultEnvironmentId: null,
+      });
+
+      vi.spyOn(heartbeatsApi, "liveRunsForIssue").mockResolvedValue([]);
+      vi.spyOn(pluginChatEmbedsApi, "list").mockResolvedValue([
+        {
+          runId: "run-1",
+          agentId: "agent-provider",
+          pluginKey: "example.computer",
+          slotId: "computer-slot",
+          lastSeq: 1,
+          recordedAt: "2026-10-06T12:00:00.000Z",
+        },
+      ]);
+      vi.spyOn(environmentsApi, "list").mockResolvedValue([
+        {
+          id: "env-computer",
+          name: "Agent Computer",
+          description: null,
+          driver: "plugin",
+          config: {},
+          envVars: {},
+          metadata: null,
+          status: "active",
+          pluginDriver: { pluginKey: "example.computer", driverKey: "tasks" },
+          createdAt: new Date("2026-10-06T12:00:00.000Z"),
+          updatedAt: new Date("2026-10-06T12:00:00.000Z"),
+        },
+      ] as never);
+      const instanceSettingsSpy = vi
+        .spyOn(instanceSettingsApi, "get")
+        .mockResolvedValue({ defaultEnvironmentId: "env-computer" } as never);
+
+      let observedGroupCount = -1;
+      function EmbedConsumer() {
+        const ctx = usePluginChatEmbeds();
+        observedGroupCount = ctx.groupsByRunId.get("run-1")?.length ?? 0;
+        return null;
+      }
+
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <PluginChatEmbedProvider issue={makeIssue(CANONICAL_UUID, IDENTIFIER)}>
+              <EmbedConsumer />
+            </PluginChatEmbedProvider>
+          </QueryClientProvider>,
+        );
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 25));
+      });
+
+      expect(observedGroupCount).toBe(0);
+      expect(instanceSettingsSpy).not.toHaveBeenCalled();
+    },
+  );
 });
