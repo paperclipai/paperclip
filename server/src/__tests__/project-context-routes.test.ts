@@ -1029,4 +1029,136 @@ const support = await getEmbeddedPostgresTestSupport();
       ]);
     }
   });
+
+  it("does not apply private-project visibility when a concurrent project attach loses the move race", async () => {
+    const app = createApp();
+    const [openProject] = await db
+      .insert(projects)
+      .values({
+        companyId,
+        name: "Concurrent Open Project",
+        status: "in_progress",
+        visibility: "open",
+      })
+      .returning();
+    const privateProjectRes = await request(app)
+      .post(`/api/companies/${companyId}/projects`)
+      .send({ name: "Concurrent Private Project", visibility: "private" });
+    expect(privateProjectRes.status).toBe(201);
+    const privateProject = privateProjectRes.body as { id: string };
+
+    const [parentTask] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        title: "Race Target Board Task",
+        status: "todo",
+        priority: "medium",
+        scope: "board",
+        visibility: "open",
+        issueNumber: 902,
+        identifier: "CTX-902",
+      })
+      .returning();
+    const [childTask] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        parentId: parentTask.id,
+        title: "Race Target Child Task",
+        status: "todo",
+        priority: "medium",
+        scope: "board",
+        visibility: "open",
+        issueNumber: 903,
+        identifier: "CTX-903",
+      })
+      .returning();
+
+    let signalLockHeld!: () => void;
+    const lockHeld = new Promise<void>((resolve) => {
+      signalLockHeld = resolve;
+    });
+    let releaseWinner!: () => void;
+    const winnerCanCommit = new Promise<void>((resolve) => {
+      releaseWinner = resolve;
+    });
+
+    const winnerTx = db.transaction(async (tx) => {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${companyId}`}, 0))`,
+      );
+      signalLockHeld();
+      await winnerCanCommit;
+      await tx
+        .update(issues)
+        .set({ projectId: openProject.id, updatedAt: new Date() })
+        .where(and(eq(issues.id, parentTask.id), eq(issues.companyId, companyId)));
+    });
+
+    await lockHeld;
+
+    // Trigger supertest eagerly (.then) so the HTTP request starts and blocks on the advisory lock.
+    const privateAttachPromise = request(app)
+      .post(`/api/projects/${privateProject.id}/context/links`)
+      .send({ chatIssueIds: [parentTask.id] })
+      .then((res) => res);
+
+    let waiterObserved = false;
+    try {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const [{ waiting }] = (await db.execute(
+          sql`select count(*)::int as waiting from pg_locks where locktype = 'advisory' and not granted`,
+        )) as unknown as Array<{ waiting: number }>;
+        if (Number(waiting) >= 1) {
+          waiterObserved = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    } finally {
+      releaseWinner();
+    }
+    const [, privateAttachRes] = await Promise.all([winnerTx, privateAttachPromise]);
+    expect(waiterObserved).toBe(true);
+    expect(privateAttachRes.status).toBe(200);
+
+    const [afterParent] = await db
+      .select({
+        projectId: issues.projectId,
+        visibility: issues.visibility,
+        privacyRootIssueId: issues.privacyRootIssueId,
+      })
+      .from(issues)
+      .where(eq(issues.id, parentTask.id));
+    const [afterChild] = await db
+      .select({
+        visibility: issues.visibility,
+        privacyRootIssueId: issues.privacyRootIssueId,
+      })
+      .from(issues)
+      .where(eq(issues.id, childTask.id));
+
+    expect(afterParent).toEqual({
+      projectId: openProject.id,
+      visibility: "open",
+      privacyRootIssueId: null,
+    });
+    expect(afterChild).toEqual({
+      visibility: "open",
+      privacyRootIssueId: null,
+    });
+    const skippedMoveActivities = await db
+      .select({ id: activityLog.id })
+      .from(activityLog)
+      .where(
+        and(
+          eq(activityLog.companyId, companyId),
+          eq(activityLog.entityId, parentTask.id),
+          eq(activityLog.action, "issue.updated"),
+        ),
+      );
+    expect(skippedMoveActivities).toHaveLength(0);
+  });
 });

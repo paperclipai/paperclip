@@ -13492,7 +13492,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           tx: any,
           lockedIssue: typeof issues.$inferSelect,
           lockedPatch: Partial<typeof issues.$inferInsert>,
-        ) => Promise<void>;
+        ) => Promise<void | "skip">;
         blockedByIssueIds?: string[];
         actorAgentId?: string | null;
         actorRunId?: string | null;
@@ -13958,7 +13958,10 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           );
         }
         if (beforeLockedUpdate) {
-          await beforeLockedUpdate(tx, receiptExisting, patch);
+          const lockedDecision = await beforeLockedUpdate(tx, receiptExisting, patch);
+          if (lockedDecision === "skip") {
+            return null;
+          }
         }
         if (issueData.executionPolicy !== undefined) assertQualityReviewPolicyMutation({ previousPolicy: receiptExisting.executionPolicy, nextPolicy: issueData.executionPolicy, actorAgentId, actorUserId });
         if ((patch.status ?? receiptExisting.status) === "done" &&

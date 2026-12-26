@@ -534,7 +534,6 @@ export async function attachProjectContextInTransaction(
 
       for (const issueId of allowedMoveIds) {
         const previous = issuesById.get(issueId)!;
-        let skippedBecauseAlreadyAssigned = false;
         const updated = await issuesSvc.update(
           issueId,
           {
@@ -543,18 +542,16 @@ export async function attachProjectContextInTransaction(
             actorUserId: createdByUserId,
             actorAgentId: createdByAgentId,
             actorRunId: resolvedRunId,
-            beforeLockedUpdate: async (_innerTx, lockedIssue, lockedPatch) => {
+            beforeLockedUpdate: async (_innerTx, lockedIssue) => {
               if (lockedIssue.projectId !== null) {
-                skippedBecauseAlreadyAssigned = true;
-                delete lockedPatch.projectId;
-                delete lockedPatch.goalId;
+                return "skip";
               }
             },
           },
           tx,
           postCommitActivityPublications,
         );
-        if (updated && !skippedBecauseAlreadyAssigned && updated.projectId === projectId) {
+        if (updated && updated.projectId === projectId) {
           const activity = await persistActivity(tx, {
             companyId,
             actorType: resolvedActorType,
