@@ -516,6 +516,7 @@ import {
   parseIssueExecutionState,
   redactIssueMonitorExternalRef,
   setIssueExecutionPolicyMonitorScheduledBy,
+  stagesNewlyNamingAgent,
 } from "../services/issue-execution-policy.js";
 import { buildExecutionWorkspaceAdapterConfig, parseProjectExecutionWorkspacePolicy, parseIssueExecutionWorkspaceSettings } from "../services/execution-workspace-policy.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -17094,6 +17095,19 @@ export function issueRoutes(
         });
         return;
       }
+      if (
+        req.body.executionPolicy !== undefined &&
+        req.actor.type === "agent" &&
+        actor.agentId &&
+        existing.createdByAgentId !== actor.agentId &&
+        stagesNewlyNamingAgent(previousExecutionPolicy, nextExecutionPolicy, actor.agentId).length > 0
+      ) {
+        res.status(403).json({
+          error: "An agent cannot name itself as a reviewer or approver. Name a different participant, or ask the board.",
+          code: "execution_stage_self_participation",
+        });
+        return;
+      }
       if (normalizedAssigneeAgentId !== undefined) {
         updateFields.assigneeAgentId = normalizedAssigneeAgentId;
       }
@@ -17136,6 +17150,7 @@ export function issueRoutes(
         commentBody,
         reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
         monitorExplicitlyUpdated: monitorPresentInBody || monitorChanged,
+        forbidActorStageReselection: req.actor.type === "agent",
       });
       const decisionId = transition.decision ? randomUUID() : null;
       if (decisionId) {
