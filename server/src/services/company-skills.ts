@@ -819,6 +819,39 @@ export const PAPERCLIP_CORE_SKILL_KEYS = [
 
 export const ONBOARDING_FIRST_TASK_SKILL_KEY = "paperclipai/paperclip/first-task";
 
+/**
+ * The path-hashed key a `local_path` skill falls back to when its directory is
+ * the only thing telling it apart from another skill with the same slug.
+ */
+function hashedLocalSkillKey(locator: string, slug: string) {
+  return `local/${hashSkillValue(path.resolve(locator))}/${slug}`;
+}
+
+/** True when both locators point at the same directory on disk. */
+function sameSkillDirectory(a: string | null | undefined, b: string | null | undefined) {
+  if (!a || !b) return false;
+  return path.resolve(a) === path.resolve(b);
+}
+
+/**
+ * True when a skill only gets the `company/<companyId>/<slug>` key because its
+ * directory sits in the company managed-skills root — the case this module
+ * canonicalizes above. The slug comes from `SKILL.md` frontmatter and need not
+ * match the directory name, so two managed directories can ask for the same
+ * key; these are the imports that must yield it to whoever already holds it.
+ */
+function claimsCompanyKeyByManagedRoot(
+  companyId: string,
+  input: Pick<ImportedSkill, "sourceType" | "sourceLocator" | "metadata">,
+) {
+  if (input.sourceType !== "local_path") return false;
+  const metadata = isPlainRecord(input.metadata) ? input.metadata : null;
+  if (readCanonicalSkillKey({}, metadata)) return false;
+  if (asString(metadata?.sourceKind) === "managed_local") return false;
+  const locator = asString(input.sourceLocator);
+  return Boolean(locator && isManagedSkillDirectory(companyId, locator));
+}
+
 function deriveCanonicalSkillKey(
   companyId: string,
   input: Pick<ImportedSkill, "slug" | "sourceType" | "sourceLocator" | "metadata">,
@@ -853,12 +886,18 @@ function deriveCanonicalSkillKey(
   }
 
   if (input.sourceType === "local_path") {
-    if (sourceKind === "managed_local") {
+    const locator = asString(input.sourceLocator);
+    // `local/<hash>/<slug>` exists to disambiguate project-scanned skills, where
+    // the same slug can live under many unrelated directories. A skill whose
+    // directory is the company managed-skills root needs no disambiguation: its
+    // slug is already unique there, so it keeps the canonical company key even
+    // when `sourceKind` is missing or stale (e.g. imported from disk rather than
+    // authored through the skills API).
+    if (sourceKind === "managed_local" || (locator && isManagedSkillDirectory(companyId, locator))) {
       return `company/${companyId}/${slug}`;
     }
-    const locator = asString(input.sourceLocator);
     if (locator) {
-      return `local/${hashSkillValue(path.resolve(locator))}/${slug}`;
+      return hashedLocalSkillKey(locator, slug);
     }
   }
 
@@ -2472,6 +2511,21 @@ function resolveManagedSkillsRoot(companyId: string) {
 }
 
 /**
+ * True when `locator` is a Paperclip-managed skill directory for the company:
+ * a direct child of the company managed-skills root (`<managedRoot>/<slug>`).
+ * Reserved subtrees (`__catalog__/...`, `__runtime__/...`), nested paths and
+ * anything outside the root are rejected.
+ */
+function isManagedSkillDirectory(companyId: string, locator: string): boolean {
+  const managedRoot = resolveManagedSkillsRoot(companyId);
+  const relative = path.relative(managedRoot, path.resolve(locator));
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return false;
+  const segments = relative.split(path.sep);
+  // Managed skills are a direct child of the root; reject reserved `__*` dirs.
+  return segments.length === 1 && !segments[0]!.startsWith("__");
+}
+
+/**
  * A rename target must be a true Paperclip-managed local skill: a `local_path`
  * skill whose `managed_local` source directory lives directly under the
  * company managed-skills root (e.g. `<managedRoot>/<slug>`). This deliberately
@@ -2484,12 +2538,7 @@ function isPaperclipManagedRenameTarget(skill: CompanySkill): boolean {
   if (getSkillMeta(skill).sourceKind !== "managed_local") return false;
   const skillDir = normalizeSkillDirectory(skill);
   if (!skillDir) return false;
-  const managedRoot = resolveManagedSkillsRoot(skill.companyId);
-  const relative = path.relative(managedRoot, skillDir);
-  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return false;
-  const segments = relative.split(path.sep);
-  // Managed skills are a direct child of the root; reject reserved `__*` dirs.
-  return segments.length === 1 && !segments[0]!.startsWith("__");
+  return isManagedSkillDirectory(skill.companyId, skillDir);
 }
 
 async function collectSkillFileBytes(folder: SkillFolder): Promise<{
@@ -3682,6 +3731,74 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     if (!row) return null;
     const skill = toCompanySkill(row);
     return options.includeFolderPath === false ? skill : enrichFolderPath(companyId, skill);
+  }
+
+  /** Folder paths for several skills from one folder-view read. */
+  async function withFolderPaths(companyId: string, skills: CompanySkill[], database: DbOrTransaction = db) {
+    const folderPaths = skills.some((skill) => skill.folderId)
+      ? new Map((await folderService(database as Db).listViews(companyId, "skill")).map((folder) => [folder.id, folder.path]))
+      : new Map<string, string>();
+    return skills.map((skill) => ({ ...skill, folderPath: skill.folderId ? folderPaths.get(skill.folderId) ?? null : null }));
+  }
+
+  /** Visible rows for several keys of one company in one query, by key. */
+  async function getByKeys(
+    companyId: string,
+    keys: string[],
+    database: DbOrTransaction = db,
+    options: { includeFolderPath?: boolean } = {},
+  ): Promise<Map<string, CompanySkill>> {
+    if (keys.length === 0) return new Map();
+    const rows = await database
+      .select(selectCompanySkillColumns())
+      .from(companySkills)
+      .where(and(
+        eq(companySkills.companyId, companyId),
+        sql`${companySkills.key} = any(${sql.param(keys)}::text[])`,
+        await visibility(database).condition(companyId),
+      ));
+    const skills = rows.map((row) => toCompanySkill(row));
+    const enriched = options.includeFolderPath === false ? skills : await withFolderPaths(companyId, skills, database);
+    return new Map(enriched.map((skill) => [skill.key, skill]));
+  }
+
+  /**
+   * Finds catalog rows that already point at a managed directory under the
+   * legacy hashed `local/<hash>/<slug>` key, keyed by resolved directory.
+   * Managed-root skills imported before `deriveCanonicalSkillKey`
+   * canonicalized them still carry that key, so an import of the same
+   * directory must adopt the row instead of inserting a second entry for one
+   * directory. One query for the whole import.
+   */
+  async function findLegacyHashedLocalSkills(
+    companyId: string,
+    skills: Array<Pick<ImportedSkill, "sourceType" | "sourceLocator">>,
+    database: DbOrTransaction = db,
+  ): Promise<Map<string, CompanySkill>> {
+    const locators = new Set<string>();
+    for (const skill of skills) {
+      const locator = skill.sourceType === "local_path" ? asString(skill.sourceLocator) : null;
+      if (!locator || !isManagedSkillDirectory(companyId, locator)) continue;
+      locators.add(locator);
+      locators.add(path.resolve(locator));
+    }
+    if (locators.size === 0) return new Map();
+    const rows = await database
+      .select(selectCompanySkillColumns())
+      .from(companySkills)
+      .where(and(
+        eq(companySkills.companyId, companyId),
+        eq(companySkills.sourceType, "local_path"),
+        sql`${companySkills.sourceLocator} = any(${sql.param([...locators])}::text[])`,
+      ));
+    const byDirectory = new Map<string, typeof rows[number]>();
+    for (const row of rows) {
+      const directory = row.key.startsWith("local/") && row.sourceLocator ? path.resolve(row.sourceLocator) : null;
+      if (directory && !byDirectory.has(directory)) byDirectory.set(directory, row);
+    }
+    const directories = [...byDirectory.keys()];
+    const found = await withFolderPaths(companyId, [...byDirectory.values()].map((row) => toCompanySkill(row)), database);
+    return new Map(found.map((skill, index) => [directories[index]!, skill] as const));
   }
 
   async function getBySlugIfUnique(companyId: string, slug: string) {
@@ -6276,14 +6393,49 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     imported: ImportedSkill[],
     database: DbOrTransaction = db,
     options: { includeFolderPath?: boolean; snapshots?: Map<string, CompanySkillVersionFileInventoryEntry[]>;
-      bases?: Map<string, CompanySkill>; publication?: SkillContentPublication; creatingCompany?: boolean } = {},
+      bases?: Map<string, CompanySkill>; publication?: SkillContentPublication; creatingCompany?: boolean;
+      keyConflictRetried?: boolean } = {},
   ): Promise<CompanySkill[]> {
     const out: CompanySkill[] = [];
     const bundledFolders = new Map<string, Awaited<ReturnType<typeof folderSvc.ensureBundledCategory>>>();
-    for (const skill of imported) {
-      assertImportedSkillKeyAllowed(skill);
-      assertImportedSkillSourceAllowed(skill);
-      const existing = options.bases?.get(skill.key) ?? await getByKey(companyId, skill.key, database, options);
+    const legacyHashedSkills = await findLegacyHashedLocalSkills(companyId, imported, database);
+    const fallbackKeys = new Map(imported.map((skill) => [skill, claimsCompanyKeyByManagedRoot(companyId, skill)
+      ? hashedLocalSkillKey(asString(skill.sourceLocator) ?? "", normalizeSkillSlug(skill.slug) ?? "skill")
+      : null] as const));
+    // One read for every path-hashed key this import may fall back to.
+    const fallbackKeyRows = await getByKeys(
+      companyId,
+      [...new Set([...fallbackKeys.values()].filter((key): key is string => Boolean(key)))],
+      database,
+      options,
+    );
+    for (const importedSkill of imported) {
+      assertImportedSkillKeyAllowed(importedSkill);
+      assertImportedSkillSourceAllowed(importedSkill);
+      let keyed = importedSkill;
+      let existingByKey = options.bases?.get(keyed.key) ?? await getByKey(companyId, keyed.key, database, options);
+      const fallbackKey = fallbackKeys.get(importedSkill) ?? null;
+      // The company key is claimed by one directory only. When another
+      // directory already holds it, this import keeps the path-hashed key
+      // instead of repointing that row at itself — the frontmatter slug need
+      // not match the directory name, so two managed directories can collide.
+      if (
+        existingByKey
+        && fallbackKey
+        && !sameSkillDirectory(existingByKey.sourceLocator, keyed.sourceLocator)
+      ) {
+        keyed = { ...keyed, key: fallbackKey };
+        existingByKey = options.bases?.get(keyed.key) ?? fallbackKeyRows.get(keyed.key) ?? null;
+      }
+      // Keep one catalog row per managed directory: a legacy row still keyed
+      // `local/<hash>/<slug>` keeps its stored key, so agents that reference
+      // it stay attached.
+      const keyedLocator = keyed.sourceType === "local_path" ? asString(keyed.sourceLocator) : null;
+      const adopted = existingByKey || !keyedLocator
+        ? null
+        : legacyHashedSkills.get(path.resolve(keyedLocator)) ?? null;
+      const skill = adopted ? { ...keyed, key: adopted.key } : keyed;
+      const existing = existingByKey ?? adopted;
       const existingMeta = existing ? getSkillMeta(existing) : {};
       const incomingMeta = skill.metadata && isPlainRecord(skill.metadata) ? skill.metadata : {};
       const incomingOwner = asString(incomingMeta.owner);
@@ -6387,7 +6539,23 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
           const concurrent = await getByKey(companyId, skill.key, tx, options);
           return concurrent?.currentVersionId ? concurrent : toCompanySkill((await publish(tx, concurrent)).skill);
         })
-        : toCompanySkill((await publish(database, existing)).skill);
+        : await publish(database, existing).then(({ skill }) => toCompanySkill(skill), (error) => {
+          // A concurrent import can write the company key or the fallback key
+          // between the reads above and this insert. Re-read and yield to it.
+          // Retry once: a row this actor cannot see keeps the key taken, and
+          // the lookup above would miss it on every attempt.
+          if (!existing && fallbackKey && !options.keyConflictRetried
+            && error instanceof HttpError && error.status === 409) return null;
+          throw error;
+        });
+      if (!saved) {
+        // Lost the race: re-run against the row that won. Another directory
+        // sends this import to its hashed key; the same directory updates it.
+        out.push(...await upsertImportedSkills(companyId, [importedSkill], database, { ...options, keyConflictRetried: true }));
+        continue;
+      }
+      // A later skill of this import may fall back to the key just written.
+      fallbackKeyRows.set(saved.key, saved);
       out.push(saved);
     }
     invalidateSkillRequestCache(db, companyId);
