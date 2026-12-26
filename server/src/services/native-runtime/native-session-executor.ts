@@ -19222,6 +19222,7 @@ type RemoteProviderPackManifest = {
   digest: string;
   payload: {
     compatibility?: { opencode: number; acpx: number };
+    contractDigest?: string;
     pins: typeof REMOTE_PROVIDER_PACK_PINS;
     target: { platform: string; architecture: string };
     runnerSourceRevision: string;
@@ -22318,6 +22319,11 @@ async function createRunnerdBackendWithinSessionClaim(
     assignedMcpTools: assignedMcpHandle.forInitialAuthority,
     assignedToolResultPresentation: input.execution.provider.kind === "acpx" && input.execution.provider.agent === "claude"
       ? "claude" : undefined,
+    // Only a sidecar built with this server's contract reads the image envelope;
+    // an older remote provider pack (retained or reattached) gets the text path.
+    // The controller checks image headers only and never decodes the pixels.
+    assignedToolResultImages: input.execution.provider.kind === "acpx" && !pluginTask
+      ? () => !remoteTarget || remoteProviderPackIsCurrent() : undefined,
     companyId: input.execution.binding.companyId,
     issueId: input.execution.binding.issueId,
     runId: input.execution.binding.runId,
@@ -23285,6 +23291,13 @@ async function createRunnerdBackendWithinSessionClaim(
   let expectedProviderPackManifest: RemoteProviderPackManifest | null = providerPackAuthority?.manifest
     ?? providerArtifacts?.manifest as RemoteProviderPackManifest ?? null;
   let providerPackVerified = false;
+  const remoteProviderPackIsCurrent = () => {
+    try {
+      // The contract digest covers the sidecar schema, image envelope included.
+      const active = expectedProviderPackManifest?.payload.contractDigest;
+      return active !== undefined && active === resolveCurrentProviderPackManifest().payload.contractDigest;
+    } catch { return false; }
+  };
   // Set when a persisted-runner reattachment finds that runner settled and
   // exited. The transport then relaunches it from durable state, which needs
   // the admitted provider pack's launch inputs that adoption does not.

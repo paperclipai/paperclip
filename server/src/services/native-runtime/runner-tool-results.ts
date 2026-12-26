@@ -10,6 +10,13 @@ export const RUNNER_TOOL_RESULT_MAX_BYTES = 500_000;
 // Leave room for MCP framing under Claude Code's default 25,000-token
 // limit, even for dense text, and stay below its separate character limit.
 export const CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES = 24_000;
+// Claude Code counts each image as about 1,600 tokens of that limit.
+const CLAUDE_RUNNER_TOOL_RESULT_IMAGE_BYTES = 6_400;
+// Still room for a saved result's first page beside many images.
+const CLAUDE_RUNNER_TOOL_RESULT_MIN_TEXT_BYTES = 2_048;
+export const runnerToolResultMaxBytes = (presentation?: "claude", images = 0) => presentation === "claude"
+  ? Math.max(CLAUDE_RUNNER_TOOL_RESULT_MIN_TEXT_BYTES, CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES - CLAUDE_RUNNER_TOOL_RESULT_IMAGE_BYTES * images)
+  : RUNNER_TOOL_RESULT_MAX_BYTES;
 export const readToolResultSchema = z.object({
   artifactId: z.string().uuid(),
   offsetBytes: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
@@ -35,11 +42,12 @@ export async function captureRunnerToolResult(
     saveResponse(bytes: Buffer, contentType: string): ReturnType<RunnerApiIo["saveResponse"]>;
   },
   presentation?: "claude",
+  images = 0,
 ): Promise<unknown> {
   let settle: Awaited<ReturnType<NonNullable<RunnerApiIo["reserveResponseCapture"]>>> | undefined;
   try {
     const json = JSON.stringify(result);
-    const maxBytes = presentation === "claude" ? CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES : RUNNER_TOOL_RESULT_MAX_BYTES;
+    const maxBytes = runnerToolResultMaxBytes(presentation, images);
     if (json === undefined) return result;
     const byteSize = Buffer.byteLength(json);
     if (byteSize <= maxBytes) return result;

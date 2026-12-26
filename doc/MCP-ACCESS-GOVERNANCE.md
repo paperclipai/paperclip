@@ -142,6 +142,22 @@ capture quotas and audit path. A failure to save a completed action remains an
 uncertain delivery outcome; it must not invite an automatic repeat of the action.
 Saved provider content remains untrusted.
 
+For ACPX harnesses, the image blocks of an assigned-tool result go to the
+provider as MCP image content, not as JSON text. The size caps above apply to
+the rest of the result. The images and the rest must fit in one 500,000-byte
+result together. Paperclip does not resize an image. An image qualifies when it
+is PNG, JPEG, WebP or GIF, its header matches its declared type, and no side
+exceeds 8,000 pixels. Paperclip reads only the header and does not decode the
+pixels. Up to eight images qualify per result. If the images do not fit, or
+one does not qualify, the whole result uses the saved-result path above.
+
+A sandbox that a plugin starts does not get images. A remote run gets images
+only when its provider pack was built with the server's current Runner
+contract; a pack kept from an older release gets the text result. A local
+Runner that an older release started cannot read an image result, so restart
+the local Runners that are in operation when you upgrade to the first release
+with this behavior.
+
 Connected tool names reserve the `mcp__paperclip-assigned__` provider prefix
 within the 128-character limit. Short existing names stay compatible. Longer
 names use a readable prefix and a stable hash of the connection, application,
