@@ -1204,6 +1204,10 @@ function shouldReturnAcceptedConfirmationToCreatorAgent(args: {
   actor: InteractionActor;
 }) {
   if (!isRequestConfirmationLikeKind(args.current.kind)) return false;
+  if (
+    args.current.continuationPolicy !== "wake_assignee" &&
+    args.current.continuationPolicy !== "wake_assignee_on_accept"
+  ) return false;
   if (!args.current.createdByAgentId) return false;
   if (!args.actor.userId) return false;
   if (isTerminalIssueStatus(args.issue.status)) return false;
