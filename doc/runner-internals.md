@@ -619,6 +619,8 @@ so that no late tool call of one run can reach the next. A warm runner does this
 while it is idle: 400 ms after the finished turn is acknowledged it retires the old process,
 starts a fresh one and loads the session (`prepare_idle_provider`), and the next
 run adopts that ready process. A runner on a task host leaves this to parking.
+At most eight idle local sessions stay warm (`LOCAL_WARM_IDLE_SESSION_LIMIT`). The
+least recently used ones save their state and stop, and start cold on their next message.
 Remote targets without a reusable lease, other harnesses and managed providers without warm
 support resolve to `per_turn`. An explicit `per_turn` or `warm` choice
 ("Turn by turn" or "Warm session" in the agent's Runner lifecycle field) always

@@ -11643,9 +11643,6 @@ async function releaseWarmNativeSession(
   closeOldestIdleLocalWarmSessions();
 }
 
-/** A local warm session keeps a Runner and a provider process in this host's
- * memory. Only the most recently used ones stay; an older chat saves its state
- * and starts a new Runner on its next message. */
 function closeOldestIdleLocalWarmSessions(): void {
   const idle = [...warmNativeSessions].filter(([sessionId, entry]) => entry.idleTimer !== null && !entry.busy
     && !entry.released && !entry.preparingRunId && entry.idleCloseRetries === undefined
