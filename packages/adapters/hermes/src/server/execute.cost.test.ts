@@ -1,70 +1,108 @@
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@paperclipai/adapter-utils/server-utils", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@paperclipai/adapter-utils/server-utils")>();
+  return {
+    ...actual,
+    runChildProcess: vi.fn(),
+  };
+});
+
+vi.mock("node:fs/promises", () => ({
+  readFile: vi.fn(async () => ""),
+  writeFile: vi.fn(async () => undefined),
+  mkdir: vi.fn(async () => undefined),
+  rm: vi.fn(async () => undefined),
+  access: vi.fn(async () => undefined),
+  readdir: vi.fn(async () => []),
+  stat: vi.fn(async () => ({ isFile: () => true, isDirectory: () => false })),
+}));
 
 import { execute } from "./execute.js";
+import * as serverUtils from "@paperclipai/adapter-utils/server-utils";
 
-const SESSION_ID = "20261022_170000_abcdef";
+const SESSION_ID = "20261016_101500_a1b2c3";
 
-describe("Hermes cost parsing (real capture process)", () => {
-  let dir: string;
-  let command: string;
-  let capturePath: string;
+const EXIT_SUMMARY = [
+  "",
+  "Resume this session with:",
+  `  hermes --resume ${SESSION_ID} -p worker`,
+  '  hermes -c "Q3 cost 2026 review" -p worker',
+  "",
+  `Session:        ${SESSION_ID}`,
+  "Title:          Q3 cost 2026 review",
+  "Duration:       2m 5s",
+  "Messages:       12 (1 user, 9 tool calls)",
+  "",
+].join("\n");
 
-  beforeEach(async () => {
-    dir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-hermes-cost-"));
-    command = path.join(dir, "hermes.cjs");
-    capturePath = path.join(dir, "invocations.jsonl");
-    await fs.writeFile(command, `#!${process.execPath}
-const fs = require("node:fs");
-fs.appendFileSync(process.env.CAPTURE_PATH, JSON.stringify({ args: process.argv.slice(2) }) + "\\n");
-if (process.env.FIXTURE_STDOUT) console.log(process.env.FIXTURE_STDOUT);
-console.log("Fixture completed\\nsession_id: ${SESSION_ID}");
-`, { mode: 0o700 });
+const AGENT_PROSE = [
+  "Query: Budget note: the planner spent 24000c of 1500c this month.",
+  "",
+  "Verification finished.",
+  "Cost: 240 emit+overlay runs, all green.",
+  "Total cost: $29",
+  "tokens: 500 in, 200 out per frame",
+  "",
+].join("\n");
+
+const COST_LINES = "Tokens: 1200 input, 340 output\nCost: $0.42\n";
+
+async function runWithOutput(stdout: string, stderr: string, timedOut: boolean) {
+  vi.mocked(serverUtils.runChildProcess).mockResolvedValueOnce({
+    exitCode: timedOut ? null : 0,
+    signal: timedOut ? "SIGTERM" : null,
+    timedOut,
+    stdout,
+    stderr,
+    pid: null,
+    startedAt: null,
+  });
+  return execute({
+    runId: "test-run-cost",
+    agent: {
+      id: "agent-1",
+      companyId: "company-1",
+      name: "Hermes",
+      adapterType: "hermes_local",
+      adapterConfig: {},
+    },
+    runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+    config: { command: "/usr/bin/hermes", timeoutSec: 60, graceSec: 5 },
+    context: { issueId: "issue-1", wakeReason: "manual", paperclipWake: null },
+    onLog: vi.fn(async () => undefined),
+    onMeta: vi.fn(async () => undefined),
+  } as any);
+}
+
+describe("hermes-local adapter cost and usage", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
   });
 
-  afterEach(async () => {
-    await fs.rm(dir, { recursive: true, force: true });
-  });
+  it.each([
+    ["the prompt echo and the agent answer", AGENT_PROSE + EXIT_SUMMARY, "", false],
+    ["the session title in the exit summary", "Done.\n" + EXIT_SUMMARY, "", false],
+    ["cost lines after the exit summary", AGENT_PROSE + EXIT_SUMMARY + COST_LINES, "", false],
+    ["a quoted exit summary in a run that timed out", AGENT_PROSE + EXIT_SUMMARY + COST_LINES, "", true],
+    ["a quoted resume command in a run that timed out", "Run:\n  hermes --resume x\n\nNote: x\nCost: 99\n", "", true],
+    ["a session_id line in the agent answer", `Log:\nsession_id: ${SESSION_ID}\n${COST_LINES}`, "", false],
+    ["cost lines after the quiet-mode session line", AGENT_PROSE, `\nsession_id: ${SESSION_ID}\n${COST_LINES}`, false],
+    ["a bare cost line before the session line", `cost: $0.0123\nsession_id: ${SESSION_ID}\n`, "", false],
+    ["a cost word without a number", `the round it spent.\nsession_id: ${SESSION_ID}\n`, "", false],
+  ])("does not book cost or usage from %s", async (_source, stdout, stderr, timedOut) => {
+    const result = await runWithOutput(stdout, stderr, timedOut);
 
-  function context(stdout: string, overrides: Partial<AdapterExecutionContext> = {}): AdapterExecutionContext {
-    return {
-      runId: "run-cost",
-      agent: {
-        id: "agent-synthetic", companyId: "company-synthetic", name: "Hermes fixture",
-        adapterType: "hermes_local", adapterConfig: {},
-      },
-      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: "task-synthetic" },
-      config: {
-        hermesCommand: command, provider: "openrouter", model: "fixture-model", cwd: dir,
-        env: { CAPTURE_PATH: capturePath, FIXTURE_STDOUT: stdout }, timeoutSec: 10, graceSec: 1,
-      },
-      context: {
-        issueId: "task-synthetic",
-        paperclipTaskMarkdownAssignment: "Complete current synthetic task.",
-        paperclipTaskMarkdownCompact: "Current synthetic task.",
-      },
-      onLog: async () => {},
-      ...overrides,
-    };
-  }
-
-  it("reports the cost when the output carries one", async () => {
-    const result = await execute(context("cost: $0.0123"));
-    expect(result.costUsd).toBeCloseTo(0.0123, 6);
-    expect(result.resultJson?.cost_usd).toBeCloseTo(0.0123, 6);
-  });
-
-  it("leaves the cost out when the output does not carry a number", async () => {
-    const result = await execute(context("the round it spent."));
+    expect(serverUtils.runChildProcess).toHaveBeenCalledTimes(1);
     expect(result.costUsd).toBeUndefined();
-    expect(result.resultJson?.cost_usd ?? null).toBeNull();
+    expect(result.usage).toBeUndefined();
+    expect(result.resultJson).not.toHaveProperty("cost_usd");
+    expect(result.resultJson).not.toHaveProperty("usage");
   });
 
   it("still reports the session, so the next heartbeat can resume it", async () => {
-    const result = await execute(context("the round it spent."));
+    const result = await runWithOutput(`the round it spent.\nFixture completed\nsession_id: ${SESSION_ID}\n`, "", false);
+
     expect(result.sessionParams).toEqual({ sessionId: SESSION_ID });
     expect(result.sessionDisplayId).toBe(SESSION_ID.slice(0, 16));
   });
