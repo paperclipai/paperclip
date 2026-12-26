@@ -18,7 +18,7 @@ const mockAgentsApi = vi.hoisted(() => ({
   runtimeState: vi.fn(),
   skills: vi.fn(),
   activitySummary: vi.fn(),
-  update: vi.fn(),
+  setPalette: vi.fn(),
 }));
 
 vi.mock("@/api/agents", () => ({ agentsApi: mockAgentsApi }));
@@ -152,25 +152,19 @@ it("saves the chosen color and shows it in the header", async () => {
   await openAgent(appearanceForPalette("arctic-blue"));
   expect(headerAvatar()).toContain("/arctic-blue/");
 
-  const recolored = agentWith(appearanceForPalette("cherry-pop"));
-  mockAgentsApi.update.mockImplementation(async () => {
-    mockAgentsApi.get.mockResolvedValue(recolored);
-    return recolored;
+  mockAgentsApi.setPalette.mockImplementation(async () => {
+    mockAgentsApi.get.mockResolvedValue(agentWith(appearanceForPalette("cherry-pop")));
   });
   await chooseColor("Cherry pop");
 
-  expect(mockAgentsApi.update).toHaveBeenCalledExactlyOnceWith(
-    AGENT_ID,
-    { appearance: appearanceForPalette("cherry-pop") },
-    COMPANY_ID,
-  );
+  expect(mockAgentsApi.setPalette).toHaveBeenCalledExactlyOnceWith(COMPANY_ID, AGENT_ID, "cherry-pop");
   expect(headerAvatar()).toContain("/cherry-pop/");
 });
 
 it("shows why a color was not saved and keeps the current one", async () => {
   await openAgent(appearanceForPalette("arctic-blue"));
 
-  mockAgentsApi.update.mockRejectedValue(new Error("Operator access required"));
+  mockAgentsApi.setPalette.mockRejectedValue(new Error("Operator access required"));
   await chooseColor("Cherry pop");
 
   expect(document.body.textContent).toContain("Operator access required");
