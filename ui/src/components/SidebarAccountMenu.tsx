@@ -12,7 +12,6 @@ import { hidesCompanyPage, type DeploymentMode } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
 import { authApi } from "@/api/auth";
 import { queryKeys } from "@/lib/queryKeys";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useCanInviteCompanyMembers } from "@/hooks/useCompanyInviteAccess";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useSignOut } from "@/hooks/useSignOut";
@@ -120,8 +119,6 @@ export function SidebarAccountMenu({
   onOpenChange,
   shadow,
 }: SidebarAccountMenuProps) {
-  const cloud = useCloudInstance();
-  const isCloud = Boolean(cloud);
   const { selectedCompany, selectedCompanyId } = useCompany();
   // Invites live on the Members page (or in Cloud's People settings). Hide the
   // shortcut when the hosting operator hides either surface, and until the
@@ -341,7 +338,7 @@ export function SidebarAccountMenu({
             />
           ))
           : null}
-        {!isCloud ? (
+        {!hasPluginFooterAction ? (
           <Tooltip>
             <TooltipTrigger asChild>
               <a

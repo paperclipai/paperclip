@@ -2287,7 +2287,7 @@ registry.registerPath({
   tags: ["cloud"],
   summary: "Record Cloud starter inference onboarding exposure or prompt telemetry",
   description:
-    "Requires an authenticated user session with access to companyId. Emits Cloud-only PostHog funnel events (no-op on self-hosted instances).",
+    "Requires an authenticated user session with access to companyId. Dispatches starter-inference funnel events to active server telemetry plugin subscribers (no-op when no telemetry plugin is active).",
   request: {
     params: z.object({ companyId: z.string().uuid() }),
     body: jsonBody(cloudTrialTelemetryEventSchema),
@@ -2305,7 +2305,7 @@ registry.registerPath({
   tags: ["cloud"],
   summary: "Record server-side onboarding funnel telemetry",
   description:
-    "Requires an authenticated user session (and company access when companyId is supplied). Validates strict allowlisted event fields and forwards Cloud-only PostHog funnel events server-side. Sets X-Paperclip-Telemetry-Delivered to 1 when direct PostHog delivery is active, or 0 otherwise.",
+    "Requires an authenticated user session (and company access when companyId is supplied). Validates strict allowlisted event fields and dispatches onboarding funnel events to active server telemetry plugin subscribers. Sets X-Paperclip-Telemetry-Delivered to 1 when a server telemetry plugin subscriber accepts the event, or 0 otherwise.",
   request: {
     body: jsonBody(onboardingTelemetryEventSchema),
   },

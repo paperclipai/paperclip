@@ -160,7 +160,6 @@ export function AgentBasicsDialog({
     candidate: antigravityCandidate,
     available: antigravityAvailable,
   } = getAntigravityAvailability(adapters, {
-    cloud,
     harnessPolicy,
     requireQualifiedOrCandidate: false,
   });
@@ -168,11 +167,11 @@ export function AgentBasicsDialog({
     Boolean(nativeRunner) &&
     (!nativeRunner?.supportedAdapters || nativeRunner.supportedAdapters.includes(harness));
   const copilotAvailable =
-    (!cloud || harnessPolicy.isCloudRunnerProviderAllowed("copilot")) &&
+    harnessPolicy.isCloudRunnerProviderAllowed("copilot") &&
     wrapperSupports("copilot_runtime") &&
     PAPERCLIP_RUNNER_ACPX_PROFILES.some((profile) => profile.value === "copilot" && profile.qualified);
   const kimiAvailable =
-    (!cloud || harnessPolicy.isCloudRunnerProviderAllowed("kimi")) &&
+    harnessPolicy.isCloudRunnerProviderAllowed("kimi") &&
     wrapperSupports("kimi_local") &&
     PAPERCLIP_RUNNER_ACPX_PROFILES.some((profile) => profile.value === "kimi" && profile.qualified);
   const choices = useMemo(
@@ -184,7 +183,6 @@ export function AgentBasicsDialog({
           adapter.supportedRunners?.length !== 0 &&
           adapter.type !== "paperclip_runner" &&
           isNewAgentAdapterAllowed(adapter.type, {
-            cloud,
             harnessPolicy,
             nativeRunnerEnabled: true,
           }) &&

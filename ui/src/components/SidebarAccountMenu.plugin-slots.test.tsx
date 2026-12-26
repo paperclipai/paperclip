@@ -163,6 +163,7 @@ describe("SidebarAccountMenu plugin slots", () => {
     });
 
     expect(container.querySelector('[data-testid="plugin-slot-slack-feedback"]')?.textContent).toBe("Slack feedback (plugin)");
+    expect(container.querySelector('a[aria-label="Share feedback"]')).toBeNull();
     const accountAction = document.body.querySelector('[data-testid="plugin-slot-account-invite"]');
     expect(accountAction?.textContent).toBe("Invite (plugin)");
     expect(accountAction?.nextElementSibling?.getAttribute("href")).toBe("/company/settings");
@@ -387,5 +388,36 @@ describe("SidebarAccountMenu plugin slots", () => {
 
       await act(async () => root.unmount());
     }
+  });
+
+  it("renders the standalone Share feedback link whenever no sidebarFooterAction plugin slot is mounted", async () => {
+    mockUsePluginSlots.mockReturnValue({
+      slots: [],
+      isLoading: false,
+      errorMessage: null,
+      error: null,
+      retry: vi.fn(),
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <SidebarAccountMenu deploymentMode="authenticated" open />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const feedbackLink = container.querySelector('a[aria-label="Share feedback"]');
+    expect(feedbackLink).not.toBeNull();
+    expect(feedbackLink?.getAttribute("href")).toBe("https://paperclip.ing/feedback");
+
+    await act(async () => root.unmount());
   });
 });

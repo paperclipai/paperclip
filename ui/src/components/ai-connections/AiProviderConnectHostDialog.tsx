@@ -16,7 +16,6 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -205,7 +204,6 @@ function Step2ConnectModelContent({
     context: { antigravityCandidateModel?: string },
   ) => void;
 }) {
-  const cloud = useCloudInstance();
   const harnessPolicy = useCloudHarnessPolicy();
 
   const targetAgentIds = agentIds ?? [];
@@ -237,17 +235,16 @@ function Step2ConnectModelContent({
     if (!listed) return [];
     return resolveCoreModelSources({
       adapters: listed,
-      cloud,
       harnessPolicy,
       requireListedServerAdapter: true,
     });
-  }, [adaptersView.data, cloud, harnessPolicy]);
+  }, [adaptersView.data, harnessPolicy]);
 
   const antigravityCandidateModel = useMemo(
     () =>
-      getAntigravityAvailability(adaptersView.data, { cloud, harnessPolicy }).candidate
+      getAntigravityAvailability(adaptersView.data, { harnessPolicy }).candidate
         ?.model,
-    [adaptersView.data, cloud, harnessPolicy],
+    [adaptersView.data, harnessPolicy],
   );
 
   const selectedEntry = selectedAdapter
