@@ -63,9 +63,10 @@ function GlobalToolbar({
   );
 }
 
-export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle = taskDetailLayout, toolbarAction }: {
+export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle = taskDetailLayout, titleAddon, toolbarAction }: {
   taskDetailLayout?: boolean;
   showPropertiesToggle?: boolean;
+  titleAddon?: ReactNode;
   toolbarAction?: ReactNode;
 }) {
   const coordinatorEnabled = useCoordinatorPresentation();
@@ -276,8 +277,16 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
     return (
       <div className="h-(--sz-60px) shrink-0 flex items-center border-b border-border px-4 md:px-6">
         {menuButton}
-        <div className="min-w-0 overflow-hidden flex-1">
-          {breadcrumbs[0].control ? (
+        <div className={cn("min-w-0 overflow-hidden flex-1", titleAddon && "flex items-center gap-2")}>
+          {titleAddon ? (
+            <>
+              <h1 className={cn("shrink-0", uiStyle("text-sm font-semibold uppercase tracking-wider", "text-label font-medium"), "text-muted-foreground")}>
+                {breadcrumbs[0].label}
+              </h1>
+              <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground/70" />
+              <div className="min-w-0 flex-1">{titleAddon}</div>
+            </>
+          ) : breadcrumbs[0].control ? (
             <h1 className={uiStyle("min-w-0 text-sm font-semibold uppercase tracking-wider", "min-w-0 text-section font-semibold tracking-title")}>{breadcrumbs[0].control}</h1>
           ) : breadcrumbs[0].leading || breadcrumbs[0].identifier ? (
             <h1 className={`flex items-baseline gap-1.5 ${uiStyle("text-sm font-semibold uppercase tracking-wider", "text-section font-semibold tracking-title")}`}>
