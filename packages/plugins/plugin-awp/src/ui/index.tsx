@@ -1,5 +1,5 @@
 import { usePluginAction, usePluginData, type PluginDetailTabProps, type PluginPageProps } from "@paperclipai/plugin-sdk/ui";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { STARTER_MANIFEST } from "./starter.js";
 
 type Diagnostic = { severity: "error" | "warning"; code: string; path: string; message: string; line?: number };
@@ -82,6 +82,7 @@ export function AwpPage({ context }: PluginPageProps) {
   const [result, setResult] = useState<PlanResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const latestManifest = useRef(manifest);
   const plan = usePluginAction("plan");
   const importWorkflow = usePluginAction("import");
 
@@ -90,7 +91,9 @@ export function AwpPage({ context }: PluginPageProps) {
     setBusy(true);
     setError(null);
     try {
-      setResult(await action({ companyId: context.companyId, projectId: context.projectId, manifest, ...extra }) as PlanResult);
+      const source = manifest;
+      const response = await action({ companyId: context.companyId, projectId: context.projectId, manifest: source, ...extra }) as PlanResult;
+      if (latestManifest.current === source) setResult(response);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -110,7 +113,7 @@ export function AwpPage({ context }: PluginPageProps) {
       </div>
       <label className={field}>
         <span className={fieldLabel}>Manifest (YAML)</span>
-        <textarea className={editor} spellCheck={false} value={manifest} onChange={(event) => { setManifest(event.target.value); setResult(null); }} />
+        <textarea className={editor} spellCheck={false} value={manifest} readOnly={busy} onChange={(event) => { latestManifest.current = event.target.value; setManifest(event.target.value); setResult(null); }} />
       </label>
       <div className="flex gap-2">
         <button type="button" className={button} disabled={busy} onClick={() => run(plan)}>Check and preview</button>

@@ -29,6 +29,23 @@ async function listAll<T>(fetchPage: (page: { limit: number; offset: number }) =
   }
 }
 
+function requireHumanOrSystemActor(context: PluginPerformActionContext): void {
+  if (context.actor.type === "agent") throw new Error("AWP actions are not available to agents");
+}
+
+const locks = new Map<string, Promise<unknown>>();
+
+async function withLock<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const previous = locks.get(key) ?? Promise.resolve();
+  const current = previous.catch(() => undefined).then(run);
+  locks.set(key, current);
+  try {
+    return await current;
+  } finally {
+    if (locks.get(key) === current) locks.delete(key);
+  }
+}
+
 function errorMessage(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
@@ -78,6 +95,13 @@ const plugin = definePlugin({
     }
 
     async function importWorkflow(params: Record<string, unknown>, context: PluginPerformActionContext): Promise<ImportResult> {
+      requireHumanOrSystemActor(context);
+      const resumeKey = stringField(params.rootIssueId);
+      if (resumeKey) return withLock(`${companyField(params)}:${resumeKey}`, () => runImport(params, context));
+      return runImport(params, context);
+    }
+
+    async function runImport(params: Record<string, unknown>, context: PluginPerformActionContext): Promise<ImportResult> {
       const companyId = companyField(params);
       const result = await plan(params);
       if (!result.plan) return { ...result, rootIssueId: null, steps: [], failed: null };
@@ -157,7 +181,8 @@ const plugin = definePlugin({
       return { ...result, rootIssueId: root.id, steps, failed: null };
     }
 
-    async function exportIssue(params: Record<string, unknown>): Promise<ExportResult> {
+    async function exportIssue(params: Record<string, unknown>, context: PluginPerformActionContext): Promise<ExportResult> {
+      requireHumanOrSystemActor(context);
       const companyId = companyField(params);
       const issueId = stringField(params.issueId);
       if (!issueId) throw new Error("issueId is required");
@@ -192,7 +217,10 @@ const plugin = definePlugin({
       });
     }
 
-    ctx.actions.register("plan", plan);
+    ctx.actions.register("plan", async (params, context) => {
+      requireHumanOrSystemActor(context);
+      return plan(params);
+    });
     ctx.actions.register("import", importWorkflow);
     ctx.actions.register("export", exportIssue);
     ctx.data.register("issue-origin", async (params) => {

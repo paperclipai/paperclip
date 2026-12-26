@@ -63,6 +63,33 @@ describe("AWP plugin", () => {
     await expect(harness.performAction("import", { companyId, manifest: STARTER_MANIFEST, rootIssueId: stopped.rootIssueId })).rejects.toThrow("not an import of this manifest");
   });
 
+  it("refuses each action for an agent actor", async () => {
+    const { companyId, agentId, harness } = await setup();
+    const actor = { actor: { type: "agent" as const, agentId } };
+    await expect(harness.performAction("plan", { companyId, manifest: TICKET_OPTIMIZER }, actor)).rejects.toThrow("not available to agents");
+    await expect(harness.performAction("import", { companyId, manifest: TICKET_OPTIMIZER }, actor)).rejects.toThrow("not available to agents");
+    await expect(harness.performAction("export", { companyId, issueId: "x" }, actor)).rejects.toThrow("not available to agents");
+    await expect(harness.ctx.issues.list({ companyId, limit: 10 })).resolves.toHaveLength(0);
+  });
+
+  it("creates each missing task one time when two resumes overlap", async () => {
+    const { companyId, harness } = await setup();
+    const create = harness.ctx.issues.create.bind(harness.ctx.issues);
+    let calls = 0;
+    harness.ctx.issues.create = async (input) => {
+      calls += 1;
+      if (calls === 3) throw new Error("stop");
+      return create(input);
+    };
+    const stopped = await harness.performAction<ImportResult>("import", { companyId, manifest: TICKET_OPTIMIZER });
+    harness.ctx.issues.create = create;
+    const resume = () => harness.performAction<ImportResult>("import", { companyId, manifest: TICKET_OPTIMIZER, rootIssueId: stopped.rootIssueId });
+    const [first, second] = await Promise.all([resume(), resume()]);
+    expect(first.steps.map((step) => step.issueId)).toEqual(second.steps.map((step) => step.issueId));
+    const all = await harness.ctx.issues.list({ companyId, limit: 200 });
+    expect(all.filter((issue) => issue.parentId === stopped.rootIssueId)).toHaveLength(3);
+  });
+
   it("does not assign a step to a terminated agent", async () => {
     const { companyId, harness } = await setup({ status: "terminated" });
     const result = await harness.performAction<ImportResult>("plan", { companyId, manifest: TICKET_OPTIMIZER });
