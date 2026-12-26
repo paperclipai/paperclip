@@ -1,4 +1,4 @@
-import { localProcessDescendants, runningLocalProcesses } from "./native-workspace-owner-stop-proof.js";
+import { localProcessFamily, runningLocalProcessFamily } from "./native-workspace-owner-stop-proof.js";
 import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
 import type { NativeSession } from "../../vendor/paperclip-runner/index.js";
 import { readNativeSupervisorBusyError } from "./native-supervisor-busy-diagnostics.js";
@@ -27765,8 +27765,13 @@ describe("runnerd provider runtime wiring", () => {
       const withThread = mode === "runner-abandoned-with-thread" || stuckProvider;
       const providerState = join(isolatedStateDirectory, `provider-state-${randomUUID()}`);
       const provider = `const fs = require("node:fs"); fs.writeFileSync(process.argv[1], String(process.pid));
-        process.stdin.resume().on("end", () => setTimeout(() => { fs.writeFileSync(process.argv[1], "exited"); process.exit(0); },
-          ${stuckProvider ? 60_000 : 1_500})); process.stdout.write("ready");`;
+        process.stdin.resume().on("end", () => {
+          if (${stuckProvider}) {
+            const late = require("node:child_process").spawn("sleep", ["60"], { detached: true, stdio: "ignore" });
+            fs.appendFileSync(process.argv[1], " " + late.pid);
+          }
+          setTimeout(() => { fs.writeFileSync(process.argv[1], "exited"); process.exit(0); }, ${stuckProvider ? 60_000 : 1_500});
+        }); process.stdout.write("ready");`;
       const abandonedRunner = `const child = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(provider)}, process.argv[1]],
         { detached: true, stdio: ["pipe", "pipe", "ignore"] }); child.stdout.once("data", () => process.stdout.write("ready"));`;
       const abandoned = mode === "runner-abandoned" || withThread || mode === "runner-of-other-start"
@@ -27775,7 +27780,7 @@ describe("runnerd provider runtime wiring", () => {
           : spawn("sleep", ["120"], { detached: true, stdio: "ignore" })
         : null;
       if (withThread) await once(abandoned!.stdout!, "data");
-      const providers = withThread ? await localProcessDescendants(abandoned!.pid!) : [];
+      const providers = withThread ? (await localProcessFamily(abandoned!.pid!)).filter(({ pid }) => pid !== abandoned!.pid) : [];
       expect(providers).toHaveLength(withThread ? 1 : 0);
       onTestFinished(() => { if (abandoned) { try { process.kill(-abandoned.pid!, "SIGKILL"); } catch { return; } } });
       const first = {
@@ -27857,8 +27862,12 @@ describe("runnerd provider runtime wiring", () => {
       if (withThread) {
         await expect(launch).resolves.toBeDefined();
         expect(abandoned!.signalCode).toBe("SIGTERM");
-        expect(await runningLocalProcesses(providers)).toEqual([]);
-        expect(await readFile(providerState, "utf8")).toBe(stuckProvider ? String(providers[0]!.pid) : "exited");
+        expect(await runningLocalProcessFamily(providers)).toEqual([]);
+        const left = (await readFile(providerState, "utf8")).split(" ");
+        if (stuckProvider) {
+          expect(left).toHaveLength(2);
+          for (const pid of left) expect(await localProcessFamily(Number(pid))).toEqual([]);
+        } else expect(left).toEqual(["exited"]);
         expect(existsSync(join(scoped, "continuity-breaks"))).toBe(false);
         expect(JSON.parse(await readFile(join(scoped, "runner/runner-state.json"), "utf8"))).toMatchObject({ lifecycle: "suspended" });
         expect(JSON.parse(await readFile(join(scoped, "runner/codex-provider-state.json"), "utf8"))).toMatchObject({ threadId: "warm-thread" });

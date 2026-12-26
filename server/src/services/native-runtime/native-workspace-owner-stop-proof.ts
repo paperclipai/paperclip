@@ -103,34 +103,30 @@ async function listProcesses(): Promise<ProcessRow[]> {
   return rows;
 }
 
-export type LocalProcess = Pick<ProcessRow, "pid" | "startedAt">;
+export type LocalProcess = Pick<ProcessRow, "pid" | "pgid" | "startedAt">;
 
-export async function localProcessDescendants(pid: number): Promise<LocalProcess[]> {
+export async function runningLocalProcessFamily(known: readonly LocalProcess[]): Promise<LocalProcess[]> {
+  if (known.length === 0) return [];
   const rows = await listProcesses();
-  const family = new Map<number, LocalProcess>();
+  const own = rows.find(row => row.pid === process.pid)!;
+  const starts = new Map(known.map(({ pid, startedAt }) => [pid, startedAt]));
+  const groups = new Set(known.map(({ pgid }) => pgid).filter(pgid => pgid > 1 && pgid !== own.pgid));
+  const family = new Map<number, ProcessRow>();
   for (let grew = true; grew;) {
     grew = false;
-    for (const { pid: child, ppid, startedAt } of rows) {
-      if (child !== pid && !family.has(child) && (ppid === pid || family.has(ppid))) {
-        family.set(child, { pid: child, startedAt });
-        grew = true;
-      }
+    for (const row of rows) {
+      if (row.pid === process.pid || family.has(row.pid)) continue;
+      if (starts.get(row.pid) !== row.startedAt && !groups.has(row.pgid) && !family.has(row.ppid)) continue;
+      family.set(row.pid, row);
+      grew = true;
     }
   }
-  return [...family.values()];
+  return [...family.values()].filter(row => !row.exited).map(({ pid, pgid, startedAt }) => ({ pid, pgid, startedAt }));
 }
 
-export async function runningLocalProcesses(known: readonly LocalProcess[]): Promise<LocalProcess[]> {
-  const present = known.filter(({ pid }) => {
-    try { process.kill(pid, 0); return true; }
-    catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
-  });
-  if (present.length === 0) return [];
-  const rows = new Map((await listProcesses()).map(row => [row.pid, row]));
-  return present.filter(({ pid, startedAt }) => {
-    const row = rows.get(pid);
-    return row && !row.exited && row.startedAt === startedAt;
-  });
+export async function localProcessFamily(pid: number): Promise<LocalProcess[]> {
+  const root = (await listProcesses()).find(row => row.pid === pid);
+  return root ? runningLocalProcessFamily([root]) : [];
 }
 
 function groupAbsent(pgid: number): boolean {
