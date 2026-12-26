@@ -3342,7 +3342,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   async function collectBundledVersionFileInventory(
     skill: ImportedSkill,
   ): Promise<CompanySkillVersionFileInventoryEntry[]> {
-    const skillDir = normalizeSourceLocatorDirectory(skill.sourceLocator!);
+    const skillDir = normalizeSourceLocatorDirectory(skill.sourceLocator)!;
     return Promise.all(skill.fileInventory.map(async (entry) => ({
       ...snapshotFile(entry.path, entry.kind,
         entry.path === "SKILL.md" ? Buffer.from(skill.markdown, "utf8") : await fs.readFile(path.join(skillDir, entry.path)),
