@@ -1,17 +1,13 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
-  CalendarClock,
   Check,
   CheckCircle2,
-  Code2,
-  Eye,
   Loader2,
   Play,
   Plug,
   Repeat,
-  SlidersHorizontal,
 } from "lucide-react";
 import type {
   InstallRoutineTemplateInput,
@@ -20,7 +16,11 @@ import type {
   RoutineTemplateSummary,
 } from "@paperclipai/shared";
 import { AgentAvatar } from "@/components/AgentAvatar";
-import { MarkdownBody } from "@/components/MarkdownBody";
+import { InlineEntitySelector } from "@/components/InlineEntitySelector";
+import {
+  LazyMarkdownEditor as MarkdownEditor,
+  type MarkdownEditorRef,
+} from "@/components/LazyMarkdownEditor";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -33,13 +33,11 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Link } from "@/lib/router";
-import { cn } from "@/lib/utils";
 import { TemplateIcon } from "./TemplateIcon";
 import {
   buildAppsConnectHref,
   buildInitialSetupValues,
   buildSchedulePresetsForTemplate,
-  formatCategoryLabel,
   formatServiceLabel,
   formatTimezoneShort,
   isRoutineTemplateDetail,
@@ -58,6 +56,7 @@ export interface RoutineTemplateInspectorBodyProps {
   onRetryDetail?: () => void;
   agents?: readonly RoutineTemplateAgentOption[];
   projects?: readonly RoutineTemplateProjectOption[];
+  primaryAgentId?: string | null;
   timezone?: string;
   onInstall: (input: InstallRoutineTemplateInput) => Promise<InstallRoutineTemplateResult>;
   onCancel?: () => void;
@@ -70,7 +69,7 @@ export interface RoutineTemplateInspectorBodyProps {
   routineHref?: (routineId: string) => string;
 }
 
-/** Detail drawer body (or standalone panel for component stories) for inspecting and installing a template. */
+/** Modal body for configuring and installing a routine template. */
 export function RoutineTemplateInspectorBody({
   template,
   detail: detailProp,
@@ -79,6 +78,7 @@ export function RoutineTemplateInspectorBody({
   onRetryDetail,
   agents = [],
   projects = [],
+  primaryAgentId = null,
   timezone = localTimeZone(),
   onInstall,
   onCancel,
@@ -90,27 +90,54 @@ export function RoutineTemplateInspectorBody({
 }: RoutineTemplateInspectorBodyProps) {
   const resolvedDetail = detailProp ?? (isRoutineTemplateDetail(template) ? template : null);
   const setupFields = resolvedDetail?.setupFields ?? [];
+  const editorRef = useRef<MarkdownEditorRef>(null);
 
   const { presets, defaultPresetId } = useMemo(
     () => buildSchedulePresetsForTemplate(template.defaultSchedule, template.defaultCadenceLabel),
     [template.defaultSchedule, template.defaultCadenceLabel],
   );
 
-  const [activeTab, setActiveTab] = useState<"instructions" | "sample">("instructions");
-  const [showRaw, setShowRaw] = useState(false);
+  const agentChoices = useMemo(() => {
+    const list = [...agents];
+    if (
+      template.suggestedAgent &&
+      !list.some((agent) => agent.id === template.suggestedAgent!.id)
+    ) {
+      list.unshift({
+        id: template.suggestedAgent.id,
+        name: template.suggestedAgent.name,
+        title: template.suggestedAgent.title,
+        icon: template.suggestedAgent.icon,
+        avatarUrl: template.suggestedAgent.avatarUrl,
+      });
+    }
+    return list;
+  }, [agents, template.suggestedAgent]);
+
+  const defaultAgentId = useMemo(() => {
+    if (primaryAgentId && agentChoices.some((agent) => agent.id === primaryAgentId)) {
+      return primaryAgentId;
+    }
+    return template.suggestedAgent?.id ?? agentChoices[0]?.id ?? "";
+  }, [primaryAgentId, agentChoices, template.suggestedAgent]);
+
   const [connectedServices, setConnectedServices] = useState<Record<string, boolean>>({});
   const [justInstalled, setJustInstalled] = useState<InstallRoutineTemplateResult | null>(null);
   const [installing, setInstalling] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
 
-  const [title, setTitle] = useState(template.name);
-  const [agentId, setAgentId] = useState<string>(
-    template.suggestedAgent?.id ?? agents[0]?.id ?? "__unassigned__",
-  );
-  const [projectId, setProjectId] = useState<string>("__none__");
+  const [agentId, setAgentId] = useState<string>(defaultAgentId);
+  const [agentTouched, setAgentTouched] = useState(false);
+  const [projectId, setProjectId] = useState<string>("");
   const [cadenceId, setCadenceId] = useState(defaultPresetId);
-  const [showMoreOptions, setShowMoreOptions] = useState(false);
   const [setupValueOverrides, setSetupValueOverrides] = useState<Record<string, string>>({});
+  const [editedInstructions, setEditedInstructions] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!agentTouched && defaultAgentId && agentId !== defaultAgentId) {
+      setAgentId(defaultAgentId);
+    }
+  }, [agentTouched, defaultAgentId, agentId]);
 
   const effectiveSetupValues = useMemo(() => {
     const base = buildInitialSetupValues(setupFields);
@@ -132,38 +159,19 @@ export function RoutineTemplateInspectorBody({
       schedule: template.defaultSchedule,
     };
 
-  const agentChoices = useMemo(() => {
-    const list = [...agents];
-    if (
-      template.suggestedAgent &&
-      !list.some((agent) => agent.id === template.suggestedAgent!.id)
-    ) {
-      list.unshift({
-        id: template.suggestedAgent.id,
-        name: template.suggestedAgent.name,
-        title: template.suggestedAgent.title,
-        icon: template.suggestedAgent.icon,
-        avatarUrl: template.suggestedAgent.avatarUrl,
-      });
-    }
-    return list;
-  }, [agents, template.suggestedAgent]);
+  const agentById = useMemo(
+    () => new Map(agentChoices.map((agent) => [agent.id, agent])),
+    [agentChoices],
+  );
+  const projectById = useMemo(
+    () => new Map(projects.map((project) => [project.id, project])),
+    [projects],
+  );
 
   const selectedAgent = useMemo(() => {
-    if (agentId === "__unassigned__") return null;
-    return (
-      agentChoices.find((agent) => agent.id === agentId) ??
-      (template.suggestedAgent && template.suggestedAgent.id === agentId
-        ? {
-            id: template.suggestedAgent.id,
-            name: template.suggestedAgent.name,
-            title: template.suggestedAgent.title,
-            icon: template.suggestedAgent.icon,
-            avatarUrl: template.suggestedAgent.avatarUrl,
-          }
-        : null)
-    );
-  }, [agentChoices, agentId, template.suggestedAgent]);
+    if (!agentId) return null;
+    return agentById.get(agentId) ?? null;
+  }, [agentById, agentId]);
 
   const existingRoutine = template.installedRoutines[0] ?? null;
 
@@ -179,20 +187,22 @@ export function RoutineTemplateInspectorBody({
     [resolvedDetail, effectiveSetupValues, setupFields],
   );
 
-  const rawMarkdown = resolvedDetail?.rawMarkdown ?? renderedMarkdown;
+  const editorValue = editedInstructions ?? renderedMarkdown;
 
   async function handleConfirmInstall(paused: boolean) {
     if (installing) return;
     setInstalling(true);
     setInstallError(null);
     try {
+      const trimmedInstructions = editedInstructions?.trim();
       const payload: InstallRoutineTemplateInput = {
-        title: title.trim() || template.name,
-        assigneeAgentId: agentId && agentId !== "__unassigned__" ? agentId : null,
-        projectId: projectId === "__none__" ? null : projectId,
+        title: template.name,
+        assigneeAgentId: agentId || null,
+        projectId: projectId || null,
         schedule: selectedCadence.schedule,
         timezone,
         setupValues: effectiveSetupValues,
+        ...(trimmedInstructions ? { instructions: trimmedInstructions } : {}),
         startPaused: paused,
       };
       const result = await onInstall(payload);
@@ -201,7 +211,7 @@ export function RoutineTemplateInspectorBody({
       setInstallError(
         cause instanceof Error
           ? cause.message
-          : "Could not install this routine. Your settings are still here — try again.",
+          : "Could not install this routine. Try again.",
       );
     } finally {
       setInstalling(false);
@@ -283,11 +293,11 @@ export function RoutineTemplateInspectorBody({
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-background text-foreground">
+    <div className="flex min-h-0 flex-1 flex-col bg-background text-foreground">
       {/* Scrollable body */}
-      <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-5">
+      <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-5">
         {/* Header */}
-        <div className="space-y-2.5">
+        <div className="space-y-2">
           <div className="flex items-start gap-3 pr-6">
             <TemplateIcon icon={template.icon} />
             <div className="min-w-0 flex-1 space-y-1">
@@ -300,12 +310,9 @@ export function RoutineTemplateInspectorBody({
                   </Badge>
                 ) : null}
               </div>
-              <p className="text-xs text-muted-foreground">
-                {formatCategoryLabel(template.category)} · {selectedCadence.label}
-              </p>
+              <p className="text-sm leading-5 text-muted-foreground">{template.tagline}</p>
             </div>
           </div>
-          <p className="text-sm leading-5 text-muted-foreground">{template.tagline}</p>
         </div>
 
         {/* Post-install success state */}
@@ -326,13 +333,12 @@ export function RoutineTemplateInspectorBody({
                   <span className="font-medium text-foreground">{justInstalled.routine.title}</span>{" "}
                   {selectedAgent
                     ? `runs ${justInstalled.cadenceLabel.toLowerCase()} with ${selectedAgent.name}.`
-                    : `is saved as an unassigned draft (${justInstalled.cadenceLabel.toLowerCase()} once assigned).`}{" "}
-                  It is now your own copy — edit the instructions, triggers, or schedule anytime.
+                    : `saved as an unassigned draft (${justInstalled.cadenceLabel.toLowerCase()} once assigned).`}
                 </p>
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {renderRoutineLink(justInstalled.routine.id, "Open & edit routine", {
+              {renderRoutineLink(justInstalled.routine.id, "Open routine", {
                 variant: "default",
                 icon: "arrow",
               })}
@@ -360,27 +366,48 @@ export function RoutineTemplateInspectorBody({
           </div>
         ) : null}
 
-        {/* Setup & readiness card */}
+        {/* Configuration */}
         {!justInstalled ? (
-          <section className="space-y-3 rounded-lg border border-border bg-muted/25 p-3.5">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <section className="space-y-3 rounded-lg border border-border bg-muted/25 p-4">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <div className="space-y-1">
-                <Label htmlFor="inspector-agent" className="text-xs text-muted-foreground">
-                  Runs as
-                </Label>
-                <Select value={agentId} onValueChange={setAgentId}>
-                  <SelectTrigger id="inspector-agent" className="h-8 w-full bg-background text-xs">
-                    <SelectValue placeholder="Choose an agent" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="__unassigned__">Unassigned (draft)</SelectItem>
-                    {agentChoices.map((agent) => (
-                      <SelectItem key={agent.id} value={agent.id}>
-                        {agent.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <Label className="text-xs text-muted-foreground">Runs as</Label>
+                <InlineEntitySelector
+                  value={agentId}
+                  options={agentChoices.map((agent) => ({ id: agent.id, label: agent.name }))}
+                  placeholder="Choose an agent"
+                  noneLabel="Unassigned (draft)"
+                  searchPlaceholder="Search agents…"
+                  emptyMessage="No agents found."
+                  disablePortal
+                  className="h-8 w-full justify-start bg-background text-xs"
+                  onChange={(next) => {
+                    setAgentTouched(true);
+                    setAgentId(next);
+                  }}
+                  renderTriggerValue={(option) => {
+                    const agent = option ? agentById.get(option.id) : null;
+                    return agent ? (
+                      <>
+                        <AgentAvatar agent={agent} name={agent.name} size={20} className="shrink-0" />
+                        <span className="truncate">{agent.name}</span>
+                      </>
+                    ) : (
+                      <span className="text-muted-foreground">Unassigned (draft)</span>
+                    );
+                  }}
+                  renderOption={(option) => {
+                    const agent = agentById.get(option.id);
+                    return (
+                      <>
+                        {agent ? (
+                          <AgentAvatar agent={agent} name={agent.name} size={20} className="shrink-0" />
+                        ) : null}
+                        <span className="truncate">{option.label}</span>
+                      </>
+                    );
+                  }}
+                />
               </div>
 
               <div className="space-y-1">
@@ -401,8 +428,49 @@ export function RoutineTemplateInspectorBody({
                 </Select>
               </div>
 
+              <div className="space-y-1">
+                <Label className="text-xs text-muted-foreground">Project</Label>
+                <InlineEntitySelector
+                  value={projectId}
+                  options={projects.map((project) => ({ id: project.id, label: project.name }))}
+                  placeholder="No project"
+                  noneLabel="No project"
+                  searchPlaceholder="Search projects…"
+                  emptyMessage="No projects found."
+                  disablePortal
+                  className="h-8 w-full justify-start bg-background text-xs"
+                  onChange={setProjectId}
+                  renderTriggerValue={(option) => {
+                    const project = option ? projectById.get(option.id) : null;
+                    return project ? (
+                      <>
+                        <span
+                          className="size-3 shrink-0 rounded-sm"
+                          style={{ backgroundColor: project.color ?? "var(--project-none)" }}
+                        />
+                        <span className="truncate">{project.name}</span>
+                      </>
+                    ) : (
+                      <span className="text-muted-foreground">No project</span>
+                    );
+                  }}
+                  renderOption={(option) => {
+                    const project = projectById.get(option.id);
+                    return (
+                      <>
+                        <span
+                          className="size-3 shrink-0 rounded-sm"
+                          style={{ backgroundColor: project?.color ?? "var(--project-none)" }}
+                        />
+                        <span className="truncate">{option.label}</span>
+                      </>
+                    );
+                  }}
+                />
+              </div>
+
               {setupFields.map((field) => (
-                <div key={field.key} className="space-y-1 sm:col-span-2">
+                <div key={field.key} className="space-y-1 sm:col-span-3">
                   <Label
                     htmlFor={`inspector-field-${field.key}`}
                     className="text-xs text-muted-foreground"
@@ -449,51 +517,6 @@ export function RoutineTemplateInspectorBody({
                   ) : null}
                 </div>
               ))}
-            </div>
-
-            {/* Quiet disclosure for title/project */}
-            <div>
-              <button
-                type="button"
-                onClick={() => setShowMoreOptions((prev) => !prev)}
-                className="inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground"
-              >
-                <SlidersHorizontal className="size-3" aria-hidden="true" />
-                {showMoreOptions ? "Hide name & project" : "Rename or pick project"}
-              </button>
-              {showMoreOptions ? (
-                <div className="mt-2.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="space-y-1">
-                    <Label htmlFor="inspector-title" className="text-xs text-muted-foreground">
-                      Routine name
-                    </Label>
-                    <Input
-                      id="inspector-title"
-                      value={title}
-                      onChange={(event) => setTitle(event.target.value)}
-                      className="h-8 bg-background text-xs"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <Label htmlFor="inspector-project" className="text-xs text-muted-foreground">
-                      Project
-                    </Label>
-                    <Select value={projectId} onValueChange={setProjectId}>
-                      <SelectTrigger id="inspector-project" className="h-8 w-full bg-background text-xs">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="__none__">No project</SelectItem>
-                        {projects.map((project) => (
-                          <SelectItem key={project.id} value={project.id}>
-                            {project.name}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                </div>
-              ) : null}
             </div>
 
             {/* Connections readiness */}
@@ -579,125 +602,62 @@ export function RoutineTemplateInspectorBody({
           </section>
         ) : null}
 
-        {/* Instructions / Sample output tabs */}
-        <section className="space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+        {/* Instructions markdown editor */}
+        <section className="space-y-2">
+          <Label className="text-xs text-muted-foreground">Instructions</Label>
+          {detailLoading && !resolvedDetail ? (
+            <div className="flex items-center gap-2 rounded-md border border-border bg-card px-4 py-6 text-xs text-muted-foreground">
+              <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+              Loading template instructions…
+            </div>
+          ) : detailError && !resolvedDetail ? (
             <div
-              role="tablist"
-              aria-label="Routine preview"
-              className="inline-flex items-center gap-1 rounded-md border border-border bg-muted/40 p-0.5 text-xs"
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-card px-4 py-4 text-xs text-destructive"
             >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === "instructions"}
-                onClick={() => setActiveTab("instructions")}
-                className={cn(
-                  "rounded px-2.5 py-1 transition-colors",
-                  activeTab === "instructions"
-                    ? "bg-selected font-medium text-foreground"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                Instructions
-              </button>
-              {resolvedDetail?.sampleOutput ? (
-                <button
+              <span>{detailError}</span>
+              {onRetryDetail ? (
+                <Button
                   type="button"
-                  role="tab"
-                  aria-selected={activeTab === "sample"}
-                  onClick={() => setActiveTab("sample")}
-                  className={cn(
-                    "rounded px-2.5 py-1 transition-colors",
-                    activeTab === "sample"
-                      ? "bg-selected font-medium text-foreground"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
+                  size="sm"
+                  variant="outline"
+                  className="h-7 text-xs"
+                  onClick={onRetryDetail}
                 >
-                  Sample output
-                </button>
+                  Retry
+                </Button>
               ) : null}
             </div>
-
-            {activeTab === "instructions" && resolvedDetail ? (
-              <button
-                type="button"
-                onClick={() => setShowRaw((prev) => !prev)}
-                className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
-              >
-                {showRaw ? (
-                  <>
-                    <Eye className="size-3.5" aria-hidden="true" />
-                    Formatted
-                  </>
-                ) : (
-                  <>
-                    <Code2 className="size-3.5" aria-hidden="true" />
-                    Raw Markdown
-                  </>
-                )}
-              </button>
-            ) : null}
-          </div>
-
-          <div className="rounded-lg border border-border bg-card p-4">
-            {detailLoading && !resolvedDetail ? (
-              <div className="flex items-center gap-2 py-4 text-xs text-muted-foreground">
-                <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-                Loading template instructions…
-              </div>
-            ) : detailError && !resolvedDetail ? (
-              <div role="alert" className="flex flex-wrap items-center justify-between gap-2 text-xs text-destructive">
-                <span>{detailError}</span>
-                {onRetryDetail ? (
-                  <Button type="button" size="sm" variant="outline" className="h-7 text-xs" onClick={onRetryDetail}>
-                    Retry
-                  </Button>
-                ) : null}
-              </div>
-            ) : activeTab === "instructions" ? (
-              showRaw ? (
-                <pre
-                  data-testid="template-inspector-raw-markdown"
-                  className="overflow-x-auto whitespace-pre-wrap font-mono text-xs leading-5 text-foreground"
-                >
-                  {rawMarkdown}
-                </pre>
-              ) : (
-                <MarkdownBody className="text-sm">{renderedMarkdown}</MarkdownBody>
-              )
-            ) : (
-              <div className="space-y-2.5">
-                {selectedAgent ? (
-                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                    <AgentAvatar agent={selectedAgent} name={selectedAgent.name} size={20} />
-                    <span className="font-medium text-foreground">{selectedAgent.name}</span>
-                    <span>· Example message delivered to chat</span>
-                  </div>
-                ) : null}
-                <div className="rounded-md border border-border/70 bg-muted/25 p-3">
-                  <MarkdownBody className="text-sm">
-                    {resolvedDetail?.sampleOutput ?? ""}
-                  </MarkdownBody>
-                </div>
-              </div>
-            )}
-          </div>
-          <p className="text-xs text-muted-foreground">
-            Starting template — installing creates an independent copy in your routines that you can freely edit.
-          </p>
+          ) : (
+            <div
+              className="h-56 min-h-32 resize-y overflow-y-auto rounded-md border border-border bg-card px-3 py-2 focus-within:border-ring"
+              onClick={(event) => {
+                if (event.target === event.currentTarget) editorRef.current?.focus();
+              }}
+            >
+              <MarkdownEditor
+                ref={editorRef}
+                bordered={false}
+                ariaLabel="Instructions"
+                value={editorValue}
+                onChange={(next) => setEditedInstructions(next)}
+                placeholder="What should the agent do each time?"
+                contentClassName="text-sm leading-6"
+              />
+            </div>
+          )}
         </section>
       </div>
 
       {/* Shared aligned footer per DESIGN.md */}
       {!justInstalled ? (
-        <footer className="flex items-center justify-between gap-3 border-t border-border bg-background px-5 py-3.5">
+        <footer className="flex items-center justify-between gap-3 border-t border-border bg-background px-6 py-3.5">
           {onCancel ? (
             <Button type="button" variant="ghost" size="sm" disabled={installing} onClick={onCancel}>
               Cancel
             </Button>
           ) : (
-            <span className="text-xs text-muted-foreground">Editable after install</span>
+            <span />
           )}
           <Button
             type="button"

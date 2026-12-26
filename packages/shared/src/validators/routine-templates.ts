@@ -78,6 +78,32 @@ const routineTemplateSetupValuesSchema = z.record(
   z.string().max(4000),
 );
 
+export const createRoutineTemplateSchema = z
+  .object({
+    name: z.string().trim().min(1).max(200),
+    slug: z
+      .string()
+      .trim()
+      .min(1)
+      .max(100)
+      .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, "Slug must be lowercase letters, numbers, and hyphens")
+      .optional(),
+    tagline: z.string().trim().min(1).max(500),
+    instructions: z.string().trim().min(1).max(50_000),
+    category: routineTemplateCategorySchema.optional().default("chief-of-staff"),
+    icon: routineTemplateIconSchema.optional().default("repeat"),
+    tags: z.array(z.string().trim().min(1).max(60)).max(20).optional().default([]),
+    recommendedRole: z.string().trim().min(1).max(100).nullable().optional(),
+    defaultSchedule: routineTemplateScheduleSchema,
+    requiredConnections: z.array(z.string().trim().min(1).max(120)).max(20).optional().default([]),
+    optionalConnections: z.array(z.string().trim().min(1).max(120)).max(20).optional().default([]),
+    recommendedSkills: z.array(z.string().trim().min(1).max(200)).max(20).optional().default([]),
+    setupFields: z.array(routineTemplateSetupFieldSchema).max(20).optional().default([]),
+  })
+  .strict();
+
+export type CreateRoutineTemplateInput = z.infer<typeof createRoutineTemplateSchema>;
+
 export const installRoutineTemplateSchema = z
   .object({
     title: z.string().trim().min(1).max(200).optional(),

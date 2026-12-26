@@ -108,6 +108,22 @@ export interface RoutineTemplateDefaultPolicies {
   activityGatePolicy: string;
 }
 
+export interface RoutineTemplateCreator {
+  kind: "paperclip" | "agent" | "user";
+  id: string;
+  name: string;
+  avatarUrl?: string | null;
+  icon?: string | null;
+}
+
+export interface RoutineTemplateInstaller {
+  kind: "user" | "agent";
+  id: string;
+  name: string;
+  avatarUrl?: string | null;
+  icon?: string | null;
+}
+
 export interface RoutineTemplateSummary {
   key: string;
   slug: string;
@@ -126,6 +142,8 @@ export interface RoutineTemplateSummary {
   setupFieldsCount: number;
   alreadyInstalled: boolean;
   installedRoutines: RoutineTemplateInstalledCopy[];
+  installedBy?: RoutineTemplateInstaller[];
+  creator?: RoutineTemplateCreator;
   connections: RoutineTemplateConnectionStatus[];
   suggestedAgent: RoutineTemplateSuggestedAgent | null;
   hasSampleOutput: boolean;

@@ -1,6 +1,7 @@
 import type {
   RoutineTemplateCategory,
   RoutineTemplateConnectionStatus,
+  RoutineTemplateCreator,
   RoutineTemplateDetail,
   RoutineTemplateSchedule,
   RoutineTemplateSetupField,
@@ -19,6 +20,21 @@ export interface RoutineTemplateAgentOption {
 export interface RoutineTemplateProjectOption {
   id: string;
   name: string;
+  color?: string | null;
+}
+
+export const DEFAULT_PAPERCLIP_CREATOR: RoutineTemplateCreator = {
+  kind: "paperclip",
+  id: "paperclip",
+  name: "Paperclip",
+  avatarUrl: null,
+  icon: null,
+};
+
+export function resolveTemplateCreator(
+  template: Pick<RoutineTemplateSummary, "creator">,
+): RoutineTemplateCreator {
+  return template.creator ?? DEFAULT_PAPERCLIP_CREATOR;
 }
 
 export interface RoutineTemplateSchedulePreset {
