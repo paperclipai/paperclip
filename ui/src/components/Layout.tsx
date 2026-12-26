@@ -709,7 +709,13 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
             <BreadcrumbBar
               showPropertiesToggle={isAgentChatRoute}
               titleAddon={useDecChatTopNav ? <AgentConversationsSidebar topNavSwitcher /> : undefined}
-              toolbarAction={chatListCollapsed ? <AgentConversationsSidebar compact /> : undefined}
+              toolbarAction={
+                useDecChatTopNav ? (
+                  <AgentConversationsSidebar topNavActions />
+                ) : chatListCollapsed ? (
+                  <AgentConversationsSidebar compact />
+                ) : undefined
+              }
             />
             {mobileContextualNav}
           </div>
