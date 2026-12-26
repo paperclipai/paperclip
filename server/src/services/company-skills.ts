@@ -1436,6 +1436,46 @@ function bundledFolderLabel(category: string) {
     .join(" ");
 }
 
+function inventoryEntriesEqual(
+  left: CompanySkillFileInventoryEntry[],
+  right: CompanySkillFileInventoryEntry[],
+) {
+  if (left.length !== right.length) return false;
+  const normalize = (entries: CompanySkillFileInventoryEntry[]) =>
+    entries
+      .map((entry) => ({
+        path: normalizePortablePath(entry.path),
+        kind: entry.kind,
+      }))
+      .sort((leftEntry, rightEntry) => leftEntry.path.localeCompare(rightEntry.path));
+  const normalizedLeft = normalize(left);
+  const normalizedRight = normalize(right);
+  return normalizedLeft.every((entry, index) => {
+    const other = normalizedRight[index];
+    return other?.path === entry.path && other.kind === entry.kind;
+  });
+}
+
+function stableJsonComparable(value: unknown): unknown {
+  if (value === undefined) return undefined;
+  if (Array.isArray(value)) {
+    return value.map((entry) => stableJsonComparable(entry) ?? null);
+  }
+  if (isPlainRecord(value)) {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value).sort()) {
+      const normalized = stableJsonComparable(value[key]);
+      if (normalized !== undefined) out[key] = normalized ?? null;
+    }
+    return out;
+  }
+  return value;
+}
+
+function stableJsonEqual(left: unknown, right: unknown) {
+  return JSON.stringify(stableJsonComparable(left)) === JSON.stringify(stableJsonComparable(right));
+}
+
 function stripDerivedPaperclipBundledMetadata(key: string, metadata: unknown): unknown {
   if (metadata === null || metadata === undefined) return {};
   const comparable = stableJsonComparable(metadata);
@@ -6482,11 +6522,20 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       const bundledUnchanged = bundledHead !== null && !bundledProtected && (bundledRow?.contentPublished ?? false)
         && importedSkillPersistValuesMatchExisting(existing!, { ...values, folderId: existing!.folderId })
         && existing?.metadata?.snapshotHash === asString(incomingMeta.snapshotHash);
-      if (incomingKind === "paperclip_bundled" && existing?.currentVersionId
-        && existing.metadata?.skillSourceState !== "removed"
-        && (bundledProtected || bundledUnchanged)) {
-        out.push(existing);
-        continue;
+      if (incomingKind === "paperclip_bundled" && existing?.currentVersionId) {
+        let current = existing;
+        if (existing.metadata?.skillSourceState === "removed") {
+          const cleared = { ...(existing.metadata as Record<string, unknown>) };
+          delete cleared.skillSourceState;
+          await database.update(companySkills).set({
+            metadata: sql`${companySkills.metadata} - 'skillSourceState'`, updatedAt: new Date(),
+          }).where(eq(companySkills.id, existing.id));
+          current = { ...existing, metadata: cleared };
+        }
+        if (bundledProtected || bundledUnchanged) {
+          out.push(current);
+          continue;
+        }
       }
       if (bundledCategory && !bundledFolder) {
         bundledFolder = await folderSvc.ensureBundledCategory(companyId, bundledFolderLabel(bundledCategory));
