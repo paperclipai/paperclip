@@ -45,8 +45,9 @@ export function useTurnHandover(input: {
   placements: ReadonlyMap<string, LivePlacement>;
   liveRunIds: ReadonlySet<string>;
   queue: IssueQueuedCommentQueue | null | undefined;
+  discardedIds: ReadonlySet<string>;
 }): ReadonlyMap<string, LivePlacement> {
-  const { issueId, placements, liveRunIds, queue } = input;
+  const { issueId, placements, liveRunIds, queue, discardedIds } = input;
   const [waiting, setWaiting] = useState<ReadonlyMap<string, LivePlacement>>(() => new Map());
   const previous = useRef<{ issueId: string; placements: ReadonlyMap<string, LivePlacement> }>({ issueId, placements });
   useLayoutEffect(() => {
@@ -66,7 +67,9 @@ export function useTurnHandover(input: {
     const timer = setTimeout(() => setWaiting(new Map()), TURN_ENDED_GRACE_MS);
     return () => clearTimeout(timer);
   }, [waiting]);
-  return useMemo(() => waiting.size ? new Map([...waiting, ...placements]) : placements, [placements, waiting]);
+  return useMemo(() => waiting.size
+    ? new Map([...[...waiting].filter(([id]) => !discardedIds.has(id)), ...placements])
+    : placements, [discardedIds, placements, waiting]);
 }
 
 export function useLiveSteeringDelivery(input: {

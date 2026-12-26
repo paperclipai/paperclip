@@ -72,12 +72,12 @@ describe("useLiveSteering", () => {
     const placement = (id: string): LivePlacement => ({ targetRunId: "run", anchorAt: at.toISOString(), sequence: 0, comment: entry(id, 0).comment });
     const none = new Set<string>();
     const live = new Set(["run"]);
-    function Handover(props: { placements: ReadonlyMap<string, LivePlacement>; liveRunIds: ReadonlySet<string>; queue: IssueQueuedCommentQueue | null }) {
+    function Handover(props: { placements: ReadonlyMap<string, LivePlacement>; liveRunIds: ReadonlySet<string>; queue: IssueQueuedCommentQueue | null; discardedIds: ReadonlySet<string> }) {
       shown = useTurnHandover({ issueId: "i", ...props });
       return null;
     }
-    const show = (ids: string[], liveRunIds: ReadonlySet<string>, queue: IssueQueuedCommentQueue | null) =>
-      act(async () => root.render(<Handover placements={new Map(ids.map((id) => [id, placement(id)]))} liveRunIds={liveRunIds} queue={queue} />));
+    const show = (ids: string[], liveRunIds: ReadonlySet<string>, queue: IssueQueuedCommentQueue | null, discardedIds = none) =>
+      act(async () => root.render(<Handover placements={new Map(ids.map((id) => [id, placement(id)]))} liveRunIds={liveRunIds} queue={queue} discardedIds={discardedIds} />));
     await show(["a", "b"], live, queueOf(["a", "b"]));
     await show(["a"], live, queueOf(["a", "b"]));
     expect([...shown.keys()]).toEqual(["a"]);
@@ -85,6 +85,9 @@ describe("useLiveSteering", () => {
     expect([...shown.keys()]).toEqual(["a"]);
     await show([], none, null);
     expect([...shown.keys()]).toEqual(["a"]);
+    await show([], none, null, new Set(["a"]));
+    expect(shown.size).toBe(0);
+    await show([], none, null);
     await act(async () => { await vi.advanceTimersByTimeAsync(TURN_ENDED_GRACE_MS); });
     expect(shown.size).toBe(0);
   });

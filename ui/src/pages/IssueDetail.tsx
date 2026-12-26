@@ -2043,7 +2043,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       graceExpired: liveSteering.graceExpired,
     }), [authoritativeQueuedCommentQueue, comments, editingQueuedCommentId, liveRunIds, liveRunUsuallySteers,
     liveRuntimeRunId, liveSteering.endedKeys, liveSteering.failedKeys, liveSteering.graceExpired, locallyQueuedCommentRunIds, queuedCommentQueueEnabled]);
-  const livePlacements = useTurnHandover({ issueId, placements: joiningPlacements, liveRunIds, queue: authoritativeQueuedCommentQueue });
+  const withdrawnCommentIds = useMemo(() => new Set(resolvedActivity.flatMap((event) =>
+    (event.action === "issue.queued_comment_discarded" || event.action === "issue.comment_cancelled") &&
+      typeof event.details?.commentId === "string" ? [event.details.commentId] : [])), [resolvedActivity]);
+  const livePlacements = useTurnHandover({
+    issueId, placements: joiningPlacements, liveRunIds, queue: authoritativeQueuedCommentQueue, discardedIds: withdrawnCommentIds,
+  });
   const commentsWithRunMeta = useMemo<IssueDetailComment[]>(() => {
     const activeRunStartedAt =
       interruptibleIssueRun?.startedAt ??
