@@ -1,4 +1,5 @@
 import type {
+  AgentAppearance,
   RoutineTemplateCategory,
   RoutineTemplateConnectionStatus,
   RoutineTemplateCreator,
@@ -15,6 +16,7 @@ export interface RoutineTemplateAgentOption {
   title?: string | null;
   icon?: string | null;
   avatarUrl?: string | null;
+  appearance?: AgentAppearance | null;
 }
 
 export interface RoutineTemplateProjectOption {
@@ -198,7 +200,7 @@ export function renderTemplateInstructions(
     (setupFields ?? []).map((field) => [field.key, field] as const),
   );
 
-  return markdown.replace(/\{\{([a-zA-Z0-9_]+)\}\}/g, (_match, rawKey: string) => {
+  return markdown.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (_match, rawKey: string) => {
     const direct = setupValues[rawKey]?.trim();
     if (direct) return direct;
 

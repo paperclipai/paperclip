@@ -60,7 +60,15 @@ export const routineTemplateSetupFieldOptionSchema = z
 
 export const routineTemplateSetupFieldSchema = z
   .object({
-    key: z.string().trim().min(1).max(120),
+    key: z
+      .string()
+      .trim()
+      .min(1)
+      .max(120)
+      .regex(
+        /^[A-Za-z0-9_.-]+$/,
+        "Setup field key may only contain letters, numbers, underscores, dots, and hyphens",
+      ),
     label: z.string().trim().min(1).max(200),
     type: z.enum(["text", "select"]).optional(),
     placeholder: z.string().max(400).optional(),

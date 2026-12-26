@@ -1,5 +1,6 @@
 import {
   index,
+  integer,
   jsonb,
   pgTable,
   text,
@@ -30,6 +31,8 @@ export const companyRoutineTemplates = pgTable(
     recommendedRole: text("recommended_role"),
     defaultSchedule: jsonb("default_schedule").$type<RoutineTemplateSchedule>().notNull(),
     defaultCadenceLabel: text("default_cadence_label").notNull(),
+    estimatedReadMinutes: integer("estimated_read_minutes").notNull().default(1),
+    setupFieldsCount: integer("setup_fields_count").notNull().default(0),
     instructions: text("instructions").notNull(),
     requiredConnections: text("required_connections").array().notNull().default([]),
     optionalConnections: text("optional_connections").array().notNull().default([]),

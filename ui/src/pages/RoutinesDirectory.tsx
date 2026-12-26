@@ -118,6 +118,7 @@ export function RoutinesDirectory() {
           title: agent.title,
           icon: agent.icon,
           avatarUrl: agent.avatarUrl,
+          appearance: agent.appearance,
         })),
     [agentsQuery.data],
   );

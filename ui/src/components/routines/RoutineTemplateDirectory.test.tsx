@@ -682,4 +682,59 @@ describe("RoutineTemplateDirectory", () => {
     );
     expect(inputB?.value).toBe("company-b-login");
   });
+
+  it("disables setup fields while instructions are customized, allows resetting, and rejects empty instructions", async () => {
+    const onInstall = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <RoutineTemplateDirectory
+          templates={TEMPLATES}
+          agents={AGENTS}
+          projects={PROJECTS}
+          initialSelectedSlug="hourly-pr-followup"
+          onInstall={onInstall}
+        />,
+      );
+    });
+
+    const dialog = document.body.querySelector('[role="dialog"]')!;
+    const setupInput = dialog.querySelector<HTMLInputElement>('input[id$="field-github_author"]')!;
+    const editor = dialog.querySelector<HTMLTextAreaElement>('[data-testid="template-instructions-editor"]')!;
+    expect(setupInput.disabled).toBe(false);
+
+    // Edit instructions directly -> setup fields disable to prevent stale/ignored values
+    const textAreaSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+    await act(async () => {
+      textAreaSetter?.call(editor, "Custom PR instructions.");
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(setupInput.disabled).toBe(true);
+    expect(dialog.textContent).toContain("Reset instructions");
+
+    // Clear instructions -> shows inline error and blocks install
+    await act(async () => {
+      textAreaSetter?.call(editor, "   ");
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(dialog.textContent).toContain("Instructions cannot be empty.");
+
+    const installBtn = Array.from(dialog.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Install routine"),
+    )!;
+    await act(async () => {
+      installBtn.click();
+    });
+    expect(onInstall).not.toHaveBeenCalled();
+
+    // Clicking Reset instructions restores rendered template and re-enables setup fields
+    const resetBtn = Array.from(dialog.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Reset instructions"),
+    )!;
+    await act(async () => {
+      resetBtn.click();
+    });
+    expect(setupInput.disabled).toBe(false);
+    expect(editor.value).toContain("Track PRs by `cryppadotta`");
+  });
 });

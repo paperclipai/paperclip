@@ -1,5 +1,5 @@
 {
-  "id": "1eb75963-0e48-4641-a9b7-0882e86ced95",
+  "id": "f16779cc-3af0-4a22-b4b5-d7bca5499d72",
   "prevId": "815d02e8-c94f-44bc-b41a-ff1bf1da4000",
   "version": "7",
   "dialect": "postgresql",
@@ -19542,6 +19542,20 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "estimated_read_minutes": {
+          "name": "estimated_read_minutes",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
+        "setup_fields_count": {
+          "name": "setup_fields_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
         },
         "instructions": {
           "name": "instructions",

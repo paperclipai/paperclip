@@ -1,12 +1,10 @@
-import { createHash } from "node:crypto";
-import { and, asc, desc, eq, inArray, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
   authUsers,
   companyRoutineTemplates,
   connectionGrants,
-  routines,
   toolApplications,
   toolConnections,
   userCompanyPreferences,
@@ -18,7 +16,6 @@ import {
   renderRoutineTemplateInstructions,
   routineTemplateScheduleToCron,
   validateRoutineTemplateSchedule,
-  type RoutineCatalogTemplateEntry,
 } from "../vendor/routines-catalog/index.js";
 import {
   ROUTINE_ORIGIN_KIND_CATALOG_TEMPLATE,
@@ -27,15 +24,12 @@ import {
   createRoutineTemplateSchema,
   createRoutineTriggerSchema,
   installRoutineTemplateSchema,
-  type AgentAppearance,
   type CreateRoutineTemplateInput,
   type InstallRoutineTemplateInput,
   type InstallRoutineTemplateResult,
-  type RoutineTemplateCategory,
   type RoutineTemplateConnectionStatus,
   type RoutineTemplateCreator,
   type RoutineTemplateDetail,
-  type RoutineTemplateIcon,
   type RoutineTemplateInstalledCopy,
   type RoutineTemplateInstaller,
   type RoutineTemplateSetupField,
@@ -43,11 +37,27 @@ import {
   type RoutineTemplateSummary,
 } from "@paperclipai/shared";
 import { trackRoutineCreated } from "@paperclipai/shared/telemetry";
-import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { inTextArray, inUuidArray } from "../database-id-filter.js";
+import { forbidden, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import {
+  PAPERCLIP_CREATOR,
+  buildInstallersByOriginId,
+  bundledEntryToSummarySource,
+  companyTemplateRowToResolvedSource,
+  companyTemplateSummaryRowToSource,
+  findCompanyRoutineTemplateByRef,
+  insertCompanyRoutineTemplate,
+  listCompanyRoutineTemplateSummaries,
+  type CompanyTemplateAgentRecord,
+  type CompanyTemplateUserRecord,
+  type RawRoutineInstallRow,
+  type ResolvedTemplateSource,
+  type RoutineTemplateSummarySource,
+} from "./routine-template-custom.js";
 import { routineService, type RoutineVisibilityActor } from "./routines.js";
 import { workspacePreferenceService } from "./workspace-preferences.js";
 
@@ -57,29 +67,6 @@ export interface ListRoutineTemplatesFilters {
   connection?: string;
   role?: string;
   creator?: string;
-}
-
-const PAPERCLIP_CREATOR: RoutineTemplateCreator = {
-  kind: "paperclip",
-  id: "paperclip",
-  name: "Paperclip",
-  avatarUrl: null,
-  icon: null,
-};
-
-function slugifyTemplateName(name: string): string {
-  const slug = name
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 80);
-  return slug || "routine-template";
-}
-
-function estimateReadMinutes(markdown: string): number {
-  const words = markdown.trim().split(/\s+/).filter(Boolean).length;
-  return Math.max(1, Math.round(words / 220));
 }
 
 export interface RoutineTemplateReadOptions {
@@ -100,16 +87,6 @@ export interface RoutineTemplateActor {
   runId?: string | null;
 }
 
-interface ActiveAgentRow {
-  id: string;
-  name: string;
-  role: string;
-  title: string | null;
-  icon: string | null;
-  appearance: AgentAppearance | null;
-  status: string;
-}
-
 interface ConnectedServiceInfo {
   connectionId: string;
   accountLabel: string | null;
@@ -120,21 +97,11 @@ interface ConnectedServiceInfo {
 interface CompanyTemplateContext {
   installedByOriginId: Map<string, RoutineTemplateInstalledCopy[]>;
   installersByOriginId: Map<string, RoutineTemplateInstaller[]>;
-  activeAgents: ActiveAgentRow[];
-  agentById: Map<string, ActiveAgentRow>;
-  userById: Map<string, { id: string; name: string; image: string | null }>;
+  activeAgents: CompanyTemplateAgentRecord[];
+  agentById: Map<string, CompanyTemplateAgentRecord>;
+  userById: Map<string, CompanyTemplateUserRecord>;
   primaryAgentId: string | null;
   connectionsByService: Map<string, ConnectedServiceInfo>;
-}
-
-type CompanyTemplateRow = typeof companyRoutineTemplates.$inferSelect;
-
-interface ResolvedTemplateSource {
-  entry: RoutineCatalogTemplateEntry;
-  instructions: string;
-  rawMarkdown: string;
-  sampleOutput: string | null;
-  creator: RoutineTemplateCreator;
 }
 
 function isValidTimeZone(value: string): boolean {
@@ -219,17 +186,21 @@ function resolveAutoFillValue(
 
 function computeSuggestedAgent(
   recommendedRole: string | null,
-  activeAgents: readonly ActiveAgentRow[],
+  activeAgents: readonly CompanyTemplateAgentRecord[],
   primaryAgentId: string | null,
 ): RoutineTemplateSuggestedAgent | null {
   if (activeAgents.length === 0) return null;
 
-  const toSuggested = (agent: ActiveAgentRow, reason: string): RoutineTemplateSuggestedAgent => ({
+  const toSuggested = (
+    agent: CompanyTemplateAgentRecord,
+    reason: string,
+  ): RoutineTemplateSuggestedAgent => ({
     id: agent.id,
     name: agent.name,
     title: agent.title,
     icon: agent.icon,
     avatarUrl: agent.appearance ? agentAvatarUrl(agent.appearance) : null,
+    appearance: agent.appearance ?? null,
     reason,
   });
 
@@ -257,7 +228,7 @@ function computeSuggestedAgent(
 }
 
 function computeConnectionStatuses(
-  template: Pick<RoutineCatalogTemplateEntry, "requiredConnections" | "optionalConnections">,
+  template: Pick<RoutineTemplateSummarySource, "requiredConnections" | "optionalConnections">,
   connectionsByService: ReadonlyMap<string, ConnectedServiceInfo>,
 ): RoutineTemplateConnectionStatus[] {
   const result: RoutineTemplateConnectionStatus[] = [];
@@ -295,7 +266,7 @@ function computeConnectionStatuses(
 }
 
 function enrichSetupFields(
-  setupFields: readonly RoutineCatalogTemplateEntry["setupFields"][number][],
+  setupFields: readonly RoutineTemplateSetupField[],
   connectionsByService: ReadonlyMap<string, ConnectedServiceInfo>,
 ): RoutineTemplateSetupField[] {
   return setupFields.map((field) => {
@@ -307,84 +278,8 @@ function enrichSetupFields(
   });
 }
 
-function resolveCreatorFromRow(
-  row: Pick<CompanyTemplateRow, "createdByAgentId" | "createdByUserId">,
-  context: Pick<CompanyTemplateContext, "agentById" | "userById">,
-): RoutineTemplateCreator {
-  if (row.createdByAgentId) {
-    const agent = context.agentById.get(row.createdByAgentId);
-    if (agent) {
-      return {
-        kind: "agent",
-        id: agent.id,
-        name: agent.name,
-        avatarUrl: agent.appearance ? agentAvatarUrl(agent.appearance) : null,
-        icon: agent.icon,
-      };
-    }
-  }
-  if (row.createdByUserId) {
-    const user = context.userById.get(row.createdByUserId);
-    if (user) {
-      return {
-        kind: "user",
-        id: user.id,
-        name: user.name,
-        avatarUrl: user.image ?? null,
-        icon: null,
-      };
-    }
-    return {
-      kind: "user",
-      id: row.createdByUserId,
-      name:
-        row.createdByUserId === "local-board" || row.createdByUserId === "board"
-          ? "Board"
-          : row.createdByUserId,
-      avatarUrl: null,
-      icon: null,
-    };
-  }
-  return PAPERCLIP_CREATOR;
-}
-
-function companyTemplateRowToSource(
-  row: CompanyTemplateRow,
-  context: Pick<CompanyTemplateContext, "agentById" | "userById">,
-): ResolvedTemplateSource {
-  const entry: RoutineCatalogTemplateEntry = {
-    key: row.key,
-    slug: row.slug,
-    name: row.name,
-    tagline: row.tagline,
-    category: row.category as RoutineTemplateCategory,
-    icon: row.icon as RoutineTemplateIcon,
-    tags: row.tags ?? [],
-    recommendedRole: row.recommendedRole ?? null,
-    defaultSchedule: row.defaultSchedule,
-    defaultCadenceLabel: row.defaultCadenceLabel,
-    estimatedReadMinutes: estimateReadMinutes(row.instructions),
-    requiredConnections: row.requiredConnections ?? [],
-    optionalConnections: row.optionalConnections ?? [],
-    recommendedSkills: row.recommendedSkills ?? [],
-    setupFields: row.setupFields ?? [],
-    defaultPolicies: row.defaultPolicies as RoutineCatalogTemplateEntry["defaultPolicies"],
-    hasSampleOutput: false,
-    contentHash: row.contentHash,
-    relativeDir: `company/${row.slug}`,
-    files: [],
-  };
-  return {
-    entry,
-    instructions: row.instructions,
-    rawMarkdown: row.instructions,
-    sampleOutput: null,
-    creator: resolveCreatorFromRow(row, context),
-  };
-}
-
 function buildTemplateSummary(
-  entry: RoutineCatalogTemplateEntry,
+  entry: RoutineTemplateSummarySource,
   context: CompanyTemplateContext,
   creator: RoutineTemplateCreator = PAPERCLIP_CREATOR,
 ): RoutineTemplateSummary {
@@ -419,7 +314,7 @@ function buildTemplateSummary(
     requiredConnections: entry.requiredConnections,
     optionalConnections: entry.optionalConnections,
     recommendedSkills: entry.recommendedSkills,
-    setupFieldsCount: entry.setupFields.length,
+    setupFieldsCount: entry.setupFieldsCount,
     alreadyInstalled: installedRoutines.length > 0,
     installedRoutines,
     installedBy,
@@ -432,7 +327,7 @@ function buildTemplateSummary(
 }
 
 function matchesTemplateFilters(
-  entry: RoutineCatalogTemplateEntry,
+  entry: RoutineTemplateSummarySource,
   creator: RoutineTemplateCreator,
   filters: ListRoutineTemplatesFilters | undefined,
 ): boolean {
@@ -607,7 +502,7 @@ export function routineTemplatesService(
         .where(eq(companyRoutineTemplates.companyId, companyId)),
     ]);
 
-    const agentById = new Map<string, ActiveAgentRow>(
+    const agentById = new Map<string, CompanyTemplateAgentRecord>(
       activeAgents.map((agent) => [agent.id, agent]),
     );
 
@@ -623,12 +518,7 @@ export function routineTemplatesService(
     }
 
     const installedByOriginId = new Map<string, RoutineTemplateInstalledCopy[]>();
-    const rawInstallRows: Array<{
-      originId: string;
-      createdByUserId: string | null;
-      createdByAgentId: string | null;
-      responsibleUserId: string | null;
-    }> = [];
+    const rawInstallRows: RawRoutineInstallRow[] = [];
     for (const row of visibleRoutines) {
       if (row.originKind !== ROUTINE_ORIGIN_KIND_CATALOG_TEMPLATE || row.status === "archived") continue;
       if (!row.originId) continue;
@@ -658,7 +548,7 @@ export function routineTemplatesService(
         ? db
             .select({ id: authUsers.id, name: authUsers.name, image: authUsers.image })
             .from(authUsers)
-            .where(inArray(authUsers.id, Array.from(neededUserIds)))
+            .where(inTextArray(authUsers.id, Array.from(neededUserIds)))
         : Promise.resolve([]),
       missingAgentIds.size > 0
         ? db
@@ -672,7 +562,7 @@ export function routineTemplatesService(
               status: agents.status,
             })
             .from(agents)
-            .where(and(eq(agents.companyId, companyId), inArray(agents.id, Array.from(missingAgentIds))))
+            .where(and(eq(agents.companyId, companyId), inUuidArray(agents.id, Array.from(missingAgentIds))))
         : Promise.resolve([]),
     ]);
 
@@ -680,55 +570,7 @@ export function routineTemplatesService(
       agentById.set(agent.id, agent);
     }
     const userById = new Map(userRows.map((u) => [u.id, u]));
-
-    const installersByOriginId = new Map<string, RoutineTemplateInstaller[]>();
-    for (const row of rawInstallRows) {
-      let installer: RoutineTemplateInstaller | null = null;
-      const userCandidate =
-        row.createdByUserId && row.createdByUserId !== "board" && row.createdByUserId !== "local-board"
-          ? row.createdByUserId
-          : row.responsibleUserId && row.responsibleUserId !== "board" && row.responsibleUserId !== "local-board"
-            ? row.responsibleUserId
-            : null;
-      if (userCandidate) {
-        const user = userById.get(userCandidate);
-        installer = {
-          kind: "user",
-          id: userCandidate,
-          name: user?.name ?? userCandidate,
-          avatarUrl: user?.image ?? null,
-          icon: null,
-        };
-      } else if (row.createdByAgentId) {
-        const agent = agentById.get(row.createdByAgentId);
-        if (agent) {
-          installer = {
-            kind: "agent",
-            id: agent.id,
-            name: agent.name,
-            avatarUrl: agent.appearance ? agentAvatarUrl(agent.appearance) : null,
-            icon: agent.icon,
-          };
-        }
-      } else if (row.createdByUserId) {
-        installer = {
-          kind: "user",
-          id: row.createdByUserId,
-          name:
-            row.createdByUserId === "local-board" || row.createdByUserId === "board"
-              ? "Board"
-              : row.createdByUserId,
-          avatarUrl: null,
-          icon: null,
-        };
-      }
-      if (!installer) continue;
-      const list = installersByOriginId.get(row.originId) ?? [];
-      if (!list.some((existing) => existing.kind === installer.kind && existing.id === installer.id)) {
-        list.push(installer);
-        installersByOriginId.set(row.originId, list);
-      }
-    }
+    const installersByOriginId = buildInstallersByOriginId(rawInstallRows, agentById, userById);
 
     const connectionsByService = new Map<string, ConnectedServiceInfo & { isPersonalGrant?: boolean }>();
     for (const row of connectionRows) {
@@ -788,28 +630,18 @@ export function routineTemplatesService(
     const bundled = readBundledRoutineTemplateContent(ref);
     if (bundled) {
       return {
-        entry: bundled.entry,
+        entry: bundledEntryToSummarySource(bundled.entry),
         instructions: bundled.instructions,
         rawMarkdown: bundled.rawMarkdown,
         sampleOutput: bundled.sampleOutput,
+        setupFields: bundled.entry.setupFields,
+        defaultPolicies: bundled.entry.defaultPolicies,
         creator: PAPERCLIP_CREATOR,
       };
     }
-    const [custom] = await db
-      .select()
-      .from(companyRoutineTemplates)
-      .where(
-        and(
-          eq(companyRoutineTemplates.companyId, companyId),
-          or(
-            eq(companyRoutineTemplates.slug, ref),
-            eq(companyRoutineTemplates.key, ref),
-          ),
-        ),
-      )
-      .limit(1);
+    const custom = await findCompanyRoutineTemplateByRef(db, companyId, ref);
     if (!custom) return null;
-    return companyTemplateRowToSource(custom, context);
+    return companyTemplateRowToResolvedSource(custom, context);
   }
 
   async function resolveTimeZone(requested: string | undefined, userId: string | null | undefined): Promise<string> {
@@ -840,19 +672,15 @@ export function routineTemplatesService(
       await assertEnabled();
       const [bundledEntries, customRows, context] = await Promise.all([
         Promise.resolve(listBundledRoutineTemplates()),
-        db
-          .select()
-          .from(companyRoutineTemplates)
-          .where(eq(companyRoutineTemplates.companyId, companyId))
-          .orderBy(desc(companyRoutineTemplates.createdAt), asc(companyRoutineTemplates.id)),
+        listCompanyRoutineTemplateSummaries(db, companyId),
         loadCompanyContext(companyId, options),
       ]);
-      const allItems: Array<{ entry: RoutineCatalogTemplateEntry; creator: RoutineTemplateCreator }> = [
-        ...customRows.map((row) => {
-          const source = companyTemplateRowToSource(row, context);
-          return { entry: source.entry, creator: source.creator };
-        }),
-        ...bundledEntries.map((entry) => ({ entry, creator: PAPERCLIP_CREATOR })),
+      const allItems: Array<{ entry: RoutineTemplateSummarySource; creator: RoutineTemplateCreator }> = [
+        ...customRows.map((row) => companyTemplateSummaryRowToSource(row, context)),
+        ...bundledEntries.map((entry) => ({
+          entry: bundledEntryToSummarySource(entry),
+          creator: PAPERCLIP_CREATOR,
+        })),
       ];
       return allItems
         .filter(({ entry, creator }) => matchesTemplateFilters(entry, creator, filters))
@@ -876,8 +704,8 @@ export function routineTemplatesService(
         instructions: source.instructions,
         rawMarkdown: source.rawMarkdown,
         sampleOutput: source.sampleOutput,
-        setupFields: enrichSetupFields(source.entry.setupFields, context.connectionsByService),
-        defaultPolicies: { ...source.entry.defaultPolicies },
+        setupFields: enrichSetupFields(source.setupFields, context.connectionsByService),
+        defaultPolicies: { ...source.defaultPolicies },
       };
     },
 
@@ -893,74 +721,13 @@ export function routineTemplatesService(
         throw unprocessable(scheduleErrors.join(" "), { code: "invalid_routine_template_schedule" });
       }
       const defaultCadenceLabel = formatRoutineTemplateCadence(input.defaultSchedule);
-
-      const baseSlug = input.slug ?? slugifyTemplateName(input.name);
-      const existingRows = await db
-        .select({ slug: companyRoutineTemplates.slug })
-        .from(companyRoutineTemplates)
-        .where(eq(companyRoutineTemplates.companyId, companyId));
-      const takenSlugs = new Set(existingRows.map((row) => row.slug));
-
-      let slug = baseSlug;
-      const isTaken = (candidate: string) =>
-        takenSlugs.has(candidate) || Boolean(readBundledRoutineTemplateContent(candidate));
-
-      if (isTaken(slug)) {
-        if (input.slug) {
-          throw conflict(`Routine template slug "${slug}" already exists`, {
-            code: "routine_template_slug_exists",
-          });
-        }
-        let suffix = 2;
-        while (isTaken(`${baseSlug}-${suffix}`)) {
-          suffix += 1;
-        }
-        slug = `${baseSlug}-${suffix}`;
-      }
-
-      const key = `company/${slug}`;
-      const defaultPolicies = {
-        priority: "medium",
-        concurrencyPolicy: "coalesce_if_active",
-        catchUpPolicy: "skip_missed",
-        activityGatePolicy: "always",
-      };
-      const contentHash = createHash("sha256")
-        .update(
-          JSON.stringify({
-            name: input.name,
-            tagline: input.tagline,
-            instructions: input.instructions,
-            defaultSchedule: input.defaultSchedule,
-          }),
-        )
-        .digest("hex");
-
-      const [inserted] = await db
-        .insert(companyRoutineTemplates)
-        .values({
-          companyId,
-          key,
-          slug,
-          name: input.name,
-          tagline: input.tagline,
-          category: input.category,
-          icon: input.icon,
-          tags: input.tags,
-          recommendedRole: input.recommendedRole ?? null,
-          defaultSchedule: input.defaultSchedule,
-          defaultCadenceLabel,
-          instructions: input.instructions,
-          requiredConnections: input.requiredConnections,
-          optionalConnections: input.optionalConnections,
-          recommendedSkills: input.recommendedSkills,
-          setupFields: input.setupFields,
-          defaultPolicies,
-          contentHash,
-          createdByAgentId: actor.agentId ?? null,
-          createdByUserId: actor.userId ?? null,
-        })
-        .returning();
+      const inserted = await insertCompanyRoutineTemplate(
+        db,
+        companyId,
+        input,
+        defaultCadenceLabel,
+        actor,
+      );
 
       const context = await loadCompanyContext(companyId, {
         viewerUserId: actor.userId ?? null,
@@ -970,15 +737,15 @@ export function routineTemplatesService(
             ? { subjectType: "user", subjectId: actor.userId }
             : null,
       });
-      const source = companyTemplateRowToSource(inserted!, context);
+      const source = companyTemplateRowToResolvedSource(inserted, context);
       const summary = buildTemplateSummary(source.entry, context, source.creator);
       return {
         ...summary,
         instructions: source.instructions,
         rawMarkdown: source.rawMarkdown,
         sampleOutput: source.sampleOutput,
-        setupFields: enrichSetupFields(source.entry.setupFields, context.connectionsByService),
-        defaultPolicies: { ...source.entry.defaultPolicies },
+        setupFields: enrichSetupFields(source.setupFields, context.connectionsByService),
+        defaultPolicies: { ...source.defaultPolicies },
       };
     },
 
@@ -1015,7 +782,7 @@ export function routineTemplatesService(
       const cronExpression = routineTemplateScheduleToCron(schedule);
       const cadenceLabel = formatRoutineTemplateCadence(schedule);
 
-      const enrichedFields = enrichSetupFields(template.setupFields, context.connectionsByService);
+      const enrichedFields = enrichSetupFields(content.setupFields, context.connectionsByService);
       const mergedSetupValues: Record<string, string> = {};
       for (const field of enrichedFields) {
         if (field.default !== undefined && field.default.trim().length > 0) {
@@ -1052,7 +819,7 @@ export function routineTemplatesService(
 
       const renderedInstructions = hasExplicitInstructions
         ? input.instructions!.trim()
-        : renderRoutineTemplateInstructions(content.instructions, mergedSetupValues, template.setupFields).rendered;
+        : renderRoutineTemplateInstructions(content.instructions, mergedSetupValues, content.setupFields).rendered;
 
       const suggestedAgent = computeSuggestedAgent(
         template.recommendedRole,
@@ -1087,10 +854,10 @@ export function routineTemplatesService(
             assigneeAgentId,
             projectId: input.projectId ?? null,
             status: startPaused ? "paused" : "active",
-            priority: template.defaultPolicies.priority,
-            concurrencyPolicy: template.defaultPolicies.concurrencyPolicy,
-            catchUpPolicy: template.defaultPolicies.catchUpPolicy,
-            activityGatePolicy: template.defaultPolicies.activityGatePolicy,
+            priority: content.defaultPolicies.priority,
+            concurrencyPolicy: content.defaultPolicies.concurrencyPolicy,
+            catchUpPolicy: content.defaultPolicies.catchUpPolicy,
+            activityGatePolicy: content.defaultPolicies.activityGatePolicy,
           }),
           routineActor,
           {

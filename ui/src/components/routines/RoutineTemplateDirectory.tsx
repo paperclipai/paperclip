@@ -60,7 +60,9 @@ function CreatorAvatar({ creator }: { creator: RoutineTemplateCreator }) {
     return (
       <AgentAvatar
         agent={{
+          id: creator.id,
           name: creator.name,
+          appearance: creator.appearance,
           avatarUrl: creator.avatarUrl,
         }}
         name={creator.name}
@@ -72,7 +74,7 @@ function CreatorAvatar({ creator }: { creator: RoutineTemplateCreator }) {
   return (
     <Avatar size="xs" aria-hidden="true" className="size-4 shrink-0">
       {creator.avatarUrl ? <AvatarImage src={creator.avatarUrl} alt="" /> : null}
-      <AvatarFallback className="text-[9px]">{deriveInitials(creator.name)}</AvatarFallback>
+      <AvatarFallback className="text-xs">{deriveInitials(creator.name)}</AvatarFallback>
     </Avatar>
   );
 }
@@ -92,7 +94,7 @@ function InstalledByAvatars({ installers }: { installers: readonly RoutineTempla
       aria-label={`Installed by ${names}`}
       data-testid="template-installed-by"
     >
-      <span className="text-[11px] text-muted-foreground">Installed by</span>
+      <span className="text-xs text-muted-foreground">Installed by</span>
       <div className="flex items-center -space-x-1.5">
         {visible.map((installer) =>
           installer.kind === "agent" ? (
@@ -102,7 +104,9 @@ function InstalledByAvatars({ installers }: { installers: readonly RoutineTempla
             >
               <AgentAvatar
                 agent={{
+                  id: installer.id,
                   name: installer.name,
+                  appearance: installer.appearance,
                   avatarUrl: installer.avatarUrl,
                 }}
                 name={installer.name}
@@ -118,14 +122,14 @@ function InstalledByAvatars({ installers }: { installers: readonly RoutineTempla
               {installer.avatarUrl ? (
                 <AvatarImage src={installer.avatarUrl} alt={installer.name} />
               ) : null}
-              <AvatarFallback className="text-[9px]">
+              <AvatarFallback className="text-xs">
                 {deriveInitials(installer.name)}
               </AvatarFallback>
             </Avatar>
           ),
         )}
         {overflow > 0 ? (
-          <span className="grid size-4.5 place-items-center rounded-full bg-muted text-[9px] font-medium text-muted-foreground ring-2 ring-background">
+          <span className="grid size-4.5 place-items-center rounded-full bg-muted text-xs font-medium text-muted-foreground ring-2 ring-background">
             +{overflow}
           </span>
         ) : null}

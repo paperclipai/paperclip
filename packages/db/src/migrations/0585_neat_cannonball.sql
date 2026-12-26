@@ -11,6 +11,8 @@ CREATE TABLE "company_routine_templates" (
 	"recommended_role" text,
 	"default_schedule" jsonb NOT NULL,
 	"default_cadence_label" text NOT NULL,
+	"estimated_read_minutes" integer DEFAULT 1 NOT NULL,
+	"setup_fields_count" integer DEFAULT 0 NOT NULL,
 	"instructions" text NOT NULL,
 	"required_connections" text[] DEFAULT '{}' NOT NULL,
 	"optional_connections" text[] DEFAULT '{}' NOT NULL,

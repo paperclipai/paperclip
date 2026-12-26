@@ -109,6 +109,7 @@ export function RoutineTemplateInspectorBody({
         title: template.suggestedAgent.title,
         icon: template.suggestedAgent.icon,
         avatarUrl: template.suggestedAgent.avatarUrl,
+        appearance: template.suggestedAgent.appearance,
       });
     }
     return list;
@@ -187,14 +188,27 @@ export function RoutineTemplateInspectorBody({
     [resolvedDetail, effectiveSetupValues, setupFields],
   );
 
+  const hasCustomInstructions = editedInstructions !== null;
+  const instructionsEmpty = hasCustomInstructions && editedInstructions.trim().length === 0;
   const editorValue = editedInstructions ?? renderedMarkdown;
 
   async function handleConfirmInstall(paused: boolean) {
     if (installing) return;
+    if (instructionsEmpty) {
+      setInstallError("Instructions cannot be empty.");
+      return;
+    }
     setInstalling(true);
     setInstallError(null);
     try {
-      const trimmedInstructions = editedInstructions?.trim();
+      const explicitInstructions =
+        editedInstructions !== null
+          ? renderTemplateInstructions(editedInstructions, effectiveSetupValues, setupFields).trim()
+          : undefined;
+      if (editedInstructions !== null && !explicitInstructions) {
+        setInstallError("Instructions cannot be empty.");
+        return;
+      }
       const payload: InstallRoutineTemplateInput = {
         title: template.name,
         assigneeAgentId: agentId || null,
@@ -202,7 +216,7 @@ export function RoutineTemplateInspectorBody({
         schedule: selectedCadence.schedule,
         timezone,
         setupValues: effectiveSetupValues,
-        ...(trimmedInstructions ? { instructions: trimmedInstructions } : {}),
+        ...(explicitInstructions ? { instructions: explicitInstructions } : {}),
         startPaused: paused,
       };
       const result = await onInstall(payload);
@@ -480,6 +494,7 @@ export function RoutineTemplateInspectorBody({
                   {field.type === "select" && field.options ? (
                     <Select
                       value={effectiveSetupValues[field.key] ?? ""}
+                      disabled={hasCustomInstructions}
                       onValueChange={(value) =>
                         setSetupValueOverrides((prev) => ({ ...prev, [field.key]: value }))
                       }
@@ -502,6 +517,7 @@ export function RoutineTemplateInspectorBody({
                     <Input
                       id={`inspector-field-${field.key}`}
                       value={effectiveSetupValues[field.key] ?? ""}
+                      disabled={hasCustomInstructions}
                       placeholder={field.placeholder}
                       onChange={(event) =>
                         setSetupValueOverrides((prev) => ({
@@ -517,6 +533,11 @@ export function RoutineTemplateInspectorBody({
                   ) : null}
                 </div>
               ))}
+              {hasCustomInstructions && setupFields.length > 0 ? (
+                <p className="text-xs text-muted-foreground sm:col-span-3">
+                  Instructions were edited directly. Reset instructions below to re-enable setup fields.
+                </p>
+              ) : null}
             </div>
 
             {/* Connections readiness */}
@@ -604,7 +625,24 @@ export function RoutineTemplateInspectorBody({
 
         {/* Instructions markdown editor */}
         <section className="space-y-2">
-          <Label className="text-xs text-muted-foreground">Instructions</Label>
+          <div className="flex items-center justify-between gap-2">
+            <Label className="text-xs text-muted-foreground">Instructions</Label>
+            {hasCustomInstructions ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={() => {
+                  setEditedInstructions(null);
+                  if (installError === "Instructions cannot be empty.") {
+                    setInstallError(null);
+                  }
+                }}
+              >
+                Reset instructions
+              </Button>
+            ) : null}
+          </div>
           {detailLoading && !resolvedDetail ? (
             <div className="flex items-center gap-2 rounded-md border border-border bg-card px-4 py-6 text-xs text-muted-foreground">
               <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
@@ -629,21 +667,33 @@ export function RoutineTemplateInspectorBody({
               ) : null}
             </div>
           ) : (
-            <div
-              className="h-56 min-h-32 resize-y overflow-y-auto rounded-md border border-border bg-card px-3 py-2 focus-within:border-ring"
-              onClick={(event) => {
-                if (event.target === event.currentTarget) editorRef.current?.focus();
-              }}
-            >
-              <MarkdownEditor
-                ref={editorRef}
-                bordered={false}
-                ariaLabel="Instructions"
-                value={editorValue}
-                onChange={(next) => setEditedInstructions(next)}
-                placeholder="What should the agent do each time?"
-                contentClassName="text-sm leading-6"
-              />
+            <div className="space-y-1.5">
+              <div
+                className="h-56 min-h-32 resize-y overflow-y-auto rounded-md border border-border bg-card px-3 py-2 focus-within:border-ring"
+                onClick={(event) => {
+                  if (event.target === event.currentTarget) editorRef.current?.focus();
+                }}
+              >
+                <MarkdownEditor
+                  ref={editorRef}
+                  bordered={false}
+                  ariaLabel="Instructions"
+                  value={editorValue}
+                  onChange={(next) => {
+                    setEditedInstructions(next === renderedMarkdown ? null : next);
+                    if (next.trim().length > 0 && installError === "Instructions cannot be empty.") {
+                      setInstallError(null);
+                    }
+                  }}
+                  placeholder="What should the agent do each time?"
+                  contentClassName="text-sm leading-6"
+                />
+              </div>
+              {instructionsEmpty ? (
+                <p role="alert" className="text-xs text-destructive">
+                  Instructions cannot be empty.
+                </p>
+              ) : null}
             </div>
           )}
         </section>

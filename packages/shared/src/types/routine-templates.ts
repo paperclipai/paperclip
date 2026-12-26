@@ -1,3 +1,5 @@
+import type { AgentAppearance } from "../agent-appearance.js";
+
 export const ROUTINE_ORIGIN_KIND_CATALOG_TEMPLATE = "catalog_template" as const;
 
 export const ROUTINE_TEMPLATE_CATEGORIES = [
@@ -98,6 +100,7 @@ export interface RoutineTemplateSuggestedAgent {
   title?: string | null;
   icon?: string | null;
   avatarUrl?: string | null;
+  appearance?: AgentAppearance | null;
   reason: string;
 }
 
@@ -113,6 +116,7 @@ export interface RoutineTemplateCreator {
   id: string;
   name: string;
   avatarUrl?: string | null;
+  appearance?: AgentAppearance | null;
   icon?: string | null;
 }
 
@@ -121,6 +125,7 @@ export interface RoutineTemplateInstaller {
   id: string;
   name: string;
   avatarUrl?: string | null;
+  appearance?: AgentAppearance | null;
   icon?: string | null;
 }
 
