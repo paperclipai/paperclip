@@ -906,6 +906,23 @@ describeEmbeddedPostgres("companySearchService", () => {
     expect(match.href).toContain(source === "comment" ? `#comment-${sourceId}` : "#document-plan");
   });
 
+  it("folds non-ASCII query tokens when counting SQL snippet coverage", async () => {
+    const companyId = await createCompany();
+    const task = await createIssue(companyId, { title: "Coverage probe" });
+    await db.insert(issueComments).values({ companyId, issueId: task, body: "Only the beta half is here." });
+    const doc = randomUUID();
+    await db.insert(documents).values({ id: doc, companyId, title: "Findings", latestBody: "Éclat beta details.", format: "markdown" });
+    await db.insert(issueDocuments).values({ companyId, issueId: task, documentId: doc, key: "plan" });
+
+    const result = await svc.search(companyId, companySearchQuerySchema.parse({ q: "Éclat beta" }));
+    const match = result.results.find((row) => row.id === task)!;
+    // The document covers both tokens; the comment covers only "beta". Before
+    // the fold, the document's "Éclat" token counted zero in SQL coverage, so
+    // the weaker comment won the tie.
+    expect(match.snippets[0]).toMatchObject({ field: "document" });
+    expect(match.href).toContain("#document-");
+  });
+
   it("reflects edits, deleted comments and document updates immediately", async () => {
     const companyId = await createCompany();
     const task = await createIssue(companyId, { title: "Old uniquequartz title" });
