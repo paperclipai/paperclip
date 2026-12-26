@@ -1,3 +1,5 @@
+import { UndoMessageProvider } from "@/components/task-chat/UndoMessage";
+import { isRunUndone, undoableMessageId } from "@/lib/undo-message";
 import { bindTaskViewport } from "@/hooks/task-viewport";
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { createUuid } from "@/lib/uuid";
@@ -2005,7 +2007,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       liveRunIds.size === 0
         ? resolvedLinkedRuns
         : resolvedLinkedRuns.filter((run) => !liveRunIds.has(run.runId));
-    return historicalRuns.map((run) => ({
+    return historicalRuns.filter((run) => !isRunUndone(run)).map((run) => ({
       ...run,
       adapterType: run.adapterType,
       hasStoredOutput: (run.logBytes ?? 0) > 0,
@@ -2560,7 +2562,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         .filter(entry => startingCommentIds.has(entry.comment.id) &&
           !commentsWithRunMeta.some(comment => comment.id === entry.comment.id))
         .map((entry): IssueDetailComment => entry.comment)].flatMap((comment) => {
-        if (discardedQueuedCommentIds.has(comment.id)) return [];
+        if (discardedQueuedCommentIds.has(comment.id) || comment.undoneAt) return [];
         if (!consumedQueuedCommentIds.has(comment.id) && !startingCommentIds.has(comment.id)) return [comment];
         return [
           {
@@ -2586,6 +2588,23 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       authoritativeQueuedCommentQueue,
       startingCommentIds,
     ],
+  );
+
+  const threadInteractions = useMemo(() => {
+    const undoneFrom = new Map(resolvedLinkedRuns.flatMap((run) => run.undoneFrom ? [[run.runId, new Date(run.undoneFrom)] as const] : []));
+    if (undoneFrom.size === 0) return presentedInteractions;
+    return presentedInteractions.filter((interaction) => {
+      const from = interaction.sourceRunId ? undoneFrom.get(interaction.sourceRunId) : undefined;
+      return !from || new Date(interaction.createdAt) < from;
+    });
+  }, [presentedInteractions, resolvedLinkedRuns]);
+  const undoIssueRefs = useMemo(
+    (): [string, ...string[]] => issueQueryRef === issueId ? [issueId] : [issueId, issueQueryRef],
+    [issueId, issueQueryRef],
+  );
+  const undoableId = useMemo(
+    () => visibleQueuedCommentQueue ? null : undoableMessageId(commentsForThread, interactions, currentUserId),
+    [commentsForThread, currentUserId, interactions, visibleQueuedCommentQueue],
   );
 
   const storeQueuedCommentQueue = useCallback(
@@ -2939,6 +2958,15 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           >
           <TaskTranscriptAgents.Provider value={conversationMode ? null : agentMap}>
           <Suspense fallback={null}>
+          <UndoMessageProvider
+            issueRefs={undoIssueRefs}
+            messageId={undoableId}
+            messageBody={undoableId ? commentsForThread.find((comment) => comment.id === undoableId)?.body ?? null : null}
+            attachments={attachments}
+            agentWorking={liveRunIds.size > 0}
+            draftKey={draftKey}
+            onRemoveMessage={onRemoveCommentFromCache}
+          >
           <ThreadComponent
             {...(!classicTaskInterfaceEnabled ? {
               compactHistory: !historyExpanded,
@@ -3005,7 +3033,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             }
             issueBrief={issueBrief}
             comments={commentsForThread}
-            interactions={presentedInteractions}
+            interactions={threadInteractions}
             {...(onboardingWelcomeAnimation ? { onboardingWelcomeAnimation } : {})}
             documents={documents}
             workProducts={workProducts}
@@ -3148,6 +3176,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             </> : footer}
             externalReferences={externalReferences}
           />
+          </UndoMessageProvider>
           </Suspense>
           </TaskTranscriptAgents.Provider>
           </EmailThreadProvider>

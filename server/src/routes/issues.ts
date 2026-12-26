@@ -133,6 +133,7 @@ import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } fr
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { ANTIGRAVITY_SWARM_COMMAND, ANTIGRAVITY_SWARM_UNAVAILABLE, antigravitySwarmCommentRefusal, antigravitySwarmRequestFromComment, antigravitySwarmRequestRefusal, applyAntigravitySwarmMarkers, loadAntigravitySwarmCommentMarkers, loadAntigravitySwarmCommentMarkersForIssues, recordAntigravitySwarmRequest, withAntigravitySwarmMarkers } from "../services/antigravity-swarm.js";
+import { messageUndoService } from "../services/message-undo.js";
 import {
   activityLog,
   agentWakeupRequests,
@@ -274,6 +275,7 @@ import {
   type IssueReviewPolicy,
   type IssueThreadInteractionCanonicalResolverPolicy,
   type IssueComment,
+  type UndoIssueMessageResult,
   type IssueCommentPresentation,
   type IssueWatchdogDiscoveryKind,
   type ProjectWorkspace,
@@ -4105,9 +4107,28 @@ export function issueRoutes(
       }
     },
   });
-  const steerAutomaticGoalComment = createAutomaticGoalCommentSteering({
+  const steerAutomaticGoalComment = createAutomaticGoalCommentSteering<ReturnType<typeof getActorInfo>>({
     readGoal: runnerGoals.projection,
     queueCommand: queueLiveRunnerPrpCommand,
+    recordDelivery: async ({ companyId, issueId, actor, commentId, runId }) => {
+      if (actor.actorType !== "user") return;
+      await logActivity(db, {
+        companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "issue.queued_comment_steered",
+        entityType: "issue",
+        entityId: issueId,
+        details: { commentId, targetRunId: runId, source: "goal", duplicate: false },
+      });
+    },
+    reportRecordFailure: (details) => logger.error(
+      details,
+      "failed to record a comment delivered to an active session goal",
+    ),
     reportCommandFailure: (details) => logger.warn(
       details,
       "failed to steer an active session goal; falling back to a boundary wake",
@@ -21608,6 +21629,80 @@ export function issueRoutes(
     res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, marked));
   });
 
+  async function cleanUpAfterCommentTombstone(
+    issue: { id: string; companyId: string },
+    deletedComment: IssueComment,
+    actor: ReturnType<typeof getActorInfo>,
+    tx: any,
+  ) {
+    await issueReferencesSvc.syncComment(deletedComment.id, tx);
+    await externalObjectsSvc.syncCommentSafely(deletedComment.id, tx);
+    const annotationCleanup =
+      await documentAnnotationsSvc.cleanupForIssueCommentDeletion(
+        issue.id,
+        deletedComment.id,
+        {
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          agentId: actor.agentId,
+          userId: actor.actorType === "user" ? actor.actorId : null,
+          runId: actor.runId,
+        },
+        tx,
+      );
+    await Promise.all(
+      annotationCleanup.deletedCommentIds.map((annotationCommentId) =>
+        Promise.all([
+          issueReferencesSvc.deleteCommentSource(annotationCommentId, tx),
+          externalObjectsSvc.syncCommentSafely(annotationCommentId, tx),
+        ]),
+      ),
+    );
+    await decisionTrainingSvc.scrubDeletedComments(
+      {
+        companyId: issue.companyId,
+        issueId: issue.id,
+        commentIds: [
+          deletedComment.id,
+          ...annotationCleanup.deletedCommentIds,
+        ],
+        deletedAt: deletedComment.deletedAt ?? new Date(),
+      },
+      tx,
+    );
+    return annotationCleanup;
+  }
+
+  async function cleanUpAfterMessageUndo(
+    issue: { id: string; companyId: string },
+    commentIds: string[],
+    undoneAt: Date,
+    actor: ReturnType<typeof getActorInfo>,
+    tx: any,
+  ) {
+    const annotationCleanup =
+      await documentAnnotationsSvc.cleanupForIssueCommentDeletion(
+        issue.id,
+        commentIds,
+        {
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          agentId: actor.agentId,
+          userId: actor.actorType === "user" ? actor.actorId : null,
+          runId: actor.runId,
+        },
+        tx,
+        { onlyByCommentAuthor: true },
+      );
+    const deletedSourceIds = [...commentIds, ...annotationCleanup.deletedCommentIds];
+    await issueReferencesSvc.deleteCommentSources(deletedSourceIds, tx);
+    await externalObjectsSvc.deleteCommentSources(issue.companyId, deletedSourceIds, tx);
+    await decisionTrainingSvc.scrubDeletedComments(
+      { companyId: issue.companyId, issueId: issue.id, commentIds: deletedSourceIds, deletedAt: undoneAt },
+      tx,
+    );
+  }
+
   router.delete("/issues/:id/comments/:commentId", async (req, res) => {
     const id = req.params.id as string;
     const commentId = req.params.commentId as string;
@@ -21761,41 +21856,7 @@ export function issueRoutes(
       },
       {
         afterTombstone: async (deletedComment, tx) => {
-          await issueReferencesSvc.syncComment(deletedComment.id, tx);
-          await externalObjectsSvc.syncCommentSafely(deletedComment.id, tx);
-          annotationCleanup =
-            await documentAnnotationsSvc.cleanupForIssueCommentDeletion(
-              issue.id,
-              deletedComment.id,
-              {
-                actorType: actor.actorType,
-                actorId: actor.actorId,
-                agentId: actor.agentId,
-                userId: actor.actorType === "user" ? actor.actorId : null,
-                runId: actor.runId,
-              },
-              tx,
-            );
-          await Promise.all(
-            annotationCleanup.deletedCommentIds.map((annotationCommentId) =>
-              Promise.all([
-                issueReferencesSvc.deleteCommentSource(annotationCommentId, tx),
-                externalObjectsSvc.syncCommentSafely(annotationCommentId, tx),
-              ]),
-            ),
-          );
-          await decisionTrainingSvc.scrubDeletedComments(
-            {
-              companyId: issue.companyId,
-              issueId: issue.id,
-              commentIds: [
-                deletedComment.id,
-                ...annotationCleanup.deletedCommentIds,
-              ],
-              deletedAt: deletedComment.deletedAt ?? new Date(),
-            },
-            tx,
-          );
+          annotationCleanup = await cleanUpAfterCommentTombstone(issue, deletedComment, actor, tx);
         },
       },
     );
@@ -21830,6 +21891,73 @@ export function issueRoutes(
     });
 
     res.json(deleted);
+  });
+
+  router.post("/issues/:id/comments/:commentId/undo", async (req, res) => {
+    assertBoard(req);
+    const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    const commentId = req.params.commentId as string;
+    const comment = await svc.getComment(commentId);
+    if (!comment || comment.issueId !== issue.id) {
+      res.status(404).json({ error: "Comment not found" });
+      return;
+    }
+    const actor = getActorInfo(req);
+    const [marked] = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, [comment]);
+    const publications: ActivityPublication[] = [];
+    const undone = await messageUndoService(db, {
+      tombstone: async (tx, removed) => {
+        await svc.tombstoneUndoneMessage(
+          { companyId: issue.companyId, issueId: issue.id, userId: actor.actorId, runId: actor.runId, ...removed },
+          tx,
+        );
+        await cleanUpAfterMessageUndo(issue, [removed.messageId, ...removed.replyIds], removed.undoneAt, actor, tx);
+      },
+      withdrawInteractions: async (tx, interactionIds) => {
+        const expired = await issueThreadInteractionService(tx as unknown as Db)
+          .expirePendingInteractionsForUndoneMessage(issue, interactionIds, { userId: actor.actorId });
+        return expired.map((interaction) => interaction.id);
+      },
+      recordUndo: async (tx, result) => {
+        await logActivity(tx as unknown as Db, {
+          companyId: issue.companyId,
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          agentId: actor.agentId,
+          runId: actor.runId,
+          agentApiKeyId: actor.agentApiKeyId,
+          action: "issue.message_undone",
+          entityType: "issue",
+          entityId: issue.id,
+          details: {
+            commentId: result.commentId,
+            bodySnippet: result.body.slice(0, 120),
+            identifier: issue.identifier,
+            issueTitle: issue.title,
+            undoneAt: result.undoneAt,
+            undoneReplyIds: result.undoneReplyIds,
+            undoneRunIds: result.undoneRunIds,
+            withdrawnInteractionIds: result.withdrawnInteractionIds,
+            attachmentIds: result.attachmentIds,
+          },
+        }, publications);
+      },
+    }).undoLastMessage({ companyId: issue.companyId, issueId: issue.id, commentId, userId: actor.actorId });
+    for (const publication of publications) publishActivity(publication);
+
+    const returnedIds = new Set(undone.attachmentIds);
+    const attachments = returnedIds.size
+      ? (await svc.listAttachments(issue.id, issue.companyId)).filter((attachment) => returnedIds.has(attachment.id))
+      : [];
+    res.json({
+      commentId: undone.commentId,
+      undoneAt: undone.undoneAt,
+      body: undone.body,
+      attachments: attachments.map(withContentPath),
+      undoneReplyIds: undone.undoneReplyIds,
+      ...(marked?.nativeCommand && !undone.alreadyUndone ? { nativeCommand: marked.nativeCommand } : {}),
+    } satisfies UndoIssueMessageResult);
   });
 
   router.get("/issues/:id/feedback-votes", async (req, res) => {

@@ -11,7 +11,7 @@ import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/index.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
@@ -19,12 +19,15 @@ import {
   agents,
   agentTaskSessions,
   agentWakeupRequests,
+  assets,
   companyMemberships,
   companies,
   createDb,
   heartbeatRuns,
+  issueAttachments,
   issueComments,
   issueTreeHolds,
+  issueReferenceMentions,
   issueThreadInteractions,
   issueRecoveryActions,
   issues,
@@ -34,6 +37,10 @@ import {
   startRecoveryPostgres,
 } from "./helpers/recovery-postgres.js";
 import { issueService } from "../services/issues.js";
+import { activityService } from "../services/activity.js";
+import { taskSessionContainsUndoneTurn } from "../services/message-undo.js";
+import { buildNativeSessionHandoff } from "../services/native-runtime/native-session-handoff.js";
+import { getIssueContinuationSummaryDocument, refreshIssueContinuationSummary } from "../services/issue-continuation-summary.js";
 import { documentService } from "../services/documents.js";
 import { getTaskPlanContext } from "../services/task-plan-context.js";
 import { terminalizeLegacyExecution, LEGACY_RECOVERY_CAUSE } from "../services/legacy-execution-recovery.js";
@@ -950,6 +957,249 @@ import {
           summary: "Finished",
         }),
       ).toBeNull();
+    });
+
+    describe("undoing the last message", () => {
+      const at = (minute: number) => new Date(Date.UTC(2026, 0, 5, 9, minute));
+      const appFor = (userId: string, actor: Record<string, unknown> = {}) => {
+        const app = express();
+        app.use(express.json());
+        app.use((req, _res, next) => {
+          req.actor = { type: "board", source: "session", userId, companyIds: [companyId], ...actor } as typeof req.actor;
+          next();
+        });
+        app.use("/api", issueRoutes(db, { wakeup: async () => null } as never));
+        app.use(errorHandler);
+        return app;
+      };
+      async function member() {
+        const userId = randomUUID();
+        await db.insert(companyMemberships).values({
+          companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "operator",
+        });
+        await ensureHumanRoleDefaultGrants(db, { companyId, principalId: userId, membershipRole: "operator", grantedByUserId: null });
+        return userId;
+      }
+      const task = () => issueService(db).create(companyId, { title: "Undo", assigneeAgentId: agentId, status: "in_progress" });
+      async function say(issueId: string, body: string, minute: number, author: Partial<typeof issueComments.$inferInsert>) {
+        return (await db.insert(issueComments).values({
+          companyId, issueId, body, createdAt: at(minute), updatedAt: at(minute),
+          authorType: author.authorAgentId ? "agent" : "user", ...author,
+        }).returning())[0]!;
+      }
+      async function work(issueId: string, minute: number, overrides: Partial<typeof heartbeatRuns.$inferInsert> = {}) {
+        return (await db.insert(heartbeatRuns).values({
+          companyId, agentId, issueId, status: "succeeded", runtimeMode: "legacy",
+          createdAt: at(minute), startedAt: at(minute), finishedAt: at(minute + 1),
+          contextSnapshot: { issueId, taskKey: issueId }, ...overrides,
+        }).returning())[0]!;
+      }
+      async function attach(issueId: string, issueCommentId: string, originalFilename: string) {
+        const [asset] = await db.insert(assets).values({
+          companyId, provider: "local_disk", objectKey: randomUUID(), contentType: "text/plain", byteSize: 4,
+          sha256: "0".repeat(64), originalFilename,
+        }).returning();
+        return (await db.insert(issueAttachments).values({ companyId, issueId, issueCommentId, assetId: asset!.id }).returning())[0]!;
+      }
+      const undo = (userId: string, issueId: string, commentId: string) =>
+        request(appFor(userId)).post(`/api/issues/${issueId}/comments/${commentId}/undo`);
+      const comment = async (id: string) => (await db.select().from(issueComments).where(eq(issueComments.id, id)))[0]!;
+      const undoEntries = (issueId: string) => db.select().from(activityLog).where(and(
+        eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.message_undone"),
+      ));
+
+      it("returns the message to its author and takes the turn out of the conversation", async () => {
+        const user = await member();
+        const issue = await task();
+        const first = await say(issue.id, "Draft the brief", 0, { authorUserId: user });
+        const firstRun = await work(issue.id, 1, { resultJson: { summary: "Drafted the brief" } });
+        const firstReply = await say(issue.id, "Here is the brief", 2, { authorAgentId: agentId, createdByRunId: firstRun.id });
+        const last = await say(issue.id, "Now rewrite it as a poem\n\n[notes.txt](/x)", 10, { authorUserId: user });
+        const file = await attach(issue.id, last.id, "notes.txt");
+        const lastRun = await work(issue.id, 11, { status: "cancelled", resultJson: { summary: "Half a poem" } });
+        const lastReply = await say(issue.id, "Roses are red", 12, { authorAgentId: agentId, createdByRunId: lastRun.id });
+        const otherTask = await task();
+        const otherRun = await work(otherTask.id, 12);
+        const bystander = await say(issue.id, "Linked from another task", 13, { authorAgentId: agentId, createdByRunId: otherRun.id });
+        const [question] = await db.insert(issueThreadInteractions).values({
+          companyId, issueId: issue.id, kind: "ask_user_questions", createdByAgentId: agentId, sourceRunId: lastRun.id,
+          payload: { version: 1, questions: [{ id: "form", prompt: "Which form?", selectionMode: "single", options: [{ id: "a", label: "Sonnet" }] }] },
+          createdAt: at(12),
+        }).returning();
+        const [session] = await db.insert(agentTaskSessions).values({
+          companyId, agentId, adapterType: "process", taskKey: issue.id, lastRunId: lastRun.id, sessionParamsJson: { sessionId: "s" },
+        }).returning();
+        const fence = (value = session!) =>
+          taskSessionContainsUndoneTurn(db, { companyId, agentId, issueId: issue.id, session: value });
+        expect(await fence()).toBe(false);
+
+        const response = await undo(user, issue.id, last.id);
+        expect(response.status).toBe(200);
+        expect(response.body).toMatchObject({
+          commentId: last.id, body: "Now rewrite it as a poem\n\n[notes.txt](/x)", undoneReplyIds: [lastReply.id],
+          attachments: [{ id: file.id, issueCommentId: null, originalFilename: "notes.txt", contentPath: `/api/attachments/${file.id}/content` }],
+        });
+
+        for (const id of [last.id, lastReply.id]) {
+          expect(await comment(id)).toMatchObject({ deletedByUserId: user, undoneAt: expect.any(Date), deletedAt: expect.any(Date) });
+        }
+        for (const id of [first.id, firstReply.id, bystander.id]) {
+          expect(await comment(id)).toMatchObject({ deletedAt: null, undoneAt: null });
+        }
+        expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, question!.id)))[0])
+          .toMatchObject({ status: "expired", result: { outcome: "withdrawn" } });
+
+        const runs = await activityService(db).runsForIssue(companyId, issue.id, user, undefined, undefined, { skipLivenessBackfill: true });
+        expect(Object.fromEntries(runs.map((run) => [run.runId, run.undoneFrom && new Date(run.undoneFrom)]))).toMatchObject({
+          [firstRun.id]: null, [lastRun.id]: last.createdAt,
+        });
+
+        const [entry] = await undoEntries(issue.id);
+        expect(entry).toMatchObject({
+          actorType: "user", actorId: user,
+          details: {
+            commentId: last.id, undoneReplyIds: [lastReply.id], undoneRunIds: [lastRun.id],
+            attachmentIds: [file.id], withdrawnInteractionIds: [question!.id],
+          },
+        });
+
+        expect(await fence()).toBe(true);
+        const handoff = await buildNativeSessionHandoff({ db, companyId, issueId: issue.id, agentId, before: new Date() });
+        expect(handoff).toContain("Draft the brief");
+        expect(handoff).toContain("Drafted the brief");
+        expect(handoff).not.toMatch(/poem|Roses/);
+        const nextRun = await work(issue.id, 20, { createdAt: new Date(), startedAt: new Date(), finishedAt: null });
+        expect(await fence({ ...session!, lastRunId: nextRun.id })).toBe(false);
+
+        const resent = await issueService(db).addComment(issue.id, "As a haiku", { userId: user }, { attachmentIds: [file.id] });
+        expect((await db.select().from(issueAttachments).where(eq(issueAttachments.id, file.id)))[0]!.issueCommentId).toBe(resent.id);
+
+        expect(await undo(user, issue.id, last.id)).toMatchObject({ status: 200, body: { body: null, attachments: [] } });
+        expect(await undoEntries(issue.id)).toHaveLength(1);
+      });
+
+      it("rewinds only what followed a message that joined a run already in progress", async () => {
+        const user = await member();
+        const issue = await task();
+        await say(issue.id, "Draft the brief", 0, { authorUserId: user });
+        const run = await work(issue.id, 1, { status: "cancelled", finishedAt: at(15), resultJson: { summary: "Limerick" } });
+        const before = await say(issue.id, "Outline is ready", 5, { authorAgentId: agentId, createdByRunId: run.id });
+        const last = await say(issue.id, "Make it a limerick", 10, { authorUserId: user });
+        const after = await say(issue.id, "There once was a brief", 12, { authorAgentId: agentId, createdByRunId: run.id });
+        const later = await say(issue.id, "Whose limerick was short", 13, { authorAgentId: agentId, createdByRunId: run.id });
+        const referenced = await task();
+        await db.insert(issueReferenceMentions).values([before, after, later].map((source) => ({
+          companyId, sourceIssueId: issue.id, targetIssueId: referenced.id, sourceKind: "comment" as const, sourceRecordId: source.id,
+        })));
+        await db.insert(activityLog).values({
+          companyId, actorType: "user", actorId: user, action: "issue.queued_comment_steered", entityType: "issue", entityId: issue.id,
+          details: { commentId: last.id, targetRunId: run.id, duplicate: false },
+        });
+        expect((await undo(user, issue.id, last.id)).body.undoneReplyIds.sort()).toEqual([after.id, later.id].sort());
+        expect((await comment(before.id)).deletedAt).toBeNull();
+        expect(await comment(last.id)).toMatchObject({ undoneAt: expect.any(Date), undoneRunId: run.id });
+        for (const reply of [after, later]) {
+          expect(await comment(reply.id)).toMatchObject({ undoneAt: expect.any(Date), undoneRunId: null, deletedByUserId: user });
+        }
+        const mentions = await db.select({ id: issueReferenceMentions.sourceRecordId }).from(issueReferenceMentions)
+          .where(inArray(issueReferenceMentions.sourceRecordId, [before.id, after.id, later.id]));
+        expect(mentions).toEqual([{ id: before.id }]);
+        const [projected] = await activityService(db).runsForIssue(companyId, issue.id, user, undefined, undefined, { skipLivenessBackfill: true });
+        expect({ ...projected, undoneFrom: new Date(projected!.undoneFrom!) }).toMatchObject({ runId: run.id, undoneFrom: last.createdAt });
+        expect(await taskSessionContainsUndoneTurn(db, {
+          companyId, agentId, issueId: issue.id, session: { lastRunId: run.id, updatedAt: at(15) },
+        })).toBe(true);
+        const handoff = await buildNativeSessionHandoff({ db, companyId, issueId: issue.id, agentId, before: new Date() });
+        expect(handoff).toContain("Outline is ready");
+        expect(handoff).not.toMatch(/limerick|There once/i);
+      });
+
+      it("keeps the reply to an earlier message that arrived while this one was waiting", async () => {
+        const user = await member();
+        const issue = await task();
+        await say(issue.id, "Draft the brief", 0, { authorUserId: user });
+        const first = await work(issue.id, 1, { finishedAt: at(12), resultJson: { summary: "Drafted the brief" } });
+        const last = await say(issue.id, "Then translate it", 10, { authorUserId: user });
+        const firstReply = await say(issue.id, "Here is the brief", 11, { authorAgentId: agentId, createdByRunId: first.id });
+        const second = await work(issue.id, 12, { status: "cancelled", startedAt: null });
+        const response = await undo(user, issue.id, last.id);
+        expect(response).toMatchObject({ status: 200, body: { undoneReplyIds: [] } });
+        expect((await comment(firstReply.id)).deletedAt).toBeNull();
+        expect((await undoEntries(issue.id))[0]!.details).toMatchObject({ undoneRunIds: [second.id] });
+        expect(await taskSessionContainsUndoneTurn(db, {
+          companyId, agentId, issueId: issue.id, session: { lastRunId: first.id, updatedAt: at(12) },
+        })).toBe(false);
+        expect(await buildNativeSessionHandoff({ db, companyId, issueId: issue.id, agentId, before: new Date() })).toContain("Drafted the brief");
+      });
+
+      it("keeps a session that never saw the undone message", async () => {
+        const user = await member();
+        const issue = await task();
+        const earlier = await work(issue.id, 1);
+        const last = await say(issue.id, "Never mind", 10, { authorUserId: user });
+        await work(issue.id, 10, { status: "cancelled", startedAt: null, finishedAt: at(11) });
+        expect((await undo(user, issue.id, last.id)).status).toBe(200);
+        expect(await taskSessionContainsUndoneTurn(db, {
+          companyId, agentId, issueId: issue.id, session: { lastRunId: earlier.id, updatedAt: at(2) },
+        })).toBe(false);
+      });
+
+      it("ignores a continuation summary that an undone run wrote", async () => {
+        const user = await member();
+        const issue = await task();
+        const agent = { id: agentId, name: "Planner", adapterType: "process" };
+        const summarize = async (minute: number, error: string, createdAt = at(minute)) => {
+          const run = await work(issue.id, minute, { status: "failed", createdAt });
+          return refreshIssueContinuationSummary({ db, issueId: issue.id, agent, run: { id: run.id, status: "failed", error } });
+        };
+        const summary = async () => (await getIssueContinuationSummaryDocument(db, issue.id))!.body;
+        await summarize(1, "kept-failure");
+        const last = await say(issue.id, "Try the other way", 10, { authorUserId: user });
+        await summarize(11, "undone-failure");
+        expect(await summary()).toContain("undone-failure");
+        expect((await undo(user, issue.id, last.id)).status).toBe(200);
+        expect(await summary()).toContain("kept-failure");
+        expect(await summary()).not.toContain("undone-failure");
+        const handoff = await buildNativeSessionHandoff({ db, companyId, issueId: issue.id, agentId, before: new Date() });
+        expect(handoff).toContain("kept-failure");
+        expect(handoff).not.toContain("undone-failure");
+        expect(await summarize(20, "later-failure", new Date())).not.toBeNull();
+        expect(await summary()).toContain("later-failure");
+      });
+
+      it("refuses anything but the sender's own last message, and only once the agent has stopped", async () => {
+        const [user, colleague] = [await member(), await member()];
+        const issue = await task();
+        const older = await say(issue.id, "First", 0, { authorUserId: user });
+        const reply = await say(issue.id, "Sure", 1, { authorAgentId: agentId });
+        const last = await say(issue.id, "Second", 10, { authorUserId: user });
+        const running = await work(issue.id, 11, { status: "running", finishedAt: null });
+        const path = `/api/issues/${issue.id}/comments/${last.id}/undo`;
+
+        expect((await undo(colleague, issue.id, last.id)).status).toBe(403);
+        expect((await undo(user, issue.id, reply.id)).status).toBe(403);
+        expect((await undo(user, issue.id, randomUUID())).status).toBe(404);
+        expect((await undo(user, (await task()).id, last.id)).status).toBe(404);
+        expect((await request(appFor(user, { companyIds: [] })).post(path)).status).toBe(404);
+        expect((await request(appFor(user, { type: "agent", agentId, companyId, source: "agent_key" })).post(path)).status).toBe(403);
+        expect(await undo(user, issue.id, older.id)).toMatchObject({ status: 409, body: { details: { code: "not_last_message" } } });
+        expect(await undo(user, issue.id, last.id)).toMatchObject({
+          status: 409, body: { details: { code: "undo_run_active", runIds: [running.id] } },
+        });
+        await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: at(12) }).where(eq(heartbeatRuns.id, running.id));
+        const [answered] = await db.insert(issueThreadInteractions).values({
+          companyId, issueId: issue.id, kind: "ask_user_questions", status: "answered", createdByAgentId: agentId,
+          payload: { version: 1, questions: [] }, createdAt: at(11), resolvedAt: at(12), resolvedByUserId: user,
+        }).returning();
+        expect(await undo(user, issue.id, last.id)).toMatchObject({ status: 409, body: { details: { code: "answered_since" } } });
+        await db.delete(issueThreadInteractions).where(eq(issueThreadInteractions.id, answered!.id));
+        expect((await comment(last.id)).deletedAt).toBeNull();
+        expect(await undoEntries(issue.id)).toHaveLength(0);
+        expect((await undo(user, issue.id, last.id)).status).toBe(200);
+
+        const reset = await say(issue.id, "/new", 20, { authorUserId: user });
+        expect(await undo(user, issue.id, reset.id)).toMatchObject({ status: 409, body: { details: { code: "message_not_undoable" } } });
+      });
     });
   },
 );
