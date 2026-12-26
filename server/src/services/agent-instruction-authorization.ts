@@ -16,6 +16,7 @@ import {
 import {
   agentInstructionsChangeTargetKey,
   changeConsentGateService,
+  type ChangeConsentMode,
 } from "./change-consent-gate.js";
 
 type Connection = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -238,11 +239,14 @@ export async function authorizeInstructionRead(
   return bound;
 }
 
-/** Current target edit access + agent containment + protected-change consent, shared by all writers. */
+/** Current target edit access + agent containment + protected-change consent, shared by all writers.
+ * `consentMode` defaults to spending the confirmation on this write; a step
+ * that only precedes or replays that write passes a non-spending mode. */
 export async function authorizeInstructionCommit(
   db: Connection,
   actor: AuthorizationActor,
   target: { companyId: string; id: string },
+  consentMode?: ChangeConsentMode,
 ) {
   const bound = await resolveInstructionActor(db, actor);
   const access = authorizationService(db);
@@ -267,6 +271,7 @@ export async function authorizeInstructionCommit(
       actorAgentId: bound.agentId,
       actorRunId: bound.runId,
       targetKeys: [agentInstructionsChangeTargetKey(target.id)],
+      mode: consentMode,
     });
     decision = await access.decide({
       ...input,

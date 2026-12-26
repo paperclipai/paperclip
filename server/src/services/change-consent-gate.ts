@@ -119,6 +119,13 @@ function expandTargetKeysForLegacyCompatibility(targetKeys: string[]) {
   return [...expanded];
 }
 
+/** How one authorization step uses an accepted confirmation. `consume` spends
+ * it on the write being authorized. `preview` spends nothing: it proves an
+ * unconsumed confirmation exists, or that this run already spent one, for a
+ * step that precedes or replays that write. The write itself still has to
+ * spend an unconsumed confirmation, so one confirmation allows one write. */
+export type ChangeConsentMode = "consume" | "preview";
+
 export function changeConsentGateService(db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0]) {
   return {
     assertConsented: async (input: {
@@ -126,6 +133,7 @@ export function changeConsentGateService(db: Db | Parameters<Parameters<Db["tran
       actorAgentId: string | null | undefined;
       actorRunId: string | null | undefined;
       targetKeys: string[];
+      mode?: ChangeConsentMode;
     }): Promise<boolean> => {
       const actorAgentId = readNonEmptyString(input.actorAgentId);
       if (!actorAgentId) return false;
@@ -175,7 +183,9 @@ export function changeConsentGateService(db: Db | Parameters<Parameters<Db["tran
         return payload.target?.type === "custom"
           && queryTargetKeys.includes(payload.target.key)
           && result?.outcome === "accepted"
-          && !requestConfirmationResultConsumed(result)
+          && (!requestConfirmationResultConsumed(result)
+            || (input.mode === "preview"
+              && readNonEmptyString((result as ConsumedRequestConfirmationResult).consumedByRunId) === actorRunId))
           && payloadHasDisplayedDiff(payload)
           && Boolean(row.sourceRunId)
           && row.sourceRunId !== actorRunId;
@@ -191,6 +201,8 @@ export function changeConsentGateService(db: Db | Parameters<Parameters<Db["tran
           },
         );
       }
+
+      if (input.mode === "preview") return true;
 
       const acceptedResult = accepted.result as RequestConfirmationResult | null;
       if (!acceptedResult) {
