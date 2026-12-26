@@ -120,7 +120,6 @@ it("invalidates cached task audience when project membership is removed", async 
   api.members.mockResolvedValue([{ id: "m1", subjectType: "user", subjectId: "member", subjectDisplayName: "Morgan" }]);
   api.remove.mockResolvedValue({});
   render(<ProjectAccessMembers project={{ id: "project", companyId: "company" } as Project} canManage />);
-  flushSync(() => [...document.body.querySelectorAll("button")].find(b => b.textContent?.includes("Manage access"))!.click());
   await settle();
   flushSync(() => (document.body.querySelector('[aria-label="Remove Morgan"]') as HTMLButtonElement).click());
   await settle();

@@ -1,0 +1,231 @@
+// @vitest-environment jsdom
+
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { Project } from "@paperclipai/shared";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const apiMocks = vi.hoisted(() => ({
+  getSession: vi.fn(),
+  getCurrentBoardAccess: vi.fn(),
+  listUserDirectory: vi.fn(),
+  listAgents: vi.fn(),
+  listAccessMembers: vi.fn(),
+  addAccessMember: vi.fn(),
+  removeAccessMember: vi.fn(),
+}));
+
+vi.mock("@/api/auth", () => ({
+  authApi: { getSession: apiMocks.getSession },
+}));
+
+vi.mock("@/api/access", () => ({
+  accessApi: {
+    getCurrentBoardAccess: apiMocks.getCurrentBoardAccess,
+    listUserDirectory: apiMocks.listUserDirectory,
+  },
+}));
+
+vi.mock("@/api/agents", () => ({
+  agentsApi: { list: apiMocks.listAgents },
+}));
+
+vi.mock("@/api/projects", () => ({
+  projectsApi: {
+    listAccessMembers: apiMocks.listAccessMembers,
+    addAccessMember: apiMocks.addAccessMember,
+    removeAccessMember: apiMocks.removeAccessMember,
+  },
+}));
+
+vi.mock("@/context/CompanyContext", () => ({
+  useCompany: () => ({ selectedCompanyId: "company-1" }),
+  useOptionalCompany: () => ({ companies: [] }),
+}));
+
+vi.mock("@/context/ToastContext", () => ({
+  useToastActions: () => ({ pushToast: vi.fn() }),
+}));
+
+vi.mock("@/hooks/useTeamsEnabled", () => ({
+  useTeamsEnabled: () => ({ enabled: false }),
+}));
+
+vi.mock("@/hooks/useWorkspaceIsolationControls", () => ({
+  useWorkspaceIsolationControls: () => ({ visible: false }),
+}));
+
+import { ProjectProperties } from "./ProjectProperties";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { ThemeProvider } from "@/context/ThemeContext";
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+
+function makeProject(overrides: Partial<Project> = {}): Project {
+  return {
+    id: "project-1",
+    companyId: "company-1",
+    urlKey: "paperclip",
+    goalId: null,
+    goalIds: [],
+    goals: [],
+    name: "Paperclip",
+    description: "Control plane",
+    status: "in_progress",
+    leadAgentId: null,
+    targetDate: null,
+    color: null,
+    env: null,
+    visibility: "open",
+    decisionOwnerUserId: null,
+    decisionOwnerAgentId: null,
+    executionWorkspacePolicy: null,
+    workspaceProvider: null,
+    codebase: {
+      workspaceId: null,
+      repoUrl: null,
+      repoRef: null,
+      defaultRef: null,
+      repoName: null,
+      localFolder: null,
+      managedFolder: "/tmp/proj",
+      effectiveLocalFolder: "/tmp/proj",
+      origin: "managed_checkout",
+    },
+    workspaces: [],
+    primaryWorkspace: null,
+    archivedAt: null,
+    createdAt: new Date("2025-01-01T00:00:00.000Z"),
+    updatedAt: new Date("2025-01-02T00:00:00.000Z"),
+    ...overrides,
+  } as unknown as Project;
+}
+
+describe("ProjectProperties general configuration", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let queryClient: QueryClient;
+
+  beforeEach(() => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    apiMocks.getSession.mockResolvedValue({ user: { id: "user-1" }, session: { userId: "user-1" } });
+    apiMocks.getCurrentBoardAccess.mockResolvedValue({ source: "local_implicit", isInstanceAdmin: true, memberships: [] });
+    apiMocks.listUserDirectory.mockResolvedValue({ users: [{ user: { id: "user-2", name: "Sam Rivera", email: "sam@example.com", image: null } }] });
+    apiMocks.listAgents.mockResolvedValue([]);
+    apiMocks.listAccessMembers.mockResolvedValue([
+      {
+        id: "m-1",
+        companyId: "company-1",
+        projectId: "project-1",
+        subjectType: "user",
+        subjectId: "user-1",
+        subjectDisplayName: "Avery Chen",
+        subjectAvatarUrl: null,
+        createdAt: new Date("2025-01-01T00:00:00.000Z"),
+      },
+    ]);
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    queryClient.clear();
+    container.remove();
+    vi.unstubAllGlobals();
+    vi.clearAllMocks();
+  });
+
+  async function renderGeneral(project: Project, onFieldUpdate = vi.fn(), onArchive = vi.fn()) {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ThemeProvider>
+            <TooltipProvider>
+              <ProjectProperties
+                project={project}
+                section="general"
+                onFieldUpdate={onFieldUpdate}
+                onArchive={onArchive}
+              />
+            </TooltipProvider>
+          </ThemeProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
+  it("omits decision owner, extra helper copy, and created/updated dates while rendering inline access controls", async () => {
+    await renderGeneral(makeProject({ visibility: "open" }));
+
+    expect(container.querySelector('[data-testid="project-decision-owner"]')).toBeNull();
+    expect(container.textContent).not.toContain("Decision owner");
+    expect(container.textContent).not.toContain("Created");
+    expect(container.textContent).not.toContain("Updated");
+    expect(container.textContent).not.toContain("Hide this project from the sidebar");
+    expect(container.textContent).not.toContain("Everyone in the company can discover this project");
+
+    // Inline access picker and current access summary are rendered directly
+    expect(container.querySelector('[data-testid="project-access-members"]')).not.toBeNull();
+    expect(container.textContent).toContain("Everyone in the company");
+    expect(container.textContent).toContain("Avery Chen");
+  });
+
+  it("renders a clickable unlocked icon button for open projects that toggles visibility to private", async () => {
+    const onFieldUpdate = vi.fn();
+    await renderGeneral(makeProject({ visibility: "open" }), onFieldUpdate);
+
+    const toggle = container.querySelector('[data-testid="project-privacy-toggle"]') as HTMLButtonElement;
+    expect(toggle).not.toBeNull();
+    expect(toggle.getAttribute("aria-label")).toBe("Make project private");
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+
+    await act(async () => {
+      toggle.click();
+    });
+
+    expect(onFieldUpdate).toHaveBeenCalledWith("visibility", { visibility: "private" });
+  });
+
+  it("renders a clickable locked icon button for private projects that prompts before opening to company", async () => {
+    const onFieldUpdate = vi.fn();
+    await renderGeneral(makeProject({ visibility: "private" }), onFieldUpdate);
+
+    expect(container.textContent).not.toContain("Everyone in the company");
+    expect(container.textContent).toContain("Avery Chen");
+
+    const toggle = container.querySelector('[data-testid="project-privacy-toggle"]') as HTMLButtonElement;
+    expect(toggle).not.toBeNull();
+    expect(toggle.getAttribute("aria-label")).toBe("Open project to company");
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+
+    await act(async () => {
+      toggle.click();
+    });
+
+    expect(onFieldUpdate).not.toHaveBeenCalled();
+    const dialog = document.body.querySelector('[role="alertdialog"]');
+    expect(dialog).not.toBeNull();
+    const confirmBtn = [...dialog!.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "Open to company",
+    ) as HTMLButtonElement;
+    expect(confirmBtn).toBeDefined();
+
+    await act(async () => {
+      confirmBtn.click();
+    });
+
+    expect(onFieldUpdate).toHaveBeenCalledWith("visibility", { visibility: "open" });
+  });
+});
