@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useParams } from "@/lib/router";
+import { Link, useLocation, useParams } from "@/lib/router";
 import {
   ArrowLeft,
   FolderGit2,
@@ -22,6 +22,7 @@ import { contextualSidebarStyles } from "./contextual-sidebar-styles";
 import {
   PROJECT_SETTINGS_NAVIGATION,
   projectDetailHref,
+  resolveProjectDetailView,
   type ProjectSettingsSection,
 } from "@/pages/project-detail/project-settings-navigation";
 import { useProjectWorkspacesVisibility } from "@/pages/project-detail/useProjectWorkspacesVisibility";
@@ -67,6 +68,7 @@ function useProjectSettingsNavigation({
   showWorkspaces: showWorkspacesOverride,
 }: ProjectSettingsNavigationProps) {
   const queryClient = useQueryClient();
+  const location = useLocation();
   const { companyPrefix } = useParams<{ companyPrefix?: string }>();
   const { companies, selectedCompanyId } = useCompany();
   const routeCompanyId = useMemo(() => {
@@ -89,6 +91,12 @@ function useProjectSettingsNavigation({
   const resolvedCompanyId = project?.companyId ?? lookupCompanyId;
   const resolvedProjectId = project?.id ?? (isUuidLike(projectRef) ? projectRef : null);
   const resolvedName = projectName ?? project?.name ?? "Project";
+  const activeView = useMemo(
+    () =>
+      resolveProjectDetailView(location.pathname, location.search, projectRef) ??
+      resolveProjectDetailView(location.pathname, location.search, canonicalProjectRef),
+    [canonicalProjectRef, location.pathname, location.search, projectRef],
+  );
 
   const { slots: pluginTabs } = usePluginSlots({
     slotTypes: ["detailTab"],
@@ -101,7 +109,7 @@ function useProjectSettingsNavigation({
     project,
     companyId: resolvedCompanyId,
     projectId: resolvedProjectId,
-    mode: "probe",
+    mode: activeView === "workspaces" ? "full" : "probe",
     enabled: showWorkspacesOverride === undefined && Boolean(project && resolvedCompanyId && resolvedProjectId),
   });
 
@@ -119,15 +127,20 @@ function useProjectSettingsNavigation({
                   to: projectDetailHref(canonicalProjectRef, "plugin-operations"),
                   label: "Plugin operations",
                   icon: sectionIcons["plugin-operations"],
+                  active: activeView === "plugin-operations",
                 },
               ]
             : []),
-          ...pluginTabs.map((slot) => ({
-            key: `plugin:${slot.pluginKey}:${slot.id}`,
-            to: projectDetailHref(canonicalProjectRef, `plugin:${slot.pluginKey}:${slot.id}`),
-            label: slot.displayName,
-            icon: Wrench,
-          })),
+          ...pluginTabs.map((slot) => {
+            const tabKey = `plugin:${slot.pluginKey}:${slot.id}` as const;
+            return {
+              key: tabKey,
+              to: projectDetailHref(canonicalProjectRef, tabKey),
+              label: slot.displayName,
+              icon: Wrench,
+              active: activeView === tabKey,
+            };
+          }),
         ];
         if (appItems.length > 0) {
           result.push({ key: "Apps", items: appItems });
@@ -141,6 +154,7 @@ function useProjectSettingsNavigation({
           to: projectDetailHref(canonicalProjectRef, item.value),
           label: item.label,
           icon: sectionIcons[item.value],
+          active: activeView === item.value,
         }));
 
       if (items.length > 0) {
@@ -151,7 +165,7 @@ function useProjectSettingsNavigation({
       }
     }
     return result;
-  }, [canonicalProjectRef, pluginTabs, project?.managedByPlugin, showWorkspaces]);
+  }, [activeView, canonicalProjectRef, pluginTabs, project?.managedByPlugin, showWorkspaces]);
 
   return {
     resolvedName,
@@ -197,6 +211,7 @@ export function ProjectSettingsSidebar(props: ProjectSettingsNavigationProps) {
                   to={item.to}
                   label={item.label}
                   icon={item.icon ?? SlidersHorizontal}
+                  active={item.active}
                 />
               ))}
             </div>

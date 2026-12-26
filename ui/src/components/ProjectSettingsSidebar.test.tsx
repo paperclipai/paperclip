@@ -1,13 +1,18 @@
 // @vitest-environment jsdom
 
-import { act, type ReactNode } from "react";
+import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project } from "@paperclipai/shared";
-import { ProjectSettingsSidebar } from "./ProjectSettingsSidebar";
+import { ProjectSettingsMobileNav, ProjectSettingsSidebar } from "./ProjectSettingsSidebar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const pluginSlotsState = vi.hoisted(() => ({
+  slots: [] as Array<{ pluginKey: string; id: string; displayName: string }>,
+}));
 
 vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({
@@ -22,20 +27,13 @@ vi.mock("@/context/SidebarContext", () => ({
 }));
 
 vi.mock("@/plugins/slots", () => ({
-  usePluginSlots: () => ({ slots: [], isLoading: false }),
+  usePluginSlots: () => ({ slots: pluginSlotsState.slots, isLoading: false }),
 }));
 
-vi.mock("@/lib/router", () => ({
-  useParams: () => ({ companyPrefix: "ACME" }),
-  useNavigate: () => vi.fn(),
-  Link: ({ children, to, ...rest }: { children: ReactNode; to: string; [key: string]: unknown }) => (
-    <a href={to} {...rest}>{children}</a>
-  ),
-  NavLink: ({ children, to, className }: { children: ReactNode; to: string; className?: string | ((args: { isActive: boolean }) => string) }) => (
-    <a href={to} className={typeof className === "function" ? className({ isActive: false }) : className}>
-      {children}
-    </a>
-  ),
+vi.mock("@/api/instanceSettings", () => ({
+  instanceSettingsApi: {
+    getExperimental: vi.fn().mockResolvedValue({ enableIsolatedWorkspaces: false }),
+  },
 }));
 
 function makeProject(overrides: Partial<Project> = {}): Project {
@@ -84,6 +82,7 @@ describe("ProjectSettingsSidebar", () => {
   let client: QueryClient;
 
   beforeEach(() => {
+    pluginSlotsState.slots = [];
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -98,18 +97,29 @@ describe("ProjectSettingsSidebar", () => {
     client.clear();
   });
 
-  it("renders Settings tabs above Resources with Workspaces and Budgets at the bottom", async () => {
-    await act(async () => {
+  function renderInRouter(initialEntry: string, element: React.ReactNode) {
+    return act(async () => {
       root.render(
         <QueryClientProvider client={client}>
-          <ProjectSettingsSidebar
-            projectRef="platform-core"
-            project={makeProject()}
-            showWorkspaces
-          />
+          <MemoryRouter key={initialEntry} initialEntries={[initialEntry]}>
+            <Routes>
+              <Route path="/:companyPrefix/*" element={element} />
+            </Routes>
+          </MemoryRouter>
         </QueryClientProvider>,
       );
     });
+  }
+
+  it("renders Settings tabs above Resources with Workspaces and Budgets at the bottom", async () => {
+    await renderInRouter(
+      "/ACME/projects/platform-core/configuration",
+      <ProjectSettingsSidebar
+        projectRef="platform-core"
+        project={makeProject()}
+        showWorkspaces
+      />,
+    );
 
     const sectionLabels = Array.from(
       container.querySelectorAll('[data-slot="contextual-sidebar-section-label"]'),
@@ -121,29 +131,59 @@ describe("ProjectSettingsSidebar", () => {
       href: node.getAttribute("href"),
     }));
     expect(links).toEqual([
-      { text: "Back to Platform Core", href: "/projects/platform-core" },
-      { text: "General", href: "/projects/platform-core/configuration" },
-      { text: "Codebase & env", href: "/projects/platform-core/repositories" },
-      { text: "Workspaces", href: "/projects/platform-core/workspaces" },
-      { text: "Budgets", href: "/projects/platform-core/budget" },
+      { text: "Back to Platform Core", href: "/ACME/projects/platform-core" },
+      { text: "General", href: "/ACME/projects/platform-core/configuration" },
+      { text: "Codebase & env", href: "/ACME/projects/platform-core/repositories" },
+      { text: "Workspaces", href: "/ACME/projects/platform-core/workspaces" },
+      { text: "Budgets", href: "/ACME/projects/platform-core/budget" },
     ]);
   });
 
   it("hides Workspaces when isolated workspaces are unavailable while keeping Budgets", async () => {
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={client}>
-          <ProjectSettingsSidebar
-            projectRef="platform-core"
-            project={makeProject()}
-            showWorkspaces={false}
-          />
-        </QueryClientProvider>,
-      );
-    });
+    await renderInRouter(
+      "/ACME/projects/platform-core/configuration",
+      <ProjectSettingsSidebar
+        projectRef="platform-core"
+        project={makeProject()}
+        showWorkspaces={false}
+      />,
+    );
 
     const texts = Array.from(container.querySelectorAll("a")).map((node) => node.textContent?.trim());
     expect(texts).not.toContain("Workspaces");
     expect(texts).toContain("Budgets");
+  });
+
+  it("selects only the active plugin tab by query param and never highlights plugin tabs on other settings routes", async () => {
+    pluginSlotsState.slots = [
+      { pluginKey: "acme", id: "alpha", displayName: "Alpha Panel" },
+      { pluginKey: "acme", id: "beta", displayName: "Beta Panel" },
+    ];
+
+    await renderInRouter(
+      "/ACME/projects/platform-core?tab=plugin%3Aacme%3Abeta",
+      <>
+        <ProjectSettingsSidebar projectRef="platform-core" project={makeProject()} />
+        <ProjectSettingsMobileNav projectRef="platform-core" project={makeProject()} />
+      </>,
+    );
+
+    const activeOnPluginTab = Array.from(container.querySelectorAll('a[aria-current="page"]')).map(
+      (node) => node.textContent?.trim(),
+    );
+    expect(activeOnPluginTab).toEqual(["Beta Panel", "Beta Panel"]);
+
+    await renderInRouter(
+      "/ACME/projects/platform-core/configuration",
+      <>
+        <ProjectSettingsSidebar projectRef="platform-core" project={makeProject()} />
+        <ProjectSettingsMobileNav projectRef="platform-core" project={makeProject()} />
+      </>,
+    );
+
+    const activeOnGeneral = Array.from(container.querySelectorAll('a[aria-current="page"]')).map(
+      (node) => node.textContent?.trim(),
+    );
+    expect(activeOnGeneral).toEqual(["General", "General"]);
   });
 });
