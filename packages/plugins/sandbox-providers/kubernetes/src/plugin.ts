@@ -15,6 +15,7 @@ import type {
   PluginEnvironmentSyncInParams,
   PluginEnvironmentSyncOutParams,
   PluginEnvironmentSyncResult,
+  PluginEnvironmentTerminationReceipt,
   PluginEnvironmentValidateConfigParams,
   PluginEnvironmentValidationResult,
 } from "@paperclipai/plugin-sdk";
@@ -571,7 +572,7 @@ const plugin = definePlugin({
 
   async onEnvironmentReleaseLease(
     params: PluginEnvironmentReleaseLeaseParams,
-  ): Promise<void> {
+  ): Promise<PluginEnvironmentTerminationReceipt | void> {
     if (!params.providerLeaseId) return;
     const config = kubernetesProviderConfigSchema.parse(params.config);
     const namespace =
@@ -589,8 +590,15 @@ const plugin = definePlugin({
       typeof params.leaseMetadata?.backend === "string"
         ? (params.leaseMetadata.backend as "sandbox-cr" | "job")
         : config.backend;
-    const releaseOrchestrator =
-      leaseBackend === "sandbox-cr" ? sandboxCrOrchestrator : jobOrchestrator;
+    const podName =
+      typeof params.leaseMetadata?.podName === "string" &&
+      params.leaseMetadata.podName.length > 0
+        ? params.leaseMetadata.podName
+        : null;
+    const secretName =
+      typeof params.leaseMetadata?.secretName === "string"
+        ? params.leaseMetadata.secretName
+        : `${params.providerLeaseId}-env`;
 
     // Drop the FastUploadInterceptor associated with THIS lease (only).
     // Each lease has its own interceptor instance via uploadInterceptorsByLease,
@@ -598,19 +606,19 @@ const plugin = definePlugin({
     uploadInterceptorsByLease.delete(params.providerLeaseId);
     readySandboxesByLease.delete(params.providerLeaseId);
 
-    try {
-      await releaseOrchestrator.release(clients, namespace, params.providerLeaseId);
-    } catch (err) {
-      // If the resource is already gone (404), that's fine.
-      const code = (err as { code?: number; statusCode?: number }).code
-        ?? (err as { code?: number; statusCode?: number }).statusCode;
-      if (code !== 404) throw err;
-    }
+    await destroyLeaseResources(clients, {
+      namespace,
+      name: params.providerLeaseId,
+      backend: leaseBackend,
+      podName,
+      secretName,
+    });
+    return { providerLeaseId: params.providerLeaseId, state: "destroyed" };
   },
 
   async onEnvironmentDestroyLease(
     params: PluginEnvironmentDestroyLeaseParams,
-  ): Promise<void> {
+  ): Promise<PluginEnvironmentTerminationReceipt | void> {
     if (!params.providerLeaseId) return;
     const config = kubernetesProviderConfigSchema.parse(params.config);
     const namespace =
@@ -651,6 +659,7 @@ const plugin = definePlugin({
       podName,
       secretName,
     });
+    return { providerLeaseId: params.providerLeaseId, state: "destroyed" };
   },
 
   async onEnvironmentExecute(
