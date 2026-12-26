@@ -448,6 +448,15 @@ describe("intentional legacy Stop presentation", () => {
   });
 });
 
+it("offers no Retry for a run whose message was undone, until a new message waits behind it", () => {
+  const undone = { ...run, status: "cancelled", undone: true };
+  const input = { run: undone, agent, paused: false, approval: false };
+  expect(projectTaskInterruption(issue, input)).toMatchObject({ state: "resolved", canRetry: false });
+  expect(projectTaskInterruption(issue, { ...input, run: { ...undone, undone: false } })).toMatchObject({ state: "failed", canRetry: true });
+  expect(projectTaskInterruption(issue, { ...input, wait: { id: "new-message", requestedAt: new Date(0) } }))
+    .toMatchObject({ state: "failed" });
+});
+
 it("preserves a provider explanation on a failed task without changing retry authority", () => {
   const providerFailure = { schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "startup",
     category: "rate_limit", message: "API error: 429 This request would exceed your account's rate limit.",

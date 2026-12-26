@@ -79,6 +79,9 @@ export function TaskDocumentPanel({
   currentIssueId = issueId,
   agentMap,
   userProfileMap,
+  isolateUrl = false,
+  locationHash: locationHashOverride,
+  annotationLinkPathname,
 }: {
   companyId?: string;
   issueId: string;
@@ -90,6 +93,12 @@ export function TaskDocumentPanel({
   currentIssueId?: string;
   agentMap?: DocumentRevisionActorMaps["agentMap"];
   userProfileMap?: DocumentRevisionActorMaps["userProfileMap"];
+  /** Keep URL/hash untouched when rendered inside an embedded right-panel task view. */
+  isolateUrl?: boolean;
+  /** Local annotation hash to focus a thread/comment without reading or mutating the center URL. */
+  locationHash?: string;
+  /** Owning task route pathname for copying annotation links when embedded in a right panel. */
+  annotationLinkPathname?: string;
 }) {
   const location = useLocation();
   const queryClient = useQueryClient();
@@ -415,7 +424,8 @@ export function TaskDocumentPanel({
           draftDirty={false}
           draftConflicted={false}
           historicalPreview={isHistoricalPreview}
-          locationHash={location.hash}
+          locationHash={locationHashOverride ?? (isolateUrl ? "" : location.hash)}
+          annotationLinkPathname={annotationLinkPathname}
           panelOpen={annotationPanelOpen}
           onPanelOpenChange={setAnnotationPanelOpen}
           panelPlacement="popover"
@@ -425,6 +435,7 @@ export function TaskDocumentPanel({
             revisionId={effectiveRevisionId}
             documentIssueId={documentIssueId}
             currentIssueId={currentIssueId}
+            isolateUrl={isolateUrl}
           >
             {displayedDocument.body}
           </DocumentMarkdownBody>

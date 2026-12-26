@@ -101,8 +101,8 @@ vi.mock("@/components/ProjectWorkspacesContent", () => ({
     <div data-project-workspaces>{summaries.map((s) => s.key).join(",")}</div>
   ),
 }));
-vi.mock("@/components/IssuesList", () => ({
-  IssuesList: ({ issues, isLoading }: { issues: Issue[]; isLoading?: boolean }) => (
+vi.mock("@/components/TaskCollection", () => ({
+  TaskCollection: ({ issues, isLoading }: { issues: Issue[]; isLoading?: boolean }) => (
     <div data-issues-list data-loading={String(Boolean(isLoading))}>
       {issues.map((issue) => (
         <span key={issue.id} data-project-issue>{issue.title}</span>

@@ -463,6 +463,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableDottasRightTask: {
+    title: "Dotta's Right Task",
+    description:
+      "Render tasks opened in the right side panel with the full task view (header, thread, and bottom-aligned composer), an Open task button up top, and in-panel breadcrumb drill-down for documents, files, properties, and nested tasks.",
+    tier: "preference",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableTeams: {
     title: "Teams",
     description:

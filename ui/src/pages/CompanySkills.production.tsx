@@ -10,7 +10,7 @@ import { SkillBinaryFile } from "../components/SkillBinaryFile";
 import { SkillSourceProvenance } from "../components/SkillSourceProvenance";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { AgentAvatar } from "@/components/AgentAvatar";
-import { memo, startTransition, useEffect, useMemo, useRef, useState, type SVGProps } from "react";
+import { memo, startTransition, useEffect, useMemo, useRef, useState, type ReactNode, type SVGProps } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
@@ -34,7 +34,7 @@ import type {
   CompanySkillVersionSummary,
 } from "@paperclipai/shared";
 import { companySkillsApi, isSkillFileLinkError } from "../api/companySkills";
-import { ConnectedAppSkills } from "../components/skills/ConnectedAppSkills";
+import { ConnectedAppSkills, usePendingMcpSkillReviewCount } from "../components/skills/ConnectedAppSkills";
 import { foldersApi } from "../api/folders";
 import { agentsApi } from "../api/agents";
 import { useCompany } from "../context/CompanyContext";
@@ -570,9 +570,9 @@ function formatBytes(bytes: number) {
 // Skills Store discovery grid (PAP-10879)
 // ---------------------------------------------------------------------------
 
-export type DiscoveryTab = "all" | "installed" | "catalog" | "bundled";
+export type DiscoveryTab = "all" | "installed" | "catalog" | "bundled" | "review";
 
-const DISCOVERY_TABS: DiscoveryTab[] = ["all", "installed", "catalog", "bundled"];
+const DISCOVERY_TABS: DiscoveryTab[] = ["all", "installed", "catalog", "bundled", "review"];
 
 export function resolveDiscoveryTab(tabParam: string | null): DiscoveryTab {
   return DISCOVERY_TABS.includes(tabParam as DiscoveryTab)
@@ -751,6 +751,8 @@ function buildDiscoveryCards(
 
 function cardsForTab(cards: DiscoveryCard[], tab: DiscoveryTab): DiscoveryCard[] {
   switch (tab) {
+    case "review":
+      return [];
     case "installed":
       return cards.filter((card) => card.installed);
     case "catalog":
@@ -1092,9 +1094,11 @@ export function DiscoveryGrid({
   onEnsureMyFolder,
   onOpenMoveCard,
   folderNudgeStorageKey,
+  reviewContent,
 }: {
   tab: DiscoveryTab;
   tabCounts: Record<DiscoveryTab, number>;
+  reviewContent?: ReactNode;
   onTabChange: (tab: DiscoveryTab) => void;
   categories: DiscoveryCategory[];
   categoryTotal: number;
@@ -1407,6 +1411,14 @@ export function DiscoveryGrid({
                 <span>Bundled</span>
                 <span className="ml-1.5 text-(length:--text-micro) text-muted-foreground">{tabCounts.bundled}</span>
               </TabsTrigger>
+              <TabsTrigger value="review" className="px-3">
+                <span>Review</span>
+                {tabCounts.review > 0 ? (
+                  <Badge className="count-unread count-compact ml-1.5" data-skills-review-badge>
+                    {tabCounts.review > 99 ? "99+" : tabCounts.review}
+                  </Badge>
+                ) : null}
+              </TabsTrigger>
             </TabsList>
           </Tabs>
           <Button variant="ghost" size="sm" asChild><Link to="/skills/sources">Sources</Link></Button>
@@ -1414,6 +1426,8 @@ export function DiscoveryGrid({
 
         {/* Grid body */}
         <div className="min-h-0 flex-1 overflow-auto p-4">
+          {tab === "review" ? reviewContent : (
+          <>
           {scanStatus ? <p className="mb-3 text-xs text-muted-foreground">{scanStatus}</p> : null}
           {showFolderRail && onFolderSelect ? (
             <div className="mb-4 flex items-center justify-between gap-2">
@@ -1526,6 +1540,8 @@ export function DiscoveryGrid({
                 onShowMore={handleManualShowMore}
               />
             </>
+          )}
+          </>
           )}
         </div>
       </div>
@@ -4683,12 +4699,14 @@ export function CompanySkills() {
     () => buildDiscoveryCards(installedSkills, catalogListQuery.data ?? []),
     [installedSkills, catalogListQuery.data],
   );
+  const pendingReviewCount = usePendingMcpSkillReviewCount(selectedCompanyId);
   const discoveryTabCounts = useMemo(() => ({
     all: discoveryCards.length,
     installed: discoveryCards.filter((card) => card.installed).length,
     catalog: discoveryCards.filter((card) => card.catalogRef != null).length,
     bundled: discoveryCards.filter((card) => card.required).length,
-  }), [discoveryCards]);
+    review: pendingReviewCount,
+  }), [discoveryCards, pendingReviewCount]);
   const discoveryTabCards = useMemo(
     () => cardsForTab(discoveryCards, discoveryTab),
     [discoveryCards, discoveryTab],
@@ -5504,12 +5522,11 @@ export function CompanySkills() {
           </div>
         </div>
       ) : isDiscovery ? (
-        <>
-        <ConnectedAppSkills companyId={selectedCompanyId} />
         <DiscoveryGrid
           tab={discoveryTab}
           tabCounts={discoveryTabCounts}
           onTabChange={setDiscoveryTab}
+          reviewContent={<ConnectedAppSkills companyId={selectedCompanyId} />}
           categories={discoveryCategoryCounts}
           categoryTotal={discoveryTabCards.length}
           activeCategory={discoveryCategory}
@@ -5595,7 +5612,6 @@ export function CompanySkills() {
           onClearSelected={showInstalledFolders ? () => setSelectedSkillIds([]) : undefined}
           folderNudgeStorageKey={showInstalledFolders ? `paperclip:skills-folder-nudge:${selectedCompanyId ?? "none"}` : undefined}
         />
-        </>
       ) : activeView === "installed" && selectedSkillId ? (
         <SkillDetailPage
           detail={activeDetail}

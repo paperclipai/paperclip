@@ -70,6 +70,7 @@ export interface RunForIssue {
   nextAction?: string | null;
   triggeringChatInputId?: string | null;
   wakeCommentIds?: string[] | null;
+  undoneFrom?: string | null;
   /** Queued messages this run's first provider turn took while it was starting. */
   firstTurnCommentIds?: string[] | null;
   wakeCommentId?: string | null;

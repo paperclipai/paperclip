@@ -14,6 +14,7 @@ const mockState = vi.hoisted(() => ({
   toggleSidebar: vi.fn(),
   panelVisible: false,
   togglePanelVisible: vi.fn(),
+  globalToolbarSlots: [] as { id: string }[],
 }));
 
 vi.mock("../context/SidebarContext", () => ({
@@ -38,8 +39,9 @@ vi.mock("../context/CompanyContext", () => ({
 }));
 
 vi.mock("@/plugins/slots", () => ({
-  usePluginSlots: () => ({ slots: [] }),
-  PluginSlotOutlet: () => null,
+  usePluginSlots: () => ({ slots: mockState.globalToolbarSlots }),
+  PluginSlotOutlet: ({ slotTypes }: { slotTypes?: string[] }) =>
+    slotTypes?.includes("globalToolbarButton") ? <button type="button">Support</button> : null,
 }));
 
 vi.mock("@/plugins/launchers", () => ({
@@ -86,6 +88,7 @@ describe("BreadcrumbBar mobile behavior", () => {
   beforeEach(() => {
     mockState.isMobile = true;
     mockState.panelVisible = false;
+    mockState.globalToolbarSlots = [];
     mockState.toggleSidebar.mockReset();
     mockState.togglePanelVisible.mockReset();
     container = document.createElement("div");
@@ -221,4 +224,40 @@ describe("BreadcrumbBar mobile behavior", () => {
       expect(mockState.toggleSidebar).toHaveBeenCalledTimes(1);
     },
   );
+
+  it("matches single-crumb section heading typography with titleAddon and places toolbarAction to the left of Support", () => {
+    mockState.isMobile = false;
+    mockState.globalToolbarSlots = [{ id: "support" }];
+    act(() => {
+      root.render(
+        <MemoryRouter>
+          <BreadcrumbProvider>
+            <SeedBreadcrumbs crumbs={[{ label: "Chat" }]} />
+            <BreadcrumbBar
+              titleAddon={<button type="button">Mayer</button>}
+              toolbarAction={<button type="button" aria-label="More actions for Mayer">...</button>}
+            />
+          </BreadcrumbProvider>
+        </MemoryRouter>,
+      );
+    });
+
+    const heading = container.querySelector("h1");
+    expect(heading?.textContent).toBe("Chat");
+    expect(heading?.className).toContain("text-section");
+    expect(heading?.className).toContain("font-semibold");
+    expect(heading?.className).toContain("tracking-title");
+    expect(heading?.className).toContain("text-foreground");
+    expect(heading?.className).not.toContain("text-muted-foreground");
+
+    const moreActions = container.querySelector<HTMLButtonElement>('button[aria-label="More actions for Mayer"]');
+    const support = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (button) => button.textContent === "Support",
+    );
+    expect(moreActions).not.toBeNull();
+    expect(support).not.toBeNull();
+    expect(
+      Boolean(moreActions!.compareDocumentPosition(support!) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
+  });
 });
