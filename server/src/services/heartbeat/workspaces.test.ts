@@ -9,7 +9,7 @@ import {
   ensureManagedProjectWorkspace as legacyEnsureManagedProjectWorkspace,
   WorkspaceValidationFailure as LegacyWorkspaceValidationFailure,
 } from "../heartbeat.js";
-import { resolveDefaultAgentWorkspaceDir } from "../../home-paths.js";
+import { resolveDefaultAgentWorkspaceDir, resolveManagedProjectWorkspaceDir } from "../../home-paths.js";
 import {
   createHeartbeatWorkspaceResolver,
   ensureManagedProjectWorkspace,
@@ -236,6 +236,36 @@ describe("heartbeat workspace module", () => {
     expect(first!.cwd).not.toBe(second!.cwd);
     expect(await fs.readFile(path.join(first!.cwd, "README.md"), "utf8")).toBe("first repository\n");
     expect(await fs.readFile(path.join(second!.cwd, "README.md"), "utf8")).toBe("second repository\n");
+  });
+
+  it.each([
+    ["https://github.com/example/repo", "https://github.com/example/repo.git"],
+    ["https://github.com/example/repo.git", "https://github.com/example/repo"],
+  ])("reuses a managed checkout for %s with origin %s", async (repoUrl, origin) => {
+    const source = await createRepository("source", "shared checkout\n");
+    const input = { companyId: "company-one", projectId: "shared-project", repoUrl };
+    const cwd = resolveManagedProjectWorkspaceDir({ ...input, repoName: "repo" });
+    await fs.mkdir(path.dirname(cwd), { recursive: true });
+    await runGit("git", ["clone", source, cwd]);
+    await runGit("git", ["-C", cwd, "remote", "set-url", "origin", origin]);
+    const resolveGitAuth = vi.fn().mockRejectedValue(new Error("unexpected remote clone"));
+
+    await expect(ensureManagedProjectWorkspace({ ...input, resolveGitAuth })).resolves.toEqual({ cwd, warning: null });
+    expect(resolveGitAuth).not.toHaveBeenCalled();
+  });
+
+  it("keeps local repositories with and without a .git suffix in separate checkouts", async () => {
+    const source = await createRepository("source", "first repository\n");
+    const suffixedSource = `${source}.git`;
+    await fs.rename(source, suffixedSource);
+    await createRepository("source", "second repository\n");
+    const input = { companyId: "company-one", projectId: "shared-project" };
+
+    const first = await ensureManagedProjectWorkspace({ ...input, repoUrl: suffixedSource });
+    const second = await ensureManagedProjectWorkspace({ ...input, repoUrl: source });
+
+    expect(second.cwd).not.toBe(first.cwd);
+    expect(await fs.readFile(path.join(second.cwd, "README.md"), "utf8")).toBe("second repository\n");
   });
 
   it("releases a failed checkout attempt so the next caller can retry", async () => {
