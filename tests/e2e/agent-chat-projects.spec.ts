@@ -111,9 +111,12 @@ for (const direct of [false, true])
       await card
         .getByRole("link", { name: "Browser repositories", exact: true })
         .click();
-      await expect(page).toHaveURL(/\/projects\/.*\/issues/);
+      await expect(page).toHaveURL(/\/projects\/[^/]+$/);
       await page
-        .getByRole("tab", { name: "Configuration", exact: true })
+        .getByRole("link", { name: "Project settings", exact: true })
+        .click();
+      await page
+        .getByRole("link", { name: "Codebase & env", exact: true })
         .click();
       await expect(
         page.getByRole("region", { name: "Repositories" }),
