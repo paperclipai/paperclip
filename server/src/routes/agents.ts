@@ -5222,6 +5222,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
       defaultEnvironmentId: inheritRuntimeFrom === "caller" ? hireInput.defaultEnvironmentId : hireInput.defaultEnvironmentId ?? undefined,
       onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
     hireInput.adapterType = await assertSelectableAdapterType(hireInput.adapterType, hireInput.adapterConfig, companyId);
+    if (req.actor.source === "mcp_oauth") {
+      hireInput.adapterConfig = applyMcpReasoningEffort(hireInput.adapterType, hireInput.adapterConfig ?? {}, hireInput.adapterConfig ?? {});
+    }
     const rawHireAdapterConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, hireInput.runtimeConfig);
     await assertFreshPaperclipRunnerProvider(
