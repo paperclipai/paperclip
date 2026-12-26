@@ -17,7 +17,6 @@ import {
   DEFAULT_ACP_ENGINE_MODE,
   DEFAULT_ACP_ENGINE_NON_INTERACTIVE_PERMISSIONS,
   DEFAULT_ACP_ENGINE_PERMISSION_MODE,
-  DEFAULT_ACP_ENGINE_WARM_HANDLE_IDLE_MS,
 } from "@paperclipai/adapter-utils/acpx-engine/constants";
 import type { AcpxEngineExecutorOptions } from "@paperclipai/adapter-utils/acpx-engine/execute";
 import {
@@ -98,10 +97,13 @@ export function buildKimiAcpConfig(config: Record<string, unknown>): Record<stri
   const nonInteractivePermissions =
     firstNonEmptyString(config.nonInteractivePermissions, config.acpNonInteractivePermissions) ??
     DEFAULT_ACP_ENGINE_NON_INTERACTIVE_PERMISSIONS;
-  const warmHandleIdleMs =
-    config.warmHandleIdleMs ??
-    config.acpWarmHandleIdleMs ??
-    DEFAULT_ACP_ENGINE_WARM_HANDLE_IDLE_MS;
+  // A warm ACP handle keeps the original Kimi process alive across heartbeat
+  // runs. Its process environment cannot be updated for the next turn, which
+  // leaves run-scoped PAPERCLIP_* values (token, run/task ids, scratch paths)
+  // stale or absent while the prompt advertises the newly built environment.
+  // Keep Kimi's backend session persistent, but close the process after each
+  // run so a resume launches it with that run's environment.
+  const warmHandleIdleMs = 0;
 
   const next: Record<string, unknown> = {
     ...config,
@@ -387,10 +389,7 @@ export async function testKimiAcpEnvironment(
   }
 
   const mode = firstNonEmptyString(config.mode, config.acpMode) ?? DEFAULT_ACP_ENGINE_MODE;
-  const warmHandleIdleMs = asNumber(
-    config.warmHandleIdleMs ?? config.acpWarmHandleIdleMs,
-    DEFAULT_ACP_ENGINE_WARM_HANDLE_IDLE_MS,
-  );
+  const { warmHandleIdleMs } = buildKimiAcpConfig(config);
   checks.push({
     code: "kimi_acp_runtime_scaffold",
     level: "info",
