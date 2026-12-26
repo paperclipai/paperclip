@@ -92,7 +92,7 @@ export function exportWorkflow(input: ExportInput): ExportResult {
       permissions: { default: "deny" },
     },
   };
-  if (expressions) notes.push("Issue text contained AWP expressions. The export writes them as plain text, because the exported steps declare no outputs.");
+  if (expressions) notes.push("Task text contained AWP expressions. The export writes them as plain text, because the exported steps declare no outputs.");
   notes.push("Budget, classification, risk level and permissions are defaults. Review them before you use the manifest.");
   const yaml = stringify(manifest, { lineWidth: 0 });
   const result = validateText(yaml, { file: "export.yaml" });

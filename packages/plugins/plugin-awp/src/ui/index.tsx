@@ -149,7 +149,7 @@ export function AwpPage({ context }: PluginPageProps) {
   );
 }
 
-export function AwpIssuePanel({ context }: PluginDetailTabProps) {
+export function AwpTaskPanel({ context }: PluginDetailTabProps) {
   const { data } = usePluginData<IssueOrigin>("issue-origin", { companyId: context.companyId, issueId: context.entityId });
   const exportIssue = usePluginAction("export");
   const [exported, setExported] = useState<ExportResult | null>(null);

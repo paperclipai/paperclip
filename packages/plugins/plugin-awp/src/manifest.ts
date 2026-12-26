@@ -34,9 +34,9 @@ const manifest: PaperclipPluginManifestV1 = {
       },
       {
         type: "taskDetailView",
-        id: "awp-issue-panel",
+        id: "awp-task-panel",
         displayName: "AWP",
-        exportName: "AwpIssuePanel",
+        exportName: "AwpTaskPanel",
         entityTypes: ["issue"]
       }
     ]

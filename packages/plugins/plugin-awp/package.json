@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "type": "module",
   "private": true,
-  "description": "Import Agentic Workflow Protocol (AWP) manifests as Paperclip issue trees and export issue trees as AWP manifests.",
+  "description": "Import Agentic Workflow Protocol (AWP) manifests as Paperclip task trees and export task trees as AWP manifests.",
   "scripts": {
     "prebuild": "pnpm --filter @paperclipai/plugin-sdk ensure-build-deps",
     "build": "node ./esbuild.config.mjs",
