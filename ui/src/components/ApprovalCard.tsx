@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { CheckCircle2, XCircle, Clock } from "lucide-react";
@@ -55,6 +56,10 @@ export function ApprovalCard({
     approval.type !== "budget_override_required" &&
     (approval.status === "pending" || approval.status === "revision_requested");
   const hasFooter = showResolutionButtons || Boolean(detailLink || onOpen);
+  const alertRef = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    alertRef.current?.focus();
+  }, [actionError]);
 
   return (
     <Card className={uiStyle("block border-border/70 p-4", "block border-border p-4")}>
@@ -154,7 +159,7 @@ export function ApprovalCard({
         </div>
       ) : null}
       {actionError && (
-        <p ref={(el) => el?.focus()} tabIndex={-1} role="alert" className="mt-3 text-sm text-destructive">
+        <p ref={alertRef} tabIndex={-1} role="alert" className="mt-3 text-sm text-destructive">
           {actionError}
         </p>
       )}
