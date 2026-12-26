@@ -2456,6 +2456,45 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       expect(await db.select().from(companySecrets).where(eq(companySecrets.ownerUserId, owner))).toEqual([]);
     } finally { await db.delete(adapterAuthSessions).where(eq(adapterAuthSessions.id, session.id)); }
   });
+
+  async function createProviderAccount(issuePrefix: string) {
+    const companyId = randomUUID();
+    const userId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Provider app", issuePrefix });
+    await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "member" });
+    const save = (name: string, accounts = service) => accounts.save(companyId, userId, {
+      provider: "anthropic", method: "api_key", ownership: "personal", apiKey: "fixture", agentIds: [], allAgents: true, name,
+    }, `fixture-${name}`);
+    const first = await save("First");
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, first.connectionId));
+    return { companyId, connectionId: first.connectionId, applicationId: connection!.applicationId, save };
+  }
+
+  it("reactivates the same provider application after removing the last account", async () => {
+    const { companyId, connectionId, applicationId, save } = await createProviderAccount("AIA");
+    const application = () => db.select().from(toolApplications).where(eq(toolApplications.id, applicationId));
+    await toolAccessService(db).archiveConnection(connectionId, companyId);
+    expect(await application()).toMatchObject([{ status: "archived" }]);
+
+    const second = await save("Second");
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, second.connectionId));
+    expect(connection?.applicationId).toBe(applicationId);
+    expect(await application()).toMatchObject([{ status: "active", archivedAt: null }]);
+  });
+
+  it("locks the active provider application until the new account commits", async () => {
+    const { applicationId, save } = await createProviderAccount("AIR");
+    const tryLock = () => db.select({ id: toolApplications.id }).from(toolApplications)
+      .where(eq(toolApplications.id, applicationId))
+      .for("no key update", { skipLocked: true });
+
+    await db.transaction(async tx => {
+      await save("Second", aiConnectionService(tx as unknown as Db));
+      expect(await tryLock()).toEqual([]);
+    });
+    expect(await tryLock()).toEqual([{ id: applicationId }]);
+  });
+
   it("preserves connection identity and defaults through reconnect; revocation wins over older attempts", async () => {
     const current = await service.select({ ...input, userId: "bob" });
     const reconnect = { ...binding, ownership: "personal" as const, name: current.connection.name, apiKey: "fixture", agentIds: [], allAgents: true, connectionId: current.connection.id };

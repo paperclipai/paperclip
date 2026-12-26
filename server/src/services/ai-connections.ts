@@ -1062,8 +1062,15 @@ export function aiConnectionService(db: Db) {
               ),
             ),
           ),
-        );
+        )
+        .for("update");
       if (!app) throw unprocessable("Could not find the provider application");
+      if (app.status === "archived") {
+        await tx
+          .update(toolApplications)
+          .set({ status: "active", archivedAt: null, updatedAt: new Date() })
+          .where(and(eq(toolApplications.companyId, companyId), eq(toolApplications.id, app.id)));
+      }
       if (reconnect)
         await tx
           .update(toolConnections)
