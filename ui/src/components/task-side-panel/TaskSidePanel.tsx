@@ -12,6 +12,9 @@ import { PluginSlotMount } from "@/plugins/slots";
 import { TaskBrowserPanel } from "./TaskBrowserPanel";
 import { TaskPanelReader } from "./browse/TaskPanelReader";
 import { TaskPanelTabIcon } from "./browse/TaskPanelTabIcon";
+import { RightTaskPanel } from "./RightTaskPanel";
+import type { RightTaskStackEntry } from "./right-task-types";
+import { useDottasRightTaskEnabled } from "@/hooks/useDottasRightTaskEnabled";
 import { TaskPanelPeekContext, type TaskPanelPeek, type TaskPanelPeekTarget } from "@/context/TaskPanelPeekContext";
 import { useTaskPanelAllTasks } from "@/hooks/useTaskPanelAllTasks";
 import { useTaskPanelPeople } from "@/hooks/useTaskPanelPeople";
@@ -366,6 +369,8 @@ function TaskSidePanelForScope({
   // agent's output. With the flag off a chat keeps the issue's own panels.
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
   const { enabled: coordinatorWorkspaceEnabled } = useCoordinatorWorkspaceEnabled();
+  const { enabled: dottasRightTaskEnabled } = useDottasRightTaskEnabled();
+  const rightTaskStacksRef = useRef(new Map<string, RightTaskStackEntry[]>());
   const conversationAgentId = agentChatEnabled ? issue.conversationAgentId ?? null : null;
   const showRelatedTasks = showSubtasksTab && !conversationAgentId;
   const viewer = useTaskSidePanelFileRouting();
@@ -758,6 +763,9 @@ function TaskSidePanelForScope({
     markInteracted();
     if (tabId === "subtasks") subtasksDismissedRef.current = true;
     const tab = controller.tabs.find((candidate) => candidate.id === tabId);
+    if (tab?.payload.kind === "task") {
+      rightTaskStacksRef.current.delete(tabId);
+    }
     if (tab?.payload.kind === "plugin-panel") {
       const panel = pluginPanels.find(panel => taskPluginPanelId(panel) === tabId);
       if (panel) { dismissedPluginPanels.add(pluginPanelKey(panel)); notifyTaskPluginPanelClosed(panel, issue.id); }
@@ -1102,7 +1110,20 @@ function TaskSidePanelForScope({
   } else if (activeTab.payload.kind === "attachment") {
     content = <TaskAttachmentPanel key={activeTab.payload.attachmentId} issueId={issue.id} attachmentId={activeTab.payload.attachmentId} />;
   } else if (activeTab.payload.kind === "task") {
-    content = <TaskPanelReader key={activeTab.payload.taskRef} taskRef={activeTab.payload.taskRef} />;
+    content = dottasRightTaskEnabled ? (
+      <RightTaskPanel
+        key={activeTab.id}
+        taskRef={activeTab.payload.taskRef}
+        initialTitle={activeTab.label}
+        initialStack={rightTaskStacksRef.current.get(activeTab.id)}
+        onStackChange={(nextStack) => {
+          rightTaskStacksRef.current.set(activeTab.id, nextStack);
+        }}
+        centerTaskRefs={[issue.id, ...(issue.identifier ? [issue.identifier] : [])]}
+      />
+    ) : (
+      <TaskPanelReader key={activeTab.payload.taskRef} taskRef={activeTab.payload.taskRef} />
+    );
   } else if (activeTab.payload.kind === "record") {
     content = <TaskRecordPanel key={activeTab.payload.recordId} companyId={issue.companyId} recordId={activeTab.payload.recordId} />;
   } else if (activeTab.payload.kind === "skill") {
@@ -1146,7 +1167,10 @@ function TaskSidePanelForScope({
     );
   }
 
-  const contentMode = activeTab?.contentMode ?? "full-bleed";
+  const contentMode =
+    activeTab?.payload.kind === "task" && dottasRightTaskEnabled
+      ? "full-bleed"
+      : activeTab?.contentMode ?? "full-bleed";
   const header = <>{tabStrip}{hasArtifactUploadSlot ? (
     // Keep the header footprint stable when selection changes. Hidden controls
     // retain their space but cannot receive focus or open the file picker.

@@ -1,0 +1,293 @@
+// @vitest-environment jsdom
+import { act, useEffect, useState, type ComponentProps, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { Issue } from "@paperclipai/shared";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
+import type { EmbeddedTaskPanelHost, EmbeddedTaskSubPanelContext } from "./right-task-types";
+import { RightTaskPanel } from "./RightTaskPanel";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+vi.mock("@/lib/router", () => ({
+  useLocation: () => ({ pathname: "/PAP/issues/PAP-301", search: "", hash: "", state: null }),
+  useNavigate: () => vi.fn(),
+  Link: ({ to, children, disableIssueQuicklook: _q, state: _s, ...props }: ComponentProps<"a"> & {
+    to: string; children?: ReactNode; disableIssueQuicklook?: boolean; state?: unknown;
+  }) => <a href={to} {...props}>{children}</a>,
+}));
+
+vi.mock("@/components/IssueProperties", () => ({
+  IssueProperties: ({ issue }: { issue: Issue }) => <div data-testid="mock-properties">Properties for {issue.identifier}</div>,
+}));
+vi.mock("@/components/issue-properties/IssuePropertiesPlansTab", () => ({
+  IssuePropertiesPlansTab: ({ issue }: { issue: Issue }) => <div data-testid="mock-plan">Plan for {issue.identifier}</div>,
+}));
+vi.mock("@/components/issue-properties/IssuePropertiesArtifactsTab", () => ({
+  IssuePropertiesArtifactsTab: ({
+    issue,
+    onOpenDocument,
+  }: {
+    issue: Issue;
+    onOpenDocument: (doc: { key: string; title: string | null }) => void;
+  }) => (
+    <div data-testid="mock-artifacts">
+      <span>Artifacts for {issue.identifier}</span>
+      <button type="button" onClick={() => onOpenDocument({ key: "spec", title: "Architecture spec" })}>
+        Open spec
+      </button>
+    </div>
+  ),
+}));
+vi.mock("./TaskDocumentPanel", () => ({
+  TaskDocumentPanel: ({ documentKey, issueId }: { documentKey: string; issueId: string }) => (
+    <div data-testid="mock-document">Document {documentKey} on {issueId}</div>
+  ),
+}));
+vi.mock("./TaskAttachmentPanel", () => ({
+  TaskAttachmentPanel: ({ attachmentId }: { attachmentId: string }) => (
+    <div data-testid="mock-attachment">Attachment {attachmentId}</div>
+  ),
+}));
+vi.mock("./TaskRecordPanel", () => ({
+  TaskRecordPanel: ({ recordId }: { recordId: string }) => (
+    <div data-testid="mock-record">Record {recordId}</div>
+  ),
+}));
+vi.mock("./TaskSkillPanel", () => ({
+  TaskSkillPanel: ({ skillId }: { skillId: string }) => (
+    <div data-testid="mock-skill">Skill {skillId}</div>
+  ),
+}));
+vi.mock("./TaskWorkspaceFilePanel", () => ({
+  TaskWorkspaceFilePanel: ({ payload }: { payload: { path: string } }) => (
+    <div data-testid="mock-workspace-file">File {payload.path}</div>
+  ),
+}));
+vi.mock("@/hooks/useIssueArtifactUploads", () => ({
+  useIssueArtifactUploads: () => ({ upload: vi.fn(), announcement: "" }),
+}));
+
+function SubtasksPeekStub({ targetRef, targetTitle }: { targetRef: string; targetTitle: string }) {
+  const peek = useTaskPanelPeek();
+  return (
+    <div data-testid="mock-subtasks">
+      <button type="button" onClick={() => peek?.open({ taskRef: targetRef, title: targetTitle })}>
+        Peek {targetRef}
+      </button>
+    </div>
+  );
+}
+
+vi.mock("@/pages/IssueDetail", () => ({
+  TaskDetailSurface: ({ embeddedPanel }: { embeddedPanel?: EmbeddedTaskPanelHost }) => {
+    const [draft, setDraft] = useState("");
+    const taskRef = embeddedPanel?.taskRef ?? "UNKNOWN";
+    useEffect(() => {
+      if (!embeddedPanel?.onSubPanelContextChange) return;
+      const issue = {
+        id: `id-${taskRef}`,
+        companyId: "company-1",
+        identifier: taskRef,
+        title: `Task ${taskRef}`,
+        status: "in_progress",
+        priority: "medium",
+      } as Issue;
+      const ctx: EmbeddedTaskSubPanelContext = {
+        taskRef,
+        issue,
+        childIssues: [],
+        onAddSubIssue: vi.fn(),
+        onUpdate: vi.fn(),
+        onFocusExecutionDecision: vi.fn(),
+        hasActiveRun: false,
+        documentEditor: {},
+        documents: [],
+        planDocument: {
+          id: `plan-${taskRef}`,
+          companyId: "company-1",
+          issueId: issue.id,
+          key: "plan",
+          title: "Plan",
+          format: "markdown",
+          body: "# Plan",
+          latestRevisionId: "rev-1",
+          latestRevisionNumber: 1,
+          createdByAgentId: null,
+          createdByUserId: null,
+          updatedByAgentId: null,
+          updatedByUserId: null,
+          lockedAt: null,
+          lockedByAgentId: null,
+          lockedByUserId: null,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        pluginPanels: [],
+        browsers: [],
+        browsersError: false,
+        tasksTab: {
+          count: 1,
+          browsable: true,
+          content: <SubtasksPeekStub targetRef="PAP-303" targetTitle="Child task" />,
+        },
+        onCheckMonitorNow: vi.fn(),
+        checkingMonitorNow: false,
+        fileTabsEnabled: true,
+        openIssueGallery: () => false,
+      };
+      embeddedPanel.onSubPanelContextChange(ctx);
+      return () => embeddedPanel.onSubPanelContextChange?.(null);
+    }, [embeddedPanel, taskRef]);
+
+    return (
+      <div data-testid={`embedded-task-${taskRef}`}>
+        <h2>Task {taskRef}</h2>
+        <button
+          type="button"
+          onClick={() => embeddedPanel?.onOpenPanelView({ kind: "issue-document", documentKey: "plan", label: "Plan" })}
+        >
+          Click plan card
+        </button>
+        <button
+          type="button"
+          onClick={() => embeddedPanel?.onOpenPanelView({ kind: "record", recordId: "rec-1", label: "Acme Corp" })}
+        >
+          Click record card
+        </button>
+        <textarea
+          aria-label={`Composer for ${taskRef}`}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+        />
+      </div>
+    );
+  },
+}));
+
+describe("RightTaskPanel", () => {
+  let root: Root;
+  let container: HTMLDivElement;
+  let client: QueryClient;
+
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    client.clear();
+    container.remove();
+  });
+
+  async function renderPanel() {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <RightTaskPanel taskRef="PAP-302" initialTitle="Fix webhook retry" />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    for (let i = 0; i < 3; i += 1) {
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    }
+  }
+
+  it("renders the embedded task view with an Open task link up top and drills into sub-views with breadcrumbs while preserving composer state", async () => {
+    await renderPanel();
+
+    const openLink = container.querySelector<HTMLAnchorElement>('[data-testid="right-task-open-full"]');
+    expect(openLink?.getAttribute("href")).toBe("/issues/PAP-302");
+    expect(openLink?.textContent).toContain("Open task");
+
+    const textarea = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Composer for PAP-302"]')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+      setter.call(textarea, "Check retry jitter");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(textarea.value).toBe("Check retry jitter");
+
+    // Drill into Plan from the thread
+    const planBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Click plan card")!;
+    await act(async () => planBtn.click());
+
+    const breadcrumb = container.querySelector('[data-testid="right-task-breadcrumb"]');
+    expect(breadcrumb?.textContent).toContain("PAP-302");
+    expect(breadcrumb?.textContent).toContain("Plan");
+    expect(container.querySelector('[data-testid="mock-plan"]')?.textContent).toBe("Plan for PAP-302");
+
+    // Go back via breadcrumb and confirm the composer draft survived
+    const rootCrumb = [...breadcrumb!.querySelectorAll("button")].find((b) => b.textContent === "PAP-302")!;
+    await act(async () => rootCrumb.click());
+    expect(container.querySelector('[data-testid="right-task-breadcrumb"]')).toBeNull();
+    expect(container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Composer for PAP-302"]')?.value).toBe(
+      "Check retry jitter",
+    );
+  });
+
+  it("supports multi-level drill-down into Tasks -> nested task -> sub-view and updates Open task target", async () => {
+    await renderPanel();
+
+    const tasksBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("Tasks"))!;
+    await act(async () => tasksBtn.click());
+    expect(container.querySelector('[data-testid="right-task-breadcrumb"]')?.textContent).toContain("Tasks");
+
+    const peekBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Peek PAP-303")!;
+    await act(async () => peekBtn.click());
+    for (let i = 0; i < 3; i += 1) {
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    }
+
+    const breadcrumb = container.querySelector('[data-testid="right-task-breadcrumb"]');
+    expect(breadcrumb?.textContent).toContain("PAP-302");
+    expect(breadcrumb?.textContent).toContain("Tasks");
+    expect(breadcrumb?.textContent).toContain("PAP-303");
+
+    // Open task now targets the nested active task PAP-303
+    const openLink = container.querySelector<HTMLAnchorElement>('[data-testid="right-task-open-full"]');
+    expect(openLink?.getAttribute("href")).toBe("/issues/PAP-303");
+
+    // Drill from PAP-303 into its Record
+    const recBtn = [...container.querySelectorAll<HTMLButtonElement>('[data-testid="embedded-task-PAP-303"] button')].find(
+      (b) => b.textContent === "Click record card",
+    )!;
+    await act(async () => recBtn.click());
+    expect(container.querySelector('[data-testid="mock-record"]')?.textContent).toBe("Record rec-1");
+    expect(container.querySelector('[data-testid="right-task-breadcrumb"]')?.textContent).toContain("Acme Corp");
+
+    // Jump all the way back to PAP-302 in one click
+    const rootCrumb = [...container.querySelectorAll<HTMLButtonElement>('[data-testid="right-task-breadcrumb"] button')].find(
+      (b) => b.textContent === "PAP-302",
+    )!;
+    await act(async () => rootCrumb.click());
+    expect(container.querySelector('[data-testid="right-task-open-full"]')?.getAttribute("href")).toBe("/issues/PAP-302");
+  });
+
+  it("drills from Artifacts into a document with a 3-level breadcrumb", async () => {
+    await renderPanel();
+
+    const artifactsBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Artifacts")!;
+    await act(async () => artifactsBtn.click());
+    expect(container.querySelector('[data-testid="mock-artifacts"]')).toBeTruthy();
+
+    const specBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Open spec")!;
+    await act(async () => specBtn.click());
+    expect(container.querySelector('[data-testid="mock-document"]')?.textContent).toContain("Document spec");
+    const breadcrumb = container.querySelector('[data-testid="right-task-breadcrumb"]')!;
+    expect(breadcrumb.textContent).toContain("PAP-302");
+    expect(breadcrumb.textContent).toContain("Artifacts");
+    expect(breadcrumb.textContent).toContain("Architecture spec");
+  });
+});
