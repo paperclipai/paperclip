@@ -1793,10 +1793,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const errorCode = UNATTENDED_WORK_LIMIT_REACHED_REASON;
       const stopped = await cancelClosedTaskContinuation(run, issueId, { error, errorCode });
       if (stopped.kind === "cancelled") {
-        await holdTaskAtUnattendedWorkLimit(db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id,
-          since: unattendedWork.since, reached: limitReached, alreadyReported: Boolean(unattendedWork.stoppedBy) });
+        // Not held: a person acted meanwhile, so recovery may continue the task.
+        const held = await holdTaskAtUnattendedWorkLimit(db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id });
         await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: stopped.run.finishedAt ?? new Date(), error: errorCode });
-        await releaseIssueExecutionAndPromote(stopped.run, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+        await releaseIssueExecutionAndPromote(stopped.run, { suppressImmediateRecovery: held, deferredPostCommitEffects });
       }
       // A person's undelivered message rides on this run, so a person is here.
       if (stopped.kind !== "carries_person_message") return null;

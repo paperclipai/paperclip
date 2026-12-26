@@ -1,10 +1,11 @@
-import { and, eq, gt, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, costEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON, ISSUE_DISPOSITION_REPAIR_RETRY_REASON } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { recoveryRunSql } from "../continuation-cause.js";
 import { UNATTENDED_WORK_LIMIT_REACHED_REASON, endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
+import { NATIVE_PRE_DISPATCH_FAILURE_KEY } from "../heartbeat/run-failure-cause.js";
 import { EXTERNAL_CHAT_MESSAGE_WAKE_REASON } from "../queued-comment-delivery.js";
 import { executeIssuePostCommitActions, issueService, type IssuePostCommitAction } from "../issues.js";
 import { systemNoticePresentation } from "./notice-format.js";
@@ -51,8 +52,6 @@ const PERSON_ACTIONS = ["issue.updated", "issue.recovery_action_resolved"];
 const LIMIT_REACHED_ACTION = "issue.unattended_work_limit_reached";
 
 export type UnattendedWork = {
-  /** When a person last acted on the task, or the start of the long window. */
-  since: Date;
   /** Whether the run about to start is one of Paperclip's own restarts. */
   isRestart: boolean;
   restartsShort: number;
@@ -126,9 +125,10 @@ export async function readUnattendedWork(db: Db, input: { companyId: string; iss
       where r.company_id = ${companyId} and r.context_snapshot->>'issueId' = ${issueId} and r.created_at > person.since
         and r.id <> ${runId} and r.started_at is not null and not ${endedBeforeStartingWorkSql("r" as never)}
         and coalesce(r.result_json #>> '{executionRecovery,providerWorkStarted}', '') <> 'false'
+        and coalesce(r.result_json #>> ${`{${NATIVE_PRE_DISPATCH_FAILURE_KEY},providerWorkStarted}`}::text[], '') <> 'false'
     )
     select
-      (select since from person) as since, (select stopped_by from person) as stopped_by,
+      (select stopped_by from person) as stopped_by,
       (select ${restart} from ${heartbeatRuns} r where r.company_id = ${companyId} and r.id = ${runId}) as is_restart,
       count(*) filter (where work.restart and work.recent)::int as restarts_short,
       count(*) filter (where work.restart)::int as restarts_long,
@@ -138,7 +138,7 @@ export async function readUnattendedWork(db: Db, input: { companyId: string; iss
         from ${costEvents} e where e.company_id = ${companyId}
           and e.heartbeat_run_id in (select id from work where restart and recent)) as restart_tokens_short
     from work`)];
-  return { since: new Date(row!.since as string | Date), isRestart: row?.is_restart === true, restartsShort: Number(row?.restarts_short ?? 0), restartsLong: Number(row?.restarts_long ?? 0),
+  return { isRestart: row?.is_restart === true, restartsShort: Number(row?.restarts_short ?? 0), restartsLong: Number(row?.restarts_long ?? 0),
     runsShort: Number(row?.runs_short ?? 0), runsLong: Number(row?.runs_long ?? 0), restartTokensShort: Number(row?.restart_tokens_short ?? 0),
     stoppedBy: (row?.stopped_by as UnattendedWorkLimitReached | null) ?? null };
 }
@@ -152,19 +152,22 @@ export function unattendedWorkLimitText(reached: UnattendedWorkLimitReached): st
     + "Check the latest runs, then send a message or press Retry to continue.";
 }
 
-/** Stops the task until a person acts, and says why on the task. Safe to repeat. */
-export async function holdTaskAtUnattendedWorkLimit(db: Db, input: { companyId: string; issueId: string; agentId: string; runId: string;
-  since: Date; reached: UnattendedWorkLimitReached; alreadyReported: boolean }): Promise<void> {
-  const { companyId, issueId, reached } = input;
+/**
+ * Stops the task until a person acts, and says why on the task. Safe to repeat.
+ * Decides again under the task's lock, because a person can act after the claim
+ * read the limit. Returns false when that happened and the task may continue.
+ */
+export async function holdTaskAtUnattendedWorkLimit(db: Db, input: { companyId: string; issueId: string; agentId: string; runId: string }): Promise<boolean> {
+  const { companyId, issueId } = input;
   const publications: ActivityPublication[] = [];
   const postCommitActions: IssuePostCommitAction[] = [];
-  const held = await db.transaction(async tx => {
+  const { stopped, reported } = await db.transaction(async tx => {
     const [issue] = await tx.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
       .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
-    if (!issue || ["done", "cancelled"].includes(issue.status)) return false;
-    const [reported] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, companyId),
-      eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId), eq(activityLog.action, LIMIT_REACHED_ACTION),
-      gt(activityLog.createdAt, input.since))).limit(1);
+    if (!issue || ["done", "cancelled"].includes(issue.status)) return { stopped: true, reported: null };
+    const work = await readUnattendedWork(tx as unknown as Db, input);
+    const reached = decideUnattendedWorkLimit(work);
+    if (!reached) return { stopped: false, reported: null };
     const text = unattendedWorkLimitText(reached);
     const service = issueService(tx as unknown as Db);
     // A review keeps its status: its reviewer and stage stay valid, only the runs stop.
@@ -178,16 +181,17 @@ export async function holdTaskAtUnattendedWorkLimit(db: Db, input: { companyId: 
       fingerprint: `unattended-work-limit:${issueId}:${input.runId}`, nextAction: text, attemptCount: 1,
       evidence: { runId: input.runId, unattendedWorkLimit: reached },
     }).onConflictDoNothing();
-    if (reported || input.alreadyReported) return false;
+    if (work.stoppedBy) return { stopped: true, reported: null };
     await service.addComment(issueId, text, {}, { authorType: "system",
       presentation: systemNoticePresentation({ tone: "danger", title: "Stopped to avoid wasting tokens" }) }, tx);
     await logActivity(tx as unknown as Db, { companyId, actorType: "system", actorId: "unattended-work-limit", runId: input.runId,
       agentId: input.agentId, action: LIMIT_REACHED_ACTION, entityType: "issue", entityId: issueId,
       details: { ...reached, previousStatus: issue.status } }, publications);
-    return true;
+    return { stopped: true, reported: reached };
   });
   for (const publication of publications) publishActivity(publication);
   await executeIssuePostCommitActions(db, postCommitActions);
-  if (held) logger.warn({ event: "unattended_work_limit.reached", companyId, issueId, agentId: input.agentId, runId: input.runId, ...reached },
+  if (reported) logger.warn({ event: "unattended_work_limit.reached", companyId, issueId, agentId: input.agentId, runId: input.runId, ...reported },
     "Task stopped: it reached its limit of work without a person");
+  return stopped;
 }

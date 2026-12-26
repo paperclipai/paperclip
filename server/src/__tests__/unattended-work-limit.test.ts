@@ -8,7 +8,8 @@ import { issueService } from "../services/issues.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
-import { UNATTENDED_WORK_LIMITS, decideUnattendedWorkLimit, readUnattendedWork } from "../services/recovery/unattended-work-limit.js";
+import { UNATTENDED_WORK_LIMITS, decideUnattendedWorkLimit, holdTaskAtUnattendedWorkLimit, readUnattendedWork } from "../services/recovery/unattended-work-limit.js";
+import { NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD } from "../services/heartbeat/run-failure-cause.js";
 import { continuedDispositionEpisode, legacyDispositionEpisode } from "../services/recovery/legacy-continuation.js";
 
 const execute = vi.hoisted(() => vi.fn(async () => ({ exitCode: 0, signal: null, timedOut: false, errorMessage: null, summary: "Done for now.",
@@ -60,11 +61,12 @@ describe.skipIf(!support.supported)("unattended work limit", () => {
       adapterConfig: { command: "true" }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } }, permissions: {} });
     await db.insert(issues).values({ id: issueId, companyId, title: "Task", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: "owner" });
     /** Past runs, `everyMs` apart, the newest one minute ago. They succeeded: success never resets this limit. */
-    async function past(count: number, options: { wakeReason?: string; everyMs?: number; tokens?: number; cached?: number; neverStarted?: true } = {}) {
+    async function past(count: number, options: { wakeReason?: string; everyMs?: number; tokens?: number; cached?: number; neverStarted?: true;
+      beforeProvider?: Record<string, unknown> } = {}) {
       const rows = Array.from({ length: count }, (_, index) => {
         const at = new Date(Date.now() - MINUTE - index * (options.everyMs ?? 10 * MINUTE));
         return { id: randomUUID(), companyId, agentId, issueId, scopeKind: "issue" as const, invocationSource: "automation",
-          status: options.neverStarted ? "cancelled" : "succeeded", startedAt: options.neverStarted ? null : at, finishedAt: at, createdAt: at,
+          status: options.neverStarted ? "cancelled" : options.beforeProvider ? "failed" : "succeeded", resultJson: options.beforeProvider ?? null, startedAt: options.neverStarted ? null : at, finishedAt: at, createdAt: at,
           ...(options.neverStarted ? { errorCode: "execution_reconciliation_required" } : {}),
           contextSnapshot: { issueId, wakeReason: options.wakeReason ?? "issue_disposition_repair" } };
       });
@@ -187,6 +189,23 @@ describe.skipIf(!support.supported)("unattended work limit", () => {
     expect(legacyDispositionEpisode(replacement!)).toMatchObject(episode);
   }, 30_000);
 
+  it("does not stop a task that a person changed after the limit was read", async () => {
+    const f = await fixture();
+    await f.past(restarts.short);
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, scopeKind: "issue",
+      invocationSource: "automation", status: "cancelled", contextSnapshot: { issueId: f.issueId, wakeReason: "issue_disposition_repair" } });
+    const scope = { companyId: f.companyId, issueId: f.issueId, runId };
+    expect(decideUnattendedWorkLimit(await readUnattendedWork(db, scope))).toMatchObject({ limit: "restarts" });
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "user", actorId: "owner", action: "issue.updated",
+      entityType: "issue", entityId: f.issueId });
+    expect(await holdTaskAtUnattendedWorkLimit(db, { ...scope, agentId: f.agentId })).toBe(false);
+    expect(await f.status()).toBe("in_progress");
+    expect(await f.holds("escalated")).toHaveLength(0);
+    expect(await f.notices()).toHaveLength(0);
+    expect(await f.decide()).toBeNull();
+  }, 30_000);
+
   it("keeps another open recovery action and still stops the runs", async () => {
     const f = await fixture();
     await f.past(restarts.short);
@@ -238,9 +257,11 @@ describe.skipIf(!support.supported)("unattended work limit", () => {
     expect(await f.decide("issue_monitor_due")).toMatchObject({ limit: "runs", windowHours: 6 });
   });
 
-  it("does not count runs that never started, or runs outside the window", async () => {
+  it("does not count runs that never started, runs that failed before the provider, or runs outside the window", async () => {
     const f = await fixture();
     await f.past(restarts.long * 2, { neverStarted: true, everyMs: MINUTE });
+    await f.past(restarts.long, { everyMs: MINUTE, beforeProvider: { [NATIVE_PRE_DISPATCH_FAILURE_KEY]: NATIVE_PRE_DISPATCH_FAILURE_RECORD } });
+    await f.past(restarts.long, { everyMs: MINUTE, beforeProvider: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
     await f.past(restarts.short - 1);
     expect(await f.decide()).toBeNull();
     const old = await fixture();
