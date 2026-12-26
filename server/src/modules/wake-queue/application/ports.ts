@@ -415,9 +415,19 @@ export interface WakeAdmissionReader {
       issueId: string;
       /** Matches only deferred wakes for this chat conversation or for no conversation. */
       chatConversationId?: string | null;
+      conversation?: boolean;
       durableActor?: { type: string | null; id: string | null };
     },
   ): Promise<ExistingDeferredWake | null>;
+  readConversationBatch(
+    input: {
+      companyId: string;
+      issueId: string;
+      commentId: string | null;
+      chatConversationId: string | null;
+      activeRunContext: unknown;
+    },
+  ): Promise<{ joinsSavedWake: boolean; joinsActiveRun: boolean }>;
 }
 
 /** The transaction-scoped write operations that admit a wake behind an active issue execution. */

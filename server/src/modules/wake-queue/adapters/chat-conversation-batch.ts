@@ -39,6 +39,26 @@ export function deferredWakeHoldsNoOtherConversation(companyId: string, conversa
   )`;
 }
 
+export function waitingConversationReset(companyId: string, issueId: string, wake: SQL = sql`${agentWakeupRequests}`): SQL {
+  const ids = sql`${wake}.payload -> ${DEFERRED_WAKE_CONTEXT_KEY}::text -> 'wakeCommentIds'`;
+  return sql`(${wake}.company_id = ${companyId}::uuid
+    and ${wake}.status = 'deferred_issue_execution'
+    and ${wake}.payload ->> 'issueId' = ${issueId}
+    and exists (select 1 from issue_comments command
+      where command.company_id = ${companyId}::uuid and command.issue_id = ${issueId}::uuid
+        and command.author_user_id is not null and btrim(command.body, E' \\t\\r\\n') = '/new'
+        and ${ids} @> to_jsonb(command.id::text)))`;
+}
+
+export function joinableConversationWake(companyId: string, issueId: string, conversationId: string | null): SQL {
+  const context = sql`${agentWakeupRequests.payload} -> ${DEFERRED_WAKE_CONTEXT_KEY}::text`;
+  return sql`(jsonb_typeof(${context} -> 'wakeCommentIds') = 'array' and ${context} -> 'wakeCommentIds' <> '[]'::jsonb
+    and ${context} ->> ${CHAT_CONVERSATION_ID_KEY}::text is not distinct from ${conversationId}::text
+    and not exists (select 1 from agent_wakeup_requests later
+      where ${waitingConversationReset(companyId, issueId, sql`later`)}
+        and later.requested_at >= ${agentWakeupRequests}.requested_at))`;
+}
+
 /** The ids among `commentIds` that are inbound chat messages of a conversation other than `conversationId`. */
 export async function otherConversationCommentIds(
   tx: Db,
