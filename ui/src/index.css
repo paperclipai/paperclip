@@ -6317,6 +6317,10 @@ html[data-design-proposal] .design-navigation-group-label {
   opacity: 0;
   pointer-events: none;
 }
+[data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="true"] {
+  width: min(var(--design-page-search-width), 100%);
+  min-width: 0;
+}
 [data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="true"] input {
   opacity: 1;
 }
@@ -7170,13 +7174,13 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   margin-inline-start: auto;
 }
 @container list-tools (max-width: 46rem) {
-  [data-ui-refresh] [data-canonical-toolbar] [data-toolbar-search]:not([data-toolbar-search-expandable="true"][data-expanded="false"]) {
+  [data-ui-refresh] [data-canonical-toolbar] [data-toolbar-search]:not([data-toolbar-search-expandable="true"]) {
     flex: 1 1 var(--design-page-search-min);
     min-width: 0;
   }
 }
 @container list-tools (max-width: 30rem) {
-  [data-ui-refresh] [data-canonical-toolbar]:not([data-canonical-toolbar="tasks"], [data-canonical-toolbar="inbox"]) [data-toolbar-search]:not([data-toolbar-search-expandable="true"][data-expanded="false"]) {
+  [data-ui-refresh] [data-canonical-toolbar]:not([data-canonical-toolbar="tasks"], [data-canonical-toolbar="inbox"]) [data-toolbar-search]:not([data-toolbar-search-expandable="true"]) {
     flex-basis: 100%;
   }
 }
