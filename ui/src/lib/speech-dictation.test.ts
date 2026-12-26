@@ -41,6 +41,15 @@ describe("speech dictation helpers", () => {
     expect(readDictationEvent(event)).toEqual({ finalText: "open the", interimText: "settings" });
   });
 
+  it("keeps unchanged interim words before resultIndex in the preview", () => {
+    const result = (transcript: string, isFinal: boolean) => Object.assign([{ transcript }], { isFinal });
+    const event = {
+      resultIndex: 2,
+      results: [result("already handled", true), result("open the ", false), result("settings page", false)],
+    };
+    expect(readDictationEvent(event)).toEqual({ finalText: "", interimText: "open the settings page" });
+  });
+
   it("keeps silent stops quiet and explains real errors", () => {
     expect(dictationErrorMessage("no-speech")).toBeNull();
     expect(dictationErrorMessage("aborted")).toBeNull();
