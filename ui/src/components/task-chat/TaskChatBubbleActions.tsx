@@ -2,10 +2,20 @@ import type {
   FeedbackDataSharingPreference,
   FeedbackVoteValue,
 } from "@paperclipai/shared";
+import { useState } from "react";
 import { useCopyAction } from "@/lib/use-copy-action";
 import { IssueChatFeedbackButtons } from "@/components/AgentBubbleActionRow";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { Check, Copy, X, Info } from "lucide-react";
+import { Check, Copy, X, Info, Trash2 } from "lucide-react";
 
 /** Feedback-vote wiring for an agent bubble, resolved per comment by the host. */
 export interface TaskChatBubbleFeedback {
@@ -30,12 +40,15 @@ export function TaskChatBubbleActions({
   copyText,
   feedback,
   fastResponse,
+  onDelete,
 }: {
   copyText: string;
   fastResponse?: boolean;
   feedback?: TaskChatBubbleFeedback | null;
+  onDelete?: () => Promise<void> | void;
 }) {
   const { copied, failed, copy } = useCopyAction(2000);
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const label = failed ? "Couldn’t copy message" : "Copy message";
 
   return (
@@ -65,6 +78,43 @@ export function TaskChatBubbleActions({
           termsUrl={feedback.termsUrl}
           onVote={feedback.onVote}
         />
+      ) : null}
+      {onDelete ? (
+        <>
+          <button
+            type="button"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-destructive"
+            title="Delete comment"
+            aria-label="Delete comment"
+            onClick={() => setDeleteDialogOpen(true)}
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+          <Dialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
+            <DialogContent>
+              <DialogHeader>
+                <DialogTitle>Delete comment?</DialogTitle>
+                <DialogDescription>
+                  The comment will be removed from this thread.
+                </DialogDescription>
+              </DialogHeader>
+              <DialogFooter>
+                <Button variant="outline" onClick={() => setDeleteDialogOpen(false)}>
+                  Cancel
+                </Button>
+                <Button
+                  variant="destructive"
+                  onClick={() => {
+                    setDeleteDialogOpen(false);
+                    void onDelete();
+                  }}
+                >
+                  Delete comment
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
+        </>
       ) : null}
     </div>
   );
