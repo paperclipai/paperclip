@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { forbidden, HttpError, unauthorized } from "../errors.js";
-import { classifyChatPublicationError } from "./chat-publication-errors.js";
+import {
+  ChatProviderEditUnconfirmedError,
+  classifyChatPublicationError,
+} from "./chat-publication-errors.js";
 
 function providerError(
   name: string,
@@ -488,4 +491,39 @@ describe("chat publication error classification", () => {
     expect(classifyChatPublicationError(Object.assign(new Error("slow down"), { status: 429 }), 1, "not_started")).toMatchObject({ kind: "retry", providerRateLimit: true });
   });
 
+
+  it("retries an unconfirmed Telegram edit but keeps an unconfirmed send ambiguous", () => {
+    const network = () =>
+      providerError("NetworkError", "NETWORK_ERROR", {
+        adapter: "telegram",
+        message: "Network error calling Telegram editMessageText",
+      });
+    expect(classifyChatPublicationError(network(), 1)).toMatchObject({
+      kind: "delivery_unknown",
+    });
+    const edit = new ChatProviderEditUnconfirmedError(network());
+    expect(edit.message).toBe("Network error calling Telegram editMessageText");
+    expect(classifyChatPublicationError(edit, 1)).toEqual({
+      kind: "retry",
+      retryAfterMs: 2_000,
+      reason: "Network error calling Telegram editMessageText",
+    });
+    expect(classifyChatPublicationError(edit, 10)).toMatchObject({
+      kind: "retry",
+      retryAfterMs: 60_000,
+    });
+  });
+
+  it("keeps provider-directed handling for a wrapped edit failure", () => {
+    expect(
+      classifyChatPublicationError(
+        new ChatProviderEditUnconfirmedError(
+          providerError("AdapterRateLimitError", "RATE_LIMITED", {
+            retryAfter: 5,
+          }),
+        ),
+        1,
+      ),
+    ).toMatchObject({ kind: "retry", retryAfterMs: 5_000, providerRateLimit: true });
+  });
 });

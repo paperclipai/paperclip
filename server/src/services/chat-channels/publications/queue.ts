@@ -180,6 +180,50 @@ export function createChatPublicationQueue(db: Db, options: PublicationQueueOpti
     );
   }
 
+  const BLOCKED_CONVERSATION_WARN_INTERVAL_MS = 15 * 60_000;
+  const blockedConversationWarnings = new Map<string, { blocked: number; at: number }>();
+
+  async function warnConversationsBlockedByUnknownDelivery() {
+    const blocker = alias(chatPublications, "blocking_chat_publications");
+    const rows = await db
+      .select({
+        blockingPublicationId: blocker.id,
+        endpointId: blocker.endpointId,
+        conversationId: blocker.conversationId,
+        issueId: blocker.issueId,
+        blocked: sql<number>`count(*)::int`,
+      })
+      .from(blocker)
+      .innerJoin(
+        chatPublications,
+        and(
+          eq(chatPublications.conversationId, blocker.conversationId),
+          inArray(chatPublications.state, ["pending", "retry"]),
+          earlierPublicationBlocksLater(blocker, chatPublications),
+        ),
+      )
+      .where(eq(blocker.state, "delivery_unknown"))
+      .groupBy(blocker.id, blocker.endpointId, blocker.conversationId, blocker.issueId);
+    const now = Date.now();
+    const current = new Set(rows.map((row) => row.blockingPublicationId));
+    for (const id of blockedConversationWarnings.keys())
+      if (!current.has(id)) blockedConversationWarnings.delete(id);
+    for (const row of rows) {
+      const previous = blockedConversationWarnings.get(row.blockingPublicationId);
+      if (
+        previous &&
+        previous.blocked >= row.blocked &&
+        now - previous.at < BLOCKED_CONVERSATION_WARN_INTERVAL_MS
+      )
+        continue;
+      blockedConversationWarnings.set(row.blockingPublicationId, { blocked: row.blocked, at: now });
+      logger.warn(
+        row,
+        "chat conversation blocked behind a delivery_unknown publication; resolve it in the endpoint Activity",
+      );
+    }
+  }
+
   async function processPendingPublications(
     limit = 25,
     { waitForCompletion = true, maintenance = true, scope, canContinue = () => true }: {
@@ -192,6 +236,10 @@ export function createChatPublicationQueue(db: Db, options: PublicationQueueOpti
       await enqueueInboundWakeupPublications();
       await reconcileTerminalConfirmationActions(limit);
     }
+    if (!scope)
+      await warnConversationsBlockedByUnknownDelivery().catch((error: unknown) => {
+        logger.warn({ error: redactError(error) }, "blocked chat conversation scan failed");
+      });
     if (isShuttingDown() || !canContinue()) return 0;
     const scopeCondition = scope ? and(eq(chatPublications.companyId, scope.companyId),
       eq(chatPublications.endpointId, scope.endpointId), eq(chatPublications.conversationId, scope.conversationId)) : undefined;

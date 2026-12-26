@@ -22,6 +22,7 @@ import { issueService } from "../../services/issues.js";
 import { issueThreadInteractionService } from "../../services/issue-thread-interactions.js";
 import { type TestDb, describeEmbeddedPostgres, FakeChatSdkRuntime, fakeTelegramFetch, makeThread, makeMessage } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
+import { logger } from "../../middleware/logger.js";
 
 describeEmbeddedPostgres("chat channels: telegram drafts and progress", () => {
   const h = createChatChannelHarness();
@@ -605,25 +606,18 @@ describeEmbeddedPostgres("chat channels: telegram drafts and progress", () => {
       async (kind) => {
         const f = await closeProgressFixture();
         let lostReceipt = false;
-        const originalThread = f.providerRuntime.thread.bind(f.providerRuntime);
-        const threadSpy = vi
-          .spyOn(f.providerRuntime, "thread")
-          .mockImplementation((threadId) => {
-            const thread = originalThread(threadId);
-            const edit = thread.adapter.editMessage.bind(thread.adapter);
-            thread.adapter.editMessage = async (...args) => {
-              const receipt = await edit(...args);
-              if (!lostReceipt) {
-                lostReceipt = true;
-                throw Object.assign(new Error("Consumer edit receipt lost"), {
-                  name: "NetworkError",
-                  code: "NETWORK_ERROR",
-                });
-              }
-              return receipt;
-            };
-            return thread;
-          });
+        const originalTransaction = db.transaction.bind(db);
+        const receiptSpy = vi
+          .spyOn(db, "transaction")
+          .mockImplementation((async (
+            ...args: Parameters<typeof originalTransaction>
+          ) => {
+            if (!lostReceipt && f.providerRuntime.edits.length === 1) {
+              lostReceipt = true;
+              throw new Error("Consumer edit receipt lost");
+            }
+            return originalTransaction(...args);
+          }) as typeof db.transaction);
         try {
           let consumerId: string;
           if (kind === "final") {
@@ -662,7 +656,7 @@ describeEmbeddedPostgres("chat channels: telegram drafts and progress", () => {
               .then((rows) => rows[0]!.id);
           }
           await f.service.processPendingPublications();
-          threadSpy.mockRestore();
+          receiptSpy.mockRestore();
           expect(lostReceipt).toBe(true);
           expect(f.providerRuntime.edits).toHaveLength(1);
           expect(f.providerRuntime.edits[0]?.messageId).toBe(f.progressMessageId);
@@ -718,11 +712,134 @@ describeEmbeddedPostgres("chat channels: telegram drafts and progress", () => {
             await readHeartbeatRunsById(f.runId),
           ).toEqual([expect.objectContaining({ status: "running" })]);
         } finally {
-          threadSpy.mockRestore();
+          receiptSpy.mockRestore();
           await retirePublicationFixture(f.service, f.endpoint.id);
         }
       },
     );
+
+    it("retries an unconfirmed Telegram edit and then delivers the conversation's later publication", async () => {
+      const f = await closeProgressFixture();
+      f.providerRuntime.editError = Object.assign(
+        new Error("Network error calling Telegram editMessageText"),
+        { name: "NetworkError", code: "NETWORK_ERROR", adapter: "telegram" },
+      );
+      try {
+        const comment = await addSelectedChatFinal({
+          agentId: f.assignedAgentId,
+          body: "Final that replaces the progress bubble",
+          companyId: f.companyId,
+          issueId: f.conversation.issueId,
+          runId: f.runId,
+        });
+        const [final] = await db
+          .select()
+          .from(chatPublications)
+          .where(eq(chatPublications.commentId, comment.id));
+        const [later] = await db
+          .insert(chatPublications)
+          .values({
+            companyId: f.companyId,
+            endpointId: f.endpoint.id,
+            conversationId: f.conversation.id,
+            issueId: f.conversation.issueId,
+            idempotencyKey: `later:${randomUUID()}`,
+            payload: { text: "Later publication in the same conversation" },
+            state: "pending",
+            createdAt: new Date(final!.createdAt.getTime() + 1000),
+          })
+          .returning();
+        const beforePosts = f.providerRuntime.posts.length;
+        await f.service.processPendingPublications();
+        expect(await readChatPublicationsById(final!.id)).toEqual([
+          expect.objectContaining({ state: "retry", attempts: 1 }),
+        ]);
+        expect(await readChatPublicationsById(later!.id)).toEqual([
+          expect.objectContaining({ state: "pending", attempts: 0 }),
+        ]);
+
+        f.providerRuntime.editError = null;
+        await db
+          .update(chatPublications)
+          .set({ nextAttemptAt: new Date(Date.now() - 1000) })
+          .where(eq(chatPublications.id, final!.id));
+        await f.service.processPendingPublications();
+        expect(await readChatPublicationsById(final!.id)).toEqual([
+          expect.objectContaining({ state: "published", attempts: 2 }),
+        ]);
+        expect(f.providerRuntime.edits.at(-1)).toMatchObject({
+          messageId: f.progressMessageId,
+          text: "Final that replaces the progress bubble",
+        });
+        expect(await readChatPublicationsById(later!.id)).toEqual([
+          expect.objectContaining({ state: "published" }),
+        ]);
+        expect(f.providerRuntime.posts.slice(beforePosts).map((post) => post.text)).toEqual([
+          "Later publication in the same conversation",
+        ]);
+      } finally {
+        await retirePublicationFixture(f.service, f.endpoint.id);
+      }
+    });
+
+    it("shows publications blocked behind an unconfirmed delivery in endpoint activity", async () => {
+      const f = await closeProgressFixture();
+      try {
+        const base = Date.now() + 60_000;
+        const [blocker] = await db
+          .insert(chatPublications)
+          .values({
+            companyId: f.companyId,
+            endpointId: f.endpoint.id,
+            conversationId: f.conversation.id,
+            issueId: f.conversation.issueId,
+            idempotencyKey: `blocker:${randomUUID()}`,
+            payload: { text: "Unconfirmed send" },
+            state: "delivery_unknown",
+            attempts: 1,
+            createdAt: new Date(base),
+          })
+          .returning();
+        const [waiting] = await db
+          .insert(chatPublications)
+          .values({
+            companyId: f.companyId,
+            endpointId: f.endpoint.id,
+            conversationId: f.conversation.id,
+            issueId: f.conversation.issueId,
+            idempotencyKey: `waiting:${randomUUID()}`,
+            payload: { text: "Waiting send" },
+            state: "pending",
+            createdAt: new Date(base + 1000),
+          })
+          .returning();
+        const warn = vi.spyOn(logger, "warn");
+        try {
+          await f.service.processPendingPublications();
+          expect(warn).toHaveBeenCalledWith(
+            expect.objectContaining({
+              blockingPublicationId: blocker!.id,
+              endpointId: f.endpoint.id,
+              conversationId: f.conversation.id,
+              blocked: 1,
+            }),
+            expect.stringContaining("delivery_unknown"),
+          );
+        } finally {
+          warn.mockRestore();
+        }
+        expect(await readChatPublicationsById(waiting!.id)).toEqual([
+          expect.objectContaining({ state: "pending", attempts: 0 }),
+        ]);
+        const activity = await f.service.listActivity(f.endpoint.id);
+        expect(activity.find((item) => item.id === waiting!.id)).toMatchObject({
+          status: "pending",
+          detail: expect.stringContaining(`Waiting behind publication ${blocker!.id}`),
+        });
+      } finally {
+        await retirePublicationFixture(f.service, f.endpoint.id);
+      }
+    });
 
     it.each([
       { state: "cancelled" as const, attempts: 0, mayEdit: true },

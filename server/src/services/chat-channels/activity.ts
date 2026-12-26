@@ -6,6 +6,7 @@ import { githubRecoveryActivity } from "./github/activity.js";
 
 import {
   and,
+  asc,
   desc,
   eq,
   inArray,
@@ -43,6 +44,7 @@ import {
 } from "../../errors.js";
 
 import { chatProviderConversationUrl } from "../chat-provider-links.js";
+import { earlierPublicationBlocksLater } from "./publications/order.js";
 
 import type { EndpointRecord } from "./runtime-types.js";
 import { slackTaskStartActivityStatus } from "./slack/task-start.js";
@@ -315,6 +317,31 @@ export function createChatActivity(db: Db, options: ChatActivityOptions) {
     const transfers = new Map(
       transferRows.map((row) => [row.publicationId, row]),
     );
+    const waitingIds = publications
+      .filter((row) => row.state === "pending" || row.state === "retry")
+      .map((row) => row.id);
+    const blocker = alias(chatPublications, "blocking_chat_publications");
+    const blockedBy = new Map(
+      (waitingIds.length
+        ? await db
+            .selectDistinctOn([chatPublications.id], {
+              id: chatPublications.id,
+              blockerId: blocker.id,
+            })
+            .from(chatPublications)
+            .innerJoin(
+              blocker,
+              and(
+                eq(blocker.conversationId, chatPublications.conversationId),
+                eq(blocker.state, "delivery_unknown"),
+                earlierPublicationBlocksLater(blocker, chatPublications),
+              ),
+            )
+            .where(inArray(chatPublications.id, waitingIds))
+            .orderBy(chatPublications.id, asc(blocker.createdAt))
+        : []
+      ).map((row) => [row.id, row.blockerId]),
+    );
     const cancellableConflicts = new Map<string, number>();
     for (const transfer of transferRows) {
       if (transfer.phase !== "conflict") continue;
@@ -420,7 +447,9 @@ export function createChatActivity(db: Db, options: ChatActivityOptions) {
           kind: "publication" as const,
           status: projected.state,
           summary,
-          detail: projected.redactedError ?? null,
+          detail: blockedBy.has(row.id)
+            ? `Waiting behind publication ${blockedBy.get(row.id)}, whose delivery is not confirmed. Resolve that item to release this conversation.`
+            : (projected.redactedError ?? null),
           createdAt: row.createdAt.toISOString(),
           replayable: !transfer && row.state === "failed",
           ...(projected.fileTransfer
