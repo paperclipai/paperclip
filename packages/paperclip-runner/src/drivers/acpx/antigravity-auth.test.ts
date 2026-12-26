@@ -99,11 +99,12 @@ afterEach(async () => {
   vi.clearAllMocks();
 });
 
-async function fixture(mode = "success", stateToken = "fixture_state_0123456789") {
+async function fixture(mode = "success", stateToken = "fixture_state_0123456789", idTokenEmail?: string) {
   const home = await realpath(await mkdtemp(join(tmpdir(), "paperclip-antigravity-login-test-")));
   roots.push(home);
   const peer = join(home, "peer.cjs");
   const authUrl = cliAuthorizationUrl(stateToken);
+  const tokenDoc = idTokenEmail === undefined ? CLI_TOKEN_DOC : { ...CLI_TOKEN_DOC, id_token_email: idTokenEmail };
   await writeFile(peer, `
 const fs = require('node:fs');
 const path = require('node:path');
@@ -134,7 +135,7 @@ if (mode === 'error') {
 }
 if (mode === 'auto-complete') {
   fs.mkdirSync(path.join(home, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_DIR)}), { mode: 0o700, recursive: true });
-  fs.writeFileSync(path.join(home, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_DIR)}, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_FILE)}), ${JSON.stringify(JSON.stringify(CLI_TOKEN_DOC))}, { mode: 0o600 });
+  fs.writeFileSync(path.join(home, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_DIR)}, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_FILE)}), ${JSON.stringify(JSON.stringify(tokenDoc))}, { mode: 0o600 });
   process.exit(0);
 }
 const reader = readline.createInterface({ input: process.stdin });
@@ -147,7 +148,7 @@ reader.on('line', line => {
   if (mode === 'blocked' || mode === 'bad-url' || mode === 'stubborn' || mode === 'retained') return;
   const dirMode = mode === 'agy-0755-dir' ? 0o755 : 0o700;
   fs.mkdirSync(path.join(home, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_DIR)}), { mode: dirMode, recursive: true });
-  fs.writeFileSync(path.join(home, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_DIR)}, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_FILE)}), ${JSON.stringify(JSON.stringify(CLI_TOKEN_DOC))}, { mode: 0o600 });
+  fs.writeFileSync(path.join(home, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_DIR)}, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_FILE)}), ${JSON.stringify(JSON.stringify(tokenDoc))}, { mode: 0o600 });
   process.stdout.write('Logged in successfully.\\n');
   process.exit(0);
 });
@@ -408,6 +409,64 @@ rl.on('line', line => {
     await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5_000 });
     expect(setup.close).toHaveBeenCalledOnce();
     await login.abort();
+  });
+
+  it("falls back to id_token_email when userinfo throws TypeError", async () => {
+    const stateToken = `fallback_state_${Date.now()}`;
+    const home = await fixture("auto-complete", stateToken, "person@example.test");
+    const fetch = vi.fn().mockRejectedValueOnce(new TypeError("fetch failed"));
+    vi.stubGlobal("fetch", fetch);
+    const login = startAntigravityBrowserLogin(home);
+    await vi.waitFor(() => expect(login.outcome).toBe("success"), { timeout: 5_000 });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const verified = await verifyAntigravityCredential(home);
+    expect(verified.accountEmail).toBe("person@example.test");
+    await expect(access(join(home, ANTIGRAVITY_CLI_TOKEN_DIR, ANTIGRAVITY_CLI_TOKEN_FILE))).rejects.toMatchObject({ code: "ENOENT" });
+    await login.abort();
+  });
+
+  it.each([
+    ["missing", undefined],
+    ["whitespace", "person name@example.test"],
+    ["control char", "person\n@example.test"],
+    ["too long", `${"a".repeat(310)}@example.test`],
+  ])("rejects userinfo TypeError when id_token_email is %s", async (_label, email) => {
+    const stateToken = `fallback_bad_${Date.now()}`;
+    const home = await fixture("auto-complete", stateToken, email);
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValueOnce(new TypeError("fetch failed")));
+    const onFailure = vi.fn();
+    const login = startAntigravityBrowserLogin(home, { onFailure });
+    await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5_000 });
+    expect(onFailure).toHaveBeenCalledExactlyOnceWith("login_incomplete");
+    await login.abort();
+  });
+
+  it.each([
+    ["HTTP error", () => new Response("upstream error", { status: 500 })],
+    ["unverified account", () => Response.json({ email: "person@example.test", email_verified: false })],
+  ])("does not fall back to id_token_email on %s", async (_label, respond) => {
+    const stateToken = `fallback_reject_${Date.now()}`;
+    const home = await fixture("auto-complete", stateToken, "person@example.test");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(respond()));
+    const onFailure = vi.fn();
+    const login = startAntigravityBrowserLogin(home, { onFailure });
+    await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5_000 });
+    expect(onFailure).toHaveBeenCalledExactlyOnceWith("login_incomplete");
+    await login.abort();
+  });
+
+  it("does not fall back to id_token_email when login is aborted during userinfo fetch", async () => {
+    const stateToken = `fallback_abort_${Date.now()}`;
+    const home = await fixture("auto-complete", stateToken, "person@example.test");
+    let login!: ReturnType<typeof startAntigravityBrowserLogin>;
+    vi.stubGlobal("fetch", vi.fn().mockImplementationOnce(async () => {
+      void login.abort();
+      throw new TypeError("fetch failed");
+    }));
+    const onFailure = vi.fn();
+    login = startAntigravityBrowserLogin(home, { onFailure });
+    await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5_000 });
+    expect(onFailure).toHaveBeenCalledExactlyOnceWith("aborted");
   });
 
   it("reports a missing server runtime plainly instead of an unfinished sign-in", async () => {
