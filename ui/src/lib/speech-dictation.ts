@@ -67,15 +67,19 @@ export function dictationPreviewCssContent(draft: string, interimText: string): 
   return `"${preview.replace(/[\\"]/g, "\\$&")}"`;
 }
 
-/** Splits a recognition event into newly final text and the current interim text. */
+/**
+ * Splits a recognition event into newly final text and the current interim text.
+ * `resultIndex` is only the first result that changed: final text before it was
+ * already reported, but every interim result is part of the current preview.
+ */
 export function readDictationEvent(event: DictationRecognitionEvent): { finalText: string; interimText: string } {
   let finalText = "";
   let interimText = "";
-  for (let index = event.resultIndex; index < event.results.length; index += 1) {
+  for (let index = 0; index < event.results.length; index += 1) {
     const result = event.results[index];
     const transcript = result?.[0]?.transcript ?? "";
-    if (result?.isFinal) finalText += transcript;
-    else interimText += transcript;
+    if (!result?.isFinal) interimText += transcript;
+    else if (index >= event.resultIndex) finalText += transcript;
   }
   return { finalText: finalText.trim(), interimText: interimText.trim() };
 }
