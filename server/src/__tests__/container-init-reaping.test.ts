@@ -35,6 +35,7 @@ const ecsTaskDefinition = JSON.parse(read("docker", "ecs-task-definition.json"))
   containerDefinitions: { name: string; image: string; linuxParameters?: { initProcessEnabled?: boolean } }[];
 };
 const reapingProbe = read("scripts", "assert-orphan-reaping.sh");
+const prewarmScript = read("scripts", "docker-pid1-prewarm.sh");
 const buildTest = read("scripts", "docker-build-test.sh");
 const dockerWorkflow = read(".github", "workflows", "docker.yml");
 
@@ -94,6 +95,12 @@ describe("server image init", () => {
   });
 });
 
+describe("server image runtime tools", () => {
+  it.each(["lsof", "procps"])("installs %s in the base stage for local service ownership checks", (pkg) => {
+    expect(aptPackages(dockerfile, "base")).toContain(pkg);
+  });
+});
+
 describe("deployment manifest parity", () => {
   it.each([
     ["docker-compose.yml", compose],
@@ -144,7 +151,10 @@ describe("orphan-reaping probe", () => {
     const probe = leg.indexOf("- name: Verify PID 1 reaps orphaned processes");
     expect(probe).toBeGreaterThan(leg.indexOf("- name: Build and push by digest"));
     expect(probe).toBeLessThan(leg.indexOf("- name: Export digest"));
-    expect(leg).toContain('--platform "$PLATFORM" "$IMAGE_NAME@$IMAGE_DIGEST" sh -s < scripts/assert-orphan-reaping.sh');
+    expect(leg).toContain("bash scripts/docker-pid1-prewarm.sh verify-entrypoint");
+    expect(prewarmScript).toContain('docker buildx imagetools inspect "$IMAGE_NAME@$IMAGE_DIGEST" --format \'{{json .Image}}\'');
+    expect(prewarmScript).toContain('const expected = ["/usr/bin/tini", "-s", "--", "docker-entrypoint.sh"];');
+    expect(leg).toContain('"$probe_image" -s -- docker-entrypoint.sh sh -s < scripts/assert-orphan-reaping.sh');
     const publisher = dockerWorkflow.split("\n  merge-and-push:\n")[1].split("\n  promote_canary_channel:\n")[0];
     expect(publisher).toContain('standard-image-contract.mjs --resolve "$GITHUB_SHA" --verified-digests /tmp/digests');
     expect(publisher).not.toContain("docker run");

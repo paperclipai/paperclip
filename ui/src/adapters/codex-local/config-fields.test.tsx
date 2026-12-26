@@ -34,7 +34,7 @@ async function renderMarkup(node: ReactNode, expand?: string, inspect?: (contain
   return html;
 }
 
-async function renderRunner(config: Record<string, unknown>, expand?: string, inspectOrDot?: ((container: HTMLElement) => void) | boolean, cloud = false): Promise<string> {
+async function renderRunner(config: Record<string, unknown>, expand?: string, inspectOrDot?: ((container: HTMLElement) => void) | boolean, cloud = false, perTurnOnly = false): Promise<string> {
   const openAiDotEnabled = inspectOrDot === true;
   const inspect = typeof inspectOrDot === "function" ? inspectOrDot : undefined;
   return renderMarkup(
@@ -52,6 +52,7 @@ async function renderRunner(config: Record<string, unknown>, expand?: string, in
         hideInstructionsFile
         availableHarnesses={cloud ? sampleHarnesses : undefined}
         openAiDotEnabled={openAiDotEnabled}
+        perTurnOnly={perTurnOnly}
       />
     </TooltipProvider>,
     expand, inspect,
@@ -243,6 +244,14 @@ describe("Paperclip Runner Codex configuration", () => {
       expect(saved()).toMatchObject({ engine: "acp", mode: "persistent", nonInteractivePermissions: "deny", env: account });
     });
   });
+  it("shows the lifecycle in effect instead of a saved warm choice the environment does not use", async () => {
+    const config = { provider: "acpx", acpxAgent: "antigravity", lifecycleMode: "warm" };
+    const perTurn = await renderRunner(config, undefined, undefined, false, true);
+    expect(perTurn).toContain("Turn by turn in this environment");
+    expect(perTurn).not.toContain("Warm session");
+    expect(perTurn).not.toContain("Warm idle timeout");
+    expect(await renderRunner(config)).toContain("Warm session");
+  });
   it("preserves an unknown native provider instead of presenting it as Codex", async () => {
     const html = await renderRunner({ provider: "future-provider" });
     expect(html).toContain("future-provider");
@@ -426,5 +435,43 @@ describe("Paperclip Runner Codex configuration", () => {
     expect(warmHtml).toContain('value="45000"');
     expect(warmHtml).toContain('max="86400000"');
     expect(turnHtml).not.toContain("Warm idle timeout (ms)");
+  });
+
+  it("hides Dot workspace access when dotWorkspaceAccessUnsupported is true unless already enabled", async () => {
+    const renderDot = async (
+      config: Record<string, unknown>,
+      dotWorkspaceAccessUnsupported: boolean,
+    ) => {
+      return renderMarkup(
+        <TooltipProvider>
+          <CodexLocalConfigFields
+            companyId="company-1"
+            agentId="agent-1"
+            mode="edit"
+            isCreate={false}
+            adapterType="paperclip_runner"
+            values={null}
+            set={null}
+            config={config}
+            eff={(_group, _field, original) => original}
+            mark={() => undefined}
+            models={[]}
+            hideInstructionsFile
+            dotWorkspaceAccessUnsupported={dotWorkspaceAccessUnsupported}
+          />
+        </TooltipProvider>,
+      );
+    };
+
+    const localHtml = await renderDot({ provider: "openai_dot", dotWorkspaceAccess: false }, false);
+    expect(localHtml).toContain("Workspace files and commands");
+    expect(localHtml).not.toContain("Managed Dot runners do not expose workspace access.");
+
+    const unsupportedOffHtml = await renderDot({ provider: "openai_dot", dotWorkspaceAccess: false }, true);
+    expect(unsupportedOffHtml).not.toContain("Workspace files and commands");
+
+    const unsupportedAlreadyOnHtml = await renderDot({ provider: "openai_dot", dotWorkspaceAccess: true }, true);
+    expect(unsupportedAlreadyOnHtml).toContain("Workspace files and commands");
+    expect(unsupportedAlreadyOnHtml).toContain("Managed Dot runners do not expose workspace access.");
   });
 });

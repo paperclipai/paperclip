@@ -131,6 +131,8 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
         with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit:buildx-stable-1
           buildkitd-config-inline: |
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]
@@ -190,7 +192,7 @@ jobs:
       # push builds from the committed file, which every job checks out.
       - name: Keep the resolved lockfile for the build legs
         if: steps.lock.outputs.state == 'current' && github.event_name != 'push'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: runner-image-lockfile
           path: pnpm-lock.yaml
@@ -272,7 +274,7 @@ jobs:
 
       - name: Download the resolved lockfile
         if: github.event_name != 'push'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: runner-image-lockfile
           path: ${{ runner.temp }}/runner-image-lockfile
@@ -287,16 +289,38 @@ jobs:
         if: steps.published.outputs.exists != 'true'
         run: |
           set -euo pipefail
-          sudo apt-get clean || true
-          sudo rm -rf /usr/share/dotnet /usr/share/swift /usr/local/lib/android /usr/local/share/boost \
-            /usr/local/share/powershell /opt/ghc /opt/hostedtoolcache/CodeQL /opt/hostedtoolcache/PyPy /opt/hostedtoolcache/Ruby || true
-          docker system prune -af || true
+          avail_kb="$(df -Pk / | awk 'NR==2 {print $4}')"
+          if [ "${avail_kb:-0}" -ge 52428800 ]; then
+            echo "Root filesystem already has >= 50 GiB free; skipping cleanup."
+            df -h
+            exit 0
+          fi
+          pids=()
+          (sudo apt-get clean || true) & pids+=("$!")
+          (docker system prune -af || true) & pids+=("$!")
+          for dir in \
+            /usr/share/dotnet \
+            /usr/share/swift \
+            /usr/local/lib/android \
+            /usr/local/share/boost \
+            /usr/local/share/powershell \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /opt/hostedtoolcache/PyPy \
+            /opt/hostedtoolcache/Ruby; do
+            (sudo rm -rf "$dir" || true) & pids+=("$!")
+          done
+          for pid in "${pids[@]}"; do
+            wait "$pid" || true
+          done
           df -h
 
       - name: Set up Docker Buildx
         if: steps.published.outputs.exists != 'true'
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
         with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit:buildx-stable-1
           buildkitd-config-inline: |
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]
@@ -348,10 +372,17 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
+          pids=()
           for variant in full slim; do
             node scripts/runner-image-oci.mjs unpack "$RUNNER_TEMP/runner-image/$variant.oci.tar" \
-              --out "$RUNNER_TEMP/runner-image/$variant"
+              --out "$RUNNER_TEMP/runner-image/$variant" &
+            pids+=("$!")
           done
+          status=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || status=1
+          done
+          exit "$status"
 
       # Against each unpacked tree, bound to this run: the digest the identity
       # job resolved, this commit and this leg's architecture. Checks every
@@ -365,13 +396,20 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
+          pids=()
           for variant in full slim; do
             node scripts/runner-image-layout.mjs check "$RUNNER_TEMP/runner-image/$variant" \
               --variant "$variant" \
               --expect-inputs-digest "$DIGEST" \
               --expect-source-revision "$GITHUB_SHA" \
-              --expect-architecture "$ARCH"
+              --expect-architecture "$ARCH" &
+            pids+=("$!")
           done
+          status=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || status=1
+          done
+          exit "$status"
 
       # The full image must be the slim image's layers, as the same blobs,
       # then the transport layers, with nothing else in them. No file may be
@@ -390,16 +428,23 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
       # On the slim tree: the daemon is in a layer both variants share, so
-      # one run covers both, and the slim tree is the smaller one to load.
-      # This command has one export, a few small files.
+      # one run covers both. Stage only the daemon binary for the smoke context
+      # (Dockerfile.smoke copies only /paperclip-runnerd) so BuildKit does not
+      # stream the ~1.5 GB provider pack. This command has one export, a few
+      # small files.
       - name: Run the daemon on every consumer base image
         if: steps.published.outputs.exists != 'true'
         timeout-minutes: 20
         run: |
+          set -euo pipefail
+          smoke_context="$RUNNER_TEMP/runner-image/smoke-context"
+          rm -rf "$smoke_context"
+          mkdir -p "$smoke_context"
+          cp -p "$RUNNER_TEMP/runner-image/slim/paperclip-runnerd" "$smoke_context/paperclip-runnerd"
           docker buildx build \
             --file docker/runner-image/Dockerfile.smoke \
             --platform "$PLATFORM" \
-            --build-context "runner-artifacts=$RUNNER_TEMP/runner-image/slim" \
+            --build-context "runner-artifacts=$smoke_context" \
             --output "type=local,dest=$RUNNER_TEMP/runner-image/smoke" \
             docker/runner-image
           ls -l "$RUNNER_TEMP/runner-image/smoke"
@@ -428,7 +473,7 @@ jobs:
 
       - name: Upload the verified images
         if: env.KEEP_IMAGE == 'true' && steps.published.outputs.exists != 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: runner-image-${{ matrix.arch }}
           path: |
@@ -498,14 +543,14 @@ jobs:
 
       - name: Download the verified amd64 images
         if: steps.early.outputs.exists != 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: runner-image-amd64
           path: ${{ runner.temp }}/runner-image/amd64
 
       - name: Download the verified arm64 images
         if: steps.early.outputs.exists != 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: runner-image-arm64
           path: ${{ runner.temp }}/runner-image/arm64
@@ -526,10 +571,6 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        if: steps.early.outputs.exists != 'true'
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
 
       # The downloads take a while. Ask once more immediately before the
       # pushes, so that a run that lost the race does not upload its images.
@@ -715,6 +756,8 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
         with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit:buildx-stable-1
           buildkitd-config-inline: |
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]

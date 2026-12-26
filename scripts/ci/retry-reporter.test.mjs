@@ -23,10 +23,11 @@ function testCase({ state = "passed", retryCount = 0, file = path.join(root, "se
   };
 }
 
-test("retry defaults to one only in the PR workflow on GitHub Actions", () => {
+test("retry defaults to one in PR, merge-queue, and Cloud readiness workflows on GitHub Actions", () => {
   assert.equal(vitestRetryCount({}), 0);
   assert.equal(vitestRetryCount(pr), 1);
-  for (const workflow of ["Release", "Release Verify", "Cloud readiness", "Release Smoke", "Trusted PR CI", "Incremental CI qualification"]) {
+  assert.equal(vitestRetryCount({ GITHUB_ACTIONS: "true", GITHUB_WORKFLOW: "Cloud readiness" }), 1);
+  for (const workflow of ["Release", "Release Verify", "Release Smoke", "Trusted PR CI", "Incremental CI qualification"]) {
     assert.equal(vitestRetryCount({ GITHUB_ACTIONS: "true", GITHUB_WORKFLOW: workflow }), 0, workflow);
   }
   assert.equal(vitestRetryCount({ GITHUB_WORKFLOW: "PR" }), 0, "a local shell that happens to set the name stays at 0");
@@ -169,6 +170,8 @@ test("run-vitest-stable passes --retry to vitest run only in the PR workflow", (
     assert.deepEqual(invoke({ ...pr, PAPERCLIP_VITEST_RETRY: "0" }),
       ["exec", "vitest", "run", "--exclude", "**/dist/**", "--project", "@paperclipai/db"]);
     assert.deepEqual(invoke({ GITHUB_ACTIONS: "true", GITHUB_WORKFLOW: "Cloud readiness", PAPERCLIP_VITEST_RETRY: "" }),
+      ["exec", "vitest", "run", "--exclude", "**/dist/**", "--retry=1", "--project", "@paperclipai/db"]);
+    assert.deepEqual(invoke({ GITHUB_ACTIONS: "true", GITHUB_WORKFLOW: "Release", PAPERCLIP_VITEST_RETRY: "" }),
       ["exec", "vitest", "run", "--exclude", "**/dist/**", "--project", "@paperclipai/db"]);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });

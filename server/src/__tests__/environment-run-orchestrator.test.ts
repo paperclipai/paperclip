@@ -1,6 +1,6 @@
 import { RetainedSandboxAbsentError } from "../services/retained-sandbox-absent-error.js";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, environmentResumeErrorData } from "@paperclipai/plugin-sdk";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi, onTestFinished } from "vitest";
 import { randomUUID } from "node:crypto";
 import * as remoteWorkspaces from "../services/remote-workspaces.js";
 
@@ -41,6 +41,7 @@ vi.mock("../services/environments.js", () => ({
     acquireLease: vi.fn(),
     releaseLease: vi.fn(),
     updateLeaseMetadata: mockUpdateLeaseMetadata,
+    assertActorAccess: vi.fn(async () => {}),
   })),
 }));
 
@@ -507,7 +508,9 @@ describe("environmentRunOrchestrator — realizeForRun", () => {
     expect(result.persistedExecutionWorkspace).toEqual(updatedEw);
   });
 
-  it("runs a remote provision command after workspace realization when configured", async () => {
+  it.each([false, true])("runs a remote provision command after workspace realization when configured (Cloud managed: %s)", async (cloudManaged) => {
+    if (cloudManaged) vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", "{}");
+    onTestFinished(() => { vi.unstubAllEnvs(); });
     mockBuildWorkspaceRealizationRequest.mockReturnValue({
       version: 1,
       adapterType: "claude_local",
@@ -874,6 +877,7 @@ describe("native runner lifecycle changes before lease acquisition", () => {
     ["a provider without reusable leases (E2B, Modal, fake)", {}, false, true, false],
     ["an explicit per-turn agent", { lifecycleMode: "per_turn" }, true, false, false],
     ["a managed Claude account", { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6", managed: true }, true, false, false],
+    ["an unmeasured managed Cursor account", { provider: "acpx", acpxAgent: "cursor", model: "cursor-default", managed: true }, true, false, false],
   ] as const)("defaults an inheriting sandbox run to warm only on %s", async (_name, agent, supported, probed, warm) => {
     const environment = { ...makeEnvironment("sandbox"), config: { provider: "daytona", reuseLease: false } };
     mockGetEnvironment.mockResolvedValue(environment);
@@ -891,7 +895,7 @@ describe("native runner lifecycle changes before lease acquisition", () => {
     });
     expect(providerSupportsReusableLeases).toHaveBeenCalledTimes(probed ? 1 : 0);
     expect(acquireRunLease.mock.calls[0][0].environment.config.reuseLease).toBe(warm);
-    expect(acquireRunLease.mock.calls[0][0].warmRunnerIdleTimeoutMs).toBe(warm ? 300_000 : undefined);
+    expect(acquireRunLease.mock.calls[0][0].warmRunnerIdleTimeoutMs).toBe(warm ? 1_800_000 : undefined);
     expect(environment.config.reuseLease).toBe(false);
   });
 
@@ -975,6 +979,40 @@ describe("live remote runner lease reattachment", () => {
     vi.clearAllMocks();
     mockGetEnvironment.mockResolvedValue({ ...makeEnvironment("sandbox"), config: { provider: "daytona", reuseLease: false } });
     mockGetLease.mockResolvedValue(originalLease());
+  });
+  const sshConfig = { host: "worker.example.test", port: 22, username: "worker", remoteWorkspacePath: "/remote" };
+  const sshLease = () => makeLease({
+    provider: "ssh", providerLeaseId: "ssh://worker@worker.example.test:22/remote",
+    issueId: "task-1", executionWorkspaceId: "ew-1",
+    metadata: { agentId: "agent-1", driver: "ssh", ...sshConfig, remoteCwd: "/remote/workspace" },
+  });
+  it("reattaches the original SSH lease without invoking sandbox lifecycle or allocating another host", async () => {
+    const lease = sshLease();
+    mockGetEnvironment.mockResolvedValue({ ...makeEnvironment("ssh"), config: sshConfig });
+    mockGetLease.mockResolvedValue(lease);
+    const runtime = makeMockRuntime();
+    const result = await environmentRunOrchestrator({} as never, { environmentRuntime: runtime }).acquireForRun({
+      ...input, reattachRemoteLease: { ...input.reattachRemoteLease, providerLeaseId: lease.providerLeaseId! },
+    });
+    expect(result.lease).toEqual(lease);
+    expect(result.sandboxLeaseAcquisition).toBeUndefined();
+    expect(runtime.acquireRunLease).not.toHaveBeenCalled();
+    expect(runtime.resumeRunLease).not.toHaveBeenCalled();
+    expect(mockUpdateLeaseMetadata).not.toHaveBeenCalled();
+  });
+  it.each([
+    { host: "replacement.example.test" }, { username: "another-user" }, { port: 2222 }, { remoteWorkspacePath: "/elsewhere" },
+  ])("rejects an SSH target changed after the runner started (%j)", async change => {
+    const lease = sshLease();
+    mockGetEnvironment.mockResolvedValue({ ...makeEnvironment("ssh"), config: { ...sshConfig, ...change } });
+    mockGetLease.mockResolvedValue(lease);
+    const runtime = makeMockRuntime();
+    await expect(environmentRunOrchestrator({} as never, { environmentRuntime: runtime }).acquireForRun({
+      ...input, reattachRemoteLease: { ...input.reattachRemoteLease, providerLeaseId: lease.providerLeaseId! },
+    })).rejects.toThrow("native_remote_recovery_lease_mismatch: stage=environment_acquire field=target");
+    expect(runtime.acquireRunLease).not.toHaveBeenCalled();
+    expect(runtime.resumeRunLease).not.toHaveBeenCalled();
+    expect(runtime.execute).not.toHaveBeenCalled();
   });
   it("readies the original active ephemeral lease without acquiring a replacement", async () => {
     const savedLease = originalLease();

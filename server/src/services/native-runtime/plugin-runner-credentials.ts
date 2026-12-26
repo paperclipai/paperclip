@@ -1,12 +1,19 @@
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { copyBackCodexAuth } from "@paperclipai/adapter-codex-local/server";
+import { hasUsableGrokAuthValue, parseGrokAuthPayload } from "@paperclipai/adapter-grok-local/server";
 import {
   ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS, environmentTaskCredentialSchema,
   type PluginEnvironmentTaskCredential, type PluginEnvironmentTaskCredentialProvider,
 } from "@paperclipai/plugin-sdk";
+import { unprocessable } from "../../errors.js";
 import { readLocalAiCredentialFile } from "../local-ai-credential-file.js";
-import { sanitizeAntigravityCredential } from "../../vendor/paperclip-runner/index.js";
+import {
+  GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD,
+  readGeneratedAntigravitySwarmCredentialFacts,
+  sanitizeAntigravityCredential,
+} from "../../vendor/paperclip-runner/index.js";
+import { readAntigravityUsePaidCredits } from "./antigravity-runner-credentials.js";
 
 const ANTIGRAVITY_SIGN_IN_ENV = "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET";
 
@@ -14,8 +21,25 @@ interface PreparedPluginRunnerCredentials {
   githubBroker?: { url: string; token: string };
   accountIdentity?: string;
   credential?: PluginEnvironmentTaskCredential;
-  needsWriteback?: boolean;
+  writeback?: { mode: "live" | "on_stop"; requiresGoogleGeneration?: true };
   onCredentials?: (snapshot: PluginEnvironmentTaskCredential) => Promise<void>;
+}
+
+export async function readPluginRunnerCodexAuthFile(home: string | undefined): Promise<{ hostAuthPath: string; authJson: string }> {
+  if (!home) throw new Error("Plugin Runner selected credential home unavailable");
+  try {
+    const hostAuthPath = join(await realpath(home), "auth.json");
+    const authJson = await readLocalAiCredentialFile(hostAuthPath);
+    return { hostAuthPath, authJson };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+      throw unprocessable(
+        "The selected AI connection does not provide Codex credentials (auth.json is missing). Connect an OpenAI or Codex account, then retry.",
+        { code: "codex_auth_required" },
+      );
+    }
+    throw error;
+  }
 }
 
 /** Transfer only the selected account. Provider configuration stays at the dedicated provider boundary. */
@@ -30,21 +54,40 @@ export async function preparePluginRunnerCredentials(input: {
     url: input.environment.PAPERCLIP_GITHUB_BROKER_URL ?? "",
     token: input.environment.PAPERCLIP_GITHUB_BROKER_TOKEN,
   } } : {};
-  if (!input.identity) return github;
-  const accountIdentity = input.accountIdentity ?? input.identity;
+  const genericAiProxyUrl = input.environment.PAPERCLIP_AI_PROXY_BASE_URL?.trim() || "";
+  const genericAiProxyToken = input.environment.PAPERCLIP_AI_PROXY_TOKEN?.trim() || "";
+  const legacyOpenRouterProxyUrl = input.environment.PAPERCLIP_OPENROUTER_PROXY_URL?.trim() || "";
+  const legacyOpenRouterProxyToken = input.environment.PAPERCLIP_OPENROUTER_PROXY_TOKEN?.trim() || "";
+  const hasGenericAiProxy = Boolean(genericAiProxyUrl) && Boolean(genericAiProxyToken);
+  const hasLegacyOpenRouterProxy = Boolean(legacyOpenRouterProxyUrl) && Boolean(legacyOpenRouterProxyToken);
+  const hasCloudTrialOpenRouterProxy =
+    input.provider === "opencode" && (hasGenericAiProxy || hasLegacyOpenRouterProxy);
+  if (!input.identity && !hasCloudTrialOpenRouterProxy) return github;
+  const accountIdentity = input.accountIdentity ?? input.identity ?? "cloud-trial";
   if (input.provider === "codex") {
-    if (!input.home) throw new Error("Plugin Runner selected credential home unavailable");
-    const hostAuthPath = join(await realpath(input.home), "auth.json");
-    const authJson = await readLocalAiCredentialFile(hostAuthPath);
+    const { hostAuthPath, authJson } = await readPluginRunnerCodexAuthFile(input.home);
     const parsed = JSON.parse(authJson);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Plugin Runner selected credential invalid");
-    const credential = environmentTaskCredentialSchema.parse({ type: "codex-auth-json", authJson });
-    return { ...github, accountIdentity, credential, needsWriteback: !!parsed.tokens,
+    const credential = environmentTaskCredentialSchema.parse({ type: "auth-file", provider: "codex", content: authJson });
+    return { ...github, accountIdentity, credential, writeback: parsed.tokens ? { mode: "live" } : undefined,
       onCredentials: async (snapshot: PluginEnvironmentTaskCredential) => {
-        if (snapshot.type !== "codex-auth-json") throw new Error("Plugin Runner credential provider mismatch");
-        await copyBackCodexAuth({ hostAuthPath, readSandboxAuth: async () => Buffer.from(snapshot.authJson), log: () => {} });
+        if (snapshot.type !== "auth-file" || snapshot.provider !== "codex") throw new Error("Plugin Runner credential provider mismatch");
+        await copyBackCodexAuth({ hostAuthPath, readSandboxAuth: async () => Buffer.from(snapshot.content), log: () => {} });
       },
     };
+  }
+  if (input.provider === "grok" && !input.environment.XAI_API_KEY) {
+    if (input.environment.XAI_BASE_URL) throw new Error("Plugin Runner does not support the selected provider routing");
+    if (!input.home) throw new Error("Plugin Runner selected credential home unavailable");
+    const content = await readLocalAiCredentialFile(join(await realpath(input.home), "auth.json"));
+    let usable = false;
+    try {
+      const parsed = parseGrokAuthPayload(JSON.parse(content));
+      usable = parsed !== null && hasUsableGrokAuthValue(parsed.value);
+    } catch { /* Do not expose credential bytes through JSON parser errors. */ }
+    if (!usable) throw new Error("Plugin Runner selected credential invalid");
+    return { ...github, accountIdentity, writeback: { mode: "live" },
+      credential: environmentTaskCredentialSchema.parse({ type: "auth-file", provider: "grok", content }) };
   }
   if (input.provider === "claude") {
     if (input.environment.ANTHROPIC_BASE_URL || input.environment.ANTHROPIC_AUTH_TOKEN) {
@@ -58,25 +101,42 @@ export async function preparePluginRunnerCredentials(input: {
     const provider: PluginEnvironmentTaskCredentialProvider = input.provider;
     if (provider === "grok") {
       if (input.environment.XAI_BASE_URL) throw new Error("Plugin Runner does not support the selected provider routing");
-      if (!input.environment.XAI_API_KEY) throw new Error("Plugin Runner supports Grok only with an xAI API key. Grok subscription login is not supported.");
     }
     if (provider === "antigravity") {
       if (input.environment[ANTIGRAVITY_SIGN_IN_ENV]?.trim()) throw new Error("Plugin Runner selected credential unavailable");
       if (!input.environment.GEMINI_API_KEY?.trim()) {
         if (!input.home) throw new Error("Google Antigravity needs a Gemini API key or a saved Google sign-in.");
+        const realHome = await realpath(input.home);
         let authJson: string;
         try {
-          authJson = sanitizeAntigravityCredential(await readLocalAiCredentialFile(join(await realpath(input.home), "antigravity-acp", "acp_token.json")));
+          authJson = sanitizeAntigravityCredential(await readLocalAiCredentialFile(join(realHome, "antigravity-acp", "acp_token.json")));
         } catch {
           throw new Error("The selected Google Antigravity account is unavailable. Reconnect the Google account, then retry.");
         }
-        const credential = environmentTaskCredentialSchema.parse({ type: "provider-env", provider, environment: { [ANTIGRAVITY_SIGN_IN_ENV]: authJson } });
-        return { ...github, accountIdentity, credential, needsWriteback: true };
+        const usePaidCredits = await readAntigravityUsePaidCredits(realHome);
+        let content = authJson;
+        if (usePaidCredits === false) {
+          const facts = readGeneratedAntigravitySwarmCredentialFacts({ usePaidCredits: false });
+          if (!facts) throw new Error("Antigravity credential facts do not match the sidecar contract");
+          content = JSON.stringify({ ...JSON.parse(authJson) as Record<string, unknown>, [GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD]: facts });
+        }
+        const credential = environmentTaskCredentialSchema.parse({ type: "auth-file", provider, content });
+        return { ...github, accountIdentity, credential, writeback: { mode: "live", requiresGoogleGeneration: true } };
       }
     }
     const names = new Set(provider === "antigravity" ? ["GEMINI_API_KEY"] : ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS[provider].flat());
     const environment = Object.fromEntries([...names]
       .flatMap(key => input.environment[key] ? [[key, input.environment[key]]] : []));
+    if (
+      provider === "opencode" &&
+      hasGenericAiProxy &&
+      hasLegacyOpenRouterProxy &&
+      environment.PAPERCLIP_AI_PROXY_BASE_URL === environment.PAPERCLIP_OPENROUTER_PROXY_URL &&
+      environment.PAPERCLIP_AI_PROXY_TOKEN === environment.PAPERCLIP_OPENROUTER_PROXY_TOKEN
+    ) {
+      delete environment.PAPERCLIP_AI_PROXY_BASE_URL;
+      delete environment.PAPERCLIP_AI_PROXY_TOKEN;
+    }
     const credential = environmentTaskCredentialSchema.safeParse({ type: "provider-env", provider, environment });
     if (!credential.success) throw new Error("Plugin Runner selected credential unavailable");
     return { ...github, accountIdentity, credential: credential.data };

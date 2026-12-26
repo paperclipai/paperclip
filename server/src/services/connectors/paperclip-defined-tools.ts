@@ -1,4 +1,9 @@
-import { googleWorkspaceRestShippedSchemaHashes, googleWorkspaceRestToolDefinition } from "../google-workspace-rest-dispatch.js";
+import { isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
+import {
+  googleWorkspacePaperclipToolTitle,
+  googleWorkspaceRestShippedSchemaHashes,
+  googleWorkspaceRestToolDefinition,
+} from "../google-workspace-rest-dispatch.js";
 import type { toolConnections } from "@paperclipai/db";
 import { pluginConnectionMethod, pluginConnectionToolDefinition } from "../plugin-connector-runtime.js";
 import { shouldQuarantineNewEntries } from "../tool-access/catalog/descriptors.js";
@@ -18,11 +23,13 @@ const PAPERCLIP_DEFINED_TOOL_SOURCES: ReadonlyArray<{
   matches: (connection: Connection) => boolean;
   definition: (toolName: string) => PaperclipDefinedToolDefinition | null;
   shippedSchemaHashes: (toolName: string) => readonly string[];
+  authoredTitle: (toolName: string) => string | null;
 }> = [
   {
-    matches: (connection) => connection.config.sourceTemplateKey === "google-workspace",
+    matches: (connection) => isGoogleWorkspaceUnifiedSlug(typeof connection.config.sourceTemplateKey === "string" ? connection.config.sourceTemplateKey : null),
     definition: googleWorkspaceRestToolDefinition,
     shippedSchemaHashes: googleWorkspaceRestShippedSchemaHashes,
+    authoredTitle: googleWorkspacePaperclipToolTitle,
   },
 ];
 
@@ -34,10 +41,27 @@ export function shippedPaperclipSchemaHashes(connection: Connection, toolName: s
   return PAPERCLIP_DEFINED_TOOL_SOURCES.find((source) => source.matches(connection))?.shippedSchemaHashes(toolName) ?? [];
 }
 
+export function paperclipAuthoredToolTitle(connection: Connection, toolName: string): string | null {
+  return PAPERCLIP_DEFINED_TOOL_SOURCES.find((source) => source.matches(connection))?.authoredTitle(toolName) ?? null;
+}
+
+export function createConnectionToolDefinitionResolver(
+  connection: typeof toolConnections.$inferSelect,
+): (toolName: string) => PaperclipDefinedToolDefinition | null {
+  const trustedSource = PAPERCLIP_DEFINED_TOOL_SOURCES.find((source) => source.matches(connection)) ?? null;
+  const quarantined = shouldQuarantineNewEntries(connection);
+  const hasStaticPluginTools = !quarantined && pluginConnectionMethod(connection)?.method.tools?.kind === "static";
+  if (!trustedSource && !hasStaticPluginTools) {
+    return () => null;
+  }
+  return (toolName: string) => {
+    const trusted = trustedSource?.definition(toolName) ?? null;
+    if (trusted) return trusted;
+    if (!hasStaticPluginTools) return null;
+    return pluginConnectionToolDefinition(connection, toolName);
+  };
+}
+
 export function currentConnectionToolDefinition(connection: typeof toolConnections.$inferSelect, toolName: string): PaperclipDefinedToolDefinition | null {
-  const trusted = paperclipDefinedTool(connection, toolName);
-  if (trusted) return trusted;
-  if (shouldQuarantineNewEntries(connection)) return null;
-  if (pluginConnectionMethod(connection)?.method.tools?.kind !== "static") return null;
-  return pluginConnectionToolDefinition(connection, toolName);
+  return createConnectionToolDefinitionResolver(connection)(toolName);
 }

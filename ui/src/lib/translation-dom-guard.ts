@@ -17,13 +17,26 @@ function isTranslationWrapper(node: Node | null | undefined): node is Element {
   return !!node && node.nodeType === Node.ELEMENT_NODE && (node as Element).localName === "font";
 }
 
+function wrappedByTranslation(parent: Node, child: Node): boolean {
+  let wrapped = false;
+  for (let current = child.parentNode; current; current = current.parentNode) {
+    if (current === parent) return wrapped;
+    if (isTranslationWrapper(current)) wrapped = true;
+  }
+  return false;
+}
+
 interface ReplacementTracker {
   inserted: WeakMap<Node, Element>;
-  replacements: WeakMap<Node, Element>;
+  replacements: WeakMap<Node, Node>;
 }
 
 function isTextNode(node: Node | null | undefined): node is Text {
   return !!node && node.nodeType === Node.TEXT_NODE;
+}
+
+function isReactManaged(node: Node | null | undefined): boolean {
+  return !!node && Object.keys(node).some((key) => key.startsWith("__reactFiber$"));
 }
 
 function recordReplacements(records: MutationRecord[], tracker: ReplacementTracker) {
@@ -42,6 +55,10 @@ function recordReplacements(records: MutationRecord[], tracker: ReplacementTrack
     if (!isTextNode(removed)) continue;
     if (wrapper) {
       tracker.replacements.set(removed, wrapper);
+      continue;
+    }
+    if (added) {
+      if (isReactManaged(removed) && !isReactManaged(added)) tracker.replacements.set(removed, added);
       continue;
     }
     if (record.addedNodes.length > 0) continue;
@@ -65,31 +82,39 @@ export function startTranslationDomGuard(): () => void {
     observer.observe(document.documentElement, { childList: true, subtree: true });
   }
 
-  const replacementInside = (parent: Node, node: Node): Element | null => {
+  const replacementInside = (parent: Node, node: Node): Node | null => {
     if (observer) recordReplacements(observer.takeRecords(), tracker);
     const replacement = tracker.replacements.get(node);
     return replacement && replacement.parentNode === parent ? replacement : null;
   };
 
   proto.removeChild = function removeChild<T extends Node>(this: Node, child: T): T {
-    if (child && child.parentNode !== this && hasPageTranslationMarker()) {
+    if (child && child.parentNode !== this) {
       if (child.parentNode === null) {
         const replacement = replacementInside(this, child);
-        if (replacement) native.removeChild.call(this, replacement);
-        return child;
+        if (replacement) {
+          native.removeChild.call(this, replacement);
+          return child;
+        }
+        if (hasPageTranslationMarker() || isReactManaged(child)) return child;
+      } else if (
+        this.contains(child)
+        && (hasPageTranslationMarker() || wrappedByTranslation(this, child) || isReactManaged(child))
+      ) {
+        return native.removeChild.call(child.parentNode, child) as T;
       }
-      if (this.contains(child)) return native.removeChild.call(child.parentNode, child) as T;
     }
     return native.removeChild.call(this, child) as T;
   };
 
   proto.insertBefore = function insertBefore<T extends Node>(this: Node, node: T, child: Node | null): T {
-    if (child && child.parentNode !== this && hasPageTranslationMarker()) {
+    if (child && child.parentNode !== this) {
       if (child.parentNode === null) {
-        return native.insertBefore.call(this, node, replacementInside(this, child)) as T;
+        const replacement = replacementInside(this, child);
+        if (replacement || hasPageTranslationMarker()) return native.insertBefore.call(this, node, replacement) as T;
+      } else if (this.contains(child) && (hasPageTranslationMarker() || wrappedByTranslation(this, child))) {
+        return native.insertBefore.call(this, node, childOfParentContaining(this, child)) as T;
       }
-      const wrapper = this.contains(child) ? childOfParentContaining(this, child) : null;
-      if (wrapper) return native.insertBefore.call(this, node, wrapper) as T;
     }
     return native.insertBefore.call(this, node, child) as T;
   };

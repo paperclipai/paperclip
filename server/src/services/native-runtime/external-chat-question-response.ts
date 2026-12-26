@@ -249,8 +249,8 @@ async function resolveQuestionResponseChain(
   const [run] = await (lockMode === "read"
     ? runQuery
     : lockMode === "nonblocking"
-      ? runQuery.for("update", { noWait: true })
-      : runQuery.for("update"));
+      ? runQuery.for("share", { noWait: true })
+      : runQuery.for("share"));
   if (!run?.wakeupRequestId) return null;
   const admitted = record(run.contextSnapshot);
   for (const key of [...EXTERNAL_CHAT_ANSWER_ADMISSION_KEYS, "wakeReason"]) {
@@ -318,8 +318,8 @@ async function resolveQuestionResponseChain(
   const rows = await (lockMode === "read"
     ? query
     : lockMode === "nonblocking"
-      ? query.for("update", { noWait: true })
-      : query.for("update"));
+      ? query.for("share", { noWait: true })
+      : query.for("share"));
   if (rows.length !== 1) return null;
   const { interaction, delivery, source, wake } = rows[0]!;
   if (
@@ -713,6 +713,7 @@ async function resolveQuestionResponseChain(
                 inArray(chatActions.kind, [
                   "question_answer",
                   "question_form_submit",
+                  "photon_interaction",
                 ]),
                 not(and(
                   eq(chatActions.status, "expired"),
@@ -727,7 +728,7 @@ async function resolveQuestionResponseChain(
   // excludes every native answer token, including unfinished ones; its result
   // is re-read under the same identity and row locks below.
   const boardAnswer = provider === "github" ||
-    (provider === "slack" && (await boardQuery).length === 1);
+    ((provider === "slack" || provider === "imessage-photon") && (await boardQuery).length === 1);
   const evidenceQuery = boardAnswer ? boardQuery : actionQuery;
   let expectedPrincipalId: string | null = null;
   if (lockMode !== "read") {
@@ -741,11 +742,11 @@ async function resolveQuestionResponseChain(
     const key = `chat-identity:${binding.companyId}:${expectedPrincipalId}`;
     if (lockMode === "blocking") {
       await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`,
+        sql`select pg_advisory_xact_lock_shared(hashtextextended(${key}, 0))`,
       );
     } else {
       const [lock] = await tx.execute(
-        sql`select pg_try_advisory_xact_lock(hashtextextended(${key}, 0)) as acquired`,
+        sql`select pg_try_advisory_xact_lock_shared(hashtextextended(${key}, 0)) as acquired`,
       );
       if (!lock?.acquired)
         throw Object.assign(
@@ -757,8 +758,8 @@ async function resolveQuestionResponseChain(
   const actions = await (lockMode === "read"
     ? evidenceQuery
     : lockMode === "nonblocking"
-      ? evidenceQuery.for("update", { noWait: true })
-      : evidenceQuery.for("update"));
+      ? evidenceQuery.for("share", { noWait: true })
+      : evidenceQuery.for("share"));
   // One exact provider response, never whichever responder happened to be last.
   if (
     actions.length !== 1 ||
@@ -788,6 +789,7 @@ async function resolveQuestionResponseChain(
     return null;
   const boardRuntime = record(record(inbound.normalizedEvent).runtimeContext);
   const boardGeneration = record(endpoint.setup).runtimeGeneration;
+  const undelivered = !action && publication.state === "cancelled" && publication.publishedAt === null && publication.providerMessageId === null;
   if (!action) {
     const card = record(record(publication.payload).card);
     const links = Array.isArray(card.actions) ? card.actions.map(record) : [];
@@ -827,8 +829,7 @@ async function resolveQuestionResponseChain(
             supersededActionIds.has(link.actionId)
           ),
       ) ||
-      !publication.publishedAt ||
-      publication.publishedAt > interaction.resolvedAt ||
+      (!undelivered && (!publication.publishedAt || publication.publishedAt > interaction.resolvedAt)) ||
       (provider === "github" && (
         typeof boardGeneration !== "number" ||
         !Number.isSafeInteger(boardGeneration) ||
@@ -888,8 +889,7 @@ async function resolveQuestionResponseChain(
     endpoint.assignedAgentId !== binding.agentId ||
     (endpoint.status !== "active" &&
       !(provider === "imessage-photon" && endpoint.status === "verifying" && record(endpoint.setup).step === "test")) ||
-    publication.state !== "published" ||
-    !publication.providerMessageId ||
+    (!undelivered && (publication.state !== "published" || !publication.providerMessageId)) ||
     publication.issueId !== binding.issueId ||
     record(publication.payload).interactionId !== interaction.id ||
     identity.status !== "linked" ||

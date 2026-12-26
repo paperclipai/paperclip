@@ -3,7 +3,6 @@ import { completionReviewStageEntry } from "./issue-execution-policy.js";
 import { agentConfigurationChangeTargetId } from "./change-consent-gate.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { resolveNewTaskParent } from "./issue-hierarchy.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyMergeConfirmationWork, type MergeConfirmationScope } from "./merged-pr-confirmation-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyIssueReviewState } from "./issue-review-state-notifications.js";
@@ -14,15 +13,23 @@ import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
 import { projectGitHubInteractionErrors } from "./tool-access/github-action-error-projection.js";
 import { normalizeEscapedLineBreaks } from "@paperclipai/shared/validators/text";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import { decisionPrioritizationService } from "./decision-prioritization.js";
 import { hasGovernedPayload, historicalQuestionCondition } from "./issue-question-context.js";
 import {
   currentContinuationOrigins,
   deliveredContinuationCommentIds,
 } from "./execution-continuation.js";
-import { parseQuestionInteractionAnswers } from "./question-interaction-answers.js";
+import { parseQuestionInteractionAnswers, pendingReviewQuestionPayload } from "./question-interaction-answers.js";
 import { bindQualityReview, requiredQualityReview } from "./required-quality-review.js";
 import { resolveChatTaskAssignment } from "./chat-task-assignment.js";
+import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
+import {
+  findStandardTrustAgentMembersForPrivateProject,
+  findStandardTrustAgentReadersForIssue,
+} from "./low-trust-privacy.js";
+import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { isUniqueViolation } from "../db-errors.js";
+import { inUuidArray } from "../database-id-filter.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
 import { connectionIntentDeliveries } from "@paperclipai/db";
 import { isDeepStrictEqual } from "node:util";
@@ -43,6 +50,7 @@ import type { Db } from "@paperclipai/db";
 import {
   agents,
   assets,
+  channels,
   chatVoiceSessions,
   authUsers,
   companySecretProposals,
@@ -59,9 +67,9 @@ import {
   issues,
   toolActionRequests,
   toolOauthStates,
+  workspaceOperations,
 } from "@paperclipai/db";
 import {
-  trackInteractionCreated,
   trackInteractionResolved,
 } from "@paperclipai/shared/telemetry";
 import type {
@@ -83,15 +91,21 @@ import type {
   RequestCheckboxConfirmationInteraction,
   RequestConfirmationInteraction,
   RequestConfirmationTarget,
+  RequestDecisionViewInteraction,
+  RequestDecisionViewResult,
   RequestItemVerdictsInteraction,
   RequestItemVerdictsResult,
   RequestItemVerdictsResultItem,
   RejectIssueThreadInteraction,
   SkipIssueThreadInteraction,
   RespondIssueThreadInteraction,
+  SubmitIssueThreadInteractionDecision,
   SuggestRoutineInteraction,
   SuggestRoutinePayload,
   SuggestRoutineResult,
+  RecommendRoutineTemplateInteraction,
+  RecommendRoutineTemplatePayload,
+  RecommendRoutineTemplateResult,
   ProposeResponsibilityBarInteraction,
   ProposeResponsibilityBarPayload,
   ProposeResponsibilityBarResult,
@@ -109,6 +123,8 @@ import type {
 import {
   acceptIssueThreadInteractionSchema,
   askUserQuestionsPayloadSchema,
+  ONBOARDING_WELCOME_CHOICE_KEY_PREFIX,
+  onboardingWelcomeQuestionPayload,
   askUserQuestionsResultSchema,
   cancelIssueThreadInteractionSchema,
   connectionIntentPayloadSchema,
@@ -124,11 +140,16 @@ import {
   requestConfirmationIssueAttachmentTargetSchema,
   requestConfirmationIssueDocumentTargetSchema,
   requestConfirmationResultSchema,
+  requestDecisionViewPayloadSchema,
+  requestDecisionViewResultSchema,
   requestItemVerdictsPayloadSchema,
   requestItemVerdictsResultSchema,
   skipIssueThreadInteractionSchema,
+  submitIssueThreadInteractionDecisionSchema,
   suggestRoutinePayloadSchema,
   suggestRoutineResultSchema,
+  recommendRoutineTemplatePayloadSchema,
+  recommendRoutineTemplateResultSchema,
   proposeResponsibilityBarPayloadSchema,
   proposeResponsibilityBarResultSchema,
   proposeAutomationPayloadSchema,
@@ -148,8 +169,15 @@ import { logger } from "../middleware/logger.js";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { withTelemetryCompany } from "../telemetry-company-scope.js";
-import { emitPlanApprovedAfterCommit } from "./product-telemetry.js";
-import { authorizationService } from "./authorization.js";
+import {
+  appendBoardEvent,
+  publishCommittedBoardEvent,
+} from "./headless-common.js";
+import type { BoardEventView } from "@paperclipai/shared";
+import { emitAgentTaskCompleted } from "./agent-task-run-telemetry.js";
+import { emitPlanApprovedAfterCommit, emitChatStartedIfFirstOwnerTurn, emitInteractionCreatedAfterCommit } from "./product-telemetry.js";
+import { projectGitAuthorizationService } from "./project-git-authorization.js";
+import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { resolveDeploymentMode } from "../config-file.js";
 import {
@@ -165,11 +193,13 @@ import {
 } from "./issue-review-policy.js";
 import {
   issueService,
+  listIssueDependencyReadinessMap,
   executeIssuePostCommitActions,
   type IssuePostCommitAction,
   ensureAssignmentIssueAccessGrant,
   readAcceptedPlanConfirmationTarget,
   runWorkspaceIsFinalized,
+  TERMINAL_HEARTBEAT_RUN_STATUSES,
 } from "./issues.js";
 import { questionResponseDeliveryValues } from "./question-response-delivery.js";
 import { lockAcceptedChatHandoffSource } from "./chat-completion-delivery.js";
@@ -196,11 +226,13 @@ export { extractGitHubPullRequestReferences } from "./github-pull-request-merge.
 export type { GitHubPullRequestReference } from "./github-pull-request-merge.js";
 
 type InteractionActor = {
+  authorizationActor?: AuthorizationActor;
   identityContextId?: string | null;
   agentId?: string | null;
   runId?: string | null;
   userId?: string | null;
   systemId?: string | null;
+  source?: string | null;
   resolverPolicyRestriction?:
     | IssueThreadInteractionCanonicalResolverPolicy
     | IssueThreadInteractionResolverRestriction
@@ -216,16 +248,26 @@ async function assertInteractionRunWriteAllowed(tx: Db, issue: { id: string; com
     operation: "edit", issueId: issue.id, lock: true });
   await assertAgentInteraction(tx, { companyId: issue.companyId, actorAgentId: actor.agentId,
     operation: "comment", issueId: issue.id, texts, lock: true });
-  if (!actor.agentId || !actor.runId) return;
+  const runId = actor.runId ?? (actor.authorizationActor?.type === "agent" ? actor.authorizationActor.runId : null);
+  if (!actor.agentId || !runId) return;
   // Keep the same issue -> run lock order as task mutation and checkout.
   await tx.select({ id: issues.id }).from(issues)
     .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).for("update");
-  await assertAgentRunWriteAllowed(tx, issue.companyId, actor);
+  const source =
+    actor.source ??
+    (actor.authorizationActor?.type === "agent" ? actor.authorizationActor.source : null);
+  await assertAgentRunWriteAllowed(tx, issue.companyId, {
+    agentId: actor.agentId,
+    runId,
+    source,
+  });
 }
 
 type CreateInteractionOptions = {
   /** Keep independently owned pending cards actionable. Internal runtime bridges use this. */
   supersedePendingSiblingInteractions?: boolean;
+  /** Allow internal server-owned bridges (e.g. provider-native question bridge, MCP elicitation) to create human_only ask_user_questions attributed to an agent. */
+  allowAgentHumanOnlyQuestion?: boolean;
   replayAcceptedInteractionIds?: readonly string[];
   requireAcceptedReplay?: boolean;
   /** Runs once, in the insert transaction, only when this call created the card (never on an idempotent replay). */
@@ -359,7 +401,8 @@ export function getMergeConfirmationPullRequestReferences(
   if (
     !payload ||
     payload.toolAction !== undefined ||
-    payload.secretProposal !== undefined
+    payload.secretProposal !== undefined ||
+    payload.projectGitAuthorization !== undefined
   )
     return [];
 
@@ -424,7 +467,7 @@ type ResolvedInteractionResult = {
   continuationIssue?: IssueWakeTarget | null;
 };
 
-type IssueThreadInteractionRow = typeof issueThreadInteractions.$inferSelect;
+export type IssueThreadInteractionRow = typeof issueThreadInteractions.$inferSelect;
 type IssueTouchDb = Pick<Db, "update" | "transaction">;
 
 function isNativeCompletionReview(
@@ -455,8 +498,10 @@ export const DEFAULT_RESOLVER_POLICY_BY_KIND: Record<
   request_confirmation: "anyone",
   request_checkbox_confirmation: "anyone",
   request_item_verdicts: "anyone",
+  request_decision_view: "anyone",
   connection_intent: "human_only",
   suggest_routine: "human_only",
+  recommend_routine_template: "human_only",
   propose_responsibility_bar: "human_only",
   propose_automation: "human_only",
   propose_dashboard_changes: "human_only",
@@ -546,13 +591,16 @@ function assertInteractionResolutionAllowed(
       (("toolAction" in current.payload &&
         current.payload.toolAction !== undefined) ||
         ("secretProposal" in current.payload &&
-          current.payload.secretProposal !== undefined)),
+          current.payload.secretProposal !== undefined) ||
+        ("projectGitAuthorization" in current.payload && current.payload.projectGitAuthorization !== undefined)),
   });
 }
 
 type IssueResolutionContext = {
   id: string;
   companyId: string;
+  identifier?: string | null;
+  channelId?: string | null;
   status: string;
   executionRunId: string | null;
   hiddenAt?: Date | null;
@@ -622,11 +670,14 @@ type RequestConfirmationLikeInteraction =
 const TARGET_BOUND_INTERACTION_KINDS = [
   ...REQUEST_CONFIRMATION_INTERACTION_KINDS,
   "request_item_verdicts",
+  "request_decision_view",
 ] as const;
 type TargetBoundInteractionKind =
   (typeof TARGET_BOUND_INTERACTION_KINDS)[number];
 type TargetBoundInteraction =
-  RequestConfirmationLikeInteraction | RequestItemVerdictsInteraction;
+  | RequestConfirmationLikeInteraction
+  | RequestItemVerdictsInteraction
+  | RequestDecisionViewInteraction;
 
 const USER_COMMENT_SUPERSEDABLE_INTERACTION_KINDS = [
   ...TARGET_BOUND_INTERACTION_KINDS,
@@ -755,7 +806,26 @@ const storedRequestConfirmationPayloadSchema = requestConfirmationPayloadSchema.
   ]).nullable().optional(),
 });
 
-function hydrateInteraction(
+function hydrateInteractionForIssue(
+  row: IssueThreadInteractionRow,
+  issue?: { status: string },
+): IssueThreadInteraction {
+  return hydrateInteraction(
+    issue &&
+      isTerminalIssueStatus(issue.status) &&
+      row.status === "pending" &&
+      !staysOpenOnTerminalIssue(row, issue.status)
+      ? {
+          ...row,
+          status: "expired",
+          result: buildAdministrativeOutcomeResult(row, "issue_closed"),
+          resolvedAt: row.updatedAt,
+        }
+      : row,
+  );
+}
+
+export function hydrateInteraction(
   row: IssueThreadInteractionRow,
 ): IssueThreadInteraction {
   const storedRequestedResolverPolicy =
@@ -860,6 +930,17 @@ function hydrateInteraction(
           row,
         ),
       } satisfies RequestItemVerdictsInteraction;
+    case "request_decision_view":
+      return {
+        ...base,
+        kind: "request_decision_view",
+        payload: requestDecisionViewPayloadSchema.parse(row.payload),
+        result: parseStoredInteractionResult(
+          requestDecisionViewResultSchema,
+          row.result,
+          row,
+        ),
+      } satisfies RequestDecisionViewInteraction;
     case "connection_intent":
       return {
         ...base,
@@ -882,6 +963,17 @@ function hydrateInteraction(
           row,
         ),
       } satisfies SuggestRoutineInteraction;
+    case "recommend_routine_template":
+      return {
+        ...base,
+        kind: "recommend_routine_template",
+        payload: recommendRoutineTemplatePayloadSchema.parse(row.payload),
+        result: parseStoredInteractionResult(
+          recommendRoutineTemplateResultSchema,
+          row.result,
+          row,
+        ),
+      } satisfies RecommendRoutineTemplateInteraction;
     case "propose_responsibility_bar":
       return {
         ...base,
@@ -939,7 +1031,6 @@ function interactionForCommentSupersession(row: IssueThreadInteractionRow) {
 
 async function touchIssue(db: IssueTouchDb, issueId: string, companyId: string) {
   await db.transaction(async tx => {
-    await notifyStatusCardIssueChange(tx, companyId);
     await tx.update(issues).set({ updatedAt: new Date() }).where(eq(issues.id, issueId));
   });
 }
@@ -1036,9 +1127,19 @@ function isDashboardChangesOpenOnIssue(row: Pick<IssueThreadInteractionRow, "kin
   return row.kind === "propose_dashboard_changes" && issueStatus !== "cancelled";
 }
 
+/**
+ * A routine template recommendation is an optional inline card: it never holds
+ * the conversation open and stays actionable after the task is done. Only
+ * cancelling the task withdraws it.
+ */
+function isRoutineTemplateOfferOpenOnIssue(row: Pick<IssueThreadInteractionRow, "kind">, issueStatus: string) {
+  return row.kind === "recommend_routine_template" && issueStatus !== "cancelled";
+}
+
 /** Cards that stay pending on a finished task instead of reading as expired. */
 function staysOpenOnTerminalIssue(row: Pick<IssueThreadInteractionRow, "kind">, issueStatus: string) {
-  return isRoutineSuggestionOpenOnIssue(row, issueStatus) || isBarProposalOpenOnIssue(row, issueStatus)
+  return isRoutineSuggestionOpenOnIssue(row, issueStatus) || isRoutineTemplateOfferOpenOnIssue(row, issueStatus)
+    || isBarProposalOpenOnIssue(row, issueStatus)
     || isAutomationProposalOpenOnIssue(row, issueStatus) || isDashboardChangesOpenOnIssue(row, issueStatus);
 }
 
@@ -1117,7 +1218,7 @@ function shouldReturnAcceptedConfirmationToCreatorAgent(args: {
 
 function shouldSupersedeInteractionOnUserComment(interaction: UserCommentSupersedableInteraction) {
   if (interaction.kind === "connection_intent") return false;
-  if (interaction.kind === "request_confirmation" && interaction.payload.toolAction) return false;
+  if (interaction.kind === "request_confirmation" && (interaction.payload.toolAction || interaction.payload.projectGitAuthorization)) return false;
   return interaction.payload.supersedeOnUserComment === true;
 }
 
@@ -1150,6 +1251,14 @@ function normalizeCreateInteractionInput(
         },
       };
     case "request_item_verdicts":
+      return {
+        ...input,
+        payload: {
+          ...input.payload,
+          supersedeOnUserComment: input.payload.supersedeOnUserComment ?? false,
+        },
+      };
+    case "request_decision_view":
       return {
         ...input,
         payload: {
@@ -1655,6 +1764,7 @@ function deriveTargetType(interaction: IssueThreadInteraction) {
     case "request_confirmation":
     case "request_checkbox_confirmation":
     case "request_item_verdicts":
+    case "request_decision_view":
       return interaction.payload.target?.type ?? "none";
     default:
       return "none";
@@ -1689,13 +1799,13 @@ function deriveResolutionReason(interaction: IssueThreadInteraction) {
       ) {
         return interaction.result?.outcome ?? "expired";
       }
-      if (interaction.kind === "request_item_verdicts") {
+      if (interaction.kind === "request_item_verdicts" || interaction.kind === "request_decision_view") {
         return interaction.result?.outcome ?? "expired";
       }
       return "expired";
     }
     case "answered": {
-      if (interaction.kind === "request_item_verdicts") {
+      if (interaction.kind === "request_item_verdicts" || interaction.kind === "request_decision_view") {
         return interaction.result?.outcome ?? "answered";
       }
       return "answered";
@@ -1774,6 +1884,14 @@ async function fetchCreatorAgentRoleById(
   return new Map(rows.map((row) => [row.id, row.role] as const));
 }
 
+const HUMAN_RESOLVED_INTERACTION_STATUSES = new Set([
+  "accepted",
+  "rejected",
+  "answered",
+  "responded",
+  "decided",
+]);
+
 async function emitInteractionResolvedTelemetry(
   db: Pick<Db, "select">,
   interaction: IssueThreadInteraction,
@@ -1782,6 +1900,23 @@ async function emitInteractionResolvedTelemetry(
     creatorRoleByAgentId?: ReadonlyMap<string, string | null>;
   },
 ) {
+  if (
+    interaction.resolvedByUserId &&
+    HUMAN_RESOLVED_INTERACTION_STATUSES.has(interaction.status) &&
+    typeof (db as Partial<Db>).transaction === "function"
+  ) {
+    void decisionPrioritizationService(db as Db)
+      .recordBehaviorForCard({
+        companyId: interaction.companyId,
+        userId: interaction.resolvedByUserId,
+        sourceKind: "issue_thread_interaction",
+        sourceId: interaction.id,
+        action: "resolved",
+        fallbackTitle: interaction.title,
+      })
+      .catch(() => {});
+  }
+
   const telemetryClient = getTelemetryClient();
   if (!telemetryClient) return;
 
@@ -1805,6 +1940,7 @@ async function emitInteractionResolvedTelemetry(
     withTelemetryCompany(interaction.companyId, () => trackInteractionResolved(telemetryClient, {
       interactionKind:
         interaction.kind === "connection_intent" || interaction.kind === "suggest_routine"
+          || interaction.kind === "recommend_routine_template"
           || interaction.kind === "propose_responsibility_bar" || interaction.kind === "propose_automation"
           || interaction.kind === "propose_dashboard_changes" ? "other" : interaction.kind,
       status: interaction.status,
@@ -1828,30 +1964,56 @@ async function emitInteractionResolvedTelemetry(
   }
 }
 
-function emitInteractionCreatedTelemetry({ companyId, ...args }: {
-  companyId: string;
-  interactionKind: IssueThreadInteractionKind;
-  usedDeprecatedResolverPolicyAlias: boolean;
-}) {
+function telemetryInteractionKind(kind: IssueThreadInteractionKind) {
+  return kind === "connection_intent" || kind === "suggest_routine"
+    || kind === "recommend_routine_template"
+    || kind === "propose_responsibility_bar" || kind === "propose_automation"
+    || kind === "propose_dashboard_changes"
+    ? "other"
+    : kind;
+}
+
+export async function emitInteractionCreatedTelemetry(
+  db: Pick<Db, "transaction">,
+  { issue, ...args }: {
+    issue: { id: string; companyId: string };
+    interactionKind: IssueThreadInteractionKind;
+    usedDeprecatedResolverPolicyAlias: boolean;
+  },
+) {
   const telemetryClient = getTelemetryClient();
   if (!telemetryClient) return;
+  // Only Cloud direct delivery attributes events to a person, so only it needs
+  // the task owner. Self-hosted installs make no extra read.
+  const task = telemetryClient.privateRefsHashed === false
+    ? await readTaskOwnerForTelemetry(db, issue)
+    : null;
+  emitInteractionCreatedAfterCommit({
+    companyId: issue.companyId,
+    taskId: issue.id,
+    task,
+    usedDeprecatedResolverPolicyAlias: args.usedDeprecatedResolverPolicyAlias,
+    interactionKind: telemetryInteractionKind(args.interactionKind),
+  });
+}
 
-  try {
-    withTelemetryCompany(companyId, () => trackInteractionCreated(telemetryClient, {
-      ...args,
-      interactionKind:
-        args.interactionKind === "connection_intent" || args.interactionKind === "suggest_routine"
-          || args.interactionKind === "propose_responsibility_bar" || args.interactionKind === "propose_automation"
-          || args.interactionKind === "propose_dashboard_changes"
-          ? "other"
-          : args.interactionKind,
-    }));
-  } catch (error) {
-    console.error(
-      "[paperclip] Failed to emit interaction.created telemetry",
-      error,
-    );
-  }
+// Callers may hand us an open transaction. Run this best-effort read in its
+// own (nested => savepoint) transaction so a failed telemetry read can never
+// abort the caller's transaction and roll back the interaction.
+function readTaskOwnerForTelemetry(
+  db: Pick<Db, "transaction">,
+  issue: { id: string; companyId: string },
+) {
+  return db
+    .transaction(async (read) => (await read
+      .select({ createdByUserId: issues.createdByUserId, responsibleUserId: issues.responsibleUserId })
+      .from(issues)
+      .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)))
+      .limit(1))[0] ?? null)
+    .catch((err: unknown) => {
+      logger.warn({ err, issueId: issue.id }, "failed to read task owner for interaction telemetry");
+      return null;
+    });
 }
 
 async function emitResolvedInteractionsTelemetry(
@@ -2135,6 +2297,9 @@ function normalizeQuestionAnswers(args: {
     const otherText = args.textQuestionIds?.has(answer.questionId)
       ? answer.otherText ?? ""
       : normalizeEscapedLineBreaks(answer.otherText ?? "").trim();
+    if (otherText && question.allowOther === false && !question.options.some(option => option.freeText)) {
+      throw unprocessable(`Question ${answer.questionId} only allows listed options`);
+    }
     answerByQuestionId.set(answer.questionId, {
       questionId: answer.questionId,
       optionIds: uniqueOptionIds,
@@ -2549,7 +2714,9 @@ export function issueThreadInteractionService(
   // source-run predicate as accept so another run cannot hold a ready card back.
   async function withAcceptanceReadiness(
     interactions: IssueThreadInteraction[],
-    issueWorkspace?: { companyId: string; executionWorkspaceId: string | null },
+    issueWorkspaceOrMap?:
+      | { companyId: string; executionWorkspaceId: string | null }
+      | ReadonlyMap<string, { companyId: string; executionWorkspaceId: string | null }>,
   ): Promise<IssueThreadInteraction[]> {
     interactions = await projectGitHubInteractionErrors(db, interactions);
     const guarded = interactions.filter((interaction) =>
@@ -2559,38 +2726,143 @@ export function issueThreadInteractionService(
         || (interaction.kind === "request_confirmation"
           // Tool reviews resolve through their own route while the originating
           // run may be waiting for the user's decision.
-          && !interaction.payload.toolAction)),
+          && !interaction.payload.toolAction && !interaction.payload.projectGitAuthorization)),
     );
     if (guarded.length === 0) return interactions;
-    const workspace = issueWorkspace ?? await db
-      .select({
-        companyId: issues.companyId,
-        executionWorkspaceId: issues.executionWorkspaceId,
-      })
-      .from(issues)
-      .where(and(
-        eq(issues.id, guarded[0].issueId),
-        eq(issues.companyId, guarded[0].companyId),
-      ))
-      .then((rows) => rows[0]);
-    if (!workspace?.executionWorkspaceId) return interactions;
 
-    // Only pending confirmations need checks, once per source run even if that
-    // run produced several cards. Historical interactions need no workspace queries.
-    const { companyId, executionWorkspaceId } = workspace;
-    const sourceRunIds = [...new Set(guarded.map((interaction) => interaction.sourceRunId!))];
-    const pendingRunIds = new Set<string>();
-    await Promise.all(sourceRunIds.map(async (runId) => {
-      if (!await runWorkspaceIsFinalized(db, companyId, executionWorkspaceId, runId)) {
-        pendingRunIds.add(runId);
+    const workspaceByIssueId = new Map<string, { companyId: string; executionWorkspaceId: string | null }>();
+    if (issueWorkspaceOrMap && "companyId" in issueWorkspaceOrMap) {
+      for (const interaction of guarded) {
+        workspaceByIssueId.set(interaction.issueId, issueWorkspaceOrMap);
       }
-    }));
+    } else if (issueWorkspaceOrMap) {
+      for (const [id, ws] of issueWorkspaceOrMap.entries()) {
+        workspaceByIssueId.set(id, ws);
+      }
+    }
+
+    const missingIssueIds = [...new Set(
+      guarded
+        .map((interaction) => interaction.issueId)
+        .filter((issueId) => !workspaceByIssueId.has(issueId)),
+    )];
+    if (missingIssueIds.length > 0) {
+      const missingCompanies = [...new Set(guarded.map((interaction) => interaction.companyId))];
+      const fetchedWorkspaces = await db
+        .select({
+          id: issues.id,
+          companyId: issues.companyId,
+          executionWorkspaceId: issues.executionWorkspaceId,
+        })
+        .from(issues)
+        .where(and(
+          inUuidArray(issues.id, missingIssueIds),
+          inUuidArray(issues.companyId, missingCompanies),
+        ));
+      for (const row of fetchedWorkspaces) {
+        workspaceByIssueId.set(row.id, {
+          companyId: row.companyId,
+          executionWorkspaceId: row.executionWorkspaceId,
+        });
+      }
+    }
+
+    // Batch workspace finalization checks across all guarded interactions in the
+    // page so N workspace-backed confirmation cards execute 1 workspace_operations
+    // query (+ at most 1 heartbeat_runs query when a finalize is still marked running)
+    // instead of N per-issue queries.
+    const pairsByCompany = new Map<string, Map<string, { executionWorkspaceId: string; runId: string }>>();
+    for (const interaction of guarded) {
+      const workspace = workspaceByIssueId.get(interaction.issueId);
+      if (!workspace?.executionWorkspaceId || workspace.companyId !== interaction.companyId) continue;
+      const runId = interaction.sourceRunId!;
+      let companyPairs = pairsByCompany.get(workspace.companyId);
+      if (!companyPairs) {
+        companyPairs = new Map();
+        pairsByCompany.set(workspace.companyId, companyPairs);
+      }
+      companyPairs.set(`${workspace.executionWorkspaceId}:${runId}`, {
+        executionWorkspaceId: workspace.executionWorkspaceId,
+        runId,
+      });
+    }
+    if (pairsByCompany.size === 0) return interactions;
+
+    const pendingTriples = new Set<string>();
+    for (const [companyId, companyPairs] of pairsByCompany.entries()) {
+      const pairs = [...companyPairs.values()];
+      const uniqueRunIds = [...new Set(pairs.map((pair) => pair.runId))];
+      const uniqueWorkspaceIds = [...new Set(pairs.map((pair) => pair.executionWorkspaceId))];
+      const opRows = await db
+        .select({
+          executionWorkspaceId: workspaceOperations.executionWorkspaceId,
+          heartbeatRunId: workspaceOperations.heartbeatRunId,
+          phase: workspaceOperations.phase,
+          status: workspaceOperations.status,
+        })
+        .from(workspaceOperations)
+        .where(and(
+          eq(workspaceOperations.companyId, companyId),
+          inUuidArray(workspaceOperations.heartbeatRunId, uniqueRunIds),
+          inUuidArray(workspaceOperations.executionWorkspaceId, uniqueWorkspaceIds),
+        ))
+        .orderBy(
+          asc(workspaceOperations.startedAt),
+          asc(workspaceOperations.createdAt),
+          asc(workspaceOperations.id),
+        );
+
+      const opsByPair = new Map<string, Array<{ phase: string; status: string }>>();
+      for (const row of opRows) {
+        if (!row.executionWorkspaceId || !row.heartbeatRunId) continue;
+        const key = `${row.executionWorkspaceId}:${row.heartbeatRunId}`;
+        const list = opsByPair.get(key);
+        if (list) list.push(row);
+        else opsByPair.set(key, [row]);
+      }
+
+      const runningFinalizePairs: Array<{ executionWorkspaceId: string; runId: string }> = [];
+      for (const pair of pairs) {
+        const pairOps = opsByPair.get(`${pair.executionWorkspaceId}:${pair.runId}`);
+        if (!pairOps || pairOps.length === 0) continue;
+        let latestFinalize: { status: string } | null = null;
+        for (const op of pairOps) {
+          if (op.phase === "workspace_finalize") latestFinalize = op;
+        }
+        if (!latestFinalize) {
+          pendingTriples.add(`${companyId}:${pair.executionWorkspaceId}:${pair.runId}`);
+        } else if (latestFinalize.status === "running") {
+          runningFinalizePairs.push(pair);
+        }
+      }
+
+      if (runningFinalizePairs.length > 0) {
+        const runningRunIds = [...new Set(runningFinalizePairs.map((pair) => pair.runId))];
+        const runRows = await db
+          .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+          .from(heartbeatRuns)
+          .where(inUuidArray(heartbeatRuns.id, runningRunIds));
+        const runStatusById = new Map(runRows.map((row) => [row.id, row.status]));
+        for (const pair of runningFinalizePairs) {
+          const runStatus = runStatusById.get(pair.runId);
+          const isTerminalOrMissing = !runStatus || TERMINAL_HEARTBEAT_RUN_STATUSES.has(runStatus);
+          if (!isTerminalOrMissing) {
+            pendingTriples.add(`${companyId}:${pair.executionWorkspaceId}:${pair.runId}`);
+          }
+        }
+      }
+    }
+
+    if (pendingTriples.size === 0) return interactions;
     const guardedIds = new Set(guarded.map((interaction) => interaction.id));
-    return interactions.map((interaction) =>
-      guardedIds.has(interaction.id) && pendingRunIds.has(interaction.sourceRunId!)
+    return interactions.map((interaction) => {
+      if (!guardedIds.has(interaction.id)) return interaction;
+      const workspace = workspaceByIssueId.get(interaction.issueId);
+      if (!workspace?.executionWorkspaceId) return interaction;
+      return pendingTriples.has(`${workspace.companyId}:${workspace.executionWorkspaceId}:${interaction.sourceRunId!}`)
         ? { ...interaction, acceptanceBlocker: "workspace_sync_pending" }
-        : interaction,
-    );
+        : interaction;
+    });
   }
 
   async function getForIssue(
@@ -2686,6 +2958,171 @@ export function issueThreadInteractionService(
     }
   }
 
+  function toInteractionBoardEventActor(actor: InteractionActor) {
+    return actor.agentId
+      ? {
+          principalType: "agent" as const,
+          userId: null,
+          agentId: actor.agentId,
+          agentName: null,
+          actorProfile: null,
+        }
+      : {
+          principalType: "user" as const,
+          userId: actor.userId ?? null,
+          agentId: null,
+          agentName: null,
+          actorProfile: null,
+        };
+  }
+
+  async function resolveChannelPathForIssue(
+    tx: Db,
+    channelId: string | null | undefined,
+  ): Promise<string | null> {
+    if (!channelId) return null;
+    const [ch] = await tx
+      .select({ path: channels.path })
+      .from(channels)
+      .where(eq(channels.id, channelId))
+      .limit(1);
+    return ch?.path ?? null;
+  }
+
+  const hasRelationalBoardEventStore = Boolean(
+    (db as unknown as { $client?: unknown; _?: unknown })?.$client ||
+      (db as unknown as { _?: unknown })?._,
+  );
+
+  async function appendInteractionResolvedBoardEvent(
+    tx: Db,
+    args: {
+      issue: {
+        id: string;
+        companyId: string;
+        channelId?: string | null;
+        identifier?: string | null;
+      };
+      interaction: Pick<IssueThreadInteractionRow, "id" | "kind" | "status">;
+      decision: "approve" | "reject";
+      actor: InteractionActor;
+      note?: string | null;
+    },
+  ): Promise<BoardEventView | null> {
+    if (!hasRelationalBoardEventStore) return null;
+    const channelPath = await resolveChannelPathForIssue(tx, args.issue.channelId);
+    const trimmedNote = args.note?.trim();
+    return appendBoardEvent(tx, {
+      companyId: args.issue.companyId,
+      type: "interaction.resolved",
+      channelId: args.issue.channelId ?? null,
+      channelPath,
+      issueId: args.issue.id,
+      identifier: args.issue.identifier ?? args.issue.id,
+      actor: toInteractionBoardEventActor(args.actor),
+      payload: {
+        interactionId: args.interaction.id,
+        kind: args.interaction.kind,
+        status: args.interaction.status,
+        decision: args.decision,
+        ...(trimmedNote ? { note: trimmedNote } : {}),
+      },
+    });
+  }
+
+  async function requeuePoolTaskOnResolve(
+    tx: Db,
+    args: {
+      issueId: string;
+      companyId: string;
+      interaction: Pick<IssueThreadInteractionRow, "id" | "continuationPolicy">;
+      actor: InteractionActor;
+      publications: ActivityPublication[];
+      boardEventsOut: BoardEventView[];
+    },
+  ): Promise<void> {
+    if (args.interaction.continuationPolicy !== "requeue_on_resolve") return;
+    const [freshIssue] = await tx
+      .select({
+        id: issues.id,
+        companyId: issues.companyId,
+        status: issues.status,
+        channelId: issues.channelId,
+        identifier: issues.identifier,
+        kvLabels: issues.kvLabels,
+      })
+      .from(issues)
+      .where(and(eq(issues.id, args.issueId), eq(issues.companyId, args.companyId)))
+      .limit(1);
+    if (!freshIssue || freshIssue.status !== "blocked") return;
+
+    const [otherPending] = await tx
+      .select({ id: issueThreadInteractions.id })
+      .from(issueThreadInteractions)
+      .where(
+        and(
+          eq(issueThreadInteractions.companyId, args.companyId),
+          eq(issueThreadInteractions.issueId, args.issueId),
+          eq(issueThreadInteractions.status, "pending"),
+        ),
+      )
+      .limit(1);
+    if (otherPending) return;
+
+    const readiness = (
+      await listIssueDependencyReadinessMap(
+        tx as unknown as Db,
+        args.companyId,
+        [args.issueId],
+        false,
+      )
+    ).get(args.issueId);
+    if (readiness && !readiness.isDependencyReady) return;
+
+    await issueService(db).update(
+      args.issueId,
+      {
+        status: "todo",
+        actorAgentId: args.actor.agentId ?? null,
+        actorUserId: args.actor.userId ?? null,
+      },
+      tx,
+      args.publications,
+    );
+
+    const channelPath = await resolveChannelPathForIssue(tx, freshIssue.channelId);
+    const eventActor = toInteractionBoardEventActor(args.actor);
+    const identifier = freshIssue.identifier ?? freshIssue.id;
+    const payload = {
+      interactionId: args.interaction.id,
+      kvLabels: freshIssue.kvLabels ?? {},
+    };
+    args.boardEventsOut.push(
+      await appendBoardEvent(tx, {
+        companyId: args.companyId,
+        type: "task.unblocked",
+        channelId: freshIssue.channelId,
+        channelPath,
+        issueId: freshIssue.id,
+        identifier,
+        actor: eventActor,
+        payload,
+      }),
+    );
+    args.boardEventsOut.push(
+      await appendBoardEvent(tx, {
+        companyId: args.companyId,
+        type: "task.ready",
+        channelId: freshIssue.channelId,
+        channelPath,
+        issueId: freshIssue.id,
+        identifier,
+        actor: eventActor,
+        payload,
+      }),
+    );
+  }
+
   async function acceptRequestConfirmation(args: {
     issue: { id: string; companyId: string };
     current: IssueThreadInteractionRow;
@@ -2708,8 +3145,17 @@ export function issueThreadInteractionService(
         result: expired.result,
       });
 
+    const cloudAuthority = args.current.kind === "request_confirmation" &&
+      "projectGitAuthorization" in args.current.payload && args.current.payload.projectGitAuthorization &&
+      args.actor.userId && !args.actor.agentId && !args.actor.relayedHumanUserId
+      ? await projectGitAuthorizationService(db).loadConsentAuthority(args.actor.userId, args.actor.authorizationActor)
+      : null;
+    args.signal?.throwIfAborted();
+
     const now = new Date();
     const postCommitActivityPublications: ActivityPublication[] = [];
+    const postCommitBoardEvents: BoardEventView[] = [];
+    let completedTask: Parameters<typeof emitAgentTaskCompleted>[1] | null = null;
     const result = await db.transaction(async (tx) => {
       await assertInteractionRunWriteAllowed(tx as unknown as Db, args.issue, args.actor, [JSON.stringify(args.input)]);
       await notifyChatConfirmationResolution(tx, args.current);
@@ -2725,6 +3171,8 @@ export function issueThreadInteractionService(
         .select({
           id: issues.id,
           companyId: issues.companyId,
+          identifier: issues.identifier,
+          channelId: issues.channelId,
           status: issues.status,
           executionRunId: issues.executionRunId,
           hiddenAt: issues.hiddenAt,
@@ -2787,6 +3235,15 @@ export function issueThreadInteractionService(
       });
 
       const interaction = hydrateInteraction(lockedCurrent);
+      if (interaction.kind === "request_confirmation" && interaction.payload.projectGitAuthorization) {
+        if (!args.actor.userId || args.actor.agentId || args.actor.relayedHumanUserId)
+          throw forbidden("A person must choose their own GitHub connection");
+        const selected = args.input.selectedOptionIds;
+        if (selected?.length !== 1) throw unprocessable("Choose one GitHub connection for this project");
+        const publication = await projectGitAuthorizationService(tx as unknown as Db).authorizeInteraction(
+          args.issue.companyId, interaction.payload.projectGitAuthorization.projectId, args.actor.userId, selected[0]!, args.actor.authorizationActor, cloudAuthority);
+        postCommitActivityPublications.push(publication);
+      }
       const selectedOptionIds =
         interaction.kind === "request_checkbox_confirmation"
           ? resolveSelectedCheckboxConfirmationOptions({
@@ -2833,8 +3290,23 @@ export function issueThreadInteractionService(
         tx,
         acceptedInteraction,
       );
+      const acceptedBoardEvent = await appendInteractionResolvedBoardEvent(
+        tx as unknown as Db,
+        {
+          issue: issueContext,
+          interaction: updated,
+          decision: "approve",
+          actor: args.actor,
+        },
+      );
+      if (acceptedBoardEvent) {
+        postCommitBoardEvents.push(acceptedBoardEvent);
+      }
 
       let continuationIssue: IssueWakeTarget | null = null;
+      const projectGit = interaction.kind === "request_confirmation" ? interaction.payload.projectGitAuthorization : undefined;
+      const restoreProjectPreparation = projectGit && issueContext.status === "blocked"
+        && await projectGitAuthorizationService(tx as unknown as Db).resolvePreparationBlock(args.issue.companyId, args.issue.id, projectGit.projectId);
       const acceptedPlanTarget = readAcceptedPlanConfirmationTarget(
         lockedCurrent.payload,
         issueContext.id,
@@ -2853,7 +3325,14 @@ export function issueThreadInteractionService(
           task: { createdByUserId: issueContext.createdByUserId ?? null, responsibleUserId: issueContext.responsibleUserId ?? null },
         });
       }
-      if (isNativeCompletionReview(lockedCurrent)) {
+      if (restoreProjectPreparation) {
+        const readiness = await issueService(tx as unknown as Db).listDependencyReadiness(args.issue.companyId, [args.issue.id]);
+        if (readiness.get(args.issue.id)?.isDependencyReady === true) {
+          const resumed = await issueService(db).update(args.issue.id, { status: "in_progress", actorUserId: args.actor.userId ?? null }, tx, postCommitActivityPublications);
+          if (resumed) continuationIssue = { id: resumed.id, status: resumed.status,
+            assigneeAgentId: resumed.assigneeAgentId, assigneeUserId: resumed.assigneeUserId };
+        }
+      } else if (isNativeCompletionReview(lockedCurrent)) {
         const otherPending = await tx.select({ id: issueThreadInteractions.id })
           .from(issueThreadInteractions).where(and(
             eq(issueThreadInteractions.companyId, issueContext.companyId),
@@ -2895,6 +3374,16 @@ export function issueThreadInteractionService(
             assigneeUserId: completedIssue.assigneeUserId ?? null,
             status: completedIssue.status,
           };
+          if (issueContext.status !== "done" && completedIssue.status === "done" && args.actor.agentId) {
+            completedTask = {
+              companyId: args.issue.companyId,
+              agentId: args.actor.agentId,
+              issueId: args.issue.id,
+              taskCreatedByUserId: completedIssue.createdByUserId,
+              taskAssignedByUserId: completedIssue.responsibleUserId,
+              runOwnerUserId: null,
+            };
+          }
         }
       } else if (
         shouldReturnAcceptedConfirmationToCreatorAgent({
@@ -2950,6 +3439,22 @@ export function issueThreadInteractionService(
             workMode: executionIssue.workMode,
           };
         }
+      } else if (
+        lockedCurrent.continuationPolicy === "requeue_on_resolve" &&
+        issueContext.status === "blocked"
+      ) {
+        const eventsBeforeRequeue = postCommitBoardEvents.length;
+        await requeuePoolTaskOnResolve(tx as unknown as Db, {
+          issueId: args.issue.id,
+          companyId: args.issue.companyId,
+          interaction: lockedCurrent,
+          actor: args.actor,
+          publications: postCommitActivityPublications,
+          boardEventsOut: postCommitBoardEvents,
+        });
+        if (postCommitBoardEvents.length === eventsBeforeRequeue) {
+          await touchIssue(tx, args.issue.id, args.issue.companyId);
+        }
       } else {
         await touchIssue(tx, args.issue.id, args.issue.companyId);
       }
@@ -2993,7 +3498,9 @@ export function issueThreadInteractionService(
     });
     const publish = async (committedDb: Db) => {
       for (const publication of postCommitActivityPublications) publishActivity(publication);
+      for (const event of postCommitBoardEvents) publishCommittedBoardEvent(event);
       await emitInteractionResolvedTelemetry(committedDb, result.interaction);
+      if (completedTask) void emitAgentTaskCompleted(committedDb, completedTask);
     };
     if (args.mutationOptions?.deferConfirmationCommitEffects) args.mutationOptions.deferConfirmationCommitEffects(publish);
     else await publish(db);
@@ -3029,6 +3536,8 @@ export function issueThreadInteractionService(
     }
 
     const now = new Date();
+    const rejectPostCommitActivityPublications: ActivityPublication[] = [];
+    const rejectPostCommitBoardEvents: BoardEventView[] = [];
     const updated = await db.transaction(async (tx) => {
       await assertInteractionRunWriteAllowed(tx as unknown as Db, args.issue, args.actor, [JSON.stringify(args.input)]);
       await notifyChatConfirmationResolution(tx, args.current);
@@ -3039,6 +3548,8 @@ export function issueThreadInteractionService(
         .select({
           id: issues.id,
           companyId: issues.companyId,
+          identifier: issues.identifier,
+          channelId: issues.channelId,
           status: issues.status,
           executionRunId: issues.executionRunId,
           workMode: issues.workMode,
@@ -3142,6 +3653,19 @@ export function issueThreadInteractionService(
         tx,
         rejectedInteraction,
       );
+      const rejectedBoardEvent = await appendInteractionResolvedBoardEvent(
+        tx as unknown as Db,
+        {
+          issue: issueContext,
+          interaction: resolved,
+          decision: "reject",
+          actor: args.actor,
+          note: reason || null,
+        },
+      );
+      if (rejectedBoardEvent) {
+        rejectPostCommitBoardEvents.push(rejectedBoardEvent);
+      }
       const rejectedPlanNeedsRevision =
         lockedCurrent.kind === "request_confirmation" &&
         readAcceptedPlanConfirmationTarget(
@@ -3176,7 +3700,24 @@ export function issueThreadInteractionService(
             actorUserId: args.actor.userId ?? null,
           },
           tx,
+          rejectPostCommitActivityPublications,
         );
+      } else if (
+        lockedCurrent.continuationPolicy === "requeue_on_resolve" &&
+        issueContext.status === "blocked"
+      ) {
+        const eventsBeforeRequeue = rejectPostCommitBoardEvents.length;
+        await requeuePoolTaskOnResolve(tx as unknown as Db, {
+          issueId: args.issue.id,
+          companyId: args.issue.companyId,
+          interaction: lockedCurrent,
+          actor: args.actor,
+          publications: rejectPostCommitActivityPublications,
+          boardEventsOut: rejectPostCommitBoardEvents,
+        });
+        if (rejectPostCommitBoardEvents.length === eventsBeforeRequeue) {
+          await touchIssue(tx, args.issue.id, args.issue.companyId);
+        }
       } else {
         await touchIssue(tx, args.issue.id, args.issue.companyId);
       }
@@ -3188,7 +3729,11 @@ export function issueThreadInteractionService(
     });
 
     const rejected = hydrateInteraction(updated);
-    const publish = (committedDb: Db) => emitInteractionResolvedTelemetry(committedDb, rejected);
+    const publish = async (committedDb: Db) => {
+      for (const publication of rejectPostCommitActivityPublications) publishActivity(publication);
+      for (const event of rejectPostCommitBoardEvents) publishCommittedBoardEvent(event);
+      await emitInteractionResolvedTelemetry(committedDb, rejected);
+    };
     if (args.mutationOptions?.deferConfirmationCommitEffects) args.mutationOptions.deferConfirmationCommitEffects(publish);
     else await publish(db);
     return rejected;
@@ -3378,8 +3923,8 @@ export function issueThreadInteractionService(
       });
 
       const interaction = hydrateInteraction(created) as ConnectionIntentInteraction;
-      if (inserted) emitInteractionCreatedTelemetry({
-        companyId: issue.companyId,
+      if (inserted) await emitInteractionCreatedTelemetry(db, {
+        issue,
         interactionKind: "connection_intent",
         usedDeprecatedResolverPolicyAlias: false,
       });
@@ -3571,8 +4116,8 @@ export function issueThreadInteractionService(
         await touchIssue(tx, issue.id, issue.companyId);
         return row!;
       });
-      emitInteractionCreatedTelemetry({
-        companyId: issue.companyId,
+      await emitInteractionCreatedTelemetry(db, {
+        issue,
         interactionKind: "suggest_routine",
         usedDeprecatedResolverPolicyAlias: false,
       });
@@ -3898,8 +4443,8 @@ export function issueThreadInteractionService(
         await touchIssue(tx, issue.id, issue.companyId);
         return { row: row!, replacedIds: replaced.map((entry) => entry.id) };
       });
-      emitInteractionCreatedTelemetry({
-        companyId: issue.companyId,
+      await emitInteractionCreatedTelemetry(db, {
+        issue,
         interactionKind: "propose_responsibility_bar",
         usedDeprecatedResolverPolicyAlias: false,
       });
@@ -4074,8 +4619,8 @@ export function issueThreadInteractionService(
         await touchIssue(tx, issue.id, issue.companyId);
         return { row: row!, replacedIds: replaced.map((entry) => entry.id) };
       });
-      emitInteractionCreatedTelemetry({
-        companyId: issue.companyId,
+      await emitInteractionCreatedTelemetry(db, {
+        issue,
         interactionKind: "propose_dashboard_changes",
         usedDeprecatedResolverPolicyAlias: false,
       });
@@ -4250,8 +4795,8 @@ export function issueThreadInteractionService(
         await touchIssue(tx, issue.id, issue.companyId);
         return { row: row!, replacedIds: replaced.map((entry) => entry.id) };
       });
-      emitInteractionCreatedTelemetry({
-        companyId: issue.companyId,
+      await emitInteractionCreatedTelemetry(db, {
+        issue,
         interactionKind: "propose_automation",
         usedDeprecatedResolverPolicyAlias: false,
       });
@@ -4385,6 +4930,353 @@ export function issueThreadInteractionService(
           sql`${issueThreadInteractions.result} ->> 'routineId' is null`,
         ));
       await touchIssue(db, issue.id, issue.companyId);
+    },
+
+    /**
+     * Create or idempotently reuse a pending inline routine template offer on
+     * an issue. Reuses an existing interaction with the same idempotencyKey or
+     * an existing pending offer for the same templateKey on the issue.
+     */
+    createRoutineTemplateOfferInteraction: async (
+      issue: { id: string; companyId: string },
+      input: {
+        payload: RecommendRoutineTemplatePayload;
+        title: string;
+        summary: string | null;
+        createdByAgentId: string | null;
+        createdByUserId: string | null;
+        sourceRunId: string | null;
+        idempotencyKey?: string | null;
+      },
+    ): Promise<{ interaction: RecommendRoutineTemplateInteraction; created: boolean }> => {
+      const payload = recommendRoutineTemplatePayloadSchema.parse(input.payload);
+      const idempotencyKey = input.idempotencyKey?.trim() || null;
+      const result = await db.transaction(async (tx) => {
+        const [issueRow] = await tx
+          .select({ status: issues.status })
+          .from(issues)
+          .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)))
+          .for("update");
+        if (!issueRow) throw notFound("Issue not found");
+        if (issueRow.status === "cancelled") {
+          throw conflict("A routine template cannot be recommended on a cancelled task", {
+            code: "routine_template_offer_issue_cancelled",
+          });
+        }
+
+        if (idempotencyKey) {
+          const [existingByKey] = await tx
+            .select()
+            .from(issueThreadInteractions)
+            .where(and(
+              eq(issueThreadInteractions.companyId, issue.companyId),
+              eq(issueThreadInteractions.issueId, issue.id),
+              eq(issueThreadInteractions.idempotencyKey, idempotencyKey),
+            ))
+            .limit(1);
+          if (existingByKey) {
+            if (existingByKey.kind !== "recommend_routine_template") {
+              throw conflict("Idempotency key is already used by another interaction", {
+                code: "interaction_idempotency_conflict",
+              });
+            }
+            return { row: existingByKey, created: false };
+          }
+        }
+
+        const [existingPending] = await tx
+          .select()
+          .from(issueThreadInteractions)
+          .where(and(
+            eq(issueThreadInteractions.companyId, issue.companyId),
+            eq(issueThreadInteractions.issueId, issue.id),
+            eq(issueThreadInteractions.kind, "recommend_routine_template"),
+            eq(issueThreadInteractions.status, "pending"),
+            sql`${issueThreadInteractions.payload} ->> 'templateKey' = ${payload.templateKey}`,
+          ))
+          .orderBy(desc(issueThreadInteractions.createdAt))
+          .limit(1);
+        if (existingPending) {
+          return { row: existingPending, created: false };
+        }
+
+        let sourceRunId: string | null = null;
+        if (input.sourceRunId && input.createdByAgentId) {
+          const [run] = await tx
+            .select({ id: heartbeatRuns.id })
+            .from(heartbeatRuns)
+            .where(and(
+              eq(heartbeatRuns.id, input.sourceRunId),
+              eq(heartbeatRuns.companyId, issue.companyId),
+              eq(heartbeatRuns.agentId, input.createdByAgentId),
+            ));
+          sourceRunId = run?.id ?? null;
+        }
+
+        const [row] = await tx
+          .insert(issueThreadInteractions)
+          .values({
+            companyId: issue.companyId,
+            issueId: issue.id,
+            kind: "recommend_routine_template",
+            status: "pending",
+            continuationPolicy: "none",
+            requestedResolverPolicy: "human_only",
+            effectiveResolverPolicy: "human_only",
+            resolverPolicyProvenance: "explicit",
+            effectiveResolverPolicySource: "requested",
+            idempotencyKey,
+            sourceRunId,
+            title: input.title,
+            summary: input.summary,
+            createdByAgentId: input.createdByAgentId,
+            createdByUserId: input.createdByUserId,
+            payload,
+          })
+          .returning();
+        await touchIssue(tx, issue.id, issue.companyId);
+        return { row: row!, created: true };
+      });
+
+      if (result.created) {
+        await emitInteractionCreatedTelemetry(db, {
+          issue,
+          interactionKind: "recommend_routine_template",
+          usedDeprecatedResolverPolicyAlias: false,
+        });
+      }
+      return {
+        interaction: hydrateInteraction(result.row) as RecommendRoutineTemplateInteraction,
+        created: result.created,
+      };
+    },
+
+    /**
+     * Atomically accept a pending routine template offer: locks the interaction
+     * row, installs the routine inside the same database transaction, and
+     * records `result.routineId` before committing so concurrent or retried
+     * accepts can never install a duplicate routine. Returns idempotently when
+     * the offer has already been accepted.
+     */
+    acceptRoutineTemplateOfferInteraction: async <TInstalled>(
+      issue: { id: string; companyId: string },
+      interactionId: string,
+      actor: InteractionActor,
+      install: (
+        payload: RecommendRoutineTemplatePayload,
+        context: { tx: Db; strandedRoutineId: string | null },
+      ) => Promise<{
+        installed: TInstalled;
+        result: Omit<RecommendRoutineTemplateResult, "version" | "decision">;
+      }>,
+    ): Promise<{
+      interaction: RecommendRoutineTemplateInteraction;
+      alreadyAccepted: boolean;
+      installed: TInstalled | null;
+    }> => {
+      const txResult = await db.transaction(async (tx) => {
+        const [issueRow] = await tx
+          .select({ status: issues.status })
+          .from(issues)
+          .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)))
+          .for("update");
+        if (!issueRow) throw notFound("Issue not found");
+        const [current] = await tx
+          .select()
+          .from(issueThreadInteractions)
+          .where(and(
+            eq(issueThreadInteractions.id, interactionId),
+            eq(issueThreadInteractions.companyId, issue.companyId),
+            eq(issueThreadInteractions.issueId, issue.id),
+          ))
+          .for("update");
+        if (!current || current.kind !== "recommend_routine_template") throw interactionNotFoundError();
+        assertInteractionResolutionAllowed(current, actor);
+
+        if (current.status === "accepted") {
+          const parsedExisting = recommendRoutineTemplateResultSchema.safeParse(current.result);
+          if (parsedExisting.success && parsedExisting.data.routineId) {
+            return { alreadyAccepted: true as const, row: current, installed: null as TInstalled | null };
+          }
+        }
+
+        const acceptedAt = now();
+        const stranded = strandedAcceptClaim(current, "accepted", acceptedAt);
+        if (current.status !== "pending" && !stranded) throw interactionTerminalError(current);
+        if (!isRoutineTemplateOfferOpenOnIssue(current, issueRow.status)) throw interactionIssueClosedError();
+
+        const payload = recommendRoutineTemplatePayloadSchema.parse(current.payload);
+        const strandedRoutineId = stranded ? pendingRoutineIdOf(current.result) : null;
+        const outcome = await install(payload, {
+          tx: tx as unknown as Db,
+          strandedRoutineId,
+        });
+
+        const finalResult = recommendRoutineTemplateResultSchema.parse({
+          version: 1,
+          outcome: "accepted",
+          decision: "accepted",
+          ...outcome.result,
+        });
+        const [finalRow] = await tx
+          .update(issueThreadInteractions)
+          .set({
+            status: "accepted",
+            result: finalResult,
+            resolvedByUserId: actor.userId ?? null,
+            resolvedByAgentId: null,
+            resolvedAt: current.resolvedAt ?? acceptedAt,
+            updatedAt: acceptedAt,
+          })
+          .where(and(
+            eq(issueThreadInteractions.id, interactionId),
+            eq(issueThreadInteractions.companyId, issue.companyId),
+            eq(issueThreadInteractions.issueId, issue.id),
+            eq(issueThreadInteractions.kind, "recommend_routine_template"),
+            stranded
+              ? and(eq(issueThreadInteractions.status, "accepted"), eq(issueThreadInteractions.updatedAt, current.updatedAt))
+              : eq(issueThreadInteractions.status, "pending"),
+          ))
+          .returning();
+        if (!finalRow) throw acceptClaimLostError();
+        await touchIssue(tx, issue.id, issue.companyId);
+        return { alreadyAccepted: false as const, row: finalRow, installed: outcome.installed };
+      });
+
+      const interaction = hydrateInteraction(txResult.row) as RecommendRoutineTemplateInteraction;
+      if (txResult.alreadyAccepted) {
+        return {
+          interaction,
+          alreadyAccepted: true,
+          installed: null,
+        };
+      }
+
+      try {
+        await emitInteractionResolvedTelemetry(db, interaction);
+      } catch (error) {
+        logger.warn({ err: error, interactionId }, "Saved an accepted routine template offer but could not emit telemetry");
+      }
+      return {
+        interaction,
+        alreadyAccepted: false,
+        installed: txResult.installed,
+      };
+    },
+
+    /** Decline a pending routine template offer. */
+    declineRoutineTemplateOfferInteraction: async (
+      issue: { id: string; companyId: string },
+      interactionId: string,
+      input: { reason?: string },
+      actor: InteractionActor,
+    ): Promise<RecommendRoutineTemplateInteraction> => {
+      const updated = await db.transaction(async (tx) => {
+        const [issueRow] = await tx
+          .select({ status: issues.status })
+          .from(issues)
+          .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)))
+          .for("update");
+        if (!issueRow) throw notFound("Issue not found");
+        const [current] = await tx
+          .select()
+          .from(issueThreadInteractions)
+          .where(and(
+            eq(issueThreadInteractions.id, interactionId),
+            eq(issueThreadInteractions.companyId, issue.companyId),
+            eq(issueThreadInteractions.issueId, issue.id),
+          ))
+          .for("update");
+        if (!current || current.kind !== "recommend_routine_template") throw interactionNotFoundError();
+        if (current.status !== "pending") throw interactionTerminalError(current);
+        if (!isRoutineTemplateOfferOpenOnIssue(current, issueRow.status)) throw interactionIssueClosedError();
+        assertInteractionResolutionAllowed(current, actor);
+
+        const resolvedAt = now();
+        const result = recommendRoutineTemplateResultSchema.parse({
+          version: 1,
+          outcome: "declined",
+          decision: "declined",
+          ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+        });
+        const [row] = await tx
+          .update(issueThreadInteractions)
+          .set({
+            status: "rejected",
+            result,
+            resolvedByUserId: actor.userId ?? null,
+            resolvedByAgentId: null,
+            resolvedAt,
+            updatedAt: resolvedAt,
+          })
+          .where(and(
+            eq(issueThreadInteractions.id, interactionId),
+            eq(issueThreadInteractions.status, "pending"),
+          ))
+          .returning();
+        if (!row) throw interactionAlreadyResolvedError();
+        await touchIssue(tx, issue.id, issue.companyId);
+        return row;
+      });
+      const interaction = hydrateInteraction(updated) as RecommendRoutineTemplateInteraction;
+      await emitInteractionResolvedTelemetry(db, interaction);
+      return interaction;
+    },
+
+    /** Reopen a declined routine template offer back to pending for inline Undo. */
+    undoDeclineRoutineTemplateOfferInteraction: async (
+      issue: { id: string; companyId: string },
+      interactionId: string,
+      actor: InteractionActor,
+    ): Promise<RecommendRoutineTemplateInteraction> => {
+      const updated = await db.transaction(async (tx) => {
+        const [issueRow] = await tx
+          .select({ status: issues.status })
+          .from(issues)
+          .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)))
+          .for("update");
+        if (!issueRow) throw notFound("Issue not found");
+        const [current] = await tx
+          .select()
+          .from(issueThreadInteractions)
+          .where(and(
+            eq(issueThreadInteractions.id, interactionId),
+            eq(issueThreadInteractions.companyId, issue.companyId),
+            eq(issueThreadInteractions.issueId, issue.id),
+          ))
+          .for("update");
+        if (!current || current.kind !== "recommend_routine_template") throw interactionNotFoundError();
+        if (!isRoutineTemplateOfferOpenOnIssue(current, issueRow.status)) throw interactionIssueClosedError();
+        assertInteractionResolutionAllowed(current, actor);
+        if (current.status === "pending") return current;
+        if (current.status !== "rejected") {
+          throw conflict("Only a declined routine template offer can be reopened", {
+            code: "interaction_cannot_undo_decline",
+          });
+        }
+
+        const reopenedAt = now();
+        const [row] = await tx
+          .update(issueThreadInteractions)
+          .set({
+            status: "pending",
+            result: null,
+            resolvedByUserId: null,
+            resolvedByAgentId: null,
+            resolvedByRunId: null,
+            resolvedAt: null,
+            updatedAt: reopenedAt,
+          })
+          .where(and(
+            eq(issueThreadInteractions.id, interactionId),
+            eq(issueThreadInteractions.status, "rejected"),
+          ))
+          .returning();
+        if (!row) throw interactionAlreadyResolvedError();
+        await touchIssue(tx, issue.id, issue.companyId);
+        return row;
+      });
+      return hydrateInteraction(updated) as RecommendRoutineTemplateInteraction;
     },
 
     mergedPullRequestConfirmationPage,
@@ -4565,7 +5457,9 @@ export function issueThreadInteractionService(
         db
           .select()
           .from(issueThreadInteractions)
-          .where(eq(issueThreadInteractions.issueId, issueId))
+          .where(known?.companyId
+            ? and(eq(issueThreadInteractions.companyId, known.companyId), eq(issueThreadInteractions.issueId, issueId))
+            : eq(issueThreadInteractions.issueId, issueId))
           .orderBy(
             asc(issueThreadInteractions.createdAt),
             asc(issueThreadInteractions.id),
@@ -4581,22 +5475,42 @@ export function issueThreadInteractionService(
           .then((issueRows) => issueRows[0]),
       ]);
 
-      const interactions = rows.filter((row) => !isHeldRoutineSuggestion(row, issue?.status)).map((row) =>
-        hydrateInteraction(
-          issue &&
-            isTerminalIssueStatus(issue.status) &&
-            row.status === "pending" &&
-            !staysOpenOnTerminalIssue(row, issue.status)
-            ? {
-                ...row,
-                status: "expired",
-                result: buildAdministrativeOutcomeResult(row, "issue_closed"),
-                resolvedAt: row.updatedAt,
-              }
-            : row,
-        ),
-      );
+      const interactions = rows
+        .filter((row) => !isHeldRoutineSuggestion(row, issue?.status))
+        .map((row) => hydrateInteractionForIssue(row, issue));
       return withAcceptanceReadiness(interactions, issue);
+    },
+
+    listForIssues: async (
+      companyId: string,
+      issuesList: ReadonlyArray<{ id: string; status: string; companyId: string; executionWorkspaceId: string | null }>,
+    ) => {
+      const issueById = new Map(issuesList.map((issue) => [issue.id, issue]));
+      const uniqueIds = [...issueById.keys()];
+      const byIssue = new Map<string, IssueThreadInteraction[]>(uniqueIds.map((id) => [id, []]));
+      if (uniqueIds.length === 0) return byIssue;
+      const rows = await db
+        .select()
+        .from(issueThreadInteractions)
+        .where(and(
+          eq(issueThreadInteractions.companyId, companyId),
+          inArray(issueThreadInteractions.issueId, uniqueIds),
+        ))
+        .orderBy(
+          asc(issueThreadInteractions.createdAt),
+          asc(issueThreadInteractions.id),
+        );
+      const hydratedItems: IssueThreadInteraction[] = [];
+      for (const row of rows) {
+        const issue = issueById.get(row.issueId);
+        if (isHeldRoutineSuggestion(row, issue?.status)) continue;
+        hydratedItems.push(hydrateInteractionForIssue(row, issue));
+      }
+      const readyItems = await withAcceptanceReadiness(hydratedItems, issueById);
+      for (const item of readyItems) {
+        byIssue.get(item.issueId)?.push(item);
+      }
+      return byIssue;
     },
 
     getById: async (interactionId: string) => {
@@ -4607,6 +5521,72 @@ export function issueThreadInteractionService(
         .then((rows) => rows[0] ?? null);
 
       return row ? (await withAcceptanceReadiness([hydrateInteraction(row)]))[0] : null;
+    },
+
+    listByIds: async (
+      companyId: string,
+      interactionIds: readonly string[],
+      options?: {
+        preloadedIssuesById?:
+          | ReadonlyMap<string, { status: string; companyId: string; executionWorkspaceId: string | null }>
+          | Promise<ReadonlyMap<string, { status: string; companyId: string; executionWorkspaceId: string | null }>>;
+      },
+    ) => {
+      const uniqueIds = [...new Set(interactionIds.filter(Boolean))];
+      if (uniqueIds.length === 0) return new Map<string, IssueThreadInteraction>();
+      const rows = await db
+        .select()
+        .from(issueThreadInteractions)
+        .where(and(
+          eq(issueThreadInteractions.companyId, companyId),
+          inUuidArray(issueThreadInteractions.id, uniqueIds),
+        ));
+      if (rows.length === 0) return new Map<string, IssueThreadInteraction>();
+      const issueIds = [...new Set(rows.map((row) => row.issueId))];
+      const preloaded = options?.preloadedIssuesById ? await options.preloadedIssuesById : null;
+      const issueById = new Map<string, { id: string; status: string; companyId: string; executionWorkspaceId: string | null }>();
+      if (preloaded) {
+        for (const issueId of issueIds) {
+          const hit = preloaded.get(issueId);
+          if (hit && hit.companyId === companyId) {
+            issueById.set(issueId, {
+              id: issueId,
+              status: hit.status,
+              companyId: hit.companyId,
+              executionWorkspaceId: hit.executionWorkspaceId,
+            });
+          }
+        }
+      }
+      const missingIssueIds = issueIds.filter((id) => !issueById.has(id));
+      if (missingIssueIds.length > 0) {
+        const issueRows = await db
+          .select({
+            id: issues.id,
+            status: issues.status,
+            companyId: issues.companyId,
+            executionWorkspaceId: issues.executionWorkspaceId,
+          })
+          .from(issues)
+          .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, missingIssueIds)));
+        for (const row of issueRows) {
+          issueById.set(row.id, row);
+        }
+      }
+      const hydratedItems: IssueThreadInteraction[] = [];
+      for (const row of rows) {
+        const issue = issueById.get(row.issueId);
+        if (isHeldRoutineSuggestion(row, issue?.status)) continue;
+        try {
+          hydratedItems.push(hydrateInteractionForIssue(row, issue));
+        } catch (error) {
+          if (!(error instanceof z.ZodError)) throw error;
+          // Skip unparseable legacy rows rather than failing the whole batch;
+          // callers fall back to per-issue reads when an inline interaction is absent.
+        }
+      }
+      const readyItems = await withAcceptanceReadiness(hydratedItems, issueById);
+      return new Map(readyItems.map((item) => [item.id, item]));
     },
 
     recordSecretProposalExecutionResult: async (
@@ -4918,6 +5898,15 @@ export function issueThreadInteractionService(
       const data = normalizeCreateInteractionInput(
         createIssueThreadInteractionSchema.parse(input),
       );
+      if (data.kind === "request_confirmation" && data.payload.projectGitAuthorization) {
+        if (data.payload.toolAction || data.payload.secretProposal || data.payload.qualityReview || data.payload.target || data.addresseeAgentId)
+          throw unprocessable("Project GitHub authorization requires its own human consent card");
+        await projectGitAuthorizationService(db).assertRequestAllowed(issue.companyId, issue.id,
+          data.payload.projectGitAuthorization.projectId, actor);
+        data.resolverPolicy = "human_only";
+        data.continuationPolicy = "wake_assignee_on_accept";
+        data.payload.supersedeOnUserComment = false;
+      }
       const qualityItems = data.kind === "request_confirmation" && data.payload.qualityReview
         ? [data.payload] : data.kind === "request_item_verdicts"
           ? data.payload.items.filter(item => item.qualityReview) : [];
@@ -5056,6 +6045,18 @@ export function issueThreadInteractionService(
         }
       }
 
+      if (
+        data.kind === "ask_user_questions" &&
+        actor.agentId &&
+        !options.allowAgentHumanOnlyQuestion &&
+        (data.resolverPolicy === "human_only" || data.resolverPolicy === "board_only")
+      ) {
+        throw unprocessable(
+          'Agents cannot set resolverPolicy to "human_only" on ask_user_questions; omit resolverPolicy.',
+          { code: "interaction_agent_human_only_disallowed" },
+        );
+      }
+
       if (data.sourceCommentId) {
         const sourceComment = await db
           .select({
@@ -5126,7 +6127,8 @@ export function issueThreadInteractionService(
       const requiresCurrentTarget =
         data.kind === "request_confirmation" ||
         data.kind === "request_checkbox_confirmation" ||
-        data.kind === "request_item_verdicts";
+        data.kind === "request_item_verdicts" ||
+        data.kind === "request_decision_view";
 
       let created: IssueThreadInteractionRow;
       let superseded: IssueThreadInteractionRow[] = [];
@@ -5344,6 +6346,7 @@ export function issueThreadInteractionService(
             ((data.kind === "request_confirmation" &&
               data.payload.toolAction === undefined &&
               data.payload.secretProposal === undefined &&
+              data.payload.projectGitAuthorization === undefined &&
               data.payload.qualityReview === undefined) ||
               (data.kind === "ask_user_questions" && (!issueRow.conversationAgentId || !issueRow.conversationUserId)));
           if (!actor.agentId || !canSupersedeSiblingCards) {
@@ -5478,8 +6481,8 @@ export function issueThreadInteractionService(
         );
       }
       const interaction = hydrateInteraction(created);
-      emitInteractionCreatedTelemetry({
-        companyId: issue.companyId,
+      await emitInteractionCreatedTelemetry(db, {
+        issue,
         interactionKind: interaction.kind,
         usedDeprecatedResolverPolicyAlias,
       });
@@ -5518,7 +6521,7 @@ export function issueThreadInteractionService(
             mutationOptions,
           );
         case "request_confirmation": {
-          await assertIssueWorkspaceFinalizedForAccept({
+          if (!("projectGitAuthorization" in current.payload && current.payload.projectGitAuthorization)) await assertIssueWorkspaceFinalizedForAccept({
             db,
             issue,
             sourceRunId: current.sourceRunId,
@@ -5635,6 +6638,8 @@ export function issueThreadInteractionService(
                 companyId: issues.companyId,
                 conversationAgentId: issues.conversationAgentId,
                 conversationSessionGeneration: issues.conversationSessionGeneration,
+                sourceTrust: issues.sourceTrust,
+                executionPolicy: issues.executionPolicy,
               })
               .from(issues)
               .where(
@@ -5652,9 +6657,59 @@ export function issueThreadInteractionService(
       const parentById = new Map(
         parentRows.map((row) => [row.id, row] as const),
       );
-      const sourceConversation = parentById.get(issue.id)?.conversationAgentId
-        ? parentById.get(issue.id)!
+      const sourceIssueRow = parentById.get(issue.id) ?? null;
+      const sourceConversation = sourceIssueRow?.conversationAgentId
+        ? sourceIssueRow
         : null;
+      const proposerAgentId = interaction.createdByAgentId ?? null;
+      let shouldQuarantineSuggestedTasks = false;
+      if (!shouldQuarantineSuggestedTasks && proposerAgentId) {
+        const [proposerAgent, proposerRun] = await Promise.all([
+          db
+            .select({
+              companyId: agents.companyId,
+              permissions: agents.permissions,
+            })
+            .from(agents)
+            .where(and(eq(agents.id, proposerAgentId), eq(agents.companyId, issue.companyId)))
+            .then((rows) => rows[0] ?? null),
+          interaction.sourceRunId
+            ? db
+                .select({
+                  companyId: heartbeatRuns.companyId,
+                  agentId: heartbeatRuns.agentId,
+                  contextSnapshot: heartbeatRuns.contextSnapshot,
+                })
+                .from(heartbeatRuns)
+                .where(
+                  and(
+                    eq(heartbeatRuns.id, interaction.sourceRunId),
+                    eq(heartbeatRuns.companyId, issue.companyId),
+                  ),
+                )
+                .then((rows) => rows[0] ?? null)
+            : Promise.resolve(null),
+        ]);
+        const proposerRunSnapshot =
+          proposerRun && proposerRun.agentId === proposerAgentId
+            ? (proposerRun.contextSnapshot as Record<string, unknown> | null)
+            : null;
+        const proposerTrust = resolveCoreTrustPreset({
+          companyId: issue.companyId,
+          agent: proposerAgent,
+          issue: sourceIssueRow
+            ? { companyId: sourceIssueRow.companyId, executionPolicy: sourceIssueRow.executionPolicy }
+            : null,
+          run: proposerRunSnapshot
+            ? { companyId: issue.companyId, executionPolicy: proposerRunSnapshot.executionPolicy ?? null }
+            : null,
+        });
+        shouldQuarantineSuggestedTasks =
+          proposerTrust.kind === "low_trust_review" ||
+          proposerTrust.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET ||
+          proposerTrust.sourcePresets.run === LOW_TRUST_REVIEW_PRESET ||
+          proposerTrust.sourcePresets.issue === LOW_TRUST_REVIEW_PRESET;
+      }
       const createdByClientKey = new Map<
         string,
         SuggestTasksResultCreatedTask
@@ -5672,9 +6727,25 @@ export function issueThreadInteractionService(
             userId: actor.userId, agentId: actor.agentId,
           });
           if (interaction.sourceRunId) {
-            const [sourceRun] = await tx.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+            const [sourceRun] = await tx.select({
+              context: heartbeatRuns.contextSnapshot,
+              issueId: heartbeatRuns.issueId,
+              nativeIssueId: heartbeatRuns.nativeIssueId,
+            }).from(heartbeatRuns)
               .where(and(eq(heartbeatRuns.id, interaction.sourceRunId), eq(heartbeatRuns.companyId, issue.companyId)));
-            if (sourceRun?.context?.conversationSessionGeneration !== sourceConversation.conversationSessionGeneration) {
+            const sourceRunIssueId = sourceRun?.nativeIssueId ?? sourceRun?.issueId
+              ?? (typeof sourceRun?.context?.issueId === "string" ? sourceRun.context.issueId : null)
+              ?? (typeof sourceRun?.context?.taskId === "string" ? sourceRun.context.taskId : null);
+            const runScopedToOtherTask = Boolean(
+              sourceRun
+              && sourceRunIssueId
+              && sourceRunIssueId !== sourceConversation.id
+              && typeof sourceRun.context?.conversationSessionGeneration !== "number",
+            );
+            if (
+              !runScopedToOtherTask
+              && sourceRun?.context?.conversationSessionGeneration !== sourceConversation.conversationSessionGeneration
+            ) {
               throw conflict("The originating conversation was reset; request a new task suggestion");
             }
           }
@@ -5703,6 +6774,124 @@ export function issueThreadInteractionService(
           throw interactionAlreadyResolvedError();
         }
 
+        const lowTrustAssigneeIds = new Set<string>();
+        if (shouldQuarantineSuggestedTasks) {
+          const distinctAssigneeIds = [
+            ...new Set(
+              orderedTasks
+                .map((task) => resolveChatTaskAssignment(task, sourceConversation?.conversationAgentId).assigneeAgentId)
+                .filter((id): id is string => Boolean(id)),
+            ),
+          ];
+          const uniqueParentIds = [
+            ...new Set(
+              orderedTasks
+                .filter((task) => !task.parentClientKey)
+                .map((task) => {
+                  const proposed =
+                    task.parentId ??
+                    interaction.payload.defaultParentId ??
+                    (sourceConversation ? null : issue.id);
+                  return proposed === sourceConversation?.id ? null : proposed;
+                })
+                .filter((id): id is string => Boolean(id)),
+            ),
+          ];
+          const uniqueProjectIds = [
+            ...new Set(
+              orderedTasks
+                .map((task) => task.projectId ?? issue.projectId)
+                .filter((id): id is string => Boolean(id)),
+            ),
+          ];
+          const [assigneeRows, parentRows, projectReaderLists] = await Promise.all([
+            distinctAssigneeIds.length > 0
+              ? tx
+                  .select({
+                    id: agents.id,
+                    companyId: agents.companyId,
+                    permissions: agents.permissions,
+                  })
+                  .from(agents)
+                  .where(
+                    and(
+                      eq(agents.companyId, issue.companyId),
+                      inArray(agents.id, distinctAssigneeIds),
+                    ),
+                  )
+              : Promise.resolve([]),
+            uniqueParentIds.length > 0
+              ? tx
+                  .select({
+                    id: issues.id,
+                    companyId: issues.companyId,
+                    visibility: issues.visibility,
+                    privacyRootIssueId: issues.privacyRootIssueId,
+                    privacyParentIssueId: issues.privacyParentIssueId,
+                    assigneeAgentId: issues.assigneeAgentId,
+                    projectId: issues.projectId,
+                    channelId: issues.channelId,
+                  })
+                  .from(issues)
+                  .where(and(eq(issues.companyId, issue.companyId), inArray(issues.id, uniqueParentIds)))
+              : Promise.resolve([]),
+            Promise.all(
+              uniqueProjectIds.map((projectId) =>
+                findStandardTrustAgentMembersForPrivateProject(tx, issue.companyId, projectId),
+              ),
+            ),
+          ]);
+          for (const assigneeAgent of assigneeRows) {
+            const assigneeTrust = resolveCoreTrustPreset({
+              companyId: issue.companyId,
+              agent: assigneeAgent,
+            });
+            if (assigneeTrust.kind === "low_trust_review") {
+              lowTrustAssigneeIds.add(assigneeAgent.id);
+            }
+          }
+          const proposerExcludeAgentId =
+            proposerAgentId && !lowTrustAssigneeIds.has(proposerAgentId)
+              ? await (async () => {
+                  const [row] = await tx
+                    .select({ companyId: agents.companyId, permissions: agents.permissions })
+                    .from(agents)
+                    .where(and(eq(agents.id, proposerAgentId), eq(agents.companyId, issue.companyId)))
+                    .limit(1);
+                  const trust = row ? resolveCoreTrustPreset({ companyId: issue.companyId, agent: row }) : null;
+                  return trust?.kind === "low_trust_review" ? null : proposerAgentId;
+                })()
+              : null;
+          if (
+            projectReaderLists.some((readers) =>
+              readers.some((agentId) => agentId !== proposerExcludeAgentId),
+            )
+          ) {
+            throw forbidden(
+              "Low-trust suggested tasks cannot be created in a private project readable by standard-trust agents",
+              { code: "low_trust_mixed_trust_write_blocked" },
+            );
+          }
+          const privateParents = parentRows.filter(
+            (parentRow) => parentRow.visibility === "private" || parentRow.privacyRootIssueId !== null,
+          );
+          if (privateParents.length > 0) {
+            const parentReaderLists = await Promise.all(
+              privateParents.map((parentRow) =>
+                findStandardTrustAgentReadersForIssue(tx, issue.companyId, parentRow, {
+                  excludeAgentId: proposerExcludeAgentId,
+                }),
+              ),
+            );
+            if (parentReaderLists.some((readers) => readers.length > 0)) {
+              throw forbidden(
+                "Low-trust suggested tasks cannot be created under a private parent readable by standard-trust agents",
+                { code: "low_trust_mixed_trust_write_blocked" },
+              );
+            }
+          }
+        }
+
         for (const task of orderedTasks) {
           const proposedParentId = task.parentClientKey
             ? (createdByClientKey.get(task.parentClientKey)?.issueId ?? null)
@@ -5716,16 +6905,29 @@ export function issueThreadInteractionService(
             );
           }
 
+          const rawAssignment = resolveChatTaskAssignment(task, sourceConversation?.conversationAgentId);
+          const effectiveAssignment = shouldQuarantineSuggestedTasks
+            ? {
+                ...rawAssignment,
+                assigneeAgentId:
+                  rawAssignment.assigneeAgentId && lowTrustAssigneeIds.has(rawAssignment.assigneeAgentId)
+                    ? rawAssignment.assigneeAgentId
+                    : null,
+              }
+            : rawAssignment;
+          const effectiveProjectId = task.projectId ?? issue.projectId;
+
           const createInput = {
             title: task.title,
             description: task.description ?? null,
             initialPlan: task.initialPlan ?? null,
             ...(task.requiredQualityReview ? { executionPolicy: { mode: "normal" as const, commentRequired: true, stages: [], requiredQualityReview: task.requiredQualityReview } } : {}),
+            ...(shouldQuarantineSuggestedTasks ? { visibility: "private" as const } : {}),
             status: "todo",
             workMode: task.workMode ?? "standard",
             priority: task.priority ?? "medium",
-            ...resolveChatTaskAssignment(task, sourceConversation?.conversationAgentId),
-            projectId: task.projectId ?? issue.projectId,
+            ...effectiveAssignment,
+            projectId: effectiveProjectId,
             goalId: task.goalId ?? issue.goalId,
             billingCode: task.billingCode ?? null,
             createdByAgentId: actor.agentId ?? null,
@@ -5738,6 +6940,7 @@ export function issueThreadInteractionService(
               conversationId: sourceConversation.id,
               sessionGeneration: sourceConversation.conversationSessionGeneration,
             } } : {}),
+            ...(sourceConversation && !parentIssueId ? { scope: "board" as const, isExplicitBoardHandoff: true } : {}),
           } satisfies Parameters<ReturnType<typeof issueService>["createChild"]>[1];
           const service = issueService(tx as unknown as Db);
           // A nested suggestion may be placed beside its suggested parent, under
@@ -5993,6 +7196,167 @@ export function issueThreadInteractionService(
         await emitInteractionResolvedTelemetry(db, submission.interaction);
       }
       return submission;
+    },
+
+    submitDecisionView: async (
+      issue: { id: string; companyId: string; status?: string },
+      interactionId: string,
+      input: SubmitIssueThreadInteractionDecision,
+      actor: InteractionActor,
+      mutationOptions: InteractionResolutionMutationOptions = {},
+    ) => {
+      const data = submitIssueThreadInteractionDecisionSchema.parse(input);
+      const postCommitActivityPublications: ActivityPublication[] = [];
+      const postCommitBoardEvents: BoardEventView[] = [];
+      let shouldTouchIssueAfterCommit = false;
+      const submission = await db.transaction(async (tx) => {
+        await assertInteractionRunWriteAllowed(tx as unknown as Db, issue, actor, [
+          JSON.stringify(data),
+        ]);
+        const [lockedIssue] = await tx
+          .select({
+            id: issues.id,
+            companyId: issues.companyId,
+            status: issues.status,
+            identifier: issues.identifier,
+            channelId: issues.channelId,
+          })
+          .from(issues)
+          .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)))
+          .for("update");
+        if (!lockedIssue) throw interactionNotFoundError();
+        assertIssueOpenForInteractionResolution(lockedIssue);
+
+        const current = await tx
+          .select()
+          .from(issueThreadInteractions)
+          .where(eq(issueThreadInteractions.id, interactionId))
+          .for("update")
+          .then((rows) => rows[0] ?? null);
+
+        if (!current) throw interactionNotFoundError();
+        if (current.companyId !== issue.companyId || current.issueId !== issue.id) {
+          throw interactionNotFoundError();
+        }
+        if (current.kind !== "request_decision_view") {
+          throw unprocessable(
+            "Only request_decision_view interactions can receive a decision view submission",
+          );
+        }
+
+        assertInteractionResolutionAllowed(current, actor);
+        if (current.status !== "pending") {
+          throw interactionTerminalError(current);
+        }
+
+        const expired = await expireStaleRequestConfirmationTarget(tx, {
+          row: current,
+          actor,
+        });
+        if (expired) {
+          return {
+            interaction: expired,
+            terminalError: interactionTerminalError({
+              status: expired.status,
+              result: expired.result,
+            }),
+          };
+        }
+
+        const interaction = hydrateInteraction(current) as RequestDecisionViewInteraction;
+        await assertRequestConfirmationTargetIsCurrent(tx, {
+          companyId: issue.companyId,
+          issueId: issue.id,
+          target: interaction.payload.target,
+          lockForUpdate: true,
+        });
+
+        await notifyChatRunMilestones(tx, current);
+        await releaseDecisionHeldExecution(tx, current);
+        await notifyIssueReviewState(tx, { companyId: issue.companyId, issueId: issue.id });
+        await mutationOptions.beforeResolveInTransaction?.(tx);
+
+        const resolvedAt = new Date();
+        const result = {
+          version: 1,
+          outcome: "submitted",
+          value: data.value,
+          summary: data.summary,
+        } satisfies RequestDecisionViewResult;
+
+        const [updated] = await tx
+          .update(issueThreadInteractions)
+          .set({
+            status: "answered",
+            result,
+            resolvedByAgentId: actor.agentId ?? null,
+            resolvedByRunId: actor.runId ?? null,
+            resolvedByUserId: actor.userId ?? null,
+            resolvedAt,
+            updatedAt: resolvedAt,
+          })
+          .where(
+            and(
+              eq(issueThreadInteractions.id, interactionId),
+              eq(issueThreadInteractions.status, "pending"),
+            ),
+          )
+          .returning();
+
+        if (!updated) throw interactionAlreadyResolvedError();
+
+        const answeredBoardEvent = await appendInteractionResolvedBoardEvent(
+          tx as unknown as Db,
+          {
+            issue: {
+              id: issue.id,
+              companyId: issue.companyId,
+              channelId: lockedIssue.channelId,
+              identifier: lockedIssue.identifier,
+            },
+            interaction: updated,
+            decision: "approve",
+            actor,
+            note: data.summary,
+          },
+        );
+        if (answeredBoardEvent) {
+          postCommitBoardEvents.push(answeredBoardEvent);
+        }
+        const eventsBeforeRequeue = postCommitBoardEvents.length;
+        await requeuePoolTaskOnResolve(tx as unknown as Db, {
+          issueId: issue.id,
+          companyId: issue.companyId,
+          interaction: current,
+          actor,
+          publications: postCommitActivityPublications,
+          boardEventsOut: postCommitBoardEvents,
+        });
+        shouldTouchIssueAfterCommit = postCommitBoardEvents.length === eventsBeforeRequeue;
+
+        const resolvedInteraction = hydrateInteraction(updated) as RequestDecisionViewInteraction;
+        await mutationOptions.afterResolveInTransaction?.(tx, resolvedInteraction);
+        await enqueueTerminalIssueInteractionChatPublications(
+          tx as unknown as Db,
+          resolvedInteraction,
+        );
+        return { interaction: resolvedInteraction };
+      });
+
+      if ("terminalError" in submission && submission.terminalError) {
+        throw submission.terminalError;
+      }
+      for (const publication of postCommitActivityPublications) {
+        publishActivity(publication);
+      }
+      for (const event of postCommitBoardEvents) {
+        publishCommittedBoardEvent(event);
+      }
+      if (shouldTouchIssueAfterCommit) {
+        await touchIssue(db, issue.id, issue.companyId);
+      }
+      await emitInteractionResolvedTelemetry(db, submission.interaction);
+      return submission.interaction;
     },
 
     rejectSuggestedTasks: async (
@@ -6550,6 +7914,8 @@ export function issueThreadInteractionService(
             // A routine offer is made after the task is done and stays open;
             // cancelling the task still withdraws it.
             issue.status === "done" ? ne(issueThreadInteractions.kind, "suggest_routine") : undefined,
+            // A routine template recommendation stays open after the task is done.
+            issue.status === "done" ? ne(issueThreadInteractions.kind, "recommend_routine_template") : undefined,
             // A bar proposal stays open after its conversation is done.
             issue.status === "done" ? ne(issueThreadInteractions.kind, "propose_responsibility_bar") : undefined,
             // So does an automation proposal.
@@ -6791,16 +8157,28 @@ export function issueThreadInteractionService(
       const interaction = hydrateInteraction(
         current,
       ) as AskUserQuestionsInteraction;
+      const welcome = interaction.idempotencyKey === `${ONBOARDING_WELCOME_CHOICE_KEY_PREFIX}${issue.id}`
+        && !current.createdByAgentId && !current.createdByUserId;
+      const payload = pendingReviewQuestionPayload(
+        welcome ? onboardingWelcomeQuestionPayload() : interaction.payload,
+        interaction.idempotencyKey,
+      );
       const normalizedAnswers = normalizeQuestionAnswers({
-        questions: interaction.payload.questions,
-        textQuestionIds: new Set((interaction.payload.questionSet?.questions ?? [])
+        questions: payload.questions,
+        textQuestionIds: new Set((payload.questionSet?.questions ?? [])
           .filter((question) => question.answerMode === "text")
           .map((question) => question.id)),
         answers: input.answers,
       });
-      if (interaction.payload.questionSet) {
+      if (welcome) {
+        const wantsTask = normalizedAnswers.find(answer => answer.questionId === "what_next")?.optionIds.includes("do_task");
+        const description = normalizedAnswers.find(answer => answer.questionId === "task_description")?.otherText?.trim();
+        if (wantsTask && !description) throw unprocessable("Describe your task before continuing.");
+        if (!wantsTask && description) throw unprocessable("Select the task option to submit a task description.");
+      }
+      if (payload.questionSet) {
         try {
-          await parseQuestionInteractionAnswers(interaction.payload.questionSet, normalizedAnswers, interaction.payload.questions);
+          await parseQuestionInteractionAnswers(payload.questionSet, normalizedAnswers, payload.questions);
         } catch (error) {
           throw unprocessable(
             error instanceof Error ? error.message : "Invalid question response",
@@ -6809,10 +8187,17 @@ export function issueThreadInteractionService(
         }
       }
 
+      const postCommitActivityPublications: ActivityPublication[] = [];
+      const postCommitBoardEvents: BoardEventView[] = [];
+      let shouldTouchIssueAfterCommit = false;
       const updated = await db.transaction(async (tx) => {
         // Serialize against task completion/cancellation and use the persisted
         // status, including when the caller read the task before it closed.
-        const [issueRow] = await tx.select({ status: issues.status }).from(issues)
+        const [issueRow] = await tx.select({
+          status: issues.status,
+          identifier: issues.identifier,
+          channelId: issues.channelId,
+        }).from(issues)
           .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).for("update");
         if (!issueRow) throw interactionNotFoundError();
         let historicalAnswer = false;
@@ -6833,6 +8218,7 @@ export function issueThreadInteractionService(
         const [row] = await tx
           .update(issueThreadInteractions)
           .set({
+            payload,
             status: "answered",
             result: {
               version: 1,
@@ -6854,6 +8240,7 @@ export function issueThreadInteractionService(
           .returning();
 
         if (!row) throw interactionAlreadyResolvedError();
+        await emitChatStartedIfFirstOwnerTurn(tx as unknown as Db, { issueId: issue.id, actor, interactionId: row.id });
         const answered = hydrateInteraction(row) as AskUserQuestionsInteraction;
         // This answer updates conversation history only. It must not resume
         // the completed source run or enqueue new work for the closed task.
@@ -6862,6 +8249,37 @@ export function issueThreadInteractionService(
           await tx
             .insert(issueQuestionResponseDeliveries)
             .values(questionResponseDeliveryValues(answered));
+          const answeredBoardEvent = await appendInteractionResolvedBoardEvent(
+            tx as unknown as Db,
+            {
+              issue: {
+                id: issue.id,
+                companyId: issue.companyId,
+                channelId: issueRow.channelId,
+                identifier: issueRow.identifier,
+              },
+              interaction: row,
+              decision: "approve",
+              actor,
+              note: input.summaryMarkdown ?? null,
+            },
+          );
+          if (answeredBoardEvent) {
+            postCommitBoardEvents.push(answeredBoardEvent);
+          }
+          const eventsBeforeRequeue = postCommitBoardEvents.length;
+          await requeuePoolTaskOnResolve(tx as unknown as Db, {
+            issueId: issue.id,
+            companyId: issue.companyId,
+            interaction: current,
+            actor,
+            publications: postCommitActivityPublications,
+            boardEventsOut: postCommitBoardEvents,
+          });
+          shouldTouchIssueAfterCommit =
+            postCommitBoardEvents.length === eventsBeforeRequeue;
+        } else {
+          shouldTouchIssueAfterCommit = true;
         }
         // Provider callbacks use this hook to atomically claim and complete
         // the action that resolved the interaction. Settle all remaining
@@ -6876,7 +8294,15 @@ export function issueThreadInteractionService(
         return row;
       });
 
-      await touchIssue(db, issue.id, issue.companyId);
+      for (const publication of postCommitActivityPublications) {
+        publishActivity(publication);
+      }
+      for (const event of postCommitBoardEvents) {
+        publishCommittedBoardEvent(event);
+      }
+      if (shouldTouchIssueAfterCommit) {
+        await touchIssue(db, issue.id, issue.companyId);
+      }
       const answered = hydrateInteraction(updated);
       await emitInteractionResolvedTelemetry(db, answered);
       return answered;
@@ -7042,9 +8468,9 @@ export function issueThreadInteractionService(
       ) {
         throw interactionNotFoundError();
       }
-      if (current.kind !== "ask_user_questions") {
+      if (current.kind !== "ask_user_questions" && current.kind !== "request_decision_view") {
         throw unprocessable(
-          "Only ask_user_questions interactions can be cancelled",
+          "Only ask_user_questions and request_decision_view interactions can be cancelled",
         );
       }
       if (current.status !== "pending") {
@@ -7056,17 +8482,24 @@ export function issueThreadInteractionService(
         await assertInteractionRunWriteAllowed(tx as unknown as Db, issue, actor, [JSON.stringify(input)]);
         await notifyChatRunMilestones(tx, current);
         const resolvedAt = new Date();
+        const cancelResult = current.kind === "request_decision_view"
+          ? {
+              version: 1 as const,
+              outcome: "cancelled" as const,
+              reason,
+            }
+          : {
+              version: 1 as const,
+              answers: [],
+              cancelled: true as const,
+              cancellationReason: reason,
+              summaryMarkdown: null,
+            };
         const [row] = await tx
           .update(issueThreadInteractions)
           .set({
             status: "cancelled",
-            result: {
-              version: 1,
-              answers: [],
-              cancelled: true,
-              cancellationReason: reason,
-              summaryMarkdown: null,
-            },
+            result: cancelResult,
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
             resolvedByUserId: actor.userId ?? null,

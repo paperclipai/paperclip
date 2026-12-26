@@ -1,3 +1,6 @@
+import {
+  CHAT_SELECTION_REQUIRED_NOTICE,
+} from "./notices.js";
 import { stageSlackFormSubmission } from "../slack/form-session.js";
 import { slackFormSubmissionEvidence } from "../slack/cloud-forms.js";
 import { slackFormOpenContext } from "../slack/cloud-forms.js";
@@ -7,11 +10,22 @@ import type { CredentialMutationLeaseGuard } from "../../chat-credential-mutatio
 import { notifyChatEndpointConfiguration } from "../configuration-work-notifications.js";
 import { notifyChatConnectionHealth } from "../connection-health-notifications.js";
 import { slackQuestionFormValidationError } from "../slack/question-forms.js";
+import {
+  findTeamsUnselectedSingleChoiceBinding,
+  isTeamsUnselectedSingleChoiceAction,
+  sendTeamsSelectionRequiredNotice,
+} from "../microsoft-teams/cards.js";
+import {
+  isTeamsQuestionFormDenialCloseCallbackId,
+  teamsQuestionFormFieldErrorsResponse,
+  teamsQuestionFormValidationError,
+} from "../microsoft-teams/question-forms.js";
 import { chatInteractionForm, chatItemVerdicts } from "../../chat-interaction-forms.js";
 import { createDiscordQuestionForms } from "../discord/question-forms.js";
 
 import { createProviderEffects, type ProviderEffectPayload } from "../provider-effects.js";
 import { createTelegramCallbackNoticeAuthority } from "../telegram/callback-notices.js";
+import type { createTelegramInteractions } from "../telegram/interactions.js";
 
 import type { EndpointRow, DbTransaction, DbOrTransaction, RuntimeContext, LifecycleRuntimeFence } from "../runtime-types.js";
 
@@ -58,6 +72,7 @@ import {
 } from "../../chat-telegram-ephemeral.js";
 
 import {
+  HttpError,
   forbidden,
 } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
@@ -98,6 +113,7 @@ import {
   questionResponseDeliveryService,
 } from "../../question-response-delivery.js";
 import {
+  buildChatQuestionFormModal,
   chatQuestionFormDenialResponse,
   chatQuestionFormValidationResponse,
   claimChatQuestionFormSubmission,
@@ -144,6 +160,7 @@ type InteractionCallbacksOptions = {
   questionResponses: Pick<ReturnType<typeof questionResponseDeliveryService>, "deliver">;
   scheduleMessageProcessing: (task: () => Promise<void>) => void;
   processPendingPublications: () => Promise<unknown>;
+  telegramInteractions?: ReturnType<typeof createTelegramInteractions>;
   confirmationResolutionPersistBarrier?: () => Promise<void>;
   questionFormOpenAuthorizationBarrier?: () => Promise<void>;
   questionResolutionPersistBarrier?: () => Promise<void>;
@@ -154,6 +171,7 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
   const { handleDiscordFormCorrection, acceptDiscordQuestionForm } = createDiscordQuestionForms(db, { requireCurrentExternalActionAuthorization, isExternalActionAuthorizationChange, persistence });
   const { reconcileTerminalConfirmationActions, handleChatConfirmation, registerTerminalConfirmationWork } = createChatConfirmationActions(db, {
     heartbeat: options.heartbeat, requireCurrentExternalActionAuthorization, isExternalActionAuthorizationChange, scheduleMessageProcessing, processPendingPublications,
+    sendTelegramCallbackAlert: options.telegramInteractions?.sendTelegramCallbackAlert,
     get confirmationResolutionPersistBarrier() { return options.confirmationResolutionPersistBarrier; },
   });
 
@@ -653,7 +671,7 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
     const sourceActionId = correction?.openActionId ?? event.event.actionId;
     const sourceMessageId =
       correction?.providerMessageId ?? event.event.messageId;
-    const actionBinding = await db
+    const directActionBinding = await db
       .select()
       .from(chatActions)
       .where(
@@ -664,11 +682,30 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
             "question_answer",
             "question_form_open",
             "confirmation_response",
+            "telegram_card_control",
           ]),
           eq(chatActions.providerActionId, sourceActionId),
         ),
       )
       .then((rows) => (rows.length === 1 ? rows[0]! : null));
+    const unselectedTeamsChoiceBinding =
+      !directActionBinding &&
+      !correction &&
+      event.provider === "microsoft-teams"
+        ? await findTeamsUnselectedSingleChoiceBinding(db, {
+            companyId: record.endpoint.companyId,
+            endpointId: record.endpoint.id,
+            actionId: sourceActionId,
+            value: event.event.value,
+            matchesConversationThread: (externalThreadId) =>
+              actionThreadMatchesConversation(
+                event.provider,
+                event.event.threadId,
+                externalThreadId,
+              ),
+          })
+        : null;
+    const actionBinding = directActionBinding ?? unselectedTeamsChoiceBinding;
     const originalPublicationId = actionBinding?.payload.publicationId;
     const actionInteractionId = actionBinding?.payload.interactionId;
     if (
@@ -916,7 +953,11 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
       !(payload.card?.actions?.some(
         (action) => action.type === "callback" && action.actionId === sourceActionId,
       ) || payload.card?.selection?.options.some(option => option.actionId === sourceActionId) ||
-        payload.card?.selection?.multiple && payload.card.selection.actionId === sourceActionId)
+        payload.card?.selection?.prevActionId === sourceActionId ||
+        payload.card?.selection?.nextActionId === sourceActionId ||
+        payload.card?.selection?.multiple && payload.card.selection.actionId === sourceActionId ||
+        (event.provider === "microsoft-teams" &&
+          isTeamsUnselectedSingleChoiceAction(payload.card, sourceActionId)))
     ) {
       return deny(safelyKnown);
     }
@@ -973,8 +1014,88 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
       }
       return deny(safelyKnown);
     }
-    if (interaction.kind === "request_confirmation" || event.provider === "slack" && (interaction.kind === "request_checkbox_confirmation" || interaction.kind === "suggest_tasks" || interaction.kind === "connection_intent")) {
-      return handleChatConfirmation({ record, event, runtimeContext, conversation, principal: { ...principal, userId: principal.userId }, issued, interaction, deny, safelyKnown });
+    if (
+      unselectedTeamsChoiceBinding &&
+      event.provider === "microsoft-teams" &&
+      isTeamsUnselectedSingleChoiceAction(payload.card, sourceActionId)
+    ) {
+      try {
+        await db.transaction(async (tx) => {
+          await requireCurrentExternalActionAuthorization(tx, {
+            conversationId: conversation.id,
+            endpointId: record.endpoint.id,
+            expectedUserId: principal.userId!,
+            principalId: principal.principal.id,
+            runtimeContext,
+          });
+        });
+      } catch (error) {
+        if (isExternalActionAuthorizationChange(error)) {
+          return deny(safelyKnown);
+        }
+        throw error;
+      }
+      await recordCurrentMicrosoftTeamsRoute(
+        record.endpoint,
+        runtimeContext,
+        event.event.threadId,
+        event.event.raw,
+      );
+      await sendTeamsSelectionRequiredNotice(
+        event.event,
+        CHAT_SELECTION_REQUIRED_NOTICE,
+      );
+      return;
+    }
+    if (
+      event.provider === "telegram" &&
+      actionBinding.kind === "telegram_card_control" &&
+      options.telegramInteractions
+    ) {
+      return options.telegramInteractions.handleTelegramCardControl({
+        record,
+        event,
+        runtimeContext,
+        actionBinding,
+        conversation,
+        principal: { ...principal, userId: principal.userId },
+        publication: issued.publication,
+        interaction,
+        deny,
+        safelyKnown,
+      });
+    }
+    let resolvedEvent = event;
+    if (
+      event.provider === "telegram" &&
+      payload.card?.selection?.multiple &&
+      payload.card.selection.actionId === sourceActionId &&
+      options.telegramInteractions
+    ) {
+      const selectionValues =
+        await options.telegramInteractions.resolveTelegramSelectionValues({
+          endpoint: record.endpoint,
+          event,
+          conversation,
+          publication: issued.publication,
+          principalId: principal.principal.id,
+        });
+      if (selectionValues === null) return;
+      resolvedEvent = {
+        ...event,
+        selectionValues,
+      };
+    }
+    if (
+      interaction.kind === "request_confirmation" ||
+      (event.provider === "slack" ||
+        event.provider === "telegram" ||
+        event.provider === "microsoft-teams") &&
+        (interaction.kind === "request_checkbox_confirmation" ||
+          interaction.kind === "suggest_tasks" ||
+          interaction.kind === "connection_intent")
+    ) {
+      return handleChatConfirmation({ record, event: resolvedEvent, runtimeContext, conversation, principal: { ...principal, userId: principal.userId }, issued, interaction, deny, safelyKnown });
     }
     const formInteraction = chatInteractionForm(interaction, event.provider);
     if (!formInteraction) return deny(safelyKnown);
@@ -1200,10 +1321,21 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
     }
 
     if (interaction.kind !== "ask_user_questions") return deny(safelyKnown);
-    const multiple = event.provider === "slack" && Array.isArray(tokenPayload.selectionOptions);
-    const question = multiple ? nativeChatMultiQuestion(interaction) : nativeChatQuestion(interaction, event.provider === "slack" ? 100 : undefined) ?? (event.provider === "slack" ? nativeChatCustomQuestion(interaction) : null);
+    const isRichActionProvider =
+      event.provider === "slack" ||
+      event.provider === "telegram" ||
+      event.provider === "microsoft-teams";
+    const multiple = isRichActionProvider && Array.isArray(tokenPayload.selectionOptions);
+    const question = multiple
+      ? nativeChatMultiQuestion(interaction)
+      : nativeChatQuestion(interaction, isRichActionProvider ? 100 : undefined) ??
+        (isRichActionProvider
+          ? nativeChatCustomQuestion(interaction, {
+              allowLegacyAllowOther: event.provider === "microsoft-teams",
+            })
+          : null);
     if (!question || question.id !== tokenPayload.questionId) return deny(safelyKnown);
-    const selected = multiple ? event.selectionValues : undefined;
+    const selected = multiple ? resolvedEvent.selectionValues : undefined;
     if (multiple && (!selected || new Set(selected).size !== selected.length)) return deny(safelyKnown);
     const optionIds = multiple ? selected!.map(value => {
       const mapping = (tokenPayload.selectionOptions as Array<{ value?: unknown; optionId?: unknown }>).find(item => item.value === value);
@@ -1212,7 +1344,12 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
     const selectedOptions = optionIds.map(id => question.options.find(option => option.id === id));
     if (selectedOptions.some(option => !option)) return deny(safelyKnown);
     if (multiple && !optionIds.length && question.required !== false) {
-      await event.event.thread?.postEphemeral(event.event.user, { markdown: "Choose at least one option, then select Submit answer." }, { fallbackToDM: false });
+      const notice = CHAT_SELECTION_REQUIRED_NOTICE;
+      if (event.provider === "telegram" && options.telegramInteractions) {
+        await options.telegramInteractions.sendTelegramCallbackAlert(record.endpoint, event, notice);
+      } else {
+        await event.event.thread?.postEphemeral(event.event.user, { markdown: notice }, { fallbackToDM: false });
+      }
       return;
     }
     const answerLabel = selectedOptions.map(option => option!.label).join("; ") || "No options selected";
@@ -1295,7 +1432,14 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
                   eq(chatActions.companyId, issue.companyId),
                   eq(chatActions.endpointId, record.endpoint.id),
                   eq(chatActions.conversationId, conversation.id),
-                  eq(chatActions.kind, "question_answer"),
+                  inArray(chatActions.kind, [
+                    "question_answer",
+                    "question_form_open",
+                    "question_form_submit",
+                    "telegram_card_control",
+                    "telegram_reply_question",
+                    "telegram_reply_prompt",
+                  ]),
                   eq(chatActions.status, "issued"),
                   ne(chatActions.id, action.id),
                   eq(
@@ -1434,6 +1578,26 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
           "could not reconcile an external chat question after resolution failed",
         );
       }
+      if (error instanceof HttpError && error.status === 403) {
+        return deny(safelyKnown);
+      }
+      if (error instanceof HttpError && error.status === 422) {
+        const notice = error.message || CHAT_SELECTION_REQUIRED_NOTICE;
+        if (event.provider === "telegram" && options.telegramInteractions) {
+          await options.telegramInteractions.sendTelegramCallbackAlert(
+            record.endpoint,
+            event,
+            notice,
+          );
+        } else {
+          await event.event.thread?.postEphemeral(
+            event.event.user,
+            { markdown: notice },
+            { fallbackToDM: false },
+          );
+        }
+        return;
+      }
       throw error;
     }
     await recordCurrentMicrosoftTeamsRoute(
@@ -1448,6 +1612,12 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
     event: ChatSdkCallbackEvent<ModalSubmitEvent>,
     runtimeContext: RuntimeContext,
   ): Promise<ModalResponse> {
+    if (
+      event.provider === "microsoft-teams" &&
+      isTeamsQuestionFormDenialCloseCallbackId(event.event.callbackId)
+    ) {
+      return { action: "clear" };
+    }
     const denialError = () =>
       forbidden("This chat form is not a current Paperclip question");
     const record = await runtimeCallbackRecord(
@@ -1478,7 +1648,7 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
       }
       return event.provider === "discord"
         ? discordQuestionFormDenialResponse()
-        : chatQuestionFormDenialResponse();
+        : chatQuestionFormDenialResponse(undefined, event.provider);
     }
     const deny = async (
       code: string,
@@ -1494,7 +1664,7 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
       });
       return event.provider === "discord"
         ? discordQuestionFormDenialResponse()
-        : chatQuestionFormDenialResponse(payload);
+        : chatQuestionFormDenialResponse(payload, event.provider);
     };
     const loaded = await loadChatQuestionFormSubmissionToken(db, {
       callbackId: event.event.callbackId,
@@ -1713,7 +1883,9 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
     ) =>
       interaction?.companyId === record.endpoint.companyId &&
       interaction.issueId === conversation.issueId &&
-      (interaction.kind === "ask_user_questions" || event.provider === "slack" && interaction.kind === "request_item_verdicts") &&
+      (interaction.kind === "ask_user_questions" ||
+        (event.provider === "slack" || event.provider === "microsoft-teams") &&
+          interaction.kind === "request_item_verdicts") &&
       interaction.status === "answered" &&
       interaction.resolvedByUserId === principal.userId &&
       current?.status === "processed" &&
@@ -1755,11 +1927,16 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
           await persistSlackFormTerminal(tx, interaction!);
         });
       }
-      if (event.event.relatedThread) {
+      const replayTeamsThreadId =
+        event.event.relatedThread?.id ??
+        (event.provider === "microsoft-teams"
+          ? conversation.externalThreadId
+          : null);
+      if (replayTeamsThreadId) {
         await recordCurrentMicrosoftTeamsRoute(
           record.endpoint,
           runtimeContext,
-          event.event.relatedThread.id,
+          replayTeamsThreadId,
           event.event.raw,
         );
       }
@@ -1780,7 +1957,9 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
       if (
         interaction?.companyId === record.endpoint.companyId &&
         interaction.issueId === conversation.issueId &&
-        (interaction.kind === "ask_user_questions" || event.provider === "slack" && interaction.kind === "request_item_verdicts") &&
+        (interaction.kind === "ask_user_questions" ||
+          (event.provider === "slack" || event.provider === "microsoft-teams") &&
+            interaction.kind === "request_item_verdicts") &&
         interaction.status === "answered"
       ) {
         try {
@@ -1806,11 +1985,16 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
         }
       }
       if (processedReplay) {
-        if (event.event.relatedThread) {
+        const raceReplayTeamsThreadId =
+          event.event.relatedThread?.id ??
+          (event.provider === "microsoft-teams"
+            ? conversation.externalThreadId
+            : null);
+        if (raceReplayTeamsThreadId) {
           await recordCurrentMicrosoftTeamsRoute(
             record.endpoint,
             runtimeContext,
-            event.event.relatedThread.id,
+            raceReplayTeamsThreadId,
             event.event.raw,
           );
         }
@@ -1881,7 +2065,19 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
     }
     await options.questionResolutionPersistBarrier?.();
     const itemVerdicts = chatItemVerdicts(interaction, validation.answers, loaded.payload);
-    if (itemVerdicts && Object.keys(itemVerdicts.errors).length) return { action: "errors", errors: itemVerdicts.errors };
+    if (itemVerdicts && Object.keys(itemVerdicts.errors).length) {
+      if (event.provider === "microsoft-teams") {
+        return teamsQuestionFormFieldErrorsResponse({
+          buildModal: buildChatQuestionFormModal,
+          callbackId: event.event.callbackId,
+          fieldErrors: itemVerdicts.errors,
+          interaction: formInteraction,
+          payload: loaded.payload,
+          values: event.event.values,
+        });
+      }
+      return { action: "errors", errors: itemVerdicts.errors };
+    }
     let answered: IssueThreadInteraction;
     try {
       const mutationOptions = {
@@ -1980,7 +2176,7 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
         });
         return event.provider === "discord"
           ? discordQuestionFormDenialResponse()
-          : chatQuestionFormDenialResponse(loaded.payload);
+          : chatQuestionFormDenialResponse(loaded.payload, event.provider);
       }
       const settledRace = await db.transaction(async (tx) => {
         const currentInteraction = (
@@ -2010,6 +2206,17 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
             : null;
         if (event.provider === "slack") {
           const response = slackQuestionFormValidationError(error, loaded.payload.fields);
+          if (response) return response;
+        }
+        if (event.provider === "microsoft-teams") {
+          const response = teamsQuestionFormValidationError({
+            buildModal: buildChatQuestionFormModal,
+            callbackId: event.event.callbackId,
+            error,
+            interaction: formInteraction,
+            payload: loaded.payload,
+            values: event.event.values,
+          });
           if (response) return response;
         }
         if (status === 403) {
@@ -2053,18 +2260,27 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
       }
       return acceptedResponse();
     }
-    if (event.event.relatedThread) {
+    const modalRouteThreadId =
+      event.event.relatedThread?.id ??
+      (event.provider === "microsoft-teams"
+        ? conversation.externalThreadId
+        : null);
+    if (modalRouteThreadId) {
       await recordCurrentMicrosoftTeamsRoute(
         record.endpoint,
         runtimeContext,
-        event.event.relatedThread.id,
+        modalRouteThreadId,
         event.event.raw,
       );
     }
     scheduleMessageProcessing(async () => {
-      if (answered.kind === "ask_user_questions") await questionResponses.deliver(answered.id);
-      else await processPendingPublications();
+      await processPendingPublications();
     });
+    if (answered.kind === "ask_user_questions") {
+      scheduleMessageProcessing(async () => {
+        await questionResponses.deliver(answered.id);
+      });
+    }
     return acceptedResponse();
   }
   return { handleAction, handleModalSubmit, reconcileTerminalConfirmationActions, registerTerminalConfirmationWork };

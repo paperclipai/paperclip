@@ -5,7 +5,7 @@ import { AGENT_OBSERVABILITY_ENV_KEYS, codexObservabilityToml } from "../agent-o
 import { piProviderConfiguration } from "./pi-provider-config.js";
 import { CERTIFICATE_ENVIRONMENT_KEYS, configuredEnvironmentKeys } from "../../configured-environment.js";
 import { COPILOT_SYSTEM_INSTRUCTIONS_FILE } from "./copilot-profile.js";
-import { preparedHarnessHome, preconfiguredHomeEnvironment, usesPreconfiguredHome } from "../preconfigured-home.js";
+import { preparedHarnessHome, preconfiguredHomeEnvironment, preconfiguredIdentityEnvironment, preconfiguredLaunchEnvironment, usesPreconfiguredHome } from "../preconfigured-home.js";
 import { randomBytes } from "node:crypto";
 import {
   constants,
@@ -13,11 +13,9 @@ import {
   lstatSync,
   realpathSync,
   type BigIntStats,
-  type Stats,
 } from "node:fs";
 import {
   lstat,
-  mkdir,
   open,
   readFile,
   realpath,
@@ -31,11 +29,12 @@ import {
   dirname,
   isAbsolute,
   join,
-  relative,
   resolve,
 } from "node:path";
 
 import { createSanitizedAcpxSpawnInput } from "./environment.js";
+import { ANTIGRAVITY_CLI_TOKEN_DIR } from "./antigravity-auth.js";
+import { antigravityUsePaidCredits } from "./antigravity-swarm-route.js";
 import { cursorInstructionBinding } from "./cursor-instructions.js";
 import { CLAUDE_SELF_SCHEDULING_TOOLS, claudePaperclipPermissionRules } from "./permission-policy.js";
 import type { QualifiedAcpxAgent } from "./qualified-profiles.js";
@@ -43,8 +42,8 @@ import {
   resolveAcpxRuntimeRoot,
   type AcpxRecoveryBinding,
 } from "./recovery-identity.js";
+import { ensurePrivateDirectory, isInside, prepareHarnessStateSessionRoot, syncDirectory } from "../harness-state-directory.js";
 
-const PRIVATE_DIRECTORY_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
 const MAX_SANDBOX_ENVIRONMENT_BYTES = 512 * 1024;
 const MAX_WORKSPACE_RECORD_BYTES = 64 * 1024;
@@ -64,6 +63,7 @@ export interface AcpxRuntimeSandbox {
   persistedEnvironment: Readonly<NodeJS.ProcessEnv>;
   /** The host sandbox must protect these runtime/config paths from tools. */
   protectedPaths: readonly string[];
+  harnessStateRoot?: string;
 }
 
 /** A recovered workspace pinned until the provider process is admitted. */
@@ -373,58 +373,64 @@ export async function prepareAcpxRuntimeSandbox(input: {
     expectedRoot,
     physicalAcpxDirectory,
   );
+  const harnessState = await prepareAcpxHarnessStateRoot(input.binding);
+  const stateRoot = harnessState?.root ?? root;
+  const runtimeProtectedPaths = [physicalRuntimeDirectory, ...(harnessState ? [harnessState.directory] : [])];
   const stateDirectory = await ensurePrivateDirectory(
-    join(root, "acpx-state"),
-    root,
+    join(stateRoot, "acpx-state"),
+    stateRoot,
   );
   if (usesPreconfiguredHome(input.environment)) {
     if (input.agent !== "claude" && input.agent !== "codex") throw new Error("preconfigured_home_unsupported_provider");
-    const homes = preconfiguredHomeEnvironment(input.environment);
+    const preconfiguredEnv = preconfiguredLaunchEnvironment(input.environment, { acpxAgent: input.agent });
     const workspaceRecordPath = join(root, "workspace");
     await writePrivateFile(workspaceRecordPath, `${input.binding.workspacePath}\n`);
     const launchEnvironment = {
       ...createSanitizedAcpxSpawnInput(input.environment, input.agent).env,
-      ...homes,
+      ...preconfiguredEnv,
       PAPERCLIP_ACPX_PROFILE: input.agent,
-      PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
-      ...(input.agent === "claude" ? { ACPX_CLAUDE_INCLUDE_USER_SETTINGS: "1" } : {}),
     };
+    const { ACPX_CLAUDE_INCLUDE_USER_SETTINGS: _includeUserSettings, ...persistedPreconfigured } = preconfiguredEnv;
     return {
       root, stateDirectory, workspaceRecordPath,
-      homeDirectory: homes.HOME,
-      configDirectory: homes.XDG_CONFIG_HOME ?? join(homes.HOME, ".config"),
-      dataDirectory: homes.XDG_DATA_HOME ?? join(homes.HOME, ".local/share"),
-      cacheDirectory: homes.XDG_CACHE_HOME ?? join(homes.HOME, ".cache"),
+      homeDirectory: preconfiguredEnv.HOME,
+      configDirectory: preconfiguredEnv.XDG_CONFIG_HOME ?? join(preconfiguredEnv.HOME, ".config"),
+      dataDirectory: preconfiguredEnv.XDG_DATA_HOME ?? join(preconfiguredEnv.HOME, ".local/share"),
+      cacheDirectory: preconfiguredEnv.XDG_CACHE_HOME ?? join(preconfiguredEnv.HOME, ".cache"),
       agentHomeDirectory: input.agent === "claude"
-        ? homes.CLAUDE_CONFIG_DIR ?? join(homes.HOME, ".claude")
-        : homes.CODEX_HOME ?? join(homes.HOME, ".codex"),
-      protectedPaths: Object.freeze([physicalRuntimeDirectory, ...policy.protectedPaths]),
+        ? preconfiguredEnv.CLAUDE_CONFIG_DIR ?? join(preconfiguredEnv.HOME, ".claude")
+        : preconfiguredEnv.CODEX_HOME ?? join(preconfiguredEnv.HOME, ".codex"),
+      protectedPaths: Object.freeze([...runtimeProtectedPaths, ...policy.protectedPaths]),
+      ...(harnessState ? { harnessStateRoot: harnessState.root } : {}),
       launchEnvironment: Object.freeze(launchEnvironment),
-      persistedEnvironment: Object.freeze({ ...homes, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" }),
+      persistedEnvironment: Object.freeze(persistedPreconfigured),
     };
   }
   const preparedHome = preparedHarnessHome(input.environment, input.agent);
-  const homeDirectory = preparedHome ? preconfiguredHomeEnvironment(input.environment).HOME
-    : await ensurePrivateDirectory(join(root, "home"), root);
-  const configDirectory = await ensurePrivateDirectory(
-    join(root, "config"),
-    root,
-  );
-  const dataDirectory = await ensurePrivateDirectory(join(root, "data"), root);
-  const cacheDirectory = await ensurePrivateDirectory(
-    join(root, "cache"),
-    root,
-  );
-  const agentHomeDirectory = preparedHome ?? await ensurePrivateDirectory(
-    join(root, `${input.agent}-home`),
-    root,
-  );
-  const protectedPaths = Object.freeze([...new Set([physicalRuntimeDirectory, ...(preparedHome ? [preparedHome] : []), ...policy.protectedPaths])]);
+  const preparedIdentity = preparedHome ? preconfiguredIdentityEnvironment(input.environment) : undefined;
   const workspaceRecordPath = join(root, "workspace");
-  await writePrivateFile(
-    workspaceRecordPath,
-    `${input.binding.workspacePath}\n`,
-  );
+  // Wait for every sibling directory/file operation to settle before throwing
+  // so no background mkdir or writePrivateFile outlives a failed sandbox open.
+  const sandboxResults = await Promise.allSettled([
+    preparedHome
+      ? Promise.resolve(preconfiguredHomeEnvironment(input.environment).HOME)
+      : ensurePrivateDirectory(join(root, "home"), root),
+    ensurePrivateDirectory(join(root, "config"), root),
+    ensurePrivateDirectory(join(stateRoot, "data"), stateRoot),
+    ensurePrivateDirectory(join(root, "cache"), root),
+    preparedHome
+      ? Promise.resolve(preparedHome)
+      : ensurePrivateDirectory(join(stateRoot, `${input.agent}-home`), stateRoot),
+    writePrivateFile(workspaceRecordPath, `${input.binding.workspacePath}\n`),
+  ]);
+  const failedSandboxOp = sandboxResults.find((result): result is PromiseRejectedResult => result.status === "rejected");
+  if (failedSandboxOp !== undefined) throw failedSandboxOp.reason;
+  const homeDirectory = (sandboxResults[0] as PromiseFulfilledResult<string>).value;
+  const configDirectory = (sandboxResults[1] as PromiseFulfilledResult<string>).value;
+  const dataDirectory = (sandboxResults[2] as PromiseFulfilledResult<string>).value;
+  const cacheDirectory = (sandboxResults[3] as PromiseFulfilledResult<string>).value;
+  const agentHomeDirectory = (sandboxResults[4] as PromiseFulfilledResult<string>).value;
+  const protectedPaths = Object.freeze([...new Set([...runtimeProtectedPaths, ...(preparedHome ? [preparedHome] : []), ...policy.protectedPaths])]);
   if (input.agent === "kimi") {
     await writePrivateFile(join(agentHomeDirectory, "config.toml"), kimiManagedConfiguration(input.binding.requestedModel));
   }
@@ -451,31 +457,33 @@ export async function prepareAcpxRuntimeSandbox(input: {
       })}\n`,
     );
   } : input.agent === "antigravity" ? async () => {
-    const profile = await ensurePrivateDirectory(join(agentHomeDirectory, "antigravity-acp"), agentHomeDirectory);
-    const method = input.environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET ? "oauth-personal" : "gemini-api-key";
-    await writePrivateFile(join(profile, "settings.json"), `${JSON.stringify({ auth: { type: method } })}\n`);
+    await writeAntigravityOwnedConfiguration(agentHomeDirectory, input.environment);
   } : undefined;
   if (input.agent === "grok") {
     // Native project rules merge with global rules. Ask rules win over project
     // allows, keeping operation approval at the runner's authenticated boundary.
-    await writePrivateFile(join(agentHomeDirectory, "config.toml"), [
-      `disable_web_search = ${input.binding.grokDisableWebSearch === true}`,
-      "[permission]",
-      'ask = ["Bash", "Read", "Edit", "Grep", "MCPTool", "WebFetch", "WebSearch"]',
-      "[ui]", 'permission_mode = "ask"',
-      "[compat.claude]", "hooks = false", "mcps = false",
-      "[compat.cursor]", "hooks = false", "mcps = false",
-      "[managed_mcps]", "enabled = false", "gateway_tools_enabled = false",
-      "[toolset.bash]", "login_shell_capture = false",
-      "[shell_environment_policy]", 'exclude = ["XAI_API_KEY"]',
-      "[subagents]", "enabled = false",
-      "[workflows]", "enabled = false",
-      "[goal]", "enabled = false", "",
-    ].join("\n"));
     // Always-approve may otherwise be enabled by compatible project settings.
     // Even approve-all runs use one host decision per requested operation.
-    await writePrivateFile(join(agentHomeDirectory, "requirements.toml"),
-      `${input.binding.grokDisableWebSearch === true ? "disable_web_search = true\n" : ""}[ui]\ndisable_bypass_permissions_mode = true\n`);
+    const grokConfigResults = await Promise.allSettled([
+      writePrivateFile(join(agentHomeDirectory, "config.toml"), [
+        `disable_web_search = ${input.binding.grokDisableWebSearch === true}`,
+        "[permission]",
+        'ask = ["Bash", "Read", "Edit", "Grep", "MCPTool", "WebFetch", "WebSearch"]',
+        "[ui]", 'permission_mode = "ask"',
+        "[compat.claude]", "hooks = false", "mcps = false",
+        "[compat.cursor]", "hooks = false", "mcps = false",
+        "[managed_mcps]", "enabled = false", "gateway_tools_enabled = false",
+        "[toolset.bash]", "login_shell_capture = false",
+        "[shell_environment_policy]", 'exclude = ["XAI_API_KEY"]',
+        "[subagents]", "enabled = true",
+        "[workflows]", "enabled = false",
+        "[goal]", "enabled = false", "",
+      ].join("\n")),
+      writePrivateFile(join(agentHomeDirectory, "requirements.toml"),
+        `${input.binding.grokDisableWebSearch === true ? "disable_web_search = true\n" : ""}[ui]\ndisable_bypass_permissions_mode = true\n`),
+    ]);
+    const failedGrokConfig = grokConfigResults.find((result): result is PromiseRejectedResult => result.status === "rejected");
+    if (failedGrokConfig !== undefined) throw failedGrokConfig.reason;
   }
   if (input.agent === "pi") {
     await writePrivateFile(
@@ -539,6 +547,7 @@ export async function prepareAcpxRuntimeSandbox(input: {
     ...sanitizedSpawnInput.env,
   };
   Object.assign(launchEnvironment, {
+    ...(preparedIdentity ?? {}),
     HOME: homeDirectory,
     XDG_CONFIG_HOME: configDirectory,
     XDG_DATA_HOME: dataDirectory,
@@ -546,7 +555,12 @@ export async function prepareAcpxRuntimeSandbox(input: {
     PAPERCLIP_ACPX_PROFILE: input.agent,
     PAPERCLIP_ACPX_ISOLATED_CONTEXT: "1",
     ...(input.agent === "kimi" ? { KIMI_CODE_HOME: agentHomeDirectory, PAPERCLIP_KIMI_INSTRUCTIONS: kimiInstructionBinding(policy.systemInstructions).payload } : {}),
-    ...(input.agent === "antigravity" ? { GEMINI_HOME: agentHomeDirectory, AGY_ACP_FORCE_FILE_STORAGE: "1" } : {}),
+    ...(input.agent === "antigravity" ? {
+      GEMINI_HOME: agentHomeDirectory,
+      AGY_ACP_FORCE_FILE_STORAGE: "1",
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+      AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+    } : {}),
     ...(input.agent === "grok" ? { GROK_HOME: agentHomeDirectory, NO_BROWSER: "1", GROK_DISABLE_AUTOUPDATER: "1" } : {}),
     ...(input.agent === "pi"
       ? {
@@ -611,11 +625,30 @@ export async function prepareAcpxRuntimeSandbox(input: {
     cacheDirectory,
     agentHomeDirectory,
     workspaceRecordPath,
+    ...(harnessState ? { harnessStateRoot: harnessState.root } : {}),
     ...(initializeOwnedConfiguration ? { initializeOwnedConfiguration } : {}),
     protectedPaths,
     launchEnvironment: Object.freeze({ ...launchEnvironment }),
     persistedEnvironment: Object.freeze(persistedEnvironment),
   };
+}
+
+async function prepareAcpxHarnessStateRoot(
+  binding: AcpxRecoveryBinding,
+): Promise<{ directory: string; root: string } | null> {
+  const expected = binding.harnessStateRoot;
+  if (expected === undefined) return null;
+  if (resolve(expected) !== expected || basename(dirname(expected)) !== "acpx") {
+    throw new Error("ACPX harness state root is outside its expected namespace");
+  }
+  const directory = dirname(dirname(expected));
+  if (directory === binding.workspacePath || isInside(directory, binding.workspacePath)
+    || isInside(binding.workspacePath, directory)) {
+    throw new Error("Harness state directory must not overlap the ACPX workspace");
+  }
+  const prepared = await prepareHarnessStateSessionRoot(directory, "acpx", basename(expected));
+  if (prepared.root !== expected) throw new Error("ACPX harness state root changed during preparation");
+  return prepared;
 }
 
 async function validateProviderPolicy(policy: AcpxProviderRuntimePolicy | undefined, agent: QualifiedAcpxAgent): Promise<{
@@ -639,60 +672,6 @@ async function validateProviderPolicy(policy: AcpxProviderRuntimePolicy | undefi
     protectedPaths: await paths(policy?.protectedPaths, false),
     systemInstructions,
   };
-}
-
-async function ensurePrivateDirectory(
-  directory: string,
-  physicalParent: string,
-): Promise<string> {
-  try {
-    await mkdir(directory, { mode: PRIVATE_DIRECTORY_MODE });
-  } catch (error) {
-    if (errorCode(error) !== "EEXIST") throw error;
-  }
-  let handle: FileHandle;
-  try {
-    handle = await open(
-      directory,
-      constants.O_RDONLY |
-        (constants.O_DIRECTORY ?? 0) |
-        (constants.O_NOFOLLOW ?? 0),
-    );
-  } catch {
-    throw new Error("ACPX sandbox path must be a real directory");
-  }
-  let physical: string;
-  try {
-    const opened = await handle.stat();
-    const entry = await lstat(directory);
-    if (
-      !opened.isDirectory() ||
-      entry.isSymbolicLink() ||
-      !entry.isDirectory() ||
-      !sameFile(entry, opened)
-    ) {
-      throw new Error("ACPX sandbox path must be a real directory");
-    }
-    // Apply permissions to the inode that was opened without following links.
-    // A directory-entry swap can therefore never redirect chmod to its target.
-    await handle.chmod(PRIVATE_DIRECTORY_MODE);
-    physical = await realpath(directory);
-    const verifiedEntry = await lstat(directory);
-    if (!sameFile(verifiedEntry, opened)) {
-      throw new Error("ACPX sandbox directory changed during preparation");
-    }
-    if (!isInside(physicalParent, physical)) {
-      throw new Error("ACPX sandbox directory escaped its private parent");
-    }
-    // Persist the child inode before the directory entry that names it.
-    if (process.platform !== "win32") await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  // Sync the parent even during recovery: an earlier process may have created
-  // the entry and crashed before making that mkdir durable.
-  await syncDirectory(physicalParent);
-  return physical;
 }
 
 /** Call only while the host owns the provider lifetime lease, before launch. */
@@ -749,17 +728,59 @@ async function writePrivateFile(
   }
 }
 
-async function syncDirectory(directory: string): Promise<void> {
-  if (process.platform === "win32") return;
-  const handle = await open(
-    directory,
-    constants.O_RDONLY | (constants.O_DIRECTORY ?? 0),
-  );
+function asPlainJsonRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+async function readPrivateJsonRecord(filePath: string): Promise<Record<string, unknown>> {
+  let handle: FileHandle;
   try {
-    await handle.sync();
+    handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ELOOP") return {};
+    throw error;
+  }
+  try {
+    const metadata = await handle.stat();
+    if (!metadata.isFile()) return {};
+    const raw = await handle.readFile("utf8");
+    try {
+      return asPlainJsonRecord(JSON.parse(raw));
+    } catch {
+      return {};
+    }
   } finally {
     await handle.close();
   }
+}
+
+async function writeAntigravityOwnedConfiguration(
+  agentHomeDirectory: string,
+  environment: NodeJS.ProcessEnv | undefined,
+): Promise<void> {
+  const profile = await ensurePrivateDirectory(join(agentHomeDirectory, "antigravity-acp"), agentHomeDirectory);
+  const method = environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET ? "oauth-personal" : "gemini-api-key";
+  await writePrivateFile(join(profile, "settings.json"), `${JSON.stringify({ auth: { type: method } })}\n`);
+  if (method !== "oauth-personal") return;
+
+  const usePaidCredits = antigravityUsePaidCredits(environment);
+  const cliProfile = await ensurePrivateDirectory(join(agentHomeDirectory, ANTIGRAVITY_CLI_TOKEN_DIR), agentHomeDirectory);
+  await writePrivateFile(join(cliProfile, "settings.json"), `${JSON.stringify({ useG1Credits: usePaidCredits })}\n`);
+
+  const configDirectory = await ensurePrivateDirectory(join(agentHomeDirectory, "config"), agentHomeDirectory);
+  const configPath = join(configDirectory, "config.json");
+  const existingConfig = await readPrivateJsonRecord(configPath);
+  const existingUserSettings = asPlainJsonRecord(existingConfig.userSettings);
+  await writePrivateFile(
+    configPath,
+    `${JSON.stringify({
+      ...existingConfig,
+      userSettings: { ...existingUserSettings, useAiCredits: usePaidCredits },
+    })}\n`,
+  );
 }
 
 function validateEnvironmentSize(environment: NodeJS.ProcessEnv): void {
@@ -778,34 +799,14 @@ function isPersistableEnvironmentName(name: string): boolean {
     /^(?:PATH|LANG|LANGUAGE|TZ|TMPDIR|TEMP|TMP|LC_[A-Z0-9_]{1,32})$/.test(
       name,
     ) ||
-    /^(?:HOME|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_CACHE_HOME)$/.test(name) ||
+    /^(?:HOME|USER|LOGNAME|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_CACHE_HOME)$/.test(name) ||
     /^(?:PAPERCLIP_ACPX_PROFILE|PAPERCLIP_ACPX_ISOLATED_CONTEXT)$/.test(name) ||
     /^(?:PI_CODING_AGENT_DIR|PI_SKIP_VERSION_CHECK|PI_TELEMETRY)$/.test(name) ||
     /^(?:CURSOR_CONFIG_DIR|CURSOR_DATA_DIR|AGENT_CLI_CREDENTIAL_STORE|NO_OPEN_BROWSER|NODE_DISABLE_COMPILE_CACHE)$/.test(name) ||
     /^(?:COPILOT_HOME|COPILOT_CACHE_HOME|COPILOT_AUTO_UPDATE|COPILOT_ALLOW_ALL|COPILOT_DISABLE_TERMINAL_TITLE|NO_COLOR)$/.test(name) ||
-    /^(?:GEMINI_HOME|AGY_ACP_FORCE_FILE_STORAGE)$/.test(name) ||
+    /^(?:GEMINI_HOME|AGY_ACP_FORCE_FILE_STORAGE|AGY_CLI_FORCE_FILE_TOKEN_STORAGE|AGY_CLI_DISABLE_AUTO_UPDATE)$/.test(name) ||
     /^(?:CLAUDE_CONFIG_DIR|CODEX_HOME|NO_BROWSER|DEFAULT_AUTH_REQUEST|PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME)$/.test(
       name,
     )
   );
-}
-
-function isInside(parent: string, child: string): boolean {
-  const childPath = relative(parent, child);
-  return (
-    childPath.length > 0 &&
-    childPath !== ".." &&
-    !childPath.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) &&
-    !isAbsolute(childPath)
-  );
-}
-
-function sameFile(left: Stats, right: Stats): boolean {
-  return left.dev === right.dev && left.ino === right.ino;
-}
-
-function errorCode(error: unknown): string | null {
-  return typeof error === "object" && error !== null && "code" in error
-    ? String((error as { code?: unknown }).code)
-    : null;
 }

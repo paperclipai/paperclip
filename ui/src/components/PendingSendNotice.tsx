@@ -29,16 +29,16 @@ export function PendingSendNotice({
   className?: string;
 }) {
   const replayable = Boolean(onResendNow);
-  const title = !replayable
-    ? `We couldn’t confirm whether this ${noun} was sent.`
-    : resending
-      ? "Sending…"
-      : stalled
-        ? `Couldn’t send this ${noun} yet.`
-        : "Sending when reconnected…";
+  const title = replayable && resending
+    ? "Sending…"
+    : replayable && !stalled
+      ? "Sending when reconnected…"
+      : `We couldn’t confirm whether this ${noun} was sent.`;
+  const storage = persisted
+    ? `Your ${noun} is saved on this device.`
+    : "Browser storage is unavailable. Keep this tab open or copy your text before leaving.";
   const detail = replayable
-    ? persisted ? `Your ${noun} is saved on this device.`
-      : "Browser storage is unavailable. Keep this tab open or copy your text before leaving."
+    ? `Paperclip may already have received this ${noun}. Cancel only stops retries. Check before sending again. ${storage}`
     : "It may already be in the conversation. Check it before sending again; Cancel keeps your text.";
   return (
     <div
