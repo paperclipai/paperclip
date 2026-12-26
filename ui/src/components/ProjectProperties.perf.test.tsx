@@ -191,7 +191,6 @@ describe("ProjectProperties secondary query hygiene", () => {
     const secondaryKeys = [
       queryKeys.secrets.list("company-1"),
       queryKeys.secrets.userDefinitions("company-1"),
-      queryKeys.access.companyMembers("company-1"),
       queryKeys.projects.environments("company-1"),
     ];
 

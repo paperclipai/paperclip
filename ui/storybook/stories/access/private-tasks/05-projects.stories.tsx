@@ -69,10 +69,7 @@ function ProjectStory({
 }
 const openMembers = async (canvasElement: HTMLElement) => {
   const page = within(canvasElement.ownerDocument.body);
-  await userEvent.click(
-    await page.findByRole("button", { name: /^(Manage|View) access$/ }),
-  );
-  await page.findByRole("dialog", { name: "Private project access" });
+  await page.findByTestId("project-access-members");
   return page;
 };
 const meta = {
@@ -212,7 +209,7 @@ export const OpenProjectConfirmation: Story = {
   parameters: { docs: { description: { story: "Before opening a private project, the owner sees that project-only access to private tasks will end and can share tasks directly first." } } },
   play: async ({ canvasElement }) => {
     const page = within(canvasElement.ownerDocument.body);
-    await userEvent.click(await page.findByRole("switch", { name: "Private project" }));
+    await userEvent.click(await page.findByRole("button", { name: "Open project to company" }));
     await expect(await page.findByRole("alertdialog")).toHaveTextContent("will lose access");
   },
 };
@@ -220,11 +217,11 @@ export const OpenProjectAudienceCopy: Story = {
   ...OpenProjectConfirmation,
   play: async ({ canvasElement }) => {
     const page = within(canvasElement.ownerDocument.body);
-    await userEvent.click(await page.findByRole("switch", { name: "Private project" }));
+    await userEvent.click(await page.findByRole("button", { name: "Open project to company" }));
     const dialog = await page.findByRole("alertdialog");
     await userEvent.click(within(dialog).getByRole("button", { name: "Open to company" }));
-    await expect(await page.findByText(/Everyone in the company can discover this project/)).toBeVisible();
-    await expect(page.queryByRole("button", { name: "Manage access" })).not.toBeInTheDocument();
+    await expect(await page.findByText("Everyone in the company")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Make project private" })).toBeVisible();
   },
 };
 export const MobileOpenProjectConfirmation: Story = { ...OpenProjectConfirmation, globals: mobile };
@@ -245,10 +242,8 @@ export const MembershipUpdatesTaskAudience: Story = {
     await userEvent.click(await page.findByRole("button", { name: "View task audience" }));
     await expect(await page.findByText("Morgan Reed")).toBeVisible();
     await userEvent.keyboard("{Escape}");
-    await userEvent.click(page.getByRole("button", { name: "Manage access" }));
     await userEvent.click(await page.findByRole("button", { name: "Remove Morgan Reed" }));
     await page.findByText("Project access removed");
-    await userEvent.keyboard("{Escape}");
     await userEvent.click(page.getByRole("button", { name: "View task audience" }));
     const dialog = await page.findByRole("dialog", { name: "Who can access this task" });
     await waitFor(() => expect(within(dialog).queryByText("Morgan Reed")).not.toBeInTheDocument());

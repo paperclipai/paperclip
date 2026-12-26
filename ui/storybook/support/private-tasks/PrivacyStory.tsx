@@ -84,11 +84,9 @@ export async function choosePrivateTask(page: ReturnType<typeof within>) {
 
 export async function openProjectMemberPicker(canvasElement: HTMLElement) {
   const page = within(canvasElement.ownerDocument.body);
-  const dialog = await page.findByRole("dialog", {
-    name: "Private project access",
-  });
-  const trigger = within(dialog).getByRole("combobox");
+  const accessSection = await page.findByTestId("project-access-members");
+  const trigger = within(accessSection).getByRole("combobox");
   if (trigger.getAttribute("aria-expanded") !== "true")
     await userEvent.click(trigger);
-  await page.findByRole("dialog", { name: "Add a person or agent" });
+  await page.findByRole("dialog", { name: /^Add a person/ });
 }

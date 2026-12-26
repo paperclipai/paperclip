@@ -213,7 +213,7 @@ export const ProjectVisibilityThroughAutosave: Story = {
   parameters: { docs: { description: { story: "Actual project Configuration page. Open the project through its field-autosave control and review the private-task access consequence before saving." } } },
   play: async ({ canvasElement }) => {
     const page = within(canvasElement.ownerDocument.body);
-    await userEvent.click(await page.findByRole("switch", { name: "Private project" }, { timeout: 15000 }));
+    await userEvent.click(await page.findByRole("button", { name: "Open project to company" }, { timeout: 15000 }));
     await expect(await page.findByRole("alertdialog")).toHaveTextContent("will lose access");
   },
 };
@@ -221,10 +221,10 @@ export const ProjectVisibilityAutosaveCompletes: Story = {
   ...ProjectVisibilityThroughAutosave,
   play: async ({ canvasElement }) => {
     const page = within(canvasElement.ownerDocument.body);
-    await userEvent.click(await page.findByRole("switch", { name: "Private project" }, { timeout: 15000 }));
+    await userEvent.click(await page.findByRole("button", { name: "Open project to company" }, { timeout: 15000 }));
     const dialog = await page.findByRole("alertdialog");
     await userEvent.click(within(dialog).getByRole("button", { name: "Open to company" }));
-    await expect(await page.findByText(/Everyone in the company can discover this project/)).toBeVisible();
+    await expect(await page.findByText("Everyone in the company")).toBeVisible();
   },
 };
 export const MobileProjectVisibilityThroughAutosave: Story = { ...ProjectVisibilityThroughAutosave, globals: mobile };
