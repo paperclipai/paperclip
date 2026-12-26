@@ -207,6 +207,7 @@ import {
   shouldTrackIssueActiveRun,
 } from "../lib/issueActiveRun";
 import { prefetchIssueThread } from "../lib/issue-thread-queries";
+import { fetchIssueRuns } from "../lib/issue-history-query";
 import { getIssueCoreQueryOptions, getIssueDetailQueryOptions, isColdIssueChat } from "../lib/issueDetailCache";
 import {
   recordIssueDetailReadiness,
@@ -1866,7 +1867,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   } = useQuery<RunForIssue[] | RecentIssueRunWindow>({
     queryKey: linkedRunsKey,
     queryFn: () => historyExpanded
-      ? activityApi.runsForIssue(issueQueryRef)
+      ? fetchIssueRuns(queryClient, issueQueryRef)
       : fetchRecentIssueRunWindow(queryClient, issueQueryRef, { conversationMode }),
     enabled: !!issueId,
     ...(historyExpanded ? {} : { staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS }),
@@ -3205,7 +3206,7 @@ function IssueDetailActivityTab({
   });
   const { data: linkedRuns, isLoading: linkedRunsLoading } = useQuery({
     queryKey: queryKeys.issues.runs(issueId),
-    queryFn: () => activityApi.runsForIssue(issueId),
+    queryFn: () => fetchIssueRuns(queryClient, issueId),
     placeholderData: keepPreviousDataForSameQueryTail<RunForIssue[]>(issueId),
   });
   const { data: linkedApprovals } = useQuery({

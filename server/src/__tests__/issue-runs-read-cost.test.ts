@@ -172,10 +172,10 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     app.use(errorHandler);
     const url = `/api/issues/${task!.id}/runs`;
     const ids = history.map(row => row.id).reverse();
-    async function read(expected: string[], selected?: string[]) {
+    async function read(expected: string[], selected?: string[], page: { before?: string } = {}) {
       queries.length = 0;
       capture = true;
-      const response = await request(app).get(url).query(selected ? { runIds: selected.join(",") } : {}).expect(200);
+      const response = await request(app).get(url).query(selected ? { runIds: selected.join(",") } : { limit: 100, ...page }).expect(200);
       capture = false;
       expect(response.body.map((run: { runId: string }) => run.runId)).toEqual(expected);
       const filters = queries.filter(({ query }) => / = any\(\$\d+::uuid\[\]\)/.test(query));
@@ -185,7 +185,10 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
     const single = await read([ids[0]!], [ids[0]!]);
     const selected = ids.slice(0, 97);
     expect(await read(selected, [unrelated!.id, ...selected, selected[0]!, foreign!.id])).toEqual(single);
-    const full = await read(ids);
+    const full = await read(ids.slice(0, 100));
+    const older = await read(ids.slice(100), undefined, { before: ids[99]! });
+    expect(older.length).toBeGreaterThan(0);
+    for (const statement of older) expect(full).toContainEqual(statement);
     // `single` (with selectedRunIds) runs 3 extra `= any($::uuid[])` queries:
     // the selected-ID filter in `matched_runs` plus the eager parallel
     // `executionProjectionsForRuns` pre-read (`heartbeat_runs` +

@@ -81,7 +81,7 @@ describe("automatic task conversation evidence", () => {
     const requests: string[] = [];
     const e = await captureTaskChat({ companyId: "company", secrets: [], get: async <T>(route: string): Promise<T> => {
       requests.push(route);
-      if (route.endsWith("/runs")) return [{ runId: "run", runtimeMode: "native", agentId: "agent" }] as T;
+      if (route.includes("/runs?")) return [{ runId: "run", runtimeMode: "native", agentId: "agent" }] as T;
       if (route.startsWith("/api/heartbeat-runs/run/events?")) {
         const after = Number(new URL(route, "http://fixture.test").searchParams.get("afterSeq"));
         if (!after) return Array.from({ length: 1000 }, (_, i) => ({ seq: i + 1, eventType: "runtime.status" })) as T;
@@ -97,6 +97,31 @@ describe("automatic task conversation evidence", () => {
     expect(requests.some(route => route.includes("afterSeq=1000"))).toBe(true);
     expect(JSON.stringify(e)).not.toContain("provider-item");
     expect(requests.some(route => route.includes("undefined"))).toBe(false);
+  });
+
+  it("collects progress from runs older than the first run page", async () => {
+    const api = fixture();
+    const newer = Array.from({ length: 100 }, (_, i) => ({ runId: `new-${i}`, runtimeMode: "legacy", agentId: "agent" }));
+    const e = await captureTaskChat({ companyId: "company", secrets: [], get: async <T>(route: string): Promise<T> => {
+      if (route.endsWith("/runs?limit=100")) return newer as T;
+      if (route.endsWith("/runs?limit=100&before=new-99")) return [{ runId: "old", runtimeMode: "native", agentId: "agent" }] as T;
+      if (route.startsWith("/api/heartbeat-runs/old/events?")) return [{ seq: 1, eventType: "item.completed", createdAt: time, payload: { prpEvent: {
+        schema: "paperclip.prp.event.v1", schemaVersion: 1, runId: "old", itemId: "item", eventType: "item.completed",
+        payload: { kind: "agent_message", channel: "progress", text: "Older progress." },
+      } } }] as T;
+      return api.get<T>(route);
+    } });
+    expect(e.status).toBe("complete");
+    expect(e.threads[0]!.messages).toContainEqual(expect.objectContaining({ kind: "progress", body: "Older progress." }));
+  });
+
+  it("marks the evidence partial when a run page repeats", async () => {
+    const api = fixture();
+    const page = Array.from({ length: 100 }, (_, i) => ({ runId: `run-${i}`, runtimeMode: "legacy", agentId: "agent" }));
+    const e = await captureTaskChat({ companyId: "company", secrets: [], get: async <T>(route: string): Promise<T> =>
+      route.includes("/runs?") ? page as T : api.get<T>(route) });
+    expect(e.status).toBe("partial");
+    expect(e.missing).toContain("progress");
   });
 
   it("retains every item-review verdict and reason with its visible label", () => {

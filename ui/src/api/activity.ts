@@ -5,7 +5,13 @@ export type { RunLivenessState } from "@paperclipai/shared";
 
 export const ISSUE_HISTORY_PAGE_MAX = 100;
 
-async function fullIssueHistory<T>(issueId: string, kind: "activity" | "runs", getId: (row: T) => string, options?: RequestOptions) {
+async function fullIssueHistory<T>(
+  issueId: string,
+  kind: "activity" | "runs",
+  getId: (row: T) => string,
+  options?: RequestOptions,
+  onFirstPage?: (page: T[]) => void,
+) {
   const rows: T[] = [];
   let before: string | undefined;
   for (;;) {
@@ -16,6 +22,7 @@ async function fullIssueHistory<T>(issueId: string, kind: "activity" | "runs", g
     if (before !== undefined && page.length > 0 && getId(page[page.length - 1]!) === before) return rows;
     rows.push(...page);
     if (page.length !== ISSUE_HISTORY_PAGE_MAX) return rows;
+    if (before === undefined) onFirstPage?.(page);
     before = getId(page[page.length - 1]!);
   }
 }
@@ -125,14 +132,14 @@ export const activityApi = {
     }
     return (await Promise.all(batches)).flat();
   },
-  forIssue: (issueId: string, options?: RequestOptions) =>
-    fullIssueHistory<ActivityEvent>(issueId, "activity", (event) => event.id, options),
+  forIssue: (issueId: string, options?: RequestOptions, onFirstPage?: (page: ActivityEvent[]) => void) =>
+    fullIssueHistory<ActivityEvent>(issueId, "activity", (event) => event.id, options, onFirstPage),
   recentRunsForIssue: (issueId: string, options?: RequestOptions) =>
     options
       ? api.get<RunForIssue[]>(`/issues/${issueId}/runs?view=recent`, options)
       : api.get<RunForIssue[]>(`/issues/${issueId}/runs?view=recent`),
-  runsForIssue: (issueId: string, options?: RequestOptions) =>
-    fullIssueHistory<RunForIssue>(issueId, "runs", (run) => run.runId, options),
+  runsForIssue: (issueId: string, options?: RequestOptions, onFirstPage?: (page: RunForIssue[]) => void) =>
+    fullIssueHistory<RunForIssue>(issueId, "runs", (run) => run.runId, options, onFirstPage),
   runsByIdsForIssue: (issueId: string, runIds: string[], options?: RequestOptions) => {
     const ids = [...new Set(runIds)];
     return Promise.all(Array.from({ length: Math.ceil(ids.length / 100) }, (_, index) => {

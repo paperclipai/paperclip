@@ -393,7 +393,7 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
     expect(first).toHaveLength(1);
     expect(second).toHaveLength(1);
     const fullActivityRequests = () =>
-      requests.filter((r) => /^GET \/api\/issues\/[^/]+\/activity$/.test(r));
+      requests.filter((r) => /^GET \/api\/issues\/[^/]+\/activity\?limit=100$/.test(r));
     expect(fullActivityRequests()).toHaveLength(1);
 
     const cachedAlias = await fetchIssueActivity(client, ISSUE_UUID);
@@ -417,7 +417,7 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
       client.setQueryData(queryKeys.issues.detail(ISSUE_KEY), BASE_ISSUE);
       client.setQueryData(queryKeys.issues.detail(ISSUE_UUID), BASE_ISSUE);
       const fullActivityRequests = () =>
-        requests.filter((r) => /^GET \/api\/issues\/[^/]+\/activity$/.test(r));
+        requests.filter((r) => /^GET \/api\/issues\/[^/]+\/activity\?limit=100$/.test(r));
       const read = async (ref: string) => {
         await client.fetchQuery(getIssueActivityQueryOptions(client, ref));
         await vi.advanceTimersByTimeAsync(0);
@@ -450,7 +450,7 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
       client.setQueryData(queryKeys.issues.detail(ISSUE_KEY), BASE_ISSUE);
       client.setQueryData(queryKeys.issues.detail(ISSUE_UUID), BASE_ISSUE);
       const fullActivityRequests = () =>
-        requests.filter((r) => /^GET \/api\/issues\/[^/]+\/activity$/.test(r));
+        requests.filter((r) => /^GET \/api\/issues\/[^/]+\/activity\?limit=100$/.test(r));
 
       await client.fetchQuery(getIssueActivityQueryOptions(client, ISSUE_UUID));
       await vi.advanceTimersByTimeAsync(35_000);
@@ -504,7 +504,7 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
     });
 
     const fullActivityRequests = () =>
-      requests.filter((r) => /^GET \/api\/issues\/[^/]+\/activity$/.test(r));
+      requests.filter((r) => /^GET \/api\/issues\/[^/]+\/activity\?limit=100$/.test(r));
     const descendantRequests = () =>
       requests.filter((r) => r.includes(`descendantOf=${ISSUE_UUID}`));
     const createdFromRequests = () =>
