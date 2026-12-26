@@ -993,6 +993,21 @@ const support = await getEmbeddedPostgresTestSupport();
       },
     };
 
+    // Positive control: full artifact list reads stored text files and hydrates document previews
+    const fullResult = await companyArtifactsService(db, spyStorage).list(companyId, {
+      q: "Lean",
+      limit: 10,
+    });
+    expect(getObjectCalls).toBeGreaterThan(0);
+    expect(
+      fullResult.artifacts.find((item) => item.title === "Lean Picker Doc")?.previewText,
+    ).toContain("HUGE UNUSED DOCUMENT BODY");
+    expect(
+      fullResult.artifacts.find((item) => item.title === "lean-notes.txt")?.previewText,
+    ).toContain("should never be read by listPicker");
+
+    // Reset counter and verify lean listPicker skips storage reads and preview hydration
+    getObjectCalls = 0;
     const pickerResult = await companyArtifactsService(db, spyStorage).listPicker(companyId, {
       q: "Lean",
       limit: 10,
