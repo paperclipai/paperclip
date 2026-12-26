@@ -22,7 +22,15 @@ const CONVERSATION_HOVER_PREFETCH_DWELL_MS = 120;
 const AGENT_NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" });
 
 /** Account- and company-scoped data for the secondary chat navigation. */
-export function AgentConversationsSidebar({ compact = false, mobileSwitcher = false }: { compact?: boolean; mobileSwitcher?: boolean } = {}) {
+export function AgentConversationsSidebar({
+  compact = false,
+  mobileSwitcher = false,
+  topNavSwitcher = false,
+}: {
+  compact?: boolean;
+  mobileSwitcher?: boolean;
+  topNavSwitcher?: boolean;
+} = {}) {
   const queryClient = useQueryClient();
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
   const chatChromeReady = useChatInitialLoadSettled();
@@ -266,6 +274,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       <AgentConversationSidebar key={`${companyId}:${userId}`} agents={orderedAgents} availableAgents={activeRoster}
         compact={compact}
         mobileSwitcher={mobileSwitcher}
+        topNavSwitcher={topNavSwitcher}
         existingChatAgentIds={existingChatAgentIds}
         activeId={activeId}
         activeAgent={active}
@@ -287,7 +296,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
         historyLoading={historyLoading}
         historyError={historyError}
         onRetryHistory={handleRetryHistory}
-        onAddChat={compact || mobileSwitcher ? undefined : handleAddChat}
+        onAddChat={compact || mobileSwitcher || topNavSwitcher ? undefined : handleAddChat}
         onSelect={handleSelect} />
     ),
     [
@@ -297,6 +306,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       activeRoster,
       compact,
       mobileSwitcher,
+      topNavSwitcher,
       existingChatAgentIds,
       activeId,
       active,
@@ -320,7 +330,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     ],
   );
 
-  if (compact || mobileSwitcher) return sidebar;
+  if (compact || mobileSwitcher || topNavSwitcher) return sidebar;
   return (
     <div
       className="contents"

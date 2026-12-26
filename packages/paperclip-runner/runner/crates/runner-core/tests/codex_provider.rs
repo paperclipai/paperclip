@@ -856,6 +856,97 @@ fn provider_receives_isolated_codex_auth_home_subprocess() {
     provider.shutdown().expect("stop fake Codex provider");
 }
 
+#[cfg(unix)]
+#[test]
+fn provider_materializes_routed_codex_config_and_hydrates_provider_key_from_auth_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = temporary_directory("routed-codex-plugin-home");
+    let home = directory.join("codex-home");
+    let workspace = directory.join("workspace");
+    fs::create_dir_all(&home).expect("create isolated codex home");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    fs::write(
+        home.join("auth.json"),
+        r#"{"OPENAI_API_KEY":"pcfoundry_v1.synthetic-routed-token"}"#,
+    )
+    .expect("write routed Codex auth.json fixture");
+
+    let base = provider_config(&workspace, &["--require-codex-home-auth"]);
+    let observed_key_path = directory.join("observed-provider-key.txt");
+    let observed_url_path = directory.join("observed-provider-url.txt");
+    let wrapper = directory.join("codex-wrapper.sh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s' \"$PAPERCLIP_AI_PROVIDER_KEY\" > '{}'\nprintf '%s' \"$PAPERCLIP_AI_PROVIDER_URL\" > '{}'\nexec '{}' \"$@\"\n",
+            observed_key_path.display(),
+            observed_url_path.display(),
+            base.command.display(),
+        ),
+    )
+    .expect("write codex wrapper");
+    let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+    perms.set_mode(0o700);
+    fs::set_permissions(&wrapper, perms).unwrap();
+
+    let test_binary = std::env::current_exe().expect("resolve current test binary");
+    let status = std::process::Command::new(test_binary)
+        .arg("provider_materializes_routed_codex_config_subprocess")
+        .arg("--exact")
+        .arg("--ignored")
+        .arg("--nocapture")
+        .env("PAPERCLIP_ROUTED_CODEX_TEST_DIR", &directory)
+        .env("HOME", &home)
+        .env("CODEX_HOME", &home)
+        .env(
+            "PAPERCLIP_CONFIGURED_ENV_KEYS",
+            r#"["PAPERCLIP_AI_PROVIDER_URL"]"#,
+        )
+        .env(
+            "PAPERCLIP_AI_PROVIDER_URL",
+            "https://stack.example.test/api/mcp/foundry-inference/run-1/openai/v1",
+        )
+        .env_remove("PAPERCLIP_AI_PROVIDER_KEY")
+        .status()
+        .expect("run routed codex subprocess assertion");
+    assert!(status.success());
+
+    let generated_config =
+        fs::read_to_string(home.join("config.toml")).expect("config.toml should be materialized");
+    assert!(generated_config.contains("model_provider = \"paperclip\""));
+    assert!(generated_config.contains(
+        "base_url = \"https://stack.example.test/api/mcp/foundry-inference/run-1/openai/v1\""
+    ));
+    assert!(generated_config.contains("env_key = \"PAPERCLIP_AI_PROVIDER_KEY\""));
+    assert_eq!(
+        fs::read_to_string(&observed_key_path).expect("read observed provider key"),
+        "pcfoundry_v1.synthetic-routed-token"
+    );
+    assert_eq!(
+        fs::read_to_string(&observed_url_path).expect("read observed provider url"),
+        "https://stack.example.test/api/mcp/foundry-inference/run-1/openai/v1"
+    );
+    fs::remove_dir_all(directory).expect("remove routed Codex integration-test directory");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper for provider_materializes_routed_codex_config_and_hydrates_provider_key_from_auth_file"]
+fn provider_materializes_routed_codex_config_subprocess() {
+    let Some(directory) = std::env::var_os("PAPERCLIP_ROUTED_CODEX_TEST_DIR").map(PathBuf::from)
+    else {
+        return;
+    };
+    let workspace = directory.join("workspace");
+    let mut config = provider_config(&workspace, &["--require-codex-home-auth"]);
+    config.command = directory.join("codex-wrapper.sh");
+    let mut provider = CodexProvider::start(&config, None).expect(
+        "Codex provider should materialize config.toml and hydrate PAPERCLIP_AI_PROVIDER_KEY",
+    );
+    provider.shutdown().expect("stop fake Codex provider");
+}
+
 fn task_context_tool() -> AuthorizedTool {
     AuthorizedTool {
         operation_id: "get_task_context".to_owned(),

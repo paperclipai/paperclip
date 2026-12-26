@@ -1,6 +1,7 @@
 import {
   createCoordinatedTasksSchema,
   createRoutineTemplateOfferSchema,
+  createRoutineTemplateSchema,
   decideRecordReviewSchema,
   inspectWorkFrontierQuerySchema,
   ISSUE_PRIORITIES,
@@ -44,6 +45,7 @@ export const ROUTINE_TEMPLATE_TOOL_NAMES = [
   "search_routine_templates",
   "get_routine_template",
   "recommend_routine_template",
+  "create_routine_template",
 ] as const;
 export type RoutineTemplateToolName = (typeof ROUTINE_TEMPLATE_TOOL_NAMES)[number];
 
@@ -433,6 +435,33 @@ async function recommendRoutineTemplate(
   };
 }
 
+async function createRoutineTemplate(
+  call: ApiCall,
+  companyId: string,
+  args: unknown,
+  prefix: string | null | undefined,
+) {
+  const input = createRoutineTemplateSchema.parse(args ?? {});
+  const created = await call(
+    "POST",
+    `/companies/${encodeURIComponent(companyId)}/routine-templates`,
+    input,
+  ) as RoutineTemplateDetail;
+  return {
+    key: created.key,
+    slug: created.slug,
+    name: created.name,
+    tagline: created.tagline,
+    category: created.category,
+    icon: created.icon,
+    tags: created.tags,
+    defaultSchedule: created.defaultSchedule,
+    defaultCadenceLabel: created.defaultCadenceLabel,
+    creator: created.creator ?? null,
+    href: pageHref(prefix, `/routines/directory?template=${encodeURIComponent(created.slug)}`),
+  };
+}
+
 /** All transports use the normal authenticated API, including its validation and audit path. */
 export async function callRoutineTool(input: {
   name: RoutineToolName;
@@ -454,6 +483,7 @@ export async function callRoutineTool(input: {
     case "search_routine_templates": return searchRoutineTemplates(call, input.companyId, input.arguments, input.companyPrefix);
     case "get_routine_template": return getRoutineTemplate(call, input.companyId, input.arguments, input.companyPrefix);
     case "recommend_routine_template": return recommendRoutineTemplate(call, input.issueId, input.arguments);
+    case "create_routine_template": return createRoutineTemplate(call, input.companyId, input.arguments, input.companyPrefix);
   }
 }
 
