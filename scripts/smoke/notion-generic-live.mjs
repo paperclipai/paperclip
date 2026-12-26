@@ -4,43 +4,30 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   assertAutomaticRegistrationSource,
+  assertGenericProvenance,
   assertSanitizedEvidence,
+  completeNotionAuthorization,
   connectionRemovalFacts,
   extractNotionIdentity,
-  extractNotionVerificationCode,
+  failNotionSmoke as fail,
   fetchNotionTestCredentials,
   inspectAuthorizationUrl,
-  isFreshNotionVerificationMessage,
+  NOTION_RESOURCE,
   NotionGenericLivePreflightError,
-  notionVerificationAuthenticationPassed,
+  NotionSmokeFailure as SmokeFailure,
+  oauthEndpointProof,
+  parseNotionGenericLiveArguments,
   parseRuntimeAbsenceProof,
   parseSanitizedAgentProof,
   persistedOAuthStartResult,
   preflightFailureMessage,
   prepareNotionGenericLiveSmoke,
-  safeEndpointSummary,
+  safeScreenshot,
 } from "./notion-generic-live-lib.mjs";
 
-const TARGET_COMPANY_PREFIX = "PAP";
-const TARGET_AGENT_NAME = "CodexCoderPro";
-const NOTION_RESOURCE = "https://mcp.notion.com/mcp";
 const NOTION_GET_SELF = "notion-get-self";
 const NOTION_CREATE_PAGES = "notion-create-pages";
 const DEFAULT_AGENT_TIMEOUT_MS = 15 * 60_000;
-const DEFAULT_VERIFICATION_TIMEOUT_MS = 2 * 60_000;
-
-class SmokeFailure extends Error {
-  constructor(checkpoint, code) {
-    super(`${checkpoint}:${code}`);
-    this.name = "SmokeFailure";
-    this.checkpoint = checkpoint;
-    this.code = code;
-  }
-}
-
-function fail(checkpoint, code) {
-  throw new SmokeFailure(checkpoint, code);
-}
 
 function asArray(value, key) {
   if (Array.isArray(value)) return value;
@@ -186,226 +173,6 @@ async function loginPaperclipBoard(page, context, config) {
     if (attempt < 2) await page.waitForTimeout(500);
   }
   fail("A.paperclip-login", "session_cookie_missing");
-}
-
-async function clickVisibleButton(page, names) {
-  for (const name of names) {
-    const button = page.getByRole("button", { name, exact: false }).filter({ visible: true }).first();
-    if (!await button.count()) continue;
-    try {
-      await button.click({ timeout: 2_000 });
-      return true;
-    } catch {
-      // Provider pages replace controls while advancing between login steps.
-    }
-  }
-  return false;
-}
-
-function verificationTimeoutMs() {
-  const configured = Number(process.env.NOTION_VERIFICATION_TIMEOUT_MS || DEFAULT_VERIFICATION_TIMEOUT_MS);
-  return Number.isFinite(configured)
-    ? Math.min(Math.max(configured, 30_000), 5 * 60_000)
-    : DEFAULT_VERIFICATION_TIMEOUT_MS;
-}
-
-async function fetchNotionVerificationCodeFromAgentMail({ notBefore }) {
-  const apiKey = process.env.AGENTMAIL_API_KEY?.trim();
-  const inboxId = process.env.NOTION_AGENTMAIL_INBOX_ID?.trim();
-  if (!apiKey || !inboxId) fail("C.notion-login", "verification_inbox_unavailable");
-
-  let AgentMailClient;
-  try {
-    ({ AgentMailClient } = await import("agentmail"));
-  } catch {
-    fail("C.notion-login", "agentmail_sdk_unavailable");
-  }
-  const client = new AgentMailClient({ apiKey });
-  try {
-    const inbox = await client.inboxes.get(inboxId);
-    if (inbox.inboxId !== inboxId && inbox.email !== inboxId) {
-      fail("C.notion-login", "verification_inbox_mismatch");
-    }
-  } catch (error) {
-    if (error instanceof SmokeFailure) throw error;
-    fail("C.notion-login", "verification_inbox_request_failed");
-  }
-
-  const deadline = Date.now() + verificationTimeoutMs();
-  const after = new Date(new Date(notBefore).getTime() - 5_000);
-  while (Date.now() < deadline) {
-    try {
-      let pageToken;
-      let inspected = 0;
-      do {
-        const response = await client.inboxes.messages.list(inboxId, {
-          limit: 50,
-          after,
-          ...(pageToken ? { pageToken } : {}),
-        });
-        for (const item of response.messages) {
-          inspected += 1;
-          if (!isFreshNotionVerificationMessage(item, { notBefore: after })) continue;
-          const message = await client.inboxes.messages.get(inboxId, item.messageId);
-          if (!notionVerificationAuthenticationPassed(message)) continue;
-          const code = extractNotionVerificationCode(message);
-          if (code) return code;
-        }
-        pageToken = response.nextPageToken;
-      } while (pageToken && inspected < 100);
-    } catch (error) {
-      if (error instanceof SmokeFailure) throw error;
-      fail("C.notion-login", "verification_inbox_request_failed");
-    }
-    await new Promise((resolve) => setTimeout(resolve, 2_000));
-  }
-  fail("C.notion-login", "verification_code_timed_out");
-}
-
-async function completeNotionAuthorization(page, config, credential, connectionId) {
-  const paperclipOrigin = new URL(config.baseUrl).origin;
-  const permissionsPath = `/${TARGET_COMPANY_PREFIX}/apps/${connectionId}/permissions`;
-  const deadline = Date.now() + 6 * 60_000;
-  const verificationNotBefore = new Date();
-  let providerSeen = false;
-  let verificationCodeSubmitted = false;
-  while (Date.now() < deadline) {
-    let current;
-    try {
-      current = new URL(page.url());
-    } catch {
-      fail("C.oauth-callback", "invalid_navigation_url");
-    }
-    if (current.origin === paperclipOrigin) {
-      if (providerSeen && current.pathname === permissionsPath) return;
-      await page.waitForTimeout(300);
-      continue;
-    }
-    providerSeen = true;
-
-    const bodyText = await page.locator("body").innerText().catch(() => "");
-    if (/check your (?:email|inbox)|verification code|one-time code/i.test(bodyText)) {
-      if (verificationCodeSubmitted) fail("C.notion-login", "verification_code_rejected");
-      const codeInput = page.locator([
-        'input[autocomplete="one-time-code"]',
-        'input[name*="code" i]',
-        'input[inputmode="numeric"]',
-      ].join(",")).filter({ visible: true }).first();
-      if (!await codeInput.count()) {
-        await page.waitForTimeout(300);
-        continue;
-      }
-      let code = await fetchNotionVerificationCodeFromAgentMail({ notBefore: verificationNotBefore });
-      await codeInput.fill(code);
-      code = "";
-      if (!await clickVisibleButton(page, [/^verify$/i, /^continue$/i, /^submit$/i, /^sign in$/i])) {
-        await codeInput.press("Enter");
-      }
-      verificationCodeSubmitted = true;
-      await page.waitForTimeout(600);
-      continue;
-    }
-
-    const usernameInput = page.locator([
-      'input[type="email"]',
-      'input[name="email"]',
-      'input[name="username"]',
-      'input[autocomplete="username"]',
-    ].join(",")).filter({ visible: true }).first();
-    if (await usernameInput.count()) {
-      const currentValue = await usernameInput.inputValue().catch(() => "");
-      if (!currentValue) await usernameInput.fill(credential.username);
-    }
-
-    const passwordInput = page.locator([
-      'input[type="password"]',
-      'input[name="password"]',
-      'input[autocomplete="current-password"]',
-    ].join(",")).filter({ visible: true }).first();
-    if (await passwordInput.count()) {
-      const currentValue = await passwordInput.inputValue().catch(() => "");
-      if (!currentValue) await passwordInput.fill(credential.password);
-      await clickVisibleButton(page, [/^sign in$/i, /^log in$/i, /^continue$/i]);
-    } else if (await usernameInput.count()) {
-      await clickVisibleButton(page, [/continue with email/i, /^continue$/i, /^next$/i, /^sign in$/i]);
-    } else {
-      await clickVisibleButton(page, [
-        /^authorize$/i,
-        /^allow$/i,
-        /allow access/i,
-        /^approve$/i,
-        /^grant access$/i,
-        /^accept$/i,
-        /^continue$/i,
-        /^select$/i,
-      ]);
-    }
-    await page.waitForTimeout(600);
-  }
-  fail("C.oauth-callback", "provider_authorization_timed_out");
-}
-
-async function safeScreenshot(page, outputPath, config, credential, checkpoint) {
-  const current = new URL(page.url());
-  if (current.origin !== new URL(config.baseUrl).origin) fail(checkpoint, "screenshot_not_on_paperclip");
-  for (const queryKey of ["code", "state", "token", "access_token", "refresh_token"]) {
-    if (current.searchParams.has(queryKey)) fail(checkpoint, "credential_query_in_screenshot_url");
-  }
-  const bodyText = await page.locator("body").innerText();
-  if (bodyText.includes(config.paperclipPassword)
-    || bodyText.includes(credential.password)
-    || /[?&](?:code|state|access_token|refresh_token)=/i.test(bodyText)) {
-    fail(checkpoint, "credential_material_in_screenshot");
-  }
-  await page.screenshot({
-    path: outputPath,
-    fullPage: true,
-    animations: "disabled",
-    mask: [
-      page.getByText(config.paperclipEmail, { exact: false }),
-      page.getByText(credential.username, { exact: false }),
-    ],
-  });
-}
-
-function assertGenericProvenance(connectResult, connectionName) {
-  if (connectResult?.application?.name !== connectionName) fail("B.generic-provenance", "application_name_mismatch");
-  if (!String(connectResult?.application?.applicationKey ?? "").startsWith("app-gallery:link:")) {
-    fail("B.generic-provenance", "application_key_not_generic");
-  }
-  if (connectResult?.application?.metadata?.source !== "link") fail("B.generic-provenance", "metadata_source_not_link");
-  const config = connectResult?.connection?.config;
-  if (connectResult?.connection?.transport !== "mcp_remote"
-    || config?.url !== NOTION_RESOURCE
-    || config?.unverifiedServer !== true
-    || config?.galleryKey === "notion"
-    || config?.sourceTemplateKey === "notion") {
-    fail("B.generic-provenance", "connection_not_unverified_generic");
-  }
-}
-
-function oauthEndpointProof(connection, startResult, config) {
-  const source = assertAutomaticRegistrationSource(startResult.registrationSource);
-  const oauth = connection?.config?.oauth;
-  if (!oauth || typeof oauth !== "object" || Array.isArray(oauth)) fail("C.oauth-proof", "oauth_config_missing");
-  if (connection.authKind !== "oauth" || oauth.clientRegistrationSource !== source) {
-    fail("C.oauth-proof", "registration_source_not_persisted");
-  }
-  if (oauth.resource !== NOTION_RESOURCE || startResult.resource !== NOTION_RESOURCE) {
-    fail("C.oauth-proof", "resource_mismatch");
-  }
-  if (oauth.clientRedirectUri !== config.callbackUrl) fail("C.oauth-proof", "client_callback_mismatch");
-  if (source === "cimd" && oauth.clientIdMetadataDocumentSupported !== true) {
-    fail("C.oauth-proof", "cimd_support_not_persisted");
-  }
-  const endpoints = {
-    issuer: safeEndpointSummary(oauth.issuer, "issuer"),
-    metadata: safeEndpointSummary(oauth.metadataUrl, "metadata"),
-    authorize: safeEndpointSummary(oauth.authorizationUrl, "authorize"),
-    exchange: safeEndpointSummary(oauth.tokenUrl, "exchange"),
-    ...(oauth.registrationUrl ? { registration: safeEndpointSummary(oauth.registrationUrl, "registration") } : {}),
-  };
-  return { source, endpoints };
 }
 
 function catalogFacts(catalog, checkpoint) {
@@ -557,7 +324,7 @@ async function runSmoke({ config, chromium }) {
     passed: false,
     startedAt: startedAt.toISOString(),
     completedAt: null,
-    target: { companyPrefix: TARGET_COMPANY_PREFIX, resource: NOTION_RESOURCE },
+    target: { companyPrefix: config.companyPrefix, resource: NOTION_RESOURCE },
     importPreview: null,
     connection: null,
     oauthProof: null,
@@ -592,8 +359,8 @@ async function runSmoke({ config, chromium }) {
 
     activeCheckpoint = "A.company-selection";
     const companies = await apiJson(context.request, config, "GET", "/api/companies", undefined, "A.company-selection");
-    const company = asArray(companies, "companies").find((candidate) => candidate.issuePrefix === TARGET_COMPANY_PREFIX);
-    if (!company) fail("A.company-selection", "pap_company_missing");
+    const company = asArray(companies, "companies").find((candidate) => candidate.issuePrefix === config.companyPrefix);
+    if (!company) fail("A.company-selection", "target_company_missing");
     companyId = company.id;
     activeCheckpoint = "A.agent-selection";
     const agents = await apiJson(
@@ -604,8 +371,8 @@ async function runSmoke({ config, chromium }) {
       undefined,
       "A.agent-selection",
     );
-    const agent = asArray(agents, "agents").find((candidate) => candidate.name === TARGET_AGENT_NAME);
-    if (!agent) fail("A.agent-selection", "codex_coder_pro_missing");
+    const agent = asArray(agents, "agents").find((candidate) => candidate.name === config.agentName);
+    if (!agent) fail("A.agent-selection", "target_agent_missing");
 
     activeCheckpoint = "A.connection-isolation";
     const existingConnections = await apiJson(
@@ -630,7 +397,7 @@ async function runSmoke({ config, chromium }) {
     activeCheckpoint = "B.paste-config";
     await gotoWithVisibleMarker(
       page,
-      new URL(`/${TARGET_COMPANY_PREFIX}/apps/advanced/paste-config`, config.baseUrl).toString(),
+      new URL(`/${config.companyPrefix}/apps/advanced/paste-config`, config.baseUrl).toString(),
       () => page.getByRole("heading", { name: "Advanced setup", exact: true }),
       "B.paste-config",
       "advanced_setup_missing",
@@ -778,7 +545,7 @@ async function runSmoke({ config, chromium }) {
     activeCheckpoint = "C.notion-login";
     await completeNotionAuthorization(page, config, credential, connectionId);
     activeCheckpoint = "C.oauth-callback";
-    const permissionsPath = `/${TARGET_COMPANY_PREFIX}/apps/${connectionId}/permissions`;
+    const permissionsPath = `/${config.companyPrefix}/apps/${connectionId}/permissions`;
     await page.goto(new URL(permissionsPath, config.baseUrl).toString(), { waitUntil: "domcontentloaded" });
     await expectVisible(page.getByText("OAuth connected", { exact: true }), "C.oauth-callback", "connected_state_missing", 45_000);
     await expectVisible(page.getByText("Unverified server", { exact: true }), "C.oauth-callback", "unverified_badge_missing");
@@ -917,7 +684,7 @@ async function runSmoke({ config, chromium }) {
       catalogRefresh: "succeeded",
     };
 
-    await page.goto(new URL(`/${TARGET_COMPANY_PREFIX}/apps/${connectionId}/permissions`, config.baseUrl).toString(), { waitUntil: "domcontentloaded" });
+    await page.goto(new URL(`/${config.companyPrefix}/apps/${connectionId}/permissions`, config.baseUrl).toString(), { waitUntil: "domcontentloaded" });
     await expectVisible(page.getByText("Who can use it", { exact: true }), "D.permissions-ui", "permissions_panel_missing");
     const getSelfPermission = page.locator(`[data-action-id="${facts.getSelf.id}"] select`);
     const createPagesPermission = page.locator(`[data-action-id="${facts.createPages.id}"] select`);
@@ -931,11 +698,11 @@ async function runSmoke({ config, chromium }) {
     summary.screenshots.push(permissionsShot);
 
     activeCheckpoint = "D.test-panel";
-    await page.goto(new URL(`/${TARGET_COMPANY_PREFIX}/apps/${connectionId}/test`, config.baseUrl).toString(), { waitUntil: "domcontentloaded" });
+    await page.goto(new URL(`/${config.companyPrefix}/apps/${connectionId}/test`, config.baseUrl).toString(), { waitUntil: "domcontentloaded" });
     await expectVisible(page.getByLabel("Choose which agent to test as"), "D.test-panel", "agent_picker_missing");
     await page.getByLabel("Choose which agent to test as").click();
-    await page.getByLabel("Search agents").fill(TARGET_AGENT_NAME);
-    await page.getByRole("button", { name: new RegExp(`^${escapeRegex(TARGET_AGENT_NAME)}`) }).click();
+    await page.getByLabel("Search agents").fill(config.agentName);
+    await page.getByRole("button", { name: new RegExp(`^${escapeRegex(config.agentName)}`) }).click();
     await page.getByLabel("Find an action").fill(NOTION_GET_SELF);
     const getSelfTitle = facts.getSelf.title ?? facts.getSelf.toolName;
     const actionRow = page.locator("button").filter({ hasText: getSelfTitle }).filter({ hasText: "Allowed" }).first();
@@ -1055,13 +822,13 @@ async function runSmoke({ config, chromium }) {
       durationMs: agentEvent.latencyMs,
     };
 
-    await page.goto(new URL(`/${TARGET_COMPANY_PREFIX}/issues/${proofIssue.child.identifier}`, config.baseUrl).toString(), { waitUntil: "domcontentloaded" });
+    await page.goto(new URL(`/${config.companyPrefix}/issues/${proofIssue.child.identifier}`, config.baseUrl).toString(), { waitUntil: "domcontentloaded" });
     await expectVisible(page.getByText(proofIssue.child.title, { exact: true }).first(), "F.child-screenshot", "child_issue_missing");
     const childShot = "04-fresh-agent-proof.png";
     await safeScreenshot(page, screenshotFile(outputDirectory, childShot), config, credential, "F.child-screenshot");
     summary.screenshots.push(childShot);
 
-    await page.goto(new URL(`/${TARGET_COMPANY_PREFIX}/apps/${connectionId}/activity`, config.baseUrl).toString(), { waitUntil: "domcontentloaded" });
+    await page.goto(new URL(`/${config.companyPrefix}/apps/${connectionId}/activity`, config.baseUrl).toString(), { waitUntil: "domcontentloaded" });
     await expectVisible(page.getByText(NOTION_GET_SELF, { exact: false }).first(), "F.activity-screenshot", "get_self_activity_missing");
     const activityShot = "05-redacted-audit.png";
     await safeScreenshot(page, screenshotFile(outputDirectory, activityShot), config, credential, "F.activity-screenshot");
@@ -1151,18 +918,21 @@ async function runSmoke({ config, chromium }) {
 }
 
 async function main() {
-  const dryRun = process.argv.includes("--dry-run");
+  let options;
   let prepared;
   try {
+    options = parseNotionGenericLiveArguments(process.argv.slice(2));
     prepared = await prepareNotionGenericLiveSmoke({
-      loadBrowser: dryRun ? async () => null : () => import("@playwright/test"),
+      companyPrefix: options.companyPrefix,
+      agentName: options.agentName,
+      loadBrowser: options.dryRun ? async () => null : () => import("@playwright/test"),
     });
   } catch (error) {
     process.stderr.write(`${preflightFailureMessage(error)}\n`);
     process.exitCode = error instanceof NotionGenericLivePreflightError ? 2 : 1;
     return;
   }
-  if (dryRun) {
+  if (options.dryRun) {
     process.stdout.write("Notion generic live smoke dry-run passed; no credential value was fetched.\n");
     return;
   }
