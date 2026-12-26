@@ -83,6 +83,13 @@ const store: ScopedStore<Db> = {
     return row?.released === true;
   },
   async hold(tx, scope, deadline) {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${scope.companyId}, 4908))`);
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${scope.companyId + ":" + scope.agentId}, 4909))`);
+    const [pending] = [...await tx.execute(sql`select company_id from scoped_outage_brakes
+      where company_id=${scope.companyId} and agent_id=${scope.agentId}
+        and wake_at > clock_timestamp() and wake_at <= ${new Date(deadline).toISOString()}::timestamptz
+      for update`)];
+    if (pending) return;
     await notifyQueuedRunDispatch(tx, scope);
     await tx.execute(sql`select hold_scoped_work(${scope.companyId}, ${scope.agentId}, ${new Date(deadline).toISOString()}::timestamptz)`);
   },

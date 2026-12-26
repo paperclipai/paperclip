@@ -743,12 +743,21 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
     const stop = subscribeDeliveryWork(db, DELIVERY_QUEUES.queuedRunDispatch, wake);
     const person = vi.spyOn(automaticRunBrake, "isPersonWork").mockResolvedValue(false);
     const reserve = vi.spyOn(automaticRunBrake, "reserveCreation")
-      .mockResolvedValue({ heldUntil: new Date(Date.now() + 60_000), release: null });
+      .mockResolvedValue({ heldUntil: new Date(Date.now() + 60_000) });
     try {
       expect((await reserveAutomaticRunCreation(db, companyId, { issueId: randomUUID(), sourceRunId: null }, agentId, randomUUID())).heldUntil).not.toBeNull();
       expect(wake).toHaveBeenCalled();
       expect((await db.execute(sql`select wake_at from scoped_outage_brakes where company_id=${companyId}`))).toHaveLength(1);
+      const [first] = [...await db.execute<{ wake_at: Date }>(sql`select wake_at from scoped_outage_brakes
+        where company_id=${companyId} and agent_id=${agentId}`)];
       wake.mockClear();
+      reserve.mockResolvedValue({ heldUntil: new Date(Date.now() + 120_000) });
+      await reserveAutomaticRunCreation(db, companyId, { issueId: randomUUID(), sourceRunId: null }, agentId, randomUUID());
+      expect(wake).not.toHaveBeenCalled();
+      const [unchanged] = [...await db.execute<{ wake_at: Date }>(sql`select wake_at from scoped_outage_brakes
+        where company_id=${companyId} and agent_id=${agentId}`)];
+      expect(unchanged!.wake_at).toEqual(first!.wake_at);
+      reserve.mockResolvedValue({ heldUntil: new Date(Date.now() + 30_000) });
       await expect(db.transaction(async tx => {
         await reserveAutomaticRunCreation(tx as unknown as typeof db, companyId,
           { issueId: randomUUID(), sourceRunId: null }, agentId, randomUUID());
@@ -756,6 +765,15 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
         throw new Error("rollback hold");
       })).rejects.toThrow("rollback hold");
       expect(wake).toHaveBeenCalled();
+      const [rolledBack] = [...await db.execute<{ wake_at: Date }>(sql`select wake_at from scoped_outage_brakes
+        where company_id=${companyId} and agent_id=${agentId}`)];
+      expect(rolledBack!.wake_at).toEqual(first!.wake_at);
+      wake.mockClear();
+      await reserveAutomaticRunCreation(db, companyId, { issueId: randomUUID(), sourceRunId: null }, agentId, randomUUID());
+      expect(wake).toHaveBeenCalled();
+      const [earlier] = [...await db.execute<{ wake_at: Date }>(sql`select wake_at from scoped_outage_brakes
+        where company_id=${companyId} and agent_id=${agentId}`)];
+      expect(new Date(earlier!.wake_at).getTime()).toBeLessThan(new Date(first!.wake_at).getTime());
     } finally {
       stop(); person.mockRestore(); reserve.mockRestore();
       await db.execute(sql`delete from scoped_outage_brakes where company_id=${companyId}`);
