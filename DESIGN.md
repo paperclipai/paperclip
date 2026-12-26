@@ -199,10 +199,12 @@ failed request. A background receipt must not clear or close a later draft.
 The mobile bottom navigation is a floating, pill-shaped Liquid Glass capsule
 suspended above the bottom safe area (`--mobile-nav-pill-height` +
 `--mobile-nav-float-offset` = `--mobile-nav-height`, preserving all overlay and
-composer offsets). It uses translucent backdrop refraction, specular rim
-lighting, and a subtle inner glass lens for the active destination, falling
-back to an opaque surface when `prefers-reduced-transparency: reduce` is set
-or `backdrop-filter` is unavailable. On touch devices, editable controls use at
+composer offsets). It uses clean translucent backdrop refraction, a diagonal
+1px specular optical rim, and a spring-animated sliding glass lens for the
+active destination, falling back to an opaque surface when
+`prefers-reduced-transparency: reduce` is set or `backdrop-filter` is
+unavailable (and disabling the slide/morph animation under
+`prefers-reduced-motion: reduce`). On touch devices, editable controls use at
 least the 16px base typography token to prevent Safari's automatic focus zoom.
 Larger title sizes remain larger.
 
