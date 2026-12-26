@@ -155,6 +155,19 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await agentExecutionStopBlocker(db, [agent.id])).toBeNull();
   });
 
+  it("rejects only the runs with contradictory evidence", async () => {
+    const { agent, run } = await fixture();
+    const { id: _id, ...copy } = run;
+    const [executed, leased, finalized] = await db.insert(heartbeatRuns).values([copy, copy, copy]).returning();
+    await db.insert(heartbeatRunEvents).values({ companyId: run.companyId, agentId: agent.id, runId: executed!.id,
+      seq: 1, eventType: "adapter.invoke" });
+    const leases = await db.insert(environmentLeases).values({ companyId: run.companyId, heartbeatRunId: leased!.id,
+      provider: "local", status: "active" }).returning();
+    const result = await settledCancelledLegacyPreparationRunIds(
+      db, [run, executed!, leased!, finalized!], [{ runId: finalized!.id }], leases);
+    expect([...result]).toEqual([run.id]);
+  });
+
   it("checks many settled preparations with one constant set of statements", async () => {
     const { agent, run } = await fixture();
     const url = external ?? database!.connectionString;
@@ -165,6 +178,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       const before = meter.read();
       expect(await agentExecutionStopBlocker(metered, [agent.id])).toBeNull();
       const single = meter.read().statements - before.statements;
+      expect(single).toBeGreaterThan(0);
       const { id: _id, ...copy } = run;
       const copies = await db.insert(heartbeatRuns).values(Array.from({ length: 5 }, () => copy)).returning();
       const beforeMany = meter.read();
