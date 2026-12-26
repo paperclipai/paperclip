@@ -23,7 +23,7 @@ The plugin does two things:
 | `dependsOn` | Blocked-by relations between the child tasks. |
 | Agent step (`agent`, `task`) | Task assigned to the Paperclip agent whose name or URL key matches the AWP agent id. The task is the task description. |
 | `approval` and `input` step | Task assigned to the user who runs the import. |
-| `tool`, `command` and `workflow` step | Task without assignee. See "Limits". |
+| `tool`, `command` and `workflow` step | Task without assignee. See "Limits". For a tool step on an HTTP API (`spec.httpApis`), the task names the method and the URL of the request. |
 | `outputs` (with optional `schema`) | The task description tells the agent to write each output as the task document `awp-output-<name>`. A schema is shown as JSON. |
 | `when`, `forEach` | Text in the task description. |
 | Workflow name and version | Billing code `awp:<name>@<version>`. |

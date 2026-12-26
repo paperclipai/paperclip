@@ -39,6 +39,36 @@ describe("planWorkflow", () => {
     expect(result.diagnostics.some((entry) => entry.severity === "error" && entry.path === "/spec/workflow/1/agent")).toBe(true);
   });
 
+  it("describes the request of a tool step on an HTTP API", () => {
+    const source = TICKET_OPTIMIZER
+      .replace(/  mcpServers:\n(      .*\n|    - .*\n)+/, `  secrets:
+    - name: JIRA_TOKEN
+      source: env
+      scope:
+        - jira
+  httpApis:
+    - name: jira
+      baseUrl: https://tickets.example.com/rest/api/3
+      auth:
+        secretRef: JIRA_TOKEN
+      operations:
+        - name: getTicket
+          method: GET
+          path: /issue/{id}
+        - name: writeTicket
+          method: PUT
+          path: /issue/{id}
+          body: fields
+`);
+    const result = planWorkflow(source, { agents: [] });
+    expect(result.diagnostics.filter((entry) => entry.severity === "error")).toEqual([]);
+    const read = result.plan?.steps.find((step) => step.id === "read");
+    expect(read?.executor).toBe("operator");
+    expect(read?.description).toContain("The request is `GET https://tickets.example.com/rest/api/3/issue/{id}`.");
+    expect(read?.description).toContain("The credential is the secret `JIRA_TOKEN`. It is not in the manifest.");
+    expect(result.plan?.steps.find((step) => step.id === "write")?.description).toContain("The argument `fields` is the JSON request body.");
+  });
+
   it("rejects a manifest that is not a workflow", () => {
     const policy = "apiVersion: awp.agenticworkflowprotocol.org/v1\nkind: Policy\nmetadata:\n  name: p\nspec:\n  version: 1.0.0\n  owner:\n    team: t\n  rules:\n    - id: r\n      when:\n        - key: action\n          operator: in\n          values: [git.push]\n      effect: deny\n";
     const result = planWorkflow(policy);

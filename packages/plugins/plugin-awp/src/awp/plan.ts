@@ -162,7 +162,24 @@ function conditionLines(step: Json): string[] {
   return lines;
 }
 
-function stepBody(step: Json, type: string): { summary: string; body: string[] } {
+function httpRequestLines(tool: Json, httpApis: Json[]): string[] | null {
+  const api = httpApis.find((entry) => text(entry.name) !== null && text(entry.name) === text(tool.server));
+  if (!api) return null;
+  const operation = records(api.operations).find((entry) => text(entry.name) === text(tool.name));
+  if (!operation) return null;
+  const url = `${(text(api.baseUrl) ?? "").replace(/\/$/, "")}${text(operation.path) ?? ""}`;
+  const query = strings(operation.query);
+  const secret = isRecord(api.auth) ? text(api.auth.secretRef) : null;
+  return [
+    "",
+    `The tool is an operation of the HTTP API \`${text(api.name)}\` that the manifest declares. The request is \`${text(operation.method) ?? "?"} ${url}\`.`,
+    ...(query.length > 0 ? [`Query parameters from the arguments: ${query.map((name) => `\`${name}\``).join(", ")}.`] : []),
+    ...(text(operation.body) ? [`The argument \`${text(operation.body)}\` is the JSON request body.`] : []),
+    ...(secret ? [`The credential is the secret \`${secret}\`. It is not in the manifest.`] : []),
+  ];
+}
+
+function stepBody(step: Json, type: string, httpApis: Json[]): { summary: string; body: string[] } {
   if (type === "tool" && isRecord(step.tool)) {
     const action = [text(step.tool.server), text(step.tool.name) ?? "?"].filter(Boolean).join(".");
     return {
@@ -171,6 +188,7 @@ function stepBody(step: Json, type: string): { summary: string; body: string[] }
         `Call the tool \`${action}\` one time with these arguments. AWP requires that no model takes part in this call.`,
         "",
         fence("json", JSON.stringify(isRecord(step.args) ? step.args : {}, null, 2)),
+        ...(httpRequestLines(step.tool, httpApis) ?? []),
         ...(isRecord(step.argsSchema) ? ["", "The arguments must satisfy this schema before the call:", "", fence("json", JSON.stringify(step.argsSchema, null, 2))] : []),
       ],
     };
@@ -201,13 +219,13 @@ function stepBody(step: Json, type: string): { summary: string; body: string[] }
   return { summary: `agent ${text(step.agent) ?? "?"}`, body: [text(step.task) ?? "No task text."] };
 }
 
-function planStep(step: Json, index: number, name: string, options: AwpPlanOptions): AwpPlannedStep {
+function planStep(step: Json, index: number, name: string, options: AwpPlanOptions, httpApis: Json[]): AwpPlannedStep {
   const id = text(step.id) ?? `step-${index + 1}`;
   const type = text(step.type) ?? "agent";
   const executor: AwpExecutor = HUMAN_STEP_TYPES.has(type) ? "human" : OPERATOR_STEP_TYPES.has(type) ? "operator" : "agent";
   const awpAgentId = executor === "agent" ? text(step.agent) : null;
   const agent = awpAgentId ? resolveAgent(awpAgentId, options) : null;
-  const { summary, body } = stepBody(step, type);
+  const { summary, body } = stepBody(step, type, httpApis);
   const notes: string[] = [];
   if (executor === "agent" && !agent) notes.push(`No Paperclip agent matches the AWP agent "${awpAgentId ?? "?"}". The task has no assignee.`);
   if (executor === "operator") notes.push(`A ${type} step runs without a model. Paperclip has no executor for it. The task has no assignee.`);
@@ -280,7 +298,8 @@ export function planWorkflow(source: string, options: AwpPlanOptions = {}): AwpP
   const version = text(spec.version) ?? "0.0.0";
   const digest = manifestDigest(manifest);
   const notEnforced = GOVERNANCE_BLOCKS.filter(([key]) => spec[key] !== undefined).map(([, label]) => label);
-  const steps = records(spec.workflow).map((step, index) => planStep(step, index, name, options));
+  const httpApis = records(spec.httpApis);
+  const steps = records(spec.workflow).map((step, index) => planStep(step, index, name, options, httpApis));
   return {
     valid: true,
     diagnostics,

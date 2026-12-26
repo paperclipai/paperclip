@@ -28,7 +28,7 @@
   "author": "Agentic Workflow Protocol",
   "license": "MIT",
   "dependencies": {
-    "@agenticworkflowprotocol/validator": "1.0.0",
+    "@agenticworkflowprotocol/validator": "1.0.1",
     "@paperclipai/plugin-sdk": "workspace:*",
     "yaml": "^2.9.1"
   },
