@@ -103,6 +103,7 @@ export type PromoteDeferredWakeInput = {
   sessionBefore: string | null;
   /** Only a proven failed-chat retry may retain its original retry lineage. */
   authorizedFailedChatRetry?: boolean;
+  claimIssueLock?: boolean;
   now: Date;
 };
 
@@ -113,6 +114,18 @@ export type PromoteDeferredWakeInput = {
  */
 export interface WakeQueueTransaction {
   findInvokableAgent(input: { companyId: string; agentId: string }): Promise<InvokableAgentSnapshot | null>;
+  /**
+   * isErroredAgentRecoveryWakeup with a delivery-time connection-repair stamp
+   * re-derived against the agent's current failure, so a stale repair marker
+   * cannot lift an unrelated error entered after the acceptance.
+   */
+  erroredAgentRecoveryWakeupCurrent(input: {
+    companyId: string;
+    agentId: string;
+    requestedByActorType: string | null;
+    reason: string | null;
+    payload: Record<string, unknown> | null;
+  }): Promise<boolean>;
   findNextDeferredWake(input: { companyId: string; issueId: string; excludedWakeIds?: string[] }): Promise<DeferredWakeCandidate | null>;
   getQueuedCommentLiveness(input: {
     companyId: string;

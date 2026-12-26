@@ -34,6 +34,8 @@ import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-contex
 import { recoveryRunResultColumn } from "./run-result-read.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
+import { isErroredAgentRecoveryWakeup } from "../../lib/wake-reasons.js";
+import { FRESH_CONTINUATION_SCHEMA } from "../fresh-continuation-fallback.js";
 import { awaitingFirstUserInputSql } from "./onboarding-first-task-wait.js";
 import { isProviderAccessActionRequired } from "../ai-auth-failure.js";
 import {
@@ -382,8 +384,12 @@ const terminalRunSettlingUntilStatement = preparedStatement((db: Db) =>
     .prepare("recovery_terminal_run_settling_until"),
 );
 
-const hasActiveExecutionPathStatements = preparedStatements((db: Db, shape: "any" | "agent") => {
-  const withAgent = shape === "agent";
+type ActiveExecutionPathShape = `${"any" | "agent"}:${0 | 1}`;
+
+const hasActiveExecutionPathStatements = preparedStatements((db: Db, shape: ActiveExecutionPathShape) => {
+  const [agentShape, parkedFlag] = shape.split(":");
+  const withAgent = agentShape === "agent";
+  const countParkedRetry = parkedFlag === "1";
   const companyId = sql.placeholder("companyId");
   const issueId = sql.placeholder("issueId");
   const agentId = sql.placeholder("agentId");
@@ -425,13 +431,13 @@ const hasActiveExecutionPathStatements = preparedStatements((db: Db, shape: "any
             )
             and (
               f.recovery_state in ('awaiting_evidence', 'awaiting_runner_reattach', 'resuming_session', 'bootstrap_incomplete')
-              or f.phase = 'retryable_failure'
+              ${countParkedRetry ? sql`or f.phase = 'retryable_failure'` : sql``}
             )
         )
       )`,
     })
     .from(sql`(select 1) as _once`)
-    .prepare(`recovery_has_active_execution_path_${shape}`);
+    .prepare(`recovery_has_active_execution_path_${shape.replace(":", "_")}`);
 });
 
 type StaleLockCandidateShape = `${0 | 1}:${0 | 1}`;
@@ -1422,6 +1428,45 @@ export function recoveryService(
     return (await listExternalReviewWaits(db, issue.companyId, [issue.id])).length > 0;
   }
 
+  async function hasInFlightPersonRecoveryRun(companyId: string, issueId: string) {
+    const rows = await db
+      .select({
+        requestedByActorType: agentWakeupRequests.requestedByActorType,
+        reason: agentWakeupRequests.reason,
+        payload: agentWakeupRequests.payload,
+      })
+      .from(heartbeatRuns)
+      .innerJoin(
+        agentWakeupRequests,
+        eq(heartbeatRuns.wakeupRequestId, agentWakeupRequests.id),
+      )
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          notInArray(heartbeatRuns.status, [...TERMINAL_HEARTBEAT_RUN_STATUSES]),
+        ),
+      );
+    return rows.some((row) => isErroredAgentRecoveryWakeup(row));
+  }
+
+  async function hasPendingContinuationDelivery(companyId: string, issueId: string) {
+    const rows = await db
+      .select({ id: issueRecoveryActions.id })
+      .from(issueRecoveryActions)
+      .where(
+        and(
+          eq(issueRecoveryActions.companyId, companyId),
+          eq(issueRecoveryActions.sourceIssueId, issueId),
+          eq(issueRecoveryActions.status, "resolved"),
+          sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
+          sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`,
+        ),
+      )
+      .limit(1);
+    return rows.length > 0;
+  }
+
   async function getLatestIssueRun(
     companyId: string,
     issueId: string,
@@ -1594,9 +1639,14 @@ export function recoveryService(
     companyId: string,
     issueId: string,
     agentId?: string | null,
+    options?: { countParkedRetryableFinalization?: boolean },
   ) {
+    const countParkedRetry = options?.countParkedRetryableFinalization !== false;
     if (supportsPreparedStatements(db)) {
-      const [row] = await hasActiveExecutionPathStatements(db, agentId ? "agent" : "any").execute(
+      const [row] = await hasActiveExecutionPathStatements(
+        db,
+        `${agentId ? "agent" : "any"}:${countParkedRetry ? 1 : 0}`,
+      ).execute(
         agentId ? { companyId, issueId, agentId } : { companyId, issueId },
       );
       return Boolean(row?.active);
@@ -1662,7 +1712,9 @@ export function recoveryService(
                 "resuming_session",
                 "bootstrap_incomplete",
               ]),
-              eq(nativeRunFinalizations.phase, "retryable_failure"),
+              countParkedRetry
+                ? eq(nativeRunFinalizations.phase, "retryable_failure")
+                : undefined,
             ),
           ),
         )
@@ -5513,7 +5565,7 @@ export function recoveryService(
         continue;
       }
       if (
-        agent?.status === "paused" &&
+        (agent?.status === "paused" || agent?.status === "error") &&
         agent.companyId === issue.companyId &&
         (await hasCurrentNativePassiveWait(issue, latestRun))
       ) {
@@ -5544,6 +5596,27 @@ export function recoveryService(
         continue;
       }
       if (issue.status !== "in_review" && !agentInvokable) {
+        if (await hasInFlightPersonRecoveryRun(issue.companyId, issue.id)) {
+          result.skipped += 1;
+          continue;
+        }
+        if (agent?.status === "error" && agent.companyId === issue.companyId
+          && await hasPendingContinuationDelivery(issue.companyId, issue.id)) {
+          result.skipped += 1;
+          continue;
+        }
+        // A live execution path (in-flight run, deferred wake, or claimed
+        // native recovery) still owns the task's next action. Stranding the
+        // task releases the issue lock that owner can never re-acquire, so
+        // let the live path settle first. An unclaimed parked retryable
+        // failure is not live: it cannot dispatch while the agent is
+        // non-invokable, and parking it must not keep the task in_progress.
+        if (await hasActiveExecutionPath(issue.companyId, issue.id, null, {
+          countParkedRetryableFinalization: false,
+        })) {
+          result.skipped += 1;
+          continue;
+        }
         const classification = classifyContinuationFailure(latestRun);
         if (
           classification.kind === "deliberate_wait_without_target" ||

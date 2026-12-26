@@ -3077,6 +3077,12 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
 
       await finalizeAgentStatus(run.agentId, "failed", baseMessage, {
         wasFirstHeartbeat: timerClaimWasFirstHeartbeat(settledRun),
+        // A queued process-loss retry is the recovery for an infrastructural
+        // loss, not evidence the agent is unhealthy. Erroring the agent here
+        // parks that retry behind the errored-agent claim gate (which no
+        // longer waives retryOfRunId lineage), stranding it until a person
+        // intervenes. Match failRun's autoRetryScheduled convention.
+        keepIdleOnFailure: Boolean(retriedRun),
       });
       await startNextQueuedRunForAgent(run.agentId);
       runningProcesses.delete(run.id);

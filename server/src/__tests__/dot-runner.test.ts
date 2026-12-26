@@ -775,6 +775,7 @@ describe("durable Dot Runner integration", () => {
         responsibleUserId: f.userId,
         trustExplicitResponsibleUserId: true,
       });
+      await db.update(agents).set({ status: "active", errorReason: null }).where(eq(agents.id, f.agent.id));
       const invalidConfigWake = await hb.wakeup(f.agent.id, {
         source: "assignment",
         triggerDetail: "system",
@@ -818,6 +819,7 @@ describe("durable Dot Runner integration", () => {
           responsibleUserId: f.userId,
           trustExplicitResponsibleUserId: true,
         });
+        await db.update(agents).set({ status: "active", errorReason: null }).where(eq(agents.id, f.agent.id));
         const disabledWake = await hb.wakeup(f.agent.id, {
           source: "assignment",
           triggerDetail: "system",
@@ -865,6 +867,7 @@ describe("durable Dot Runner integration", () => {
         responsibleUserId: f.userId,
         trustExplicitResponsibleUserId: true,
       });
+      await db.update(agents).set({ status: "active", errorReason: null }).where(eq(agents.id, f.agent.id));
       const unpairedWake = await hb.wakeup(f.agent.id, {
         source: "assignment",
         triggerDetail: "system",

@@ -336,7 +336,14 @@ function waitingReason(facts: AssignedWorkFacts, now: Date): WaitingReason | nul
   if (facts.reviewPending) return "review";
   if (facts.budgetStop) return "budget";
   if (facts.companyPaused) return "company_paused";
-  if (facts.pauseHold || !facts.agent || !facts.agent.invokable) return "agent_paused";
+  if (facts.pauseHold || !facts.agent) return "agent_paused";
+  if (!facts.agent.invokable) {
+    const action = facts.activeRecoveryAction;
+    const personOwnedWait = facts.agent.status === "error" && action !== null
+      && (WAITING_RECOVERY_CAUSES[action.cause] !== undefined
+        || (PROVIDER_LIMIT_CAUSES.has(action.cause) && action.resumeAt !== null && action.resumeAt.getTime() > now.getTime()));
+    if (!personOwnedWait) return "agent_paused";
+  }
   if (facts.sessionGoal === "paused") return "user_stop";
   if (facts.latestRun?.operatorStopped) return "user_stop";
   const action = facts.activeRecoveryAction;

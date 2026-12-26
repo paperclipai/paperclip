@@ -44,7 +44,7 @@ import {
 import { lockBudgetAdmissionControls } from "../../../services/budget-admission-controls.js";
 import type { ActivityPublication } from "../../../services/activity-log.js";
 import { parseObject } from "../../../adapters/utils.js";
-import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
+import { evaluateAgentInvokabilityFromDb, evaluateErroredAgentRecoveryInvokabilityFromDb } from "../../../services/agent-invokability.js";
 import {
   agentScopeFields,
   budgetService,
@@ -516,7 +516,10 @@ export function createPostgresRunDispatchAdapter(
       : null;
     if (facts.budgetBlock) return { agentFound: true, facts };
 
-    const agentInvokability = await evaluateAgentInvokabilityFromDb(dbOrTx, agent);
+    let agentInvokability = await evaluateAgentInvokabilityFromDb(dbOrTx, agent);
+    if (!agentInvokability.invokable && agentInvokability.reason === "error") {
+      agentInvokability = await evaluateErroredAgentRecoveryInvokabilityFromDb(dbOrTx, agent);
+    }
     facts.agentInvokable = agentInvokability.invokable;
     facts.agentInvokabilityDetails = agentInvokability.invokable ? {} : agentInvokability.details;
     facts.agentInvokabilityInvalidOrgChain = agentInvokability.invokable

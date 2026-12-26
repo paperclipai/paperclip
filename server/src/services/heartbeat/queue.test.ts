@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { contextCompactionService } from "../context-compaction.js";
 import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
 import type { Db } from "@paperclipai/db";
-import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
+import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issueTreeHoldMembers, issueTreeHolds, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -1794,6 +1794,225 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.executeRun).not.toHaveBeenCalled();
   });
 
+  it("promotes a person-requested recovery wake deferred behind an errored agent's failed run", async () => {
+    const { company, agent, issue, run } = await fixture("failed");
+    await db.update(heartbeatRuns).set({ errorCode: "configuration_incomplete", finishedAt: new Date(),
+      resultJson: { configurationIncomplete: { reason: "ai_connection_unavailable" } } })
+      .where(eq(heartbeatRuns.id, run.id));
+    await db.update(agents).set({ status: "error" }).where(eq(agents.id, agent.id));
+    await db.update(issues).set({ status: "in_progress", executionRunId: null, checkoutRunId: null })
+      .where(eq(issues.id, issue.id));
+    await db.insert(issueRecoveryActions).values({ companyId: company.id, sourceIssueId: issue.id,
+      kind: "active_run_watchdog", cause: "configuration_incomplete",
+      fingerprint: `configuration-incomplete:${run.id}`, status: "active",
+      evidence: { runId: run.id }, nextAction: "Reconnect the agent's AI connection." });
+    const interactionId = randomUUID();
+    await db.insert(issueThreadInteractions).values({ companyId: company.id, issueId: issue.id, id: interactionId,
+      kind: "connection_intent", status: "accepted", createdByAgentId: agent.id,
+      addresseeUserId: "responsible-user", resolvedByUserId: "responsible-user", resolvedAt: new Date(),
+      sourceRunId: run.id,
+      payload: { version: 1, serviceSlug: "anthropic", serviceName: "Anthropic", purpose: "ai",
+        requestingAgentId: agent.id, requestingAgentName: agent.name ?? "Queue agent", phase: "requested" } });
+    const [pending] = await db.insert(agentWakeupRequests).values({ companyId: company.id, agentId: agent.id,
+      source: "automation", triggerDetail: "system", reason: "issue_commented", status: "deferred_issue_execution",
+      requestedByActorType: "user", requestedByActorId: "responsible-user",
+      idempotencyKey: `connection-intent:${interactionId}:accepted`,
+      payload: { issueId: issue.id, interactionId, interactionKind: "connection_intent",
+        interactionStatus: "accepted", mutation: "interaction",
+        repairsProviderAuthentication: true, repairSourceRunId: run.id,
+        _paperclipWakeContext: { issueId: issue.id, taskId: issue.id, interactionId,
+          interactionKind: "connection_intent", interactionStatus: "accepted", mutation: "interaction",
+          wakeReason: "issue_commented", source: "connection_intent.resolved", forceFreshSession: true,
+          repairSourceRunId: run.id } } }).returning();
+    const deps = callbacks(db);
+    deps.getAgent.mockImplementation(async (agentId) => db.select().from(agents)
+      .where(eq(agents.id, agentId)).then((rows) => rows[0] ?? null));
+    const { evaluateAgentInvokabilityFromDb } = await import("../agent-invokability.js");
+    deps.getAgentInvokability.mockImplementation(async (row) => evaluateAgentInvokabilityFromDb(db, row));
+    const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(db, {
+      resolveResponsibleUserId: async () => "responsible-user",
+      getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
+      resolveSessionBeforeForWakeup: async () => null,
+    }), recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined } });
+    const controlDeps = runControlCallbacks(db);
+    vi.mocked(controlDeps.wakeQueue.releaseIssueExecution).mockImplementation(release);
+    const control = createHeartbeatRunControl(db, controlDeps);
+    deps.releaseIssueExecutionAndPromote.mockImplementation(control.releaseIssueExecutionAndPromote);
+    await createHeartbeatQueue(db, deps).resumeQueuedRuns();
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, pending.id));
+    expect(wake).toMatchObject({ status: "claimed" });
+    expect(wake.runId).not.toBeNull();
+    const [promoted] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake.runId!));
+    expect(promoted).toMatchObject({ agentId: agent.id });
+    expect(deps.executeRun).toHaveBeenCalledWith(promoted.id);
+    expect(promoted.status).toBe("running");
+  });
+
+  it("escalates the blocked outcome when a pause hold suppresses the deferred recovery wake", async () => {
+    const { company, agent, issue, run } = await fixture("failed");
+    await db.update(heartbeatRuns).set({ errorCode: "configuration_incomplete", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, run.id));
+    await db.update(agents).set({ status: "error" }).where(eq(agents.id, agent.id));
+    await db.update(issues).set({ status: "in_progress", executionRunId: null, checkoutRunId: null })
+      .where(eq(issues.id, issue.id));
+    await db.insert(issueRecoveryActions).values({ companyId: company.id, sourceIssueId: issue.id,
+      kind: "active_run_watchdog", cause: "configuration_incomplete",
+      fingerprint: `configuration-incomplete:${run.id}`, status: "active",
+      evidence: { runId: run.id }, nextAction: "Reconnect the agent's AI connection." });
+    const interactionId = randomUUID();
+    await db.insert(issueThreadInteractions).values({ companyId: company.id, issueId: issue.id, id: interactionId,
+      kind: "connection_intent", status: "accepted", createdByAgentId: agent.id,
+      addresseeUserId: "responsible-user", resolvedByUserId: "responsible-user", resolvedAt: new Date(),
+      sourceRunId: run.id,
+      payload: { version: 1, serviceSlug: "anthropic", serviceName: "Anthropic", purpose: "ai",
+        requestingAgentId: agent.id, requestingAgentName: agent.name ?? "Queue agent", phase: "requested" } });
+    const [pending] = await db.insert(agentWakeupRequests).values({ companyId: company.id, agentId: agent.id,
+      source: "automation", triggerDetail: "system", reason: "issue_commented", status: "deferred_issue_execution",
+      requestedByActorType: "user", requestedByActorId: "responsible-user",
+      idempotencyKey: `connection-intent:${interactionId}:accepted`,
+      payload: { issueId: issue.id, interactionId, interactionKind: "connection_intent",
+        interactionStatus: "accepted", mutation: "interaction",
+        repairsProviderAuthentication: true, repairSourceRunId: run.id,
+        _paperclipWakeContext: { issueId: issue.id, taskId: issue.id, interactionId,
+          interactionKind: "connection_intent", interactionStatus: "accepted", mutation: "interaction",
+          wakeReason: "issue_commented", source: "connection_intent.resolved", forceFreshSession: true,
+          repairSourceRunId: run.id } } }).returning();
+    const [hold] = await db.insert(issueTreeHolds).values({ companyId: company.id, rootIssueId: issue.id,
+      mode: "pause", status: "active", createdByActorType: "user", createdByUserId: "responsible-user" }).returning();
+    await db.insert(issueTreeHoldMembers).values({ companyId: company.id, holdId: hold.id, issueId: issue.id,
+      depth: 0, issueTitle: "Queue task", issueStatus: "in_progress" });
+    const deps = callbacks(db);
+    deps.getAgent.mockImplementation(async (agentId) => db.select().from(agents)
+      .where(eq(agents.id, agentId)).then((rows) => rows[0] ?? null));
+    const { evaluateAgentInvokabilityFromDb } = await import("../agent-invokability.js");
+    deps.getAgentInvokability.mockImplementation(async (row) => evaluateAgentInvokabilityFromDb(db, row));
+    const escalate = vi.fn(async () => undefined);
+    const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(db, {
+      resolveResponsibleUserId: async () => "responsible-user",
+      getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
+      resolveSessionBeforeForWakeup: async () => null,
+    }), recovery: { escalateStrandedAssignedIssue: escalate, escalateStrandedRecoveryIssueInPlace: async () => undefined } });
+    const controlDeps = runControlCallbacks(db);
+    vi.mocked(controlDeps.wakeQueue.releaseIssueExecution).mockImplementation(release);
+    const control = createHeartbeatRunControl(db, controlDeps);
+    deps.releaseIssueExecutionAndPromote.mockImplementation(control.releaseIssueExecutionAndPromote);
+    await createHeartbeatQueue(db, deps).resumeQueuedRuns();
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, pending.id));
+    expect(wake).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    expect(deps.executeRun).not.toHaveBeenCalled();
+    expect(escalate).toHaveBeenCalledWith(expect.objectContaining({
+      noticeKind: "configuration_incomplete",
+      issue: expect.objectContaining({ id: issue.id }),
+    }));
+  });
+
+  it("escalates the blocked outcome when the deferred repair wake no longer matches the agent's failure", async () => {
+    const { company, agent, issue, run } = await fixture("failed");
+    await db.update(heartbeatRuns).set({ errorCode: "configuration_incomplete", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, run.id));
+    await db.update(agents).set({ status: "error" }).where(eq(agents.id, agent.id));
+    await db.update(issues).set({ status: "in_progress", executionRunId: null, checkoutRunId: null })
+      .where(eq(issues.id, issue.id));
+    await db.insert(issueRecoveryActions).values({ companyId: company.id, sourceIssueId: issue.id,
+      kind: "active_run_watchdog", cause: "configuration_incomplete",
+      fingerprint: `configuration-incomplete:${run.id}`, status: "active",
+      evidence: { runId: run.id }, nextAction: "Reconnect the agent's AI connection." });
+    // The accepted repair addressed an earlier failure; the agent's latest
+    // finished run is a different one, so the deferred wake is stale.
+    const [earlierFailure] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
+      status: "failed", errorCode: "configuration_incomplete", invocationSource: "assignment",
+      finishedAt: new Date(Date.now() - 60_000),
+      resultJson: { configurationIncomplete: { reason: "ai_connection_unavailable" } },
+      contextSnapshot: { issueId: issue.id } }).returning();
+    const interactionId = randomUUID();
+    await db.insert(issueThreadInteractions).values({ companyId: company.id, issueId: issue.id, id: interactionId,
+      kind: "connection_intent", status: "accepted", createdByAgentId: agent.id,
+      addresseeUserId: "responsible-user", resolvedByUserId: "responsible-user", resolvedAt: new Date(),
+      sourceRunId: earlierFailure.id,
+      payload: { version: 1, serviceSlug: "anthropic", serviceName: "Anthropic", purpose: "ai",
+        requestingAgentId: agent.id, requestingAgentName: agent.name ?? "Queue agent", phase: "requested" } });
+    const [pending] = await db.insert(agentWakeupRequests).values({ companyId: company.id, agentId: agent.id,
+      source: "automation", triggerDetail: "system", reason: "issue_commented", status: "deferred_issue_execution",
+      requestedByActorType: "user", requestedByActorId: "responsible-user",
+      idempotencyKey: `connection-intent:${interactionId}:accepted`,
+      payload: { issueId: issue.id, interactionId, interactionKind: "connection_intent",
+        interactionStatus: "accepted", mutation: "interaction",
+        repairsProviderAuthentication: true, repairSourceRunId: earlierFailure.id,
+        _paperclipWakeContext: { issueId: issue.id, taskId: issue.id, interactionId,
+          interactionKind: "connection_intent", interactionStatus: "accepted", mutation: "interaction",
+          wakeReason: "issue_commented", source: "connection_intent.resolved", forceFreshSession: true,
+          repairSourceRunId: earlierFailure.id } } }).returning();
+    const deps = callbacks(db);
+    deps.getAgent.mockImplementation(async (agentId) => db.select().from(agents)
+      .where(eq(agents.id, agentId)).then((rows) => rows[0] ?? null));
+    const { evaluateAgentInvokabilityFromDb } = await import("../agent-invokability.js");
+    deps.getAgentInvokability.mockImplementation(async (row) => evaluateAgentInvokabilityFromDb(db, row));
+    const escalate = vi.fn(async () => undefined);
+    const release = createReleaseIssueExecution({ issueLock: createPostgresWakeQueueAdapter(db, {
+      resolveResponsibleUserId: async () => "responsible-user",
+      getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
+      resolveSessionBeforeForWakeup: async () => null,
+    }), recovery: { escalateStrandedAssignedIssue: escalate, escalateStrandedRecoveryIssueInPlace: async () => undefined } });
+    const controlDeps = runControlCallbacks(db);
+    vi.mocked(controlDeps.wakeQueue.releaseIssueExecution).mockImplementation(release);
+    const control = createHeartbeatRunControl(db, controlDeps);
+    deps.releaseIssueExecutionAndPromote.mockImplementation(control.releaseIssueExecutionAndPromote);
+    await createHeartbeatQueue(db, deps).resumeQueuedRuns();
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, pending.id));
+    expect(wake).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    expect(deps.executeRun).not.toHaveBeenCalled();
+    expect(escalate).toHaveBeenCalledWith(expect.objectContaining({
+      noticeKind: "configuration_incomplete",
+      issue: expect.objectContaining({ id: issue.id }),
+    }));
+  });
+
+  it("dispatches a person-requested connection repair wake on an errored agent", async () => {
+    const { company, agent, issue, run } = await fixture("failed");
+    await db.update(heartbeatRuns).set({ errorCode: "configuration_incomplete", finishedAt: new Date(),
+      resultJson: { configurationIncomplete: { reason: "ai_connection_unavailable" } } })
+      .where(eq(heartbeatRuns.id, run.id));
+    await db.update(agents).set({ status: "error" }).where(eq(agents.id, agent.id));
+    await db.update(issues).set({ status: "in_progress", executionRunId: null, checkoutRunId: null,
+      responsibleUserId: "responsible-user" }).where(eq(issues.id, issue.id));
+    await db.insert(issueRecoveryActions).values({ companyId: company.id, sourceIssueId: issue.id,
+      kind: "active_run_watchdog", cause: "configuration_incomplete",
+      fingerprint: `configuration-incomplete:${run.id}`, status: "resolved",
+      evidence: { runId: run.id }, nextAction: "Reconnect the agent's AI connection." });
+    const interactionId = randomUUID();
+    await db.insert(issueThreadInteractions).values({ companyId: company.id, issueId: issue.id, id: interactionId,
+      kind: "connection_intent", status: "accepted", createdByAgentId: agent.id,
+      addresseeUserId: "responsible-user", resolvedByUserId: "responsible-user", resolvedAt: new Date(),
+      sourceRunId: run.id,
+      payload: { version: 1, serviceSlug: "anthropic", serviceName: "Anthropic", purpose: "ai",
+        requestingAgentId: agent.id, requestingAgentName: agent.name ?? "Queue agent", phase: "requested" } });
+    const deps = callbacks(db);
+    deps.getAgent.mockImplementation(async (agentId) => db.select().from(agents)
+      .where(eq(agents.id, agentId)).then((rows) => rows[0] ?? null));
+    const { evaluateAgentInvokabilityFromDb } = await import("../agent-invokability.js");
+    deps.getAgentInvokability.mockImplementation(async (row) => evaluateAgentInvokabilityFromDb(db, row));
+    const queue = createHeartbeatQueue(db, deps);
+    const queued = await queue.enqueueWakeup(agent.id, {
+      source: "automation", triggerDetail: "system", reason: "issue_commented",
+      payload: { issueId: issue.id, interactionId, interactionKind: "connection_intent",
+        interactionStatus: "accepted", mutation: "interaction",
+        repairsProviderAuthentication: true, repairSourceRunId: run.id },
+      idempotencyKey: `connection-intent:${interactionId}:accepted`,
+      requestedByActorType: "user", requestedByActorId: "responsible-user",
+      contextSnapshot: { issueId: issue.id, taskId: issue.id, interactionId,
+        interactionKind: "connection_intent", interactionStatus: "accepted", mutation: "interaction",
+        wakeReason: "issue_commented", source: "connection_intent.resolved", forceFreshSession: true,
+        repairSourceRunId: run.id },
+      issueStateGuard: { statuses: ["in_progress", "in_review"], assigneeAgentId: agent.id },
+    });
+    // Interactive user wakes are claimed inline at admission (#26604); the run
+    // is already dispatched by the time enqueueWakeup returns.
+    expect(queued?.status).toBe("running");
+    await queue.startNextQueuedRunForAgent(agent.id);
+    expect(deps.executeRun).toHaveBeenCalledWith(queued!.id);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued!.id)))[0].status).toBe("running");
+  });
+
   it.each(["legacy", "native"])("resumes an accepted non-assignee queue through its %s owner", async runtimeMode => {
     const { run, pending } = await strandedMention(runtimeMode);
     await db.update(heartbeatRuns).set({ contextSnapshot: { ...run.contextSnapshot, prompt: "large context".repeat(20_000) },
@@ -1962,6 +2181,84 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       await pass;
     }
     expect(deps.executeRun).toHaveBeenCalledTimes(1);
+  });
+
+  async function erroredAgentRecoveryFixture(chain: "healthy" | "terminated_manager") {
+    const f = await fixture("queued");
+    let manager = null;
+    if (chain === "terminated_manager") {
+      [manager] = await db.insert(agents).values({ companyId: f.company.id, name: "Queue manager",
+        role: "engineer", status: "terminated", adapterType: "process", adapterConfig: {} }).returning();
+    }
+    const [erroredAgent] = await db.update(agents)
+      .set({ status: "error", reportsTo: manager?.id ?? null })
+      .where(eq(agents.id, f.agent.id)).returning();
+    const [queued] = await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user" })
+      .where(eq(heartbeatRuns.id, f.run.id)).returning();
+    const [wake] = await db.update(agentWakeupRequests)
+      .set({ requestedByActorType: "user", requestedByActorId: "queue-test-user",
+        reason: "retry_failed_run" })
+      .where(eq(agentWakeupRequests.id, f.wake.id)).returning();
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(erroredAgent);
+    deps.getAgentInvokability.mockResolvedValue({
+      invokable: false,
+      reason: "error",
+      message: "Agent is not invokable in its current state",
+      details: { agentId: erroredAgent.id, agentStatus: "error" },
+      invalidOrgChain: false,
+    });
+    return { ...f, manager, agent: erroredAgent, queued, wake, deps, queue: createHeartbeatQueue(db, deps) };
+  }
+
+  it("refuses a person-requested recovery once the errored agent's reporting chain went invalid", async () => {
+    const { queued, wake, deps, queue } = await erroredAgentRecoveryFixture("terminated_manager");
+    expect(await queue.claimQueuedRun(queued)).toBeNull();
+    expect(deps.executeRun).not.toHaveBeenCalled();
+    expect(deps.cancelRunInternal).toHaveBeenCalledExactlyOnceWith(
+      queued.id, expect.stringContaining("manager_terminated"));
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued.id)))[0])
+      .toMatchObject({ status: "queued", startedAt: null, errorCode: null });
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)))[0])
+      .toMatchObject({ status: wake.status, runId: wake.runId });
+  });
+
+  it("still claims a person-requested recovery on an errored agent under a healthy chain", async () => {
+    const { queued, deps, queue } = await erroredAgentRecoveryFixture("healthy");
+    expect(await queue.claimQueuedRun(queued)).toMatchObject({ id: queued.id, status: "running" });
+    expect(deps.cancelRunInternal).not.toHaveBeenCalled();
+  });
+
+  it("refuses a user-authored non-recovery wake queued on an errored agent", async () => {
+    const { queued, wake, agent, deps, queue } = await erroredAgentRecoveryFixture("healthy");
+    await db.update(agentWakeupRequests)
+      .set({ reason: "issue_commented",
+        payload: { issueId: "issue-1", mutation: "comment" } })
+      .where(eq(agentWakeupRequests.id, wake.id));
+    expect(await queue.claimQueuedRun(queued)).toBeNull();
+    expect(deps.executeRun).not.toHaveBeenCalled();
+    // The unstarted run parks instead of cancelling: cancellation would settle
+    // the agent to idle, erasing the error a person still has to resolve, and
+    // would drop the user's message instead of delivering it after recovery.
+    expect(deps.cancelRunInternal).not.toHaveBeenCalled();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued.id)))[0])
+      .toMatchObject({ status: "queued", startedAt: null });
+    expect((await db.select().from(agents).where(eq(agents.id, agent.id)))[0].status).toBe("error");
+  });
+
+  it("refuses a Slack board comment wake queued on an errored agent", async () => {
+    const { queued, wake, agent, deps, queue } = await erroredAgentRecoveryFixture("healthy");
+    await db.update(agentWakeupRequests)
+      .set({ reason: "issue_commented",
+        payload: { issueId: "issue-1", commentId: randomUUID(),
+          resumeIntent: true, followUpRequested: true, slackBoardComment: true } })
+      .where(eq(agentWakeupRequests.id, wake.id));
+    expect(await queue.claimQueuedRun(queued)).toBeNull();
+    expect(deps.executeRun).not.toHaveBeenCalled();
+    expect(deps.cancelRunInternal).not.toHaveBeenCalled();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued.id)))[0])
+      .toMatchObject({ status: "queued", startedAt: null });
+    expect((await db.select().from(agents).where(eq(agents.id, agent.id)))[0].status).toBe("error");
   });
 
   it("starts each claimed run before claiming the next, within the agent's concurrency cap", async () => {

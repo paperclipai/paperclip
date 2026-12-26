@@ -56,7 +56,7 @@ import {
 import { isExternalChatWaitAuthorizationContention } from "../../../services/native-runtime/chat-attachment-reuse.js";
 import { isRetiredExternalChatQuestionSource } from "../../../services/question-response-delivery.js";
 import { HttpError } from "../../../errors.js";
-import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
+import { erroredAgentRecoveryWakeupCurrent, evaluateAgentInvokabilityFromDb, evaluateErroredAgentRecoveryInvokabilityFromDb } from "../../../services/agent-invokability.js";
 import { issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } from "../../../services/issue-tree-control.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "../../../services/recovery/pause-hold-guard.js";
 import { classifyContinuationFailure, hasPendingWakeInteraction } from "../../../services/recovery/service.js";
@@ -80,6 +80,7 @@ import { decidePreDrain, type PreDrainFacts } from "../domain/policy.js";
 import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
   isConfigurationIncompleteFailedRun,
+  isErroredAgentRecoveryWakeup,
   isWorkspaceValidationFailedRun,
   parseObject,
   readNonEmptyString,
@@ -138,6 +139,7 @@ function toRunSnapshot(row: ReleaseRun): RunSnapshot {
     conversationContinuation: row.runtimeMode === "legacy" && hasConversationContinuationPolicy(row.resultJson),
     errorCode: row.errorCode,
     responsibleUserId: row.responsibleUserId,
+    retryOfRunId: row.retryOfRunId,
     contextSnapshot: parseObject(row.contextSnapshot),
     configurationIncompletePayload: Object.keys(configurationIncompletePayload).length > 0 ? configurationIncompletePayload : null,
     operatorStopped: isOperatorStoppedRunRow(row),
@@ -263,6 +265,56 @@ function buildHost(tx: Db, deps: WakeQueuePostgresAdapterDeps): WakeQueueHost {
   };
 }
 
+async function hasRunnableDeferredPersonRecoveryWake(tx: Db, companyId: string, issueId: string): Promise<boolean> {
+  const rows = await tx
+    .select({
+      agentId: agentWakeupRequests.agentId,
+      requestedByActorType: agentWakeupRequests.requestedByActorType,
+      requestedByActorId: agentWakeupRequests.requestedByActorId,
+      reason: agentWakeupRequests.reason,
+      payload: agentWakeupRequests.payload,
+    })
+    .from(agentWakeupRequests)
+    .where(and(
+      eq(agentWakeupRequests.companyId, companyId),
+      eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+      sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+    ));
+  const treeControlSvc = issueTreeControlService(tx);
+  const activePauseHold = await treeControlSvc.getActivePauseHoldGate(companyId, issueId);
+  for (const row of rows) {
+    if (!isErroredAgentRecoveryWakeup(row)) continue;
+    if (activePauseHold && !(await isVerifiedIssueTreeControlInteractionWake(tx, {
+      companyId,
+      issueId,
+      agentId: row.agentId,
+      contextSnapshot: parseObject(parseObject(row.payload)[DEFERRED_WAKE_CONTEXT_KEY]),
+      requestedByActorType: row.requestedByActorType,
+      requestedByActorId: row.requestedByActorId,
+    }))) continue;
+    const [agent] = await tx
+      .select()
+      .from(agents)
+      .where(and(eq(agents.id, row.agentId), eq(agents.companyId, companyId)))
+      .limit(1);
+    if (!agent) continue;
+    if (agent.status === "error") {
+      // Match the drain: a deferred connection-repair wake only counts as
+      // runnable recovery when its stamp still matches the agent's current
+      // failure. A stale wake is preserved by the drain but never runs, so
+      // counting it here would suppress the blocked escalation that tells a
+      // person the issue is waiting.
+      if (!(await erroredAgentRecoveryWakeupCurrent(tx, row, agent))) continue;
+      const runnable = await evaluateErroredAgentRecoveryInvokabilityFromDb(tx, agent);
+      if (runnable.invokable) return true;
+      continue;
+    }
+    const runnable = await evaluateAgentInvokabilityFromDb(tx, agent);
+    if (runnable.invokable) return true;
+  }
+  return false;
+}
+
 function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, run: ReleaseRun): WakeQueueTransaction {
   const treeControlSvc = issueTreeControlService(tx);
   const issuesSvc = issueService(tx);
@@ -279,8 +331,17 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .then((rows) => rows[0] ?? null);
       if (!agent) return null;
       const invokability = await evaluateAgentInvokabilityFromDb(tx, agent);
+      const errored = !invokability.invokable && invokability.reason === "error";
       return { id: agent.id, companyId: agent.companyId, name: agent.name, invokable: invokability.invokable,
-        paused: !invokability.invokable && invokability.reason === "paused" };
+        paused: !invokability.invokable && invokability.reason === "paused",
+        errored,
+        errorRecoveryInvokable: errored
+          ? (await evaluateErroredAgentRecoveryInvokabilityFromDb(tx, agent)).invokable
+          : false };
+    },
+
+    async erroredAgentRecoveryWakeupCurrent({ companyId, agentId, requestedByActorType, reason, payload }) {
+      return erroredAgentRecoveryWakeupCurrent(tx, { requestedByActorType, reason, payload }, { id: agentId, companyId });
     },
 
     async findNextDeferredWake({ companyId, issueId, excludedWakeIds }) {
@@ -691,23 +752,24 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       // Promoted mention wakes are issue-scoped, not issue ownership
       // transfers. The lock-clearing step earlier in this transaction
       // already set `executionRunId` to null for this issue, so the `is
-      // null` guard only protects against taking the lock twice.
-      await tx
-        .update(issues)
-        .set({
-          executionRunId: newRun.id,
-          executionAgentNameKey: normalizeAgentNameKey(input.deferredAgent.name),
-          executionLockedAt: input.now,
-          updatedAt: input.now,
-        })
-        .where(
-          and(
-            eq(issues.id, input.issue.id),
-            eq(issues.companyId, input.companyId),
-            eq(issues.assigneeAgentId, input.deferredAgent.id),
-            isNull(issues.executionRunId),
-          ),
-        );
+      if (input.claimIssueLock !== false) {
+        await tx
+          .update(issues)
+          .set({
+            executionRunId: newRun.id,
+            executionAgentNameKey: normalizeAgentNameKey(input.deferredAgent.name),
+            executionLockedAt: input.now,
+            updatedAt: input.now,
+          })
+          .where(
+            and(
+              eq(issues.id, input.issue.id),
+              eq(issues.companyId, input.companyId),
+              eq(issues.assigneeAgentId, input.deferredAgent.id),
+              isNull(issues.executionRunId),
+            ),
+          );
+      }
 
       return toRunSummary(newRun);
     },
@@ -1680,7 +1742,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         )).limit(1);
         if (successor) return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
 
-        if (preDrain.kind === "blocked") {
+        if (preDrain.kind === "blocked" && !(await hasRunnableDeferredPersonRecoveryWake(tx, input.companyId, issueRow.id))) {
           return {
             outcome: {
               kind: "blocked",

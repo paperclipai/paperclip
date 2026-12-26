@@ -231,6 +231,7 @@ import {
   issueCommentMetadataSchema,
   issueCommentPresentationSchema,
   isAgentCreatedIssue,
+  isAgentStatusInvokable,
   isUuidLike,
   mergeLegacyLabelsIntoKvLabels,
   normalizeIssueIdentifier as normalizeIssueReferenceIdentifier,
@@ -4339,12 +4340,6 @@ function lowTrustBoundaryIssueCondition(
 const BLOCKER_ATTENTION_OPEN_RECOVERY_TERMINAL_STATUSES = ["done", "cancelled"];
 export const BLOCKER_ATTENTION_MAX_DEPTH = 8;
 export const BLOCKER_ATTENTION_MAX_NODES = 2000;
-const BLOCKER_ATTENTION_INVOKABLE_AGENT_STATUSES = new Set([
-  "active",
-  "idle",
-  "running",
-  "error",
-]);
 
 type IssueBlockerAttentionNode = {
   id: string;
@@ -6174,11 +6169,7 @@ async function readIssueBlockerAttentionBatch(
 
     if (node.assigneeAgentId) {
       const assignee = agentsById.get(node.assigneeAgentId);
-      if (
-        !assignee ||
-        assignee.companyId !== companyId ||
-        !BLOCKER_ATTENTION_INVOKABLE_AGENT_STATUSES.has(assignee.status)
-      ) {
+      if (!assignee || assignee.companyId !== companyId || !isAgentStatusInvokable(assignee.status)) {
         return {
           covered: false,
           stalled: false,
