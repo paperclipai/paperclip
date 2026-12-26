@@ -3,7 +3,7 @@ import { managedAiHomeEnvironment } from "@paperclipai/adapter-utils/managed-ai-
 export { managedAiSessionFingerprintConfig } from "@paperclipai/adapter-utils/managed-ai-runtime-env";
 import { environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
 import type { ManagedAiCredentialWritebackBinding } from "./managed-ai-credential-writeback.js";
-import { OPENROUTER_ATTRIBUTION_HEADERS, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
+import { OPENROUTER_ATTRIBUTION_HEADERS, isOpenRouterUrl, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
 import { createHash, randomUUID } from "node:crypto";
 import { HttpError, unprocessable } from "../errors.js";
 import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from "node:fs/promises";
@@ -723,12 +723,18 @@ export async function prepareManagedAiRuntime(
           : customHeaders;
       }
       if (projected.hermesConfig) await writeFile(path.join(providerHome, "config.yaml"), projected.hermesConfig, { mode: 0o600 });
-      if (projected.codexConfig) {
+      if (projected.codexConfig && effectiveRouting) {
+        const routedBaseUrl = aiRoutingBaseUrl(effectiveRouting, harness);
         await writeFile(path.join(providerHome, "config.toml"), 'cli_auth_credentials_store = "file"\n' + projected.codexConfig, { mode: 0o600 });
         await writeFile(
           authFile,
           JSON.stringify({
-            OPENAI_API_KEY: effectiveRouting?.auth === "none" ? "paperclip-no-auth" : runtimeRoutingCredential,
+            OPENAI_API_KEY: effectiveRouting.auth === "none" ? "paperclip-no-auth" : runtimeRoutingCredential,
+            paperclip_routing: {
+              base_url: routedBaseUrl,
+              auth: effectiveRouting.auth === "none" ? "none" : "bearer",
+              openrouter: isOpenRouterUrl(routedBaseUrl),
+            },
           }),
           { mode: 0o600 },
         );

@@ -4093,8 +4093,15 @@
     {
       "idx": 586,
       "version": "7",
-      "when": 1798375697332,
-      "tag": "0586_amusing_gateway",
+      "when": 1798304898362,
+      "tag": "0586_yielding_sway",
+      "breakpoints": true
+    },
+    {
+      "idx": 587,
+      "version": "7",
+      "when": 1798304899362,
+      "tag": "0587_amusing_gateway",
       "breakpoints": true
     }
   ]
