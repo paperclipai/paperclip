@@ -7,7 +7,6 @@ import { useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Project, SharedWorkspaceConcurrency } from "@paperclipai/shared";
 import { ProjectGitAuthorization } from "./ProjectGitAuthorization";
-import { ProjectRepositories } from "./ProjectRepositories";
 import { ProjectContextSection } from "./ProjectContextSection";
 import { cn, formatDate } from "../lib/utils";
 import { instanceSettingsApi } from "../api/instanceSettings";
@@ -24,6 +23,8 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Cloud,
+  Info,
   Loader2,
   Trash2,
 } from "lucide-react";
@@ -34,6 +35,7 @@ import { InlineEditor } from "./InlineEditor";
 import { EnvironmentVariablesEditor } from "./environment-variables-editor";
 import { QueryErrorState, useQueryView } from "./QueryView";
 import { Badge } from "@/components/ui/badge";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ProjectAccessMembers } from "./ProjectAccessMembers";
 import {
   AlertDialog,
@@ -680,46 +682,123 @@ export function ProjectProperties({
 
       {showRepositories && (
         <>
-          {showStorageAvailability ? (
-            <SettingsSection title="Environment" data-testid="project-storage-availability">
-              <div className="space-y-1">
-                <div className="text-sm font-medium text-foreground">Available in</div>
-                {storagePluginUnavailable ? (
-                  <p role="alert" className="text-sm text-destructive">Storage plugin unavailable</p>
-                ) : projectEnvironmentView.kind === "loading" || projectEnvironmentView.kind === "reconnecting" ? (
-                  <p role="status" className="text-sm text-muted-foreground">Loading environments…</p>
-                ) : projectEnvironmentView.kind === "error" ? (
-                  <QueryErrorState
-                    error={projectEnvironmentView.error}
-                    size="inline"
-                    action="load project environments"
-                    onRetry={projectEnvironmentView.retry}
-                    retrying={projectEnvironmentView.isFetching}
-                  />
-                ) : (
-                  <p className="text-sm text-foreground">
-                    {storageEnvironmentNames.length ? storageEnvironmentNames.join(", ") : "No available environments"}
-                  </p>
-                )}
-                <p className="text-xs text-muted-foreground">
-                  {providerConfiguration?.displayName ?? "Core / local"} workspace storage was chosen when this project was created and does not change.
-                </p>
-                {providerConfiguration?.error && !storagePluginUnavailable ? (
-                  <p role="alert" className="text-xs text-destructive">{providerConfiguration.error}</p>
-                ) : null}
-              </div>
-            </SettingsSection>
-          ) : null}
+          {repositories ? (
+            <>
+              {showStorageAvailability ? (
+                <SettingsSection title="Environment" data-testid="project-storage-availability">
+                  <div className="space-y-1">
+                    <div className="text-sm font-medium text-foreground">Available in</div>
+                    {storagePluginUnavailable ? (
+                      <p role="alert" className="text-sm text-destructive">Storage plugin unavailable</p>
+                    ) : projectEnvironmentView.kind === "loading" || projectEnvironmentView.kind === "reconnecting" ? (
+                      <p role="status" className="text-sm text-muted-foreground">Loading environments…</p>
+                    ) : projectEnvironmentView.kind === "error" ? (
+                      <QueryErrorState
+                        error={projectEnvironmentView.error}
+                        size="inline"
+                        action="load project environments"
+                        onRetry={projectEnvironmentView.retry}
+                        retrying={projectEnvironmentView.isFetching}
+                      />
+                    ) : (
+                      <p className="text-sm text-foreground">
+                        {storageEnvironmentNames.length ? storageEnvironmentNames.join(", ") : "No available environments"}
+                      </p>
+                    )}
+                    <p className="text-xs text-muted-foreground">
+                      {providerConfiguration?.displayName ?? "Core / local"} workspace storage was chosen when this project was created and does not change.
+                    </p>
+                    {providerConfiguration?.error && !storagePluginUnavailable ? (
+                      <p role="alert" className="text-xs text-destructive">{providerConfiguration.error}</p>
+                    ) : null}
+                  </div>
+                </SettingsSection>
+              ) : null}
 
-          <div className="space-y-4">
-            {repositories ?? <ProjectRepositories key={project.id} project={project} />}
-            <ProjectGitAuthorization key={`git-${project.id}`} project={project} />
-            <ProjectContextSection
-              key={`context-${project.id}`}
-              project={project}
-              canEdit={Boolean(onUpdate || onFieldUpdate)}
-            />
-          </div>
+              <div className="space-y-4">
+                {repositories}
+                <ProjectGitAuthorization key={`git-${project.id}`} project={project} />
+                <ProjectContextSection
+                  key={`context-${project.id}`}
+                  project={project}
+                  canEdit={Boolean(onUpdate || onFieldUpdate)}
+                />
+              </div>
+            </>
+          ) : (
+            <div className="space-y-4">
+              <ProjectContextSection
+                key={`context-${project.id}`}
+                project={project}
+                canEdit={Boolean(onUpdate || onFieldUpdate)}
+                includeRepositories
+                environmentRow={
+                  showStorageAvailability ? (
+                    <div
+                      data-testid="project-storage-availability"
+                      className="flex flex-col gap-1.5 border-t border-border/70 px-3.5 py-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <Cloud
+                            className="size-4 shrink-0 text-muted-foreground"
+                            aria-hidden="true"
+                          />
+                          <span className="truncate text-sm text-foreground">Environment</span>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <button
+                                type="button"
+                                aria-label="About project environments"
+                                className="inline-flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                              >
+                                <Info className="size-3.5" />
+                              </button>
+                            </TooltipTrigger>
+                            <TooltipContent side="top" className="max-w-64">
+                              {providerConfiguration?.displayName ?? "Core / local"} workspace storage was chosen when this project was created and does not change.
+                            </TooltipContent>
+                          </Tooltip>
+                        </div>
+                        <div className="min-w-0 text-right">
+                          {storagePluginUnavailable ? (
+                            <span role="alert" className="text-xs text-destructive">
+                              Storage plugin unavailable
+                            </span>
+                          ) : projectEnvironmentView.kind === "loading" ||
+                            projectEnvironmentView.kind === "reconnecting" ? (
+                            <span role="status" className="text-xs text-muted-foreground">
+                              Loading environments…
+                            </span>
+                          ) : projectEnvironmentView.kind === "error" ? (
+                            <QueryErrorState
+                              error={projectEnvironmentView.error}
+                              size="inline"
+                              action="load project environments"
+                              onRetry={projectEnvironmentView.retry}
+                              retrying={projectEnvironmentView.isFetching}
+                            />
+                          ) : (
+                            <span className="truncate text-xs font-medium text-muted-foreground">
+                              {storageEnvironmentNames.length
+                                ? storageEnvironmentNames.join(", ")
+                                : "No available environments"}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      {providerConfiguration?.error && !storagePluginUnavailable ? (
+                        <p role="alert" className="pl-6 text-xs text-destructive">
+                          {providerConfiguration.error}
+                        </p>
+                      ) : null}
+                    </div>
+                  ) : null
+                }
+              />
+              <ProjectGitAuthorization key={`git-${project.id}`} project={project} />
+            </div>
+          )}
 
           <SettingsSection title="Environment variables" status={fieldState("env")}>
             <EnvironmentVariablesEditor

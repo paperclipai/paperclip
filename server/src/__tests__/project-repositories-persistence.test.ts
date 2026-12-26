@@ -46,6 +46,20 @@ const support = await getEmbeddedPostgresTestSupport();
     const ws51 = created.workspaces.find((workspace) => workspace.metadata?.githubRepositoryId === "51");
     expect(ws50).toMatchObject({ isPrimary: false, repoRef: "develop", defaultRef: "develop" });
     expect(ws51).toMatchObject({ isPrimary: true, repoRef: "release/v2", defaultRef: "release/v2" });
+
+    // Updating repositories with repositoryRefs updates and clears per-repo base branches
+    const updated = await svc.replaceRepositories(
+      created.id,
+      [repo("50"), repo("51"), repo("52")],
+      "50",
+      { "50": "", "51": "release/v3", "52": "staging" },
+    );
+    const updated50 = updated?.workspaces.find((workspace) => workspace.metadata?.githubRepositoryId === "50");
+    const updated51 = updated?.workspaces.find((workspace) => workspace.metadata?.githubRepositoryId === "51");
+    const updated52 = updated?.workspaces.find((workspace) => workspace.metadata?.githubRepositoryId === "52");
+    expect(updated50).toMatchObject({ isPrimary: true, repoRef: null, defaultRef: null });
+    expect(updated51).toMatchObject({ isPrimary: false, repoRef: "release/v3", defaultRef: "release/v3" });
+    expect(updated52).toMatchObject({ isPrimary: false, repoRef: "staging", defaultRef: "staging" });
   });
   it("retains and refreshes repository visibility without replacing the workspace", async () => {
     const svc = projectService(db);

@@ -262,7 +262,19 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(listRes.body.filter((i: { kind: string }) => i.kind === "file")).toHaveLength(2);
     expect(listRes.body.find((i: { relativePath: string | null }) => i.relativePath === "design-docs/wireframe.md")).toBeTruthy();
     expect(listRes.body.filter((i: { kind: string }) => i.kind === "chat")).toHaveLength(1);
-    expect(listRes.body.filter((i: { kind: string }) => i.kind === "artifact")).toHaveLength(3);
+    const listedArtifacts = listRes.body.filter(
+      (i: { kind: string }) => i.kind === "artifact",
+    ) as Array<{ artifactSource: string; artifactSourceId: string; href: string | null }>;
+    expect(listedArtifacts).toHaveLength(3);
+    expect(listedArtifacts.find((a) => a.artifactSource === "document")?.href).toBe(
+      "/CTX/issues/CTX-1#document-spec",
+    );
+    expect(listedArtifacts.find((a) => a.artifactSource === "work_product")?.href).toBe(
+      `/issues/CTX-1#work-product-${wp.id}`,
+    );
+    expect(listedArtifacts.find((a) => a.artifactSource === "attachment")?.href).toBe(
+      `/issues/CTX-1#attachment-${issueAtt.id}`,
+    );
 
     // Once bound to an open project, company member bob can read the bound asset
     expect(

@@ -1055,7 +1055,12 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       });
     },
 
-    replaceRepositories: async (projectId: string, repositories: import("@paperclipai/shared").ProjectRepository[], defaultRepositoryId?: string): Promise<ProjectWithGoals | null> => {
+    replaceRepositories: async (
+      projectId: string,
+      repositories: import("@paperclipai/shared").ProjectRepository[],
+      defaultRepositoryId?: string,
+      repositoryRefs?: Record<string, string>,
+    ): Promise<ProjectWithGoals | null> => {
       return db.transaction(async (tx) => {
         const project = await lockProjectRootMutation(tx, projectId);
         if (!project) return null;
@@ -1073,17 +1078,43 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
           }
         }
         for (const repo of repositories) {
+          const hasExplicitRef = repositoryRefs !== undefined && Object.prototype.hasOwnProperty.call(repositoryRefs, repo.id);
+          const nextRef = hasExplicitRef ? (repositoryRefs[repo.id]?.trim() || null) : undefined;
           const retained = existing.find((workspace) => workspace.metadata?.githubRepositoryId === repo.id);
           if (retained) {
-            if (retained.repoUrl !== repo.url || retained.name !== repo.fullName || retained.metadata?.githubRepositoryPrivate !== repo.private || retained.metadata?.githubRepositoryUrl !== repo.url) {
-              await service.updateWorkspace(projectId, retained.id, { name: repo.fullName, repoUrl: repo.url, metadata: { ...retained.metadata, githubRepositoryUrl: repo.url, githubRepositoryPrivate: repo.private } });
+            const refChanged =
+              hasExplicitRef &&
+              ((retained.repoRef ?? null) !== nextRef || (retained.defaultRef ?? null) !== nextRef);
+            if (
+              retained.repoUrl !== repo.url ||
+              retained.name !== repo.fullName ||
+              retained.metadata?.githubRepositoryPrivate !== repo.private ||
+              retained.metadata?.githubRepositoryUrl !== repo.url ||
+              refChanged
+            ) {
+              await service.updateWorkspace(projectId, retained.id, {
+                name: repo.fullName,
+                repoUrl: repo.url,
+                ...(hasExplicitRef ? { repoRef: nextRef ?? null, defaultRef: nextRef ?? null } : {}),
+                metadata: { ...retained.metadata, githubRepositoryUrl: repo.url, githubRepositoryPrivate: repo.private },
+              });
             }
             continue;
           }
           const legacy = existing.find((workspace) => !workspace.metadata?.githubRepositoryId && workspace.repoUrl?.replace(/\.git$/, "").replace(/\/$/, "").toLowerCase() === repo.url.toLowerCase());
           if (legacy) {
-            await service.updateWorkspace(projectId, legacy.id, { metadata: { ...legacy.metadata, githubRepositoryId: repo.id, githubRepositoryUrl: repo.url, githubRepositoryPrivate: repo.private } });
-          } else await service.createWorkspace(projectId, { name: repo.fullName, repoUrl: repo.url, metadata: { githubRepositoryId: repo.id, githubRepositoryUrl: repo.url, githubRepositoryPrivate: repo.private } });
+            await service.updateWorkspace(projectId, legacy.id, {
+              ...(hasExplicitRef ? { repoRef: nextRef ?? null, defaultRef: nextRef ?? null } : {}),
+              metadata: { ...legacy.metadata, githubRepositoryId: repo.id, githubRepositoryUrl: repo.url, githubRepositoryPrivate: repo.private },
+            });
+          } else {
+            await service.createWorkspace(projectId, {
+              name: repo.fullName,
+              repoUrl: repo.url,
+              ...(nextRef ? { repoRef: nextRef, defaultRef: nextRef } : {}),
+              metadata: { githubRepositoryId: repo.id, githubRepositoryUrl: repo.url, githubRepositoryPrivate: repo.private },
+            });
+          }
         }
         if (defaultRepositoryId) {
           const target = (await service.listWorkspaces(projectId)).find((workspace) => workspace.metadata?.githubRepositoryId === defaultRepositoryId);

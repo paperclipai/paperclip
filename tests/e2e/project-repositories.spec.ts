@@ -41,7 +41,7 @@ test("project creation and repository configuration persist on a short mobile vi
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await page.getByRole("link", { name: "Context", exact: true }).click();
   await expect(page).toHaveURL((url) => url.pathname === `/${company.issuePrefix}/projects/${project.urlKey}/repositories`);
-  const section = page.getByRole("region", { name: "Repositories", exact: true });
+  const section = page.getByRole("region", { name: "Project context", exact: true });
   await expect(section.getByText("org/repo-40", { exact: true })).toBeVisible();
   await section.getByRole("button", { name: "Remove org/repo-40", exact: true }).click();
   await section.getByRole("button", { name: "Save changes", exact: true }).click();

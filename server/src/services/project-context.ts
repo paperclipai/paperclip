@@ -123,7 +123,12 @@ function mapProjectContextRow(row: {
     artifactSource: (item.artifactSource as ProjectContextArtifactSource | null) ?? null,
     artifactSourceId: item.artifactSourceId ?? null,
     mediaKind: typeof meta?.mediaKind === "string" ? meta.mediaKind : null,
-    href: typeof meta?.href === "string" ? meta.href : null,
+    href:
+      typeof meta?.href === "string" && meta.href.trim().length > 0
+        ? meta.href
+        : item.kind === "artifact" && item.issueId
+          ? `/issues/${encodeURIComponent(row.issueIdentifier ?? item.issueId)}`
+          : null,
     metadata: meta,
     createdByUserId: item.createdByUserId ?? null,
     createdByAgentId: item.createdByAgentId ?? null,
@@ -559,7 +564,7 @@ export async function attachProjectContextInTransaction(
         { requireExistingIssues: true },
       ),
     ]);
-    const validIssueIds = new Set(issueRows.map((row) => row.id));
+    const artifactIssuesById = new Map(issueRows.map((row) => [row.id, row]));
     const readableIssueIds = new Set<string>();
     for (let index = 0; index < artifactIssueIds.length; index += 1) {
       if (readDecisions[index]?.allowed) {
@@ -630,24 +635,31 @@ export async function attachProjectContextInTransaction(
 
     const values: Array<typeof projectContextItems.$inferInsert> = [];
     for (const artifact of artifacts) {
-      if (!validIssueIds.has(artifact.issueId) || !readableIssueIds.has(artifact.issueId)) {
+      const artifactIssue = artifactIssuesById.get(artifact.issueId);
+      if (!artifactIssue || !readableIssueIds.has(artifact.issueId)) {
         throw unprocessable("One or more selected artifacts could not be accessed");
       }
       const key = `${artifact.issueId}:${artifact.sourceId}`;
+      const issueRef = encodeURIComponent(artifactIssue.identifier ?? artifact.issueId);
       let resolvedTitle = artifact.title?.trim() ?? "";
+      let fallbackHref: string;
       if (artifact.source === "document") {
         const doc = docsByKey.get(key);
         if (!doc) throw unprocessable("Selected document artifact was not found");
         resolvedTitle = resolvedTitle || doc.title || doc.key || "Document";
+        fallbackHref = `/issues/${issueRef}#document-${encodeURIComponent(doc.key)}`;
       } else if (artifact.source === "attachment") {
         const att = attsByKey.get(key);
         if (!att) throw unprocessable("Selected attachment artifact was not found");
         resolvedTitle = resolvedTitle || att.originalFilename || "Attachment";
+        fallbackHref = `/issues/${issueRef}#attachment-${encodeURIComponent(att.id)}`;
       } else {
         const wp = wpsByKey.get(key);
         if (!wp) throw unprocessable("Selected work product artifact was not found");
         resolvedTitle = resolvedTitle || wp.title || wp.type || "Artifact";
+        fallbackHref = `/issues/${issueRef}#work-product-${encodeURIComponent(wp.id)}`;
       }
+      const resolvedHref = artifact.href?.trim() || fallbackHref;
 
       values.push({
         companyId,
@@ -659,7 +671,7 @@ export async function attachProjectContextInTransaction(
         artifactSourceId: artifact.sourceId,
         metadata: {
           ...(artifact.mediaKind ? { mediaKind: artifact.mediaKind } : {}),
-          ...(artifact.href ? { href: artifact.href } : {}),
+          href: resolvedHref,
         },
         createdByUserId,
         createdByAgentId,

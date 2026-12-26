@@ -23,13 +23,20 @@ vi.mock("@/lib/router", () => ({
 }));
 vi.mock("@/api/projects", () => ({
   projectsApi: {
+    list: vi.fn(),
     listContext: vi.fn(),
     listContextPage: vi.fn(),
     uploadProjectContextFile: vi.fn(),
     addContextLinks: vi.fn(),
     removeContextItem: vi.fn(),
     removeContextFolder: vi.fn(),
+    repositoryOptions: vi.fn(),
+    gitAuthorization: vi.fn(),
+    setRepositories: vi.fn(),
   },
+}));
+vi.mock("@/features/connections/ConnectionSetupFlow", () => ({
+  ConnectionSetupFlow: () => null,
 }));
 vi.mock("@/api/agentChats", () => ({
   agentChatsApi: {
@@ -84,8 +91,15 @@ function makeFileContextItem(id: string, title: string, relativePath: string, as
 }
 
 beforeEach(() => {
+  vi.mocked(projectsApi.list).mockResolvedValue([]);
   vi.mocked(projectsApi.listContext).mockResolvedValue([]);
   vi.mocked(projectsApi.listContextPage).mockResolvedValue({ items: [], hasMore: false, nextOffset: null });
+  vi.mocked(projectsApi.repositoryOptions).mockResolvedValue({
+    repositories: [],
+    connectionCount: 0,
+    failedConnectionCount: 0,
+  });
+  vi.mocked(projectsApi.setRepositories).mockResolvedValue(projectFixture);
   vi.mocked(projectsApi.addContextLinks).mockResolvedValue([]);
   vi.mocked(projectsApi.removeContextItem).mockResolvedValue({ id: "removed", removed: true });
   vi.mocked(projectsApi.removeContextFolder).mockResolvedValue({
@@ -857,6 +871,160 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
       expect(document.body.textContent).toContain("page1.md");
     } finally {
       await contextHarness.unmount();
+    }
+  });
+
+  it("unifies environment, repository add/configure/remove, and context items in settings mode", async () => {
+    const projectWithRepos = {
+      ...projectFixture,
+      urlKey: "api-performance",
+      workspaces: [
+        {
+          id: "ws-1",
+          companyId: "company-1",
+          projectId: "proj-1",
+          name: "paperclipai/paperclip",
+          repoUrl: "https://github.com/paperclipai/paperclip",
+          repoRef: "master",
+          defaultRef: "master",
+          isPrimary: true,
+          metadata: {
+            githubRepositoryId: "101",
+            githubRepositoryPrivate: false,
+          },
+        },
+      ],
+    } as unknown as Project;
+
+    vi.mocked(projectsApi.repositoryOptions).mockResolvedValue({
+      connectionCount: 1,
+      failedConnectionCount: 0,
+      repositories: [
+        {
+          id: "101",
+          fullName: "paperclipai/paperclip",
+          url: "https://github.com/paperclipai/paperclip",
+          private: false,
+          connections: ["GitHub"],
+        },
+        {
+          id: "102",
+          fullName: "paperclipai/docs",
+          url: "https://github.com/paperclipai/docs",
+          private: false,
+          connections: ["GitHub"],
+        },
+      ],
+    });
+    vi.mocked(projectsApi.setRepositories).mockResolvedValue({
+      ...projectWithRepos,
+      workspaces: [
+        ...projectWithRepos.workspaces,
+        {
+          id: "ws-2",
+          companyId: "company-1",
+          projectId: "proj-1",
+          name: "paperclipai/docs",
+          repoUrl: "https://github.com/paperclipai/docs",
+          repoRef: "release/v2",
+          defaultRef: "release/v2",
+          isPrimary: false,
+          metadata: {
+            githubRepositoryId: "102",
+            githubRepositoryPrivate: false,
+          },
+        },
+      ],
+    } as unknown as Project);
+
+    const harness = mountElement(
+      <ProjectContextSection
+        project={projectWithRepos}
+        includeRepositories
+        environmentRow={
+          <div data-testid="project-storage-availability">
+            <span>Environment</span>
+            <span>Cloud US, Cloud EU</span>
+          </div>
+        }
+      />,
+    );
+    try {
+      await harness.mount();
+
+      // Environment row renders inside the Context card alongside existing repository rows
+      expect(document.querySelector('[data-testid="project-storage-availability"]')?.textContent).toContain(
+        "Cloud US, Cloud EU",
+      );
+      expect(document.body.textContent).toContain("paperclipai/paperclip");
+      // Crisp single-line repo rows must not render "Default" badges or branch subtext
+      expect(document.body.textContent).not.toContain("Default");
+
+      // Open "+" menu -> Add repository -> add paperclipai/docs
+      const addBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Add project context"]')!;
+      await act(async () => {
+        addBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+        addBtn.click();
+      });
+      const addRepoItem = [...document.querySelectorAll('[role="menuitem"]')].find((el) =>
+        el.textContent?.includes("Add repository"),
+      ) as HTMLElement | undefined;
+      expect(addRepoItem).toBeTruthy();
+      await act(async () => {
+        addRepoItem!.click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      const docsOption = await vi.waitFor(() => {
+        const el = [...document.querySelectorAll('[role="option"]')].find((opt) =>
+          opt.textContent?.includes("paperclipai/docs"),
+        ) as HTMLElement | undefined;
+        expect(el).toBeTruthy();
+        return el!;
+      });
+      await act(async () => docsOption.click());
+      const doneBtn = [...document.querySelectorAll("button")].find((b) =>
+        b.textContent?.startsWith("Done"),
+      )!;
+      await act(async () => doneBtn.click());
+
+      // Configure base branch on paperclipai/docs via the gear popover
+      const configDocsBtn = document.querySelector<HTMLButtonElement>(
+        'button[aria-label="Configure paperclipai/docs"]',
+      )!;
+      expect(configDocsBtn).not.toBeNull();
+      await act(async () => configDocsBtn.click());
+      const branchInput = document.querySelector<HTMLInputElement>("#repo-base-ref-102")!;
+      expect(branchInput).not.toBeNull();
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+          branchInput,
+          "release/v2",
+        );
+        branchInput.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+
+      // Save repository changes through the inline footer bar
+      const saveBtn = [...document.querySelectorAll("button")].find(
+        (b) => b.textContent === "Save changes",
+      )!;
+      expect(saveBtn).toBeTruthy();
+      expect(saveBtn.disabled).toBe(false);
+      await act(async () => {
+        saveBtn.click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      expect(projectsApi.setRepositories).toHaveBeenCalledWith(
+        "proj-1",
+        ["101", "102"],
+        undefined,
+        undefined,
+        { "102": "release/v2" },
+      );
+      expect(document.querySelector('[role="status"]')?.textContent).toBe("Changes saved");
+    } finally {
+      await harness.unmount();
     }
   });
 });

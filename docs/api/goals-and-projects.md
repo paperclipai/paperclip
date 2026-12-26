@@ -114,7 +114,11 @@ Notes:
 
 ```text
 PUT /api/projects/{projectId}/repositories
-{"repositoryIds": ["123", "456"], "defaultRepositoryId": "456"}
+{
+  "repositoryIds": ["123", "456"],
+  "defaultRepositoryId": "456",
+  "repositoryRefs": { "456": "release/v2" }
+}
 ```
 
 `repositoryIds` replaces the project's GitHub repositories. The optional
@@ -123,6 +127,17 @@ workspace: the repository that gets the task worktree by default. It must be
 one of `repositoryIds`, or the request returns `400`. When you omit it, the
 current primary stays. If you remove the primary, the oldest remaining
 workspace becomes primary.
+
+The optional `repositoryRefs` map sets or clears per-repository base branches
+(`repoRef` / `defaultRef`) on the corresponding project workspaces. Every key
+in `repositoryRefs` must appear in `repositoryIds` (`400` otherwise). Passing
+an empty string clears a repository's custom base branch back to the repository
+default; omitting `repositoryRefs` preserves existing branch configuration.
+
+`POST /api/companies/{companyId}/projects` also accepts optional
+`repositoryRefs`, `idempotencyKey`, and `context` payloads so repositories,
+files, folders, chats, and artifacts can be attached atomically during project
+creation.
 
 ### GitHub authorization for private repositories
 
@@ -201,3 +216,119 @@ GET /api/projects/{projectId}/workspaces
 PATCH /api/projects/{projectId}/workspaces/{workspaceId}
 DELETE /api/projects/{projectId}/workspaces/{workspaceId}
 ```
+
+## Project Context
+
+Projects can attach shared reference context alongside repositories: uploaded
+files and folders, linked chats/tasks, and linked task artifacts (documents,
+attachments, and work products).
+
+Authorization requirements:
+
+- Reading project context (`GET /api/projects/{projectId}/context`) requires
+  company access and read access to the project. Linked chat and artifact items
+  are filtered per item using the caller's current issue read permissions, so
+  restricted callers never observe items from unreadable issues.
+- Uploading draft files (`POST /api/companies/{companyId}/projects/context-uploads`)
+  and mutating project context (`POST /api/projects/{projectId}/context/files`,
+  `POST /api/projects/{projectId}/context/links`,
+  `DELETE /api/projects/{projectId}/context/{itemId}`,
+  `DELETE /api/projects/{projectId}/context/folders/{folderName}`) require
+  company access, project read access, and standard project mutation permission
+  (non-standard trust agents receive `403`).
+- Draft uploaded assets are scoped to the uploader and can only be bound to a
+  single project once; attempts to attach another actor's draft or an already
+  bound asset return `403`.
+
+### Upload Draft Context File (Before Project Creation)
+
+```text
+POST /api/companies/{companyId}/projects/context-uploads
+Content-Type: multipart/form-data
+```
+
+Accepts a single `file` field (max 50 MB; dangerous executable/script extensions
+and MIME types are rejected) and an optional `relativePath` form field for
+folder uploads. Returns asset metadata (`assetId`, `originalFilename`,
+`contentType`, `byteSize`, `sha256`, `contentPath`) that can be passed in
+`context.fileUploads` on `POST /api/companies/{companyId}/projects` or
+`POST /api/projects/{projectId}/context/links`.
+
+### List Project Context
+
+```text
+GET /api/projects/{projectId}/context
+GET /api/projects/{projectId}/context?view=paged&limit=50&offset=0
+```
+
+- Without `view=paged`, returns up to `200` visible `ProjectContextItem`
+  entries as a JSON array.
+- With `view=paged`, accepts `limit` (`1`–`200`, default `50`) and `offset`
+  (`>= 0`, default `0`) and returns `{ items, hasMore, nextOffset }`.
+  Pagination scans past unreadable issue-linked rows so pages remain non-empty
+  whenever later readable items exist.
+
+### Upload File to Project Context
+
+```text
+POST /api/projects/{projectId}/context/files
+Content-Type: multipart/form-data
+```
+
+Uploads a single `file` (max 50 MB) with an optional `relativePath` field
+directly into the project's context and returns the created
+`ProjectContextItem` (`201 Created`).
+
+### Attach Context Links (Batch)
+
+```text
+POST /api/projects/{projectId}/context/links
+{
+  "fileUploads": [{ "assetId": "{assetId}", "relativePath": "docs/spec.md", "title": "spec.md" }],
+  "chatIssueIds": ["{issueId}"],
+  "artifacts": [{ "source": "document", "sourceId": "{documentId}", "issueId": "{issueId}" }]
+}
+```
+
+Batch limits per request:
+
+- `fileUploads`: up to `200` items
+- `chatIssueIds`: up to `100` items
+- `artifacts`: up to `100` items (`source` is `"document"`, `"attachment"`, or `"work_product"`)
+
+Notes:
+
+- Every linked chat/task and artifact must exist in the company and be readable
+  by the caller (`422` otherwise).
+- Projectless board tasks in `chatIssueIds` that the caller has `issue:mutate`
+  permission to update are assigned to the project in a set-based transaction
+  (inheriting project goals, private-project visibility cascade, and workspace
+  policy while preserving pending workspace recovery holds and enforcing
+  `agent_jwt` run liveness). Tasks already assigned to another project are
+  linked as context without moving them.
+- When `artifacts[].href` is omitted, the server stores a canonical issue anchor
+  link (`/issues/{identifier}#document-{key}`, `#attachment-{id}`, or
+  `#work-product-{id}`) so API-created artifact links remain navigable in the UI.
+
+### Remove Project Context Item or Folder
+
+```text
+DELETE /api/projects/{projectId}/context/{itemId}
+DELETE /api/projects/{projectId}/context/folders/{folderName}
+```
+
+- `DELETE .../context/{itemId}` removes a single file, chat, or artifact
+  context entry (`404` if not found in the project).
+- `DELETE .../context/folders/{folderName}` deletes every uploaded file item in
+  the project whose `relativePath` starts with `{folderName}/` and returns
+  `{ folder, removed: true, deletedCount }`.
+
+### Picker Listing for Company Artifacts
+
+```text
+GET /api/companies/{companyId}/artifacts?view=picker&q={search}&limit=50&cursor={cursor}
+```
+
+Returns a lightweight, preview-free page (`{ items, nextCursor }`) of readable
+company artifacts (documents, attachments, and work products) optimized for the
+project context artifact picker without reading object-storage attachment bytes.

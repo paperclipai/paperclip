@@ -424,17 +424,21 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     res.json(await projectGitAuthorizationService(db).set(project.companyId, project.id, req.actor.userId, req.body.grantId));
   });
 
-  router.put("/projects/:id/repositories", validate(z.object({ repositoryIds: z.array(z.string().regex(/^\d+$/)), gitAuthorizationGrantId: z.string().uuid().optional(), defaultRepositoryId: z.string().regex(/^\d+$/).optional() }).strict()), async (req, res) => {
+  router.put("/projects/:id/repositories", validate(z.object({ repositoryIds: z.array(z.string().regex(/^\d+$/)), gitAuthorizationGrantId: z.string().uuid().optional(), defaultRepositoryId: z.string().regex(/^\d+$/).optional(), repositoryRefs: z.record(z.string().regex(/^\d+$/), z.string().trim().max(255)).optional() }).strict()), async (req, res) => {
     assertBoard(req);
     const defaultRepositoryId: string | undefined = req.body.defaultRepositoryId;
+    const repositoryRefs: Record<string, string> | undefined = req.body.repositoryRefs;
     if (defaultRepositoryId && !req.body.repositoryIds.includes(defaultRepositoryId)) throw badRequest("defaultRepositoryId must be one of repositoryIds");
+    if (repositoryRefs && Object.keys(repositoryRefs).some((id) => !req.body.repositoryIds.includes(id))) {
+      throw badRequest("repositoryRefs keys must be included in repositoryIds");
+    }
     const project = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Project not found");
     if (!project) return;
     if (!(await assertProjectReadAllowed(req, res, project))) return;
     if (!(await assertProjectWorkspaceWriteAllowed(req, res, project))) return;
     const repositories = await selectedRepositories(req, project.companyId, req.body.repositoryIds, project.workspaces);
     const result = await db.transaction(async tx => {
-      const updated = await projectService(tx as unknown as Db).replaceRepositories(project.id, repositories, defaultRepositoryId);
+      const updated = await projectService(tx as unknown as Db).replaceRepositories(project.id, repositories, defaultRepositoryId, repositoryRefs);
       const publication = req.body.gitAuthorizationGrantId
         ? await projectGitAuthorizationService(tx as unknown as Db).setInTransaction(project.companyId, project.id,
           req.actor.userId!, req.body.gitAuthorizationGrantId) : null;
@@ -446,7 +450,7 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     await logActivity(db, {
       companyId: project.companyId, actorType: actor.actorType, actorId: actor.actorId,
       action: "project.repositories_updated", entityType: "project", entityId: project.id,
-      details: { repositoryIds: repositories.map((repo) => repo.id), ...(defaultRepositoryId ? { defaultRepositoryId } : {}) },
+      details: { repositoryIds: repositories.map((repo) => repo.id), ...(defaultRepositoryId ? { defaultRepositoryId } : {}), ...(repositoryRefs ? { repositoryRefs } : {}) },
     });
     res.json(updated);
   });
