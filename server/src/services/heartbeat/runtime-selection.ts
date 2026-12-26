@@ -1393,6 +1393,11 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                 (previousNativeRun?.nativeSessionId === nativeSessionId
                   ? previousNativeRun.processStartedAt
                   : null),
+              processHostHash:
+                lockedRun.processHostHash ??
+                (lockedRun.processPid == null && previousNativeRun?.nativeSessionId === nativeSessionId
+                  ? previousNativeRun.processHostHash
+                  : null),
               nativeIssueId: lockedRun.nativeIssueId ?? issueRef.id,
               driverKind:
                 lockedRun.driverKind ??

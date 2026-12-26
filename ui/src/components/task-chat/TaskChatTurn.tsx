@@ -101,7 +101,7 @@ export function TaskChatTurn({
             agent={item.agent}
             status={item.summary.failed ? "failed" : "succeeded"}
             startedAtMs={null}
-            statusContent={!item.historical && <span className="min-w-0 truncate text-sm text-muted-foreground">
+            statusContent={!item.historical && !item.runActive && <span className="min-w-0 truncate text-sm text-muted-foreground">
               {item.continuedAfterSteering && (completed ? "Continued after steering" : "Continued after steering · ")}
               {completed ? null : item.summary.durationLabel
                 ? `${item.summary.failed ? "Stopped" : "Worked"} for ${item.summary.durationLabel}`

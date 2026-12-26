@@ -2786,6 +2786,7 @@ impl AcpxCommandExecutor {
             .steer_turn(turn_id, &control_id, mode, text)
             .map_err(|error| {
                 DurableRunnerError::invalid(format!("ACPX turn control failed: {error}"))
+                    .with_sidecar_rejection(error.sidecar_rejection())
             })?;
         Ok(CommandExecution {
             result: json!({"status": "accepted", "mode": mode, "providerTurnId": turn_id, "correlationId": control_id}),

@@ -124,6 +124,7 @@ import {
 } from "../drivers/runtime-context-materializer.js";
 import { resolvePackagedRunnerBinary, resolvePackagedRunnerBinaryAsync } from "./runner-binary.js";
 import { RUNNERD_CANONICAL_ITEM, RUNNERD_RUN_TERMINAL, RUNNERD_RUNTIME_ACTIVITY, RUNNERD_SYNTHESIZED_FALLBACK } from "../drivers/codex/codex-driver-values.js";
+import { GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS, GENERATED_ACPX_STEERING_AGENTS } from "../drivers/acpx/generated-sidecar-contract.js";
 import { crashPoint } from "../crash-point.js";
 import { isTerminalOperation, settleEarlierToolCalls, staleTerminalCallResult } from "./terminal-call-freshness.js";
 
@@ -137,6 +138,7 @@ const MAX_NOTIFICATION_BYTES = 4 * 1024 * 1024;
 // How often the event pump retries events that it is holding back itself.
 const PUMP_HELD_RETRY_MS = 5;
 const RUNNER_CLIENT_VERSION = "0.3.0";
+const WARM_PROVIDER_PREPARATION_GRACE_MS = 15_000;
 const RUNNER_BOOTSTRAP_TICKET_TTL_MS = 60_000;
 const RUNNER_RESTORE_STABLE_MS = 60_000;
 const MAX_UNSTABLE_RUNNER_RESTORES = 3;
@@ -4598,7 +4600,7 @@ export function unwrapToolResponse(response: Record<string, unknown>, preserveEn
   };
 }
 
-/** Only a live, admitted Pi ACP session can enable native turn controls. */
+/** Only a live session of an agent admitted for a control can enable it. */
 export function parseAcpxTurnControlCapabilities(
   value: unknown,
   agent: unknown,
@@ -4613,7 +4615,8 @@ export function parseAcpxTurnControlCapabilities(
     || typeof controls.steering !== "boolean" || typeof controls.queuedFollowUp !== "boolean") {
     throw new Error("ACPX turn control capabilities are malformed");
   }
-  if (agent !== "pi" && (controls.steering || controls.queuedFollowUp)) {
+  if ((controls.steering && !GENERATED_ACPX_STEERING_AGENTS.includes(String(agent)))
+    || (controls.queuedFollowUp && !GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS.includes(String(agent)))) {
     throw new Error("ACPX profile cannot advertise these turn controls");
   }
   return { steering: controls.steering, queuedFollowUp: controls.queuedFollowUp };
@@ -5385,8 +5388,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const reconnectGraceMs = Math.min(this.options.runnerReconnectGraceMs ?? 5_000,
       this.#sourceAttachmentDeadline === null ? Infinity : Math.max(0, this.#sourceAttachmentDeadline - Date.now()));
     await waitForWarmAttachmentReadiness({
-      graceMs: reconnectGraceMs,
-      waitForConnection: (deadline) => this.#awaitWarmRunnerConnection(deadline),
+      graceMs: Math.max(reconnectGraceMs, Math.min(WARM_PROVIDER_PREPARATION_GRACE_MS,
+        this.#sourceAttachmentDeadline === null ? Infinity : Math.max(0, this.#sourceAttachmentDeadline - Date.now()))),
+      waitForConnection: (deadline) => this.#awaitWarmRunnerConnection(Math.min(deadline, Date.now() + reconnectGraceMs)),
       snapshot: (deadline) => this.#commandResult(
         "session.snapshot",
         {

@@ -581,6 +581,7 @@ export interface TaskChatRunResultItem {
   artifacts: Array<{ kind: string; ref: string; title?: string }>;
   /** Proven by accepted native result and same-run successful terminal events. */
   acceptedResponseWake?: { runId: string; sourceEventId: string };
+  summaryIsReply?: true;
 }
 
 export interface TaskChatRunTerminalItem {
@@ -664,6 +665,7 @@ export interface TaskChatTurnItem {
   standaloneHeader?: boolean;
   /** This segment resumes the same native run after a steering input. */
   continuedAfterSteering?: boolean;
+  runActive?: boolean;
   /** The posted reply owns this segment’s final text. */
   hasSavedReply?: boolean;
   /** Inspect the full activity of a compact, saved reply on demand. */

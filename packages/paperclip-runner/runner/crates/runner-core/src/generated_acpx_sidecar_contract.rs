@@ -6,6 +6,8 @@ pub const GENERATED_ACPX_TURN_DISPATCH_SCHEMA: &str = "paperclip.acpx-turn-dispa
 pub const GENERATED_ACPX_PROVIDER_TURN_ORIGIN: &str = "provider";
 pub const GENERATED_ACPX_PROVIDER_TURN_LOST_CODE: &str = "ACPX_PROVIDER_PROCESS_LOST";
 pub const GENERATED_ACPX_BACKGROUND_TASKS_MAX_LIVE: u64 = 9007199254740991;
+pub const GENERATED_ACPX_STEERING_AGENTS: &[&str] = &["claude", "pi"];
+pub const GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS: &[&str] = &["pi"];
 
 pub fn read_generated_acpx_background_tasks(value: &serde_json::Value) -> Option<u64> {
     let tasks = value.as_object()?;

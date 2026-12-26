@@ -479,6 +479,50 @@ describe("nativeRunEventsToTranscript", () => {
     expect(transcript.filter(entry => entry.kind === "thinking").map(entry => "text" in entry ? entry.text : "").join("")).toBe("Thinking-");
   });
 
+  it("keeps the time a saved message started", () => {
+    const events = [
+      event(1, "item.delta", { itemId: "message-1", kind: "agentMessage", text: "Once " }),
+      event(5, "item.completed", { itemId: "message-1", kind: "agentMessage", channel: "progress", text: "Once upon." }),
+    ];
+    const live = nativeRunEventsToTranscript(events.slice(0, 1));
+    const saved = nativeRunEventsToTranscript(events);
+    expect(saved).toEqual([expect.objectContaining({ kind: "assistant", text: "Once upon.", startedTs: live[0]!.ts })]);
+    expect(saved[0]!.ts).not.toBe(live[0]!.ts);
+  });
+
+  it.each(["Got it: parrot.", "Waiting for your next idea."])("keeps the chat reply %j on screen while its turn is accepted and saved", (reply) => {
+    const accepted = (artifacts: Record<string, unknown>[]) => event(4, "run.result.accepted", { result: { ...runResult(reply),
+      reportedWorkDisposition: "yielded", continuation: { kind: "response_wake", summary: "Wait for the next user message.", idempotencyKey: "chat-reply" }, artifacts } });
+    const turn = [
+      itemEvent(1, "item.delta", "answer", { kind: "agentMessage", channel: "unknown", text: reply }),
+      itemEvent(2, "item.completed", "answer", { kind: "agentMessage", channel: "final", text: reply }),
+      event(3, "turn.completed", { status: "completed" }),
+      accepted([]),
+    ];
+    const items = (events: HeartbeatRunEvent[]) => transcriptToTaskChatItems(nativeRunEventsToTranscript(events), { runId: RUN_ID, running: true });
+    for (let shown = 2; shown <= turn.length; shown += 1) {
+      expect(paperclipRunnerFinalResponse(items(turn.slice(0, shown)), { allowFallback: false })?.text).toBe(reply);
+    }
+    expect(paperclipRunnerFinalResponse(items(turn), { allowFallback: false, yielded: true, waitSummary: reply })?.text).toBe(reply);
+    expect(paperclipRunnerFinalResponse(items([...turn.slice(0, 3), accepted([{ kind: "issue_thread_interaction", ref: "interaction:card" }])]), { allowFallback: false })).toBeUndefined();
+  });
+
+  it("keeps a chat reply on screen when its result was proposed before the answer", () => {
+    const reply = "Parrot";
+    const result = { ...runResult(reply), reportedWorkDisposition: "yielded", artifacts: [],
+      continuation: { kind: "response_wake", summary: "Wait for the next user message.", idempotencyKey: "chat-reply" } };
+    const turn = [
+      event(1, "run.result.proposed", result),
+      itemEvent(2, "item.delta", "answer", { kind: "agentMessage", channel: "unknown", text: reply }),
+      itemEvent(3, "item.completed", "answer", { kind: "agentMessage", channel: "final", text: reply }),
+      event(4, "run.result.accepted", { result }),
+    ];
+    for (const shown of [3, 4]) {
+      const items = transcriptToTaskChatItems(nativeRunEventsToTranscript(turn.slice(0, shown)), { runId: RUN_ID, running: true });
+      expect(paperclipRunnerFinalResponse(items, { allowFallback: false })?.text).toBe(reply);
+    }
+  });
+
   it("projects provider-neutral messages, tools, usage, and the final reply", () => {
     const transcript = nativeRunEventsToTranscript([
       event(6, "run.result.proposed", runResult("Done safely.")),

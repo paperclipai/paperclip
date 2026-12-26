@@ -281,10 +281,29 @@ active session goal is working. It suppresses the assignee's comment wake after
 the live runner acknowledges delivery. When the live command cannot deliver the
 comment, the comment follows the route's normal wake rules.
 
-The task composer offers Steer when the native session has an active provider
-turn that accepts steering. Wake-queue locks the task and receipt for the click,
-then locks and rereads the run after the provider acknowledges delivery. It
-records the acknowledgement and removes the queued entry in one transaction.
+The task page sends a message into the running turn as soon as it is saved, when
+the native session has an active provider turn that accepts steering. The queue
+row offers the same action as Steer. Wake-queue locks the task and receipt for
+the request, then locks and rereads the run after the provider acknowledges
+delivery. It records the acknowledgement and removes the queued entry in one
+transaction. Codex takes the message through `turn/steer`, Pi through `pi/steer`,
+and Claude through `_session/steering` with priority `next`: Claude reads the
+message at its next step, and the running tool and the current text continue.
+The stock priority `now` aborts both, so the runner accepts only its own patched
+Claude wrapper. A provider that restarts before it reads an acknowledged message
+can receive that message again when the turn is replayed.
+
+An agent chat has one wake for each message. Only the chat's owner can steer, and
+only the oldest waiting message, so nothing sent after `/new` reaches the session
+that `/new` ends. The acknowledgement moves the run's reply boundary and replay
+cutoff to the steered message: settlement then treats it as answered, and a retry
+in a fresh session includes it.
+
+A provider can finish while the page still shows its last text arriving. It then
+refuses the message with `steering_stale_turn`. The message was never taken, so
+the next turn receives it. The page keeps it in the conversation for up to a
+minute instead of showing it as queued.
+
 If steering is unavailable or unsupported, the composer offers Interrupt.
 Interrupt records the board user's intent,
 requests cancellation, and delivers the saved queue through normal admission after

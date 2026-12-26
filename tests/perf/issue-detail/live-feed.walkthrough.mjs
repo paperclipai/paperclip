@@ -79,13 +79,9 @@ try {
     return el && el.scrollHeight - el.scrollTop - el.clientHeight < 2;
   });
   await page.getByRole("button", { name: "Send", exact: true }).click();
-  const steer = page.getByRole("button", { name: "Steer", exact: true });
-  await steer.waitFor({ timeout: 30_000 });
-  const deadline = Date.now() + 60_000;
-  while (!(await steer.isEnabled()) && Date.now() < deadline) await page.waitForTimeout(500);
-  await steer.click();
+  await page.getByText("Include how expanded tool details should remain open").last().waitFor({ timeout: 30_000 });
+  assert.equal(await page.getByTestId("task-chat-queued-messages").count(), 0, "The live message must not wait in the queue");
   await page.screenshot({ path: path.join(output, "steered.png") });
-  await page.getByText(/Continued after steering/).last().waitFor({ timeout: 30_000 });
   await page.waitForFunction(() => !document.querySelector('[data-testid="task-chat-live-transcript"]')?.textContent?.includes("Working for"), undefined, { timeout: 180_000 });
   await page.waitForTimeout(5000);
   await page.screenshot({ path: path.join(output, "completed.png") });

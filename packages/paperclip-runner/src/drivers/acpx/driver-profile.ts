@@ -15,6 +15,7 @@ import {
 } from "./qualified-profiles.js";
 
 import { ACPX_CAPABILITY_PROFILES } from "./capability-profiles.js";
+import { GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS, GENERATED_ACPX_STEERING_AGENTS } from "./generated-sidecar-contract.js";
 
 const ACPX_AGENTS = ["claude", "codex", "grok", "pi", "cursor", "copilot", "kimi", "antigravity"] as const;
 const ACPX_PERMISSION_MODES = [
@@ -36,8 +37,8 @@ export function acpxCapabilities(
   agent: QualifiedAcpxAgent,
   negotiated?: NativeTurnControlCapabilities | null,
 ): NativeSessionCapabilities {
-  const controls = agent === "pi" ? negotiated : null;
   const profile = ACPX_CAPABILITY_PROFILES[agent];
+  const steering = negotiated?.steering === true && GENERATED_ACPX_STEERING_AGENTS.includes(agent);
   if (QUALIFIED_ACPX_PROFILES[agent].qualificationStatus === "pending") return {
     resume: false, toolRefreshOnResume: false, typedEvents: false, steering: false, queuedFollowUp: false,
     interruption: false, structuredResult: false, read: false, reconciliation: false, usage: false,
@@ -59,8 +60,8 @@ export function acpxCapabilities(
       provider_notice: agent === "grok" ? "unsupported" : "available",
       artifact: "policy_disabled",
     }),
-    steering: controls?.steering === true,
-    queuedFollowUp: controls?.queuedFollowUp === true,
+    steering,
+    queuedFollowUp: negotiated?.queuedFollowUp === true && GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS.includes(agent),
     interruption: true,
     structuredResult: true,
     read: true,
@@ -71,7 +72,7 @@ export function acpxCapabilities(
     runtimeRequestHandoff: true,
     goals: false,
     threadLineage: false,
-    unsupported: [...(controls?.steering ? [] : ["steering"]), "goals", "threadLineage"],
+    unsupported: [...(steering ? [] : ["steering"]), "goals", "threadLineage"],
   };
 }
 

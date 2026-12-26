@@ -406,6 +406,15 @@
       },
       "additionalProperties": false
     },
+    "turnControlAgents": {
+      "description": "ACPX agents that may negotiate each active-turn control. A listed agent still has to advertise the control in its live handshake.",
+      "type": "object",
+      "properties": {
+        "steering": { "enum": ["claude", "pi"] },
+        "queuedFollowUp": { "enum": ["pi"] }
+      },
+      "additionalProperties": false
+    },
     "turnControl": {
       "type": "object",
       "required": [

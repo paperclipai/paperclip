@@ -610,14 +610,19 @@ A resumed sandbox lease can contain a workspace whose provider never started. A 
 
 ### Runner lifecycle default
 
-New native Codex, Claude and OpenCode agents store no `lifecycleMode`. For Codex
-and OpenCode on a local target, the controller resolves that to `warm` with the default 5-minute idle
+New native Codex, Claude and OpenCode agents store no `lifecycleMode`. For them
+on a local target, the controller resolves that to `warm` with the default 5-minute idle
 window (`resolveHeartbeatNativeLifecyclePolicy`), so a follow-up turn on the same
 task reuses the live runner and provider session instead of launching and
-loading them again. Claude (ACPX) relaunches its provider process on every
-follow-up turn by design, so warm does not shorten its follow-up and it resolves
-to `per_turn`, as do remote targets, other harnesses and managed providers
-without warm support. An explicit `per_turn` or `warm` choice
+loading them again. Claude (ACPX) still replaces its provider process between runs,
+so that no late tool call of one run can reach the next. A warm runner does this
+while it is idle: 400 ms after the finished turn is acknowledged it retires the old process,
+starts a fresh one and loads the session (`prepare_idle_provider`), and the next
+run adopts that ready process. A runner on a task host leaves this to parking.
+At most eight idle local sessions stay warm (`LOCAL_WARM_IDLE_SESSION_LIMIT`). The
+least recently used ones save their state and stop, and start cold on their next message.
+Remote targets without a reusable lease, other harnesses and managed providers without warm
+support resolve to `per_turn`. An explicit `per_turn` or `warm` choice
 ("Turn by turn" or "Warm session" in the agent's Runner lifecycle field) always
 wins, and a session keeps the policy it was admitted with. The measurements are
 in [`plans/2026-11-07-warm-follow-up-ttft.md`](plans/2026-11-07-warm-follow-up-ttft.md).
