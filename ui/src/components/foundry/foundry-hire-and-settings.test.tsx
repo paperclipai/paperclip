@@ -402,9 +402,32 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
     expect(container.querySelector('[data-testid="foundry-skills-notice"]')).not.toBeNull();
     expect(container.textContent).toContain("Skills are managed inside Microsoft Foundry");
     expect(container.textContent).toContain("Open in Microsoft Foundry");
-    // Inert Paperclip Skills controls must NOT render
+    expect(container.textContent).toContain(
+      "Paperclip MCP tools are included automatically when using the OpenAI Responses protocol",
+    );
     expect(container.querySelector('input[placeholder="Search skills"]')).toBeNull();
     expect(container.textContent).not.toContain("Pinned (always-on)");
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <AgentSkillsTab
+              agent={makeFoundryAgent({
+                adapterConfig: {
+                  ...makeFoundryAgent().adapterConfig,
+                  foundryProtocol: "a2a",
+                },
+              })}
+              companyId="company-1"
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    expect(container.textContent).toContain(
+      "Paperclip MCP tools require the OpenAI Responses protocol and are not available on A2A v1.0 runs.",
+    );
 
     await act(async () => {
       root.unmount();
@@ -422,7 +445,9 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
       );
     });
     expect(container.textContent).toContain("custom-copilot-agent");
-    expect(container.textContent).toContain("Paperclip MCP tools are included automatically");
+    expect(container.textContent).toContain(
+      "Paperclip MCP tools are included automatically when using the OpenAI Responses protocol",
+    );
     expect(container.textContent).not.toContain("enable Paperclip MCP Tools under Runtime");
     expect(container.querySelector("a")?.href).toBe(
       "https://ai.azure.com/foundryProject/p1/agents/custom-copilot-agent",
@@ -484,6 +509,9 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
       );
     });
     expect(container.textContent).toContain("a2a");
+    expect(container.textContent).toContain(
+      "Paperclip MCP tools require the OpenAI Responses protocol and are not available on A2A v1.0 runs.",
+    );
     expect(
       container.querySelector('[aria-label="Paperclip MCP Tools"]'),
     ).toBeNull();

@@ -120,6 +120,12 @@ export function FoundryHiredAgentPanel({
               <SelectItem value="a2a">A2A v1.0 (Agent-to-Agent)</SelectItem>
             </SelectContent>
           </Select>
+          {foundryProtocol === "a2a" && (
+            <p className="text-xs text-muted-foreground">
+              Paperclip MCP tools require the OpenAI Responses protocol and are
+              not available on A2A v1.0 runs.
+            </p>
+          )}
         </div>
 
         <div className="min-w-0 space-y-1">
