@@ -113,6 +113,27 @@ export function isProviderRateLimitNotice(eventType: string, payload: Record<str
     && payload.category === PROVIDER_RATE_LIMITS_NOTICE_CATEGORY;
 }
 
+function mergeProviderRateLimitWindow(
+  prior: ProviderRateLimitWindow,
+  window: ProviderRateLimitWindow,
+): ProviderRateLimitWindow {
+  const incomingResetsAt = window.resetsAt;
+  const priorResetsAt = prior.resetsAt;
+  const resetAdvanced = incomingResetsAt !== null
+    && (priorResetsAt === null || Date.parse(incomingResetsAt) > Date.parse(priorResetsAt));
+  let usedPercent = window.usedPercent;
+  if (usedPercent === null) {
+    usedPercent = resetAdvanced ? null : prior.usedPercent;
+  }
+  return {
+    ...window,
+    usedPercent,
+    resetsAt: incomingResetsAt ?? priorResetsAt,
+    windowMinutes: window.windowMinutes ?? prior.windowMinutes,
+    status: window.status ?? prior.status,
+  };
+}
+
 /**
  * Merge a newer snapshot into the stored one. Runners already merge within a
  * session; this keeps windows another session reported and ignores
@@ -130,13 +151,7 @@ export function mergeProviderRateLimitSnapshots(
   const windows = new Map(stored.windows.map((window) => [window.id, window]));
   for (const window of next.windows) {
     const prior = windows.get(window.id);
-    windows.set(window.id, prior ? {
-      ...window,
-      usedPercent: window.usedPercent ?? prior.usedPercent,
-      resetsAt: window.resetsAt ?? prior.resetsAt,
-      windowMinutes: window.windowMinutes ?? prior.windowMinutes,
-      status: window.status ?? prior.status,
-    } : window);
+    windows.set(window.id, prior ? mergeProviderRateLimitWindow(prior, window) : window);
   }
   // A report about another window does not clear a still-current rejection.
   const reportedIds = new Set(next.windows.map((window) => window.id));
