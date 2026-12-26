@@ -84,6 +84,7 @@ import {
 import type { InspectDatabaseBackupHealthOptions } from "./services/database-backup-health.js";
 import type { StorageService } from "./storage/types.js";
 import { httpLogger, errorHandler } from "./middleware/index.js";
+import { requestActorContext } from "./services/request-actor-context.js";
 import { skillAccessRequestContext } from "./services/skill-access.js";
 import { actorMiddleware } from "./middleware/auth.js";
 import { supportSessionAnswers } from "./middleware/support-session-answers.js";
@@ -768,6 +769,7 @@ export async function createApp(
   // REPLACES whatever actor the request otherwise resolved to, and only on
   // the one endpoint it authorizes (see the middleware for the contract).
   app.use(cloudControlMiddleware());
+  app.use(requestActorContext);
   app.use("/api", runtimePerfActivityMiddleware(runtimePerfTelemetry));
   app.use(authorizationReadScope);
   app.use(supportSessionAnswers(db));

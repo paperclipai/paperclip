@@ -448,6 +448,7 @@ async function runCoalescedChannelPostsBatch(
               ? item.actor.agentId!
               : (item.actor.userId ?? "local-board"),
           agentId: item.actor.agentId,
+          apiKeyId: item.actor.keyId ?? null,
           issueId: pi.newIssueId,
           responsibleUserIdOverride: item.actor.responsibleUserId,
           action:
@@ -467,6 +468,8 @@ async function runCoalescedChannelPostsBatch(
 
       await logActivitiesBatch(tx as unknown as Db, activityInputs, publications, {
         redactor: activityRedactor,
+        // Coalesced from several requests: each input carries its caller's key.
+        requestApiKeyId: null,
       });
 
       const eventInputs: AppendBoardEventInput[] = [];

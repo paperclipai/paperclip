@@ -62,6 +62,7 @@ const auditBaseSelect = {
   entityId: activityLog.entityId,
   agentId: activityLog.agentId,
   runId: activityLog.runId,
+  apiKeyId: activityLog.apiKeyId,
   details: activityLog.details,
   createdAt: activityLog.createdAt,
   cursorCreatedAt: sql<string>`to_char(${activityLog.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`.as("cursor_created_at"),
@@ -246,6 +247,7 @@ export function agentActionAuditService(db: Db) {
           entityId: row.entityId,
           agentId: row.agentId,
           runId: row.runId,
+          apiKeyId: row.apiKeyId,
           responsibleUserId: row.responsibleUserId
             ?? (row.runId ? fallbackRunResponsibleUsers.get(row.runId) ?? null : null),
           createdAt: row.createdAt,

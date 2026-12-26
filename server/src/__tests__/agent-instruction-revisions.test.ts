@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { beforeAll, afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import { agents, agentApiKeys, companies, authUsers, companyMemberships, principalPermissionGrants, heartbeatRuns,
-  agentInstructionRevisions, agentInstructionHeads, issueThreadInteractions, issues, createDb } from "@paperclipai/db";
+  agentInstructionRevisions, agentInstructionHeads, issueThreadInteractions, issues, activityLog, createDb } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentFileStore, snapshotAgentFiles } from "../services/agent-file-store.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
@@ -13,6 +13,7 @@ import { agentInstructionWorkingCopyService } from "../services/agent-instructio
 import { instructionBytes, instructionPath, materializeInstructionBytes, readInstructionBytes } from "../services/agent-instruction-files.js";
 import { agentInstructionsService, resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
 import type { AuthorizationActor } from "../services/authorization.js";
+import { withRequestActor } from "../services/request-actor-context.js";
 import { upsertAgentInstructionsFileSchema } from "@paperclipai/shared";
 
 describe("canonical instruction revisions", () => {
@@ -292,6 +293,19 @@ describe("canonical instruction revisions", () => {
     expect(receipt.changed).toBe(true);
     expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId)))[0].result).toMatchObject({ consumedByRunId: runId });
     await expect(save("another unapproved change", receipt.revision.id)).rejects.toMatchObject({ status: 403 });
+  });
+  it("records the authenticating API key on instruction and managed file changes", async () => {
+    const keyId = randomUUID();
+    const session = { type: "board", userId, source: "session" } as const;
+    const keyed = { type: "board" as const, userId, keyId, source: "board_key" as const };
+    const head = await base();
+    const keyedEntry = await withRequestActor(keyed, () => service.commit({ ...target(), entryFile, baseRevisionId: head.revision.id, content: "keyed entry", source: "board" }, keyed));
+    await withRequestActor(keyed, () => agentFileStore(db).write({ ...target(), path: "notes.txt", bytes: Buffer.from("keyed notes"), baseHash: null }, keyed));
+    await withRequestActor(session, () => service.commit({ ...target(), entryFile, baseRevisionId: keyedEntry.revision.id, content: "session entry", source: "board" }, session));
+    const events = await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, "agent.files_updated")));
+    const byPath = (detailPath: string) => events.filter((event) => event.details?.path === detailPath).map((event) => event.apiKeyId);
+    expect(byPath(entryFile).sort()).toEqual([keyId, null].sort());
+    expect(byPath("notes.txt")).toEqual([keyId]);
   });
   it("shares head/CAS and attribution between board and agent writers", async () => {
     const first = await base();

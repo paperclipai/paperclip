@@ -693,7 +693,7 @@
     "packages/shared/src/tool-policy-audience.ts": "02768e3a2bf9669eb2e80d9fca86e47080c6a053",
     "packages/shared/src/trust-policy.ts": "472fee1c671eef6b895fd4bd72aa14db9c6d07d7",
     "packages/shared/src/types/access.ts": "015d51792da07acaebe59e0e395698d207811d0d",
-    "packages/shared/src/types/activity.ts": "6f5f27417a0bb26ec4daba6ec16a04ce31e484f2",
+    "packages/shared/src/types/activity.ts": "86c9efeb64b74b56cac225b0870093fc1bcb8db0",
     "packages/shared/src/types/adapter-registry.ts": "bd9b0a1f7980bf444f7f3d75a4687874014c4bca",
     "packages/shared/src/types/adapter-skills.ts": "ac77f7e013e8fb8de6fcbe916b7f7923554de815",
     "packages/shared/src/types/agent-lifecycle.ts": "841ccc2267b691303596a2755c1fa69333170994",
