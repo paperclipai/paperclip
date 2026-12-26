@@ -41,6 +41,7 @@ import {
   ToggleField,
 } from "../components/agent-config-primitives";
 import { InstanceGeneralSettings } from "./InstanceGeneralSettings";
+import { PaperclipVersionSection } from "../components/PaperclipVersionSection";
 import { CompanyAiBillingPolicyCard } from "../components/CompanyAiBillingPolicyCard";
 import { CompanyEmergencyStopCard } from "../components/CompanyEmergencyStopCard";
 
@@ -504,6 +505,8 @@ export function CompanySettings() {
           errorMessage={governanceMutation.error ? describeError(governanceMutation.error).body : null}
         />
       </div>
+      <PaperclipVersionSection />
+
       <AgentObservabilitySettingsSection companyId={selectedCompanyId!} />
 
       <CompanyAiBillingPolicyCard

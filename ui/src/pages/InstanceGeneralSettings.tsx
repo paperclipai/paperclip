@@ -11,12 +11,12 @@ import {
 import { LogOut, SlidersHorizontal } from "lucide-react";
 import { describeError } from "@/api/errors";
 import { experimentalSettingsQueryOptions } from "@/api/companies-query";
-import { healthApi } from "@/api/health";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { ModeBadge } from "@/components/access/ModeBadge";
 import { Button } from "../components/ui/button";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
+import { healthQueryOptions } from "@/lib/health-query";
 import { queryKeys } from "../lib/queryKeys";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { cn } from "../lib/utils";
@@ -45,10 +45,7 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
     queryFn: () => instanceSettingsApi.getGeneral(),
   });
   const generalView = useQueryView(generalQuery);
-  const healthQuery = useQuery({
-    queryKey: queryKeys.health,
-    queryFn: () => healthApi.get(),
-  });
+  const healthQuery = useQuery(healthQueryOptions());
   const healthView = useQueryView(healthQuery);
   const isWaitingForSettings =
     generalQuery.isLoading ||
