@@ -38,7 +38,7 @@ function cacheKeyForTarget(command: string, target: AdapterExecutionTarget | nul
 }
 
 export function minimumClaudeCliVersionForModel(model: string): string | null {
-  const modelId = model.trim().replace(/\[1m\]$/, "").replace(/^(?:(?:us|eu|apac|global|jp|au)\.)?anthropic\./, "");
+  const modelId = model.trim().replace(/\[1m\]$/, "").replace(/^(?:[a-z]+\.)?anthropic\./, "");
   // Claude Code 2.1.321 changelog: "Added Claude Fable 5.2 (`claude-fable-5-2`)".
   if (modelId === "claude-fable-5-2") return "2.1.321";
   // Claude Code 2.1.354 changelog: "Added Claude Opus 5.6 (`claude-opus-5-6`)" and Sonnet 5.6.
