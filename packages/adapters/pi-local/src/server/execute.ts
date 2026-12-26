@@ -71,6 +71,9 @@ const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const PAPERCLIP_SESSIONS_DIR = path.join(os.homedir(), ".pi", "paperclips");
 const PI_AGENT_SKILLS_DIR = path.join(os.homedir(), ".pi", "agent", "skills");
 
+const PI_LOCAL_PROMPT_ARG_MAX_BYTES = 120_000;
+const PI_LOCAL_PROMPT_HISTORY_MIN_BYTES = 8_000;
+
 function firstNonEmptyLine(text: string): string {
   return (
     text
@@ -708,39 +711,73 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const runAttempt = async (sessionFile: string) => {
         const attemptResumedSession = canResumeSession && sessionFile === sessionPath;
         await hydrateFreshSessionHandoff(ctx, { resumedSession: attemptResumedSession });
-        const attemptSections = selectPaperclipPromptSections(context, {
+        const sectionOptions = {
           resumedSession: attemptResumedSession,
           includeCommunicationGuidance: false,
           includeExecutionContract: systemOwnsDefaultPolicy ? false : undefined,
-        });
-        const attemptBootstrapPrompt = !attemptResumedSession && bootstrapPromptTemplate.trim().length > 0
-          ? renderTemplate(bootstrapPromptTemplate, templateData).trim()
-          : "";
-        const attemptWakePrompt = attemptSections.wakePrompt;
-        const attemptRenderedHeartbeatPrompt = attemptResumedSession && attemptWakePrompt.length > 0
-          || isPaperclipRecoveryWakePayload(context.paperclipWake)
-          || !hasCustomPromptTemplate
-          ? ""
-          : renderTemplate(promptTemplate, templateData);
-        const attemptBaseUserPrompt = joinPromptSections([
-          attemptBootstrapPrompt,
-          attemptWakePrompt,
-          attemptSections.taskContextNote,
-          sessionHandoffNote,
-          attemptRenderedHeartbeatPrompt,
-        ]);
-        const userPrompt = joinPromptSections([
-          selectInitialCommunicationGuidance(context, { resumedSession: attemptResumedSession }),
-          attemptBaseUserPrompt,
-        ]);
+        };
+        const buildAttemptPrompt = (sections: { taskContextNote: string; wakePrompt: string }) => {
+          const attemptBootstrapPrompt = !attemptResumedSession && bootstrapPromptTemplate.trim().length > 0
+            ? renderTemplate(bootstrapPromptTemplate, templateData).trim()
+            : "";
+          const attemptWakePrompt = sections.wakePrompt;
+          const attemptRenderedHeartbeatPrompt = attemptResumedSession && attemptWakePrompt.length > 0
+            || isPaperclipRecoveryWakePayload(context.paperclipWake)
+            || !hasCustomPromptTemplate
+            ? ""
+            : renderTemplate(promptTemplate, templateData);
+          const attemptBaseUserPrompt = joinPromptSections([
+            attemptBootstrapPrompt,
+            attemptWakePrompt,
+            sections.taskContextNote,
+            sessionHandoffNote,
+            attemptRenderedHeartbeatPrompt,
+          ]);
+          return {
+            attemptBootstrapPrompt,
+            attemptWakePrompt,
+            attemptTaskContextNote: sections.taskContextNote,
+            attemptRenderedHeartbeatPrompt,
+            userPrompt: joinPromptSections([
+              selectInitialCommunicationGuidance(context, { resumedSession: attemptResumedSession }),
+              attemptBaseUserPrompt,
+            ]),
+          };
+        };
+        let attemptPrompt = buildAttemptPrompt(selectPaperclipPromptSections(context, sectionOptions));
+        if (Buffer.byteLength(attemptPrompt.userPrompt, "utf8") > PI_LOCAL_PROMPT_ARG_MAX_BYTES) {
+          const fixedBytes = Buffer.byteLength(attemptPrompt.userPrompt, "utf8")
+            - Buffer.byteLength(attemptPrompt.attemptWakePrompt, "utf8");
+          // The bound caps only the continuation inside the wake prompt;
+          // connector instructions and other wake text stay. Re-measure the
+          // rendered prompt and tighten the bound until it fits, or the
+          // continuation reaches its floor.
+          let maxBytes = Math.max(
+            PI_LOCAL_PROMPT_HISTORY_MIN_BYTES,
+            PI_LOCAL_PROMPT_ARG_MAX_BYTES - fixedBytes,
+          );
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            attemptPrompt = buildAttemptPrompt(selectPaperclipPromptSections(context, {
+              ...sectionOptions,
+              boundContinuationForRunnerTurn: { maxBytes },
+            }));
+            const renderedBytes = Buffer.byteLength(attemptPrompt.userPrompt, "utf8");
+            if (renderedBytes <= PI_LOCAL_PROMPT_ARG_MAX_BYTES || maxBytes <= PI_LOCAL_PROMPT_HISTORY_MIN_BYTES) break;
+            maxBytes = Math.max(
+              PI_LOCAL_PROMPT_HISTORY_MIN_BYTES,
+              maxBytes - (renderedBytes - PI_LOCAL_PROMPT_ARG_MAX_BYTES),
+            );
+          }
+        }
+        const { userPrompt } = attemptPrompt;
         const promptMetrics = {
           systemPromptChars: renderedSystemPromptExtension.length,
           promptChars: userPrompt.length,
-          bootstrapPromptChars: attemptBootstrapPrompt.length,
-          wakePromptChars: attemptWakePrompt.length,
-          taskContextChars: attemptSections.taskContextNote.length,
+          bootstrapPromptChars: attemptPrompt.attemptBootstrapPrompt.length,
+          wakePromptChars: attemptPrompt.attemptWakePrompt.length,
+          taskContextChars: attemptPrompt.attemptTaskContextNote.length,
           sessionHandoffChars: sessionHandoffNote.length,
-          heartbeatPromptChars: attemptRenderedHeartbeatPrompt.length,
+          heartbeatPromptChars: attemptPrompt.attemptRenderedHeartbeatPrompt.length,
         };
         const args = buildArgs(sessionFile, userPrompt);
         if (onMeta) {
