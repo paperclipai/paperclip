@@ -96,6 +96,7 @@ import {
 } from "../secrets.js";
 import { createToolGatewayService } from "../tool-gateway.js";
 import { withIgnoredAssignedMcpNewUnboundProfileInsert } from "../assigned-mcp-invalidation-guard.js";
+import { getRegisteredToolGateway, listRegisteredPluginToolNames } from "../tool-gateway-registry.js";
 import { toolAccessService } from "../tool-access.js";
 import { readCachedToolProfileEntriesByProfileIds } from "../tool-access-read-cache.js";
 import { isNativeRuntimeAssignmentProfile } from "../tool-access/profiles/native-assignment.js";
@@ -1018,7 +1019,7 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     typeof input.expectedAssignmentDigest === "string" && input.expectedAssignmentDigest.length > 0
       ? `native:${input.agent.id}:${input.expectedAssignmentDigest}`
       : null;
-  const [effective, runIdentity, prefetchedGithubBotConnectionIds, prefetchedProfileGatewayRows] = await Promise.all([
+  const [effective, runIdentity, prefetchedGithubBotConnectionIds, prefetchedProfileGatewayRows, discoveredPluginToolNames] = await Promise.all([
     access.getEffectiveToolAssignmentsForAgent(
       input.agent.companyId,
       input.agent.id,
@@ -1052,6 +1053,7 @@ export async function buildPaperclipRuntimeMcpServers(input: {
         )
       : Promise.resolve(null),
     expectedProfileKey ? findProfileWithGateways(expectedProfileKey) : Promise.resolve(null),
+    listRegisteredPluginToolNames(input.db, { companyId: input.agent.companyId, agentId: input.agent.id, runId: input.runId }),
   ]);
   const [resolvedInstalledConnections, githubBotConnectionIds, spekoConnectionIds] = await Promise.all([
     runIdentity?.activeIdentityContextId
@@ -1116,8 +1118,34 @@ export async function buildPaperclipRuntimeMcpServers(input: {
   const assignedTools = effective.allowedTools.filter((tool) =>
     assignedConnectionIds.has(tool.connectionId),
   );
-  const service = createToolGatewayService(input.db);
-  if (assignedConnections.length === 0) {
+  const service = getRegisteredToolGateway(input.db) ?? createToolGatewayService(input.db);
+  let pluginToolNames = discoveredPluginToolNames;
+  const assignment = {
+    version: 1,
+    agentId: input.agent.id,
+    connections: assignedConnections.map((connection) => connection.id).sort(),
+    tools: assignedTools.map((tool) => tool.id).sort(),
+    ...(pluginToolNames.length ? { pluginTools: pluginToolNames } : {}),
+  };
+  let assignmentDigest = createHash("sha256")
+    .update(JSON.stringify(assignment))
+    .digest("hex");
+  if (
+    pluginToolNames.length > 0 &&
+    input.expectedAssignmentDigest !== undefined &&
+    input.expectedAssignmentDigest !== assignmentDigest
+  ) {
+    const connectionAssignment = { ...assignment };
+    delete connectionAssignment.pluginTools;
+    const connectionAssignmentDigest = createHash("sha256")
+      .update(JSON.stringify(connectionAssignment))
+      .digest("hex");
+    if (input.expectedAssignmentDigest === connectionAssignmentDigest) {
+      pluginToolNames = [];
+      assignmentDigest = connectionAssignmentDigest;
+    }
+  }
+  if (assignedConnections.length === 0 && pluginToolNames.length === 0) {
     const permittedConnections =
       permittedConnectionIds.size > 0
         ? await input.db
@@ -1152,15 +1180,6 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     });
     return [];
   }
-  const assignment = {
-    version: 1,
-    agentId: input.agent.id,
-    connections: assignedConnections.map((connection) => connection.id).sort(),
-    tools: assignedTools.map((tool) => tool.id).sort(),
-  };
-  const assignmentDigest = createHash("sha256")
-    .update(JSON.stringify(assignment))
-    .digest("hex");
   // Native runs may lose access after their immutable context is captured, but
   // they must never gain a new or changed assignment during dispatch.
   if (
@@ -1198,6 +1217,11 @@ export async function buildPaperclipRuntimeMcpServers(input: {
         .map((entry) => entry.connectionId!),
     );
     const entries = [
+      ...pluginToolNames.map((toolName) => ({
+        selectorType: "tool_name" as const,
+        effect: "include" as const,
+        toolName,
+      })),
       ...assignedConnections
         .filter((connection) => fullConnectionIds.has(connection.id))
         .map((connection) => ({

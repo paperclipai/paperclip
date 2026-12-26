@@ -1,5 +1,6 @@
 import type { ConnectionManagementContext } from "./connection-management.js";
 import { createHash } from "node:crypto";
+import { githubGuestBotConnectionForSession } from "./chat-github-tools.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { getActorTeamIds, safeTeamUuidSql } from "./authorization-read-scope.js";
 import type { ToolApprovalClaim } from "./tool-approval-execution.js";
@@ -99,6 +100,7 @@ export type ToolAccessContext = {
   responsibleUserId?: string | null;
   heartbeatRunId: string | null;
   issueId: string | null;
+  issueWorkMode?: string | null;
   projectId: string | null;
   routineId: string | null;
   gatewayId: string | null;
@@ -252,8 +254,8 @@ type DecisionCacheState = {
     routineId: string | null;
     executionPolicy: unknown;
   }> | undefined;
-  lastIssueId: string | null;
-  lastIssueRows: Array<{ companyId: string; projectId: string | null; executionPolicy: unknown }> | undefined;
+  lastIssueKey: string | null;
+  lastIssueRows: Array<{ companyId: string; projectId: string | null; executionPolicy: unknown; workMode?: string | null }> | undefined;
   lastProjectId: string | null;
   lastProjectRows: Array<{ companyId: string; executionWorkspacePolicy: unknown }> | undefined;
   lastRoutineId: string | null;
@@ -308,7 +310,7 @@ function resetDecisionCacheState(state: DecisionCacheState): void {
   state.lastAgentRows = undefined;
   state.lastRunId = null;
   state.lastRunRows = undefined;
-  state.lastIssueId = null;
+  state.lastIssueKey = null;
   state.lastIssueRows = undefined;
   state.lastProjectId = null;
   state.lastProjectRows = undefined;
@@ -354,7 +356,7 @@ function getDecisionCacheState(cache: ToolAccessDecisionCache | undefined): Deci
       lastAgentRows: undefined,
       lastRunId: null,
       lastRunRows: undefined,
-      lastIssueId: null,
+      lastIssueKey: null,
       lastIssueRows: undefined,
       lastProjectId: null,
       lastProjectRows: undefined,
@@ -1640,7 +1642,7 @@ export type DecidedToolAccessContext = {
 
 const TOOL_POLICY_COMPANY_NAME_UNIQUE = "tool_policies_company_name_uq";
 
-export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "update" | "delete" | "transaction">, options: { toolActionSigningSecret?: string } = {}) {
+export function toolAccessPolicyService(db: Pick<Db, "select" | "execute" | "insert" | "update" | "delete" | "transaction">, options: { toolActionSigningSecret?: string } = {}) {
   ensureToolAccessReadCacheHooks(db);
   async function decidedOrLoadedContext(input: ToolAccessDecisionInput, decided?: DecidedToolAccessContext) {
     if (decided?.input === input) return decided.loaded as Awaited<ReturnType<typeof loadContext>>;
@@ -1912,6 +1914,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     let agentId = input.actor.agentId ?? (input.actor.actorType === "agent" ? input.actor.actorId : null);
     let heartbeatRunId = input.runContext?.heartbeatRunId ?? null;
     let issueId = input.runContext?.issueId ?? null;
+    let issueWorkMode: string | null = null;
     let projectId = input.runContext?.projectId ?? null;
     let routineId = input.runContext?.routineId ?? null;
     const gatewayId = input.runContext?.gatewayId ?? null;
@@ -2010,18 +2013,24 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
     if (issueId) {
       const contextIssueId = issueId;
-      let issueRows: Array<{ companyId: string; projectId: string | null; executionPolicy: unknown }>;
-      if (cacheState && cacheState.lastIssueId === contextIssueId && cacheState.lastIssueRows !== undefined) {
+      const needsWorkMode = input.request.providerType === "paperclip_plugin";
+      const issueKey = needsWorkMode ? `plugin-issue:${contextIssueId}` : `issue:${contextIssueId}`;
+      let issueRows: Array<{ companyId: string; projectId: string | null; executionPolicy: unknown; workMode?: string | null }>;
+      if (cacheState && cacheState.lastIssueKey === issueKey && cacheState.lastIssueRows !== undefined) {
         issueRows = cacheState.lastIssueRows;
       } else {
-        const issueKey = `issue:${contextIssueId}`;
         const cachedIssue = cacheState?.resolved.get(issueKey) as typeof issueRows | undefined;
         issueRows = cachedIssue !== undefined
           ? cachedIssue
           : await cachedRead(cache, cacheState, issueKey, async () =>
-              db.select({ companyId: issues.companyId, projectId: issues.projectId, executionPolicy: issues.executionPolicy }).from(issues).where(eq(issues.id, contextIssueId)));
+              db.select({
+                companyId: issues.companyId,
+                projectId: issues.projectId,
+                executionPolicy: issues.executionPolicy,
+                ...(needsWorkMode ? { workMode: issues.workMode } : {}),
+              }).from(issues).where(eq(issues.id, contextIssueId)));
         if (cacheState) {
-          cacheState.lastIssueId = contextIssueId;
+          cacheState.lastIssueKey = issueKey;
           cacheState.lastIssueRows = issueRows;
         }
       }
@@ -2033,6 +2042,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         return { ok: false, redaction, decision: decision("deny", "deny_run_context_mismatch", "Project context does not match the issue context.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
       projectId = projectId ?? issue.projectId;
+      issueWorkMode = issue.workMode ?? null;
       issueExecutionPolicy = issue.executionPolicy;
     }
     if (projectId) {
@@ -2290,6 +2300,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         responsibleUserId,
         heartbeatRunId,
         issueId,
+        issueWorkMode,
         projectId,
         routineId,
         gatewayId,
@@ -2970,6 +2981,21 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     if (!cache) options.captureContext?.({ input, loaded });
     if (!loaded.ok) return loaded.decision;
     const { ctx, redaction } = loaded;
+    if (ctx.providerType === "paperclip_plugin") {
+      if ((ctx.issueWorkMode ?? "standard") !== "standard") {
+        return decision("deny", "deny_policy_block", "Plugin tools require standard work mode.", [], [], { redactionPlan: redaction.redactionPlan });
+      }
+      if (ctx.heartbeatRunId && ctx.issueId && ctx.agentId) {
+        const guestConnection = await cachedRead(cache, cacheState,
+          `plugin-guest:${ctx.companyId}:${ctx.agentId}:${ctx.heartbeatRunId}:${ctx.issueId}`,
+          () => githubGuestBotConnectionForSession(db, {
+            companyId: ctx.companyId, agentId: ctx.agentId, runId: ctx.heartbeatRunId, issueId: ctx.issueId,
+          }));
+        if (guestConnection) {
+          return decision("deny", "deny_policy_block", "Sponsored GitHub runs cannot use plugin tools.", [], [], { redactionPlan: redaction.redactionPlan });
+        }
+      }
+    }
     const admittedRates = options.admittedInvocationId
       ? await admittedRateLimitAdmissions(ctx, options.admittedInvocationId, input.consumeRateLimit === true ? undefined : options.admittedPreviewHash) : [];
     if (options.admittedInvocationId && input.consumeRateLimit === true && admittedRates === null) {
@@ -3006,9 +3032,36 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         "This connection is not installed for this agent.", [], [], { redactionPlan: redaction.redactionPlan });
     }
     const blockedByConnectionInstall = isConnectionBlockedForAgent(connectionBoundary, ctx.lowTrust);
+    const gatewayId = ctx.gatewayId;
+    const [runtimeGateway] = ctx.providerType === "paperclip_plugin" && gatewayId
+      ? await cachedRead(cache, cacheState, `runtime-plugin-gateway:${ctx.companyId}:${gatewayId}`, async () =>
+          db.select({ profileId: toolMcpGateways.profileId, metadata: toolMcpGateways.metadata })
+            .from(toolMcpGateways)
+            .where(and(eq(toolMcpGateways.companyId, ctx.companyId), eq(toolMcpGateways.id, gatewayId)))
+            .limit(1))
+      : [];
+    const isRuntimePlugin = typeof runtimeGateway?.metadata?.nativeRuntimeAssignmentDigest === "string";
+    if (isRuntimePlugin) {
+      const entries = await cachedRead(cache, cacheState, `runtime-plugin-entries:${ctx.companyId}:${runtimeGateway.profileId}`, async () =>
+        db.select({ effect: toolProfileEntries.effect, toolName: toolProfileEntries.toolName })
+          .from(toolProfileEntries)
+          .innerJoin(toolProfiles, eq(toolProfiles.id, toolProfileEntries.profileId))
+          .where(and(
+            eq(toolProfileEntries.companyId, ctx.companyId),
+            eq(toolProfileEntries.profileId, runtimeGateway.profileId),
+            eq(toolProfiles.status, "active"),
+            eq(toolProfileEntries.selectorType, "tool_name"),
+          )));
+      const matchingEntries = entries.filter((entry) => entry.toolName === ctx.toolName);
+      if (!matchingEntries.some((entry) => entry.effect === "include") || matchingEntries.some((entry) => entry.effect === "exclude")) {
+        return decision("deny", "deny_default", "Plugin tool is outside this run's MCP assignment.", [], [], { redactionPlan: redaction.redactionPlan });
+      }
+    }
     let profileState: EffectiveProfileState | undefined;
     let effectiveProfileKey: string | undefined;
-    if (
+    if (isRuntimePlugin) {
+      profileState = await effectiveProfiles({ ...ctx, gatewayId: null }, cache, cacheState);
+    } else if (
       cacheState
       && cacheState.lastEffCompanyId === ctx.companyId
       && cacheState.lastEffAgentId === ctx.agentId
