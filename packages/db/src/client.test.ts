@@ -266,18 +266,38 @@ describeEmbeddedPostgres("applyPendingMigrations", () => {
       `;
       await sql`ANALYZE heartbeat_runs`;
       const runId = child!.retry_of_run_id;
-      const plan = await sql`
-        EXPLAIN (FORMAT JSON) SELECT * FROM heartbeat_runs
+      type PlanNode = {
+        "Index Name"?: string;
+        "Index Cond"?: string;
+        "Actual Rows": number;
+        "Shared Hit Blocks": number;
+        "Shared Read Blocks": number;
+        Plans?: PlanNode[];
+      };
+      type ExplainRow = { "QUERY PLAN": { Plan: PlanNode }[] };
+      function planNodes(node: PlanNode): PlanNode[] {
+        return [node, ...(node.Plans ?? []).flatMap(planNodes)];
+      }
+
+      const plan = await sql<ExplainRow[]>`
+        EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM heartbeat_runs
         WHERE company_id = ${companyId} AND retry_of_run_id = ${runId}
         ORDER BY created_at DESC, id DESC LIMIT 1
       `;
-      const agentPlan = await sql`
-        EXPLAIN (FORMAT JSON) SELECT * FROM heartbeat_runs
+      const agentPlan = await sql<ExplainRow[]>`
+        EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM heartbeat_runs
         WHERE company_id = ${companyId} AND agent_id = ${agentId} AND retry_of_run_id = ${runId}
         ORDER BY created_at DESC, id DESC LIMIT 2
       `;
       for (const result of [plan, agentPlan]) {
-        expect(JSON.stringify(result)).toContain("heartbeat_runs_company_retry_of_idx");
+        const root = result[0]!["QUERY PLAN"][0]!.Plan;
+        const scan = planNodes(root).find((node) => node["Index Name"] === "heartbeat_runs_company_retry_of_idx");
+        expect(scan, JSON.stringify(root)).toBeDefined();
+        expect(scan!["Index Cond"]).toMatch(/\bcompany_id\s*=/);
+        expect(scan!["Index Cond"]).toMatch(/\bretry_of_run_id\s*=/);
+        expect(scan!["Actual Rows"]).toBe(1);
+        // Count the whole lookup, including heap access for a bitmap plan.
+        expect(root["Shared Hit Blocks"] + root["Shared Read Blocks"]).toBeLessThan(32);
       }
     } finally {
       await sql.end();
