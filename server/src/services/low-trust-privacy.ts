@@ -647,7 +647,7 @@ export async function assertLowTrustTaskWriteAllowed(
     })
     .from(issues)
     .where(and(eq(issues.id, issue.id), eq(issues.companyId, companyId)));
-  const [liveIssue] = options?.lockForUpdate ? await liveQuery.for("update") : await liveQuery;
+  const [liveIssue] = options?.lockForUpdate ? await liveQuery.for("no key update") : await liveQuery;
 
   if (!liveIssue) return;
 
