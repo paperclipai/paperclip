@@ -39,6 +39,11 @@ describe("a native run that ends because its sandbox disk filled", () => {
       .toBe("native_event_replay_conflict");
     expect(nativeSessionFailureSourceCode(new NativeProviderTerminalFailure("approval_required", false, "Approval required"), true))
       .toBe("native_provider_approval_required");
+    // An oversized durable command keeps its size advice on a full disk; the
+    // operator must shrink the command, not free space.
+    expect(nativeSessionFailureSourceCode(new Error(
+      "Durable PRP command journal bound exceeded: command_payload_too_large."), true))
+      .toBe("native_command_payload_too_large");
     expect(nativeSessionFailureDisposition(1, new Date(), nativeSessionFailureSourceCode(new Error("runnerd exited"))))
       .toMatchObject({ phase: "retryable_failure" });
   });
