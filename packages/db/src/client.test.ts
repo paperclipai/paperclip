@@ -259,3 +259,38 @@ describeEmbeddedPostgres("applyPendingMigrations", () => {
     await expect(inspectMigrations(connectionString)).resolves.toMatchObject({ status: "upToDate" });
   }, 20_000);
 });
+
+describeEmbeddedPostgres("scoped outage probe migration", () => {
+  it("binds a start-only probe and admits one concurrent owner", async () => {
+    const connectionString = await createTempDatabase();
+    const sql = postgres(connectionString, { max: 16, onnotice: () => {} });
+    cleanups.push(() => sql.end());
+    await sql`select open_scoped_outage('company', 'agent')`;
+    const claims = await Promise.all(Array.from({ length: 16 }, (_, i) =>
+      sql`select * from reserve_scoped_probe('company', 'agent', ${`run-${i}`}, ${`owner-${i}`}, 60000, 'start')`));
+    expect(claims.filter(rows => rows[0].admitted)).toHaveLength(1);
+    const [state] = await sql`select * from scoped_outage_brakes where company_id='company' and agent_id='agent'`;
+    // The application uses bound_run_id to exclude a running probe after lease expiry.
+    expect(state.bound_run_id).toBe(state.probe_run_id);
+    const [stale] = await sql`select release_scoped_probe('company', 'agent', 'stale') as released`;
+    expect(stale.released).toBe(false);
+    await sql`select hold_scoped_work('company', 'agent', clock_timestamp()+interval '1 minute')`;
+    await sql`select close_scoped_outage('company', 'other-agent')`;
+    expect((await sql`select opened from scoped_outage_brakes where company_id='company' and agent_id='agent'`)[0].opened).toBe(true);
+    await sql`select close_scoped_outage('company', 'agent')`;
+    expect(await sql`select * from due_scoped_wakes(clock_timestamp())`).toHaveLength(1);
+  }, 60_000);
+
+  it("keeps creation reservations unbound until the run insertion transaction", async () => {
+    const connectionString = await createTempDatabase();
+    const sql = postgres(connectionString, { onnotice: () => {} });
+    cleanups.push(() => sql.end());
+    await sql`select open_scoped_outage('company', 'agent')`;
+    await sql`select * from reserve_scoped_probe('company', 'agent', 'action', 'owner', 60000, 'creation')`;
+    expect((await sql`select bound_run_id from scoped_outage_brakes`)[0].bound_run_id).toBeNull();
+    await sql.begin(async tx => {
+      expect((await tx`select bind_scoped_probe('company', 'agent', 'action', 'owner', 'created') as bound`)[0].bound).toBe(true);
+    });
+    expect((await sql`select bound_run_id from scoped_outage_brakes`)[0].bound_run_id).toBe("created");
+  }, 60_000);
+});
