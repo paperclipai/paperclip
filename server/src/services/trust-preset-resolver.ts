@@ -3,6 +3,8 @@ import {
   agents,
   companySecretBindings,
   companySecrets,
+  issueAccessGrants,
+  issues,
   projectAccessMembers,
   projects,
   teamMembers,
@@ -424,7 +426,7 @@ export async function loadTeamDerivedLowTrustBoundary(
   return readOncePerRequest(
     `team_low_trust_boundary:${companyId}:${teamId}:${agentId}`,
     async () => {
-      const [ownedProjects, sharedProjects, teamAgentMembers, teamSecrets] = await Promise.all([
+      const [ownedProjects, sharedProjects, sharedIssues, teamAgentMembers, teamSecrets] = await Promise.all([
         db
           .select({ id: projects.id })
           .from(projects)
@@ -437,6 +439,20 @@ export async function loadTeamDerivedLowTrustBoundary(
               eq(projectAccessMembers.companyId, companyId),
               eq(projectAccessMembers.subjectType, "team"),
               eq(projectAccessMembers.subjectId, teamId),
+            ),
+          ),
+        db
+          .select({ issueId: issueAccessGrants.issueId })
+          .from(issueAccessGrants)
+          .innerJoin(
+            issues,
+            and(eq(issues.id, issueAccessGrants.issueId), eq(issues.companyId, companyId)),
+          )
+          .where(
+            and(
+              eq(issueAccessGrants.subjectType, "team"),
+              eq(issueAccessGrants.subjectId, teamId),
+              isNull(issueAccessGrants.revokedAt),
             ),
           ),
         db
@@ -501,12 +517,14 @@ export async function loadTeamDerivedLowTrustBoundary(
           ...sharedProjects.map((row) => row.projectId),
         ]),
       ].sort();
+      const issueIds = [...new Set(sharedIssues.map((row) => row.issueId))].sort();
       const allowedSecretBindingIds = [...new Set(teamSecrets.map((row) => row.id))].sort();
 
       return {
         mode: LOW_TRUST_REVIEW_PRESET,
         companyId,
         projectIds,
+        ...(issueIds.length > 0 ? { issueIds } : {}),
         allowedAgentIds,
         allowedSecretBindingIds,
       };

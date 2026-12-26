@@ -180,11 +180,22 @@ export function CompanyTeams() {
     const lowTrustAgentCount = members.filter(
       (m) => m.principalType === "agent" && m.trustLevel === "low_trust_review",
     ).length;
+    const standardTrustAgentCount = agentCount - lowTrustAgentCount;
+    const agentTrustPosture =
+      standardTrustAgentCount === 0 && lowTrustAgentCount === 0
+        ? "empty"
+        : standardTrustAgentCount > 0 && lowTrustAgentCount > 0
+          ? "mixed"
+          : lowTrustAgentCount > 0
+            ? "low_trust"
+            : "standard";
     return {
       ...raw,
       humanCount,
       agentCount,
+      standardTrustAgentCount,
       lowTrustAgentCount,
+      agentTrustPosture,
       isLowTrustPod: lowTrustAgentCount > 0,
       members,
     };
@@ -477,6 +488,9 @@ export function CompanyTeams() {
               <AlertDialogDescription>
                 This hides the team from pickers while preserving audit history and existing
                 security boundaries.
+                {enrichedTeamDetail.lowTrustAgentCount > 0
+                  ? " Archiving pauses team-scoped access for low-trust agents on this team until they are moved to another active team or given an explicit boundary."
+                  : ""}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter className="sm:justify-between">
