@@ -16,6 +16,7 @@ import { useCompany } from "../context/CompanyContext";
 import { useToastActions } from "../context/ToastContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
+import { canFetchProjectDetail, projectDetailQueryOptions } from "@/lib/project-detail-query";
 import { ProjectProperties, type ProjectConfigFieldKey, type ProjectFieldSaveState } from "../components/ProjectProperties";
 import { InlineEditor } from "../components/InlineEditor";
 import { ProjectTile } from "../components/ProjectTile";
@@ -155,32 +156,6 @@ function ProjectTilePicker({
   );
 }
 
-function matchesProjectRef(project: Project, lookupCompanyId: string | undefined, routeProjectRef: string): boolean {
-  if (!routeProjectRef || (lookupCompanyId && project.companyId !== lookupCompanyId)) return false;
-  if (!lookupCompanyId && !isUuidLike(routeProjectRef)) return false;
-  return project.id === routeProjectRef || projectRouteRef(project) === routeProjectRef;
-}
-
-function findCachedProjectPlaceholder(
-  queryClient: ReturnType<typeof useQueryClient>, previous: Project | undefined,
-  lookupCompanyId: string | undefined, routeProjectRef: string,
-): Project | undefined {
-  const normalize = (p: Project) => (Array.isArray(p.workspaces) ? p : { ...p, workspaces: [] });
-  if (previous && previous.id === routeProjectRef && matchesProjectRef(previous, lookupCompanyId, routeProjectRef)) return previous;
-  if (!lookupCompanyId) return undefined;
-  const slugMatches = new Map<string, Project>();
-  if (previous && matchesProjectRef(previous, lookupCompanyId, routeProjectRef)) slugMatches.set(previous.id, previous);
-  for (const includeArchived of [true, false]) {
-    for (const item of queryClient.getQueryData<Project[]>(queryKeys.projects.list(lookupCompanyId, { includeArchived })) ?? []) {
-      if (!matchesProjectRef(item, lookupCompanyId, routeProjectRef)) continue;
-      if (item.id === routeProjectRef) return normalize(item);
-      if (!slugMatches.has(item.id)) slugMatches.set(item.id, item);
-      if (slugMatches.size > 1) return undefined;
-    }
-  }
-  return slugMatches.size === 1 ? normalize([...slugMatches.values()][0]!) : undefined;
-}
-
 /* ── Main project page ── */
 
 export function ProjectDetail() {
@@ -209,7 +184,7 @@ export function ProjectDetail() {
     return companies.find((company) => company.issuePrefix.toUpperCase() === requestedPrefix)?.id ?? null;
   }, [companies, companyPrefix]);
   const lookupCompanyId = routeCompanyId ?? selectedCompanyId ?? undefined;
-  const canFetchProject = routeProjectRef.length > 0 && (isUuidLike(routeProjectRef) || Boolean(lookupCompanyId));
+  const canFetchProject = canFetchProjectDetail(routeProjectRef, lookupCompanyId);
   const resolvedView = routeProjectRef
     ? resolveProjectDetailView(location.pathname, location.search, routeProjectRef)
     : null;
@@ -217,15 +192,9 @@ export function ProjectDetail() {
   const pluginTabFromSearch = isProjectPluginTab(activeView) ? activeView : null;
   const isSettingsView = isProjectSettingsView(activeView);
 
-  const projectQuery = useQuery({
-    queryKey: [...queryKeys.projects.detail(routeProjectRef), lookupCompanyId ?? null],
-    queryFn: () => projectsApi.get(routeProjectRef, lookupCompanyId),
-    enabled: canFetchProject,
-    // Seed from projects.list cache on navigation from /projects or sidebar, and
-    // preserve current project across URL canonicalization without crossing companies.
-    placeholderData: (previous) =>
-      findCachedProjectPlaceholder(queryClient, previous, lookupCompanyId, routeProjectRef),
-  });
+  const projectQuery = useQuery(
+    projectDetailQueryOptions(queryClient, routeProjectRef, lookupCompanyId),
+  );
   const { data: project, isLoading, error } = projectQuery;
   const projectView = useQueryView(projectQuery);
   const canonicalProjectRef = project ? projectRouteRef(project) : routeProjectRef;

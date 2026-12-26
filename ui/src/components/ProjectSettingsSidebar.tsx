@@ -10,9 +10,8 @@ import {
   Wrench,
 } from "lucide-react";
 import { isUuidLike, type Project } from "@paperclipai/shared";
-import { projectsApi } from "@/api/projects";
 import { useCompany } from "@/context/CompanyContext";
-import { queryKeys } from "@/lib/queryKeys";
+import { projectDetailQueryOptions } from "@/lib/project-detail-query";
 import { projectRouteRef } from "@/lib/utils";
 import { usePluginSlots } from "@/plugins/slots";
 import { ContextualSidebarFrame } from "./ContextualSidebarFrame";
@@ -43,24 +42,6 @@ interface ProjectSettingsNavigationProps {
   showWorkspaces?: boolean;
 }
 
-function findCachedProject(
-  queryClient: ReturnType<typeof useQueryClient>,
-  lookupCompanyId: string | undefined,
-  projectRef: string,
-): Project | undefined {
-  if (!lookupCompanyId) return undefined;
-  for (const includeArchived of [true, false]) {
-    const list = queryClient.getQueryData<Project[]>(
-      queryKeys.projects.list(lookupCompanyId, { includeArchived }),
-    );
-    const match = list?.find(
-      (item) => item.id === projectRef || projectRouteRef(item) === projectRef,
-    );
-    if (match) return match;
-  }
-  return undefined;
-}
-
 function useProjectSettingsNavigation({
   projectRef,
   project: providedProject,
@@ -77,15 +58,12 @@ function useProjectSettingsNavigation({
     return companies.find((company) => company.issuePrefix.toUpperCase() === requestedPrefix)?.id ?? null;
   }, [companies, companyPrefix]);
   const lookupCompanyId = routeCompanyId ?? selectedCompanyId ?? undefined;
-  const canFetchProject =
-    !providedProject && projectRef.length > 0 && (isUuidLike(projectRef) || Boolean(lookupCompanyId));
 
-  const projectQuery = useQuery({
-    queryKey: [...queryKeys.projects.detail(projectRef), lookupCompanyId ?? null],
-    queryFn: () => projectsApi.get(projectRef, lookupCompanyId),
-    enabled: canFetchProject,
-    placeholderData: () => findCachedProject(queryClient, lookupCompanyId, projectRef),
-  });
+  const projectQuery = useQuery(
+    projectDetailQueryOptions(queryClient, projectRef, lookupCompanyId, {
+      enabled: !providedProject,
+    }),
+  );
   const project = providedProject ?? projectQuery.data ?? null;
   const canonicalProjectRef = project ? projectRouteRef(project) : projectRef;
   const resolvedCompanyId = project?.companyId ?? lookupCompanyId;
