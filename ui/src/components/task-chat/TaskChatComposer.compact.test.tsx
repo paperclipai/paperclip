@@ -373,6 +373,39 @@ describe("TaskChatComposer compact single-line empty mode", () => {
     }
   });
 
+  it("expands while dictating so the live preview has room, and collapses when it stops", () => {
+    class FakeRecognition {
+      static instances: FakeRecognition[] = [];
+      lang = "";
+      continuous = false;
+      interimResults = false;
+      onresult: ((event: unknown) => void) | null = null;
+      onerror: ((event: { error: string }) => void) | null = null;
+      onend: (() => void) | null = null;
+      start = vi.fn();
+      stop = vi.fn(() => this.onend?.());
+      abort = vi.fn();
+      constructor() { FakeRecognition.instances.push(this); }
+    }
+    vi.stubGlobal("webkitSpeechRecognition", FakeRecognition);
+    renderCompact();
+    expect(container.querySelector('[data-composer-compact="true"]')).not.toBeNull();
+    const dictate = () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-dictate"]')!;
+
+    act(() => dictate().click());
+    expect(dictate().getAttribute("aria-pressed")).toBe("true");
+    expect(container.querySelector('[data-composer-compact="true"]')).toBeNull();
+
+    act(() => dictate().click());
+    expect(dictate().getAttribute("aria-pressed")).toBe("false");
+    expect(container.querySelector('[data-composer-compact="true"]')).not.toBeNull();
+
+    act(() => dictate().click());
+    act(() => FakeRecognition.instances[1]!.onerror?.({ error: "not-allowed" }));
+    expect(container.querySelector('[data-testid="task-chat-composer-dictation-error"]')).not.toBeNull();
+    expect(container.querySelector('[data-composer-compact="true"]')).toBeNull();
+  });
+
   it("stays expanded in chat conversationMode when the conversation is paused", () => {
     renderCompact({
       conversationMode: true,

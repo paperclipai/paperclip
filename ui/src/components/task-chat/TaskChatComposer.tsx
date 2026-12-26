@@ -2,6 +2,7 @@ import { createUuid } from "@/lib/uuid";
 import { useCurrentAccountGuard } from "@/hooks/useAccountBoundMutation";
 import { ComposerFileDropTarget } from "./ComposerFileDropTarget";
 import { ComposerStopButton } from "./ComposerStopButton";
+import { ComposerDictationButton } from "./ComposerDictationButton";
 import { AgentAvatar } from "../AgentAvatar";
 import { acceptRestoredDrafts, mergeRestoredText, type RestoredDraft } from "@/lib/composer-restore";
 import {
@@ -13,6 +14,7 @@ import {
   useState,
   useSyncExternalStore,
   type ChangeEvent,
+  type CSSProperties,
   type ClipboardEvent as ReactClipboardEvent,
   type ReactNode,
 } from "react";
@@ -45,6 +47,9 @@ import { describeError, errorStatus } from "@/api/errors";
 import { useAutoResend } from "@/hooks/useDurableSubmit";
 import { useDraftOwner } from "@/hooks/useDraftOwner";
 import { useRequestOwnerBinding } from "@/hooks/useRequestOwnerBinding";
+import { useSpeechDictation } from "@/hooks/useSpeechDictation";
+import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
+import { appendDictatedText, dictationPreviewCssContent } from "@/lib/speech-dictation";
 import { PendingSendNotice } from "@/components/PendingSendNotice";
 import {
   ArrowUp,
@@ -1091,6 +1096,9 @@ export function TaskChatComposer({
   const addSlotRef = useRef<HTMLDivElement | null>(null);
   const rightSlotRef = useRef<HTMLDivElement | null>(null);
   const sendButtonRef = useRef<HTMLButtonElement | null>(null);
+  const dictation = useSpeechDictation({
+    onFinalText: (text) => changeBody(appendDictatedText(bodyRef.current, text)),
+  });
   const canBeCompact = Boolean(
     compactWhenEmpty &&
     !creation &&
@@ -1103,7 +1111,10 @@ export function TaskChatComposer({
     !stopControl.error &&
     !pendingTakeover &&
     !(takeover && !takeoverVisible) &&
-    !(disabled && disabledReason),
+    !(disabled && disabledReason) &&
+    // The single-line bar clips the live preview and has no room for the error row.
+    !dictation.listening &&
+    !dictation.error,
   );
   const isCompact = canBeCompact && !compactExpanded;
   const { captureSnapshot: captureCompactFlip } = useCompactComposerFlip({
@@ -1127,8 +1138,27 @@ export function TaskChatComposer({
     setCompactExpanded(false);
   }
 
+  const editorReadOnly = disabled || !!uncertainSubmission || Boolean(creation && (submitting || creation.readOnly));
+  // A pause replaces the whole composer (see the early return below), including the stop control.
+  const pauseHidesComposer = Boolean(pause && (!conversationMode || queuedEdit));
+  const cancelDictation = dictation.cancel;
+  // The composer re-renders on every interim result, so the draft ref is current here
+  // without subscribing the whole composer to each keystroke.
+  const dictationPreview = dictation.listening ? dictationPreviewCssContent(bodyRef.current, dictation.interimText) : null;
+  useEffect(() => {
+    if (editorReadOnly || pauseHidesComposer) cancelDictation();
+  }, [cancelDictation, editorReadOnly, pauseHidesComposer]);
+  // Opening or leaving a queued-message edit, or moving to another task, swaps
+  // the draft in place. Late speech must not land in the replacement draft.
+  const queuedEditId = queuedEdit?.commentId ?? null;
+  useEffect(() => {
+    cancelDictation();
+  }, [cancelDictation, draftKey, queuedEditId]);
+
   async function submit() {
     if (disabled || (pause && !canResetPausedConversation)) return;
+    // Late speech results must not land in the composer after the draft is sent.
+    cancelDictation();
     if (creation) {
       // A swarm is started from a comment on an existing task; never create an ordinary task from it.
       if (parseSwarmCommand(bodyRef.current)) {
@@ -1566,7 +1596,7 @@ export function TaskChatComposer({
     });
   };
 
-  if (pause && (!conversationMode || queuedEdit)) {
+  if (pause && pauseHidesComposer) {
     return <TaskChatPausedTakeover {...pause} hasDraft={hasText || attachments.length > 0} />;
   }
 
@@ -1868,7 +1898,14 @@ export function TaskChatComposer({
           <div
             ref={inputWrapRef}
             data-testid="task-chat-composer-input"
-            className={isCompact ? "order-2 flex min-h-8 min-w-0 flex-1 cursor-text items-center" : "min-h-(--sz-48px)"}
+            // Unsent speech must stay out of session replay, which keeps `style`
+            // values. The no-capture class arrives and leaves in the same commit
+            // as the transcript variable, so replay skips every change to it.
+            className={cn(
+              isCompact ? "order-2 flex min-h-8 min-w-0 flex-1 cursor-text items-center" : "min-h-(--sz-48px)",
+              dictationPreview && ["paperclip-dictation-preview", ANALYTICS_NO_CAPTURE_CLASS],
+            )}
+            style={dictationPreview ? ({ "--dictation-preview": dictationPreview } as CSSProperties) : undefined}
             onClick={() => {
               if (isCompact) expandCompactComposer(true);
             }}
@@ -1892,7 +1929,7 @@ export function TaskChatComposer({
                     ? "Send a message"
                     : effectivePlaceholder
               }
-              readOnly={disabled || !!uncertainSubmission || Boolean(creation && (submitting || creation.readOnly))}
+              readOnly={editorReadOnly}
               mentions={mentions}
               taskMentionCompanyId={companyId}
               currentIssueId={currentIssueId}
@@ -1913,6 +1950,37 @@ export function TaskChatComposer({
               }
             />
           </div>
+
+          {/* The rich editor draws the preview inline with CSS. If it fell back to a
+              plain textarea, CSS cannot draw there, so this line shows it instead. */}
+          {dictationPreview ? (
+            <p
+              className={cn("paperclip-dictation-fallback truncate px-1 text-sm text-muted-foreground", ANALYTICS_NO_CAPTURE_CLASS)}
+              aria-hidden
+              data-testid="task-chat-composer-dictation-fallback"
+            >
+              {dictation.interimText}
+            </p>
+          ) : null}
+          {/* The preview is drawn with CSS, which assistive technology does not read. */}
+          <p className={cn("sr-only", ANALYTICS_NO_CAPTURE_CLASS)} aria-live="polite">{dictation.listening ? dictation.interimText : ""}</p>
+          {dictation.error ? (
+            <div className="flex items-start gap-1 px-1">
+              <p className="min-w-0 flex-1 text-xs text-destructive" role="alert" data-testid="task-chat-composer-dictation-error">
+                {dictation.error}
+              </p>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                className="shrink-0 text-muted-foreground"
+                aria-label="Dismiss"
+                onClick={dictation.clearError}
+              >
+                <X aria-hidden />
+              </Button>
+            </div>
+          ) : null}
 
           {actionError ? (
             <div className="flex items-start gap-1 px-1">
@@ -2177,6 +2245,18 @@ export function TaskChatComposer({
               >
                 Cancel
               </button>
+            ) : null}
+            {dictation.supported ? (
+              <ComposerDictationButton
+                listening={dictation.listening}
+                disabled={editorReadOnly}
+                onToggle={() => {
+                  // Starting dictation expands the compact bar; snapshot it so the change animates.
+                  if (isCompact) captureCompactFlip();
+                  dictation.toggle();
+                }}
+                testId="task-chat-composer-dictate"
+              />
             ) : null}
             {showSecondaryStop ? (
               <ComposerStopButton
