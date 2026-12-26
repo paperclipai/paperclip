@@ -637,6 +637,52 @@ beforeEach(() => {
     expect(localStorage.getItem(key)).toBe("Keep the unsent next request");
   });
 
+  it("sends messages entered while one is saving, separately and in order", async () => {
+    const settle: Array<() => void> = [];
+    const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
+    render(<TaskChatComposer onAdd={onAdd} workMode="standard" draftKey="rapid" />);
+    for (const text of ["First", "Second", "Third"]) {
+      typeText(text);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(editable().textContent).toBe("");
+    }
+    typeText("Still writing");
+    expect(onAdd).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-testid="task-chat-composer-held"]')?.textContent).toBe("SecondThird");
+    expect(localStorage.getItem("rapid")).toBe("First\n\nSecond\n\nThird\n\nStill writing");
+    for (const count of [2, 3]) {
+      settle[count - 2]!();
+      await flushAsync();
+      await flushAsync();
+      expect(onAdd).toHaveBeenCalledTimes(count);
+    }
+    settle[2]!();
+    await flushAsync();
+    expect(onAdd.mock.calls.map(call => call[0])).toEqual(["First", "Second", "Third"]);
+    expect(new Set(onAdd.mock.calls.map(call => call[4])).size).toBe(3);
+    expect(container.querySelector('[data-testid="task-chat-composer-held"]')).toBeNull();
+    expect(editable().textContent).toBe("Still writing");
+    expect(localStorage.getItem("rapid")).toBe("Still writing");
+  });
+
+  it("returns waiting messages to the draft when the one before them is refused", async () => {
+    let reject!: (error: Error) => void;
+    const onAdd = vi.fn(() => new Promise<void>((_resolve, fail) => { reject = fail; }));
+    render(<TaskChatComposer onAdd={onAdd} workMode="standard" draftKey="rapid-refused" />);
+    for (const text of ["First", "Second"]) {
+      typeText(text);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+    }
+    reject(new ApiError("Refused", 422, {}));
+    await flushAsync();
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem("rapid-refused")).toBe("First\n\nSecond");
+    expect(container.querySelector('[data-testid="task-chat-composer-held"]')).toBeNull();
+  });
+
   it("does not copy another task's draft into a late acknowledged submission", async () => {
     let resolveSend!: () => void;
     const onAdd = vi.fn().mockReturnValue(new Promise<void>(resolve => { resolveSend = resolve; }));
