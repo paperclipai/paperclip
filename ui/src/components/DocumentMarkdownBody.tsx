@@ -8,9 +8,18 @@ type DocumentMarkdownBodyProps = Omit<ComponentProps<typeof MarkdownBody>, "onIm
   documentKey: string;
   revisionId?: string;
   currentIssueId?: string;
+  /** Keep image gallery state local instead of mutating location.hash (used inside embedded side panels). */
+  isolateUrl?: boolean;
 };
 
-export function DocumentMarkdownBody({ documentKey, revisionId, documentIssueId, currentIssueId, ...props }: DocumentMarkdownBodyProps) {
+export function DocumentMarkdownBody({
+  documentKey,
+  revisionId,
+  documentIssueId,
+  currentIssueId,
+  isolateUrl = false,
+  ...props
+}: DocumentMarkdownBodyProps) {
   const location = useLocation();
   const navigate = useNavigate();
   const locationRef = useRef(location);
@@ -18,11 +27,17 @@ export function DocumentMarkdownBody({ documentKey, revisionId, documentIssueId,
   const containerRef = useRef<HTMLDivElement>(null);
   const returnFocusRef = useRef<HTMLImageElement | null>(null);
   const [items, setItems] = useState<GalleryMediaItem[]>([]);
-  const target = parseDocumentAnnotationHash(location.hash);
-  const matchesDocument = target?.documentKey === documentKey
+  const [localImage, setLocalImage] = useState<number | undefined>(undefined);
+  const target = isolateUrl ? null : parseDocumentAnnotationHash(location.hash);
+  const matchesDocument = !isolateUrl
+    && target?.documentKey === documentKey
     && target.revisionId === revisionId
     && (target.documentIssueId ?? currentIssueId) === (documentIssueId ?? currentIssueId);
-  const image = matchesDocument ? target.image : undefined;
+  const image = isolateUrl ? localImage : (matchesDocument ? target?.image : undefined);
+
+  useEffect(() => {
+    setLocalImage(undefined);
+  }, [documentKey, revisionId, documentIssueId, isolateUrl]);
 
   const readImages = useCallback(() =>
     Array.from(containerRef.current?.querySelectorAll<HTMLImageElement>(".paperclip-markdown img[src]") ?? [])
@@ -42,6 +57,10 @@ export function DocumentMarkdownBody({ documentKey, revisionId, documentIssueId,
   }, [image, props.children, readImages]);
 
   const updateImage = useCallback((index?: number) => {
+    if (isolateUrl) {
+      setLocalImage(index === undefined ? undefined : index + 1);
+      return;
+    }
     const location = locationRef.current;
     const current = parseDocumentAnnotationHash(location.hash);
     const sameDocument = current?.documentKey === documentKey
@@ -54,7 +73,7 @@ export function DocumentMarkdownBody({ documentKey, revisionId, documentIssueId,
       image: index === undefined ? undefined : index + 1,
     });
     navigate({ pathname: location.pathname, search: location.search, hash }, { replace: true, state: location.state });
-  }, [currentIssueId, documentIssueId, documentKey, navigate, revisionId]);
+  }, [currentIssueId, documentIssueId, documentKey, isolateUrl, navigate, revisionId]);
 
   const openImage = useCallback((_src: string, element: HTMLImageElement) => {
     const index = readImages().indexOf(element);
