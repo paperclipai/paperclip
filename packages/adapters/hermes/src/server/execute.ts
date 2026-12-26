@@ -343,6 +343,13 @@ function parseHermesOutput(stdout: string, stderr: string): ParsedOutput {
   return result;
 }
 
+const RESUME_POLICY_REFUSAL_PREFIX =
+  "Error: Resume retains gateway session policy; creation overrides are unsupported on resume.";
+
+function isResumePolicyRefusal(stderr: string): boolean {
+  return stderr.split("\n").some((line) => line.trim().startsWith(RESUME_POLICY_REFUSAL_PREFIX));
+}
+
 // ---------------------------------------------------------------------------
 // Main execute
 // ---------------------------------------------------------------------------
@@ -655,6 +662,22 @@ export async function execute(
   if (persistSession && parsed.sessionId) {
     executionResult.sessionParams = { sessionId: parsed.sessionId };
     executionResult.sessionDisplayId = parsed.sessionId.slice(0, 16);
+  }
+
+  if (
+    sessionId &&
+    !result.timedOut &&
+    !result.signal &&
+    result.exitCode === 2 &&
+    isResumePolicyRefusal(result.stderr || "")
+  ) {
+    executionResult.clearSession = true;
+    delete executionResult.sessionParams;
+    delete executionResult.sessionDisplayId;
+    await ctx.onLog(
+      "stdout",
+      `[hermes] Hermes refused to resume session ${sessionId} with the launch flags of this run. The next run starts a new session.\n`,
+    );
   }
 
   return executionResult;
