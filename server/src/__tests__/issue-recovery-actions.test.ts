@@ -3055,12 +3055,19 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     );
   });
 
-  it.each(["ask_user_questions", "request_confirmation"] as const)("does not retry past a new pending %s", async (kind) => {
+  it.each([
+    ["deliberate_wait_without_target", "ask_user_questions"],
+    ["deliberate_wait_without_target", "request_confirmation"],
+    ["missing_disposition", "ask_user_questions"],
+    ["missing_disposition", "request_confirmation"],
+  ] as const)("does not retry %s past a new pending %s", async (actionKind, kind) => {
     const { companyId, coderId, sourceIssueId } = await seedCompany();
     await db.update(issues).set({ status: "blocked", assigneeAgentId: coderId }).where(eq(issues.id, sourceIssueId));
     const action = await issueRecoveryActionService(db).upsertSourceScoped({
-      companyId, sourceIssueId, kind: "deliberate_wait_without_target", ownerType: "board",
-      returnOwnerAgentId: coderId, cause: "deliberate_wait_without_target", fingerprint: "disposition:pending-interaction",
+      companyId, sourceIssueId, kind: actionKind, ownerType: "board",
+      returnOwnerAgentId: coderId,
+      cause: actionKind === "missing_disposition" ? "successful_run_missing_state" : "deliberate_wait_without_target",
+      fingerprint: `disposition:pending-interaction:${actionKind}`,
       nextAction: "Review the outcome.", wakePolicy: { type: "board_escalation" },
     });
     const [interaction] = await db.insert(issueThreadInteractions).values({
