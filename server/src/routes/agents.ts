@@ -2995,6 +2995,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
     return KNOWN_INSTRUCTIONS_BUNDLE_KEYS.some((key) => adapterConfig[key] !== undefined);
   }
 
+  function assertNoAgentBillingChange(req: Request, nextAdapterConfig: Record<string, unknown>, previousAdapterConfig: Record<string, unknown>) {
+    if (req.actor.type === "agent" && ["billingType", "biller"].some(key => nextAdapterConfig[key] !== previousAdapterConfig[key]))
+      throw forbidden("Only an operator can configure the billing type or biller.");
+  }
+
   function assertNoAgentAdapterConfigMutation(
     req: Request,
     adapterConfig: Record<string, unknown>,
@@ -3004,6 +3009,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
       throw forbidden("Only an operator can configure Runner homeMode.");
     if (req.actor.type === "agent" && ["dotAttachmentAccess", "dotWorkspaceAccess", "dotBindingId", "externalBindingId", "museBindingId", "museGeneration", "museConnection"].some(key => hasOwn(adapterConfig, key)))
       throw forbidden("Only an operator can configure external-agent pairing, attachment access, or workspace access.");
+    if (req.actor.type === "agent" && ["billingType", "biller"].some(key => hasOwn(adapterConfig, key)))
+      throw forbidden("Only an operator can configure the billing type or biller.");
     assertNoAgentInstructionsConfigMutation(req, adapterConfig, path);
     assertNoAgentHostWorkspaceCommandMutation(
       req,
@@ -4985,6 +4992,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     assertNoAgentAdapterConfigMutation(req, rollbackAdapterConfig);
     if (req.actor.type === "agent" && rollbackAdapterConfig.homeMode !== asRecord(existing.adapterConfig)?.homeMode)
       throw forbidden("Only an operator can configure Runner homeMode.");
+    assertNoAgentBillingChange(req, rollbackAdapterConfig, asRecord(existing.adapterConfig) ?? {});
     assertNoAgentLocalAdapterHostCommandMutation(req, rollbackAdapterType, rollbackAdapterConfig);
     if (req.actor.type === "agent") {
       await assertAgentAuthorizedSecretRefs(db, {
@@ -6518,6 +6526,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }
       if (req.actor.type === "agent" && rawEffectiveAdapterConfig.homeMode !== existingAdapterConfig.homeMode)
         throw forbidden("Only an operator can configure Runner homeMode.");
+      assertNoAgentBillingChange(req, rawEffectiveAdapterConfig, existingAdapterConfig);
       if (changingAdapterOrHarness || requestedAdapterConfig) {
         assertNoAgentLocalAdapterHostCommandMutation(
           req,
