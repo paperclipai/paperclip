@@ -942,6 +942,8 @@ export async function prepareManagedAiRuntime(
     const cleanupPreservingPluginLease = () => cleanupRuntime({ preservePluginLease: true });
     return {
       sessionIdentity,
+      ...(projected?.codexConfig && effectiveRouting?.auth !== "none"
+        ? { managedAiProviderKeyEnv: "PAPERCLIP_AI_PROVIDER_KEY" } : {}),
       ...(retainedCleanupScope ? { retainedCleanupScope } : {}),
       ...(subscriptionFile && (input.binding.provider === "openai" || input.binding.provider === "xai") && credentialRef && freshness ? {
         credentialWriteback: { grantId: selection.grant.id, secretId: credentialRef.secretId, sessionEpoch: freshness.epoch,
