@@ -81,6 +81,7 @@ import type {
   PluginPerformActionContext,
 } from "./protocol.js";
 import { validateProjectSnapshotRequest } from "./protocol.js";
+import { decodeHttpBody, encodeHttpBody } from "./http-body.js";
 
 export interface TestHarnessOptions {
   /** Plugin manifest used to seed capability checks and metadata. */
@@ -970,7 +971,16 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
     http: {
       async fetch(url, init) {
         requireCapability(manifest, capabilitySet, "http.outbound");
-        return fetch(url, init);
+        const response = await fetch(url, init);
+        const hasBody = response.body !== null;
+        const headers: Record<string, string> = {};
+        response.headers.forEach((value, key) => { headers[key] = value; });
+        const encoded = encodeHttpBody(new Uint8Array(await response.arrayBuffer()));
+        return new Response(hasBody ? decodeHttpBody(encoded) : null, {
+          status: response.status,
+          statusText: response.statusText,
+          headers,
+        });
       },
     },
     secrets: {
