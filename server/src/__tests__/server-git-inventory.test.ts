@@ -58,7 +58,12 @@ const sources = roots.flatMap((root) => {
     throw error;
   }
 }).filter((file) => /\.(ts|tsx|mts|mjs)$/.test(file) && !/(\.test\.|\.d\.ts$|\/__tests__\/|\/vendor\/|\/test-support\/|\/test-fixtures\/)/.test(file));
-const read = (file: string) => readFileSync(path.join(repository, file), "utf8");
+const texts = new Map<string, string>();
+function read(file: string): string {
+  let text = texts.get(file);
+  if (text === undefined) texts.set(file, (text = readFileSync(path.join(repository, file), "utf8")));
+  return text;
+}
 const GIT_START = /(?<!formatCommandForDisplay)(?:\(|command:|\?\?)\s*["']git["']\s*[,;)\]}\n]/g;
 
 const ABOUT_REPOSITORIES = /^[^:]*(workspace|repositor|git-|nested|restor|working-cop|managed-runtime|\/ssh\.)[^:]*:/;
@@ -86,8 +91,24 @@ const REPORTS_THE_ERROR: Record<string, number> = {
 
 type Syntax = { type: string; start: number; end: number; name?: string; id?: Syntax | null; init?: Syntax | null; body?: Syntax | null; local?: Syntax; block?: Syntax; handler?: Syntax | null; callee?: Syntax; object?: Syntax; property?: Syntax; arguments?: Syntax[]; param?: Syntax | null; params?: Syntax[]; argument?: Syntax | null; specifiers?: Syntax[]; imported?: Syntax; source?: Syntax; key?: Syntax; value?: unknown };
 const isSyntax = (value: unknown): value is Syntax => typeof value === "object" && value !== null && typeof (value as Syntax).type === "string";
-const partsOf = (syntax: Syntax) => Object.values(syntax).flatMap((value) => Array.isArray(value) ? value : [value]).filter(isSyntax);
-const everyPart = (syntax: Syntax): Syntax[] => [syntax, ...partsOf(syntax).flatMap(everyPart)];
+function partsOf(syntax: Syntax): Syntax[] {
+  const parts: Syntax[] = [];
+  for (const value of Object.values(syntax)) {
+    if (Array.isArray(value)) {
+      for (const entry of value) if (isSyntax(entry)) parts.push(entry);
+    } else if (isSyntax(value)) parts.push(value);
+  }
+  return parts;
+}
+function everyPart(syntax: Syntax): Syntax[] {
+  const parts: Syntax[] = [];
+  const waiting = [syntax];
+  for (let part = waiting.pop(); part; part = waiting.pop()) {
+    parts.push(part);
+    waiting.push(...partsOf(part).reverse());
+  }
+  return parts;
+}
 
 function fileOf(file: string, source: string): string {
   const place = source.startsWith(".") ? path.posix.join(path.posix.dirname(file), source) : source.replace(/^@paperclipai\/adapter-utils/, "packages/adapter-utils/src");
@@ -115,7 +136,7 @@ function findHiddenErrors(files: readonly string[], readText: (file: string) => 
   for (let isChanged = true; isChanged;) {
     isChanged = false;
     for (const { functions, imported, startsGit } of entries) {
-      const found = [...imported.filter(({ original, from }) => byFile.get(from)?.startsGit.has(original)).map(({ name }) => name), ...functions.filter(({ uses }) => [...uses].some((name) => startsGit.has(name))).map(({ name }) => name)];
+      const found = [...imported.filter(({ original, from }) => byFile.get(from)?.startsGit.has(original)).map(({ name }) => name), ...functions.filter(({ uses }) => [...startsGit].some((name) => uses.has(name))).map(({ name }) => name)];
       for (const name of found.filter((entry) => !startsGit.has(entry))) {
         startsGit.add(name);
         isChanged = true;
