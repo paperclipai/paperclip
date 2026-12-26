@@ -173,7 +173,7 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
         status: "failed",
         errorCode: "adapter_failed",
         contextSnapshot: { issueId: "", taskId: legacyTaskIssueId },
-        createdAt: at,
+        createdAt: new Date(at.getTime() + 1_000),
         updatedAt: at,
         finishedAt: at,
       },
@@ -217,8 +217,11 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
       excludeClosedIssues: true,
       compact: true,
     });
+    // legacyEmptyShadowRunId and unkeyedRunId share the null issue key
+    // (an empty issueId string nulls out instead of falling to taskId), so
+    // the distinct-on collapse keeps only the newer shadow row.
     expect(mixedRows.map((row) => row.id).sort()).toEqual(
-      [boundRunId, nativeRunId, legacyOpenRunId, legacyTaskRunId, legacyEmptyShadowRunId, unkeyedRunId].sort(),
+      [boundRunId, nativeRunId, legacyOpenRunId, legacyTaskRunId, legacyEmptyShadowRunId].sort(),
     );
   });
 

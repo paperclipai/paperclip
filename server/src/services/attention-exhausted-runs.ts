@@ -1,4 +1,4 @@
-import { sql } from "drizzle-orm";
+import { asc, desc, sql } from "drizzle-orm";
 import { agents, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { providerWorkResumedSql, runTaskIdSql, usageLimitFailureSql } from "./attention-provider-limits.js";
 
@@ -50,6 +50,11 @@ export function listAttentionExhaustedRuns(
     : sql`${heartbeatRunEvents.message} as "message"`;
 
   const legacyIssueText = legacyContextIssueTextSql();
+  const resolvedIssueText = sql<string | null>`coalesce(
+    ${heartbeatRuns.issueId}::text,
+    ${heartbeatRuns.nativeIssueId}::text,
+    ${legacyIssueText}
+  )`;
   const resolvedIssueUuid = sql<string | null>`case
     when ${heartbeatRuns.issueId} is not null then ${heartbeatRuns.issueId}
     when ${heartbeatRuns.nativeIssueId} is not null then ${heartbeatRuns.nativeIssueId}
@@ -100,21 +105,27 @@ export function listAttentionExhaustedRuns(
         ${heartbeatRuns.id} as "run_id",
         ${agents.name} as "agent_name",
         "latest_exhaustion"."event_id" as "event_id",
-        "latest_exhaustion"."message" as "exhaustion_message"
-      from "latest_exhaustion"
-      inner join ${heartbeatRuns}
-        on ${heartbeatRuns.id} = "latest_exhaustion"."run_id"
-        and ${heartbeatRuns.companyId} = ${companyId}
+        "latest_exhaustion"."message" as "exhaustion_message",
+        ${resolvedIssueText} as "issue_key",
+        ${heartbeatRuns.agentId} as "agent_id",
+        ${heartbeatRuns.createdAt} as "created_at",
+        count(*) over (partition by ${resolvedIssueText}, ${heartbeatRuns.agentId}) as "attempt_count"
+      from ${heartbeatRuns}
+      left join "latest_exhaustion"
+        on "latest_exhaustion"."run_id" = ${heartbeatRuns.id}
       inner join ${agents}
         on ${heartbeatRuns.agentId} = ${agents.id}
         and ${agents.companyId} = ${companyId}
       ${closedIssuesJoin}
       where ${agents.status} <> 'terminated'
+        and ${heartbeatRuns.companyId} = ${companyId}
         and ${heartbeatRuns.status} in ('failed', 'timed_out')
         ${closedIssuesPredicate}
     )
-    select "run_id", "agent_name", "event_id", "exhaustion_message"
+    select distinct on ("issue_key", "agent_id")
+      "run_id", "agent_name", "event_id", "exhaustion_message", "issue_key", "agent_id", "attempt_count"
     from "candidate_runs"
+    order by "issue_key" asc, "agent_id" asc, "created_at" desc, "run_id" desc
   ) as "candidate_runs"`;
 
   const contextSnapshotSql = options.compact || options.excludeClosedIssues
@@ -137,6 +148,8 @@ export function listAttentionExhaustedRuns(
       ${heartbeatRuns.companyId} as "company_id",
       ${heartbeatRuns.agentId} as "agent_id",
       "candidate_runs"."agent_name" as "agent_name",
+      "candidate_runs"."issue_key" as "issue_key",
+      "candidate_runs"."attempt_count" as "attempt_count",
       ${heartbeatRuns.status} as "status",
       ${options.compact ? sql`null::text` : heartbeatRuns.error} as "error",
       ${heartbeatRuns.errorCode} as "error_code",
@@ -186,7 +199,8 @@ export function listAttentionExhaustedRuns(
   });
 
   return db
-    .select({
+    .select(
+      {
       id: sql<string>`"run_rows"."id"`,
       companyId: sql<string>`"run_rows"."company_id"`,
       agentId: sql<string>`"run_rows"."agent_id"`,
@@ -216,7 +230,14 @@ export function listAttentionExhaustedRuns(
       updatedAt: sql<Date>`"run_rows"."updated_at"`.mapWith(heartbeatRuns.updatedAt),
       finishedAt: sql<Date | null>`"run_rows"."finished_at"`.mapWith(heartbeatRuns.finishedAt),
       exhaustionMessage: sql<string | null>`"run_rows"."exhaustion_message"`,
+      exhausted: sql<boolean>`"run_rows"."event_id" is not null`,
+      failedAttemptCount: sql<number>`"run_rows"."attempt_count"`.mapWith(Number),
     })
     .from(runRowsSubquery)
-    .orderBy(sql`"run_rows"."created_at" desc`, sql`"run_rows"."event_id" desc`);
+    .orderBy(
+      asc(sql`"run_rows"."issue_key"`),
+      asc(sql`"run_rows"."agent_id"`),
+      desc(sql`"run_rows"."created_at"`),
+      desc(sql`"run_rows"."id"`),
+    );
 }
