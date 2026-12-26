@@ -18,6 +18,7 @@ const mockAgentService = vi.hoisted(() => ({
 
 const mockAccessService = vi.hoisted(() => ({
   ensureMembership: vi.fn(),
+  ensureRoleDefaultGrants: vi.fn(),
   getMembership: vi.fn(),
 }));
 
@@ -242,5 +243,86 @@ describe("PATCH /api/companies/:companyId budgetOwnerUserId", () => {
 
     expect(res.status).toBe(400);
     expect(mockCompanyService.update).not.toHaveBeenCalled();
+  });
+});
+
+describe("POST /api/companies defaultDecisionOwnerUserId", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.doUnmock("../routes/companies.js");
+    vi.doUnmock("../routes/authz.js");
+    vi.doUnmock("../middleware/index.js");
+    vi.clearAllMocks();
+    mockCompanyService.create.mockImplementation(async (input: Record<string, unknown>) => ({
+      ...createCompany(),
+      name: String(input.name ?? "Paperclip"),
+      defaultDecisionOwnerUserId: (input.defaultDecisionOwnerUserId as string | null | undefined) ?? null,
+    }));
+  });
+
+  it("sets defaultDecisionOwnerUserId to the creating user principal", async () => {
+    const app = await createApp({
+      type: "board",
+      userId: "user-1",
+      isInstanceAdmin: true,
+      source: "session",
+    });
+
+    const res = await request(app).post("/api/companies").send({ name: "Acme" });
+
+    expect(res.status).toBe(201);
+    expect(mockCompanyService.create).toHaveBeenCalledWith(expect.objectContaining({
+      name: "Acme",
+      defaultResponsibleUserId: "user-1",
+      defaultDecisionOwnerUserId: "user-1",
+    }));
+    expect(res.body.defaultDecisionOwnerUserId).toBe("user-1");
+  });
+
+  it("uses local-board when local_implicit sets that user principal", async () => {
+    const app = await createApp({
+      type: "board",
+      userId: "local-board",
+      isInstanceAdmin: true,
+      source: "local_implicit",
+    });
+
+    const res = await request(app).post("/api/companies").send({ name: "Local Co" });
+
+    expect(res.status).toBe(201);
+    expect(mockCompanyService.create).toHaveBeenCalledWith(expect.objectContaining({
+      defaultDecisionOwnerUserId: "local-board",
+    }));
+  });
+
+  it.each([
+    ["missing userId", { type: "board", isInstanceAdmin: true, source: "board_key" }],
+    ["null userId", { type: "board", userId: null, isInstanceAdmin: true, source: "board_key" }],
+    ["empty userId", { type: "board", userId: "", isInstanceAdmin: true, source: "board_key" }],
+  ])("leaves defaultDecisionOwnerUserId null when the creator has %s", async (_label, actor) => {
+    const app = await createApp(actor);
+
+    const res = await request(app).post("/api/companies").send({ name: "Key Co" });
+
+    expect(res.status).toBe(201);
+    expect(mockCompanyService.create).toHaveBeenCalledWith(expect.objectContaining({
+      defaultDecisionOwnerUserId: null,
+    }));
+    expect(res.body.defaultDecisionOwnerUserId).toBeNull();
+  });
+
+  it("rejects agents trying to create a company", async () => {
+    const app = await createApp({
+      type: "agent",
+      agentId: "agent-1",
+      companyId: "company-1",
+      source: "agent_key",
+      runId: "run-1",
+    });
+
+    const res = await request(app).post("/api/companies").send({ name: "Agent Co" });
+
+    expect(res.status).toBe(403);
+    expect(mockCompanyService.create).not.toHaveBeenCalled();
   });
 });
