@@ -10350,8 +10350,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         .catch((error) => {
           const now = Date.now();
           unverifiedSince ??= now;
-          if ((this.#core?.activeRunnerConnectionCount() ?? 0) > 0
-            && now - unverifiedSince < (this.options.runnerReconnectGraceMs ?? 0)) return;
+          const graceMs = this.options.runnerReconnectGraceMs ?? 0;
+          const connected = (this.#core?.activeRunnerConnectionCount() ?? 0) > 0;
+          if (now - unverifiedSince < (connected ? graceMs : Math.min(graceMs, 30_000))) return;
           if (!this.#closed && !(this.#releaseEpisode && !this.#releaseEpisode.claimed)) {
             const errRecord = error && typeof error === "object"
               ? (error as { code?: unknown; remoteRunnerRecovery?: unknown })
