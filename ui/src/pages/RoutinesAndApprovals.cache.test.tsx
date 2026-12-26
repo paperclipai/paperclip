@@ -62,7 +62,7 @@ vi.mock("@/api/projects", () => ({ projectsApi: { list: mocks.listProjects } }))
 vi.mock("../components/routine-page/RoutineCreateDialog", () => ({ RoutineCreateDialog: () => null }));
 vi.mock("../components/RoutineRunVariablesDialog", () => ({ RoutineRunVariablesDialog: () => null }));
 vi.mock("../components/PageTabBar", () => ({ PageTabBar: () => null }));
-vi.mock("../components/IssuesList", () => ({ IssuesList: () => <div data-testid="issues-list" /> }));
+vi.mock("../components/TaskCollection", () => ({ TaskCollection: () => <div data-testid="issues-list" /> }));
 vi.mock("../components/ApprovalCard", () => ({ ApprovalCard: ({ approval }: { approval: { id: string } }) => <div>{approval.id}</div> }));
 
 async function flush() {

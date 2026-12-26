@@ -149,6 +149,8 @@ export interface TaskChatMessageItem {
   channel?: "progress" | "final" | "unknown";
   /** Transport attribution for an inbound human comment. */
   sourceChannel?: IssueCommentMetadata["sourceChannel"];
+  /** Informational page context attached from Minichat. */
+  pageContext?: IssueCommentMetadata["pageContext"];
   /** Server-derived: this human message asked the assignee's native command (`/swarm`). */
   nativeCommand?: "swarm";
   timestamp?: string;

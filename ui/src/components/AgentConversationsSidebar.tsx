@@ -26,10 +26,12 @@ export function AgentConversationsSidebar({
   compact = false,
   mobileSwitcher = false,
   topNavSwitcher = false,
+  topNavActions = false,
 }: {
   compact?: boolean;
   mobileSwitcher?: boolean;
   topNavSwitcher?: boolean;
+  topNavActions?: boolean;
 } = {}) {
   const queryClient = useQueryClient();
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
@@ -163,7 +165,7 @@ export function AgentConversationsSidebar({
   usePreloadTaskChats(
     companyId,
     preloadTargets,
-    Boolean(isChatsRoute && companyId && agents.isSuccess && chats.isSuccess && preloadTargets.length > 0),
+    Boolean(!topNavActions && isChatsRoute && companyId && agents.isSuccess && chats.isSuccess && preloadTargets.length > 0),
     { cooldownScope: "agent-conversations" },
   );
 
@@ -275,6 +277,7 @@ export function AgentConversationsSidebar({
         compact={compact}
         mobileSwitcher={mobileSwitcher}
         topNavSwitcher={topNavSwitcher}
+        topNavActions={topNavActions}
         existingChatAgentIds={existingChatAgentIds}
         activeId={activeId}
         activeAgent={active}
@@ -296,7 +299,7 @@ export function AgentConversationsSidebar({
         historyLoading={historyLoading}
         historyError={historyError}
         onRetryHistory={handleRetryHistory}
-        onAddChat={compact || mobileSwitcher || topNavSwitcher ? undefined : handleAddChat}
+        onAddChat={compact || mobileSwitcher || topNavSwitcher || topNavActions ? undefined : handleAddChat}
         onSelect={handleSelect} />
     ),
     [
@@ -307,6 +310,7 @@ export function AgentConversationsSidebar({
       compact,
       mobileSwitcher,
       topNavSwitcher,
+      topNavActions,
       existingChatAgentIds,
       activeId,
       active,
@@ -330,7 +334,7 @@ export function AgentConversationsSidebar({
     ],
   );
 
-  if (compact || mobileSwitcher || topNavSwitcher) return sidebar;
+  if (compact || mobileSwitcher || topNavSwitcher || topNavActions) return sidebar;
   return (
     <div
       className="contents"

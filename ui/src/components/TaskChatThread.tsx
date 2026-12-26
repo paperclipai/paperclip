@@ -501,6 +501,8 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   onRetryInitialHistory?: () => void;
   onOpenSkill?: (skillId: string, name: string) => void;
   onDismissInteraction?: (interaction: IssueThreadInteraction) => Promise<void>;
+  /** When false (e.g. rendered inside a right-panel task), skip global page-paint telemetry. */
+  reportPagePaint?: boolean;
 };
 
 type PendingComposerInput =
@@ -729,6 +731,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     preferImmediateReveal = false,
     initialHistoryError = false,
     onRetryInitialHistory,
+    reportPagePaint = true,
     comments,
     interactions: storedInteractions,
     documents = EMPTY_DOCUMENTS,
@@ -3824,8 +3827,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const savedHistoryPending = initialHistoryPending || planLoading || deferredCardChunkPending;
   const historyPending = savedHistoryPending || transcriptHistoryPending;
   useEffect(() => {
+    if (!reportPagePaint) return;
     recordIssueDetailReadiness({ plan: !planLoading, transcripts: !transcriptHistoryPending, history: !historyPending });
-  }, [issueId, planLoading, transcriptHistoryPending, historyPending]);
+  }, [reportPagePaint, issueId, planLoading, transcriptHistoryPending, historyPending]);
   const historyError =
     initialHistoryError ||
     planError ||
@@ -3928,7 +3932,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     frame = requestAnimationFrame(revealWhenSettled);
     return () => cancelAnimationFrame(frame);
   }, [historyPending, historyRevealed, historyKey]);
-  useScheduleIssueDetailContentPaint(Boolean(historyRevealed && issueId));
+  useScheduleIssueDetailContentPaint(Boolean(reportPagePaint && historyRevealed && issueId));
   useEffect(() => {
     if (conversationMode && historyRevealed) {
       markAgentChatPainted();

@@ -32,6 +32,8 @@ const AUTOMATIC_PAPERCLIP_WORKFLOW_ACTIONS = new Set([
   "update_routine",
   // Non-blocking inline installable routine template offer card; requires human click to install.
   "recommend_routine_template",
+  // Adds a reusable routine template to the company Routines Directory (route enforces routine mutation permission).
+  "create_routine_template",
 ]);
 
 export const CLAUDE_SELF_SCHEDULING_TOOLS: readonly string[] = Object.freeze(["CronCreate", "CronDelete", "CronList", "ScheduleWakeup"]);

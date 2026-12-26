@@ -43,6 +43,10 @@ export const DesktopTopNav: Story = {
     await expect(
       await canvas.findByRole("button", { name: /Switch agent\. Currently Researcher/ }, { timeout: 10_000 }),
     ).toBeVisible();
+    await expect(
+      await canvas.findByRole("button", { name: "More actions for Researcher" }, { timeout: 10_000 }),
+    ).toBeVisible();
+    await expect(canvas.queryByRole("button", { name: /Pin Researcher/ })).toBeNull();
     await expect(canvas.queryByRole("navigation", { name: "Agent conversations" })).toBeNull();
   },
 };

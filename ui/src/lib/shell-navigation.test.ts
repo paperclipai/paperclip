@@ -23,6 +23,17 @@ describe("shell navigation", () => {
     expect(classifyShellRoute("/PAP/tools/runtime", "PAP").builtInContextualSurface).toBe("apps");
     expect(classifyShellRoute("/PAP/agents/agent-1/instructions", "PAP").builtInContextualSurface).toBe("agent");
     expect(classifyShellRoute("/PAP/agents/agent-1/runs/run-1", "PAP").builtInContextualSurface).toBe("agent");
+    expect(classifyShellRoute("/PAP/projects/platform-core/configuration", "PAP").builtInContextualSurface).toBe("project-settings");
+    expect(classifyShellRoute("/PAP/projects/platform-core/settings", "PAP").builtInContextualSurface).toBe("project-settings");
+    expect(classifyShellRoute("/PAP/projects/platform-core/repositories", "PAP").builtInContextualSurface).toBe("project-settings");
+    expect(classifyShellRoute("/PAP/projects/platform-core/workspaces", "PAP").builtInContextualSurface).toBe("project-settings");
+    expect(classifyShellRoute("/PAP/projects/platform-core/budget", "PAP").builtInContextualSurface).toBe("project-settings");
+    expect(classifyShellRoute("/PAP/projects/platform-core", "PAP", "?tab=plugin:acme:panel").builtInContextualSurface).toBe("project-settings");
+    // A project's main task list stays in the global shell without a settings sidebar.
+    expect(classifyShellRoute("/PAP/projects/platform-core", "PAP").builtInContextualSurface).toBeNull();
+    expect(classifyShellRoute("/PAP/projects/platform-core/issues", "PAP").builtInContextualSurface).toBeNull();
+    expect(classifyShellRoute("/PAP/projects/platform-core/issues/active", "PAP").builtInContextualSurface).toBeNull();
+    expect(classifyShellRoute("/PAP/projects/platform-core/workspaces/ws-1", "PAP").builtInContextualSurface).toBeNull();
     // A routine is one page in the global shell; it has no section sidebar.
     expect(classifyShellRoute("/PAP/routines/routine-1", "PAP").builtInContextualSurface).toBeNull();
     expect(classifyShellRoute("/PAP/skills", "PAP").builtInContextualSurface).toBe("skills");

@@ -744,6 +744,12 @@
       "category": "workspace-recovery-soak",
       "reason": "Heavy git/worktree workspace preparation, rotation, or cleanup soak (24.5s in run 45238253588)",
       "measuredMs": 24475
+    },
+    {
+      "path": "server/src/__tests__/unattended-work-stress.test.ts",
+      "category": "recovery-idle-maintenance-soak",
+      "reason": "Simulated unattended night across 13 retry loops with the real heartbeat service (125s locally); unattended-work-limit.test.ts covers the limit on every PR",
+      "measuredMs": 125000
     }
   ]
 }

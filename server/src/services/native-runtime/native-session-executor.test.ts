@@ -15193,6 +15193,111 @@ describe("native warm session supervision", () => {
       expect(state.execute).toHaveBeenCalledTimes(2);
     });
 
+    it.each([
+      {
+        label: "unchanged-routed-codex",
+        provider: "codex" as const,
+        firstEnv: {
+          PAPERCLIP_AI_PROVIDER_URL: "https://tenant.example/api/mcp/foundry-inference/p1/openai/v1",
+          PAPERCLIP_AI_PROVIDER_KEY: "proxy-jwt-1",
+        },
+        nextEnv: {
+          PAPERCLIP_AI_PROVIDER_URL: "https://tenant.example/api/mcp/foundry-inference/p1/openai/v1",
+          PAPERCLIP_AI_PROVIDER_KEY: "proxy-jwt-1",
+        },
+        changed: false,
+      },
+      {
+        label: "rotated-provider-url",
+        provider: "codex" as const,
+        firstEnv: {
+          PAPERCLIP_AI_PROVIDER_URL: "https://tenant.example/api/mcp/foundry-inference/p1/openai/v1",
+          PAPERCLIP_AI_PROVIDER_KEY: "proxy-jwt-1",
+        },
+        nextEnv: {
+          PAPERCLIP_AI_PROVIDER_URL: "https://tenant.example/api/mcp/foundry-inference/p2/openai/v1",
+          PAPERCLIP_AI_PROVIDER_KEY: "proxy-jwt-1",
+        },
+        changed: true,
+      },
+      {
+        label: "rotated-provider-key",
+        provider: "codex" as const,
+        firstEnv: {
+          PAPERCLIP_AI_PROVIDER_URL: "https://tenant.example/api/mcp/foundry-inference/p1/openai/v1",
+          PAPERCLIP_AI_PROVIDER_KEY: "proxy-jwt-1",
+        },
+        nextEnv: {
+          PAPERCLIP_AI_PROVIDER_URL: "https://tenant.example/api/mcp/foundry-inference/p1/openai/v1",
+          PAPERCLIP_AI_PROVIDER_KEY: "proxy-jwt-2",
+        },
+        changed: true,
+      },
+      {
+        label: "rotated-opencode-proxy-token",
+        provider: "opencode" as const,
+        firstEnv: {
+          PAPERCLIP_AI_PROXY_BASE_URL: "https://tenant.example/api/internal/cloud-inference/v1",
+          PAPERCLIP_AI_PROXY_TOKEN: "pctrial_1",
+        },
+        nextEnv: {
+          PAPERCLIP_AI_PROXY_BASE_URL: "https://tenant.example/api/internal/cloud-inference/v1",
+          PAPERCLIP_AI_PROXY_TOKEN: "pctrial_2",
+        },
+        changed: true,
+      },
+      {
+        label: "rotated-opencode-proxy-url",
+        provider: "opencode" as const,
+        firstEnv: {
+          PAPERCLIP_AI_PROXY_BASE_URL: "https://tenant-a.example/api/internal/cloud-inference/v1",
+          PAPERCLIP_AI_PROXY_TOKEN: "pctrial_1",
+        },
+        nextEnv: {
+          PAPERCLIP_AI_PROXY_BASE_URL: "https://tenant-b.example/api/internal/cloud-inference/v1",
+          PAPERCLIP_AI_PROXY_TOKEN: "pctrial_1",
+        },
+        changed: true,
+      },
+    ])("retires a warm process when routed provider URL or token rotates ($label)", async ({ label, provider, firstEnv, nextEnv, changed }) => {
+      const { base } = fixture(`routed-warm-${label}`);
+      const first = provider === "opencode"
+        ? ({
+            ...base,
+            provider: { kind: "opencode", model: "paperclip/gpt-5.4", permissionMode: "deny" },
+            session: { ...base.session, driverKind: "opencode_server" },
+          } as NativeExecutionInput)
+        : base;
+      const next = { ...first, binding: { ...first.binding, runId: `routed-warm-${label}-next` } };
+      const close = vi.fn(async () => undefined);
+      const shared = { close };
+      state.execute.mockReset().mockImplementationOnce(async options => {
+        options.onSession?.(shared);
+        return result;
+      }).mockImplementationOnce(async options => {
+        expect(options.input.session.normalizedSessionId).toBe(first.session.normalizedSessionId);
+        expect(options.existingSession).toBe(changed ? undefined : shared);
+        if (changed) expect(close).toHaveBeenCalledWith({ reason: "warm native session configuration changed" });
+        else expect(close).not.toHaveBeenCalled();
+        return result;
+      });
+      await executePaperclipNativeSession({
+        db: leaseDb(first),
+        execution: first,
+        runnerInstanceId: "runner",
+        managedAiCredentialIdentity: "stable-grant-identity",
+        runnerEnvironment: firstEnv,
+      });
+      await executePaperclipNativeSession({
+        db: leaseDb(next),
+        execution: next,
+        runnerInstanceId: "runner",
+        managedAiCredentialIdentity: "stable-grant-identity",
+        runnerEnvironment: nextEnv,
+      });
+      expect(state.execute).toHaveBeenCalledTimes(2);
+    });
+
     it.each([true, false])("compares live app revisions before selecting the retained process (changed=%s)", async changed => {
       vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(isolatedHome, "sessions"));
       onTestFinished(() => { vi.unstubAllEnvs(); });

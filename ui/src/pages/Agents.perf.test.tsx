@@ -280,7 +280,12 @@ describe.each([
     expect(mockInstanceSettingsGetExperimental).toHaveBeenCalledTimes(0);
     expect(mockAgentsList).toHaveBeenCalledTimes(0);
     expect(mockLiveRunsForCompany).toHaveBeenCalledTimes(0);
-    expect(container.querySelector('[data-testid="live-run-indicator"]')?.getAttribute("data-run-id")).toBe("run-1");
+    if (label === "Agents.production") {
+      expect(container.querySelector('[data-testid="live-run-indicator"]')?.getAttribute("data-run-id")).toBe("run-1");
+    } else {
+      // Status column is hidden by default in List view; enabling it renders the cached live run.
+      expect(container.querySelector('[data-testid="live-run-indicator"]')).toBeNull();
+    }
   });
 
   it("skips builtInAgents when enableBuiltInAgents is disabled while loading environments in wave 1", async () => {
@@ -744,6 +749,102 @@ describe.each([
 
     expect(container.querySelector('[title="Microsoft Foundry - Provider-hosted"]')).not.toBeNull();
     expect(container.querySelector('[title="Cursor Cloud - Provider-hosted"]')).not.toBeNull();
-    expect(container.querySelectorAll('[title="Paperclip Sandbox (Legacy) - Managed by Paperclip"]')).toHaveLength(1);
+    expect(container.querySelectorAll('[title="Paperclip Sandbox (Legacy)"]')).toHaveLength(1);
+    expect(container.textContent).not.toContain("Managed by Paperclip");
+  });
+
+  it("shows only Live (not both Live and Running) for a running agent while preserving paused status alongside queued live runs", async () => {
+    localStorage.clear();
+    const now = Date.now();
+    const runningAgent: Agent = {
+      ...makeAgent("agent-running", "Runner"),
+      status: "running",
+      lastHeartbeatAt: new Date(now - 120_000),
+    };
+    const pausedAgent: Agent = {
+      ...makeAgent("agent-paused", "Paused Bot"),
+      status: "paused",
+      lastHeartbeatAt: null,
+    };
+    const idleAgent: Agent = {
+      ...makeAgent("agent-idle", "Idle Bot"),
+      status: "idle",
+      lastHeartbeatAt: null,
+    };
+
+    queryClient.setQueryData(
+      experimentalSettingsQueryOptions.queryKey,
+      { enableBuiltInAgents: false, enableEnvironments: true },
+      { updatedAt: now },
+    );
+    queryClient.setQueryData(
+      companyAgentsQuery(COMPANY_ID).queryKey,
+      [runningAgent, pausedAgent, idleAgent],
+      { updatedAt: now },
+    );
+    queryClient.setQueryData(
+      liveRunsQueryOptions(COMPANY_ID).queryKey,
+      [
+        { id: "run-1", agentId: runningAgent.id, status: "running" },
+        { id: "run-2", agentId: pausedAgent.id, status: "queued" },
+      ],
+      { updatedAt: now },
+    );
+    mockEnvironmentsList.mockResolvedValue([makeEnvironment("env-1", "Paperclip Sandbox (Legacy)")]);
+    mockInstanceSettingsGet.mockResolvedValue({
+      defaultEnvironmentId: "env-1",
+      experimental: { enableBuiltInAgents: false, enableEnvironments: true },
+    });
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          {renderPage()}
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    const listViewButton = container.querySelector<HTMLButtonElement>("button[aria-label='List view']");
+    if (listViewButton && listViewButton.getAttribute("aria-pressed") !== "true") {
+      await act(async () => {
+        listViewButton.click();
+      });
+      await flush();
+    }
+
+    // Status and Last run are hidden by default.
+    const defaultHeaders = [...container.querySelectorAll("thead th[scope='col']")].map((th) => th.textContent?.trim());
+    expect(defaultHeaders).not.toContain("Status");
+    expect(defaultHeaders).not.toContain("Last run");
+    expect(defaultHeaders).toContain("Environment");
+
+    // Enable Status and Last run via the Columns picker.
+    const columnsTrigger = container.querySelector<HTMLButtonElement>("button[aria-label='Columns']")!;
+    expect(columnsTrigger).not.toBeNull();
+    await act(async () => {
+      columnsTrigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, ctrlKey: false }));
+      columnsTrigger.click();
+    });
+    const menuItems = [...document.body.querySelectorAll<HTMLElement>("[role='menuitemcheckbox']")];
+    const statusItem = menuItems.find((el) => el.textContent?.trim() === "Status")!;
+    const lastRunItem = menuItems.find((el) => el.textContent?.trim() === "Last run")!;
+    await act(async () => {
+      statusItem.click();
+    });
+    await act(async () => {
+      lastRunItem.click();
+    });
+
+    const rows = [...container.querySelectorAll("tbody tr")];
+    const runnerRow = rows.find((row) => row.textContent?.includes("Runner"))!;
+    expect(runnerRow.textContent).toContain("live");
+    expect(runnerRow.textContent).not.toContain("running");
+    expect(runnerRow.textContent).toContain("2m ago");
+    const pausedRow = rows.find((row) => row.textContent?.includes("Paused Bot"))!;
+    expect(pausedRow.textContent).toContain("live");
+    expect(pausedRow.textContent).toContain("paused");
+    localStorage.clear();
   });
 });

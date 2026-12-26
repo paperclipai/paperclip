@@ -68,7 +68,7 @@ export function TeamsSettingsPage({
   };
 
   return (
-    <div className={cn("mx-auto flex w-full max-w-3xl flex-col gap-5", className)}>
+    <div className={cn("flex min-w-0 w-full max-w-6xl flex-col gap-5", className)}>
       <div className="flex items-center justify-between gap-4">
         <h1 className="text-section font-semibold tracking-title text-foreground">Teams</h1>
         {canCreateTeam && !isReadOnlyDowngraded && (
