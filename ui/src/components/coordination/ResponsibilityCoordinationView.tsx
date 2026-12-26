@@ -250,37 +250,39 @@ export function ResponsibilityCoordinationView({
                       </span>
                     ) : null}
 
-                    {editingTitle && canEdit ? (
-                      <Input
-                        value={titleDraft}
-                        autoFocus
-                        onChange={(event) => setTitleDraft(event.target.value)}
-                        onBlur={() => {
-                          const trimmed = titleDraft.trim();
-                          setEditingTitle(false);
-                          if (trimmed && trimmed !== responsibility.title) {
-                            updateResponsibilityMutation.mutate({ title: trimmed });
-                          }
-                        }}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") event.currentTarget.blur();
-                          if (event.key === "Escape") setEditingTitle(false);
-                        }}
-                        aria-label="Responsibility title"
-                        className="h-9 text-xl font-semibold"
-                      />
-                    ) : (
-                      <h1
-                        className="cursor-text text-2xl font-semibold tracking-tight text-foreground"
-                        onClick={() => {
-                          if (!canEdit) return;
-                          setTitleDraft(responsibility.title);
-                          setEditingTitle(true);
-                        }}
-                      >
-                        {responsibility.title}
-                      </h1>
-                    )}
+                    <div className="-mx-1.5">
+                      {editingTitle && canEdit ? (
+                        <Input
+                          value={titleDraft}
+                          autoFocus
+                          onChange={(event) => setTitleDraft(event.target.value)}
+                          onBlur={() => {
+                            const trimmed = titleDraft.trim();
+                            setEditingTitle(false);
+                            if (trimmed && trimmed !== responsibility.title) {
+                              updateResponsibilityMutation.mutate({ title: trimmed });
+                            }
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") event.currentTarget.blur();
+                            if (event.key === "Escape") setEditingTitle(false);
+                          }}
+                          aria-label="Responsibility title"
+                          className="h-10 px-1.5 py-0.5 text-2xl md:text-2xl font-semibold tracking-tight"
+                        />
+                      ) : (
+                        <h1
+                          className="flex min-h-10 cursor-text items-center rounded-md border border-transparent px-1.5 py-0.5 text-2xl font-semibold tracking-tight text-foreground"
+                          onClick={() => {
+                            if (!canEdit) return;
+                            setTitleDraft(responsibility.title);
+                            setEditingTitle(true);
+                          }}
+                        >
+                          {responsibility.title}
+                        </h1>
+                      )}
+                    </div>
                   </div>
 
                   <DropdownMenu>

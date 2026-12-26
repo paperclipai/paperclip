@@ -622,7 +622,9 @@ function TreeBranch({
               autoFocus
             />
           ) : (
-            <span className="truncate">{label}</span>
+            <span className="flex h-6 min-w-0 flex-1 items-center rounded-sm border border-transparent px-1">
+              <span className="truncate">{label}</span>
+            </span>
           )}
         </button>
         <span className="count-badge text-right text-xs tabular-nums text-muted-foreground">{folder.itemCount}</span>

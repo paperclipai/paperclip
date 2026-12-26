@@ -96,10 +96,10 @@ export function RecordRelationPicker({
   return (
     <div
       className={cn(
-        "flex min-h-6 items-center gap-1.5 px-1.5 py-0.5",
+        "flex min-h-7 items-center gap-1.5 rounded-md border border-transparent px-1.5 py-0.5",
         isTable
           ? cn(
-              "w-full rounded transition-colors",
+              "w-full transition-colors",
               wrapContent ? "flex-wrap" : "flex-nowrap overflow-hidden whitespace-nowrap",
               !disabled && items.length === 0 && "hover:bg-muted/50",
             )
@@ -352,7 +352,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
   if (column.kind === "boolean") {
     const checked = rawValue === true;
     return (
-      <div className="flex min-h-6 items-center px-1">
+      <div className="flex min-h-7 items-center border border-transparent px-1.5">
         <Checkbox
           checked={checked}
           disabled={disabled}
@@ -375,7 +375,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
             disabled={disabled}
             aria-label={`Edit ${column.name} for ${record.title}`}
             className={cn(
-              "inline-flex min-h-6 max-w-full items-center rounded px-1.5 py-0.5 text-left transition-colors hover:bg-muted/50 disabled:opacity-50",
+              "inline-flex min-h-7 max-w-full items-center rounded-md border border-transparent px-1.5 py-0.5 text-left transition-colors hover:bg-muted/50 disabled:opacity-50",
               showEmptyPlaceholder && "w-full",
             )}
           >
@@ -445,7 +445,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
             disabled={disabled}
             aria-label={`Edit ${column.name} for ${record.title}`}
             className={cn(
-              "flex min-h-6 w-full items-center gap-1 rounded px-1.5 py-0.5 text-left transition-colors hover:bg-muted/50 disabled:opacity-50",
+              "flex min-h-7 w-full items-center gap-1 rounded-md border border-transparent px-1.5 py-0.5 text-left transition-colors hover:bg-muted/50 disabled:opacity-50",
               wrapContent ? "flex-wrap" : "flex-nowrap overflow-hidden whitespace-nowrap",
             )}
           >
@@ -616,6 +616,8 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
     }
   };
 
+  const rightAlignNumber = column.kind === "number" && !alignNumbersStart;
+
   if (editing) {
     if (column.kind === "json" || column.config?.multiline) {
       return (
@@ -625,9 +627,9 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
           onChange={(e) => setDraft(e.target.value)}
           onBlur={commitInlineText}
           onKeyDown={handleKeyDown}
-          rows={2}
+          rows={1}
           autoFocus
-          className={cn("min-h-14 py-1 text-base md:text-xs", column.kind === "json" && "font-mono")}
+          className={cn("min-h-7 px-1.5 py-0.5 text-base md:text-xs", column.kind === "json" && "font-mono")}
         />
       );
     }
@@ -651,8 +653,9 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
         onKeyDown={handleKeyDown}
         autoFocus
         className={cn(
-          "h-7 px-2 py-0.5 text-base md:text-xs",
+          "h-7 px-1.5 py-0.5 text-base md:text-xs",
           (column.kind === "number" || column.kind === "date") && "font-mono",
+          rightAlignNumber && "text-right",
         )}
       />
     );
@@ -662,7 +665,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
     const href = typeof rawValue === "string" ? safeExternalHref(rawValue) : null;
     if (href) {
       return (
-        <div className="group/cell flex min-h-6 items-center gap-1 overflow-hidden px-1.5">
+        <div className="group/cell flex min-h-7 items-center gap-1 overflow-hidden rounded-md border border-transparent px-1.5 py-0.5">
           <a
             href={href}
             target="_blank"
@@ -691,7 +694,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
 
   if (column.kind === "email" && typeof rawValue === "string" && rawValue.trim()) {
     return (
-      <div className="group/cell flex min-h-6 items-center gap-1 overflow-hidden px-1.5">
+      <div className="group/cell flex min-h-7 items-center gap-1 overflow-hidden rounded-md border border-transparent px-1.5 py-0.5">
         <a
           href={`mailto:${rawValue.trim()}`}
           className="inline-flex min-w-0 max-w-full items-center gap-1 truncate text-xs text-foreground underline decoration-border underline-offset-4"
@@ -765,8 +768,6 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
     );
   }
 
-  const rightAlignNumber = column.kind === "number" && !alignNumbersStart;
-
   return (
     <button
       type="button"
@@ -774,7 +775,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
       aria-label={`Edit ${column.name} for ${record.title}`}
       onClick={() => setEditing(true)}
       className={cn(
-        "flex min-h-6 w-full items-center overflow-hidden rounded px-1.5 py-0.5 text-left transition-colors hover:bg-muted/50 disabled:opacity-50",
+        "flex min-h-7 w-full items-center overflow-hidden rounded-md border border-transparent px-1.5 py-0.5 text-left transition-colors hover:bg-muted/50 disabled:opacity-50",
         rightAlignNumber && "justify-end text-right",
       )}
     >
