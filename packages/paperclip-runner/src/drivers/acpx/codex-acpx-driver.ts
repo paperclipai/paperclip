@@ -1579,7 +1579,7 @@ class CodexAcpxSession implements HarnessSession {
           ? createAcpxToolBoundaryMessageNormalizer<AcpRuntimeEvent>("antigravity")
           : (event: AcpRuntimeEvent) => event;
       const antigravitySubagents = this.#agent === "antigravity"
-        ? createAntigravitySubagentLineageTracker<AcpRuntimeEvent>()
+        ? createAntigravitySubagentLineageTracker<AcpRuntimeEvent>(activity.toolExecutionId ?? ((id) => id))
         : null;
       const trackSubagents = this.#agent === "claude"
         ? createClaudeSubagentLineageTracker<AcpRuntimeEvent>(activity.toolExecutionId ?? ((id) => id))

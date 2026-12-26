@@ -19,6 +19,7 @@ import {
 } from "./antigravity-swarm-guard.js";
 import { GENERATED_ANTIGRAVITY_SWARM_DEFAULT_CHANNEL, GENERATED_ANTIGRAVITY_SWARM_ENVELOPE_SCHEMA, GENERATED_ANTIGRAVITY_SWARM_REQUEST_FIELD, GENERATED_ANTIGRAVITY_SWARM_REQUEST_MAX_CHARS } from "./generated-sidecar-contract.js";
 import { antigravitySwarmEvent, antigravitySwarmLine, createAntigravityTerminalHintFilter, resolveWorkspaceVariants } from "./antigravity-swarm-presentation.js";
+import { createAntigravitySubagentTail } from "./antigravity-subagent-tail.js";
 import { acpRuntimeEventFromValidatedSessionUpdate } from "./acp-session-update-event.js";
 import { awaitVerifiedAcpxProviderOwnership } from "./installation-integrity.js";
 import { canonicalRunnerToolName } from "../runner-tool-bridge.js";
@@ -423,6 +424,13 @@ export async function openAntigravitySwarmRuntime(
     // The token counts the CLI last streamed during the current prompt, kept only when that prompt's own answer never arrives.
     let streamedUsage: Json | null = null;
     const workspaceVariants = resolveWorkspaceVariants(workspace);
+    const subagentTail = createAntigravitySubagentTail({
+      sessionId,
+      stateDirectory: options.antigravityStateDirectory,
+      workspace,
+      pushEvent: show,
+      signal: input.signal,
+    });
 
     updateListener = params => {
       try { guard.observe(params); } catch (error) {
@@ -467,6 +475,7 @@ export async function openAntigravitySwarmRuntime(
         show(line(`blocked-${blocked}`, "A helper was blocked from changing something outside the task folder"));
       }
       const event = antigravitySwarmEvent(update, workspaceVariants);
+      if (subagentTail.handleSessionUpdate(update, event)) return;
       if (event) show(event);
     };
     connection.onRequest = async (method, params) => {
@@ -599,6 +608,7 @@ export async function openAntigravitySwarmRuntime(
                 : "The swarm ended without handing in a result, and no files changed. Send /swarm again to retry.";
         return failed("ANTIGRAVITY_SWARM_NO_RESULT" satisfies AntigravitySwarmError["code"], message);
       }
+      await subagentTail.drain();
       return { status: "completed", stopReason: "end_turn" };
     } catch (error) {
       if (connection.lost instanceof ProcessLostError || error instanceof ProcessLostError) {
@@ -608,6 +618,7 @@ export async function openAntigravitySwarmRuntime(
       return failed(error instanceof AntigravitySwarmError ? error.code : "ANTIGRAVITY_SWARM_FAILED",
         error instanceof Error ? error.message.slice(0, 1_000) : "The swarm failed.");
     } finally {
+      await subagentTail.stop();
       updateListener = null;
       releaseText();
       if (usage) events.push(line("usage", "Token usage is the coordinator's total and includes the helpers; Google does not report it per helper"));

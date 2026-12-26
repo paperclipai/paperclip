@@ -704,7 +704,7 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
   }
   const startedToolIds = new Set<string>();
   const toolSignatures = new Map<string, string>();
-  const completedToolIds = new Set<string>();
+  const completedToolResults = new Map<string, Extract<TranscriptEntry, { kind: "tool_result" }>>();
   let usageSummary: {
     ts: string;
     inputTokens: number;
@@ -1063,17 +1063,18 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
         event.eventType === "item.completed"
         && (nativeToolEvent.kind === "toolresult"
           || nativeToolEvent.details.result !== undefined)
-        && !completedToolIds.has(toolId)
+        && !completedToolResults.has(toolId)
       ) {
-        completedToolIds.add(toolId);
-        entries.push({
+        const resultEntry: Extract<TranscriptEntry, { kind: "tool_result" }> = {
           kind: "tool_result",
           ts,
           toolUseId: toolId,
           toolName: presentation.name,
           content: serializedNativeToolResult(nativeToolItem),
           isError: nativeToolItem.isError,
-        });
+        };
+        completedToolResults.set(toolId, resultEntry);
+        entries.push(resultEntry);
       }
       continue;
     }
@@ -1280,20 +1281,40 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
         });
         if (firstEmission) entries.push(...fileChangeDiffEntries(fileChanges, executionId, ts));
       }
-      if (event.eventType === "tool.execution.completed" && !completedToolIds.has(executionId)) {
-        completedToolIds.add(executionId);
+      if (event.eventType === "tool.execution.completed") {
         const output = text(payload.output);
         const content = output ?? (nativeToolItem
           ? serializedNativeToolResult(nativeToolItem)
           : "");
-        entries.push({
-          kind: "tool_result",
-          ts,
-          toolUseId: executionId,
-          toolName: presentation.name,
-          content,
-          isError: payload.status === "failed" || nativeToolItem?.isError === true,
-        });
+        const failedResult = payload.status === "failed" || nativeToolItem?.isError === true;
+        const existingResult = completedToolResults.get(executionId);
+        if (!existingResult) {
+          const resultEntry: Extract<TranscriptEntry, { kind: "tool_result" }> = {
+            kind: "tool_result",
+            ts,
+            toolUseId: executionId,
+            toolName: presentation.name,
+            content,
+            isError: failedResult,
+          };
+          completedToolResults.set(executionId, resultEntry);
+          entries.push(resultEntry);
+        } else {
+          if (content && content !== existingResult.content) {
+            existingResult.content = content;
+            existingResult.ts = ts;
+          }
+          if (failedResult && !existingResult.isError) {
+            existingResult.isError = true;
+            existingResult.ts = ts;
+          }
+          if (
+            presentation.name
+            && (!existingResult.toolName || existingResult.toolName === "tool")
+          ) {
+            existingResult.toolName = presentation.name;
+          }
+        }
       }
       continue;
     }

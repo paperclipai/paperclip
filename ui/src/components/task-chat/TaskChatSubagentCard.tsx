@@ -33,6 +33,7 @@ function formatElapsed(ms: number | null): string | null {
 
 const STATUS_LABEL: Record<TaskChatSubagentStatus, string> = {
   running: "Running",
+  waiting: "Waiting",
   completed: "Done",
   failed: "Failed",
   cancelled: "Stopped",
@@ -48,6 +49,7 @@ export function TaskChatSubagentStatusDot({ status }: { status: TaskChatSubagent
         className={cn(
           "relative size-2 rounded-full",
           status === "running" && "bg-(--status-agent-running)",
+          status === "waiting" && "bg-(--status-agent-paused)",
           status === "completed" && "bg-(--status-task-icon-done)",
           status === "failed" && "bg-(--status-task-icon-blocked)",
           status === "cancelled" && "bg-muted-foreground",
@@ -60,33 +62,50 @@ export function TaskChatSubagentStatusDot({ status }: { status: TaskChatSubagent
 }
 
 function toolCount(subagent: TaskChatSubagent): number {
-  return subagent.activity.filter((item) => item.kind === "tool" || (item.kind === "protocol" && item.surface === "provider_activity")).length;
+  let count = 0;
+  for (const item of subagent.activity) {
+    if (item.kind === "tool" || (item.kind === "protocol" && item.surface === "provider_activity")) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 function useElapsed(subagent: TaskChatSubagent): string | null {
-  const running = subagent.status === "running";
-  useSecondTick(running);
+  const active = subagent.status === "running" || subagent.status === "waiting";
+  useSecondTick(active);
   if (subagent.startedAtMs == null) return null;
-  const end = running ? Date.now() : (subagent.finishedAtMs ?? null);
+  const end = active ? Date.now() : (subagent.finishedAtMs ?? null);
   return end == null ? null : formatElapsed(end - subagent.startedAtMs);
 }
 
 function SubagentMeta({ subagent }: { subagent: TaskChatSubagent }) {
   const elapsed = useElapsed(subagent);
   const tools = toolCount(subagent);
-  const parts = [tools > 0 ? `${tools} ${tools === 1 ? "tool" : "tools"}` : null, elapsed].filter(Boolean);
+  const parts = [
+    subagent.model ? subagent.model : null,
+    tools > 0 ? `${tools} ${tools === 1 ? "tool" : "tools"}` : null,
+    elapsed,
+  ].filter(Boolean);
   if (parts.length === 0) return null;
-  return <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">{parts.join(" · ")}</span>;
+  return (
+    <span
+      className="max-w-52 shrink-0 truncate font-mono text-xs tabular-nums text-muted-foreground"
+      data-testid="task-chat-subagent-meta"
+    >
+      {parts.join(" · ")}
+    </span>
+  );
 }
 
 function SubagentBody({ subagent }: { subagent: TaskChatSubagent }) {
-  const running = subagent.status === "running";
+  const active = subagent.status === "running" || subagent.status === "waiting";
   const phase: TaskChatActivityPhaseItem = {
     id: `${subagent.id}:activity`,
     kind: "activity_phase",
     items: subagent.activity,
     summary: "",
-    active: running,
+    active,
   };
   return (
     <div className="flex min-w-0 flex-col gap-2 px-3 pb-3" data-testid="task-chat-subagent-body">
@@ -99,10 +118,10 @@ function SubagentBody({ subagent }: { subagent: TaskChatSubagent }) {
           <div className="mt-1 whitespace-pre-wrap break-words rounded-md bg-muted/40 p-2 leading-relaxed">{subagent.prompt}</div>
         </details>
       ) : null}
-      {subagent.activity.length > 0 ? <TaskChatRunnerActivityGroup item={phase} /> : null}
+      {subagent.activity.length > 0 ? <TaskChatRunnerActivityGroup item={phase} defaultExpanded /> : null}
       {subagent.result ? (
         <div className="max-h-(--sz-subagent-result-max-h) min-w-0 overflow-y-auto border-t border-border pt-2 text-sm text-foreground/90" data-testid="task-chat-subagent-result">
-          <MarkdownBody softBreaks replayContent={chatReplayContent({ partial: subagent.status === "running" })}>{subagent.result}</MarkdownBody>
+          <MarkdownBody softBreaks replayContent={chatReplayContent({ partial: active })}>{subagent.result}</MarkdownBody>
         </div>
       ) : null}
     </div>
@@ -121,9 +140,10 @@ export function TaskChatSubagentCard({
   nested?: boolean;
 }) {
   const running = subagent.status === "running";
+  const waiting = subagent.status === "waiting";
   const [open, setOpen] = useTaskChatExpansion(`subagent:${subagent.id}`, defaultExpanded ?? false);
   const bodyId = useId();
-  const liveLine = running ? subagent.progressSummary : undefined;
+  const liveLine = running || waiting ? subagent.progressSummary : undefined;
   return (
     <div
       className={cn(
@@ -156,11 +176,25 @@ export function TaskChatSubagentCard({
             <span className="min-w-0 truncate text-sm text-foreground">{subagent.description}</span>
           </span>
           {liveLine ? (
-            <span className="min-w-0 truncate text-xs text-muted-foreground shimmer-text" data-testid="task-chat-subagent-progress">
+            <span
+              className={cn("min-w-0 truncate text-xs text-muted-foreground", running && "shimmer-text")}
+              data-testid="task-chat-subagent-progress"
+            >
               {liveLine}
             </span>
+          ) : waiting ? (
+            <span className="text-xs text-muted-foreground" data-testid="task-chat-subagent-progress">
+              {STATUS_LABEL.waiting}
+            </span>
           ) : !running && !open && subagent.status !== "completed" ? (
-            <span className="text-xs text-(--status-task-icon-blocked)">{STATUS_LABEL[subagent.status]}</span>
+            <span
+              className={cn(
+                "text-xs",
+                subagent.status === "failed" ? "text-(--status-task-icon-blocked)" : "text-muted-foreground",
+              )}
+            >
+              {STATUS_LABEL[subagent.status]}
+            </span>
           ) : null}
         </span>
         <span className="flex h-5 shrink-0 items-center gap-1.5">
@@ -174,23 +208,41 @@ export function TaskChatSubagentCard({
   );
 }
 
-/** Parallel subagents dispatched together, shown as a small tree. A single
- * subagent renders as its own card with no group header. */
+function summarizeSubagentTree(subagents: readonly TaskChatSubagent[]): { label: string; active: boolean } {
+  let running = 0;
+  let waiting = 0;
+  let completed = 0;
+  let failed = 0;
+  for (const subagent of subagents) {
+    if (subagent.status === "running") running += 1;
+    else if (subagent.status === "waiting") waiting += 1;
+    else if (subagent.status === "completed") completed += 1;
+    else if (subagent.status === "failed") failed += 1;
+  }
+  const total = subagents.length;
+  const activeCount = running + waiting;
+  if (activeCount > 0) {
+    const parts: string[] = [
+      running > 0 ? `Running ${total} subagents` : `${total} subagents`,
+    ];
+    if (waiting > 0) parts.push(`${waiting} waiting`);
+    if (completed > 0 || (waiting === 0 && failed === 0)) parts.push(`${completed} done`);
+    if (failed > 0) parts.push(`${failed} failed`);
+    return { label: parts.join(" · "), active: true };
+  }
+  const label = failed > 0 ? `Ran ${total} subagents · ${failed} failed` : `Ran ${total} subagents`;
+  return { label, active: false };
+}
+
 export function TaskChatSubagentTree({ subagents }: { subagents: readonly TaskChatSubagent[] }) {
   if (subagents.length === 0) return null;
   if (subagents.length === 1) return <TaskChatSubagentCard subagent={subagents[0]!} />;
-  const running = subagents.filter((subagent) => subagent.status === "running").length;
-  const failed = subagents.filter((subagent) => subagent.status === "failed").length;
-  const label = running > 0
-    ? `Running ${subagents.length} subagents · ${subagents.length - running} done`
-    : failed > 0
-      ? `Ran ${subagents.length} subagents · ${failed} failed`
-      : `Ran ${subagents.length} subagents`;
+  const { label, active } = summarizeSubagentTree(subagents);
   return (
     <section className="min-w-0 rounded-lg border border-border bg-card" data-testid="task-chat-subagent-tree">
       <div className="flex min-h-9 items-center gap-2 px-3 pt-2 text-xs text-muted-foreground">
         <span className="flex size-5 items-center justify-center"><Bot className="size-3.5" aria-hidden /></span>
-        <span className={cn(running > 0 && "text-foreground")}>{label}</span>
+        <span className={cn(active && "text-foreground")}>{label}</span>
       </div>
       <ol className="ml-5 flex min-w-0 flex-col gap-0.5 border-l border-border py-1 pl-2 pr-1 pb-2" aria-label="Subagents">
         {subagents.map((subagent) => (
