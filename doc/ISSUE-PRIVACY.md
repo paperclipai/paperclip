@@ -53,7 +53,7 @@ content within its company scope. Ordinary users, agent API keys, and plugins
 cannot use that permit. Cloud enforces the inspection grant, expiration,
 revocation, replay protection, and audit trail; this path does not create a task
 grant or a task break-glass notice. Operators who require task ACLs on every
-content read must leave `PAPERCLIP_CUSTOMER_SUCCESS_INSPECTION_ENABLED` disabled.
+content read must not enable an `inspection.authority.provide` plugin for that company.
 See [Cloud customer-success inspection support](CUSTOMER-SUCCESS-INSPECTION.md).
 
 ## Agent runs and shared-agent residual risk

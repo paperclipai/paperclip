@@ -270,7 +270,7 @@ function installMockFetch() {
       });
 
     if (pathname === "/api/auth/get-session") {
-      return json({ session: { id: "session-1", userId: "user-1" }, user: { id: "user-1", email: "riley@example.com", name: "Riley Board", image: null }, sentryDsn: null });
+      return json({ session: { id: "session-1", userId: "user-1" }, user: { id: "user-1", email: "riley@example.com", name: "Riley Board", image: null } });
     }
     if (pathname === "/api/instance/settings/experimental") {
       return json({ enableStreamlinedUi: true, enableAgentChat: true, enableChatConnectors: true });

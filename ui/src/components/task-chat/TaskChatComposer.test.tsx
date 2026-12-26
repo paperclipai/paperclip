@@ -1293,6 +1293,68 @@ beforeEach(() => {
     expect(onAdd).toHaveBeenCalledTimes(2);
   });
 
+  it("lets Return insert a newline instead of submitting in the mobile task composer", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+    client.setQueryData(queryKeys.instance.experimentalSettings, { enableLegacyComposerSubmit: false });
+    const onAdd = vi.fn().mockResolvedValue(undefined);
+    render(
+      <QueryClientProvider client={client}>
+        <TaskChatComposer mobile onAdd={onAdd} workMode="standard" />
+      </QueryClientProvider>,
+    );
+
+    typeText("line one");
+    const enterEvent = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    act(() => {
+      editable().dispatchEvent(enterEvent);
+    });
+    await flushAsync();
+
+    expect(enterEvent.defaultPrevented).toBe(false);
+    expect(onAdd).not.toHaveBeenCalled();
+    expect(editable().textContent).toBe("line one");
+
+    act(() => {
+      sendButton().click();
+    });
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets Return insert a newline instead of submitting in the mobile new-task composer", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+    client.setQueryData(queryKeys.instance.experimentalSettings, { enableLegacyComposerSubmit: false });
+    const creation = {
+      value: "Create this task",
+      onChange: vi.fn(),
+      onSubmit: vi.fn().mockResolvedValue(undefined),
+      submitLabel: "Create task",
+      onSelectFiles: vi.fn(),
+      runSettings: null,
+      onRunSettingsChange: vi.fn(),
+    };
+    render(
+      <QueryClientProvider client={client}>
+        <TaskChatComposer mobile creation={creation} workMode="standard" />
+      </QueryClientProvider>,
+    );
+
+    const enterEvent = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    act(() => {
+      editable().dispatchEvent(enterEvent);
+    });
+    await flushAsync();
+
+    expect(enterEvent.defaultPrevented).toBe(false);
+    expect(creation.onSubmit).not.toHaveBeenCalled();
+
+    act(() => {
+      sendButton().click();
+    });
+    await flushAsync();
+    expect(creation.onSubmit).toHaveBeenCalledExactlyOnceWith(creation.value, "standard", null);
+  });
+
   it("reflects an externally updated task mode after mounting", async () => {
     const onAdd = vi.fn();
     const onWorkModeChange = vi.fn();

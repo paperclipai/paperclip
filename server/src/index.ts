@@ -102,9 +102,14 @@ import { controllerInstanceLeaseEnabled, registerControllerInstanceDb, registerC
   stopControllerInstanceLease } from "./services/controller-instance-lease.js";
 import { registerPeerEndpoint, resolveControllerInternalUrl } from "./services/peer-ipc.js";
 import { registerPeerRunControlHandler } from "./services/heartbeat/run-control.js";
-import { sentryReady, shutdownSentry, captureException } from "./sentry.js";
-import { setSentryRunLinkResolver } from "./sentry-links.js";
-import { createSentryRunLinkResolver } from "./services/sentry-run-links.js";
+import {
+  serverErrorReporterReady,
+  waitForServerErrorReporterReady,
+  shutdownServerErrorReporter,
+  reportServerError,
+  setServerErrorRunLinkResolver,
+} from "./error-reporter.js";
+import { createServerErrorRunLinkResolver } from "./services/error-run-links.js";
 import { waitForPendingRunFailureReports } from "./services/run-failure-report.js";
 import { verifyStoppedNativeSessionForAutomaticReplacement } from "./services/native-runtime/native-session-executor.js";
 import { registerNativeCleanupReleaseWake } from "./services/native-runtime/native-cleanup-release-wake.js";
@@ -423,10 +428,14 @@ async function startServerWithDatabaseTeardown(
 
   // Tracing must be active (or have failed and logged) before the first DB
   // connection or the HTTP server exists — see instrumentation.ts.
+  // `serverErrorReporterReady` already attached a rejection handler at module
+  // load time so an early preload failure cannot crash startup while tracing
+  // is still initializing.
   await instrumentationReady;
-  // Error monitoring must be ready before the first request can fail — see
-  // sentry.ts.
-  await sentryReady;
+  // External error monitoring (when registered via preload) must be ready
+  // before the first request can fail — see error-reporter.ts.
+  await serverErrorReporterReady;
+  await waitForServerErrorReporterReady();
   const startupConfig = isCloudManagedInstance() ? loadCloudBootstrapConfig() : loadConfig();
   initializeCloudBootstrapDiagnostics();
   if ("deploymentMode" in startupConfig) {
@@ -799,7 +808,7 @@ async function startServerWithDatabaseTeardown(
   // (after the application services, before the embedded provider stops) and
   // by the fail-loud startup path, so no exit leaves pooled backends behind.
   const closeDatabaseClients = async () => {
-    setSentryRunLinkResolver(null);
+    setServerErrorRunLinkResolver(null);
     stopRunIntakeStallWatch();
     const clients = pluginMigrationDb === db ? [db] : [db, pluginMigrationDb];
     await Promise.all([...clients.map((client) => endDatabaseClient(client, 5)), closeLivenessDb(db, 5), closeCheckpointDb(db, 5), closeFileStorageDb(db, 5), closeRunEventsDb(db, 5), closeAccountingDb(db, 5), closeDedicatedDbConnections(db, 5)]);
@@ -807,7 +816,7 @@ async function startServerWithDatabaseTeardown(
   startupDatabase.close = closeDatabaseClients;
   installRunIntakeStallWatch(db);
   startupTimeline.mark("database");
-  setSentryRunLinkResolver(createSentryRunLinkResolver(db));
+  setServerErrorRunLinkResolver(createServerErrorRunLinkResolver(db));
   await migrateCloudConfiguration(db as any);
   await initializeAdapterSettings(db as any);
   
@@ -2580,7 +2589,7 @@ async function startServerWithDatabaseTeardown(
       },
       stopEmbeddedPostgres,
       shutdownInstrumentation,
-      shutdownSentry,
+      shutdownErrorReporter: shutdownServerErrorReporter,
       log: logger,
       postDrain,
     });
@@ -2660,11 +2669,11 @@ if (isMainModule(import.meta.url)) {
     logger.error({ err }, "Paperclip server failed to start");
     // Supervised-transient refusals in managed-cloud deployments are an
     // expected provisioning phase (see startup-refusals.ts) — they log
-    // and exit nonzero but do not page Sentry.
+    // and exit nonzero but do not page the external error reporter.
     if (shouldReportStartupFailure(err)) {
-      captureException(err);
+      reportServerError(err);
     }
-    await shutdownSentry();
+    await shutdownServerErrorReporter();
     process.exit(1);
   });
 }
