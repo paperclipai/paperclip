@@ -112,19 +112,29 @@ export async function runLocalGit(
     timeout?: number;
     maxBuffer?: number;
     env?: NodeJS.ProcessEnv;
+    signal?: AbortSignal;
   } = {},
 ): Promise<GitCommandResult> {
+  const timeout = options.timeout ?? 15_000;
   return await withServerGit({ args: ["-C", localDir, ...args], env: options.env }, (prepared, env) => new Promise<GitCommandResult>((resolve, reject) => {
     execFile(
       "git",
       prepared,
       {
-        timeout: options.timeout ?? 15_000,
+        timeout,
         maxBuffer: options.maxBuffer ?? 1024 * 128,
         env: env ?? process.env,
+        signal: options.signal,
       },
       (error, stdout, stderr) => {
         if (error) {
+          const killedByTimeout = error.killed && error.signal != null && error.code == null && options.signal?.aborted !== true;
+          if (killedByTimeout) {
+            error.message = error.message.replace(
+              /^Command failed: /,
+              `Command timed out after ${timeout} ms (signal ${error.signal}): `,
+            );
+          }
           reject(Object.assign(error, { stdout: stdout ?? "", stderr: stderr ?? "" }));
           return;
         }
