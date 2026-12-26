@@ -84,6 +84,7 @@ import {
 import { resolveSlackTaskAuthority } from "./connectors/slack-authority.js";
 import { resolveMicrosoftTeamsTaskAuthority } from "./connectors/microsoft-teams-authority.js";
 import { MICROSOFT_TEAMS_TOOLS, SLACK_TOOLS } from "@paperclipai/shared";
+import { DEFAULT_REMOTE_MCP_RESPONSE_MAX_BYTES } from "@paperclipai/shared";
 import { MCP_APPS_CLIENT_CAPABILITY, MCP_APP_MAX_HTML_BYTES, mcpAppToolCallableFromApp, mcpAppToolVisibleToModel, readMcpAppResource, type McpAppCallToolResult, type McpAppResource, type McpAppToolUi } from "@paperclipai/shared";
 import { mcpAppCallToolResult, recordMcpAppView } from "./mcp-app-views.js";
 import { slackToolsForSession } from "./connectors/slack-catalog.js";
@@ -409,10 +410,19 @@ const ACTION_REQUEST_EXECUTION_WAIT_MS = APPROVED_EXECUTION_TIMEOUT_MS + 5_000;
 // treat an unsigned row as abandoned after this grace time from createdAt. This
 // grace must exceed the normal sign path (approval-snapshot fetch + interaction
 // create) so a live create keeps its own row.
-const MAX_REMOTE_MCP_RESPONSE_BYTES = 1_000_000;
 const MCP_RESULT_FRAMING_BYTES = Buffer.byteLength(
   `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: `paperclip-tool-${randomUUID()}-version`, result: {} })}`, "utf8") - "{}".length;
-export const GOOGLE_WORKSPACE_REST_MAX_RESULT_BYTES = MAX_REMOTE_MCP_RESPONSE_BYTES - MCP_RESULT_FRAMING_BYTES;
+export function googleWorkspaceRestMaxResultBytes(remoteMcpResponseMaxBytes: number) {
+  return remoteMcpResponseMaxBytes - MCP_RESULT_FRAMING_BYTES;
+}
+export function remoteResponseTooLargeError(maxBytes: number) {
+  return new ToolGatewayHttpError(
+    502,
+    `Remote MCP response exceeded the gateway size limit of ${maxBytes.toLocaleString("en-US")} bytes. Request a smaller result, for example a narrower query or a smaller page size. An instance admin can change this limit in Instance settings > General > Remote MCP response size limit.`,
+    "mcp_remote_response_too_large",
+    { maxBytes },
+  );
+}
 const ACTIVE_GATEWAY_RUN_STATUSES = new Set(["running"]);
 // A tool listing decides access for every tool in the company. The decisions
 // of one listing share a read cache, so this cap only limits how many of them
@@ -7862,13 +7872,14 @@ export function createToolGatewayService(
       if (input.protocolMethod && input.protocolMethod !== "tools/call") {
         throw stdioProtocolError("Cognee does not expose this context operation");
       }
+      const maxBytes = await remoteMcpResponseMaxBytes();
       return callCogneeCloud({
         baseUrl: input.env.COGNEE_BASE_URL ?? "", apiKey: input.env.COGNEE_API_KEY ?? "",
         tool: input.entry?.toolName ?? "", parameters: asRecord(input.parameters) ?? {},
         signal: AbortSignal.timeout(input.timeoutMs),
         request: async (url, init) => {
           const response = await guardedRemoteHttpFetch(url, init, remoteHttpFetchOptions());
-          const body = await readBoundedRemoteResponse(response);
+          const body = await readBoundedRemoteResponse(response, undefined, maxBytes);
           if (!response.ok) throw new ToolGatewayHttpError(502,
             `Cognee Cloud request failed (HTTP ${response.status}).`, "cognee_api_error");
           if (!body) return { status: "success" };
@@ -8883,26 +8894,22 @@ export function createToolGatewayService(
     await resolveCredentialHeaders(session, connection, grant);
   }
 
-  function responseTooLargeError() {
-    return new ToolGatewayHttpError(
-      502,
-      "Remote MCP response exceeded the gateway size limit. Request a smaller result, for example a narrower query or a smaller page size.",
-      "mcp_remote_response_too_large",
-      { maxBytes: MAX_REMOTE_MCP_RESPONSE_BYTES },
-    );
+  async function remoteMcpResponseMaxBytes(): Promise<number> {
+    const general = await instanceSettingsService(db).getGeneral().catch(() => null);
+    return general?.maxRemoteMcpResponseBytes ?? DEFAULT_REMOTE_MCP_RESPONSE_MAX_BYTES;
   }
 
   async function readBoundedRemoteResponse(
     response: Response,
     onBytes?: (bytes: number) => void,
-    maxBytes = MAX_REMOTE_MCP_RESPONSE_BYTES,
+    maxBytes = DEFAULT_REMOTE_MCP_RESPONSE_MAX_BYTES,
   ): Promise<string> {
     const contentLength = response.headers.get("content-length");
     if (
       contentLength &&
       Number(contentLength) > maxBytes
     ) {
-      throw responseTooLargeError();
+      throw remoteResponseTooLargeError(maxBytes);
     }
     const reader = response.body?.getReader();
     // Injected HTTP transports can expose a buffered text response rather than a
@@ -8911,7 +8918,7 @@ export function createToolGatewayService(
       const body = await response.text();
       onBytes?.(Buffer.byteLength(body, "utf8"));
       if (Buffer.byteLength(body, "utf8") > maxBytes) {
-        throw responseTooLargeError();
+        throw remoteResponseTooLargeError(maxBytes);
       }
       return body;
     }
@@ -8926,7 +8933,7 @@ export function createToolGatewayService(
         if (done) break;
         bytes += value.byteLength;
         onBytes?.(bytes);
-        if (bytes > maxBytes) throw responseTooLargeError();
+        if (bytes > maxBytes) throw remoteResponseTooLargeError(maxBytes);
         body += decoder.decode(value, { stream: true });
       }
       return body + decoder.decode();
@@ -9548,13 +9555,14 @@ export function createToolGatewayService(
     headers: (forceRefresh: boolean) => Promise<Record<string, string>>;
     refreshable: boolean;
     send: (init: RequestInit) => Promise<Response>;
+    maxBytes: number;
   }): McpTaskTransport {
     const withVersion = async (forceRefresh: boolean) => ({ ...(await input.headers(forceRefresh)), "MCP-Protocol-Version": input.protocolVersion });
     return {
       headers: () => withVersion(false),
       ...(input.refreshable ? { refreshHeaders: () => withVersion(true) } : {}),
       send: input.send,
-      maxBytes: MAX_REMOTE_MCP_RESPONSE_BYTES,
+      maxBytes: input.maxBytes,
     };
   }
 
@@ -10054,6 +10062,7 @@ export function createToolGatewayService(
       send: (init) => options.remoteHttpRequest
         ? options.remoteHttpRequest(String(endpoint), init)
         : guardedRemoteHttpFetch(String(endpoint), init, remoteHttpFetchOptions()),
+      maxBytes: await remoteMcpResponseMaxBytes(),
     });
     return { session, transport, taskId };
   }
@@ -10304,6 +10313,7 @@ export function createToolGatewayService(
         dispatched: true,
       },
     };
+    const responseMaxBytes = await remoteMcpResponseMaxBytes();
     const controller = new AbortController();
     const deadlineAt = Date.now() + ms;
     const timer = setTimeout(() => controller.abort(), ms);
@@ -10400,7 +10410,7 @@ export function createToolGatewayService(
           service: workspaceTarget.service,
           toolName: workspaceTarget.leaf,
           arguments: parameters,
-          maxResultBytes: GOOGLE_WORKSPACE_REST_MAX_RESULT_BYTES,
+          maxResultBytes: googleWorkspaceRestMaxResultBytes(responseMaxBytes),
           credentialHeaders,
           signal,
           fetch: (url, init) => options.remoteHttpRequest
@@ -10643,6 +10653,7 @@ export function createToolGatewayService(
           credentialHeaders: { ...projectedConnectionHeaders(connection), ...(await resolveCredentialHeaders(session, connection, grant, { forceRefresh: true })) },
         }).headers : headers,
         send: (init) => dispatchRemote(endpoint, { ...init, signal: init.signal ?? controller.signal }),
+        maxBytes: responseMaxBytes,
       });
       const waitOnTask = (row: typeof toolMcpTasks.$inferSelect, taskId: string, initial?: McpTaskState) => waitForMcpTask({
         row, owner: taskOwner, taskId, initial, session, tool, invocationId, transport: taskTransport(row.protocolVersion),
@@ -10827,9 +10838,9 @@ export function createToolGatewayService(
           response.headers.get("x-zapier-request-id") ??
           response.headers.get("traceparent"),
       };
-      const body = response.ok
-        ? JSON.stringify(await readMcpHttpResponse(response, callRequestId, {
-            maxBytes: MAX_REMOTE_MCP_RESPONSE_BYTES,
+      const okPayload = response.ok
+        ? await readMcpHttpResponse(response, callRequestId, {
+            maxBytes: responseMaxBytes,
             // The call has a deadline (controller), so progress may outlast the total limit.
             limitPerMessage: true,
             onProgress: (progress) => { execution.stream = progress; },
@@ -10856,7 +10867,10 @@ export function createToolGatewayService(
                 if (request) await requestElicitationForRecordedToolCall({ session, tool, invocationId, request });
               }
             },
-          }))
+          })
+        : undefined;
+      const body = response.ok
+        ? JSON.stringify(okPayload)
         : await readBoundedRemoteResponse(response, (bytes) => {
             execution.response!.bodySizeBytes = bytes;
           });
@@ -10886,22 +10900,7 @@ export function createToolGatewayService(
           },
         );
       }
-      let payload: unknown;
-      try {
-        payload = JSON.parse(body);
-      } catch {
-        throw new ToolGatewayHttpError(
-          502,
-          "Remote MCP server returned invalid JSON",
-          "mcp_remote_invalid_json",
-          {
-            connectionId: connection.id,
-            catalogEntryId: entry.id,
-            execution,
-          },
-        );
-      }
-      const payloadRecord = asRecord(payload);
+      const payloadRecord = asRecord(okPayload);
       if (!payloadRecord) throw malformedRemoteMcpResponse();
       // The server has answered this attempt, so saved multi round-trip input is
       // spent (a new input request saves its own below). A rejected attempt,
@@ -11104,7 +11103,7 @@ export function createToolGatewayService(
       }
       if (error instanceof McpHttpResponseError) {
         execution.failureKind = "protocol_failure";
-        const failure = error.reason === "too_large" ? responseTooLargeError()
+        const failure = error.reason === "too_large" ? remoteResponseTooLargeError(responseMaxBytes)
           : error.reason === "malformed_response" ? malformedRemoteMcpResponse()
           : new ToolGatewayHttpError(502, "Remote MCP server returned invalid JSON", "mcp_remote_invalid_json");
         // These describe one response body, not the connection: the server

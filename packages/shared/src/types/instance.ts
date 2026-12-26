@@ -15,6 +15,18 @@ export const DEFAULT_BACKUP_RETENTION: BackupRetentionPolicy = {
   monthlyMonths: 1,
 };
 
+export const DEFAULT_REMOTE_MCP_RESPONSE_MAX_BYTES = 1_000_000;
+export const MIN_REMOTE_MCP_RESPONSE_MAX_BYTES = 262_144;
+export const MAX_REMOTE_MCP_RESPONSE_MAX_BYTES = 10_000_000;
+export const REMOTE_MCP_RESPONSE_MAX_BYTES_PRESETS = [
+  262_144,
+  524_288,
+  1_000_000,
+  2_000_000,
+  5_000_000,
+  10_000_000,
+] as const;
+
 /**
  * Instance-wide execution policy.
  *
@@ -32,6 +44,7 @@ export interface InstanceGeneralSettings {
   censorUsernameInLogs: boolean;
   feedbackDataSharingPreference: FeedbackDataSharingPreference;
   backupRetention: BackupRetentionPolicy;
+  maxRemoteMcpResponseBytes: number;
   /**
    * Execution policy. Absent/`"any"` = unrestricted; `"kubernetes"` forces the
    * Kubernetes sandbox provider and denies local/ssh execution.

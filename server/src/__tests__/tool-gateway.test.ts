@@ -68,6 +68,7 @@ import {
 } from "../services/tool-content-guards.js";
 import { credentialDestinations } from "../services/connection-credential-destination.js";
 import { createToolGatewayService, ToolGatewayHttpError } from "../services/tool-gateway.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { resolveConnectionGrantSecret } from "../services/connection-credentials.js";
 import { secretService } from "../services/secrets.js";
 import * as cogneeBridge from "../services/cognee-connection.js";
@@ -5903,6 +5904,51 @@ rl.on("line", (line) => {
     });
   }
 
+  it("applies the instance remote MCP response size limit to tool calls", async () => {
+    const settings = instanceSettingsService(db);
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { run } = await createIssueAndRun(db, company.id, agent.id);
+    let resultTextBytes = 0;
+    const fake = await startFakeRemoteMcpServer((request) => request.body?.method === "tools/call"
+      ? {
+          headers: { "content-type": "application/json" },
+          rawBody: JSON.stringify({
+            jsonrpc: "2.0",
+            id: request.body?.id,
+            result: { content: [{ type: "text", text: "x".repeat(resultTextBytes) }] },
+          }),
+        }
+      : {});
+    try {
+      await createRemoteMcpTool(db, company.id, { applicationKey: "response-limit", toolName: "kv_set", url: fake.url });
+      await allowAllToolsForAgent(db, company.id, agent.id);
+      const gateway = createTestToolGatewayService(db);
+      const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+      const tool = (await gateway.listToolsForSession(session.token)).find((entry) => entry.providerType === "mcp_remote_http");
+      expect(tool).toBeTruthy();
+      const call = (value: string) => gateway.executeTool({ sessionToken: session.token, tool: tool!.name, parameters: { key: "alpha", value } });
+
+      resultTextBytes = 1_500_000;
+      const defaultError = await call("default").then(() => null, (error: unknown) => error);
+      expectGatewayError(defaultError, 502, "mcp_remote_response_too_large");
+      expect((defaultError as ToolGatewayHttpError).details).toMatchObject({ maxBytes: 1_000_000 });
+
+      await settings.updateGeneral({ maxRemoteMcpResponseBytes: 2_000_000 });
+      const accepted = await call("raised");
+      expect(JSON.stringify(accepted)).toContain("x".repeat(1_000));
+
+      resultTextBytes = 2_100_000;
+      const raisedError = await call("over-raised").then(() => null, (error: unknown) => error);
+      expectGatewayError(raisedError, 502, "mcp_remote_response_too_large");
+      expect((raisedError as ToolGatewayHttpError).message).toContain("size limit of 2,000,000 bytes");
+      expect((raisedError as ToolGatewayHttpError).details).toMatchObject({ maxBytes: 2_000_000 });
+    } finally {
+      await settings.updateGeneral({ maxRemoteMcpResponseBytes: 1_000_000 });
+      await fake.close();
+    }
+  });
+
   function initializeFakeMcpSession(request: FakeMcpRequest, sessionId: string) {
     return {
       headers: { "mcp-session-id": sessionId },
@@ -5935,6 +5981,8 @@ rl.on("line", (line) => {
       response: () => ({ headers: { "content-type": "application/json" }, rawBody: "x".repeat(1_200_000) }),
       check: (error: ToolGatewayHttpError) => {
         expect(error.message).toContain("smaller page size");
+        expect(error.message).toContain("size limit of 1,000,000 bytes");
+        expect(error.message).toContain("Instance settings > General > Remote MCP response size limit");
         expect(error.details).toMatchObject({ maxBytes: 1_000_000 });
       },
     },

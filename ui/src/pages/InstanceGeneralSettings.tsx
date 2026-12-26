@@ -7,6 +7,8 @@ import {
   WEEKLY_RETENTION_PRESETS,
   MONTHLY_RETENTION_PRESETS,
   DEFAULT_BACKUP_RETENTION,
+  DEFAULT_REMOTE_MCP_RESPONSE_MAX_BYTES,
+  REMOTE_MCP_RESPONSE_MAX_BYTES_PRESETS,
 } from "@paperclipai/shared";
 import { LogOut, SlidersHorizontal } from "lucide-react";
 import { describeError } from "@/api/errors";
@@ -22,6 +24,12 @@ import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { cn } from "../lib/utils";
 import { useSignOut } from "@/hooks/useSignOut";
 import { usePageContentReady } from "../hooks/usePageContentReady";
+
+function formatResponseLimit(bytes: number) {
+  if (bytes % 1_000_000 === 0) return `${bytes / 1_000_000} MB`;
+  if (bytes % 1024 === 0) return `${bytes / 1024} KB`;
+  return `${bytes.toLocaleString("en-US")} bytes`;
+}
 
 const FEEDBACK_TERMS_URL = import.meta.env.VITE_FEEDBACK_TERMS_URL?.trim() || "https://paperclip.ing/tos";
 
@@ -92,15 +100,24 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const censorUsernameInLogs = generalQuery.data?.censorUsernameInLogs === true;
   const feedbackDataSharingPreference = generalQuery.data?.feedbackDataSharingPreference ?? "prompt";
   const backupRetention: BackupRetentionPolicy = generalQuery.data?.backupRetention ?? DEFAULT_BACKUP_RETENTION;
+  const maxRemoteMcpResponseBytes =
+    generalQuery.data?.maxRemoteMcpResponseBytes ?? DEFAULT_REMOTE_MCP_RESPONSE_MAX_BYTES;
+  const responseLimitOptions: number[] = REMOTE_MCP_RESPONSE_MAX_BYTES_PRESETS.includes(
+    maxRemoteMcpResponseBytes as (typeof REMOTE_MCP_RESPONSE_MAX_BYTES_PRESETS)[number],
+  )
+    ? [...REMOTE_MCP_RESPONSE_MAX_BYTES_PRESETS]
+    : [...REMOTE_MCP_RESPONSE_MAX_BYTES_PRESETS, maxRemoteMcpResponseBytes].sort((a, b) => a - b);
   const hiddenSettings = new Set(healthQuery.data?.hiddenSettings ?? []);
   const showDeploymentStatus = !hiddenSettings.has("instance.general.deploymentStatus");
   const showCensorUsernameInLogs = !hiddenSettings.has("instance.general.censorUsernameInLogs");
   const showBackupRetention = !hiddenSettings.has("instance.general.backupRetention");
   const showFeedbackDataSharing = !hiddenSettings.has("instance.general.feedbackDataSharingPreference");
+  const showRemoteMcpResponseLimit = !hiddenSettings.has("instance.general.maxRemoteMcpResponseBytes");
   const showSignOut = !hiddenSettings.has("instance.general.signOut");
   const visibleTopics = [
     ...(showCensorUsernameInLogs ? ["log display"] : []),
     ...(showBackupRetention ? ["backup retention"] : []),
+    ...(showRemoteMcpResponseLimit ? ["remote MCP response size"] : []),
     ...(showFeedbackDataSharing ? ["data sharing"] : []),
   ];
   const topicSummary = visibleTopics.length > 2
@@ -290,6 +307,53 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
                 );
               })}
             </div>
+          </div>
+        </div>
+      </section>
+      )}
+
+      {showRemoteMcpResponseLimit && (
+      <section>
+        <div className="space-y-4">
+          <div className="space-y-1.5">
+            <h2 className="text-sm font-semibold">Remote MCP response size limit</h2>
+            <p className="max-w-2xl text-sm text-muted-foreground">
+              The largest response Paperclip accepts from a remote MCP server for one tool call. A larger
+              response fails with an error. It is not cut short. The default is 1 MB.
+            </p>
+            <p className="max-w-2xl text-sm text-muted-foreground">
+              Raise the limit only for a tool that cannot page or filter its results. A smaller page size or a
+              narrower query is almost always faster and cheaper. Each call can use 10 to 20 times the limit in
+              server memory while Paperclip reads, redacts and screens the response, and an agent that reads a
+              large result uses many tokens. Large responses also reach the tool call timeout sooner. The
+              model-based prompt injection check is skipped when its complete request exceeds 256 KiB. Only the
+              built-in patterns check those results.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {responseLimitOptions.map((bytes) => {
+              const active = maxRemoteMcpResponseBytes === bytes;
+              return (
+                <button
+                  key={bytes}
+                  type="button"
+                  aria-pressed={active}
+                  disabled={updateGeneralMutation.isPending || signOutMutation.isPending}
+                  className={cn(
+                    "rounded-md border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60",
+                    active
+                      ? "border-foreground bg-accent text-foreground"
+                      : "border-border bg-background hover:bg-accent/50",
+                  )}
+                  onClick={() => updateGeneralMutation.mutate({ maxRemoteMcpResponseBytes: bytes })}
+                >
+                  <div className="text-sm font-medium">
+                    {formatResponseLimit(bytes)}
+                    {bytes === DEFAULT_REMOTE_MCP_RESPONSE_MAX_BYTES ? " (default)" : ""}
+                  </div>
+                </button>
+              );
+            })}
           </div>
         </div>
       </section>

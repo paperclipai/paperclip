@@ -637,6 +637,46 @@ describe("instance settings routes", () => {
     expect(mockInstanceSettingsService.updateGeneral).not.toHaveBeenCalled();
   });
 
+  it("lets an instance admin set the remote MCP response size limit", async () => {
+    const app = await createApp(localAdminActor());
+
+    const res = await request(app)
+      .patch("/api/instance/settings/general")
+      .send({ maxRemoteMcpResponseBytes: 2_000_000 });
+
+    expect(res.status).toBe(200);
+    expect(mockInstanceSettingsService.updateGeneral).toHaveBeenCalledWith({ maxRemoteMcpResponseBytes: 2_000_000 });
+  });
+
+  it("rejects a remote MCP response size limit out of range", async () => {
+    const app = await createApp(localAdminActor());
+
+    for (const value of [262_143, 10_000_001, 1_500_000.5, "2000000"]) {
+      const res = await request(app)
+        .patch("/api/instance/settings/general")
+        .send({ maxRemoteMcpResponseBytes: value });
+      expect(res.status).toBe(400);
+    }
+    expect(mockInstanceSettingsService.updateGeneral).not.toHaveBeenCalled();
+  });
+
+  it("rejects non-admin board users from changing the remote MCP response size limit", async () => {
+    const app = await createApp({
+      type: "board",
+      userId: "user-1",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: ["company-1"],
+    });
+
+    const res = await request(app)
+      .patch("/api/instance/settings/general")
+      .send({ maxRemoteMcpResponseBytes: 10_000_000 });
+
+    expect(res.status).toBe(403);
+    expect(mockInstanceSettingsService.updateGeneral).not.toHaveBeenCalled();
+  });
+
   it("rejects agent callers", async () => {
     const app = await createApp({
       type: "agent",
@@ -766,6 +806,19 @@ describe("instance settings routes", () => {
       const res = await request(app)
         .patch("/api/instance/settings/general")
         .send({ censorUsernameInLogs: true });
+
+      expect(res.status).toBe(403);
+      expect(res.body.details).toMatchObject({ code: "settings_operator_managed" });
+      expect(mockInstanceSettingsService.updateGeneral).not.toHaveBeenCalled();
+    });
+
+    it("rejects a change to a hidden remote MCP response size limit", async () => {
+      process.env.PAPERCLIP_HIDDEN_SETTINGS = "instance.general.maxRemoteMcpResponseBytes";
+      const app = await createApp(adminActor);
+
+      const res = await request(app)
+        .patch("/api/instance/settings/general")
+        .send({ maxRemoteMcpResponseBytes: 5_000_000 });
 
       expect(res.status).toBe(403);
       expect(res.body.details).toMatchObject({ code: "settings_operator_managed" });

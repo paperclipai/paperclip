@@ -201,6 +201,58 @@ describe("MCP progress notifications", () => {
       .rejects.toMatchObject({ reason: "too_large" });
   });
 
+  function chunkedStream(encoded: Uint8Array, size: number) {
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let i = 0; i < encoded.length; i += size) controller.enqueue(encoded.slice(i, i + size));
+        controller.close();
+      },
+    });
+  }
+
+  it("reads the same SSE events for every chunk size, with CRLF pairs and multibyte text split across chunks", async () => {
+    const frames = [
+      { jsonrpc: "2.0", method: "notifications/message", params: { data: "caf\u00e9 \u{1F600}\n\nline" } },
+      { jsonrpc: "2.0", method: "notifications/message", params: { data: "" } },
+      { jsonrpc: "2.0", id: "call-1", result: { content: [{ type: "text", text: "r\u00e9sum\u00e9 \u{1F4C4}" }] } },
+    ];
+    const text = `: comment\r\n\r\n${frames.map((frame) => `event: message\r\ndata: ${JSON.stringify(frame)}\r\n\r\n`).join("")}`;
+    const encoded = new TextEncoder().encode(text);
+    for (const size of [1, 2, 3, 5, 7, 64, encoded.length]) {
+      const notes: unknown[] = [];
+      const result = await readMcpHttpResponse(new Response(chunkedStream(encoded, size), { headers: { "content-type": "text/event-stream" } }), "call-1", {
+        onNotification: (message) => { notes.push(message); },
+      });
+      expect(result).toEqual(frames[2]);
+      expect(notes).toEqual(frames.slice(0, 2));
+    }
+  });
+
+  it("reads an unterminated last SSE event when the stream ends", async () => {
+    const frame = { jsonrpc: "2.0", id: 3, result: { ok: true } };
+    const encoded = new TextEncoder().encode(`data: ${JSON.stringify(frame)}\r`);
+    for (const size of [1, 4, encoded.length]) {
+      const result = await readMcpHttpResponse(new Response(chunkedStream(encoded, size), { headers: { "content-type": "text/event-stream" } }), 3);
+      expect(result).toEqual(frame);
+    }
+  });
+
+  it("reads a large SSE result that arrives in many small chunks", async () => {
+    const frame = { jsonrpc: "2.0", id: 9, result: { content: [{ type: "text", text: "x".repeat(4_000_000) }] } };
+    const encoded = new TextEncoder().encode(`event: message\ndata: ${JSON.stringify(frame)}\n\n`);
+    const result = await readMcpHttpResponse(new Response(chunkedStream(encoded, 1_024), { headers: { "content-type": "text/event-stream" } }), 9, {
+      maxBytes: 5_000_000,
+      limitPerMessage: true,
+    });
+    expect(result).toEqual(frame);
+  });
+
+  it("rejects one SSE message over the limit when it arrives in small chunks", async () => {
+    const encoded = new TextEncoder().encode(`data: ${JSON.stringify({ jsonrpc: "2.0", id: 1, result: { text: "x".repeat(2_000) } })}\n\n`);
+    await expect(readMcpHttpResponse(new Response(chunkedStream(encoded, 16), { headers: { "content-type": "text/event-stream" } }), 1, { maxBytes: 1_000, limitPerMessage: true }))
+      .rejects.toMatchObject({ reason: "too_large" });
+  });
+
   it("still rejects one SSE message over the limit, complete or not", async () => {
     const big = `data: ${JSON.stringify({ jsonrpc: "2.0", id: 1, result: { text: "x".repeat(2_000) } })}`;
     for (const text of [`${big}\n\n`, big]) {
