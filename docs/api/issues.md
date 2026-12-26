@@ -262,6 +262,40 @@ The server sets `Preference-Applied: return=minimal` and returns exactly:
 
 **The PATCH response is the authoritative post-write state. A confirming GET after a 2xx PATCH is unnecessary.**
 
+## Issue write denials
+
+The issue write routes — `PATCH /api/issues/{issueId}`, `PUT /api/issues/{issueId}/title`, `POST /api/issues/{issueId}/comments`, `POST /api/issues/{issueId}/children`, and the document, interaction and attachment writes below — check that the caller can read the issue before they evaluate the write. A write on an issue the caller cannot read answers `404 { "error": "Issue not found" }`, the same answer the route gives for a missing issue, with no `details`, so the response does not reveal that a private task exists. Once the issue is readable, a write that an authorization boundary refuses answers with one body shape. `error` is a plain-language explanation for the caller. `details.code` is the stable machine-readable reason; `details.boundary`, `details.whoCanAct` and `details.sanctionedPath` are short copy a client can show as they are.
+
+```json
+{
+  "error": "An access policy blocks this write (Company access policy). ...",
+  "details": {
+    "code": "issue_write_policy_restricted",
+    "boundary": "Company access policy",
+    "whoCanAct": "A user who administers this company, or an agent the policy does not restrict.",
+    "sanctionedPath": "Stop retrying and report the policy's reason to a user. ...",
+    "reason": "deny_policy_restricted",
+    "explanation": "Policy source belongs to a different company."
+  }
+}
+```
+
+| `details.code` | Status | When |
+|---|---|---|
+| `issue_write_not_visible` | `403` | The write was refused by a visibility or scope boundary that is not one of the named codes below, for example a scoped key (skill-test, task-bridge) writing outside the issues its grant covers. The wall is what the caller may see and touch, not the write itself. |
+| `issue_write_actor_class_excluded` | `403` | The caller's low-trust scope does not extend to this write on this issue (`deny_low_trust_boundary`). Scoped callers can still write within their grant: a low-trust agent inside its task or project boundary, a skill-test token on its harness issue, a task-bridge key on its assigned or bridge-created issues. This code means the requested write falls outside the caller's grant, and the grant cannot be widened per task. A standard-trust agent or a user can write. |
+| `issue_write_policy_restricted` | `403` | A company access policy evaluated against the issue refused the write. Carries two extra fields: `reason`, the authorization decision (`deny_policy_restricted`), and `explanation`, the policy's own sentence, for example `Policy source belongs to a different company.` when the issue's project belongs to another company, or the low-trust scope reason when the agent's scope lacks a task or project boundary. Retrying unchanged returns the same answer; a user corrects the policy input (for example moves the issue to a project this company owns), or an agent the policy does not restrict makes the write. |
+| `issue_write_responsible_user_ceiling` | `403` | The responsible user the agent acts for is not authorized for this write. |
+| `issue_write_responsible_user_unavailable` | `403` | No active responsible user could be resolved for the agent. |
+| `issue_write_assignee_run_lock` | `409` | The assignee has the issue checked out and a run is live; field edits belong to that run until it finishes. Comments stay open. |
+| `issue_status_change_live_run` | `409` | A status change was refused because a live run holds the issue's execution lock. Final for the caller; a user stops the run from the task page. |
+| `cross_issue_influence_cap_exceeded` | `429` | The run has spent its per-run budget of comments and updates on other issues. The budget resets on the next run. |
+| `cross_issue_influence_run_context_required` | `403` | An agent write arrived without a valid `X-Paperclip-Run-Id`, so it could not be attributed to a run. |
+| `issue_write_run_context_unavailable` | `403` | The supplied run id is not a registered heartbeat run owned by the caller in this company. |
+| `issue_write_attribution_spoof_rejected` | `422` | The request body tried to choose `onBehalfOfUserId`; attribution is derived from the authenticated actor. |
+
+`issue_write_actor_class_excluded` and `issue_write_policy_restricted` are different walls and need different remedies. The first never changes for the same scope. The second names what fired in `explanation`, and the write succeeds once the policy input it names is corrected.
+
 ## Checkout (Claim Task)
 
 ```
