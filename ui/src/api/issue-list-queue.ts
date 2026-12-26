@@ -1,24 +1,37 @@
-import { errorRetryAfterMs, errorStatus } from "./errors";
+import { ApiError } from "./api-error";
+import { errorCopy, errorRetryAfterMs, errorStatus } from "./errors";
 
 export const MAX_CONCURRENT_ISSUE_LIST_REQUESTS = 4;
+export const ISSUE_LIST_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 1_000;
-const MAX_RATE_LIMIT_COOLDOWN_MS = 30_000;
 
 interface QueuedTask {
   launch: () => void;
   cancel: () => void;
 }
 
+export interface IssueListEnqueueOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
 function createAbortError(): DOMException {
   return new DOMException("The operation was aborted.", "AbortError");
 }
 
-function clampCooldownMs(ms: number | null): number {
-  if (ms === null) return DEFAULT_RATE_LIMIT_COOLDOWN_MS;
-  return Math.min(Math.max(0, ms), MAX_RATE_LIMIT_COOLDOWN_MS);
+function createTimeoutError(): ApiError {
+  return new ApiError(errorCopy("TIMEOUT").body, 408, { error: "TIMEOUT" });
 }
 
-export function createIssueListQueue(maxConcurrent = MAX_CONCURRENT_ISSUE_LIST_REQUESTS) {
+function cooldownDelayMs(ms: number | null): number {
+  if (ms === null) return DEFAULT_RATE_LIMIT_COOLDOWN_MS;
+  return Math.max(0, ms);
+}
+
+export function createIssueListQueue(
+  maxConcurrent = MAX_CONCURRENT_ISSUE_LIST_REQUESTS,
+  defaultTimeoutMs = ISSUE_LIST_REQUEST_TIMEOUT_MS,
+) {
   let activeCount = 0;
   let cooldownUntil = 0;
   let cooldownTimer: ReturnType<typeof setTimeout> | null = null;
@@ -52,7 +65,11 @@ export function createIssueListQueue(maxConcurrent = MAX_CONCURRENT_ISSUE_LIST_R
     }
   };
 
-  const enqueue = <T>(run: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
+  const enqueue = <T>(
+    run: (signal: AbortSignal) => Promise<T>,
+    options?: IssueListEnqueueOptions,
+  ): Promise<T> => {
+    const signal = options?.signal;
     if (signal?.aborted) {
       return Promise.reject(createAbortError());
     }
@@ -60,23 +77,50 @@ export function createIssueListQueue(maxConcurrent = MAX_CONCURRENT_ISSUE_LIST_R
     return new Promise<T>((resolve, reject) => {
       let started = false;
       let settled = false;
+      let slotReleased = false;
+      let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+      const activeController = new AbortController();
 
-      const cleanupAbort = () => {
-        signal?.removeEventListener("abort", onAbort);
+      const cleanupQueuedAbort = () => {
+        signal?.removeEventListener("abort", onQueuedAbort);
+      };
+
+      const cleanupActive = () => {
+        if (timeoutTimer !== null) {
+          clearTimeout(timeoutTimer);
+          timeoutTimer = null;
+        }
+        signal?.removeEventListener("abort", onActiveAbort);
+      };
+
+      const releaseSlot = () => {
+        if (slotReleased) return;
+        slotReleased = true;
+        activeCount = Math.max(0, activeCount - 1);
+        drain();
       };
 
       const cancel = () => {
         if (started || settled) return;
         settled = true;
-        cleanupAbort();
+        cleanupQueuedAbort();
         const index = pending.indexOf(task);
         if (index >= 0) pending.splice(index, 1);
         if (pending.length === 0) clearCooldownTimer();
         reject(createAbortError());
       };
 
-      const onAbort = () => {
+      const onQueuedAbort = () => {
         cancel();
+      };
+
+      const onActiveAbort = () => {
+        activeController.abort();
+        if (settled) return;
+        settled = true;
+        cleanupActive();
+        releaseSlot();
+        reject(createAbortError());
       };
 
       const launch = () => {
@@ -86,32 +130,51 @@ export function createIssueListQueue(maxConcurrent = MAX_CONCURRENT_ISSUE_LIST_R
           return;
         }
         started = true;
-        cleanupAbort();
+        cleanupQueuedAbort();
         activeCount += 1;
+
+        if (signal) {
+          signal.addEventListener("abort", onActiveAbort, { once: true });
+        }
+
+        const timeoutMs = options?.timeoutMs ?? defaultTimeoutMs;
+        if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+          timeoutTimer = setTimeout(() => {
+            activeController.abort();
+            if (settled) return;
+            settled = true;
+            cleanupActive();
+            releaseSlot();
+            reject(createTimeoutError());
+          }, timeoutMs);
+        }
+
         Promise.resolve()
-          .then(run)
+          .then(() => run(activeController.signal))
           .then(
             (value) => {
+              if (settled) return;
               settled = true;
+              cleanupActive();
+              releaseSlot();
               resolve(value);
             },
             (err) => {
+              if (settled) return;
               settled = true;
+              cleanupActive();
               if (errorStatus(err) === 429) {
-                const delayMs = clampCooldownMs(errorRetryAfterMs(err));
+                const delayMs = cooldownDelayMs(errorRetryAfterMs(err));
                 cooldownUntil = Math.max(cooldownUntil, Date.now() + delayMs);
               }
+              releaseSlot();
               reject(err);
             },
-          )
-          .finally(() => {
-            activeCount = Math.max(0, activeCount - 1);
-            drain();
-          });
+          );
       };
 
       const task: QueuedTask = { launch, cancel };
-      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+      if (signal) signal.addEventListener("abort", onQueuedAbort, { once: true });
 
       if (activeCount < maxConcurrent && cooldownUntil <= Date.now() && pending.length === 0) {
         launch();

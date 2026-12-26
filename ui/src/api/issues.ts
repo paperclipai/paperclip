@@ -358,8 +358,8 @@ export const issuesApi = {
     const qs = params.toString();
     const path = `/companies/${companyId}/issues${qs ? `?${qs}` : ""}`;
     return issueListRequestQueue.enqueue(
-      () => (options ? api.get<Issue[]>(path, options) : api.get<Issue[]>(path)),
-      options?.signal,
+      (signal) => api.get<Issue[]>(path, { ...options, signal }),
+      options,
     );
   },
   listCompact: (
@@ -372,8 +372,8 @@ export const issuesApi = {
     if (filters?.ids) params.set("ids", filters.ids.join(","));
     const path = `/companies/${companyId}/issues?${params.toString()}`;
     return issueListRequestQueue.enqueue(
-      () => (options ? api.get<CompactIssue[]>(path, options) : api.get<CompactIssue[]>(path)),
-      options?.signal,
+      (signal) => api.get<CompactIssue[]>(path, { ...options, signal }),
+      options,
     );
   },
   count: (

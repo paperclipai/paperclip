@@ -10,11 +10,16 @@ vi.mock("./client", async (importOriginal) => ({
 }));
 
 import { ApiError } from "./client";
+import { ISSUE_LIST_REQUEST_TIMEOUT_MS } from "./issue-list-queue";
 import { issuesApi } from "./issues";
 
 describe("issue list concurrency limiting", () => {
+  let fakeNow = Date.UTC(2026, 11, 26, 12, 0, 0);
+
   beforeEach(() => {
+    fakeNow += 120_000;
     vi.useFakeTimers();
+    vi.setSystemTime(fakeNow);
     mockApi.get.mockReset();
   });
 
@@ -108,13 +113,13 @@ describe("issue list concurrency limiting", () => {
     expect(mockApi.get).toHaveBeenCalledTimes(4);
   });
 
-  it("waits for the 429 retryAfterMs cooldown before launching queued issue-list requests", async () => {
+  it("preserves Retry-After cooldowns longer than 30 seconds before launching queued requests", async () => {
     let callCount = 0;
     mockApi.get.mockImplementation(() => {
       callCount += 1;
       if (callCount === 1) {
         return Promise.reject(
-          new ApiError("Rate limited", 429, { error: "Too many concurrent requests" }, { retryAfterMs: 1_000 }),
+          new ApiError("Rate limited", 429, { error: "Too many concurrent requests" }, { retryAfterMs: 60_000 }),
         );
       }
       return Promise.resolve([]);
@@ -131,11 +136,41 @@ describe("issue list concurrency limiting", () => {
     await Promise.all([p2, p3, p4]);
     expect(mockApi.get).toHaveBeenCalledTimes(4);
 
-    await vi.advanceTimersByTimeAsync(999);
+    await vi.advanceTimersByTimeAsync(59_999);
     expect(mockApi.get).toHaveBeenCalledTimes(4);
 
     await vi.advanceTimersByTimeAsync(1);
     await p5;
+    expect(mockApi.get).toHaveBeenCalledTimes(5);
+  });
+
+  it("aborts stalled active reads at the deadline and releases slots for waiting requests", async () => {
+    const signals: AbortSignal[] = [];
+    mockApi.get.mockImplementation((_path: string, options?: { signal?: AbortSignal }) => {
+      if (options?.signal) signals.push(options.signal);
+      if (signals.length <= 4) {
+        return new Promise<unknown[]>(() => {});
+      }
+      return Promise.resolve([{ id: "recovered-task" }]);
+    });
+
+    const stalled = [0, 1, 2, 3].map((i) =>
+      issuesApi.list("company-1", { projectId: `stalled-${i}` }).catch((err) => err),
+    );
+    const fifth = issuesApi.list("company-2", { projectId: "other-project" });
+
+    await Promise.resolve();
+    expect(mockApi.get).toHaveBeenCalledTimes(4);
+
+    await vi.advanceTimersByTimeAsync(ISSUE_LIST_REQUEST_TIMEOUT_MS);
+    const stalledErrors = await Promise.all(stalled);
+    for (const err of stalledErrors) {
+      expect(err).toBeInstanceOf(ApiError);
+      expect((err as ApiError).status).toBe(408);
+    }
+    expect(signals.slice(0, 4).every((signal) => signal.aborted)).toBe(true);
+
+    await expect(fifth).resolves.toEqual([{ id: "recovered-task" }]);
     expect(mockApi.get).toHaveBeenCalledTimes(5);
   });
 });
