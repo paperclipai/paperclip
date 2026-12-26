@@ -14,17 +14,40 @@ import {
 } from "./issue-filters";
 import { formatAssigneeUserLabel } from "./assignees";
 
+import {
+  DISMISSED_KEY,
+  READ_ITEMS_KEY,
+  INBOX_LAST_TAB_KEY,
+  normalizeTimestamp,
+  loadDismissedInboxAlerts,
+  saveDismissedInboxAlerts,
+  buildInboxDismissedAtByKey,
+  loadReadInboxItems,
+  saveReadInboxItems,
+  loadLastInboxTab,
+  type InboxTab,
+} from "./inbox-storage";
+export {
+  DISMISSED_KEY,
+  READ_ITEMS_KEY,
+  INBOX_LAST_TAB_KEY,
+  normalizeTimestamp,
+  loadDismissedInboxAlerts,
+  saveDismissedInboxAlerts,
+  buildInboxDismissedAtByKey,
+  loadReadInboxItems,
+  saveReadInboxItems,
+  loadLastInboxTab,
+  type InboxTab,
+};
+
 export const ACTIONABLE_APPROVAL_STATUSES = new Set(["pending", "revision_requested"]);
-export const DISMISSED_KEY = "paperclip:inbox:dismissed";
-export const READ_ITEMS_KEY = "paperclip:inbox:read-items";
-export const INBOX_LAST_TAB_KEY = "paperclip:inbox:last-tab";
 export const INBOX_ISSUE_COLUMNS_KEY = "paperclip:inbox:issue-columns";
 export const INBOX_NESTING_KEY = "paperclip:inbox:nesting";
 export const INBOX_GROUP_BY_KEY = "paperclip:inbox:group-by";
 export const INBOX_FILTER_PREFERENCES_KEY_PREFIX = "paperclip:inbox:filters";
 export const INBOX_COLLAPSED_GROUPS_KEY_PREFIX = "paperclip:inbox:collapsed-groups";
 export const INBOX_COLLAPSED_PARENTS_KEY_PREFIX = "paperclip:inbox:collapsed-parents";
-export type InboxTab = "mine" | "recent" | "unread" | "blocked" | "all";
 export type InboxCategoryFilter =
   | "everything"
   | "issues_i_touched"
@@ -153,7 +176,7 @@ export interface InboxIssueGroupCreateDefaults {
 
 const defaultInboxFilterPreferences: InboxFilterPreferences = {
   allCategoryFilter: "everything",
-  allApprovalFilter: "all",
+  allApprovalFilter: "actionable",
   issueFilters: defaultIssueFilterState,
 };
 
@@ -167,8 +190,8 @@ function normalizeInboxCategoryFilter(value: unknown): InboxCategoryFilter {
     : "everything";
 }
 
-function normalizeInboxApprovalFilter(value: unknown): InboxApprovalFilter {
-  return value === "actionable" || value === "resolved" ? value : "all";
+export function normalizeInboxApprovalFilter(value: unknown): InboxApprovalFilter {
+  return value === "resolved" ? "resolved" : "actionable";
 }
 
 function getInboxFilterPreferencesStorageKey(companyId: string | null | undefined): string | null {
@@ -306,32 +329,6 @@ export function saveCollapsedInboxParentIds(
   }
 }
 
-export function loadDismissedInboxAlerts(): Set<string> {
-  try {
-    const raw = localStorage.getItem(DISMISSED_KEY);
-    if (!raw) return new Set();
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return new Set();
-    return new Set(parsed.filter((value): value is string => typeof value === "string" && value.startsWith("alert:")));
-  } catch {
-    return new Set();
-  }
-}
-
-export function saveDismissedInboxAlerts(ids: Set<string>) {
-  try {
-    localStorage.setItem(DISMISSED_KEY, JSON.stringify([...ids]));
-  } catch {
-    // Ignore localStorage failures.
-  }
-}
-
-export function buildInboxDismissedAtByKey(dismissals: InboxDismissal[]): Map<string, number> {
-  return new Map(
-    dismissals.map((dismissal) => [dismissal.itemKey, normalizeTimestamp(dismissal.dismissedAt)]),
-  );
-}
-
 export function isInboxEntityDismissed(
   dismissedAtByKey: ReadonlyMap<string, number>,
   itemKey: string,
@@ -340,23 +337,6 @@ export function isInboxEntityDismissed(
   const dismissedAt = dismissedAtByKey.get(itemKey);
   if (dismissedAt == null) return false;
   return dismissedAt >= normalizeTimestamp(activityAt);
-}
-
-export function loadReadInboxItems(): Set<string> {
-  try {
-    const raw = localStorage.getItem(READ_ITEMS_KEY);
-    return raw ? new Set(JSON.parse(raw)) : new Set();
-  } catch {
-    return new Set();
-  }
-}
-
-export function saveReadInboxItems(ids: Set<string>) {
-  try {
-    localStorage.setItem(READ_ITEMS_KEY, JSON.stringify([...ids]));
-  } catch {
-    // Ignore localStorage failures.
-  }
 }
 
 export function normalizeInboxIssueColumns(columns: Iterable<string | InboxIssueColumn>): InboxIssueColumn[] {
@@ -669,23 +649,6 @@ export function resolveInboxNestingEnabled(preferenceEnabled: boolean, isMobile:
   return preferenceEnabled && !isMobile;
 }
 
-export function loadLastInboxTab(): InboxTab {
-  try {
-    const raw = localStorage.getItem(INBOX_LAST_TAB_KEY);
-    if (
-      raw === "all"
-      || raw === "unread"
-      || raw === "recent"
-      || raw === "mine"
-      || raw === "blocked"
-    ) return raw;
-    if (raw === "new") return "mine";
-    return "mine";
-  } catch {
-    return "mine";
-  }
-}
-
 export function saveLastInboxTab(tab: InboxTab) {
   try {
     localStorage.setItem(INBOX_LAST_TAB_KEY, tab);
@@ -724,12 +687,6 @@ export function getInboxKeyboardSelectionIndex(
 }
 
 export { latestFailedRunsByAgent as getLatestFailedRunsByAgent } from "@paperclipai/shared";
-
-export function normalizeTimestamp(value: string | Date | null | undefined): number {
-  if (!value) return 0;
-  const timestamp = new Date(value).getTime();
-  return Number.isFinite(timestamp) ? timestamp : 0;
-}
 
 export function issueLastActivityTimestamp(issue: Issue): number {
   const lastActivityAt = normalizeTimestamp(issue.lastActivityAt);
@@ -779,25 +736,18 @@ export function getApprovalsForTab(
   if (tab === "mine") {
     return sortedApprovals.filter((approval) => isApprovalVisibleInMine(approval, currentUserId));
   }
-  if (tab === "recent") return sortedApprovals;
-  if (tab === "unread") {
-    return sortedApprovals.filter((approval) => ACTIONABLE_APPROVAL_STATUSES.has(approval.status));
-  }
-  if (filter === "all") return sortedApprovals;
-
+  const includeHistory = tab === "all" && filter === "resolved";
   return sortedApprovals.filter((approval) => {
     const isActionable = ACTIONABLE_APPROVAL_STATUSES.has(approval.status);
-    return filter === "actionable" ? isActionable : !isActionable;
+    return includeHistory ? !isActionable : isActionable;
   });
 }
 
 export function isApprovalVisibleInMine(
   approval: Approval,
-  currentUserId?: string | null,
+  _currentUserId?: string | null,
 ): boolean {
-  if (ACTIONABLE_APPROVAL_STATUSES.has(approval.status)) return true;
-  if (!currentUserId) return false;
-  return approval.requestedByUserId === currentUserId || approval.decidedByUserId === currentUserId;
+  return ACTIONABLE_APPROVAL_STATUSES.has(approval.status);
 }
 
 export function approvalActivityTimestamp(approval: Approval): number {

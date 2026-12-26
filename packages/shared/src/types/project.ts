@@ -9,13 +9,15 @@ import type { AgentEnvConfig } from "./secrets.js";
 export interface ProjectGitAuthorization {
   grantId: string | null;
   authorizedByUserId: string | null;
-  options: Array<{ grantId: string; connectionName: string; login: string }>;
+  authorizedRepositoryIds?: string[];
+  options: Array<{ grantId: string; connectionName: string; login: string; repositoryIds?: string[] }>;
 }
 
 export type ProjectWorkspaceSourceType = "local_path" | "git_repo" | "remote_managed" | "non_git_path";
 export type ProjectWorkspaceVisibility = "default" | "advanced";
 export type ProjectVisibility = "open" | "private";
-export type ProjectAccessSubjectType = "user" | "agent";
+export const PROJECT_ACCESS_SUBJECT_TYPES = ["user", "agent", "team"] as const;
+export type ProjectAccessSubjectType = (typeof PROJECT_ACCESS_SUBJECT_TYPES)[number];
 
 export interface ProjectAccessMember {
   id: string;
@@ -110,6 +112,7 @@ export interface ProjectDiscoveryPage {
 export interface ProjectEnvironmentOptions {
   groups: Array<{
     storageProviderPluginId: string | null;
+    requiresGitAuthorization?: boolean;
     environments: Array<{ id: string; name: string }>;
   }>;
   defaultEnvironmentId: string | null;
@@ -120,6 +123,7 @@ export interface ProjectWorkspaceProviderConfiguration {
   source: "project" | "core";
   pluginId: string | null;
   displayName: string;
+  requiresGitAuthorization?: boolean;
   providers: Array<{ id: string; displayName: string; isDefault: boolean }>;
   effectivePolicy: ProjectExecutionWorkspacePolicy | null;
   error: string | null;
@@ -142,6 +146,8 @@ export interface Project {
   personalOwnerUserId?: string | null;
   /** Only this user and administrators may change the project audience. */
   privacyOwnerUserId?: string | null;
+  /** Optional owning team for team-scoped access and defaults. */
+  ownerTeamId?: string | null;
   status: ProjectStatus;
   leadAgentId: string | null;
   /**

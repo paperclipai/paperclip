@@ -115,7 +115,7 @@ https://paperclip.example.com/api/routine-triggers/public/<publicId>/fire
 ```
 
 The normal app-webhook mode supports an `Authorization: Bearer` header. No
-Sentry-specific receiver, signing-mode change, or CLI Board login is needed.
+Sentry-specific receiver, signing-mode change, or CLI User login is needed.
 
 ## 4. Create the Sentry alert action
 
@@ -198,7 +198,7 @@ curl --fail-with-body "$WEBHOOK_URL" \
   --data-binary '{"event":"build.failed","build_id":"123"}'
 ```
 
-The source credential must be a current, standard Paperclip run JWT. Board keys,
+The source credential must be a current, standard Paperclip run JWT. User keys,
 long-lived agent keys, and tokens from another company or instance do not qualify.
 An invalid, expired, or stopped caller is rejected before task creation. If your
 harness uses an opaque bridge credential, use its authenticated routine API

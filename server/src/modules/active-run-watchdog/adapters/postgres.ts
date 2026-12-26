@@ -1,12 +1,11 @@
 import { notifyActiveRunSilence, notifyLiveRunRecovery, notifyLiveResourceRecovery } from "../../../services/live-run-recovery-notifications.js";
-import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
 import { notifyExternalAgentSettlement } from "../../external-agents/index.js";
 import { notifyNativeStatusReassessment } from "../../../services/native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../../../services/unsafe-workspace-export-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "../../../services/cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../../../services/instruction-collection-notifications.js";
-import { and, asc, desc, eq, gt, gte, inArray, ne, notInArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, ne, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -33,6 +32,7 @@ import { issueRecoveryActionService } from "../../../services/issue-recovery-act
 import { RECOVERY_ORIGIN_KINDS } from "../../../services/recovery/origins.js";
 import { isTerminalIssueStatus } from "../domain/policy.js";
 import type { FindLatestDecisionResult, WatchdogRunReader, WatchdogWriter } from "../application/ports.js";
+import type { PreloadedRunOutputSilenceState } from "../application/use-cases.js";
 import type {
   EvaluationIssueSnapshot,
   FoldOutcome,
@@ -43,8 +43,79 @@ import type {
   WatchdogDecisionRecord,
 } from "../application/types.js";
 
-const STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND = RECOVERY_ORIGIN_KINDS.staleActiveRunEvaluation;
+const STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND: "stale_active_run_evaluation" =
+  RECOVERY_ORIGIN_KINDS.staleActiveRunEvaluation;
+const STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND_SQL = sql.raw(
+  `'${STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND}'`,
+);
 const RECOVERY_ORIGIN_KIND_VALUES = new Set<string>(Object.values(RECOVERY_ORIGIN_KINDS));
+
+export function singlePassRunOutputSilenceSql(now: Date) {
+  return sql<Record<string, unknown>>`jsonb_build_object(
+    'dismissedFalsePositive', exists (
+      select 1
+      from ${heartbeatRunWatchdogDecisions} d
+      where d.company_id = ${heartbeatRuns.companyId}
+        and d.run_id = ${heartbeatRuns.id}
+        and d.decision = 'dismissed_false_positive'
+    ),
+    'snoozedUntil', (
+      select d.snoozed_until
+      from ${heartbeatRunWatchdogDecisions} d
+      where d.company_id = ${heartbeatRuns.companyId}
+        and d.run_id = ${heartbeatRuns.id}
+        and d.decision in ('snooze', 'continue')
+        and d.snoozed_until > ${now.toISOString()}::timestamptz
+      order by d.created_at desc
+      limit 1
+    ),
+    'evaluation', (
+      select jsonb_build_object(
+        'id', eval_issue.id,
+        'identifier', eval_issue.identifier,
+        'assigneeAgentId', eval_issue.assignee_agent_id
+      )
+      from ${issues} eval_issue
+      where eval_issue.company_id = ${heartbeatRuns.companyId}
+        and eval_issue.origin_kind = ${STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND_SQL}
+        and eval_issue.origin_id = ${heartbeatRuns.id}::text
+        and eval_issue.origin_id is not null
+        and eval_issue.hidden_at is null
+        and eval_issue.harness_kind is null
+        and eval_issue.status not in ('done', 'cancelled')
+      limit 1
+    )
+  )`;
+}
+
+export function parsePreloadedRunOutputSilenceState(raw: unknown): PreloadedRunOutputSilenceState | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.dismissedFalsePositive !== "boolean") return null;
+  let snoozedUntil: Date | null = null;
+  if (record.snoozedUntil instanceof Date) {
+    snoozedUntil = Number.isNaN(record.snoozedUntil.getTime()) ? null : record.snoozedUntil;
+  } else if (typeof record.snoozedUntil === "string" && record.snoozedUntil.length > 0) {
+    const parsed = new Date(record.snoozedUntil);
+    snoozedUntil = Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+  let evaluation: PreloadedRunOutputSilenceState["evaluation"] = null;
+  if (record.evaluation && typeof record.evaluation === "object" && !Array.isArray(record.evaluation)) {
+    const evalRecord = record.evaluation as Record<string, unknown>;
+    if (typeof evalRecord.id === "string") {
+      evaluation = {
+        id: evalRecord.id,
+        identifier: typeof evalRecord.identifier === "string" ? evalRecord.identifier : null,
+        assigneeAgentId: typeof evalRecord.assigneeAgentId === "string" ? evalRecord.assigneeAgentId : null,
+      };
+    }
+  }
+  return {
+    dismissedFalsePositive: record.dismissedFalsePositive,
+    snoozedUntil,
+    evaluation,
+  };
+}
 
 function isRecoveryOriginKind(originKind: string | null): boolean {
   return originKind !== null && RECOVERY_ORIGIN_KIND_VALUES.has(originKind);
@@ -164,43 +235,51 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
     const ids = [...new Set(runIds)];
     const result = new Map<string, FindLatestDecisionResult>();
     if (ids.length === 0) return result;
-    const [quietUntilRows, dismissedRows] = await Promise.all([
-      db
-        .selectDistinctOn([heartbeatRunWatchdogDecisions.runId], {
+    // Combine active snooze/continue and false-positive dismissal lookups into
+    // one indexed scan over (company_id, run_id, created_at), returning at most
+    // two rows per run (latest quiet-until + dismissed marker).
+    const decisionBucket = sql`case when ${heartbeatRunWatchdogDecisions.decision} = 'dismissed_false_positive' then 0 else 1 end`;
+    const rows = await db
+      .selectDistinctOn(
+        [heartbeatRunWatchdogDecisions.runId, decisionBucket],
+        {
           runId: heartbeatRunWatchdogDecisions.runId,
           decision: heartbeatRunWatchdogDecisions.decision,
           snoozedUntil: heartbeatRunWatchdogDecisions.snoozedUntil,
-        })
-        .from(heartbeatRunWatchdogDecisions)
-        .where(
-          and(
-            eq(heartbeatRunWatchdogDecisions.companyId, companyId),
-            inArray(heartbeatRunWatchdogDecisions.runId, ids),
-            inArray(heartbeatRunWatchdogDecisions.decision, ["snooze", "continue"]),
-            gt(heartbeatRunWatchdogDecisions.snoozedUntil, now),
-          ),
-        )
-        .orderBy(heartbeatRunWatchdogDecisions.runId, desc(heartbeatRunWatchdogDecisions.createdAt)),
-      db
-        .selectDistinct({ runId: heartbeatRunWatchdogDecisions.runId })
-        .from(heartbeatRunWatchdogDecisions)
-        .where(
-          and(
-            eq(heartbeatRunWatchdogDecisions.companyId, companyId),
-            inArray(heartbeatRunWatchdogDecisions.runId, ids),
+        },
+      )
+      .from(heartbeatRunWatchdogDecisions)
+      .where(
+        and(
+          eq(heartbeatRunWatchdogDecisions.companyId, companyId),
+          inArray(heartbeatRunWatchdogDecisions.runId, ids),
+          or(
             eq(heartbeatRunWatchdogDecisions.decision, "dismissed_false_positive"),
+            and(
+              inArray(heartbeatRunWatchdogDecisions.decision, ["snooze", "continue"]),
+              gt(heartbeatRunWatchdogDecisions.snoozedUntil, now),
+            ),
           ),
         ),
-    ]);
-    const quietUntilByRun = new Map(quietUntilRows.map((row) => [row.runId, row]));
-    const dismissed = new Set(dismissedRows.map((row) => row.runId));
+      )
+      .orderBy(heartbeatRunWatchdogDecisions.runId, decisionBucket, desc(heartbeatRunWatchdogDecisions.createdAt));
+    const quietUntilByRun = new Map<string, { decision: "snooze" | "continue"; snoozedUntil: Date }>();
+    const dismissed = new Set<string>();
+    for (const row of rows) {
+      if (row.decision === "dismissed_false_positive") {
+        dismissed.add(row.runId);
+      } else if (
+        (row.decision === "snooze" || row.decision === "continue")
+        && row.snoozedUntil
+        && !quietUntilByRun.has(row.runId)
+      ) {
+        quietUntilByRun.set(row.runId, { decision: row.decision, snoozedUntil: row.snoozedUntil });
+      }
+    }
     for (const runId of ids) {
-      const quietUntilRow = quietUntilByRun.get(runId);
       result.set(runId, {
         dismissedFalsePositive: dismissed.has(runId),
-        quietUntilDecision: quietUntilRow && quietUntilRow.snoozedUntil
-          ? { decision: quietUntilRow.decision as "snooze" | "continue", snoozedUntil: quietUntilRow.snoozedUntil }
-          : null,
+        quietUntilDecision: quietUntilByRun.get(runId) ?? null,
       });
     }
     return result;
@@ -233,10 +312,10 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
       .where(
         and(
           eq(issues.companyId, companyId),
-          eq(issues.originKind, STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND),
+          sql`${issues.originKind} = ${STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND_SQL}`,
           inArray(issues.originId, ids),
           visibleIssueCondition(),
-          notInArray(issues.status, ["done", "cancelled"]),
+          sql`${issues.status} not in ('done', 'cancelled')`,
         ),
       )
       .orderBy(issues.originId);
@@ -413,7 +492,6 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
           ));
       }
 
-      await notifyStatusCardIssueChange(tx, companyId);
       await tx
         .update(issues)
         .set({

@@ -452,8 +452,10 @@ Notes:
   or `/api/agents/me` and then reads only that scoped company.
 - `company create` requires board/instance-admin authentication because it is
   an instance-wide setup command.
-- Deletion is server-gated by `PAPERCLIP_ENABLE_COMPANY_DELETION`.
-- With agent authentication, company deletion is company-scoped. Use the current company ID/prefix (for example via `--company-id` or `PAPERCLIP_COMPANY_ID`), not another company.
+- `company delete` needs the company `owner` role, and `company archive` needs
+  `owner` or `admin`. Instance admins and the local board can do both. A board
+  API key has its user's role, and agents can do neither.
+- `PAPERCLIP_ENABLE_COMPANY_DELETION=false` makes the server refuse deletion for everyone.
 
 ## Issue Commands
 
@@ -608,7 +610,8 @@ npx paperclipai agent instructions-path:update <agent-id> --payload-json '{"path
 npx paperclipai agent instructions-bundle <agent-id>
 npx paperclipai agent instructions-bundle:update <agent-id> --payload-json '{"mode":"managed"}'
 npx paperclipai agent instructions-file:get <agent-id> --path AGENTS.md
-npx paperclipai agent instructions-file:put <agent-id> --path AGENTS.md --content-file ./AGENTS.md
+npx paperclipai agent instructions-file:put <agent-id> --path AGENTS.md --content-file ./AGENTS.md --base-revision-id <revision-id>
+npx paperclipai agent instructions-file:put <agent-id> --path notes.md --content-file ./notes.md --base-hash <content-hash>
 npx paperclipai agent instructions-file:delete <agent-id> --path AGENTS.md --yes
 ```
 
@@ -766,7 +769,7 @@ npx paperclipai skills install github-pr-workflow --company-id <company-id>
 npx paperclipai skills install paperclipai:optional:browser:agent-browser --company-id <company-id>
 ```
 
-External GitHub, skills.sh, local-path, and URL sources still go through
+External GitHub, local-path, and URL sources still go through
 `skills import`; catalog commands are for the app-shipped catalog only.
 
 ### Organization library
@@ -786,9 +789,8 @@ npx paperclipai skills reset <skill-id-or-key-or-slug> [--yes] [--force] --compa
 npx paperclipai skills remove <skill-id-or-key-or-slug> --yes --company-id <company-id>
 ```
 
-`skills import <source>` accepts a skills.sh URL, the equivalent
-`<owner>/<repo>/<skill>` shorthand, a GitHub URL, a local path, or an
-`npx skills add …` command. See `references/company-skills.md` in the agent
+`skills import <source>` accepts a GitHub URL, `<owner>/<repo>` shorthand, an
+HTTPS URL, or a local path. See `references/company-skills.md` in the agent
 skill bundle for the source-type table.
 
 `skills check`, `skills update`, `skills audit`, and `skills reset` are the

@@ -9,6 +9,7 @@ import {
 } from "@paperclipai/shared";
 import {
   trackArtifactCreated,
+  trackInteractionCreated,
   trackModelConnected,
   trackPlanApproved,
   trackPlanCreated,
@@ -18,7 +19,7 @@ import {
   type TelemetryClient,
 } from "@paperclipai/shared/telemetry";
 import { logger } from "../middleware/logger.js";
-import { getTelemetryClient, trackCloudPostHogEvent } from "../telemetry.js";
+import { emitServerTelemetryPluginEvent, getTelemetryClient } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
 
 export type TelemetryActorKind = "user" | "agent" | "system";
@@ -36,12 +37,15 @@ function emitAfterCommit(
   personSources: TelemetryPersonSources,
   event: string,
   emit: (client: TelemetryClient) => void,
+  // Server-side plugin telemetry context (`task_id`). Not a collector contract
+  // dimension, so the open-source collector payload never carries it.
+  taskId?: string,
 ): void {
   const person = resolveTelemetryPerson(personSources);
   afterTransactionCommit(() => {
     try {
       const client = getTelemetryClient();
-      if (client) withTelemetryActor({ companyId, person }, () => emit(client));
+      if (client) withTelemetryActor({ companyId, person, taskId }, () => emit(client));
     } catch (err) {
       logger.warn({ err, event }, "failed to emit product telemetry");
     }
@@ -69,8 +73,8 @@ type ChatTurnStore = Pick<Db, "select">;
  * count. Agent, run, and system writes, other people's writes, and cancelled
  * or skipped question cards never count.
  *
- * It goes through the Cloud direct PostHog path only, so it does nothing on
- * self-hosted installs and with `PAPERCLIP_POSTHOG_DIRECT=0`. The properties
+ * It goes through server-side telemetry plugin subscribers only, so it does
+ * nothing on installs without an active telemetry plugin. The properties
  * hold no free text: only the chat surface and the agent id that
  * `agent.task_run` also carries.
  */
@@ -126,7 +130,7 @@ export async function emitChatStartedIfFirstOwnerTurn(
   const context = { userId: person.userId, companyId: chat.companyId };
   afterTransactionCommit(() => {
     try {
-      trackCloudPostHogEvent(CHAT_STARTED_EVENT, properties, context);
+      void emitServerTelemetryPluginEvent(CHAT_STARTED_EVENT, properties, context);
     } catch (err) {
       logger.warn({ err, event: CHAT_STARTED_EVENT }, "failed to emit product telemetry");
     }
@@ -169,6 +173,7 @@ export function taskBlockedReason(input: {
 
 export function emitTaskStatusTransitionAfterCommit(input: {
   companyId: string;
+  taskId: string;
   previousStatus: string;
   nextStatus: string;
   parentId: string | null;
@@ -190,7 +195,7 @@ export function emitTaskStatusTransitionAfterCommit(input: {
   };
   if (input.nextStatus === "done") {
     emitAfterCommit(input.companyId, personSources, "task.completed", (client) =>
-      trackTaskCompleted(client, { completedByKind: actorKind, isSubtask: Boolean(input.parentId) }));
+      trackTaskCompleted(client, { completedByKind: actorKind, isSubtask: Boolean(input.parentId) }), input.taskId);
   } else if (input.nextStatus === "blocked") {
     const blockedReason = taskBlockedReason({
       hasOpenBlockers: input.hasOpenBlockers,
@@ -198,7 +203,7 @@ export function emitTaskStatusTransitionAfterCommit(input: {
       actorKind,
     });
     emitAfterCommit(input.companyId, personSources, "task.blocked", (client) =>
-      trackTaskBlocked(client, { blockedReason, blockedByKind: actorKind }));
+      trackTaskBlocked(client, { blockedReason, blockedByKind: actorKind }), input.taskId);
   }
 }
 
@@ -218,6 +223,7 @@ export async function emitSystemTaskBlockedAfterCommit(
   if (previousStatus === "blocked") return;
   emitTaskStatusTransitionAfterCommit({
     companyId: task.companyId,
+    taskId: task.id,
     previousStatus,
     nextStatus: "blocked",
     parentId: task.parentId,
@@ -237,7 +243,7 @@ export function emitPlanCreatedAfterCommit(input: {
   createdByAgentId: string | null | undefined;
   createdByUserId: string | null | undefined;
   atTaskCreation: boolean;
-  task: { createdByUserId: string | null; responsibleUserId: string | null };
+  task: { id: string; createdByUserId: string | null; responsibleUserId: string | null };
 }): void {
   const createdByKind = telemetryActorKind({ agentId: input.createdByAgentId, userId: input.createdByUserId });
   const personSources = {
@@ -246,7 +252,7 @@ export function emitPlanCreatedAfterCommit(input: {
     runOwnerUserId: input.createdByUserId,
   };
   emitAfterCommit(input.companyId, personSources, "plan.created", (client) =>
-    trackPlanCreated(client, { createdByKind, atTaskCreation: input.atTaskCreation }));
+    trackPlanCreated(client, { createdByKind, atTaskCreation: input.atTaskCreation }), input.task.id);
 }
 
 export function emitPlanApprovedAfterCommit(input: {
@@ -276,6 +282,7 @@ export function emitArtifactCreatedAfterCommit(input: {
   type: string;
   provider: string;
   creationFlow: "direct" | "promotion" | "run_deliverable";
+  taskId: string;
   task: { createdByUserId: string | null; responsibleUserId: string | null } | null;
   runOwnerUserId: string | null | undefined;
 }): void {
@@ -289,7 +296,25 @@ export function emitArtifactCreatedAfterCommit(input: {
       artifactType: input.type,
       provider: artifactTelemetryProvider(input.provider),
       creationFlow: input.creationFlow,
-    }));
+    }), input.taskId);
+}
+
+export function emitInteractionCreatedAfterCommit(input: {
+  companyId: string;
+  taskId: string;
+  interactionKind: string;
+  usedDeprecatedResolverPolicyAlias: boolean;
+  task: { createdByUserId: string | null; responsibleUserId: string | null } | null;
+}): void {
+  const personSources = {
+    taskCreatedByUserId: input.task?.createdByUserId,
+    taskAssignedByUserId: input.task?.responsibleUserId,
+  };
+  emitAfterCommit(input.companyId, personSources, "interaction.created", (client) =>
+    trackInteractionCreated(client, {
+      interactionKind: input.interactionKind,
+      usedDeprecatedResolverPolicyAlias: input.usedDeprecatedResolverPolicyAlias,
+    }), input.taskId);
 }
 
 export function emitModelConnectedAfterCommit(input: {

@@ -1,5 +1,6 @@
 import { CERTIFICATE_ENVIRONMENT_KEYS, CONFIGURED_ENVIRONMENT_KEYS, SECRET_ENVIRONMENT_KEYS, configuredEnvironment, configuredEnvironmentProjection, configuredSecretEnvironment } from './configured-environment.js';
 import { describe, expect, it, vi } from 'vitest';
+import { resolveOpenCodeProviderRoute } from './drivers/opencode/provider-proxy.js';
 import { createSanitizedCodexEnvironment } from './drivers/codex/app-server-transport.js';
 import { createIsolatedCodexAppServerArgs } from './drivers/codex/codex-security-config.js';
 import { createCapabilityRunnerdProviderEnvironment } from './live/runnerd-codex-transport.js';
@@ -149,10 +150,14 @@ describe("configured environment authority", () => {
 
   it("forwards explicit OpenRouter starter proxy credentials through runner spawn and OpenCode without ambient bleed", () => {
     const proxyEnv = {
+      PAPERCLIP_AI_PROXY_BASE_URL: "http://127.0.0.1:3100/api/internal/cloud-inference/v1",
+      PAPERCLIP_AI_PROXY_TOKEN: "pctrial_generic_token_value",
       PAPERCLIP_OPENROUTER_PROXY_URL: "http://127.0.0.1:3100/api/internal/cloud-inference/v1",
       PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_test_token_value",
     };
     const projected = configuredEnvironmentProjection({ ...proxyEnv, CUSTOM_FLAG: "ok" });
+    expect(projected.PAPERCLIP_AI_PROXY_BASE_URL).toBeUndefined();
+    expect(projected.PAPERCLIP_AI_PROXY_TOKEN).toBeUndefined();
     expect(projected.PAPERCLIP_OPENROUTER_PROXY_URL).toBeUndefined();
     expect(projected.PAPERCLIP_OPENROUTER_PROXY_TOKEN).toBeUndefined();
     expect(JSON.parse(projected[CONFIGURED_ENVIRONMENT_KEYS]!)).toEqual(["CUSTOM_FLAG"]);
@@ -188,6 +193,8 @@ describe("configured environment authority", () => {
     });
     expect(prepared).toMatchObject(proxyEnv);
 
+    vi.stubEnv("PAPERCLIP_AI_PROXY_BASE_URL", "http://ambient-generic.invalid");
+    vi.stubEnv("PAPERCLIP_AI_PROXY_TOKEN", "pctrial_ambient_generic");
     vi.stubEnv("PAPERCLIP_OPENROUTER_PROXY_URL", "http://ambient.invalid");
     vi.stubEnv("PAPERCLIP_OPENROUTER_PROXY_TOKEN", "pctrial_ambient");
     try {
@@ -199,11 +206,47 @@ describe("configured environment authority", () => {
         runtimeContextPath: "/isolated/context",
         hasRuntimeContext: false,
       });
+      expect(ambientPrepared.PAPERCLIP_AI_PROXY_BASE_URL).toBeUndefined();
+      expect(ambientPrepared.PAPERCLIP_AI_PROXY_TOKEN).toBeUndefined();
       expect(ambientPrepared.PAPERCLIP_OPENROUTER_PROXY_URL).toBeUndefined();
       expect(ambientPrepared.PAPERCLIP_OPENROUTER_PROXY_TOKEN).toBeUndefined();
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("prefers vendor-neutral PAPERCLIP_AI_PROXY_* over legacy PAPERCLIP_OPENROUTER_PROXY_* in OpenCode provider routing", () => {
+    const genericPreferred = resolveOpenCodeProviderRoute("openrouter", undefined, {
+      PAPERCLIP_AI_PROXY_BASE_URL: "https://generic-proxy.example.test/v1",
+      PAPERCLIP_AI_PROXY_TOKEN: "pctrial_generic",
+      PAPERCLIP_OPENROUTER_PROXY_URL: "https://legacy-proxy.example.test/v1",
+      PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_legacy",
+    });
+    expect(genericPreferred).toMatchObject({
+      protocol: "openai_compatible_gateway",
+      baseUrl: "https://generic-proxy.example.test/v1",
+      key: "pctrial_generic",
+    });
+
+    const genericOnly = resolveOpenCodeProviderRoute("openrouter", undefined, {
+      PAPERCLIP_AI_PROXY_BASE_URL: "https://generic-only.example.test/v1",
+      PAPERCLIP_AI_PROXY_TOKEN: "pctrial_only",
+    });
+    expect(genericOnly).toMatchObject({
+      protocol: "openai_compatible_gateway",
+      baseUrl: "https://generic-only.example.test/v1",
+      key: "pctrial_only",
+    });
+
+    const legacyFallback = resolveOpenCodeProviderRoute("openrouter", undefined, {
+      PAPERCLIP_OPENROUTER_PROXY_URL: "https://legacy-only.example.test/v1",
+      PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_legacy_only",
+    });
+    expect(legacyFallback).toMatchObject({
+      protocol: "openai_compatible_gateway",
+      baseUrl: "https://legacy-only.example.test/v1",
+      key: "pctrial_legacy_only",
+    });
   });
 });
 
@@ -250,4 +293,235 @@ it("preserves sandbox certificate trust injected after policy construction", asy
   expect({ ...createSanitizedAcpxSpawnInput(injected, "codex").env }).toMatchObject(injected);
   // Names cross as policy; the injected values never serialize into argv.
   for (const value of Object.values(injected)) expect(args.join("\n")).not.toContain(value);
+});
+
+describe("preconfigured ACPX user identity across controller and runner spawn boundaries", () => {
+  it("projects USER and LOGNAME (with local host fallback) into runnerd for preconfigured and prepared homes without synthesizing CLAUDE_CONFIG_DIR or leaking into isolated mode", async () => {
+    const { mkdtemp, rm, realpath } = await import("node:fs/promises");
+    const { tmpdir, userInfo } = await import("node:os");
+    const { join } = await import("node:path");
+    const home = await realpath(await mkdtemp(join(tmpdir(), "paperclip-preconfigured-user-env-")));
+    try {
+      const expectedHostUser = userInfo().username;
+      const preconfiguredProviderEnv = createCapabilityRunnerdProviderEnvironment({
+        provider: "acpx",
+        options: {
+          provider: "acpx",
+          acpxAgent: "claude",
+          homeMode: "preconfigured",
+          environment: { PATH: "/usr/bin:/bin", HOME: home },
+        },
+        identity,
+        codexHome: "/isolated/codex-home",
+        runtimeContextPath: "/isolated/runtime-context.json",
+        hasRuntimeContext: false,
+        acpxSidecarPath: "/verified/provider-pack/dist/cli/acpx-runtime-sidecar.cjs",
+      });
+      expect(preconfiguredProviderEnv.HOME).toBe(home);
+      expect(preconfiguredProviderEnv.USER).toBe(expectedHostUser);
+      expect(preconfiguredProviderEnv.LOGNAME).toBe(expectedHostUser);
+      expect(preconfiguredProviderEnv.CLAUDE_CONFIG_DIR).toBeUndefined();
+      expect(preconfiguredProviderEnv.PAPERCLIP_RUNNER_HOME_MODE).toBe("preconfigured");
+
+      let preconfiguredRunnerEnv: NodeJS.ProcessEnv | undefined;
+      spawnRunner({
+        connection: { mode: "connect", connectUrl: "ws://127.0.0.1:43127" },
+        stateDirectory: "/tmp/runner-env-proof",
+        identity,
+        ticket: "fake-ticket",
+        maxOutboxBytes: 262144,
+        p0ReserveBytes: 65536,
+        runnerVersion: "0.3.0",
+        runnerDigest: `sha256:${"a".repeat(64)}`,
+        environment: preconfiguredProviderEnv,
+        processLauncher: spec => {
+          preconfiguredRunnerEnv = spec.environment;
+          return { child: { pid: 42, exitCode: null, signalCode: null, kill: () => true }, completion: Promise.resolve({ code: 0, signal: null, stdout: "", stderr: "" }) };
+        },
+      });
+      expect(preconfiguredRunnerEnv?.USER).toBe(expectedHostUser);
+      expect(preconfiguredRunnerEnv?.LOGNAME).toBe(expectedHostUser);
+      expect(preconfiguredRunnerEnv?.CLAUDE_CONFIG_DIR).toBeUndefined();
+
+      const explicitAccountProviderEnv = createCapabilityRunnerdProviderEnvironment({
+        provider: "acpx",
+        options: {
+          provider: "acpx",
+          acpxAgent: "claude",
+          homeMode: "preconfigured",
+          environment: {
+            PATH: "/usr/bin:/bin",
+            HOME: home,
+            USER: "supplied-account",
+            LOGNAME: "supplied-logname",
+          },
+        },
+        identity,
+        codexHome: "/isolated/codex-home",
+        runtimeContextPath: "/isolated/runtime-context.json",
+        hasRuntimeContext: false,
+        acpxSidecarPath: "/verified/provider-pack/dist/cli/acpx-runtime-sidecar.cjs",
+      });
+      expect(explicitAccountProviderEnv.USER).toBe("supplied-account");
+      expect(explicitAccountProviderEnv.LOGNAME).toBe("supplied-logname");
+
+      let explicitAccountRunnerEnv: NodeJS.ProcessEnv | undefined;
+      spawnRunner({
+        connection: { mode: "connect", connectUrl: "ws://127.0.0.1:43127" },
+        stateDirectory: "/tmp/runner-env-proof",
+        identity,
+        ticket: "fake-ticket",
+        maxOutboxBytes: 262144,
+        p0ReserveBytes: 65536,
+        runnerVersion: "0.3.0",
+        runnerDigest: `sha256:${"a".repeat(64)}`,
+        environment: explicitAccountProviderEnv,
+        processLauncher: spec => {
+          explicitAccountRunnerEnv = spec.environment;
+          return { child: { pid: 42, exitCode: null, signalCode: null, kill: () => true }, completion: Promise.resolve({ code: 0, signal: null, stdout: "", stderr: "" }) };
+        },
+      });
+      expect(explicitAccountRunnerEnv?.USER).toBe("supplied-account");
+      expect(explicitAccountRunnerEnv?.LOGNAME).toBe("supplied-logname");
+
+      const preparedProviderEnv = createCapabilityRunnerdProviderEnvironment({
+        provider: "acpx",
+        options: {
+          provider: "acpx",
+          acpxAgent: "claude",
+          environment: {
+            PATH: "/usr/bin:/bin",
+            HOME: home,
+            USER: "prepared-account",
+            LOGNAME: "prepared-logname",
+            PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME: `${home}/.claude-prepared`,
+          },
+        },
+        identity,
+        codexHome: "/isolated/codex-home",
+        runtimeContextPath: "/isolated/runtime-context.json",
+        hasRuntimeContext: false,
+        acpxSidecarPath: "/verified/provider-pack/dist/cli/acpx-runtime-sidecar.cjs",
+      });
+      let preparedRunnerEnv: NodeJS.ProcessEnv | undefined;
+      spawnRunner({
+        connection: { mode: "connect", connectUrl: "ws://127.0.0.1:43127" },
+        stateDirectory: "/tmp/runner-env-proof",
+        identity,
+        ticket: "fake-ticket",
+        maxOutboxBytes: 262144,
+        p0ReserveBytes: 65536,
+        runnerVersion: "0.3.0",
+        runnerDigest: `sha256:${"a".repeat(64)}`,
+        environment: preparedProviderEnv,
+        processLauncher: spec => {
+          preparedRunnerEnv = spec.environment;
+          return { child: { pid: 42, exitCode: null, signalCode: null, kill: () => true }, completion: Promise.resolve({ code: 0, signal: null, stdout: "", stderr: "" }) };
+        },
+      });
+      expect(preparedRunnerEnv?.USER).toBe("prepared-account");
+      expect(preparedRunnerEnv?.LOGNAME).toBe("prepared-logname");
+      expect(preparedRunnerEnv?.PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME).toBe(`${home}/.claude-prepared`);
+
+      const remoteProviderEnv = createCapabilityRunnerdProviderEnvironment({
+        provider: "acpx",
+        options: {
+          provider: "acpx",
+          acpxAgent: "claude",
+          homeMode: "preconfigured",
+          runnerFilesystemRoot: "/remote/runtime",
+          environment: {
+            PATH: "/usr/bin:/bin",
+            HOME: home,
+            USER: "controller-account",
+            LOGNAME: "controller-logname",
+          },
+        },
+        identity,
+        codexHome: "/remote/runtime/codex-home",
+        runtimeContextPath: "/remote/runtime/runtime-context.json",
+        hasRuntimeContext: false,
+        acpxSidecarPath: "/verified/provider-pack/dist/cli/acpx-runtime-sidecar.cjs",
+      });
+      expect(remoteProviderEnv.HOME).toBe(home);
+      expect(remoteProviderEnv.USER).toBeUndefined();
+      expect(remoteProviderEnv.LOGNAME).toBeUndefined();
+
+      // When the remote sidecar prepares the ACPX sandbox on the execution host,
+      // it falls back to that execution host's OS username since controller USER/LOGNAME were stripped.
+      const { preconfiguredLaunchEnvironment } = await import("./drivers/preconfigured-home.js");
+      const remoteSidecarResolved = preconfiguredLaunchEnvironment(remoteProviderEnv, { acpxAgent: "claude" });
+      expect(remoteSidecarResolved.USER).toBe(expectedHostUser);
+      expect(remoteSidecarResolved.LOGNAME).toBe(expectedHostUser);
+
+      // A raw PAPERCLIP_RUNNER_HOME_MODE marker without homeMode: "preconfigured" is stripped even when homeMode is omitted.
+      const markerOnlyEnv = createCapabilityRunnerdProviderEnvironment({
+        provider: "acpx",
+        options: {
+          provider: "acpx",
+          acpxAgent: "claude",
+          environment: {
+            PATH: "/usr/bin:/bin",
+            HOME: home,
+            USER: "ambient-host-user",
+            LOGNAME: "ambient-host-logname",
+            PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
+          },
+        },
+        identity,
+        codexHome: "/isolated/codex-home",
+        runtimeContextPath: "/isolated/runtime-context.json",
+        hasRuntimeContext: false,
+        acpxSidecarPath: "/verified/provider-pack/dist/cli/acpx-runtime-sidecar.cjs",
+      });
+      expect(markerOnlyEnv.PAPERCLIP_RUNNER_HOME_MODE).toBeUndefined();
+      expect(markerOnlyEnv.USER).toBeUndefined();
+      expect(markerOnlyEnv.LOGNAME).toBeUndefined();
+
+      const isolatedProviderEnv = createCapabilityRunnerdProviderEnvironment({
+        provider: "acpx",
+        options: {
+          provider: "acpx",
+          acpxAgent: "claude",
+          homeMode: "isolated",
+          environment: {
+            PATH: "/usr/bin:/bin",
+            HOME: home,
+            USER: "ambient-host-user",
+            LOGNAME: "ambient-host-logname",
+            PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
+          },
+        },
+        identity,
+        codexHome: "/isolated/codex-home",
+        runtimeContextPath: "/isolated/runtime-context.json",
+        hasRuntimeContext: false,
+        acpxSidecarPath: "/verified/provider-pack/dist/cli/acpx-runtime-sidecar.cjs",
+      });
+      expect(isolatedProviderEnv.USER).toBeUndefined();
+      expect(isolatedProviderEnv.LOGNAME).toBeUndefined();
+      expect(isolatedProviderEnv.PAPERCLIP_RUNNER_HOME_MODE).toBeUndefined();
+
+      let isolatedRunnerEnv: NodeJS.ProcessEnv | undefined;
+      spawnRunner({
+        connection: { mode: "connect", connectUrl: "ws://127.0.0.1:43127" },
+        stateDirectory: "/tmp/runner-env-proof",
+        identity,
+        ticket: "fake-ticket",
+        maxOutboxBytes: 262144,
+        p0ReserveBytes: 65536,
+        runnerVersion: "0.3.0",
+        runnerDigest: `sha256:${"a".repeat(64)}`,
+        environment: { PATH: "/usr/bin:/bin", HOME: home, USER: "ambient-host-user", LOGNAME: "ambient-host-logname" },
+        processLauncher: spec => {
+          isolatedRunnerEnv = spec.environment;
+          return { child: { pid: 42, exitCode: null, signalCode: null, kill: () => true }, completion: Promise.resolve({ code: 0, signal: null, stdout: "", stderr: "" }) };
+        },
+      });
+      expect(isolatedRunnerEnv?.USER).toBeUndefined();
+      expect(isolatedRunnerEnv?.LOGNAME).toBeUndefined();
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
 });

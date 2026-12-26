@@ -1,11 +1,9 @@
 // Attribute an unhandled `fetch` rejection that has no stack.
 //
 // Chromium creates the `TypeError: Failed to fetch` network error with no
-// stack frames. This app also removes the SDK's `Breadcrumbs` integration
-// (see `sentry.ts`), which is what would otherwise wrap `fetch` and add a
-// call-site stack. So an unhandled network rejection reaches Sentry with no
-// caller at all, and nobody can tell whether app code, a browser extension,
-// or another page script dropped it.
+// stack frames. Without a `fetch` wrapper, an unhandled network rejection
+// arrives with no caller at all, and nobody can tell whether app code, a
+// browser extension, or another page script dropped it.
 //
 // `startFetchRejectionDiagnostics` wraps `window.fetch` once. Each call keeps
 // an unread `Error` for its call site. Only when that request rejects is the

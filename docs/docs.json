@@ -39,7 +39,7 @@
         "tab": "Guides",
         "groups": [
           {
-            "group": "Board Operator",
+            "group": "User guides",
             "pages": [
               "guides/board-operator/dashboard",
               "guides/board-operator/creating-a-company",
@@ -55,6 +55,7 @@
               "guides/board-operator/experimental-features",
               "guides/board-operator/status-cards",
               "guides/board-operator/approvals",
+              "guides/board-operator/low-trust-agents",
               "guides/board-operator/costs-and-budgets",
               "guides/board-operator/activity-log",
               "guides/board-operator/github-review-bots",
@@ -105,6 +106,7 @@
               "adapters/overview",
               "adapters/claude-local",
               "adapters/codex-local",
+              "adapters/antigravity",
               "adapters/process",
               "adapters/http",
               "adapters/external-adapters",
@@ -132,6 +134,7 @@
               "api/secrets",
               "api/tool-gateway-tokens",
               "api/tool-connections",
+              "api/ai-connections",
               "api/agent-setup-progress",
               "api/activity",
               "api/dashboard",

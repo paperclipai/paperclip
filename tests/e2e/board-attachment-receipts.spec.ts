@@ -135,6 +135,12 @@ const files = [
   },
 ];
 
+async function fillEditor(editor: Locator, text: string) {
+  await expect(editor).toHaveAttribute("contenteditable", "true");
+  await editor.fill(text);
+  await expect(editor).toHaveText(text);
+}
+
 async function openAttachmentChooser(page: Page, composer: Locator) {
   await composer.getByRole("button", { name: "Add to composer" }).click();
   const chooser = page.waitForEvent("filechooser");
@@ -147,7 +153,7 @@ test("new-task images survive reload, retain bytes, and clear after creation", a
   await page.getByRole("button", { name: /^New [Tt]ask$/, exact: true }).first().click();
   const dialog = page.getByRole("dialog", { name: "New task", exact: true });
   const editor = dialog.getByRole("textbox", { name: "editable markdown", exact: true });
-  await editor.fill("Keep the caption and image after reload.");
+  await fillEditor(editor, "Keep the caption and image after reload.");
   const chooser = await openAttachmentChooser(page, dialog);
   await chooser.setFiles(files[1]!);
   await expect(dialog.getByRole("img", { name: "board-fresh.png", exact: true })).toBeVisible();
@@ -207,7 +213,10 @@ test("two open tabs retain their staged images when either tab saves or creates 
   const dialogs = [page, second].map((tab) => tab.getByRole("dialog", { name: "New task", exact: true }));
   for (const [index, tab] of [page, second].entries()) {
     await tab.getByRole("button", { name: /^New [Tt]ask$/, exact: true }).first().click();
-    await dialogs[index]!.getByRole("textbox", { name: "editable markdown", exact: true }).fill(`Keep tab ${index + 1}'s image.`);
+    await fillEditor(
+      dialogs[index]!.getByRole("textbox", { name: "editable markdown", exact: true }),
+      `Keep tab ${index + 1}'s image.`,
+    );
     await expect(dialogs[index]!.getByRole("button", { name: "Create task", exact: true })).toBeEnabled();
   }
   const savedNames = () => page.evaluate(async () => {
@@ -237,7 +246,10 @@ test("two open tabs retain their staged images when either tab saves or creates 
   await second.reload();
   await second.getByRole("button", { name: /^New [Tt]ask$/, exact: true }).first().click();
   await expect(dialogs[1]!.getByRole("img", { name: "tab-2.png", exact: true })).toBeVisible();
-  await dialogs[1]!.getByRole("textbox", { name: "editable markdown", exact: true }).fill("Create the remaining tab's image.");
+  await fillEditor(
+    dialogs[1]!.getByRole("textbox", { name: "editable markdown", exact: true }),
+    "Create the remaining tab's image.",
+  );
   await dialogs[1]!.getByRole("button", { name: "Create task", exact: true }).click();
   await expect(dialogs[1]!).toBeHidden();
   await expect.poll(savedNames).toEqual([]);
@@ -273,7 +285,8 @@ for (const classic of [false, true]) {
     request,
   }, testInfo) => {
     const fixture = await setup(page, request, classic);
-    await fixture.editor.fill(
+    await fillEditor(
+      fixture.editor,
       "Inspect only these fresh Board attachments. Keep this internal.",
     );
     const receipts = [];
@@ -366,7 +379,7 @@ for (const classic of [false, true]) {
     request,
   }, testInfo) => {
     const fixture = await setup(page, request, classic);
-    await fixture.editor.fill("Accepted once: inspect this exact file.");
+    await fillEditor(fixture.editor, "Accepted once: inspect this exact file.");
     const receipt = await upload(page, fixture, files[0]!);
     let accepted = false;
     const attempts: CommentRequest[] = [];
@@ -396,6 +409,7 @@ for (const classic of [false, true]) {
     await expect(fixture.editor).toBeEmpty();
     await expect(fixture.composer.getByRole("alert")).toHaveCount(0);
     await expect(fixture.composer.getByText("board-fresh.txt", { exact: true })).toHaveCount(0);
+    if (!classic) await fixture.editor.click();
     await expect(fixture.send).toBeDisabled();
     for (const attempt of attempts) expect(attempt).toEqual(attempts[0]);
     const settledAttempts = attempts.length;
@@ -412,7 +426,8 @@ for (const classic of [false, true]) {
     ).toBeTruthy();
     await page.reload();
     await expect(fixture.composer.getByRole("alert")).toHaveCount(0);
-    await fixture.editor.fill(
+    await fillEditor(
+      fixture.editor,
       "A deliberately new comment after the original receipt settled.",
     );
     await fixture.sendComment();
@@ -424,7 +439,7 @@ for (const classic of [false, true]) {
     request,
   }) => {
     const fixture = await setup(page, request, classic);
-    await fixture.editor.fill("Known rejection, then retry the same file.");
+    await fillEditor(fixture.editor, "Known rejection, then retry the same file.");
     const receipt = await upload(page, fixture, files[0]!);
     let rejected = false;
     await page.route("**/api/issues/*/comments", async (route) => {
@@ -457,7 +472,7 @@ for (const classic of [false, true]) {
     request,
   }) => {
     const fixture = await setup(page, request, classic);
-    await fixture.editor.fill("One text-only save interrupted by reload.");
+    await fillEditor(fixture.editor, "One text-only save interrupted by reload.");
     let release!: () => void;
     const held = new Promise<void>((resolve) => {
       release = resolve;
@@ -482,7 +497,7 @@ for (const classic of [false, true]) {
       await fixture.sendComment();
       await expect.poll(() => accepted).toBe(true);
       expect(await fixture.comments()).toHaveLength(1);
-      await fixture.editor.fill("A newer draft written while delivery was pending.");
+      await fillEditor(fixture.editor, "A newer draft written while delivery was pending.");
       await page.reload();
       release();
       await expect(fixture.editor).toHaveText(
@@ -511,6 +526,7 @@ for (const classic of [false, true]) {
       ]);
     } finally {
       release();
+      await page.unrouteAll({ behavior: "wait" });
     }
   });
 }
@@ -521,7 +537,7 @@ for (const classic of [false, true])
     request,
   }) => {
     const fixture = await setup(page, request, classic);
-    await fixture.editor.fill("Send without the removed image.");
+    await fillEditor(fixture.editor, "Send without the removed image.");
     let release!: () => void;
     const held = new Promise<void>((resolve) => {
       release = resolve;
@@ -577,7 +593,7 @@ test("legacy failed upload can be removed before sending the retained text", asy
   request,
 }) => {
   const fixture = await setup(page, request, true);
-  await fixture.editor.fill("Keep this text after removing the failed file.");
+  await fillEditor(fixture.editor, "Keep this text after removing the failed file.");
   await page.route(
     `**/api/companies/${fixture.company.id}/issues/${fixture.issue.id}/attachments`,
     (route) =>

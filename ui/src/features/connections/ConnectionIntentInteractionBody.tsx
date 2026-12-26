@@ -8,7 +8,16 @@ import {
   RotateCcw,
   XCircle,
 } from "lucide-react";
-import { AI_CONNECTION_CAPABILITIES, aiProviderSchema, type AiAuthMethod, type ConnectionIntentInteraction } from "@paperclipai/shared";
+import {
+  AI_CONNECTION_CAPABILITIES,
+  aiProviderSchema,
+  isSatisfiedConnectionIntent,
+  projectRepairedAiAuthInterruption,
+  type AiAuthMethod,
+  type ConnectionIntentInteraction,
+  type Issue,
+} from "@paperclipai/shared";
+import { queryKeys } from "@/lib/queryKeys";
 import { AgentMailIntentSetup } from "./AgentMailIntentSetup";
 import { connectionIntentsApi } from "@/api/connection-intents";
 import { aiConnectionsApi } from "@/api/ai-connections";
@@ -112,13 +121,41 @@ export function ConnectionIntentInteractionBody({
               : candidate,
           ),
       );
+      if (
+        Boolean(updatedInteraction.sourceRunId)
+        && isSatisfiedConnectionIntent(updatedInteraction, { purpose: "ai", excludeAgentSetup: true })
+      ) {
+        queryClient.setQueriesData<Issue>(
+          { queryKey: ["issues", "detail"] },
+          (current) => {
+            if (
+              !current
+              || !current.interruption
+              || current.id !== updatedInteraction.issueId
+              || current.interruption.observedRunId !== updatedInteraction.sourceRunId
+            ) {
+              return current;
+            }
+            return {
+              ...current,
+              interruption: projectRepairedAiAuthInterruption(current.interruption),
+            };
+          },
+        );
+      }
     }
     await Promise.all([
       // Task routes may key these caches by either UUID or human identifier.
       // Prefix invalidation reaches the mounted task without requiring that
       // routing identity to leak into the reusable interaction card.
+      queryClient.invalidateQueries({ queryKey: ["connection-intent", interaction.id, "setup-options"] }),
       queryClient.invalidateQueries({ queryKey: ["issues", "interactions"] }),
       queryClient.invalidateQueries({ queryKey: ["issues", "detail"] }),
+      queryClient.invalidateQueries({ queryKey: ["issues", "live-runs"] }),
+      queryClient.invalidateQueries({ queryKey: ["issues", "active-run"] }),
+      queryClient.invalidateQueries({ queryKey: ["issues", "runs"] }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.allRecoveryActions(interaction.issueId) }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.list(interaction.companyId) }),
     ]);
   };
   const returnFocusToCard = () => {
@@ -143,6 +180,7 @@ export function ConnectionIntentInteractionBody({
     queryKey: ["connection-intent", interaction.id, "setup-options"],
     queryFn: () => connectionIntentsApi.setupOptions(interaction.id),
     enabled: isAddressee && isPending,
+    staleTime: 30_000,
     refetchInterval: isPending && (open || interaction.payload.phase === "authorizing") ? 2_000 : false,
   });
   const setupView = useQueryView(setupQuery);
@@ -173,7 +211,11 @@ export function ConnectionIntentInteractionBody({
       interaction.payload.requestingAgentId, interaction.id, connectionId, interaction.companyId,
     ),
     onSuccess: async (updatedInteraction) => {
-      await invalidateTask(updatedInteraction);
+      await Promise.all([
+        invalidateTask(updatedInteraction),
+        queryClient.invalidateQueries({ queryKey: ["agents"] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(interaction.companyId) }),
+      ]);
       setAdoptionConnectionId(null);
       setOpen(false);
       returnFocusToCard();
@@ -244,21 +286,24 @@ export function ConnectionIntentInteractionBody({
             runtimeConfig: { ...agent.runtimeConfig, aiConnection: { ...binding, method: result.method, connectionId: result.connectionId, grantId: result.grantId } },
           }, interaction.companyId);
         }
-        await queryClient.invalidateQueries({ queryKey: ["ai-connections", interaction.companyId] });
+        await queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(interaction.companyId) });
       }
       if (result.generation === setupGeneration.current) await finishNewConnection(result);
     },
   });
 
+  const isLowTrustRequester = setupQuery.data?.requestedAgentLowTrust === true;
   const setupProps: ConnectionSetupFlowProps | null = setupQuery.data ? {
     host: "dialog",
     upstreamServiceName: interaction.payload.upstreamService?.name,
     serviceSlug: interaction.payload.serviceSlug.startsWith("connection:") ? undefined : interaction.payload.serviceSlug,
     configuredConnection: interaction.payload.serviceSlug.startsWith("connection:") ? setupQuery.data.existingConnections[0] : undefined,
-    // Tool setup uses the same audience defaults and controls as Apps.
+    // Tool setup uses the same audience defaults and controls as Apps, except
+    // low-trust requesters must always receive a dedicated per-agent connection.
     // Runtime authentication and inboxes still belong to the requesting agent.
-    requestedAgentId: interaction.payload.purpose ? setupQuery.data.requestedAgentId : undefined,
-    requiredAgentId: interaction.payload.purpose ? undefined : setupQuery.data.requestedAgentId,
+    requestedAgentId: interaction.payload.purpose || isLowTrustRequester ? setupQuery.data.requestedAgentId : undefined,
+    requiredAgentId: interaction.payload.purpose || isLowTrustRequester ? undefined : setupQuery.data.requestedAgentId,
+    forceNewConnection: !interaction.payload.purpose && isLowTrustRequester ? true : undefined,
     setupAccess: setupQuery.data.interaction?.payload.setupAccess,
     aiConnection: setupQuery.data.aiConnection,
     interactionId: interaction.id,
@@ -515,6 +560,7 @@ export function ConnectionIntentInteractionBody({
     ? "This task can’t run until the agent has a valid AI connection. Connect here and the task will resume automatically."
     : isChatHandoff ? "Complete the human sign-in step in the saved setup. Your task continues when the connection is ready."
     : isEmail ? "Connect AgentMail to create an email address for this agent."
+    : isLowTrustRequester ? "Low-trust agents can’t use company-wide connections. Connect a dedicated account assigned explicitly to this agent."
     : "New connections default to all agents; you can choose fewer during setup. Reusing an account adds access for this agent.";
   // Paper "Connect a service": a plain connect names the service and its state
   // in the panel; AI, email and chat setups keep their own headline there.

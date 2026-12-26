@@ -5,13 +5,14 @@ export type { RunLivenessState } from "@paperclipai/shared";
 
 export const ISSUE_HISTORY_PAGE_MAX = 100;
 
-async function fullIssueHistory<T>(issueId: string, kind: "activity" | "runs", getId: (row: T) => string) {
+async function fullIssueHistory<T>(issueId: string, kind: "activity" | "runs", getId: (row: T) => string, options?: RequestOptions) {
   const rows: T[] = [];
   let before: string | undefined;
   for (;;) {
     const params = new URLSearchParams({ limit: String(ISSUE_HISTORY_PAGE_MAX) });
     if (before) params.set("before", before);
-    const page = await api.get<T[]>(`/issues/${issueId}/${kind}?${params}`);
+    const path = `/issues/${issueId}/${kind}?${params}`;
+    const page = options ? await api.get<T[]>(path, options) : await api.get<T[]>(path);
     if (before !== undefined && page.length > 0 && getId(page[page.length - 1]!) === before) return rows;
     rows.push(...page);
     if (page.length !== ISSUE_HISTORY_PAGE_MAX) return rows;
@@ -19,8 +20,15 @@ async function fullIssueHistory<T>(issueId: string, kind: "activity" | "runs", g
   }
 }
 
+export interface RunWorkMark {
+  at: string;
+  name: string | null;
+  kind: "tool" | "check" | "progress";
+}
+
 export interface RunForIssue {
   runId: string;
+  workPreview?: RunWorkMark[];
   execution?: ExecutionProjection | null;
   runtimeMode?: "legacy" | "native";
   wakeupRequestId?: string | null;
@@ -103,23 +111,37 @@ export const activityApi = {
     const qs = params.toString();
     return api.get<ActivityEvent[]>(`/companies/${companyId}/activity${qs ? `?${qs}` : ""}`, options);
   },
-  recentForIssue: (issueId: string) => api.get<ActivityEvent[]>(`/issues/${issueId}/activity?view=recent`),
-  inputFactsForIssue: async (issueId: string, commentIds: string[]) => {
+  recentForIssue: (issueId: string, options?: RequestOptions) =>
+    options
+      ? api.get<ActivityEvent[]>(`/issues/${issueId}/activity?view=recent`, options)
+      : api.get<ActivityEvent[]>(`/issues/${issueId}/activity?view=recent`),
+  inputFactsForIssue: async (issueId: string, commentIds: string[], options?: RequestOptions) => {
     const batches: Promise<ActivityEvent[]>[] = [];
+    const requestOptions = options ? { ...options, fresh: true } : { fresh: true };
     for (let start = 0; start < commentIds.length; start += 100) {
       const params = new URLSearchParams({ view: "comment-inputs", commentIds: commentIds.slice(start, start + 100).join(",") });
-      batches.push(api.get<ActivityEvent[]>(`/issues/${issueId}/activity?${params}`));
+      // A steer can replace an in-flight batch. The new query must read the committed receipt.
+      batches.push(api.get<ActivityEvent[]>(`/issues/${issueId}/activity?${params}`, requestOptions));
     }
     return (await Promise.all(batches)).flat();
   },
-  forIssue: (issueId: string) => fullIssueHistory<ActivityEvent>(issueId, "activity", (event) => event.id),
-  recentRunsForIssue: (issueId: string) => api.get<RunForIssue[]>(`/issues/${issueId}/runs?view=recent`),
-  runsForIssue: (issueId: string) => fullIssueHistory<RunForIssue>(issueId, "runs", (run) => run.runId),
-  runsByIdsForIssue: (issueId: string, runIds: string[]) => {
+  forIssue: (issueId: string, options?: RequestOptions) =>
+    fullIssueHistory<ActivityEvent>(issueId, "activity", (event) => event.id, options),
+  recentRunsForIssue: (issueId: string, options?: RequestOptions) =>
+    options
+      ? api.get<RunForIssue[]>(`/issues/${issueId}/runs?view=recent`, options)
+      : api.get<RunForIssue[]>(`/issues/${issueId}/runs?view=recent`),
+  runsForIssue: (issueId: string, options?: RequestOptions) =>
+    fullIssueHistory<RunForIssue>(issueId, "runs", (run) => run.runId, options),
+  runsByIdsForIssue: (issueId: string, runIds: string[], options?: RequestOptions) => {
     const ids = [...new Set(runIds)];
-    return Promise.all(Array.from({ length: Math.ceil(ids.length / 100) }, (_, index) =>
-      api.get<RunForIssue[]>(`/issues/${issueId}/runs?runIds=${ids.slice(index * 100, (index + 1) * 100).join(",")}`),
-    )).then(pages => pages.flat());
+    return Promise.all(Array.from({ length: Math.ceil(ids.length / 100) }, (_, index) => {
+      const path = `/issues/${issueId}/runs?runIds=${ids.slice(index * 100, (index + 1) * 100).join(",")}`;
+      return options ? api.get<RunForIssue[]>(path, options) : api.get<RunForIssue[]>(path);
+    })).then(pages => pages.flat());
   },
-  issuesForRun: (runId: string) => api.get<IssueForRun[]>(`/heartbeat-runs/${runId}/issues`),
+  issuesForRun: (runId: string, options?: RequestOptions) =>
+    options
+      ? api.get<IssueForRun[]>(`/heartbeat-runs/${runId}/issues`, options)
+      : api.get<IssueForRun[]>(`/heartbeat-runs/${runId}/issues`),
 };

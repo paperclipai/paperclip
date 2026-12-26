@@ -31,6 +31,7 @@ import {
 } from "../../chat-teams-file-transfers.js";
 import { projectTeamsFilePublication } from "../../chat-teams-file-publication.js";
 import type { TeamsFileConsentEvent } from "../../chat-teams-file-consent.js";
+import { handleMicrosoftTeamsToolUploadConsent } from "../../connectors/microsoft-teams-tool-file-consent.js";
 
 import {
   HttpError,
@@ -54,6 +55,7 @@ type TeamsFileDeliveryOptions = {
   deriveTeamsFileTransferAuthority: ReturnType<typeof createTeamsFileAuthority>["deriveTeamsFileTransferAuthority"];
   publicationFiles: ReturnType<typeof createOutboundAttachments>["publicationFiles"];
   teamsFileUploadRequest?: TeamsFileTransferOptions["uploadRequest"];
+  fetchImpl?: typeof fetch;
   scheduleMessageProcessing: (task: () => Promise<void>) => void;
   processPendingPublications: () => Promise<unknown>;
   withCredentialMutationLease: ReturnType<typeof chatCredentialMutationLease>;
@@ -252,6 +254,24 @@ export function createTeamsFileDelivery(db: Db, options: TeamsFileDeliveryOption
       )
         return "denied";
       throw error;
+    }
+    if (result === "denied") {
+      const endpointInstance = context.endpointRuntime as {
+        sendTeamsUploadedFileCard?: (
+          threadId: string,
+          card: Parameters<
+            ChatEndpointRuntime["sendTeamsUploadedFileCard"]
+          >[1],
+        ) => Promise<{ id: string }>;
+      };
+      return handleMicrosoftTeamsToolUploadConsent(db, callback.event, {
+        uploadRequest: options.teamsFileUploadRequest,
+        fetchImpl: options.fetchImpl,
+        sendUploadedFileCard:
+          typeof endpointInstance?.sendTeamsUploadedFileCard === "function"
+            ? endpointInstance.sendTeamsUploadedFileCard.bind(endpointInstance)
+            : undefined,
+      });
     }
     if (result === "recorded")
       scheduleMessageProcessing(async () => {

@@ -29,12 +29,14 @@ function fixture(options: {
     nativeIssueId: options.noIssue ? null : issueId, contextSnapshot: {},
     finishedAt: now, startedAt: now, createdAt: now, resultJson: null, usageJson: null,
     scheduledRetryAt: null, scheduledRetryAttempt: 0, retryOfRunId: null, nextAction: null,
+    _nativeIssueId: options.noIssue ? null : issueId, _driverKind: null,
+    _executionControlDeadlineAt: null, _lastOutputAt: null, _processPid: null,
+    _ctxBundle: null, _resultBundle: null,
   };
   const select = vi.fn((fields: Record<string, unknown> = {}) => ({
     from(table: Parameters<typeof getTableName>[0]) {
       const name = getTableName(table);
-      const key = name === "heartbeat_runs" && "runId" in fields
-        ? Object.keys(fields).length === 1 ? "run_page" : "run_list"
+      const key = name === "heartbeat_runs" && "runId" in fields ? "run_list"
         : name === "heartbeat_runs" && "stdoutExcerpt" in fields ? "liveness_backfill"
           : name;
       let condition: SQL;
@@ -54,7 +56,7 @@ function fixture(options: {
             const error = options.failures?.[key]?.[attempt];
             if (error) throw error;
             if (options.missing) return [];
-            if (key === "heartbeat_runs" || key === "run_list" || key === "run_page") return [row];
+            if (key === "heartbeat_runs" || key === "run_list") return [row];
             if (key === "liveness_backfill") return options.backfill ? [row] : [];
             if (key === "issues") return [{ status: "in_progress", title: "Fixture", workMode: "standard" }];
             if (key === "issue_thread_interactions") return [{ issueId, kind: "ask_user_questions" }];
@@ -87,7 +89,7 @@ describe("execution projection read retries", () => {
     expect(reads[1]).toEqual(reads[0]);
     expect(reads[2]).toEqual(reads[0]);
     expect(reads[0].params).toContain(companyId);
-    expect(reads[0].params).toContain(table === "heartbeat_runs" || table === "native_run_finalizations" ? runId : issueId);
+    expect(reads[0].params).toContainEqual([table === "heartbeat_runs" || table === "native_run_finalizations" ? runId : issueId]);
     if (table === "issue_thread_interactions") expect(reads[0].params).toContain("pending");
     if (table === "issue_recovery_actions") expect(reads[0].order).toEqual(['"issue_recovery_actions"."updated_at" desc']);
     expect(test.update).not.toHaveBeenCalled();
@@ -98,8 +100,15 @@ describe("execution projection read retries", () => {
     const errors = [disconnected(), disconnected(), disconnected()];
     const test = fixture({ failures: { [table]: errors } });
     await expect(executionProjectionsForRuns(test.db, companyId, [runId], now, { retryDatabaseReads: true })).rejects.toBe(errors[2]);
-    for (const [index, name] of tables.entries()) {
-      expect(test.count(name)).toBe(index < tables.indexOf(table) ? 1 : name === table ? 3 : 0);
+    // Wave 0 reads heartbeat_runs; Wave 1 dispatches finalizations, pending interactions,
+    // and recovery actions in parallel once runs are loaded.
+    for (const name of tables) {
+      const expected = name === table
+        ? 3
+        : table === "heartbeat_runs"
+          ? 0
+          : 1;
+      expect(test.count(name)).toBe(expected);
     }
   });
 
@@ -116,7 +125,8 @@ describe("execution projection read retries", () => {
       const test = fixture({ failures: { issue_thread_interactions: [error] } });
       await expect(executionProjectionsForRuns(test.db, companyId, [runId], now, { retryDatabaseReads: true })).rejects.toBe(error);
       expect(test.count("issue_thread_interactions")).toBe(1);
-      expect(test.count("issue_recovery_actions")).toBe(0);
+      // Sibling Wave 1 queries run concurrently with issue_thread_interactions and are not retried.
+      expect(test.count("issue_recovery_actions")).toBe(1);
     },
   );
 
@@ -127,7 +137,9 @@ describe("execution projection read retries", () => {
     for (const options of [{ missing: true }, { noIssue: true }]) {
       const test = fixture(options);
       const result = await executionProjectionsForRuns(test.db, companyId, [runId], now, { retryDatabaseReads: true });
-      expect(test.select).toHaveBeenCalledTimes(2);
+      // Missing runs short-circuit after heartbeat_runs (1 select); taskless runs read
+      // heartbeat_runs + native_run_finalizations (2 selects) and skip issue-scoped tables.
+      expect(test.select).toHaveBeenCalledTimes(options.missing ? 1 : 2);
       expect(options.missing ? result.size : result.get(runId)?.phase).toBe(options.missing ? 0 : "completed");
     }
   });
@@ -139,11 +151,12 @@ describe("execution projection read retries", () => {
     const result = await activityService(test.db).runsForIssue(companyId, issueId);
     expect(result).toMatchObject([{ runId, execution: { phase: "waiting_for_answer" } }]);
     expect(test.count("issue_thread_interactions")).toBe(3);
-    for (const key of ["run_page", "run_list", "liveness_backfill", "heartbeat_runs", "native_run_finalizations", "environment_leases", "issue_recovery_actions"]) {
+    expect(test.count("heartbeat_runs")).toBe(0);
+    for (const key of ["run_list", "liveness_backfill", "native_run_finalizations", "environment_leases", "issue_recovery_actions"]) {
       expect(test.count(key)).toBe(1);
     }
-    // One retry-exhaustion lookup plus the independent backfill's event count.
-    expect(test.count("heartbeat_run_events")).toBe(2);
+    // Only the independent backfill's event count; succeeded runs skip the retry-exhaustion lookup.
+    expect(test.count("heartbeat_run_events")).toBe(1);
     expect(test.update).toHaveBeenCalledTimes(1);
     expect(test.updateWhere).toHaveBeenCalledTimes(1);
     expect(test.transaction).not.toHaveBeenCalled();

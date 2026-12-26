@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -19,7 +19,7 @@ type Row = Record<string, any>;
 const directories: string[] = [];
 afterEach(async () => { vi.mocked(sendChatMessage).mockReset(); await Promise.all(directories.splice(0).map(directory => rm(directory, { recursive: true, force: true }))); });
 
-async function fixture(options: { storedBody?: string; readError?: Error; mutate?(agents: Row[], tasks: Row[]): void; ownError?: Error; firstSendError?: Error; connectionList?: Row; connectionReadError?: Error } = {}) {
+async function fixture(options: { storedBody?: string; readError?: Error; mutate?(agents: Row[], tasks: Row[]): void; ownError?: Error; firstSendError?: Error; connectionList?: Row; connectionReadError?: Error; navigationError?: Error } = {}) {
   const campaignId = "journey-1-deadbeef", names = hireDelegateNames(campaignId), owned: Row[] = [], comments: Row[] = [];
   const binding = { connectionId: "approved" }, lead = { id: "lead", companyId: "company", name: `Lead ${campaignId}`, permissions: { canCreateAgents: true }, runtimeConfig: { aiConnection: binding } };
   const hire = { id: "hired", companyId: "company", name: names.hire, reportsTo: lead.id, adapterType: "paperclip_runner",
@@ -36,8 +36,9 @@ async function fixture(options: { storedBody?: string; readError?: Error; mutate
   const activity = [audit("agent.hire_created", hire.id), ...tasks.map(task => audit("issue.created", task.id))];
   let sent = false, failedRead = false, failedConnectionRead = false, runReads = 0;
   const stop = new JourneyError("failed", "test_stop_before_delegation");
-  vi.mocked(sendChatMessage).mockImplementation(async (_page, text) => {
+  vi.mocked(sendChatMessage).mockImplementation(async (_page, text, _remaining, beforeSubmit) => {
     if (sent) throw stop;
+    await beforeSubmit?.();
     sent = true; if (options.firstSendError) throw options.firstSendError; comments.push({ id: "user-comment", authorUserId: "user", body: options.storedBody ?? text });
   });
   const api = { origin: "https://qa.example.test", async get(route: string) {
@@ -66,7 +67,7 @@ async function fixture(options: { storedBody?: string; readError?: Error; mutate
   }, async post(route: string) {
     expect(route).toBe("/api/companies/company/projects"); return { id: "project", companyId: "company", name: names.project };
   } };
-  const context = { api, page: { async goto() {}, getByTestId() { return {}; } }, user: { id: "user" }, company: { id: "company", issuePrefix: "QA" },
+  const context = { api, page: { async goto() { if (options.navigationError) throw options.navigationError; }, getByTestId() { return {}; } }, user: { id: "user" }, company: { id: "company", issuePrefix: "QA" },
     agent: { id: lead.id, model: "fixed-model", provider: "opencode", runtimeMode: "native" }, environmentId: "environment" } as unknown as JourneyContext;
   const session = { async own(row: Row) { if (row.id === hire.id && options.ownError) throw options.ownError; owned.push(row); } } as unknown as TargetSession;
   const evidence = { checks: [] } as unknown as JourneyEvidence;
@@ -122,6 +123,27 @@ it("never retries ownership callbacks, whose mutations may already have committe
   const ownError = new ConnectionFailure("api_request_failed"), f = await fixture({ ownError });
   await expect(f.run()).rejects.toBe(ownError); expect(f.runReads()).toBe(1); expect(sendChatMessage).toHaveBeenCalledTimes(1);
 });
+it("saves redacted private evidence for a provider transport error after the hire", async () => {
+  class ConnectionFailure extends Error {
+    constructor(readonly requestDiagnostic: unknown) { super("api_request_failed"); }
+  }
+  const diagnostic = { method: "PATCH", operation: "/api/agents/:id/permissions", cause: "connection_reset", attempt: 1 };
+  const ownError = new ConnectionFailure({ ...diagnostic, headers: "secret" });
+  const f = await fixture({ ownError });
+  await expect(f.run()).rejects.toBe(ownError);
+  const file = path.join(f.directory, "api-request-failure.json");
+  expect(JSON.parse(await readFile(file, "utf8"))).toEqual(diagnostic);
+  if (process.platform !== "win32") expect((await stat(file)).mode & 0o777).toBe(0o600);
+});
+
+it("skips private diagnostic evidence when the transport fields cannot be validated", async () => {
+  const ownError = new ConnectionFailure("api_request_failed", {
+    method: "PATCH", operation: "/api/agents/private-id", cause: "connection_reset", attempt: 1,
+  });
+  const f = await fixture({ ownError });
+  await expect(f.run()).rejects.toBe(ownError);
+  await expect(stat(path.join(f.directory, "api-request-failure.json"))).rejects.toMatchObject({ code: "ENOENT" });
+});
 it.each(["manager", "project", "foreign-company"])("owns proven same-company children before rejecting a %s scope mismatch", async mismatch => {
   const f = await fixture({ mutate(agents, tasks) {
     if (mismatch === "manager") agents[1]!.reportsTo = "other";
@@ -134,11 +156,19 @@ it.each(["manager", "project", "foreign-company"])("owns proven same-company chi
   expect(sendChatMessage).toHaveBeenCalledTimes(1);
 });
 
+it("records no chat or hire intent when navigation fails before the first send", async () => {
+  const f = await fixture({ navigationError: new Error("browser navigation failed") });
+  await expect(f.run()).rejects.toMatchObject({ code: "hire_chat_navigation_failed" });
+  expect(f.owned.map(row => row.kind)).toEqual(["project", "project"]);
+  expect(sendChatMessage).not.toHaveBeenCalled();
+});
+
 it("persists an exact fresh-chat intent before a first send can commit and fail", async () => {
   const firstSendError = new ConnectionFailure("api_request_failed"), f = await fixture({ firstSendError });
   await expect(f.run()).rejects.toBe(firstSendError);
   expect(f.owned).toContainEqual({ kind: "issue", name: "Chat with Lead journey-1-deadbeef", journeyId: "hire-delegate-reuse",
     freshChat: { companyId: "company", userId: "user", leadAgentId: "lead", absent: true } });
+  expect(f.owned).toContainEqual({ kind: "agent", name: hireDelegateNames("journey-1-deadbeef").hire, journeyId: "hire-delegate-reuse" });
   expect(sendChatMessage).toHaveBeenCalledTimes(1);
 });
 
@@ -193,12 +223,22 @@ it("waits for reloaded replies and links, then clicks and reloads the exact save
     expect(selector).toBe(`a[href=${JSON.stringify(href)}]`);
     return { first() { return { async click() { clicks++; } }; } };
   } };
-  const page = { locator(selector: string) { expect(selector).toBe('[id="comment-saved"]'); return reply; },
-    async reload() { reloads++; }, getByTestId(id: string) { expect(id).toBe("issue-detail-header"); return { getByRole(role: string, options: Row) {
+  const page = { locator(selector: string) { if (selector === '[data-task-header] [aria-current="page"]') return {};
+    expect(selector).toBe('[id="comment-saved"]'); return reply; },
+    async reload() { reloads++; }, getByTestId(id: string) { expect(id).toBe("issue-detail-header"); return { or() { return this; }, getByRole(role: string, options: Row) {
       expect(role).toBe("heading"); expect(options).toEqual({ name: "Saved review", exact: true }); return {}; } }; } };
   expect(await openSavedHireResult(page as any, "https://qa.example.test", "QA", [{ id: "saved", authorAgentId: "lead", companyId: "company", issueId: "chat", createdByRunId: "callback" }], "lead",
     { id: "review", identifier: "QA-2", title: "Saved review" }, Date.now() + 3000, { companyId: "company", chatId: "chat", runId: "callback" })).toBe(true);
   expect(visibleReads).toBe(4); expect(linkReads).toBe(2); expect(clicks).toBe(1); expect(reloads).toBe(1);
+});
+it("keeps the browser error when a saved hire result click fails", async () => {
+  const cause = new Error("detached link");
+  const link = { evaluateAll: async () => ["/QA/issues/QA-2"], first: () => ({ click: async () => { throw cause; } }) };
+  const page = { locator: () => ({ isVisible: async () => true, locator: () => link }) };
+  const comment = { id: "saved", authorAgentId: "lead", companyId: "company", issueId: "chat", createdByRunId: "callback" };
+  await expect(openSavedHireResult(page as any, "https://qa.example.test", "QA", [comment], "lead",
+    { id: "review", identifier: "QA-2", title: "Saved review" }, Date.now() + 3000,
+    { companyId: "company", chatId: "chat", runId: "callback" })).rejects.toMatchObject({ code: "hire_result_click_failed", cause });
 });
 it("ends a missing saved result at the original deadline without a click or replay", async () => {
   const page = { locator() { return { async isVisible() { return false; } }; } };
@@ -231,7 +271,8 @@ it.each(["stale", "foreign", "truncated", "late-reply", "wrong-author", "activit
   const audit = (action: string, entityId: string) => activity.push({ companyId: "company", actorType: "agent", actorId: "lead", agentId: "lead", runId: `lead-${sent}`, action, entityId, entityType: action.startsWith("agent.") ? "agent" : "issue",
     details: { assigneeAgentId: snapshot === "creation-backlog-reassigned" && sent === 2 ? "lead" : "hired", assigneeUserId: null,
       status: snapshot === "creation-backlog-reassigned" && sent === 2 ? "backlog" : "todo" } });
-  vi.mocked(sendChatMessage).mockImplementation(async (_page, text) => {
+  vi.mocked(sendChatMessage).mockImplementation(async (_page, text, _remaining, beforeSubmit) => {
+    await beforeSubmit?.();
     stages.push(runs.length); sent++; callbackPoll = 0;
     comments.push({ id: `user-${sent}`, companyId: "company", issueId: "chat", authorUserId: "user", body: text });
     run(`lead-${sent}`, "chat", "lead", { source: "issue.comment", wakeCommentId: `user-${sent}` });
@@ -316,7 +357,7 @@ it.each(["stale", "foreign", "truncated", "late-reply", "wrong-author", "activit
         const href = links.find(href => selector === `a[href=${JSON.stringify(href)}]`);
         return { first() { return { async click() { expect(href).toBeDefined(); visited.push(href!); page.currentUrl = new URL(href!, api.origin).href; } }; } };
       } };
-    }, getByTestId() { return { getByRole() { return {}; } }; } };
+    }, getByTestId() { return { or() { return this; }, getByRole() { return {}; } }; } };
   const context = { api, page, user: { id: "user" }, company: { id: "company", issuePrefix: "QA" },
     agent: { id: "lead", model: "fixed-model", provider, runtimeMode: "native" }, environmentId: "environment" } as unknown as JourneyContext;
   const evidence = { checks: [] } as unknown as JourneyEvidence, owned: Row[] = [];
@@ -324,7 +365,7 @@ it.each(["stale", "foreign", "truncated", "late-reply", "wrong-author", "activit
   const execution = hireDelegateReuse(context, { async own(row: Row) { owned.push(row); } } as unknown as TargetSession, campaignId, evidence,
     { deadlineAt: Date.now() + 10_000, directory, capture: async () => {} });
   if (snapshot === "review-navigation-failed") {
-    await expect(execution).rejects.toBe(navigationError);
+    await expect(execution).rejects.toMatchObject({ code: "hire_chat_navigation_failed" });
     expect(sent).toBe(2);
     expect(owned.some(row => row.name === names.checklist)).toBe(true);
     expect(owned.some(row => row.name === names.review)).toBe(false);
@@ -347,6 +388,7 @@ it.each(["stale", "foreign", "truncated", "late-reply", "wrong-author", "activit
   await execution;
   if (snapshot === "stale") for (const [, text] of vi.mocked(sendChatMessage).mock.calls.slice(1)) {
     expect(handoffTargets(text)).toEqual({ agents: ["hired"], projects: ["project"] });
+    expect(text).toMatch(/acknowledge.*immediately.*do not wait or poll.*separate reply/i);
   }
   expect(stages).toEqual([0, 1, 4]); expect(runs).toHaveLength(7); expect(sendChatMessage).toHaveBeenCalledTimes(3);
   expect(visited).toEqual(["/QA/issues/QA-1", "/QA/issues/QA-2"]);
@@ -364,7 +406,7 @@ it.each(["earlier-handoff", "foreign-company", "foreign-chat", "wrong-run", "for
     return selector === "a[href]" ? { async evaluateAll() { return [href]; } }
       : { first() { return { async click() { clicked = true; } }; } };
   } };
-  const page = { locator() { return reply; }, async reload() {}, getByTestId() { return { getByRole() { return {}; } }; } };
+  const page = { locator() { return reply; }, async reload() {}, getByTestId() { return { or() { return this; }, getByRole() { return {}; } }; } };
   expect(await openSavedHireResult(page as any, "https://qa.example.test", "QA", [comment], "lead",
     { id: "review", identifier: "QA-2", title: "Review" }, Date.now() + 10,
     { companyId: "company", chatId: "chat", runId: "callback" })).toBe(false);

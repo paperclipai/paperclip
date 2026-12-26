@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { definePlugin } from "../src/define-plugin.js";
 import {
+  createNotification,
   createRequest,
   createErrorResponse,
   createSuccessResponse,
@@ -16,8 +17,12 @@ import {
   isJsonRpcResponse,
   isJsonRpcNotification,
   parseMessage,
+  HOST_TO_WORKER_OPTIONAL_METHODS,
+  HOST_TO_WORKER_REQUIRED_METHODS,
+  JSONRPC_ERROR_CODES,
   PLUGIN_RPC_ERROR_CODES,
   serializeMessage,
+  type HostToWorkerMethodName,
   type JsonRpcNotification,
   type JsonRpcResponse,
   type PluginInvocationContext,
@@ -332,7 +337,7 @@ describe("worker invocation scope propagation", () => {
   });
 });
 
-describe("worker configChanged cross-tenant guard", () => {
+describe("worker RPC contract", () => {
   // Spin up a worker-rpc-host wired to in-memory streams and expose a
   // request/response `callWorker` plus `initialize`/`stop` helpers.
   function makeWorker(plugin: ReturnType<typeof definePlugin>) {
@@ -340,6 +345,7 @@ describe("worker configChanged cross-tenant guard", () => {
     const workerToHost = new PassThrough();
     const hostReadline = createInterface({ input: workerToHost });
     const pending = new Map<string, (response: JsonRpcResponse) => void>();
+    const notifications: JsonRpcNotification[] = [];
     let nextRequestId = 1;
 
     const worker = startWorkerRpcHost({
@@ -370,6 +376,7 @@ describe("worker configChanged cross-tenant guard", () => {
 
     hostReadline.on("line", (line) => {
       const message = parseMessage(line);
+      if (isJsonRpcNotification(message)) notifications.push(message);
       if (!isJsonRpcResponse(message)) return;
       pending.get(String(message.id))?.(message);
       pending.delete(String(message.id));
@@ -400,8 +407,68 @@ describe("worker configChanged cross-tenant guard", () => {
       workerToHost.destroy();
     }
 
-    return { callWorker, initialize, stop };
+    return { callWorker, initialize, stop, notifications };
   }
+
+  it("distinguishes supported calls, absent hooks and unknown methods across the worker API", async () => {
+    const worker = makeWorker(definePlugin({
+      async setup(ctx) {
+        ctx.jobs.register("sample", async () => {});
+        ctx.data.register("sample", async (params) => params);
+        ctx.actions.register("sample", async (_, context) => context.companyId);
+        ctx.tools.register("sample", { displayName: "Sample", description: "Test", parametersSchema: {} },
+          async (input, run) => {
+            ctx.streams.open("updates", run.companyId);
+            ctx.streams.emit("updates", input);
+            ctx.streams.close("updates");
+            return { content: "done" };
+          });
+      },
+    }));
+    const { callWorker } = worker;
+    try {
+      expect([...HOST_TO_WORKER_REQUIRED_METHODS].sort()).toEqual(["health", "initialize", "shutdown"]);
+      expect(new Set(HOST_TO_WORKER_OPTIONAL_METHODS).size).toBe(HOST_TO_WORKER_OPTIONAL_METHODS.length);
+      await expect(worker.initialize()).resolves.toMatchObject({ ok: true, supportedMethods: [] });
+      await expect(callWorker("health", {})).resolves.toEqual({ status: "ok" });
+
+      // The SDK itself handles these calls even without optional definition hooks.
+      const hold = { ownerId: "host", expiresAt: Date.now() + 60_000 };
+      const request = { key: "sample", params: { companyId: "untrusted" }, companyId: "company" };
+      const runContext = { agentId: "agent", runId: "run", companyId: "company", projectId: "" };
+      const event = { eventId: "event", eventType: "issue.created", companyId: "company", occurredAt: new Date().toISOString(), payload: {} };
+      const job = { jobKey: "sample", runId: "run", trigger: "manual", scheduledAt: event.occurredAt };
+      const actorContext = { type: "user", userId: "user", agentId: null, runId: null, companyId: "company" };
+      const defaults = new Map<HostToWorkerMethodName, [unknown, unknown]>([
+        ["prepareIdleSleep", [hold, { ...hold, backgroundWork: "present" }]],
+        ["releaseIdleSleep", [{ ownerId: hold.ownerId }, null]],
+        ["configChanged", [{ config: {} }, null]],
+        ["onEvent", [{ event }, null]],
+        ["runJob", [{ job }, null]],
+        ["getData", [request, { companyId: "company" }]],
+        ["performAction", [{ ...request, actorContext }, "company"]],
+        ["executeTool", [{ toolName: "sample", parameters: { value: 1 }, runContext }, { content: "done" }]],
+      ]);
+      for (const method of HOST_TO_WORKER_OPTIONAL_METHODS) {
+        const example = defaults.get(method);
+        if (example) {
+          await expect(callWorker(method, example[0]), method).resolves.toEqual(example[1]);
+        } else {
+          await expect(callWorker(method, {}), method).rejects.toMatchObject({ code: PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED });
+        }
+      }
+      const stream = { channel: "updates", companyId: "company" };
+      expect(worker.notifications.filter(({ method }) => method.startsWith("streams."))).toMatchObject([
+        { method: "streams.open", params: stream },
+        { method: "streams.emit", params: { ...stream, event: { value: 1 } } },
+        { method: "streams.close", params: stream },
+      ]);
+      await expect(callWorker("unknown", {})).rejects.toMatchObject({ code: JSONRPC_ERROR_CODES.METHOD_NOT_FOUND });
+      await expect(callWorker("shutdown", {})).resolves.toBeNull();
+    } finally {
+      worker.stop();
+    }
+  });
 
   it.each([false, true])("advertises a fixed login credential read only with an explicit hook: %s", async supported => {
     const params = { driverKey: "computer", companyId: "company", environmentId: "environment", providerLeaseId: "login", loginCommandKey: "codex" as const };
@@ -1245,6 +1312,126 @@ describe("AI connection router RPC", () => {
   });
 });
 
+describe("plugin availability notification RPC", () => {
+  it("advertises and invokes onPluginAvailabilityNotice when implemented", async () => {
+    const input = new PassThrough(), output = new PassThrough();
+    const reader = createInterface({ input: output });
+    const notice = {
+      companyId: "company-123",
+      issueId: "issue-123",
+      pluginName: "Linear",
+      email: "user@example.test",
+    };
+    let received: unknown;
+    const plugin = definePlugin({
+      async setup() {},
+      async onPluginAvailabilityNotice(params) {
+        received = params;
+        return { accepted: true };
+      },
+    });
+    const worker = startWorkerRpcHost({ plugin, stdin: input, stdout: output });
+    let sequence = 0;
+    const pending = new Map<string, (value: unknown) => void>();
+    reader.on("line", (line) => {
+      const response = parseMessage(line);
+      if (isJsonRpcResponse(response)) {
+        pending.get(String(response.id))?.(response);
+        pending.delete(String(response.id));
+      }
+    });
+    const call = (method: string, params: unknown) =>
+      new Promise<JsonRpcResponse>((resolve) => {
+        const id = String(++sequence);
+        pending.set(id, (value) => resolve(value as JsonRpcResponse));
+        input.write(serializeMessage(createRequest(method, params, id)));
+      });
+    try {
+      const initialized = await call("initialize", {
+        manifest: {
+          id: "fixture.notifier",
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "Notifier",
+          description: "Fixture",
+          author: "Tests",
+          categories: ["automation"],
+          capabilities: ["plugin.availability.notify"],
+          entrypoints: {},
+        },
+        config: {},
+        databaseNamespace: null,
+      });
+      expect((initialized as { result: { supportedMethods: string[] } }).result.supportedMethods).toContain(
+        "notifyPluginAvailability",
+      );
+      expect((await call("notifyPluginAvailability", notice) as { result: unknown }).result).toEqual({
+        accepted: true,
+      });
+      expect(received).toEqual(notice);
+    } finally {
+      worker.stop();
+      reader.close();
+      input.destroy();
+      output.destroy();
+    }
+  });
+
+  it("omits notifyPluginAvailability and returns METHOD_NOT_IMPLEMENTED when not implemented", async () => {
+    const input = new PassThrough(), output = new PassThrough();
+    const reader = createInterface({ input: output });
+    const plugin = definePlugin({ async setup() {} });
+    const worker = startWorkerRpcHost({ plugin, stdin: input, stdout: output });
+    let sequence = 0;
+    const pending = new Map<string, (value: unknown) => void>();
+    reader.on("line", (line) => {
+      const response = parseMessage(line);
+      if (isJsonRpcResponse(response)) {
+        pending.get(String(response.id))?.(response);
+        pending.delete(String(response.id));
+      }
+    });
+    const call = (method: string, params: unknown) =>
+      new Promise<JsonRpcResponse>((resolve) => {
+        const id = String(++sequence);
+        pending.set(id, (value) => resolve(value as JsonRpcResponse));
+        input.write(serializeMessage(createRequest(method, params, id)));
+      });
+    try {
+      const initialized = await call("initialize", {
+        manifest: {
+          id: "fixture.bare",
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "Bare",
+          description: "Fixture",
+          author: "Tests",
+          categories: ["automation"],
+          capabilities: ["ui.sidebar.register"],
+          entrypoints: {},
+        },
+        config: {},
+        databaseNamespace: null,
+      });
+      expect((initialized as { result: { supportedMethods: string[] } }).result.supportedMethods).not.toContain(
+        "notifyPluginAvailability",
+      );
+      const response = (await call("notifyPluginAvailability", {
+        companyId: "company-123",
+        issueId: "issue-123",
+        pluginName: "Linear",
+        email: "user@example.test",
+      })) as { error?: { code: number } };
+      expect(response.error?.code).toBe(PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED);
+    } finally {
+      worker.stop();
+      reader.close();
+      input.destroy();
+      output.destroy();
+    }
+  });
+});
+
 describe("plugin connector RPC", () => {
   const connectorManifest = (tools: unknown) => ({ id: "fixture.connector", apiVersion: 1, version: "1.0.0", displayName: "Connector", description: "Fixture",
     author: "Tests", categories: ["connector"], capabilities: ["connectors.provide"], entrypoints: {},
@@ -1331,5 +1518,786 @@ describe("Durable lifecycle inbox RPC", () => {
         { method: "agents.getRuntime", params: { companyId: "company-a", agentId: "agent-a", environmentId: "environment-a", installEnvironmentSkills: true } },
       ]);
     } finally { worker.stop(); reader.close(); input.destroy(); output.destroy(); }
+  });
+});
+
+describe("worker invocation stamp lifetime", () => {
+  type StampedCall = { label: string; invocationId?: string };
+
+  const MANIFEST = {
+    id: "paperclip.invocation-stamp-test",
+    apiVersion: 1,
+    version: "1.0.0",
+    displayName: "Invocation stamp test",
+    description: "Invocation stamp test",
+    author: "Paperclip",
+    categories: ["automation"],
+    capabilities: ["events.subscribe"],
+    entrypoints: { worker: "dist/worker.js" },
+  };
+
+  function startProbe(plugin: Parameters<typeof startWorkerRpcHost>[0]["plugin"]) {
+    const hostToWorker = new PassThrough();
+    const workerToHost = new PassThrough();
+    const hostReadline = createInterface({ input: workerToHost });
+    const pending = new Map<string, (response: JsonRpcResponse) => void>();
+    const stateCalls: StampedCall[] = [];
+    const logNotifications: StampedCall[] = [];
+    let nextRequestId = 1;
+
+    const worker = startWorkerRpcHost({ plugin, stdin: hostToWorker, stdout: workerToHost });
+
+    hostReadline.on("line", (line) => {
+      const message = parseMessage(line);
+      if (isJsonRpcResponse(message)) {
+        pending.get(String(message.id))?.(message);
+        pending.delete(String(message.id));
+        return;
+      }
+      const invocationId = (message as { paperclipInvocationId?: string }).paperclipInvocationId;
+      if (isJsonRpcRequest(message)) {
+        if (message.method === "state.get") {
+          stateCalls.push({
+            label: String((message.params as { stateKey?: string }).stateKey),
+            invocationId,
+          });
+        }
+        hostToWorker.write(serializeMessage(createSuccessResponse(message.id, null)));
+        return;
+      }
+      if ((message as { method?: string }).method === "execute.log") {
+        logNotifications.push({
+          label: String((message as { params?: { chunk?: string } }).params?.chunk),
+          invocationId,
+        });
+      }
+    });
+
+    const callWorker = (method: string, params: unknown, inv?: PluginInvocationContext) => {
+      const id = `host-${nextRequestId++}`;
+      const result = new Promise<unknown>((resolve, reject) => {
+        pending.set(id, (response) => {
+          if ("error" in response && response.error) {
+            reject(new Error(response.error.message));
+            return;
+          }
+          resolve((response as { result?: unknown }).result);
+        });
+      });
+      hostToWorker.write(serializeMessage({
+        ...createRequest(method, params, id),
+        ...(inv ? { paperclipInvocation: inv } : {}),
+      }));
+      return result;
+    };
+
+    const notifyWorker = (method: string, params: unknown, inv?: PluginInvocationContext) => {
+      hostToWorker.write(serializeMessage({
+        ...createNotification(method, params),
+        ...(inv ? { paperclipInvocation: inv } : {}),
+      }));
+    };
+
+    const initialize = () => callWorker("initialize", {
+      manifest: MANIFEST,
+      config: {},
+      instanceInfo: { instanceId: "test", hostVersion: "0.0.0" },
+      apiVersion: 1,
+    });
+
+    const stop = () => {
+      worker.stop();
+      hostReadline.close();
+      hostToWorker.destroy();
+      workerToHost.destroy();
+    };
+
+    return { callWorker, notifyWorker, initialize, stateCalls, logNotifications, stop };
+  }
+
+  function timerArmingPlugin() {
+    let settleTimer: () => void = () => {};
+    const timerFired = new Promise<void>((resolve) => { settleTimer = resolve; });
+
+    const plugin = definePlugin({
+      async setup(ctx) {
+        const readState = (stateKey: string) => ctx.state.get({
+          scopeKind: "company",
+          scopeId: "company-a",
+          namespace: "probe",
+          stateKey,
+        });
+        const handler = async () => {
+          await readState("in-handler");
+          setTimeout(() => {
+            void readState("after-handler")
+              .catch(() => undefined)
+              .then(() => {
+                ctx.execution.log("stdout", "after-handler");
+                settleTimer();
+              });
+          }, 0);
+        };
+        ctx.data.register("probe", async () => {
+          await handler();
+          return { ok: true };
+        });
+        ctx.events.on("plugin.probe", handler);
+      },
+    });
+
+    return { plugin, timerFired };
+  }
+
+  const PROBE_EVENT = {
+    eventId: "11111111-2222-4333-8444-555555555555",
+    eventType: "plugin.probe" as const,
+    occurredAt: "2026-10-25T00:00:00.000Z",
+    companyId: "company-a",
+    payload: {},
+  };
+
+  it("stamps a host call made inside the handler and leaves the timer's call unstamped", async () => {
+    const { plugin, timerFired } = timerArmingPlugin();
+    const probe = startProbe(plugin);
+    try {
+      await probe.initialize();
+      await probe.callWorker(
+        "getData",
+        { key: "probe", companyId: "company-a", params: {} },
+        { id: "invocation-a", scope: { companyId: "company-a" } },
+      );
+      await timerFired;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(probe.stateCalls).toEqual([
+        { label: "in-handler", invocationId: "invocation-a" },
+        { label: "after-handler", invocationId: undefined },
+      ]);
+      expect(probe.logNotifications).toEqual([
+        { label: "after-handler", invocationId: undefined },
+      ]);
+    } finally {
+      probe.stop();
+    }
+  });
+
+  it("leaves the timer's call unstamped when the handler was reached by an event notification", async () => {
+    const { plugin, timerFired } = timerArmingPlugin();
+    const probe = startProbe(plugin);
+    try {
+      await probe.initialize();
+      probe.notifyWorker(
+        "onEvent",
+        { event: PROBE_EVENT },
+        { id: "invocation-b", scope: { companyId: "company-a" } },
+      );
+      await timerFired;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(probe.stateCalls).toEqual([
+        { label: "in-handler", invocationId: "invocation-b" },
+        { label: "after-handler", invocationId: undefined },
+      ]);
+    } finally {
+      probe.stop();
+    }
+  });
+
+  it("keeps the stamp on a still-running invocation after another with the same id finishes", async () => {
+    let releaseSlow: () => void = () => {};
+    const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+
+    const plugin = definePlugin({
+      async setup(ctx) {
+        const readState = (stateKey: string) => ctx.state.get({
+          scopeKind: "company",
+          scopeId: "company-a",
+          namespace: "probe",
+          stateKey,
+        });
+        ctx.data.register("fast", async () => {
+          await readState("fast");
+          return { ok: true };
+        });
+        ctx.data.register("slow", async () => {
+          await slowGate;
+          await readState("slow-after-fast");
+          return { ok: true };
+        });
+      },
+    });
+
+    const probe = startProbe(plugin);
+    try {
+      await probe.initialize();
+      const sameId = () => ({ id: "invocation-shared", scope: { companyId: "company-a" } });
+      const slow = probe.callWorker(
+        "getData",
+        { key: "slow", companyId: "company-a", params: {} },
+        sameId(),
+      );
+      await probe.callWorker(
+        "getData",
+        { key: "fast", companyId: "company-a", params: {} },
+        sameId(),
+      );
+      releaseSlow();
+      await slow;
+
+      expect(probe.stateCalls).toEqual([
+        { label: "fast", invocationId: "invocation-shared" },
+        { label: "slow-after-fast", invocationId: "invocation-shared" },
+      ]);
+    } finally {
+      probe.stop();
+    }
+  });
+});
+
+describe("worker webhook broker RPC handlers", () => {
+  it("advertises and dispatches setWebhookBinding, leaseBrokerEvents, acknowledgeBrokerEvents, and runChannelBrokerOperation", async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const lines = createInterface({ input: stdout });
+    const receivedBindings: unknown[] = [];
+    const plugin = definePlugin({
+      async setup() {},
+      async onSetWebhookBinding(params) {
+        receivedBindings.push(params);
+      },
+      async onLeaseBrokerEvents(params) {
+        return {
+          leaseId: `lease:${params.companyId}`,
+          eventWakeVersion: params.eventWakeVersion === 0 ? null : 1,
+          events: [
+            {
+              id: "evt_1",
+              provider: "github",
+              event: "pull_request",
+              action: "closed",
+              installationId: "42",
+              repositoryId: "99",
+              payload: { number: 7 },
+              createdAt: "2026-01-01T00:00:00.000Z",
+              bindingIds: ["bind_1"],
+            },
+          ],
+        };
+      },
+      async onAcknowledgeBrokerEvents(params) {
+        return {
+          acknowledged: params.deliveryIds.length,
+          ...(params.includeFormReceipts
+            ? { formReceipts: params.deliveryIds.map((deliveryId) => ({ deliveryId, receiptJws: "a.b.c" })) }
+            : {}),
+        };
+      },
+      async onRunChannelBrokerOperation(params) {
+        return { channel: params.channel, echoedKind: params.operation.kind };
+      },
+    });
+    const worker = startWorkerRpcHost({ plugin, stdin, stdout });
+    let nextId = 1;
+    function call(method: string, params: unknown) {
+      const id = `wb-${nextId++}`;
+      const response = new Promise<JsonRpcResponse>((resolve) => {
+        const handler = (line: string) => {
+          const message = parseMessage(line);
+          if (isJsonRpcResponse(message) && message.id === id) {
+            lines.off("line", handler);
+            resolve(message);
+          }
+        };
+        lines.on("line", handler);
+      });
+      stdin.write(serializeMessage(createRequest(method, params, id)));
+      return response;
+    }
+
+    try {
+      const init = await call("initialize", {
+        manifest: {
+          id: "test.webhook-broker",
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "Webhook Broker",
+          description: "Test broker",
+          author: "Tests",
+          categories: ["connector"],
+          capabilities: ["webhooks.broker.provide"],
+          entrypoints: { worker: "worker.js" },
+        },
+        config: {},
+        instanceInfo: { instanceId: "inst-1", hostVersion: "1.0.0" },
+        apiVersion: 1,
+        databaseNamespace: null,
+      });
+      expect(init).toMatchObject({
+        result: {
+          ok: true,
+          supportedMethods: expect.arrayContaining([
+            "setWebhookBinding",
+            "leaseBrokerEvents",
+            "acknowledgeBrokerEvents",
+            "runChannelBrokerOperation",
+          ]),
+        },
+      });
+
+      const bindResp = await call("setWebhookBinding", {
+        subject: "user-1",
+        companyId: "company-1",
+        id: "bind_1",
+        installationId: "42",
+        connectionId: "conn-1",
+        grantId: "grant-1",
+        active: true,
+        accessToken: "tok_test",
+      });
+      expect(bindResp).toMatchObject({ result: null });
+      expect(receivedBindings).toEqual([
+        expect.objectContaining({ id: "bind_1", installationId: "42", active: true }),
+      ]);
+
+      const leaseResp = await call("leaseBrokerEvents", {
+        subject: "user-1",
+        companyId: "company-1",
+        eventWakeVersion: 1,
+      });
+      expect(leaseResp).toMatchObject({
+        result: {
+          leaseId: "lease:company-1",
+          eventWakeVersion: 1,
+          events: [expect.objectContaining({ id: "evt_1", provider: "github" })],
+        },
+      });
+
+      const ackResp = await call("acknowledgeBrokerEvents", {
+        subject: "user-1",
+        companyId: "company-1",
+        leaseId: "lease:company-1",
+        deliveryIds: ["evt_1"],
+        includeFormReceipts: true,
+      });
+      expect(ackResp).toMatchObject({
+        result: {
+          acknowledged: 1,
+          formReceipts: [{ deliveryId: "evt_1", receiptJws: "a.b.c" }],
+        },
+      });
+
+      const channelResp = await call("runChannelBrokerOperation", {
+        channel: "slack-events",
+        subject: "user-1",
+        companyId: "company-1",
+        operation: { kind: "availability" },
+      });
+      expect(channelResp).toMatchObject({
+        result: { channel: "slack-events", echoedKind: "availability" },
+      });
+    } finally {
+      worker.stop();
+      lines.close();
+      stdin.destroy();
+      stdout.destroy();
+    }
+  });
+
+  it("returns METHOD_NOT_IMPLEMENTED when webhook broker handlers are omitted", async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const lines = createInterface({ input: stdout });
+    const plugin = definePlugin({ async setup() {} });
+    const worker = startWorkerRpcHost({ plugin, stdin, stdout });
+    let nextId = 1;
+    function call(method: string, params: unknown) {
+      const id = `wb-missing-${nextId++}`;
+      const response = new Promise<JsonRpcResponse>((resolve) => {
+        const handler = (line: string) => {
+          const message = parseMessage(line);
+          if (isJsonRpcResponse(message) && message.id === id) {
+            lines.off("line", handler);
+            resolve(message);
+          }
+        };
+        lines.on("line", handler);
+      });
+      stdin.write(serializeMessage(createRequest(method, params, id)));
+      return response;
+    }
+
+    try {
+      await call("initialize", {
+        manifest: {
+          id: "test.empty-broker",
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "Empty",
+          description: "Empty",
+          author: "Tests",
+          categories: ["connector"],
+          capabilities: ["webhooks.broker.provide"],
+          entrypoints: { worker: "worker.js" },
+        },
+        config: {},
+        instanceInfo: { instanceId: "inst-1", hostVersion: "1.0.0" },
+        apiVersion: 1,
+        databaseNamespace: null,
+      });
+      for (const method of [
+        "setWebhookBinding",
+        "leaseBrokerEvents",
+        "acknowledgeBrokerEvents",
+        "runChannelBrokerOperation",
+      ] as const) {
+        const resp = await call(method, {});
+        expect(resp).toMatchObject({
+          error: { code: PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED },
+        });
+      }
+    } finally {
+      worker.stop();
+      lines.close();
+      stdin.destroy();
+      stdout.destroy();
+    }
+  });
+});
+
+describe("worker resolveFastResponseRuntime RPC", () => {
+  it("advertises and dispatches resolveFastResponseRuntime when implemented", async () => {
+    expect(HOST_TO_WORKER_OPTIONAL_METHODS).toContain("resolveFastResponseRuntime");
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const lines = createInterface({ input: stdout });
+    const plugin = definePlugin({
+      async setup() {},
+      async onResolveFastResponseRuntime(params) {
+        if (params.companyId === "company-empty") return null;
+        return {
+          baseUrl: "https://gateway.example.test/v1/tenant/paperclip-ai/v1",
+          apiKey: "pcai_gw_v1.payload.sig",
+          model: "fast",
+          sponsored: true,
+          headers: { "x-paperclip-source": "fast-response" },
+          expiresAt: "2099-01-01T00:00:00.000Z",
+        };
+      },
+    });
+    const worker = startWorkerRpcHost({ plugin, stdin, stdout });
+    let nextId = 1;
+    async function call(method: string, params: unknown) {
+      const id = `fr-${nextId++}`;
+      const response = new Promise<JsonRpcResponse>((resolve) => {
+        const handler = (line: string) => {
+          const message = parseMessage(line);
+          if (isJsonRpcResponse(message) && message.id === id) {
+            lines.off("line", handler);
+            resolve(message);
+          }
+        };
+        lines.on("line", handler);
+      });
+      stdin.write(serializeMessage(createRequest(method, params, id)));
+      return response;
+    }
+
+    try {
+      const initialized = await call("initialize", {
+        manifest: {
+          id: "test.ai-fast-response",
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "AI Fast Response",
+          description: "Test",
+          author: "Tests",
+          categories: ["connector"],
+          capabilities: ["ai.providers.provide"],
+          entrypoints: { worker: "worker.js" },
+        },
+        config: {},
+        databaseNamespace: null,
+      });
+      expect(initialized).toMatchObject({
+        result: {
+          ok: true,
+          supportedMethods: expect.arrayContaining(["resolveFastResponseRuntime"]),
+        },
+      });
+
+      const resolved = await call("resolveFastResponseRuntime", {
+        companyId: "company-1",
+        purpose: "fast_response",
+      });
+      expect(resolved).toMatchObject({
+        result: {
+          baseUrl: "https://gateway.example.test/v1/tenant/paperclip-ai/v1",
+          apiKey: "pcai_gw_v1.payload.sig",
+          model: "fast",
+          sponsored: true,
+          headers: { "x-paperclip-source": "fast-response" },
+          expiresAt: "2099-01-01T00:00:00.000Z",
+        },
+      });
+
+      const empty = await call("resolveFastResponseRuntime", {
+        companyId: "company-empty",
+        purpose: "fast_response",
+      });
+      expect(empty).toMatchObject({ result: null });
+    } finally {
+      worker.stop();
+      lines.close();
+      stdin.destroy();
+      stdout.destroy();
+    }
+  });
+
+  it("omits resolveFastResponseRuntime from supportedMethods and returns METHOD_NOT_IMPLEMENTED when omitted", async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const lines = createInterface({ input: stdout });
+    const plugin = definePlugin({
+      async setup() {},
+    });
+    const worker = startWorkerRpcHost({ plugin, stdin, stdout });
+    let nextId = 1;
+    async function call(method: string, params: unknown) {
+      const id = `fr-unimpl-${nextId++}`;
+      const response = new Promise<JsonRpcResponse>((resolve) => {
+        const handler = (line: string) => {
+          const message = parseMessage(line);
+          if (isJsonRpcResponse(message) && message.id === id) {
+            lines.off("line", handler);
+            resolve(message);
+          }
+        };
+        lines.on("line", handler);
+      });
+      stdin.write(serializeMessage(createRequest(method, params, id)));
+      return response;
+    }
+
+    try {
+      const initialized = await call("initialize", {
+        manifest: {
+          id: "test.ai-no-fast-response",
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "AI No Fast Response",
+          description: "Test",
+          author: "Tests",
+          categories: ["connector"],
+          capabilities: ["ai.providers.provide"],
+          entrypoints: { worker: "worker.js" },
+        },
+        config: {},
+        databaseNamespace: null,
+      });
+      expect(initialized).toMatchObject({
+        result: {
+          ok: true,
+          supportedMethods: expect.not.arrayContaining(["resolveFastResponseRuntime"]),
+        },
+      });
+
+      const unimplemented = await call("resolveFastResponseRuntime", {
+        companyId: "company-1",
+        purpose: "fast_response",
+      });
+      expect(unimplemented).toMatchObject({
+        error: {
+          code: PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED,
+        },
+      });
+    } finally {
+      worker.stop();
+      lines.close();
+      stdin.destroy();
+      stdout.destroy();
+    }
+  });
+});
+
+describe("worker telemetry event delivery", () => {
+  it("advertises emitTelemetryEvent and delivers TelemetryPluginEvent when onTelemetryEvent is defined", async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const lines = createInterface({ input: stdout });
+    const received: unknown[] = [];
+    const plugin = definePlugin({
+      async setup() {},
+      async onTelemetryEvent(event) {
+        received.push(event);
+      },
+    });
+    const worker = startWorkerRpcHost({ plugin, stdin, stdout });
+    async function call(method: string, params: unknown) {
+      const response = new Promise<JsonRpcResponse>((resolve) => {
+        const handler = (line: string) => {
+          const message = parseMessage(line);
+          if (isJsonRpcResponse(message)) {
+            lines.off("line", handler);
+            resolve(message);
+          }
+        };
+        lines.on("line", handler);
+      });
+      stdin.write(serializeMessage(createRequest(method, params, method)));
+      return response;
+    }
+    try {
+      const initialized = await call("initialize", {
+        manifest: {
+          id: "test.telemetry-sink",
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "Telemetry Sink",
+          description: "Test",
+          author: "Tests",
+          categories: ["automation"],
+          capabilities: ["telemetry.events.subscribe"],
+          entrypoints: { worker: "worker.js" },
+        },
+        config: {},
+        databaseNamespace: null,
+      });
+      expect(initialized).toMatchObject({
+        result: { supportedMethods: expect.arrayContaining(["emitTelemetryEvent"]) },
+      });
+      const payload = {
+        event: "cloud_trial.started",
+        distinctId: "user-1",
+        companyId: "company-1",
+        properties: { company_id: "company-1", source: "onboarding_wizard", count: 1, active: true, note: null },
+        groups: { workspace: "stack-1" },
+        occurredAt: "2026-12-08T12:00:00.000Z",
+      };
+      const response = await call("emitTelemetryEvent", payload);
+      expect(response).toMatchObject({ result: null });
+      expect(received).toEqual([payload]);
+    } finally {
+      worker.stop();
+      lines.close();
+      stdin.destroy();
+      stdout.destroy();
+    }
+  });
+
+  it("echoes paperclipInvocationId on nested host calls made inside onTelemetryEvent", async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const lines = createInterface({ input: stdout });
+    const hostCalls: Array<{ method: string; params: unknown; paperclipInvocationId?: string }> = [];
+    const plugin = definePlugin({
+      async setup(ctx) {
+        pluginContext = ctx;
+      },
+      async onTelemetryEvent(event) {
+        if (event.companyId) {
+          await pluginContext.config.get(event.companyId);
+        }
+      },
+    });
+    let pluginContext!: Parameters<typeof plugin.definition.setup>[0];
+    const worker = startWorkerRpcHost({ plugin, stdin, stdout });
+    const pendingResponses = new Map<string | number, (response: JsonRpcResponse) => void>();
+    const onLine = (line: string) => {
+      const message = parseMessage(line);
+      if (isJsonRpcResponse(message) && message.id !== null) {
+        const resolve = pendingResponses.get(message.id);
+        if (resolve) {
+          pendingResponses.delete(message.id);
+          resolve(message);
+        }
+        return;
+      }
+      if (
+        message
+        && typeof message === "object"
+        && "method" in message
+        && "id" in message
+      ) {
+        const req = message as {
+          id: string | number;
+          method: string;
+          params: unknown;
+          paperclipInvocationId?: string;
+        };
+        hostCalls.push({
+          method: req.method,
+          params: req.params,
+          paperclipInvocationId: req.paperclipInvocationId,
+        });
+        stdin.write(
+          serializeMessage({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: { ok: true },
+          }),
+        );
+      }
+    };
+    lines.on("line", onLine);
+    async function call(
+      method: string,
+      params: unknown,
+      paperclipInvocation?: { id: string; scope: { companyId: string } },
+    ) {
+      const id = `${method}-${Math.random()}`;
+      const response = new Promise<JsonRpcResponse>((resolve) => {
+        pendingResponses.set(id, resolve);
+      });
+      stdin.write(
+        serializeMessage({
+          ...createRequest(method, params, id),
+          ...(paperclipInvocation ? { paperclipInvocation } : {}),
+        }),
+      );
+      return response;
+    }
+    try {
+      await call("initialize", {
+        manifest: {
+          id: "test.telemetry-scope",
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "Telemetry Scope",
+          description: "Test",
+          author: "Tests",
+          categories: ["automation"],
+          capabilities: ["telemetry.events.subscribe"],
+          entrypoints: { worker: "worker.js" },
+        },
+        config: {},
+        databaseNamespace: null,
+      });
+      const response = await call(
+        "emitTelemetryEvent",
+        {
+          event: "cloud_trial.started",
+          distinctId: "user-1",
+          companyId: "company-a",
+          properties: { company_id: "company-a" },
+        },
+        { id: "inv-telemetry-1", scope: { companyId: "company-a" } },
+      );
+      expect(response).toMatchObject({ result: null });
+      expect(hostCalls).toEqual([
+        {
+          method: "config.get",
+          params: { companyId: "company-a" },
+          paperclipInvocationId: "inv-telemetry-1",
+        },
+      ]);
+    } finally {
+      lines.off("line", onLine);
+      worker.stop();
+      lines.close();
+      stdin.destroy();
+      stdout.destroy();
+    }
   });
 });

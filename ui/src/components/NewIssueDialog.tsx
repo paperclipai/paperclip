@@ -1,4 +1,6 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { mentionPoolIndexQuery } from "@/lib/mention-pool-query";
 import { usePrimaryAgentPresentation } from "./primary-agent/PrimaryAgentPresentation";
 import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
 import { useState, useEffect, useRef, useCallback, useMemo, type CSSProperties } from "react";
@@ -33,6 +35,7 @@ import { createUuid } from "../lib/uuid";
 import { isIssueWorkMode, nextWorkMode } from "../lib/work-mode-meta";
 import { useToastActions } from "../context/ToastContext";
 import { assigneeValueFromSelection, currentUserAssigneeOption, parseAssigneeValue } from "../lib/assignees";
+import { useAgentPrewarm, useMentionedSkillKeys } from "../hooks/useAgentPrewarm";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Paperclip, FileText, Flag, PauseCircle, ListTree, X, ShieldAlert, Folder, ChevronDown, Lock } from "lucide-react";
@@ -241,38 +244,108 @@ export function clearCreateUploadReceipts(idempotencyKey: string) {
   }
 }
 
-/** Add staged files to a created task, skipping any this create already added. Returns the names that failed. */
+const MAX_FULL_HASH_BYTES = 2 * 1024 * 1024;
+const LEGACY_MAX_RECEIPT_BYTES = 10 * 1024 * 1024;
+const PARTIAL_HASH_SLICE_BYTES = 64 * 1024;
+const SLICE_RECEIPT_PREFIX = "slice-v1:";
+
+function readBlobAsArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
+  return new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as ArrayBuffer);
+    reader.onerror = () => reject(reader.error);
+    reader.onabort = () => reject(new Error("File read cancelled"));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+async function sha256Hex(payload: BufferSource): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", payload);
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function computeStagedFileReceiptIdentity(stagedFile: StagedIssueFile): Promise<string | undefined> {
+  if (!globalThis.crypto?.subtle) return undefined;
+  try {
+    const { file } = stagedFile;
+    if (file.size <= MAX_FULL_HASH_BYTES) {
+      const hash = await sha256Hex(await readBlobAsArrayBuffer(file));
+      return JSON.stringify([stagedFileIdentity(stagedFile), hash]);
+    }
+    // Avoid allocating a full multi-megabyte ArrayBuffer in mobile browser RAM
+    // just to compute an idempotency receipt; sample bounded head+tail slices.
+    const head = new Uint8Array(await readBlobAsArrayBuffer(file.slice(0, PARTIAL_HASH_SLICE_BYTES)));
+    const tail = new Uint8Array(await readBlobAsArrayBuffer(file.slice(Math.max(0, file.size - PARTIAL_HASH_SLICE_BYTES))));
+    const combined = new Uint8Array(head.byteLength + tail.byteLength);
+    combined.set(head, 0);
+    combined.set(tail, head.byteLength);
+    const hash = await sha256Hex(combined);
+    return JSON.stringify([stagedFileIdentity(stagedFile), `${SLICE_RECEIPT_PREFIX}${hash}`]);
+  } catch {
+    return undefined;
+  }
+}
+
+async function hasSavedUploadReceipt(
+  receipts: Set<string>,
+  stagedFile: StagedIssueFile,
+  identity: string | undefined,
+): Promise<boolean> {
+  if (identity && receipts.has(identity)) return true;
+  if (stagedFile.file.size <= MAX_FULL_HASH_BYTES || stagedFile.file.size > LEGACY_MAX_RECEIPT_BYTES) {
+    return false;
+  }
+  const fileKey = stagedFileIdentity(stagedFile);
+  let hasLegacyCandidate = false;
+  for (const entry of receipts) {
+    try {
+      const parsed = JSON.parse(entry) as unknown;
+      if (
+        Array.isArray(parsed) &&
+        parsed.length === 2 &&
+        parsed[0] === fileKey &&
+        typeof parsed[1] === "string" &&
+        !parsed[1].startsWith(SLICE_RECEIPT_PREFIX)
+      ) {
+        hasLegacyCandidate = true;
+        break;
+      }
+    } catch {
+      // Ignore malformed legacy entries.
+    }
+  }
+  if (!hasLegacyCandidate || !globalThis.crypto?.subtle) return false;
+  try {
+    const legacyHash = await sha256Hex(await readBlobAsArrayBuffer(stagedFile.file));
+    return receipts.has(JSON.stringify([fileKey, legacyHash]));
+  } catch {
+    return false;
+  }
+}
+
+export interface StagedFileUploadFailure {
+  name: string;
+  reason: string;
+}
+
+/** Add staged files to a created task, skipping any this create already added. Returns the files that failed and why. */
 export async function addStagedFilesToIssue(input: {
   companyId: string;
   issueId: string;
   stagedFiles: StagedIssueFile[];
   idempotencyKey?: string;
   assertCurrentOwner?: () => void;
-}): Promise<string[]> {
+}): Promise<StagedFileUploadFailure[]> {
   const { companyId, issueId, stagedFiles, idempotencyKey } = input;
   const receipts = idempotencyKey ? loadCreateUploadReceipts(idempotencyKey) : new Set<string>();
-  const failures: string[] = [];
+  const failures: StagedFileUploadFailure[] = [];
   for (const stagedFile of stagedFiles) {
     input.assertCurrentOwner?.();
-    let identity: string | undefined;
-    if (idempotencyKey && globalThis.crypto?.subtle) {
-      try {
-        const bytes = await new Promise<ArrayBuffer>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(reader.result as ArrayBuffer);
-          reader.onerror = () => reject(reader.error);
-          reader.onabort = () => reject(new Error("File read cancelled"));
-          reader.readAsArrayBuffer(stagedFile.file);
-        });
-        const digest = await crypto.subtle.digest("SHA-256", bytes);
-        const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
-        identity = JSON.stringify([stagedFileIdentity(stagedFile), hash]);
-      } catch {
-        identity = undefined;
-      }
-    }
+    const identity = idempotencyKey ? await computeStagedFileReceiptIdentity(stagedFile) : undefined;
     input.assertCurrentOwner?.();
-    if (identity && receipts.has(identity)) continue;
+    const alreadyUploaded = await hasSavedUploadReceipt(receipts, stagedFile, identity);
+    input.assertCurrentOwner?.();
+    if (alreadyUploaded) continue;
     try {
       if (stagedFile.kind === "document") {
         const body = await stagedFile.file.text();
@@ -291,9 +364,12 @@ export async function addStagedFilesToIssue(input: {
         saveCreateUploadReceipts(idempotencyKey, receipts);
       }
       input.assertCurrentOwner?.();
-    } catch {
+    } catch (error) {
       input.assertCurrentOwner?.();
-      failures.push(stagedFile.file.name);
+      failures.push({
+        name: stagedFile.file.name,
+        reason: describeError(error, { action: "upload the file" }).body,
+      });
     }
   }
   return failures;
@@ -459,6 +535,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const unboundFormDraft = useRef<IssueDraft | null>(null);
   const visualViewportLayout = useVisualViewportLayout(newIssueOpen);
   const dialogBodyRef = useRef<HTMLDivElement>(null);
+  const tabPending = useRef(false);
   const { companies, selectedCompanyId: effectiveCompanyId } = useCompany();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -534,14 +611,8 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     enabled: !!effectiveCompanyId && newIssueOpen,
   });
   const { data: mentionIssues } = useQuery({
-    queryKey: queryKeys.issues.mentionPool(effectiveCompanyId!),
-    queryFn: () => issuesApi.list(effectiveCompanyId!, {
-      limit: 100,
-      sortField: "updated",
-      sortDir: "desc",
-    }),
+    ...mentionPoolIndexQuery(effectiveCompanyId),
     enabled: Boolean(effectiveCompanyId) && newIssueOpen,
-    staleTime: 60_000,
   });
   const { data: session, isFetched: sessionFetched } = useQuery({
     queryKey: queryKeys.auth.session,
@@ -604,6 +675,16 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const selectedAssignee = useMemo(() => parseAssigneeValue(assigneeValue), [assigneeValue]);
   const selectedAssigneeAgentId = selectedAssignee.assigneeAgentId;
   const selectedAssigneeUserId = selectedAssignee.assigneeUserId;
+  const mentionedSkillKeys = useMentionedSkillKeys([title, description], effectiveCompanyId);
+
+  useAgentPrewarm({
+    agentId: selectedAssigneeAgentId,
+    companyId: effectiveCompanyId,
+    projectId: projectId || null,
+    mentionedSkillKeys,
+    source: "composer",
+    enabled: newIssueOpen,
+  });
 
   const selectedAssigneeAgent = useMemo(
     () => (agents ?? []).find((agent) => agent.id === selectedAssigneeAgentId) ?? null,
@@ -654,6 +735,8 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.listMineByMe(companyId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.listTouchedByMe(companyId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.listUnreadTouchedByMe(companyId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.attachments(issue.id) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(issue.id) });
       queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(companyId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.cloudInference.status(companyId) });
       const cachedCloudTrial = queryClient.getQueryData<CloudTrialInferenceStatusCompat>(
@@ -668,9 +751,13 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
         ? { label: `Open ${issueRef}`, href: `/${prefix}/issues/${issueRef}` }
         : undefined;
       if (failures.length > 0) {
+        const primary = failures[0]!;
+        const body = failures.length === 1
+          ? `${primary.name}: ${primary.reason}`
+          : `${failures.length} staged files could not be added. ${primary.name}: ${primary.reason}`;
         pushToast({
           title: `Created ${issueRef} with upload warnings`,
-          body: `${failures.length} staged ${failures.length === 1 ? "file" : "files"} could not be added.`,
+          body,
           tone: "warn",
           action: openIssueAction,
         });
@@ -1503,7 +1590,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
         showCloseButton={false}
         aria-describedby={undefined}
         style={dialogViewportStyle}
-        className="flex max-h-(--new-issue-dialog-height) flex-col gap-0 overflow-hidden rounded-(--radius-task-composer) border-0 bg-transparent p-0 shadow-none sm:max-w-2xl"
+        className={`flex max-h-(--new-issue-dialog-height) flex-col gap-0 ${uiStyle("overflow-hidden rounded-(--radius-task-composer)", "")} border-0 bg-transparent p-0 shadow-none sm:max-w-2xl`}
         onKeyDown={handleKeyDown}
         onOpenAutoFocus={(event) => {
           event.preventDefault();
@@ -1529,7 +1616,23 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
         <DialogTitle className="sr-only">{isSubIssueMode ? "New sub-task" : "New task"}</DialogTitle>
         <div
           ref={dialogBodyRef}
+          data-new-issue-body=""
           className="min-h-0 overflow-y-auto overscroll-contain"
+          onKeyDownCapture={(event) => {
+            tabPending.current = event.key === "Tab" && !event.altKey && !event.ctrlKey && !event.metaKey;
+          }}
+          onKeyUpCapture={() => { tabPending.current = false; }}
+          onFocusCapture={(event) => {
+            if (tabPending.current && event.target.matches('[contenteditable="true"]')) {
+              event.currentTarget.setAttribute("data-editor-tab-focus", "");
+            }
+            tabPending.current = false;
+          }}
+          onBlurCapture={(event) => event.currentTarget.removeAttribute("data-editor-tab-focus")}
+          onPointerDownCapture={(event) => {
+            tabPending.current = false;
+            event.currentTarget.removeAttribute("data-editor-tab-focus");
+          }}
         >
           {filesStorageError ? <p className="mb-2 text-sm text-destructive" role="alert">{filesStorageError}</p> : null}
           <TaskChatPresentationProvider mode={streamlinedUiEnabled || coordinatorEnabled ? "streamlined" : "production"}>
@@ -1751,9 +1854,9 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                     {assigneeValue && status === "backlog" ? (
                       <div
                         data-testid="new-issue-assigned-backlog-note"
-                        className="mx-4 mb-2 flex items-start gap-2 rounded-md border border-amber-300/70 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100"
+                        className={`mx-4 mb-2 flex items-start gap-2 rounded-md border ${uiStyle("border-amber-300/70 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100", "border-warning/50 bg-warning-surface px-3 py-2 text-xs text-warning")}`}
                       >
-                        <Flag className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
+                        <Flag className={uiStyle("mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300", "mt-0.5 h-3.5 w-3.5 shrink-0 text-warning")} />
                         <span className="leading-snug">
                           Assigning implies executable intent - leave status as{" "}
                           <span className="font-medium">Backlog</span> only to deliberately park this. The assignee will
@@ -1779,9 +1882,9 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                     {currentAssigneeLowTrust ? (
                       <div
                         data-testid="new-issue-low-trust-assignee-note"
-                        className="mx-4 mb-2 flex items-start gap-2 rounded-md border border-amber-300/70 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100"
+                        className={`mx-4 mb-2 flex items-start gap-2 rounded-md border ${uiStyle("border-amber-300/70 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100", "border-warning/50 bg-warning-surface px-3 py-2 text-xs text-warning")}`}
                       >
-                        <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
+                        <ShieldAlert className={uiStyle("mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300", "mt-0.5 h-3.5 w-3.5 shrink-0 text-warning")} />
                         <span className="leading-snug">
                           Low-trust review agent. It can only act inside its assigned review boundary; task, project, or
                           run policy defines the concrete scope.

@@ -46,6 +46,8 @@ export function ChatConversationList({
             ? "Open an assigned task and choose Talk to agent."
             : provider === "agentmail"
             ? "Send an email to this agent’s address to start one."
+            : provider === "telegram"
+            ? "Send the bot a direct message, or use /task@bot in an enabled group, to start one."
             : "Mention the agent in an enabled destination to start one."
         }
       />

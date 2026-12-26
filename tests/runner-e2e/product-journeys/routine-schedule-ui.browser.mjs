@@ -7,9 +7,6 @@ import { build } from "esbuild";
 import { chromium } from "@playwright/test";
 import { fillRoutineCreateForm, enableRoutineScheduleTrigger, setRoutineScheduleEnabled } from "./routine-schedule-ui.ts";
 
-// Render the production form, entity pickers, schedule rows and Radix primitives.
-// Only unrelated display/editor boundaries are replaced. No app, provider or QA
-// credential is needed. The full journey retains independent API readback/grades.
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const uiRoot = path.join(root, "ui");
 const uiRequire = createRequire(path.join(uiRoot, "package.json"));
@@ -22,8 +19,6 @@ const stubs = {
   "@/components/MarkdownBody": "export const MarkdownBody = () => null;",
   "@/components/AgentActionButtons": "export const RunButton = () => null;",
   "@/components/TaskSummaryList": "export const TaskSummaryList = () => null;",
-  "@/components/MarkdownEditor": `export const MarkdownEditor = ({value, onChange, ariaLabel}) =>
-    <textarea aria-label={ariaLabel} value={value} onChange={event => onChange(event.target.value)} />;`,
   "@/components/RoutineVariablesEditor": "export const RoutineVariablesEditor = () => null;",
   "@/components/environment-variables-editor": "export const EnvironmentVariablesEditor = () => null;",
   "@/components/ScheduleEditor": `export const ScheduleEditor = () => null;
@@ -76,7 +71,7 @@ try {
   await page.route('https://routine.fixture/**', route => route.fulfill({contentType:'text/html',body:'<div id="root"></div>'}));
   const mount = async mode => { await page.goto('https://routine.fixture/'); await page.addScriptTag({content:compiled.outputFiles[0].text}); await page.evaluate(mode => window.show(mode),mode); };
   await mount('form');
-  const input = {title:'Scheduled check',agentName:'Owned QA agent',projectName:'Owned QA project',prompt:'Save the exact scheduled result.'};
+  const input = {title:'Scheduled check',agentName:'Owned QA agent',projectName:'Owned QA project',prompt:'Save the exact scheduled result.\n\n```text\nscheduled-journey-1\nSchedule check complete.\n```\n\nThen finish the task.'};
   await fillRoutineCreateForm(page,input);
   await page.getByRole('button',{name:'Create routine',exact:true}).click();
   const saved = await page.evaluate(() => ({draft:window.saved,count:window.saves}));

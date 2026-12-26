@@ -1,10 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import express from "express";
 import { eq } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
+  agentApiKeys,
   agents,
   agentWakeupRequests,
   authUsers,
@@ -16,6 +17,7 @@ import {
   issueComments,
   issueReferenceMentions,
   issueRelations,
+  issueWorkProducts,
   issues,
   projectAccessMembers,
   projects,
@@ -24,6 +26,8 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { captureClientQueries } from "./helpers/query-plan.js";
+import { actorMiddleware } from "../middleware/auth.js";
 
 vi.mock("../services/issue-assignment-wakeup.js", () => ({
   queueIssueAssignmentWakeup: vi.fn(),
@@ -47,15 +51,15 @@ function agentActor(companyId: string, agentId: string): Express.Request["actor"
   return { type: "agent", agentId, companyId, source: "agent_jwt" };
 }
 
-async function createApp(db: Db, actor: Express.Request["actor"]) {
+async function createApp(db: Db, actor?: Express.Request["actor"]) {
   const { issueRoutes } = await import("../routes/issues.js");
   const { projectRoutes } = await import("../routes/projects.js");
   const app = express();
   app.use(express.json());
-  app.use((req, _res, next) => {
+  app.use(actor ? (req, _res, next) => {
     req.actor = actor;
     next();
-  });
+  } : actorMiddleware(db, { deploymentMode: "authenticated" }));
   app.use("/api", issueRoutes(db, {} as any));
   app.use("/api", projectRoutes(db));
   app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
@@ -83,11 +87,13 @@ describeEmbeddedPostgres("issue access grant and locked edge routes", { concurre
     await db.delete(issueRelations);
     await db.delete(activityLog);
     await db.delete(issueAccessGrants);
+    await db.delete(issueWorkProducts);
     await db.delete(heartbeatRuns);
     await db.delete(issues);
     await db.delete(projectAccessMembers);
     await db.delete(projects);
     await db.delete(agentWakeupRequests);
+    await db.delete(agentApiKeys);
     await db.delete(agents);
     await db.delete(companyMemberships);
     await db.delete(authUsers);
@@ -214,6 +220,118 @@ describeEmbeddedPostgres("issue access grant and locked edge routes", { concurre
       openIssue,
     };
   }
+
+  it("batches current PR work products with the same issue access as individual reads", async () => {
+    const fixture = await seedFixture();
+    const [otherCompany] = await db.insert(companies).values({
+      name: "Other company",
+      issuePrefix: "OTH",
+    }).returning();
+    const [otherIssue] = await db.insert(issues).values({
+      companyId: otherCompany!.id,
+      title: "Another company's task",
+      identifier: "OTH-1",
+      status: "todo",
+      priority: "medium",
+    }).returning();
+    const token = `pcp_${randomUUID()}`;
+    await db.insert(agentApiKeys).values({
+      companyId: fixture.companyId,
+      agentId: fixture.sharedAgent.id,
+      responsibleUserId: fixture.ownerId,
+      name: "PR discovery test",
+      keyHash: createHash("sha256").update(token).digest("hex"),
+    });
+    const app = request(await createApp(db));
+    const get = (path: string) => app.get(path).set("Authorization", `Bearer ${token}`);
+    const extraIssue = await db.insert(issues).values({
+      companyId: fixture.companyId,
+      title: "Another open task",
+      identifier: "PRV-3",
+      status: "todo",
+      priority: "medium",
+    }).returning().then(([row]) => row!);
+    const product = {
+      type: "pull_request",
+      provider: "github",
+      title: "Follow-up PR",
+      status: "active",
+      url: "https://github.com/example/repo/pull/1",
+    };
+    await db.insert(issueWorkProducts).values([
+      { ...product, companyId: fixture.companyId, issueId: fixture.openIssue.id },
+      { ...product, companyId: fixture.companyId, issueId: fixture.privateIssueId },
+      { ...product, companyId: otherCompany!.id, issueId: otherIssue!.id },
+      { ...product, companyId: fixture.companyId, issueId: extraIssue.id, type: "branch" },
+    ]);
+    const issueIds = [
+      fixture.openIssue.id,
+      extraIssue.id,
+      fixture.privateIssueId,
+      otherIssue!.id,
+      randomUUID(),
+      fixture.openIssue.id,
+    ].join(",");
+    const batchPath = `/api/companies/${fixture.companyId}/issues/pull-request-work-products`;
+    const readBatch = () => get(batchPath).query({ issueIds }).expect(200);
+    const readProducts = (id: string) => get(`/api/issues/${id}/work-products`);
+    const countProductQueries = (queries: { query: string }[]) =>
+      queries.filter(({ query }) => /from "issue_work_products"/i.test(query)).length;
+
+    const baseline = await captureClientQueries(db, async () => {
+      const populated = await readProducts(fixture.openIssue.id).expect(200);
+      const empty = await readProducts(extraIssue.id).expect(200);
+      return {
+        [fixture.openIssue.id]: populated.body,
+        [extraIssue.id]: empty.body.filter((row: { type: string }) => row.type === "pull_request"),
+      };
+    });
+    expect(countProductQueries(baseline.queries)).toBe(2);
+    await readProducts(fixture.privateIssueId).expect(404);
+    const batch = await captureClientQueries(db, readBatch);
+    expect(countProductQueries(batch.queries)).toBe(1);
+    expect(batch.result.body).toEqual({ workProductsByIssueId: baseline.result });
+    expect(batch.result.headers["cache-control"]).toBe("private, no-store");
+
+    const [grant] = await db.insert(issueAccessGrants).values({
+      issueId: fixture.privateIssueId,
+      subjectType: "agent",
+      subjectId: fixture.sharedAgent.id,
+      source: "explicit",
+      grantedByUserId: fixture.ownerId,
+    }).returning();
+    const [newProduct] = await db.insert(issueWorkProducts).values({
+      ...product,
+      companyId: fixture.companyId,
+      issueId: extraIssue.id,
+      url: "https://github.com/example/repo/pull/2",
+    }).returning();
+    const privateProducts = await readProducts(fixture.privateIssueId).expect(200);
+    const newProducts = await readProducts(extraIssue.id).expect(200);
+    const updated = {
+      ...baseline.result,
+      [extraIssue.id]: newProducts.body.filter((row: { type: string }) => row.type === "pull_request"),
+    };
+    expect((await readBatch()).body).toEqual({
+      workProductsByIssueId: { ...updated, [fixture.privateIssueId]: privateProducts.body },
+    });
+
+    await db.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.id, grant!.id));
+    const newUrl = "https://github.com/example/repo/pull/3";
+    await db.update(issueWorkProducts).set({ url: newUrl }).where(eq(issueWorkProducts.id, newProduct!.id));
+    await readProducts(fixture.privateIssueId).expect(404);
+    expect((await readBatch()).body).toEqual({
+      workProductsByIssueId: {
+        ...updated,
+        [extraIssue.id]: [{ ...updated[extraIssue.id][0], url: newUrl }],
+      },
+    });
+    await app.get(batchPath).query({ issueIds }).expect(401);
+    await get(batchPath).query({ issueIds: "not-a-uuid" }).expect(400);
+    await get(batchPath).query({ issueIds: Array.from({ length: 101 }, () => randomUUID()).join(",") }).expect(400);
+    await get(`/api/companies/${otherCompany!.id}/issues/pull-request-work-products`)
+      .query({ issueIds: otherIssue!.id }).expect(403);
+  }, 20_000);
 
   it("protects personal dashboard conversations from break-glass and title writes by teammates", async () => {
     const fixture = await seedFixture();

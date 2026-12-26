@@ -3,14 +3,17 @@ import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { readTaskListSortParams, taskListOrderToIssueSort, type TaskListSort } from "@/lib/task-list";
 import { useDeferredValue, useEffect, useRef, useState, type ReactNode } from "react";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { useInfiniteQuery, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { TaskCancellationDismissedError, useTaskCancellation } from "@/hooks/useTaskCancellation";
 import { ListChecks, SearchX } from "lucide-react";
 import { accessApi } from "@/api/access";
-import { agentsApi } from "@/api/agents";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
+import { companyLabelsQuery } from "@/lib/company-labels-query";
 import { attentionApi } from "@/api/attention";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
+import { AgentAvatar } from "@/components/AgentAvatar";
 import { EmptyState } from "@/components/EmptyState";
 import { KanbanBoard } from "@/components/KanbanBoard";
 import { TaskListPagination } from "@/components/TaskListPagination";
@@ -32,14 +35,24 @@ import { formatUserLabel } from "@/lib/assignees";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
 import { coordinatorAttentionTasksQueryKey } from "@/lib/coordinator-attention";
 import { createIssueDetailLocationState } from "@/lib/issueDetailBreadcrumb";
-import { defaultIssueFilterState, issueUpdatedServerBefore, readIssueUpdatedParams, writeIssueUpdatedParams, type IssueFilterState } from "@/lib/issue-filters";
+import { defaultIssueFilterState, issueUpdatedServerBefore, readIssueUpdatedParams, resolveFilteredTaskAgent, writeIssueUpdatedParams, type IssueFilterState } from "@/lib/issue-filters";
 import { queryKeys } from "@/lib/queryKeys";
 import { useLocation, useNavigate, useSearchParams } from "@/lib/router";
+import { uiRefresh } from "@/lib/ui-refresh";
 import { loadTaskListView, saveTaskListView, taskListViews, taskListViewStorageKey, type TaskListView } from "@/lib/task-list-views";
 import { normalizeTaskViewKey, ORGANIZATION_SCOPED_PARAMS, taskView } from "@/lib/task-views";
 import type { Issue } from "@paperclipai/shared";
 
 const pageSize = 200;
+
+type TaskLayout = "list" | "board";
+
+function loadTaskLayout(key: string | null): TaskLayout {
+  try {
+    if (key && localStorage.getItem(key) === "board") return "board";
+  } catch {}
+  return "list";
+}
 
 /** Coordinator's existing IA and attention feed, rendered with the production
  * components reviewed in Design proposals / Pages / Tasks. */
@@ -53,7 +66,22 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const location = useLocation();
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
-  const [layout, setLayout] = useState<"list" | "board">("list");
+  const layoutKey = companyId && userId
+    ? JSON.stringify(["paperclip:coordinator-task-layout:v1", companyId, userId])
+    : null;
+  const [layoutPreference, setLayoutPreference] = useState(() => ({
+    key: layoutKey,
+    layout: loadTaskLayout(layoutKey),
+  }));
+  const layout = layoutPreference.key === layoutKey
+    ? layoutPreference.layout
+    : loadTaskLayout(layoutKey);
+  const setLayout = (nextLayout: TaskLayout) => {
+    setLayoutPreference({ key: layoutKey, layout: nextLayout });
+    try {
+      if (layoutKey) localStorage.setItem(layoutKey, nextLayout);
+    } catch {}
+  };
   const urlAssignee = JSON.stringify(params.getAll("assignee"));
   const urlStatuses = JSON.stringify(params.getAll("status"));
   const urlLabels = JSON.stringify(params.getAll("label").filter(Boolean));
@@ -62,8 +90,8 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const urlUpdated = JSON.stringify(urlUpdatedFilter);
   const updatedBefore = issueUpdatedServerBefore(urlUpdatedFilter);
   const viewStorageKey = taskListViewStorageKey("coordinator", userId ?? "local-board");
-  const [preference, setPreference] = useState(() => ({ key: viewStorageKey, view: loadTaskListView(viewStorageKey) }));
-  const savedView = preference.key === viewStorageKey ? preference.view : loadTaskListView(viewStorageKey);
+  const [preference, setPreference] = useState(() => ({ key: viewStorageKey, view: loadTaskListView(viewStorageKey, undefined, "inbox") }));
+  const savedView = preference.key === viewStorageKey ? preference.view : loadTaskListView(viewStorageKey, undefined, "inbox");
   const explicitView = urlView === "needs_attention" ? "blocked" : taskListViews.find(option => option.value === urlView)?.value;
   const organizationScoped = [...ORGANIZATION_SCOPED_PARAMS, "workspaceId", "status", "label", "sortField", "sortDir"].some(param => params.getAll(param).some(Boolean));
   const view: TaskListView = explicitView ?? (organizationScoped || normalizeTaskViewKey(urlView) ? "all" : savedView);
@@ -99,7 +127,8 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const normalizedView = normalizeTaskViewKey(urlView);
   const presetStatuses = normalizedView && taskView(normalizedView).surface === "issues" ? taskView(normalizedView).statuses ?? [] : [];
   const initialStatuses: string[] = params.has("status") ? params.getAll("status") : presetStatuses;
-  const previousUrlFilters = useRef({ assignee: urlAssignee, statuses: urlStatuses, labels: urlLabels, view: urlView, routineTasksOnly, updated: urlUpdated });
+  const participantAgentId = params.get("participantAgentId") ?? undefined;
+  const previousUrlFilters = useRef({ assignee: urlAssignee, participantAgentId, statuses: urlStatuses, labels: urlLabels, view: urlView, routineTasksOnly, updated: urlUpdated });
   const needsAttention = view === "blocked";
   const archivedView = urlView === "archived";
   const hideArchived = view === "inbox" || view === "unread";
@@ -110,7 +139,6 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const useListSort = layout === "list" && !deferredQuery;
   const serverSortField = useListSort && sort?.column === "created" ? "created" : "updated";
   const serverSortDir = useListSort && (sort?.column === "created" || sort?.column === "lastUpdated") && sort.direction === "ascending" ? "asc" : "desc";
-  const participantAgentId = params.get("participantAgentId") ?? undefined;
   const workspaces = params.getAll("workspace").filter(Boolean);
   const workspaceIds = [...new Set(workspaces.length ? workspaces : params.getAll("workspaceId").filter(Boolean))];
   const setQuery = (value: string) => setParams(current => {
@@ -123,7 +151,6 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
     next.set("view", nextView === "blocked" ? "needs_attention" : nextView);
     return next;
   });
-  useEffect(() => { setBreadcrumbs([{ label: "Tasks" }]); }, [setBreadcrumbs]);
 
   const tasks = useInfiniteQuery({
     queryKey: [...queryKeys.issues.list(companyId!), "coordinator-table", "index", userId, deferredQuery, participantAgentId, workspaceIds, originKind, serverSortField, serverSortDir, includeBlockedBy, updatedBefore ?? "__any__", view === "unread", hideArchived, PERSONAL_ARCHIVE_QUERY_KEY, inboxArchive],
@@ -166,10 +193,10 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
     },
     enabled: !!companyId,
   })) });
-  const agents = useQuery({ queryKey: queryKeys.agents.list(companyId!), queryFn: () => agentsApi.list(companyId!), enabled: !!companyId });
+  const agents = useQuery({ ...companyAgentsQuery(companyId!), enabled: !!companyId });
   const projects = useQuery({ ...companyProjectsQuery(companyId!, { includeArchived: true }), enabled: !!companyId });
   const directory = useQuery({ queryKey: queryKeys.access.companyUserDirectory(companyId!), queryFn: () => accessApi.listUserDirectory(companyId!), enabled: !!companyId });
-  const labels = useQuery({ queryKey: queryKeys.issues.labels(companyId!), queryFn: () => issuesApi.listLabels(companyId!), enabled: !!companyId });
+  const labels = useQuery({ ...companyLabelsQuery(companyId!), enabled: !!companyId });
   const sharedLiveRuns = useSharedPollingQuery({ companyId, resourceKey: "live-runs", queryKey: queryKeys.liveRuns(companyId!), enabled: !!companyId, refetchInterval: false, leaderOnly: true });
   const liveRuns = useQuery({ queryKey: queryKeys.liveRuns(companyId!), queryFn: () => heartbeatsApi.liveRunsForCompany(companyId!), enabled: sharedLiveRuns.enabled, refetchInterval: sharedLiveRuns.refetchInterval });
   usePublishSharedQueryData(sharedLiveRuns, liveRuns.data, liveRuns.dataUpdatedAt);
@@ -208,7 +235,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const items: TaskListItem[] = [...new Map(scopedRecords.map(issue => [issue.id, issue])).values()].map(issue => ({
     issue: { ...issue, project: issue.project ?? projectById.get(issue.projectId ?? "") },
     unread: unreadIds.has(issue.id) || issue.isUnreadForMe === true,
-    createdBy: issue.createdByAgentId ? agentById.get(issue.createdByAgentId)?.name ?? "Unknown agent" : users.get(issue.createdByUserId ?? "")?.label ?? "Board",
+    createdBy: issue.createdByAgentId ? agentById.get(issue.createdByAgentId)?.name ?? "Unknown agent" : users.get(issue.createdByUserId ?? "")?.label ?? "Unknown user",
     assignee: issue.assigneeAgentId ? agentById.get(issue.assigneeAgentId)?.name ?? "Unknown agent" : users.get(issue.assigneeUserId ?? "")?.label ?? formatUserLabel(issue.assigneeUserId),
     assigneeAgent: agentById.get(issue.assigneeAgentId ?? ""),
     assigneeUserAvatarUrl: users.get(issue.assigneeUserId ?? "")?.image,
@@ -218,24 +245,41 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
     searchMode: "server",
     liveIssueIds: collectLiveIssueIds(liveRuns.data, records),
     viewStorageKey,
-    initialFilters: { labels: params.getAll("label").filter(Boolean), assignees: params.getAll("assignee"), statuses: initialStatuses, routineTasksOnly, ...urlUpdatedFilter },
+    initialFilters: { labels: params.getAll("label").filter(Boolean), assignees: params.getAll("assignee"), participantAgentId: participantAgentId ?? null, statuses: initialStatuses, routineTasksOnly, ...urlUpdatedFilter },
   });
+  const filteredAgent = resolveFilteredTaskAgent(agents.data, collection.filters.participantAgentId, collection.filters.assignees);
+  const pageTitle = filteredAgent ? `${filteredAgent.name}'s Tasks` : "Tasks";
+  const filteredAgentLeadingKey = filteredAgent
+    ? JSON.stringify([filteredAgent.id, filteredAgent.avatarUrl ?? null, filteredAgent.appearance ?? null])
+    : undefined;
+  useEffect(() => {
+    setBreadcrumbs([
+      filteredAgent
+        ? {
+            label: `${filteredAgent.name}'s Tasks`,
+            leading: <AgentAvatar agent={filteredAgent} size={uiRefresh ? 32 : 24} />,
+            leadingKey: `agent-tasks:${filteredAgentLeadingKey}`,
+          }
+        : { label: "Tasks" },
+    ]);
+  }, [setBreadcrumbs, filteredAgent?.id, filteredAgent?.name, filteredAgentLeadingKey]);
   useEffect(() => {
     const previous = previousUrlFilters.current;
-    if (previous.assignee === urlAssignee && previous.view === urlView && previous.statuses === urlStatuses && previous.labels === urlLabels && previous.routineTasksOnly === routineTasksOnly && previous.updated === urlUpdated) return;
-    previousUrlFilters.current = { assignee: urlAssignee, statuses: urlStatuses, labels: urlLabels, view: urlView, routineTasksOnly, updated: urlUpdated };
+    if (previous.assignee === urlAssignee && previous.participantAgentId === participantAgentId && previous.view === urlView && previous.statuses === urlStatuses && previous.labels === urlLabels && previous.routineTasksOnly === routineTasksOnly && previous.updated === urlUpdated) return;
+    previousUrlFilters.current = { assignee: urlAssignee, participantAgentId, statuses: urlStatuses, labels: urlLabels, view: urlView, routineTasksOnly, updated: urlUpdated };
     collection.updateFilters({
       ...(previous.labels !== urlLabels ? { labels: params.getAll("label").filter(Boolean) } : {}),
       ...(previous.routineTasksOnly !== routineTasksOnly ? { routineTasksOnly } : {}),
       ...(previous.updated !== urlUpdated ? JSON.parse(urlUpdated) as Partial<IssueFilterState> : {}),
       ...(previous.assignee !== urlAssignee ? { assignees: params.getAll("assignee") } : {}),
+      ...(previous.participantAgentId !== participantAgentId ? { participantAgentId: participantAgentId ?? null } : {}),
       ...(previous.view !== urlView || previous.statuses !== urlStatuses ? { statuses: initialStatuses } : {}),
     });
-  }, [urlAssignee, urlView, urlStatuses, urlLabels, urlUpdated, initialStatuses, routineTasksOnly, collection.updateFilters]);
+  }, [urlAssignee, participantAgentId, urlView, urlStatuses, urlLabels, urlUpdated, initialStatuses, routineTasksOnly, collection.updateFilters]);
   const updateFilters = (patch: Partial<IssueFilterState>) => {
     collection.updateFilters(patch);
     const updatedChanged = patch.updatedWithin !== undefined || patch.updatedFrom !== undefined || patch.updatedTo !== undefined;
-    if (patch.assignees === undefined && patch.statuses === undefined && patch.labels === undefined && patch.routineTasksOnly === undefined && !updatedChanged) return;
+    if (patch.assignees === undefined && patch.participantAgentId === undefined && patch.statuses === undefined && patch.labels === undefined && patch.routineTasksOnly === undefined && !updatedChanged) return;
     const next = new URLSearchParams(params);
     if (updatedChanged) writeIssueUpdatedParams(next, { ...collection.filters, ...patch });
     if (patch.routineTasksOnly !== undefined) {
@@ -250,6 +294,10 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
       next.delete("assignee");
       for (const id of patch.assignees) next.append("assignee", id);
     }
+    if (patch.participantAgentId !== undefined) {
+      if (patch.participantAgentId) next.set("participantAgentId", patch.participantAgentId);
+      else next.delete("participantAgentId");
+    }
     if (patch.statuses !== undefined) {
       next.delete("status");
       for (const status of patch.statuses) next.append("status", status);
@@ -261,7 +309,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const clearFilters = () => {
     collection.updateFilters(defaultIssueFilterState);
     const next = new URLSearchParams(params);
-    for (const key of ["q", "assignee", "status", "label", "originKind", "updated", "updatedFrom", "updatedTo"]) next.delete(key);
+    for (const key of ["q", "assignee", "participantAgentId", "status", "label", "originKind", "updated", "updatedFrom", "updatedTo"]) next.delete(key);
     if (!needsAttention && !archivedView) next.set("view", "all");
     navigate({ search: next.toString(), hash: location.hash }, { replace: true });
   };
@@ -291,6 +339,11 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const pending = (needsAttention ? attention.isPending || (records.length === 0 && attentionTasks.some(task => task.isPending)) : tasks.isPending)
     || (view === "unread" && parentIds.length > 0 && parentContext.isPending)
     || (collection.filters.liveOnly && liveRuns.isPending);
+  // The coordinator task list is loaded once its first page of rows (or error/empty
+  // state) renders; do not wait for sidebar summary or visible-row enrichment reads.
+  usePageContentReady(
+    !companyId || (archivedView && identitySettled && !userId) || !pending || Boolean(error),
+  );
   useWarmTaskDetailCode(!pending && !error && items.length > 0);
   const { enrichIssueRow, error: rowDetailsError, retry: retryRowDetails } = useIssueRowDetails(
     companyId, listRef,
@@ -304,7 +357,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
     message={narrowed ? "No tasks match this view" : archivedView ? "No archived tasks" : needsAttention ? "No tasks need a decision." : "No tasks in this organization"}
     action={narrowed ? "Clear filters" : needsAttention || archivedView ? undefined : "New Task"}
     onAction={narrowed ? clearFilters : () => openNewIssue()} />;
-  const issueLinkState = createIssueDetailLocationState("Tasks", `${location.pathname}${location.search}`, "issues");
+  const issueLinkState = createIssueDetailLocationState(pageTitle, `${location.pathname}${location.search}`, "issues");
   const retry = () => {
     update.reset();
     void (needsAttention ? attention.refetch() : tasks.refetch());

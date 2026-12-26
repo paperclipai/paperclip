@@ -20,3 +20,13 @@ export function mergeDiff(merge, prHead, cwd = process.cwd()) {
   }).split("\0").filter(Boolean).sort();
   return { diff: { source: "git-merge-parent", base, head: merge, prHead }, changed };
 }
+
+export function queueDiff(base, head, cwd = process.cwd()) {
+  assert.match(base ?? "", /^[a-f0-9]{40}$/);
+  assert.match(head ?? "", /^[a-f0-9]{40}$/);
+  const changed = execFileSync("git", ["diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+    "--name-only", "-z", base, head, "--"], {
+    cwd, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
+  }).split("\0").filter(Boolean).sort();
+  return { diff: { source: "git-queue-range", base, head }, changed };
+}
