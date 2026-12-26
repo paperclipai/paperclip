@@ -17,6 +17,7 @@ const state = vi.hoisted(() => ({
   listRoutines: vi.fn(),
   pluginSlots: [] as Array<{ pluginKey: string; id: string; displayName: string; order?: number }>,
   pluginSlotsLoading: false,
+  workspaceIsolationControlsVisible: true,
   usePageContentReady: vi.fn(),
 }));
 
@@ -92,7 +93,7 @@ vi.mock("../context/SidebarContext", () => ({
 }));
 
 vi.mock("@/hooks/useWorkspaceIsolationControls", () => ({
-  useWorkspaceIsolationControls: () => ({ visible: true, loaded: true }),
+  useWorkspaceIsolationControls: () => ({ visible: state.workspaceIsolationControlsVisible, loaded: true }),
 }));
 
 vi.mock("../hooks/useManagedSandboxOnly", () => ({
@@ -189,6 +190,7 @@ describe("ExecutionWorkspaceDetail linkedIssues cache and readiness", () => {
     state.listRoutines.mockReset();
     state.pluginSlots = [];
     state.pluginSlotsLoading = false;
+    state.workspaceIsolationControlsVisible = true;
     state.usePageContentReady.mockReset();
     state.listWorkspaceOperations.mockResolvedValue([]);
     state.listRoutines.mockResolvedValue([]);
@@ -397,6 +399,36 @@ describe("ExecutionWorkspaceDetail linkedIssues cache and readiness", () => {
 
     await vi.waitFor(() => {
       expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
+    });
+  });
+
+  it("shows Close workspace and Retry close in the header when isolation controls hide the Configuration tab", async () => {
+    state.workspaceIsolationControlsVisible = false;
+    state.getWorkspace.mockResolvedValue({ ...workspaceFixture, status: "cleanup_failed" });
+    state.listIssues.mockResolvedValue([]);
+    state.getProject.mockResolvedValue({
+      id: "proj-1",
+      companyId: "company-1",
+      name: "Core",
+      urlKey: "core",
+      workspaces: [],
+      executionWorkspacePolicy: null,
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/execution-workspaces/ws-1/issues"]}>
+            <Routes>
+              <Route path="/execution-workspaces/:workspaceId/:tab" element={<ExecutionWorkspaceDetail />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Retry close");
     });
   });
 });

@@ -133,7 +133,6 @@ describe("ProjectWorkspacesContent", () => {
     expect(secondRowLinks[1]?.textContent).toBe("View");
     expect(secondRowLinks[1]?.getAttribute("href")).toBe("/execution-workspaces/ew-1");
 
-    // Ensure removed card chrome (branch, path, services, linked tasks, runtime/close buttons, cleanup section) is gone.
     expect(container.textContent).not.toContain("feat/workspaces-table");
     expect(container.textContent).not.toContain("/tmp/workspaces/ws-1");
     expect(container.textContent).not.toContain("Start services");
