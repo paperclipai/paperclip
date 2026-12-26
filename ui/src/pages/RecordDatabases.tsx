@@ -149,32 +149,36 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
     const query = search.trim().toLowerCase();
     const subtreeFilter = normalizedFolder ? `${normalizedFolder}/` : null;
 
-    return allDatabases
-      .filter((db) => {
-        if (subtreeFilter && !matchesRecordDatabasePrefix(db.path, subtreeFilter)) {
-          return false;
-        }
-        if (!query) return true;
-        return (
-          db.name.toLowerCase().includes(query) ||
-          db.path.toLowerCase().includes(query) ||
-          (db.description?.toLowerCase().includes(query) ?? false)
-        );
-      })
-      .slice()
-      .sort((a, b) => {
-        if (sortBy === "updated") {
-          const diff = Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
-          if (Number.isFinite(diff) && diff !== 0) return diff;
-        } else if (sortBy === "created") {
-          const diff = Date.parse(b.createdAt) - Date.parse(a.createdAt);
-          if (Number.isFinite(diff) && diff !== 0) return diff;
-        } else {
-          const nameDiff = a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
-          if (nameDiff !== 0) return nameDiff;
-        }
-        return a.path.localeCompare(b.path);
+    const matched = allDatabases.filter((db) => {
+      if (subtreeFilter && !matchesRecordDatabasePrefix(db.path, subtreeFilter)) {
+        return false;
+      }
+      if (!query) return true;
+      return (
+        db.name.toLowerCase().includes(query) ||
+        db.path.toLowerCase().includes(query) ||
+        (db.description?.toLowerCase().includes(query) ?? false)
+      );
+    });
+
+    if (sortBy === "updated" || sortBy === "created") {
+      const decorated = matched.map((db) => ({
+        db,
+        timestamp: Date.parse(sortBy === "updated" ? db.updatedAt : db.createdAt),
+      }));
+      decorated.sort((a, b) => {
+        const diff = b.timestamp - a.timestamp;
+        if (Number.isFinite(diff) && diff !== 0) return diff;
+        return a.db.path.localeCompare(b.db.path);
       });
+      return decorated.map((entry) => entry.db);
+    }
+
+    return matched.slice().sort((a, b) => {
+      const nameDiff = a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+      if (nameDiff !== 0) return nameDiff;
+      return a.path.localeCompare(b.path);
+    });
   }, [allDatabases, normalizedFolder, search, sortBy]);
 
   const invalidateAllRecords = async () => {

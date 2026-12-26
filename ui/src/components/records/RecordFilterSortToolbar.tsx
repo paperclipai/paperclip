@@ -462,6 +462,7 @@ export function RecordViewToolbarActions({
           onEscapeKeyDown={(e) => {
             if (openFilterPicker !== null) {
               e.preventDefault();
+              setOpenFilterPicker(null);
             }
           }}
           className={cn(

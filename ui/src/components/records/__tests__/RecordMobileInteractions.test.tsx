@@ -431,10 +431,25 @@ describe("Records iOS mobile interactions & sorting", () => {
     expect(filterPopover.querySelector('[role="listbox"]')).toBeNull();
     expect(document.activeElement).toBe(fieldTrigger);
 
-    // Close filter popover
+    // Reopen inline picker, move focus outside the listbox to the value input, then press Escape:
+    // first Escape closes only the inline picker; second Escape closes the filter popover.
     await act(async () => {
-      filterTrigger.click();
+      fieldTrigger.click();
     });
+    expect(filterPopover.querySelector('[role="listbox"]')).not.toBeNull();
+    const valueInput = filterPopover.querySelector("#record-filter-val") as HTMLInputElement;
+    expect(valueInput).not.toBeNull();
+    valueInput.focus();
+    await act(async () => {
+      valueInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(document.body.contains(filterPopover)).toBe(true);
+    expect(filterPopover.querySelector('[role="listbox"]')).toBeNull();
+
+    await act(async () => {
+      valueInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(document.body.contains(filterPopover)).toBe(false);
 
     // 2. Sort listbox: ArrowDown / ArrowUp / End / Home move focus between options
     const sortTrigger = container.querySelector('button[aria-label="Sort records"]') as HTMLButtonElement;
