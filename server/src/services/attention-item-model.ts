@@ -35,6 +35,7 @@ export type DismissalState = {
 
 export type AttentionAudienceInput = {
   issueId: string | null;
+  issueStatus?: string | null;
   addresseeUserId?: string | null;
   requestedByUserId?: string | null;
   ownerUserId?: string | null;
@@ -557,19 +558,18 @@ export function resolveAttentionItemAudienceState(params: {
   summaryOnly: boolean;
   now: number;
 }): boolean {
-  const { item, input, ctx, change, audienceConfig, userId, summaryOnly, now } = params;
+  const { item, input, ctx, change, audienceConfig, userId, now } = params;
   const audience = resolveAttentionAudience(input, ctx, audienceConfig);
-  item.stale = summaryOnly
-    ? null
-    : resolveAttentionStale({
-        sourceKind: item.sourceKind,
-        issueStatus: ctx?.issueStatus,
-        since: change.since,
-        createdAt: item.createdAt,
-        expiresAt: item.expiresAt,
-        audience,
-        now,
-      });
+  item.stale = resolveAttentionStale({
+    sourceKind: item.sourceKind,
+    issueStatus: ctx?.issueStatus ?? input.issueStatus ?? item.relatedIssue?.status
+      ?? (item.subject.kind === "issue" ? item.subject.status : null),
+    since: change.since,
+    createdAt: item.createdAt,
+    expiresAt: item.expiresAt,
+    audience,
+    now,
+  });
   item.required = change.required === true;
   item.audience = escalateStaleAudience({
     audience,

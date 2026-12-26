@@ -1682,7 +1682,11 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             updatedAt: toIso(approval.updatedAt),
             relatedIssue: null,
             detail: approvalDetail(approval.type, approval.payload),
-          }), { issueId: linkedIssueId, requestedByUserId: approval.requestedByUserId }, {
+          }), {
+            issueId: linkedIssueId,
+            requestedByUserId: approval.requestedByUserId,
+            issueStatus: linkedIssueId ? getExecutionIssue(linkedIssueId)?.status ?? null : null,
+          }, {
             // `updatedAt` moves only when the request (re)enters pending, e.g. a
             // resubmission with a revised proposal; comments do not touch it.
             content: approval.changeContent,
@@ -2432,6 +2436,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             continue;
           }
           if (automatic(item)) continue;
+          if (item.stale) continue;
           for (const countedView of ATTENTION_PERSONAL_VIEWS) {
             if (countedView === "archived") continue;
             if (audienceMatchesView(item.audience, countedView, options.userId)) viewCounts[countedView] += 1;

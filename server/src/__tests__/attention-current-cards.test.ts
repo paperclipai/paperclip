@@ -562,6 +562,73 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
     expect(statuses.map((row) => row.status)).toEqual(["pending", "pending"]);
   });
 
+  it("keeps aged stale cards out of the badge and view counts in feed and summary", async () => {
+    const { companyId, workerId } = await seedCompany();
+    const task = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
+    const fresh = await insertInteraction({
+      companyId, issueId: task, workerId, addresseeUserId: SCOTT, ageDays: 2,
+      kind: "ask_user_questions", payload: { version: 1, questions: [] },
+    });
+    const aged = await insertInteraction({
+      companyId, issueId: task, workerId, addresseeUserId: SCOTT, ageDays: 31,
+      kind: "suggest_tasks", payload: { version: 1, tasks: [{ clientKey: "a", title: "Follow up" }] },
+    });
+    const svc = attentionService(db);
+    const feed = await svc.list(companyId, { userId: SCOTT, view: "mine", all: true, allowUnscopedAll: true });
+    expect(feed.items.map((item) => item.subject.id).sort()).toEqual([fresh, aged].sort());
+    expect(feed.items.find((item) => item.subject.id === aged)?.stale).toEqual({ reason: "aged" });
+    expect(feed.items.find((item) => item.subject.id === fresh)?.stale).toBeNull();
+    expect(feed.deskBadgeCount).toBe(1);
+    expect(feed.viewCounts.mine).toBe(1);
+
+    const summary = await svc.summary(companyId, { userId: SCOTT });
+    expect(summary.deskBadgeCount).toBe(1);
+    expect(summary.viewCounts.mine).toBe(1);
+  });
+
+  it("matches feed and summary badge counts for an approval on a closed task", async () => {
+    const { companyId } = await seedCompany();
+    const doneTask = await insertIssue({ companyId, status: "done", createdByUserId: SCOTT });
+    const approvalId = randomUUID();
+    await db.insert(approvals).values({
+      id: approvalId, companyId, type: "request_board_approval", status: "pending",
+      requestedByUserId: SCOTT, payload: { title: "Ship it" },
+    });
+    await db.insert(issueApprovals).values({ companyId, issueId: doneTask, approvalId });
+    const svc = attentionService(db);
+    const feed = await svc.list(companyId, { userId: SCOTT, view: "mine", all: true, allowUnscopedAll: true });
+    expect(feed.items.find((item) => item.subject.id === approvalId)?.stale).toEqual({ reason: "issue_closed" });
+    expect(feed.deskBadgeCount).toBe(0);
+    expect(feed.viewCounts.mine).toBe(0);
+
+    const summary = await svc.summary(companyId, { userId: SCOTT });
+    expect(summary.deskBadgeCount).toBe(0);
+    expect(summary.viewCounts.mine).toBe(0);
+  });
+
+  it("still counts a snoozed stale card in Archived, not in the badge", async () => {
+    const { companyId, workerId } = await seedCompany();
+    const task = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
+    const aged = await insertInteraction({
+      companyId, issueId: task, workerId, ageDays: 31,
+      kind: "suggest_tasks", payload: { version: 1, tasks: [{ clientKey: "a", title: "Follow up" }] },
+    });
+    await inboxDismissalService(db).snooze(
+      companyId,
+      SCOTT,
+      `attention:interaction:${aged}`,
+      new Date("2099-03-01T00:00:00.000Z"),
+      new Date(),
+      null,
+    );
+    const feed = await attentionService(db).list(companyId, {
+      userId: SCOTT, view: "mine", all: true, allowUnscopedAll: true,
+    });
+    expect(feed.deskBadgeCount).toBe(0);
+    expect(feed.viewCounts.mine).toBe(0);
+    expect(feed.viewCounts.archived).toBe(1);
+  });
+
   it.each([DOTTA, null])("collects an addressed stale required request for its escalation queue (%s)", async (owner) => {
     const { companyId, workerId } = await seedCompany();
     if (owner) await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: owner, status: "active", membershipRole: "admin" });
@@ -1332,7 +1399,7 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       });
 
       // c) Human-owned blocker card for SCOTT blocked by a PRIVATE issue owned only by DOTTA.
-      const blockedTransitionAt = new Date("2026-09-01T12:00:00.000Z");
+      const blockedTransitionAt = new Date(Date.now() - 60_000);
       const [scottBlockedIssue] = await db.insert(issues).values({
         id: randomUUID(),
         companyId,
