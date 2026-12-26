@@ -143,4 +143,38 @@ describe("MobileBottomNav", () => {
     expect(badge?.className).toContain("left-full");
     expect(badge?.className).not.toContain("-right-2");
   });
+
+  it("renders a floating Liquid Glass capsule with a sliding active-tab indicator", async () => {
+    renderNav();
+
+    const nav = container.querySelector("nav.mobile-bottom-nav");
+    const pill = container.querySelector('[data-slot="mobile-nav-pill"]');
+    const indicator = container.querySelector<HTMLElement>('[data-slot="mobile-nav-indicator"]');
+    const activeTab = container.querySelector('a[aria-current="page"]');
+    expect(nav).not.toBeNull();
+    expect(pill).not.toBeNull();
+    expect(pill?.className).toContain("mobile-bottom-nav-pill");
+    expect(activeTab?.className).toContain("mobile-bottom-nav-item");
+    expect(activeTab?.textContent).toContain("Tasks");
+
+    // Initial mount snaps to the active tab (index 1: Tasks) without flying in.
+    expect(indicator).not.toBeNull();
+    expect(indicator?.dataset.active).toBe("true");
+    expect(indicator?.dataset.activeIndex).toBe("1");
+    expect(indicator?.dataset.animated).toBe("false");
+    expect(indicator?.style.width).toBe("25%");
+    expect(indicator?.style.transform).toBe("translate3d(100%, 0, 0)");
+
+    // Clicking another tab slides the indicator with spring animation enabled.
+    const inboxTab = container.querySelector<HTMLAnchorElement>('a[href$="/decisions"]');
+    expect(inboxTab).not.toBeNull();
+    inboxTab!.click();
+
+    await vi.waitFor(() => {
+      expect(indicator?.dataset.activeIndex).toBe("2");
+      expect(indicator?.dataset.animated).toBe("true");
+    });
+    expect(indicator?.style.transform).toBe("translate3d(200%, 0, 0)");
+    expect(indicator?.querySelector('[data-gliding="true"]')).not.toBeNull();
+  });
 });

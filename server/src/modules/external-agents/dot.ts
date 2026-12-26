@@ -3,6 +3,8 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-wor
 import { withExternalAdmissionGuard, withExternalExecutionAdmission } from "./admission.js";
 import { fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
 import { createNativeExternalBroker, GROK_CONNECTED_RECEIPT_WAIT_MS, type NativeOperationOptions } from "./native-broker.js";
+import type { ApiDispatch } from "../../services/public-mcp/contracts.js";
+import { grokDirectTools } from "./grok-direct.js";
 import { createGrokIntakeOfferWait, grokIntakeOfferSignals } from "./grok-intake-offer-wait.js";
 import { uploadSchema, type PublicMcpTransfers } from "../../services/public-mcp/file-transfers.js";
 import { grokRoutineService, grokWakeAcknowledgementSchema, isGrokProactiveRequest, lockGrokRoutineAcceptance } from "../../services/grok-bot/routine.js";
@@ -1015,7 +1017,11 @@ function createBroker(db: Db) {
   };
 }
 
-export function createDotRunnerMcpTools(db: Db, heartbeat?: DotHeartbeat, transfers?: PublicMcpTransfers): PublicMcpToolExtension {
+export function createDotRunnerMcpTools(
+  db: Db, heartbeat?: DotHeartbeat, transfers?: PublicMcpTransfers,
+  dispatch?: ApiDispatch, origin: () => string = () => "",
+): PublicMcpToolExtension {
+  const direct = dispatch ? grokDirectTools(db, dispatch, origin) : [];
   const broker = dotRunnerBroker(db, { heartbeat });
   const turnSchema = z.object({ prompt: z.string().trim().min(1).max(20_000), requestId: z.uuid(), projectId: z.uuid().optional() }).strict();
   const workSchema = z.object({ issueId: z.uuid(), requestId: z.uuid() }).strict();
@@ -1070,7 +1076,9 @@ export function createDotRunnerMcpTools(db: Db, heartbeat?: DotHeartbeat, transf
     }
     if (definition.name === "paperclip_grok_request_turn") {
       return { ...definition, schema: turnSchema.extend(offerOption),
-        description: `${definition.description} ${GROK_INTAKE_PICKUP_INSTRUCTIONS} ${GROK_INTAKE_HANDOFF_INSTRUCTIONS}` };
+        description: direct.length
+          ? `Start managed work you will perform yourself. Creates an assigned task and starts Runner. For a lookup, creation, assignment, comment or edit, use the corresponding direct tool instead. ${GROK_INTAKE_PICKUP_INSTRUCTIONS}`
+          : `${definition.description} ${GROK_INTAKE_PICKUP_INSTRUCTIONS} ${GROK_INTAKE_HANDOFF_INSTRUCTIONS}` };
     }
     if (definition.name === "paperclip_grok_request_work") {
       return { ...definition, schema: workSchema.extend(offerOption),
@@ -1088,6 +1096,8 @@ export function createDotRunnerMcpTools(db: Db, heartbeat?: DotHeartbeat, transf
   async function resolveAgentTool(principal: McpPrincipal, requestedName: string) {
     const provider = await providerFor(principal);
     if (!provider) return null;
+    const idle = provider === "grok_bot" && direct.find(t => t.name === requestedName);
+    if (idle) return (raw: unknown) => withAgentMcpSpan("call", () => idle.call(principal, raw), principal.grant.agentId, idle.name);
     const available = provider === "grok_bot" ? grokTools : definitions;
     const definition = available.find(d => d.name === requestedName);
     if (!definition) return null;
@@ -1133,7 +1143,18 @@ export function createDotRunnerMcpTools(db: Db, heartbeat?: DotHeartbeat, transf
       name = name.replace("paperclip_grok_", "paperclip_dot_");
       let result: unknown;
       if (name === "paperclip_dot_set_avatar") result = await broker.setAvatar(principal, setAgentAvatarSchema.parse(input));
-      else if (name === "paperclip_dot_capabilities") result = await broker.capabilities(principal);
+      else if (name === "paperclip_dot_capabilities") {
+        const capabilities = await broker.capabilities(principal);
+        result = provider === "grok_bot" && direct.length ? {
+          ...capabilities,
+          idle: {
+            ...capabilities.idle,
+            read: [...capabilities.idle.read, ...direct.filter(t => t.annotations.readOnlyHint).map(t => t.name)],
+            write: direct.filter(t => !t.annotations.readOnlyHint).map(t => t.name),
+            instruction: "Use direct tools for lookups and ordinary task changes. Only request a turn to perform managed work yourself.",
+          },
+        } : capabilities;
+      }
       else if (name === "paperclip_dot_request_turn" || name === "paperclip_dot_request_work") {
         const isRequestTurn = name === "paperclip_dot_request_turn";
         const receipt = isRequestTurn
@@ -1160,10 +1181,18 @@ export function createDotRunnerMcpTools(db: Db, heartbeat?: DotHeartbeat, transf
   }
   return {
     resolveAgentTool,
-    async listTools(principal) { const provider = await providerFor(principal); const available = provider === "grok_bot" ? grokTools : definitions;
-      return provider ? available.map(d => ({ name: d.name, description: d.description,
-      inputSchema: z.toJSONSchema(d.schema) as { type: "object"; properties: Record<string, unknown> },
-      annotations: { readOnlyHint: ["paperclip_dot_capabilities", "paperclip_dot_tasks", "paperclip_dot_inbox", "paperclip_dot_read", "paperclip_dot_operation_status"].includes(d.name.replace("paperclip_grok_", "paperclip_dot_")), destructiveHint: false, idempotentHint: true, openWorldHint: true } })) : []; },
+    async listTools(principal) {
+      const provider = await providerFor(principal);
+      if (!provider) return [];
+      const available = provider === "grok_bot" ? grokTools : definitions;
+      const managed = available.map(d => ({
+        name: d.name, description: d.description,
+        inputSchema: z.toJSONSchema(d.schema) as { type: "object"; properties: Record<string, unknown> },
+        annotations: { readOnlyHint: ["paperclip_dot_capabilities", "paperclip_dot_tasks", "paperclip_dot_inbox", "paperclip_dot_read", "paperclip_dot_operation_status"].includes(d.name.replace("paperclip_grok_", "paperclip_dot_")), destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      }));
+      if (provider !== "grok_bot") return managed;
+      return [...direct.map(({ call: _call, ...tool }) => tool), ...managed];
+    },
     async callTool(principal, name, raw) {
       const call = await resolveAgentTool(principal, name);
       if (!call) throw fail("Unknown or unavailable external-agent tool.");

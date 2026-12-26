@@ -4079,8 +4079,29 @@
     {
       "idx": 584,
       "version": "7",
-      "when": 1798139073305,
-      "tag": "0584_heartbeat_runs_wakeup_request_index",
+      "when": 1798293636578,
+      "tag": "0584_confused_jack_flag",
+      "breakpoints": true
+    },
+    {
+      "idx": 585,
+      "version": "7",
+      "when": 1798301446481,
+      "tag": "0585_neat_cannonball",
+      "breakpoints": true
+    },
+    {
+      "idx": 586,
+      "version": "7",
+      "when": 1798304898362,
+      "tag": "0586_yielding_sway",
+      "breakpoints": true
+    },
+    {
+      "idx": 587,
+      "version": "7",
+      "when": 1798304958362,
+      "tag": "0587_heartbeat_runs_wakeup_request_index",
       "breakpoints": true
     }
   ]

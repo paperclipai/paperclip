@@ -1299,14 +1299,19 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
       const routineId = createdRes.body.id as string;
       const rev1Id = createdRes.body.latestRevisionId as string;
 
+      const blockedEnvPatchRes = await request(agentApp)
+        .patch(`/api/routines/${routineId}`)
+        .send({
+          env: {
+            GH_TOKEN: { type: "secret_ref", secretId: secret!.id, version: "latest" },
+          },
+        });
+      expect(blockedEnvPatchRes.status, JSON.stringify(blockedEnvPatchRes.body)).toBe(403);
+
       const updatedRes = await request(agentApp)
         .patch(`/api/routines/${routineId}`)
         .send({
           description: "Review open PRs.\nEligible PRs: ONLY cryppadotta PRs.",
-          env: {
-            GH_TOKEN: { type: "secret_ref", secretId: secret!.id, version: "latest" },
-            PLAIN_SECRET: { type: "plain", value: "plain-secret-never-returned" },
-          },
         });
       expect(updatedRes.status, JSON.stringify(updatedRes.body)).toBe(200);
       const rev2Id = updatedRes.body.latestRevisionId as string;
@@ -1343,17 +1348,29 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
         companyIds: [companyId],
       });
 
-      const diffRes = await request(boardApp).get(`/api/routines/${routineId}/revisions/${rev2Id}/diff`);
+      const boardEnvPatchRes = await request(boardApp)
+        .patch(`/api/routines/${routineId}`)
+        .send({
+          env: {
+            GH_TOKEN: { type: "secret_ref", secretId: secret!.id, version: "latest" },
+            PLAIN_SECRET: { type: "plain", value: "plain-secret-never-returned" },
+          },
+        });
+      expect(boardEnvPatchRes.status, JSON.stringify(boardEnvPatchRes.body)).toBe(200);
+      const rev3Id = boardEnvPatchRes.body.latestRevisionId as string;
+      expect(rev3Id).not.toBe(rev2Id);
+
+      const diffRes = await request(boardApp).get(`/api/routines/${routineId}/revisions/${rev3Id}/diff`);
       expect(diffRes.status, JSON.stringify(diffRes.body)).toBe(200);
       expect(diffRes.body.routine).toMatchObject({
         id: routineId,
         title: "Hourly PR follow-up",
-        latestRevisionId: rev2Id,
-        latestRevisionNumber: 2,
+        latestRevisionId: rev3Id,
+        latestRevisionNumber: 3,
         canRestore: true,
       });
-      expect(diffRes.body.baseRevision?.id).toBe(rev1Id);
-      expect(diffRes.body.targetRevision?.id).toBe(rev2Id);
+      expect(diffRes.body.baseRevision?.id).toBe(rev2Id);
+      expect(diffRes.body.targetRevision?.id).toBe(rev3Id);
       expect(diffRes.body.lookups.agents[agentId]).toBeTruthy();
       expect(diffRes.body.lookups.secrets[secret!.id]).toBe("GITHUB_TOKEN");
       expect(JSON.stringify(diffRes.body)).not.toContain("super-secret-value-never-returned");

@@ -9,6 +9,8 @@ import { GrokBotConnection } from "./GrokBotConnection";
 import { GrokBotSetup } from "./new-agent/GrokBotSetup";
 import { Dialog, DialogContent } from "./ui/dialog";
 import { grokBotApi } from "../api/grokBot";
+import * as clipboard from "../lib/clipboard";
+import { GROK_BOT_REFRESH_TOOLS_PROMPT } from "../lib/grok-bot-setup-prompt";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 vi.mock("../api/grokBot", () => ({ grokBotApi: { connection: vi.fn(), disconnect: vi.fn(), pair: vi.fn(), resume: vi.fn(), verify: vi.fn() } }));
@@ -51,6 +53,7 @@ it("requires explicit cleanup of an ended Grok binding before reconnecting and h
     expect(button("Verify connection")).toBeUndefined();
     expect(button("Reconnect agent access")).toBeUndefined();
     expect(button("Disconnect agent access")).toBeDefined();
+    expect(button("Copy tool refresh prompt")).toBeUndefined();
     await act(async () => { button("Disconnect agent access")!.click(); });
     await vi.waitFor(async () => {
       await act(async () => {});
@@ -58,10 +61,37 @@ it("requires explicit cleanup of an ended Grok binding before reconnecting and h
     });
     expect(grokBotApi.disconnect).toHaveBeenCalledExactlyOnceWith(companyId, agentId, bindingId);
     expect(grokBotApi.pair).not.toHaveBeenCalled();
+    expect(button("Copy tool refresh prompt")).toBeUndefined();
   } finally {
     act(() => root.unmount());
     cache.clear();
     container.remove();
+    vi.clearAllMocks();
+  }
+});
+
+it("copies the tool refresh prompt from Runtime for a connected Bot", async () => {
+  vi.mocked(grokBotApi.connection).mockResolvedValue({ ...endedConnection, binding: { ...endedConnection.binding!, connected: true } });
+  const writeClipboard = vi.spyOn(clipboard, "copyTextToClipboard").mockResolvedValue(undefined);
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const copyButton = () => Array.from(container.querySelectorAll("button")).find(button => button.textContent === "Copy tool refresh prompt");
+  try {
+    await act(async () => { root.render(<QueryClientProvider client={cache}><GrokBotConnection companyId={companyId} agentId={agentId} /></QueryClientProvider>); });
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(copyButton()).toBeDefined();
+    });
+    expect(container.textContent).toContain("briefly reconnects all installed MCP servers");
+    await act(async () => { copyButton()!.click(); });
+    expect(writeClipboard).toHaveBeenCalledExactlyOnceWith(GROK_BOT_REFRESH_TOOLS_PROMPT);
+  } finally {
+    act(() => root.unmount());
+    cache.clear();
+    container.remove();
+    writeClipboard.mockRestore();
     vi.clearAllMocks();
   }
 });

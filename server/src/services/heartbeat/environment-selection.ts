@@ -139,7 +139,8 @@ export interface HeartbeatEnvironmentSelectionInput {
     executionWorkspacesSvc: Pick<ReturnType<typeof executionWorkspaceService>, "getStoredById" | "validateStoredSelectionForRun"
       | "reopenClosedIsolatedExecutionWorkspaceForIssue" | "clearReopenPendingConsumptionForUnconsumedReopen">;
     environmentsSvc: Pick<ReturnType<typeof environmentService>,
-      "ensureLocalEnvironment" | "findManagedSandboxEnvironment" | "findKubernetesEnvironment" | "ensureKubernetesEnvironment" | "getById" | "getLeaseById">;
+      "ensureLocalEnvironment" | "findManagedSandboxEnvironment" | "findKubernetesEnvironment" | "ensureKubernetesEnvironment" | "getById" | "getLeaseById"> &
+      Partial<Pick<ReturnType<typeof environmentService>, "findManagedExecutionEnvironment">>;
     instanceSettings: Pick<ReturnType<typeof instanceSettingsService>, "get" | "getExperimental">;
     findSharedWorkspaceHolder: ReturnType<typeof createHeartbeatRetries>["findSharedWorkspaceHolder"];
     findExecutionWorkspaceHolder: ReturnType<typeof createHeartbeatRetries>["findExecutionWorkspaceHolder"];
@@ -311,7 +312,9 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     !admittedLease?.environmentId &&
     baseEnvironmentResolution.environmentId === localEnvironment.id;
   const managedSandboxEnvironment = needsManagedSandboxRedirect
-    ? await environmentsSvc.findManagedSandboxEnvironment(agent.companyId)
+    ? typeof environmentsSvc.findManagedExecutionEnvironment === "function"
+      ? await environmentsSvc.findManagedExecutionEnvironment(agent.companyId)
+      : await environmentsSvc.findManagedSandboxEnvironment(agent.companyId)
     : null;
   const environmentResolution = needsManagedSandboxRedirect
     ? resolveExecutionWorkspaceEnvironmentId({

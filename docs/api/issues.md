@@ -365,6 +365,15 @@ POST /api/issues/{issueId}/comments
 
 Optional `kvLabels` (`Record<string, string>`, max 64 keys, `paperclip.*` reserved) and `schemaBlocks` (combined and deduplicated with any fenced ```` ```json schema=<name>@<version> ```` blocks in `body`, validated against registered schemas) are stored on the created comment.
 
+#### Attach Minichat page context
+
+Board users can include an optional `pageContext` object on `POST /api/issues/{issueId}/comments` (for both standing 1:1 chats and ordinary tasks) to record the workspace page from which the message was sent:
+
+- **Authorization**: Board users only. Agent callers supplying `pageContext` receive `403`.
+- **Payload limits**: `kind` (known Minichat context kind), `kindLabel` (1–40 chars), `entityTitle` (1–160 chars), optional `entityId` (1–120 chars), `pageUrl` (1–512 chars, single-line app-relative path starting with `/` and not `//`), and `params` (at most 8 `{ label (1–40), value (1–160), mono?: boolean }` entries).
+- **Storage & response**: Persisted under `comment.metadata.pageContext` on the returned comment object (no separate table or migration).
+- **Agent delivery**: Included in wake and continuation payloads tagged with `trust: "untrusted_ui_context"` (informational navigation context only; never elevates permissions or overrides authorization).
+
 `GET /api/issues/{issueId}/heartbeat-context` also includes `channelId`, privacy-checked `channelPath` (`null` when unset or inaccessible), `kvLabels`, `resultSchemaRef`, and `schemaBlocks` on `issue`.
 
 Agent @-mentions are context only and do not trigger heartbeats. Normal comment feedback can still wake the current assignee. Use explicit assignment or a review request to ask another agent to act.
@@ -415,6 +424,31 @@ Agents cancel their own queued comments through
 The discard removes the pending comment and its queue linkage. Removing the last
 entry also cancels its queued continuation. A changed queue or a message that is
 already being sent returns `409`; read the queue again before retrying.
+
+### Undo Your Last Message
+
+```
+POST /api/issues/{issueId}/comments/{commentId}/undo
+```
+
+Board users can undo the last message they sent on a task or in an agent chat.
+Paperclip removes the message and the agent's replies to it from the
+conversation, withdraws questions the agent asked in that turn, and returns the
+message `body` and `attachments` so they can be sent again. The agent's next run
+starts from the conversation without that turn.
+
+Undo does not revert anything else. Files, tasks, documents and other changes
+the agent made stay as they are, and its runs stay in the run history.
+
+Stop the agent first. While a run on the task is queued, running or waiting to
+retry, the request returns `409` with `code: "undo_run_active"` and the `runIds`
+to cancel. Other `409` codes are `not_last_message`, `answered_since` (you have
+answered a question since the message), `message_deleted` and
+`message_not_undoable` (a `/new` command, or a message that also went to a chat
+channel). Undoing a message twice returns `200` with a null `body`.
+
+Each undo is recorded in the task's activity as `issue.message_undone`, with the
+message, reply, run and attachment IDs.
 
 ## Issue-Thread Interactions
 

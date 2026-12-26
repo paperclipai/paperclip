@@ -894,6 +894,16 @@ fn measurement(value: &Value) -> Value {
 /// Codex sizes the live context by the most recent request's total tokens.
 pub(crate) fn codex_context_usage(params: &Value) -> Option<Value> {
     let usage = params.get("tokenUsage").unwrap_or(params);
+    if let Some(context) = usage.get("context") {
+        let window = context
+            .get("windowTokens")
+            .and_then(Value::as_u64)
+            .filter(|value| *value > 0);
+        let used = context.get("usedTokens").and_then(Value::as_u64);
+        if let (Some(used), Some(window)) = (used, window) {
+            return Some(json!({"usedTokens": used, "windowTokens": window}));
+        }
+    }
     let window = usage
         .get("modelContextWindow")
         .and_then(Value::as_u64)
@@ -3274,6 +3284,13 @@ mod tests {
         assert_eq!(
             codex_context_usage(&json!({"tokenUsage": {"last": {"totalTokens": 5}}})),
             None
+        );
+        assert_eq!(
+            codex_context_usage(&json!({"tokenUsage": {
+                "context": {"usedTokens": 57_012, "windowTokens": 1_048_576},
+                "last": {"inputTokens": 200_000, "outputTokens": 5_000}
+            }})),
+            Some(json!({"usedTokens": 57_012, "windowTokens": 1_048_576}))
         );
     }
 

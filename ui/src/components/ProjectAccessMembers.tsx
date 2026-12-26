@@ -8,7 +8,7 @@ import {
 } from "@/lib/issuePrivacy";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Lock, Trash2, UserPlus } from "lucide-react";
+import { AlertTriangle, Lock, Trash2, UserPlus } from "lucide-react";
 import type { Project } from "@paperclipai/shared";
 import { accessApi } from "@/api/access";
 import { agentsApi } from "@/api/agents";
@@ -24,6 +24,7 @@ import {
   isCompanyAdminAccess,
   teamsListQueryOptions,
 } from "@/lib/teams-query";
+import { getTrustPreset } from "@/lib/trust-policy-ui";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { SearchableSelect, type SearchableSelectGroup } from "@/components/SearchableSelect";
@@ -106,8 +107,16 @@ export function ProjectAccessMembers({ project, canManage }: { project: Project;
   }, [activeKeys, agentsQuery.data, directoryQuery.data, isCompanyAdmin, teamsEnabled, teamsQuery.data?.teams]);
   const selectedAgent = selection.startsWith("agent:")
     ? agentsQuery.data?.find(agent => agent.id === selection.slice("agent:".length)) : null;
+  const selectedTeam = selection.startsWith("team:")
+    ? teamsQuery.data?.teams?.find((team) => team.id === selection.slice("team:".length)) ?? null
+    : null;
   const sharingWithSharedAgent = selectedAgent
     && isSharedAgentVisibility(agentVisibilityFromPermissions(selectedAgent.permissions));
+  const selectedGrantsStandardTrustRead = Boolean(
+    project.visibility === "private" &&
+      ((selectedAgent && getTrustPreset(selectedAgent.permissions) === "standard") ||
+        (selectedTeam && (selectedTeam.standardTrustAgentCount ?? 0) > 0)),
+  );
   const addMember = useMutation({
     mutationFn: async () => {
       const [subjectType, subjectId] = selection.split(/:(.+)/) as ["user" | "agent" | "team", string];
@@ -187,6 +196,25 @@ export function ProjectAccessMembers({ project, canManage }: { project: Project;
                 <UserPlus className="h-3.5 w-3.5" aria-hidden="true" /> Add
               </Button>
             </div>
+            {selectedGrantsStandardTrustRead ? (
+              <div
+                role="alert"
+                data-testid="project-low-trust-share-warning"
+                className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning-surface px-3 py-2 text-xs leading-relaxed text-foreground"
+              >
+                <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden="true" />
+                <span>
+                  Granting{" "}
+                  <span className="font-semibold">
+                    {selectedTeam
+                      ? `${selectedTeam.name} (which includes standard-trust agents)`
+                      : selectedAgent?.name ?? "a standard-trust agent"}
+                  </span>{" "}
+                  access to this private project will automatically unassign any low-trust agents on
+                  tasks in this project and block them from writing to those tasks.
+                </span>
+              </div>
+            ) : null}
             {sharingWithSharedAgent ? (
               <p className="rounded-md border border-border bg-muted px-3 py-2 text-sm text-foreground">
                 This agent can retain private project context in its memory and workspace for later runs.

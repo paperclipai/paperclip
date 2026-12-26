@@ -137,28 +137,32 @@ function MobileBottomNavActiveStateMatrix() {
   return (
     <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
       {mobileNavItems.map((activeItem) => (
-        <div key={activeItem.label} className="overflow-hidden border border-border bg-background">
-          <div className="grid h-16 grid-cols-5 px-1">
+        <div
+          key={activeItem.label}
+          className="overflow-hidden rounded-xl border border-border bg-gradient-to-br from-sky-500/15 via-background to-fuchsia-500/15 p-2.5"
+        >
+          <div className="mobile-bottom-nav-pill grid w-full grid-cols-5 items-center gap-0.5">
             {mobileNavItems.map((item) => {
               const Icon = item.icon;
               const active = item.label === activeItem.label;
               return (
                 <div
                   key={item.label}
+                  data-active={active ? "true" : undefined}
                   className={cn(
-                    "relative flex min-w-0 flex-col items-center justify-center gap-1 rounded-md text-[10px] font-medium",
-                    active ? "text-foreground" : "text-muted-foreground",
+                    "mobile-bottom-nav-item relative flex h-full min-w-0 flex-col items-center justify-center gap-0.5 px-1 text-[10px] font-medium",
+                    active ? "text-info" : "text-muted-foreground",
                   )}
                 >
                   <span className="relative inline-flex items-center justify-center">
-                    <Icon className={cn("h-(--sz-18px) w-(--sz-18px)", active && "stroke-(length:--sw-2_3)")} />
+                    <Icon className={cn("size-5", active && "stroke-(length:--sw-2_3)")} />
                     {item.badge ? (
-                      <span className="pointer-events-none absolute -top-1.5 left-3 min-w-4 rounded-full bg-primary px-1 py-0.5 text-center text-(length:--text-nano) leading-none tabular-nums text-primary-foreground">
+                      <span className="pointer-events-none absolute -top-1.5 left-full count-badge count-unread count-compact">
                         {item.badge}
                       </span>
                     ) : null}
                   </span>
-                  <span className="truncate">{item.label}</span>
+                  <span className="truncate leading-tight">{item.label}</span>
                 </div>
               );
             })}

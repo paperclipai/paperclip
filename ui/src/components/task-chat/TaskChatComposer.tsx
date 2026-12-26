@@ -3,6 +3,7 @@ import { useCurrentAccountGuard } from "@/hooks/useAccountBoundMutation";
 import { ComposerFileDropTarget } from "./ComposerFileDropTarget";
 import { ComposerStopButton } from "./ComposerStopButton";
 import { AgentAvatar } from "../AgentAvatar";
+import { acceptRestoredDrafts, mergeRestoredText, type RestoredDraft } from "@/lib/composer-restore";
 import {
   useEffect,
   useId,
@@ -728,6 +729,31 @@ export function TaskChatComposer({
     };
   }, [draftKey]);
 
+  const acceptRestoredDraft = useRef((_draft: RestoredDraft) => {});
+  acceptRestoredDraft.current = (restored) => {
+    const files = restored.attachments.map((item) => ({
+      ...item, id: `receipt:${item.attachmentId}`, status: "attached" as const,
+    }));
+    const withFiles = (current: ComposerAttachment[]) => [
+      ...files, ...current.filter((item) => !files.some((file) => file.attachmentId === item.attachmentId)),
+    ];
+    const edit = queuedEditBackupRef.current;
+    if (edit) {
+      edit.body = mergeRestoredText(restored.text, edit.body);
+      edit.attachments = withFiles(edit.attachments);
+      return;
+    }
+    const body = mergeRestoredText(restored.text, bodyRef.current);
+    setBody(body);
+    setAttachments(withFiles);
+    if (draftKey) saveDraft(draftKey, body);
+    requestAnimationFrame(() => editorRef.current?.focus());
+  };
+  useEffect(() => {
+    if (!draftKey || creation) return;
+    return acceptRestoredDrafts(draftKey, (restored) => acceptRestoredDraft.current(restored));
+  }, [Boolean(creation), draftKey]);
+
   const canAcceptFiles =
     !pause &&
     !queuedEdit &&
@@ -1068,7 +1094,7 @@ export function TaskChatComposer({
   const canBeCompact = Boolean(
     compactWhenEmpty &&
     !creation &&
-    !conversationMode &&
+    !pause &&
     !queuedEdit &&
     !hasDraftContent &&
     pendingMode === "standard" &&
@@ -2125,6 +2151,21 @@ export function TaskChatComposer({
                   );
                 }}
               />
+            ) : isCompact && conversationMode && !queuedEdit && assigneeValue ? (
+              <span
+                data-testid="task-chat-composer-assignee"
+                title={assigneeLabel}
+                className="flex size-8 shrink-0 items-center justify-center rounded-full"
+              >
+                <AssigneeIdentityAvatar
+                  assigneeValue={assigneeValue}
+                  label={assigneeLabel}
+                  agentMap={agentMap}
+                  userProfileMap={userProfileMap}
+                  placement="trigger"
+                  size={24}
+                />
+              </span>
             ) : null}
 
             {queuedEdit ? (

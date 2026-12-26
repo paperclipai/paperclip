@@ -1977,6 +1977,7 @@ export function IssueProperties({
         color={issueProject?.color ?? null}
         icon={issueProject?.icon ?? null}
         size="sm"
+        appearance="icon"
       />
       <span className="text-sm truncate min-w-0" title={projectName(issue.projectId)}>{projectName(issue.projectId)}</span>
     </>

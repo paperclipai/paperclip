@@ -263,6 +263,22 @@ export const ISSUE_COMMENT_METADATA_ROW_TYPES = [
 ] as const;
 export type IssueCommentMetadataRowType = (typeof ISSUE_COMMENT_METADATA_ROW_TYPES)[number];
 
+export const MINICHAT_CONTEXT_KINDS = [
+  "record",
+  "database",
+  "agent_config",
+  "routine",
+  "skill",
+  "task",
+  "responsibility",
+  "project",
+  "approval",
+  "costs",
+  "run",
+  "connection",
+] as const;
+export type MinichatContextKind = (typeof MINICHAT_CONTEXT_KINDS)[number];
+
 export function clampIssueRequestDepth(value: number | null | undefined): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return 0;
   return Math.min(MAX_ISSUE_REQUEST_DEPTH, Math.max(0, Math.floor(value)));
