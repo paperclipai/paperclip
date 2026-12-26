@@ -627,6 +627,7 @@ export async function resolveExecutionRunAdapterConfig(input: {
       companyId: input.companyId,
       configuredCodexHome: readNonEmptyString(resolvedEnv.CODEX_HOME),
       configuredApiKey: readNonEmptyString(resolvedEnv.OPENAI_API_KEY),
+      configuredEnv: resolvedEnv,
     });
     if (readiness.managed && !readiness.ready) {
       throw new ConfigurationIncompleteFailure(
