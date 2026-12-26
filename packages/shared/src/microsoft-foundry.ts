@@ -286,7 +286,7 @@ export const azureFoundryRunnerAgentConfigSchema = z
     foundryAgentName: z.string().trim().min(1).max(256),
     foundryAgentVersion: z.string().trim().min(1).max(128).optional(),
     foundryProtocol: z.enum(MICROSOFT_FOUNDRY_PROTOCOLS).default("responses"),
-    enablePaperclipMcp: z.boolean().default(false),
+    enablePaperclipMcp: z.boolean().default(true),
     foundryPortalUrl: z
       .string()
       .trim()
