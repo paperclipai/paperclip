@@ -9,7 +9,6 @@ describe("buildNewAgentRuntimeConfig", () => {
         enabled: false,
         intervalSec: 300,
         wakeOnDemand: true,
-        skipTimerWhenNoActionableWork: true,
         cooldownSec: 10,
       },
     });
@@ -26,7 +25,6 @@ describe("buildNewAgentRuntimeConfig", () => {
         enabled: true,
         intervalSec: 3600,
         wakeOnDemand: true,
-        skipTimerWhenNoActionableWork: true,
         cooldownSec: 10,
       },
     });
