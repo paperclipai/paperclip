@@ -14,6 +14,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-
 import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "../../../services/acknowledged-native-stop.js";
 import { isVerifiedPreDispatchTaskWaitRun } from "../../../services/heartbeat/run-failure-cause.js";
 import { readRunCancellation } from "../../../services/run-cancellation.js";
+import { readRefusedTaskChatRetry, readTaskRetryIntent } from "../../../services/task-retry.js";
 import { withRunRedactionHistory } from "../../../services/run-secret-redaction.js";
 import { CHAT_COMPLETION_WAKE_REASON, isCompletedOnboardingHandoffWake, settleReportedChatCompletions } from "../../../services/chat-completion-delivery.js";
 import { earlierDeclinedOutcomeReply } from "../../../services/chat-interaction-outcome-report.js";
@@ -653,6 +654,25 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         companyId: input.deferredAgent.companyId,
         agentId: input.deferredAgent.id,
       });
+      const explicitRetrySourceId = readRefusedTaskChatRetry(input.payload)
+        ? null
+        : readTaskRetryIntent(input.payload)?.sourceRunId
+          ?? readNonEmptyString(input.contextSnapshot.explicitRetryOfRunId);
+      const explicitRetryOfRunId = explicitRetrySourceId
+        ? (await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.companyId, input.companyId),
+            eq(heartbeatRuns.id, explicitRetrySourceId),
+            eq(heartbeatRuns.agentId, input.deferredAgent.id),
+            sql`coalesce(
+              ${heartbeatRuns.issueId}::text,
+              ${heartbeatRuns.nativeIssueId}::text,
+              nullif(${heartbeatRuns.contextSnapshot}->>'issueId', ''),
+              nullif(${heartbeatRuns.contextSnapshot}->>'taskId', ''),
+              nullif(${heartbeatRuns.contextSnapshot}->>'taskKey', '')
+            ) = ${input.issue.id}`,
+            notInArray(heartbeatRuns.status, [...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES]),
+          )).limit(1))[0]?.id ?? null
+        : null;
       const newRun = await tx
         .insert(heartbeatRuns)
         .values({
@@ -664,7 +684,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           wakeupRequestId: input.wakeId,
           retryOfRunId: input.authorizedFailedChatRetry
             ? readNonEmptyString(input.contextSnapshot.retryOfRunId)
-            : null,
+            : explicitRetryOfRunId,
           contextSnapshot: input.contextSnapshot,
           responsibleUserId: input.responsibleUserId,
           sessionIdBefore: input.sessionBefore,
