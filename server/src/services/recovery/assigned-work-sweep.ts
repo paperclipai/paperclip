@@ -550,7 +550,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     for (const issue of issueRows) {
       const ownedRuns: AssignedWorkFacts["activeRuns"] = [];
       for (const run of activeRuns.filter(row => row.issueId === issue.id)) {
-        ownedRuns.push({ id: run.id, status: run.status, scheduledRetryAt: run.scheduledRetryAt,
+        ownedRuns.push({ id: run.id, agentId: run.agentId, createdAt: new Date(run.createdAt), status: run.status, scheduledRetryAt: run.scheduledRetryAt,
           owner: stalledRunIds.has(run.id) && run.status === "running" ? "stalled" : await runOwner(run as RunRow, at, proveOwners),
           queuedStall: run.stalledQueued ? { personWork: personQueuedIds.has(run.id) || Boolean(run.explicitUserContinuation),
             replacement: Boolean(run.replacesStalledRunId), queuedSince: new Date(run.createdAt) } : null });

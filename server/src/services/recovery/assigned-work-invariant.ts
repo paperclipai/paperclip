@@ -144,7 +144,7 @@ export type AssignedWorkFacts = {
     awaitingFirstMessage: boolean;
   };
   /** Non-terminal runs (queued, running, scheduled_retry) for this task. */
-  activeRuns: Array<{ id: string; status: string; scheduledRetryAt: Date | null; owner: RunOwnerVerdict;
+  activeRuns: Array<{ id: string; agentId?: string; createdAt?: Date; status: string; scheduledRetryAt: Date | null; owner: RunOwnerVerdict;
     queuedStall?: { personWork: boolean; replacement: boolean; queuedSince: Date } | null }>;
   latestRun: {
     id: string;
@@ -236,11 +236,17 @@ export function evaluateAssignedWork(facts: AssignedWorkFacts, now: Date = new D
   // fails closed: during a deploy overlap another server may still own it.
   const stalledQueued = issue.status === "blocked" ? undefined
     : facts.activeRuns.find(run => run.status === "queued" && run.queuedStall);
-  const live = facts.activeRuns.find(run => (run.status === "queued" || run.status === "running")
-    && run.owner !== "gone" && run.owner !== "stalled" && !(stalledQueued && run.queuedStall));
+  const isLive = (run: AssignedWorkFacts["activeRuns"][number]) => (run.status === "queued" || run.status === "running")
+    && run.owner !== "gone" && run.owner !== "stalled" && !(stalledQueued && run.queuedStall);
+  const live = facts.activeRuns.find(isLive);
   if (live) {
     if (issue.status === "blocked" && !waitingReason(facts, now)) {
-      return { kind: "violation", reason: "blocked_with_live_run", runId: live.id, stale: false };
+      const blockedAt = issue.blockedTransitionAt ?? issue.updatedAt;
+      const successor = facts.activeRuns.find(run => isLive(run) && !run.queuedStall
+        && run.agentId === issue.assigneeAgentId && run.createdAt && run.createdAt > blockedAt);
+      if (successor) {
+        return { kind: "violation", reason: "blocked_with_live_run", runId: successor.id, stale: false };
+      }
     }
     return { kind: "ok", clause: "live_run", runId: live.id };
   }

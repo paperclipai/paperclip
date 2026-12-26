@@ -18,6 +18,7 @@ import {
   issueComments,
   issueRelations,
   issueWatchdogs,
+  issueThreadInteractions,
   issues,
   principalPermissionGrants,
 } from "@paperclipai/db";
@@ -30,7 +31,7 @@ import { runningProcesses } from "../adapters/index.ts";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
-import { taskWatchdogService } from "../services/task-watchdogs.js";
+import { classifyTaskWatchdogSubtree, taskWatchdogService } from "../services/task-watchdogs.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 
 const mockAdapterExecute = vi.hoisted(() =>
@@ -423,6 +424,126 @@ describeEmbeddedPostgres("issue watchdog routes", () => {
       .from(activityLog)
       .where(and(eq(activityLog.entityId, res.body.id), eq(activityLog.action, "issue.task_watchdog_triggered")));
     expect(taskWatchdogActivity).toHaveLength(0);
+  });
+
+  it.each([
+    { scenario: "orphan", operation: "comment", expected: 201 },
+    { scenario: "orphan", operation: "patch", expected: 200 },
+    { scenario: "recorded", operation: "comment", expected: 409 },
+    { scenario: "recorded", operation: "patch", expected: 409 },
+    { scenario: "changed", operation: "patch", expected: 409 },
+    { scenario: "live", operation: "patch", expected: 409 },
+    { scenario: "waiting", operation: "patch", expected: 409 },
+    { scenario: "incomplete", operation: "patch", expected: 409 },
+  ])("revalidates source writes: $scenario $operation", async ({ scenario, operation, expected }) => {
+    const companyId = await seedCompany();
+    const watchdogAgentId = await seedAgent(companyId, { name: "Disposition Watchdog" });
+    const sourceAgentId = await seedAgent(companyId, { name: "Watched Assignee" });
+    const watchedIssueId = await seedIssue(companyId, { status: "blocked", assigneeAgentId: sourceAgentId });
+    const watchdogIssueId = await seedIssue(companyId, {
+      parentId: watchedIssueId,
+      assigneeAgentId: watchdogAgentId,
+      originKind: "task_watchdog",
+      originId: watchedIssueId,
+    });
+    const runId = await seedWatchdogRun({ companyId, watchdogAgentId, watchedIssueId, watchdogIssueId });
+    const predicate = and(eq(issueWatchdogs.companyId, companyId), eq(issueWatchdogs.issueId, watchedIssueId));
+    const [watchdog] = await db.select().from(issueWatchdogs).where(predicate);
+    expect(watchdog?.lastObservedFingerprint).toEqual(expect.any(String));
+    expect(watchdog?.lastObservedStopSnapshot).toMatchObject({ fingerprint: watchdog.lastObservedFingerprint });
+    await db.update(issueWatchdogs).set({
+      lastReviewedFingerprint: scenario === "recorded" ? watchdog.lastObservedFingerprint : null,
+      lastReviewedStopSnapshot: watchdog.lastObservedStopSnapshot,
+    }).where(predicate);
+
+    if (scenario === "changed") {
+      await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, watchedIssueId));
+    } else if (scenario === "live") {
+      await db.insert(heartbeatRuns).values({ companyId, agentId: sourceAgentId, status: "running",
+        contextSnapshot: { issueId: watchedIssueId } });
+    } else if (scenario === "waiting") {
+      await db.insert(issueThreadInteractions).values({ companyId, issueId: watchedIssueId,
+        kind: "ask_user_questions", status: "pending", payload: { version: 1, questions: [] } });
+    } else if (scenario === "incomplete") {
+      const ids = Array.from({ length: 100 }, () => randomUUID());
+      await db.insert(issues).values(ids.map((id, index) => ({
+        companyId, id, parentId: ids[index - 1] ?? watchedIssueId, title: "Nested issue",
+      })));
+    }
+
+    const app = createApp(companyId, { type: "agent", agentId: watchdogAgentId, companyId, runId, source: "agent_jwt" });
+    const response = operation === "comment"
+      ? await request(app).post(`/api/issues/${watchedIssueId}/comments`).send({ body: "Review note" })
+      : await request(app).patch(`/api/issues/${watchedIssueId}`).send({ status: "todo" });
+    expect(response.status, JSON.stringify(response.body)).toBe(expected);
+    if (expected === 409) {
+      const details = response.body.details;
+      if (scenario === "changed" || scenario === "waiting") {
+        expect(details.currentState).toBe("stopped");
+        expect(details.currentStopFingerprint).not.toBe(details.runStopFingerprint);
+      } else {
+        expect(details.currentState).toBe(scenario === "recorded" ? "already_reviewed" : scenario);
+      }
+    } else if (operation === "patch") expect(response.body.status).toBe("todo");
+  });
+
+  it.each([
+    { label: "matching reviewed fingerprint", mismatchedReviewedFingerprint: false, expectedState: "already_reviewed" },
+    { label: "mismatching reviewed fingerprint", mismatchedReviewedFingerprint: true, expectedState: "stopped" },
+  ])("shrinks the reviewed snapshot only when the reviewed fingerprint matches: $label", async (
+    { mismatchedReviewedFingerprint, expectedState },
+  ) => {
+    const companyId = "company-shrink";
+    const updatedAt = new Date("2026-01-01T00:00:00.000Z");
+    const issue = (id: string, parentId: string | null, status: string) => ({
+      id,
+      companyId,
+      identifier: id.toUpperCase(),
+      title: id,
+      status,
+      parentId,
+      assigneeAgentId: null,
+      assigneeUserId: null,
+      originKind: "manual",
+      updatedAt,
+      createdAt: updatedAt,
+    });
+    const root = issue("watched-root", null, "in_progress");
+    const leafA = issue("leaf-a", root.id, "todo");
+    const leafB = issue("leaf-b", root.id, "todo");
+    const baseInput = {
+      issues: [root, leafA, leafB],
+      activeRuns: [],
+      queuedWakeRequests: [],
+      blockers: [],
+      pendingInteractions: [],
+      pendingApprovals: [],
+      completedRunIssueIds: [],
+    };
+    const reviewed = classifyTaskWatchdogSubtree({
+      ...baseInput,
+      watchdog: { companyId, issueId: root.id, lastReviewedFingerprint: null },
+    });
+    expect(reviewed.state).toBe("stopped");
+    if (reviewed.state !== "stopped") return;
+    expect(reviewed.stopSnapshot.materialLeaves.map((leaf) => leaf.issueId)).toEqual([leafA.id, leafB.id]);
+
+    const current = classifyTaskWatchdogSubtree({
+      ...baseInput,
+      issues: [root, leafA, { ...leafB, status: "done" }],
+      watchdog: {
+        companyId,
+        issueId: root.id,
+        lastReviewedFingerprint: mismatchedReviewedFingerprint
+          ? `${reviewed.stopFingerprint}-mismatched`
+          : reviewed.stopFingerprint,
+        lastReviewedStopSnapshot: reviewed.stopSnapshot,
+      },
+    });
+    expect(current.state).toBe(expectedState);
+    if (current.state === "stopped") {
+      expect(current.stopSnapshot.materialLeaves.map((leaf) => leaf.issueId)).toEqual([leafA.id]);
+    }
   });
 
   it("enforces persisted watchdog scope for issue mutations and child creation", async () => {
