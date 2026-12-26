@@ -12,6 +12,7 @@ on:
       - scripts/runner-debug-crate-cache.mjs
       - scripts/benchmark-ci-work.mjs
       - scripts/run-vitest-stable.mjs
+      - scripts/vitest-temp-cleanup.mjs
       - server/src/__tests__/setup-supertest.ts
       - server/src/__tests__/workspace-runtime.test.ts
       - server/src/services/workspace-git-snapshot-streaming.test.ts
@@ -48,6 +49,7 @@ jobs:
           changed=$(git diff --name-only HEAD^1 HEAD -- \
             scripts/benchmark-ci-work.mjs \
             scripts/run-vitest-stable.mjs \
+            scripts/vitest-temp-cleanup.mjs \
             server/src/__tests__/setup-supertest.ts \
             server/src/__tests__/workspace-runtime.test.ts \
             server/src/services/workspace-git-snapshot-streaming.test.ts)
