@@ -27,7 +27,8 @@ export async function markIdleBackupWakeRequired(directory: string): Promise<voi
 /** Read the entire archive to verify the gzip trailer, then persist its bytes
  * and directory entry before allowing compute to stop. The backup runner
  * retains its in-flight receipt until this function settles. */
-export async function verifyIdleDatabaseBackup(backupFile: string): Promise<void> {
+export async function verifyIdleDatabaseBackup(backupFile: string, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
   const handle = await open(backupFile, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const stat = await handle.stat();
@@ -37,8 +38,10 @@ export async function verifyIdleDatabaseBackup(backupFile: string): Promise<void
       createReadStream(backupFile, { fd: handle.fd, autoClose: false }),
       createGunzip(),
       new Writable({ write(chunk, _encoding, done) { bytes += chunk.length; done(); } }),
+      { signal },
     );
     if (bytes === 0) throw new Error("Idle backup archive contains no SQL");
+    signal?.throwIfAborted();
     await handle.sync();
   } finally { await handle.close(); }
   await syncDirectory(path.dirname(backupFile));
