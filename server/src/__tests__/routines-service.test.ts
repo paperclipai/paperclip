@@ -269,6 +269,104 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect((await f.svc.getTrigger(signed.trigger.id))!.signingMode).toBe("bearer");
   });
 
+  it("blocks agent actors from setting or restoring changed routine env while allowing board actors and unchanged env restores", async () => {
+    const f = await seedFixture();
+    const otherAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: otherAgentId,
+      companyId: f.companyId,
+      name: "OtherCoder",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const agent = { requester: null, agentId: f.agentId };
+    const board = { requester: null, userId: "board-user" };
+
+    await expect(
+      f.svc.create(
+        f.companyId,
+        {
+          title: "Agent env attempt",
+          assigneeAgentId: f.agentId,
+          priority: "medium",
+          status: "active",
+          concurrencyPolicy: "coalesce_if_active",
+          catchUpPolicy: "skip_missed",
+          variables: [],
+          env: { SHELLOPTS: "xtrace" },
+        },
+        agent,
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+
+    await expect(
+      f.svc.update(f.routine.id, { env: { SHELLOPTS: "xtrace" } }, agent),
+    ).rejects.toMatchObject({ status: 403 });
+
+    await f.svc.update(f.routine.id, { env: { SAFE_FLAG: "1" } }, board);
+    const revWithEnv = (await f.svc.listRevisions(f.routine.id))[0]!.id;
+    await f.svc.update(f.routine.id, { title: "Same env title edit" }, board);
+    const revSameEnv = (await f.svc.listRevisions(f.routine.id))[0]!.id;
+    const restoredSame = await f.svc.restoreRevision(f.routine.id, revWithEnv, agent);
+    expect(restoredSame.routine.title).toBe(f.routine.title);
+    expect(revSameEnv).toBeTruthy();
+
+    await expect(
+      f.svc.update(f.routine.id, { assigneeAgentId: otherAgentId }, agent),
+    ).rejects.toMatchObject({ status: 403 });
+
+    await expect(
+      f.svc.runRoutine(f.routine.id, { source: "manual", assigneeAgentId: otherAgentId }, agent),
+    ).rejects.toMatchObject({ status: 403 });
+
+    await f.svc.update(f.routine.id, { assigneeAgentId: otherAgentId }, board);
+    const revOtherAssigneeWithEnv = (await f.svc.listRevisions(f.routine.id))[0]!.id;
+    await f.svc.update(f.routine.id, { assigneeAgentId: f.agentId }, board);
+    await expect(
+      f.svc.restoreRevision(f.routine.id, revOtherAssigneeWithEnv, agent),
+    ).rejects.toMatchObject({ status: 403 });
+    expect((await f.svc.get(f.routine.id))!.assigneeAgentId).toBe(f.agentId);
+
+    await f.svc.update(f.routine.id, { env: null }, board);
+    await expect(f.svc.restoreRevision(f.routine.id, revWithEnv, agent)).rejects.toMatchObject({ status: 403 });
+    expect((await f.svc.get(f.routine.id))!.env).toBeNull();
+
+    // Concurrent race: board sets env while holding FOR UPDATE; agent's pre-lock read sees env=null
+    // and blocks on the row lock, then must still be rejected once locked.env is observed.
+    let releaseLock!: () => void;
+    const lockHeld = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    let lockAcquired!: () => void;
+    const waitForLock = new Promise<void>((resolve) => {
+      lockAcquired = resolve;
+    });
+    const boardEnvTx = db.transaction(async (tx) => {
+      await tx.execute(sql`select id from ${routines} where ${routines.id} = ${f.routine.id} for update`);
+      lockAcquired();
+      await tx
+        .update(routines)
+        .set({ env: { RACE_GUARD: { type: "plain", value: "1" } } })
+        .where(eq(routines.id, f.routine.id));
+      await lockHeld;
+    });
+    await waitForLock;
+    const racingAgentReassign = f.svc.update(f.routine.id, { assigneeAgentId: otherAgentId }, agent);
+    // Let racingAgentReassign read pre-lock existing row (env=null) and queue on FOR UPDATE.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    releaseLock();
+    await boardEnvTx;
+    await expect(racingAgentReassign).rejects.toMatchObject({ status: 403 });
+    expect((await f.svc.get(f.routine.id))!.assigneeAgentId).toBe(f.agentId);
+
+    const restoredBoard = await f.svc.restoreRevision(f.routine.id, revWithEnv, board);
+    expect(restoredBoard.routine.env).toEqual({ SAFE_FLAG: { type: "plain", value: "1" } });
+  });
+
   it("preserves creation ancestry through regular webhooks, child tasks, and standalone follow-ups", async () => {
     vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID().repeat(2));
     const f = await seedFixture();
