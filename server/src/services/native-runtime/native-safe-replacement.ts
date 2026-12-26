@@ -551,7 +551,7 @@ export async function reconcileSafeNativeReplacements(
         && (!remoteWorkspace?.workspacePreserved || !remoteWorkspace.providerStopped))) continue;
       const completedInvocation = (row: typeof invocations[number]) =>
         row.status === "succeeded" && Boolean(row.completedAt) && Boolean(row.resultHash);
-      const executions = stopProofUnavailable ? (await db
+      const executions = (await db
         .select({ seq: heartbeatRunEvents.seq, eventType: heartbeatRunEvents.eventType, payload: heartbeatRunEvents.payload })
         .from(heartbeatRunEvents)
         .where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
@@ -560,21 +560,22 @@ export async function reconcileSafeNativeReplacements(
           const envelope = record(event.payload);
           return { seq: event.seq, eventType: event.eventType,
             payload: envelope.prpEvent ? record(record(envelope.prpEvent).payload) : envelope };
-        }) : [];
+        });
+      const unconfirmedProviderActions = [...new Set(uncertainProviderActions.flatMap(action => {
+        const started = executions.find(event => event.eventType === "tool.execution.started"
+          && String(event.payload.executionId ?? event.payload.name) === action);
+        const executionId = started?.payload.executionId;
+        if (started && executionId != null && executions.some(event => event.eventType === "tool.execution.completed"
+          && event.seq > started.seq && event.payload.executionId === executionId && event.payload.status === "completed"
+          && (event.payload.exitCode == null || event.payload.exitCode === 0) && event.payload.error == null))
+          return [];
+        if (started && started.payload.transport !== "process" && invocations.some(row => completedInvocation(row)
+          && (row.id === executionId || row.correlationId === executionId))) return [];
+        return [typeof started?.payload.name === "string" ? started.payload.name : action];
+      }))];
       const unconfirmedActions = stopProofUnavailable ? [...new Set([
         ...invocations.filter(row => row.riskLevel !== "read" && !completedInvocation(row)).map(row => row.toolName),
-        ...uncertainProviderActions.flatMap(action => {
-          const started = executions.find(event => event.eventType === "tool.execution.started"
-            && String(event.payload.executionId ?? event.payload.name) === action);
-          const executionId = started?.payload.executionId;
-          if (started && executionId != null && executions.some(event => event.eventType === "tool.execution.completed"
-            && event.seq > started.seq && event.payload.executionId === executionId && event.payload.status === "completed"
-            && (event.payload.exitCode == null || event.payload.exitCode === 0) && event.payload.error == null))
-            return [];
-          if (started && started.payload.transport !== "process" && invocations.some(row => completedInvocation(row)
-            && (row.id === executionId || row.correlationId === executionId))) return [];
-          return [typeof started?.payload.name === "string" ? started.payload.name : action];
-        }),
+        ...unconfirmedProviderActions,
       ])] : [];
       const unprovenAction = unconfirmedActions[0];
       const isContextWindowExhausted =
@@ -680,6 +681,7 @@ export async function reconcileSafeNativeReplacements(
           )
             return;
           await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
+          const inventoryDenied = decision.cause === "provider_effect_inventory_unavailable";
           await tx
             .update(nativeRunFinalizations)
             .set({
@@ -688,6 +690,8 @@ export async function reconcileSafeNativeReplacements(
                 replacementDenied: decision.cause,
                 nextAction,
                 ...(unconfirmedActions.length ? { unconfirmedActions } : {}),
+                ...(inventoryDenied && unconfirmedProviderActions.length ? { unconfirmedActions: unconfirmedProviderActions } : {}),
+                ...(inventoryDenied ? { providerEffectInventoryUnavailable: true } : {}),
               },
               updatedAt: now,
             })
