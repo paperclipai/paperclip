@@ -153,7 +153,7 @@ importers:
     dependencies:
       novita-sandbox:
         specifier: ^2.1.5
-        version: 2.1.6
+        version: 2.1.7
     devDependencies:
       '@types/node':
         specifier: ^24.0.0
@@ -1367,8 +1367,8 @@ packages:
     resolution: {integrity: sha512-+P72GAjVAbTxjjwUmwjVrqrdZROD4nf8KgpBoDxqXXTiYZZt/ud60dE5yvCSr9lRO8e8yv6kgJIC0K0PfZFVQw==}
     hasBin: true
 
-  novita-sandbox@2.1.6:
-    resolution: {integrity: sha512-qQH2w7glCfUCZDNz3zccxEtgoY/tQfe7VvedBP+vimq8BwLJR8/scJZyPdZHkvhbyJSR2WgNurCRDFcQ2IHsvw==}
+  novita-sandbox@2.1.7:
+    resolution: {integrity: sha512-h2ChGR2d3oDO0dBYrDdViAD05NeHs10wi9ZfGw0x+3odcv+HUvvBgtf8V98od09XiHa861QUladzL2lTb9lu4w==}
     engines: {node: '>=20'}
 
   oauth4webapi@3.8.9:
@@ -1501,10 +1501,6 @@ packages:
 
   tar@8.1.10:
     resolution: {integrity: sha512-2IlAw0dLp0+kNuJYBrd8mqvIWu7TBJUY3+C0iJW2FvjIKGlzxwVVGN37xrdjvMzCmwxBgDSSYUjJa5LvAvw5Cg==}
-    engines: {node: '>=22'}
-
-  tar@8.1.12:
-    resolution: {integrity: sha512-4XjYPYgLAbjmPxcXv/3CNUO3aNJ17yVhYGbGLlI7ZUnT9BU8Jy24Vs1+6IhLzx3DGPdTom1SNkuvvXblX4CH2w==}
     engines: {node: '>=22'}
 
   teex@1.0.1:
@@ -2441,7 +2437,7 @@ snapshots:
       chalk: 5.6.2
       glob: 14.0.9
       platform: 1.3.6
-      tar: 8.1.12
+      tar: 8.1.10
       undici: 8.14.1
 
   emoji-regex@8.0.0: {}
@@ -2663,7 +2659,7 @@ snapshots:
       detect-libc: 2.1.2
     optional: true
 
-  novita-sandbox@2.1.6:
+  novita-sandbox@2.1.7:
     dependencies:
       '@bufbuild/protobuf': 2.17.0
       '@connectrpc/connect': 2.0.0-rc.3(@bufbuild/protobuf@2.17.0)
@@ -2882,8 +2878,6 @@ snapshots:
       yallist: 5.0.0
 
   tar@8.1.10: {}
-
-  tar@8.1.12: {}
 
   teex@1.0.1:
     dependencies:

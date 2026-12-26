@@ -208,6 +208,10 @@ function lexSqlForScan(input: string, preserveQuotedIdentifiers: boolean): strin
       }
     }
 
+    if ((ch === "U" || ch === "u") && next === "&" && (input[i + 2] === "\"" || input[i + 2] === "'")) {
+      throw new Error("Plugin SQL contains a disallowed Unicode-escaped literal or identifier");
+    }
+
     out += ch;
     i += 1;
   }
@@ -362,6 +366,16 @@ function extractQualifiedRefs(statement: string): SqlRef[] {
       groups: "schema-table",
       keyword: "create index",
     },
+    {
+      pattern: /\btable\s+(?:only\s+)?(?:\(\s*)*"?([A-Za-z_][A-Za-z0-9_]*)"?\s*\.\s*"?([A-Za-z_][A-Za-z0-9_]*)"?/gi,
+      groups: "schema-table",
+      keyword: "table",
+    },
+    {
+      pattern: /[(,]\s*like\s+"?([A-Za-z_][A-Za-z0-9_]*)"?\s*\.\s*"?([A-Za-z_][A-Za-z0-9_]*)"?/gi,
+      groups: "schema-table",
+      keyword: "like",
+    },
   ];
 
   for (const { pattern, ...mapping } of patterns) {
@@ -435,6 +449,11 @@ function assertNoUnqualifiedTableRefs(statement: string): void {
       throw new Error(`Plugin SQL must use fully qualified schema names (found unqualified "${rawIdent}")`);
     }
   }
+  const unqualifiedLikePattern = /[(,]\s*like\s+(?:"((?:""|[^"])+)"|([A-Za-z_][A-Za-z0-9_]*))(?![A-Za-z0-9_"])(?!\s*\.)/gi;
+  for (const match of cleaned.matchAll(unqualifiedLikePattern)) {
+    const rawIdent = match[1] !== undefined ? match[1].replace(/""/g, "\"") : (match[2] ?? "");
+    throw new Error(`Plugin SQL must use fully qualified schema names (found unqualified "${rawIdent}")`);
+  }
 }
 
 function assertAllowedPublicRead(
@@ -465,16 +484,54 @@ function assertNoBannedSql(statement: string): void {
     /\bdo\s+(?:\$\$|language\b)/,
     /^(?:set|reset)\s+(?:local\s+|session\s+)?(?:role|session\s+authorization|search_path)\b/,
     /\b(?:load|listen|notify|prepare|execute|deallocate|lock\s+table|vacuum)\b/,
+    /\binherits\s*\(/,
+    /\balter\s+table\b[\s\S]*\binherit\b/,
+    /\b(?:attach|detach)\s+partition\b/,
+    /\bpartition\s+of\b/,
   ];
   const matched = banned.find((pattern) => pattern.test(normalized));
   if (matched) {
     throw new Error(`Plugin SQL contains a disallowed statement or clause: ${matched.source}`);
   }
   const withIdentifiers = stripSqlCommentsAndLiterals(statement).replace(/\s+/g, " ").toLowerCase();
-  const bannedFunctionPattern = /(?:\b|")(?:pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|lo_import|lo_export|lo_get|lo_put|dblink|dblink_exec|query_to_xml|set_config|current_setting|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile)"?\s*\(/;
+  const bannedFunctionPattern =
+    /(?:\b|")(?:(?:query|table|schema|database|cursor)_to_xml(?:schema|_and_xmlschema)?|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_ls_logdir|pg_ls_waldir|pg_ls_tmpdir|pg_ls_archive_statusdir|pg_ls_logicalmapdir|pg_ls_logicalsnapdir|pg_ls_replslotdir|pg_stat_file|pg_stat_activity|pg_stat_get_activity|pg_get_viewdef|pg_get_functiondef|pg_get_ruledef|pg_get_triggerdef|pg_get_indexdef|pg_export_snapshot|pg_current_logfile|pg_relation_filepath|pg_tablespace_location|lo_(?:import|export|get|put|open|read|write|create|unlink|from_bytea|truncate|truncate64|lseek|lseek64|tell|tell64|close)|dblink(?:_[a-z0-9_]+)?|set_config|current_setting|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile)"?\s*\(/;
   if (bannedFunctionPattern.test(withIdentifiers)) {
     throw new Error("Plugin SQL contains a disallowed database function call");
   }
+}
+
+function assertNamespaceScopedCommentStatement(statement: string, namespace: string): void {
+  const cleaned = stripSqlCommentsAndLiterals(statement).replace(/\s+/g, " ").trim();
+  const ident = `(?:[A-Za-z_][A-Za-z0-9_]*|"(?:""|[^"])+")`;
+  const patterns = [
+    new RegExp(
+      `^comment\\s+on\\s+(?:table|view|materialized\\s+view|index|sequence|type)\\s+(${ident})\\s*\\.\\s*${ident}\\s+is\\s+(?:''|null)$`,
+      "i",
+    ),
+    new RegExp(
+      `^comment\\s+on\\s+column\\s+(${ident})\\s*\\.\\s*${ident}\\s*\\.\\s*${ident}\\s+is\\s+(?:''|null)$`,
+      "i",
+    ),
+    new RegExp(
+      `^comment\\s+on\\s+constraint\\s+${ident}\\s+on\\s+(?:domain\\s+)?(${ident})\\s*\\.\\s*${ident}\\s+is\\s+(?:''|null)$`,
+      "i",
+    ),
+  ];
+  for (const pattern of patterns) {
+    const match = pattern.exec(cleaned);
+    if (match) {
+      const rawSchema = match[1]!;
+      const schema = rawSchema.startsWith("\"")
+        ? rawSchema.slice(1, -1).replace(/""/g, "\"")
+        : rawSchema.toLowerCase();
+      if (schema !== namespace) {
+        throw new Error(`Plugin SQL COMMENT ON references schema "${schema}" outside namespace "${namespace}"`);
+      }
+      return;
+    }
+  }
+  throw new Error(`Plugin COMMENT ON statements must target a qualified object inside namespace "${namespace}"`);
 }
 
 export function validatePluginMigrationStatement(
@@ -500,8 +557,13 @@ export function validatePluginMigrationStatement(
     throw new Error("Plugin migrations cannot delete data");
   }
 
+  if (normalized.startsWith("comment ")) {
+    assertNamespaceScopedCommentStatement(singleStatement, namespace);
+    return;
+  }
+
   const ddlOrBackfillAllowed =
-    /^(create|alter|comment)\b/.test(normalized) ||
+    /^(create|alter)\b/.test(normalized) ||
     /^(insert\s+into|update)\b/.test(normalized) ||
     (normalized.startsWith("with ") && /\b(insert\s+into|update)\b/.test(normalized));
   if (!ddlOrBackfillAllowed) {
@@ -509,7 +571,7 @@ export function validatePluginMigrationStatement(
   }
 
   const refs = extractQualifiedRefs(singleStatement);
-  if (refs.length === 0 && !normalized.startsWith("comment ")) {
+  if (refs.length === 0) {
     throw new Error("Plugin migration objects must use fully qualified schema names");
   }
 
@@ -524,7 +586,7 @@ export function validatePluginMigrationStatement(
     "update",
   ]);
   const hasQualifiedObjectRef = refs.some((ref) => objectRefKeywords.has(ref.keyword));
-  if (!hasQualifiedObjectRef && !normalized.startsWith("comment ")) {
+  if (!hasQualifiedObjectRef) {
     throw new Error("Plugin migration objects must use fully qualified schema names");
   }
 
