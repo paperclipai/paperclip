@@ -14,6 +14,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import {
+  azureFoundryRunnerAgentConfigSchema,
   isValidMicrosoftFoundryPortalUrl,
   sanitizeMicrosoftFoundryPortalUrl,
 } from "@paperclipai/shared";
@@ -2564,6 +2565,78 @@ describe("Microsoft Foundry Layer 2 — MCP endpoint, revocation, authorization,
       else process.env.BETTER_AUTH_SECRET = savedAuth;
       if (savedMode === undefined) delete process.env.PAPERCLIP_DEPLOYMENT_MODE;
       else process.env.PAPERCLIP_DEPLOYMENT_MODE = savedMode;
+    }
+  });
+
+  it("always enforces enablePaperclipMcp=true for responses protocol (even on legacy false/undefined rows) and false for a2a", () => {
+    const connectionId = randomUUID();
+    const companyId = randomUUID();
+    const endpoint = "https://demo.services.ai.azure.com/api/projects/p1";
+
+    const parsedDefault = azureFoundryRunnerAgentConfigSchema.parse({
+      provider: "azure_foundry",
+      connectionId,
+      foundryAgentName: "triage-bot",
+    });
+    expect(parsedDefault.foundryProtocol).toBe("responses");
+    expect(parsedDefault.enablePaperclipMcp).toBe(true);
+
+    for (const storedMcp of [undefined, false, true] as const) {
+      const config = {
+        provider: "azure_foundry",
+        connectionId,
+        foundryAgentName: "triage-bot",
+        foundryProtocol: "responses",
+        ...(storedMcp !== undefined ? { enablePaperclipMcp: storedMcp } : {}),
+      };
+      const normalized = normalizePaperclipRunnerAdapterConfig("paperclip_runner", config);
+      expect(normalized.enablePaperclipMcp).toBe(true);
+
+      const profile = resolvePaperclipRunnerProviderProfile(config, { companyId });
+      expect(profile.provider).toBe("azure_foundry");
+      if (profile.provider === "azure_foundry") {
+        expect(profile.enablePaperclipMcp).toBe(true);
+      }
+
+      const nativeInput = resolvePaperclipRunnerNativeProviderInput({
+        companyId,
+        backend: "azure_foundry_agent_api",
+        adapterConfig: config,
+        azureFoundryConnection: { id: connectionId, projectEndpoint: endpoint },
+      });
+      expect(nativeInput.provider).toBe("azure_foundry");
+      if (nativeInput.provider === "azure_foundry") {
+        expect(nativeInput.azureFoundryProfile.enablePaperclipMcp).toBe(true);
+      }
+    }
+
+    for (const storedMcp of [undefined, false, true] as const) {
+      const a2aConfig = {
+        provider: "azure_foundry",
+        connectionId,
+        foundryAgentName: "a2a-bot",
+        foundryProtocol: "a2a",
+        ...(storedMcp !== undefined ? { enablePaperclipMcp: storedMcp } : {}),
+      };
+      const normalized = normalizePaperclipRunnerAdapterConfig("paperclip_runner", a2aConfig);
+      expect(normalized.enablePaperclipMcp).toBe(false);
+
+      const profile = resolvePaperclipRunnerProviderProfile(a2aConfig, { companyId });
+      expect(profile.provider).toBe("azure_foundry");
+      if (profile.provider === "azure_foundry") {
+        expect(profile.enablePaperclipMcp).toBe(false);
+      }
+
+      const nativeInput = resolvePaperclipRunnerNativeProviderInput({
+        companyId,
+        backend: "azure_foundry_agent_api",
+        adapterConfig: a2aConfig,
+        azureFoundryConnection: { id: connectionId, projectEndpoint: endpoint },
+      });
+      expect(nativeInput.provider).toBe("azure_foundry");
+      if (nativeInput.provider === "azure_foundry") {
+        expect(nativeInput.azureFoundryProfile.enablePaperclipMcp).toBe(false);
+      }
     }
   });
 });

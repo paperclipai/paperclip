@@ -48,9 +48,9 @@ export function FoundrySkillsNotice({
           <span className="font-mono text-foreground">{foundryAgentName}</span>{" "}
           runs as a custom agent hosted in your Azure Foundry project. Paperclip
           skill bundles are not injected into external Foundry containers —
-          manage its capabilities and workflow code in Microsoft Foundry, or
-          enable Paperclip MCP Tools under Runtime so it can collaborate on
-          tasks and Record Databases.
+          manage its capabilities and workflow code in Microsoft Foundry.
+          Paperclip MCP tools are included automatically so it can collaborate
+          on tasks and Record Databases.
         </p>
       </div>
     </div>
