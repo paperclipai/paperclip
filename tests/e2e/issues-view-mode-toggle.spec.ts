@@ -12,6 +12,11 @@ test("IssuesList view mode toggle renders one outer outline, straight sliding in
       data: { title: "Verify view toggle", status: "todo" },
     });
 
+    await page.route("**/api/workspace-preferences/me", async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ json: { ...(await response.json()), coordinatorWorkspaceEnabled: false } });
+    });
+
     await page.goto(`/${company.issuePrefix}/issues?view=all`);
 
     const toggle = page.locator('[role="group"][aria-label="View mode"]');
