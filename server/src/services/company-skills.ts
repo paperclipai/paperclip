@@ -6406,6 +6406,59 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   ): Promise<CompanySkill[]> {
     const out: CompanySkill[] = [];
     const bundledFolders = new Map<string, Awaited<ReturnType<typeof folderSvc.ensureBundledCategory>>>();
+    const bundledFilesByKey = new Map<string, CompanySkillVersionFileInventoryEntry[] | undefined>();
+    const bundledHashesByKey = new Map<string, string | null>();
+    for (const skill of imported) {
+      const incomingMeta = skill.metadata && isPlainRecord(skill.metadata) ? skill.metadata : {};
+      if (asString(incomingMeta.sourceKind) !== "paperclip_bundled" || bundledFilesByKey.has(skill.key)) continue;
+      const files = options.snapshots?.get(skill.key) ?? (skill.sourceLocator
+        ? await collectBundledVersionFileInventory(skill)
+        : undefined);
+      bundledFilesByKey.set(skill.key, files);
+      bundledHashesByKey.set(skill.key, files ? skillSnapshotHash(files) : null);
+    }
+    const bundledRows = new Map<string, { skill: CompanySkill | null; head: { releaseId: string | null;
+        authorAgentId: string | null; authorUserId: string | null; revisionNumber: number;
+        newestShippedRevision: number } | null; contentPublished: boolean; headContentMatches: boolean }>();
+    if (bundledFilesByKey.size > 0) {
+      const shippedContentCases = (headOnly: boolean) => sql.join([...bundledFilesByKey.entries()]
+        .filter(([, files]) => files !== undefined)
+        .map(([key, files]) => sql`when ${companySkills.key} = ${key} then exists(
+          select 1 from company_skill_versions v
+          left join company_skill_repository_snapshots s on s.id = v.package_snapshot_id
+          where v.company_skill_id = ${companySkills.id}
+            ${headOnly ? sql`and v.id = ${companySkills.currentVersionId}` : sql``}
+            and (v.file_inventory = ${JSON.stringify(files)}::jsonb
+              or s.content_hash = ${bundledHashesByKey.get(key)!})
+        )`), sql` `);
+      const rows = await database.select({ ...selectCompanySkillColumns(),
+          headReleaseId: companySkillVersions.releaseId,
+          headAuthorAgentId: companySkillVersions.authorAgentId,
+          headAuthorUserId: companySkillVersions.authorUserId,
+          headRevisionNumber: companySkillVersions.revisionNumber,
+          newestShippedRevision: sql<number>`coalesce((select max(v2.revision_number)
+            from company_skill_versions v2
+            where v2.company_skill_id = ${companySkills.id} and v2.release_id is null), 0)`,
+          contentPublished: sql<boolean>`case ${shippedContentCases(false)} else false end`,
+          headContentMatches: sql<boolean>`case ${shippedContentCases(true)} else false end`,
+        })
+        .from(companySkills)
+        .leftJoin(companySkillVersions, eq(companySkillVersions.id, companySkills.currentVersionId))
+        .where(and(eq(companySkills.companyId, companyId), inArray(companySkills.key, [...bundledFilesByKey.keys()]),
+          await visibility(database).condition(companyId)));
+      await Promise.all(rows.map(async (row) => {
+        const { headReleaseId, headAuthorAgentId, headAuthorUserId, headRevisionNumber,
+          newestShippedRevision, contentPublished, headContentMatches, ...skillRow } = row;
+        const head = row.currentVersionId ? {
+          releaseId: headReleaseId, authorAgentId: headAuthorAgentId, authorUserId: headAuthorUserId,
+          revisionNumber: headRevisionNumber ?? 0,
+          newestShippedRevision: Number(newestShippedRevision) } : null;
+        const skillRowTyped = toCompanySkill(skillRow);
+        bundledRows.set(skillRowTyped.key, { head, contentPublished: Boolean(contentPublished),
+          headContentMatches: Boolean(headContentMatches),
+          skill: options.includeFolderPath === false ? skillRowTyped : await enrichFolderPath(companyId, skillRowTyped) });
+      }));
+    }
     for (const skill of imported) {
       assertImportedSkillKeyAllowed(skill);
       assertImportedSkillSourceAllowed(skill);
@@ -6414,50 +6467,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       const incomingRepo = asString(incomingMeta.repo);
       const incomingKind = asString(incomingMeta.sourceKind);
       const base = options.bases?.get(skill.key);
-      const bundledFiles = incomingKind === "paperclip_bundled"
-        ? options.snapshots?.get(skill.key) ?? (skill.sourceLocator
-          ? await collectBundledVersionFileInventory(skill)
-          : undefined)
-        : undefined;
-      const bundledContentHash = bundledFiles ? skillSnapshotHash(bundledFiles) : null;
-      const bundledRow = incomingKind === "paperclip_bundled"
-        ? await database.select({ ...selectCompanySkillColumns(),
-            headReleaseId: companySkillVersions.releaseId,
-            headAuthorAgentId: companySkillVersions.authorAgentId,
-            headAuthorUserId: companySkillVersions.authorUserId,
-            headRevisionNumber: companySkillVersions.revisionNumber,
-            newestShippedRevision: sql<number>`coalesce((select max(v2.revision_number)
-              from company_skill_versions v2
-              where v2.company_skill_id = ${companySkills.id} and v2.release_id is null), 0)`,
-            contentPublished: bundledFiles
-              ? sql<boolean>`exists(
-                  select 1 from company_skill_versions v
-                  left join company_skill_repository_snapshots s on s.id = v.package_snapshot_id
-                  where v.company_skill_id = ${companySkills.id}
-                    and (v.file_inventory = ${JSON.stringify(bundledFiles)}::jsonb
-                      or s.content_hash = ${bundledContentHash})
-                )`
-              : sql<boolean>`false`,
-          })
-          .from(companySkills)
-          .leftJoin(companySkillVersions, eq(companySkillVersions.id, companySkills.currentVersionId))
-          .where(and(eq(companySkills.companyId, companyId), eq(companySkills.key, skill.key),
-            await visibility(database).condition(companyId)))
-          .then(async (rows): Promise<{ skill: CompanySkill | null; head: { releaseId: string | null;
-              authorAgentId: string | null; authorUserId: string | null; revisionNumber: number;
-              newestShippedRevision: number } | null; contentPublished: boolean }> => {
-            const row = rows[0];
-            if (!row) return { skill: null, head: null, contentPublished: false };
-            const { headReleaseId, headAuthorAgentId, headAuthorUserId, headRevisionNumber,
-              newestShippedRevision, contentPublished, ...skillRow } = row;
-            const head = row.currentVersionId ? {
-              releaseId: headReleaseId, authorAgentId: headAuthorAgentId, authorUserId: headAuthorUserId,
-              revisionNumber: headRevisionNumber ?? 0,
-              newestShippedRevision: Number(newestShippedRevision) } : null;
-            const skillRowTyped = toCompanySkill(skillRow);
-            return { head, contentPublished: Boolean(contentPublished),
-              skill: options.includeFolderPath === false ? skillRowTyped : await enrichFolderPath(companyId, skillRowTyped) };
-          })
+      const bundledFiles = bundledFilesByKey.get(skill.key);
+      const bundledContentHash = bundledHashesByKey.get(skill.key) ?? null;
+      const bundledRow = bundledFilesByKey.has(skill.key)
+        ? bundledRows.get(skill.key) ?? { skill: null, head: null, contentPublished: false, headContentMatches: false }
         : undefined;
       const existing = base ?? (bundledRow !== undefined ? bundledRow.skill : await getByKey(companyId, skill.key, database, options));
       const bundledHead = bundledRow?.head ?? null;
@@ -6532,7 +6545,13 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
           }).where(eq(companySkills.id, existing.id));
           current = { ...existing, metadata: cleared };
         }
-        if (bundledProtected || bundledUnchanged) {
+        // Shipped content already stored under an older revision keeps the head
+        // where it is: publishing it again would move the head back to that
+        // older build's files after an upgrade, regardless of row metadata
+        // drift. When the shipped content matches the head itself, the publish
+        // path still runs so drifted row metadata is repaired.
+        if (bundledProtected || bundledUnchanged
+            || ((bundledRow?.contentPublished ?? false) && !(bundledRow?.headContentMatches ?? false))) {
           out.push(current);
           continue;
         }
@@ -6579,7 +6598,13 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         });
         const publish = (database: DbOrTransaction, base: CompanySkill | null) => {
           const content = database === db ? publisher : publisherFor(database);
-          return content.install(base, candidate, values, options.publication);
+          return content.install(base, candidate, values, linked || base?.sourceType === "local_path" ? {
+            ...options.publication,
+            beforeLock: async tx => {
+              await notifyDeliveryWork(tx, DELIVERY_QUEUES.localSkills, companyId);
+              await options.publication?.beforeLock?.(tx);
+            },
+          } : options.publication);
         };
         let saved;
         if (!existing && incomingKind === "paperclip_bundled") {
