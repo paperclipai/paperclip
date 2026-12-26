@@ -5338,6 +5338,7 @@ export function recoveryService(
       successfulRunHandoffEscalated: 0,
       successfulRunHandoffRetried: 0,
       reviewParticipantRequeued: 0,
+      reviewParticipantRecoveryResolved: 0,
       escalated: 0,
       waitingOnReviewResolved: 0,
       providerQuotaMonitored: 0,
@@ -5626,8 +5627,40 @@ export function recoveryService(
         issue.id,
       );
       if (activeRecoveryAction?.ownerType === "board") {
-        result.skipped += 1;
-        continue;
+        const actionEvidence = parseObject(activeRecoveryAction.evidence);
+        const failedReviewRecoveryRetry =
+          readNonEmptyString(actionEvidence.retryReason) ===
+            EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON &&
+          UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES.includes(
+            String(actionEvidence.latestRunStatus ?? "") as (typeof UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES)[number],
+          );
+        const reviewParticipantInvokable =
+          issue.status === "in_review" &&
+          participantAgentId !== null &&
+          agentInvokable &&
+          activeRecoveryAction.cause === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON &&
+          !failedReviewRecoveryRetry &&
+          !(await hasUnverifiedNativeWorkspaceFinalizationOwner(
+            db,
+            activeRecoveryAction,
+          ));
+        const resolved = reviewParticipantInvokable
+          ? await recoveryActionsSvc.resolveActiveForIssue({
+              companyId: issue.companyId,
+              sourceIssueId: issue.id,
+              actionId: activeRecoveryAction.id,
+              status: "cancelled",
+              outcome: "cancelled",
+              resolutionNote:
+                "Recovery action became stale because the source issue now has a typed review participant.",
+            })
+          : null;
+        if (!resolved) {
+          result.skipped += 1;
+          continue;
+        }
+        result.reviewParticipantRecoveryResolved += 1;
+        result.issueIds.push(issue.id);
       }
 
       if (
