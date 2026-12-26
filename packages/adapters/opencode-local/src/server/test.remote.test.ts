@@ -71,6 +71,11 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
   };
 });
 
+const cliGeneration = vi.hoisted(() => vi.fn<() => Promise<1 | 2>>());
+vi.mock("./cli-version.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./cli-version.js")>()),
+  detectOpenCodeCliGenerationOnTarget: cliGeneration,
+}));
 import { testEnvironment } from "./test.js";
 import { discoverOpenCodeModels, ensureOpenCodeModelConfiguredAndAvailable } from "./models.js";
 
@@ -87,6 +92,7 @@ describe("opencode remote environment diagnostics", () => {
   beforeEach(async () => {
     configHome = await mkdtemp(path.join(os.tmpdir(), "paperclip-opencode-test-config-"));
     vi.stubEnv("XDG_CONFIG_HOME", configHome);
+    cliGeneration.mockReset().mockResolvedValue(1);
   });
 
   afterEach(async () => {
@@ -118,6 +124,35 @@ describe("opencode remote environment diagnostics", () => {
       await expect(stat(call[4].cwd)).rejects.toMatchObject({ code: "ENOENT" });
     },
   );
+
+  it("probes OpenCode 2.x with a private server, the variant in the model, and the probe directory as PWD", async () => {
+    cliGeneration.mockResolvedValue(2);
+    const result = await testEnvironment({ companyId: "company-1", adapterType: "paperclip_runner",
+      config: { model: "paperclip/gpt-oss:120b-cloud", variant: "high", env: { XDG_CONFIG_HOME: configHome } } });
+    expect(result.status).toBe("pass");
+    expect(runAdapterExecutionTargetProcess).toHaveBeenCalledExactlyOnceWith(
+      expect.any(String), null, "opencode",
+      ["run", "--format", "json", "--standalone", "--model", "paperclip/gpt-oss:120b-cloud#high"],
+      expect.objectContaining({ stdin: "Respond with hello." }),
+    );
+    const call = runAdapterExecutionTargetProcess.mock.calls[0] as unknown as [unknown, unknown, unknown, unknown, { cwd: string; env: Record<string, string> }];
+    expect(call[4].env.PWD).toBe(call[4].cwd);
+  });
+
+  it("reports the OpenCode 2.x no-route error as an unavailable model", async () => {
+    cliGeneration.mockResolvedValue(2);
+    const successfulProbe = await runAdapterExecutionTargetProcess.getMockImplementation()!();
+    runAdapterExecutionTargetProcess.mockResolvedValueOnce({ ...successfulProbe, exitCode: 1, stderr: "",
+      stdout: JSON.stringify({ type: "error", error: { type: "provider.no-route",
+        message: "Model unavailable: paperclip/deepseek-v4.1-flash:cloud" } }) });
+    const result = await testEnvironment({ companyId: "company-1", adapterType: "paperclip_runner",
+      config: { model: "paperclip/deepseek-v4.1-flash:cloud", env: { XDG_CONFIG_HOME: configHome } } });
+    expect(result.status).toBe("warn");
+    expect(result.checks).toContainEqual(expect.objectContaining({
+      code: "opencode_hello_probe_model_unavailable",
+      detail: expect.stringContaining("Model unavailable: paperclip/deepseek-v4.1-flash:cloud"),
+    }));
+  });
 
   it.each(["Missing Authentication header", "User not found."])(
     "reports a provider 401 as missing authentication, not a generic failure (%s)", async message => {

@@ -58,6 +58,12 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { isOpenCodeUnknownSessionError, parseOpenCodeJsonl, createOpenCodeJsonlParser } from "./parse.js";
 import {
+  detectOpenCodeCliGenerationOnTarget,
+  openCodeModelsArgs,
+  openCodeRunArgs,
+  type OpenCodeCliGeneration,
+} from "./cli-version.js";
+import {
   ensureOpenCodeModelConfiguredAndAvailable,
   isTruthyEnvFlag,
   parseOpenCodeModelsOutput,
@@ -103,6 +109,7 @@ export async function ensureRemoteOpenCodeModelConfiguredAndAvailable(input: {
   env: Record<string, string>;
   timeoutSec: number;
   graceSec: number;
+  cliGeneration?: OpenCodeCliGeneration;
 }) {
   const model = requireOpenCodeModelId(input.model);
 
@@ -127,7 +134,7 @@ export async function ensureRemoteOpenCodeModelConfiguredAndAvailable(input: {
     input.runId,
     input.executionTarget,
     input.command,
-    ["models"],
+    openCodeModelsArgs(input.cliGeneration ?? 1),
     {
       cwd: input.cwd,
       env: input.env,
@@ -370,6 +377,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       timeoutSec,
     });
     const resolvedCommand = await resolveAdapterExecutionTargetCommandForLogs(command, executionTarget, cwd, runtimeEnv);
+    const cliGeneration = await detectOpenCodeCliGenerationOnTarget({
+      runId,
+      target: executionTarget,
+      command,
+      cwd,
+      env: setupEnv,
+    });
     let loggedEnv = buildInvocationEnvForLogs(preparedRuntimeConfig.env, {
       runtimeEnv,
       includeRuntimeKeys: ["HOME"],
@@ -487,6 +501,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           env: preparedRuntimeConfig.env,
           timeoutSec,
           graceSec,
+          cliGeneration,
         });
       }
       const runtimeExecutionTarget = overrideAdapterExecutionTargetRemoteCwd(executionTarget, effectiveExecutionCwd);
@@ -629,21 +644,20 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         env.PAPERCLIP_OPENCODE_PRINT_LOGS ?? process.env.PAPERCLIP_OPENCODE_PRINT_LOGS,
       );
       const buildArgs = (resumeSessionId: string | null) => {
-        const args = ["run", "--format", "json"];
-        if (printLogs) args.push("--print-logs");
-        if (resumeSessionId) args.push("--session", resumeSessionId);
-        if (model) args.push("--model", model);
-        if (variant) args.push("--variant", variant);
+        const args = openCodeRunArgs(cliGeneration, { model, variant, sessionId: resumeSessionId, printLogs });
         // OpenCode prefers the inherited PWD over process.cwd(). Use the realized
         // workspace unless the operator already selected a directory explicitly.
         const optionTerminator = extraArgs.indexOf("--");
         const extraOptionArgs = optionTerminator === -1 ? extraArgs : extraArgs.slice(0, optionTerminator);
-        if (!extraOptionArgs.some((arg) => arg === "--dir" || arg.startsWith("--dir="))) {
+        if (cliGeneration === 1 && !extraOptionArgs.some((arg) => arg === "--dir" || arg.startsWith("--dir="))) {
           args.push("--dir", effectiveExecutionCwd);
         }
         if (extraArgs.length > 0) args.push(...extraArgs);
         return args;
       };
+      const runProcessEnv = cliGeneration === 2
+        ? { ...preparedRuntimeConfig.env, PWD: effectiveExecutionCwd }
+        : preparedRuntimeConfig.env;
 
       // Remote targets receive only the prepared environment, never host keys.
       const accountingEnv = executionTargetIsRemote ? preparedRuntimeConfig.env : runtimeEnv;
@@ -691,7 +705,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             ? { useSession: true }
             : {}),
           cwd,
-          env: preparedRuntimeConfig.env,
+          env: runProcessEnv,
           stdin: prompt,
           timeoutSec,
           graceSec,
