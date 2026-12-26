@@ -1182,17 +1182,19 @@ function applyMonitorTransition(input: TransitionInput, stagePatch: Record<strin
         targetMonitorState = buildScheduledMonitorState(currentMonitorState, input.policy.monitor);
       }
     }
-  } else if (previousPolicy?.monitor) {
+  } else if (previousPolicy?.monitor || (input.monitorExplicitlyUpdated && currentMonitorState)) {
     patch.monitorNextCheckAt = null;
     patch.monitorWakeRequestedAt = null;
-    targetMonitorState = buildClearedMonitorState({
-      previous: currentMonitorState,
-      clearReason:
-        input.monitorExplicitlyUpdated
-          ? "manual"
-          : monitorClearReasonForIssue(nextStatus, assigneeAgentId, assigneeUserId) ?? "manual",
-      clearedAt: new Date(),
-    });
+    targetMonitorState = currentMonitorState?.status === "cleared"
+      ? currentMonitorState
+      : buildClearedMonitorState({
+          previous: currentMonitorState,
+          clearReason:
+            input.monitorExplicitlyUpdated
+              ? "manual"
+              : monitorClearReasonForIssue(nextStatus, assigneeAgentId, assigneeUserId) ?? "manual",
+          clearedAt: new Date(),
+        });
   }
 
   if (stagePatch.executionState !== undefined || !monitorStatesEqual(currentMonitorState, targetMonitorState)) {

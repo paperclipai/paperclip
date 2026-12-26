@@ -17170,8 +17170,10 @@ export function issueRoutes(
         updateFields.assigneeAgentId = normalizedAssigneeAgentId;
       }
       const monitorChanged =
-        monitorPoliciesEqual(previousExecutionPolicy, nextExecutionPolicy) ===
-        false;
+        monitorPoliciesEqual(previousExecutionPolicy, nextExecutionPolicy) === false ||
+        // A consumed monitor can retain state after its policy is removed.
+        // An explicit null is still an authorized monitor operation.
+        req.body.executionPolicy?.monitor === null;
       const monitorPresentInBody =
         req.body.executionPolicy !== undefined &&
         normalizeIssueExecutionPolicy(req.body.executionPolicy)?.monitor != null;
@@ -18761,7 +18763,11 @@ export function issueRoutes(
             recoveryPolicy: nextMonitor.recoveryPolicy,
           },
         });
-      } else if (!nextMonitor.nextCheckAt && previousMonitor.nextCheckAt) {
+      } else if (
+        !nextMonitor.nextCheckAt &&
+        (previousMonitor.nextCheckAt ||
+          (previousMonitor.status === "triggered" && nextMonitor.status === "cleared"))
+      ) {
         await logActivity(db, {
           companyId: issue.companyId,
           actorType: actor.actorType,
