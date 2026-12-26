@@ -15,22 +15,6 @@ import {
 import { conflict, forbidden, notFound } from "../errors.js";
 import { isConversationReset } from "./agent-conversations.js";
 
-/**
- * Undo of a person's last message.
- *
- * Undo is a conversation rewind, not a rollback: the message and the replies it
- * produced are tombstoned and marked `undone_at`, while runs, files, tasks and
- * documents stay as they are.
- *
- * What belongs to the undone turn follows from the marked message. A run that
- * was created between the message and its undo answered it, so the whole run is
- * undone. A run already in progress belongs to the turn only if the message
- * joined it (`undone_run_id`), and then only from that point on. A run that was
- * merely finishing while the message waited in the queue is untouched.
- *
- * The predicates below derive this at read time, so a late write by a stopped
- * run cannot put an undone turn back.
- */
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Expression = SQL | AnyColumn;
@@ -38,12 +22,6 @@ type Expression = SQL | AnyColumn;
 const LIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
 const ANSWERED_INTERACTION_STATUSES = ["accepted", "rejected", "answered"];
 
-/**
- * Matches an undone message to the `heartbeat_runs` row of the outer query when
- * the message started that run. A wake that was already on its way when the
- * message was undone creates its (cancelled) run a moment later, so a run that
- * names the message as its wake comment counts as well.
- */
 const startedByUndoneMessage = sql`(
   undone_message.created_at <= ${heartbeatRuns.createdAt}
   and (
@@ -52,10 +30,6 @@ const startedByUndoneMessage = sql`(
   )
 )`;
 
-/**
- * When the undone part of a run begins, or null when none of it was undone. At
- * or before the run's creation means the whole run.
- */
 export function runUndoneFrom(): SQL<string | null> {
   return sql<string | null>`(
     select min(undone_message.created_at) from ${issueComments} undone_message
@@ -65,7 +39,6 @@ export function runUndoneFrom(): SQL<string | null> {
   )`;
 }
 
-/** True for what the outer `heartbeat_runs` row produced `at` a time that was undone. */
 export function undoneRunContentCondition(at: Expression): SQL<boolean> {
   return sql<boolean>`exists (
     select 1 from ${issueComments} undone_message
@@ -78,12 +51,6 @@ export function undoneRunContentCondition(at: Expression): SQL<boolean> {
   )`;
 }
 
-/**
- * Whether the saved session of an agent on a task still contains an undone
- * turn. It does when a run that had started heard the message, and no later run
- * has saved a session since. The next run then starts fresh from the visible
- * history instead of resuming.
- */
 export async function taskSessionContainsUndoneTurn(
   db: Pick<Db, "select">,
   input: { companyId: string; issueId: string; agentId: string; session: Pick<typeof agentTaskSessions.$inferSelect, "lastRunId" | "updatedAt"> },
@@ -112,7 +79,6 @@ export async function taskSessionContainsUndoneTurn(
   return Boolean(row);
 }
 
-/** The run already in progress that a message was delivered into, if any. */
 async function runJoinedByMessage(
   tx: Tx,
   message: Pick<typeof issueComments.$inferSelect, "id" | "companyId" | "issueId" | "createdAt">,
@@ -122,7 +88,6 @@ async function runJoinedByMessage(
       eq(activityLog.companyId, message.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, message.issueId),
       eq(activityLog.action, "issue.queued_comment_steered"), sql`${activityLog.details}->>'commentId' = ${message.id}`,
     )).orderBy(activityLog.createdAt).limit(1),
-    // A run that is still starting takes waiting messages into its first turn.
     tx.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, message.companyId), eq(heartbeatRuns.issueId, message.issueId),
       lt(heartbeatRuns.createdAt, message.createdAt),
@@ -133,7 +98,6 @@ async function runJoinedByMessage(
   return steered?.runId ?? firstTurn?.runId ?? null;
 }
 
-/** The newest body of a run-written document that no undone run wrote. */
 export async function latestDocumentBodyOutsideUndoneTurns(
   db: Pick<Db, "select">,
   documentId: string,
@@ -150,7 +114,6 @@ export async function latestDocumentBodyOutsideUndoneTurns(
 
 export type UndoneMessage = {
   commentId: string;
-  /** Null when the message had already been undone, so its text is gone. */
   body: string | null;
   attachmentIds: string[];
   undoneAt: Date;
@@ -161,11 +124,8 @@ export type UndoneMessage = {
 };
 
 export type MessageUndoDependencies = {
-  /** Replaces the comment with a tombstone that carries the undo mark. */
   tombstone: (tx: Tx, commentId: string, undone: { at: Date; runId: string | null }) => Promise<void>;
-  /** Closes the still-open questions an undone turn asked. */
   withdrawInteractions: (tx: Tx, interactionIds: string[]) => Promise<string[]>;
-  /** Writes the audit entry in the same transaction as the undo. */
   recordUndo: (tx: Tx, undone: UndoneMessage & { body: string }) => Promise<void>;
 };
 
@@ -182,8 +142,6 @@ export function messageUndoService(db: Db, deps: MessageUndoDependencies) {
       userId: string;
     }): Promise<UndoneMessage> => db.transaction(async (tx) => {
       const { companyId, issueId, commentId, userId } = input;
-      // Comment writes take this same lock, so "last message" cannot change
-      // between the check and the undo.
       const [issue] = await tx.select({ boundaryId: issues.conversationBoundaryCommentId }).from(issues)
         .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).for("no key update");
       if (!issue) throw notFound("Issue not found");
@@ -197,7 +155,6 @@ export function messageUndoService(db: Db, deps: MessageUndoDependencies) {
         throw forbidden("Only the person who sent a message can undo it");
       }
       if (message.undoneAt) {
-        // The first response was lost. Nothing is left to undo or to log.
         return {
           commentId, body: null, attachmentIds: [], undoneAt: message.undoneAt, undoneReplyIds: [],
           undoneRunIds: [], withdrawnInteractionIds: [], alreadyUndone: true,
@@ -255,8 +212,6 @@ export function messageUndoService(db: Db, deps: MessageUndoDependencies) {
         or(gte(heartbeatRuns.createdAt, message.createdAt), joinedRunId ? eq(heartbeatRuns.id, joinedRunId) : undefined),
       );
       const [replies, runs, openInteractions, returned] = await Promise.all([
-        // Only replies from the runs that answered this message. A note another
-        // task or the system left in the meantime is not part of the turn.
         tx.select({ id: issueComments.id }).from(issueComments)
           .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, issueComments.createdByRunId))
           .where(and(
@@ -273,7 +228,6 @@ export function messageUndoService(db: Db, deps: MessageUndoDependencies) {
             eq(issueThreadInteractions.status, "pending"), gte(issueThreadInteractions.createdAt, message.createdAt),
             answeredMessage,
           )),
-        // A bound attachment cannot be sent again, so give them back.
         tx.update(issueAttachments).set({ issueCommentId: null, updatedAt: new Date() }).where(and(
           eq(issueAttachments.companyId, companyId), eq(issueAttachments.issueId, issueId),
           eq(issueAttachments.issueCommentId, commentId),

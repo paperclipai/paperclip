@@ -266,8 +266,6 @@ export function activityRunProjectionRestColumns(viewerUserId: string | null) {
     _ctxBundle: summarizedContextBundle,
     logBytes: heartbeatRuns.logBytes,
     retryOfRunId: heartbeatRuns.retryOfRunId,
-    // The chat leaves out what a run did after this time, because the person
-    // undid the message it was answering. Run history keeps all of it.
     undoneFrom: runUndoneFrom(),
     scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
     scheduledRetryAttempt: heartbeatRuns.scheduledRetryAttempt,

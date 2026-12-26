@@ -3739,7 +3739,6 @@ export function issueThreadInteractionService(
     return rejected;
   }
 
-  /** Closes pending cards without an answer, together with whatever they gate. */
   async function expirePendingInteractionRows(
     issue: { id: string; companyId: string },
     rows: IssueThreadInteractionRow[],
@@ -8011,7 +8010,6 @@ export function issueThreadInteractionService(
       });
     },
 
-    /** Cards an undone turn left open. Nobody can answer them any more. */
     expirePendingInteractionsForUndoneMessage: async (
       issue: { id: string; companyId: string },
       interactionIds: string[],

@@ -1419,7 +1419,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         && entry.family === "verification" && entry.payload.status === "not_run"
         && isOverviewVerificationPlaceholder(entry.payload))));
     }
-    // A message can join a run already in progress. Undoing it keeps the start of that run.
     for (const run of linkedRuns ?? []) {
       const entries = run.undoneFrom ? next.get(run.runId) : undefined;
       if (entries) next.set(run.runId, transcriptBeforeUndo(entries, run.undoneFrom));

@@ -116,7 +116,6 @@ export async function buildNativeSessionHandoff(input: {
         sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' = 'agentMessage'`, sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,channel}' = 'final'`,
         sql`nullif(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,text}', '') is not null`,
         lte(heartbeatRunEvents.createdAt, input.before), afterBoundary(heartbeatRuns.createdAt),
-        // A reply to a message the person undid is not history any more.
         sql`not ${undoneRunContentCondition(heartbeatRunEvents.createdAt)}`,
         issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${String(issue.generation)}` : undefined,
         cutoff ? and(lte(heartbeatRuns.createdAt, cutoff.createdAt), lte(heartbeatRunEvents.createdAt, cutoff.createdAt)) : undefined,

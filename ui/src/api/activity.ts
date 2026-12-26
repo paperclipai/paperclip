@@ -46,7 +46,6 @@ export interface RunForIssue {
   nextAction?: string | null;
   triggeringChatInputId?: string | null;
   wakeCommentIds?: string[] | null;
-  /** From this time on, the run answered a message the person has undone. */
   undoneFrom?: string | null;
   /** Queued messages this run's first provider turn took while it was starting. */
   firstTurnCommentIds?: string[] | null;

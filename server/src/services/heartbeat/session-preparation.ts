@@ -98,7 +98,6 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       ? runContentDeleted(db, agent.companyId, taskSession.lastRunId)
       : Promise.resolve(false);
   runContentDeletedPromise.catch(() => {});
-  // The provider session still remembers a message the person undid.
   const sessionContainsUndoneTurnPromise =
     !earlyResetTaskSession && taskSession && issueRef
       ? taskSessionContainsUndoneTurn(db, {

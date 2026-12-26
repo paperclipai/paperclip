@@ -2007,7 +2007,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       liveRunIds.size === 0
         ? resolvedLinkedRuns
         : resolvedLinkedRuns.filter((run) => !liveRunIds.has(run.runId));
-    // Runs that answered an undone message stay in the task's history only.
     return historicalRuns.filter((run) => !isRunUndone(run)).map((run) => ({
       ...run,
       adapterType: run.adapterType,
@@ -2591,7 +2590,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     ],
   );
 
-  // Cards an undone turn asked for were withdrawn with it.
   const threadInteractions = useMemo(() => {
     const undoneFrom = new Map(resolvedLinkedRuns.flatMap((run) => run.undoneFrom ? [[run.runId, new Date(run.undoneFrom)] as const] : []));
     if (undoneFrom.size === 0) return presentedInteractions;
@@ -2605,7 +2603,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     [issueId, issueQueryRef],
   );
   const undoableId = useMemo(
-    // Queued messages are edited or discarded in place, and come before an undo.
     () => visibleQueuedCommentQueue ? null : undoableMessageId(commentsForThread, interactions, currentUserId),
     [commentsForThread, currentUserId, interactions, visibleQueuedCommentQueue],
   );

@@ -15981,9 +15981,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       },
       options?: {
         afterTombstone?: (comment: IssueComment, tx: any) => Promise<void>;
-        /** Runs inside the caller's transaction. */
         dbOrTx?: Db | DbTransaction;
-        /** Marks the tombstone as part of an undone turn. */
         undone?: { at: Date; runId: string | null };
       },
     ) => {

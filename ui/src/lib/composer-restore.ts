@@ -7,7 +7,6 @@ import {
   type ComposerDraftAttachment,
 } from "./composer-draft";
 
-/** Text and files that go back into a composer. */
 export interface RestoredDraft {
   text: string;
   attachments: ComposerDraftAttachment[];
@@ -15,11 +14,6 @@ export interface RestoredDraft {
 
 const ATTACHMENT_LINE = /^!?\[(?:\\.|[^\]\\])*\]\((\/api\/attachments\/[^)\s]+\/content)\)$/;
 
-/**
- * Turns a sent message back into the draft that produced it. The composer adds
- * its file chips to the end of the text as links, so those lines become chips
- * again. A file the person placed inside the text stays there.
- */
 export function messageToDraft(
   message: Pick<UndoIssueMessageResult, "attachments" | "nativeCommand"> & { body: string },
 ): RestoredDraft {
@@ -45,14 +39,12 @@ export function messageToDraft(
   };
 }
 
-/** What the person has typed since stays, after the restored message. */
 export function mergeRestoredText(restored: string, current: string): string {
   return [restored, current].filter((part) => part.trim()).join("\n\n");
 }
 
 const mountedComposers = new Map<string, (draft: RestoredDraft) => void>();
 
-/** Lets the mounted composer for `draftKey` take restored drafts directly. */
 export function acceptRestoredDrafts(draftKey: string, accept: (draft: RestoredDraft) => void): () => void {
   mountedComposers.set(draftKey, accept);
   return () => {
@@ -60,11 +52,6 @@ export function acceptRestoredDrafts(draftKey: string, accept: (draft: RestoredD
   };
 }
 
-/**
- * Puts a draft into the composer for `draftKey`. When that composer is not on
- * screen (the person moved on, or a question has its place), the saved draft
- * takes it, and the composer shows it when it opens.
- */
 export function restoreToComposer(draftKey: string, draft: RestoredDraft) {
   const accept = mountedComposers.get(draftKey);
   if (accept) {

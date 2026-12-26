@@ -17,14 +17,12 @@ import { queryKeys } from "@/lib/queryKeys";
 import { undoMessage } from "@/lib/undo-message";
 
 interface UndoMessageControl {
-  /** The one message that can be undone. */
   messageId: string | null;
   open: () => void;
 }
 
 const UndoMessageContext = createContext<UndoMessageControl | null>(null);
 
-/** Sits beside Copy under the person's last message, and nowhere else. */
 export function UndoMessageButton({ messageId }: { messageId: string }) {
   const control = useContext(UndoMessageContext);
   if (!control || control.messageId !== messageId) return null;
@@ -46,7 +44,6 @@ export function UndoMessageProvider({
   children, issueRefs, messageId, messageBody, attachments, agentWorking, draftKey, onRemoveMessage,
 }: {
   children: ReactNode;
-  /** The task's id, and the ref its queries are cached under when that differs. */
   issueRefs: readonly [string, ...string[]];
   messageId: string | null;
   messageBody: string | null;
@@ -74,13 +71,10 @@ export function UndoMessageProvider({
     };
     try {
       const undone = await undoMessage(issueRefs[0], messageId);
-      // A repeated request finds the message already undone and has no text to
-      // give back, so use what was on screen.
       restoreToComposer(draftKey, messageToDraft(
         undone.body === null ? sent : { ...undone, body: undone.body },
       ));
       for (const id of [messageId, ...undone.undoneReplyIds]) await onRemoveMessage(id);
-      // Wait for the runs, so an undone run does not flash back without its message.
       await Promise.all(issueRefs.map((ref) => queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) })));
       setOpen(false);
     } catch (cause) {
@@ -103,7 +97,6 @@ export function UndoMessageProvider({
       <AlertDialog open={open} onOpenChange={(next) => { if (!pending) setOpen(next); }}>
         <AlertDialogContent
           data-testid="undo-message-dialog"
-          // The restored message is in the composer, which takes the focus.
           onCloseAutoFocus={(event) => event.preventDefault()}
         >
           <AlertDialogHeader>

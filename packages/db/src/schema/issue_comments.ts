@@ -44,13 +44,7 @@ export const issueComments = pgTable(
     deletedByAgentId: uuid("deleted_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
     deletedByUserId: text("deleted_by_user_id"),
     deletedByRunId: uuid("deleted_by_run_id").references(() => heartbeatRuns.id, { onDelete: "set null" }),
-    // Set when a person undid their last message: on that message and on the
-    // replies it produced. The rows are also tombstoned (deletedAt), so every
-    // reader already skips them; this marks why, and until when, so the runs of
-    // that turn stay out of the chat and out of the agent's next session.
     undoneAt: timestamp("undone_at", { withTimezone: true }),
-    // On an undone message that joined a run already in progress: that run. Only
-    // what the run did after the message is part of the undone turn.
     undoneRunId: uuid("undone_run_id"),
     actorProfile: text("actor_profile"),
     kvLabels: jsonb("kv_labels").$type<Record<string, string>>().notNull().default({}),

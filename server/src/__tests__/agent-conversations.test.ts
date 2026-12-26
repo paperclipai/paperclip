@@ -959,7 +959,6 @@ import {
     });
 
     describe("undoing the last message", () => {
-      // Seeded in the past and in order, because each undone turn is an interval.
       const at = (minute: number) => new Date(Date.UTC(2026, 0, 5, 9, minute));
       const appFor = (userId: string, actor: Record<string, unknown> = {}) => {
         const app = express();
@@ -1049,7 +1048,6 @@ import {
         expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, question!.id)))[0])
           .toMatchObject({ status: "expired", result: { outcome: "withdrawn" } });
 
-        // Runs stay in the history. Only the chat is told to leave the undone one out.
         const runs = await activityService(db).runsForIssue(companyId, issue.id, user, undefined, undefined, { skipLivenessBackfill: true });
         expect(Object.fromEntries(runs.map((run) => [run.runId, run.undoneFrom && new Date(run.undoneFrom)]))).toMatchObject({
           [firstRun.id]: null, [lastRun.id]: last.createdAt,
@@ -1064,18 +1062,14 @@ import {
           },
         });
 
-        // The agent forgets the turn: its session is dropped and the history it
-        // starts from no longer has the message, the reply or the run summary.
         expect(await fence()).toBe(true);
         const handoff = await buildNativeSessionHandoff({ db, companyId, issueId: issue.id, agentId, before: new Date() });
         expect(handoff).toContain("Draft the brief");
         expect(handoff).toContain("Drafted the brief");
         expect(handoff).not.toMatch(/poem|Roses/);
-        // A session saved by a later run started after the undo, so it is clean.
         const nextRun = await work(issue.id, 20, { createdAt: new Date(), startedAt: new Date(), finishedAt: null });
         expect(await fence({ ...session!, lastRunId: nextRun.id })).toBe(false);
 
-        // Sending again binds the same file to the new message.
         const resent = await issueService(db).addComment(issue.id, "As a haiku", { userId: user }, { attachmentIds: [file.id] });
         expect((await db.select().from(issueAttachments).where(eq(issueAttachments.id, file.id)))[0]!.issueCommentId).toBe(resent.id);
 
@@ -1099,7 +1093,6 @@ import {
         expect((await comment(before.id)).deletedAt).toBeNull();
         const [projected] = await activityService(db).runsForIssue(companyId, issue.id, user, undefined, undefined, { skipLivenessBackfill: true });
         expect({ ...projected, undoneFrom: new Date(projected!.undoneFrom!) }).toMatchObject({ runId: run.id, undoneFrom: last.createdAt });
-        // The run's own session heard the message, so the next run must not resume it.
         expect(await taskSessionContainsUndoneTurn(db, {
           companyId, agentId, issueId: issue.id, session: { lastRunId: run.id, updatedAt: at(15) },
         })).toBe(true);
@@ -1120,7 +1113,6 @@ import {
         expect(response).toMatchObject({ status: 200, body: { undoneReplyIds: [] } });
         expect((await comment(firstReply.id)).deletedAt).toBeNull();
         expect((await undoEntries(issue.id))[0]!.details).toMatchObject({ undoneRunIds: [second.id] });
-        // The agent never heard the message, so it keeps its session and its work.
         expect(await taskSessionContainsUndoneTurn(db, {
           companyId, agentId, issueId: issue.id, session: { lastRunId: first.id, updatedAt: at(12) },
         })).toBe(false);
@@ -1158,7 +1150,6 @@ import {
         const handoff = await buildNativeSessionHandoff({ db, companyId, issueId: issue.id, agentId, before: new Date() });
         expect(handoff).toContain("kept-failure");
         expect(handoff).not.toContain("undone-failure");
-        // The next run still builds on the document's newest revision.
         expect(await summarize(20, "later-failure", new Date())).not.toBeNull();
         expect(await summary()).toContain("later-failure");
       });

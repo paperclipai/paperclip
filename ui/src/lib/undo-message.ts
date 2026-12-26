@@ -30,10 +30,6 @@ export interface UndoCandidateInteraction {
 const ANSWERED = new Set(["accepted", "rejected", "answered"]);
 const time = (value: Time) => (value ? new Date(value).getTime() : 0);
 
-/**
- * The message the person can undo: their own, and the last one any person sent.
- * The server checks the same rules again under a lock.
- */
 export function undoableMessageId(
   comments: readonly UndoCandidateComment[],
   interactions: readonly UndoCandidateInteraction[],
@@ -48,7 +44,6 @@ export function undoableMessageId(
     if (!last || time(comment.createdAt) >= time(last.createdAt)) last = comment;
   }
   if (!last || last.authorUserId !== currentUserId) return null;
-  // A message that is still sending or waiting in the queue has its own controls.
   if (last.clientStatus || last.queueState) return null;
   if (last.body.trim() === "/new" || last.metadata?.sourceChannel) return null;
   const sentAt = time(last.createdAt);
@@ -67,14 +62,12 @@ function activeRunIds(error: unknown): string[] | null {
 
 const MAX_STOPS = 3;
 
-/** Undoes a message, first stopping whatever is still working on the task. */
 export async function undoMessage(issueId: string, commentId: string): Promise<UndoIssueMessageResult> {
   for (let stops = 0; ; stops += 1) {
     try {
       return await issuesApi.undoMessage(issueId, commentId);
     } catch (error) {
       const runIds = activeRunIds(error);
-      // Stopping one run can start the next one that was waiting.
       if (!runIds?.length || stops >= MAX_STOPS) throw error;
       const stopped = await Promise.all(runIds.map((runId) => heartbeatsApi.cancel(runId)));
       await waitForStoppedRuns(runIds, { initialRuns: stopped });
@@ -84,16 +77,13 @@ export async function undoMessage(issueId: string, commentId: string): Promise<U
 
 export interface UndoneRun {
   createdAt: Date | string;
-  /** When the undone part of the run begins; null when none of it was undone. */
   undoneFrom?: string | null;
 }
 
-/** The whole run answered a message that was undone. */
 export function isRunUndone(run: UndoneRun): boolean {
   return Boolean(run.undoneFrom) && time(run.undoneFrom) <= time(run.createdAt);
 }
 
-/** Drops what a run said after the point the person went back to. */
 export function transcriptBeforeUndo<T extends { ts: string }>(entries: T[], undoneFrom: string | null | undefined): T[] {
   if (!undoneFrom) return entries;
   const from = time(undoneFrom);

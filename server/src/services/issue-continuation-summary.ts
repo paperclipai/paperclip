@@ -259,11 +259,6 @@ export function withoutLegacyRunLines(body: string): string {
     .replace(/^## Commands Run\n\n\n(?=## )/m, "");
 }
 
-/**
- * The saved summary, with `body` null when only undone runs have written it.
- * An undone turn must not reach the agent again, so its revisions are skipped;
- * the document keeps them, and the next refresh still builds on the latest one.
- */
 async function readContinuationSummary(db: Db, issueId: string) {
   const row = await db
     .select({

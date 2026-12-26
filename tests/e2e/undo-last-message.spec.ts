@@ -29,9 +29,7 @@ test("a stopped or answered message goes back to the composer, and the agent for
       name: "Undo fixture", role: "engineer", adapterType: "claude_local", runner: "legacy",
       adapterConfig: {
         engine: "acp", cwd: root, stateDir: path.join(root, "state"),
-        // Holds its first turn until it is stopped, then answers every later one.
         agentCommand: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve("scripts/mcp-fixtures/servers/acp-stop-agent.mjs"))}`,
-        // The ACP fixture has no provider login. Use a fixture key to keep setup offline.
         env: { ANTHROPIC_API_KEY: "acp-stop-fixture-key", PAPERCLIP_STOP_FIXTURE_ROOT: root, PAPERCLIP_STOP_FIXTURE_FINISH_TASK: "1" },
       },
       runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
@@ -47,7 +45,6 @@ test("a stopped or answered message goes back to the composer, and the agent for
     const idleTask = () => expect.poll(async () =>
       (await json(await request.get(`/api/issues/${issue.id}/live-runs`))).length, { timeout: 45_000 }).toBe(0);
 
-    // Send a message with a file, then stop the agent.
     await page.goto(`/${f.company.issuePrefix}/issues/${issue.identifier}`);
     await page.locator('input[type="file"]').last().setInputFiles({
       name: "brief.txt", mimeType: "text/plain", buffer: Buffer.from("The brief"),
@@ -60,7 +57,6 @@ test("a stopped or answered message goes back to the composer, and the agent for
     await page.getByRole("button", { name: "Stop", exact: true }).click();
     await idleTask();
 
-    // Cancel changes nothing.
     await undoButtons(page).click();
     await page.getByTestId("undo-message-dialog").getByRole("button", { name: "Cancel", exact: true }).click();
     await expect(undoButtons(page)).toHaveCount(1);
@@ -70,10 +66,8 @@ test("a stopped or answered message goes back to the composer, and the agent for
     await expect(editor(page)).toBeFocused();
     await expect(chips).toContainText("brief.txt");
     await expect(undoButtons(page)).toHaveCount(0);
-    // The stopped attempt is not offered for a retry once its message is gone.
     await expect(page.getByTestId("task-execution-retry")).toHaveCount(0);
 
-    // Change the message and send it again, with the same file.
     await editor(page).fill("Paint the shed green");
     await expect(editor(page)).toHaveText("Paint the shed green");
     await page.getByTestId("task-chat-composer-send").last().click();
@@ -84,7 +78,6 @@ test("a stopped or answered message goes back to the composer, and the agent for
     const resent = comments.find((comment: any) => comment.authorUserId && comment.body.includes("shed green"));
     expect(await attachments()).toMatchObject([{ issueCommentId: resent.id }]);
 
-    // Undo after the agent has answered removes the answer too.
     await undo(page);
     await expect(editor(page)).toHaveText("Paint the shed green");
     await expect(chips).toContainText("brief.txt");
@@ -95,7 +88,6 @@ test("a stopped or answered message goes back to the composer, and the agent for
     await expect(reply).toBeVisible({ timeout: 45_000 });
     await idleTask();
 
-    // Each turn after an undo starts a session that never saw the undone message.
     const sent = (await prompts()).map((prompt) => ({ sessionId: prompt.sessionId, text: JSON.stringify(prompt.prompt) }));
     expect(sent).toHaveLength(3);
     expect(new Set(sent.map((prompt) => prompt.sessionId)).size).toBe(3);
@@ -105,7 +97,6 @@ test("a stopped or answered message goes back to the composer, and the agent for
     expect(sent[2].text).toContain("blue");
     expect(sent[2].text).not.toMatch(/crimson|green/);
 
-    // Both undos are on record in the company's activity log.
     await page.goto(`/${f.company.issuePrefix}/activity`);
     await expect(page.getByText(/undid their last message/)).toHaveCount(2);
   } finally {
@@ -127,7 +118,6 @@ test("undo stops a working agent, keeps earlier turns and what the person has ty
     await expect(working).toBeVisible({ timeout: 45_000 });
     await editor(page).fill("A newer thought");
 
-    // Only the last message has the button.
     await expect(undoButtons(page)).toHaveCount(1);
     await undoButtons(page).click();
     await expect(page.getByTestId("undo-message-dialog")).toContainText("will be stopped first");
@@ -135,7 +125,6 @@ test("undo stops a working agent, keeps earlier turns and what the person has ty
     await expect(page.getByTestId("undo-message-dialog")).toHaveCount(0, { timeout: 45_000 });
     expect(await json(await request.get(`/api/issues/${chat.id}/live-runs`))).toHaveLength(0);
 
-    // The draft survives a reload, and the undone turn does not come back.
     for (const reload of [false, true]) {
       if (reload) await page.reload();
       await expect(editor(page)).toContainText(hold);

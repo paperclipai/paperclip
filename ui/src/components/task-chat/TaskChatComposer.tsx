@@ -729,7 +729,6 @@ export function TaskChatComposer({
     };
   }, [draftKey]);
 
-  // An undone message comes back in front of whatever has been typed since.
   const acceptRestoredDraft = useRef((_draft: RestoredDraft) => {});
   acceptRestoredDraft.current = (restored) => {
     const files = restored.attachments.map((item) => ({
@@ -740,7 +739,6 @@ export function TaskChatComposer({
     ];
     const edit = queuedEditBackupRef.current;
     if (edit) {
-      // The composer is on loan to a queued message; the draft returns after it.
       edit.body = mergeRestoredText(restored.text, edit.body);
       edit.attachments = withFiles(edit.attachments);
       return;

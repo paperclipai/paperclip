@@ -21554,7 +21554,6 @@ export function issueRoutes(
     res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, marked));
   });
 
-  /** Removes what other features derived from a comment that is now a tombstone. */
   async function cleanUpAfterCommentTombstone(
     issue: { id: string; companyId: string },
     deletedComment: IssueComment,
@@ -21789,7 +21788,6 @@ export function issueRoutes(
     res.json(deleted);
   });
 
-  // Only a person rewinds their own conversation, so this stays board-only.
   router.post("/issues/:id/comments/:commentId/undo", async (req, res) => {
     assertBoard(req);
     const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
