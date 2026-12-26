@@ -169,7 +169,7 @@ It checks one package at a time and uses one thread for the server layers and th
 UI. Do not add `GOMEMLIMIT` to this path. It saves at most 300 MiB here, and it
 slows `tsc` by up to 20 times when the live heap goes above the limit.
 `pnpm build` uses `server/tsconfig.build.json` for the production server compile.
-It excludes colocated test modules and the top-level test helper tree. The source
+It excludes colocated test modules and all `__tests__` directories. The source
 typecheck still includes the tests. Compiler memory use depends on the runtime
 source graph and checker count; excluding tests does not set a memory limit.
 The Docker image sets `PAPERCLIP_TSC_EMIT_ONLY=1` for that build, which emits
