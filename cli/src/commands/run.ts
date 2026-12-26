@@ -19,6 +19,7 @@ import {
 } from "../config/home.js";
 import { assertForegroundRunAllowed } from "../services/service-manager.js";
 import { removeRuntimeInfoForPid, writeRuntimeInfo } from "../runtime-info.js";
+import { PaperclipAlreadyRunningError, acquireRunLock } from "../run-lock.js";
 import { printUpdateNotice } from "../update-notice.js";
 import { ensureWorktreeSeeded } from "./worktree.js";
 
@@ -63,6 +64,14 @@ export async function runCommand(opts: RunOptions): Promise<void> {
   if (!opts.skipServiceManagerCheck) {
     await assertForegroundRunAllowed(instanceId, opts.force);
   }
+  try {
+    acquireRunLock(instanceId);
+  } catch (error) {
+    if (!(error instanceof PaperclipAlreadyRunningError)) throw error;
+    p.log.error(error.message);
+    process.exit(1);
+  }
+  process.title = "paperclip";
 
   const homeDir = resolvePaperclipHomeDir();
   fs.mkdirSync(homeDir, { recursive: true });
