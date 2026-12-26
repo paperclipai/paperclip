@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, issueThreadInteractions, chatTaskHandoffs, chatCompletionDeliveries, agentWakeupRequests, statusDecisions, issueWorkProducts, type Db, approvals, issueApprovals } from "@paperclipai/db";
+import { agents, authUsers, companies, completionContracts, createDb, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, issueThreadInteractions, chatTaskHandoffs, chatCompletionDeliveries, agentWakeupRequests, statusDecisions, issueWorkProducts, issueRelations, type Db, approvals, issueApprovals } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { NativeRunCoordinatorStore } from "./native-run-coordinator-store.js";
@@ -74,7 +74,7 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
 
   async function fixture(conversation = true, options: { succeed?: boolean; disposition?: "done" | "needs_review" | "yielded"; channel?: "final" | "unknown";
     beforeFinalize?: (ids: { companyId: string; issueId: string; runId: string; agentId: string }) => Promise<void>;
-    reply?: string; logRef?: string } = {}) {
+    reply?: string; logRef?: string; remainingWork?: { description: string; blocksCompletion: boolean }[] } = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
     const sessionId = randomUUID(), runnerId = randomUUID(), userId = `fixture-${randomUUID()}`, wakeId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Conversation owner", email: `${userId}@example.test`,
@@ -109,7 +109,7 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
       summary: "A completed hire, with its final message preserved separately.",
       ...(disposition === "yielded" ? { continuation: { kind: "response_wake" as const, summary: "Wait for the next human message", idempotencyKey: "conversation-next-message" } } : {}),
       completionClaim: { contractRevision: "test",
-        objectiveSatisfied: true, criteria: [], remainingWork: [] }, evidence: [], verification: [],
+        objectiveSatisfied: true, criteria: [], remainingWork: options.remainingWork ?? [] }, evidence: [], verification: [],
       attentionRequests: disposition === "needs_review" ? [{ kind: "review", ownerClass: "human", summary: "Review the completed work." }] : [], artifacts: [] },
       terminal: { schema: "paperclip.prp.terminal.v1", runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: disposition }, turnId: "hire-turn" });
     await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: false });
@@ -1067,12 +1067,13 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     expect(await readPendingGovernedWaitInteraction(db, { ...lookup, midTurn: true })).toMatchObject({ id: question.id });
   });
 
-  async function boardCommentYieldedTurn(scenario: "in_review_prior_card" | "in_progress_wait" | "prior_approval_hold" | "own_question_card") {
+  async function boardCommentYieldedTurn(scenario: "in_review_prior_card" | "in_progress_wait" | "prior_approval_hold" | "own_question_card" | "dependency_blocker") {
     const reply = "Yes — both the blog and docs are live in production.";
     const f = await fixture(false, {
       disposition: "yielded",
       channel: "unknown",
       reply,
+      ...(scenario === "dependency_blocker" ? { remainingWork: [{ description: "Wait for the upstream task", blocksCompletion: true }] } : {}),
       beforeFinalize: async ({ companyId, issueId, runId, agentId }) => {
         const wakeReqId = randomUUID();
         const [comment] = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
@@ -1121,6 +1122,10 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
           }).returning();
           await db.insert(issueApprovals).values({ companyId, issueId, approvalId: approval.id });
         }
+        if (scenario === "dependency_blocker") {
+          const [upstream] = await db.insert(issues).values({ companyId, title: "Upstream task", status: "in_progress" }).returning();
+          await db.insert(issueRelations).values({ companyId, issueId: upstream.id, relatedIssueId: issueId, type: "blocks" });
+        }
         if (scenario === "own_question_card") {
           await db.insert(issueThreadInteractions).values({
             companyId, issueId, kind: "ask_user_questions", status: "pending",
@@ -1140,6 +1145,7 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
   it.each([
     ["in_review_prior_card", "board_response_wait_superseded", "in_review"],
     ["prior_approval_hold", "governed_response_waiting", "in_review"],
+    ["dependency_blocker", "durable_dependency_blocker_bound", "blocked"],
   ] as const)(
     "presents a yielded Board comment answer on an ordinary task when this run created no card (%s)",
     async (scenario, expectedReasonCode, expectedStatus) => {
