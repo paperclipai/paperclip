@@ -51,3 +51,7 @@ export async function admitDiscordSdkMessage(
   await options.messageAdmissionBarrier();
   return true;
 }
+
+export function stripDiscordTitleMentions(text: string): string {
+  return text.replace(/<@[!&]?\d+>/g, "");
+}
