@@ -1,6 +1,6 @@
 import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
-import { and, eq, notInArray, sql } from "drizzle-orm";
+import { and, eq, inArray, not, notInArray, or, sql } from "drizzle-orm";
 import {
   externalOverlapSubqueriesSql,
   extractSingleSqlRow,
@@ -92,4 +92,44 @@ export async function assertNoExternalOverlapAndRunSlotFree(
   const count = Number(row.runningCount ?? 0);
   const limit = Number(row.agentLimit);
   if (count >= limit) throw new AgentRunSlotsFull(run.agentId, count, limit);
+}
+
+export async function findLiveAgentRun(db: Pick<Db, "select">, input: { companyId: string; agentId: string }) {
+  const [run] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+    inArray(heartbeatRuns.status, ["running", "queued", "scheduled_retry"]),
+  )).limit(1);
+  return run ?? null;
+}
+
+export async function agentRunLimitReached(
+  db: Pick<Db, "select">,
+  input: { companyId: string; agentId: string; excludeRunIds?: readonly string[];
+    heldBehindIssueIds?: readonly string[]; ownerHoldsSlot?: boolean },
+) {
+  const excluded = (input.excludeRunIds ?? []).filter(id => isUuidLike(id));
+  const heldBehind = (input.heldBehindIssueIds ?? []).filter(id => isUuidLike(id));
+  // A queued run cannot claim the slot the owner still holds, so while the owner's run is
+  // "running" every queued run waits behind it. Exempt them all, or the owner and the queued
+  // run block each other (the queued claim counts the running owner, this check counts the queued run).
+  const queuedExemption = input.ownerHoldsSlot
+    ? eq(heartbeatRuns.status, "queued")
+    : heldBehind.length ? sql`coalesce(${and(
+        eq(heartbeatRuns.status, "queued"),
+        or(
+          inArray(heartbeatRuns.issueId, heldBehind),
+          inArray(heartbeatRuns.nativeIssueId, heldBehind),
+          inArray(sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`, heldBehind),
+        ),
+      )!}, false)` : undefined;
+  const [live] = await db.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+    inArray(heartbeatRuns.status, ["running", "queued", "scheduled_retry"]),
+    excluded.length ? notInArray(heartbeatRuns.id, excluded) : undefined,
+    queuedExemption ? not(queuedExemption) : undefined,
+  ));
+  const [agent] = await db.select({ limit: maxConcurrentRunsSql() }).from(agents)
+    .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)));
+  if (!agent) return false;
+  return Number(live?.count ?? 0) >= Number(agent.limit);
 }

@@ -59,6 +59,7 @@ import { logger } from "../../middleware/logger.js";
 import { failRunnerGoalAction } from "../runner-goals.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
 import { supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
+import { findLiveAgentRun } from "./run-slot-admission.js";
 import type { Db } from "@paperclipai/db";
 import type { issueService } from "../issues.js";
 import type { createHeartbeatQueue } from "./queue.js";
@@ -1404,6 +1405,47 @@ export function createHeartbeatScheduling(
     return next;
   }
 
+  async function recordTimerBusySkip(
+    agent: typeof agents.$inferSelect,
+    liveRun: { id: string; status: string },
+    deadline: number,
+    now: Date,
+  ) {
+    const idempotencyKey = `heartbeat.timer.agent_busy:${agent.id}:${liveRun.id}:${deadline}`;
+    await db.transaction(async (tx) => {
+      await tx.select({ id: agents.id }).from(agents).where(and(
+        eq(agents.id, agent.id), eq(agents.companyId, agent.companyId),
+      )).for("update");
+      const [existing] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, agent.companyId),
+        eq(agentWakeupRequests.agentId, agent.id),
+        eq(agentWakeupRequests.reason, "heartbeat.timer.agent_busy"),
+        eq(agentWakeupRequests.idempotencyKey, idempotencyKey),
+      )).limit(1);
+      if (existing) return;
+      await tx.insert(agentWakeupRequests).values({
+        companyId: agent.companyId,
+        agentId: agent.id,
+        source: "timer",
+        triggerDetail: "system",
+        reason: "heartbeat.timer.agent_busy",
+        payload: {
+          heartbeatSkip: {
+            reason: "A run is already running or queued for this agent.",
+            runId: liveRun.id,
+            status: liveRun.status,
+          },
+        },
+        status: "skipped",
+        requestedByActorType: "system",
+        requestedByActorId: "heartbeat_scheduler",
+        idempotencyKey,
+        requestedAt: now,
+        finishedAt: now,
+      });
+    });
+  }
+
   async function tickAgentTimers(now = new Date(), canContinue: () => boolean = () => true) {
     if (!canContinue() || (await getSchedulingSuppression(true)).suppressed) return { checked: 0, enqueued: 0, skipped: 0 };
     let checked = 0, enqueued = 0, skipped = 0;
@@ -1413,6 +1455,12 @@ export function createHeartbeatScheduling(
       const deadline = await nextTimerHeartbeatAt(agent, now);
       if (deadline === null || deadline > now.getTime()) continue;
       if (!canContinue()) break;
+      const liveRun = await findLiveAgentRun(db, { companyId: agent.companyId, agentId: agent.id });
+      if (liveRun) {
+        await recordTimerBusySkip(agent, liveRun, deadline, now);
+        skipped++;
+        continue;
+      }
       const timerClaim = await claimDueTimerHeartbeat(agent, now, intervalSec);
       if (!timerClaim) continue;
       const run = await enqueueWakeup(agent.id, {
