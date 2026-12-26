@@ -86,6 +86,8 @@ const BACKSTOP_WRITE_RETRY_MS = 50;
 // exponential ramp below it keeps a hard-down channel from burning an exec
 // call every poll interval.
 const MAX_TRANSIENT_ITERATION_BACKOFF_MS = 5_000;
+const DEFAULT_BRIDGE_LEASE_RENEW_INTERVAL_MS = 10_000;
+const DEFAULT_BRIDGE_LEASE_TIMEOUT_MS = 120_000;
 const REMOTE_WRITE_BASE64_CHUNK_SIZE = 32 * 1024;
 export const SANDBOX_CALLBACK_BRIDGE_ENTRYPOINT = "paperclip-bridge-server.mjs";
 const SANDBOX_EXEC_CHANNEL_ENV = "PAPERCLIP_SANDBOX_EXEC_CHANNEL";
@@ -316,6 +318,7 @@ export interface SandboxCallbackBridgeDirectories {
   readyFile: string;
   pidFile: string;
   logFile: string;
+  leaseFile: string;
 }
 
 export interface SandboxCallbackBridgeQueueClient {
@@ -338,6 +341,7 @@ export interface SandboxCallbackBridgeQueueClient {
   ): Promise<{ wrote: boolean }>;
   rename(fromPath: string, toPath: string): Promise<void>;
   remove(remotePath: string): Promise<void>;
+  touchFile?(remotePath: string): Promise<void>;
 }
 
 export interface SandboxCallbackBridgeWorkerHandle {
@@ -544,6 +548,7 @@ export function sandboxCallbackBridgeDirectories(rootDir: string): SandboxCallba
     readyFile: path.posix.join(rootDir, "ready.json"),
     pidFile: path.posix.join(rootDir, "server.pid"),
     logFile: path.posix.join(rootDir, "logs", "bridge.log"),
+    leaseFile: path.posix.join(rootDir, "host.lease"),
   };
 }
 
@@ -575,6 +580,7 @@ export function buildSandboxCallbackBridgeEnv(input: {
     PAPERCLIP_BRIDGE_MAX_BODY_BYTES: String(
       normalizeTimeoutMs(input.maxBodyBytes, DEFAULT_BRIDGE_MAX_BODY_BYTES),
     ),
+    PAPERCLIP_BRIDGE_LEASE_TIMEOUT_MS: String(DEFAULT_BRIDGE_LEASE_TIMEOUT_MS),
   };
 }
 
@@ -716,6 +722,10 @@ export function createFileSystemSandboxCallbackBridgeQueueClient(): SandboxCallb
     },
     remove: async (remotePath) => {
       await fs.rm(remotePath, { recursive: true, force: true }).catch(() => undefined);
+    },
+    touchFile: async (remotePath) => {
+      const now = new Date();
+      await fs.utimes(remotePath, now, now).catch(() => fs.writeFile(remotePath, "", "utf8"));
     },
   };
 }
@@ -876,6 +886,9 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
     remove: async (remotePath) => {
       await runChecked(`remove ${remotePath}`, `rm -rf ${shellQuote(remotePath)}`);
     },
+    touchFile: async (remotePath) => {
+      await runChecked(`touch ${remotePath}`, `touch ${shellQuote(remotePath)}`);
+    },
   };
 }
 
@@ -912,6 +925,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
   // own response before the recovery path writes a non-retryable 504 backstop.
   // Defaults to DEFAULT_BRIDGE_ABORTED_HANDLER_GRACE_MS.
   abortedHandlerGraceMs?: number | null;
+  leaseRenewIntervalMs?: number | null;
   authorizeRequest?: (request: SandboxCallbackBridgeRequest) => string | null | Promise<string | null>;
   // Handle one bridge request. The worker passes an `AbortSignal` through
   // `options.signal`. The per-iteration timeout, the watchdog, and worker
@@ -969,6 +983,47 @@ export async function startSandboxCallbackBridgeWorker(input: {
     for (const directory of queueDirectories) {
       await input.client.makeDir(directory);
     }
+  }
+  // Write the host lease before the caller starts the gateway, then renew it
+  // on its own timer, apart from the poll loop, so a slow request never lets
+  // it lapse. A failed renewal is retried on the next tick; only a host that
+  // stops renewing for the whole lease timeout ends the gateway.
+  //
+  // `leaseRenewal` is the touch itself, not its timeout: the timeout only
+  // logs a slow renewal, and the touch keeps running on the host after it. The
+  // next tick starts no second touch until this one settles, and stop() waits
+  // for it, so no renewal lands after the caller has stopped the worker.
+  let stopLeaseRenewal = () => {};
+  let leaseRenewal: Promise<void> | null = null;
+  const touchFile = input.client.touchFile?.bind(input.client);
+  if (touchFile) {
+    const leaseRenewIntervalMs = normalizeTimeoutMs(input.leaseRenewIntervalMs, DEFAULT_BRIDGE_LEASE_RENEW_INTERVAL_MS);
+    await touchFile(directories.leaseFile);
+    const renewLease = () => {
+      if (leaseRenewal) return;
+      // A renewal is run-time work: its exec span parents to the live run
+      // span, not to the startup step the worker was created in.
+      const touch = runWithRuntimeParent(input.getRuntimeParentContext?.(), () =>
+        touchFile(directories.leaseFile),
+      );
+      const renewal = touch.then(
+        () => undefined,
+        () => undefined,
+      );
+      leaseRenewal = renewal;
+      void renewal.then(() => {
+        if (leaseRenewal === renewal) leaseRenewal = null;
+      });
+      void withTimeout(touch, iterationTimeoutMs, "Sandbox callback bridge renew host lease").catch((error) => {
+        console.warn(
+          `[paperclip] sandbox callback bridge failed to renew the host lease: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+    };
+    // Create the timer outside the startup step, so its ticks do not inherit it.
+    const leaseTimer = runWithoutActiveStep(() => setInterval(renewLease, leaseRenewIntervalMs));
+    leaseTimer.unref();
+    stopLeaseRenewal = () => clearInterval(leaseTimer);
   }
 
   let stopping = false;
@@ -1722,6 +1777,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
   return {
     stop: async (options = {}) => {
       stopping = true;
+      stopLeaseRenewal();
       const drainMs = normalizeTimeoutMs(options.drainTimeoutMs, DEFAULT_BRIDGE_STOP_TIMEOUT_MS);
       stopDeadline = Date.now() + drainMs;
       if (!settled) {
@@ -1729,6 +1785,18 @@ export async function startSandboxCallbackBridgeWorker(input: {
           settledPromise,
           new Promise<void>((resolve) => setTimeout(resolve, drainMs)),
         ]);
+      }
+      // Wait, within the same drain deadline, for a lease renewal still in
+      // flight, so it cannot refresh the lease after stop() returns.
+      if (leaseRenewal) {
+        let drainTimer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          leaseRenewal,
+          new Promise<void>((resolve) => {
+            drainTimer = setTimeout(resolve, Math.max(0, stopDeadline - Date.now()));
+          }),
+        ]);
+        clearTimeout(drainTimer);
       }
       await failPendingRequests("Bridge worker stopped before request could be handled.");
     },
@@ -2221,6 +2289,7 @@ const responseTimeoutMs = Number(
 );
 const maxQueueDepth = Number(process.env.PAPERCLIP_BRIDGE_MAX_QUEUE_DEPTH || "${DEFAULT_BRIDGE_MAX_QUEUE_DEPTH}");
 const maxBodyBytes = Number(process.env.PAPERCLIP_BRIDGE_MAX_BODY_BYTES || "${DEFAULT_BRIDGE_MAX_BODY_BYTES}");
+const leaseTimeoutMs = Number(process.env.PAPERCLIP_BRIDGE_LEASE_TIMEOUT_MS || "0");
 // The header allowlist. Both the file gateway and the http2 gateway strip an
 // inbound request to these headers before they forward it. One copy serves both
 // modes. The route allowlist stays on the host: both modes forward a request to
@@ -2399,6 +2468,23 @@ async function runFileGateway() {
   const responsesDir = path.posix.join(queueDir, "responses");
   const logsDir = path.posix.join(queueDir, "logs");
   const readyFile = path.posix.join(queueDir, "ready.json");
+  const leaseFile = path.posix.join(queueDir, "host.lease");
+
+  function startHostLeaseCheck() {
+    if (!(leaseTimeoutMs > 0)) return;
+    const checkIntervalMs = Math.max(10, Math.min(5000, Math.floor(leaseTimeoutMs / 4)));
+    const timer = setInterval(async () => {
+      const stats = await fs.stat(leaseFile).catch(() => null);
+      if (!stats) return;
+      const ageMs = Date.now() - stats.mtimeMs;
+      if (ageMs <= leaseTimeoutMs) return;
+      process.stderr.write(
+        "[paperclip-bridge] host lease is " + Math.round(ageMs) + "ms old (limit " + leaseTimeoutMs + "ms); the host is gone, exiting.\\n",
+      );
+      process.exit(0);
+    }, checkIntervalMs);
+    timer.unref();
+  }
 
   async function queueDepth() {
     const entries = await fs.readdir(requestsDir, { withFileTypes: true }).catch(() => []);
@@ -2612,6 +2698,7 @@ async function runFileGateway() {
     // The readiness file is on disk, so the host will adopt this process.
     // From here on an uncaught fault must not kill the listener.
     gatewayReady = true;
+    startHostLeaseCheck();
   });
 }
 
