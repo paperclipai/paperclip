@@ -52,6 +52,7 @@ import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logActivity } from "./activity-log.js";
 import { getActorTeamIds } from "./authorization-read-scope.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
+import { getManagedInstanceConfig } from "./managed-config.js";
 import {
   resourceStatus,
   stockHash,
@@ -61,6 +62,7 @@ import {
   archiveManagedPluginEnvironment as archiveManagedPluginEnvironmentRow,
   ensureManagedPluginEnvironment as ensureManagedPluginEnvironmentRow,
   findManagedPluginEnvironment as findManagedPluginEnvironmentRow,
+  selectManagedExecutionEnvironment,
   type ManagedPluginEnvironmentInput,
   type ManagedPluginEnvironmentReconcileAction,
 } from "./managed-plugin-environments.js";
@@ -1474,6 +1476,51 @@ export function environmentService(db: Db) {
         (row) => (row.metadata as Record<string, unknown> | null)?.managedByPaperclip === true,
       );
       return match ? toEnvironment(match) : null;
+    },
+
+    /**
+     * Find the active platform-managed execution environment for managed-only
+     * fallback resolution when no non-local default environment is set.
+     * Prefers active platform-managed `plugin` environments (honoring any
+     * declared `instanceDefault` spec in `PAPERCLIP_MANAGED_CONFIG` and
+     * non-`(Legacy)` names) before falling back to the legacy `sandbox` slot.
+     */
+    findManagedExecutionEnvironment: async (
+      companyId?: string,
+    ): Promise<Environment | null> => {
+      const rows = await db
+        .select()
+        .from(environments)
+        .where(
+          and(
+            inArray(environments.driver, ["plugin", "sandbox"]),
+            eq(environments.status, "active"),
+          ),
+        )
+        .orderBy(desc(environments.updatedAt));
+      if (rows.length === 0) return null;
+      const mapped = rows.map(toEnvironment);
+      const bindings = companyId
+        ? await db
+          .select({
+            environmentId: builtInManagedResources.resourceId,
+            companyId: builtInManagedResources.companyId,
+          })
+          .from(builtInManagedResources)
+          .where(
+            and(
+              eq(builtInManagedResources.resourceKind, MANAGED_ENVIRONMENT_RESOURCE_KIND),
+              inArray(builtInManagedResources.resourceId, mapped.map((row) => row.id)),
+            ),
+          )
+        : undefined;
+      return (
+        selectManagedExecutionEnvironment(mapped, {
+          companyId,
+          bindings,
+          pluginSpecs: getManagedInstanceConfig()?.pluginEnvironments,
+        }) ?? null
+      );
     },
 
     create: async (

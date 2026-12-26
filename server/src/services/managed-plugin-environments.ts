@@ -37,6 +37,75 @@ export function managedPluginEnvironmentMarker(input: { pluginKey: string; drive
   return `${input.pluginKey}:${input.driverKey}`;
 }
 
+export function isLegacyManagedEnvironmentName(name: string | null | undefined): boolean {
+  return typeof name === "string" && /\(legacy\)/i.test(name);
+}
+
+export function isPlatformManagedPluginEnvironment(environment: {
+  driver: string;
+  status?: string | null;
+  metadata?: Record<string, unknown> | null;
+}): boolean {
+  return (
+    environment.driver === "plugin" &&
+    (environment.status ?? "active") === "active" &&
+    environment.metadata?.managedByPaperclip === true &&
+    typeof environment.metadata?.[MANAGED_PLUGIN_ENVIRONMENT_MARKER_KEY] === "string" &&
+    (environment.metadata[MANAGED_PLUGIN_ENVIRONMENT_MARKER_KEY] as string).length > 0
+  );
+}
+
+export function selectManagedExecutionEnvironment<
+  T extends {
+    id: string;
+    name: string;
+    driver: string;
+    status?: string | null;
+    config?: Record<string, unknown> | null;
+    metadata?: Record<string, unknown> | null;
+  },
+>(
+  candidates: readonly T[],
+  options?: {
+    companyId?: string | null;
+    bindings?: ReadonlyArray<{ environmentId: string; companyId: string }>;
+    pluginSpecs?: ReadonlyArray<{ pluginKey: string; driverKey: string; instanceDefault?: boolean }>;
+  },
+): T | undefined {
+  const accessible = candidates.filter((environment) => {
+    if ((environment.status ?? "active") !== "active") return false;
+    if (!options?.companyId || !options.bindings) return true;
+    const owners = options.bindings.filter((binding) => binding.environmentId === environment.id);
+    return owners.length === 0 || owners.some((binding) => binding.companyId === options.companyId);
+  });
+  const pluginCandidates = accessible.filter(isPlatformManagedPluginEnvironment);
+  if (pluginCandidates.length > 0) {
+    const specs = options?.pluginSpecs ?? [];
+    const orderedSpecs = [
+      ...specs.filter((spec) => spec.instanceDefault),
+      ...specs.filter((spec) => !spec.instanceDefault),
+    ];
+    for (const spec of orderedSpecs) {
+      const marker = managedPluginEnvironmentMarker(spec);
+      const match = pluginCandidates.find(
+        (candidate) =>
+          candidate.metadata?.[MANAGED_PLUGIN_ENVIRONMENT_MARKER_KEY] === marker &&
+          candidate.config?.pluginKey === spec.pluginKey &&
+          candidate.config?.driverKey === spec.driverKey,
+      );
+      if (match) return match;
+    }
+    return (
+      pluginCandidates.find((candidate) => !isLegacyManagedEnvironmentName(candidate.name)) ??
+      pluginCandidates[0]
+    );
+  }
+  return accessible.find(
+    (environment) =>
+      environment.driver === "sandbox" && environment.metadata?.managedByPaperclip === true,
+  );
+}
+
 export interface ManagedPluginEnvironmentInput {
   name: string;
   description?: string;

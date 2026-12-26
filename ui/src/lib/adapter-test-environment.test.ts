@@ -356,23 +356,39 @@ describe("managed plugin environments under managed-sandbox-only", () => {
     driver: "local",
     metadata: { managedByPaperclip: true, defaultForInstance: true },
   });
-  // Listed first, so a lookup that only excluded `local` would pick it.
-  const pluginEnvironment = makeEnvironment({
-    id: "plugin-env",
-    name: "Remote Host",
+  const legacyPluginEnvironment = makeEnvironment({
+    id: "plugin-legacy-env",
+    name: "Paperclip Sandbox (Legacy)",
     driver: "plugin",
-    config: { pluginKey: "example.remote-host-plugin", driverKey: "tasks", driverConfig: {} },
+    config: { pluginKey: "example.legacy-plugin", driverKey: "tasks", driverConfig: {} },
     metadata: {
       managedByPaperclip: true,
-      managedPluginEnvironment: "example.remote-host-plugin:tasks",
+      managedPluginEnvironment: "example.legacy-plugin:tasks",
     },
+  });
+  const pluginEnvironment = makeEnvironment({
+    id: "plugin-env",
+    name: "Paperclip Sandbox",
+    driver: "plugin",
+    config: { pluginKey: "example.remote-host-plugin", driverKey: "unikraft-tasks", driverConfig: {} },
+    metadata: {
+      managedByPaperclip: true,
+      managedPluginEnvironment: "example.remote-host-plugin:unikraft-tasks",
+    },
+  });
+  const unmarkedPluginEnvironment = makeEnvironment({
+    id: "unmarked-plugin-env",
+    name: "Custom Plugin",
+    driver: "plugin",
+    config: { pluginKey: "example.custom-plugin", driverKey: "tasks", driverConfig: {} },
+    metadata: { managedByPaperclip: true },
   });
   const sandbox = makeEnvironment({
     id: "sandbox-env",
-    name: "Paperclip Sandbox",
+    name: "Paperclip Sandbox (Legacy)",
     metadata: { managedByPaperclip: true, managedSandboxProvider: "daytona" },
   });
-  const environments = [local, pluginEnvironment, sandbox];
+  const environments = [local, sandbox, legacyPluginEnvironment, unmarkedPluginEnvironment, pluginEnvironment];
   const resolve = (agentDefaultEnvironmentId: string | null, instanceDefaultEnvironmentId: string | null) =>
     resolveAdapterTestEnvironmentId({
       agentDefaultEnvironmentId,
@@ -380,18 +396,27 @@ describe("managed plugin environments under managed-sandbox-only", () => {
       localDefaultEnvironmentId: resolveLocalDefaultEnvironmentId(environments),
       managedSandboxOnly: true,
       managedSandboxEnvironmentId: resolveManagedSandboxEnvironmentId(environments),
-      visibleEnvironmentIds: [pluginEnvironment.id, sandbox.id],
+      visibleEnvironmentIds: [sandbox.id, legacyPluginEnvironment.id, unmarkedPluginEnvironment.id, pluginEnvironment.id],
     });
 
-  it("never mistakes the plugin row for the managed sandbox", () => {
-    expect(resolveManagedSandboxEnvironmentId(environments)).toBe("sandbox-env");
-    expect(resolveManagedSandboxEnvironmentId([local, pluginEnvironment])).toBeNull();
+  it("prefers active non-legacy platform-managed plugin environments over legacy sandbox", () => {
+    expect(resolveManagedSandboxEnvironmentId(environments)).toBe("plugin-env");
+    expect(resolveManagedSandboxEnvironmentId([local, pluginEnvironment])).toBe("plugin-env");
+    expect(resolveManagedSandboxEnvironmentId([local, sandbox, legacyPluginEnvironment])).toBe("plugin-legacy-env");
+    expect(resolveManagedSandboxEnvironmentId([local, unmarkedPluginEnvironment])).toBeNull();
+    expect(
+      resolveManagedSandboxEnvironmentId([
+        local,
+        { ...pluginEnvironment, status: "archived" },
+        sandbox,
+      ]),
+    ).toBe("sandbox-env");
   });
 
-  it("tests an agent without the plugin environment in the sandbox", () => {
+  it("preserves explicit sandbox selection while redirecting unset defaults to the active managed plugin environment", () => {
     expect(resolve("sandbox-env", "plugin-env")).toBe("sandbox-env");
-    // An instance that keeps local as its default: the redirect lands on the sandbox.
-    expect(resolve(null, null)).toBe("sandbox-env");
+    // An instance whose default is unset or local redirects to the active managed plugin environment.
+    expect(resolve(null, null)).toBe("plugin-env");
   });
 
   it("tests an agent on the plugin environment there", () => {

@@ -19,6 +19,9 @@ import { fillUnsetInstanceDefault } from "../services/managed-instance-default.j
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { createAgentLifecycleEffects } from "../services/agent-lifecycle.js";
 import { createLifecycleStore } from "../modules/agent-lifecycle/adapters/postgres.js";
+import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
+import { resolveAgentRunnerTargetForCompany } from "../services/agent-runner-selection.js";
+import { invalidateInstanceSettingsCache } from "../services/instance-settings-cache.js";
 
 const PLUGIN_KEY = "example.remote-host-plugin";
 const MARKER = `${PLUGIN_KEY}:tasks`;
@@ -390,6 +393,53 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(invoke.mock.calls[0]?.[2]).toMatchObject({ phase: "preparing", environmentDriverKey: "tasks" });
       expect(invoke.mock.calls[1]?.[2]).toMatchObject({ phase: "preparing", environmentDriverKey: "other" });
       expect(invoke.mock.calls[2]?.[2]).not.toHaveProperty("environmentDriverKey");
+    });
+
+    it("prefers active platform-managed plugin environments over legacy managed sandbox for fallback resolution while keeping findManagedSandboxEnvironment strictly on driver=sandbox", async () => {
+      const companyId = await company();
+      const legacySandboxId = await sandboxRow();
+      await db.update(environments).set({ name: "Paperclip Sandbox (Legacy)" }).where(eq(environments.id, legacySandboxId));
+      await boot([
+        { ...remoteHostEntry, name: "Paperclip Sandbox", driverKey: "other", instanceDefault: false },
+        { ...remoteHostEntry, name: "Paperclip Computer", driverKey: "tasks", instanceDefault: true },
+      ]);
+      const computer = (await environmentService(db).findManagedPluginEnvironment({ pluginKey: PLUGIN_KEY, driverKey: "tasks" }))!;
+      const pluginSandbox = (await environmentService(db).findManagedPluginEnvironment({ pluginKey: PLUGIN_KEY, driverKey: "other" }))!;
+      await setInstanceDefault(null);
+      await db.update(instanceSettings).set({ experimental: { enableManagedSandboxOnly: true } });
+      invalidateInstanceSettingsCache();
+
+      vi.stubEnv(MANAGED_CONFIG_ENV_KEY, JSON.stringify({
+        v: 1,
+        mode: "cloud",
+        catalogVersion: "2026.1106.0",
+        features: { enableManagedSandboxOnly: true },
+        plugins: { autoInstall: ["remote-host"] },
+        environments: [
+          { ...remoteHostEntry, name: "Paperclip Sandbox", driverKey: "other", instanceDefault: false },
+          { ...remoteHostEntry, name: "Paperclip Computer", driverKey: "tasks", instanceDefault: true },
+        ],
+      }));
+      try {
+        // Reconciliation slot lookup stays strictly on driver="sandbox".
+        expect((await environmentService(db).findManagedSandboxEnvironment(companyId))?.id).toBe(legacySandboxId);
+
+        // Managed execution/test fallback prefers declared instanceDefault plugin environment over legacy sandbox.
+        const testSvc = agentEnvironmentTestService(db, workerManager as never);
+        expect(await testSvc.resolveAdapterTestEnvironmentId(companyId, null, "paperclip_runner")).toBe(computer.id);
+        expect((await resolveAgentRunnerTargetForCompany(db, companyId)).driver).toBe("plugin");
+
+        // When the declared instanceDefault row is archived, fallback picks the remaining active managed plugin environment before legacy sandbox.
+        await db.update(environments).set({ status: "archived" }).where(eq(environments.id, computer.id));
+        expect(await testSvc.resolveAdapterTestEnvironmentId(companyId, null, "paperclip_runner")).toBe(pluginSandbox.id);
+
+        // When all managed plugin rows are archived, fallback drops cleanly to the active managed sandbox row.
+        await db.update(environments).set({ status: "archived" }).where(eq(environments.id, pluginSandbox.id));
+        expect(await testSvc.resolveAdapterTestEnvironmentId(companyId, null, "paperclip_runner")).toBe(legacySandboxId);
+      } finally {
+        vi.unstubAllEnvs();
+        invalidateInstanceSettingsCache();
+      }
     });
   });
 });

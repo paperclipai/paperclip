@@ -83,23 +83,40 @@ export function resolveAdapterTestEnvironmentId(input: {
   return input.managedSandboxEnvironmentId;
 }
 
+function isLegacyManagedEnvironmentName(name: string | null | undefined): boolean {
+  return typeof name === "string" && /\(legacy\)/i.test(name);
+}
+
+function isActiveManagedPluginEnvironment(environment: Environment): boolean {
+  return (
+    environment.driver === "plugin" &&
+    environment.status === "active" &&
+    environment.metadata?.managedByPaperclip === true &&
+    typeof environment.metadata?.managedPluginEnvironment === "string" &&
+    environment.metadata.managedPluginEnvironment.length > 0
+  );
+}
+
 /**
- * Find the active managed sandbox environment id in an environment list. The
- * platform provisioner stamps the managed environment with
- * `metadata.managedByPaperclip` (see `isPlatformManagedEnvironment`). The
- * local-default environment and managed plugin environment rows also carry
- * that stamp, so this function requires the `sandbox` driver and never
- * mistakes a plugin row for the managed sandbox. The function selects only an `active` environment, never an `archived` one, so the Test
- * resolution matches the server run-time resolver that requires an active
- * managed sandbox (see `findManagedSandboxEnvironment`). The Test resolution
- * uses this id as the redirect target under the managed-sandbox-only policy. The
- * function returns `null` when the list holds no active managed sandbox
- * environment.
+ * Find the active platform-managed execution environment id in an environment
+ * list. The platform provisioner stamps managed plugin environments with
+ * `metadata.managedByPaperclip` and string `metadata.managedPluginEnvironment`,
+ * and stamps the legacy managed sandbox slot with `driver === "sandbox"` and
+ * `metadata.managedByPaperclip`. Prefer active non-legacy platform-managed
+ * plugin environments first, then any active platform-managed plugin
+ * environment, before falling back to the `sandbox` driver row. The local-default
+ * row and unmarked operator plugin rows are never selected, and archived rows
+ * are skipped so the Test resolution matches the server run-time resolver.
  */
 export function resolveManagedSandboxEnvironmentId(
   environments: readonly Environment[] | null | undefined,
 ): string | null {
   if (!environments) return null;
+  const pluginEnvironments = environments.filter(isActiveManagedPluginEnvironment);
+  const preferredPlugin =
+    pluginEnvironments.find((environment) => !isLegacyManagedEnvironmentName(environment.name)) ??
+    pluginEnvironments[0];
+  if (preferredPlugin) return preferredPlugin.id;
   const managed = environments.find(
     (environment) =>
       environment.driver === "sandbox" &&
