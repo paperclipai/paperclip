@@ -10,6 +10,7 @@ import { readPendingGovernedWaitInteraction } from "./native-session-executor.js
 import { nativeStatusReassessmentWork } from "./native-status-reassessment-work.js";
 import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
 import { nativeResponsePresentationWork } from "./native-response-presentation-work.js";
+import { recordNativeResponsePublicationAttempt } from "./native-response-publication-receipt.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { idleWorkSnapshot } from "../task-admission.js";
 import { chatCompletionDeliveryService, existingChatCompletionReply } from "../chat-completion-delivery.js";
@@ -850,6 +851,21 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     expect(await work.load(f.input)).toEqual([]);
     await expect(recoverCommittedNativeChatResponse(db, f.input)).resolves.toBe(false);
     expect(await comments(f.runId)).toHaveLength(1);
+  });
+  it("lets issue writers reference a run while publication retries serialize", async () => {
+    const f = await fixture(false);
+    const input = { ...f.input, reason: "publication_error" as const };
+    const first = await recordNativeResponsePublicationAttempt(db, input);
+    expect(first?.state).toBe("retrying");
+
+    await db.transaction(async tx => {
+      const retry = await recordNativeResponsePublicationAttempt(tx as unknown as Db, input);
+      expect(retry).toEqual(first);
+      const run = () => db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, f.runId)));
+      await expect(run().for("key share", { noWait: true })).resolves.toEqual([{ id: f.runId }]);
+      await expect(run().for("no key update", { noWait: true })).rejects.toMatchObject({ cause: { code: "55P03" } });
+    });
   });
   it("posts a non-GitHub external-chat task reply once with the provider presentation authorization", async () => {
     const f = await fixture(false);
