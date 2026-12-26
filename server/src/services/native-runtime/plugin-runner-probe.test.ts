@@ -371,4 +371,259 @@ describe("plugin Runner setup", () => {
       handle?.child.kill("SIGTERM"); await handle?.completion; await rm(root, { recursive: true, force: true });
     }
   }, 65_000);
+
+  it("delivers routed Codex configuredEnvironment and auth.json to a configuredEnvironmentVersion=1 plugin task without syncing config.toml", async () => {
+    const root = await mkdtemp(join(tmpdir(), "plugin-probe-routed-codex-"));
+    const workspace = join(root, "workspace");
+    const remoteCodexHome = join(root, "remote-codex-home");
+    const runnerState = join(root, "records");
+    const server = createServer();
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    const runnerBinary = resolve("packages/paperclip-runner/runner/target/release/paperclip-runnerd");
+    const fakeCodex = resolve("packages/paperclip-runner/runner/target/release/fake-codex-app-server");
+    const observedKeyFile = join(root, "observed-key.txt");
+    const observedUrlFile = join(root, "observed-url.txt");
+    const codexCommand = join(root, "codex");
+    await writeFile(
+      codexCommand,
+      `#!/bin/sh\nprintf '%s' "$PAPERCLIP_AI_PROVIDER_KEY" > '${observedKeyFile}'\nprintf '%s' "$PAPERCLIP_AI_PROVIDER_URL" > '${observedUrlFile}'\nexec '${fakeCodex.replace(/'/g, "'\\''")}' "$@" --state-file '${join(root, "fake-state.json")}' --require-codex-home-auth\n`,
+    );
+    await chmod(codexCommand, 0o700);
+
+    // Controller-side providerHome prepared by prepareManagedAiRuntime (contains config.toml + auth.json),
+    // while remoteCodexHome starts completely empty and ONLY receives `op.credential.content` (`auth.json`)!
+    const controllerAccountHome = join(root, "controller-provider-home");
+    await mkdir(controllerAccountHome, { recursive: true });
+    const proxyKey = "pcfoundry_v1.synthetic-foundry-probe-token";
+    const proxyUrl = "https://paperclip.example.test/api/mcp/foundry-inference/11111111-1111-4111-8111-111111111111/openai/v1";
+    await writeFile(
+      join(controllerAccountHome, "auth.json"),
+      JSON.stringify({ OPENAI_API_KEY: proxyKey }),
+      { mode: 0o600 },
+    );
+
+    const artifact = readRunnerdArtifactBinding(runnerBinary);
+    const probeRunId = randomUUID();
+    let listenPath = `/api/runner/v1/connect/${probeRunId}`;
+    const operations: PluginEnvironmentTaskOperation[] = [];
+    let handle: ReturnType<typeof spawnRunner> | undefined;
+    let stopped = false;
+
+    const task = async (operation: unknown): Promise<PluginEnvironmentTaskResult> => {
+      const op = operation as PluginEnvironmentTaskOperation;
+      operations.push(op);
+      switch (op.kind) {
+        case "describe":
+          return {
+            kind: "description",
+            launchPreparationVersion: 1,
+            projectAuthCheckVersion: 1,
+            configuredEnvironmentVersion: 1,
+            taskId: "task-routed",
+            runner: artifact,
+          };
+        case "prepare":
+          await mkdir(workspace, { recursive: true });
+          return {
+            kind: "prepared",
+            taskId: "task-routed",
+            launch: op.recovery ?? {
+              configurationId: `config-${op.requirements.identity.runId}`,
+              requirementsDigest: runnerLaunchRequirementsDigest(op.requirements as any),
+              provider: createRunnerProviderLaunch(op.requirements as any, {
+                options: { codexArgs: [], externallySandboxed: true },
+                root: remoteCodexHome,
+                cwd: workspace,
+                codexHome: remoteCodexHome,
+                codexCommand,
+                providerNodeCommand: process.execPath,
+                opencodeProxyPath: "",
+                acpxSidecarPath: "",
+              }),
+            },
+          };
+        case "check_project_auth":
+          return {
+            kind: "project_auth",
+            taskId: "task-routed",
+            provider: op.provider,
+            configurationId: op.configurationId,
+            allowed: true,
+          };
+        case "credentials":
+          return {
+            kind: "credentials",
+            taskId: "task-routed",
+            credential: {
+              type: "auth-file",
+              provider: "codex",
+              content: await readFile(join(remoteCodexHome, "auth.json"), "utf8"),
+            },
+          };
+        case "read_state":
+          return {
+            kind: "state",
+            taskId: "task-routed",
+            state: JSON.parse(await readFile(join(runnerState, "runner-state.json"), "utf8")),
+          };
+        case "archive_state": {
+          const statePath = join(runnerState, "runner-state.json");
+          const archived = join(runnerState, `archive-${op.archiveKey}.json`);
+          try {
+            await rename(statePath, archived);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          }
+          return {
+            kind: "state",
+            taskId: "task-routed",
+            state: JSON.parse(await readFile(archived, "utf8")),
+          };
+        }
+        case "submit": {
+          stopped = false;
+          listenPath = `/api/runner/v1/connect/${op.runner.runId}`;
+          await mkdir(workspace, { recursive: true });
+          await mkdir(remoteCodexHome, { recursive: true });
+          if (op.credential?.type === "auth-file") {
+            await writeFile(join(remoteCodexHome, "auth.json"), op.credential.content, { mode: 0o600 });
+          }
+          const projectedEnv = op.configuredEnvironment
+            ? runnerRuntime.configuredEnvironmentProjection(op.configuredEnvironment)
+            : {};
+          handle = spawnRunner({
+            ...op.launch!,
+            runnerBinaryPath: runnerBinary,
+            stateDirectory: runnerState,
+            connection: { mode: "listen", listenAddress: "0.0.0.0", listenPort: port, listenPath },
+            ticket: op.bootstrapTicket,
+            identity: {
+              runnerInstanceId: op.runner.runnerId,
+              environmentLeaseId: op.runner.leaseId,
+              runId: op.runner.runId,
+              normalizedSessionId: op.runner.sessionId,
+              turnId: op.runner.turnId,
+              itemId: op.runner.itemId,
+            },
+            processLauncher: (spec: RunnerProcessLaunchSpec) => {
+              const child = spawn(spec.command, [...spec.args], { env: spec.environment });
+              let stderr = "";
+              child.stderr.on("data", value => { stderr += value; });
+              return {
+                child,
+                completion: new Promise((resolve, reject) => {
+                  child.once("error", reject);
+                  child.once("close", (code, signal) => resolve({ code, signal, stdout: "", stderr }));
+                }),
+              };
+            },
+            environment: {
+              PATH: `${root}:${process.env.PATH}`,
+              HOME: remoteCodexHome,
+              CODEX_HOME: remoteCodexHome,
+              ...projectedEnv,
+            },
+          });
+          void handle.completion.then(() => { stopped = true; });
+          const deadline = Date.now() + 5_000;
+          await new Promise<void>((resolve, reject) => {
+            const connect = () => {
+              const socket = createConnection({ host: "127.0.0.1", port });
+              socket.once("connect", () => { socket.destroy(); resolve(); });
+              socket.once("error", () => {
+                socket.destroy();
+                if (Date.now() >= deadline) reject(new Error("Fixture Runner did not listen"));
+                else setTimeout(connect, 10);
+              });
+            };
+            connect();
+          });
+          return { kind: "accepted", taskId: "task-routed" };
+        }
+        case "connection":
+          return {
+            kind: "connection",
+            taskId: "task-routed",
+            endpoint: {
+              kind: "authenticated_websocket",
+              websocketUrl: `wss://127.0.0.1:${port}${listenPath}`,
+              generation: "fixture",
+              secretHeaders: [],
+            },
+          };
+        case "status":
+          return {
+            kind: "status",
+            taskId: "task-routed",
+            phase: stopped ? "completed" : "running",
+            executionStopped: stopped,
+            sessionStateAvailable: stopped,
+          };
+        case "stop":
+          handle?.child.kill("SIGTERM");
+          return { kind: "accepted", taskId: "task-routed" };
+        case "complete":
+          return { kind: "accepted", taskId: "task-routed" };
+        default:
+          throw new Error(`Unexpected task operation: ${op.kind}`);
+      }
+    };
+
+    try {
+      const result = await probePluginRunnerEnvironment(
+        {
+          companyId: "fixture",
+          adapterType: "paperclip_runner",
+          config: {
+            provider: "codex",
+            model: "gpt-5.4",
+            env: {
+              OPENAI_API_KEY: "",
+              CODEX_API_KEY: "",
+              PAPERCLIP_AI_PROVIDER_KEY: proxyKey,
+              PAPERCLIP_AI_PROVIDER_URL: proxyUrl,
+              CODEX_HOME: controllerAccountHome,
+              CUSTOM_NON_SECRET_FLAG: "1",
+            },
+            managedAiConnection: { identity: "foundry-rev", sessionIdentity: "foundry-account" },
+          },
+          executionTarget: {
+            kind: "remote",
+            transport: "sandbox",
+            providerKey: "plugin",
+            leaseId: randomUUID(),
+            remoteCwd: ".",
+            runnerTaskProbe: { runId: probeRunId, sessionId: randomUUID() },
+            runnerTask: task,
+          },
+        },
+        { identity: "foundry-rev", accountIdentity: "foundry-account", home: controllerAccountHome },
+      );
+
+      expect(result.status).toBe("pass");
+      const submission = operations.find(op => op.kind === "submit");
+      expect(submission).toMatchObject({
+        configuredEnvironment: {
+          CUSTOM_NON_SECRET_FLAG: "1",
+          PAPERCLIP_AI_PROVIDER_URL: proxyUrl,
+        },
+      });
+      expect(submission?.configuredEnvironment).not.toHaveProperty("PAPERCLIP_AI_PROVIDER_KEY");
+      expect(submission?.configuredEnvironment).not.toHaveProperty("OPENAI_API_KEY");
+      const remoteConfigToml = await readFile(join(remoteCodexHome, "config.toml"), "utf8");
+      expect(remoteConfigToml).toContain('model_provider = "paperclip"');
+      expect(remoteConfigToml).toContain(`base_url = "${proxyUrl}"`);
+      expect(remoteConfigToml).toContain('env_key = "PAPERCLIP_AI_PROVIDER_KEY"');
+      expect(await readFile(observedKeyFile, "utf8")).toBe(proxyKey);
+      expect(await readFile(observedUrlFile, "utf8")).toBe(proxyUrl);
+    } finally {
+      ingress.onAuthority = null;
+      for (const stop of ingress.stop.splice(0)) stop();
+      handle?.child.kill("SIGTERM");
+      await handle?.completion;
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 65_000);
 });

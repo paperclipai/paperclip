@@ -24,7 +24,9 @@ export async function probeCopilotConnection(db: Db, companyId: string, token: s
     if (!kubernetes) throw unprocessable("The Kubernetes execution environment is unavailable.", { code: "copilot_environment_unavailable" });
     environmentId = kubernetes.id;
   } else if (managedSandboxRequired(experimental) && (!environmentId || (await environments.getById(environmentId))?.driver === "local")) {
-    const managed = await environments.findManagedSandboxEnvironment(companyId);
+    const managed = typeof environments.findManagedExecutionEnvironment === "function"
+      ? await environments.findManagedExecutionEnvironment(companyId)
+      : await environments.findManagedSandboxEnvironment(companyId);
     if (!managed) throw unprocessable("The managed environment is unavailable.", { code: "copilot_environment_unavailable" });
     environmentId = managed.id;
   }
