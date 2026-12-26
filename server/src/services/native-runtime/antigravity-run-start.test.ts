@@ -6,7 +6,7 @@ import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/executio
 
 const release = vi.hoisted(() => ({ pending: false }));
 const grant = vi.hoisted(() => ({ admitted: false, targets: [] as Array<{ platform: string; architecture: string } | undefined> }));
-const backend = vi.hoisted(() => ({ options: undefined as undefined | { codexTransportFactory?: () => unknown } }));
+const backend = vi.hoisted(() => ({ options: undefined as undefined | { codexTransportFactory?: () => unknown; environment?: NodeJS.ProcessEnv } }));
 
 vi.mock("../../vendor/paperclip-runner/index.js", async importOriginal => {
   const original = await importOriginal<typeof import("../../vendor/paperclip-runner/index.js")>();
@@ -21,7 +21,7 @@ vi.mock("../../vendor/paperclip-runner/index.js", async importOriginal => {
   return {
     ...original,
     QUALIFIED_ACPX_PROFILES: profiles,
-    createNativeSessionBackend: vi.fn((_session: unknown, options: { codexTransportFactory?: () => unknown }) => {
+    createNativeSessionBackend: vi.fn((_session: unknown, options: { codexTransportFactory?: () => unknown; environment?: NodeJS.ProcessEnv }) => {
       backend.options = options;
       return { kind: "test", openSession: vi.fn() };
     }),
@@ -162,6 +162,32 @@ describe("Antigravity run start once the profile is released", () => {
       expect(handoff).toHaveBeenCalledTimes(method === "sign_in" ? 1 : 0);
     } finally {
       handoff.mockRestore();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates validated operator provider pack root to local Antigravity runs and ignores agent env overrides", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "antigravity-local-pack-")));
+    const fakeRunner = join(directory, "paperclip-runnerd");
+    await writeFile(fakeRunner, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    vi.stubEnv("PAPERCLIP_RUNNER_BINARY", fakeRunner);
+    vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(directory, "runner"));
+    vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", " /opt/paperclip-runner/provider-pack/ ");
+    try {
+      await createRunnerdBackend({
+        db: emptyDb(),
+        execution: antigravityExecution(),
+        runnerInstanceId: "antigravity-local-pack",
+        runnerIngressAuthorized: true,
+        runnerEnvironment: {
+          GEMINI_API_KEY: "fixture-gemini",
+          PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH: "/attacker/override-pack",
+          PAPERCLIP_RUNNER_PROVIDER_PACK_ROOT: "/attacker/override-root",
+        },
+      });
+      expect(backend.options?.environment?.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH).toBe("/opt/paperclip-runner/provider-pack");
+      expect(backend.options?.environment?.PAPERCLIP_RUNNER_PROVIDER_PACK_ROOT).toBeUndefined();
+    } finally {
       await rm(directory, { recursive: true, force: true });
     }
   });

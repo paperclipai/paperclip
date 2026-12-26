@@ -287,3 +287,208 @@ describe("Google Antigravity setup admission after the release flip", () => {
       checks: [{ code: "antigravity_remote_runtime_missing" }] });
   });
 });
+
+describe("Google Antigravity Docker provider-pack propagation and diagnostics", () => {
+  it("propagates validated host provider pack root and blocks config env overrides", async () => {
+    vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", " /opt/paperclip-runner/provider-pack/ ");
+    let observedEnvironment: NodeJS.ProcessEnv | undefined;
+    mocks.probe.mockImplementation(async options => {
+      roots.push(options.runtimeDirectory);
+      observedEnvironment = options.environment;
+      await options.onCleanupConfirmed();
+      return receipt;
+    });
+    const result = await testAntigravityConnection({
+      ...context,
+      config: {
+        ...context.config,
+        env: {
+          PATH: "/selected/bin",
+          PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH: "/attacker/override-pack",
+          PAPERCLIP_RUNNER_PROVIDER_PACK_ROOT: "/attacker/override-root",
+        },
+      },
+    }, model);
+    expect(result.status).toBe("pass");
+    expect(observedEnvironment?.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH).toBe("/opt/paperclip-runner/provider-pack");
+    expect(observedEnvironment?.PAPERCLIP_RUNNER_PROVIDER_PACK_ROOT).toBeUndefined();
+  });
+
+  it("propagates PAPERCLIP_RUNNER_PROVIDER_PACK_ROOT when remote pack env is unset", async () => {
+    vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", undefined);
+    vi.stubEnv("PAPERCLIP_RUNNER_PROVIDER_PACK_ROOT", "/opt/paperclip-runner/provider-pack");
+    let observedEnvironment: NodeJS.ProcessEnv | undefined;
+    mocks.probe.mockImplementation(async options => {
+      roots.push(options.runtimeDirectory);
+      observedEnvironment = options.environment;
+      await options.onCleanupConfirmed();
+      return receipt;
+    });
+    const result = await testAntigravityConnection(context, model);
+    expect(result.status).toBe("pass");
+    expect(observedEnvironment?.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH).toBe("/opt/paperclip-runner/provider-pack");
+  });
+
+  it("rejects a non-normalized host provider pack root before launching native code", async () => {
+    vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", "/opt/paperclip-runner/../etc");
+    await expect(testAntigravityConnection(context, model)).rejects.toThrow(/normalized absolute path/);
+    expect(mocks.probe).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      "ENOENT: no such file or directory, open '/paperclip/.paperclip/runtimes/antigravity/linux-x64/abc/.paperclip-antigravity-closure.json'",
+      "runtime_cache_closure_missing",
+    ],
+    [
+      "ENOENT: no such file or directory, open '/opt/paperclip-runner/provider-pack/provider-assets/antigravity/linux-x64/.paperclip-antigravity-closure.json'",
+      "provider_pack_closure_missing",
+    ],
+    [
+      "Antigravity provider pack root must be a normalized absolute path",
+      "provider_pack_path_invalid",
+    ],
+    [
+      "Native ACPX closure manifest digest mismatch",
+      "closure_digest_mismatch",
+    ],
+  ])("preserves non-secret installation diagnostics (%s -> %s) without leaking paths or secrets", (sidecarMessage, expectedReason) => {
+    vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", "/opt/paperclip-runner/provider-pack");
+    const secret = "fixture-private-token sk-ant-secret123456 /private/selected-google-home";
+    const error = new Error(secret);
+    Object.defineProperty(error, "runnerCommandResult", {
+      value: {
+        commandType: "session.open",
+        status: "failed",
+        result: {
+          code: "command_execution_failed",
+          message: "failed to start ACPX provider: ACPX sidecar command session.open was rejected (retryable=false, classification=admission_installation)",
+          classification: "admission_installation",
+          sidecarRejection: {
+            command: "session.open",
+            code: "ACPX_ADMISSION_INSTALLATION",
+            message: `${sidecarMessage} ${secret}`,
+          },
+        },
+      },
+    });
+    const result = antigravityConnectionProbeFailure("company-1", error);
+    expect(result).toMatchObject({
+      status: "fail",
+      checks: [{
+        code: "antigravity_installation_check_failed",
+        detail: `classification=admission_installation, sidecarCode=ACPX_ADMISSION_INSTALLATION, reason=${expectedReason}, providerPackConfigured=true`,
+      }],
+    });
+    expect(mocks.warn).toHaveBeenCalledExactlyOnceWith({
+      companyId: "company-1",
+      code: "antigravity_installation_check_failed",
+      errorClass: "Error",
+      commandCode: "command_execution_failed",
+      classification: "admission_installation",
+      retryable: false,
+      sidecarCode: "ACPX_ADMISSION_INSTALLATION",
+      installationReason: expectedReason,
+      providerPackConfigured: true,
+    }, "Antigravity installation check failed before account verification");
+    const serialized = JSON.stringify([result, mocks.warn.mock.calls]);
+    expect(serialized).not.toMatch(/fixture-private-token|sk-ant-secret123456|\/private\/selected-google-home|\/paperclip\/\.paperclip|\/opt\/paperclip-runner/);
+  });
+
+  it("ignores unknown sidecarRejection codes and never copies arbitrary text", () => {
+    const secret = "fixture-private-token /private/selected-google-home";
+    const error = new Error(secret);
+    Object.defineProperty(error, "runnerCommandResult", {
+      value: {
+        commandType: "session.open",
+        status: "failed",
+        result: {
+          code: "command_execution_failed",
+          message: "failed to start ACPX provider: ACPX sidecar command session.open was rejected (retryable=false, classification=admission_installation)",
+          sidecarRejection: {
+            command: "session.open",
+            code: secret,
+            message: secret,
+          },
+        },
+      },
+    });
+    const result = antigravityConnectionProbeFailure("company-1", error);
+    expect(result.checks[0].detail).toBeUndefined();
+    expect(JSON.stringify([result, mocks.warn.mock.calls])).not.toMatch(/fixture-private-token|\/private\/selected-google-home/);
+  });
+
+  it.each([
+    {
+      label: "explicitly empty remote pack path disables fallback root",
+      remotePackPath: "",
+      packRoot: "/opt/paperclip-runner/provider-pack",
+      sidecarMessage: "ENOENT: no such file or directory, open '/paperclip/.paperclip/runtimes/antigravity/linux-x64/abc/.paperclip-antigravity-closure.json'",
+      expectedReason: "runtime_cache_closure_missing",
+      expectedConfigured: false,
+    },
+    {
+      label: "whitespace remote pack path disables fallback root",
+      remotePackPath: "   ",
+      packRoot: "/opt/paperclip-runner/provider-pack",
+      sidecarMessage: "ENOENT: no such file or directory, open '/paperclip/.paperclip/runtimes/antigravity/linux-x64/abc/.paperclip-antigravity-closure.json'",
+      expectedReason: "runtime_cache_closure_missing",
+      expectedConfigured: false,
+    },
+    {
+      label: "unset remote pack path falls back to provider pack root",
+      remotePackPath: undefined,
+      packRoot: "/opt/paperclip-runner/provider-pack",
+      sidecarMessage: "ENOENT: no such file or directory, open '/opt/paperclip-runner/provider-pack/provider-assets/antigravity/linux-x64/.paperclip-antigravity-closure.json'",
+      expectedReason: "provider_pack_closure_missing",
+      expectedConfigured: true,
+    },
+    {
+      label: "relative remote pack path reports configured without throwing",
+      remotePackPath: "relative/path",
+      packRoot: undefined,
+      sidecarMessage: "Antigravity provider pack root must be a normalized absolute path",
+      expectedReason: "provider_pack_path_invalid",
+      expectedConfigured: true,
+    },
+  ])("matches provider pack env precedence when $label", ({ remotePackPath, packRoot, sidecarMessage, expectedReason, expectedConfigured }) => {
+    vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", remotePackPath);
+    vi.stubEnv("PAPERCLIP_RUNNER_PROVIDER_PACK_ROOT", packRoot);
+    const error = new Error("probe failed");
+    Object.defineProperty(error, "runnerCommandResult", {
+      value: {
+        commandType: "session.open",
+        status: "failed",
+        result: {
+          code: "command_execution_failed",
+          message: "failed to start ACPX provider: ACPX sidecar command session.open was rejected (retryable=false, classification=admission_installation)",
+          classification: "admission_installation",
+          sidecarRejection: {
+            command: "session.open",
+            code: "ACPX_ADMISSION_INSTALLATION",
+            message: sidecarMessage,
+          },
+        },
+      },
+    });
+    const result = antigravityConnectionProbeFailure("company-1", error);
+    expect(result).toMatchObject({
+      status: "fail",
+      checks: [{
+        code: "antigravity_installation_check_failed",
+        detail: `classification=admission_installation, sidecarCode=ACPX_ADMISSION_INSTALLATION, reason=${expectedReason}, providerPackConfigured=${String(expectedConfigured)}`,
+      }],
+    });
+    expect(mocks.warn).toHaveBeenCalledExactlyOnceWith({
+      companyId: "company-1",
+      code: "antigravity_installation_check_failed",
+      errorClass: "Error",
+      commandCode: "command_execution_failed",
+      classification: "admission_installation",
+      retryable: false,
+      sidecarCode: "ACPX_ADMISSION_INSTALLATION",
+      installationReason: expectedReason,
+      providerPackConfigured: expectedConfigured,
+    }, "Antigravity installation check failed before account verification");
+  });
+});

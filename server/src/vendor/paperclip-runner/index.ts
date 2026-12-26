@@ -170,6 +170,7 @@ export const PAPERCLIP_EXECUTION_PROMPT_REVISION =
   runner.PAPERCLIP_EXECUTION_PROMPT_REVISION;
 export const acpxRuntimeSessionDirectoryName =
   runner.acpxRuntimeSessionDirectoryName;
+export const antigravityProviderPackRoot = runner.antigravityProviderPackRoot;
 export const resolveAcpxRuntimeRoot = runner.resolveAcpxRuntimeRoot;
 export const OPENCODE_ISOLATED_HOMES_DIRECTORY =
   runner.OPENCODE_ISOLATED_HOMES_DIRECTORY;

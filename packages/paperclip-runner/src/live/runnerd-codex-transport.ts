@@ -4,6 +4,7 @@ import { readProviderFailure } from "../contracts/provider-failure.generated.js"
 import { providerFailureFromError } from "../drivers/provider-failure.js";
 import { isSandboxDiskFullFailure } from "../contracts/sandbox-disk-full.js";
 import { confirmAntigravityProbeNativeRetirement } from "../drivers/acpx/antigravity-probe-retirement.js";
+import { antigravityProviderPackRoot } from "../drivers/acpx/antigravity-installation.js";
 import { resolveGrokDisableWebSearch, admittedGrokWebSearchPolicy } from "../drivers/acpx/grok-web-search.js";
 import { PRP_COMPLETION_TOOL_NAME, PRP_COMPLETION_RESULT_BRIDGE_INPUT_SCHEMA } from "../contracts/completion-result.js";
 import { RunnerLaunchPreparationStore } from "./runner-launch-preparation-store.js";
@@ -4417,6 +4418,9 @@ function createCapabilityRunnerdProviderEnvironmentBase(input: {
       acpxEnvironment, acpxAgent, input.identity.normalizedSessionId,
     );
     const credentialFile = assertAcpxCredentialFileAdmissible(acpxEnvironment, acpxAgent);
+    const antigravityProviderPack = acpxAgent === "antigravity"
+      ? antigravityProviderPackRoot(input.options.environment ?? {})
+      : undefined;
     return {
       ...createSanitizedAcpxSpawnInput(
         acpxEnvironment,
@@ -4436,6 +4440,9 @@ function createCapabilityRunnerdProviderEnvironmentBase(input: {
       PAPERCLIP_ACPX_PROVIDER_PACKAGE_ROOT: providerPackageAuthority.root,
       PAPERCLIP_ACPX_PROVIDER_PACKAGE_MANIFEST:
         providerPackageAuthority.manifest,
+      ...(antigravityProviderPack === undefined
+        ? {}
+        : { PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH: antigravityProviderPack }),
       ...(input.options.acpxCandidateAdmission?.agent !== "antigravity" && input.options.providerRecoveryPolicy ===
       "allow_replacement_after_governed_wait"
         ? {
