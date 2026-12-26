@@ -102,6 +102,7 @@ import { isSecretProviderClientError } from "../../secrets/types.js";
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { cancellationResultJson, controllerLeaseLossCancellation, readRunCancellation } from "../run-cancellation.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
+import { abortReasonMessage } from "@paperclipai/adapter-utils";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, LegacyControllerLeaseLostError } from "../legacy-controller-lease.js";
 import { isOwnedAiConnectionSelectionRejection } from "../ai-connection-configuration-failure.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY, ReviewedChatBindingNotReadyError, reviewedChatBindingDenialResultJson } from "../reviewed-chat-binding-diagnostics.js";
@@ -741,7 +742,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const normalizedUsage = sessionUsageResolution.normalizedUsage;
     const runErrorMessage =
       outcome === "cancelled"
-        ? redactCurrentUserText(withoutSqlStatementText(latestRun?.error ?? adapterResult.errorMessage ?? "Cancelled"), currentUserRedactionOptions)
+        ? redactCurrentUserText(
+            withoutSqlStatementText(
+              latestRun?.error ??
+                (signal.reason instanceof LegacyControllerLeaseLostError
+                  ? controllerLeaseLossCancellation(signal.reason.leaseLossCause).reason
+                  : adapterResult.errorMessage ?? abortReasonMessage(signal.reason)) ??
+                "Cancelled",
+            ),
+            currentUserRedactionOptions,
+          )
         : outcome === "succeeded"
           ? null
           : redactCurrentUserText(
