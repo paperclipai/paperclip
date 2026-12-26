@@ -4,7 +4,7 @@ import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, 
 import { shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert, shouldInvalidateAttentionSummaryForLiveEvent } from "./attention-live-invalidation.js";
 import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
-import { Param, SQL, StringChunk, and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { Param, SQL, StringChunk, and, asc, desc, eq, gt, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
@@ -12,6 +12,7 @@ import {
   agentWakeupRequests,
   agents,
   approvals,
+  authUsers,
   budgetIncidents,
   channelAccessMembers,
   channels,
@@ -45,7 +46,7 @@ import {
   toolActionDeliveries,
   userInboxAgentPolicies,
 } from "@paperclipai/db";
-import { ATTENTION_CLAIMABLE_SOURCE_KINDS, ATTENTION_PERSONAL_VIEWS } from "@paperclipai/shared";
+import { ATTENTION_CLAIMABLE_SOURCE_KINDS, ATTENTION_PERSONAL_VIEWS, extractUserMentionIds } from "@paperclipai/shared";
 import { normalizedContentHash } from "@paperclipai/shared/portability-hash";
 import type {
   AttentionAudience,
@@ -100,7 +101,9 @@ import {
   subscribeGlobalLiveEvents,
 } from "./live-events.js";
 import { humanCreatedIssueCondition } from "./issue-participation.js";
+import { attentionIssueCondition } from "./issue-visibility.js";
 import { attentionAlreadyClosedError } from "./attention-already-closed.js";
+import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 import { inboxDismissalService } from "./inbox-dismissals.js";
 import { assertInteractionRoutingRecipientAllowed } from "./issue-thread-interactions.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
@@ -168,6 +171,7 @@ import {
   resolveAttentionStale,
   timestamp,
   toIso,
+  type CreateAttentionItemInput,
   type AttentionAudienceCompanyConfig,
   type AttentionAudienceInput,
   type AttentionChangeBasis,
@@ -218,6 +222,7 @@ const ATTENTION_SOURCE_KINDS: AttentionSourceKind[] = [
   "failed_run",
   "budget_alert",
   "agent_error_alert",
+  "mention",
 ];
 
 const DETAIL_EXCERPT_LENGTH = 160;
@@ -861,6 +866,107 @@ function interactionDetail(input: {
     isPlanTarget: false,
     images: input.images,
   };
+}
+
+export const MENTION_ATTENTION_LOOKBACK_DAYS = 30 as const;
+export const MENTION_ATTENTION_ROW_LIMIT = 200 as const;
+
+function mentionLinkRegex(userId: string): string {
+  const exactId = userId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const href = `user://(?:[^/\\s?#)]+@)?${exactId}|user:///+${exactId}`;
+  return `\\[[^\\]]*\\]\\((?:${href})(?:[?#][^\\s)]*)?\\)`;
+}
+
+async function resolveUserDisplayLabels(db: Db, userIds: ReadonlyArray<string>): Promise<Map<string, string>> {
+  const rows = await db
+    .select({ id: authUsers.id, name: authUsers.name, email: authUsers.email })
+    .from(authUsers)
+    .where(inArray(authUsers.id, [...userIds]));
+  const labels = new Map<string, string>();
+  for (const row of rows) {
+    const label = row.name?.trim() || row.email?.trim() || null;
+    if (label) labels.set(row.id, label);
+  }
+  return labels;
+}
+
+export interface MentionAttentionComment {
+  id: string;
+  issueId: string;
+  body: string;
+  authorAgentId: string | null;
+  authorUserId: string | null;
+  authorAgentName: string | null;
+  authorUserLabel: string | null;
+  issueIdentifier: string | null;
+  issueTitle: string;
+  issueStatus: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export function buildMentionAttentionItems(input: {
+  companyId: string;
+  prefix: string;
+  userId: string;
+  comments: ReadonlyArray<MentionAttentionComment>;
+}): CreateAttentionItemInput[] {
+  const items: CreateAttentionItemInput[] = [];
+  for (const comment of input.comments) {
+    if (comment.authorUserId === input.userId) continue;
+    let mentioned = false;
+    try {
+      mentioned = extractUserMentionIds(comment.body).includes(input.userId);
+    } catch {
+      continue;
+    }
+    if (!mentioned) continue;
+    const authorLabel = comment.authorAgentName ?? comment.authorUserLabel ?? null;
+    const issueHref = `/${input.prefix}/issues/${comment.issueIdentifier ?? comment.issueId}`;
+    const sourceId = `${comment.id}:${input.userId}`;
+    items.push({
+      companyId: input.companyId,
+      sourceKind: "mention",
+      subject: {
+        kind: "mention",
+        id: sourceId,
+        companyId: input.companyId,
+        title: comment.issueTitle,
+        identifier: comment.issueIdentifier,
+        status: comment.issueStatus,
+        href: issueHref,
+        metadata: { issueId: comment.issueId, commentId: comment.id },
+      },
+      whyNow: authorLabel ? `${authorLabel} mentioned you in a comment.` : "You were mentioned in a comment.",
+      decisionVerbs: [],
+      inlineResolvable: false,
+      entryRule: "An issue comment mentioned you within the last 30 days.",
+      exitRule: "Dismiss the row, or wait 30 days for the mention to leave the feed.",
+      dedupKey: `mention:${sourceId}`,
+      severity: "low",
+      activityAt: toIso(comment.createdAt),
+      createdAt: toIso(comment.createdAt),
+      updatedAt: toIso(comment.updatedAt),
+      relatedIssue: {
+        kind: "issue",
+        id: comment.issueId,
+        companyId: input.companyId,
+        title: comment.issueTitle,
+        identifier: comment.issueIdentifier,
+        status: comment.issueStatus,
+        href: issueHref,
+        metadata: { commentId: comment.id },
+      },
+      detail: {
+        kind: "mention",
+        commentId: comment.id,
+        commentExcerpt: excerpt(comment.body),
+        authorLabel,
+        images: [],
+      },
+    });
+  }
+  return items;
 }
 
 function blockedTaskCount(item: AttentionItem) {
@@ -1719,6 +1825,93 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           since: interaction.createdAt,
           required: interaction.required,
         });
+      }
+
+      const mentionUserId = options.userId;
+      if (includeAllSources && typeof mentionUserId === "string" && mentionUserId.length > 0
+        && !options.excludeSources?.includes("mention")) {
+        const mentionCutoff = new Date(now - MENTION_ATTENTION_LOOKBACK_DAYS * 24 * 60 * 60 * 1000);
+        const mentionLink = mentionLinkRegex(mentionUserId);
+        const mentionRows = await readDb
+          .select({
+            id: issueComments.id,
+            issueId: issueComments.issueId,
+            body: issueComments.body,
+            authorAgentId: issueComments.authorAgentId,
+            authorUserId: issueComments.authorUserId,
+            createdAt: issueComments.createdAt,
+            updatedAt: issueComments.updatedAt,
+            issueIdentifier: issues.identifier,
+            issueTitle: issues.title,
+            issueStatus: issues.status,
+            authorAgentName: agents.name,
+          })
+          .from(issueComments)
+          .innerJoin(
+            issues,
+            and(
+              eq(issues.id, issueComments.issueId),
+              eq(issues.companyId, companyId),
+              attentionIssueCondition(),
+              readCondition,
+            ),
+          )
+          .leftJoin(agents, eq(agents.id, issueComments.authorAgentId))
+          .where(and(
+            eq(issueComments.companyId, companyId),
+            isNull(issueComments.deletedAt),
+            gt(issueComments.createdAt, mentionCutoff),
+            sql<boolean>`${issueComments.body} ~ ${mentionLink}`,
+          ))
+          .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
+          .limit(MENTION_ATTENTION_ROW_LIMIT);
+        const mentionAuthorIds = [...new Set(
+          mentionRows.map((row) => row.authorUserId)
+            .filter((id): id is string => typeof id === "string" && id.length > 0),
+        )];
+        const mentionIssueIds = [...new Set(mentionRows.map((row) => row.issueId))];
+        // Both reads need only the mention rows: start them in one wave. A label lookup failure
+        // still fails the read; a redactor failure skips the mention source, as before.
+        const mentionLabels = mentionAuthorIds.length > 0
+          ? resolveUserDisplayLabels(readDb, mentionAuthorIds)
+          : Promise.resolve(new Map<string, string>());
+        const mentionRedactor = (async () => mentionIssueIds.length > 0
+          ? createRunSecretRedactionRegistry(db).prepareRedactorForIssues(companyId, mentionIssueIds)
+          : (issueId: string, value: string) => value)();
+        const [mentionLabelsResult, mentionRedactorResult] = await Promise.allSettled([mentionLabels, mentionRedactor]);
+        if (mentionLabelsResult.status === "rejected") throw mentionLabelsResult.reason;
+        let mentionInputs: ReturnType<typeof buildMentionAttentionItems> = [];
+        if (mentionRedactorResult.status === "fulfilled") {
+          const mentionAuthorLabels = mentionLabelsResult.value;
+          const redactMentionComment = mentionRedactorResult.value;
+          try {
+            mentionInputs = buildMentionAttentionItems({
+              companyId,
+              prefix,
+              userId: mentionUserId,
+              comments: mentionRows.map((row) => ({
+                ...row,
+                body: redactMentionComment(row.issueId, row.body),
+                authorUserLabel: row.authorUserId ? mentionAuthorLabels.get(row.authorUserId) ?? null : null,
+              })),
+            });
+          } catch {
+            mentionInputs = [];
+          }
+        }
+        for (const input of mentionInputs) {
+          const item = createItem(input);
+          add(item, {
+            issueId: typeof input.subject.metadata?.issueId === "string" ? input.subject.metadata.issueId : null,
+            addresseeUserId: mentionUserId,
+          }, {
+            content: {
+              commentId: input.detail?.kind === "mention" ? input.detail.commentId : null,
+              commentExcerpt: input.detail?.kind === "mention" ? input.detail.commentExcerpt : null,
+            },
+            since: input.createdAt,
+          });
+        }
       }
 
       if (includeAllSources) {
