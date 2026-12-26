@@ -17,8 +17,15 @@ export async function withExternalExecutionAdmission<T>(tx:ExternalAdmissionTran
   if(locked?.issueId!==run.issueId)throw conflict("Native run task changed during admission.");
   return withExternalAdmissionGuard(tx,companyId,agentId,action);
 }
-export function externalOverlapSubqueriesSql(companyId: string, agentId: string) {
+export function directWriteLockKey(companyId: string, agentId: string) {
+  return `paperclip:external-direct-write:${companyId}:${agentId}`;
+}
+
+export function externalOverlapSubqueriesSql(companyId: string, agentId: string, mode: "managed" | "direct" = "managed") {
+  const directWrite = mode === "direct" ? sql`false`
+    : sql`not pg_try_advisory_xact_lock_shared(hashtextextended(${directWriteLockKey(companyId, agentId)}, 0))`;
   return sql`
+    ${directWrite} AS "hasDirectWrite",
     EXISTS (
       SELECT 1 FROM ${externalAgentHolds}
       WHERE ${externalAgentHolds.companyId} = ${companyId}
@@ -61,8 +68,11 @@ export async function resolveExternalOverlapCheck(
   tx: ExternalAdmissionTransaction,
   companyId: string,
   agentId: string,
-  snapshot: { hasHold: boolean; hasMuse: boolean; dotBindingId: string | null; hasClaimed: boolean },
+  snapshot: { hasHold: boolean; hasMuse: boolean; dotBindingId: string | null; hasClaimed: boolean; hasDirectWrite: boolean },
 ): Promise<void> {
+  if (snapshot.hasDirectWrite) {
+    throw conflict("A direct task change is in progress. Retry managed admission when it finishes.", { code: "external_direct_write_in_progress" });
+  }
   const { hasHold, hasMuse, dotBindingId, hasClaimed } = snapshot;
   if (!hasHold && !hasMuse && !hasClaimed && dotBindingId && await fenceTerminalDotAssignments(tx, { companyId, agentId, bindingId: dotBindingId, provider: "openai_dot" })) {
     const activeDot = and(eq(dotRunnerAssignments.companyId, companyId), eq(dotRunnerAssignments.agentId, agentId), inArray(dotRunnerAssignments.status, ["offered", "accepted"]));
@@ -86,18 +96,21 @@ export function extractSingleSqlRow<T>(rows: unknown, operation: string): T {
 
 export async function assertNoExternalOverlap(tx: ExternalAdmissionTransaction, companyId: string, agentId: string): Promise<void> {
   const rows = await tx.execute<{
+    hasDirectWrite: boolean;
     hasHold: boolean;
     hasMuse: boolean;
     dotBindingId: string | null;
     hasClaimed: boolean;
   }>(sql`SELECT ${externalOverlapSubqueriesSql(companyId, agentId)}`);
   const row = extractSingleSqlRow<{
+    hasDirectWrite: boolean;
     hasHold: boolean;
     hasMuse: boolean;
     dotBindingId: string | null;
     hasClaimed: boolean;
   }>(rows, "assertNoExternalOverlap");
   await resolveExternalOverlapCheck(tx, companyId, agentId, {
+    hasDirectWrite: Boolean(row.hasDirectWrite),
     hasHold: Boolean(row.hasHold),
     hasMuse: Boolean(row.hasMuse),
     dotBindingId: row.dotBindingId ?? null,

@@ -6,22 +6,27 @@ import {
   activityLog, agents, authUsers, companies, companyMemberships, createDb,
   dotRunnerAssignments, grokBotDispatches, heartbeatRuns, issueComments, issues,
 } from "@paperclipai/db";
+import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { and, eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { boardMutationGuard } from "../middleware/board-mutation-guard.js";
+import { assertNoExternalOverlap, withExternalAdmissionGuard } from "../modules/external-agents/admission.js";
 import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import { publicMcpIngressRoutes } from "../routes/public-mcp.js";
 import { accessService } from "../services/access.js";
+import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { createDotRunnerMcpTools, dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { grokRoutineService } from "../services/grok-bot/routine.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { assertNoExternalOverlapAndRunSlotFree } from "../services/heartbeat/run-slot-admission.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
-import { createMcpApiDispatch, createPublicMcpExecutor } from "../services/public-mcp/capabilities.js";
+import { createMcpApiDispatch, createPublicMcpExecutor, type ApiDispatch } from "../services/public-mcp/capabilities.js";
 import { createPublicMcpTransfers } from "../services/public-mcp/file-transfers.js";
 import { createPublicMcpOAuth, type McpPrincipal } from "../services/public-mcp/oauth.js";
+import { notifyQueuedRunDispatch } from "../services/run-dispatch-notifications.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -63,13 +68,14 @@ describe("direct Grok agent MCP through the task routes", () => {
     }
   });
 
-  function makeApp() {
+  function makeApp(wrapDispatch?: (dispatch: ApiDispatch) => ApiDispatch) {
     const storage = createStorageService(createLocalDiskStorageProvider(storageDir));
     const api = express.Router();
     api.use(boardMutationGuard());
     api.use(issueRoutes(db, storage));
     api.use(agentRoutes(db));
-    const dispatch = createMcpApiDispatch(api);
+    const apiDispatch = createMcpApiDispatch(api);
+    const dispatch = wrapDispatch?.(apiDispatch) ?? apiDispatch;
     const transfers = createPublicMcpTransfers(db, runnerOAuth, dispatch, storage);
     const app = express();
     app.use(express.json());
@@ -148,6 +154,17 @@ describe("direct Grok agent MCP through the task routes", () => {
       return { ...f, bindingGeneration: await verifyRoutine(f) };
     }
     return { ...f, bindingGeneration: null };
+  }
+
+  async function offerManagedWork(f: Awaited<ReturnType<typeof fixture>>) {
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "queued", invocationSource: "assignment", triggerDetail: "system" }).returning();
+    const [offer] = await db.insert(dotRunnerAssignments).values({
+      companyId: f.companyId, agentId: f.agentId, bindingId: f.bindingId, bindingGeneration: f.bindingGeneration!,
+      runId: run!.id, normalizedSessionId: randomUUID(), turnId: randomUUID(), controllerGeneration: 1,
+      catalogDigest: "test", status: "offered", projection: {},
+      acceptBy: new Date(Date.now() + 5 * 60_000), expiresAt: new Date(Date.now() + 10 * 60_000),
+    }).returning();
+    return { run: run!, offer: offer! };
   }
 
   function rpc(app: ReturnType<typeof makeApp>, token: string, method: string, params = {}, path = "/mcp/runner") {
@@ -279,6 +296,83 @@ describe("direct Grok agent MCP through the task routes", () => {
     ]);
   });
 
+  it("keeps managed admission fenced while a direct request has been admitted and its task write is pending", async () => {
+    const f = await fixture();
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId: f.companyId, agentId: f.agentId, status: "queued", invocationSource: "assignment", triggerDetail: "system",
+    }).returning();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const dispatched = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const app = makeApp(dispatch => async (principal, method, path, body) => {
+      if (method === "POST" && path === `/companies/${f.companyId}/issues`) {
+        entered.resolve();
+        await release.promise;
+        const result = await dispatch(principal, method, path, body);
+        dispatched.resolve();
+        await finish.promise;
+        return result;
+      }
+      return dispatch(principal, method, path, body);
+    });
+    const admission = [
+      () => db.transaction(tx => withExternalAdmissionGuard(tx, f.companyId, f.agentId, () => assertNoExternalOverlap(tx, f.companyId, f.agentId))),
+      () => db.transaction(tx => withExternalAdmissionGuard(tx, f.companyId, f.agentId, () => assertNoExternalOverlapAndRunSlotFree(tx, run!))),
+    ];
+    for (const check of admission) await expect(check()).resolves.toBeUndefined();
+    const queuedSignals = new Set<string>();
+    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.queuedRunDispatch, (event, hints) => {
+      if (event === "settled") for (const hint of hints ?? []) queuedSignals.add(hint);
+    });
+    try {
+      const signal = JSON.stringify({ companyId: f.companyId });
+      await db.transaction(tx => notifyQueuedRunDispatch(tx, { companyId: f.companyId, agentId: f.agentId }));
+      expect(queuedSignals.has(signal)).toBe(true);
+      const write = direct(app, f.token, "paperclip_grok_create_task", { title: "Finish before managed admission", requestId: randomUUID() });
+      const earlyResult = write.then(() => { throw new Error("Write finished before reaching the dispatch barrier"); });
+      try {
+        await Promise.race([entered.promise, earlyResult]);
+        expect(await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, f.companyId))).toEqual([]);
+        for (const check of admission) await expect(check()).rejects.toMatchObject({ status: 409 });
+        release.resolve();
+        await Promise.race([dispatched.promise, earlyResult]);
+        queuedSignals.clear();
+      } finally {
+        release.resolve();
+        finish.resolve();
+        await write;
+      }
+      expect(queuedSignals.has(signal)).toBe(true);
+    } finally {
+      unsubscribe();
+    }
+    for (const check of admission) await expect(check()).resolves.toBeUndefined();
+    expect(await db.select({ title: issues.title }).from(issues).where(eq(issues.companyId, f.companyId))).toEqual([
+      { title: "Finish before managed admission" },
+    ]);
+  });
+
+  it("returns an authorized saved result during a managed assignment and denies a fresh write or a private receipt", async () => {
+    const f = await fixture("grok_bot", "member");
+    const app = makeApp();
+    const original = { requestId: randomUUID(), title: "Created before managed work" };
+    const result = await direct(app, f.token, "paperclip_grok_create_task", original);
+    await offerManagedWork(f);
+
+    expect(await direct(app, f.token, "paperclip_grok_create_task", original)).toEqual(result);
+    const fresh = await send(app, f.token, "paperclip_grok_create_task", { requestId: randomUUID(), title: "Must stay fenced" });
+    expect(fresh.body.result.isError).toBe(true);
+    const privateOwnerId = await addPerson(f.companyId);
+    const taskId = result.task.id as string;
+    await db.update(issues).set({ visibility: "private", privacyRootIssueId: taskId, responsibleUserId: privateOwnerId, createdByUserId: privateOwnerId })
+      .where(eq(issues.id, taskId));
+    const hiddenReplay = await send(app, f.token, "paperclip_grok_create_task", original);
+    expect(hiddenReplay.body.result.isError).toBe(true);
+    expect(JSON.stringify(hiddenReplay.body.result)).not.toContain(taskId);
+    expect(await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, f.companyId))).toEqual([{ id: taskId }]);
+  });
+
   it("rejects cross-company and private tasks, caller-selected authorities and resources, and stale bindings", async () => {
     const f = await fixture("grok_bot", "member");
     const other = await fixture();
@@ -332,20 +426,14 @@ describe("direct Grok agent MCP through the task routes", () => {
     const write = { title: "Create after recovery", requestId: randomUUID() };
     await direct(app, f.token, "paperclip_grok_get_task", read);
 
-    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "queued", invocationSource: "assignment", triggerDetail: "system" }).returning();
-    const [offer] = await db.insert(dotRunnerAssignments).values({
-      companyId: f.companyId, agentId: f.agentId, bindingId: f.bindingId, bindingGeneration: f.bindingGeneration!,
-      runId: run!.id, normalizedSessionId: randomUUID(), turnId: randomUUID(), controllerGeneration: 1,
-      catalogDigest: "test", status: "offered", projection: {},
-      acceptBy: new Date(Date.now() + 5 * 60_000), expiresAt: new Date(Date.now() + 10 * 60_000),
-    }).returning();
+    const { run, offer } = await offerManagedWork(f);
     const blocked = async () => {
       expect((await send(app, f.token, "paperclip_grok_get_task", read)).body.result.isError).toBe(true);
       expect((await send(app, f.token, "paperclip_grok_create_task", write)).body.result.isError).toBe(true);
     };
     await blocked();
-    await f.broker.stopGrokWork(f.companyId, f.agentId, f.userId, run!.id);
-    expect((await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, offer!.id)))[0]?.status).toBe("fenced");
+    await f.broker.stopGrokWork(f.companyId, f.agentId, f.userId, run.id);
+    expect((await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, offer.id)))[0]?.status).toBe("fenced");
     const routines = grokRoutineService(db);
     expect(await routines.recoveryNeeded(f.companyId, f.agentId)).toBe(true);
     await blocked();

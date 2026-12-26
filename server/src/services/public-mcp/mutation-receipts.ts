@@ -10,15 +10,23 @@ export async function executeMcpMutation(
   args: Record<string, unknown>,
   execute: () => Promise<Record<string, unknown>>,
   authorizeReplay?: (result: Record<string, unknown>) => Promise<void>,
+  admitNew?: (db: Db) => Promise<void>,
 ): Promise<Record<string, unknown>> {
   const { id: grantId, userId, companyId } = principal.grant;
   const agentId = principal.actor.type === "agent" ? principal.actor.agentId : undefined;
   const operation = agentId ? `${name}:${agentId}` : name;
   const requestId = String(args.requestId);
   const argumentsHash = hashMcpSecret(stable(args));
-  const [receipt] = await db.insert(receipts).values({
+  const reserve = (query: Pick<Db, "insert">) => query.insert(receipts).values({
     grantId, userId, companyId, operation, requestId, argumentsHash,
   }).onConflictDoNothing().returning();
+  const [receipt] = admitNew
+    ? await db.transaction(async tx => {
+      const inserted = await reserve(tx);
+      if (inserted.length > 0) await admitNew(tx as unknown as Db);
+      return inserted;
+    })
+    : await reserve(db);
   if (!receipt) {
     const [existing] = await db.select().from(receipts).where(and(
       eq(receipts.companyId, companyId), eq(receipts.userId, userId),
