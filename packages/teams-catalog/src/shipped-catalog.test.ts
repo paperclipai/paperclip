@@ -15,6 +15,7 @@ const EXPECTED_BUNDLED_KEYS = [
 
 const EXPECTED_OPTIONAL_KEYS = [
   "paperclipai/optional/communications/speko-company-phone-agent",
+  "paperclipai/optional/construction/construction-company",
   "paperclipai/optional/content/content-machine",
 ];
 
@@ -101,6 +102,14 @@ describe("shipped teams catalog", () => {
       "product-engineering/senior-coder": { role: "engineer", reportsTo: "cto", skills: ["github-pr-workflow", "doc-maintenance"] },
       "product-design/ux-designer": { role: "designer", reportsTo: null, skills: ["wireframe", "design-critique", "task-planning"] },
       "speko-company-phone-agent/speko-company-phone-agent": { role: "general", reportsTo: null, skills: undefined },
+      "construction-company/ceo": { role: "ceo", reportsTo: null, skills: ["task-planning", "issue-triage"] },
+      "construction-company/estimator": { role: "estimator", reportsTo: "ceo", skills: undefined },
+      "construction-company/project-manager": { role: "project-manager", reportsTo: "ceo", skills: ["task-planning", "issue-triage"] },
+      "construction-company/procurement": { role: "procurement", reportsTo: "project-manager", skills: undefined },
+      "construction-company/finance": { role: "finance", reportsTo: "ceo", skills: undefined },
+      "construction-company/compliance-safety": { role: "compliance", reportsTo: "ceo", skills: undefined },
+      "construction-company/sales-marketing": { role: "marketing", reportsTo: "ceo", skills: undefined },
+      "construction-company/customer-service": { role: "customer-service", reportsTo: "project-manager", skills: undefined },
       "content-machine/content-lead": { role: "content-strategist", reportsTo: null, skills: ["content-calendar"] },
     };
     const observed: Record<string, unknown> = {};
