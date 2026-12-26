@@ -586,7 +586,6 @@ describeEmbeddedPostgres("issue queued-comment dispatch routes", () => {
   });
 
   describe("agent chats", () => {
-    /** A chat keeps one wake per message; the run answers an earlier one. */
     async function seedChat(bodies: [string, string] = ["First queued message", "Second queued message"]) {
       const seeded = await seedQueue();
       const { companyId, agentId, issueId, runId, wakeId, commentIds } = seeded;
@@ -634,7 +633,6 @@ describeEmbeddedPostgres("issue queued-comment dispatch routes", () => {
       expect(first).toMatchObject({ queueId: chat.wakeId, protocol: "paperclip_runner_v1",
         entries: [{ comment: { id: chat.commentIds[0] } }] });
       await chat.steer(0, first.queueId, first.revision).expect(200);
-      // A retry in a fresh session must replay the steered message too.
       expect((await chat.run()).contextSnapshot).toMatchObject({ wakeCommentId: chat.openingId,
         conversationReplyBoundaryCommentId: chat.commentIds[0], conversationReplayThroughCommentId: chat.commentIds[0] });
       const second = await chat.read();

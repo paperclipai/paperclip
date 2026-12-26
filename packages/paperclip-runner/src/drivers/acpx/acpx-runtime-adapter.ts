@@ -137,16 +137,6 @@ interface AcpxRuntimeExtensionBoundary {
   promptDispatch: { turn: AcpxRuntimeExtensionTurn; journal: AcpxTurnDispatchJournal; failure?: { error: unknown } } | null;
 }
 
-/**
- * The wire request that adds input to an agent's running turn.
- *
- * Claude's wrapper implements the ACP `_session/steering` extension. Priority
- * `next` is how Claude Code itself takes a message typed while it works: the
- * running tool and generation finish, and the model reads the message at its
- * next step in the same turn. The wrapper's default (`now`) aborts the
- * generation instead. `promptRequired` keeps a steer that lost the race with
- * the end of the turn in Paperclip's queue, so it is delivered exactly once.
- */
 function activeTurnControlRequest(agent: QualifiedAcpxAgent, mode: AcpxTurnControlMode, sessionId: string, text: string): {
   method: string;
   params: Record<string, unknown>;
@@ -155,8 +145,6 @@ function activeTurnControlRequest(agent: QualifiedAcpxAgent, mode: AcpxTurnContr
   if (agent === "claude") return {
     method: "_session/steering",
     params: {
-      // Claude Code runs a prompt that starts with "/" as its own command
-      // (`/clear` drops the session). A person's message is always text.
       sessionId, prompt: [{ type: "text", text: text.trimStart().startsWith("/") ? `Message:\n${text}` : text }],
       _meta: { steering: { idleBehavior: "promptRequired", priority: "next" } },
     },

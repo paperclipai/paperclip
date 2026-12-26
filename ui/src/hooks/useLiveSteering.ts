@@ -11,10 +11,6 @@ import {
 
 const RETRY_DELAY_MS = 1_000;
 
-/**
- * Tracks which of the author's messages may still join the running turn. A
- * message whose delivery fails goes back to the ordinary queue.
- */
 export function useLiveSteeringState(issueId: string, queue: IssueQueuedCommentQueue | null | undefined, graceMs: number) {
   const [failedKeys, setFailedKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [endedKeys, setEndedKeys] = useState<ReadonlySet<string>>(() => new Set());
@@ -25,7 +21,6 @@ export function useLiveSteeringState(issueId: string, queue: IssueQueuedCommentQ
     setFailedKeys((current) => current.size ? new Set() : current);
     setEndedKeys((current) => current.size ? new Set() : current);
   }, [issueId]);
-  // The next turn takes the message. If none starts, it shows as queued.
   useEffect(() => {
     if (!endedKeys.size) return;
     const timer = setTimeout(() => setEndedKeys(new Set()), TURN_ENDED_GRACE_MS);
@@ -44,7 +39,6 @@ export function useLiveSteeringState(issueId: string, queue: IssueQueuedCommentQ
   return { failedKeys, endedKeys, graceExpired, fail };
 }
 
-/** Sends the author's waiting messages into the running turn, one at a time and in order. */
 export function useLiveSteeringDelivery(input: {
   enabled: boolean;
   queue: IssueQueuedCommentQueue | null | undefined;
@@ -57,9 +51,7 @@ export function useLiveSteeringDelivery(input: {
   const { enabled, queue, failedKeys, consumedIds, editingCommentId, steer, fail } = input;
   const attempts = useRef(new Map<string, number>());
   const sending = useRef(false);
-  // An acknowledged message stays listed until the next read of the queue.
   const deliveredIds = useRef(new Set<string>());
-  // Runs the next delivery after one settles, also when nothing else changed.
   const [, setSettled] = useState(0);
   const mounted = useRef(true);
   useEffect(() => {

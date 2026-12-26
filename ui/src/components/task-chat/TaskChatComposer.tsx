@@ -494,7 +494,6 @@ export function TaskChatComposer({
     useState<HTMLElement | null>(null);
   const [pendingModeOverride, setPendingMode] = useState<IssueWorkMode | null>(null);
   const modeChoiceGeneration = useRef(0);
-  /** Choices the message now saving was sent with. */
   const sentModeGeneration = useRef(0);
   const sentAssignee = useRef<string | null>(null);
   const sentRunSettings = useRef<ComposerRunSettings | null>(null);
@@ -574,8 +573,6 @@ export function TaskChatComposer({
   const markRequestUnbound = useRequestOwnerBinding({
     draftKey, owner: draftOwner, uncertainSubmission, setUncertainSubmission, pendingDraftRef,
   });
-  // Messages sent while the previous one is still saving. They follow it in
-  // order, each as its own message; until then they are part of the draft.
   const [heldMessages, setHeldMessages] = useState<readonly string[]>([]);
   const heldMessagesRef = useRef(heldMessages);
   function updateHeldMessages(next: readonly string[]) {
@@ -665,7 +662,6 @@ export function TaskChatComposer({
   }, [draftKey, pendingModeOverride, queuedEdit]);
 
   useEffect(() => {
-    // The saved draft of a task already includes its held messages.
     updateHeldMessages([]);
   }, [draftKey]);
 
@@ -1124,11 +1120,9 @@ export function TaskChatComposer({
     setCompactExpanded(false);
   }
 
-  /** Whether text sent now can follow the message that is still saving. */
   function canHoldMessage() {
     return submitting && !creation && !queuedEdit && !uncertainSubmission && Boolean(onAdd) &&
       Boolean(bodyRef.current.trim()) &&
-      // Commands, files and new run choices need the full send path.
       !bodyRef.current.trimStart().startsWith("/") &&
       attachmentsRef.current.every((item) => sendingAttachmentIds?.has(item.id)) &&
       sentModeGeneration.current === modeChoiceGeneration.current &&
@@ -1181,14 +1175,11 @@ export function TaskChatComposer({
       setUncertainSubmission(retained);
       return;
     }
-    // A held message carries only its text: anything chosen since belongs to
-    // the draft that is still in the editor.
     const submittedBody = held ?? bodyRef.current;
     const submittedAttachments = held === undefined ? attachmentsRef.current : [];
     const submittedRefs = held === undefined ? attachedRefs : [];
     const submittedRunSettings = held === undefined ? runSettings : null;
     const submittedAssignee = pendingAssigneeRef.current;
-    // A mode chosen after a message was held belongs to the draft.
     if (held === undefined) sentModeGeneration.current = modeChoiceGeneration.current;
     const submittedModeGeneration = sentModeGeneration.current;
     // Plan mode belongs to tasks; a queued edit keeps its exact text.
@@ -1429,7 +1420,6 @@ export function TaskChatComposer({
       }
     } catch (error) {
       if (mountedTaskKey.current !== draftKey) return;
-      // Later messages must not overtake this one: they return to the draft.
       const nextDraft = unsentText();
       updateHeldMessages([]);
       // Not delivered, or not known to be: keep it and resend with the same
@@ -1473,7 +1463,6 @@ export function TaskChatComposer({
     }
   }
 
-  // Sends the next held message once the one before it is saved.
   useEffect(() => {
     if (!heldMessages.length || submitting || disabled || pause || queuedEdit || uncertainSubmission) return;
     const [next, ...rest] = heldMessages;

@@ -861,7 +861,6 @@ describe("Codex ACPX runtime adapter", () => {
       createRuntime: (value) => { created = value; return runtime as never; },
     });
     const turn = port.startTurn({ text: "Initial", requestId: "turn-1" });
-    // The stock wrapper advertises steering too, but its steer aborts the generation.
     initializeOverWire(created, { agentCapabilities: { _meta: { claudeCode: { promptQueueing: true } } }, _meta: { steering: { supported: true } } });
     expect(port.steeringCapability!()).toBeNull();
     await expect(port.steerActiveTurn!("Update", "turn-1")).rejects.toThrow("supported active turn");
@@ -873,12 +872,10 @@ describe("Codex ACPX runtime adapter", () => {
       params: { sessionId: "backend-1", prompt: [{ type: "text", text: "Update" }],
         _meta: { steering: { idleBehavior: "promptRequired", priority: "next" } } },
     }]);
-    // Claude Code would run this as its own command and drop the session.
     await port.steerActiveTurn!("/clear", "turn-1");
     expect(runtime.requestExtension).toHaveBeenLastCalledWith(expect.objectContaining({
       params: expect.objectContaining({ prompt: [{ type: "text", text: "Message:\n/clear" }] }) }));
     await expect(port.queueFollowUp!("Later", "turn-1")).rejects.toThrow("supported active turn");
-    // The turn was over before the message arrived, so it was never taken.
     runtime.requestExtension.mockResolvedValueOnce({ outcome: "promptRequired" });
     await expect(port.steerActiveTurn!("Late", "turn-1")).rejects.toMatchObject({ code: "ACPX_TURN_SETTLED" });
     for (const outcome of ["startedNewTurn", "failed"]) {

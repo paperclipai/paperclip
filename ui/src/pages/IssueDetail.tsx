@@ -1821,7 +1821,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     enabled: queuedCommentQueueEnabled,
     refetchInterval: (query) => {
       if (!queuedCommentQueueEnabled) return false;
-      // The turn may take the message at any moment. No event reports that.
       if (query.state.data?.entries.length && query.state.data.protocol === "paperclip_runner_v1" &&
         query.state.data.steeringDisposition === "temporarily_unavailable") return 1500;
       const hasPendingEntries =
@@ -2720,7 +2719,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           "The queued message no longer has an active run target.",
         );
       const comment = queue.entries.find((entry) => entry.comment.id === commentId)?.comment;
-      // A live message already shows where it was sent. Keep it there.
       const anchorAt = (liveQueue && comment ? new Date(comment.createdAt) : new Date()).toISOString();
       setLocalSteeringPlacements((current) => {
         const next = new Map(current);
@@ -2750,7 +2748,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         // control as soon as delivery is acknowledged, even on a slow refetch.
         storeQueuedCommentQueue(nextQueue);
         void Promise.all([
-          // A chat keeps one queue for each message; the next one may be waiting.
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(issueId) }),
           invalidateCommentInputFacts(queryClient, issueQueryRef, commentId),
           queryClient.invalidateQueries({

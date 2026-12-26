@@ -956,7 +956,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     stale?: boolean;
   } | null>(null);
 
-  // A message open in the editor must not join the running turn unsaved.
   const editingQueuedCommentId = queuedEdit?.commentId ?? null;
   useEffect(() => {
     onQueuedCommentEditingChange?.(editingQueuedCommentId);
@@ -2944,7 +2943,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const tailStatus = liveRun
     ? liveRun.status
     : (runs.find((run) => run.id === settlingRun?.id)?.status ?? "succeeded");
-  // A steered message joins the running turn, so its clock keeps running.
   const tailStartedAtMs = paperclipRunnerTail
     ? (tailOwnerStartedAtMs ?? tailSegmentStartMs)
     : (tailSegmentStartMs ?? tailOwnerStartedAtMs);

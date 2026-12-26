@@ -248,7 +248,6 @@ export async function readBoardQueuedComments(input: {
   const steeringDisposition: IssueQueuedCommentQueue["steeringDisposition"] =
     steering.kind !== "probe"
       ? steering.kind
-      // A reset ends this session, so it always waits for the turn boundary.
       : input.issue.conversationAgentId && comments.some((comment) => isConversationReset(comment.body))
       ? "unsupported"
       : input.steeringDisposition
@@ -291,11 +290,6 @@ export async function readBoardQueuedComments(input: {
   return queue;
 }
 
-/**
- * A chat keeps one wake per message, in order. Only the oldest waiting message
- * may join the running turn, so a message sent after `/new` never reaches the
- * session that `/new` ends, and a later message never passes an earlier one.
- */
 async function assertConversationSteeringAllowed(
   tx: IssueQueueTx,
   issue: IssueRow,
@@ -512,8 +506,6 @@ export function createQueuedCommentSteeringAdapter(db: Db): QueuedCommentSteerin
               nextWake = updated ?? wake;
             }
             await tx.update(heartbeatRuns).set({
-              // This chat turn now also answers the steered message. Settlement
-              // reads the boundary, and a retry in a fresh session replays through it.
               ...(issue.conversationAgentId && !queuedInteractionId(wake.payload) ? { contextSnapshot: {
                 ...parseObject(acknowledgedRun.contextSnapshot),
                 conversationReplyBoundaryCommentId: commentId, conversationReplayThroughCommentId: commentId,

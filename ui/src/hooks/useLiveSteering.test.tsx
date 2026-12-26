@@ -61,7 +61,6 @@ describe("useLiveSteering", () => {
     expect(steer).toHaveBeenCalledTimes(3);
     const key = new Set([liveSteeringKey(entry("a", 0).comment)]);
     expect(state.failedKeys).toEqual(key);
-    // The turn was over, so the message waits for the next one before it shows as queued.
     expect(state.endedKeys).toEqual(key);
     await act(async () => { await vi.advanceTimersByTimeAsync(TURN_ENDED_GRACE_MS); });
     expect(state.endedKeys.size).toBe(0);

@@ -79,7 +79,6 @@ try {
     return el && el.scrollHeight - el.scrollTop - el.clientHeight < 2;
   });
   await page.getByRole("button", { name: "Send", exact: true }).click();
-  // The message joins the running turn by itself, so it never waits in the queue.
   await page.getByText("Include how expanded tool details should remain open").last().waitFor({ timeout: 30_000 });
   assert.equal(await page.getByTestId("task-chat-queued-messages").count(), 0, "The live message must not wait in the queue");
   await page.screenshot({ path: path.join(output, "steered.png") });

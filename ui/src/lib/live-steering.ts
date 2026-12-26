@@ -1,23 +1,14 @@
 import type { Agent, IssueComment, IssueQueuedCommentEntry, IssueQueuedCommentQueue } from "@paperclipai/shared";
 
-/** How long a sent message may wait for a turn that is briefly unavailable before it shows as queued. */
 export const LIVE_STEERING_GRACE_MS = 5_000;
-/** A chat's run takes messages only once its first turn starts, so a starting run gets longer. */
 export const CONVERSATION_LIVE_STEERING_GRACE_MS = 30_000;
-/** How long a message that missed the end of the turn waits for the next one before it shows as queued. */
 export const TURN_ENDED_GRACE_MS = 60_000;
 export const LIVE_STEERING_MAX_ATTEMPTS = 3;
 
-/** One automatic delivery is tracked for each revision of a message. */
 export function liveSteeringKey(comment: Pick<IssueComment, "id" | "createdAt" | "updatedAt">): string {
   return `${comment.id}:${String(comment.updatedAt ?? comment.createdAt)}`;
 }
 
-/**
- * Whether this agent's harness normally takes messages during a turn. It only
- * decides how a message looks for the moment before the server answers; the
- * server's steering disposition decides whether it is delivered.
- */
 export function agentUsuallySteers(agent: Pick<Agent, "adapterType" | "adapterConfig"> | null | undefined): boolean {
   if (agent?.adapterType !== "paperclip_runner") return false;
   const config = agent.adapterConfig ?? {};
@@ -26,10 +17,6 @@ export function agentUsuallySteers(agent: Pick<Agent, "adapterType" | "adapterCo
     (provider === "acpx" && ["claude", "pi"].includes(String(config.acpxAgent ?? "claude")));
 }
 
-/**
- * `/new` and `/swarm` select their own turn, and an attached file reaches the
- * agent only with a new turn's input. All three keep the ordinary queue.
- */
 export function messageCanJoinLiveTurn(body: string): boolean {
   const text = body.trim();
   return text !== "/new" && !/^\/swarm(?:\s|$)/.test(text) && !/\/api\/(?:attachments|assets)\/[^\s/)]+\/content/.test(text);
@@ -48,14 +35,9 @@ function isOwnPlainEntry(entry: IssueQueuedCommentEntry) {
   return entry.canEdit && !entry.source && !entry.comment.authorAgentId;
 }
 
-/**
- * The next message to steer. Messages join the turn in the order they were
- * sent, so one that has to wait also holds the ones after it.
- */
 export function nextLiveSteeringEntry(input: {
   queue: IssueQueuedCommentQueue | null | undefined;
   failedKeys: ReadonlySet<string>;
-  /** Already delivered, or on their way. */
   consumedIds: ReadonlySet<string>;
   editingCommentId: string | null;
 }): IssueQueuedCommentEntry | null {
@@ -68,19 +50,13 @@ export function nextLiveSteeringEntry(input: {
     ? entry : null;
 }
 
-/**
- * The author's messages that are joining a running turn. They show in the
- * conversation at once, as in the harness's own app, instead of as queued.
- */
 export function liveSteeringPlacements(input: {
   comments: readonly LiveCandidate[];
   queue: IssueQueuedCommentQueue | null | undefined;
   locallyQueuedRunIds: ReadonlyMap<string, string>;
   liveRunIds: ReadonlySet<string>;
-  /** Used until the server reports the target run's steering disposition. */
   expectsSteering: (runId: string) => boolean;
   failedKeys: ReadonlySet<string>;
-  /** Failed because the agent had already finished. The next turn takes them. */
   endedKeys: ReadonlySet<string>;
   editingCommentId: string | null;
   graceExpired: boolean;
@@ -94,7 +70,6 @@ export function liveSteeringPlacements(input: {
     return listed.protocol === "paperclip_runner_v1" && (listed.steeringDisposition === "available" ||
       (listed.steeringDisposition === "temporarily_unavailable" && !input.graceExpired && input.expectsSteering(runId)));
   };
-  // Messages after one that missed the turn wait for the next turn with it.
   let turnEnded = false;
   const add = (comment: LiveCandidate, targetRunId: string, listedComment?: IssueComment): boolean => {
     const key = liveSteeringKey(comment as IssueComment);
@@ -125,7 +100,6 @@ export function liveSteeringPlacements(input: {
   return placements;
 }
 
-/** Errors that prove the message was not delivered, after which it may be offered again. */
 const RETRYABLE_STEERING_ERRORS = new Set([
   "queued_comment_revision_conflict",
   "queued_comment_stale_queue",
@@ -145,16 +119,10 @@ export function steeringErrorIsRetryable(error: unknown): boolean {
   return typeof code === "string" && RETRYABLE_STEERING_ERRORS.has(code);
 }
 
-/** The agent had finished before the message arrived, often while the page still showed its last text. */
 export function steeringErrorMeansTurnEnded(error: unknown): boolean {
   return steeringErrorCode(error) === "steering_stale_turn";
 }
 
-/**
- * Where an acknowledged message sits in the conversation. One that joined the
- * turn soon after it was sent stays where its author saw it; one that waited in
- * the queue sits where the agent took it.
- */
 export function steeredMessageAnchorAt(acknowledgedAt: Date | string, sentAt: Date | string | null | undefined): string {
   const acknowledged = new Date(acknowledgedAt);
   const sent = sentAt ? new Date(sentAt) : acknowledged;
