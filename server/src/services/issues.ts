@@ -370,6 +370,16 @@ const ALL_ISSUE_STATUSES = [
   "done",
   "cancelled",
 ];
+// Statuses excluded as a recent_open_title dedup fold target, beyond the terminal
+// done/cancelled statuses. blocked and in_review issues can sit open for days
+// awaiting a human or another agent — exactly the long-lived targets that silently
+// swallow an unrelated new create (see #11668).
+const RECENT_OPEN_TITLE_DEDUP_EXCLUDED_STATUSES = [
+  "done",
+  "cancelled",
+  "blocked",
+  "in_review",
+];
 const MAX_ISSUE_COMMENT_PAGE_LIMIT = 500;
 const MAX_CHAT_PRESENTATION_ATTACHMENTS = 20;
 export const ISSUE_LIST_DEFAULT_LIMIT = 500;
@@ -12488,7 +12498,10 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
                   ? [eq(issues.privacyParentIssueId, requestedParentId)]
                   : []),
                 isNull(issues.hiddenAt),
-                notInArray(issues.status, ["done", "cancelled"]),
+                notInArray(
+                  issues.status,
+                  RECENT_OPEN_TITLE_DEDUP_EXCLUDED_STATUSES,
+                ),
                 gte(
                   issues.createdAt,
                   new Date(Date.now() - 48 * 60 * 60 * 1000),
@@ -12509,6 +12522,27 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
               .insert(issueCreateIdempotencyKeys)
               .values({ companyId, idempotencyKey, issueId: existingIssue.id })
               .onConflictDoNothing();
+          }
+          if (deduplicationReason === "recent_open_title") {
+            // Loud, queryable signal that a create request was silently folded onto
+            // an existing issue instead of producing a new one or a comment — the
+            // failure mode is otherwise invisible until someone notices mail (or
+            // other work) never arrived.
+            await logActivity(tx as unknown as Db, {
+              companyId,
+              actorType: issueData.createdByAgentId ? "agent" : issueData.createdByUserId ? "user" : "system",
+              actorId: issueData.createdByAgentId ?? issueData.createdByUserId ?? "issue_service",
+              agentId: issueData.createdByAgentId ?? null,
+              action: "issue.create_deduplicated",
+              entityType: "issue",
+              entityId: existingIssue.id,
+              details: {
+                identifier: existingIssue.identifier ?? null,
+                requestedTitle: issueData.title,
+                existingIssueStatus: existingIssue.status,
+                reason: deduplicationReason,
+              },
+            });
           }
           if (deduplicationReason) onDeduplicated?.(deduplicationReason);
           const [enriched] = await withIssueLabels(tx, [existingIssue]);
