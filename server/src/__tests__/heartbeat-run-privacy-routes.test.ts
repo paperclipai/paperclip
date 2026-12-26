@@ -63,6 +63,7 @@ import {
 } from "../services/heartbeat-run-privacy.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { claimCancellationRequest } from "../services/native-runtime/native-cancellation-request.js";
+import { returnStoppedWaitingTaskToTodo } from "../services/heartbeat/stopped-waiting-task.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_RUN_LOG_PRIVACY_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -745,6 +746,22 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     expect(await db.select().from(activityLog).where(eq(activityLog.companyId, fixture.companyId))).toEqual(recorded);
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.privateRunId)))[0])
       .toMatchObject({ status: "failed", resultJson: null });
+  });
+
+  it("records an agent that stopped a waiting run as the actor of the task change", async () => {
+    const fixture = await seedFixture();
+    const [run] = await db.update(heartbeatRuns).set({ status: "cancelled", startedAt: null, finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, fixture.privateRunId)).returning();
+    await db.update(issues).set({ executionRunId: fixture.privateRunId, executionLockedAt: new Date() })
+      .where(eq(issues.id, fixture.issueId));
+
+    await expect(returnStoppedWaitingTaskToTodo(db, run!, { agentId: fixture.otherAgentId }))
+      .resolves.toEqual({ issueId: fixture.issueId });
+
+    const activity = await db.select().from(activityLog).where(eq(activityLog.companyId, fixture.companyId));
+    expect(activity.find((row) => row.action === "issue.updated")).toMatchObject({ actorType: "agent",
+      actorId: fixture.otherAgentId, entityId: fixture.issueId,
+      details: expect.objectContaining({ reason: "stopped_while_waiting" }) });
   });
 
   it("Stop on a task waiting in line cancels its run and wake, frees the task, and logs both changes", async () => {

@@ -8232,11 +8232,70 @@ function inlineAgentFileMimeType(filename: string): string | null {
   });
 
   router.post("/heartbeat-runs/:runId/cancel", async (req, res) => {
-    assertBoard(req);
-    const runId = readHeartbeatRunId(req);
+    if (req.actor.type !== "agent") assertBoard(req);
+    let runId: string;
+    try {
+      runId = readHeartbeatRunId(req);
+    } catch (err) {
+      if (req.actor.type !== "agent") throw err;
+      res.status(403).json({ error: "You do not have permission to stop this agent's runs." });
+      return;
+    }
     const existing = await getAccessibleResource(req, res, heartbeat.getRun(runId), "Heartbeat run not found");
     if (!existing) return;
     if (!(await assertRunReadAllowed(req, res, existing))) return;
+    if (req.actor.type === "agent") {
+      cancellationRequestId(req.body?.cancellationRequestId);
+      const actorAgentId = req.actor.agentId;
+      if (!actorAgentId) {
+        res.status(403).json({ error: "Agent authentication required" });
+        return;
+      }
+      if (req.actor.runId && req.actor.runId === existing.id) {
+        res.status(409).json({ error: "An agent cannot cancel its own current run. Finish the run instead." });
+        return;
+      }
+      const issueId = existing.issueId ?? existing.nativeIssueId ??
+        (typeof existing.contextSnapshot?.issueId === "string" ? existing.contextSnapshot.issueId : null);
+      const issue = issueId ? await issueService(db).getById(issueId) : null;
+      const projectId = issue?.companyId === existing.companyId ? issue.projectId ?? null : null;
+      // The scope lets a grant limited to the target agent or the task's
+      // project cover this run; without it, any scoped grant is denied.
+      const decision = await access.decide({
+        actor: req.actor,
+        action: "tasks:manage_active_checkouts",
+        resource: { type: "issue", companyId: existing.companyId, issueId, projectId, assigneeAgentId: existing.agentId },
+        scope: { assigneeAgentId: existing.agentId, projectId },
+      });
+      if (!decision.allowed) {
+        res.status(403).json({ error: "You do not have permission to stop this agent's runs.", reason: decision.reason });
+        return;
+      }
+      const actorAgent = await svc.getById(actorAgentId);
+      const actingAgent = { id: actorAgentId, name: actorAgent?.name ?? "an agent" };
+      const run = await heartbeat.cancelRun(runId, `Cancelled by agent ${actingAgent.name}`, {
+        resultJson: { cancelledByActorType: "agent", cancelledByAgentId: actingAgent.id },
+      });
+      if (run) {
+        await logActivity(db, {
+          companyId: run.companyId,
+          actorType: "agent",
+          actorId: actingAgent.id,
+          agentId: actingAgent.id,
+          runId: getActorInfo(req).runId,
+          action: "heartbeat.cancelled",
+          entityType: "heartbeat_run",
+          entityId: run.id,
+          details: { agentId: run.agentId },
+        });
+        if (existing.status === "queued") {
+          await returnStoppedWaitingTaskToTodo(db, run, { agentId: actingAgent.id });
+        }
+      }
+      res.json(run ? await runRedactions.redactForRun(run.companyId, run.id, run,
+        getActorInfo(req).actorId) : null);
+      return;
+    }
     const requestId = cancellationRequestId(req.body?.cancellationRequestId);
     // Stamp the cancellation as operator-initiated (this route is board-only).
     // Recovery reads this to stand down instead of classifying the cancelled

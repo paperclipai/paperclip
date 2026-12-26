@@ -1562,7 +1562,6 @@ describe("sandbox callback bridge", () => {
   });
 
   it.each([
-    { method: "POST", path: "/api/heartbeat-runs/run-1/cancel" },
     { method: "POST", path: "/api/heartbeat-runs/run-1/retry" },
     { method: "POST", path: "/api/heartbeat-runs/run-1/watchdog-decisions" },
     { method: "POST", path: "/api/issues/issue-1/recovery-actions/resolve" },
@@ -1570,6 +1569,10 @@ describe("sandbox callback bridge", () => {
     { method: "GET", path: "/api/heartbeat-runs/run-1/provider-trace" },
     { method: "GET", path: "/api/companies/co-1/provider-traces" },
     { method: "GET", path: "/api/companies/co-1/execution-workspaces" },
+    { method: "GET", path: "/api/heartbeat-runs/run-1/cancel" },
+    { method: "POST", path: "/api/heartbeat-runs/run-1/cancel/extra" },
+    { method: "POST", path: "/x/api/heartbeat-runs/run-1/cancel" },
+    { method: "POST", path: "/api/heartbeat-runs/run-1/nested/cancel" },
   ])("keeps execution control and unrelated reads denied: $method $path", (request) => {
     expect(authorizeSandboxCallbackBridgeRequestWithRoutes(request))
       .toBe(`Route not allowed: ${request.method} ${request.path}`);
@@ -1586,6 +1589,7 @@ describe("sandbox callback bridge", () => {
       { method: "GET", path: "/api/agents/agent-1/skills" },
       { method: "POST", path: "/api/agents/agent-1/skills/sync" },
       { method: "PATCH", path: "/api/agents/agent-1/instructions-path" },
+      { method: "POST", path: "/api/heartbeat-runs/run-1/cancel" },
       { method: "GET", path: "/api/companies/co-1" },
       { method: "GET", path: "/api/companies/co-1/dashboard" },
       { method: "GET", path: "/api/companies/co-1/agents" },

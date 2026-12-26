@@ -603,7 +603,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             && !NON_TERMINAL_RUN_STATUSES.includes(latest.status) ? leaseUntil : null,
           operatorStopped: latest.agentId === issue.assigneeAgentId && (
             [CHAT_CONTROL_RECOVERY_STOP_CODE, CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE, "operator_interrupted"].includes(latest.errorCode ?? "")
-            || (latest.status === "cancelled" && ["user", "board"].includes(String(json(latest.resultJson).cancelledByActorType)))),
+            || (latest.status === "cancelled" && ["user", "board", "agent"].includes(String(json(latest.resultJson).cancelledByActorType)))),
         } : null,
         pendingWakes: (wakeCounts.get(issue.id) ?? 0) + (chatWakeIds.has(issue.id) ? 1 : 0),
         nativeRecoveryPending: nativeIds.has(issue.id),

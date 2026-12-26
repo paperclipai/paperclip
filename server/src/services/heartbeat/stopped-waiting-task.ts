@@ -7,8 +7,11 @@ type StoppedRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "
 
 const LIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
 
+/** Who pressed Stop: a person (null means the board), or another agent. */
+export type StoppedWaitingTaskActor = { userId: string | null } | { agentId: string };
+
 /**
- * A person pressed Stop on a task whose run was still waiting in line. The run
+ * A person or a managing agent pressed Stop on a task whose run was still waiting in line. The run
  * never started, so nothing is working on the task any more: an `in_progress`
  * task goes back to `todo` instead of looking busy. The write is guarded so it
  * never touches a task another run (or a person) has picked up meanwhile.
@@ -18,7 +21,7 @@ const LIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
 export async function returnStoppedWaitingTaskToTodo(
   db: Db,
   run: StoppedRun,
-  actor: { userId: string | null },
+  actor: StoppedWaitingTaskActor,
 ): Promise<{ issueId: string } | null> {
   if (run.status !== "cancelled" || run.startedAt) return null;
   const issueId = typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null;
@@ -50,8 +53,9 @@ export async function returnStoppedWaitingTaskToTodo(
     if (!updated) return null;
     await logActivity(tx as unknown as Db, {
       companyId: run.companyId,
-      actorType: "user",
-      actorId: actor.userId ?? "board",
+      ...("agentId" in actor
+        ? { actorType: "agent" as const, actorId: actor.agentId }
+        : { actorType: "user" as const, actorId: actor.userId ?? "board" }),
       action: "issue.updated",
       entityType: "issue",
       entityId: updated.id,

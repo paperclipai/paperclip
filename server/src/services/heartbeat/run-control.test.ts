@@ -211,7 +211,9 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
     expect(deps.startNextQueuedRunForAgent).toHaveBeenCalledExactlyOnceWith(agent.id);
   });
 
-  it.each([["40P01", 3], ["XX000", 1]] as const)("bounds cancellation transaction attempts for PostgreSQL %s", async (code, attempts) => {
+  it.each([
+    ["40P01", 3, "user"], ["XX000", 1, "user"], ["40P01", 3, "agent"], ["XX000", 1, "agent"],
+  ] as const)("bounds cancellation transaction attempts for PostgreSQL %s (%i attempts, %s Stop)", async (code, attempts, actorType) => {
     const { company, agent } = await fixture();
     const run = await liveRun(company.id, agent.id);
     const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Cancellation failure", status: "in_progress",
@@ -230,8 +232,12 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
       for each row execute function run_control_cancel_fault()`);
     const deps = callbacks(db);
     try {
+      // Both an operator and an authorized agent fence the run's task writes
+      // in this transaction before waiting for the process to stop.
       await expect(createHeartbeatRunControl(db, deps).cancelRunInternal(run.id, "Operator Stop", {
-        resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator" },
+        resultJson: actorType === "user"
+          ? { cancelledByActorType: "user", cancelledByUserId: "operator" }
+          : { cancelledByActorType: "agent", cancelledByAgentId: "manager" },
       })).rejects.toMatchObject({ cause: { code } });
       const [counter] = await db.execute<{ count: number }>(sql`select last_value::int as count from run_control_cancel_attempts`);
       expect(counter.count).toBe(attempts);
