@@ -1,7 +1,7 @@
 import { PERSONAL_ARCHIVE_QUERY_KEY } from "@/lib/inboxArchiveCache";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { readTaskListSortParams, taskListOrderToIssueSort, type TaskListSort } from "@/lib/task-list";
-import { useDeferredValue, useEffect, useRef, useState, type ReactNode } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { useInfiniteQuery, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -352,7 +352,10 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
     message={narrowed ? "No tasks match this view" : archivedView ? "No archived tasks" : needsAttention ? "No tasks need a decision." : "No tasks in this organization"}
     action={narrowed ? "Clear filters" : needsAttention || archivedView ? undefined : "New Task"}
     onAction={narrowed ? clearFilters : () => openNewIssue()} />;
-  const issueLinkState = createIssueDetailLocationState(pageTitle, `${location.pathname}${location.search}`, "issues");
+  const issueLinkState = useMemo(
+    () => createIssueDetailLocationState(pageTitle, `${location.pathname}${location.search}`, "issues"),
+    [pageTitle, location.pathname, location.search],
+  );
   const retry = () => {
     update.reset();
     void (needsAttention ? attention.refetch() : tasks.refetch());
