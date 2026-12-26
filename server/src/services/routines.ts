@@ -1994,6 +1994,20 @@ export function routineService(
       await tx.execute(
         sql`select id from ${routines} where ${routines.id} = ${input.routine.id} and ${routines.companyId} = ${input.routine.companyId} for update`,
       );
+      if (input.actor?.agentId && input.assigneeAgentId !== undefined && input.assigneeAgentId !== null) {
+        const lockedRoutine = await txDb
+          .select({ assigneeAgentId: routines.assigneeAgentId, env: routines.env })
+          .from(routines)
+          .where(and(eq(routines.id, input.routine.id), eq(routines.companyId, input.routine.companyId)))
+          .then((rows) => rows[0] ?? null);
+        if (
+          lockedRoutine &&
+          assigneeAgentId !== lockedRoutine.assigneeAgentId &&
+          hasNonEmptyRoutineEnv(lockedRoutine.env)
+        ) {
+          throw forbidden("Agents cannot override assigneeAgentId on routines with environment variables");
+        }
+      }
       const revisionActor = input.source !== "manual" && input.routine.latestRevisionId
         ? await tx.select({ agentId: routineRevisions.createdByAgentId, userId: routineRevisions.createdByUserId })
           .from(routineRevisions).where(and(eq(routineRevisions.companyId, input.routine.companyId),
@@ -3302,16 +3316,17 @@ export function routineService(
           .where(eq(routines.id, id))
           .then((rows) => rows[0] ?? null);
         if (!locked) return null;
+        const lockedNextAssigneeAgentId =
+          patch.assigneeAgentId === undefined ? locked.assigneeAgentId : patch.assigneeAgentId;
         if (
           actor.agentId &&
-          patch.assigneeAgentId !== undefined &&
-          patch.assigneeAgentId !== locked.assigneeAgentId &&
+          lockedNextAssigneeAgentId !== locked.assigneeAgentId &&
           hasNonEmptyRoutineEnv(locked.env)
         ) {
           throw forbidden("Agents cannot reassign routines with environment variables");
         }
         await assertAgentInteraction(tx, { companyId: locked.companyId, actorAgentId: actor.agentId, actorCompanyId: actor.agentCompanyId, operation: "assign",
-          targetAgentId: patch.assigneeAgentId === undefined ? locked.assigneeAgentId : patch.assigneeAgentId,
+          targetAgentId: lockedNextAssigneeAgentId,
           parentIssueId: patch.parentIssueId === undefined ? locked.parentIssueId : patch.parentIssueId,
           texts: [
             ...(patch.title !== undefined && patch.title !== locked.title ? [patch.title] : []),
@@ -3349,7 +3364,7 @@ export function routineService(
           parentIssueId: patch.parentIssueId === undefined ? locked.parentIssueId : patch.parentIssueId,
           title: nextTitle,
           description: nextDescription,
-          assigneeAgentId: nextAssigneeAgentId,
+          assigneeAgentId: lockedNextAssigneeAgentId,
           priority: patch.priority ?? locked.priority,
           status: nextStatus,
           concurrencyPolicy: patch.concurrencyPolicy ?? locked.concurrencyPolicy,

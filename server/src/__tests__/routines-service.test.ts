@@ -335,6 +335,34 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     await expect(f.svc.restoreRevision(f.routine.id, revWithEnv, agent)).rejects.toMatchObject({ status: 403 });
     expect((await f.svc.get(f.routine.id))!.env).toBeNull();
 
+    // Concurrent race: board sets env while holding FOR UPDATE; agent's pre-lock read sees env=null
+    // and blocks on the row lock, then must still be rejected once locked.env is observed.
+    let releaseLock!: () => void;
+    const lockHeld = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    let lockAcquired!: () => void;
+    const waitForLock = new Promise<void>((resolve) => {
+      lockAcquired = resolve;
+    });
+    const boardEnvTx = db.transaction(async (tx) => {
+      await tx.execute(sql`select id from ${routines} where ${routines.id} = ${f.routine.id} for update`);
+      lockAcquired();
+      await tx
+        .update(routines)
+        .set({ env: { RACE_GUARD: { type: "plain", value: "1" } } })
+        .where(eq(routines.id, f.routine.id));
+      await lockHeld;
+    });
+    await waitForLock;
+    const racingAgentReassign = f.svc.update(f.routine.id, { assigneeAgentId: otherAgentId }, agent);
+    // Let racingAgentReassign read pre-lock existing row (env=null) and queue on FOR UPDATE.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    releaseLock();
+    await boardEnvTx;
+    await expect(racingAgentReassign).rejects.toMatchObject({ status: 403 });
+    expect((await f.svc.get(f.routine.id))!.assigneeAgentId).toBe(f.agentId);
+
     const restoredBoard = await f.svc.restoreRevision(f.routine.id, revWithEnv, board);
     expect(restoredBoard.routine.env).toEqual({ SAFE_FLAG: { type: "plain", value: "1" } });
   });

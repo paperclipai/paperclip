@@ -650,6 +650,7 @@ export function routineRoutes(
       await assertBoardCanAssignTasks(req, routine.companyId);
       // Taking a routine from another agent, or handing one on, is an assignment the person must be allowed to make.
       await assertAgentCanAssign(req, routine, false);
+      // Fast pre-check; svc.update re-enforces this against locked.env and locked.assigneeAgentId under FOR UPDATE.
       if (
         req.actor.type === "agent" &&
         routine.env &&
