@@ -6,6 +6,7 @@ import { forbidden, notFound } from "../errors.js";
 import { accessService, instanceSettingsService, logActivity } from "../services/index.js";
 import { builtInAgentService } from "../services/built-in-agents.js";
 import { authorizationDeniedDetails } from "../services/authorization.js";
+import { assertNoReportingLineLimitOnBulkHire } from "../services/reporting-line-hiring.js";
 import { assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, getActorInfo } from "./authz.js";
 import type { BuiltInAgentState } from "../services/built-in-agents.js";
 
@@ -82,15 +83,19 @@ export function builtInAgentRoutes(db: Db) {
     }
   }
 
-  async function assertCanProvisionBuiltInAgents(req: Request, companyId: string) {
+  async function assertCanConfigureBuiltInAgents(req: Request, companyId: string) {
     assertCompanyAccess(req, companyId);
     const decision = await access.decide({
       actor: req.actor,
       action: "agents:create",
       resource: { type: "company", companyId },
     });
-    if (decision.allowed) return;
-    throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+    if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+  }
+
+  async function assertCanProvisionBuiltInAgents(req: Request, companyId: string) {
+    await assertCanConfigureBuiltInAgents(req, companyId);
+    if (req.actor.type === "agent") await assertNoReportingLineLimitOnBulkHire(db, companyId, req.actor.agentId);
   }
 
   async function assertCanControlBuiltInRoutine(req: Request, companyId: string) {
@@ -217,7 +222,8 @@ export function builtInAgentRoutes(db: Db) {
     const companyId = req.params.companyId as string;
     const key = req.params.key as string;
     await assertBuiltInAgentsEnabled();
-    await assertCanProvisionBuiltInAgents(req, companyId);
+    // A reset never hires an agent or changes its manager, so the hiring limits don't apply.
+    await assertCanConfigureBuiltInAgents(req, companyId);
     const state = await svc.reset(companyId, key, req.body, req.actor);
     await logBuiltInAgentMutation(req, {
       companyId,

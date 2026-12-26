@@ -34,6 +34,7 @@ import {
   resolveSkillImportPolicyResource,
 } from "./company-skills.js";
 import { logActivity } from "./activity-log.js";
+import { assertNoReportingLineLimitOnBulkHire } from "./reporting-line-hiring.js";
 import { normalizePortablePath } from "./portable-path.js";
 
 type CatalogManifestFile = CatalogManifest;
@@ -1080,6 +1081,7 @@ export function teamsCatalogService(db: Db) {
         { code: "board_hire_approval_required" },
       );
     }
+    if (mutatesAgents) await assertNoReportingLineLimitOnBulkHire(db, companyId, options.actor?.agentId);
     const includeSkills = importInput.include?.skills !== false;
     const installsExternalOrCatalogSkills =
       includeSkills

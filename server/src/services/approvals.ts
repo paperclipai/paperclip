@@ -196,18 +196,22 @@ export function approvalRecords(db: Db) {
 
 export function approvalService(db: Db) {
   const { getExistingApproval, resolveApproval, ...records } = approvalRecords(db);
-  async function reconcileApprovedBuiltInAgent(companyId: string, payload: Record<string, unknown>, database: Db) {
+  async function reconcileApprovedBuiltInAgent(companyId: string, approvedAgentId: string, payload: Record<string, unknown>, database: Db) {
     const sourceBuiltInAgentKey = typeof payload.sourceBuiltInAgentKey === "string" ? payload.sourceBuiltInAgentKey : null;
     if (!sourceBuiltInAgentKey) return;
     const { builtInAgentService } = await import("./built-in-agents.js");
-    await builtInAgentService(database).ensure(companyId, sourceBuiltInAgentKey);
+    const builtInAgents = builtInAgentService(database);
+    // An agent writes its own approval payload, so the key alone must not create a built-in agent.
+    // `provision` creates the agent before it asks for approval, so the approved agent has to be that one.
+    const { agentId } = await builtInAgents.get(companyId, sourceBuiltInAgentKey);
+    if (agentId === approvedAgentId) await builtInAgents.ensure(companyId, sourceBuiltInAgentKey);
   }
 
   async function decideHire(target: string | { approvalId: string }, status: "approved" | "rejected", userId: string, note?: string | null) {
     const lifecycle = createAgentLifecycle(db);
     const result = await (status === "approved" ? lifecycle.approveHire : lifecycle.rejectHire)(target, userId, note);
     if (result?.hireApprovedAgentId && result.approval) {
-      await reconcileApprovedBuiltInAgent(result.approval.companyId, result.approval.payload, db);
+      await reconcileApprovedBuiltInAgent(result.approval.companyId, result.hireApprovedAgentId, result.approval.payload, db);
       void notifyHireApproved(db, { companyId: result.approval.companyId, agentId: result.hireApprovedAgentId,
         source: "approval", sourceId: result.approval.id, approvedAt: result.approval.decidedAt ?? new Date() }).catch(() => {});
     }

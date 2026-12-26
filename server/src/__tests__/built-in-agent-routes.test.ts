@@ -73,6 +73,10 @@ function builtInState(overrides: Record<string, unknown> = {}) {
 }
 
 function registerModuleMocks() {
+  vi.doMock("../services/reporting-line-hiring.js", () => ({
+    assertNoReportingLineLimitOnBulkHire: vi.fn(async () => undefined),
+  }));
+
   vi.doMock("../services/index.js", () => ({
     accessService: () => mockAccessService,
     instanceSettingsService: () => mockInstanceSettingsService,

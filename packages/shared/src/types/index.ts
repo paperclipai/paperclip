@@ -34,6 +34,7 @@ export type {
   CompanyStopStatus,
   CompanyStopUnconfirmedLease,
   InteractionResolverGovernance,
+  ReportingLineHiringPolicy,
   InteractionResolverKindGovernance,
 } from "./company.js";
 export type {

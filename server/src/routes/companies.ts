@@ -1,3 +1,4 @@
+import { assertReportingLineHiringPolicyOwner } from "../services/reporting-line-hiring.js";
 import { createHash, randomUUID } from "node:crypto";
 import { assertSupportSessionMayMintCredentials, isCloudSupportSession } from "../services/cloud-support-session.js";
 import express, { Router, type NextFunction, type Request, type Response } from "express";
@@ -1319,6 +1320,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       body = updateCompanyBrandingSchema.parse(req.body);
     } else {
       body = updateCompanySchema.parse(req.body);
+      if (body.reportingLineHiringPolicy !== undefined) await assertReportingLineHiringPolicyOwner(db, companyId, req.actor);
     }
 
     const existingCompany = await svc.getById(companyId);

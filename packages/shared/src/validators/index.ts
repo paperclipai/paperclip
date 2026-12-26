@@ -73,6 +73,7 @@ export {
   createCompanySchema,
   interactionResolverGovernanceSchema,
   updateCompanySchema,
+  reportingLineHiringPolicySchema,
   updateCompanyBrandingSchema,
   emergencyStopCompanySchema,
   emergencyResumeCompanySchema,
