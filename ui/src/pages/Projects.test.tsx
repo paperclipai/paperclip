@@ -8,6 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Projects } from "./Projects";
 
 const mockProjects = vi.hoisted(() => ({ current: [] as Project[] }));
+const mockPinnedKeys = vi.hoisted(() => ({ current: new Set<string>() }));
+const mockTogglePin = vi.hoisted(() => vi.fn());
 
 vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({
@@ -33,10 +35,8 @@ vi.mock("@/hooks/usePinnedNavigation", () => ({
   usePinnedNavigation: () => ({
     canPin: true,
     error: null,
-    keys: new Set<string>(),
-    isPinned: () => false,
-    togglePin: vi.fn(),
-    pendingKey: null,
+    keys: mockPinnedKeys.current,
+    toggle: mockTogglePin,
   }),
 }));
 
@@ -55,8 +55,8 @@ vi.mock("@/lib/company-projects-query", () => ({
 }));
 
 vi.mock("@/lib/router", () => ({
-  Link: ({ to, children, className }: { to: string; children: ReactNode; className?: string }) => (
-    <a href={to} className={className}>{children}</a>
+  Link: ({ to, children, ...props }: { to: string; children: ReactNode } & Record<string, unknown>) => (
+    <a href={to} {...props}>{children}</a>
   ),
 }));
 
@@ -111,17 +111,41 @@ describe("Projects", () => {
     container = document.createElement("div");
     document.body.appendChild(container);
     mockProjects.current = [];
+    mockPinnedKeys.current = new Set();
+    mockTogglePin.mockReset();
   });
 
   afterEach(() => {
     container.remove();
   });
 
-  it("renders project rows without the project status badge", async () => {
+  it("renders two-column borderless cards without subtext, task counts, or project counts", async () => {
     mockProjects.current = [
-      makeProject({ id: "p1", name: "Paperclip", urlKey: "paperclip", status: "planned", taskCount: 217 }),
-      makeProject({ id: "p2", name: "My private tasks", urlKey: "my-private-tasks", status: "in_progress", visibility: "private", taskCount: 1 }),
-      makeProject({ id: "p3", name: "Backlog project", urlKey: "backlog-project", status: "backlog", taskCount: 3 }),
+      makeProject({
+        id: "p1",
+        name: "Paperclip",
+        urlKey: "paperclip",
+        description: "Control plane core",
+        status: "planned",
+        taskCount: 217,
+      }),
+      makeProject({
+        id: "p2",
+        name: "My private tasks",
+        urlKey: "my-private-tasks",
+        description: "Personal notes",
+        status: "in_progress",
+        visibility: "private",
+        taskCount: 1,
+      }),
+      makeProject({
+        id: "p3",
+        name: "Backlog project",
+        urlKey: "backlog-project",
+        description: "Future ideas",
+        status: "backlog",
+        taskCount: 3,
+      }),
     ];
 
     const queryClient = new QueryClient({
@@ -144,14 +168,113 @@ describe("Projects", () => {
 
     const text = container.textContent ?? "";
     expect(text).toContain("Paperclip");
-    expect(text).toContain("217 tasks");
     expect(text).toContain("My private tasks");
-    expect(text).toContain("1 task");
     expect(text).toContain("Backlog project");
-    expect(text).toContain("3 tasks");
+    // No subtext
+    expect(text).not.toContain("Control plane core");
+    expect(text).not.toContain("Personal notes");
+    expect(text).not.toContain("Future ideas");
+    // No task counts or project counts
+    expect(text).not.toContain("217 tasks");
+    expect(text).not.toContain("1 task");
+    expect(text).not.toContain("3 tasks");
+    expect(text).not.toContain("3 projects");
+    // No status badges
     expect(text).not.toContain("planned");
     expect(text).not.toContain("in progress");
     expect(text).not.toMatch(/\bbacklog\b/);
+    // Two-column card grid without outer bordered Card
+    expect(container.querySelector('[data-slot="card"]')).toBeNull();
+    const list = container.querySelector('[role="list"]');
+    expect(list?.className).toContain("sm:grid-cols-2");
+    // Pin buttons hidden until hover
+    const pinButton = container.querySelector('button[aria-label="Pin Paperclip"]');
+    expect(pinButton).not.toBeNull();
+    expect(pinButton?.className).toContain("opacity-0");
+    expect(pinButton?.className).toContain("group-hover:opacity-100");
+    // Kebab menu button present for each project
+    expect(container.querySelector('button[aria-label="Project actions for Paperclip"]')).not.toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("groups personally pinned projects into a Pinned section", async () => {
+    mockProjects.current = [
+      makeProject({ id: "p1", name: "Paperclip", urlKey: "paperclip" }),
+      makeProject({ id: "p2", name: "Design System", urlKey: "design-system" }),
+    ];
+    mockPinnedKeys.current = new Set(["project:p1"]);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(["projects", "company-1"], mockProjects.current);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Projects />
+        </QueryClientProvider>,
+      );
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const sections = Array.from(container.querySelectorAll("section"));
+    expect(sections.map((section) => section.querySelector("h2")?.textContent)).toEqual([
+      "Pinned",
+      "My Projects",
+    ]);
+    expect(sections[0]?.textContent).toContain("Paperclip");
+    expect(sections[0]?.textContent).not.toContain("Design System");
+    expect(sections[1]?.textContent).toContain("Design System");
+    expect(sections[1]?.textContent).not.toContain("Paperclip");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("opens the kebab menu with Settings as the only option", async () => {
+    mockProjects.current = [
+      makeProject({ id: "p1", name: "Paperclip", urlKey: "paperclip" }),
+    ];
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(["projects", "company-1"], mockProjects.current);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Projects />
+        </QueryClientProvider>,
+      );
+    });
+
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="Project actions for Paperclip"]');
+    expect(trigger).not.toBeNull();
+
+    await act(async () => {
+      trigger!.focus();
+      trigger!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const menuItems = Array.from(document.body.querySelectorAll('[data-slot="dropdown-menu-item"]'));
+    expect(menuItems).toHaveLength(1);
+    expect(menuItems[0]?.textContent).toContain("Settings");
+    expect(menuItems[0]?.getAttribute("href")).toBe("/projects/paperclip/configuration");
 
     await act(async () => {
       root.unmount();
