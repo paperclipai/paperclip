@@ -82,9 +82,13 @@ test("dependency-only setup uses a Windows pnpm.cmd shim for the probe and insta
   mkdirSync(bin);
   const env = { ...process.env, PATH: bin };
   const run = () => preflight({ root, options: parseArguments(["--deps-only"]), env }).results;
-  assert.throws(run, /Install pnpm@9.15.4 or make mise available/);
+  assert.throws(run, /Check pnpm@9.15.4 or make mise available/);
 
-  writeFileSync(path.join(bin, "pnpm.cmd"), [
+  const shim = path.join(bin, "pnpm.cmd");
+  writeFileSync(shim, "@echo off\r\necho pnpm shim failed 1>&2\r\nexit /b 1\r\n");
+  assert.throws(run, { message: /pnpm shim failed/ });
+
+  writeFileSync(shim, [
     "@echo off",
     'if "%*"=="--version" (echo 9.15.4 & exit /b 0)',
     'if not "%*"=="install --frozen-lockfile --prefer-offline" exit /b 2',

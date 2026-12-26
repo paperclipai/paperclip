@@ -99,8 +99,11 @@ function resolvePnpm(root, env) {
       exec("mise", ["install", packageManager], root, miseEnv);
     } catch (installError) {
       if (installError.code !== "ENOENT") throw installError;
-      if (probeError.code !== "ENOENT" && !(windows && probeError.status === 1)) throw probeError;
-      throw new Error(`Install ${packageManager} or make mise available on PATH.`, { cause: probeError });
+      if (windows && probeError.status === 1) {
+        throw new Error(`${probeError.message.trim()}\nCheck ${packageManager} or make mise available on PATH.`, { cause: probeError });
+      }
+      if (probeError.code !== "ENOENT") throw probeError;
+      throw new Error(`Install ${packageManager} or make mise available on PATH.`);
     }
     const binary = execFileSync("mise", ["which", "pnpm", "--tool", packageManager], {
       cwd: root, env: miseEnv, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
