@@ -188,6 +188,7 @@ export {
   toolGatewaySessions,
   connectionTokenIssuances,
   toolInvocations,
+  toolInvocationResultArtifacts,
   toolMcpAppViews,
   toolMcpSkills,
   toolMcpSkillFiles,

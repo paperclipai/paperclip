@@ -36,6 +36,7 @@ import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { toolReviewProjectionService } from "./tool-review-projection.js";
 import { toolReviewInterruptionService } from "./tool-review-interruption.js";
 import { bindVerifiedToolApprovalArguments, claimToolTestApproval, releaseToolApproval, persistToolTestOutcome, startToolInvocation, type ToolApprovalClaim } from "./tool-approval-execution.js";
+import { saveToolInvocationResultArtifact, takeToolInvocationResultArtifact } from "./tool-invocation-result-artifacts.js";
 import { approvedToolReviewCompanies, prepareApprovedToolReview, recoverApprovedToolReviews } from "./tool-review-recovery.js";
 import { toolReviewExpiryService } from "./tool-review-expiry.js";
 import { notifyToolReviewChange, writeToolReviewChange } from "./tool-review-work-notifications.js";
@@ -12649,6 +12650,13 @@ export function createToolGatewayService(
     }
   }
 
+  async function replayedInvocationResult(
+    invocation: typeof toolInvocations.$inferSelect,
+  ): Promise<unknown> {
+    const artifact = await takeToolInvocationResultArtifact(db, invocation);
+    return artifact.found ? artifact.value : storedInvocationResult(invocation);
+  }
+
   async function actionRequestResolution(
     actionRequest: typeof toolActionRequests.$inferSelect,
   ) {
@@ -12943,6 +12951,7 @@ export function createToolGatewayService(
   async function executeApprovedAgentInvocation(input: {
     actionRequest: typeof toolActionRequests.$inferSelect;
     invocation: typeof toolInvocations.$inferSelect;
+    outcome?: { waited: boolean };
   }) {
     const { actionRequest, invocation } = input;
     if (
@@ -12968,6 +12977,7 @@ export function createToolGatewayService(
       )
       .returning());
     if (!claimed) {
+      if (input.outcome) input.outcome.waited = true;
       const settled = await waitForActionRequestExecution(actionRequest.id);
       const [settledInvocation] = await db
         .select()
@@ -13245,6 +13255,11 @@ export function createToolGatewayService(
           connectedToolErrorDetails(connectedMcpExecution, resultRecord),
         );
       }
+      const resultArtifactId = await saveToolInvocationResultArtifact(db, {
+        companyId: invocation.companyId,
+        invocationId: invocation.id,
+        value: resultValidation.value,
+      });
       const now = new Date();
       await db
         .update(toolInvocations)
@@ -13253,6 +13268,7 @@ export function createToolGatewayService(
           resultHash: resultValidation.summary.sha256 ?? null,
           resultSummary: resultValidation.summary,
           resultSizeBytes: resultValidation.summary.sizeBytes ?? null,
+          resultArtifactId,
           completedAt: now,
           updatedAt: now,
         })
@@ -13526,7 +13542,7 @@ export function createToolGatewayService(
     if (actionRequest.status === "executed") {
       return {
         matched: true as const,
-        result: storedInvocationResult(invocation),
+        loadResult: () => replayedInvocationResult(invocation),
         invocationId: invocation.id,
       };
     }
@@ -13540,7 +13556,7 @@ export function createToolGatewayService(
       if (settled?.status === "executed" && settledInvocation) {
         return {
           matched: true as const,
-          result: storedInvocationResult(settledInvocation),
+          loadResult: () => replayedInvocationResult(settledInvocation),
           invocationId: invocation.id,
         };
       }
@@ -13551,11 +13567,35 @@ export function createToolGatewayService(
       );
     }
     if (actionRequest.status === "approved" && actionRequest.decidedAt) {
-      const result = await executeApprovedAgentInvocation({
-        actionRequest,
-        invocation,
-      });
-      return { matched: true as const, result, invocationId: invocation.id };
+      const outcome = { waited: false };
+      const result = await executeApprovedAgentInvocation({ actionRequest, invocation, outcome });
+      if (outcome.waited) {
+        // Another caller won the execution claim; return the saved full result
+        // instead of the cut summary.
+        return {
+          matched: true as const,
+          loadResult: async () => {
+            // The pre-race invocation row has no stored result; reload it.
+            const [settledInvocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, invocation.id)).limit(1);
+            return replayedInvocationResult(settledInvocation ?? invocation);
+          },
+          invocationId: invocation.id,
+        };
+      }
+      // The caller's access check runs before loadResult, so the saved full
+      // result is consumed only once access is confirmed.
+      return {
+        matched: true as const,
+        loadResult: async () => {
+          // Deliver the live result (it keeps upload tokens and transfer URLs the
+          // saved audit copy drops) and consume the saved copy so later repeats
+          // return the summary.
+          const [executed] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, invocation.id)).limit(1);
+          if (executed) await takeToolInvocationResultArtifact(db, executed);
+          return result;
+        },
+        invocationId: invocation.id,
+      };
     }
     return null;
   }
@@ -16233,13 +16273,15 @@ export function createToolGatewayService(
               )
             : false;
         if (replay?.matched && !pendingTeamsUploadStage) {
-          let replayResult: unknown = replay.result;
           const publication = tool.providerType === "paperclip_github_chat" && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "");
           if (input.runTarget || publication) {
             await assertReviewedToolAccess(session, tool, effectiveParameters, {
               sharedRateDecision: completedRead?.id === replay.invocationId ? completedRead : undefined,
             });
           }
+          // Consume the saved full result only after access is confirmed, so a
+          // denied replay leaves it available for the next retry.
+          let replayResult: unknown = await replay.loadResult();
           if (publication) {
             const receipt = await githubChatReviewService(db).readPublicationReceipt(session, tool.upstreamToolName ?? "", effectiveParameters, replay.invocationId);
             if (receipt) {

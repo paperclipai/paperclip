@@ -29,6 +29,7 @@ import {
   toolCallEvents,
   toolConnectionContentDeletions,
   toolConnections,
+  toolInvocationResultArtifacts,
   toolInvocations,
   toolMcpAppViews,
 } from "@paperclipai/db";
@@ -194,6 +195,10 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
     const service = createConnectionContentDeletion(db, { runLogStore: () => runLogs.store });
     const seed = await seedCompany(runLogs);
     const foreign = await seedCompany(runLogs);
+    for (const call of [seed.settledCall, foreign.settledCall]) {
+      const [artifact] = await db.insert(toolInvocationResultArtifacts).values({ companyId: call.companyId, invocationId: call.id, content: SECRET }).returning();
+      await db.update(toolInvocations).set({ resultArtifactId: artifact!.id }).where(eq(toolInvocations.id, call.id));
+    }
 
     const before = await service.storedContent(seed.connection);
     expect(before.stored).toEqual({ toolCalls: 2, approvals: 1, appViews: 1, runs: 3, runsInProgress: 1 });
@@ -208,6 +213,9 @@ describeEmbeddedPostgres("deleting content stored from a connection's tool calls
     expect(call!.argumentsSummary?.summary).toBe("");
     expect(call!.resultHash).toBe("hash-42");
     expect(call!.status).toBe("succeeded");
+    expect(call!.resultArtifactId).toBeNull();
+    expect(await db.select().from(toolInvocationResultArtifacts).where(eq(toolInvocationResultArtifacts.invocationId, seed.settledCall.id))).toEqual([]);
+    expect(await db.select().from(toolInvocationResultArtifacts).where(eq(toolInvocationResultArtifacts.invocationId, foreign.settledCall.id))).toHaveLength(1);
 
     const events = await db.select().from(toolCallEvents).where(eq(toolCallEvents.invocationId, seed.settledCall.id));
     expect(events).toHaveLength(1);
