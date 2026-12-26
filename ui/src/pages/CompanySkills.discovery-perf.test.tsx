@@ -512,4 +512,67 @@ describe("ConnectedAppSkillsList collapsible rows", () => {
 
     await act(async () => root.unmount());
   });
+
+  it("transitions between empty and populated skills without crashing", async () => {
+    const skills = makeConnectedAppSkills(3);
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<ConnectedAppSkillsList skills={[]} showEmptyState />);
+    });
+    expect(host.textContent).toContain("No skills waiting for review");
+
+    await act(async () => {
+      root.render(<ConnectedAppSkillsList skills={skills} showEmptyState />);
+    });
+    expect(host.querySelectorAll("li").length).toBe(3);
+
+    await act(async () => {
+      root.render(<ConnectedAppSkillsList skills={[]} showEmptyState />);
+    });
+    expect(host.textContent).toContain("No skills waiting for review");
+
+    await act(async () => root.unmount());
+  });
+
+  it("counts Needs review and Reviewed group badges from the filtered search results", async () => {
+    const skills: CompanyMcpSkill[] = [
+      ...makeConnectedAppSkills(5).map((s, i) => ({
+        ...s,
+        status: "pending_review" as const,
+        name: i === 0 ? "Alpha Pending" : `Other Pending ${i}`,
+      })),
+      ...makeConnectedAppSkills(2).map((s, i) => ({
+        ...s,
+        id: `approved-${i}`,
+        status: "approved" as const,
+        name: i === 0 ? "Alpha Approved" : `Other Approved ${i}`,
+      })),
+    ];
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<ConnectedAppSkillsList skills={skills} initialVisibleCount={25} />);
+    });
+
+    const searchInput = host.querySelector('input[aria-label="Search skill reviews"]') as HTMLInputElement | null;
+    expect(searchInput).not.toBeNull();
+
+    await act(async () => {
+      const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      valueSetter?.call(searchInput, "Alpha");
+      searchInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const headings = Array.from(host.querySelectorAll("h3"));
+    const needsReviewHeading = headings.find((h) => h.textContent?.trim() === "Needs review");
+    const reviewedHeading = headings.find((h) => h.textContent?.trim() === "Reviewed");
+    expect(needsReviewHeading?.parentElement?.textContent).toContain("1");
+    expect(reviewedHeading?.parentElement?.textContent).toContain("1");
+    expect(reviewedHeading?.parentElement?.textContent).not.toContain("-");
+
+    await act(async () => root.unmount());
+  });
 });

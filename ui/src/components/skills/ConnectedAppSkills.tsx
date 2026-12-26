@@ -11,6 +11,7 @@ import { ToolbarSearch } from "@/components/ToolbarSearch";
 import { mcpSkillsApi } from "../../api/mcpSkills";
 import { useToastActions } from "../../context/ToastContext";
 import { formatBytes } from "../../lib/issue-output";
+import { mcpSkillsListQuery } from "../../lib/mcp-skills-query";
 import { queryKeys } from "../../lib/queryKeys";
 import { describeError } from "@/api/errors";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -73,13 +74,7 @@ function shortDigest(digest: string | null | undefined): string | null {
 
 /** Shared hook for the number of connected-app skills awaiting board review. */
 export function usePendingMcpSkillReviewCount(companyId: string | null | undefined): number {
-  const { data } = useQuery({
-    queryKey: queryKeys.mcpSkills.list(companyId ?? ""),
-    queryFn: () => mcpSkillsApi.list(companyId!),
-    enabled: Boolean(companyId),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
+  const { data } = useQuery(mcpSkillsListQuery(companyId));
   return useMemo(
     () => (data ?? []).filter((skill) => skill.status === "pending_review").length,
     [data],
@@ -333,6 +328,17 @@ export function ConnectedAppSkillsList({
     });
   }, [activeStatusFilter, skills, trimmedSearch]);
 
+  // Order pending reviews first so decisions are always immediately visible.
+  const orderedSkills = useMemo(() => {
+    const pending: CompanyMcpSkill[] = [];
+    const rest: CompanyMcpSkill[] = [];
+    for (const skill of filteredSkills) {
+      if (skill.status === "pending_review") pending.push(skill);
+      else rest.push(skill);
+    }
+    return [...pending, ...rest];
+  }, [filteredSkills]);
+
   if (!skills.length) {
     if (!showEmptyState) return null;
     return (
@@ -352,16 +358,8 @@ export function ConnectedAppSkillsList({
   const showFilters = nonEmptyBuckets.length > 1;
   const showSearch = skills.length > 3;
 
-  // Order pending reviews first so decisions are always immediately visible.
-  const orderedSkills = useMemo(() => {
-    const pending: CompanyMcpSkill[] = [];
-    const rest: CompanyMcpSkill[] = [];
-    for (const skill of filteredSkills) {
-      if (skill.status === "pending_review") pending.push(skill);
-      else rest.push(skill);
-    }
-    return [...pending, ...rest];
-  }, [filteredSkills]);
+  const filteredPendingCount = orderedSkills.filter((skill) => skill.status === "pending_review").length;
+  const filteredReviewedCount = orderedSkills.length - filteredPendingCount;
 
   const hasOverflow = orderedSkills.length > initialVisibleCount;
   const visibleSkills = hasOverflow && !expanded ? orderedSkills.slice(0, initialVisibleCount) : orderedSkills;
@@ -465,7 +463,7 @@ export function ConnectedAppSkillsList({
                 Needs review
               </h3>
               <span className="count-badge count-compact count-unread tabular-nums">
-                {statusCounts.pending_review > 99 ? "99+" : statusCounts.pending_review}
+                {filteredPendingCount > 99 ? "99+" : filteredPendingCount}
               </span>
             </div>
             <ul className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
@@ -482,7 +480,7 @@ export function ConnectedAppSkillsList({
                 Reviewed
               </h3>
               <span className="count-badge count-compact tabular-nums text-muted-foreground">
-                {orderedSkills.length - statusCounts.pending_review}
+                {filteredReviewedCount}
               </span>
             </div>
             <ul className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
@@ -535,11 +533,7 @@ export function ConnectedAppSkills({
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();
   const [previewId, setPreviewId] = useState<string | null>(null);
-  const listQuery = useQuery({
-    queryKey: queryKeys.mcpSkills.list(companyId ?? ""),
-    queryFn: () => mcpSkillsApi.list(companyId!),
-    enabled: Boolean(companyId),
-  });
+  const listQuery = useQuery(mcpSkillsListQuery(companyId));
   const previewSkill = listQuery.data?.find((skill) => skill.id === previewId) ?? null;
   const contentQuery = useQuery({
     queryKey: queryKeys.mcpSkills.content(companyId ?? "", previewId ?? "", previewSkill?.manifestDigest ?? ""),

@@ -154,7 +154,7 @@ describe("PluginSkills", () => {
     await view.unmount();
   });
 
-  it("navigates pending MCP skills directly to the Skills Review tab", async () => {
+  it("navigates pending and declined MCP skills directly to the Skills Review tab", async () => {
     const onNavigate = vi.fn();
     api.published.mockResolvedValue([
       {
@@ -175,6 +175,24 @@ describe("PluginSkills", () => {
         reviewedAt: null,
         lastSeenAt: "2026-11-12T16:58:00.000Z",
       },
+      {
+        id: "mcp-2",
+        connectionId: "connection-1",
+        appName: "Linear",
+        name: "release-notes",
+        description: "Draft release notes.",
+        skillUri: "skill://release-notes/SKILL.md",
+        status: "declined",
+        statusReason: null,
+        manifestDigest: `sha256:${"b".repeat(64)}`,
+        fileCount: 1,
+        totalBytes: 512,
+        requestedTools: [],
+        allowedToolsApproved: false,
+        nameCollision: false,
+        reviewedAt: "2026-11-12T16:59:00.000Z",
+        lastSeenAt: "2026-11-12T16:58:00.000Z",
+      },
     ]);
     const host = document.createElement("div");
     document.body.append(host);
@@ -192,6 +210,11 @@ describe("PluginSkills", () => {
     expect(reviewButton).toBeDefined();
     await act(async () => { reviewButton!.click(); });
     expect(onNavigate).toHaveBeenCalledWith("/skills?tab=review");
+
+    const openInSkillsButton = [...host.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Open in Skills");
+    expect(openInSkillsButton).toBeDefined();
+    await act(async () => { openInSkillsButton!.click(); });
+    expect(onNavigate).toHaveBeenNthCalledWith(2, "/skills?tab=review");
     await act(async () => root.unmount());
   });
 });

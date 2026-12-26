@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Loader2, Package } from "lucide-react";
 import { companySkillsApi } from "@/api/companySkills";
 import { companySkillsAutocompleteQueryOptions } from "@/lib/companySkillsAutocompleteQuery";
-import { mcpSkillsApi } from "@/api/mcpSkills";
+import { mcpSkillsListQuery } from "@/lib/mcp-skills-query";
 import { Button } from "@/components/ui/button";
 import { describeError } from "@/api/errors";
 import { QueryErrorState } from "@/components/QueryView";
@@ -58,10 +58,10 @@ export function PluginSkills({
   const queryClient = useQueryClient();
   const builtIn = BUILT_IN_SKILLS[slug];
   const catalogIds = CATALOG_SKILL_IDS[slug] ?? [];
+  const publishedQueryOptions = mcpSkillsListQuery(companyId);
   const publishedQuery = useQuery({
-    queryKey: queryKeys.mcpSkills.list(companyId),
-    queryFn: () => mcpSkillsApi.list(companyId),
-    enabled: connectionIds.length > 0,
+    ...publishedQueryOptions,
+    enabled: publishedQueryOptions.enabled && connectionIds.length > 0,
   });
   const catalogQuery = useQuery({
     queryKey: CATALOG_QUERY_KEY,
@@ -124,7 +124,7 @@ export function PluginSkills({
                 variant="outline"
                 size="sm"
                 className="shrink-0"
-                onClick={() => onNavigate(skill.status === "pending_review" ? "/skills?tab=review" : "/skills")}
+                onClick={() => onNavigate("/skills?tab=review")}
               >
                 {skill.status === "pending_review" ? "Review" : "Open in Skills"}
               </Button>

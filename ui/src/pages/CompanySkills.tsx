@@ -40,7 +40,8 @@ import type {
 } from "@paperclipai/shared";
 import { api } from "../api/client";
 import { companySkillsApi, isSkillFileLinkError } from "../api/companySkills";
-import { ConnectedAppSkills, usePendingMcpSkillReviewCount } from "../components/skills/ConnectedAppSkills";
+import { ConnectedAppSkills } from "../components/skills/ConnectedAppSkills";
+import { mcpSkillsListQuery } from "../lib/mcp-skills-query";
 import { foldersApi } from "../api/folders";
 import { agentsApi } from "../api/agents";
 import { useCompany } from "../context/CompanyContext";
@@ -4796,10 +4797,11 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     },
   });
 
+  const isReviewSurface = isDiscovery && effectiveDiscoveryTab === "review";
   const catalogListQuery = useQuery({
     queryKey: queryKeys.companySkills.catalog(),
     queryFn: () => companySkillsApi.catalogList(),
-    enabled: Boolean(selectedCompanyId),
+    enabled: Boolean(selectedCompanyId) && !isReviewSurface,
     staleTime: 60_000,
   });
   const catalogListView = useQueryView(catalogListQuery);
@@ -4834,10 +4836,16 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   });
   const catalogFileView = useQueryView(catalogFileQuery);
   const discoveryNeedsCatalog = effectiveDiscoveryTab === "discover";
-  const pendingReviewCount = usePendingMcpSkillReviewCount(selectedCompanyId);
+  const mcpSkillsQuery = useQuery(mcpSkillsListQuery(selectedCompanyId));
+  const mcpSkillsView = useQueryView(mcpSkillsQuery);
+  const pendingReviewCount = useMemo(
+    () => (mcpSkillsQuery.data ?? []).filter((skill) => skill.status === "pending_review").length,
+    [mcpSkillsQuery.data],
+  );
   const activeSurface = resolveCompanySkillsSurface({
     isStudioNew,
     isDiscovery,
+    isReview: isReviewSurface,
     activeView,
     selectedSkillId,
     selectedCatalogRef,
@@ -4858,6 +4866,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
       discoveryNeedsCatalog,
       skillsViewKind: skillsView.kind,
       catalogListViewKind: catalogListView.kind,
+      mcpSkillsViewKind: mcpSkillsView.kind,
     }),
     null,
     { enabled: Boolean(selectedCompanyId) },
@@ -5717,7 +5726,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
             </div>
           </div>
         </div>
-      ) : activeSurface.kind === "discovery" ? (
+      ) : activeSurface.kind === "discovery" || activeSurface.kind === "review" ? (
         <>
         {!streamlinedUiEnabled ? (
           <div className="px-4 pt-4">
@@ -5739,7 +5748,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
             </Tabs>
           </div>
         ) : null}
-        {effectiveDiscoveryTab === "review" ? (
+        {activeSurface.kind === "review" ? (
           <div className="flex min-h-(--sz-calc-30) md:h-(--sz-calc-33) md:min-h-0 md:overflow-hidden">
             <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
               <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-3">
