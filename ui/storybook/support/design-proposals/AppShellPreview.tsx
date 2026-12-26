@@ -1,5 +1,5 @@
 import { CommandPalette } from "@/components/CommandPalette";
-import { DesignPageShell } from "@/components/DesignPageShell";
+import { DesignPageShell } from "../DesignPageShell";
 import { DesignSidebar } from "@/components/DesignSidebar";
 import { NewIssueDialog } from "@/components/NewIssueDialog";
 import { Card, CardContent } from "@/components/ui/card";

@@ -4,7 +4,6 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BreadcrumbBar } from "./BreadcrumbBar";
-import { BreadcrumbBar as ProductionBreadcrumbBar } from "./BreadcrumbBar.production";
 import { BreadcrumbProvider, useBreadcrumbs, type Breadcrumb, type BreadcrumbPanelControl } from "../context/BreadcrumbContext";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -194,12 +193,7 @@ describe("BreadcrumbBar mobile behavior", () => {
     expect(items[1]!.className).toContain("min-w-0");
   });
 
-  it.each([
-    ["BreadcrumbBar", BreadcrumbBar],
-    ["ProductionBreadcrumbBar", ProductionBreadcrumbBar],
-  ] as const)(
-    "preserves the Open sidebar menu button when a custom mobileToolbar is rendered in %s",
-    (_label, BarComponent) => {
+  it("preserves the Open sidebar menu button when a custom mobileToolbar is rendered in BreadcrumbBar", () => {
       act(() => {
         root.render(
           <MemoryRouter>
@@ -208,7 +202,7 @@ describe("BreadcrumbBar mobile behavior", () => {
                 crumbs={[{ label: "Task" }]}
                 mobileToolbar={<div data-testid="custom-mobile-toolbar">Back to inbox</div>}
               />
-              <BarComponent />
+              <BreadcrumbBar />
             </BreadcrumbProvider>
           </MemoryRouter>,
         );
@@ -222,8 +216,7 @@ describe("BreadcrumbBar mobile behavior", () => {
         menuButton!.click();
       });
       expect(mockState.toggleSidebar).toHaveBeenCalledTimes(1);
-    },
-  );
+    });
 
   it("matches single-crumb section heading typography with titleAddon and places toolbarAction to the left of Support", () => {
     mockState.isMobile = false;

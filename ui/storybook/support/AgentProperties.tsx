@@ -3,13 +3,13 @@ import { AgentIdentity } from "@/components/AgentIdentity";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@/lib/router";
 import { AGENT_ROLE_LABELS, type Agent, type AgentRuntimeState } from "@paperclipai/shared";
-import { agentsApi } from "../api/agents";
-import { useCompany } from "../context/CompanyContext";
-import { agentDisplayAdapterType, getAdapterLabel } from "../adapters/adapter-display-registry";
-import { queryKeys } from "../lib/queryKeys";
-import { AgentStatusBadge } from "./StatusBadge";
-import { Identity } from "./Identity";
-import { formatDate, agentUrl } from "../lib/utils";
+import { agentsApi } from "@/api/agents";
+import { useCompany } from "@/context/CompanyContext";
+import { agentDisplayAdapterType, getAdapterLabel } from "@/adapters/adapter-display-registry";
+import { queryKeys } from "@/lib/queryKeys";
+import { AgentStatusBadge } from "@/components/StatusBadge";
+import { Identity } from "@/components/Identity";
+import { formatDate, agentUrl } from "@/lib/utils";
 import { Separator } from "@/components/ui/separator";
 
 interface AgentPropertiesProps {

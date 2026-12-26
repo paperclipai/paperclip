@@ -1,4 +1,4 @@
-import { buildSetupPrompt, SetupPrompt } from "./SetupPrompt";
+import { buildSetupPrompt, SetupPrompt } from "@/pages/apps/chat/SetupPrompt";
 
 export const githubSetupPrompt = `Help me set up a GitHub review bot in Paperclip. Use your embedded browser to operate the real Paperclip and GitHub interfaces. Do not use a Chrome extension. If you do not have embedded browser tools, tell me before starting.
 

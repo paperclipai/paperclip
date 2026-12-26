@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { DesignPageShell } from "@/components/DesignPageShell";
+import { DesignPageShell } from "../../../support/DesignPageShell";
 import { DesignSidebar } from "@/components/DesignSidebar";
 import { DesignProposalAccess } from "../../../support/design-proposals/DesignProposalAccess";
 import { recentTasks } from "../../../support/design-proposals/task-page-data";

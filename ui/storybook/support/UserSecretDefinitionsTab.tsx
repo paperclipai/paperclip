@@ -23,16 +23,16 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
-import { EmptyState } from "../../components/EmptyState";
-import { secretsApi } from "../../api/secrets";
-import { queryKeys } from "../../lib/queryKeys";
-import { cn } from "../../lib/utils";
-import { useToastActions } from "../../context/ToastContext";
+import { EmptyState } from "@/components/EmptyState";
+import { secretsApi } from "@/api/secrets";
+import { queryKeys } from "@/lib/queryKeys";
+import { cn } from "@/lib/utils";
+import { useToastActions } from "@/context/ToastContext";
 import {
   coverageSummaryLabel,
   secretStatusTone,
   UserSecretChip,
-} from "./user-secret-presentation";
+} from "@/pages/secrets/user-secret-presentation";
 import { describeError } from "@/api/errors";
 
 function keyFromName(name: string): string {
