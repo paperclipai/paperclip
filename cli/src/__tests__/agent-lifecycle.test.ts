@@ -84,6 +84,21 @@ describe("agent lifecycle commands", () => {
     expect(console.log).toHaveBeenCalledWith(JSON.stringify(cleared, null, 2));
   });
 
+  it("rejects unknown keys on instructions-bundle:update before calling the API", async () => {
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(jsonResponse()));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(process, "exit").mockImplementation(((code?: string | number | null) => {
+      throw new Error(`exit:${code ?? 0}`);
+    }) as typeof process.exit);
+
+    await expect(run([
+      "agent", "instructions-bundle:update", AGENT_ID,
+      "--payload-json", JSON.stringify({ files: [{ path: "AGENTS.md", content: "# new" }] }),
+    ])).rejects.toThrow("exit:1");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it.each([
     { status: 403, message: "Insufficient permission to clear this agent's error" },
     { status: 409, message: "Agent is not in error status" },
