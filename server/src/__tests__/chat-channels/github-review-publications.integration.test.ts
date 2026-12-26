@@ -175,6 +175,9 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       };
       await expect.poll(readWake, { timeout: 10_000 }).toMatchObject({ status: "deferred_issue_execution", runId: null });
       const wake = (await readWake())!;
+      await expect.poll(async () => (await db.select({ status: chatActions.status })
+        .from(chatActions).where(eq(chatActions.id, wake.id)))[0]?.status ?? null,
+      { timeout: 10_000 }).toBe("processed");
       for (const stop of [
         vi.fn(async () => { throw conflict("Provider Stop is pending", { code: "native_stop_pending" }); }),
         vi.fn(async () => null),
