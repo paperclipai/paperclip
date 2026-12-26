@@ -107,6 +107,7 @@ import { deferredWakeJoinsFirstTurn, firstTurnTakesAllQueuedComments, runAccepts
 import { reconstructNativeWorkspace, unreconciledNativeExportPredicate } from "../services/native-runtime/native-workspace-reconstruction.js";
 import { reconstructWorkspaceSchema } from "@paperclipai/shared";
 import { hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
+import { findUserAskInClosingComment } from "../services/closing-comment-user-ask.js";
 import { deliverConversationComments, heldConversationComments, isConversation } from "../services/agent-conversations.js";
 import { isPersonalDashboardConversation } from "../services/responsibility-privacy.js";
 import { lockAgentMcpMutation } from "../services/public-mcp/agent-mutation-fence.js";
@@ -2211,6 +2212,12 @@ const INVALID_AGENT_IN_REVIEW_DISPOSITION_MESSAGE =
   "Keep working instead of moving to review, create a request_confirmation or ask_user_questions interaction, " +
   "link or request a pending approval, assign a human reviewer with assigneeUserId, set a typed executionState.currentParticipant through an execution policy, " +
   "or schedule an issue monitor for an external review/check. After creating one of those review paths, retry the status update.";
+
+const UNROUTED_USER_ASK_ON_DONE_MESSAGE =
+  "invalid_issue_disposition: This update closes the issue as done, but its closing comment asks the user to decide or act. " +
+  "A comment alone never reaches the user's inbox, and a done issue shows nothing waiting on them. " +
+  "Create an ask_user_questions or request_confirmation interaction with resolverPolicy human_only and continuationPolicy wake_assignee, " +
+  "then move the issue to in_review instead of done. If the comment needs nothing from the user, reword it so it does not ask.";
 
 function executionPrincipalsEqual(
   left: ParsedExecutionState["currentParticipant"] | null,
@@ -5301,6 +5308,47 @@ export function issueRoutes(
         "typed_execution_state_current_participant",
         "scheduled_issue_monitor",
       ],
+    });
+  }
+
+  async function assertDoneCarriesNoUserAsk(input: {
+    existing: {
+      id: string;
+      status: string;
+      conversationAgentId?: string | null;
+      conversationUserId?: string | null;
+    };
+    nextStatus: unknown;
+    actorType: "agent" | "user";
+    actorRunId?: string | null;
+    commentBody?: string | null;
+  }) {
+    if (input.actorType !== "agent" || input.nextStatus !== "done") return;
+    if (input.existing.status === "done" || isConversation(input.existing)) return;
+    // Only the run's last word counts: the closing comment, or, when the update
+    // carries none, the latest comment the same run posted on the issue. An
+    // earlier ask that the run settled itself is superseded by a later comment.
+    let closingComment = input.commentBody?.trim() ? input.commentBody : null;
+    if (!closingComment && input.actorRunId) {
+      const [latestRunComment] = await db
+        .select({ body: issueComments.body })
+        .from(issueComments)
+        .where(
+          and(
+            eq(issueComments.issueId, input.existing.id),
+            eq(issueComments.createdByRunId, input.actorRunId),
+          ),
+        )
+        .orderBy(desc(issueComments.createdAt))
+        .limit(1);
+      closingComment = latestRunComment?.body ?? null;
+    }
+    const ask = findUserAskInClosingComment(closingComment);
+    if (!ask) return;
+    throw unprocessable(UNROUTED_USER_ASK_ON_DONE_MESSAGE, {
+      code: "invalid_issue_disposition",
+      missing: "user_question_interaction",
+      matchedAsk: ask,
     });
   }
 
@@ -17442,6 +17490,15 @@ export function issueRoutes(
         actorAgentId: actor.agentId,
         actorRunId: actor.runId,
         reviewInteractionId: requestedReviewInteractionId,
+      });
+      await assertDoneCarriesNoUserAsk({
+        existing,
+        // A native agent's final-stage approval completes the issue later,
+        // through paperclip_finish, so it is checked here as a move to done.
+        nextStatus: deferredNativeStageApproval ? "done" : updateFields.status,
+        actorType: actor.actorType,
+        actorRunId: actor.runId,
+        commentBody,
       });
       const enteringReviewRequested =
         existing.status !== "in_review" && updateFields.status === "in_review";
