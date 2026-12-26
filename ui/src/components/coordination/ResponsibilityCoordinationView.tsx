@@ -272,7 +272,7 @@ export function ResponsibilityCoordinationView({
                         />
                       ) : (
                         <h1
-                          className="flex min-h-10 cursor-text items-center rounded-md border border-transparent px-1.5 py-0.5 text-2xl font-semibold tracking-tight text-foreground"
+                          className="flex min-h-10 cursor-text items-center rounded-md border border-transparent px-1.5 py-0.5 text-2xl font-semibold tracking-tight text-foreground pointer-coarse:min-h-11"
                           onClick={() => {
                             if (!canEdit) return;
                             setTitleDraft(responsibility.title);

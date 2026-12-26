@@ -665,7 +665,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
     const href = typeof rawValue === "string" ? safeExternalHref(rawValue) : null;
     if (href) {
       return (
-        <div className="group/cell flex min-h-7 items-center gap-1 overflow-hidden rounded-md border border-transparent px-1.5 py-0.5">
+        <div className="group/cell flex h-7 items-center gap-1 overflow-hidden rounded-md border border-transparent px-1.5 py-0.5">
           <a
             href={href}
             target="_blank"
@@ -682,7 +682,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
               size="icon-xs"
               aria-label={`Edit ${column.name} for ${record.title}`}
               onClick={() => setEditing(true)}
-              className="shrink-0 opacity-0 group-hover/cell:opacity-100 focus-visible:opacity-100"
+              className="size-5 shrink-0 opacity-0 group-hover/cell:opacity-100 focus-visible:opacity-100"
             >
               <Pencil className="size-3" />
             </Button>
@@ -694,7 +694,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
 
   if (column.kind === "email" && typeof rawValue === "string" && rawValue.trim()) {
     return (
-      <div className="group/cell flex min-h-7 items-center gap-1 overflow-hidden rounded-md border border-transparent px-1.5 py-0.5">
+      <div className="group/cell flex h-7 items-center gap-1 overflow-hidden rounded-md border border-transparent px-1.5 py-0.5">
         <a
           href={`mailto:${rawValue.trim()}`}
           className="inline-flex min-w-0 max-w-full items-center gap-1 truncate text-xs text-foreground underline decoration-border underline-offset-4"
@@ -709,7 +709,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
             size="icon-xs"
             aria-label={`Edit ${column.name} for ${record.title}`}
             onClick={() => setEditing(true)}
-            className="shrink-0 opacity-0 group-hover/cell:opacity-100 focus-visible:opacity-100"
+            className="size-5 shrink-0 opacity-0 group-hover/cell:opacity-100 focus-visible:opacity-100"
           >
             <Pencil className="size-3" />
           </Button>

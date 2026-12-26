@@ -2201,8 +2201,31 @@ describe("Record UI safeguards (share loading guard, document draft preservation
     const urlLink = container.querySelector('a[href^="https://example.com"]') as HTMLAnchorElement;
     expect(urlLink).not.toBeNull();
     const urlRow = urlLink.parentElement as HTMLDivElement;
-    expect(urlRow.className.split(/\s+/)).toContain("min-h-7");
-    expect(urlRow.className.split(/\s+/)).toContain("border");
-    expect(urlRow.className.split(/\s+/)).toContain("border-transparent");
+    const urlRowClasses = urlRow.className.split(/\s+/);
+    expect(urlRowClasses).toContain("h-7");
+    expect(urlRowClasses).toContain("border");
+    expect(urlRowClasses).toContain("border-transparent");
+    expect(urlRowClasses).toContain("px-1.5");
+    expect(urlRowClasses).toContain("py-0.5");
+
+    const urlEditBtn = container.querySelector(
+      'button[aria-label="Edit Source URL for Autonomous Control Plane"]',
+    ) as HTMLButtonElement;
+    expect(urlEditBtn).not.toBeNull();
+    expect(urlEditBtn.className.split(/\s+/)).toContain("size-5");
+
+    await act(async () => {
+      urlEditBtn.click();
+    });
+
+    const urlInput = container.querySelector(
+      'input[aria-label="Edit Source URL for Autonomous Control Plane"]',
+    ) as HTMLInputElement;
+    expect(urlInput).not.toBeNull();
+    const urlInputClasses = urlInput.className.split(/\s+/);
+    expect(urlInputClasses).toContain("h-7");
+    expect(urlInputClasses).toContain("border");
+    expect(urlInputClasses).toContain("px-1.5");
+    expect(urlInputClasses).toContain("py-0.5");
   });
 });
