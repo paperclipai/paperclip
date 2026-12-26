@@ -1,0 +1,96 @@
+import { ISSUE_PRIORITIES, updateIssueSchema } from "@paperclipai/shared";
+import { z } from "zod";
+import { McpCapabilityError, pathId, pick, requestId, type Capability } from "../../services/public-mcp/contracts.js";
+import type { McpPrincipal } from "../../services/public-mcp/oauth.js";
+
+const taskId = z.uuid().describe("Use the task UUID returned by paperclip_grok_search_tasks, paperclip_grok_get_task or paperclip_grok_create_task.");
+const agentId = z.uuid();
+const userId = z.string().trim().min(1).max(200);
+const title = z.string().trim().min(1).max(240);
+const description = z.string().max(50_000);
+const priority = z.enum(ISSUE_PRIORITIES).optional();
+
+function singleAssignee(value: { assigneeAgentId?: string | null; assigneeUserId?: string | null }) {
+  return !(value.assigneeAgentId && value.assigneeUserId);
+}
+
+const assigneeError = { message: "Assign an agent or a person. A task can have only one assignee.", path: ["assigneeUserId"] };
+
+const taskChangeFields = {
+  title: title.optional(),
+  description: description.nullable().optional(),
+  priority,
+  assigneeAgentId: agentId.nullable().optional(),
+  assigneeUserId: userId.nullable().optional(),
+  status: z.enum(["backlog", "todo", "in_review", "blocked", "done", "cancelled"]).optional(),
+  unblockDescriptor: updateIssueSchema.shape.unblockDescriptor,
+};
+const taskFields = ["id", "companyId", "identifier", "status", "assigneeAgentId", "assigneeUserId"];
+const commentFields = ["id", "issueId", "authorAgentId"];
+
+function assertAgentWritePrincipal(principal: McpPrincipal, companyId: unknown) {
+  const { actor, grant } = principal;
+  if (
+    actor.type !== "agent" || actor.source !== "mcp_oauth" || actor.runId !== undefined ||
+    grant.purpose !== "agent" || !actor.agentId || actor.agentId !== grant.agentId ||
+    actor.companyId !== companyId || grant.companyId !== companyId || actor.authorizingUserId !== grant.userId
+  ) {
+    throw new McpCapabilityError("Direct task changes require the authorized Grok Bot agent connection.");
+  }
+}
+
+export const grokDirectWrites: Capability[] = [
+  {
+    name: "paperclip_grok_create_task",
+    description: "Create a regular Paperclip task as the connected Grok Bot agent. An optional assignee may start real work through Paperclip scheduling. Keep the same requestId on retries.",
+    write: true,
+    schema: z.strictObject({
+      requestId, title,
+      description: description.optional(),
+      assigneeAgentId: agentId.optional(),
+      assigneeUserId: userId.optional(),
+      projectId: z.uuid().optional(),
+      parentId: z.uuid().optional(),
+      priority,
+    }).refine(singleAssignee, assigneeError),
+    run: async (principal, args, api, origin) => {
+      const { companyId, requestId, ...body } = args;
+      assertAgentWritePrincipal(principal, companyId);
+      const result = await api(principal, "POST", `/companies/${pathId(companyId)}/issues`, {
+        ...body,
+        status: "todo",
+        // A request ID identifies this creation. Matching a title could select
+        // an unrelated or private task instead.
+        allowDuplicate: true,
+        idempotencyKey: `grok-mcp:${principal.grant.id}:${requestId}`,
+      });
+      const task = pick(result, taskFields);
+      return { task, url: `${origin}/${pathId(principal.company.issuePrefix)}/issues/${pathId(task.identifier ?? task.id)}` };
+    },
+  },
+  {
+    name: "paperclip_grok_comment_task",
+    description: "Post a comment on a regular Paperclip task as the connected Grok Bot agent. The comment may notify the current assignee. Keep the same requestId on retries.",
+    write: true,
+    schema: z.strictObject({ requestId, taskId, body: z.string().trim().min(1).max(50_000) }),
+    run: async (principal, args, api) => {
+      assertAgentWritePrincipal(principal, args.companyId);
+      const result = await api(principal, "POST", `/issues/${pathId(args.taskId)}/comments`, { body: args.body });
+      return { comment: pick(result, commentFields) };
+    },
+  },
+  {
+    name: "paperclip_grok_update_task",
+    description: "Edit a regular Paperclip task as the connected Grok Bot agent. Change title, description, priority, assignment or status when permitted. Use null to clear an assignee, including the old assignee field when switching between agent and person. Active execution and reviews retain their own controls. Keep the same requestId on retries.",
+    write: true,
+    destructive: true,
+    schema: z.strictObject({ requestId, taskId, ...taskChangeFields })
+      .refine((value) => Object.keys(taskChangeFields).some((key) => key in value), "Supply at least one change.")
+      .refine(singleAssignee, assigneeError),
+    run: async (principal, args, api) => {
+      const { companyId, requestId, taskId, ...changes } = args;
+      assertAgentWritePrincipal(principal, companyId);
+      return { task: pick(await api(principal, "PATCH", `/issues/${pathId(taskId)}`, changes), taskFields) };
+    },
+  },
+];

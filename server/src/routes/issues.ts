@@ -108,6 +108,7 @@ import { reconstructNativeWorkspace, unreconciledNativeExportPredicate } from ".
 import { reconstructWorkspaceSchema } from "@paperclipai/shared";
 import { hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
 import { deliverConversationComments, heldConversationComments, isConversation } from "../services/agent-conversations.js";
+import { isPersonalDashboardConversation } from "../services/responsibility-privacy.js";
 import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboarding-first-task-admission.js";
 import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
 import { issueRecoveryActionReadModel } from "../services/issue-recovery-actions.js";
@@ -4302,6 +4303,13 @@ export function issueRoutes(
     kind: CrossIssueInfluenceKind,
   ) {
     if (req.actor.type !== "agent") return true;
+    // Direct MCP write admission applies its own bound before dispatching a
+    // pinned OAuth actor without execution context. Run tools and interaction
+    // resolution still require a persisted run for attribution and counting.
+    if (
+      kind !== "interaction_resolution" && isDirectMcpAgent(req) && req.actor.authorizingUserId &&
+      !req.actor.runId && !req.actor.keyId && !req.actor.keyScope
+    ) return true;
     if (!req.actor.agentId || !req.actor.runId)
       throw crossIssueInfluenceRunContextError();
 
@@ -5515,6 +5523,11 @@ export function issueRoutes(
 
   async function assertCanReuseCreatedIssue(req: Request, issue: typeof issueRows.$inferSelect) {
     if (req.actor.type !== "agent") return;
+    if (isDirectMcpAgent(req)) {
+      assertDirectMcpAgentOrdinaryIssue(req, issue);
+      const decision = await decideIssueAccess(req, issue, "issue:read");
+      if (!decision.allowed) throw notFound("Issue not found");
+    }
     await assertCanAssignTasks(req, issue.companyId, {
       issueId: issue.id,
       projectId: issue.projectId,
@@ -14434,6 +14447,7 @@ export function issueRoutes(
           res.status(404).json({ error: "Parent issue not found" });
           return;
         }
+        assertDirectMcpAgentOrdinaryIssue(req, createParent);
         if (
           !isTaskBridgeKeyActor(req) &&
           !(await assertIssueWriteInfluenceAllowed(req, res, createParent))
@@ -14442,6 +14456,7 @@ export function issueRoutes(
         const placedParentId = parentPlacement.effectiveParentId;
         if (placedParentId && placedParentId !== createParent.id) {
           const placedParent = await svc.getById(placedParentId);
+          if (placedParent) assertDirectMcpAgentOrdinaryIssue(req, placedParent);
           if (
             !placedParent ||
             (!isTaskBridgeKeyActor(req) &&
@@ -16266,6 +16281,36 @@ export function issueRoutes(
     res.json(result);
   });
 
+  function isDirectMcpAgent(req: Request) {
+    return req.actor.type === "agent" && req.actor.source === "mcp_oauth";
+  }
+
+  function assertDirectMcpAgentOrdinaryIssue(req: Request, issue: Pick<typeof issueRows.$inferSelect, "scope" | "originKind" | "conversationAgentId" | "conversationUserId">) {
+    if (isDirectMcpAgent(req) && (issue.scope === "chat" || issue.conversationAgentId || issue.conversationUserId || isPersonalDashboardConversation(issue.originKind))) {
+      throw notFound("Issue not found");
+    }
+  }
+
+  async function assertDirectMcpAgentApprovalGates(query: IssueQueueDb, issue: { id: string; companyId: string }, requestedStatus: unknown) {
+    const [pendingApproval] = await query.select({ id: approvals.id })
+      .from(issueApprovals)
+      .innerJoin(approvals, and(eq(issueApprovals.approvalId, approvals.id), eq(issueApprovals.companyId, approvals.companyId)))
+      .where(and(eq(issueApprovals.companyId, issue.companyId), eq(issueApprovals.issueId, issue.id),
+        inArray(approvals.status, [...ACTIVE_REVIEW_APPROVAL_STATUSES])))
+      .limit(1);
+    if (pendingApproval) throw forbidden("Review decisions must be made in Paperclip", { code: "MCP_REVIEW_REQUIRED" });
+
+    if (requestedStatus !== "done" && requestedStatus !== "cancelled") return;
+    const [pendingDecision] = await query.select({ id: issueThreadInteractions.id })
+      .from(issueThreadInteractions)
+      .where(and(eq(issueThreadInteractions.companyId, issue.companyId), eq(issueThreadInteractions.issueId, issue.id),
+        eq(issueThreadInteractions.status, "pending"), inArray(issueThreadInteractions.kind, [
+          "request_confirmation", "request_checkbox_confirmation", "request_item_verdicts", "request_decision_view", "connection_intent",
+        ])))
+      .limit(1);
+    if (pendingDecision) throw forbidden("Review decisions must be made in Paperclip", { code: "MCP_REVIEW_REQUIRED" });
+  }
+
   async function assertMcpTaskParticipation(query: IssueQueueDb, issue: { id: string; companyId: string; checkoutRunId?: string | null; executionRunId?: string | null; status: string; executionState?: { status?: string } | null }) {
     if (issue.status === "in_review" || issue.executionState?.status === "pending") {
       throw forbidden("Review decisions must be made in Paperclip", { code: "MCP_REVIEW_REQUIRED" });
@@ -16447,6 +16492,7 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!existing) return;
+      assertDirectMcpAgentOrdinaryIssue(req, existing);
       if (!(await assertIssueReadAllowed(req, res, existing))) return;
       const nativeStageApproval = await assertNativeRunKeepsOwnExecutionLock(req, existing, req.body.status, { allowStageApproval: true });
       if (req.body.expectedStatusVersion !== undefined && (
@@ -17751,7 +17797,7 @@ export function issueRoutes(
         completesTaskOrFinalStage ||
         validatedExplicitIssueSchemaBlocks !== undefined ||
         validatedDescriptionOnlyFenceBlocks.length > 0 ||
-        lowTrustAgentWrite;
+        lowTrustAgentWrite || isDirectMcpAgent(req);
       let resolvedLockedOutputBlock: SchemaBlock | null = null;
       const issueUpdateData = {
         ...updateFields,
@@ -17763,6 +17809,7 @@ export function issueRoutes(
                 lockedIssue: typeof issueRows.$inferSelect,
                 lockedPatch: Partial<typeof issueRows.$inferInsert>,
               ) => {
+                assertDirectMcpAgentOrdinaryIssue(req, lockedIssue);
                 if (lowTrustAgentWrite) {
                   await assertLowTrustTaskWriteAllowed(tx, existing.companyId, lockedIssue, req.actor);
                 }
@@ -17861,7 +17908,10 @@ export function issueRoutes(
       ) => {
         const lockedExisting = await svc.getByIdForUpdate(id, tx);
         if (!lockedExisting) return false;
-        if (mcpReviewSensitiveMutation) await assertMcpTaskParticipation(tx ?? db, lockedExisting);
+        if (mcpReviewSensitiveMutation) {
+          await assertMcpTaskParticipation(tx ?? db, lockedExisting);
+          if (isDirectMcpAgent(req)) await assertDirectMcpAgentApprovalGates(tx ?? db, lockedExisting, updateFields.status);
+        }
         const lockedPolicyChangeRequested =
           req.body.reviewPolicy !== undefined &&
           req.body.reviewPolicy !== lockedExisting.reviewPolicy;
@@ -22090,6 +22140,7 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
+      assertDirectMcpAgentOrdinaryIssue(req, issue);
       const targetTrialAgentId = issue.conversationAgentId ?? issue.assigneeAgentId;
       if (req.actor.type === "board" && targetTrialAgentId) {
         await getDefaultCloudTrialInferenceController().assertTrialLlmNotBlocked(
@@ -22548,6 +22599,7 @@ export function issueRoutes(
         currentIssue.executionPolicy ?? null,
       );
       const shouldAutoApproveReviewComment =
+        !isDirectMcpAgent(req) &&
         currentIssue.status === "in_review" &&
         currentExecutionState?.status === "pending" &&
         actorMatchesExecutionParticipant(

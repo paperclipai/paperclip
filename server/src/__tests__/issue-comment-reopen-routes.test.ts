@@ -3320,7 +3320,11 @@ describe("issue comment reopen routes", () => {
     );
   });
 
-  it("auto-approves a reviewer comment with the APPROVED review marker", async () => {
+  it.each([
+    { source: "agent_key", runId: "run-review-1", authorizingUserId: undefined, status: 201 },
+    { source: "mcp_oauth", runId: undefined, authorizingUserId: "local-board", status: 201 },
+    { source: "mcp_oauth", runId: undefined, authorizingUserId: undefined, status: 403 },
+  ] as const)("checks $source with authorizer $authorizingUserId for review comments", async ({ source, runId, authorizingUserId, status }) => {
     const reviewerAgentId = "33333333-3333-4333-8333-333333333333";
     const policy = await createAgentReviewPolicy(reviewerAgentId)!;
     const issue = createReviewIssue(policy, reviewerAgentId);
@@ -3353,19 +3357,29 @@ describe("issue comment reopen routes", () => {
         type: "agent",
         agentId: reviewerAgentId,
         companyId: "company-1",
-        source: "agent_key",
-        runId: "run-review-1",
+        source,
+        runId,
+        authorizingUserId,
       }),
     )
       .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
       .send({ body: reviewBody });
 
-    expect(res.status).toBe(201);
+    expect(res.status, JSON.stringify(res.body)).toBe(status);
+    if (status === 403) {
+      expect(mockIssueService.addComment).not.toHaveBeenCalled();
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      return;
+    }
     expect(res.body).toMatchObject({
       id: "comment-review-1",
       issueId: issue.id,
       body: reviewBody,
     });
+    if (source === "mcp_oauth") {
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      return;
+    }
     expect(mockDb.transaction).toHaveBeenCalledTimes(1);
     expect(mockIssueService.update).toHaveBeenCalledWith(
       "11111111-1111-4111-8111-111111111111",

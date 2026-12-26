@@ -1,0 +1,128 @@
+import { activityLog, agents, companies, grokBotRoutines, type Db } from "@paperclipai/db";
+import { and, eq, gt, sql } from "drizzle-orm";
+import { z } from "zod";
+import { logActivity, publishActivity, type ActivityPublication } from "../../services/activity-log.js";
+import { CROSS_ISSUE_INFLUENCE_LIMIT } from "../../services/cross-issue-influence-limit.js";
+import { budgetService } from "../../services/budgets.js";
+import { authorizeExternalBotBinding } from "../../services/external-bot-authority.js";
+import { grokRoutineService } from "../../services/grok-bot/routine.js";
+import { McpApiError, McpCapabilityError, object, type ApiDispatch } from "../../services/public-mcp/contracts.js";
+import { executeMcpMutation } from "../../services/public-mcp/mutation-receipts.js";
+import { McpOAuthError, type McpPrincipal } from "../../services/public-mcp/oauth.js";
+import { externalOverlapSubqueriesSql, extractSingleSqlRow, withExternalAdmissionGuard } from "./admission.js";
+import { grokDirectReads, readTaskCore } from "./grok-direct-reads.js";
+import { grokDirectWrites } from "./grok-direct-writes.js";
+
+async function authorizeIdle(db: Db, principal: McpPrincipal) {
+  const binding = await authorizeExternalBotBinding(db, principal, { provider: "grok_bot" });
+  const { companyId, agentId, operatorId } = binding;
+  const { grant, actor } = principal;
+  if (actor.type !== "agent" || actor.agentId !== agentId || actor.companyId !== companyId ||
+      actor.source !== "mcp_oauth" || actor.runId || grant.agentId !== agentId ||
+      grant.userId !== operatorId || principal.company.id !== companyId) {
+    throw new McpCapabilityError("Use the paired Grok Bot agent connection.");
+  }
+
+  // Do not let an active/recovering worker step outside its assignment catalog.
+  const [state, recovery] = await Promise.all([
+    db.execute(sql`select ${externalOverlapSubqueriesSql(companyId, agentId)}, exists (
+      select 1 from ${grokBotRoutines}
+      join ${companies} on ${companies.id} = ${grokBotRoutines.companyId}
+      join ${agents} on ${agents.companyId} = ${companies.id} and ${agents.id} = ${grokBotRoutines.agentId}
+      where ${grokBotRoutines.companyId} = ${companyId} and ${companies.status} = 'active'
+        and ${grokBotRoutines.agentId} = ${agentId} and ${agents.lifecycleState} = 'ready'
+        and ${grokBotRoutines.bindingId} = ${binding.id}
+        and ${grokBotRoutines.bindingGeneration} = ${binding.generation}
+        and ${grokBotRoutines.verifiedAt} is not null and ${grokBotRoutines.verifiedGrantId} = ${grant.id}
+    ) as verified`),
+    grokRoutineService(db).recoveryNeeded(companyId, agentId),
+  ]);
+  const overlap = extractSingleSqlRow<{
+    verified: boolean; hasHold: boolean; hasMuse: boolean; dotBindingId: string | null; hasClaimed: boolean;
+  }>(state, "grokDirect");
+  if (!overlap.verified || recovery || overlap.hasHold) {
+    throw new McpCapabilityError("Check Grok Bot readiness and recovery in Paperclip before retrying.");
+  }
+  if (overlap.hasMuse || overlap.dotBindingId || overlap.hasClaimed) {
+    throw new McpCapabilityError("A managed assignment is active. Use its authorized tools or wait for it to finish.");
+  }
+  return binding;
+}
+
+// A direct request has no heartbeat run. Serialize its admission with stop and
+// assignment admission, and count new attempts across all direct task writes.
+// Release the guard before calling a route that may itself schedule an agent.
+async function admitWrite(
+  db: Db, principal: McpPrincipal, binding: Awaited<ReturnType<typeof authorizeIdle>>,
+  operation: string, requestId: unknown,
+) {
+  const { companyId, agentId } = binding;
+  const publications: ActivityPublication[] = [];
+  await db.transaction(tx => withExternalAdmissionGuard(tx, companyId, agentId, async () => {
+    const current = await authorizeIdle(tx as unknown as Db, principal).catch(error => {
+      if (error instanceof McpCapabilityError || error instanceof McpOAuthError) throw new McpApiError(403);
+      throw error;
+    });
+    if (current.id !== binding.id || current.generation !== binding.generation) throw new McpApiError(403);
+    const recent = await tx.select({ id: activityLog.id }).from(activityLog).where(and(
+      eq(activityLog.companyId, companyId), eq(activityLog.agentId, agentId),
+      eq(activityLog.action, "mcp.tool_called"), gt(activityLog.createdAt, sql`statement_timestamp() - interval '1 minute'`),
+    )).limit(CROSS_ISSUE_INFLUENCE_LIMIT);
+    if (recent.length >= CROSS_ISSUE_INFLUENCE_LIMIT) throw new McpApiError(429, { code: "MCP_DIRECT_WRITE_LIMIT" });
+    await logActivity(tx, {
+      companyId, agentId, actorType: "agent", actorId: agentId, responsibleUserIdOverride: binding.operatorId,
+      action: "mcp.tool_called", entityType: "mcp_connection", entityId: principal.grant.id,
+      details: { clientId: principal.grant.clientId, operation, requestId },
+    }, publications);
+  }));
+  publications.forEach(publishActivity);
+}
+
+// Only these named tools are available outside a managed assignment. Never expose
+// the personal catalog, a generic API proxy, or a caller-selected actor or company.
+export function grokDirectTools(db: Db, api: ApiDispatch, origin: () => string) {
+  return [...grokDirectReads, ...grokDirectWrites].map(tool => ({
+    name: tool.name,
+    description: tool.description,
+    inputSchema: z.toJSONSchema(tool.schema) as Record<string, unknown>,
+    annotations: {
+      readOnlyHint: !tool.write, destructiveHint: !!tool.destructive, idempotentHint: true, openWorldHint: !!tool.write,
+    },
+    async call(principal: McpPrincipal, raw: unknown): Promise<Record<string, unknown>> {
+      const args: Record<string, unknown> = { ...tool.schema.parse(raw), companyId: principal.grant.companyId };
+      const binding = await authorizeIdle(db, principal);
+      const { agentId, companyId, operatorId } = binding;
+      // Check the bound agent only. A client-supplied task or project may be
+      // outside its visibility. Domain routes and scheduling own target checks.
+      if (await budgetService(db).getInvocationBlock(companyId, agentId)) {
+        throw new McpCapabilityError("Check the agent's budget in Paperclip before retrying.");
+      }
+      // Intersect agent and authorizer rights. Do not inherit a board principal,
+      // delegated user attribution, or a run id from the connection.
+      const bound: McpPrincipal = {
+        ...principal, actor: { type: "agent", source: "mcp_oauth", agentId, companyId, authorizingUserId: operatorId },
+      };
+      await db.update(grokBotRoutines).set({ lastContactAt: new Date() }).where(and(
+        eq(grokBotRoutines.companyId, companyId), eq(grokBotRoutines.bindingId, binding.id),
+        eq(grokBotRoutines.bindingGeneration, binding.generation),
+      ));
+      const run = async () => {
+        if (tool.write) await admitWrite(db, bound, binding, tool.name, args.requestId);
+        return tool.run(bound, args, api, origin());
+      };
+      const result = tool.write
+        ? await executeMcpMutation(db, bound, tool.name, args, run, async saved => {
+          // A previous success is not read authority after a visibility change.
+          const id = z.uuid().parse(object(saved.task).id ?? object(saved.comment).issueId);
+          await readTaskCore(bound, id, api);
+        })
+        : await run();
+      if (result.outcome === "unknown" || result.outcome === "rejected") return result;
+      const current = await authorizeExternalBotBinding(db, bound, { provider: "grok_bot" });
+      if (current.id !== binding.id || current.generation !== binding.generation || current.operatorId !== operatorId) {
+        throw new McpCapabilityError("Grok Bot connection changed. Check the action in Paperclip before retrying.");
+      }
+      return { outcome: "completed", result };
+    },
+  }));
+}

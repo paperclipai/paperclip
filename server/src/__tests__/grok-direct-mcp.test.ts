@@ -1,0 +1,395 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  activityLog, agents, authUsers, companies, companyMemberships, createDb,
+  dotRunnerAssignments, grokBotDispatches, heartbeatRuns, issueComments, issues,
+} from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { boardMutationGuard } from "../middleware/board-mutation-guard.js";
+import { agentRoutes } from "../routes/agents.js";
+import { issueRoutes } from "../routes/issues.js";
+import { publicMcpIngressRoutes } from "../routes/public-mcp.js";
+import { accessService } from "../services/access.js";
+import { createDotRunnerMcpTools, dotRunnerBroker } from "../services/dot-runner-broker.js";
+import { grokRoutineService } from "../services/grok-bot/routine.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import { createMcpApiDispatch, createPublicMcpExecutor } from "../services/public-mcp/capabilities.js";
+import { createPublicMcpTransfers } from "../services/public-mcp/file-transfers.js";
+import { createPublicMcpOAuth, type McpPrincipal } from "../services/public-mcp/oauth.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createStorageService } from "../storage/service.js";
+import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
+
+const origin = "https://paperclip.example";
+const redirectUri = "https://client.example/callback";
+const grokTools = [
+  "paperclip_grok_get_task",
+  "paperclip_grok_create_task",
+  "paperclip_grok_comment_task",
+  "paperclip_grok_update_task",
+];
+
+describe("direct Grok agent MCP through the task routes", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  let storageDir: string;
+  let runnerOAuth: ReturnType<typeof createPublicMcpOAuth>;
+  let personalOAuth: ReturnType<typeof createPublicMcpOAuth>;
+
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("paperclip-grok-direct-");
+    db = createDb(database.connectionString);
+    storageDir = await mkdtemp(join(tmpdir(), "paperclip-grok-direct-files-"));
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("base64"));
+    await instanceSettingsService(db).updateExperimental({ enableGrokBot: true, enableOpenAiDot: true, enableNativeRunner: true });
+    runnerOAuth = createPublicMcpOAuth(db, { origin, resource: origin + "/mcp/runner" });
+    personalOAuth = createPublicMcpOAuth(db, { origin, resource: origin + "/mcp/paperclip" });
+  }, 90_000);
+
+  afterAll(async () => {
+    try {
+      await db?.$client.end({ timeout: 1 });
+      await database?.cleanup();
+    } finally {
+      vi.unstubAllEnvs();
+      if (storageDir) await rm(storageDir, { recursive: true, force: true });
+    }
+  });
+
+  function makeApp() {
+    const storage = createStorageService(createLocalDiskStorageProvider(storageDir));
+    const api = express.Router();
+    api.use(boardMutationGuard());
+    api.use(issueRoutes(db, storage));
+    api.use(agentRoutes(db));
+    const dispatch = createMcpApiDispatch(api);
+    const transfers = createPublicMcpTransfers(db, runnerOAuth, dispatch, storage);
+    const app = express();
+    app.use(express.json());
+    app.use((req, res, next) => {
+      if (req.header("x-test-drop-response") === "1") {
+        res.end = () => {
+          res.destroy();
+          return res;
+        };
+      }
+      next();
+    });
+    app.use(publicMcpIngressRoutes(
+      runnerOAuth, createPublicMcpExecutor(db, runnerOAuth, dispatch), undefined,
+      createDotRunnerMcpTools(db, heartbeatService(db), transfers, dispatch, () => runnerOAuth.config.origin),
+    ));
+    app.use(publicMcpIngressRoutes(personalOAuth, createPublicMcpExecutor(db, personalOAuth, dispatch)));
+    return app;
+  }
+
+  async function addPerson(companyId: string, membershipRole: "owner" | "member" = "owner") {
+    const id = randomUUID();
+    await db.insert(authUsers).values({ id, name: "Operator", email: id + "@example.test", createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: id, membershipRole, status: "active" });
+    await accessService(db).setPrincipalPermission(companyId, "user", id, "agents:create", true, id);
+    return id;
+  }
+
+  async function connect(
+    oauth: ReturnType<typeof createPublicMcpOAuth>, scope: string,
+    approve: (requestId: string) => Promise<{ redirectUrl: string }>,
+  ) {
+    const client = await oauth.register({ client_name: "MCP test client", redirect_uris: [redirectUri] }, randomUUID());
+    const verifier = randomBytes(32).toString("base64url");
+    const authorizeUrl = await oauth.authorize({
+      client_id: client.client_id, redirect_uri: redirectUri, response_type: "code", resource: oauth.config.resource,
+      scope, code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256",
+    });
+    const consent = await approve(authorizeUrl.split("/").at(-1)!);
+    const tokens = await oauth.token({
+      grant_type: "authorization_code", client_id: client.client_id, redirect_uri: redirectUri,
+      resource: oauth.config.resource, code: new URL(consent.redirectUrl).searchParams.get("code"), code_verifier: verifier,
+    });
+    return { token: tokens.access_token, principal: await oauth.authenticate(tokens.access_token) };
+  }
+
+  async function verifyRoutine(f: { companyId: string; agentId: string; bindingId: string; principal: McpPrincipal }) {
+    const routines = grokRoutineService(db, async () => ({ delivery: "accepted", httpStatus: 200 }));
+    const { companyId, agentId, bindingId } = f;
+    const wake = await routines.reserve({ companyId, agentId, bindingId, sourceEventId: randomUUID(), kind: "verify" });
+    await routines.send(companyId, agentId, wake.id);
+    await routines.acknowledge(f.principal, {
+      correlationId: wake.id, bindingId, bindingGeneration: wake.bindingGeneration, challenge: String(wake.payload.challenge),
+    });
+    return wake.bindingGeneration;
+  }
+
+  async function fixture(provider: "grok_bot" | "openai_dot" = "grok_bot", membershipRole: "owner" | "member" = "owner") {
+    const [company] = await db.insert(companies).values({ name: "MCP team", issuePrefix: uniqueIssuePrefix("GM") }).returning();
+    const companyId = company!.id;
+    const userId = await addPerson(companyId, membershipRole);
+    const [agent] = await db.insert(agents).values({
+      companyId, name: provider, adapterType: "paperclip_runner", status: "active", adapterConfig: { provider, allowUnmeteredProvider: true },
+    }).returning();
+    const agentId = agent!.id;
+    const broker = dotRunnerBroker(db);
+    const { bindingId, pairingCode } = await broker.createPairing({ companyId, agentId, operatorId: userId, provider });
+    const { token, principal } = await connect(runnerOAuth, "paperclip:agent offline_access",
+      (id) => runnerOAuth.consentDotPairing(id, pairingCode));
+    expect(principal.actor).toMatchObject({ type: "agent", companyId, agentId });
+    const f = { companyId, issuePrefix: company!.issuePrefix, agentId, userId, bindingId, token, principal, broker };
+    if (provider === "grok_bot") {
+      const routines = grokRoutineService(db, async () => ({ delivery: "accepted", httpStatus: 200 }));
+      await routines.configure({ companyId, agentId, bindingId, operatorId: userId,
+        expectedRevision: 0, botName: "Synthetic Grok", webhookUrl: "https://bot.example.test/routine", webhookKey: "synthetic-key" });
+      return { ...f, bindingGeneration: await verifyRoutine(f) };
+    }
+    return { ...f, bindingGeneration: null };
+  }
+
+  function rpc(app: ReturnType<typeof makeApp>, token: string, method: string, params = {}, path = "/mcp/runner") {
+    return request(app).post(path)
+      .set("Authorization", `Bearer ${token}`)
+      .set("Accept", "application/json, text/event-stream")
+      .send({ jsonrpc: "2.0", id: randomUUID(), method, params });
+  }
+
+  function send(app: ReturnType<typeof makeApp>, token: string, name: string, args: Record<string, unknown>, path?: string) {
+    return rpc(app, token, "tools/call", { name, arguments: args }, path);
+  }
+
+  async function direct(app: ReturnType<typeof makeApp>, token: string, name: string, args: Record<string, unknown>) {
+    const response = await send(app, token, name, args);
+    expect(response.status).toBe(200);
+    expect(response.body.result, `${name} returned ${JSON.stringify(response.body.result?.structuredContent ?? response.body.error)}`).toMatchObject({
+      isError: false, structuredContent: { outcome: "completed" },
+    });
+    return response.body.result.structuredContent.result;
+  }
+
+  it("discovers and looks up ordinary company tasks by identifier and UUID without starting work", async () => {
+    const f = await fixture();
+    const app = makeApp();
+    const listed = await rpc(app, f.token, "tools/list");
+    expect(listed.status).toBe(200);
+    expect(listed.body.result.tools.map((tool: { name: string }) => tool.name)).toEqual(expect.arrayContaining([
+      ...grokTools, "paperclip_grok_request_turn", "paperclip_grok_read", "paperclip_grok_ack_wake",
+    ]));
+    expect(listed.body.result.tools).toContainEqual(expect.objectContaining({
+      name: "paperclip_grok_get_task", annotations: expect.objectContaining({ readOnlyHint: true }),
+    }));
+    const [issue] = await db.insert(issues).values({
+      companyId: f.companyId, title: "Existing task", identifier: `${f.issuePrefix}-12`, status: "todo", assigneeAgentId: f.agentId,
+    }).returning();
+    await db.insert(issueComments).values([
+      { companyId: f.companyId, issueId: issue!.id, authorUserId: f.userId, body: "Earlier comment", createdAt: new Date("2026-01-01T00:00:00Z") },
+      { companyId: f.companyId, issueId: issue!.id, authorUserId: f.userId, body: "Latest comment", createdAt: new Date("2026-01-01T00:00:01Z") },
+    ]);
+    for (const taskId of [issue!.identifier, issue!.id]) {
+      expect(await direct(app, f.token, "paperclip_grok_get_task", { taskId })).toMatchObject({
+        task: { id: issue!.id, title: issue!.title, status: issue!.status, assigneeName: "grok_bot" },
+        comments: [{ body: "Latest comment" }, { body: "Earlier comment" }],
+      });
+    }
+    const found = await direct(app, f.token, "paperclip_grok_search_tasks", { query: "Existing task" });
+    expect(found.tasks).toMatchObject([{ id: issue!.id }]);
+    expect(await db.select().from(issues).where(eq(issues.companyId, f.companyId))).toHaveLength(1);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(0);
+    expect(await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.companyId, f.companyId))).toHaveLength(0);
+    expect((await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.companyId, f.companyId))).map(row => row.kind)).toEqual(["verify"]);
+  });
+
+  it("preserves one ordinary task, comment, and status change across dropped responses and duplicates", async () => {
+    const f = await fixture();
+    const original = makeApp();
+    const input = { title: "Account for supply inventory", description: "Count the spare cables.", requestId: randomUUID() };
+    await expect(send(original, f.token, "paperclip_grok_create_task", input).set("x-test-drop-response", "1"))
+      .rejects.toThrow(/socket hang up|ECONNRESET/);
+    const attempts = await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, f.companyId));
+    expect(attempts).toHaveLength(1);
+    const app = makeApp();
+    const created = await direct(app, f.token, "paperclip_grok_create_task", input);
+    const taskId = created.task.id as string;
+    expect(taskId).toBe(attempts[0]!.id);
+    expect(created.task).toMatchObject({ assigneeAgentId: null, status: "todo" });
+    expect(created.url).toBe(`${origin}/${f.issuePrefix}/issues/${created.task.identifier}`);
+
+    const comment = { taskId, body: "Verified there are 12 spare cables.", requestId: randomUUID() };
+    const responses = await Promise.all([original, app, app].map((server) => send(server, f.token, "paperclip_grok_comment_task", comment)));
+    const replayedComment = await direct(app, f.token, "paperclip_grok_comment_task", comment);
+    for (const response of responses) {
+      expect(response.status).toBe(200);
+      const receipt = response.body.result.structuredContent;
+      if (receipt?.outcome === "unknown") expect(response.body.result.isError).toBe(true);
+      else expect(receipt).toMatchObject({ outcome: "completed", result: replayedComment });
+    }
+    const beforeUpdate = await direct(app, f.token, "paperclip_grok_get_task", { taskId });
+    expect(beforeUpdate.task.status).toBe("todo");
+    const update = { taskId, status: "done", requestId: randomUUID() };
+    const updated = await direct(original, f.token, "paperclip_grok_update_task", update);
+    expect(updated.task.status).toBe("done");
+    expect(await direct(app, f.token, "paperclip_grok_update_task", update)).toEqual(updated);
+
+    const conflict = await send(app, f.token, "paperclip_grok_create_task", { ...input, title: "Conflicting title" });
+    expect(conflict.body.result.isError).toBe(true);
+    const [persisted] = await db.select().from(issues).where(eq(issues.companyId, f.companyId));
+    expect(await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, f.companyId))).toEqual([{ id: taskId }]);
+    expect(persisted).toMatchObject({
+      id: taskId, title: input.title, description: input.description, status: "done",
+      createdByAgentId: f.agentId, createdByUserId: null, assigneeAgentId: null, executionRunId: null, originKind: "manual",
+    });
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, taskId))).toMatchObject([
+      { body: comment.body, authorAgentId: f.agentId, authorUserId: null },
+    ]);
+    const history = await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.entityId, taskId)));
+    for (const action of ["issue.created", "issue.comment_added", "issue.updated"]) {
+      expect(history.filter(entry => entry.action === action)).toMatchObject([{ actorType: "agent", actorId: f.agentId, runId: null }]);
+    }
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(0);
+    expect(await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.companyId, f.companyId))).toHaveLength(0);
+    expect((await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.companyId, f.companyId))).map(row => row.kind)).toEqual(["verify"]);
+  });
+
+  it("allows one of two concurrent writes at the current rate limit and keeps its receipt readable", async () => {
+    const f = await fixture();
+    const app = makeApp();
+    await db.insert(activityLog).values(Array.from({ length: 19 }, () => ({
+      companyId: f.companyId, actorType: "agent", actorId: f.agentId, agentId: f.agentId,
+      action: "mcp.tool_called", entityType: "mcp_connection", entityId: f.principal.grant.id,
+    })));
+    const inputs = [
+      { title: "Inventory A", requestId: randomUUID() },
+      { title: "Inventory B", requestId: randomUUID() },
+    ];
+    const responses = await Promise.all(inputs.map(input => send(app, f.token, "paperclip_grok_create_task", input)));
+    const receipts = responses.map(response => {
+      expect(response.status).toBe(200);
+      return response.body.result.structuredContent;
+    });
+    expect(receipts.map(receipt => receipt.outcome).sort()).toEqual(["completed", "rejected"]);
+    expect(receipts.find(receipt => receipt.outcome === "rejected")).toMatchObject({ status: 429 });
+    const winner = receipts.findIndex(receipt => receipt.outcome === "completed");
+    const replay = await direct(app, f.token, "paperclip_grok_create_task", inputs[winner]!);
+    expect(replay).toEqual(receipts[winner].result);
+    expect(await db.select({ id: issues.id, title: issues.title }).from(issues).where(eq(issues.companyId, f.companyId))).toEqual([
+      { id: replay.task.id, title: inputs[winner]!.title },
+    ]);
+  });
+
+  it("rejects cross-company and private tasks, caller-selected authorities and resources, and stale bindings", async () => {
+    const f = await fixture("grok_bot", "member");
+    const other = await fixture();
+    const privateOwnerId = await addPerson(f.companyId);
+    const [foreign, hidden] = await db.insert(issues).values([
+      { companyId: other.companyId, title: "Foreign secret", identifier: "FOREIGN-982" },
+      { companyId: f.companyId, title: "Private secret", visibility: "private", assigneeAgentId: f.agentId, createdByUserId: privateOwnerId, responsibleUserId: privateOwnerId },
+    ]).returning();
+    await db.update(issues).set({ privacyRootIssueId: hidden!.id }).where(eq(issues.id, hidden!.id));
+    const app = makeApp();
+    for (const taskId of [foreign!.id, foreign!.identifier, hidden!.id]) {
+      const response = await send(app, f.token, "paperclip_grok_get_task", { taskId });
+      expect(response.body.result.isError).toBe(true);
+      expect(JSON.stringify(response.body)).not.toMatch(/Foreign secret|Private secret/);
+    }
+    const search = await direct(app, f.token, "paperclip_grok_search_tasks", { query: "secret" });
+    expect(search.tasks).toEqual([]);
+    const deniedComment = await send(app, f.token, "paperclip_grok_comment_task", { taskId: hidden!.id, body: "Unauthorized", requestId: randomUUID() });
+    expect(deniedComment.body.result.isError).toBe(true);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, hidden!.id))).toHaveLength(0);
+    for (const args of [
+      { companyId: other.companyId }, { assignmentId: randomUUID() }, { actor: { type: "board", userId: f.userId } }, { path: "/agents" },
+    ]) {
+      const response = await send(app, f.token, "paperclip_grok_create_task", { title: "Disallowed task", requestId: randomUUID(), ...args });
+      expect(response.body.result).toMatchObject({ isError: true, structuredContent: { phase: "validation" } });
+    }
+    const valid = { title: "Authority check", requestId: randomUUID() };
+    const config = { provider: "grok_bot", allowUnmeteredProvider: true, externalBindingId: f.bindingId };
+    await db.update(agents).set({ adapterConfig: { ...config, externalBindingId: other.bindingId } }).where(eq(agents.id, f.agentId));
+    const wrongBinding = await send(app, f.token, "paperclip_grok_create_task", valid);
+    expect(wrongBinding.status === 401 || wrongBinding.body.result?.isError === true).toBe(true);
+    await db.update(agents).set({ adapterConfig: config }).where(eq(agents.id, f.agentId));
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agentId));
+    const paused = await send(app, f.token, "paperclip_grok_create_task", valid);
+    expect(paused.status === 401 || paused.body.result?.isError === true).toBe(true);
+    await db.update(agents).set({ status: "active" }).where(eq(agents.id, f.agentId));
+    await direct(app, f.token, "paperclip_grok_create_task", valid);
+
+    await f.broker.revoke(f.companyId, f.agentId, f.userId, undefined, f.bindingId);
+    const revoked = await send(app, f.token, "paperclip_grok_create_task", valid);
+    expect(revoked.status).toBe(401);
+    const titles = (await db.select({ title: issues.title }).from(issues).where(eq(issues.companyId, f.companyId))).map(row => row.title);
+    expect(titles.sort()).toEqual(["Authority check", "Private secret"]);
+  });
+
+  it("fences direct reads and writes during an offered run and its recovery hold", async () => {
+    const f = await fixture();
+    const app = makeApp();
+    const [issue] = await db.insert(issues).values({ companyId: f.companyId, title: "Look up after recovery" }).returning();
+    const read = { taskId: issue!.id };
+    const write = { title: "Create after recovery", requestId: randomUUID() };
+    await direct(app, f.token, "paperclip_grok_get_task", read);
+
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "queued", invocationSource: "assignment", triggerDetail: "system" }).returning();
+    const [offer] = await db.insert(dotRunnerAssignments).values({
+      companyId: f.companyId, agentId: f.agentId, bindingId: f.bindingId, bindingGeneration: f.bindingGeneration!,
+      runId: run!.id, normalizedSessionId: randomUUID(), turnId: randomUUID(), controllerGeneration: 1,
+      catalogDigest: "test", status: "offered", projection: {},
+      acceptBy: new Date(Date.now() + 5 * 60_000), expiresAt: new Date(Date.now() + 10 * 60_000),
+    }).returning();
+    const blocked = async () => {
+      expect((await send(app, f.token, "paperclip_grok_get_task", read)).body.result.isError).toBe(true);
+      expect((await send(app, f.token, "paperclip_grok_create_task", write)).body.result.isError).toBe(true);
+    };
+    await blocked();
+    await f.broker.stopGrokWork(f.companyId, f.agentId, f.userId, run!.id);
+    expect((await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, offer!.id)))[0]?.status).toBe("fenced");
+    const routines = grokRoutineService(db);
+    expect(await routines.recoveryNeeded(f.companyId, f.agentId)).toBe(true);
+    await blocked();
+    await routines.recover(f.companyId, f.agentId, f.userId);
+    await blocked();
+    expect(await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, f.companyId))).toEqual([{ id: issue!.id }]);
+
+    await verifyRoutine(f);
+    await direct(app, f.token, "paperclip_grok_get_task", read);
+    await direct(app, f.token, "paperclip_grok_create_task", write);
+    expect(await db.select().from(issues).where(eq(issues.companyId, f.companyId))).toHaveLength(2);
+  });
+
+  it("reserves direct tools for the Grok connection and keeps personal and Dot catalogs isolated", async () => {
+    const f = await fixture();
+    const dot = await fixture("openai_dot");
+    const personal = await connect(personalOAuth, "paperclip:read paperclip:write",
+      id => personalOAuth.consent(id, { type: "board", source: "session", userId: f.userId },
+        { decision: "approve", companyId: f.companyId, allowWrites: true }));
+    const app = makeApp();
+    const listNames = async (token: string, path?: string) => {
+      const response = await rpc(app, token, "tools/list", {}, path);
+      expect(response.status).toBe(200);
+      return (response.body.result.tools as { name: string }[]).map(tool => tool.name);
+    };
+    const dotNames = await listNames(dot.token);
+    expect(dotNames).toContain("paperclip_dot_read");
+    const personalNames = await listNames(personal.token, "/mcp/paperclip");
+    expect(personalNames).toContain("paperclip_create_task");
+    for (const names of [dotNames, personalNames]) {
+      for (const directName of grokTools) expect(names).not.toContain(directName);
+    }
+    const args = { title: "Rejected crossover", requestId: randomUUID() };
+    const rejected = [
+      await send(app, dot.token, "paperclip_grok_create_task", args),
+      await send(app, personal.token, "paperclip_grok_create_task", args, "/mcp/paperclip"),
+    ];
+    for (const response of rejected) expect(response.body.result.isError).toBe(true);
+    expect((await send(app, personal.token, "paperclip_grok_create_task", args)).status).toBe(401);
+    expect((await send(app, f.token, "paperclip_create_task", args, "/mcp/paperclip")).status).toBe(401);
+    const grokNames = await listNames(f.token);
+    expect(grokNames).not.toContain("paperclip_dot_read");
+    expect(grokNames).not.toContain("paperclip_create_task");
+    expect(await db.select().from(issues).where(eq(issues.companyId, f.companyId))).toHaveLength(0);
+    expect(await db.select().from(issues).where(eq(issues.companyId, dot.companyId))).toHaveLength(0);
+  });
+});

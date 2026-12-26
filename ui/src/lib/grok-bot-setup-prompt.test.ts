@@ -25,3 +25,14 @@ it("gives the existing Bot a bounded inbox check and a separate receipt path", (
   expect(prompt).toContain(`${GROK_BOT_AGENT_TOOL_GUIDANCE}\n\nWhen the accepted receipt for a verified direct chat supplies both feedback and completionInstructions, follow those for a self-contained reply in place of the separate inbox and finish steps.`);
   expect(prompt).toContain("Use the usual steps above for other work and receipts without both fields.");
 });
+
+it("routes idle requests directly and reserves Runner intake for delegated execution", () => {
+  const prompt = buildGrokRoutinePrompt("binding-fixture", "Grok fixture");
+
+  expect(prompt).toContain("paperclip_grok_get_task");
+  expect(prompt).toContain("paperclip_grok_create_task");
+  expect(prompt).toContain("paperclip_grok_comment_task");
+  expect(prompt).toContain("paperclip_grok_update_task");
+  expect(prompt).not.toContain("When I ask you to track new work in Paperclip while idle");
+  expect(prompt).toContain("paperclip_grok_request_turn");
+});

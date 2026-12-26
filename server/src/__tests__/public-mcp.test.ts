@@ -9,6 +9,7 @@ import { agentRoutes } from "../routes/agents.js";
 import { companySkillRoutes } from "../routes/company-skills.js";
 import { MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
 import { mcpAttachmentUploads, mcpFileTickets, principalPermissionGrants, heartbeatRuns, issueAccessGrants } from "@paperclipai/db";
+import { approvals, issueApprovals, issueThreadInteractions } from "@paperclipai/db";
 import { createHmac, createHash, randomBytes, randomUUID } from "node:crypto";
 import express, { type Request } from "express";
 import request from "supertest";
@@ -804,6 +805,38 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       const cycle = await f.call("paperclip_update_task", { taskId: f.issue.id, requestId: randomUUID(), changes: { blockedByIssueIds: [second!.id] } });
       expect(cycle).toMatchObject({ outcome: "rejected" });
       expect([400, 409, 422]).toContain(cycle.status);
+    } finally { await f.cleanup(); }
+  });
+
+  it("preserves governed approvals and private chat when an MCP agent updates a task", async () => {
+    const f = await expandedFixture(true);
+    try {
+      const human = await oauth.authenticate(f.tokens.access_token);
+      const [agent] = await db.insert(agents).values({ companyId: f.company.id, name: "External collaborator", status: "idle" }).returning();
+      const principal = { ...human, actor: { type: "agent", source: "mcp_oauth", companyId: f.company.id, agentId: agent!.id, authorizingUserId: f.actor.userId } } as const;
+      const path = `/issues/${f.issue.id}`;
+      const [approval] = await db.insert(approvals).values({ companyId: f.company.id, type: "approve_ceo_strategy", status: "revision_requested", payload: {} }).returning();
+      await db.insert(issueApprovals).values({ companyId: f.company.id, issueId: f.issue.id, approvalId: approval!.id });
+      const complete = () => f.dispatch(principal, "PATCH", path, { status: "done" });
+      await expect(complete()).rejects.toMatchObject({ status: 403, details: { code: "MCP_REVIEW_REQUIRED" } });
+
+      await db.update(approvals).set({ status: "approved" }).where(eq(approvals.id, approval!.id));
+      const [confirmation] = await db.insert(issueThreadInteractions).values({
+        companyId: f.company.id, issueId: f.issue.id, kind: "request_confirmation", payload: { version: 1, prompt: "Approve the change?" },
+      }).returning();
+      await expect(complete()).rejects.toMatchObject({ status: 403, details: { code: "MCP_REVIEW_REQUIRED" } });
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, confirmation!.id)))[0]?.status).toBe("pending");
+
+      await db.update(issueThreadInteractions).set({ status: "accepted" }).where(eq(issueThreadInteractions.id, confirmation!.id));
+      expect(await complete()).toMatchObject({ id: f.issue.id, status: "done" });
+
+      const [chat] = await db.insert(issues).values({
+        companyId: f.company.id, title: "Private agent chat", scope: "chat", status: "todo",
+        conversationAgentId: agent!.id, conversationUserId: f.actor.userId!, assigneeAgentId: agent!.id, responsibleUserId: f.actor.userId!,
+      }).returning();
+      await expect(f.dispatch(principal, "PATCH", `/issues/${chat!.id}`, { title: "Unexpected rename" })).rejects.toMatchObject({ status: 404 });
+      await expect(f.dispatch(principal, "POST", `/issues/${chat!.id}/comments`, { body: "Unexpected message" })).rejects.toMatchObject({ status: 404 });
+      expect((await db.select().from(issues).where(eq(issues.id, chat!.id)))[0]?.title).toBe("Private agent chat");
     } finally { await f.cleanup(); }
   });
 
