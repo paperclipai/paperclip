@@ -2323,9 +2323,9 @@ export async function finalizeNativeRun(input: {
         || ${JSON.stringify(finalizationMetadata)}::jsonb
         || ${clearExecutionFailure ? sql`case when ${heartbeatRuns.status} = 'cancelled' then '{}'::jsonb
           else ${recoveredExecutionFailureMetadata()} end` : sql`'{}'::jsonb`}`;
-      const nextError = providerFailure ? sql`coalesce(${heartbeatRuns.error}, ${providerFailure.errorMessage})`
+      const nextError = providerFailure ? sql`coalesce(${providerFailure.errorMessage}, ${heartbeatRuns.error})`
         : clearExecutionFailure ? sql`null` : sql`${heartbeatRuns.error}`;
-      const nextErrorCode = providerFailure ? sql`coalesce(${heartbeatRuns.errorCode}, ${providerFailure.errorCode})`
+      const nextErrorCode = providerFailure ? sql`coalesce(${providerFailure.errorCode}, ${heartbeatRuns.errorCode})`
         : clearExecutionFailure ? sql`null` : sql`${heartbeatRuns.errorCode}`;
       // A run projected to failed always records why, even when the provider
       // reported a failed terminal without a classified failure. A recorded
