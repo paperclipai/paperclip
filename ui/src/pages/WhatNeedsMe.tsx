@@ -321,7 +321,7 @@ function ClassicWhatNeedsMe() {
     if (groupBy === "none") {
       return sortOrder === "priority" && prioritizationActive
         ? buildPriorityShelves(filtered, now)
-        : buildDeskShelves(filtered, now);
+        : buildDeskShelves(filtered, now, sortOrder);
     }
     const sorted = sortAttentionItems(filtered, sortOrder);
     return groupAttentionItems(sorted, groupBy);
