@@ -64,7 +64,7 @@ const MAX_MATCHED_PROJECTS = 5;
 /** Task cap when projects are also promoted, so Tasks can't crowd them out. */
 const TASK_LIMIT_WITH_PROJECTS = 6;
 const TASK_LIMIT = 10;
-const QUICK_SEARCH_DEBOUNCE_MS = 160;
+const QUICK_SEARCH_DEBOUNCE_MS = 250;
 const PALETTE_QUERY_STALE_TIME_MS = 30_000;
 const LABEL_OPERATOR_RE = /(?:^|\s)label:/i;
 const EMPTY_LABELS: Awaited<ReturnType<typeof issuesApi.listLabels>> = [];
