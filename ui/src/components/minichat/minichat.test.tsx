@@ -148,6 +148,7 @@ describe("MinichatProvider and SentFromContextBadge", () => {
     root = null;
     container.remove();
     window.localStorage.removeItem(DEVICE_STORAGE_KEYS.experimentalMinichat);
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -282,11 +283,16 @@ describe("MinichatProvider and SentFromContextBadge", () => {
           onSendMessage={onSendMessage}
           onMinimizeChange={vi.fn()}
           onClose={vi.fn()}
+          offset={{ x: -200, y: 120 }}
           onOffsetChange={onOffsetChange}
           reducedMotion
         />,
       );
     });
+
+    // Retained desktop offset is reset immediately when opening on mobile
+    expect(onOffsetChange).toHaveBeenCalledWith({ x: 0, y: 0 });
+    onOffsetChange.mockClear();
 
     // No extra info chip or detach button in composer
     expect(
@@ -337,7 +343,5 @@ describe("MinichatProvider and SentFromContextBadge", () => {
     });
     expect(onSendMessage).toHaveBeenCalledTimes(1);
     expect(onSendMessage).toHaveBeenCalledWith("Check this record");
-
-    vi.unstubAllGlobals();
   });
 });

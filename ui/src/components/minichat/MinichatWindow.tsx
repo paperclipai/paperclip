@@ -236,7 +236,7 @@ export function MinichatWindow({
     [boundsRef, minimized],
   );
 
-  // Re-clamp dragged offset whenever the viewport or visual viewport resizes.
+  // Re-clamp dragged offset immediately on open and whenever the viewport resizes.
   useEffect(() => {
     if (!open || typeof window === "undefined") return;
     const reclamp = () => {
@@ -251,6 +251,7 @@ export function MinichatWindow({
         setOffset(clamped);
       }
     };
+    reclamp();
     window.addEventListener("resize", reclamp);
     window.visualViewport?.addEventListener("resize", reclamp);
     return () => {
