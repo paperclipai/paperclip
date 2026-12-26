@@ -131,9 +131,9 @@ vi.mock("@/components/ui/dialog", () => ({
 }));
 
 vi.mock("./task-chat/TaskChatComposer", () => ({
-  TaskChatComposer: () => (
-    <div data-testid="composer">
-      <button>Project</button>
+  TaskChatComposer: ({ workMode, creation }: { workMode: string; creation?: { contextBar?: React.ReactNode } }) => (
+    <div data-testid="composer" data-work-mode={workMode}>
+      {creation?.contextBar}
       <div contentEditable />
     </div>
   ),
@@ -240,5 +240,29 @@ describe("NewIssueDialog", () => {
     });
 
     expect(state.listCompactIssues).toHaveBeenCalledTimes(1);
+  });
+
+  it("exposes a workMode selector in the New task composer context bar", async () => {
+    state.listCompactIssues.mockResolvedValue([]);
+    await act(async () => {
+      root.render(renderDialog());
+    });
+
+    const modeTrigger = container.querySelector<HTMLButtonElement>('[data-testid="new-issue-work-mode"]');
+    expect(modeTrigger).not.toBeNull();
+    expect(modeTrigger?.textContent).toContain("Auto mode");
+
+    await act(async () => {
+      modeTrigger!.click();
+    });
+
+    const askOption = document.body.querySelector<HTMLElement>('[data-testid="new-issue-work-mode-option-ask"]');
+    expect(askOption).not.toBeNull();
+    await act(async () => {
+      askOption!.click();
+    });
+
+    expect(container.querySelector<HTMLButtonElement>('[data-testid="new-issue-work-mode"]')?.textContent).toContain("Ask mode");
+    expect(container.querySelector('[data-testid="composer"]')?.getAttribute("data-work-mode")).toBe("ask");
   });
 });

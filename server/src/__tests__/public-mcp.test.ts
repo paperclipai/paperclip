@@ -1190,6 +1190,62 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     }
   });
 
+  it("exposes workMode in Public MCP task creation, updates, reads, and searches", async () => {
+    const f = await expandedFixture();
+    try {
+      const created = await f.call("paperclip_create_task", {
+        requestId: randomUUID(),
+        title: "Plan mode task via MCP",
+        description: "Confirm workMode creation and recovery",
+        workMode: "planning",
+      });
+      const createdTask = created.task as Record<string, unknown>;
+      expect(createdTask.workMode).toBe("planning");
+      const taskId = String(createdTask.id);
+
+      const searched = await f.call("paperclip_search_tasks", { query: "Plan mode task via MCP" });
+      const searchedTasks = searched.tasks as Array<Record<string, unknown>>;
+      expect(searchedTasks.find((t) => t.id === taskId)?.workMode).toBe("planning");
+
+      const readTask = await f.call("paperclip_read_task", { taskId });
+      expect((readTask.task as Record<string, unknown>).workMode).toBe("planning");
+
+      const updatedToAsk = await f.call("paperclip_update_task", {
+        taskId,
+        requestId: randomUUID(),
+        changes: { workMode: "ask" },
+      });
+      expect((updatedToAsk.task as Record<string, unknown>).workMode).toBe("ask");
+
+      await db.update(issues).set({ workMode: "skill_test" }).where(eq(issues.id, taskId));
+      const readSkillTest = await f.call("paperclip_read_task", { taskId });
+      expect((readSkillTest.task as Record<string, unknown>).workMode).toBe("skill_test");
+
+      const recovered = await f.call("paperclip_update_task", {
+        taskId,
+        requestId: randomUUID(),
+        changes: { workMode: "standard" },
+      });
+      expect((recovered.task as Record<string, unknown>).workMode).toBe("standard");
+      expect((await db.select().from(issues).where(eq(issues.id, taskId)))[0]?.workMode).toBe("standard");
+
+      await expect(f.call("paperclip_create_task", {
+        requestId: randomUUID(),
+        title: "Invalid mode",
+        description: "Reject internal skill_test mode on public MCP",
+        workMode: "skill_test",
+      })).rejects.toThrow();
+
+      await expect(f.call("paperclip_update_task", {
+        taskId,
+        requestId: randomUUID(),
+        changes: { workMode: "skill_test" },
+      })).rejects.toThrow();
+    } finally {
+      await f.cleanup();
+    }
+  });
+
   it("validates structured output, schemaBlocks, and summary on paperclip_finish_task while preserving legacy calls", async () => {
     const f = await expandedFixture();
     try {

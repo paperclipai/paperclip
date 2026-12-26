@@ -16,7 +16,7 @@ import { hashMcpSecret, type McpPrincipal, type PublicMcpOAuth } from "./oauth.j
 
 export { McpApiError, McpCapabilityError } from "./contracts.js";
 export type { ApiDispatch } from "./contracts.js";
-import { McpApiError, McpCapabilityError, type ApiDispatch, type Capability, company, task, requestId, boundedLimit, object, pick, rows, taskFields, commentFields, documentFields, pathId, stable } from "./contracts.js";
+import { McpApiError, McpCapabilityError, type ApiDispatch, type Capability, company, task, requestId, boundedLimit, object, pick, rows, taskFields, publicTaskWorkModeSchema, commentFields, documentFields, pathId, stable } from "./contracts.js";
 import { fileTransferCapabilities, type PublicMcpTransfers } from "./file-transfers.js";
 import { expandedMcpCapabilities } from "./expanded-capabilities.js";
 
@@ -125,6 +125,7 @@ export const publicMcpCapabilities: Capability[] = [
       assigneeAgentId: z.uuid().optional().describe("Agent to assign. May start an agent run that consumes budget. Omit when assigning a person or no one."),
       assigneeUserId: z.string().trim().min(1).max(200).optional().describe("Person to assign, as the userId from paperclip_list_people. Does not start an agent run. Omit when assigning an agent or no one."),
       projectId: z.uuid().optional(),
+      workMode: publicTaskWorkModeSchema.optional().describe("Task execution mode: standard (default), planning, or ask."),
       channel: updateIssueSchema.shape.channel,
       kvLabels: addIssueCommentSchema.shape.kvLabels,
       resultSchemaRef: updateIssueSchema.shape.resultSchemaRef,
@@ -136,6 +137,7 @@ export const publicMcpCapabilities: Capability[] = [
         ...(a.assigneeAgentId ? { assigneeAgentId: a.assigneeAgentId } : {}),
         ...(a.assigneeUserId ? { assigneeUserId: a.assigneeUserId } : {}),
         ...(a.projectId ? { projectId: a.projectId } : {}),
+        ...(a.workMode !== undefined ? { workMode: a.workMode } : {}),
         ...(a.channel !== undefined ? { channel: a.channel } : {}),
         ...(a.kvLabels !== undefined ? { kvLabels: a.kvLabels } : {}),
         ...(a.resultSchemaRef !== undefined ? { resultSchemaRef: a.resultSchemaRef } : {}),

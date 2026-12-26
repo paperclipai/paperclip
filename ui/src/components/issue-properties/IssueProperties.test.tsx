@@ -475,6 +475,38 @@ describe("IssueProperties lazy query gating", () => {
     await setSearchInput("blocker");
     expect(vi.mocked(issuesApi.list).mock.calls.filter((call) => call[1]?.q === "blocker")).toHaveLength(1);
   });
+
+  it("displays and updates task workMode from the Properties pane", async () => {
+    const onUpdate = vi.fn();
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <IssueProperties issue={makeIssue({ workMode: "skill_test" })} onUpdate={onUpdate} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    const workModeTrigger = container.querySelector<HTMLButtonElement>('[data-testid="issue-properties-work-mode"]');
+    expect(workModeTrigger).not.toBeNull();
+    expect(workModeTrigger?.textContent).toContain("Skill test");
+
+    await act(async () => {
+      workModeTrigger!.click();
+    });
+    await flush();
+
+    const standardOption = document.body.querySelector<HTMLButtonElement>('[data-testid="issue-properties-work-mode-option-standard"]');
+    expect(standardOption).not.toBeNull();
+    await act(async () => {
+      standardOption!.click();
+    });
+    await flush();
+
+    expect(onUpdate).toHaveBeenCalledWith({ workMode: "standard" });
+  });
 });
 
 describe("IssueProperties privacy section", () => {

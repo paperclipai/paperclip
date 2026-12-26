@@ -1,4 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
+import { cn } from "@/lib/utils";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { mentionPoolIndexQuery } from "@/lib/mention-pool-query";
 import { usePrimaryAgentPresentation } from "./primary-agent/PrimaryAgentPresentation";
@@ -32,13 +33,14 @@ import { getLastProjectId, getRecentProjectIds, trackRecentProject } from "../li
 import { recordRecentTask } from "../lib/recent-tasks";
 import { buildExecutionPolicy } from "../lib/issue-execution-policy";
 import { createUuid } from "../lib/uuid";
-import { isIssueWorkMode, nextWorkMode } from "../lib/work-mode-meta";
+import { isIssueWorkMode, nextWorkMode, workModeMetaFor, workModeMetaList } from "../lib/work-mode-meta";
 import { useToastActions } from "../context/ToastContext";
 import { assigneeValueFromSelection, currentUserAssigneeOption, parseAssigneeValue } from "../lib/assignees";
 import { useAgentPrewarm, useMentionedSkillKeys } from "../hooks/useAgentPrewarm";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Button } from "@/components/ui/button";
-import { Paperclip, FileText, Flag, PauseCircle, ListTree, X, ShieldAlert, Folder, ChevronDown, Lock } from "lucide-react";
+import { Check, Paperclip, FileText, Flag, PauseCircle, ListTree, X, ShieldAlert, Folder, ChevronDown, Lock } from "lucide-react";
 import type { MentionOption } from "./MarkdownEditor";
 import { TaskChatComposer } from "./task-chat/TaskChatComposer";
 import { ComposerWorktreePicker } from "./task-chat/ComposerWorktreePicker";
@@ -563,6 +565,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const [executionWorkspaceMode, setExecutionWorkspaceMode] = useState<string>("shared_workspace");
   const [selectedExecutionWorkspaceId, setSelectedExecutionWorkspaceId] = useState("");
   const [workMode, setWorkMode] = useState<IssueWorkMode>("standard");
+  const [workModeOpen, setWorkModeOpen] = useState(false);
   const [isPrivate, setIsPrivate] = useState(false);
   const { isMobile } = useSidebar();
   const [composerSettings, setComposerSettings] = useState<ComposerRunSettings | null>(null);
@@ -1945,6 +1948,59 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                         );
                       }}
                     />
+                    {(() => {
+                      const currentWorkModeMeta = workModeMetaFor(workMode);
+                      const CurrentWorkModeIcon = currentWorkModeMeta.icon;
+                      return (
+                        <Popover open={workModeOpen} onOpenChange={setWorkModeOpen}>
+                          <PopoverTrigger asChild>
+                            <button
+                              type="button"
+                              data-testid="new-issue-work-mode"
+                              data-slot="new-issue-compact-control"
+                              disabled={submittingRecoveredCreate}
+                              aria-label={`Work mode: ${currentWorkModeMeta.label}`}
+                              className={cn(
+                                "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border-0 bg-transparent px-2 text-xs font-medium shadow-none transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none focus-visible:ring-0 disabled:opacity-50",
+                                workMode !== "standard" ? currentWorkModeMeta.classes.menuItem : "text-muted-foreground hover:text-foreground",
+                              )}
+                            >
+                              <CurrentWorkModeIcon className="size-3.5 shrink-0" aria-hidden />
+                              <span className="truncate">{currentWorkModeMeta.label}</span>
+                              <ChevronDown className="size-3 shrink-0 text-muted-foreground" aria-hidden />
+                            </button>
+                          </PopoverTrigger>
+                          <PopoverContent align="start" sideOffset={6} style={entityPickerViewportStyle} className="w-56 p-1">
+                            {workModeMetaList().map((option) => {
+                              const OptionIcon = option.icon;
+                              const selected = workMode === option.value;
+                              return (
+                                <button
+                                  key={option.value}
+                                  type="button"
+                                  data-testid={`new-issue-work-mode-option-${option.value}`}
+                                  className={cn(
+                                    "flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-accent/50",
+                                    selected && "bg-accent",
+                                  )}
+                                  onClick={() => {
+                                    setWorkMode(option.value);
+                                    setWorkModeOpen(false);
+                                  }}
+                                >
+                                  <OptionIcon className={cn("size-3.5 shrink-0", option.value !== "standard" ? option.classes.menuItem : "text-muted-foreground")} aria-hidden />
+                                  <span className="min-w-0 flex-1">
+                                    <span className="block truncate font-medium text-foreground">{option.label}</span>
+                                    <span className="block truncate text-muted-foreground">{option.description}</span>
+                                  </span>
+                                  {selected ? <Check className="size-3.5 shrink-0 text-muted-foreground" aria-hidden /> : null}
+                                </button>
+                              );
+                            })}
+                          </PopoverContent>
+                        </Popover>
+                      );
+                    })()}
                     {canChooseWorktrees ? (
                       <ComposerWorktreePicker
                         mode={executionWorkspaceMode}
