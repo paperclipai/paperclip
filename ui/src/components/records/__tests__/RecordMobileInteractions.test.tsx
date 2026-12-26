@@ -450,6 +450,9 @@ describe("Records iOS mobile interactions & sorting", () => {
       valueInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
     });
     expect(document.body.contains(filterPopover)).toBe(false);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
 
     // 2. Sort listbox: ArrowDown / ArrowUp / End / Home move focus between options
     const sortTrigger = container.querySelector('button[aria-label="Sort records"]') as HTMLButtonElement;
@@ -475,6 +478,9 @@ describe("Records iOS mobile interactions & sorting", () => {
 
     await act(async () => {
       sortTrigger.click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
     });
 
     // 3. View Settings radiogroup: ArrowRight / ArrowLeft change value and move focus
