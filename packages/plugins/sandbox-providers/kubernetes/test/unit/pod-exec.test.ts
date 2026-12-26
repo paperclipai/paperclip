@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { Readable, Writable } from "node:stream";
 import type { PassThrough } from "node:stream";
 
@@ -17,6 +17,18 @@ let scriptedExec: (
   statusCb: StatusCb,
   stdin: PassThrough | null,
 ) => void = () => undefined;
+let execAttempts = 0;
+let scriptedOpen: () => Promise<{ close(): void }> = async () => ({ close() {} });
+
+beforeEach(() => {
+  execAttempts = 0;
+  scriptedExec = () => undefined;
+  scriptedOpen = async () => ({ close() {} });
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 vi.mock("@kubernetes/client-node", () => {
   class Exec {
@@ -32,9 +44,11 @@ vi.mock("@kubernetes/client-node", () => {
       _tty: boolean,
       statusCb: StatusCb,
     ) {
+      execAttempts += 1;
+      const webSocket = await scriptedOpen();
       // Defer so the caller has wired its stream listeners first.
       setImmediate(() => scriptedExec(stdout, stderr, statusCb, stdin));
-      return { close() {} };
+      return webSocket;
     }
   }
   return { Exec };
@@ -43,6 +57,99 @@ vi.mock("@kubernetes/client-node", () => {
 const { execInPod, execInPodStreaming } = await import("../../src/pod-exec.js");
 
 const KC = {} as never;
+
+describe("exec socket setup", () => {
+  it("retries a failed connect before running the command", async () => {
+    let commandRuns = 0;
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    scriptedOpen = async () => {
+      if (execAttempts === 1) {
+        throw Object.assign(new Error("connect ETIMEDOUT 10.0.0.1:443"), {
+          code: "ETIMEDOUT",
+          syscall: "connect",
+        });
+      }
+      return { close() {} };
+    };
+    scriptedExec = (stdout, stderr, statusCb) => {
+      commandRuns += 1;
+      stdout.end();
+      stderr.end();
+      statusCb({ status: "Success" });
+    };
+
+    await expect(
+      execInPod(KC, "ns", "pod", "agent", ["true"], undefined, 5_000),
+    ).resolves.toEqual({ exitCode: 0, stdout: "", stderr: "" });
+    expect(execAttempts).toBe(2);
+    expect(commandRuns).toBe(1);
+  });
+
+  it("does not retry a reset", async () => {
+    scriptedOpen = async () => {
+      throw Object.assign(new Error("read ECONNRESET"), {
+        code: "ECONNRESET",
+        syscall: "read",
+      });
+    };
+
+    await expect(
+      execInPod(KC, "ns", "pod", "agent", ["true"], undefined, 5_000),
+    ).rejects.toThrow("ECONNRESET");
+    expect(execAttempts).toBe(1);
+  });
+
+  it("stops after four retryable connect failures", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    scriptedOpen = async () => {
+      throw Object.assign(new Error("connect ECONNREFUSED 10.0.0.1:443"), {
+        code: "ECONNREFUSED",
+        syscall: "connect",
+      });
+    };
+
+    const result = expect(
+      execInPod(KC, "ns", "pod", "agent", ["true"], undefined, 10_000),
+    ).rejects.toThrow("ECONNREFUSED");
+    await vi.runAllTimersAsync();
+    await result;
+    expect(execAttempts).toBe(4);
+    vi.useRealTimers();
+  });
+
+  it("stops retrying when the exec timeout expires during backoff", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    scriptedOpen = async () => {
+      throw Object.assign(new Error("connect ETIMEDOUT 10.0.0.1:443"), {
+        code: "ETIMEDOUT",
+        syscall: "connect",
+      });
+    };
+
+    const result = expect(
+      execInPod(KC, "ns", "pod", "agent", ["true"], undefined, 100),
+    ).rejects.toThrow("timed out after 100ms");
+    await vi.advanceTimersByTimeAsync(100);
+    await result;
+    expect(execAttempts).toBe(1);
+    vi.useRealTimers();
+  });
+
+  it("closes a socket that opens after the exec timeout", async () => {
+    let closed = false;
+    scriptedOpen = () => new Promise((resolve) => {
+      setTimeout(() => resolve({ close() { closed = true; } }), 20);
+    });
+
+    await expect(
+      execInPod(KC, "ns", "pod", "agent", ["true"], undefined, 5),
+    ).rejects.toThrow(/timed out/);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(closed).toBe(true);
+  });
+});
 
 describe("execInPod stdout cap", () => {
   it("fails closed when pod stdout exceeds the cap", async () => {
