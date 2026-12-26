@@ -204,6 +204,8 @@ export function RightTaskPanel({
     initialStack && initialStack.length > 0 ? initialStack : createRightTaskStack(taskRef, initialTitle),
   );
   const [contextsByTaskRef, setContextsByTaskRef] = useState<Map<string, EmbeddedTaskSubPanelContext>>(() => new Map());
+  const stackRef = useRef(stack);
+  stackRef.current = stack;
   const onStackChangeRef = useRef(onStackChange);
   onStackChangeRef.current = onStackChange;
 
@@ -276,25 +278,30 @@ export function RightTaskPanel({
 
   const handleTaskHidden = useCallback(
     (hiddenTaskRef: string) => {
-      let shouldCloseRoot = false;
+      const current = stackRef.current;
+      let matchIndex = -1;
+      for (let i = current.length - 1; i >= 0; i -= 1) {
+        const candidate = current[i]!;
+        if (candidate.view.kind === "task" && candidate.view.taskRef === hiddenTaskRef) {
+          matchIndex = i;
+          break;
+        }
+      }
+      if (matchIndex <= 0) {
+        onClose?.();
+        return;
+      }
       setStack((previous) => {
-        let matchIndex = -1;
+        let idx = -1;
         for (let i = previous.length - 1; i >= 0; i -= 1) {
           const candidate = previous[i]!;
           if (candidate.view.kind === "task" && candidate.view.taskRef === hiddenTaskRef) {
-            matchIndex = i;
+            idx = i;
             break;
           }
         }
-        if (matchIndex <= 0) {
-          shouldCloseRoot = true;
-          return previous;
-        }
-        return popRightTaskStackTo(previous, matchIndex - 1);
+        return idx > 0 ? popRightTaskStackTo(previous, idx - 1) : previous;
       });
-      if (shouldCloseRoot) {
-        onClose?.();
-      }
     },
     [onClose],
   );
