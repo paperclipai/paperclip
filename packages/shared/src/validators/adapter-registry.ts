@@ -9,6 +9,7 @@ export const adapterRegistryEntrySchema = z
     allowFqdns: z.array(z.string()).optional(),
     probeCommand: z.array(z.string()).optional(),
     defaultEnv: z.record(z.string(), z.string()).optional(),
+    tracksLocalChildProcess: z.boolean().optional(),
   })
   .strict();
 

@@ -1,3 +1,4 @@
+import { isTrackedLocalChildProcessAdapter } from "../adapter-registry-config.js";
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./terminal-status.js";
 import { isRunHandedOffForShutdown, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
@@ -295,21 +296,6 @@ export const CANCELLABLE_HEARTBEAT_RUN_STATUSES = [
 const NATIVE_QUESTION_CANCELLATION_CONTEXT_KEY = "nativeQuestionCancellation";
 
 export { HEARTBEAT_RUN_TERMINAL_STATUSES };
-
-const SESSIONED_LOCAL_ADAPTERS = new Set([
-  "claude_local",
-  "codex_local",
-  "cursor",
-  "gemini_local",
-  "hermes_local",
-  "kimi_local",
-  "opencode_local",
-  "pi_local",
-]);
-
-function isTrackedLocalChildProcessAdapter(adapterType: string) {
-  return SESSIONED_LOCAL_ADAPTERS.has(adapterType);
-}
 
 // A positive liveness check means some process currently owns the PID.
 // On Linux, PIDs can be recycled, so this is a best-effort signal rather
