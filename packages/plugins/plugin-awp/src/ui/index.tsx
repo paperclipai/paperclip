@@ -1,6 +1,5 @@
 import { usePluginAction, usePluginData, type PluginDetailTabProps, type PluginPageProps } from "@paperclipai/plugin-sdk/ui";
 import { useState } from "react";
-import type React from "react";
 import { STARTER_MANIFEST } from "./starter.js";
 
 type Diagnostic = { severity: "error" | "warning"; code: string; path: string; message: string; line?: number };
@@ -20,23 +19,27 @@ type PlanResult = {
   diagnostics: Diagnostic[];
   plan: null | { title: string; digest: string; steps: PlannedStep[]; notEnforced: string[]; notes: string[] };
   rootIssueId?: string | null;
+  steps?: Array<{ stepId: string }>;
+  failed?: { stepId: string | null; message: string } | null;
 };
 
 type ExportResult = { yaml: string; valid: boolean; diagnostics: Diagnostic[]; notes: string[] };
 
 type IssueOrigin = { kind: "none" } | { kind: "workflow"; digest: string | null } | { kind: "step"; stepId: string | null; rootIssueId: string | null };
 
-const layout = { display: "grid", gap: 16, fontSize: 13, lineHeight: 1.5, maxWidth: 960 } satisfies React.CSSProperties;
-const editor = { width: "100%", minHeight: 320, fontFamily: "ui-monospace, monospace", fontSize: 12, padding: 10, borderRadius: 6, border: "1px solid #6b7280", boxSizing: "border-box" } satisfies React.CSSProperties;
-const button = { border: "1px solid #1f2937", background: "#111827", color: "#fff", borderRadius: 6, padding: "6px 12px", font: "inherit", cursor: "pointer" } satisfies React.CSSProperties;
-const cell = { textAlign: "left", padding: "4px 8px", borderBottom: "1px solid #d1d5db", verticalAlign: "top" } satisfies React.CSSProperties;
+const layout = "grid max-w-4xl gap-4 text-sm text-foreground";
+const editor = "min-h-80 w-full rounded-md border border-border bg-background p-2 font-mono text-xs text-foreground";
+const button = "inline-flex h-8 items-center justify-center rounded-md border border-foreground/20 bg-foreground px-2.5 text-xs font-medium text-background transition-colors disabled:opacity-50";
+const cell = "border-b border-border px-2 py-1 text-left align-top";
+const field = "grid gap-1";
+const fieldLabel = "font-medium";
 
 const EXECUTOR_LABEL = { agent: "Paperclip agent", human: "Human", operator: "No executor (runs without a model)" };
 
 function DiagnosticList({ diagnostics }: { diagnostics: Diagnostic[] }) {
   if (diagnostics.length === 0) return null;
   return (
-    <ul aria-label="Validation results" style={{ margin: 0, paddingLeft: 18 }}>
+    <ul aria-label="Validation results" className="m-0 list-disc pl-4">
       {diagnostics.map((entry, index) => (
         <li key={index}>
           <strong>{entry.severity}</strong> <code>{entry.code}</code> {entry.line ? `line ${entry.line}: ` : ""}{entry.message} {entry.path ? <code>{entry.path}</code> : null}
@@ -48,25 +51,25 @@ function DiagnosticList({ diagnostics }: { diagnostics: Diagnostic[] }) {
 
 function StepTable({ steps }: { steps: PlannedStep[] }) {
   return (
-    <table style={{ borderCollapse: "collapse", width: "100%" }}>
-      <caption style={{ textAlign: "left", fontWeight: 600, paddingBottom: 4 }}>Issues that the import creates</caption>
+    <table className="w-full border-collapse">
+      <caption className="pb-1 text-left font-medium">Tasks that the import creates</caption>
       <thead>
         <tr>
-          <th scope="col" style={cell}>Step</th>
-          <th scope="col" style={cell}>Type</th>
-          <th scope="col" style={cell}>After</th>
-          <th scope="col" style={cell}>Executor</th>
-          <th scope="col" style={cell}>Notes</th>
+          <th scope="col" className={cell}>Step</th>
+          <th scope="col" className={cell}>Type</th>
+          <th scope="col" className={cell}>After</th>
+          <th scope="col" className={cell}>Executor</th>
+          <th scope="col" className={cell}>Notes</th>
         </tr>
       </thead>
       <tbody>
         {steps.map((step) => (
           <tr key={step.id}>
-            <td style={cell}><code>{step.id}</code></td>
-            <td style={cell}>{step.type}</td>
-            <td style={cell}>{step.dependsOn.join(", ") || "-"}</td>
-            <td style={cell}>{step.executor === "agent" && step.assigneeAgentName ? step.assigneeAgentName : EXECUTOR_LABEL[step.executor]}</td>
-            <td style={cell}>{step.notes.join(" ") || "-"}</td>
+            <td className={cell}><code>{step.id}</code></td>
+            <td className={cell}>{step.type}</td>
+            <td className={cell}>{step.dependsOn.join(", ") || "-"}</td>
+            <td className={cell}>{step.executor === "agent" && step.assigneeAgentName ? step.assigneeAgentName : EXECUTOR_LABEL[step.executor]}</td>
+            <td className={cell}>{step.notes.join(" ") || "-"}</td>
           </tr>
         ))}
       </tbody>
@@ -82,12 +85,12 @@ export function AwpPage({ context }: PluginPageProps) {
   const plan = usePluginAction("plan");
   const importWorkflow = usePluginAction("import");
 
-  async function run(action: (params: Record<string, unknown>) => Promise<unknown>) {
+  async function run(action: (params: Record<string, unknown>) => Promise<unknown>, extra: Record<string, unknown> = {}) {
     if (!context.companyId) return;
     setBusy(true);
     setError(null);
     try {
-      setResult(await action({ companyId: context.companyId, projectId: context.projectId, manifest }) as PlanResult);
+      setResult(await action({ companyId: context.companyId, projectId: context.projectId, manifest, ...extra }) as PlanResult);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -98,22 +101,25 @@ export function AwpPage({ context }: PluginPageProps) {
   if (!context.companyId) return <div>Select a company to import an AWP workflow.</div>;
 
   return (
-    <div style={layout}>
+    <div className={layout}>
       <div>
-        <h1 style={{ fontSize: 18, margin: 0 }}>AWP Workflows</h1>
-        <p style={{ margin: "4px 0 0" }}>
-          Paste an Agentic Workflow Protocol manifest. Each step becomes an issue. A step issue is blocked by the issues of the steps it depends on.
+        <h1 className="m-0 text-lg font-semibold">AWP Workflows</h1>
+        <p className="m-0 mt-1 text-muted-foreground">
+          Paste an Agentic Workflow Protocol manifest. Each step becomes a task. A step task is blocked by the tasks of the steps it depends on.
         </p>
       </div>
-      <label style={{ display: "grid", gap: 4 }}>
-        <span style={{ fontWeight: 600 }}>Manifest (YAML)</span>
-        <textarea style={editor} spellCheck={false} value={manifest} onChange={(event) => { setManifest(event.target.value); setResult(null); }} />
+      <label className={field}>
+        <span className={fieldLabel}>Manifest (YAML)</span>
+        <textarea className={editor} spellCheck={false} value={manifest} onChange={(event) => { setManifest(event.target.value); setResult(null); }} />
       </label>
-      <div style={{ display: "flex", gap: 8 }}>
-        <button type="button" style={button} disabled={busy} onClick={() => run(plan)}>Check and preview</button>
-        <button type="button" style={button} disabled={busy || !result?.valid || Boolean(result?.rootIssueId)} onClick={() => run(importWorkflow)}>Create issues</button>
+      <div className="flex gap-2">
+        <button type="button" className={button} disabled={busy} onClick={() => run(plan)}>Check and preview</button>
+        <button type="button" className={button} disabled={busy || !result?.valid || Boolean(result?.rootIssueId)} onClick={() => run(importWorkflow)}>Create tasks</button>
+        {result?.failed && result.rootIssueId ? (
+          <button type="button" className={button} disabled={busy} onClick={() => run(importWorkflow, { rootIssueId: result.rootIssueId })}>Create the remaining tasks</button>
+        ) : null}
       </div>
-      <div role="status" aria-live="polite" style={{ display: "grid", gap: 12 }}>
+      <div role="status" aria-live="polite" className="grid gap-3">
         {error ? <div>Error: {error}</div> : null}
         {result && !result.valid ? <strong>The manifest is not valid. Nothing was created.</strong> : null}
         {result ? <DiagnosticList diagnostics={result.diagnostics} /> : null}
@@ -129,7 +135,12 @@ export function AwpPage({ context }: PluginPageProps) {
             {result.plan.notes.map((note, index) => <div key={index}>{note}</div>)}
           </>
         ) : null}
-        {result?.rootIssueId ? <strong>Created the workflow issue {result.rootIssueId} with {result.plan?.steps.length ?? 0} step issues.</strong> : null}
+        {result?.rootIssueId && !result.failed ? <strong>Created the workflow task {result.rootIssueId} with {result.steps?.length ?? 0} step tasks.</strong> : null}
+        {result?.rootIssueId && result.failed ? (
+          <div role="alert" className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2">
+            The import stopped{result.failed.stepId ? <> at step <code>{result.failed.stepId}</code></> : null}: {result.failed.message} The workflow task {result.rootIssueId} has {result.steps?.length ?? 0} step tasks. Correct the cause, then create the remaining tasks. Existing tasks are not created again.
+          </div>
+        ) : null}
       </div>
     </div>
   );
@@ -151,19 +162,19 @@ export function AwpIssuePanel({ context }: PluginDetailTabProps) {
   }
 
   return (
-    <div style={layout}>
-      {data?.kind === "workflow" ? <div>This issue is an imported AWP workflow. Manifest digest: <code>{data.digest}</code>. The manifest is the document <code>awp-manifest</code>.</div> : null}
-      {data?.kind === "step" ? <div>This issue is step <code>{data.stepId}</code> of an imported AWP workflow.</div> : null}
+    <div className={layout}>
+      {data?.kind === "workflow" ? <div>This task is an imported AWP workflow. Manifest digest: <code>{data.digest}</code>. The manifest is the document <code>awp-manifest</code>.</div> : null}
+      {data?.kind === "step" ? <div>This task is step <code>{data.stepId}</code> of an imported AWP workflow.</div> : null}
       <div>
-        <button type="button" style={button} onClick={runExport}>Export sub-issues as AWP manifest</button>
+        <button type="button" className={button} onClick={runExport}>Export subtasks as AWP manifest</button>
       </div>
-      <div role="status" aria-live="polite" style={{ display: "grid", gap: 8 }}>
+      <div role="status" aria-live="polite" className="grid gap-2">
         {error ? <div>Error: {error}</div> : null}
         {exported ? (
           <>
-            <label style={{ display: "grid", gap: 4 }}>
-              <span style={{ fontWeight: 600 }}>{exported.valid ? "Valid AWP manifest" : "The manifest needs changes"}</span>
-              <textarea style={editor} readOnly value={exported.yaml} />
+            <label className={field}>
+              <span className={fieldLabel}>{exported.valid ? "Valid AWP manifest" : "The manifest needs changes"}</span>
+              <textarea className={editor} readOnly value={exported.yaml} />
             </label>
             <DiagnosticList diagnostics={exported.diagnostics} />
             {exported.notes.map((note, index) => <div key={index}>{note}</div>)}

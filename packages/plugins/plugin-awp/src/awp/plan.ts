@@ -127,7 +127,7 @@ function resolveAgent(awpAgentId: string, options: AwpPlanOptions): AwpAgentCand
 function outputLines(step: Json): string[] {
   const outputs = records(step.outputs);
   if (outputs.length === 0) return [];
-  const lines = ["", "## Outputs", "", "Write each output as an issue document with the given key."];
+  const lines = ["", "## Outputs", "", "Write each output as a task document with the given key."];
   for (const output of outputs) {
     const name = text(output.name) ?? "output";
     lines.push("", `- \`awp-output-${name}\`${text(output.description) ? `: ${output.description}` : ""}`);
@@ -147,7 +147,7 @@ function inputLines(step: Json, body: string): string[] {
     const key = `${stepId}.${output}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    lines.push(`- \`steps.${stepId}.outputs.${output}\` is the document \`awp-output-${output}\` of the issue for step \`${stepId}\`.`);
+    lines.push(`- \`steps.${stepId}.outputs.${output}\` is the document \`awp-output-${output}\` of the task for step \`${stepId}\`.`);
   }
   return lines;
 }
@@ -155,7 +155,7 @@ function inputLines(step: Json, body: string): string[] {
 function conditionLines(step: Json): string[] {
   const lines: string[] = [];
   const when = text(step.when);
-  if (when) lines.push("", `Run this step only when \`${when}\` is true. If it is false, cancel this issue.`);
+  if (when) lines.push("", `Run this step only when \`${when}\` is true. If it is false, cancel this task.`);
   if (isRecord(step.forEach)) {
     lines.push("", `Run this step one time for each item of \`${String(step.forEach.items ?? "?")}\` (at most ${String(step.forEach.maxItems ?? "?")} items).`);
   }
@@ -190,12 +190,12 @@ function stepBody(step: Json, type: string): { summary: string; body: string[] }
   }
   if (type === "approval") {
     const message = isRecord(step.approval) ? text(step.approval.message) : null;
-    return { summary: "human approval", body: [message ?? "A human must approve before the next steps start.", "", "Set this issue to done to approve. Cancel it to reject."] };
+    return { summary: "human approval", body: [message ?? "A human must approve before the next steps start.", "", "Set this task to done to approve. Cancel it to reject."] };
   }
   if (type === "input") {
     return {
       summary: "human input",
-      body: ["A human must answer before the next steps start.", "", fence("json", JSON.stringify(step.input ?? {}, null, 2)), "", "Write the answer as the issue document `awp-output-answer`."],
+      body: ["A human must answer before the next steps start.", "", fence("json", JSON.stringify(step.input ?? {}, null, 2)), "", "Write the answer as the task document `awp-output-answer`."],
     };
   }
   return { summary: `agent ${text(step.agent) ?? "?"}`, body: [text(step.task) ?? "No task text."] };
@@ -209,8 +209,8 @@ function planStep(step: Json, index: number, name: string, options: AwpPlanOptio
   const agent = awpAgentId ? resolveAgent(awpAgentId, options) : null;
   const { summary, body } = stepBody(step, type);
   const notes: string[] = [];
-  if (executor === "agent" && !agent) notes.push(`No Paperclip agent matches the AWP agent "${awpAgentId ?? "?"}". The issue has no assignee.`);
-  if (executor === "operator") notes.push(`A ${type} step runs without a model. Paperclip has no executor for it. The issue has no assignee.`);
+  if (executor === "agent" && !agent) notes.push(`No Paperclip agent matches the AWP agent "${awpAgentId ?? "?"}". The task has no assignee.`);
+  if (executor === "operator") notes.push(`A ${type} step runs without a model. Paperclip has no executor for it. The task has no assignee.`);
   const description = [
     `Step \`${id}\` of the AWP workflow \`${name}\` (${summary}).`,
     "",
@@ -218,7 +218,7 @@ function planStep(step: Json, index: number, name: string, options: AwpPlanOptio
     ...conditionLines(step),
     ...inputLines(step, JSON.stringify(step)),
     ...outputLines(step),
-    ...(executor === "operator" ? ["", "Do not assign this issue to an agent. An agent would put a model into a step that must not have one."] : []),
+    ...(executor === "operator" ? ["", "Do not assign this task to an agent. An agent would put a model into a step that must not have one."] : []),
   ].join("\n");
   return {
     id,
@@ -249,8 +249,8 @@ function rootDescription(spec: Json, name: string, version: string, digest: stri
     "",
     ...facts,
     "",
-    "Each step of the workflow is a child issue. A step issue is blocked by the issues of the steps it depends on.",
-    "The manifest is the document `awp-manifest` of this issue.",
+    "Each step of the workflow is a child task. A step task is blocked by the tasks of the steps it depends on.",
+    "The manifest is the document `awp-manifest` of this task.",
     ...(notEnforced.length > 0 ? ["", `The manifest declares ${notEnforced.join(", ")}. This import records them in the manifest document. It does not enforce them.`] : []),
   ].join("\n");
 }

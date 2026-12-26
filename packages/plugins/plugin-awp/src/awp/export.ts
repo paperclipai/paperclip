@@ -39,11 +39,15 @@ function slug(value: string, fallback: string): string {
 }
 
 function uniqueIds(values: string[]): string[] {
-  const used = new Map<string, number>();
+  const used = new Set<string>();
   return values.map((value) => {
-    const count = used.get(value) ?? 0;
-    used.set(value, count + 1);
-    return count === 0 ? value : `${value.slice(0, 59)}-${count + 1}`;
+    let candidate = value;
+    for (let suffix = 2; used.has(candidate); suffix += 1) {
+      const tail = `-${suffix}`;
+      candidate = `${value.slice(0, 63 - tail.length).replace(/-+$/g, "")}${tail}`;
+    }
+    used.add(candidate);
+    return candidate;
   });
 }
 

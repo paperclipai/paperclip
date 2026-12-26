@@ -5,7 +5,7 @@ const manifest: PaperclipPluginManifestV1 = {
   apiVersion: 1,
   version: "0.1.0",
   displayName: "AWP Workflows",
-  description: "Import an Agentic Workflow Protocol (AWP) manifest as an issue tree, and export an issue tree as an AWP manifest.",
+  description: "Import an Agentic Workflow Protocol (AWP) manifest as a task tree, and export a task tree as an AWP manifest.",
   author: "Agentic Workflow Protocol",
   categories: ["automation", "ui"],
   capabilities: [

@@ -18,9 +18,9 @@ describe("planWorkflow", () => {
       ["write", "operator", null, ["read", "optimize"]],
     ]);
     expect(result.plan?.steps[0].description).toContain("jira.getTicket");
-    expect(result.plan?.steps[0].description).toContain("Do not assign this issue to an agent");
+    expect(result.plan?.steps[0].description).toContain("Do not assign this task to an agent");
     expect(result.plan?.steps[1].description).toContain("awp-output-update");
-    expect(result.plan?.steps[1].description).toContain("document `awp-output-ticket` of the issue for step `read`");
+    expect(result.plan?.steps[1].description).toContain("document `awp-output-ticket` of the task for step `read`");
     expect(result.plan?.notEnforced).toEqual(["budget limits", "tool permissions"]);
   });
 
@@ -67,6 +67,21 @@ describe("planWorkflow", () => {
 });
 
 describe("exportWorkflow", () => {
+  it("gives each step a different id when titles collide with a generated id", () => {
+    const result = exportWorkflow({
+      name: "Drafts",
+      description: null,
+      ownerTeam: "marketing",
+      agents: [],
+      issues: ["Draft", "Draft", "Draft-2", "Draft"].map((title, index) => ({ id: `i${index}`, title, description: null, assigneeAgentId: null, blockedByIssueIds: [] })),
+    });
+    const ids = [...result.yaml.matchAll(/^    - id: (.+)$/gm)].map((match) => match[1]);
+    expect(ids).toHaveLength(4);
+    expect(new Set(ids).size).toBe(4);
+    expect(result.valid).toBe(true);
+  });
+
+
   it("writes a valid AWP manifest from issues, blockers and agents", () => {
     const result = exportWorkflow({
       name: "Launch the Q3 Campaign!",

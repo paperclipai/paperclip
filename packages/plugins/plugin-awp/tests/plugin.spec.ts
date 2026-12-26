@@ -10,13 +10,15 @@ type ImportResult = {
   valid: boolean;
   rootIssueId: string | null;
   steps: Array<{ stepId: string; issueId: string; executor: string; assigneeAgentId: string | null }>;
+  failed: { stepId: string | null; message: string } | null;
+  plan?: { steps: Array<{ id: string; assigneeAgentId: string | null }> } | null;
 };
 
-async function setup() {
+async function setup(overrides: { status?: "idle" | "terminated" } = {}) {
   const companyId = crypto.randomUUID();
   const agentId = crypto.randomUUID();
   const harness = createTestHarness({ manifest });
-  harness.seed({ agents: [agent({ id: agentId, companyId, name: "Optimizer", urlKey: "optimizer" })] });
+  harness.seed({ agents: [{ ...agent({ id: agentId, companyId, name: "Optimizer", urlKey: "optimizer" }), status: overrides.status ?? "idle" }] });
   await plugin.definition.setup(harness.ctx);
   return { companyId, agentId, harness };
 }
@@ -35,6 +37,36 @@ describe("AWP plugin", () => {
     expect(result.valid).toBe(true);
     expect(result.plan.steps[1].assigneeAgentId).toBe(agentId);
     expect(await harness.ctx.issues.list({ companyId })).toEqual([]);
+  });
+
+  it("stops at a failed step and creates only the missing tasks when the import is resumed", async () => {
+    const { companyId, harness } = await setup();
+    const create = harness.ctx.issues.create.bind(harness.ctx.issues);
+    let calls = 0;
+    harness.ctx.issues.create = async (input) => {
+      calls += 1;
+      if (calls === 3) throw new Error("Cannot assign work to terminated agents");
+      return create(input);
+    };
+    const stopped = await harness.performAction<ImportResult>("import", { companyId, manifest: TICKET_OPTIMIZER });
+    expect(stopped.failed).toEqual({ stepId: "optimize", message: "Cannot assign work to terminated agents" });
+    expect(stopped.steps.map((step) => step.stepId)).toEqual(["read"]);
+    harness.ctx.issues.create = create;
+    const resumed = await harness.performAction<ImportResult>("import", { companyId, manifest: TICKET_OPTIMIZER, rootIssueId: stopped.rootIssueId });
+    expect(resumed.failed).toBeNull();
+    expect(resumed.rootIssueId).toBe(stopped.rootIssueId);
+    expect(resumed.steps.map((step) => step.stepId)).toEqual(["read", "optimize", "write"]);
+    expect(resumed.steps[0].issueId).toBe(stopped.steps[0].issueId);
+    const all = await harness.ctx.issues.list({ companyId, limit: 200 });
+    expect(all.filter((issue) => issue.parentId === stopped.rootIssueId)).toHaveLength(3);
+    expect(all.filter((issue) => issue.parentId === null || issue.parentId === undefined)).toHaveLength(1);
+    await expect(harness.performAction("import", { companyId, manifest: STARTER_MANIFEST, rootIssueId: stopped.rootIssueId })).rejects.toThrow("not an import of this manifest");
+  });
+
+  it("does not assign a step to a terminated agent", async () => {
+    const { companyId, harness } = await setup({ status: "terminated" });
+    const result = await harness.performAction<ImportResult>("plan", { companyId, manifest: TICKET_OPTIMIZER });
+    expect(result.plan?.steps.find((step) => step.id === "optimize")).toMatchObject({ assigneeAgentId: null });
   });
 
   it("assigns human steps to the host actor and ignores a user id in the action parameters", async () => {

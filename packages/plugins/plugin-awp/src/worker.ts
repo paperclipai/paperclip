@@ -4,6 +4,8 @@ import { orderSteps, planWorkflow, type AwpPlanResult } from "./awp/plan.js";
 
 const MANIFEST_DOCUMENT_KEY = "awp-manifest";
 const MAX_MANIFEST_BYTES = 256 * 1024;
+const PAGE_SIZE = 200;
+const UNASSIGNABLE_AGENT_STATUSES = new Set(["terminated", "pending_approval"]);
 
 type ImportedStep = {
   stepId: string;
@@ -15,7 +17,21 @@ type ImportedStep = {
 type ImportResult = AwpPlanResult & {
   rootIssueId: string | null;
   steps: ImportedStep[];
+  failed: { stepId: string | null; message: string } | null;
 };
+
+async function listAll<T>(fetchPage: (page: { limit: number; offset: number }) => Promise<T[]>): Promise<T[]> {
+  const all: T[] = [];
+  for (let offset = 0; ; offset += PAGE_SIZE) {
+    const page = await fetchPage({ limit: PAGE_SIZE, offset });
+    all.push(...page);
+    if (page.length < PAGE_SIZE) return all;
+  }
+}
+
+function errorMessage(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
 
 function stringField(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
@@ -46,45 +62,79 @@ const plugin = definePlugin({
 
     async function plan(params: Record<string, unknown>): Promise<AwpPlanResult> {
       const companyId = companyField(params);
-      const agents = await ctx.agents.list({ companyId, limit: 500 });
+      const agents = await listAll((page) => ctx.agents.list({ companyId, ...page }));
       return planWorkflow(manifestField(params), {
-        agents: agents.map((agent) => ({ id: agent.id, name: agent.name, urlKey: agent.urlKey })),
+        agents: agents.filter((agent) => !UNASSIGNABLE_AGENT_STATUSES.has(agent.status)).map((agent) => ({ id: agent.id, name: agent.name, urlKey: agent.urlKey })),
         agentMapping: mappingField(params.agentMapping),
       });
+    }
+
+    async function createStep<T>(create: () => Promise<T>): Promise<{ issue: T; message: null } | { issue: null; message: string }> {
+      try {
+        return { issue: await create(), message: null };
+      } catch (cause) {
+        return { issue: null, message: errorMessage(cause) };
+      }
     }
 
     async function importWorkflow(params: Record<string, unknown>, context: PluginPerformActionContext): Promise<ImportResult> {
       const companyId = companyField(params);
       const result = await plan(params);
-      if (!result.plan) return { ...result, rootIssueId: null, steps: [] };
+      if (!result.plan) return { ...result, rootIssueId: null, steps: [], failed: null };
       const workflow = result.plan;
       const actor = { actorUserId: context.actor.userId, actorAgentId: context.actor.agentId, actorRunId: context.actor.runId };
       const projectId = stringField(params.projectId) ?? undefined;
-      const root = await ctx.issues.create({
-        companyId,
-        projectId,
-        title: workflow.title,
-        description: workflow.description,
-        status: "backlog",
-        billingCode: workflow.billingCode,
-        originKind: rootOriginKind,
-        originId: workflow.digest,
-        actor,
-      });
-      await ctx.issues.documents.upsert({
-        issueId: root.id,
-        companyId,
-        key: MANIFEST_DOCUMENT_KEY,
-        title: `AWP manifest ${workflow.title}`,
-        format: "markdown",
-        body: ["```yaml", workflow.manifestYaml.trimEnd(), "```"].join("\n"),
-        changeSummary: `Imported AWP manifest ${workflow.digest}`,
-      });
+      const resumeRootIssueId = stringField(params.rootIssueId);
       const issueIdByStep = new Map<string, string>();
       const steps: ImportedStep[] = [];
+      let rootId: string;
+      if (resumeRootIssueId) {
+        const existingRoot = await ctx.issues.get(resumeRootIssueId, companyId);
+        if (!existingRoot || existingRoot.originKind !== rootOriginKind || existingRoot.originId !== workflow.digest) {
+          throw new Error("rootIssueId is not an import of this manifest");
+        }
+        rootId = existingRoot.id;
+        const prefix = `${rootId}:`;
+        const existing = await listAll((page) => ctx.issues.list({ companyId, originKind: stepOriginKind, ...page }));
+        for (const issue of existing) {
+          if (issue.parentId === rootId && issue.originId?.startsWith(prefix)) issueIdByStep.set(issue.originId.slice(prefix.length), issue.id);
+        }
+      } else {
+        const created = await ctx.issues.create({
+          companyId,
+          projectId,
+          title: workflow.title,
+          description: workflow.description,
+          status: "backlog",
+          billingCode: workflow.billingCode,
+          originKind: rootOriginKind,
+          originId: workflow.digest,
+          actor,
+        });
+        rootId = created.id;
+      }
+      const root = { id: rootId };
+      try {
+        await ctx.issues.documents.upsert({
+          issueId: root.id,
+          companyId,
+          key: MANIFEST_DOCUMENT_KEY,
+          title: `AWP manifest ${workflow.title}`,
+          format: "markdown",
+          body: ["```yaml", workflow.manifestYaml.trimEnd(), "```"].join("\n"),
+          changeSummary: `Imported AWP manifest ${workflow.digest}`,
+        });
+      } catch (cause) {
+        return { ...result, rootIssueId: root.id, steps, failed: { stepId: null, message: errorMessage(cause) } };
+      }
       for (const step of orderSteps(workflow.steps)) {
+        const existingIssueId = issueIdByStep.get(step.id);
+        if (existingIssueId) {
+          steps.push({ stepId: step.id, issueId: existingIssueId, executor: step.executor, assigneeAgentId: step.assigneeAgentId });
+          continue;
+        }
         const blockedByIssueIds = step.dependsOn.map((id) => issueIdByStep.get(id)).filter((id): id is string => Boolean(id));
-        const issue = await ctx.issues.create({
+        const created = await createStep(() => ctx.issues.create({
           companyId,
           projectId,
           parentId: root.id,
@@ -98,11 +148,13 @@ const plugin = definePlugin({
           originId: `${root.id}:${step.id}`,
           blockedByIssueIds,
           actor,
-        });
+        }));
+        if (created.issue === null) return { ...result, rootIssueId: root.id, steps, failed: { stepId: step.id, message: created.message } };
+        const issue = created.issue;
         issueIdByStep.set(step.id, issue.id);
         steps.push({ stepId: step.id, issueId: issue.id, executor: step.executor, assigneeAgentId: step.assigneeAgentId });
       }
-      return { ...result, rootIssueId: root.id, steps };
+      return { ...result, rootIssueId: root.id, steps, failed: null };
     }
 
     async function exportIssue(params: Record<string, unknown>): Promise<ExportResult> {
@@ -111,7 +163,7 @@ const plugin = definePlugin({
       if (!issueId) throw new Error("issueId is required");
       const root = await ctx.issues.get(issueId, companyId);
       if (!root) throw new Error(`Issue not found: ${issueId}`);
-      const all = await ctx.issues.list({ companyId, limit: 1000 });
+      const all = await listAll((page) => ctx.issues.list({ companyId, ...page }));
       const children = all.filter((issue) => issue.parentId === root.id && issue.status !== "cancelled");
       const childIds = new Set(children.map((issue) => issue.id));
       const issues = await Promise.all(children.map(async (issue) => {
@@ -124,7 +176,7 @@ const plugin = definePlugin({
           blockedByIssueIds: relations.blockedBy.map((blocker) => blocker.id).filter((id) => childIds.has(id)),
         };
       }));
-      const agents = await ctx.agents.list({ companyId, limit: 500 });
+      const agents = await listAll((page) => ctx.agents.list({ companyId, ...page }));
       return exportWorkflow({
         name: root.title,
         description: root.description,
