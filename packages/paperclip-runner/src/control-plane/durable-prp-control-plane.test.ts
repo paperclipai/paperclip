@@ -2760,6 +2760,14 @@ async function receiveCommand(client: AuthenticatedClient): Promise<Record<strin
   }
 }
 
+async function expectDeliveredCommand(client: AuthenticatedClient, commandId: string) {
+  for (let i = 0; i < 8; i++) {
+    const frame = await receiveCommand(client);
+    if ((frame.payload as { commandId?: string }).commandId === commandId) return frame;
+  }
+  throw new Error(`command ${commandId} was not delivered`);
+}
+
 it("answers a command issued during a 1,000-event replay within its deadline", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-command-under-replay-"));
   const { core, commits, stop } = replayBacklogCore(root, 50);
@@ -2824,6 +2832,12 @@ for (const type of ["turn.interrupt", "turn.stop"]) {
       await vi.waitFor(() => expect(commits).toHaveBeenCalledTimes(1));
       sendSecure(client, commandResultFrame(client, cancel));
       sendSecure(client, commandResultFrame(client, drain, { status: "completed", retainedEventsDrained: false }));
+      // runner.drain arrives inside the welcome's pendingCommands, but suspend
+      // is sent as its own command frame once the drain completes — while the
+      // event commit is still held. It must actually be delivered before it
+      // can be answered: a result for a command the server never sent would
+      // prove nothing about the held commit releasing the next command.
+      await expectDeliveredCommand(client, suspend.commandId);
       sendSecure(client, commandResultFrame(client, suspend));
       await vi.waitFor(() => expect(core.commandOutcome(cancel.commandId)?.status).toBe("completed"), { timeout: 10_000 });
       expect(core.commandOutcome(drain.commandId)?.status).toBe("completed");
